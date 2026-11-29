@@ -1157,3 +1157,759 @@ fn ontology_edit_and_write_taxonomy_do_not_deadlock_with_cached_prior_commit() {
     assert!(written.retained);
     assert!(written.written.is_some());
 }
+
+#[test]
+fn try_diff_assertions_delta_map_refusal_does_not_deadlock_flight() {
+    let (_dir, ds) = persistent(":A a owl:Class . :x0 a :A .");
+    let c = ClassifyRequest {
+        assertions: true,
+        threads: 1,
+        ..Default::default()
+    };
+    let first = ds.ontology().classify(&req(), &c, &opts()).unwrap();
+    assert!(first.retained);
+
+    // Commit N+1: add 130 short ClassAssertions so each `triple_of_admitted` takes
+    // only ~1 KiB while `net`'s 112 -> 224 hashbrown resize jumps by ~9-18 KiB in a
+    // single `work.lock().grow` call inside `try_diff_assertions`.
+    let mut insert = String::new();
+    for i in 1..=130 {
+        insert.push_str(&format!(":x{i} a :A . "));
+    }
+    ds.update(&format!("{P} INSERT DATA {{ {insert} }}"))
+        .unwrap();
+    // Pre-warm `ontology_cache` at commit N+1 so `open_at` hits with `request_bytes == 0`.
+    let _ = ds.ontology().open(&req(), &opts()).unwrap();
+
+    // Sweep a narrow range of tight budgets right across the 112 -> 224 `net` resize
+    // boundary so at least one call refuses specifically on the delta-map `grow` branch
+    // rather than inside `triple_of_admitted`.
+    let (tx, rx) = mpsc::channel();
+    let ds_bg = ds.clone();
+    std::thread::spawn(move || {
+        for kb in [28u64, 34, 40, 46] {
+            let tight = QueryOptions {
+                max_memory_bytes: Some(kb * 1024),
+                ..opts()
+            };
+            let res = ds_bg.ontology().classify(
+                &req(),
+                &ClassifyRequest {
+                    assertions: true,
+                    threads: 1,
+                    ..Default::default()
+                },
+                &tight,
+            );
+            let err = res
+                .err()
+                .expect("tight budget must refuse delta-map growth");
+            assert!(
+                matches!(
+                    err,
+                    Error::BudgetExceeded(ref b) if b.kind == crate::error::BudgetKind::Memory
+                ),
+                "expected Memory BudgetExceeded at {kb} KiB, got {err:?}"
+            );
+        }
+        let _ = tx.send(());
+    });
+    rx.recv_timeout(Duration::from_secs(10))
+        .expect("delta-map memory refusal must not deadlock classify_flight");
+    assert_eq!(
+        result_slot(&ds, true, false).unwrap().id,
+        first.publication.id,
+        "prior committed result must survive pre-mutation refusal"
+    );
+    // Flight lock must be free for the next classification.
+    let next = assert_parity_with_fresh(&ds, &req(), false, "after-delta-map-refusal");
+    assert!(next.retained);
+    assert_ne!(next.publication.id, first.publication.id);
+}
+
+#[test]
+fn try_diff_assertions_retained_map_refusal_does_not_deadlock_flight() {
+    let mut init = String::from(":A a owl:Class . ");
+    // 896 distinct assertions fill a 1024-bucket hashbrown table to capacity (1024 * 7 / 8 = 896),
+    // so inserting 2 new assertions forces `prev.axioms` to resize to 2048 buckets (~144 KiB).
+    for i in 0..896 {
+        init.push_str(&format!(":x{i} a :A . "));
+    }
+    let (_dir, ds) = persistent(&init);
+    let c = ClassifyRequest {
+        assertions: true,
+        threads: 1,
+        ..Default::default()
+    };
+    let first = ds.ontology().classify(&req(), &c, &opts()).unwrap();
+    assert!(first.retained);
+
+    ds.update(&format!(
+        "{P} INSERT DATA {{ :x_new1 a :A . :x_new2 a :A . }}"
+    ))
+    .unwrap();
+    let _ = ds.ontology().open(&req(), &opts()).unwrap();
+
+    let (tx, rx) = mpsc::channel();
+    let ds_bg = ds.clone();
+    std::thread::spawn(move || {
+        // 32 KiB easily fits `id_changes` + 2 decoded triples + 2-entry `net`,
+        // then refuses specifically at the retained-map growth check.
+        let tight = QueryOptions {
+            max_memory_bytes: Some(32 * 1024),
+            ..opts()
+        };
+        let res = ds_bg.ontology().classify(
+            &req(),
+            &ClassifyRequest {
+                assertions: true,
+                threads: 1,
+                ..Default::default()
+            },
+            &tight,
+        );
+        let _ = tx.send(res.map(|_| ()));
+    });
+    let outcome = rx
+        .recv_timeout(Duration::from_secs(10))
+        .expect("retained-map memory refusal must not deadlock classify_flight");
+    let err = outcome.expect_err("tight budget must refuse retained-map growth");
+    assert!(
+        matches!(
+            err,
+            Error::BudgetExceeded(ref b) if b.kind == crate::error::BudgetKind::Memory
+        ),
+        "expected Memory BudgetExceeded, got {err:?}"
+    );
+    assert_eq!(
+        result_slot(&ds, true, false).unwrap().id,
+        first.publication.id,
+        "prior committed result must survive retained-map refusal"
+    );
+    let next = assert_parity_with_fresh(&ds, &req(), false, "after-retained-map-refusal");
+    assert!(next.retained);
+    assert_ne!(next.publication.id, first.publication.id);
+}
+
+#[test]
+fn wal_reuse_does_not_deadlock_when_caller_holds_write_txn() {
+    let (_dir, ds) =
+        persistent(":A a owl:Class . :B a owl:Class . :A rdfs:subClassOf :B . :x a :A .");
+    let c = ClassifyRequest {
+        assertions: true,
+        threads: 1,
+        ..Default::default()
+    };
+    let first = ds.ontology().classify(&req(), &c, &opts()).unwrap();
+    assert!(first.retained);
+
+    // Advance by an assertion-only commit so both `ontology_cache` and `classify_cache`
+    // hold commit N while head is commit N+1.
+    ds.update(&format!("{P} INSERT DATA {{ :y a :A . }}"))
+        .unwrap();
+
+    let (tx, rx) = mpsc::channel();
+    let ds_bg = ds.clone();
+    std::thread::spawn(move || {
+        let txn = ds_bg.store().write();
+        let base = txn.base().clone();
+        // Public `open_at` on a cache miss while caller holds the writer lock.
+        let opened = ds_bg.ontology().open_at(&base, &req(), &opts()).unwrap();
+        assert_eq!(opened.snapshot.commit, base.commit);
+        // Pinned classify at head (which takes `try_diff_assertions`) while caller holds writer.
+        let cl = ds_bg
+            .ontology()
+            .at_snapshot(base)
+            .classify(
+                &req(),
+                &ClassifyRequest {
+                    assertions: true,
+                    threads: 1,
+                    ..Default::default()
+                },
+                &opts(),
+            )
+            .unwrap();
+        assert!(cl.retained);
+        drop(txn);
+        // `edit_from_head` callback calling public `open_at` on the writer head after an
+        // assertion-only commit must also not deadlock.
+        ds_bg
+            .update(&format!("{P} INSERT DATA {{ :z a :A . }}"))
+            .unwrap();
+        let (outcome, ()) = ds_bg
+            .ontology()
+            .edit_from_head(
+                &req(),
+                None,
+                None,
+                &opts(),
+                |head, r| {
+                    let opened = ds_bg.ontology().open_at(head, r, &opts()).unwrap();
+                    assert_eq!(opened.snapshot.commit, head.commit);
+                },
+                |_o| Ok::<_, Error>((crate::handles::ontology::EditRequest::default(), ())),
+            )
+            .ok()
+            .expect("edit_from_head callback open_at must succeed");
+        let _ = outcome;
+        let _ = tx.send(());
+    });
+    rx.recv_timeout(Duration::from_secs(10))
+        .expect("public open_at and classify on txn.base() must not deadlock on writer lock");
+}
+
+#[test]
+fn wal_reuse_honors_cancellation_and_deadline_while_writer_held() {
+    let (_dir, ds) =
+        persistent(":A a owl:Class . :B a owl:Class . :A rdfs:subClassOf :B . :x a :A .");
+    let c = ClassifyRequest {
+        assertions: true,
+        threads: 1,
+        ..Default::default()
+    };
+    let first = ds.ontology().classify(&req(), &c, &opts()).unwrap();
+    assert!(first.retained);
+
+    ds.update(&format!("{P} INSERT DATA {{ :y a :A . }}"))
+        .unwrap();
+    let snap = ds.store().snapshot();
+
+    let (locked_tx, locked_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
+    let ds_writer = ds.clone();
+    let writer = std::thread::spawn(move || {
+        let txn = ds_writer.store().write();
+        let _ = locked_tx.send(());
+        let _ = release_rx.recv_timeout(Duration::from_secs(15));
+        drop(txn);
+    });
+    locked_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("writer acquired lock");
+
+    // 1. Reader with `opts.cancellation` set (leaving `opts.cancel` None) must not hang.
+    let (r1_tx, r1_rx) = mpsc::channel();
+    let (ds1, snap1) = (ds.clone(), snap.clone());
+    std::thread::spawn(move || {
+        let flag = Arc::new(AtomicBool::new(true));
+        let cancel_opts = QueryOptions {
+            cancellation: Some(crate::task::Cancellation::from_flags([flag])),
+            ..opts()
+        };
+        let res = ds1.ontology().open_at(&snap1, &req(), &cancel_opts);
+        let _ = r1_tx.send(res.map(|_| ()));
+    });
+    let r1 = r1_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("cancelled reader must not block on writer");
+    assert!(matches!(r1, Err(Error::Cancelled)), "got {r1:?}");
+
+    // 2. Reader with a short deadline (and normal reader) must not block on the held writer.
+    let (r2_tx, r2_rx) = mpsc::channel();
+    let (ds2, snap2) = (ds.clone(), snap.clone());
+    std::thread::spawn(move || {
+        let deadline_opts = QueryOptions {
+            deadline: Some(Instant::now() + Duration::from_millis(500)),
+            ..opts()
+        };
+        let res = ds2.ontology().open_at(&snap2, &req(), &deadline_opts);
+        let _ = r2_tx.send(res.map(|_| ()));
+    });
+    let r2 = r2_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("snapshot reader with deadline must not block on held writer");
+    assert!(
+        r2.is_ok() || matches!(r2, Err(Error::Timeout)),
+        "unexpected error: {r2:?}"
+    );
+
+    let _ = release_tx.send(());
+    writer.join().unwrap();
+
+    // 3. `Store::changed_ids_metered` directly honors `DiffOptions::cancellation`.
+    let flag = Arc::new(AtomicBool::new(true));
+    let diff_opts = crate::store::DiffOptions {
+        cancellation: Some(crate::task::Cancellation::from_flags([flag])),
+        ..Default::default()
+    };
+    let graph_ids = vec![crate::id::Id::DEFAULT_GRAPH];
+    let diff_res = ds.store().changed_ids_metered(
+        snap.commit.saturating_sub(1),
+        &snap,
+        &graph_ids,
+        &diff_opts,
+        None,
+        &|_| {},
+    );
+    assert!(
+        matches!(diff_res, Err(Error::Cancelled)),
+        "changed_ids_metered must honor DiffOptions::cancellation, got {diff_res:?}"
+    );
+}
+
+#[test]
+fn wire_kept_classification_accepts_assertions_and_axioms_refuses_it() {
+    use crate::handles::ontology::wire;
+    use serde_json::json;
+
+    let (_dir, ds) = persistent(":A a owl:Class . :B a owl:Class . :x a :A .");
+    let first = ds
+        .ontology()
+        .classify(
+            &req(),
+            &ClassifyRequest {
+                assertions: true,
+                threads: 1,
+                ..Default::default()
+            },
+            &opts(),
+        )
+        .unwrap();
+    assert!(first.retained);
+
+    // `wire::call` for `keptClassification` must accept `"assertions": true`.
+    let body = wire::call(
+        &ds,
+        "keptClassification",
+        &json!({"assertions": true}),
+        &opts(),
+    )
+    .expect("wire::call keptClassification must accept assertions");
+    assert_eq!(body["status"], "available");
+    assert_eq!(body["result"]["assertions"], true);
+    assert_eq!(body["result"]["resultId"], first.publication.id.to_string());
+
+    // `wire::call_at` for `keptClassification` must also accept `"assertions": true`.
+    let snap = ds.store().snapshot();
+    let body_at = wire::call_at(
+        &ds,
+        snap,
+        "keptClassification",
+        &json!({"assertions": true, "part": "roots"}),
+        &opts(),
+    )
+    .expect("wire::call_at keptClassification must accept assertions");
+    assert_eq!(body_at["status"], "available");
+    assert_eq!(body_at["result"]["assertions"], true);
+
+    // Non-boolean `"assertions"` must be refused.
+    let bad = wire::call(
+        &ds,
+        "keptClassification",
+        &json!({"assertions": "true"}),
+        &opts(),
+    );
+    assert!(matches!(bad, Err(Error::Invalid(_))), "got {bad:?}");
+
+    // `axioms` with `classification: "kept"` and `assertions: true` must remain refused.
+    let refused = wire::call(
+        &ds,
+        "axioms",
+        &json!({"classification": "kept", "assertions": true}),
+        &opts(),
+    );
+    assert!(matches!(refused, Err(Error::Invalid(_))), "got {refused:?}");
+}
+
+#[test]
+fn incompatible_request_refusal_preserves_prior_slot() {
+    let (_dir, ds) = persistent("");
+    ds.update(&format!(
+        "{P} INSERT DATA {{
+            GRAPH <urn:ga> {{ :A a owl:Class . :x a :A . }}
+            GRAPH <urn:gb> {{ :B a owl:Class . :y a :B . }}
+        }}"
+    ))
+    .unwrap();
+    let req_a = OntologyRequest {
+        graphs: vec![GraphRef::Named("urn:ga".into())],
+        ..req()
+    };
+    let req_b = OntologyRequest {
+        graphs: vec![GraphRef::Named("urn:gb".into())],
+        ..req()
+    };
+    let c = ClassifyRequest {
+        assertions: true,
+        threads: 1,
+        ..Default::default()
+    };
+
+    let kept_a = ds.ontology().classify(&req_a, &c, &opts()).unwrap();
+    assert!(kept_a.retained);
+    let id_a = kept_a.publication.id;
+
+    // Force pre-mutation thread-admission refusal for graph B in the same `(true, false)` slot.
+    REFUSE_ADMISSION.with(|f| f.set(true));
+    let err = ds.ontology().classify(&req_b, &c, &opts()).err().unwrap();
+    assert!(matches!(err, Error::Timeout));
+
+    // Graph A's original result ID must still be available in the slot!
+    let r = read(
+        &ds,
+        &req_a,
+        &KeptQuery {
+            assertions: true,
+            result_id: Some(id_a),
+            ..Default::default()
+        },
+    );
+    assert_eq!(
+        r.status,
+        Status::Available,
+        "incompatible graph B refusal must not erase graph A's retained result"
+    );
+    assert_eq!(r.result.unwrap().result_id, id_a);
+}
+
+#[test]
+fn kept_read_updates_lru_eviction_order() {
+    struct CapRestore(usize);
+    impl Drop for CapRestore {
+        fn drop(&mut self) {
+            TEST_RETENTION_CAP.with(|c| c.set(self.0));
+        }
+    }
+
+    let (_dir, ds) = persistent(
+        ":A a owl:Class . :B a owl:Class . :C a owl:Class . :A rdfs:subClassOf :B . :x a :A .",
+    );
+    let bytes_of = |a: bool, e: bool| -> usize {
+        ds.state()
+            .classify_cache
+            .lock()
+            .slot(a, e)
+            .entry
+            .as_ref()
+            .map_or(0, |en| en.retained_bytes)
+    };
+    // Warm 3 slots in order: (false, false) oldest, (false, true) second, (true, false) newest.
+    for (a, e) in [(false, false), (false, true), (true, false)] {
+        ds.ontology()
+            .classify(
+                &req(),
+                &ClassifyRequest {
+                    assertions: a,
+                    el_only: e,
+                    threads: 1,
+                    ..Default::default()
+                },
+                &opts(),
+            )
+            .unwrap();
+    }
+    let b0 = bytes_of(false, false);
+    let b1 = bytes_of(false, true);
+    let b2 = bytes_of(true, false);
+    assert!(b0 > 0 && b1 > 0 && b2 > 0);
+
+    // Measure (true, true) size on a fresh cache or estimate upper bound from (true, false),
+    // then touch ONLY (false, false) via a read-only `kept_classification` call!
+    let hit = read(
+        &ds,
+        &req(),
+        &KeptQuery {
+            assertions: false,
+            el_only: false,
+            ..Default::default()
+        },
+    );
+    assert_eq!(hit.status, Status::Available);
+
+    // Cap fits 3 slots (b0 + b2 + b3) but not all 4 (b0 + b1 + b2 + b3), where b3 <= b2.
+    let cap = b0 + b2 + b2 + b1 / 2;
+    {
+        let _restore = CapRestore(TEST_RETENTION_CAP.with(|c| c.replace(cap)));
+        let k3 = ds
+            .ontology()
+            .classify(
+                &req(),
+                &ClassifyRequest {
+                    assertions: true,
+                    el_only: true,
+                    threads: 1,
+                    ..Default::default()
+                },
+                &opts(),
+            )
+            .unwrap();
+        assert!(k3.retained);
+        assert!(
+            result_slot(&ds, false, true).is_none(),
+            "slot (false, true) should be evicted as LRU after kept read refreshed (false, false)"
+        );
+        assert!(
+            result_slot(&ds, false, false).is_some(),
+            "slot (false, false) must survive after kept read refreshed its recency"
+        );
+    }
+}
+
+#[test]
+fn assertion_preparation_meters_terminology_probe_unmapped_and_full_resize() {
+    // 1. Terminology probe must meter decoding a large literal on an `rdf:type` quad.
+    let (_dir, ds) = persistent(":A a owl:Class . :x a :A .");
+    let _ = ds.ontology().open(&req(), &opts()).unwrap();
+    let huge = "L".repeat(16 * 1024);
+    ds.update(&format!("{P} INSERT DATA {{ :x rdf:type \"{huge}\" . }}"))
+        .unwrap();
+    let snap = ds.store().snapshot();
+    let tight = QueryOptions {
+        max_memory_bytes: Some(8 * 1024),
+        ..opts()
+    };
+    let err = ds
+        .ontology()
+        .open_at(&snap, &req(), &tight)
+        .err()
+        .expect("terminology probe must refuse unmetered 16 KiB literal decode");
+    assert!(
+        matches!(
+            err,
+            Error::BudgetExceeded(ref b) if b.kind == crate::error::BudgetKind::Memory
+        ),
+        "expected Memory BudgetExceeded, got {err:?}"
+    );
+
+    // 2. Carried-forward large unmapped assertion sample must be admitted before cloning/mutation.
+    let (_dir2, ds2) = persistent(&format!(":A a owl:Class . :x :unknownPred \"{huge}\" ."));
+    let strict_req = OntologyRequest {
+        mode: sparkles_owl::read::Mode::Strict,
+        ..req()
+    };
+    let c = ClassifyRequest {
+        assertions: true,
+        threads: 1,
+        ..Default::default()
+    };
+    let warm = ds2.ontology().classify(&strict_req, &c, &opts()).unwrap();
+    assert!(warm.retained);
+    assert_eq!(warm.classification.stats.unmapped, 1);
+
+    ds2.update(&format!("{P} INSERT DATA {{ :y a :A . }}"))
+        .unwrap();
+    let _ = ds2.ontology().open(&strict_req, &opts()).unwrap();
+    let err = ds2
+        .ontology()
+        .classify(&strict_req, &c, &tight)
+        .err()
+        .expect("carried-forward 16 KiB unmapped triple must refuse under 8 KiB budget");
+    assert!(
+        matches!(
+            err,
+            Error::BudgetExceeded(ref b) if b.kind == crate::error::BudgetKind::Memory
+        ),
+        "expected Memory BudgetExceeded, got {err:?}"
+    );
+    assert_eq!(
+        result_slot(&ds2, true, false).unwrap().id,
+        warm.publication.id,
+        "prior slot must be preserved on unmapped budget refusal"
+    );
+
+    // 3. Retained-map resize must admit the full new table backing (not just new - old).
+    let mut init = String::from(":A a owl:Class . ");
+    for i in 0..896 {
+        init.push_str(&format!(":x{i} a :A . "));
+    }
+    let (_dir3, ds3) = persistent(&init);
+    let first3 = ds3.ontology().classify(&req(), &c, &opts()).unwrap();
+    assert!(first3.retained);
+    ds3.update(&format!("{P} INSERT DATA {{ :x_extra a :A . }}"))
+        .unwrap();
+    let _ = ds3.ontology().open(&req(), &opts()).unwrap();
+    let new_table = sparkles_budget::sizes::table_bytes_for::<(sparkles_owl::AxiomKind, u32)>(1792);
+    let old_table = sparkles_budget::sizes::table_bytes_for::<(sparkles_owl::AxiomKind, u32)>(896);
+    // Pick a budget strictly above `new_table - old_table` (+ delta overhead) and strictly
+    // below `new_table`: passes under diff-only charging, refuses under full-table charging.
+    let mid_budget = (new_table - old_table) + (old_table / 2);
+    assert!(mid_budget < new_table);
+    let mid_opts = QueryOptions {
+        max_memory_bytes: Some(mid_budget as u64),
+        ..opts()
+    };
+    let err = ds3
+        .ontology()
+        .classify(&req(), &c, &mid_opts)
+        .err()
+        .expect("retained-map resize must require full new table backing");
+    assert!(
+        matches!(
+            err,
+            Error::BudgetExceeded(ref b) if b.kind == crate::error::BudgetKind::Memory
+        ),
+        "expected Memory BudgetExceeded, got {err:?}"
+    );
+    assert_eq!(
+        result_slot(&ds3, true, false).unwrap().id,
+        first3.publication.id,
+        "refusal must happen before mutating the kept slot"
+    );
+}
+
+#[test]
+fn dl_query_instances_transfers_credit_without_gap_under_pool_contention() {
+    use std::sync::atomic::AtomicUsize;
+
+    let pool = QueryPool::new(32 << 20);
+    let dir = tempfile::tempdir().unwrap();
+    let ds = Dataset::from_store_with(
+        Store::open(&dir.path().join("db"), Default::default()).unwrap(),
+        DatasetOptions {
+            pool: Some(pool.clone()),
+            ..Default::default()
+        },
+    );
+    let mut body = String::from(":A a owl:Class . :B a owl:Class . :A rdfs:subClassOf :B . ");
+    for i in 0..600 {
+        body.push_str(&format!(
+            ":individual_with_long_name_{i:04}_padding_padding_padding_padding_padding a :A . "
+        ));
+    }
+    ds.update(&format!("{P} INSERT DATA {{ {body} }}")).unwrap();
+
+    for combined in [false, true] {
+        // Warm caches first, then run under a pool where a contending waiter tries to grab
+        // freed pool capacity on any release wake.
+        let mut dlq = DlQueryRequest::new(ClassExpression::Class(Class::new("http://ex.org/B")));
+        dlq.answers = DlAnswers {
+            subclasses: combined,
+            instances: true,
+            ..DlAnswers::none()
+        };
+        let qopts = QueryOptions {
+            pool: Some(pool.clone()),
+            ..opts()
+        };
+        let warm = ds
+            .ontology()
+            .dl_query_admitted(&req(), &dlq, &qopts)
+            .unwrap();
+        assert_eq!(warm.instances.as_ref().unwrap().len(), 600);
+        drop(warm);
+
+        // Fail-first zero-gap check: warm `no_cache` run under a shared pool where a
+        // waiter grabs the pool's entire remaining capacity the instant `pool.granted()`
+        // drops back below the answer's live output credit. With a release-and-reacquire gap
+        // (`drop(inst_work)` before `work.grow(added)`), the waiter steals the pool and
+        // `work.grow(added)` fails with ServerMemory; with direct split transfer, the
+        // live output charge never drops below its target before the answer is returned.
+        let baseline_opts = QueryOptions {
+            pool: Some(pool.clone()),
+            no_cache: true,
+            ..opts()
+        };
+        let ans = ds
+            .ontology()
+            .dl_query_admitted(&req(), &dlq, &baseline_opts)
+            .unwrap();
+        let total_live = pool.granted();
+        drop(ans);
+        // 600 long-IRI instances require > 80 KiB of exact split answer credit,
+        // strictly exceeding the single 64 KiB chunk held by `preparation`, so any drop
+        // below `total_live - 8 KiB` during `dl_query_admitted` proves `inst_work`
+        // released its live output credit before transfer.
+        let baseline_reserved = total_live.saturating_sub(8 * 1024);
+        let stolen = Arc::new(parking_lot::Mutex::new(
+            Vec::<sparkles_budget::MemoryLease>::new(),
+        ));
+        let saw_gap = Arc::new(AtomicBool::new(false));
+        let gap_ticket = pool.enter(
+            1,
+            Some(Arc::new({
+                let pool = pool.clone();
+                let stolen = stolen.clone();
+                let saw_gap = saw_gap.clone();
+                move || {
+                    let cur = pool.granted();
+                    if cur <= baseline_reserved {
+                        saw_gap.store(true, std::sync::atomic::Ordering::Relaxed);
+                        let mut guard = stolen.lock();
+                        if guard.is_empty() {
+                            let avail = pool.capacity().saturating_sub(cur);
+                            let half = avail / 2;
+                            if half > 0
+                                && let Ok(l1) = pool.work_parent().reserve(half)
+                            {
+                                guard.push(l1);
+                            }
+                            let rest = avail.saturating_sub(half);
+                            if rest > 0
+                                && let Ok(l2) = pool.work_parent().reserve(rest)
+                            {
+                                guard.push(l2);
+                            }
+                        }
+                    }
+                }
+            })),
+        );
+        let gap_ans = ds
+            .ontology()
+            .dl_query_admitted(&req(), &dlq, &baseline_opts)
+            .expect("instance credit must transfer without a release-and-reacquire gap");
+        assert!(
+            !saw_gap.load(std::sync::atomic::Ordering::Relaxed),
+            "pool.granted() dropped below live output credit before transfer (combined={combined})"
+        );
+        assert_eq!(gap_ans.instances.as_ref().unwrap().len(), 600);
+        drop(gap_ticket);
+        stolen.lock().clear();
+        drop(gap_ans);
+
+        // Concurrent contention: spawn multiple threads querying both instances-only and
+        // combined answers against the shared pool while another waiter polls releases.
+        let wakes = Arc::new(AtomicUsize::new(0));
+        let ticket = pool.enter(
+            pool.capacity(),
+            Some(Arc::new({
+                let wakes = wakes.clone();
+                move || {
+                    wakes.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
+            })),
+        );
+        std::thread::scope(|s| {
+            let mut handles = Vec::new();
+            for _ in 0..4 {
+                let ds = ds.clone();
+                let dlq = dlq.clone();
+                let qopts = qopts.clone();
+                let pool = pool.clone();
+                handles.push(s.spawn(move || {
+                    let ans = ds
+                        .ontology()
+                        .dl_query_admitted(&req(), &dlq, &qopts)
+                        .unwrap();
+                    assert_eq!(ans.instances.as_ref().unwrap().len(), 600);
+                    if combined {
+                        assert!(ans.subclasses.is_some());
+                    }
+                    assert!(
+                        pool.domain_stats().work_reserved > 0,
+                        "live AdmittedDlQueryAnswer must retain non-zero pool credit"
+                    );
+                    drop(ans);
+                }));
+            }
+            for h in handles {
+                h.join().unwrap();
+            }
+        });
+        drop(ticket);
+        // Clear dataset caches and verify zero leaked pool credit.
+        let retired = {
+            let mut cache = ds.state().classify_cache.lock();
+            std::mem::take(&mut *cache)
+        };
+        drop(retired);
+        let ontologies = std::mem::take(&mut *ds.state().ontology_cache.lock());
+        drop(ontologies);
+        assert_eq!(
+            pool.domain_stats().work_reserved,
+            0,
+            "all work credit must be released after dropping answers and caches (combined={combined})"
+        );
+    }
+}

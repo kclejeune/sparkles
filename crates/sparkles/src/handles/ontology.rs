@@ -1575,19 +1575,15 @@ impl Ontologies {
         self.open_unchecked(snap, req, opts)
     }
 
-    /// [`open_at`](Self::open_at) while the caller already holds the dataset writer lock
-    /// (for example inside `edit_from_head`, `edit_with`, or a `before_commit` hook). Skips
-    /// commit-log terminology reuse because `Store::changed_ids_metered` queries
-    /// `Store::head_commit`, which acquires the writer lock.
+    /// [`open_at`](Self::open_at) while the caller holds the dataset writer lock (for
+    /// example inside `edit_from_head`, `edit_with`, or a `before_commit` hook).
     pub(super) fn open_at_in_txn(
         &self,
         snap: &Arc<Snapshot>,
         req: &OntologyRequest,
         opts: &QueryOptions,
     ) -> Result<Opened> {
-        req.validate()?;
-        self.check_pinned_at(snap, req)?;
-        self.open_unchecked_with(snap, req, opts, false)
+        self.open_at(snap, req, opts)
     }
 
     /// [`open_at`](Self::open_at) without the pin's checks, for a view that a read
@@ -1598,16 +1594,6 @@ impl Ontologies {
         snap: &Arc<Snapshot>,
         req: &OntologyRequest,
         opts: &QueryOptions,
-    ) -> Result<Opened> {
-        self.open_unchecked_with(snap, req, opts, true)
-    }
-
-    fn open_unchecked_with(
-        &self,
-        snap: &Arc<Snapshot>,
-        req: &OntologyRequest,
-        opts: &QueryOptions,
-        allow_log_reuse: bool,
     ) -> Result<Opened> {
         req.validate()?;
         // the dataset's caches key an open ontology by commit alone, so a state of
@@ -1704,7 +1690,7 @@ impl Ontologies {
         // When a newer commit only edits assertion quads (no structural predicates,
         // structural types, declared annotation properties, blank-node class expressions,
         // or reification main triples), reuse the cached terminology and Inner in O(delta).
-        if keep && allow_log_reuse {
+        if keep {
             let candidate = {
                 let cache = self.ds.state().ontology_cache.lock();
                 cache
@@ -1852,6 +1838,7 @@ impl Ontologies {
         let diff_opts = crate::store::DiffOptions {
             max_quads: 4096,
             cancel: opts.cancel.clone(),
+            cancellation: opts.cancellation.clone(),
             deadline: opts.deadline,
             graphs: None,
             ..Default::default()
@@ -1889,13 +1876,42 @@ impl Ontologies {
             }
         };
         let mut non_eager_preds: FxHashSet<Id> = FxHashSet::default();
+        let mut non_eager_preds_bytes = 0usize;
         let mut non_structural_types: FxHashSet<Id> = FxHashSet::default();
+        let mut non_structural_types_bytes = 0usize;
+        let insert_admitted_id = |set: &mut FxHashSet<Id>,
+                                  table_bytes: &mut usize,
+                                  id: Id,
+                                  memory: &mut crate::reasoning::memory::Memory|
+         -> Result<()> {
+            if set.len() == set.capacity() {
+                let next_cap = sparkles_budget::sizes::table_grown(set.capacity(), set.len(), 1);
+                let next_table = sparkles_budget::sizes::table_bytes_for::<Id>(next_cap);
+                memory.grow(next_table as u64)?;
+                set.insert(id);
+                let actual_table = sparkles_budget::sizes::table_bytes_for::<Id>(set.capacity());
+                let old_table = *table_bytes;
+                *table_bytes = actual_table;
+                if actual_table > next_table {
+                    memory.grow((actual_table - next_table) as u64)?;
+                    let target = memory.bytes().saturating_sub(old_table as u64);
+                    memory.shrink_to(target);
+                } else {
+                    let release = old_table.saturating_add(next_table - actual_table);
+                    let target = memory.bytes().saturating_sub(release as u64);
+                    memory.shrink_to(target);
+                }
+            } else {
+                set.insert(id);
+            }
+            Ok(())
+        };
         let mut reusable = true;
         for (i, (quad, _added)) in id_changes.iter().enumerate() {
             if i.is_multiple_of(1024)
                 && let Err(e) = check(opts)
             {
-                drop(id_changes);
+                drop((non_eager_preds, non_structural_types, id_changes));
                 memory.shrink_to(diff_base);
                 return Err(e);
             }
@@ -1914,40 +1930,89 @@ impl Ontologies {
                     break;
                 }
                 if !non_structural_types.contains(&quad[2]) {
-                    let Some(term) = view.term(quad[2]) else {
+                    let term_before = memory.bytes();
+                    let term =
+                        match crate::reasoning::memory::term(view, quad[2], memory, &mut || {
+                            check(opts)
+                        }) {
+                            Ok(t) => t,
+                            Err(e) => {
+                                drop((non_eager_preds, non_structural_types, id_changes));
+                                memory.shrink_to(diff_base);
+                                return Err(e);
+                            }
+                        };
+                    let Some(term) = term else {
+                        memory.shrink_to(term_before);
                         reusable = false;
                         break;
                     };
-                    if let Term::NamedNode(n) = &term
-                        && vocab::STRUCTURAL_TYPES.contains(&n.as_str())
-                    {
+                    let is_structural = matches!(
+                        &term,
+                        Term::NamedNode(n) if vocab::STRUCTURAL_TYPES.contains(&n.as_str())
+                    );
+                    drop(term);
+                    memory.shrink_to(term_before);
+                    if is_structural {
                         reusable = false;
                         break;
                     }
-                    non_structural_types.insert(quad[2]);
+                    if let Err(e) = insert_admitted_id(
+                        &mut non_structural_types,
+                        &mut non_structural_types_bytes,
+                        quad[2],
+                        memory,
+                    ) {
+                        drop((non_eager_preds, non_structural_types, id_changes));
+                        memory.shrink_to(diff_base);
+                        return Err(e);
+                    }
                 }
             } else if !non_eager_preds.contains(&quad[1]) {
-                let Some(term) = view.term(quad[1]) else {
+                let term_before = memory.bytes();
+                let term = match crate::reasoning::memory::term(view, quad[1], memory, &mut || {
+                    check(opts)
+                }) {
+                    Ok(t) => t,
+                    Err(e) => {
+                        drop((non_eager_preds, non_structural_types, id_changes));
+                        memory.shrink_to(diff_base);
+                        return Err(e);
+                    }
+                };
+                let Some(term) = term else {
+                    memory.shrink_to(term_before);
                     reusable = false;
                     break;
                 };
-                if let Term::NamedNode(n) = &term {
-                    let p = n.as_str();
-                    if vocab::STRUCTURAL_PREDICATES.contains(&p)
-                        || vocab::FACETS.contains(&p)
-                        || vocab::BUILTIN_ANNOTATION_PROPERTIES.contains(&p)
-                    {
-                        reusable = false;
-                        break;
+                let eager = match &term {
+                    Term::NamedNode(n) => {
+                        let p = n.as_str();
+                        vocab::STRUCTURAL_PREDICATES.contains(&p)
+                            || vocab::FACETS.contains(&p)
+                            || vocab::BUILTIN_ANNOTATION_PROPERTIES.contains(&p)
                     }
-                } else {
+                    _ => true,
+                };
+                drop(term);
+                memory.shrink_to(term_before);
+                if eager {
                     reusable = false;
                     break;
                 }
-                non_eager_preds.insert(quad[1]);
+                if let Err(e) = insert_admitted_id(
+                    &mut non_eager_preds,
+                    &mut non_eager_preds_bytes,
+                    quad[1],
+                    memory,
+                ) {
+                    drop((non_eager_preds, non_structural_types, id_changes));
+                    memory.shrink_to(diff_base);
+                    return Err(e);
+                }
             }
         }
-        drop(id_changes);
+        drop((non_eager_preds, non_structural_types, id_changes));
         memory.shrink_to(diff_base);
         Ok(reusable)
     }

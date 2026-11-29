@@ -753,20 +753,24 @@ credit. EL DL-query instance retrieval reuses the `(true, el_only)` kept slot,
 durable and automatic `classify` jobs accept `assertions` in their payload and record it
 in their checkpoint.
 
-In approximate development measurements on Boat worker `bx_z8s55a5v` against the 60,668-axiom
-synthetic EL+ABox ontology (`bench_abox.ofn`: 52,668 TBox axioms, 5,000 `ClassAssertion`,
-3,000 `ObjectPropertyAssertion`, 112,665 triples loaded into a persistent `Dataset`, 11
-alternating rounds with exact taxonomy and consistency parity checked on every edit),
-kept 2-assertion insertions and deletions measured:
+In approximate development measurements on Boat worker `bx_z8s55a5v` using the release
+`kept_assertions_bench` example (`crates` tree `d0ce0022`, Rust 1.99.1, Boxington 1.29.1;
+see the [EL classification benchmark report](../../benchmarks/el-classification/RESULTS.md#kept-classification-with-assertions))
+against the 60,668-axiom synthetic EL+ABox ontology (`bench_abox.ofn`, SHA-256
+`f2a5f4566b580f0cffdcd8efc66883074ae8ef2f53dbc27fec2e35c621dcae2b`, 52,668 TBox axioms,
+5,000 `ClassAssertion`, 3,000 `ObjectPropertyAssertion`, 112,665 triples loaded into a
+persistent `Dataset`, 11 rounds with 33 of 33 consistency, completeness, exclusion,
+taxonomy-axiom and DL-query instance parity checks passing per configuration), kept
+2-assertion edits and interleaved DL-query instance retrievals measured:
 
-| Mode | Threads | Kept add (ms) | Fresh add (ms) | Kept del (ms) | Fresh del (ms) | DL instances kept / fresh (ms) | Kept / fresh memory (MB) |
+| Mode | Threads | Kept add (ms) | Fresh add (ms) | Kept del after DL query (ms) | Fresh del (ms) | DL instances kept / fresh (ms) | Kept / fresh memory (MB) |
 |---|---|---|---|---|---|---|---|
-| Default | 1 | 42.61 (`idx=20.20`, `sat=0.30`, `tax=5.74`) | 394.66 (9.26×) | 40.66 | 479.01 (11.78×) | 103.24 / 402.69 (3.90×) | 26.41 / 22.41 |
-| Default | 4 | 31.43 (`idx=16.22`, `sat=0.34`, `tax=3.41`) | 349.57 (11.12×) | 33.03 | 423.75 (12.83×) | 80.39 / 368.26 (4.58×) | 24.47 / 23.64 |
-| EL-only | 1 | 28.85 (`idx=13.92`, `sat=0.17`, `tax=4.07`) | 334.42 (11.59×) | 29.19 | 378.17 (12.95×) | 72.13 / 332.09 (4.60×) | 26.41 / 22.41 |
+| Default | 1 | 37.33 (`idx=19.22`, `sat=0.19`, `tax=3.67`) | 355.87 (9.53×) | 106.13 | 326.41 (3.08×) | 138.18 / 368.77 (2.67×) | 26.49 / 22.41 |
+| Default | 4 | 24.43 (`idx=14.32`, `sat=0.26`, `tax=3.42`) | 331.49 (13.57×) | 85.04 | 324.01 (3.81×) | 98.16 / 362.23 (3.69×) | 29.82 / 23.64 |
+| EL-only | 1 | 36.81 (`idx=15.57`, `sat=0.17`, `tax=3.91`) | 356.87 (9.69×) | 103.60 | 322.01 (3.11×) | 119.31 / 338.71 (2.84×) | 26.49 / 22.41 |
 
-The memory tradeoff is +4.0 MB (+17.8%) on one thread for the retained normalization and
-index-patch state alongside `KeptAssertions` (peak 27.88 MB). These are approximate Boat
+The memory tradeoff is +4.08 MB (+18.2%) on one thread for the retained normalization and
+index-patch state alongside `KeptAssertions` (peak 27.96 MB). These are approximate Boat
 development measurements on `bx_z8s55a5v`; confirmation on the benchmark host remains
 queued.
 
@@ -3013,8 +3017,11 @@ cache. A run past the memory budget answers `507` with `budget: "memory"`.
 ontology. `POST /$/ontology/{ds}/classify`, the `classify` operation of the shared JSON
 surface, `sparkles ontology classify` and the Python, Node.js and JVM bindings run it. An
 inferred read is refused, since a classification reads the asserted axioms. The dataset
-keeps its last classification of an ontology for callers who read every graph, without
-assertions, keyed by the graphs, imports and mode. A compatible classification at the
+keeps its last classification of an ontology for callers who read every graph across four
+independent `(assertions, el_only)` slots keyed by the graphs, imports and mode.
+`GET /$/ontology/{ds}/classification` accepts `assertions` and `elOnly` (both default to
+`false`), while `GET /$/ontology/{ds}/axioms?classification=kept` refuses
+`assertions=true`. A compatible classification at the
 same commit answers from the retained result. At a later commit eligible EL additions
 and removals, including edits involving individuals, nominals, keys, merges, universal
 roles and conditional worlds, reuse unaffected contexts and worlds, as do edits of class
@@ -3023,12 +3030,16 @@ while the other Horn and disjunctive runs rebuild after edits. Item 753 covers i
 native DL maintenance under item 603, and item 664 delivered the EL individual, merge, key
 and world invalidation tracking. One kept classification
 runs at a time, and a second caller waits for it under
-its own deadline. The dataset keeps the saturation and the ontology it read, whose axioms
-the open ontology shares, and at the next commit it passes the saturation the axioms
-that differ between the two. The threads are taken before that, so a run that times out
-while it waits for them leaves the kept state as it was. The kept state is dropped after
-a run whose estimated size passes one gigabyte, and it costs memory while the dataset is
-open, about 74 MB estimated for GO.
+its own deadline. The dataset keeps the saturation, the ontology it read (whose axioms
+the open ontology shares) and, for `assertions: true` slots, the memory-admitted
+streamed assertion multiplicity map, and at the next commit it passes the saturation the
+axioms that differ between the two using commit-log assertion deltas with a full-scan
+fallback when mapping context or unmapped triples change. The threads and preparation
+memory are admitted before mutation, so a run that refuses or times out before mutation
+leaves the prior kept slot (including an incompatible key's entry and publication) as it
+was. The kept state is dropped after a run whose estimated size passes one gigabyte,
+evicting least-recently-used slots across the four slots when combined retained bytes pass
+that cap, and it costs memory while the dataset is open, about 74 MB estimated for GO.
 
 The kept publication records the bound store/branch identity, snapshot family, commit,
 ordered normalized graphs, imports and mapping mode, with actual producer flags and

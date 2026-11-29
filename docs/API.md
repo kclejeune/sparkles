@@ -2323,12 +2323,14 @@ These facts do not establish classifier completeness or provide entailment proof
 
 `GET /$/ontology/{ds}/classification` reads an existing classification without running
 one. It never maps an ontology on a miss, reserves classifier workers, materializes
-inferences or writes. `graph`, `imports`, `mode`, `branch`, `at` and `elOnly` select the
-asserted source and whether to read the kept default or EL-only classification. Its
-named-class capabilities are direct parent and child equivalence groups, roots,
-equivalent named classes and unsatisfiability. The entity and axiom routes read the same
-result with `classification=kept`. Property and individual entailments and classification
-justifications remain separate work.
+inferences or writes. `graph`, `imports`, `mode`, `branch`, `at`, `assertions` and
+`elOnly` select the asserted source and whether to read the terminology-only or
+assertion-inclusive, default or EL-only kept classification (`assertions` and `elOnly`
+default to `false`). Its named-class capabilities are direct parent and child
+equivalence groups, roots, equivalent named classes and unsatisfiability. The entity and
+axiom routes read the terminology-only kept result with `classification=kept`, and
+`GET /$/ontology/{ds}/axioms?classification=kept` refuses `assertions=true`. Property
+and individual entailments and classification justifications remain separate work.
 
 The response has `commit`, `status`, nullable `reason`, `result`, `outcome`, `entity`,
 `activity`, `page` and `staleCommit`. `available` describes an immutable completed result
@@ -2481,19 +2483,22 @@ leaving out every axiom outside OWL 2 EL. `threads` asks for worker
 threads, which the algorithm pool admits up to its share for one call. `inferences` is
 `400`, since a classification reads the asserted axioms.
 
-The dataset keeps its last classification for callers who read every graph, without
-assertions, keyed separately for default and EL-only (`elOnly`) runs so neither mode
-clobbers or mis-serves the other. A classification of the same ontology and mode at the
-same commit answers from it with `reused: true`. One at a later commit gives the kept
-classifier the axioms that changed, so that it saturates again only the classes those
-axioms can reach, and `stats.incremental` says so. A change to the property hierarchy,
-chains, reflexivity or ranges, or to an axiom with a data property or datatype, saturates
-everything again. The kept state costs memory for the time the dataset is open, about
-115 MB estimated and 190 MB resident for GO, and it is dropped after a run whose estimate
-passes one gigabyte, evicting the other mode's slot when both together pass that cap. A
-run is bounded by the request's deadline and memory budget, from indexing to the taxonomy
-and through the coverage pass that lists `incomplete`, and answers `507` with
-`budget: "memory"` past the budget.
+The dataset keeps its last classification for callers who read every graph across four
+independent `(assertions, elOnly)` slots, so terminology-only, assertion-inclusive,
+default and EL-only runs never clobber or mis-serve each other. A classification of the
+same ontology and mode at the same commit answers from its slot with `reused: true`. One
+at a later commit gives the kept classifier the axioms that changed, computing exact
+assertion deltas from the commit log with a full-scan fallback when mapping inputs or
+unmapped triples change and reusing the cached terminology across assertion-only commits,
+so that it saturates again only the classes those axioms can reach, and
+`stats.incremental` says so. A change to the property hierarchy, chains, reflexivity or
+ranges, or to an axiom with a data property or datatype, saturates everything again. The
+kept state costs memory for the time the dataset is open, about 115 MB estimated and
+190 MB resident for GO, and it is dropped after a run whose estimate passes one gigabyte,
+evicting least-recently-used slots across the four slots when their combined retained
+bytes pass that cap. A run is bounded by the request's deadline and memory budget, from
+indexing to the taxonomy and through the coverage pass that lists `incomplete`, and
+answers `507` with `budget: "memory"` past the budget.
 
 `tier` names the rules that the ontology's axioms need, `el`, `horn` or `disjunctive`.
 `partial: true` in the body or the query string asks a classification run at any tier
@@ -2740,9 +2745,10 @@ definition's `workers` list is empty or names that principal alone, and
 }
 ```
 
-A submission's payload takes `graph`, `imports`, `mode`, `elOnly`, `expansion` and
-`threads` with the meaning they have on `POST /$/ontology/{ds}/classify`, and refuses
-other members, `at` and `inferences`. A payload that reads the definition's graph is
+A submission's payload takes `graph`, `imports`, `mode`, `assertions`, `elOnly`,
+`expansion` and `threads` with the meaning they have on `POST /$/ontology/{ds}/classify`
+(`assertions` defaults to `false`), and refuses other members, `at` and `inferences`. A
+payload that reads the definition's graph is
 refused, and so is a recurring job whose payload is. The submitter must read every graph,
 write the definition's graph under a view that protects no triple and have a durable
 identity, such as a user or a configured token, because the worker checks those grants
@@ -2768,8 +2774,9 @@ quads that the publication inserts or removes count against the definition's
 well below it. A first taxonomy past the bound fails the run without writing after the
 classification is done, so a definition for a large ontology raises it, as the example
 does. The run's checkpoint is JSON with the
-classified `commit`, `elOnly`, `complete`, `consistency`, the counts of `classes` and
-`unsatisfiable` classes, `retained`, `reused` and `graph`. A classification of the whole
+classified `commit`, `assertions`, `elOnly`, `complete`, `consistency`, the counts of
+`classes` and `unsatisfiable` classes, `retained`, `reused` and `graph`. A classification
+of the whole
 dataset becomes the dataset's kept classification of that commit when it fits the kept
 classification's bound, as an interactive one does, so later reads of that commit answer
 from it. The kept classification lives in memory, and a restart loses it.

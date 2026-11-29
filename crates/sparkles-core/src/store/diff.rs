@@ -77,6 +77,8 @@ pub struct DiffOptions {
     /// hold (0: no limit). Beyond it the diff fails with a `rows` budget error.
     pub max_quads: u64,
     pub cancel: Option<Arc<AtomicBool>>,
+    /// Additional cancellation sources, intersected with `cancel` at work checks.
+    pub cancellation: Option<crate::task::Cancellation>,
     pub deadline: Option<Instant>,
     /// The graphs the caller may read (`None`: every graph). Changes in other graphs are
     /// left out before they count against `max_quads`.
@@ -104,6 +106,9 @@ impl DiffOptions {
             .is_some_and(|c| c.load(Ordering::Relaxed))
         {
             return Err(Error::Cancelled);
+        }
+        if let Some(c) = &self.cancellation {
+            c.check()?;
         }
         if self.deadline.is_some_and(|t| Instant::now() > t) {
             return Err(Error::Timeout);
@@ -502,7 +507,12 @@ fn walk_wal(
         return Ok(0);
     }
     let mut changes = 0u64;
+    let mut txns = 0u64;
     loop {
+        if txns & 0x3FF == 0 {
+            o.check()?;
+        }
+        txns += 1;
         let Some((seq, txn)) = c.next()? else {
             return Err(Error::Corrupt(format!(
                 "{}: the log ends before commit {through}",
@@ -516,7 +526,7 @@ fn walk_wal(
                 }
                 f(d[0], super::wal::record_quad(d))?;
                 changes += 1;
-                if changes & 0xFFFF == 0 {
+                if changes & 0xFFF == 0 {
                     o.check()?;
                 }
             }
@@ -1021,14 +1031,22 @@ impl Store {
             after,
             through: to.commit,
         };
-        // the plan and the open share one hold of the history lock, so a collection
-        // cannot remove the generation between them
+        // The plan and the open share one hold of the history lock, so a collection
+        // cannot remove the generation between them. Read `live.commit` directly from
+        // the lock-free published snapshot so immutable snapshot readers never block
+        // or deadlock on the writer mutex.
         let opened = {
             let hist = self.history.as_ref().expect("checked above");
             let live = self.snapshot();
             let current = commit::generation_number(&live.generation.name);
-            let head = self.head_commit().seq;
-            let mut h = hist.lock();
+            let head = live.commit;
+            let mut h = loop {
+                o.check()?;
+                if let Some(h) = hist.try_lock_for(std::time::Duration::from_millis(10)) {
+                    break h;
+                }
+            };
+            o.check()?;
             if plan(&retained_logs(&h, current, head), after, to.commit) != [whole] {
                 return Ok(None);
             }

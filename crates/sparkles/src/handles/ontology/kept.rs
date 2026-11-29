@@ -442,6 +442,10 @@ pub(super) struct KeptFlight<'a> {
     assertions: bool,
     el_only: bool,
     entry: Option<CacheEntry>,
+    /// Prior entry, publication and recency tick from an incompatible key in the same
+    /// slot, held aside until this flight mutates or finishes so a pre-mutation refusal
+    /// restores the proven slot intact.
+    prior: Option<(CacheEntry, Option<Arc<KeptClassification>>, u64)>,
     token: Uuid,
     finalized: bool,
     _flight: MutexGuard<'a, ()>,
@@ -465,31 +469,29 @@ impl<'a> KeptFlight<'a> {
             commit,
             kind,
         });
-        let (entry, retired) = {
+        let (entry, prior) = {
             let mut cache = state.classify_cache.lock();
             let slot = cache.slot_mut(assertions, el_only);
-            let entry = slot.entry.take();
-            let same = entry.as_ref().is_some_and(|e| {
+            let existing = slot.entry.take();
+            let same = existing.as_ref().is_some_and(|e| {
                 e.key == key && e.assertions == assertions && e.el_only == el_only
             });
-            let retired = if same { None } else { slot.publication.take() };
             slot.active = Some(active);
-            (entry, retired)
-        };
-        drop(retired);
-        let mut entry = match entry {
-            Some(e) if e.key == key && e.assertions == assertions && e.el_only == el_only => e,
-            other => {
-                drop(other);
-                CacheEntry::new(key, assertions, el_only)
+            if same {
+                (existing.expect("same implies existing"), None)
+            } else {
+                let prior = existing.map(|e| (e, slot.publication.clone(), slot.last_used));
+                (CacheEntry::new(key, assertions, el_only), prior)
             }
         };
+        let mut entry = entry;
         entry.mutated = false;
         Self {
             state,
             assertions,
             el_only,
             entry: Some(entry),
+            prior,
             token,
             finalized: false,
             _flight: flight,
@@ -498,9 +500,31 @@ impl<'a> KeptFlight<'a> {
     pub fn entry(&mut self) -> &mut CacheEntry {
         self.entry.as_mut().expect("owned flight")
     }
+    /// Commit to mutating or replacing the slot: release any incompatible prior entry
+    /// and its published slot pointer outside the cache lock before saturation runs so
+    /// its retained pool credit is available to the replacement.
+    pub fn begin_mutation(&mut self) {
+        self.entry().mutated = true;
+        if let Some((prior_entry, prior_pub, _)) = self.prior.take() {
+            let detached_pub = {
+                let mut cache = self.state.classify_cache.lock();
+                let slot = cache.slot_mut(self.assertions, self.el_only);
+                if prior_pub
+                    .as_ref()
+                    .is_some_and(|p| slot.publication.as_ref().is_some_and(|cur| cur.id == p.id))
+                {
+                    slot.publication.take()
+                } else {
+                    None
+                }
+            };
+            drop((prior_entry, prior_pub, detached_pub));
+        }
+    }
     pub fn finish(mut self, keep: bool) {
         let entry = if keep { self.entry.take() } else { None };
         let publication = entry.as_ref().and_then(|e| e.result.clone());
+        let prior = self.prior.take();
         let retired = {
             let mut cache = self.state.classify_cache.lock();
             let this_idx = KeptCache::index(self.assertions, self.el_only);
@@ -544,7 +568,43 @@ impl<'a> KeptFlight<'a> {
             (old_entry, old_result, old_active, evicted)
         };
         self.finalized = true;
-        drop(retired);
+        drop((retired, prior, self.entry.take()));
+    }
+    /// Finalize a failed flight. When `preserve` is true (pre-mutation refusal), restore
+    /// the prior proven slot (including an incompatible key's entry and publication) and
+    /// its original recency tick; otherwise discard the slot conservatively.
+    pub fn finish_err(mut self, preserve: bool) {
+        if !preserve {
+            self.finish(false);
+            return;
+        }
+        let (restored_entry, restored_pub, restored_tick, unused) =
+            if let Some((prior_entry, prior_pub, prior_tick)) = self.prior.take() {
+                (
+                    Some(prior_entry),
+                    prior_pub,
+                    Some(prior_tick),
+                    self.entry.take(),
+                )
+            } else {
+                let entry = self.entry.take();
+                let publication = entry.as_ref().and_then(|e| e.result.clone());
+                (entry, publication, None, None)
+            };
+        let retired = {
+            let mut cache = self.state.classify_cache.lock();
+            let slot = cache.slot_mut(self.assertions, self.el_only);
+            assert!(slot.active.as_ref().is_some_and(|a| a.token == self.token));
+            let old_entry = std::mem::replace(&mut slot.entry, restored_entry);
+            let old_result = std::mem::replace(&mut slot.publication, restored_pub);
+            let old_active = slot.active.take();
+            if let Some(tick) = restored_tick {
+                slot.last_used = tick;
+            }
+            (old_entry, old_result, old_active)
+        };
+        self.finalized = true;
+        drop((retired, unused));
     }
 }
 impl Drop for KeptFlight<'_> {
@@ -566,8 +626,8 @@ impl Drop for KeptFlight<'_> {
             }
         };
         drop(retired);
-        // The taken entry is dropped before the field's flight guard is released.
-        drop(self.entry.take());
+        // The taken entries are dropped before the field's flight guard is released.
+        drop((self.entry.take(), self.prior.take()));
     }
 }
 
@@ -967,6 +1027,17 @@ impl Ontologies {
         let Some(p) = selected else {
             return (reply, None);
         };
+        {
+            let mut cache = self.ds.state().classify_cache.lock();
+            if cache
+                .slot(assertions, el_only)
+                .publication
+                .as_ref()
+                .is_some_and(|cur| cur.id == p.id)
+            {
+                cache.touch(assertions, el_only);
+            }
+        }
         reply.status = Status::Available;
         reply.reason = None;
         reply.result = Some(p.metadata());

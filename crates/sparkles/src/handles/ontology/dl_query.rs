@@ -286,7 +286,7 @@ pub struct AdmittedDlQueryAnswer(Arc<DlQueryBacking>);
 
 struct DlQueryBacking {
     value: DlQueryAnswer,
-    _memory: [Option<Memory>; 2],
+    _memory: [Option<Memory>; 3],
 }
 
 impl AdmittedDlQueryAnswer {
@@ -697,20 +697,24 @@ impl Ontologies {
             && opts.graphs.is_none()
             && o.snapshot.cacheable
             && self.may_replace_kept(&o.snapshot);
+        let mut inst_memory: Option<crate::reasoning::memory::Memory> = None;
         if q.answers.classes() {
             // the kept saturation reads the defining axiom beside the ontology's, and
             // the next run over it lets the axiom go. A pinned run that the head passed
             // while it waited for the flight runs on its own.
             let kept = if keep {
-                self.with_kept_flight(o, req, false, q.el_only, opts, "dlQuery", |e| {
+                self.with_kept_flight(o, req, false, q.el_only, opts, "dlQuery", |flight| {
                     // the threads come first: a wait that ends at the deadline leaves the
                     // kept state as it was
                     let par = admit(q.threads, opts)?;
                     let pool = self.ds.pool();
+                    let e = flight.entry();
                     e.bind_work(pool, opts, &work);
                     let reused_credit = e.reused_credit();
                     e.stage_input(o, 1, &work)?;
                     stage_assertion(&work, ax)?;
+                    flight.begin_mutation();
+                    let e = flight.entry();
                     let (c, d, ex, memory) =
                         e.run_over(o, vec![ax.kind.clone()], |s, axioms, changes| {
                             describe(s, axioms, changes, par, reused_credit, opts, &work)
@@ -797,14 +801,17 @@ impl Ontologies {
                 Ok(extra)
             };
             let kept = if keep {
-                self.with_kept_flight(o, req, true, q.el_only, &inst_opts, "dlQuery", |e| {
+                self.with_kept_flight(o, req, true, q.el_only, &inst_opts, "dlQuery", |flight| {
                     let par = admit(q.threads, &inst_opts)?;
                     let pool = self.ds.pool();
+                    let e = flight.entry();
                     e.bind_work(pool, &inst_opts, &inst_work);
                     let reused_credit = e.reused_credit();
                     let prepared = self.prepare_assertions(e, o, &inst_opts, &inst_work)?;
                     let extra = declared_kinds(&inst_work)?;
                     e.stage_input_assertions(o, &prepared, extra.len(), &inst_work)?;
+                    flight.begin_mutation();
+                    let e = flight.entry();
                     let (c, d, ex, memory) = e.run_over_assertions(
                         o,
                         prepared,
@@ -876,21 +883,37 @@ impl Ontologies {
                     (c, d, ex)
                 }
             };
-            drop(inst_work);
+            // Discard unused class vectors while `inst_work` still covers the full
+            // description, then split the live output credit directly into the answer
+            // backing without releasing and reacquiring from the pool.
+            let sparkles_owl::classify::Description {
+                satisfiable,
+                equivalents,
+                superclasses,
+                direct_superclasses,
+                subclasses,
+                direct_subclasses,
+                instances,
+            } = d;
+            drop((
+                equivalents,
+                superclasses,
+                direct_superclasses,
+                subclasses,
+                direct_subclasses,
+            ));
             answer.consistent = Some(consistent);
             if answer.satisfiable.is_none() {
-                answer.satisfiable = Some(d.satisfiable);
+                answer.satisfiable = Some(satisfiable);
             }
-            let added = d
-                .instances
+            let added = instances
                 .iter()
                 .map(|i| 64 + i.as_str().len())
                 .sum::<usize>()
                 + sparkles_owl::classify::excluded_copy_bytes(&excluded) * 3
                 + 256;
-            work.lock().grow(added as u64)?;
-            retained += added;
-            answer.instances = Some(d.instances.into_iter().map(Individual::Named).collect());
+            inst_memory = Some(inst_work.lock().split(added as u64)?);
+            answer.instances = Some(instances.into_iter().map(Individual::Named).collect());
             answer.reasoning.instances_complete = Some(excluded.is_empty());
             for g in gaps_of(&excluded) {
                 if !answer.reasoning.gaps.contains(&g) {
@@ -900,11 +923,14 @@ impl Ontologies {
             if !q.answers.classes() {
                 answer.reasoning.complete = excluded.is_empty();
             }
+            drop(excluded);
+            drop(inst_work);
         }
         Ok(DlQueryBacking {
             value: answer,
             _memory: [
                 Some(work.lock().split(retained as u64)?),
+                inst_memory,
                 Some(expression_memory),
             ],
         })
@@ -1160,7 +1186,7 @@ fn rl(
     };
     Ok(DlQueryBacking {
         value,
-        _memory: [Some(work.lock().split(retained)?), None],
+        _memory: [Some(work.lock().split(retained)?), None, None],
     })
 }
 

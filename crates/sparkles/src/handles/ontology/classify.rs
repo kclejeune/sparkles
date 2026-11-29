@@ -341,9 +341,9 @@ impl KeptAssertions {
 /// assertion reading or diffing preserves the previous proven kept entry.
 pub(super) enum PreparedAssertions {
     /// Apply `net` quad-count deltas in place to the existing [`KeptAssertions`].
+    /// Unmapped assertion triples are unchanged from `e.assertions_state`.
     Patch {
         net: FxHashMap<AxiomKind, i64>,
-        unmapped: Unmapped,
         same_terminology: bool,
     },
     /// Replace the existing [`KeptAssertions`] with a freshly scanned one.
@@ -351,9 +351,13 @@ pub(super) enum PreparedAssertions {
 }
 
 impl PreparedAssertions {
-    pub(super) fn unmapped(&self) -> &Unmapped {
+    pub(super) fn unmapped<'a>(&'a self, prev: Option<&'a KeptAssertions>) -> &'a Unmapped {
         match self {
-            PreparedAssertions::Patch { unmapped, .. } => unmapped,
+            PreparedAssertions::Patch { .. } => {
+                &prev
+                    .expect("Patch requires existing KeptAssertions")
+                    .unmapped
+            }
             PreparedAssertions::Replace(a) => &a.unmapped,
         }
     }
@@ -677,7 +681,6 @@ impl CacheEntry {
         let (before_assertions, a_added_owned, a_removed_owned, same_terminology) = match prepared {
             PreparedAssertions::Patch {
                 net,
-                unmapped,
                 same_terminology,
             } => {
                 let state = self
@@ -724,7 +727,6 @@ impl CacheEntry {
                 state.graphs = o.graphs.clone();
                 state.inner = o.inner.clone();
                 state.rdf_type = o.snapshot.lookup_iri(vocab::RDF_TYPE);
-                state.unmapped = unmapped;
                 (None, a_added, a_removed, same_terminology)
             }
             PreparedAssertions::Replace(new_state) => {
@@ -1360,7 +1362,6 @@ impl Ontologies {
         if prev.commit == o.snapshot.commit {
             return Ok(Some(PreparedAssertions::Patch {
                 net: FxHashMap::default(),
-                unmapped: prev.unmapped.clone(),
                 same_terminology,
             }));
         }
@@ -1369,6 +1370,7 @@ impl Ontologies {
         let diff_opts = crate::store::DiffOptions {
             max_quads,
             cancel: opts.cancel.clone(),
+            cancellation: opts.cancellation.clone(),
             deadline: opts.deadline,
             graphs: None,
             ..Default::default()
@@ -1464,22 +1466,46 @@ impl Ontologies {
                         *entry = entry.saturating_add(delta);
                     } else {
                         let kb = sparkles_owl::classify::axiom_copy_bytes(&ax.kind);
-                        let next_table = if net.len() == net.capacity() {
-                            let next_cap = net.capacity().saturating_mul(2).max(4);
+                        let resizing = net.len() == net.capacity();
+                        let next_table = if resizing {
+                            let next_cap =
+                                sparkles_budget::sizes::table_grown(net.capacity(), net.len(), 1);
                             sparkles_budget::sizes::table_bytes_for::<(AxiomKind, i64)>(next_cap)
                         } else {
-                            net_table_bytes
+                            0
                         };
-                        let need = kb.saturating_add(next_table.saturating_sub(net_table_bytes));
-                        if let Err(e) = work.lock().grow(need as u64) {
+                        // Reserve the full new backing while the old backing is still live.
+                        // Bind the result before matching so the mutex guard drops before `reset_work`.
+                        let need = kb.saturating_add(next_table);
+                        let grow_res = work.lock().grow(need as u64);
+                        if let Err(e) = grow_res {
                             drop((net, id_changes));
                             reset_work();
                             return Err(e);
                         }
                         net.insert(ax.kind, delta);
-                        net_table_bytes = sparkles_budget::sizes::table_bytes_for::<(AxiomKind, i64)>(
-                            net.capacity(),
-                        );
+                        if resizing {
+                            let old_table = net_table_bytes;
+                            let actual_table = sparkles_budget::sizes::table_bytes_for::<(
+                                AxiomKind,
+                                i64,
+                            )>(net.capacity());
+                            net_table_bytes = actual_table;
+                            if actual_table > next_table {
+                                let extra_res =
+                                    work.lock().grow((actual_table - next_table) as u64);
+                                if let Err(e) = extra_res {
+                                    drop((net, id_changes));
+                                    reset_work();
+                                    return Err(e);
+                                }
+                                release_diff(old_table as u64);
+                            } else {
+                                release_diff(
+                                    old_table.saturating_add(next_table - actual_table) as u64
+                                );
+                            }
+                        }
                     }
                 }
                 Some(_) => {
@@ -1501,10 +1527,12 @@ impl Ontologies {
             return Ok(None);
         }
         net.retain(|_, d| *d != 0);
-        // Validate every count transition and pre-admit worst-case growth of `prev.axioms`
+        // Validate every count transition and pre-admit worst-case growth (including full
+        // overlapping table backings during resize or shrink_to_fit) of `prev.axioms`
         // before returning, so applying the patch in `run_over_assertions` cannot underflow,
         // overflow, or exceed the memory budget.
         let mut new_keys = 0usize;
+        let mut removed_keys = 0usize;
         let mut new_key_bytes = 0usize;
         for (i, (k, &delta)) in net.iter().enumerate() {
             if i.is_multiple_of(4096)
@@ -1537,29 +1565,53 @@ impl Ontologies {
                     reset_work();
                     return Ok(None);
                 };
-                if prev.axioms.get(k).is_none_or(|&existing| existing < sub) {
-                    drop(net);
-                    reset_work();
-                    return Ok(None);
+                match prev.axioms.get(k) {
+                    Some(&existing) if existing >= sub => {
+                        if existing == sub {
+                            removed_keys = removed_keys.saturating_add(1);
+                        }
+                    }
+                    _ => {
+                        drop(net);
+                        reset_work();
+                        return Ok(None);
+                    }
                 }
             }
         }
+        let mut transient_table = 0usize;
+        let mut cap_after = prev.axioms.capacity();
         if new_keys > 0 {
-            let old_table =
-                sparkles_budget::sizes::table_bytes_for::<(AxiomKind, u32)>(prev.axioms.capacity());
             let target_len = prev.axioms.len().saturating_add(new_keys);
-            let grown_cap = if target_len > prev.axioms.capacity() {
-                let mut cap = prev.axioms.capacity().max(4);
-                while cap < target_len {
-                    cap = cap.saturating_mul(2);
-                }
-                cap
-            } else {
-                prev.axioms.capacity()
-            };
-            let new_table = sparkles_budget::sizes::table_bytes_for::<(AxiomKind, u32)>(grown_cap);
-            let growth = new_key_bytes.saturating_add(new_table.saturating_sub(old_table));
-            if let Err(e) = work.lock().grow(growth as u64) {
+            if target_len > prev.axioms.capacity() {
+                let grown_cap = sparkles_budget::sizes::table_grown(
+                    prev.axioms.capacity(),
+                    prev.axioms.len(),
+                    new_keys,
+                );
+                // The cache lease covers the old backing; admit the entire new backing
+                // on `work` while both backings are live during resize.
+                transient_table =
+                    sparkles_budget::sizes::table_bytes_for::<(AxiomKind, u32)>(grown_cap);
+                cap_after = grown_cap;
+            }
+        }
+        let final_len = prev
+            .axioms
+            .len()
+            .saturating_add(new_keys)
+            .saturating_sub(removed_keys);
+        if cap_after > 64 && final_len.saturating_mul(4) < cap_after {
+            let shrunk_cap = sparkles_budget::sizes::table_capacity(final_len);
+            let shrink_table =
+                sparkles_budget::sizes::table_bytes_for::<(AxiomKind, u32)>(shrunk_cap);
+            transient_table = transient_table.max(shrink_table);
+        }
+        let growth = new_key_bytes.saturating_add(transient_table);
+        if growth > 0 {
+            // Bind the result before matching so the mutex guard drops before `reset_work`.
+            let grow_res = work.lock().grow(growth as u64);
+            if let Err(e) = grow_res {
                 drop(net);
                 reset_work();
                 return Err(e);
@@ -1567,7 +1619,6 @@ impl Ontologies {
         }
         Ok(Some(PreparedAssertions::Patch {
             net,
-            unmapped: prev.unmapped.clone(),
             same_terminology,
         }))
     }
@@ -1602,30 +1653,42 @@ impl Ontologies {
                             .ok_or_else(|| Error::invalid("too many duplicate assertion quads"))?;
                     } else {
                         let kb = sparkles_owl::classify::axiom_copy_bytes(&ax.kind);
-                        let next_table = if axioms.len() == axioms.capacity() {
-                            let next_cap = axioms.capacity().saturating_mul(2).max(4);
+                        let resizing = axioms.len() == axioms.capacity();
+                        let next_table = if resizing {
+                            let next_cap = sparkles_budget::sizes::table_grown(
+                                axioms.capacity(),
+                                axioms.len(),
+                                1,
+                            );
                             sparkles_budget::sizes::table_bytes_for::<(AxiomKind, u32)>(next_cap)
                         } else {
-                            table_bytes
+                            0
                         };
-                        let need = kb.saturating_add(next_table.saturating_sub(table_bytes));
+                        // Admit the full new table backing while the old backing is live.
+                        let need = kb.saturating_add(next_table);
                         work.lock().grow(need as u64)?;
                         axioms.insert(ax.kind, 1);
                         key_bytes = key_bytes.saturating_add(kb);
-                        let actual_table = sparkles_budget::sizes::table_bytes_for::<(
-                            AxiomKind,
-                            u32,
-                        )>(axioms.capacity());
-                        if actual_table > next_table {
-                            work.lock().grow((actual_table - next_table) as u64)?;
-                        } else if next_table > actual_table {
-                            let mut held = work.lock();
-                            let target = held
-                                .bytes()
-                                .saturating_sub((next_table - actual_table) as u64);
-                            held.shrink_to(target);
+                        if resizing {
+                            let old_table = table_bytes;
+                            let actual_table = sparkles_budget::sizes::table_bytes_for::<(
+                                AxiomKind,
+                                u32,
+                            )>(axioms.capacity());
+                            table_bytes = actual_table;
+                            if actual_table > next_table {
+                                work.lock().grow((actual_table - next_table) as u64)?;
+                                let mut held = work.lock();
+                                let target = held.bytes().saturating_sub(old_table as u64);
+                                held.shrink_to(target);
+                            } else {
+                                let release =
+                                    old_table.saturating_add(next_table - actual_table) as u64;
+                                let mut held = work.lock();
+                                let target = held.bytes().saturating_sub(release);
+                                held.shrink_to(target);
+                            }
                         }
-                        table_bytes = actual_table;
                     }
                 }
                 Some(_) => {}
@@ -1678,145 +1741,164 @@ impl Ontologies {
             }
         }
         let work = working(opts, o);
-        self.with_kept_flight(o, req, c.assertions, c.el_only, opts, "classify", |e| {
-            if let Some(p) = &e.result
-                && p.source.commit == o.snapshot.commit
-                && p.source.assertions == c.assertions
-                && p.source.el_only == c.el_only
-            {
-                return Ok(((p.clone(), true), true));
-            }
-            // Admission precedes mutation, so a refused admission preserves a proven
-            // old entry/publication. Later errors conservatively discard both.
-            let pool = state.pool.as_ref();
-            e.bind_work(pool, opts, &work);
-            let reused_credit = e.reused_credit();
-            let par = admit(c.threads, opts)?;
-            let (out, witness) = if c.assertions {
-                let prepared = self.prepare_assertions(e, o, opts, &work)?;
-                let unread = prepared.unmapped().clone();
-                stage_unmapped(o, &unread, &work)?;
-                e.stage_input_assertions(o, &prepared, 0, &work)?;
-                let seen = RefCell::new(None);
-                let unmapped = || unmapped_of(&o.ontology, &unread, &seen);
-                e.run_over_assertions(o, prepared, Vec::new(), opts, |s, axioms, changes| {
-                    run(
-                        s,
-                        axioms,
-                        changes,
-                        par,
-                        opts,
-                        c,
-                        None,
-                        &unmapped,
-                        &work,
-                        reused_credit,
-                    )
-                })?
-            } else {
-                let seen = RefCell::new(None);
-                let refused = RefCell::new(None);
-                let none = Unmapped::default();
-                stage_unmapped(o, &none, &work)?;
-                let mut dropped = dropped_assertions(o, opts, &seen, &work, &refused);
-                let unmapped = || unmapped_of(&o.ontology, &none, &seen);
-                e.stage_input(o, 0, &work)?;
-                let answer = e.run_over(o, Vec::new(), |s, axioms, changes| {
-                    run(
-                        s,
-                        axioms,
-                        changes,
-                        par,
-                        opts,
-                        c,
-                        Some(&mut dropped),
-                        &unmapped,
-                        &work,
-                        reused_credit,
-                    )
+        self.with_kept_flight(
+            o,
+            req,
+            c.assertions,
+            c.el_only,
+            opts,
+            "classify",
+            |flight| {
+                let e = flight.entry();
+                if let Some(p) = &e.result
+                    && p.source.commit == o.snapshot.commit
+                    && p.source.assertions == c.assertions
+                    && p.source.el_only == c.el_only
+                {
+                    return Ok(((p.clone(), true), true));
+                }
+                // Admission precedes mutation, so a refused admission preserves a proven
+                // old entry/publication. Later errors conservatively discard both.
+                let pool = state.pool.as_ref();
+                e.bind_work(pool, opts, &work);
+                let reused_credit = e.reused_credit();
+                let par = admit(c.threads, opts)?;
+                let (out, witness) = if c.assertions {
+                    let prepared = self.prepare_assertions(e, o, opts, &work)?;
+                    let unread = {
+                        let unread_ref = prepared.unmapped(e.assertions_state.as_ref());
+                        stage_unmapped(o, unread_ref, &work)?;
+                        work.lock().grow(unmapped_bytes(unread_ref) as u64)?;
+                        unread_ref.clone()
+                    };
+                    e.stage_input_assertions(o, &prepared, 0, &work)?;
+                    flight.begin_mutation();
+                    let e = flight.entry();
+                    let seen = RefCell::new(None);
+                    let unmapped = || unmapped_of(&o.ontology, &unread, &seen);
+                    e.run_over_assertions(o, prepared, Vec::new(), opts, |s, axioms, changes| {
+                        run(
+                            s,
+                            axioms,
+                            changes,
+                            par,
+                            opts,
+                            c,
+                            None,
+                            &unmapped,
+                            &work,
+                            reused_credit,
+                        )
+                    })?
+                } else {
+                    let seen = RefCell::new(None);
+                    let refused = RefCell::new(None);
+                    let none = Unmapped::default();
+                    stage_unmapped(o, &none, &work)?;
+                    let mut dropped = dropped_assertions(o, opts, &seen, &work, &refused);
+                    let unmapped = || unmapped_of(&o.ontology, &none, &seen);
+                    e.stage_input(o, 0, &work)?;
+                    flight.begin_mutation();
+                    let e = flight.entry();
+                    let answer = e.run_over(o, Vec::new(), |s, axioms, changes| {
+                        run(
+                            s,
+                            axioms,
+                            changes,
+                            par,
+                            opts,
+                            c,
+                            Some(&mut dropped),
+                            &unmapped,
+                            &work,
+                            reused_credit,
+                        )
+                    });
+                    if let Some(error) = refused.borrow_mut().take() {
+                        return Err(error);
+                    }
+                    answer?
+                };
+                let e = flight.entry();
+                #[cfg(test)]
+                let out = if FORCE_PARTIAL.with(|f| f.replace(false)) {
+                    let mut partial = out;
+                    partial.complete = false;
+                    partial.complete_for_taken = false;
+                    partial.consistency = sparkles_owl::classify::Consistency::Unknown;
+                    partial.incomplete = partial.taxonomy.classes().cloned().collect();
+                    partial
+                } else {
+                    out
+                };
+                #[cfg(test)]
+                let out = if FORCE_COVERAGE_STOP.with(|f| f.replace(false)) {
+                    // the caller's stop that the pass acknowledged
+                    if let Some(c) = &opts.cancel {
+                        c.store(true, Ordering::Relaxed);
+                    }
+                    let mut stopped = out;
+                    stopped.complete = false;
+                    stopped.stats.coverage_stopped = true;
+                    stopped.consistency = sparkles_owl::classify::Consistency::Unknown;
+                    stopped.incomplete = stopped.taxonomy.classes().cloned().collect();
+                    stopped
+                } else {
+                    out
+                };
+                let saturation_bytes =
+                    out.stats
+                        .memory
+                        .saturating_sub(out.stats.taxonomy_memory)
+                        .saturating_sub(out.incomplete_bytes()) as u64;
+                let witness_bytes = witness.as_ref().map_or(0, |w| {
+                    sparkles_owl::classify::excluded_slice_copy_bytes(std::slice::from_ref(w))
                 });
-                if let Some(error) = refused.borrow_mut().take() {
-                    return Err(error);
-                }
-                answer?
-            };
-            #[cfg(test)]
-            let out = if FORCE_PARTIAL.with(|f| f.replace(false)) {
-                let mut partial = out;
-                partial.complete = false;
-                partial.complete_for_taken = false;
-                partial.consistency = sparkles_owl::classify::Consistency::Unknown;
-                partial.incomplete = partial.taxonomy.classes().cloned().collect();
-                partial
-            } else {
-                out
-            };
-            #[cfg(test)]
-            let out = if FORCE_COVERAGE_STOP.with(|f| f.replace(false)) {
-                // the caller's stop that the pass acknowledged
-                if let Some(c) = &opts.cancel {
-                    c.store(true, Ordering::Relaxed);
-                }
-                let mut stopped = out;
-                stopped.complete = false;
-                stopped.stats.coverage_stopped = true;
-                stopped.consistency = sparkles_owl::classify::Consistency::Unknown;
-                stopped.incomplete = stopped.taxonomy.classes().cloned().collect();
-                stopped
-            } else {
-                out
-            };
-            let saturation_bytes = out
-                .stats
-                .memory
-                .saturating_sub(out.stats.taxonomy_memory)
-                .saturating_sub(out.incomplete_bytes()) as u64;
-            let witness_bytes = witness.as_ref().map_or(0, |w| {
-                sparkles_owl::classify::excluded_slice_copy_bytes(std::slice::from_ref(w))
-            });
-            let target_entry_bytes =
-                saturation_bytes.saturating_add(super::kept::entry_aux_bytes(e) as u64);
-            let live_work = (out.stats.taxonomy_memory
-                + out.incomplete_bytes()
-                + witness_bytes
-                + unmapped_bytes(&out.unmapped)) as u64
-                + target_entry_bytes.saturating_sub(e.credit());
-            work.lock().shrink_to(live_work);
-            let mut excluded = copy_excluded(&e.saturation, &work)?;
-            excluded.extend(witness);
-            let mut p = KeptClassification::capture(self, req, c, o, (out, excluded), opts, &work)?;
-            let retained_bytes = classification_retained_bytes(e, &p);
-            let keep = p.classification.complete_for_taken && retained_bytes <= retention_cap();
-            // A modules' pass that the deadline, a cancellation or the memory budget
-            // stopped answers by timing or by the request's budget, so the next request
-            // takes the pass again over the kept saturation.
-            let publish = keep && !p.classification.stats.coverage_stopped;
-            // Mutable saturation and immutable taxonomy must both have cache credit.
-            // A refusal leaves the answer under its request credit.
-            let keep = if keep {
-                e.retained_bytes = if publish {
-                    retained_bytes
+                let target_entry_bytes =
+                    saturation_bytes.saturating_add(super::kept::entry_aux_bytes(e) as u64);
+                let live_work = (out.stats.taxonomy_memory
+                    + out.incomplete_bytes()
+                    + witness_bytes
+                    + unmapped_bytes(&out.unmapped)) as u64
+                    + target_entry_bytes.saturating_sub(e.credit());
+                work.lock().shrink_to(live_work);
+                let mut excluded = copy_excluded(&e.saturation, &work)?;
+                excluded.extend(witness);
+                let mut p =
+                    KeptClassification::capture(self, req, c, o, (out, excluded), opts, &work)?;
+                let retained_bytes = classification_retained_bytes(e, &p);
+                let keep = p.classification.complete_for_taken && retained_bytes <= retention_cap();
+                // A modules' pass that the deadline, a cancellation or the memory budget
+                // stopped answers by timing or by the request's budget, so the next request
+                // takes the pass again over the kept saturation.
+                let publish = keep && !p.classification.stats.coverage_stopped;
+                // Mutable saturation and immutable taxonomy must both have cache credit.
+                // A refusal leaves the answer under its request credit.
+                let keep = if keep {
+                    e.retained_bytes = if publish {
+                        retained_bytes
+                    } else {
+                        retained_bytes - p.classification.stats.taxonomy_memory - p.auxiliary_bytes
+                    };
+                    let publication_bytes = if publish {
+                        p.classification.stats.taxonomy_memory + p.auxiliary_bytes
+                    } else {
+                        0
+                    };
+                    e.reconcile(
+                        pool,
+                        opts,
+                        &work,
+                        (e.retained_bytes - publication_bytes) as u64,
+                    ) && (!publish || p.admit_retention(opts, pool))
                 } else {
-                    retained_bytes - p.classification.stats.taxonomy_memory - p.auxiliary_bytes
+                    false
                 };
-                let publication_bytes = if publish {
-                    p.classification.stats.taxonomy_memory + p.auxiliary_bytes
-                } else {
-                    0
-                };
-                e.reconcile(
-                    pool,
-                    opts,
-                    &work,
-                    (e.retained_bytes - publication_bytes) as u64,
-                ) && (!publish || p.admit_retention(opts, pool))
-            } else {
-                false
-            };
-            let p = p.seal();
-            e.result = (keep && publish).then(|| p.clone());
-            Ok(((p, false), keep))
-        })
+                let p = p.seal();
+                e.result = (keep && publish).then(|| p.clone());
+                Ok(((p, false), keep))
+            },
+        )
     }
 
     /// [`with_kept_flight`](Self::with_kept_flight) through a handle with no pin, whose
@@ -1834,8 +1916,10 @@ impl Ontologies {
         f: impl FnOnce(&mut CacheEntry) -> Result<(T, bool)>,
     ) -> Result<T> {
         assert!(self.pinned.is_none());
-        self.with_kept_flight(o, req, assertions, el_only, opts, kind, f)
-            .map(|out| out.expect("an unpinned flight always runs"))
+        self.with_kept_flight(o, req, assertions, el_only, opts, kind, |flight| {
+            f(flight.entry())
+        })
+        .map(|out| out.expect("an unpinned flight always runs"))
     }
 
     /// One owned computing flight. Readers never take this lock or construct an
@@ -1853,7 +1937,7 @@ impl Ontologies {
         el_only: bool,
         opts: &QueryOptions,
         kind: &'static str,
-        f: impl FnOnce(&mut CacheEntry) -> Result<(T, bool)>,
+        f: impl FnOnce(&mut KeptFlight<'_>) -> Result<(T, bool)>,
     ) -> Result<Option<T>> {
         sparkles_core::sparql::pool::QueryPool::with_deferred_release_wakes(|| {
             check(opts)?;
@@ -1892,14 +1976,14 @@ impl Ontologies {
                 o.snapshot.commit,
                 kind,
             );
-            match f(flight.entry()) {
+            match f(&mut flight) {
                 Ok((out, keep)) => {
                     flight.finish(keep);
                     Ok(Some(out))
                 }
                 Err(err) => {
                     let preserve = !flight.entry().mutated;
-                    flight.finish(preserve);
+                    flight.finish_err(preserve);
                     Err(err)
                 }
             }
@@ -1969,7 +2053,7 @@ impl Ontologies {
         let activity = format!("urn:uuid:{}", uuid::Uuid::new_v4());
         let mut hook = |txn: &mut crate::store::WriteTxn<'_>, head: &Arc<Snapshot>| -> Result<()> {
             if head.commit != read_commit && c.assertions {
-                // the assertions read are not kept to compare, so any commit refuses
+                // `write_taxonomy` does not compare assertions in the write hook, so any commit refuses
                 return Err(Error::Conflict(
                     "the dataset changed after the classification with its assertions: classify again".into(),
                 ));

@@ -160,6 +160,7 @@ impl ChangesOptions {
             graph: None,
             max_quads,
             cancel: self.cancel.clone(),
+            cancellation: None,
             deadline: self.deadline,
             graphs: self.graphs.clone(),
             terms: None,

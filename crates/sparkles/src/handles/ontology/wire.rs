@@ -1433,7 +1433,14 @@ fn members(op: &str) -> &'static [&'static str] {
             "type", "untyped", "iri", "after", "limit", "lang", "sourceId",
         ],
         "keptClassification" => &[
-            "part", "about", "offset", "limit", "resultId", "lang", "elOnly",
+            "part",
+            "about",
+            "offset",
+            "limit",
+            "resultId",
+            "lang",
+            "assertions",
+            "elOnly",
         ],
         "term" => &["iri", "mentions", "incoming", "lang", "sourceId"],
         "dlQuery" => &[
