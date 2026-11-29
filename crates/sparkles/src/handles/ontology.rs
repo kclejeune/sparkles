@@ -195,14 +195,17 @@ impl SharedOntology {
     /// ontology. A request that finds another searching waits for it while it checks its
     /// own cancellation and deadline, and searches itself when the other stopped first.
     pub(crate) fn rule_triples(&self, opts: &QueryOptions) -> Result<&classify::RuleTriples> {
+        if let Some(rules) = self.rules.get() {
+            return Ok(rules);
+        }
         loop {
-            if let Some(rules) = self.rules.get() {
-                return Ok(rules);
-            }
             if let Some(_search) = self
                 .rules_search
                 .try_lock_for(std::time::Duration::from_millis(5))
             {
+                // another request may have searched while this one waited, and the
+                // request's controls hold for what it was waiting on too
+                check(opts)?;
                 if let Some(rules) = self.rules.get() {
                     return Ok(rules);
                 }
@@ -210,6 +213,9 @@ impl SharedOntology {
                 return Ok(self.rules.get_or_init(|| found));
             }
             check(opts)?;
+            if let Some(rules) = self.rules.get() {
+                return Ok(rules);
+            }
         }
     }
 }

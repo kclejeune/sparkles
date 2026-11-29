@@ -1347,9 +1347,7 @@ const SWRL: &str = "http://www.w3.org/2003/11/swrl#";
 /// or it types its subject with a SWRL class, such as `swrl:Imp`, `swrl:ClassAtom` or
 /// `swrl:Variable`.
 pub(crate) fn rule_triple(t: &Triple) -> bool {
-    t.predicate.as_str().starts_with(SWRL)
-        || t.predicate.as_str() == vocab::RDF_TYPE
-            && matches!(&t.object, Term::NamedNode(c) if c.as_str().starts_with(SWRL))
+    rule_triple_ref(t.predicate.as_str(), t.object.as_ref())
 }
 
 /// The axiom that a classification reads from an assertion triple, which is the axiom the
@@ -1518,7 +1516,7 @@ pub(crate) fn file_rule_triples(
         steps: 0,
         seen: FxHashSet::default(),
         seen_bytes: 0,
-        fresh: sparkles_owl::write::counter("rule"),
+        nodes: 0,
         out: Unmapped::default(),
     };
     let header = &o.header;
@@ -1527,11 +1525,16 @@ pub(crate) fn file_rule_triples(
             let node = oxrdf::NamedOrBlankNodeRef::from(iri.as_ref());
             rules.annotations(&header.annotations, Subject::Shared(node))?;
         }
-        None => rules.annotations(&header.annotations, Subject::Fresh)?,
+        None => {
+            let node = rules.node();
+            rules.annotations(&header.annotations, node)?;
+        }
     }
     for ax in o.axioms.keys() {
         rules.axiom(ax)?;
     }
+    #[cfg(test)]
+    RULE_STEPS.with(|n| n.set(rules.steps));
     // the set of the triples seen is dropped here, and the copies stay charged
     let AxiomRules {
         seen,
@@ -1547,38 +1550,42 @@ pub(crate) fn file_rule_triples(
 }
 
 /// The subject of the triples that a set of annotations writes: a node of the ontology,
-/// which other axioms can write too, or a blank node that the writer makes for this one.
+/// which other axioms can write too, or the blank node numbered `n` that the writer makes
+/// for one annotated axiom, annotation or anonymous ontology.
 #[derive(Clone, Copy)]
 enum Subject<'a> {
     Shared(oxrdf::NamedOrBlankNodeRef<'a>),
-    Fresh,
+    Fresh(u64),
 }
 
 /// A count of the triples of SWRL rules ([`rule_triple`]) that the header and axioms of an
 /// ontology read from axioms would write, as [`sparkles_owl::write`] writes them, made from
 /// the borrowed terms of the axioms without writing them. A triple of an axiom or of the
 /// header whose terms the ontology holds, such as an annotation assertion's, is counted
-/// once, as a graph holds it once, however many annotated axioms write it, and the set of
-/// those seen is charged to `work` as it grows. A triple of the blank node that the writer
-/// makes for an annotated axiom or annotation is the writer's own, so each counts. A kept
-/// copy is charged to `work` before it is made.
-struct AxiomRules<'a, 'o, F: FnMut() -> oxrdf::BlankNode> {
+/// once, as a graph holds it once, however many annotated axioms write it. The table of
+/// those seen is charged to `work` before it grows, with the old table still charged
+/// while the new one is made. A triple of the blank node that the writer makes for an
+/// annotated axiom or annotation is the writer's own, so each counts, and the copies
+/// that a report keeps share a label for each such node. A kept copy is charged to `work`
+/// before it is made.
+struct AxiomRules<'a, 'o> {
     opts: &'a QueryOptions,
     work: &'a Working,
     steps: usize,
     seen: FxHashSet<oxrdf::TripleRef<'o>>,
-    /// what `seen` was charged, which the search releases when it drops the set
+    /// what the table of `seen` holds, as charged, which the search releases when it
+    /// drops the set
     seen_bytes: u64,
-    fresh: F,
+    /// the writer's blank nodes numbered so far
+    nodes: u64,
     out: Unmapped,
 }
 
-/// What [`AxiomRules`] charges for each triple in its set of those seen, with the table's
-/// spare room.
-const SEEN_BYTES: u64 = 2 * (size_of::<oxrdf::TripleRef<'static>>() as u64 + 8);
-
-fn swrl_iri(iri: &str) -> bool {
-    iri.starts_with(SWRL)
+/// Whether the triple `_ p o` belongs to a SWRL rule in RDF ([`rule_triple`]).
+fn rule_triple_ref(p: &str, o: oxrdf::TermRef<'_>) -> bool {
+    p.starts_with(SWRL)
+        || p == vocab::RDF_TYPE
+            && matches!(o, oxrdf::TermRef::NamedNode(c) if c.as_str().starts_with(SWRL))
 }
 
 fn term_ref_bytes(t: oxrdf::TermRef<'_>) -> u64 {
@@ -1593,7 +1600,7 @@ fn term_ref_bytes(t: oxrdf::TermRef<'_>) -> u64 {
     }) as u64
 }
 
-impl<'a, 'o, F: FnMut() -> oxrdf::BlankNode> AxiomRules<'a, 'o, F> {
+impl<'a, 'o> AxiomRules<'a, 'o> {
     /// Counts a step of the search and checks the request every [`RULE_POLL`] steps.
     fn step(&mut self) -> Result<()> {
         self.steps += 1;
@@ -1603,16 +1610,45 @@ impl<'a, 'o, F: FnMut() -> oxrdf::BlankNode> AxiomRules<'a, 'o, F> {
         Ok(())
     }
 
-    /// Counts the rule triple `s p o`. A triple of a shared subject counts once.
+    /// A blank node of the writer's own, numbered in turn.
+    fn node(&mut self) -> Subject<'o> {
+        self.nodes += 1;
+        Subject::Fresh(self.nodes)
+    }
+
+    /// Room in the table of the triples seen for one more, charged before the table grows.
+    /// The new table is charged while the old one is still held, and the old one's charge
+    /// is released once the new one replaces it.
+    fn reserve_seen(&mut self) -> Result<()> {
+        use sparkles_budget::sizes::{table_bytes_for, table_grown};
+        let cap = self.seen.capacity();
+        let grown = table_grown(cap, self.seen.len(), 1);
+        if grown == cap {
+            return Ok(());
+        }
+        let bytes = table_bytes_for::<oxrdf::TripleRef<'o>>(grown) as u64;
+        self.work.lock().grow(bytes)?;
+        self.seen.reserve(1);
+        debug_assert_eq!(self.seen.capacity(), grown);
+        let mut work = self.work.lock();
+        let kept = work.bytes().saturating_sub(self.seen_bytes);
+        work.shrink_to(kept);
+        self.seen_bytes = bytes;
+        Ok(())
+    }
+
+    /// Counts `s p o` when it is a rule triple. A triple of a shared subject counts once.
     fn triple(&mut self, s: Subject<'o>, p: &'o str, o: oxrdf::TermRef<'o>) -> Result<()> {
+        if !rule_triple_ref(p, o) {
+            return Ok(());
+        }
         let p = oxrdf::NamedNodeRef::new_unchecked(p);
         if let Subject::Shared(s) = s {
             let t = oxrdf::TripleRef::new(s, p, o);
             if self.seen.contains(&t) {
                 return Ok(());
             }
-            self.work.lock().grow(SEEN_BYTES)?;
-            self.seen_bytes = self.seen_bytes.saturating_add(SEEN_BYTES);
+            self.reserve_seen()?;
             self.seen.insert(t);
         }
         self.out.count += 1;
@@ -1622,7 +1658,7 @@ impl<'a, 'o, F: FnMut() -> oxrdf::BlankNode> AxiomRules<'a, 'o, F> {
         }
         let subject_bytes = match s {
             Subject::Shared(s) => term_ref_bytes(s.into()),
-            Subject::Fresh => 16,
+            Subject::Fresh(_) => 24,
         };
         let bytes = 256u64
             .saturating_add(subject_bytes)
@@ -1631,7 +1667,7 @@ impl<'a, 'o, F: FnMut() -> oxrdf::BlankNode> AxiomRules<'a, 'o, F> {
         self.work.lock().grow(bytes)?;
         let subject: oxrdf::NamedOrBlankNode = match s {
             Subject::Shared(s) => s.into_owned(),
-            Subject::Fresh => (self.fresh)().into(),
+            Subject::Fresh(n) => oxrdf::BlankNode::new_unchecked(format!("rule{n}")).into(),
         };
         #[cfg(test)]
         RULE_COPIES.with(|n| n.set(n.get() + 1));
@@ -1650,21 +1686,52 @@ impl<'a, 'o, F: FnMut() -> oxrdf::BlankNode> AxiomRules<'a, 'o, F> {
     ) -> Result<()> {
         for a in annotations {
             self.step()?;
-            if swrl_iri(a.property.as_str()) {
-                self.triple(s, a.property.as_str(), annotation_value_ref(&a.value))?;
-            }
+            self.triple(s, a.property.as_str(), annotation_value_ref(&a.value))?;
             if !a.annotations.is_empty() {
-                self.annotations(&a.annotations, Subject::Fresh)?;
+                let node = self.node();
+                self.annotations(&a.annotations, node)?;
             }
         }
         Ok(())
     }
 
-    /// The rule triples of `ax`: its main triple when that is an assertion whose predicate
-    /// or class is in the SWRL namespace, and those of its annotations, which the writer
-    /// puts on a blank node of its own. An equivalence or sameness of more than two writes
-    /// a main triple for each pair of neighbours and annotates each of them, so its
-    /// annotations count once for each.
+    /// The rule triples of the annotations of an axiom that the writer annotates `times`
+    /// times, once for each of its main triples and each time on a node of its own. One
+    /// walk counts those of one node. Later walks are made only while the report has
+    /// room for their copies, and the rest count by multiplication, so a wide axiom
+    /// whose annotations hold no rule triple is walked once.
+    fn axiom_annotations(
+        &mut self,
+        annotations: &'o std::collections::BTreeSet<sparkles_owl::Annotation>,
+        times: usize,
+    ) -> Result<()> {
+        if times == 0 || annotations.is_empty() {
+            return Ok(());
+        }
+        let before = self.out.count;
+        let node = self.node();
+        self.annotations(annotations, node)?;
+        let each = self.out.count - before;
+        if each == 0 {
+            return Ok(());
+        }
+        for walked in 1..times {
+            if self.out.triples.len() >= UNMAPPED_LISTED {
+                let rest = (times - walked).saturating_mul(each);
+                self.out.count = self.out.count.saturating_add(rest);
+                self.out.truncated = true;
+                break;
+            }
+            let node = self.node();
+            self.annotations(annotations, node)?;
+        }
+        Ok(())
+    }
+
+    /// The rule triples of `ax`: its main triple when that is an assertion that writes
+    /// one, and those of its annotations, which the writer puts on a blank node of its
+    /// own. An equivalence or sameness of more than two writes a main triple for each pair
+    /// of neighbours and annotates each of them, so its annotations count once for each.
     fn axiom(&mut self, ax: &'o Axiom) -> Result<()> {
         use sparkles_owl::{Individual, ObjectPropertyExpression};
         self.step()?;
@@ -1675,7 +1742,7 @@ impl<'a, 'o, F: FnMut() -> oxrdf::BlankNode> AxiomRules<'a, 'o, F> {
             }
         };
         match &ax.kind {
-            AxiomKind::AnnotationAssertion(p, s, v) if swrl_iri(p.as_str()) => {
+            AxiomKind::AnnotationAssertion(p, s, v) => {
                 let s = match s {
                     sparkles_owl::AnnotationSubject::Iri(i) => i.as_ref().into(),
                     sparkles_owl::AnnotationSubject::Anonymous(a) => {
@@ -1684,7 +1751,7 @@ impl<'a, 'o, F: FnMut() -> oxrdf::BlankNode> AxiomRules<'a, 'o, F> {
                 };
                 self.triple(Subject::Shared(s), p.as_str(), annotation_value_ref(v))?;
             }
-            AxiomKind::ClassAssertion(ClassExpression::Class(c), i) if swrl_iri(c.as_str()) => {
+            AxiomKind::ClassAssertion(ClassExpression::Class(c), i) => {
                 let s = Subject::Shared(individual(i));
                 self.triple(s, vocab::RDF_TYPE, c.0.as_ref().into())?;
             }
@@ -1693,12 +1760,10 @@ impl<'a, 'o, F: FnMut() -> oxrdf::BlankNode> AxiomRules<'a, 'o, F> {
                     ObjectPropertyExpression::Property(p) => (p, a, b),
                     ObjectPropertyExpression::InverseOf(p) => (p, b, a),
                 };
-                if swrl_iri(p.as_str()) {
-                    let s = Subject::Shared(individual(a));
-                    self.triple(s, p.as_str(), individual(b).into())?;
-                }
+                let s = Subject::Shared(individual(a));
+                self.triple(s, p.as_str(), individual(b).into())?;
             }
-            AxiomKind::DataPropertyAssertion(p, a, l) if swrl_iri(p.as_str()) => {
+            AxiomKind::DataPropertyAssertion(p, a, l) => {
                 let s = Subject::Shared(individual(a));
                 self.triple(s, p.as_str(), l.0.as_ref().into())?;
             }
@@ -1716,10 +1781,7 @@ impl<'a, 'o, F: FnMut() -> oxrdf::BlankNode> AxiomRules<'a, 'o, F> {
             0 | 1 => mains,
             n => n - 1,
         };
-        for _ in 0..times {
-            self.annotations(&ax.annotations, Subject::Fresh)?;
-        }
-        Ok(())
+        self.axiom_annotations(&ax.annotations, times)
     }
 }
 
@@ -1736,6 +1798,8 @@ thread_local! {
     /// The copies of rule triples that a search of an ontology read from axioms made,
     /// each after its charge.
     pub(super) static RULE_COPIES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// The steps, axioms and annotations visited, of the last such search.
+    pub(super) static RULE_STEPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// [`unmapped_of`] for a classification, which also counts the triples of SWRL rules that

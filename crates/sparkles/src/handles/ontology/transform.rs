@@ -904,7 +904,7 @@ Declaration(DataProperty(swrl:argument2))
 Declaration(AnnotationProperty(swrl:body))
 Declaration(AnnotationProperty(swrl:head))
 ObjectPropertyAssertion(Annotation(rdfs:label \"i\") ObjectInverseOf(swrl:argument1) :x :y)
-ClassAssertion(Annotation(swrl:body \"c\") swrl:Imp :r)
+ClassAssertion(Annotation(swrl:body \"c\") Annotation(swrl:head \"second\") swrl:Imp :r)
 EquivalentClasses(Annotation(swrl:body \"e\") :A :B :C)
 DataPropertyAssertion(Annotation(rdfs:label \"d\") swrl:argument2 :x \"v\")
 AnnotationAssertion(Annotation(rdfs:label \"one\") swrl:body :rule rdf:nil)
@@ -932,9 +932,9 @@ AnnotationAssertion(Annotation(rdfs:label \"two\") swrl:body :rule rdf:nil)
         let opts = QueryOptions::default();
         let work = super::super::classify::file_working(&opts);
         let found = super::super::classify::file_rule_triples(o, &opts, &work).unwrap();
-        // 2 of the header, 1 inverse, 2 of the class assertion, 2 of the equivalence's
+        // 2 of the header, 1 inverse, 3 of the class assertion, 2 of the equivalence's
         // pairs, 1 data and 1 shared
-        assert_eq!(written.len(), 9, "{written:#?}");
+        assert_eq!(written.len(), 10, "{written:#?}");
         assert_eq!(found.count, written.len(), "{:#?}", found.triples);
         assert_eq!(found.triples.len(), written.len());
         // the triples of nodes the ontology names agree exactly, and the writer's own blank
@@ -948,6 +948,206 @@ AnnotationAssertion(Annotation(rdfs:label \"two\") swrl:body :rule rdf:nil)
             v
         };
         assert_eq!(named(&mut found.triples.iter()), named(&mut written.iter()));
+        // the triples of each of the writer's blank nodes agree up to the nodes' labels, so
+        // the two annotations of the class assertion share one node
+        let groups = |ts: &mut dyn Iterator<Item = &oxrdf::Triple>| -> Vec<Vec<String>> {
+            let mut by: BTreeMap<String, Vec<String>> = BTreeMap::new();
+            for t in ts {
+                if let oxrdf::NamedOrBlankNode::BlankNode(b) = &t.subject {
+                    by.entry(b.as_str().to_string())
+                        .or_default()
+                        .push(format!("{} {}", t.predicate, t.object));
+                }
+            }
+            let mut v: Vec<Vec<String>> = by
+                .into_values()
+                .map(|mut g| {
+                    g.sort();
+                    g
+                })
+                .collect();
+            v.sort();
+            v
+        };
+        let blank = groups(&mut written.iter());
+        assert!(blank.iter().any(|g| g.len() == 2), "{blank:?}");
+        assert_eq!(groups(&mut found.triples.iter()), blank);
+    }
+
+    /// The working read takes a header annotation by `rdf:type` with a SWRL class as its
+    /// value, which the writer writes as a typing of the ontology's node by that class, a
+    /// triple of a SWRL rule. A classification of the working ontology after `reason` or
+    /// `materialize` counts it as unmapped, with the assertions and without them, and a
+    /// strict one refuses.
+    #[test]
+    fn a_chained_classification_counts_a_swrl_typing_of_the_ontology() {
+        let d = tempfile::tempdir().unwrap();
+        let input = d.path().join("o.ofn");
+        std::fs::write(
+            &input,
+            "Prefix(:=<http://ex.org/>)
+Prefix(rdf:=<http://www.w3.org/1999/02/22-rdf-syntax-ns#>)
+Prefix(swrl:=<http://www.w3.org/2003/11/swrl#>)
+Ontology(<http://ex.org/o>
+Annotation(rdf:type swrl:Imp)
+Declaration(AnnotationProperty(rdf:type))
+Declaration(Class(:A))
+)
+",
+        )
+        .unwrap();
+        let statement = "<http://ex.org/o> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <http://www.w3.org/2003/11/swrl#Imp>";
+        let opts = QueryOptions::default();
+        for step in ["reason", "materialize"] {
+            let mut w = read(&input);
+            let c = ClassifyRequest::default();
+            match step {
+                "reason" => w.reason(&ReasonOptions::default(), &c, &opts).map(drop),
+                _ => w
+                    .materialize(&MaterializeOptions::default(), &c, &opts)
+                    .map(drop),
+            }
+            .unwrap();
+            assert!(
+                w.doc
+                    .header
+                    .annotations
+                    .iter()
+                    .any(|a| a.property.as_str() == sparkles_owl::vocab::RDF_TYPE),
+                "{step}: {:?}",
+                w.doc.header
+            );
+            let file = w.to_file().unwrap();
+            for assertions in [false, true] {
+                let what = format!("{step}, assertions {assertions}");
+                let c = ClassifyRequest {
+                    assertions,
+                    ..Default::default()
+                };
+                let k = file.classify(&c, &opts).unwrap().classification;
+                assert!(!k.complete, "{what}");
+                assert_eq!(k.unmapped.count, 1, "{what}: {:?}", k.unmapped);
+                assert_eq!(k.unmapped.triples.len(), 1, "{what}");
+                assert_eq!(k.unmapped.triples[0].to_string(), statement, "{what}");
+                let strict = ClassifyRequest { strict: true, ..c };
+                let Err(err) = file.classify(&strict, &opts) else {
+                    panic!("{what}: a strict run answered");
+                };
+                assert!(err.to_string().contains("map to no axiom"), "{what}: {err}");
+            }
+        }
+    }
+
+    /// The table of the triples that the search of an ontology read from axioms has seen
+    /// is charged before it grows, with the old table still charged while the new one is
+    /// made. A budget that holds the grown table but not both at once refuses the search at
+    /// the growth, and one that holds both answers.
+    #[test]
+    fn the_table_of_seen_rule_triples_is_charged_as_it_grows() {
+        use sparkles_budget::sizes::{table_bytes_for, table_grown};
+        // the first growth of the table past 800 entries
+        let (mut cap, mut len) = (0, 0);
+        let (old, new) = loop {
+            let grown = table_grown(cap, len, 1);
+            if grown != cap && len >= 800 {
+                break (cap, grown);
+            }
+            cap = grown;
+            len += 1;
+        };
+        let n = old + 1;
+        let mut ofn = String::from(
+            "Prefix(:=<http://ex.org/>)
+Prefix(rdf:=<http://www.w3.org/1999/02/22-rdf-syntax-ns#>)
+Prefix(swrl:=<http://www.w3.org/2003/11/swrl#>)
+Ontology(<http://ex.org/o>
+Declaration(AnnotationProperty(swrl:body))
+",
+        );
+        for i in 0..n {
+            ofn.push_str(&format!("AnnotationAssertion(swrl:body :r{i} rdf:nil)\n"));
+        }
+        ofn.push_str(")\n");
+        let d = tempfile::tempdir().unwrap();
+        let input = d.path().join("o.ofn");
+        std::fs::write(&input, ofn).unwrap();
+        let file = read(&input).to_file().unwrap();
+        let o = &file.ontology;
+        assert!(o.triples.is_empty());
+        let old_bytes = table_bytes_for::<oxrdf::TripleRef<'static>>(old) as u64;
+        let new_bytes = table_bytes_for::<oxrdf::TripleRef<'static>>(new) as u64;
+        // at most what the report's hundred copies of these short triples are charged
+        let sample = 100 * (256 + 128);
+        let slack = 4 << 10;
+        assert!(old_bytes > sample + slack, "{old_bytes}");
+        let search = |limit: u64| {
+            let opts = QueryOptions {
+                max_memory_bytes: Some(limit),
+                ..QueryOptions::default()
+            };
+            let work = super::super::classify::file_working(&opts);
+            super::super::classify::file_rule_triples(o, &opts, &work)
+        };
+        let out = search(new_bytes + sample + slack);
+        assert!(
+            matches!(&out, Err(Error::BudgetExceeded(b)) if b.kind == crate::BudgetKind::Memory),
+            "{:?}",
+            out.as_ref().map(|u| u.count)
+        );
+        let found = search(old_bytes + new_bytes + sample + slack).unwrap();
+        assert_eq!(found.count, n);
+        assert_eq!(found.triples.len(), 100);
+    }
+
+    /// A wide equivalence that the writer writes as one main triple for each pair of
+    /// neighbours, each annotated, is walked once when its annotations hold no rule triple,
+    /// and only as often as the report has room when they hold one, while the count is
+    /// that of every pair.
+    #[test]
+    fn a_wide_annotated_equivalence_is_walked_once_for_its_count() {
+        const CLASSES: usize = 151;
+        const LABELS: usize = 200;
+        let opts = QueryOptions::default();
+        for rule in [false, true] {
+            let mut ofn = String::from(
+                "Prefix(:=<http://ex.org/>)
+Prefix(rdfs:=<http://www.w3.org/2000/01/rdf-schema#>)
+Prefix(swrl:=<http://www.w3.org/2003/11/swrl#>)
+Ontology(<http://ex.org/o>
+EquivalentClasses(",
+            );
+            if rule {
+                ofn.push_str("Annotation(swrl:body \"r\") ");
+            }
+            for i in 0..LABELS {
+                ofn.push_str(&format!("Annotation(rdfs:label \"l{i}\") "));
+            }
+            for i in 0..CLASSES {
+                ofn.push_str(&format!(":C{i} "));
+            }
+            ofn.push_str(")\n)\n");
+            let d = tempfile::tempdir().unwrap();
+            let input = d.path().join("o.ofn");
+            std::fs::write(&input, ofn).unwrap();
+            let file = read(&input).to_file().unwrap();
+            let o = &file.ontology;
+            // declarations, if the read adds any, carry no annotations
+            let axioms = o.axioms.len();
+            let work = super::super::classify::file_working(&opts);
+            let found = super::super::classify::file_rule_triples(o, &opts, &work).unwrap();
+            let steps = super::super::classify::RULE_STEPS.with(|n| n.get());
+            let annotations = LABELS + usize::from(rule);
+            if rule {
+                assert_eq!(found.count, CLASSES - 1);
+                assert_eq!(found.triples.len(), 100);
+                assert!(found.truncated);
+                // the axioms, then a walk for each of the hundred listed copies
+                assert_eq!(steps, axioms + 100 * annotations);
+            } else {
+                assert_eq!(found.count, 0);
+                assert_eq!(steps, axioms + annotations);
+            }
+        }
     }
 
     #[cfg(unix)]
