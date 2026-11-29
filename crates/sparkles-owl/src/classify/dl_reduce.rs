@@ -3105,13 +3105,20 @@ fn plan_keyed<'a, E>(
     // as an axiom that adds nothing (roadmap item 1282)
     let mut needed = false;
     let mut has_keys = false;
+    let mut has_data_keys = false;
     for &k in axioms {
         poller.tick()?;
-        has_keys |= matches!(k, AxiomKind::HasKey(_, ops, ds)
-            if (!ops.is_empty() && ds.is_empty()) || (allow_data && !ds.is_empty()));
-        if has_keys {
-            needed = true;
-            break;
+        if let AxiomKind::HasKey(_, ops, ds) = k {
+            let object_key = !ops.is_empty() && ds.is_empty();
+            let data_key = allow_data && !ds.is_empty();
+            has_keys |= object_key || data_key;
+            has_data_keys |= data_key;
+            if has_keys {
+                needed = true;
+                if !factored_keys || !allow_data || has_data_keys {
+                    break;
+                }
+            }
         }
         if !needed {
             needed = !super::index::top_inclusion(k) && ax_has_top_polled(k, &mut poller)?;
@@ -3150,7 +3157,7 @@ fn plan_keyed<'a, E>(
             Blocked::BudgetDeclined => return Ok(Plan::Declined),
         }
         if has_keys
-            && !factored_keys
+            && (!factored_keys || has_data_keys)
             && !index_key_bounds(k, i, &mut bounds, &mut budget, &mut poller)?
         {
             return Ok(Plan::Declined);
