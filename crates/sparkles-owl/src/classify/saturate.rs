@@ -1905,6 +1905,9 @@ impl<S: Sink> Sink for Guard<'_, S> {
     fn meter_reads(&self) -> Option<&std::cell::Cell<usize>> {
         self.out.meter_reads()
     }
+    fn subsumed_reads(&self) -> Option<&std::cell::Cell<usize>> {
+        self.out.subsumed_reads()
+    }
     fn busy(&self) -> bool {
         self.out.busy()
     }
@@ -2069,6 +2072,9 @@ impl<S: Sink> Sink for DlGuard<'_, S> {
     fn meter_reads(&self) -> Option<&std::cell::Cell<usize>> {
         self.out.meter_reads()
     }
+    fn subsumed_reads(&self) -> Option<&std::cell::Cell<usize>> {
+        self.out.subsumed_reads()
+    }
     fn busy(&self) -> bool {
         self.out.busy()
     }
@@ -2196,6 +2202,9 @@ impl<S: Sink> Sink for CreditGuard<'_, S> {
     }
     fn meter_reads(&self) -> Option<&std::cell::Cell<usize>> {
         self.out.meter_reads()
+    }
+    fn subsumed_reads(&self) -> Option<&std::cell::Cell<usize>> {
+        self.out.subsumed_reads()
     }
     fn busy(&self) -> bool {
         self.out.busy()
@@ -2578,6 +2587,16 @@ pub fn saturate_counted_tracked(
     (totals, stop)
 }
 
+/// Per-activation metering counters shared across Tier D rules in one activation.
+#[derive(Default)]
+struct ActivationMeter {
+    /// reads counted since the activation last polled the run bounds ([`Sink::meter_reads`])
+    reads: std::cell::Cell<usize>,
+    /// carried remainder `< SUBSUME_WORK_READS` of billed subsumption-skip reads
+    /// ([`Sink::subsumed_reads`], item 1435)
+    sub_reads: std::cell::Cell<usize>,
+}
+
 /// Where a context's rules send their conclusions: to itself, applied in the same pass,
 /// or to the worker's outbox, which delivers them to other contexts' to-do lists.
 pub(super) struct Out<'r, 'a> {
@@ -2606,8 +2625,9 @@ pub(super) struct Out<'r, 'a> {
     /// invoked inside a `Drop` during an unrelated outer panic is not treated as unwinding
     already_panicking: bool,
     /// the reads Tier D's meters counted since the activation last checked the bounds
-    /// through one of them ([`Sink::meter_reads`])
-    meter: std::cell::Cell<usize>,
+    /// through one of them ([`Sink::meter_reads`]) and carried subsumption-skip reads
+    /// ([`Sink::subsumed_reads`])
+    meter: ActivationMeter,
 }
 
 /// The bytes an activation keeps uncharged ([`Sink::keep_data`]) before it charges them.
@@ -2917,6 +2937,11 @@ pub trait Sink {
     /// this activation, which every [`super::dl_rules::Meter`] of the activation shares,
     /// or `None` for a sink that keeps no such count (roadmap item 1280).
     fn meter_reads(&self) -> Option<&std::cell::Cell<usize>> {
+        None
+    }
+    /// Carried remainder of billed subsumption-skip reads for this activation (item 1435),
+    /// shared across rules so repeated short skipped checks still accrue work.
+    fn subsumed_reads(&self) -> Option<&std::cell::Cell<usize>> {
         None
     }
     /// what the contexts of Tier D share
@@ -3380,7 +3405,10 @@ impl Sink for Out<'_, '_> {
         self.run.bounds.dl.expect("a run with Tier D")
     }
     fn meter_reads(&self) -> Option<&std::cell::Cell<usize>> {
-        Some(&self.meter)
+        Some(&self.meter.reads)
+    }
+    fn subsumed_reads(&self) -> Option<&std::cell::Cell<usize>> {
+        Some(&self.meter.sub_reads)
     }
 
     #[inline]

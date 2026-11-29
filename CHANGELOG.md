@@ -2,6 +2,25 @@
 
 ## Unreleased
 
+### Rooted runs omit stably subsumed conclusions before derivation
+
+Rooted OWL 2 DL runs without counting check each context's live clause store before
+deriving single conclusions, partial fold unions, ground product choices and equality
+rewritings, and omit candidates already subsumed by a derivation-stable live non-marker
+clause (roadmap item 1435). Unmodified empty-body root clauses carry `from_root`
+provenance so promoting contexts reuse them safely, with shared root units also setting
+that flag through `unit_fact` outside promoting contexts and when pruning is disabled.
+Skipped subsumption checks and cached equality skips bill one unit of counted Tier D work
+per 128 reads so bounded fallback remains responsive, except that hits on empty-head
+subsumers contribute a fixed one-read debit independent of the denial index.
+`SPARKLES_ROOTED_SUBSUMED=0` disables the rule. On
+`s1-g1-112` with shared facts and merging on Boat `bx_dc4ft2az`, traced conclusions fall
+from 291,963 to 24,508 (-91.6%), counted work falls from 292,638 to 93,569 (-68.0%) with
+matching stored counts (21,975) and HermiT parity, five-run medians improve by 13% on one
+thread and four eager threads, and 4 to 12 more generated ontologies finish within
+524,288 units of counted work. See the
+[measurements](docs/benchmarks/el-classification/RESULTS.md#pre-derivation-subsumption-pruning-in-rooted-runs).
+
 ### Cheaper probes for universal-property cases
 
 The opt-in `SPARKLES_ROOTED_TOP_CASES=1` route now folds constant universal-property

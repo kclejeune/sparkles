@@ -180,8 +180,10 @@ fn weighted_rooted_products_finish_the_two_ground_body_cut_reductions() {
             threads: 1,
             ..Limits::default()
         };
-        let unweighted = dl_rules::with_weighted_clause_heads(false, || {
-            Classifier::of(&doc.axioms).classify(&limits).unwrap()
+        let unweighted = dl_rules::with_rooted_subsumed(false, || {
+            dl_rules::with_weighted_clause_heads(false, || {
+                Classifier::of(&doc.axioms).classify(&limits).unwrap()
+            })
         });
         assert_eq!(unweighted.stats.dl_rooted_over, unweighted_over);
         assert_eq!(unweighted.complete, !unweighted_over);

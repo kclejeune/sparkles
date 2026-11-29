@@ -6066,21 +6066,21 @@ fn split_export_edge_cases_hidden_nominals_declared_individuals_and_leaves() {
     }
 
     // 2. Hidden-only nominal inconsistency (anonymous witness `_:w` forced into an
-    //    unsatisfiable class inside leaf `a1 == a2` while consistent in leaf `a1 != a2`),
+    //    unsatisfiable class inside leaf `a2 == a3` while consistent in leaf `a2 != a3`),
     //    AND branch-specific all-inconsistent ontology (0 consistent leaves AFTER a real
     //    fork!) where declared-only `:ghost` belongs to every class (including `owl:Nothing`).
     {
         let ax_one_incons = with_fork(
             "ClassAssertion(:Hide _:w)
-             ObjectPropertyAssertion(:rHide _:w <http://example.org/d#a1>)
-             SubClassOf(ObjectHasValue(:rHide <http://example.org/d#a2>) ObjectComplementOf(:Hide))",
+             ObjectPropertyAssertion(:rHide _:w <http://example.org/d#a2>)
+             SubClassOf(ObjectHasValue(:rHide <http://example.org/d#a3>) ObjectComplementOf(:Hide))",
         );
         let mut k = Classifier::of(&ax_one_incons);
         let out = k.classify(&lim_split).unwrap();
-        assert!(out.complete);
-        assert!(out.stats.dl_rooted_splits >= 1);
-        // Leaf `a1 == a2` is inconsistent because anonymous `_:w` is both `Hide` and `¬Hide`,
-        // while `a1 != a2` leaves remain consistent!
+        assert!(out.complete, "stats={:?}", out.stats);
+        assert!(out.stats.dl_rooted_splits >= 1, "stats={:?}", out.stats);
+        // Leaf `a2 == a3` is inconsistent because anonymous `_:w` is both `Hide` and `¬Hide`,
+        // while `a2 != a3` leaves remain consistent!
         assert_eq!(out.consistency, Consistency::Consistent);
     }
     {

@@ -3503,9 +3503,11 @@ pub fn rpred_c<S: Sink>(ix: &Index, st: &mut State, cid: u32, out: &mut S) -> bo
     let mut found = Found::default();
     found.rule = "rpred";
     found.push((Vec::new(), c.head().to_vec()));
-    // with forwarding the stored copy takes the root's id as it is stored or marked, so
-    // the context forwards the unit under the root's id with no later scan of its store
-    let root_id = out.dl().forwards_facts().then_some(cid);
+    // Keep the root's table id while draining only when forwarding units (item 1061) or
+    // tracking `Stored::from_root` provenance in promoting contexts (item 1435).
+    let track_from_root =
+        out.dl().rooted_subsumed && !dix(ix).counting && super::dl_rules::can_promote(dix(ix), st);
+    let root_id = (out.dl().forwards_facts() || track_from_root).then_some(cid);
     let x = ds(st);
     x.taking_fact = true;
     x.taking_root_id = root_id;
@@ -4823,12 +4825,12 @@ fn m_late<S: Sink>(
         since += 1;
         if since >= M_POLL || batch.held_bytes() >= RECORD_SLACK {
             since = 0;
-            if !m_flush(ix, st, &mut batch, &mut guard) {
+            if !m_flush(ix, st, &mut batch, meter, &mut guard) {
                 return false;
             }
         }
     }
-    since == 0 || m_flush(ix, st, &mut batch, &mut guard)
+    since == 0 || m_flush(ix, st, &mut batch, meter, &mut guard)
 }
 
 /// Drains a batch whose held bytes `guard` holds admitted, after a check of the run's
@@ -4837,6 +4839,7 @@ fn m_flush<S: Sink>(
     ix: &Index,
     st: &mut State,
     batch: &mut Found,
+    meter: &Meter,
     guard: &mut Guard<'_, S>,
 ) -> bool {
     let b = std::mem::take(batch);
@@ -4850,7 +4853,7 @@ fn m_flush<S: Sink>(
         return false;
     }
     let was = ds(st).store.interrupted;
-    drain_admitted(ix, st, b, guard);
+    super::dl_rules::drain_admitted_metered(ix, st, b, meter, guard);
     guard.release_to(0);
     was || !ds(st).store.interrupted
 }
@@ -8857,7 +8860,10 @@ pub(super) mod tests {
                 &ix, &st, &c, None, &meter, &mut batch, &mut guard
             ));
             assert_eq!(batch.product_rules(), ["mret"], "mode {mode}");
-            assert!(m_flush(&ix, &mut st, &mut batch, &mut guard), "mode {mode}");
+            assert!(
+                m_flush(&ix, &mut st, &mut batch, &meter, &mut guard),
+                "mode {mode}"
+            );
             assert_eq!(batch.rule, "mret", "mode {mode}");
             assert!(ret_found(
                 &ix, &st, &c, None, &meter, &mut batch, &mut guard
@@ -12629,6 +12635,7 @@ pub(super) mod tests {
             let [a, cc] = ["A", "C"].map(|n| s.class(n));
             let mut run = DlRun::new(false, Default::default());
             run.eq_units = lever;
+            run.rooted_subsumed = false;
             let d = saturate_after_with_run(s, &[], None, run, |ix, _| {
                 let (u, v) = (c(nu, ix), c(nv, ix));
                 let (big, small) = if Rooted::a_gt(u, v) { (u, v) } else { (v, u) };
@@ -12690,6 +12697,7 @@ pub(super) mod tests {
         let inv = inv_of(&ix, dx);
         let mut run = DlRun::new(false, Default::default());
         run.eq_units = lever;
+        run.rooted_subsumed = false;
         let (cu, cv) = (c(nu, &ix), c(nv, &ix));
         let (big, small) = if Rooted::a_gt(cu, cv) {
             (cu, cv)
@@ -12781,6 +12789,7 @@ pub(super) mod tests {
         let inv = inv_of(&ix, dx);
         let mut run = DlRun::new(false, Default::default());
         run.eq_units = true;
+        run.rooted_subsumed = false;
         let (cu, cv) = (c(nu, &ix), c(nv, &ix));
         let (big, small) = if Rooted::a_gt(cu, cv) {
             (cu, cv)
@@ -12839,6 +12848,560 @@ pub(super) mod tests {
             assert_eq!(out.stop.get(), refuse);
             assert_eq!(out.polls.get(), if refuse { 2 } else { 3 });
         }
+    }
+
+    #[test]
+    fn rooted_subsumed_skips_multi_literal_eq_and_keeps_the_store_identical() {
+        // Item 1435: unlike item 1406 (held units only), rewriting `A(big) ↦ A(small)` in
+        // `→ A(big) ∨ C(small) ∨ D(big)` produces `→ A(small) ∨ C(small) ∨ D(big)`, which is
+        // subsumed by the 2-literal stored clause `→ A(small) ∨ C(small)` (not a unit). With
+        // `eq_units = true` in both arms, `rooted_subsumed = true` leaves that rewriting out
+        // and leaves the sorted stored clauses identical.
+        let run_case = |lever: bool| {
+            let mut s = Sig::new();
+            let [nu, nv] = ["u", "v"].map(|n| s.ind(n));
+            let [a, cc, dd] = ["A", "C", "D"].map(|n| s.class(n));
+            let mut run = DlRun::new(false, Default::default());
+            run.eq_units = true;
+            run.rooted_subsumed = lever;
+            let d = saturate_after_with_run(s, &[], None, run, |ix, _| {
+                let (u, v) = (c(nu, ix), c(nv, ix));
+                let (big, small) = if Rooted::a_gt(u, v) { (u, v) } else { (v, u) };
+                vec![
+                    // Under the total ground order, `D > C > A`, so `D(big)` is uniquely
+                    // maximal in both clauses below. Eq rewrites `D(big) ↦ D(small)` into
+                    // `→ A(small) ∨ D(small)` (exact copy) and `→ A(small) ∨ C(small) ∨ D(small)`
+                    // (strictly subsumed by the 2-literal stored clause, not a unit).
+                    (vec![], vec![XLit::Atom(a, small), XLit::Atom(dd, small)]),
+                    (vec![], vec![XLit::Atom(a, small), XLit::Atom(dd, big)]),
+                    (
+                        vec![],
+                        vec![
+                            XLit::Atom(a, small),
+                            XLit::Atom(cc, small),
+                            XLit::Atom(dd, big),
+                        ],
+                    ),
+                    (vec![], vec![XLit::Eq(big, small)]),
+                ]
+            });
+            assert!(!d.bottom());
+            let mut clauses: Vec<String> = d.clauses().iter().map(|c| format!("{c:?}")).collect();
+            clauses.sort();
+            (d.run.work(), clauses)
+        };
+        let (on, on_clauses) = run_case(true);
+        let (off, off_clauses) = run_case(false);
+        assert_eq!(
+            on_clauses, off_clauses,
+            "stored clauses must stay identical"
+        );
+        assert!(
+            on < off,
+            "multi-literal Eq subsumption must cut work: on={on}, off={off}"
+        );
+    }
+
+    #[test]
+    fn rooted_subsumed_respects_stability_promotion_and_counting_gates() {
+        use super::super::dl_rules::{rooted_subsumed_active, stably_subsumed_with};
+
+        let mut sig = Sig::new();
+        let [a, b, p, q] = ["A", "B", "P", "Q"].map(|n| sig.class(n));
+        let u = sig.ind("u");
+        let (ix, _) = probe_ix(sig);
+        let dx = dix(&ix);
+        let inv = inv_of(&ix, dx);
+        let mut run = DlRun::new(false, Default::default());
+        run.rooted_subsumed = true;
+        let l = |v: XLit| match run.lits.lit(v, inv) {
+            Made::Lit(l) => l,
+            _ => panic!("a literal"),
+        };
+        let cu = c(u, &ix);
+        let (au, bu) = (l(XLit::Atom(a, cu)), l(XLit::Atom(b, cu)));
+        let (mut head2, mut body_p) = (vec![au, bu], vec![Lit::x(p)]);
+        head2.sort_unstable();
+        body_p.sort_unstable();
+
+        let mut st = State::default();
+        let mut out = Stops::new(&run);
+        let meter = Meter::checks();
+        let mut rem = 0usize;
+
+        // 1. Marker clause is never accepted as a subsumer.
+        ds(&mut st).store.add(Clause::new(vec![au], vec![au]));
+        assert!(is_marker(&dl(&st).unwrap().store.clauses[0].c));
+        assert_eq!(
+            stably_subsumed_with(&ix, &st, false, &[au], &[au], &mut out, &meter, &mut rem),
+            Some(false),
+            "marker clause must not subsume"
+        );
+
+        // 2. Body containing `X(TOP)` or `X(in st.subs)` is unstable and rejected.
+        let mut st_body = State::default();
+        ds(&mut st_body)
+            .store
+            .add(Clause::new(vec![Lit::x(TOP)], vec![au]));
+        ds(&mut st_body)
+            .store
+            .add(Clause::new(vec![Lit::x(p)], vec![bu]));
+        st_body.subs.insert(p);
+        assert_eq!(
+            stably_subsumed_with(
+                &ix,
+                &st_body,
+                false,
+                &[Lit::x(TOP)],
+                &[au],
+                &mut out,
+                &meter,
+                &mut rem,
+            ),
+            Some(false),
+            "X(TOP) in subsumer body is unstable"
+        );
+        assert_eq!(
+            stably_subsumed_with(
+                &ix,
+                &st_body,
+                false,
+                &body_p,
+                &[bu],
+                &mut out,
+                &meter,
+                &mut rem,
+            ),
+            Some(false),
+            "X(in st.subs) in subsumer body is unstable"
+        );
+        // Without `p` in `st.subs`, `P(x) → B(u)` is stable.
+        let mut st_body_stable = State::default();
+        ds(&mut st_body_stable)
+            .store
+            .add(Clause::new(vec![Lit::x(p)], vec![bu]));
+        assert_eq!(
+            stably_subsumed_with(
+                &ix,
+                &st_body_stable,
+                false,
+                &body_p,
+                &[bu],
+                &mut out,
+                &meter,
+                &mut rem,
+            ),
+            Some(true),
+            "stable body subsumer must hit"
+        );
+
+        // 3. In a promoting context, an empty-body all-ground multi-head subsumer needs
+        //    `from_root` (or `fact`), while a local copy is rejected.
+        let mut st_prom = State::default();
+        ds(&mut st_prom).empty_core = true;
+        ds(&mut st_prom)
+            .store
+            .add(Clause::new(vec![], head2.clone()));
+        assert_eq!(
+            stably_subsumed_with(
+                &ix,
+                &st_prom,
+                false,
+                &[],
+                &head2,
+                &mut out,
+                &meter,
+                &mut rem,
+            ),
+            Some(false),
+            "local ground multi-head clause must not skip promotion"
+        );
+        ds(&mut st_prom).store.clauses[0].from_root = true;
+        assert_eq!(
+            stably_subsumed_with(
+                &ix,
+                &st_prom,
+                false,
+                &[],
+                &head2,
+                &mut out,
+                &meter,
+                &mut rem,
+            ),
+            Some(true),
+            "root-delivered multi-head clause skips promotion"
+        );
+
+        // 4. `taking_fact`, `taking_root_id`, `st.bottom`, and `dx.counting` disable pruning.
+        assert!(rooted_subsumed_active(&ix, &st_prom, false, &out));
+        ds(&mut st_prom).taking_fact = true;
+        assert!(!rooted_subsumed_active(&ix, &st_prom, false, &out));
+        ds(&mut st_prom).taking_fact = false;
+        ds(&mut st_prom).taking_root_id = Some(0);
+        assert!(!rooted_subsumed_active(&ix, &st_prom, false, &out));
+        ds(&mut st_prom).taking_root_id = None;
+        st_prom.bottom = true;
+        assert!(!rooted_subsumed_active(&ix, &st_prom, false, &out));
+
+        // 5. Counting disables pruning, and `dx.order` rejects a subsumer with a disjoint head `X`.
+        let mut sig_cnt = Sig::new();
+        let _ = sig_cnt.class("A");
+        sig_cnt.dl.counting = true;
+        let (ix_cnt, _) = probe_ix(sig_cnt);
+        let mut st_cnt = State::default();
+        let _ = ds(&mut st_cnt);
+        assert!(!rooted_subsumed_active(&ix_cnt, &st_cnt, false, &out));
+
+        let mut sig_ord = Sig::new();
+        let [oa, ob] = ["OA", "OB"].map(|n| sig_ord.class(n));
+        sig_ord.ax.disjoint.push(vec![oa, ob]);
+        sig_ord.dl.order = true;
+        let (ix_ord, _) = probe_ix(sig_ord);
+        let dset = ix_ord.disjoint_of(ix_ord.head(oa))[0];
+        let mut st_ord = State::default();
+        st_ord.disj.insert(dset, ob);
+        ds(&mut st_ord)
+            .store
+            .add(Clause::new(vec![Lit::x(q)], vec![Lit::x(oa)]));
+        assert_eq!(
+            stably_subsumed_with(
+                &ix_ord,
+                &st_ord,
+                false,
+                &[Lit::x(q)],
+                &[Lit::x(oa)],
+                &mut out,
+                &meter,
+                &mut rem,
+            ),
+            Some(false),
+            "under dx.order, a head X(a) disjoint with st.disj is unstable"
+        );
+    }
+
+    #[test]
+    fn rooted_subsumed_bills_skipped_reads_and_polls_the_bounds() {
+        use super::super::dl_rules::{SUBSUME_WORK_READS, stably_subsumed_with};
+
+        let mut sig = Sig::new();
+        let a = sig.class("A");
+        let u = sig.ind("u");
+        let (ix, _) = probe_ix(sig);
+        let dx = dix(&ix);
+        let inv = inv_of(&ix, dx);
+        let mut run = DlRun::new(false, Default::default());
+        run.rooted_subsumed = true;
+        let Made::Lit(au) = run.lits.lit(XLit::Atom(a, c(u, &ix)), inv) else {
+            panic!("a literal");
+        };
+        let mut st = State::default();
+        ds(&mut st).store.add(Clause::new(vec![], vec![au]));
+
+        // Repeated skipped checks accrue reads in `rem` and bill `1` work unit per
+        // `SUBSUME_WORK_READS` reads, polling `out.go_on()` on each billed charge.
+        let mut out = Stops::new(&run);
+        let meter = Meter::checks();
+        let mut rem = 0usize;
+        let mut billed_at = None;
+        for step in 1..=(SUBSUME_WORK_READS * 2) {
+            assert_eq!(
+                stably_subsumed_with(&ix, &st, true, &[], &[au], &mut out, &meter, &mut rem),
+                Some(true)
+            );
+            if run.work() > 0 {
+                billed_at = Some(step);
+                break;
+            }
+        }
+        assert!(
+            billed_at.is_some(),
+            "repeated skipped checks must bill work once reads reach SUBSUME_WORK_READS"
+        );
+        assert!(out.polls.get() >= 1, "billing work must poll out.go_on()");
+
+        // When `out.go_on()` refuses on the billed poll, `stably_subsumed_with` stops with `None`.
+        let mut stop_out = Stops::new(&run);
+        stop_out.refuse = true;
+        stop_out.after = 0;
+        let stop_meter = Meter::checks();
+        let mut stop_rem = SUBSUME_WORK_READS - 1;
+        assert_eq!(
+            stably_subsumed_with(
+                &ix,
+                &st,
+                true,
+                &[],
+                &[au],
+                &mut stop_out,
+                &stop_meter,
+                &mut stop_rem,
+            ),
+            None
+        );
+        assert!(stop_out.stop.get());
+    }
+
+    #[test]
+    fn rooted_subsumed_meters_disjoint_set_lookups_in_stability_callback() {
+        use super::super::dl_rules::{METER_CHECK, stably_subsumed_with};
+
+        let mut sig = Sig::new();
+        let a = sig.class("A");
+        let q = sig.class("Q");
+        // Put `A` into more than `METER_CHECK` disjoint sets so an unmetered `.any()` over
+        // `ix.disjoint_of(ix.head(a))` would bypass `Meter`.
+        for i in 0..(METER_CHECK + 64) {
+            let other = sig.class(&format!("D{i}"));
+            sig.ax.disjoint.push(vec![a, other]);
+        }
+        sig.dl.order = true;
+        let (ix, _) = probe_ix(sig);
+        let mut run = DlRun::new(false, Default::default());
+        run.rooted_subsumed = true;
+
+        let mut st = State::default();
+        ds(&mut st)
+            .store
+            .add(Clause::new(vec![Lit::x(q)], vec![Lit::x(a)]));
+
+        let mut stop_out = Stops::new(&run);
+        stop_out.refuse = true;
+        stop_out.after = 0;
+        let stop_meter = Meter::checks();
+        let mut rem = 0usize;
+        assert_eq!(
+            stably_subsumed_with(
+                &ix,
+                &st,
+                false,
+                &[Lit::x(q)],
+                &[Lit::x(a)],
+                &mut stop_out,
+                &stop_meter,
+                &mut rem,
+            ),
+            None,
+            "stability callback must meter disjoint-set lookups and stop on refusal"
+        );
+        assert!(stop_out.stop.get());
+    }
+
+    #[test]
+    fn rooted_subsumed_bills_dead_t1_cached_eq_skips_against_work_cap() {
+        use super::super::dl_eq::Eqs;
+        use super::super::dl_rules::SUBSUME_WORK_READS;
+
+        struct CapSink<'a> {
+            run: &'a DlRun,
+            meter_reads: std::cell::Cell<usize>,
+            sub_reads: std::cell::Cell<usize>,
+            work: usize,
+            cap: usize,
+            stopped: std::cell::Cell<bool>,
+        }
+        impl Sink for CapSink<'_> {
+            fn send(&mut self, _: Ex, _: Concl) {}
+            fn me(&mut self, _: Concl) {}
+            fn dl(&self) -> &DlRun {
+                self.run
+            }
+            fn meter_reads(&self) -> Option<&std::cell::Cell<usize>> {
+                Some(&self.meter_reads)
+            }
+            fn subsumed_reads(&self) -> Option<&std::cell::Cell<usize>> {
+                Some(&self.sub_reads)
+            }
+            fn worked(&mut self, n: usize) {
+                self.work = self.work.saturating_add(n);
+                self.run.count(n);
+            }
+            fn go_on(&self) -> bool {
+                if self.work >= self.cap || self.run.past(self.work) {
+                    self.stopped.set(true);
+                    return false;
+                }
+                true
+            }
+            fn stopped(&self) -> bool {
+                self.stopped.get()
+            }
+        }
+
+        // Build many distinct live maximal equality clauses `→ big ≈ small ∨ r_i ≈ small`
+        // sharing the same `(s1, t1) = (big, small)` with incomparable residual heads (with
+        // `big > r_i > small`, `big ≈ small` is uniquely maximal in each clause), plus a
+        // 2-literal subsumer `→ A(small) ∨ D(small)` (bypassing `eq_units`) and a rewriting
+        // premise `→ A(small) ∨ C(small) ∨ D(big)` whose `D(big) ↦ D(small)` rewrite is
+        // subsumed on the first equality and cached in `dead_t1`.
+        let eq_count = SUBSUME_WORK_READS * 2 + 32;
+        let mut sig = Sig::new();
+        let [a, cc, dd] = ["A", "C", "D"].map(|n| sig.class(n));
+        let ind_names: Vec<Ex> = (0..(eq_count + 2))
+            .map(|i| sig.ind(&format!("u{i}")))
+            .collect();
+        let (ix, _) = probe_ix(sig);
+        let dx = dix(&ix);
+        let inv = inv_of(&ix, dx);
+        let mut consts: Vec<RTerm> = ind_names.iter().map(|&n| c(n, &ix)).collect();
+        consts.sort_by(|&x, &y| {
+            if x == y {
+                std::cmp::Ordering::Equal
+            } else if Rooted::a_gt(x, y) {
+                std::cmp::Ordering::Greater
+            } else {
+                std::cmp::Ordering::Less
+            }
+        });
+        let small = consts[0];
+        let big = *consts.last().unwrap();
+        let mid = &consts[1..consts.len() - 1];
+        let eqs = Eqs {
+            ix: &ix,
+            dx,
+            root: true,
+            query: None,
+        };
+
+        let setup = |rooted_subsumed: bool| {
+            let mut run = DlRun::new(false, Default::default());
+            run.eq_units = true;
+            run.rooted_subsumed = rooted_subsumed;
+            run.enable_adaptive(
+                super::super::dl_rules::AdaptivePolicy::PROVISIONAL,
+                false,
+                true,
+                Default::default(),
+            );
+            let lit = |v: XLit| match run.lits.lit(v, inv) {
+                Made::Lit(l) => l,
+                _ => panic!("expected literal"),
+            };
+            let eq_lit = lit(XLit::Eq(big, small));
+            let a_small = lit(XLit::Atom(a, small));
+            let c_small = lit(XLit::Atom(cc, small));
+            let d_big = lit(XLit::Atom(dd, big));
+            let d_small = lit(XLit::Atom(dd, small));
+            let order = Rooted {
+                ix: &ix,
+                lits: &run.lits,
+                inv: &inv,
+                ground_total: true,
+            };
+            let mut st = State::default();
+            let store = &mut ds(&mut st).store;
+            // Subsumer `→ A(small) ∨ D(small)` (2 literals, not a unit).
+            assert!(
+                store
+                    .add(Clause::new(vec![], vec![a_small, d_small]))
+                    .is_some()
+            );
+            let mut maxima = Vec::new();
+            assert!(store.next(&ix, Some(&order), &mut maxima).is_some());
+            for &r in mid {
+                let res_eq = lit(XLit::Eq(r, small));
+                assert!(
+                    store
+                        .add(Clause::new(vec![], vec![eq_lit, res_eq]))
+                        .is_some()
+                );
+                assert!(store.next(&ix, Some(&order), &mut maxima).is_some());
+                assert_eq!(maxima, [eq_lit], "big ≈ small must be uniquely maximal");
+            }
+            let prem_clause = Clause::new(vec![], vec![a_small, c_small, d_big]);
+            prem_clause.maximal_rooted(&order, &mut maxima);
+            assert_eq!(maxima, [d_big], "D(big) must be uniquely maximal");
+            (run, st, prem_clause, d_big)
+        };
+
+        // 1. Tight work cap must be crossed and refused through `dead_t1` cached skips,
+        //    preserving both activation work and root work accounting.
+        let (run_cap, st_cap, prem_cap, d_big_cap) = setup(true);
+        let mut sink = CapSink {
+            run: &run_cap,
+            meter_reads: Default::default(),
+            sub_reads: Default::default(),
+            work: 0,
+            cap: 2,
+            stopped: Default::default(),
+        };
+        let mut found = Found::default();
+        let ok = {
+            let mut guard = Guard::new(&mut sink);
+            eqs.on_max(
+                &st_cap,
+                d_big_cap,
+                &side(&prem_cap, d_big_cap),
+                &mut found,
+                &mut guard,
+                false,
+                false,
+            )
+        };
+        assert!(
+            !ok,
+            "cached dead_t1 skips must hit the work cap and return false"
+        );
+        assert!(sink.stopped.get());
+        assert!(
+            sink.work >= 2,
+            "cached skips must bill activation work, got {}",
+            sink.work
+        );
+        assert!(
+            run_cap.root_work() >= 2,
+            "cached skips in root context must bill root_work, got {}",
+            run_cap.root_work()
+        );
+
+        // 2. Uncapped run with `rooted_subsumed = true` derives the same store clauses as
+        //    the cache-off arm (`rooted_subsumed = false`).
+        let run_uncapped = |on: bool| {
+            let (run, mut st, prem_clause, d_big) = setup(on);
+            let mut sink = CapSink {
+                run: &run,
+                meter_reads: Default::default(),
+                sub_reads: Default::default(),
+                work: 0,
+                cap: usize::MAX,
+                stopped: Default::default(),
+            };
+            let mut found = Found::default();
+            let ok = {
+                let mut guard = Guard::new(&mut sink);
+                eqs.on_max(
+                    &st,
+                    d_big,
+                    &side(&prem_clause, d_big),
+                    &mut found,
+                    &mut guard,
+                    false,
+                    false,
+                )
+            };
+            assert!(ok);
+            drain(&ix, &mut st, found, &mut sink);
+            let mut live: Vec<String> = dl(&st)
+                .unwrap()
+                .store
+                .clauses
+                .iter()
+                .filter(|s| !s.dead)
+                .map(|s| format!("{:?}", s.c))
+                .collect();
+            live.sort();
+            (live, sink.work)
+        };
+        let (on_clauses, on_work) = run_uncapped(true);
+        let (off_clauses, off_work) = run_uncapped(false);
+        assert_eq!(on_clauses, off_clauses);
+        assert!(
+            on_work >= 2,
+            "uncapped cached skips still bill work: {on_work}"
+        );
+        assert!(
+            on_work < off_work,
+            "cached skips must use far less work than deriving all {eq_count} clauses: on={on_work}, off={off_work}"
+        );
     }
 
     #[test]
