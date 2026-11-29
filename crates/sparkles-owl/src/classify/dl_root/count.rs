@@ -215,7 +215,8 @@ fn skipping<S: Sink>(found: &mut Found, out: &mut S, mut n: usize) -> bool {
 /// Visits the candidate rows of a rooted counting table in ascending order, once each,
 /// and charges one read for every row of the table, as the full scan does. Rows that
 /// are not candidates are charged in blocks before the next candidate, and the rows
-/// after the last candidate when the loop runs to its end. `visit` keeps the original
+/// after the last candidate when the loop runs to its end. Each candidate's own read
+/// is charged separately, as the scan charges it. `visit` keeps the original
 /// eligibility tests. A break answers its value without charging the rest.
 fn billed_rows<'g, T, S: Sink>(
     rows: RuleRows<'_>,
@@ -234,9 +235,15 @@ fn billed_rows<'g, T, S: Sink>(
         }
         #[cfg(test)]
         dispatch_probe::skipped(row - next);
-        if !skipping(found, out, row + 1 - next) {
+        #[cfg(test)]
+        let latched = out.stopped();
+        if !skipping(found, out, row - next) {
             #[cfg(test)]
-            dispatch_probe::stopped_in_skip(row - next);
+            dispatch_probe::stopped_in_skip(latched);
+            exit = Some(false);
+            return false;
+        }
+        if !scanning(found, out) {
             exit = Some(false);
             return false;
         }
@@ -254,19 +261,22 @@ fn billed_rows<'g, T, S: Sink>(
         None => {
             #[cfg(test)]
             dispatch_probe::skipped(table.len() - next);
+            #[cfg(test)]
+            let latched = out.stopped();
             let charged = skipping(found, out, table.len() - next);
             #[cfg(test)]
             if !charged {
-                dispatch_probe::stopped_in_skip(table.len() - next);
+                dispatch_probe::stopped_in_skip(latched);
             }
             charged
         }
     }
 }
 
-/// What the rooted counting loops of the current thread did: the lookups that used an
-/// index, the rows charged without a visit, and the stops while charging more than one
-/// such row.
+/// What the rooted counting loops of the current thread did: the lookups that did not
+/// fall back to the scan, the rows charged without a visit, and the stops on the read
+/// of such a row. A stop on a candidate row's own read is not counted, and neither is
+/// a traversal that starts after the run has already stopped.
 #[cfg(test)]
 pub(in crate::classify) mod dispatch_probe {
     use std::cell::Cell;
@@ -290,8 +300,8 @@ pub(in crate::classify) mod dispatch_probe {
         add(1, rows);
     }
 
-    pub(super) fn stopped_in_skip(rows: usize) {
-        add(2, usize::from(rows > 1));
+    pub(super) fn stopped_in_skip(latched: bool) {
+        add(2, usize::from(!latched));
     }
 
     pub(in crate::classify) fn take() -> [usize; 3] {
@@ -395,9 +405,11 @@ pub(super) fn on_max<S: Sink>(
             return false;
         }
     }
-    // An atom premise meets only the rows of its holder and a role premise only the
-    // rows below one of its directions. Each candidate keeps both original tests. A
-    // table shorter than the dispatch threshold is scanned.
+    // An atom premise meets only the rows of its holder. A role premise meets only the
+    // rows whose required role lies above one of its directions, since the original
+    // test asks whether the premise's role lies below the row's role. Each candidate
+    // keeps both original tests. A table shorter than the dispatch threshold is
+    // scanned.
     let rows = if !dx.rooted_dispatch(dx.atmosts.len()) {
         RuleRows::Scan
     } else {
@@ -996,5 +1008,81 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// The indexed traversal charges and checks every read as the scan of the whole
+    /// table does, and the probe counts a stop inside skipped rows exactly when the
+    /// scan stops on a row that is not a candidate. A gap of two rows with two
+    /// prepaid reads left stops on the candidate, and that stop is not counted.
+    #[test]
+    fn indexed_rows_stop_where_the_scan_stops_and_tell_skipped_rows_apart() {
+        let table = [(); 40];
+        let postings: [&[u32]; 6] = [&[], &[0], &[2], &[1, 2, 17, 18], &[5, 21, 39], &[16, 33]];
+        let mut cases = 0;
+        for left in 0..=WORK_READS as u8 {
+            for rows in postings {
+                for stop in [None, Some(1), Some(2), Some(3)] {
+                    let case = format!("left {left}, rows {rows:?}, stop {stop:?}");
+                    let mut scan = (Found::default(), Tape::new(stop));
+                    scan.0.count_reads_left = left;
+                    let mut stopped_on = None;
+                    for row in 0..table.len() {
+                        if !scanning(&mut scan.0, &mut scan.1) {
+                            stopped_on = Some(row);
+                            break;
+                        }
+                    }
+                    let mut bill = (Found::default(), Tape::new(stop));
+                    bill.0.count_reads_left = left;
+                    let mut visited = Vec::new();
+                    dispatch_probe::take();
+                    let billed = billed_rows(
+                        RuleRows::Posting(rows.iter()),
+                        &table,
+                        &mut bill.0,
+                        &mut Guard::new(&mut bill.1),
+                        |row, _, _, _| {
+                            visited.push(row);
+                            Continue(())
+                        },
+                    );
+                    let [_, _, stops] = dispatch_probe::take();
+                    assert_eq!(stopped_on.is_none(), billed, "{case}");
+                    assert_eq!(scan.1.events, bill.1.events, "{case}");
+                    assert_eq!(scan.0.count_reads_left, bill.0.count_reads_left, "{case}");
+                    let reached = |&&row: &&u32| stopped_on.is_none_or(|s| (row as usize) < s);
+                    let want: Vec<usize> = rows
+                        .iter()
+                        .filter(reached)
+                        .map(|&row| row as usize)
+                        .collect();
+                    assert_eq!(visited, want, "{case}");
+                    let in_gap = stopped_on.is_some_and(|s| !rows.contains(&(s as u32)));
+                    assert_eq!(stops, usize::from(in_gap), "{case}");
+                    cases += usize::from(stopped_on.is_some());
+                    if left == 2 && rows == [2] && stop == Some(1) {
+                        assert_eq!((stopped_on, stops), (Some(2), 0), "{case}");
+                    }
+                }
+                // A traversal that starts after the run stopped charges nothing and
+                // counts no stop.
+                let mut late = (Found::default(), Tape::new(None));
+                late.0.count_reads_left = left;
+                late.1.stopped.set(true);
+                dispatch_probe::take();
+                let billed = billed_rows(
+                    RuleRows::Posting(rows.iter()),
+                    &table,
+                    &mut late.0,
+                    &mut Guard::new(&mut late.1),
+                    |_, _, _, _| Continue(()),
+                );
+                let case = format!("left {left}, rows {rows:?}, already stopped");
+                assert!(!billed, "{case}");
+                assert!(late.1.events.borrow().is_empty(), "{case}");
+                assert_eq!(dispatch_probe::take()[2], 0, "{case}");
+            }
+        }
+        assert!(cases > 0);
     }
 }

@@ -4,7 +4,7 @@
 //! classes, the completeness flags and every work count. Inputs whose rooted tables
 //! are shorter than [`ROOTED_DISPATCH_ROWS`] must make no indexed lookup. Inputs at
 //! the threshold must make indexed lookups, and a one-thread sweep of work bounds
-//! stops them inside the rooted loops, including inside stretches of skipped rows.
+//! stops them inside the rooted loops, including on the reads of skipped rows.
 
 use super::dl_root::count::dispatch_probe;
 use super::dl_rules::{ROOTED_DISPATCH_ROWS, scan_only};
@@ -166,7 +166,8 @@ fn rooted_counting_dispatch_matches_the_scan_on_completed_and_bounded_runs() {
         }
     }
     // The comparison is not vacuous. The dispatch skipped rows, some bounded runs
-    // stopped short, and some stopped while charging skipped rows.
+    // stopped short, and some stopped on the read of a skipped row rather than of a
+    // candidate.
     assert!(indexed > 0 && skipped > 0, "no rooted row was skipped");
     assert!(bounded > 0, "no bounded run stopped");
     assert!(stops > 0, "no bounded run stopped inside skipped rows");

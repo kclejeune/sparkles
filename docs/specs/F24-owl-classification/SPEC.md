@@ -1981,18 +1981,26 @@ extends the lookup to rooted tables of at least 128 rows.
 
 Rooted qualifier rows are posted under their own role, since the rooted rule tests
 whether the premise's role lies below the qualifier's role. Rooted maximum rows are
-read through the role postings of item 1520 and through postings by holder. A role
-premise visits the rows below either of its directions in ascending order, once
-each, and a ground atom premise visits the rows of its holder. Each candidate keeps
-the original tests. The rooted loops charge one read for every row of a table, so
-the dispatch charges the rows it skips in blocks of reads before the next candidate
-and after the last one. The work count and the checks of the bounds fall where the
-full scan puts them, and a bounded run stops at the same point.
+read through the role postings of item 1520 and through postings by holder. The
+rooted maximum rule tests whether the premise's role in one of its directions lies
+below the row's required role. A role premise therefore visits, in ascending order
+and once each, the rows whose required role lies above either of its directions, and
+a ground atom premise visits the rows of its holder. Each candidate keeps the
+original tests. The rooted loops charge one read for every row of a table, so the
+dispatch charges the rows it skips in blocks of reads before the next candidate and
+after the last one, and charges each candidate's own read as the scan does. The work
+count and the work-limit checks fall at the same reads as in the full scan, so a run
+bounded by work stops at the same read. This covers work charging only. Admitted
+postings stay in memory for the run and the time to reach a check can change, so a
+memory cap or a deadline can stop a run at a different point.
 
 The rooted rules read a table through its index only when the table has at least 128
 rows. A rooted run whose qualifier, maximum and lazy tables are all shorter builds
 no dispatch tables, so it allocates nothing and keeps every scan, including the
-ordinary lookups of item 1520. The postings of a longer table take space linear in
+ordinary lookups of item 1520. When one table reaches 128 rows, the run also builds
+the ordinary postings of item 1520 that their size and density checks accept, for
+the shorter tables too. A shorter rooted table is then still scanned by its rooted
+lookup, while its ordinary lookup can use those postings. The postings of a longer table take space linear in
 its rows, are admitted against the memory budget before they are built, and leave
 the scan in place when the budget refuses them. Because skipped rows are still
 charged, an index saves only the row tests that it skips, and short tables cannot
@@ -2018,22 +2026,30 @@ Total conclusions of four-worker fallbacks also vary between repetitions of one
 binary, as item 1520 found on `ore_ont_14817`, so the comparison shows equal DL work
 but not equal total work for those runs. Of the 24,000 generated configurations,
 22,492 gave answers that also matched in conclusions, and the other 1,508 failed to
-parse on both arms. The release build with the threshold matched the base on the
-same 158 fixtures with one and four workers in both expansions and on the 24,000
-generated configurations, including total conclusions. A unit test compares the
-dispatch with the same build forced to scan, on one thread, on completed runs and
-under a sweep of work bounds that stops runs inside skipped rows. A second test
-checks the charge for skipped rows against the scan's read by read.
+parse on both arms. The release build of `dd48ee5f`, which added the threshold,
+matched the base on the same 158 fixtures with one and four workers in both
+expansions and on the 24,000 generated configurations, including total conclusions.
+A unit test compares the dispatch with the same build forced to scan, on one thread,
+on completed runs and under a sweep of work bounds. The sweep must stop some run on
+the read of a skipped row rather than of a candidate or on entry after an earlier
+stop. Both arms of that test hold the same optional allocations, so it does not
+compare outcomes under a tight memory cap. Two further tests check the charge for
+skipped rows against the scan's read by read, and the indexed traversal of a table
+against its full scan, including a stop on a candidate row after a gap.
 
 Generated inputs padded with unrelated qualified at-most restrictions measured where
 the index pays, in three alternating rounds of 50 inputs on a Boat worker. Without
 the threshold, the dispatch took 0.83 to 1.11 of the base time at 49 rows, with no
 consistent difference, and less time in every round from 129 to 513 rows, at 0.80 to
-0.99 of the base time. At 1,025 rows the rounds were mixed, at 0.90, 1.04 and 0.94,
-as the work outside the counting loops grew. With the threshold, one row and 49 rows
+0.99 of the base time. At 1,025 rows the rounds were mixed, at 0.90, 1.04 and 0.94.
+The harness times whole classifications, so it does not show what made those rounds
+mixed. With the threshold, one row and 49 rows
 took 0.96 to 1.10 of the base time with no consistent difference, and 129 and 257
 rows took 0.80 to 0.86 in every round. These timings are approximate. The unit test
-checks that padded inputs at the threshold use the index and those below it do not.
+checks that padded inputs below the threshold never leave the scan and that inputs at
+the threshold do. Its count includes the empty candidate list of a premise with no
+ground direction, and the timing harness does not record which lookups read a
+posting.
 
 ### The OWL 2 EL classifier
 
