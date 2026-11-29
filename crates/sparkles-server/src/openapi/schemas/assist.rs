@@ -50,7 +50,7 @@ fn git_sync(put: &mut dyn FnMut(&str, J)) {
                     "fetchRemote": with_desc(string(), "The name of a remote configured in that repository, fetched before each import. URLs are refused."),
                     "defaultRef": with_desc(string(), "The ref a trigger imports when it names none (default `main`, meaning `refs/heads/main`)."),
                     "allowedRefs": with_desc(strings(), "The refs triggers may import. A trailing `*` makes a prefix. When empty, only `defaultRef`."),
-                    "targetBranch": with_desc(string(), "The Sparkles branch merged into (default `main`). It cannot be a `git/` branch."),
+                    "targetBranch": with_desc(json!({ "type": ["string", "null"] }), "The Sparkles branch merged into (default `main`, and `null` also means `main`). It cannot be a `git/` branch."),
                     "mergePolicy": policy.clone(),
                     "conflictScope": with_desc(string_enum(&["cell", "subject", "quad"]), "The conflict granularity of a `merge`."),
                     "onConflict": with_desc(string_enum(&["ours", "theirs", "union"]), "The rule that settles conflicts. Without it, a conflicting merge fails."),
@@ -110,16 +110,26 @@ fn git_sync(put: &mut dyn FnMut(&str, J)) {
         "GitSyncWebhookAck",
         doc(
             json!({
-                "type": "object",
-                "properties": {
-                    "ok": boolean(),
-                    "event": with_desc(string(), "The GitHub event of a ping or an ignored event."),
-                    "ignored": boolean(),
-                    "reason": with_desc(string_enum(&["unsupported-event", "ref-deleted", "ref-not-allowed"]), "Why no run was made."),
-                    "gitRef": string(),
-                },
+                "oneOf": [
+                    closed(
+                        &["ok", "event"],
+                        json!({
+                            "ok": { "const": true },
+                            "event": with_desc(json!({ "const": "ping" }), "A GitHub ping."),
+                        }),
+                    ),
+                    closed(
+                        &["ignored", "reason"],
+                        json!({
+                            "ignored": { "const": true },
+                            "reason": with_desc(string_enum(&["unsupported-event", "not-a-push", "ref-deleted", "ref-not-allowed"]), "Why no run was made. A GitHub delivery makes a run only as a push event whose body names `ref` and `after`."),
+                            "event": with_desc(string(), "The GitHub event that was ignored."),
+                            "gitRef": with_desc(string(), "The ref outside the allowlist."),
+                        }),
+                    ),
+                ],
             }),
-            "The answer to an authenticated delivery that makes no run: a ping, an event other than a push, a deleted ref or a ref outside the allowlist.",
+            "The answer to an authenticated delivery that makes no run: a ping, an event other than a push, a body that is not a push, a deleted ref or a ref outside the allowlist.",
             "git-sync",
         ),
     );

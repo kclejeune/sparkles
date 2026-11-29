@@ -13,7 +13,7 @@ use object_store::{GetOptions, ObjectMeta, ObjectStore};
 use std::collections::HashSet;
 
 /// Parse a stored manifest: at most [`MAX_MANIFEST_BYTES`], JSON, `kind`
-/// `sparkles-backup` and `format` 1, unknown fields ignored. Violations are
+/// `sparkles-backup` and `format` 1 or 2, unknown fields ignored. Violations are
 /// `422 invalid-backup` naming the field. Does not run [`validate`].
 pub fn parse(bytes: &[u8]) -> Result<Manifest> {
     if bytes.len() as u64 > MAX_MANIFEST_BYTES {
@@ -30,10 +30,13 @@ pub fn parse(bytes: &[u8]) -> Result<Manifest> {
             format!("{:?} is not {MANIFEST_KIND}", m.kind),
         ));
     }
-    if m.format != 1 {
+    if !sparkles_core::formats::BACKUP_MANIFEST
+        .reads
+        .contains(&m.format)
+    {
         return Err(BackupError::invalid_backup(
             "format",
-            format!("{} is not 1", m.format),
+            format!("{} is not 1 or 2", m.format),
         ));
     }
     Ok(m)
@@ -81,14 +84,32 @@ pub(crate) fn validate_for_repo(
 ///
 /// The content checks that need the downloaded files (`CURRENT` names `generation`;
 /// `gen-NNNN/commit.json` has the dataset id and `baseSeq <= commit.seq`) are the
+/// The manifest format of a backup of branch `name` (`None` for `main`): 2 for a
+/// hierarchical name such as `git/<remote>/<ref>`, which older releases cannot read, and
+/// 1 otherwise.
+pub(crate) fn manifest_format(branch: Option<&str>) -> u32 {
+    if branch.is_some_and(|n| n.contains('/')) {
+        2
+    } else {
+        1
+    }
+}
+
 /// restore's.
 pub fn validate(m: &Manifest, piece_bytes: u64, index_formats: &[u32]) -> Result<()> {
     let bad = |field: &str, msg: String| Err(BackupError::invalid_backup(field, msg));
     if m.kind != MANIFEST_KIND {
         return bad("kind", format!("{:?} is not {MANIFEST_KIND}", m.kind));
     }
-    if m.format != 1 {
-        return bad("format", format!("{} is not 1", m.format));
+    // format 2 marks, and only marks, a branch backup with a hierarchical name
+    if m.format != manifest_format(m.dataset.branch.as_ref().map(|b| b.name.as_str())) {
+        return bad(
+            "format",
+            format!(
+                "{} is not the format of this backup's branch name",
+                m.format
+            ),
+        );
     }
     // a backup restores as written when its index format is inside the window, and the
     // restored dataset then opens under the same rules as a database
@@ -666,6 +687,42 @@ mod tests {
             f.path = f.path.replace("gen-0001/", "gen-0002/");
         }
         validate(&m, PIECE, &[2]).unwrap();
+    }
+
+    /// Astra r2 9: a branch backup of a `git/` tracking branch is written as format 2,
+    /// which older releases refuse by its version, and the format matches the name.
+    #[test]
+    fn hierarchical_branch_names_need_manifest_format_two() {
+        let branch = |name: &str| sparkles_core::store::BackupBranch {
+            dataset_id: uuid::Uuid::new_v4(),
+            id: good().dataset.id,
+            name: name.into(),
+            next_ordinal: 2,
+        };
+        for (name, format, ok) in [
+            ("git/origin/main", 2, true),
+            ("git/origin/main", 1, false),
+            ("dev", 1, true),
+            ("dev", 2, false),
+        ] {
+            let mut m = good();
+            m.dataset.branch = Some(branch(name));
+            m.format = format;
+            assert_eq!(
+                manifest_format(Some(name)),
+                if name == "dev" { 1 } else { 2 }
+            );
+            assert_eq!(
+                validate(&m, PIECE, &[2]).is_ok(),
+                ok,
+                "{name} format {format}"
+            );
+            let bytes = serde_json::to_vec(&m).unwrap();
+            assert!(parse(&bytes).is_ok(), "{name} format {format} parses");
+        }
+        let mut m = good();
+        m.format = 3;
+        assert!(parse(&serde_json::to_vec(&m).unwrap()).is_err());
     }
 
     /// A22: the control feature and the jobs settings need the checkpoint, and the

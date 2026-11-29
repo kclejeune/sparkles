@@ -1094,6 +1094,7 @@ fn entries() -> Vec<(&'static str, Entry)> {
         server_only!("getGitSyncConfig", Schedulers),
         server_only!("putGitSyncConfig", Schedulers),
         server_only!("triggerGitSync", Schedulers),
+        server_only!("getGitSyncRun", Schedulers),
         server_only!("gitSyncWebhook", Credentials),
         // -------------------------------------------------------- stateless utilities
         op!("validateQuery", "sparql.parse_query", |_| {

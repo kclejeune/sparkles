@@ -4632,6 +4632,8 @@ fn assist(p: &mut Paths) {
     let receipt = json!({ "application/json": { "schema": sref("GitSyncReceipt") } });
     let location =
         json!({ "Location": { "description": "The durable job run route.", "schema": s() } });
+    let manual_location = json!({ "Location": { "description": "The route of the run, `/$/git-sync/{ds}/remotes/{remote}/runs/{id}?ref=`, which its requester can read.", "schema": s() } });
+    let replay_location = json!({ "Location": { "description": "The durable job run route, present on a replayed delivery's receipt.", "schema": s() } });
     p.add(
         op(GET, "/$/git-sync/{ds}/config", "getGitSyncConfig", "Datasets", "Get git sync configuration")
             .doc("Needs `admin` on the dataset. Returns `git-sync.json`, which holds secret references only.")
@@ -4641,7 +4643,7 @@ fn assist(p: &mut Paths) {
     );
     p.add(
         op(PUT, "/$/git-sync/{ds}/config", "putGitSyncConfig", "Datasets", "Set git sync configuration")
-            .doc("Needs `admin` on the dataset. Validates and saves `git-sync.json` and registers each remote's `git-import` job definition. Remotes need the server's `--git-sync-root`, and a saved file of an unknown version is not replaced.")
+            .doc("Needs `admin` on every branch and graph of the dataset, since webhook runs write the tracking and target branches under Git sync's own authority. Validates and saves `git-sync.json` and registers each remote's `git-import` job definition. Remotes need the server's `--git-sync-root`, and a saved file of an unknown version is not replaced.")
             .see("git-sync")
             .json_body(true, "GitSyncConfig")
             .json("200", "The saved git sync configuration.", "GitSyncConfig")
@@ -4652,17 +4654,30 @@ fn assist(p: &mut Paths) {
             .doc("Needs unrestricted `write` on the dataset and on the tracking branch, and F09's merge grants on the tracking and target branches when the remote's policy merges. The grants are checked again when the run executes, so the credential must be one the server can resolve later. Enqueues a durable `git-import` run that imports an allowed ref onto `git/<remote>/<ref>` and applies the remote's merge policy.")
             .see("git-sync")
             .json_body(false, "GitSyncTrigger")
-            .resp_h("202", "The durable job receipt.", Some(receipt.clone()), location.clone())
-            .resp_h("200", "The run of a repeated idempotency key.", Some(receipt.clone()), location.clone())
+            .resp_h("202", "The durable job receipt.", Some(receipt.clone()), manual_location.clone())
+            .resp_h("200", "The run of a repeated idempotency key.", Some(receipt.clone()), manual_location)
             .errors(&[400, 403, 404, 409, 429, 503]),
+    );
+    p.add(
+        op(GET, "/$/git-sync/{ds}/remotes/{remote}/runs/{id}", "getGitSyncRun", "Datasets", "Inspect a manual git sync run")
+            .doc("Needs `read` on the dataset. Shows a manual sync's run to the caller who asked for it, recognized by the run's payload digest, and to admins of every branch and graph. Other callers and webhook runs answer `404`.")
+            .see("git-sync")
+            .query_req("ref", s(), "The full ref the run imports, as the receipt names it.")
+            .json("200", "The redacted state of the run.", "JobRun")
+            .errors(&[404, 503]),
     );
     p.add(
         op(POST, "/$/git-sync/{ds}/webhook/{remote}", "gitSyncWebhook", "Datasets", "Inbound git sync webhook")
             .doc("Authenticated by HMAC-SHA256: GitHub's `X-Hub-Signature-256` over the body, or Standard Webhooks' `webhook-id`, `webhook-timestamp` and `webhook-signature` within the configured timestamp window. Every failure before a verified signature answers the same `401`. A delivery is deduplicated by a key derived from what its signature covers. An allowed push enqueues a `git-import` run of the ref's current tip.")
             .see("git-sync")
-            .body(true, "The GitHub or Standard Webhooks push payload, with `ref`, `after` and `deleted`.", json!({ "application/json": { "schema": { "type": "object", "properties": { "ref": s(), "after": s(), "deleted": { "type": "boolean" } } } } }))
+            .header("X-Hub-Signature-256", s(), "GitHub's `sha256=` HMAC of the body.")
+            .header("X-GitHub-Event", s(), "GitHub's event. A GitHub delivery makes a run only as `push`.")
+            .header("webhook-id", s(), "The Standard Webhooks delivery id, which the signature covers and which deduplicates the delivery.")
+            .header("webhook-timestamp", s(), "The Standard Webhooks timestamp, in Unix seconds within the remote's skew window.")
+            .header("webhook-signature", s(), "The Standard Webhooks `v1,` signatures.")
+            .body(true, "The GitHub or Standard Webhooks push payload, with `ref`, `after` and `deleted`. A Standard Webhooks body without `ref` syncs the remote's `defaultRef`.", json!({ "application/json": { "schema": { "type": "object", "properties": { "ref": s(), "after": s(), "deleted": { "type": "boolean" } } } } }))
             .resp_h("202", "The durable job receipt.", Some(receipt.clone()), location.clone())
-            .resp_h("200", "A replayed delivery's receipt, or the answer to a delivery that makes no run.", Some(json!({ "application/json": { "schema": { "oneOf": [sref("GitSyncReceipt"), sref("GitSyncWebhookAck")] } } })), json!({}))
+            .resp_h("200", "A replayed delivery's receipt, or the answer to a delivery that makes no run.", Some(json!({ "application/json": { "schema": { "oneOf": [sref("GitSyncReceipt"), sref("GitSyncWebhookAck")] } } })), replay_location)
             .errors(&[400, 401, 403, 413, 429, 503]),
     );
     p.add(

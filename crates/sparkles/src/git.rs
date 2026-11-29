@@ -71,6 +71,8 @@ pub enum GitError {
     },
     /// A commit's historical state could not be reconstructed for per-commit export.
     HistoryUnavailable(String),
+    /// The target's first commit holds data, so a tracking branch cannot start empty.
+    TrackingBaseNotEmpty(String),
     /// Invalid remote, ref, or merge policy configuration for git import/sync.
     InvalidConfig(String),
     /// A fast-forward-only merge was refused because the target branch diverged.
@@ -103,6 +105,7 @@ impl GitError {
             GitError::Format(_) => "format-error",
             GitError::GitCommand { .. } => "git-command-failed",
             GitError::HistoryUnavailable(_) => "history-unavailable",
+            GitError::TrackingBaseNotEmpty(_) => "tracking-base-not-empty",
             GitError::InvalidConfig(_) => "invalid-config",
             GitError::NotFastForward(_) => "not-fast-forward",
             GitError::MergeConflict(_) => "merge-conflict",
@@ -177,6 +180,7 @@ impl fmt::Display for GitError {
                 }
             }
             GitError::HistoryUnavailable(msg) => write!(f, "commit history unavailable: {msg}"),
+            GitError::TrackingBaseNotEmpty(msg) => write!(f, "tracking base not empty: {msg}"),
             GitError::InvalidConfig(msg) => write!(f, "invalid git sync configuration: {msg}"),
             GitError::NotFastForward(msg) => write!(f, "merge is not a fast-forward: {msg}"),
             GitError::MergeConflict(report) => write!(

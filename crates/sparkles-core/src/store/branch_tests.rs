@@ -2072,6 +2072,53 @@ fn scratch_marks_persist() {
     assert!(s.branch_info("try").unwrap().scratch.is_none());
 }
 
+/// A `git/` name stamps the table as format 4 while it is live, retired or deleted, so a
+/// release that cannot read the name refuses the table instead of misreading it.
+#[test]
+fn git_tracking_names_keep_table_format_four_after_deletion_and_retirement() {
+    for retire in [false, true] {
+        let (dir, s) = setup();
+        let format = || -> serde_json::Value {
+            let t: serde_json::Value = serde_json::from_slice(
+                &std::fs::read(dir.path().join("ds").join(BRANCHES_FILE)).unwrap(),
+            )
+            .unwrap();
+            t["format"].clone()
+        };
+        let name = "git/origin/main";
+        s.create_git_tracking_branch_with_memory_init(name, &BranchOptions::default(), |_, _| {
+            Ok(|| ())
+        })
+        .unwrap();
+        assert_eq!(format(), 4);
+        if retire {
+            s.create_branch(
+                "child",
+                &BranchOptions {
+                    from: name.into(),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        }
+        s.delete_branch_with(
+            name,
+            &crate::branch::DeleteOptions {
+                force: true,
+                reparent: retire,
+                release_holds: false,
+            },
+        )
+        .unwrap();
+        assert!(s.branch_info(name).is_err());
+        assert_eq!(format(), 4, "retire={retire}");
+        drop(s);
+        let s = Store::open(&dir.path().join("ds"), StoreOptions::default()).unwrap();
+        assert_eq!(format(), 4, "retire={retire} after reopen");
+        drop(s);
+    }
+}
+
 #[test]
 fn kept_scratch_marks_need_table_format_three() {
     let (dir, s) = setup();

@@ -1296,9 +1296,29 @@ export interface paths {
         get: operations["getGitSyncConfig"];
         /**
          * Set git sync configuration
-         * @description Needs `admin` on the dataset. Validates and saves `git-sync.json` and registers each remote's `git-import` job definition. Remotes need the server's `--git-sync-root`, and a saved file of an unknown version is not replaced.
+         * @description Needs `admin` on every branch and graph of the dataset, since webhook runs write the tracking and target branches under Git sync's own authority. Validates and saves `git-sync.json` and registers each remote's `git-import` job definition. Remotes need the server's `--git-sync-root`, and a saved file of an unknown version is not replaced.
          */
         put: operations["putGitSyncConfig"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/$/git-sync/{ds}/remotes/{remote}/runs/{id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Inspect a manual git sync run
+         * @description Needs `read` on the dataset. Shows a manual sync's run to the caller who asked for it, recognized by the run's payload digest, and to admins of every branch and graph. Other callers and webhook runs answer `404`.
+         */
+        get: operations["getGitSyncRun"];
+        put?: never;
         post?: never;
         delete?: never;
         options?: never;
@@ -9612,8 +9632,8 @@ export interface components {
             onConflict?: "ours" | "theirs" | "union";
             /** @description The repository, relative to the server's `--git-sync-root`, without `.` or `..`. */
             repoPath: string;
-            /** @description The Sparkles branch merged into (default `main`). It cannot be a `git/` branch. */
-            targetBranch?: string;
+            /** @description The Sparkles branch merged into (default `main`, and `null` also means `main`). It cannot be a `git/` branch. */
+            targetBranch?: string | null;
             webhook?: components["schemas"]["GitSyncWebhook"];
         };
         /** @description A manual sync of a remote. */
@@ -9641,18 +9661,27 @@ export interface components {
                 secret: string;
             };
         };
-        /** @description The answer to an authenticated delivery that makes no run: a ping, an event other than a push, a deleted ref or a ref outside the allowlist. */
+        /** @description The answer to an authenticated delivery that makes no run: a ping, an event other than a push, a body that is not a push, a deleted ref or a ref outside the allowlist. */
         GitSyncWebhookAck: {
-            /** @description The GitHub event of a ping or an ignored event. */
-            event?: string;
-            gitRef?: string;
-            ignored?: boolean;
-            ok?: boolean;
             /**
-             * @description Why no run was made.
+             * @description A GitHub ping.
+             * @constant
+             */
+            event: "ping";
+            /** @constant */
+            ok: true;
+        } | {
+            /** @description The GitHub event that was ignored. */
+            event?: string;
+            /** @description The ref outside the allowlist. */
+            gitRef?: string;
+            /** @constant */
+            ignored: true;
+            /**
+             * @description Why no run was made. A GitHub delivery makes a run only as a push event whose body names `ref` and `after`.
              * @enum {string}
              */
-            reason?: "unsupported-event" | "ref-deleted" | "ref-not-allowed";
+            reason: "unsupported-event" | "not-a-push" | "ref-deleted" | "ref-not-allowed";
         };
         /** @description A build or a refresh of a dataset's community reports. */
         GraphragBuildRequest: {
@@ -19171,6 +19200,41 @@ export interface operations {
             default: components["responses"]["Error"];
         };
     };
+    getGitSyncRun: {
+        parameters: {
+            query: {
+                /** @description The full ref the run imports, as the receipt names it. */
+                ref: string;
+            };
+            header?: never;
+            path: {
+                /** @description The dataset name. */
+                ds: components["parameters"]["ds"];
+                /** @description The configured git sync remote name. */
+                remote: components["parameters"]["remote"];
+                /** @description The id of the task, token, lock or catalog resource. */
+                id: components["parameters"]["id"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The redacted state of the run. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["JobRun"];
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            503: components["responses"]["Unavailable"];
+            default: components["responses"]["Error"];
+        };
+    };
     triggerGitSync: {
         parameters: {
             query?: never;
@@ -19192,7 +19256,7 @@ export interface operations {
             /** @description The run of a repeated idempotency key. */
             200: {
                 headers: {
-                    /** @description The durable job run route. */
+                    /** @description The route of the run, `/$/git-sync/{ds}/remotes/{remote}/runs/{id}?ref=`, which its requester can read. */
                     Location?: string;
                     [name: string]: unknown;
                 };
@@ -19203,7 +19267,7 @@ export interface operations {
             /** @description The durable job receipt. */
             202: {
                 headers: {
-                    /** @description The durable job run route. */
+                    /** @description The route of the run, `/$/git-sync/{ds}/remotes/{remote}/runs/{id}?ref=`, which its requester can read. */
                     Location?: string;
                     [name: string]: unknown;
                 };
@@ -19224,7 +19288,18 @@ export interface operations {
     gitSyncWebhook: {
         parameters: {
             query?: never;
-            header?: never;
+            header?: {
+                /** @description GitHub's `sha256=` HMAC of the body. */
+                "X-Hub-Signature-256"?: string;
+                /** @description GitHub's event. A GitHub delivery makes a run only as `push`. */
+                "X-GitHub-Event"?: string;
+                /** @description The Standard Webhooks delivery id, which the signature covers and which deduplicates the delivery. */
+                "webhook-id"?: string;
+                /** @description The Standard Webhooks timestamp, in Unix seconds within the remote's skew window. */
+                "webhook-timestamp"?: string;
+                /** @description The Standard Webhooks `v1,` signatures. */
+                "webhook-signature"?: string;
+            };
             path: {
                 /** @description The dataset name. */
                 ds: components["parameters"]["ds"];
@@ -19233,7 +19308,7 @@ export interface operations {
             };
             cookie?: never;
         };
-        /** @description The GitHub or Standard Webhooks push payload, with `ref`, `after` and `deleted`. */
+        /** @description The GitHub or Standard Webhooks push payload, with `ref`, `after` and `deleted`. A Standard Webhooks body without `ref` syncs the remote's `defaultRef`. */
         requestBody: {
             content: {
                 "application/json": {
@@ -19247,6 +19322,8 @@ export interface operations {
             /** @description A replayed delivery's receipt, or the answer to a delivery that makes no run. */
             200: {
                 headers: {
+                    /** @description The durable job run route, present on a replayed delivery's receipt. */
+                    Location?: string;
                     [name: string]: unknown;
                 };
                 content: {

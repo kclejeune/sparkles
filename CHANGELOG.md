@@ -7,8 +7,9 @@
 Sparkles imports canonical Git trees from a Git ref onto `git/<remote>/<ref>` tracking
 branches as net-change commits through `Dataset::import_git_ref` and `sparkles git import`,
 without touching the repository's working tree or index. A tracking branch starts at its
-target's genesis commit, so a first import adds data to a populated target and deletes
-none. Imports merge into a target branch with F09 under the `none`, `fast-forward` or
+target's empty genesis commit, so a first import adds data to a populated target and
+deletes none, and a cloned or restored dataset, whose first commit holds its data, refuses
+to start one. Imports merge into a target branch with F09 under the `none`, `fast-forward` or
 `merge` policy, and repeated fast-forward syncs succeed while the target has no change of
 its own. Branch names under `git/` are reserved for the importer and make `branches.json`
 format 4.
@@ -17,8 +18,10 @@ The server configures remotes in a versioned `git-sync.json` through
 `/$/git-sync/{ds}/config` and reads repositories only under `serve --git-sync-root`. The
 webhook route verifies GitHub and Standard Webhooks HMAC-SHA256 signatures and deduplicates
 deliveries by their signed content. The manual sync route needs unrestricted write and
-F09's merge grants. Runs execute as `git-import` durable jobs, which only the server
-submits and claims, through a dispatcher that also resumes work after a restart.
+F09's merge grants, and configuring remotes needs admin on every branch and graph. Runs
+execute as `git-import` durable jobs, which only the server submits and claims and no
+schedule stages, through a dispatcher that also resumes work after a restart. Git
+commands run in their own process groups under a deadline that bounds the import.
 
 ### Deferred marker notices in rooted classification
 

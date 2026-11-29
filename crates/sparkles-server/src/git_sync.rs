@@ -40,7 +40,7 @@ use sparkles::git::{
 };
 use sparkles::jobs::{
     Caller, Claimed, Definition, Failure, GIT_IMPORT_SUBMITTER, GIT_IMPORT_WORKER, KIND_GIT_IMPORT,
-    ListFilter, MAX_IDEMPOTENCY_KEY_BYTES, Publication, Settings, State as RunState, Submission,
+    MAX_IDEMPOTENCY_KEY_BYTES, Publication, Settings, Submission,
 };
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
@@ -447,6 +447,10 @@ pub fn routes() -> Router<Arc<AppState>> {
         .route("/$/git-sync/{ds}/config", get(get_config).put(put_config))
         .route("/$/git-sync/{ds}/remotes/{remote}/sync", post(trigger_sync))
         .route(
+            "/$/git-sync/{ds}/remotes/{remote}/runs/{id}",
+            get(get_manual_run),
+        )
+        .route(
             "/$/git-sync/{ds}/webhook/{remote}",
             post(inbound_webhook).layer(DefaultBodyLimit::max(MAX_WEBHOOK_BODY_BYTES + 1024)),
         )
@@ -634,9 +638,19 @@ async fn get_config(State(st): St, Path(name): Path<String>) -> ApiResult<Json<G
 async fn put_config(
     State(st): St,
     Path(name): Path<String>,
+    Extension(p): Extension<Principal>,
     AdminBody(bytes): AdminBody,
 ) -> ApiResult<Json<GitSyncConfig>> {
     writable(&st)?;
+    // A remote's webhook runs write its tracking and target branches under Git sync's
+    // own authority, so configuring one needs admin on every branch and graph.
+    if !p.admin_everywhere(&name) {
+        return Err(err_code(
+            StatusCode::FORBIDDEN,
+            "git-sync-needs-full-admin",
+            format!("configuring Git sync needs admin on every branch and graph of /{name}"),
+        ));
+    }
     let cfg = GitSyncConfig::from_slice(&bytes)
         .map_err(|(status, code, msg)| err_code(status, code, msg))?;
     // What is saved is what later reads must accept, so its size is checked as written.
@@ -743,13 +757,12 @@ fn authorize_trigger(
 }
 
 fn receipt(
-    name: &str,
+    location: String,
     submitted: &sparkles::jobs::Submitted,
     remote: &str,
     git_ref: &str,
     tracking_branch: &str,
 ) -> axum::response::Response {
-    let location = format!("/$/jobs/{name}/{}", submitted.run);
     let status = if submitted.replayed {
         StatusCode::OK
     } else {
@@ -872,13 +885,82 @@ async fn trigger_sync(
     if !submitted.replayed {
         st.git_sync.wake.notify_one();
     }
+    // the requester reads the run through the Git sync route, which recognizes the
+    // run they asked for
+    let location = format!(
+        "/$/git-sync/{name}/remotes/{remote}/runs/{}?ref={}",
+        submitted.run,
+        query_escape(&git_ref)
+    );
     Ok(receipt(
-        &name,
+        location,
         &submitted,
         &remote,
         &git_ref,
         &tracking_branch,
     ))
+}
+
+/// Percent-encode `s` for a query value, keeping only unreserved bytes and `/`.
+fn query_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~' | b'/') {
+            out.push(char::from(b));
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
+#[derive(Deserialize)]
+struct ManualRunQuery {
+    #[serde(rename = "ref")]
+    git_ref: String,
+}
+
+/// The payload digest of a manual run of `remote` and `full_ref` that `requester` asked
+/// for, as the job ledger records it.
+fn manual_payload_digest(remote: &str, full_ref: &str, requester: &str) -> ApiResult<String> {
+    let payload = serde_json::to_value(GitImportJobPayload {
+        remote: remote.to_string(),
+        git_ref: full_ref.to_string(),
+        requested_by: Some(requester.to_string()),
+        expected_sha: None,
+    })
+    .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    Ok(sparkles::jobs::digest_hex(&sparkles::jobs::canonical_json(
+        &payload,
+    )))
+}
+
+/// `GET /$/git-sync/{ds}/remotes/{remote}/runs/{id}?ref=`: a manual sync's run, for the
+/// caller who asked for it and for admins of the whole dataset. The run is recognized by
+/// its payload digest, which only the requester's own principal reproduces, so other
+/// callers and webhook runs answer `404`.
+async fn get_manual_run(
+    State(st): St,
+    Path((name, remote, run)): Path<(String, String, String)>,
+    axum::extract::Query(q): axum::extract::Query<ManualRunQuery>,
+    Extension(p): Extension<Principal>,
+) -> ApiResult<Json<J>> {
+    let ds = main_dataset(&st, &name)?;
+    let not_found = || err(StatusCode::NOT_FOUND, format!("no such run {run}"));
+    let id: Uuid = run.parse().map_err(|_| not_found())?;
+    let full = canonical_git_ref(&q.git_ref).map_err(|_| not_found())?;
+    let everywhere = p.admin_everywhere(&name);
+    let requester = crate::evidence::principal_iri(&p);
+    let digest = manual_payload_digest(&remote, &full, requester.as_str())?;
+    let view = blocking(move || Ok(ds.dataset.jobs().get(id, &submitter())?)).await?;
+    let Some(view) = view else {
+        return Err(not_found());
+    };
+    let ours = view.kind == KIND_GIT_IMPORT && view.principal == GIT_IMPORT_SUBMITTER;
+    if !ours || !(everywhere || view.payload_digest == digest) {
+        return Err(not_found());
+    }
+    Ok(Json(json!(view)))
 }
 
 /// Constant-time byte-slice equality (no early exit on mismatch).
@@ -1074,8 +1156,18 @@ async fn inbound_webhook(
     let signed = verify_webhook_signature(wh, &secret, &headers, &body, unix_now_secs())
         .map_err(|_| unauthenticated())?;
 
-    // Event filtering, after the signature is verified.
-    if let Some(event) = headers.get("x-github-event").and_then(|v| v.to_str().ok()) {
+    // Event filtering, after the signature is verified. GitHub signs only the body, so
+    // a run needs a push event and a body that names its ref, and the event header alone
+    // cannot turn another signed body into one.
+    let event = headers.get("x-github-event").and_then(|v| v.to_str().ok());
+    if matches!(signed, Signed::Body) && event.is_none() {
+        return Ok((
+            StatusCode::OK,
+            Json(json!({ "ignored": true, "reason": "unsupported-event" })),
+        )
+            .into_response());
+    }
+    if let Some(event) = event {
         if event == "ping" {
             return Ok(
                 (StatusCode::OK, Json(json!({ "ok": true, "event": "ping" }))).into_response(),
@@ -1097,6 +1189,13 @@ async fn inbound_webhook(
             format!("invalid webhook JSON payload: {e}"),
         )
     })?;
+    if matches!(signed, Signed::Body) && (push.git_ref.is_none() || push.after.is_none()) {
+        return Ok((
+            StatusCode::OK,
+            Json(json!({ "ignored": true, "reason": "not-a-push" })),
+        )
+            .into_response());
+    }
 
     if push.deleted
         || push
@@ -1156,7 +1255,14 @@ async fn inbound_webhook(
     if !submitted.replayed {
         st.git_sync.wake.notify_one();
     }
-    Ok(receipt(&name, &submitted, &remote, &full, &tracking_branch))
+    let location = format!("/$/jobs/{name}/{}", submitted.run);
+    Ok(receipt(
+        location,
+        &submitted,
+        &remote,
+        &full,
+        &tracking_branch,
+    ))
 }
 
 /// Start the dispatcher that runs every dataset's due `git-import` runs: after a
@@ -1236,39 +1342,11 @@ fn due_definitions(ds: &sparkles::Dataset) -> sparkles::Result<Vec<String>> {
     if defs.is_empty() {
         return Ok(Vec::new());
     }
-    let now = unix_now_ms();
-    let w = worker();
-    for def in &defs {
-        for state in [RunState::Queued, RunState::RetryWait, RunState::Leased] {
-            let runs = jobs.list(
-                &ListFilter {
-                    state: Some(state),
-                    definition: Some(def.clone()),
-                    limit: Some(16),
-                },
-                &w,
-            )?;
-            let due = runs.iter().any(|r| match state {
-                RunState::Queued => true,
-                RunState::RetryWait => r.next_eligible_ms.is_none_or(|t| t <= now),
-                _ => r
-                    .attempt
-                    .as_ref()
-                    .is_some_and(|a| a.lease_expires_ms <= now),
-            });
-            if due {
-                return Ok(defs);
-            }
-        }
+    // a read of the run headers only, with the claim's notion of due
+    if jobs.has_due(&defs, &worker())? {
+        return Ok(defs);
     }
     Ok(Vec::new())
-}
-
-fn unix_now_ms() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis() as i64)
-        .unwrap_or(0)
 }
 
 /// Claim and run `defs`' runs of `ds` until none is due.
@@ -1356,6 +1434,18 @@ fn run_job(
             job.kind, job.kind_version
         ));
     }
+    // Only the Git sync routes submit these runs, under their own principal, and a run
+    // without a requester then carries webhook authority.
+    match ds.jobs().get(job.run, &worker()) {
+        Ok(Some(view)) if view.principal == GIT_IMPORT_SUBMITTER => {}
+        Ok(_) => return fail_now("the run was not submitted by Git sync"),
+        Err(_) => {
+            return Ending::Failed {
+                transient: true,
+                reason: "failed to read the run".into(),
+            };
+        }
+    }
     let payload: GitImportJobPayload = match serde_json::from_value(job.payload.clone()) {
         Ok(p) => p,
         Err(e) => return fail_now(format!("invalid git-import job payload: {e}")),
@@ -1437,6 +1527,7 @@ fn run_job(
         on_conflict: remote_cfg.on_conflict.map(Into::into),
         read_options: ReadOptions::default(),
         git_timeout: GIT_TIMEOUT,
+        require_configured_remote: true,
         before_effect: Some(hook),
         ..GitImportOptions::default()
     };
@@ -1626,6 +1717,19 @@ mod tests {
         (s, j)
     }
 
+    /// Astra r2 12: a real response body matches the OpenAPI document's schema.
+    fn matches_document(method: &str, path: &str, status: &str, body: &J) {
+        let doc = crate::openapi::build("test");
+        let schema = &doc["paths"][path][method]["responses"][status]["content"]["application/json"]
+            ["schema"];
+        assert!(!schema.is_null(), "{method} {path} {status} has no schema");
+        if let Some(why) = crate::openapi::contract_tests::mismatch(&doc, schema, body, "body") {
+            panic!("{method} {path} {status}: {why}\n{body}");
+        }
+    }
+
+    const WEBHOOK: &str = "/$/git-sync/{ds}/webhook/{remote}";
+
     fn github_headers(body: &[u8], delivery: &str) -> Vec<(&'static str, String)> {
         let mac = hmac_sha256(SECRET.as_bytes(), body);
         let hex: String = mac.iter().map(|b| format!("{b:02x}")).collect();
@@ -1799,6 +1903,22 @@ mod tests {
         assert_eq!(s, StatusCode::OK);
         assert_eq!(j2["replayed"], true);
         assert_eq!(j2["run"], j["run"]);
+        matches_document("post", WEBHOOK, "202", &j);
+        matches_document("post", WEBHOOK, "200", &j2);
+        // Astra r2 13: saving the configuration again keeps a delivery's replay key
+        let (s, _) = put_config(&srv.app, json!({ "origin": remote("vocab-repo") })).await;
+        assert_eq!(s, StatusCode::OK);
+        let (s, j3, _) = push(&srv.app, "origin", &head, "delivery-third").await;
+        assert_eq!((s, &j3["run"]), (StatusCode::OK, &j["run"]), "{j3}");
+        // a null target branch is saved as null and matches the document
+        let mut nulled = remote("vocab-repo");
+        nulled["targetBranch"] = J::Null;
+        let (s, saved) = put_config(&srv.app, json!({ "origin": nulled })).await;
+        assert_eq!(s, StatusCode::OK, "{saved}");
+        let (s, got, _) = call(&srv.app, "GET", "/$/git-sync/vocab/config", &[], Vec::new()).await;
+        assert_eq!(s, StatusCode::OK);
+        assert!(got["remotes"]["origin"]["targetBranch"].is_null(), "{got}");
+        matches_document("get", "/$/git-sync/{ds}/config", "200", &got);
 
         spawn(&srv.state);
         let run = wait_run(&srv.app, &loc).await;
@@ -1856,6 +1976,40 @@ mod tests {
         )
         .await;
         assert_eq!((s, j["event"].clone()), (StatusCode::OK, json!("ping")));
+        matches_document("post", WEBHOOK, "200", &j);
+        // Astra r2 16: a signed body that is not a push makes no run, whatever the
+        // unsigned event header says
+        let not_push = b"{\"zen\": \"ok\"}".to_vec();
+        let h = github_headers(&not_push, "not-push-1");
+        let (s, j, _) = call(
+            &srv.app,
+            "POST",
+            "/$/git-sync/vocab/webhook/origin",
+            &h,
+            not_push.clone(),
+        )
+        .await;
+        assert_eq!(
+            (s, j["reason"].clone()),
+            (StatusCode::OK, json!("not-a-push")),
+            "{j}"
+        );
+        matches_document("post", WEBHOOK, "200", &j);
+        let mut h = github_headers(&not_push, "not-push-2");
+        h.remove(0);
+        let (s, j, _) = call(
+            &srv.app,
+            "POST",
+            "/$/git-sync/vocab/webhook/origin",
+            &h,
+            not_push,
+        )
+        .await;
+        assert_eq!(
+            (s, j["reason"].clone()),
+            (StatusCode::OK, json!("unsupported-event")),
+            "{j}"
+        );
         let other = json!({"ref": "refs/heads/feature-x", "after": head})
             .to_string()
             .into_bytes();
@@ -1872,6 +2026,7 @@ mod tests {
             (s, j["reason"].clone()),
             (StatusCode::OK, json!("ref-not-allowed"))
         );
+        matches_document("post", WEBHOOK, "200", &j);
 
         // a manual sync, replayed by its key, and refused with a merge-policy override
         let body = json!({"idempotencyKey": "manual-1"})
@@ -1972,6 +2127,37 @@ mod tests {
         )
         .await;
         assert_eq!(s, StatusCode::FORBIDDEN);
+        // Astra r2 3: a schedule cannot stage Git sync runs, even as its submitter
+        let recurring = json!({"definition": {
+            "definition": "git-sync",
+            "principal": GIT_IMPORT_SUBMITTER,
+            "schedule": {"kind": "interval", "everyMs": 1000}
+        }});
+        let (s, j, _) = call(
+            &srv.app,
+            "PUT",
+            "/$/jobs/vocab/recurring/sneaky",
+            &[],
+            recurring.to_string().into_bytes(),
+        )
+        .await;
+        assert_eq!(s, StatusCode::FORBIDDEN, "{j}");
+        // and the settings cannot reopen the definition to other principals
+        let (s, settings, _) =
+            call(&srv.app, "GET", "/$/jobs/vocab/settings", &[], Vec::new()).await;
+        assert_eq!(s, StatusCode::OK);
+        let mut opened = settings["settings"].clone();
+        opened["definitions"]["git-sync"]["submitters"] = json!([]);
+        opened["definitions"]["git-sync"]["workers"] = json!([]);
+        let (s, j, _) = call(
+            &srv.app,
+            "PUT",
+            "/$/jobs/vocab/settings",
+            &[],
+            opened.to_string().into_bytes(),
+        )
+        .await;
+        assert_eq!(s, StatusCode::BAD_REQUEST, "{j}");
     }
 
     /// Repositories stay under the operator's root, fetches name configured remotes,
@@ -2123,6 +2309,19 @@ password = "{hash}"
 dataset = "vocab"
 level = "write"
 branches = ["dev"]
+
+[[users]]
+name = "mainadmin"
+password = "{hash}"
+[[users.grants]]
+dataset = "vocab"
+level = "admin"
+branches = ["main"]
+
+[[users]]
+name = "other"
+password = "{hash}"
+datasets = {{ vocab = "write" }}
 "#
             ),
         )
@@ -2167,7 +2366,7 @@ branches = ["dev"]
                 "{user}: {s} {j}"
             );
         }
-        let (s, j, _) = call(
+        let (s, j, loc) = call(
             &srv.app,
             "POST",
             "/$/git-sync/vocab/remotes/origin/sync",
@@ -2176,5 +2375,33 @@ branches = ["dev"]
         )
         .await;
         assert_eq!(s, StatusCode::ACCEPTED, "{j}");
+        // Astra r2 11: the requester reads the run, and another writer does not
+        let loc = loc.unwrap();
+        assert!(
+            loc.starts_with("/$/git-sync/vocab/remotes/origin/runs/"),
+            "{loc}"
+        );
+        let (s, run, _) = call(&srv.app, "GET", &loc, &basic("full"), Vec::new()).await;
+        assert_eq!(s, StatusCode::OK, "{run}");
+        assert_eq!(run["id"], j["run"], "{run}");
+        let (s, _, _) = call(&srv.app, "GET", &loc, &basic("other"), Vec::new()).await;
+        assert_eq!(s, StatusCode::NOT_FOUND);
+        let (s, _, _) = call(&srv.app, "GET", &loc, &basic("admin"), Vec::new()).await;
+        assert_eq!(s, StatusCode::OK);
+        let wrong_ref = loc.replace("ref=refs/heads/main", "ref=refs/heads/other");
+        let (s, _, _) = call(&srv.app, "GET", &wrong_ref, &basic("full"), Vec::new()).await;
+        assert_eq!(s, StatusCode::NOT_FOUND);
+        // Astra r2 2: an admin of `main` alone cannot configure remotes
+        let body = json!({ "formatVersion": 1, "remotes": { "origin": remote("r") } }).to_string();
+        let (s, j, _) = call(
+            &srv.app,
+            "PUT",
+            "/$/git-sync/vocab/config",
+            &basic("mainadmin"),
+            body.into_bytes(),
+        )
+        .await;
+        assert_eq!(s, StatusCode::FORBIDDEN, "{j}");
+        assert_eq!(j["code"], "git-sync-needs-full-admin", "{j}");
     }
 }

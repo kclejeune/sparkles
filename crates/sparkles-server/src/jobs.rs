@@ -620,10 +620,13 @@ async fn retry(
     let c = caller(&st, &name, &p);
     let s = blocking(move || {
         let jobs = ds.dataset.jobs();
-        if let Some(view) = jobs.get(id, &c)?
-            && view.kind == sparkles::jobs::KIND_GIT_IMPORT
-        {
-            return Err(reserved_kind());
+        // the run's own kind, and the kind its definition has now, which its
+        // successor would take
+        if let Some(view) = jobs.get(id, &c)? {
+            if view.kind == sparkles::jobs::KIND_GIT_IMPORT {
+                return Err(reserved_kind());
+            }
+            refuse_reserved_definition(&ds.dataset, &view.definition)?;
         }
         Ok(ds.dataset.jobs().retry_with_delivery_authority(
             id,
@@ -756,6 +759,7 @@ async fn put_recurring(
     let ds = main_dataset(&st, &name)?;
     let c = caller(&st, &name, &p);
     let job = blocking(move || {
+        refuse_reserved_definition(&ds.dataset, &request.definition.definition)?;
         Ok(ds
             .dataset
             .jobs()

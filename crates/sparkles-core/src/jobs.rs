@@ -461,6 +461,12 @@ impl Settings {
         let mut leases: u64 = 0;
         for (name, d) in &self.definitions {
             d.validate(name)?;
+            // Git sync submits and runs these under its own principals (F25 Phase 3)
+            if d.kind == KIND_GIT_IMPORT && *d != Definition::git_import() {
+                return Err(Error::invalid(format!(
+                    "{FILE}: definition {name:?} of kind {KIND_GIT_IMPORT} must be the one Git sync registers"
+                )));
+            }
             leases += u64::from(d.concurrency);
         }
         if leases > u64::from(MAX_RUNS_PER_STATE) {

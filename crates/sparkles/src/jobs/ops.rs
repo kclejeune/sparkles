@@ -2122,6 +2122,59 @@ impl Jobs {
         Ok(out)
     }
 
+    /// Whether a run of `definitions` is ready for `caller` to claim: queued, due to
+    /// retry, or holding an expired lease, under a current revision of a definition the
+    /// caller may work. It reads run headers only, under a claim's scan bounds, and
+    /// writes nothing, so a dispatcher can ask it often.
+    pub fn has_due(&self, definitions: &[String], caller: &Caller) -> Result<bool> {
+        let settings = self.settings()?.settings;
+        let revisions: std::collections::HashMap<&str, String> = settings
+            .definitions
+            .iter()
+            .filter(|(name, def)| {
+                def.enabled
+                    && definitions.iter().any(|d| d == *name)
+                    && (def.workers.is_empty()
+                        || def.workers.iter().any(|w| w == caller.principal.as_str()))
+            })
+            .map(|(name, def)| (name.as_str(), def.revision()))
+            .collect();
+        if revisions.is_empty() {
+            return Ok(false);
+        }
+        let state = self.published()?;
+        let mut l = Ledger::new(&state);
+        let rt = self.runtime();
+        let now = now_ms();
+        for st in [State::Queued, State::RetryWait, State::Leased] {
+            let scan = l.runs_in(st)?;
+            // an overloaded ledger is the claim's to report
+            if scan.truncated {
+                return Ok(true);
+            }
+            for id in scan.ids {
+                let Some(run) = l.run_header(id)? else {
+                    continue;
+                };
+                let Some(revision) = revisions.get(run.definition.as_str()) else {
+                    continue;
+                };
+                let due = match run.state {
+                    State::Queued => *revision == run.revision,
+                    State::RetryWait => {
+                        *revision == run.revision && run.next_eligible_ms.is_none_or(|n| n <= now)
+                    }
+                    State::Leased => rt.lease_expired(run.id, run.version),
+                    _ => false,
+                };
+                if due {
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
+    }
+
     /// Release the source holds of runs that no longer exist or are terminal and were
     /// last acquired at least `grace_ms` ago, such as a hold left by a crash between the
     /// hold and the submission commit. Returns the released hold ids.

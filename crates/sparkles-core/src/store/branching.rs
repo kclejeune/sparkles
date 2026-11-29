@@ -162,11 +162,17 @@ impl TableFile {
             .branches
             .iter()
             .any(|e| e.scratch.as_ref().is_some_and(|s| s.keep));
-        // a `git/<remote>/<ref>` tracking branch, whose name older builds do not read
+        // a `git/<remote>/<ref>` tracking branch, whose name older builds do not read,
+        // whether it is live, retired or deleted
         let tracking = self
             .branches
             .iter()
-            .any(|e| branch::is_git_tracking_name(&e.name));
+            .chain(&self.retired)
+            .any(|e| branch::is_git_tracking_name(&e.name))
+            || self
+                .deleted
+                .iter()
+                .any(|t| branch::is_git_tracking_name(&t.name));
         if tracking {
             4
         } else if kept {
