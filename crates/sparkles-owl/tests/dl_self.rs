@@ -308,33 +308,57 @@ fn a_counted_diagonal_beside_a_minimum_takes_every_axiom() {
 
 #[test]
 fn a_role_refusal_inside_a_rooted_diagonal_axiom_retries_without_that_axiom() {
-    for (extra, branch) in [
-        ("", "ObjectAllValuesFrom(ObjectInverseOf(:s) :B)"),
-        ("TransitiveObjectProperty(:s)", "ObjectMaxCardinality(1 :s)"),
-    ] {
-        let diagonal = format!("SubClassOf(:A ObjectUnionOf(ObjectHasSelf(:r) {branch}))");
-        let input = axioms(&format!(
-            "{CASES}
-             ClassAssertion(:Anchor :o)
-             FunctionalObjectProperty(:r)
-             {extra}
-             {diagonal}"
-        ));
-        let mut classifier = Classifier::of(&input);
-        let out = classifier
-            .classify(&Limits {
-                rooted: true,
-                counting: true,
-                ..Limits::default()
-            })
-            .unwrap();
-        assert!(sub(&out, "Query", "Answer"), "{branch}");
-        assert_eq!(out.stats.outside_el.taken, 2, "{branch}");
-        assert!(!out.complete, "{branch}");
-        let excluded = classifier.excluded();
-        assert_eq!(excluded.len(), 1, "{branch}");
-        assert_eq!(excluded[0].axiom, axioms(&diagonal)[0].kind, "{branch}");
-    }
+    // With item 1283's Nom rule and item 1450's self-counting, an inverse property
+    // beside a functional property and a self restriction in a rooted run is taken whole.
+    let inverse_diagonal = "SubClassOf(:A ObjectUnionOf(ObjectHasSelf(:r) ObjectAllValuesFrom(ObjectInverseOf(:s) :B)))";
+    let input = axioms(&format!(
+        "{CASES}
+         ClassAssertion(:Anchor :o)
+         FunctionalObjectProperty(:r)
+         {inverse_diagonal}"
+    ));
+    let mut classifier = Classifier::of(&input);
+    let out = classifier
+        .classify(&Limits {
+            rooted: true,
+            counting: true,
+            ..Limits::default()
+        })
+        .unwrap();
+    assert!(sub(&out, "Query", "Answer"));
+    assert_eq!(out.stats.outside_el.taken, 3);
+    assert!(out.complete);
+    assert!(
+        classifier.excluded().is_empty(),
+        "{:?}",
+        classifier.excluded()
+    );
+
+    // A cardinality on a non-simple transitive property still refuses that axiom and
+    // retries without it.
+    let branch = "ObjectMaxCardinality(1 :s)";
+    let diagonal = format!("SubClassOf(:A ObjectUnionOf(ObjectHasSelf(:r) {branch}))");
+    let input = axioms(&format!(
+        "{CASES}
+         ClassAssertion(:Anchor :o)
+         FunctionalObjectProperty(:r)
+         TransitiveObjectProperty(:s)
+         {diagonal}"
+    ));
+    let mut classifier = Classifier::of(&input);
+    let out = classifier
+        .classify(&Limits {
+            rooted: true,
+            counting: true,
+            ..Limits::default()
+        })
+        .unwrap();
+    assert!(sub(&out, "Query", "Answer"), "{branch}");
+    assert_eq!(out.stats.outside_el.taken, 2, "{branch}");
+    assert!(!out.complete, "{branch}");
+    let excluded = classifier.excluded();
+    assert_eq!(excluded.len(), 1, "{branch}");
+    assert_eq!(excluded[0].axiom, axioms(&diagonal)[0].kind, "{branch}");
 }
 
 #[test]
