@@ -1010,25 +1010,423 @@ const CONGESTED_BYTES: usize = 256 << 20;
 const EAGER_ROOTS: usize = if cfg!(test) { 64 } else { 4096 };
 /// How long the first worker of a smaller saturation runs before the others start, so
 /// that a run that ends sooner pays for no thread (roadmap item 709), until a start in
-/// the process has measured what starting them costs ([`STARTED_NS`]).
+/// the process has measured what starting them costs ([`Starts`]).
 const LAZY_START: Duration = Duration::from_micros(if cfg!(test) { 0 } else { 500 });
 /// The least time the first worker runs alone once a start has been measured.
 const LAZY_MIN: Duration = Duration::from_micros(if cfg!(test) { 0 } else { 20 });
-/// How long the first worker of the process's last saturation that started helper
-/// threads took to start them, in nanoseconds, and 0 before any start. A process's first
-/// threads cost much more to start than later ones, whose stacks it keeps, so a later
-/// saturation waits only as long as the last start took, between [`LAZY_MIN`] and
-/// [`LAZY_START`] (roadmap item 720).
-static STARTED_NS: AtomicU64 = AtomicU64::new(0);
+/// The least time the first worker runs alone before it wakes kept threads, for each
+/// helper it would wake. A wake takes the first worker 9 to 21 us, but a saturation that
+/// ends soon after it takes about 5 us longer for each woken helper, 32 to 40 us with
+/// seven and 12 to 15 us with three on a Boat worker, so the first worker waits about that
+/// long before a wake (roadmap item 819).
+const LAZY_WAKE_EACH: Duration = Duration::from_micros(if cfg!(test) { 0 } else { 6 });
 
-/// How long the first worker of a saturation on several threads runs before the others
-/// start: as long as starting them last took, as `started` holds it, so that a run that
-/// ends sooner pays for no thread, and one that runs longer waits no longer than starting
-/// them costs it.
-fn lazy_start(started: &AtomicU64) -> Duration {
-    match started.load(Ordering::Relaxed) {
-        0 => LAZY_START,
-        ns => Duration::from_nanos(ns).max(LAZY_MIN).min(LAZY_START),
+/// The bounds of the first worker's waits, which [`lazy_waits`] takes as a parameter so
+/// that the tests can give it those of a release build.
+#[derive(Clone, Copy)]
+struct LazyBounds {
+    /// the wait before the process has measured a start
+    first: Duration,
+    /// the least wait once it has
+    min: Duration,
+    /// the least wait before a wake, for each helper it wakes
+    wake_each: Duration,
+}
+
+const LAZY_BOUNDS: LazyBounds = LazyBounds {
+    first: LAZY_START,
+    min: LAZY_MIN,
+    wake_each: LAZY_WAKE_EACH,
+};
+
+/// What the first worker of the process's last saturations took to start their helpers,
+/// in nanoseconds, and 0 before any such start. A start that woke kept threads costs 9 to
+/// 21 us and one that started new threads 60 to 165 us on a warm process, so a start of
+/// each kind keeps its own record, and a start that did some of each records neither
+/// (roadmap items 720 and 819).
+pub(super) struct Starts {
+    /// the last start that woke kept threads for all of its helpers
+    wake: AtomicU64,
+    /// the last start that started a new thread for each of its helpers
+    spawn: AtomicU64,
+}
+
+impl Starts {
+    pub(super) const fn new() -> Self {
+        Starts {
+            wake: AtomicU64::new(0),
+            spawn: AtomicU64::new(0),
+        }
+    }
+
+    /// Records a start that took `took` and found its threads as `found` says.
+    fn record(&self, found: (bool, bool), took: Duration) {
+        let ns = took.as_nanos().clamp(1, u128::from(u64::MAX)) as u64;
+        match found {
+            (true, false) => self.wake.store(ns, Ordering::Relaxed),
+            (false, true) => self.spawn.store(ns, Ordering::Relaxed),
+            _ => {}
+        }
+    }
+
+    /// Whether a start has been recorded.
+    #[cfg(test)]
+    pub(super) fn recorded(&self) -> bool {
+        self.wake_ns() > 0 || self.spawn_ns() > 0
+    }
+
+    /// The record of the last wake.
+    #[cfg(test)]
+    pub(super) fn wake_ns(&self) -> u64 {
+        self.wake.load(Ordering::Relaxed)
+    }
+
+    /// The record of the last spawn.
+    #[cfg(test)]
+    pub(super) fn spawn_ns(&self) -> u64 {
+        self.spawn.load(Ordering::Relaxed)
+    }
+
+    /// The waits of [`lazy_waits`] for the records and `helpers` helpers.
+    fn waits(&self, helpers: usize) -> (Duration, Duration) {
+        lazy_waits(
+            self.wake.load(Ordering::Relaxed),
+            self.spawn.load(Ordering::Relaxed),
+            helpers,
+            LAZY_BOUNDS,
+        )
+    }
+}
+
+/// Where the saturations of the process record their starts of the helpers.
+static STARTS: Starts = Starts::new();
+
+/// What the first worker of a saturation on several threads holds until it starts the
+/// helpers.
+#[derive(Clone, Copy)]
+struct Others<'a> {
+    /// starts the helpers and tells whether it did, where `false` starts them only when
+    /// enough kept threads wait for them all
+    start: &'a dyn Fn(bool) -> bool,
+    /// how many helpers it starts
+    helpers: usize,
+}
+
+/// How long the first worker of a saturation on several threads runs before it wakes
+/// kept threads for its `helpers` helpers, and before it starts new threads for them,
+/// from the last wake and the last spawn the process recorded. Each wait is as long as
+/// that kind of start costs, so that a run that ends sooner pays for no start, and one
+/// that runs longer waits no longer than the start costs it. A spawn costs what the last
+/// one took. A wake costs what the last one took and at least `wake_each` for each helper,
+/// which is what a wake adds to a saturation that ends soon after it, and it never waits
+/// longer than a spawn. With no wake recorded a wake waits as long as a spawn.
+fn lazy_waits(wake_ns: u64, spawn_ns: u64, helpers: usize, b: LazyBounds) -> (Duration, Duration) {
+    let spawn = match spawn_ns {
+        0 => b.first,
+        ns => Duration::from_nanos(ns).max(b.min).min(b.first),
+    };
+    let floor = b
+        .wake_each
+        .saturating_mul(u32::try_from(helpers).unwrap_or(u32::MAX));
+    let wake = match wake_ns {
+        0 => spawn,
+        ns => Duration::from_nanos(ns).max(floor).max(b.min).min(spawn),
+    };
+    (wake, spawn)
+}
+
+/// The most activations between two looks of the first worker at the clock before the
+/// helpers start.
+const LAZY_STRIDE: u32 = 16;
+
+/// The first worker's wait for [`lazy_waits`]. A Horn or disjunctive activation can take
+/// tens of microseconds, so a look at the clock every [`LAZY_STRIDE`] activations could
+/// start the helpers hundreds of microseconds late (roadmap item 720), while a look after
+/// every activation costs a small saturation of fast ones a clock read each (roadmap item
+/// 819). The worker therefore looks again after about a quarter of the remaining wait at
+/// the rate of the activations since its last look, and after at most [`LAZY_STRIDE`]
+/// activations.
+///
+/// The rate since the last look, not the rate since the start, sets the next stride, so a
+/// run of slow activations after many fast ones shortens the stride at the next look. The
+/// stride in force when the activations slow down, and the one after it, still come from
+/// a faster rate, so a wait whose activations slow down within its last two strides can
+/// end up to [`LAZY_STRIDE`] of the slower activations late.
+///
+/// The clock first waits as long as a wake of kept threads, and the first worker then
+/// starts the helpers if enough kept threads wait for them. Otherwise it extends the wait
+/// to that of a spawn of new threads, after which the helpers start whatever the pool
+/// holds.
+struct LazyClock {
+    began: Instant,
+    /// the wait in force
+    wait: Duration,
+    /// the wait before a spawn, which [`LazyClock::extend`] puts in force
+    spawn: Duration,
+    /// the activations since `began`
+    done: u32,
+    /// the activation after which the worker looks at the clock
+    next: u32,
+    /// the activations and the time since `began` at the last look
+    looked: (u32, Duration),
+    /// the time since `began` at the last look, also at the look that came due
+    seen: Duration,
+}
+
+impl LazyClock {
+    /// A clock whose waits before a wake and before a spawn are `waits`.
+    fn new((wake, spawn): (Duration, Duration)) -> Self {
+        LazyClock {
+            began: Instant::now(),
+            wait: wake,
+            spawn: spawn.max(wake),
+            done: 0,
+            next: 1,
+            looked: (0, Duration::ZERO),
+            seen: Duration::ZERO,
+        }
+    }
+
+    /// Counts an activation and tells whether the wait is over.
+    fn due(&mut self) -> bool {
+        let began = self.began;
+        self.tick(|| began.elapsed())
+    }
+
+    /// [`LazyClock::due`] with `spent` for the time since `began`, which the tests drive.
+    #[inline]
+    fn tick(&mut self, spent: impl FnOnce() -> Duration) -> bool {
+        self.done = self.done.saturating_add(1);
+        if self.done < self.next {
+            return false;
+        }
+        let spent = spent();
+        self.seen = spent;
+        if spent >= self.wait {
+            return true;
+        }
+        let (at, then) = self.looked;
+        self.looked = (self.done, spent);
+        let each = spent.saturating_sub(then).as_nanos() / u128::from((self.done - at).max(1));
+        let left = (self.wait - spent).as_nanos();
+        let stride = left
+            .checked_div(each.saturating_mul(4))
+            .map_or(LAZY_STRIDE, |n| n.clamp(1, u128::from(LAZY_STRIDE)) as u32);
+        self.next = self.done.saturating_add(stride);
+        false
+    }
+
+    /// Whether the last look came after the wait before a spawn, so that a look past both
+    /// waits starts the helpers at once rather than one activation later.
+    fn at_spawn(&self) -> bool {
+        self.seen >= self.spawn
+    }
+
+    /// Puts the wait before a spawn in force, and looks at the clock again after the
+    /// next activation.
+    fn extend(&mut self) {
+        self.wait = self.spawn;
+        self.next = self.done.saturating_add(1);
+    }
+}
+
+#[cfg(test)]
+mod lazy_clock_tests {
+    use super::*;
+
+    /// Runs a clock of `wait` on activations that take `pace(i)` each, the first being
+    /// `i = 0`, on a simulated clock, and returns the time when it came due, the
+    /// activations it took and the looks at the clock.
+    fn run(wait: Duration, pace: impl Fn(u32) -> Duration) -> (Duration, u32, u32) {
+        let mut c = LazyClock::new((wait, wait));
+        let mut now = Duration::ZERO;
+        let mut looks = 0;
+        for i in 0.. {
+            now += pace(i);
+            let due = c.tick(|| {
+                looks += 1;
+                now
+            });
+            assert!(c.next - c.done <= LAZY_STRIDE);
+            if due {
+                return (now, i + 1, looks);
+            }
+            assert!(i < 10_000_000, "the clock never came due");
+        }
+        unreachable!()
+    }
+
+    #[test]
+    fn no_wait_is_due_after_the_first_activation() {
+        let mut c = LazyClock::new((Duration::ZERO, Duration::ZERO));
+        assert!(c.due());
+        assert!(c.at_spawn());
+        assert_eq!(
+            run(Duration::ZERO, |_| Duration::from_micros(1)),
+            (Duration::from_micros(1), 1, 1)
+        );
+    }
+
+    /// Fast activations at a steady pace make the worker look at the clock about every
+    /// [`LAZY_STRIDE`] activations, and it comes due at the activation that ends the wait.
+    #[test]
+    fn fast_activations_look_every_stride_and_end_with_the_wait() {
+        let wait = Duration::from_millis(20);
+        let each = Duration::from_micros(1);
+        let (at, acts, looks) = run(wait, |_| each);
+        assert!(at >= wait && at - wait < each, "due at {at:?}");
+        assert_eq!(acts, 20_000);
+        assert!(looks < acts / 8, "{looks} looks in {acts} activations");
+    }
+
+    /// Slow activations, such as those of the Horn and disjunctive rules, make the worker
+    /// look after each one once little of the wait is left.
+    #[test]
+    fn slow_activations_look_after_each_one() {
+        let wait = Duration::from_millis(5);
+        let each = Duration::from_micros(800);
+        let (at, acts, looks) = run(wait, |_| each);
+        assert!(at >= wait && at - wait < each, "due at {at:?}");
+        assert_eq!((acts, looks), (7, 7));
+    }
+
+    /// Slow activations after many fast ones shorten the stride from the next look, so
+    /// the worker comes due within one slow activation of the wait. A stride from the
+    /// rate since the start would stay at [`LAZY_STRIDE`] past the wait, since the fast
+    /// activations keep that rate low.
+    #[test]
+    fn slow_activations_after_fast_ones_end_with_the_wait() {
+        let wait = Duration::from_millis(10);
+        let slow = Duration::from_micros(200);
+        let (at, _, _) = run(wait, |i| {
+            if i < 2000 {
+                Duration::from_micros(1)
+            } else {
+                slow
+            }
+        });
+        assert!(
+            at >= wait && at - wait < slow,
+            "due {:?} after the wait",
+            at - wait
+        );
+    }
+
+    /// A slowdown within the last strides of the wait can make the worker come due at
+    /// most [`LAZY_STRIDE`] slow activations late, the bound that the doc comment of
+    /// [`LazyClock`] states.
+    #[test]
+    fn a_late_slowdown_ends_at_most_a_stride_late() {
+        let wait = Duration::from_millis(1);
+        let slow = Duration::from_micros(200);
+        for from in (900..1000).step_by(7) {
+            let (at, _, _) = run(wait, |i| {
+                if i < from {
+                    Duration::from_micros(1)
+                } else {
+                    slow
+                }
+            });
+            assert!(at >= wait, "from {from}");
+            assert!(
+                at - wait <= slow * LAZY_STRIDE,
+                "from {from}: due {:?} after the wait",
+                at - wait
+            );
+        }
+    }
+
+    const US: Duration = Duration::from_micros(1);
+
+    /// The bounds of a release build, which the tests' own bounds of 0 would hide.
+    const RELEASE: LazyBounds = LazyBounds {
+        first: Duration::from_micros(500),
+        min: Duration::from_micros(20),
+        wake_each: Duration::from_micros(6),
+    };
+
+    #[test]
+    fn lazy_waits_follow_the_records_of_each_kind_of_start() {
+        // seven helpers, as on eight threads
+        let w =
+            |wake_us: u64, spawn_us: u64| lazy_waits(wake_us * 1000, spawn_us * 1000, 7, RELEASE);
+        // nothing recorded: the first wait for both
+        assert_eq!(w(0, 0), (500 * US, 500 * US));
+        // a spawn recorded, and no wake: a wake waits as long as a spawn
+        assert_eq!(w(0, 90), (90 * US, 90 * US));
+        assert_eq!(w(0, 5), (20 * US, 20 * US));
+        assert_eq!(w(0, 900), (500 * US, 500 * US));
+        // a fast wake recorded: the wake waits 6 us for each helper, and a spawn as long
+        // as the last spawn took, so that a pool that has ended its threads does not start
+        // new ones after a wait as short as a wake's
+        assert_eq!(w(17, 90), (42 * US, 90 * US));
+        assert_eq!(w(60, 90), (60 * US, 90 * US));
+        // a wake never waits longer than a spawn
+        assert_eq!(w(120, 90), (90 * US, 90 * US));
+        assert_eq!(w(17, 30), (30 * US, 30 * US));
+        // a wake recorded before any spawn, as a test's own record can hold
+        assert_eq!(w(17, 0), (42 * US, 500 * US));
+        // three helpers, as on four threads: 18 us for the helpers, below the least wait
+        let w3 =
+            |wake_us: u64, spawn_us: u64| lazy_waits(wake_us * 1000, spawn_us * 1000, 3, RELEASE);
+        assert_eq!(w3(8, 45), (20 * US, 45 * US));
+        assert_eq!(w3(30, 45), (30 * US, 45 * US));
+        // fifteen helpers, as on sixteen threads
+        assert_eq!(
+            lazy_waits(17_000, 200_000, 15, RELEASE),
+            (90 * US, 200 * US)
+        );
+    }
+
+    /// A clock that comes due at the wait before a wake extends to the wait before a
+    /// spawn, as the first worker does when too few kept threads wait.
+    #[test]
+    fn a_clock_extends_from_the_wake_wait_to_the_spawn_wait() {
+        let mut c = LazyClock::new(lazy_waits(17_000, 90_000, 7, RELEASE));
+        assert!(!c.at_spawn());
+        let mut now = Duration::ZERO;
+        let mut due = Vec::new();
+        for _ in 0..200 {
+            now += US;
+            if c.tick(|| now) {
+                due.push((now, c.at_spawn()));
+                if c.at_spawn() {
+                    break;
+                }
+                c.extend();
+            }
+        }
+        assert_eq!(due, vec![(42 * US, false), (90 * US, true)]);
+        // a clock whose waits are equal comes due at the spawn wait
+        let mut c = LazyClock::new(lazy_waits(0, 90_000, 7, RELEASE));
+        assert!(c.tick(|| 90 * US));
+        assert!(c.at_spawn());
+        // one look past both waits, as after a slow first activation, is at the spawn
+        // wait, so that the first worker starts new threads without waiting on
+        let mut c = LazyClock::new(lazy_waits(17_000, 90_000, 7, RELEASE));
+        assert!(c.tick(|| 120 * US));
+        assert!(c.at_spawn());
+        // and one look between them is not
+        let mut c = LazyClock::new(lazy_waits(17_000, 90_000, 7, RELEASE));
+        assert!(c.tick(|| 60 * US));
+        assert!(!c.at_spawn());
+    }
+
+    /// Only a start whose helpers all woke kept threads, or all started new ones, sets a
+    /// record, so that a mixed start's time misleads neither wait.
+    #[test]
+    fn lazy_records_keep_pure_starts_only() {
+        let s = Starts::new();
+        s.record((true, true), 30 * US);
+        assert_eq!((s.wake_ns(), s.spawn_ns()), (0, 0));
+        s.record((true, false), 17 * US);
+        assert_eq!((s.wake_ns(), s.spawn_ns()), (17_000, 0));
+        s.record((false, true), 90 * US);
+        assert_eq!((s.wake_ns(), s.spawn_ns()), (17_000, 90_000));
+        s.record((true, true), 40 * US);
+        s.record((false, false), 40 * US);
+        assert_eq!((s.wake_ns(), s.spawn_ns()), (17_000, 90_000));
+        assert!(s.recorded());
     }
 }
 
@@ -1038,8 +1436,8 @@ thread_local! {
     /// that the tests reach the delivery of congested runs.
     pub(super) static ALWAYS_CONGESTED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// Where the saturations this thread starts record their starts of the helpers in
-    /// place of [`STARTED_NS`], so that a test sees its own.
-    pub(super) static STARTED_IN: std::cell::Cell<Option<&'static AtomicU64>> = const { std::cell::Cell::new(None) };
+    /// place of [`STARTS`], so that a test sees its own.
+    pub(super) static STARTED_IN: std::cell::Cell<Option<&'static Starts>> = const { std::cell::Cell::new(None) };
     /// What this thread is in a saturation that runs now: 0 outside one, [`FIRST_WORKER`]
     /// and [`HELPER`] in a run without steps, [`STEP_CALLER`] and [`STEP_HELPER`] in a run
     /// in steps, so that a test's callback knows where it is called.
@@ -1122,8 +1520,8 @@ struct Run<'a> {
     dynamic: Option<&'a Dynamic>,
     bounds: &'a Bounds<'a>,
     track: Option<ElTrack<'a>>,
-    /// where the run records its start of the helpers, [`STARTED_NS`] outside tests
-    started: &'static AtomicU64,
+    /// where the run records its starts of the helpers, [`STARTS`] outside tests
+    started: &'static Starts,
     #[cfg(test)]
     always_congested: bool,
     #[cfg(test)]
@@ -1958,9 +2356,9 @@ pub fn saturate_counted_tracked(
         bounds,
         track,
         #[cfg(not(test))]
-        started: &STARTED_NS,
+        started: &STARTS,
         #[cfg(test)]
-        started: STARTED_IN.get().unwrap_or(&STARTED_NS),
+        started: STARTED_IN.get().unwrap_or(&STARTS),
         #[cfg(test)]
         always_congested: ALWAYS_CONGESTED.get(),
         #[cfg(test)]
@@ -3839,9 +4237,12 @@ impl<'a> Run<'a> {
     /// (roadmap items 711 and 715).
     ///
     /// The calling thread is the first worker. A run of many roots starts the others at
-    /// once, and a smaller one when the first has run for [`lazy_start`], so that a
+    /// once, and a smaller one when the first has run for [`lazy_waits`], so that a
     /// small ontology, whose saturation takes less time than starting threads, runs on
-    /// one (roadmap items 709 and 720).
+    /// one (roadmap items 709 and 720). The helpers run on threads that the process keeps
+    /// between saturations, so that a later saturation wakes them rather than starting
+    /// new ones. The first worker waits as long as a wake took before it wakes kept
+    /// threads, and as long as a spawn took before it starts new ones (roadmap item 819).
     fn workers<R: Rules>(&self, threads: usize) {
         #[cfg(test)]
         WORKER.with(|w| w.set(FIRST_WORKER));
@@ -3855,30 +4256,60 @@ impl<'a> Run<'a> {
         let late = super::dl_rules::late_unit_mode_test();
         #[cfg(test)]
         let edged = super::dl_rules::late_edged_mode_test();
-        std::thread::scope(|s| {
-            let start = || {
-                // counted while the first worker is busy, so that the count cannot reach 0
-                // before they start
-                self.pending.fetch_add(threads - 1, Ordering::SeqCst);
-                let called = Instant::now();
-                for _ in 1..threads {
-                    s.spawn(move || {
-                        #[cfg(test)]
-                        {
-                            self.helper_ran.store(true, Ordering::Relaxed);
-                            WORKER.with(|w| w.set(HELPER));
-                            super::dl_rules::set_late_unit_mode_test(late);
-                            super::dl_rules::set_late_edged_mode_test(edged);
-                        }
-                        self.worker::<R>(None)
-                    });
+        super::helpers::scope(|s| {
+            // a helper's closure
+            let helper = move || {
+                move || {
+                    #[cfg(test)]
+                    {
+                        self.helper_ran.store(true, Ordering::Relaxed);
+                        WORKER.with(|w| w.set(HELPER));
+                        super::dl_rules::set_late_unit_mode_test(late);
+                        super::dl_rules::set_late_edged_mode_test(edged);
+                    }
+                    self.worker::<R>(None);
+                    // a kept thread runs the helpers of later saturations
+                    #[cfg(test)]
+                    {
+                        WORKER.with(|w| w.set(0));
+                        super::dl_rules::set_late_unit_mode_test(None);
+                        super::dl_rules::set_late_edged_mode_test(None);
+                    }
                 }
+            };
+            // counted while the first worker is busy, so that the count cannot reach 0
+            // before they start
+            let claim = || {
+                self.pending.fetch_add(threads - 1, Ordering::SeqCst);
+            };
+            // starts the helpers and tells whether it did: `false` starts them only on
+            // kept threads that wait, all of them at once or none
+            let start = |anyway: bool| {
+                let called = Instant::now();
+                let found = if anyway {
+                    claim();
+                    let mut found = (false, false);
+                    for _ in 1..threads {
+                        match s.spawn(helper()) {
+                            super::helpers::Start::Woke => found.0 = true,
+                            super::helpers::Start::Spawned => found.1 = true,
+                        }
+                    }
+                    found
+                } else if s.spawn_woken(threads - 1, claim, helper) {
+                    (true, false)
+                } else {
+                    return false;
+                };
                 // the saturations that start after this one wait as long, also while
                 // this one runs
-                let ns = called.elapsed().as_nanos().clamp(1, u64::MAX as u128);
-                self.started.store(ns as u64, Ordering::Relaxed);
+                self.started.record(found, called.elapsed());
+                true
             };
-            self.worker::<R>(Some(&start));
+            self.worker::<R>(Some(Others {
+                start: &start,
+                helpers: threads - 1,
+            }));
         });
         #[cfg(test)]
         WORKER.with(|w| w.set(0));
@@ -3889,7 +4320,7 @@ impl<'a> Run<'a> {
     /// before it takes more roots. A context that many others send to, such as a class
     /// that fills many existential restrictions, then takes the conclusions of a round
     /// in one activation rather than one at a time.
-    fn worker<R: Rules>(&self, mut others: Option<&dyn Fn()>) {
+    fn worker<R: Rules>(&self, mut others: Option<Others<'_>>) {
         // dropped last, after what the worker holds
         let _halt = HaltOnPanic::new(self);
         #[cfg(test)]
@@ -3899,9 +4330,9 @@ impl<'a> Run<'a> {
                 .bounds
                 .dl
                 .is_some_and(|d| d.split_mode() != super::dl_rules::SplitMode::Disabled)
-            && let Some(start) = others.take()
+            && let Some(o) = others.take()
         {
-            start();
+            (o.start)(true);
             if !self.roots.is_empty() {
                 let wait_until = Instant::now() + Duration::from_secs(2);
                 while !self.helper_worked.load(Ordering::Acquire)
@@ -3919,11 +4350,11 @@ impl<'a> Run<'a> {
             }
         }
         if self.roots.len() >= EAGER_ROOTS
-            && let Some(start) = others.take()
+            && let Some(o) = others.take()
         {
-            start();
+            (o.start)(true);
         }
-        let began = others.map(|_| (Instant::now(), lazy_start(self.started)));
+        let mut clock = others.map(|o| LazyClock::new(self.started.waits(o.helpers)));
         let mut mine: VecDeque<Ex> = VecDeque::new();
         let mut chunk: Vec<Ex> = Vec::new();
         let mut round = 0usize;
@@ -4039,13 +4470,17 @@ impl<'a> Run<'a> {
             {
                 self.probe_pending(next, probe.messages, &mut mine);
             }
-            // a Horn or disjunctive activation can take tens of microseconds, so the
-            // first worker looks at the clock after each
-            if let Some(start) = others
-                && began.is_some_and(|(b, wait)| b.elapsed() >= wait)
+            if let Some(o) = others
+                && let Some(c) = clock.as_mut()
+                && c.due()
             {
-                others = None;
-                start();
+                // past the wait before a wake, the helpers start if enough kept threads
+                // wait for them, and past the wait before a spawn they start anyway
+                if (o.start)(c.at_spawn()) {
+                    others = None;
+                } else {
+                    c.extend();
+                }
             }
             if !outbox.is_empty() && self.idle.load(Ordering::Relaxed) > 0 {
                 self.deliver(outbox, &mut mine);
@@ -5823,7 +6258,7 @@ pub(super) fn test_concurrent_commit_dl_no_double_count() -> (bool, usize, usize
         dynamic: None,
         bounds: &bounds,
         track: None,
-        started: &STARTED_NS,
+        started: &STARTS,
         always_congested: false,
         helper_ran: AtomicBool::new(false),
         helper_worked: AtomicBool::new(false),
@@ -6617,7 +7052,7 @@ mod horn_accounting_tests {
             dynamic: None,
             bounds,
             track: None,
-            started: &STARTED_NS,
+            started: &STARTS,
             always_congested: false,
             helper_ran: AtomicBool::new(false),
             helper_worked: AtomicBool::new(false),

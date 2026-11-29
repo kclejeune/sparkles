@@ -3897,6 +3897,80 @@ Two more variants that measured no better are in
 deduplication of congested deliveries that slowed the one-thread run of `ore_ont_8737`
 to 119 s.
 
+Item 819 found that the warm runs that item 720 left slower lose time in two places. A
+saturation that starts its helpers spends the first worker's time on creating seven
+threads, 79 to 114 us on a Boat worker with eight virtual processors, against
+saturations of 0.5 to 2.2 ms on the files that start them. A saturation that never
+starts them, as on the smallest files, reads the clock after each of its activations.
+The helpers of a saturation that does not run in steps now run on threads that the
+process keeps between saturations, so a warm saturation wakes waiting threads, which
+takes the first worker 16 to 21 us on eight threads and 9 to 13 us on four. A run of Tier
+D in steps (item 727) still starts threads of its own for each saturation. A kept thread
+waits on a condition variable and ends two seconds after the end of its last job, a
+deadline that a wake finding no job does not move. Each helper gets a thread of its own,
+so the helpers of concurrent saturations never wait for one another, and a saturation
+returns only once all of its helpers have ended, with the panic rules of
+`std::thread::scope`. A saturation whose wait for its helpers fails aborts the process
+rather than unwind while a helper still borrows its state, and so does a helper's panic
+payload whose drop panics. A child forked from a process with a single thread starts a
+pool of its own. A process that has classified on several threads keeps threads for up
+to two seconds, and a child forked from a process with threads may call only
+async-signal-safe functions until it calls `exec`, as POSIX requires, so such a child does
+not classify. The kept threads hold their stacks and their allocator heaps for those two
+seconds, which is the memory this costs.
+
+A wake costs much less than a spawn, so the process keeps a record of what its last
+start that woke kept threads took the first worker and one of what its last start that
+created threads took, and a start that did some of each records neither. Before it
+creates threads the first worker waits as long as the last spawn took, between 20 and
+500 us as item 720 set. Before it wakes kept threads it waits as long as the last wake
+took and at least 6 us for each helper, but never longer than the wait before a spawn,
+because a wake makes a saturation that ends soon after it about 5 us longer for each
+woken helper on the Boat worker, 32 to 40 us with seven and 12 to 15 us with three in the
+runs that set this wait, and up to 58 us with seven in a later run. When that wait is
+over, the first worker claims as many waiting threads as the saturation has helpers
+under the pool's lock, all of them or none, so that a concurrent saturation cannot take
+them between the count and the wake. If too few wait, it starts no thread and waits on
+until the spawn's wait is over, and a look at the clock that is past both waits starts
+the helpers at once. A process whose records hold 17 us for a wake and 90 us for a
+spawn, as on the Boat worker, therefore neither creates threads after 20 us once its pool
+has ended them nor wakes seven helpers for a saturation of 25 to 40 us. A spawn record
+of 30 us would cap the wait before a wake at 30 us, and such a saturation could then
+wake its helpers. The record of a spawn changes only on a start that
+created all of its threads, so after the pool has ended its threads the first saturation
+waits as long as the last such start took, which can be the process's first start at
+200 us or more, and a saturation shorter than that does not start the pool again. The
+first worker looks at the clock after about a quarter of the remaining wait at the rate
+of its activations since its last look, and after at most 16 activations, so a
+saturation of fast activations reads the clock about once every 16 while a Horn or
+disjunctive activation of tens of microseconds still gets a look after it. Activations
+that slow down within the last two strides of the wait can still end it up to 16 of the
+slower activations late. A fixed wait of 40 us before a wake, whatever the number of
+helpers, is recorded with the experiments not adopted.
+
+On the Boat worker, 15 rounds of 100 warm classifications of each of the 12 small files,
+one file per process, with builds of the base, of commit 2d049f4e and of the tip that
+all carry the same timing instrumentation, put the tip's largest saturation at 0.81 to
+1.13 of the base build's median on four and eight threads and its warm classification at
+0.90 to 1.04. The rounds of almost every file fall on both sides of 1, which the rule
+for such comparisons counts as noise. In these runs a file that starts its helpers
+records a spawn in its first classification and wakes in the later ones, but the
+smallest files never start their helpers and so never meet a recorded wake on their own,
+and no process reaches an expired pool. So 27 rounds set both records before each
+saturation, to 17 and 90 us on eight threads and to 8 and 45 us on four, as a process
+whose earlier classifications of other files recorded them would hold them. There the saturations of
+`ore_ont_2775` and `ore_ont_7663`, of 21 to 31 us, wake no helper and take 0.32 and 0.36
+of the time of the build of commit 2d049f4e on eight threads, which wakes seven helpers
+after 20 us, and their first classification in a process saturates in a median of 0.06
+and 0.14 of that build's time, since that build creates threads after 20 us. On four
+threads, where both builds wait 20 us, these files take 0.91 to 0.98 of that build's time,
+and the larger files 1.00 to 1.09. On eight threads the larger files start their helpers
+at 42 to 44 us against 21 to 22 us and saturate in 0.92 to 1.17 of that build's time,
+with `ore_ont_5940` at 1.17 and its rounds on both sides of 1. The taxonomies of the 12
+files and `ore_ont_7914` are the same as the base build's on one, four and eight
+threads. The Boat worker runs these files about twice as slowly as `atlas` and spreads
+by 10 to 30% between rounds, so the item stays open for its measurement on `atlas`.
+
 Item 818 measured where the time of `ore_ont_8737` on several threads goes before it
 changed anything. The ontology is 2.5 million axioms `C ⊑ ∃r.D` over one transitive
 symmetric role with no class hierarchy, so its saturation composes a transitive closure

@@ -65,6 +65,24 @@ conjunction context read its largest member's conclusions would save at most 1.2
 conclusions on the Uberon files, or 5.2% if the member sent only the classes that a rule
 reads, before the cost of the messages between contexts, and that candidate was not built.
 
+### Kept helper threads for the OWL saturation
+
+A saturation on several threads that does not run in Tier D's steps runs its helpers on
+threads that the process keeps between saturations, so a later saturation wakes them
+instead of starting new ones. A kept thread ends two seconds after the end of its last
+job. On a Boat worker, waking seven helpers takes the first worker 16 to 21 us against 79
+to 114 us for starting them. The process keeps separate records of what a wake and a
+spawn last took. The first worker waits as long as the last spawn took before it creates
+threads. Before it wakes kept threads it waits as long as the last wake took and at least
+6 us for each helper, but never longer than the wait before a spawn, and it claims all the
+waiting threads it needs at once or none. With records of 17 us for a wake and 90 us for a
+spawn, a pool that has ended its threads is not restarted after a wake's short wait, and a
+saturation of 25 to 40 us on eight threads wakes none of its seven helpers. Until it
+starts the helpers, the first worker looks at the clock after about a quarter of the
+remaining wait at the rate of its activations since its last look, and after at most 16
+activations, instead of after every activation. Item 819 stays open for the measurement
+on `atlas`.
+
 ### Universal restriction lookup on ordinary edges
 
 The disjunctive OWL classifier skips processed clause holders that cannot
