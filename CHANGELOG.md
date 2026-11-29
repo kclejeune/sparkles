@@ -22,6 +22,17 @@ witnesses compare datatype values and can derive equality between named
 individuals. ore_ont_9904 classifies completely and matches HermiT's taxonomy
 and consistency verdict.
 
+### Rooted universal existentials with small superclasses
+
+Rooted classification treats the filler of a universal existential as empty when
+its superclass is bottom or a nominal smaller than an asserted set of pairwise
+different individuals. The generated C4 reduction finishes within the default
+rooted bound with HermiT's taxonomy. The opt-in switch
+`SPARKLES_ROOTED_WEIGHT_CLAUSE_HEADS=1` orders rooted clauses by length with
+extra weight for the head and omits normalized tautological product unions.
+With the switch enabled, part022 p01 finishes within the same bound with
+HermiT's taxonomy in every selection and marker mode tested.
+
 ### Deferred marker notices in rooted classification
 
 The marker repair defers notices of processed root units until a ground return body

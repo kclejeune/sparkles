@@ -10883,6 +10883,8 @@ impl Saturation {
         });
         let mut dl_run = dl_run.map(|mut d| {
             d.mrepair = dl_root::marker_repair(limits.rooted_marker_repair);
+            d.weight_clause_heads = ix.dl.as_deref().is_some_and(|index| index.root.is_some())
+                && dl_rules::weight_rooted_clause_heads();
             d
         });
         let dynamic = if reuse {

@@ -32,6 +32,29 @@ counts against the baseline. With 128 alternatives the median classification
 time fell from 88.8 to 79.0 ms at the local variable, from 99.6 to 90.7 ms at the
 individual, and from 96.0 to 80.6 ms in the existential filler.
 
+## Rooted work on part022 p01 and C4
+
+The release classifier built from commit `248f4bc9` on Boat worker `bx_z8s55a5v`
+ran both generated ontologies with the ground-body cut enabled and a fixed
+default bound of 524,288. Each queue order ran with selection on and off,
+marker modes 0, 129 and 1, borrowed and owned classification, one cautious
+thread and four threads with eager expansion. The measurements below count
+derived conclusions from the retained paired runs `signed-targets-run-1.jsonl`
+and `signed-targets-run-2.jsonl`. Each complete answer agreed with the named
+taxonomy from HermiT 1.4.5.
+
+| Ontology | Ordinary queue | Weighted rooted queue |
+|---|---:|---:|
+| part022 p01 | Completes 7 of 24 cells (515,846 with selection and repair off on one borrowed thread, and 461,454–509,883 across the 6 borrowed selection-on cells); all 12 owned cells (including all 6 with selection on) and the remaining 5 borrowed selection-off cells fall back. | 276,317–515,974 across all 24 cells. |
+| C4 | 311,854–384,946 across all 24 cells after the universal-existential rewrite. | 148,862–196,160 across all 24 cells. |
+
+With the weighted rooted queue enabled on part022 p01 and selection off
+(`signed-targets-run-1.jsonl`), borrowed runs take 360,352, 413,846 and 493,620
+conclusions in marker modes 0, 129 and 1 on one cautious thread. Four eager
+threads take 378,317, 432,853 and 515,974. Owned runs take 276,317, 301,189 and
+321,268 on one cautious thread and 289,076, 314,641 and 335,450 on four eager
+threads.
+
 ## Rooted at-most agreement
 
 The release classifier on Boat `bx_9cw43z44` classified 3,000 generated ontologies in

@@ -1141,6 +1141,8 @@ pub struct DlRun {
     /// whether Eq leaves out a rewriting whose rewritten literal is a live unit of the
     /// context's store, item 1406 (on unless `SPARKLES_ROOTED_EQ_UNITS=0`)
     pub(super) eq_units: bool,
+    /// Give head literals extra weight in the rooted clause queue.
+    pub(super) weight_clause_heads: bool,
     /// whether item 1061 phase 2 root unit constant-equality discovery is active during
     /// the current saturation round (default off, disabled after the main round)
     pub(super) merge: std::sync::atomic::AtomicBool,
@@ -1217,6 +1219,7 @@ impl DlRun {
             forward_facts: forward_facts_switch(),
             skip_known_eq_atoms: super::dl_eq::skip_known_atoms_switch(),
             eq_units: super::dl_eq::eq_units_switch(),
+            weight_clause_heads: false,
             ..DlRun::default()
         }
     }
@@ -1246,6 +1249,7 @@ impl DlRun {
             shared_facts: self.shared_facts,
             forward_facts: self.forward_facts,
             eq_units: self.eq_units,
+            weight_clause_heads: self.weight_clause_heads,
             merge: std::sync::atomic::AtomicBool::new(self.merge.load(Ordering::Relaxed)),
             merge_skip: self.merge_skip,
             split_mode: std::sync::atomic::AtomicU8::new(self.split_mode.load(Ordering::Relaxed)),
@@ -1555,6 +1559,10 @@ impl DlRun {
     /// Counts `n` attempted root derivations in `dl_root::derive_covered`.
     #[inline]
     pub(super) fn count_root(&self, n: usize) {
+        #[cfg(test)]
+        if IN_TAUTOLOGY_SHADOW.with(std::cell::Cell::get) {
+            return;
+        }
         if let Some(a) = self.adaptive.as_deref() {
             a.root_work.fetch_add(n, Ordering::Relaxed);
         }
@@ -3635,6 +3643,35 @@ pub fn select_ground() -> bool {
     *ON.get_or_init(|| !std::env::var_os("SPARKLES_ROOTED_SELECT_GROUND").is_some_and(|v| v == "0"))
 }
 
+/// Whether a rooted clause queue counts each of its head literals twice.
+pub(super) fn weight_rooted_clause_heads() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_WEIGHT_CLAUSE_HEADS.with(|value| value.get()) {
+        return on;
+    }
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var_os("SPARKLES_ROOTED_WEIGHT_CLAUSE_HEADS").is_some_and(|value| value == "1")
+    })
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_WEIGHT_CLAUSE_HEADS: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+pub(super) fn with_weighted_clause_heads<T>(on: bool, f: impl FnOnce() -> T) -> T {
+    struct Reset(Option<bool>);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            TEST_WEIGHT_CLAUSE_HEADS.with(|value| value.set(self.0));
+        }
+    }
+    let _reset = Reset(TEST_WEIGHT_CLAUSE_HEADS.with(|value| value.replace(Some(on))));
+    f()
+}
+
 /// The settings of [`select_ground`], [`ground_body_cut`], [`sel_partners_x`] and
 /// [`join_exempt`] that a
 /// unit test sets for its own thread, so that one test binary can run every arm of item
@@ -4452,6 +4489,73 @@ impl Deriver for NoopDerive {
     fn derive<S: Sink>(&self, _ix: &Index, _st: &mut State, _s: Side, _out: &mut S) {}
 }
 
+/// The copy of an interned literal in both sides of a normalized union makes the
+/// clause redundant. A bottom atom can disappear from the head before the
+/// redundancy check. A top atom makes the head true. This bounded check also
+/// applies to a product with no premise lists, whose union is its base.
+fn tautological_rooted_union(ix: &Index, side: &Side, lits: &Lits) -> bool {
+    let dx = dix(ix);
+    side.1.iter().take(16).any(|&literal| {
+        literal.kind() == XL
+            && side.0.binary_search(&literal).is_ok()
+            && !matches!(
+                lits.view(literal, |role| dx.inv(ix, role)),
+                XLit::Atom(BOTTOM, _)
+            )
+    })
+}
+
+#[cfg(test)]
+thread_local! {
+    static IN_TAUTOLOGY_SHADOW: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static TAUTOLOGY_CUTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(super) fn take_tautology_cuts() -> usize {
+    TAUTOLOGY_CUTS.with(|c| c.replace(0))
+}
+
+#[cfg(test)]
+fn shadow_tautological_union<D: Deriver>(
+    ix: &Index,
+    st: &mut State,
+    side: &Side,
+    run: &DlRun,
+    deriver: &D,
+) {
+    struct Shadow<'a>(&'a DlRun);
+    impl Sink for Shadow<'_> {
+        fn send(&mut self, _: Ex, _: Concl) {
+            panic!("a tautological product sent a conclusion");
+        }
+        fn me(&mut self, _: Concl) {
+            panic!("a tautological product changed the context");
+        }
+        fn admit_dl(&mut self, _: usize) -> bool {
+            panic!("a tautological product tried to grow retained state");
+        }
+        fn worked(&mut self, _: usize) {}
+        fn dl(&self) -> &DlRun {
+            self.0
+        }
+    }
+    struct ShadowGuard(bool);
+    impl Drop for ShadowGuard {
+        fn drop(&mut self) {
+            IN_TAUTOLOGY_SHADOW.with(|f| f.set(self.0));
+        }
+    }
+    TAUTOLOGY_CUTS.with(|c| c.set(c.get().saturating_add(1)));
+    let clauses = dl(st).map(|state| state.store.clauses.len());
+    let root_work = run.root_work();
+    let prev = IN_TAUTOLOGY_SHADOW.with(|f| f.replace(true));
+    let _guard = ShadowGuard(prev);
+    deriver.derive(ix, st, side.clone(), &mut Shadow(run));
+    assert_eq!(dl(st).map(|state| state.store.clauses.len()), clauses);
+    assert_eq!(run.root_work(), root_work);
+}
+
 #[allow(clippy::too_many_arguments)]
 fn fold<S: Sink, D: Deriver>(
     ix: &Index,
@@ -4474,6 +4578,26 @@ fn fold<S: Sink, D: Deriver>(
     };
     let lits_bytes = |s: &Side| (s.0.capacity() + s.1.capacity()) * std::mem::size_of::<Lit>();
     norm(&mut base);
+    let prune_tautologies =
+        ix.dl.as_deref().is_some_and(|dx| dx.root.is_some()) && out.dl().weight_clause_heads;
+    if prune_tautologies && lists.is_empty() && tautological_rooted_union(ix, &base, &out.dl().lits)
+    {
+        if out.stopped() {
+            mark_interrupted(st);
+            return false;
+        }
+        #[cfg(test)]
+        shadow_tautological_union(ix, st, &base, out.dl(), deriver);
+        st.dl_choices += 1;
+        if st.dl_choices as usize >= PRODUCT_POLL {
+            st.dl_choices = 0;
+            if !out.go_on() {
+                mark_interrupted(st);
+                return false;
+            }
+        }
+        return true;
+    }
     // Guard is declared before `acc` (and before every step's `seen`/`next`/`drained`) so
     // LIFO drop always frees the buffers before releasing their reservation, including on
     // panic unwind from a caller callback.
@@ -4536,7 +4660,14 @@ fn fold<S: Sink, D: Deriver>(
                 head.extend_from_slice(&t.1);
                 let mut s = (body, head);
                 norm(&mut s);
-                if !seen.contains(&s) {
+                let tautology = prune_tautologies
+                    && i == last
+                    && tautological_rooted_union(ix, &s, &guard.dl().lits);
+                #[cfg(test)]
+                if tautology {
+                    shadow_tautological_union(ix, st, &s, guard.dl(), deriver);
+                }
+                if !tautology && !seen.contains(&s) {
                     let s_lits = lits_bytes(&s);
                     let cloned_lits = (s.0.len() + s.1.len()) * std::mem::size_of::<Lit>();
                     let seen_rehash = if seen.len() >= seen.capacity() {
@@ -10683,6 +10814,183 @@ mod tests {
             "{most} unions derived between two checks, {} checks",
             checks.get()
         );
+    }
+
+    #[test]
+    fn zero_list_tautology_checks_stop_and_polls_choices() {
+        struct RunSink<'a> {
+            run: &'a DlRun,
+            work: usize,
+            is_stopped: bool,
+            allow_go_on: bool,
+        }
+        impl Sink for RunSink<'_> {
+            fn send(&mut self, _: Ex, _: Concl) {}
+            fn me(&mut self, _: Concl) {}
+            fn worked(&mut self, n: usize) {
+                self.work += n;
+            }
+            fn stopped(&self) -> bool {
+                self.is_stopped
+            }
+            fn go_on(&self) -> bool {
+                self.allow_go_on
+            }
+            fn dl(&self) -> &DlRun {
+                self.run
+            }
+        }
+        let mut it = super::super::index::Interner::new();
+        let a = it.class(&crate::model::Class::new("urn:test:A"));
+        let root = it.fresh_class();
+        let ax = super::super::index::Axioms {
+            dl: Some(Box::new(super::super::dl_norm::DlAx {
+                root: Some(root),
+                ..Default::default()
+            })),
+            ..Default::default()
+        };
+        let ix = Index::build(&ax, &mut it, None, &|| false).unwrap();
+        let mut run = DlRun::new(false, Default::default());
+        run.weight_clause_heads = true;
+        let dx = dix(&ix);
+        let lit = match run
+            .lits
+            .lit(XLit::Atom(a, super::super::dl_clause::RTerm::C(0)), |r| {
+                dx.inv(&ix, r)
+            }) {
+            Made::Lit(l) => l,
+            _ => panic!("expected an interned literal"),
+        };
+        let base = (vec![lit], vec![lit]);
+
+        // Polling at PRODUCT_POLL - 1 refuses go_on() and interrupts the store with zero work.
+        let mut st = State::default();
+        let _ = ds(&mut st);
+        st.dl_choices = (PRODUCT_POLL - 1) as u16;
+        let mut out = RunSink {
+            run: &run,
+            work: 0,
+            is_stopped: false,
+            allow_go_on: false,
+        };
+        assert!(!fold(
+            &ix,
+            &mut st,
+            &[],
+            base.clone(),
+            "test",
+            true,
+            false,
+            &mut out,
+            &RootDerive
+        ));
+        assert_eq!(st.dl_choices, 0);
+        assert!(st.interrupted);
+        assert!(dl(&st).is_some_and(|s| s.store.interrupted));
+        assert_eq!(out.work, 0);
+
+        // An already-stopped sink interrupts immediately without advancing work.
+        let mut st2 = State::default();
+        let _ = ds(&mut st2);
+        let mut out2 = RunSink {
+            run: &run,
+            work: 0,
+            is_stopped: true,
+            allow_go_on: true,
+        };
+        assert!(!fold(
+            &ix,
+            &mut st2,
+            &[],
+            base,
+            "test",
+            true,
+            false,
+            &mut out2,
+            &RootDerive
+        ));
+        assert!(st2.interrupted);
+        assert!(dl(&st2).is_some_and(|s| s.store.interrupted));
+        assert_eq!(out2.work, 0);
+    }
+
+    #[test]
+    fn tautology_shadow_leaves_adaptive_root_work_unchanged() {
+        struct AdaptiveSink<'a> {
+            run: &'a DlRun,
+            work: usize,
+        }
+        impl Sink for AdaptiveSink<'_> {
+            fn send(&mut self, _: Ex, _: Concl) {}
+            fn me(&mut self, _: Concl) {}
+            fn worked(&mut self, n: usize) {
+                self.work += n;
+                self.run.count(n);
+            }
+            fn dl(&self) -> &DlRun {
+                self.run
+            }
+        }
+        let mut it = super::super::index::Interner::new();
+        let a = it.class(&crate::model::Class::new("urn:test:A"));
+        let root = it.fresh_class();
+        let ax = super::super::index::Axioms {
+            dl: Some(Box::new(super::super::dl_norm::DlAx {
+                root: Some(root),
+                ..Default::default()
+            })),
+            ..Default::default()
+        };
+        let ix = Index::build(&ax, &mut it, None, &|| false).unwrap();
+        let mut run = DlRun::new(false, Default::default());
+        run.weight_clause_heads = true;
+        run.enable_adaptive(
+            AdaptivePolicy::PROVISIONAL,
+            true,
+            false,
+            AdaptiveMeta::default(),
+        );
+        let dx = dix(&ix);
+        let lit = match run
+            .lits
+            .lit(XLit::Atom(a, super::super::dl_clause::RTerm::C(0)), |r| {
+                dx.inv(&ix, r)
+            }) {
+            Made::Lit(l) => l,
+            _ => panic!("expected an interned literal"),
+        };
+
+        let _ = take_tautology_cuts();
+        let mut st = State::default();
+        let mut out = AdaptiveSink { run: &run, work: 0 };
+        // Zero-list tautology path.
+        assert!(fold(
+            &ix,
+            &mut st,
+            &[],
+            (vec![lit], vec![lit]),
+            "test",
+            true,
+            false,
+            &mut out,
+            &RootDerive
+        ));
+        // Non-empty premise-list tautology path.
+        assert!(fold(
+            &ix,
+            &mut st,
+            &[vec![(vec![], vec![lit])]],
+            (vec![lit], vec![]),
+            "test",
+            true,
+            false,
+            &mut out,
+            &RootDerive
+        ));
+        assert_eq!(take_tautology_cuts(), 2);
+        assert_eq!(run.root_work(), 0);
+        assert_eq!(out.work, 0);
     }
 
     /// A last step that turns to deriving its unions as it makes them releases the

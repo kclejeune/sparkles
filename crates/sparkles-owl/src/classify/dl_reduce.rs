@@ -10,6 +10,8 @@
 //! property holds of every element, and a number restriction, functionality, asymmetry,
 //! irreflexivity or disjointness of it has no replacement, which leaves the ontology to the
 //! run without the reductions.
+//! An axiom ∃U.D ⊑ N makes D empty if N is bottom or a nominal smaller than
+//! a set of individuals the ontology asserts are pairwise different.
 //!
 //! An object key holds of named subjects with shared named values. For each key, a fresh
 //! class `N` marks every original named individual. For each named subject `b` and key
@@ -363,6 +365,16 @@ impl Reduction {
 
 fn is_top(p: &ObjectPropertyExpression) -> bool {
     p.named().as_str() == vocab::OWL_TOP_OBJECT_PROPERTY
+}
+
+/// The universal existential is empty or covers the domain. An upper bound on
+/// the size of its superclass below the domain's lower bound forces the former.
+fn too_small_for_domain(c: &ClassExpression, min_domain: usize) -> bool {
+    match c {
+        ClassExpression::Class(class) => class.as_str() == vocab::OWL_NOTHING,
+        ClassExpression::ObjectOneOf(individuals) => individuals.len() < min_domain,
+        _ => false,
+    }
 }
 
 fn u() -> ObjectProperty {
@@ -2011,14 +2023,37 @@ fn disjoint_budgeted<E, F: FnMut(usize) -> bool, P: FnMut() -> Result<(), E>>(
 fn retarget_into<E, F: FnMut(usize) -> bool, P: FnMut() -> Result<(), E>>(
     cx: &mut Cx,
     k: &AxiomKind,
+    min_domain: usize,
     origin_i: usize,
     out: &mut Reduction,
     budget: &mut PlanBudget<'_, F>,
     poller: &mut Poller<'_, E, P>,
 ) -> Result<bool, E> {
     use AxiomKind as K;
+    use ClassExpression as C;
     let u_len = PREFIX.len() + 1;
     match k {
+        K::SubClassOf(C::ObjectSomeValuesFrom(role, filler), sup)
+            if is_top(role) && too_small_for_domain(sup, min_domain) =>
+        {
+            let (expression, constant, complement) = match filler.as_ref() {
+                C::ObjectComplementOf(inner) => (inner.as_ref(), vocab::OWL_THING, true),
+                expression => (expression, vocab::OWL_NOTHING, false),
+            };
+            let Ok(heap) = estimate_ce_polled(expression, poller)? else {
+                unreachable!("pre-validated");
+            };
+            let heap = heap.saturating_add(constant.len());
+            push_axiom_polled(out, budget, origin_i, heap, 0, || {
+                let expression = cx.ce_polled(expression, poller)?.expect("pre-validated");
+                let constant = C::Class(Class::new(constant));
+                Ok(if complement {
+                    K::SubClassOf(constant, expression)
+                } else {
+                    K::SubClassOf(expression, constant)
+                })
+            })
+        }
         K::SubClassOf(a, b) => {
             let Ok(ah) = estimate_ce_polled(a, poller)? else {
                 unreachable!("pre-validated");
@@ -2259,6 +2294,7 @@ enum SigRef<'a> {
 fn blocked<'a, E, F: FnMut(usize) -> bool, P: FnMut() -> Result<(), E>>(
     k: &'a AxiomKind,
     inds: &mut BTreeSet<&'a NamedIndividual>,
+    min_domain: &mut usize,
     canon: Option<&'a super::index::CanonMap>,
     data: &mut Option<bool>,
     budget: &mut PlanBudget<'_, F>,
@@ -2314,6 +2350,21 @@ fn blocked<'a, E, F: FnMut(usize) -> bool, P: FnMut() -> Result<(), E>>(
     #[cfg(test)]
     if probed {
         super::admission_test::merge_phase_blocked_scan_done();
+    }
+    if let AxiomKind::DifferentIndividuals(individuals) = k
+        && individuals.len() > *min_domain
+    {
+        let mut last = None;
+        let mut distinct = 0;
+        for individual in individuals {
+            poller.tick()?;
+            // DifferentIndividuals uses a sorted multiset. Count each member once.
+            if last != Some(individual) {
+                distinct += 1;
+                last = Some(individual);
+            }
+        }
+        *min_domain = (*min_domain).max(distinct);
     }
     // Pass B: collect borrowed canonical `&'a NamedIndividual` references with exact
     // `BTreeSet` node pre-admission and zero string cloning.
@@ -3075,6 +3126,7 @@ fn plan_keyed<'a, E>(
     let mut data = allow_data.then_some(false);
     let mut inds: BTreeSet<&'a NamedIndividual> = BTreeSet::new();
     let mut bounds = KeyBounds::new();
+    let mut min_domain = 1;
     for (i, &k) in axioms.iter().enumerate() {
         poller.tick()?;
         // an inclusion in a top property is dropped below, and its subproperty, such as
@@ -3082,7 +3134,15 @@ fn plan_keyed<'a, E>(
         if super::index::top_inclusion(k) {
             continue;
         }
-        match blocked(k, &mut inds, canon, &mut data, &mut budget, &mut poller)? {
+        match blocked(
+            k,
+            &mut inds,
+            &mut min_domain,
+            canon,
+            &mut data,
+            &mut budget,
+            &mut poller,
+        )? {
             Blocked::Ok => {}
             Blocked::Ineligible => return Ok(Plan::NotNeeded),
             Blocked::BudgetDeclined => return Ok(Plan::Declined),
@@ -3405,7 +3465,15 @@ fn plan_keyed<'a, E>(
             return Ok(Plan::NotNeeded);
         }
         let before = cx.used;
-        if !retarget_into(&mut cx, k, i, &mut out, &mut budget, &mut poller)? {
+        if !retarget_into(
+            &mut cx,
+            k,
+            min_domain,
+            i,
+            &mut out,
+            &mut budget,
+            &mut poller,
+        )? {
             return Ok(Plan::Declined);
         }
         if cx.used && !before {
@@ -4281,6 +4349,96 @@ mod tests {
             assert!(key_inclusions.contains(&(&singleton, &named)));
             assert!(key_inclusions.iter().any(|(_, rhs)| **rhs == singleton));
         }
+    }
+
+    #[test]
+    fn an_upper_bound_below_the_domain_makes_the_universal_filler_empty() {
+        use ClassExpression as C;
+        let doc = crate::ofn_read::parse(
+            "Prefix(:=<urn:test:>) Prefix(owl:=<http://www.w3.org/2002/07/owl#>)
+             Ontology(
+               SubClassOf(ObjectSomeValuesFrom(ObjectInverseOf(owl:topObjectProperty)
+                   ObjectComplementOf(:A)) ObjectOneOf(:a :b))
+               SubClassOf(ObjectSomeValuesFrom(owl:topObjectProperty :B) owl:Nothing)
+             )",
+        )
+        .unwrap();
+        let mut axioms: Vec<_> = doc.axioms.iter().map(|axiom| &axiom.kind).collect();
+        let all_are_a =
+            AxiomKind::SubClassOf(C::Class(Class::thing()), C::Class(Class::new("urn:test:A")));
+        let b_is_empty = AxiomKind::SubClassOf(
+            C::Class(Class::new("urn:test:B")),
+            C::Class(Class::nothing()),
+        );
+        let unreduced_nominal = plan(&axioms, None, None).unwrap();
+        assert!(unreduced_nominal.hub.is_some());
+        assert!(!unreduced_nominal.axioms.contains(&all_are_a));
+        assert!(unreduced_nominal.axioms.contains(&b_is_empty));
+
+        let difference = AxiomKind::DifferentIndividuals(
+            ["c", "d", "e"]
+                .map(|i| Individual::named(format!("urn:test:{i}")))
+                .into(),
+        );
+        axioms.push(&difference);
+        let rewritten = plan(&axioms, None, None).unwrap();
+        assert!(rewritten.hub.is_none());
+        assert!(rewritten.axioms.contains(&all_are_a));
+        assert!(rewritten.axioms.contains(&b_is_empty));
+        assert!(rewritten.all(&axioms).contains(&&difference));
+    }
+
+    #[test]
+    fn universal_bound_keeps_equal_size_and_counts_distinct_and_anonymous_inequalities() {
+        use ClassExpression as C;
+        let doc = crate::ofn_read::parse(
+            "Prefix(:=<urn:test:>) Prefix(owl:=<http://www.w3.org/2002/07/owl#>)
+             Ontology(
+               SubClassOf(ObjectSomeValuesFrom(owl:topObjectProperty ObjectComplementOf(:A))
+                   ObjectOneOf(:a :b))
+             )",
+        )
+        .unwrap();
+        let base: Vec<_> = doc.axioms.iter().map(|axiom| &axiom.kind).collect();
+        let all_are_a =
+            AxiomKind::SubClassOf(C::Class(Class::thing()), C::Class(Class::new("urn:test:A")));
+
+        // Nominal size 2 equals 2 distinct individuals: strict `<` must keep the axiom and hub.
+        let two = AxiomKind::DifferentIndividuals(
+            ["c", "d"]
+                .map(|i| Individual::named(format!("urn:test:{i}")))
+                .into(),
+        );
+        let mut eq_size = base.clone();
+        eq_size.push(&two);
+        let kept = plan(&eq_size, None, None).unwrap();
+        assert!(kept.hub.is_some());
+        assert!(!kept.axioms.contains(&all_are_a));
+
+        // Repeated member in DifferentIndividuals(:c :c :d) yields only 2 distinct members.
+        let repeated = AxiomKind::DifferentIndividuals(
+            ["c", "c", "d"]
+                .map(|i| Individual::named(format!("urn:test:{i}")))
+                .into(),
+        );
+        let mut with_repeat = base.clone();
+        with_repeat.push(&repeated);
+        let kept_repeat = plan(&with_repeat, None, None).unwrap();
+        assert!(kept_repeat.hub.is_some());
+        assert!(!kept_repeat.axioms.contains(&all_are_a));
+
+        // Three distinct anonymous individuals force min_domain >= 3 > 2 and rewrite the axiom.
+        let anon_three = AxiomKind::DifferentIndividuals(
+            ["b1", "b2", "b3"]
+                .map(|i| Individual::Anonymous(AnonymousIndividual::new(i)))
+                .into(),
+        );
+        let mut with_anon = base;
+        with_anon.push(&anon_three);
+        let rewritten_anon = plan(&with_anon, None, None).unwrap();
+        assert!(rewritten_anon.hub.is_none());
+        assert!(rewritten_anon.axioms.contains(&all_are_a));
+        assert!(rewritten_anon.all(&with_anon).contains(&&anon_three));
     }
 
     #[test]

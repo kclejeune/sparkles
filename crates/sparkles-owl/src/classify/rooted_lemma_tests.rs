@@ -146,6 +146,84 @@ const ARMS: [(&str, TestArm); 3] = [
     ),
 ];
 
+#[test]
+fn weighted_rooted_products_finish_the_two_ground_body_cut_reductions() {
+    let _arm = Observe::start(ARMS[1].1);
+    for (text, oracle, unweighted_over) in [
+        (
+            include_str!("../../tests/fixtures/dl1324/part022-p01.ofn"),
+            include_str!("../../tests/fixtures/dl1324/part022-p01.hermit.ofn"),
+            true,
+        ),
+        (
+            include_str!("../../tests/fixtures/dl1324/q3b-C4.ofn"),
+            include_str!("../../tests/fixtures/dl1324/q3b-C4.hermit.ofn"),
+            false,
+        ),
+    ] {
+        let doc = crate::ofn_read::parse(text).unwrap();
+        let reference = crate::ofn_read::parse(oracle).unwrap();
+        let expected = Classifier::of(&reference.axioms)
+            .classify(&Limits {
+                threads: 1,
+                ..Limits::default()
+            })
+            .unwrap();
+        let axioms: Vec<_> = doc
+            .axioms
+            .iter()
+            .map(|axiom| &axiom.kind)
+            .filter(|axiom| logical(axiom))
+            .collect();
+        let limits = Limits {
+            rooted: true,
+            threads: 1,
+            ..Limits::default()
+        };
+        let unweighted = dl_rules::with_weighted_clause_heads(false, || {
+            Classifier::of(&doc.axioms).classify(&limits).unwrap()
+        });
+        assert_eq!(unweighted.stats.dl_rooted_over, unweighted_over);
+        assert_eq!(unweighted.complete, !unweighted_over);
+        dl_rules::with_weighted_clause_heads(true, || {
+            let _ = dl_rules::take_tautology_cuts();
+            for repair in [false, true] {
+                let limits = Limits {
+                    rooted_marker_repair: repair,
+                    ..limits.clone()
+                };
+                let borrowed = Saturation::new().classify(&axioms, None, &limits).unwrap();
+                let owned = Classifier::of(&doc.axioms).classify(&limits).unwrap();
+                for answer in [borrowed, owned] {
+                    assert!(
+                        answer.complete && !answer.stats.dl_rooted_over,
+                        "{:?}",
+                        answer.stats
+                    );
+                    assert!(answer.stats.dl_work + answer.stats.dl_rooted_spent <= 524_288);
+                    assert_eq!(answer.consistency, Consistency::Consistent);
+                    let classes: BTreeSet<_> = answer.taxonomy.classes().collect();
+                    assert_eq!(classes, expected.taxonomy.classes().collect());
+                    let builtins = [Class::thing(), Class::nothing()];
+                    for sub in classes.iter().copied().chain(&builtins) {
+                        for sup in classes.iter().copied().chain(&builtins) {
+                            assert_eq!(
+                                answer.taxonomy.is_subclass(sub, sup),
+                                expected.taxonomy.is_subclass(sub, sup),
+                                "{sub:?} ⊑ {sup:?}"
+                            );
+                        }
+                    }
+                }
+            }
+            assert!(
+                dl_rules::take_tautology_cuts() > 0,
+                "weighted rooted run must exercise the tautological union cut"
+            );
+        });
+    }
+}
+
 /// The census totals of one classification.
 #[derive(Default, Debug)]
 struct Totals {
