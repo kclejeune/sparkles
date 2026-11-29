@@ -43,8 +43,8 @@
 use super::dl_clause::{Lit, Lits, Made, RTerm, Rooted, XLit, admit_lit, rank, terms_of};
 use super::dl_root::{merge_parts_read, side_parts_bytes_read};
 use super::dl_rules::{
-    DlIx, Found, Meter, Side, dl, local, merge_parts, no_xy, side_exact_bytes, side_parts_bytes,
-    unit,
+    DlIx, Found, Meter, Side, dl, has_dominated_local_head, local_in, merge_parts, no_xy,
+    side_exact_bytes, side_parts_bytes, unit,
 };
 use super::index::{BOTTOM, Ex, Index, Node, Role, TOP};
 use super::saturate::{Guard, Sink, State};
@@ -163,6 +163,22 @@ impl Eqs<'_> {
         )
     }
 
+    #[inline]
+    fn is_local(&self, v: XLit) -> bool {
+        local_in(self.ix, self.dx, v)
+    }
+
+    #[inline]
+    fn has_dominated_local(
+        &self,
+        lits: &Lits,
+        v_max: XLit,
+        head: &[Lit],
+        without: Option<Lit>,
+    ) -> bool {
+        has_dominated_local_head(self.ix, self.dx, lits, v_max, head, without)
+    }
+
     /// Whether `s₁ ≈ t₁` may rewrite `s₁`: `t₁` is not above it, and it is not `x ≈ y` or
     /// `y ≈ u`.
     fn orients(s1: RTerm, t1: RTerm) -> bool {
@@ -247,6 +263,7 @@ impl Eqs<'_> {
             && eq_block()
             && !self.dx.self_loops
             && self.ix.selfs.is_empty()
+            && self.dx.self_atoms.is_empty()
             && self.dx.irreflexive.is_empty()
     }
 
@@ -284,7 +301,11 @@ impl Eqs<'_> {
     ) -> bool {
         let v2 = XLit::Atom(me, RTerm::X);
         let mut made = Vec::new();
-        if !self.root && me != TOP && st.subs.contains(&me) && !(sel && !(local(v) || local(v2))) {
+        if !self.root
+            && me != TOP
+            && st.subs.contains(&me)
+            && !(sel && !(self.is_local(v) || self.is_local(v2)))
+        {
             if !self.rewrites(v2, s1, t1, &mut made, guard) {
                 return false;
             }
@@ -315,7 +336,9 @@ impl Eqs<'_> {
                 continue;
             }
             let pure = no_xy(v) && no_xy(v2);
-            if (sel || s.sel || (pure && (gbody || s.gbody))) && !(local(v) || local(v2)) {
+            if (sel || s.sel || (pure && (gbody || s.gbody)))
+                && !(self.is_local(v) || self.is_local(v2))
+            {
                 continue;
             }
             made.clear();
@@ -534,7 +557,8 @@ impl Eqs<'_> {
                 // Factor has no exclusions of x ≈ y and y ≈ u, which only Eq has.
                 // Preserve full selection's asymmetry (testing locality on the maximal
                 // equality `v` alone) while checking `gbody` per pair inside `factor`.
-                if (!sel || local(v)) && !self.factor(prem, l, s1, t1, found, guard, gbody) {
+                if (!sel || self.is_local(v)) && !self.factor(prem, l, s1, t1, found, guard, gbody)
+                {
                     return false;
                 }
                 found.rule = "eq";
@@ -571,7 +595,7 @@ impl Eqs<'_> {
                                     let v2 = XLit::Atom(a, RTerm::X);
                                     if (v2 == v && prem.0.is_empty() && prem.1.is_empty())
                                         || !self.admits_parts(s1, t1, v2, &[], &[], None)
-                                        || (sel && !(local(v) || local(v2)))
+                                        || (sel && !(self.is_local(v) || self.is_local(v2)))
                                     {
                                         continue;
                                     }
@@ -607,7 +631,7 @@ impl Eqs<'_> {
                             for v2 in us {
                                 if (v2 == v && prem.0.is_empty() && prem.1.is_empty())
                                     || !self.admits_parts(s1, t1, v2, &[], &[], None)
-                                    || (sel && !(local(v) || local(v2)))
+                                    || (sel && !(self.is_local(v) || self.is_local(v2)))
                                 {
                                     continue;
                                 }
@@ -688,7 +712,15 @@ impl Eqs<'_> {
                             }
                             let pure = no_xy(v) && no_xy(v2);
                             if (sel || s.sel || (pure && (gbody || s.gbody)))
-                                && !(local(v) || local(v2))
+                                && !(self.is_local(v)
+                                    || self.is_local(v2)
+                                    || self.has_dominated_local(&guard.dl().lits, v, &prem.1, None)
+                                    || self.has_dominated_local(
+                                        &guard.dl().lits,
+                                        v2,
+                                        s.c.head(),
+                                        Some(l2),
+                                    ))
                             {
                                 continue;
                             }
@@ -840,7 +872,15 @@ impl Eqs<'_> {
                         }
                         let pure = no_xy(ve) && no_xy(v);
                         if (sel || s.sel || (pure && (gbody || s.gbody)))
-                            && !(local(v) || local(ve))
+                            && !(self.is_local(v)
+                                || self.is_local(ve)
+                                || self.has_dominated_local(&guard.dl().lits, v, &prem.1, None)
+                                || self.has_dominated_local(
+                                    &guard.dl().lits,
+                                    ve,
+                                    s.c.head(),
+                                    Some(e),
+                                ))
                         {
                             continue;
                         }

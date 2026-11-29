@@ -1353,17 +1353,21 @@ mod rule_cases {
     }
 
     /// Lemma L7 (exhaustive partition): every `XLit` shape mentioning `x` or `y` is either
-    /// an atom over `x` (handled unblocked by Hyper over `x` under `sel_partners_x`), accepted
-    /// by `pred_ready` (with `r(x, u)` also `local` because ordinary `pred` refuses it), or
-    /// `dl_rules::local`. Conversely, every `no_xy` literal has `local == false`.
+    /// an atom over `x` (handled unblocked by Hyper over `x` under `sel_partners_x`, with
+    /// `SelfLoop` and `self_atoms` diagonals also `local_in` for `Eq(x ↦ u)`), accepted by
+    /// `pred_ready` (with `r(x, u)` also `local_in` because ordinary `pred` refuses it), or
+    /// `dl_rules::local_in`. Conversely, every `no_xy` literal has `local_in == false`.
     #[test]
     fn local_and_pred_ready_cover_every_xy_xlit_form() {
         let mut sig = Sig::new();
-        let a = sig.class("A");
+        let [a, b, h] = ["A", "B", "H"].map(|n| sig.class(n));
         let [u, v] = ["u", "v"].map(|n| sig.ind(n));
         // Real DL runs register an inverse for every named object property (`dl_norm.rs`).
         let (r, _r_inv) = sig.role_with_inv("r");
         let e = sig.some_h(r, a);
+        let self_loop = sig.self_loop(r);
+        let self_atom = sig.self_count(r, b);
+        sig.at_most(h, 1, r, b);
         let (ix, _) = probe_ix(sig);
         let dx = dix(&ix);
         let run = DlRun::new(false, Default::default());
@@ -1388,6 +1392,8 @@ mod rule_cases {
         let mut forms: Vec<XLit> = Vec::new();
         for &t in &terms {
             forms.push(XLit::Atom(a, t));
+            forms.push(XLit::Atom(self_loop, t));
+            forms.push(XLit::Atom(self_atom, t));
         }
         for &t1 in &terms {
             for &t2 in &terms2 {
@@ -1402,12 +1408,12 @@ mod rule_cases {
         let mut checked_no_xy = 0usize;
         for xl in forms {
             let no_xy = dl_rules::no_xy(xl);
-            let is_local = dl_rules::local(xl);
+            let is_local = dl_rules::local_in(&ix, dx, xl);
             if no_xy {
                 checked_no_xy += 1;
                 assert!(
                     !is_local,
-                    "pure no_xy literal must never be marked local: {xl:?}"
+                    "pure no_xy literal must never be marked local_in: {xl:?}"
                 );
                 continue;
             }
@@ -1416,6 +1422,8 @@ mod rule_cases {
                 continue;
             };
             let is_x_atom = matches!(xl, XLit::Atom(_, RTerm::X));
+            let is_diag_x =
+                matches!(xl, XLit::Atom(d, RTerm::X) if d == self_loop || d == self_atom);
             let c_only = clause(&[], &[l]);
             let ready = dl_rules::pred_ready(&ix, dx, &run.lits, &c_only);
             let role_xc = matches!(
@@ -1424,16 +1432,28 @@ mod rule_cases {
             );
             assert!(
                 is_x_atom || is_local || (ready && !role_xc),
-                "xy literal escapes Hyper-over-x, ordinary Pred, and local: {xl:?}"
+                "xy literal escapes Hyper-over-x, ordinary Pred, and local_in: {xl:?}"
             );
+            if is_diag_x {
+                assert!(
+                    is_local && !ready,
+                    "diagonal Atom(d, X) must be local_in and refused by pred_ready: {xl:?}"
+                );
+            }
+            if xl == XLit::Atom(a, RTerm::X) {
+                assert!(
+                    !is_local,
+                    "ordinary Atom(A, X) must stay non-local (handled by Hyper over x)"
+                );
+            }
             if role_xc {
                 assert!(
                     is_local,
-                    "r(x, u) must be local because ordinary pred refuses it"
+                    "r(x, u) must be local_in because ordinary pred refuses it"
                 );
             }
         }
-        assert!(checked_xy > 30 && checked_no_xy > 5);
+        assert!(checked_xy > 35 && checked_no_xy > 10);
     }
 
     /// Lemma L8 (chained Pred transport and transitive marker propagation): across a two-hop
@@ -1794,6 +1814,818 @@ mod rule_cases {
             );
             let _ = g;
         });
+    }
+
+    /// Lemma L7 (fail-first for Neon P1 #2): `diagonal_literal` normalizes `r(x, x)` into
+    /// `XLit::Atom(d, RTerm::X)` for `Node::SelfLoop(r)` and `dx.self_atoms`, which
+    /// `Eqs::admits_parts` admits for `Eq(x ↦ u)` in any context. Under full selection,
+    /// selected `G(v) → d(x)` with `→ x ≈ u` (and `→ d(x)` with `G(v) → x ≈ u`) must stay
+    /// local and derive `G(v) → d(u)` in both arrival orders.
+    #[test]
+    fn selected_self_loop_and_self_atom_x_stay_local_in_eq() {
+        let _observe = Observe::start(ARMS[0].1);
+        let mut sig = Sig::new();
+        let [a, b, g, h, p] = ["A", "B", "G", "H", "P"].map(|n| sig.class(n));
+        let [u, v] = ["u", "v"].map(|n| sig.ind(n));
+        let r = sig.role("r");
+        let s = sig.role("s");
+        let e = sig.some_h(s, a);
+        let self_loop = sig.self_loop(r);
+        let qualified = sig.self_count(r, b);
+        sig.at_most(h, 1, r, b);
+        let (ix, _) = probe_ix(sig);
+        let run = DlRun::new(false, Default::default());
+        let l = |xl| lit(&ix, &run, xl);
+        let [u_t, v_t] = [c(u, &ix), c(v, &ix)];
+        let cond = l(XLit::Atom(g, v_t));
+        let eq_xu = l(XLit::Eq(RTerm::X, u_t));
+
+        for (label, diag) in [("SelfLoop", self_loop), ("self_atoms", qualified)] {
+            let diag_x = Lit::x(diag);
+            let diag_u = l(XLit::Atom(diag, u_t));
+            for (sel_diag, diag_first) in
+                [(true, true), (true, false), (false, true), (false, false)]
+            {
+                let mut ctx = Context::new(&ix, &run, dix(&ix).hyp[&e]);
+                let parent = Context::new(&ix, &run, p);
+                ctx.link(&parent, e);
+                let (b1, b2) = if sel_diag {
+                    (&[cond][..], &[][..])
+                } else {
+                    (&[][..], &[cond][..])
+                };
+                if diag_first {
+                    ctx.seed(b1, &[diag_x]);
+                    ctx.flush();
+                    ctx.seed(b2, &[eq_xu]);
+                    ctx.flush();
+                } else {
+                    ctx.seed(b2, &[eq_xu]);
+                    ctx.flush();
+                    ctx.seed(b1, &[diag_x]);
+                    ctx.flush();
+                }
+                assert!(
+                    ctx.live(&[cond], &[diag_u]).is_some(),
+                    "{label}: Eq(x -> u) on diagonal Atom(d, X) must stay local under full selection \
+                     (sel_diag={sel_diag}, diag_first={diag_first})"
+                );
+            }
+        }
+    }
+
+    /// Lemma L7 / L9 (fail-first for Neon P1 #1a): `G(v) → A(u) ∨ (x ≉ hi)` has `A(u)` as
+    /// its sole maximal literal under `Rooted::gt` while `pred_ready` refuses `x ≉ hi`.
+    /// Because `A(u)` dominates a non-`pred_ready` local inequality, `gbody` must not
+    /// deadlock `hyper_at` on `A(u)` when `A ⊑ ⊥`, exposing `x ≉ hi` for local `Eq`.
+    #[test]
+    fn dominated_ne_under_ground_atom_is_not_deadlocked_by_gbody() {
+        let _observe = Observe::start(ARMS[0].1);
+        with_ground_total(true, || {
+            let mut sig = Sig::new();
+            let [a, c_cls, g, p] = ["A", "C", "G", "P"].map(|n| sig.class(n));
+            let [u, v, w1, w2] = ["u", "v", "w1", "w2"].map(|n| sig.ind(n));
+            let r = sig.role("r");
+            let e = sig.some_h(r, c_cls);
+            sig.clause(vec![a], vec![]);
+            let (ix, _) = probe_ix(sig);
+            let run = DlRun::new(false, Default::default());
+            let l = |xl| lit(&ix, &run, xl);
+            let [u_t, v_t, w1_t, w2_t] = [c(u, &ix), c(v, &ix), c(w1, &ix), c(w2, &ix)];
+            let (hi, lo) = if w1_t > w2_t {
+                (w1_t, w2_t)
+            } else {
+                (w2_t, w1_t)
+            };
+            let cond = l(XLit::Atom(g, v_t));
+            let a_u = l(XLit::Atom(a, u_t));
+            let ne_x_hi = l(XLit::Ne(RTerm::X, hi));
+            let ne_x_lo = l(XLit::Ne(RTerm::X, lo));
+            let eq_hi_lo = l(XLit::Eq(hi, lo));
+
+            let mut ctx = Context::new(&ix, &run, dix(&ix).hyp[&e]);
+            let parent = Context::new(&ix, &run, p);
+            ctx.link(&parent, e);
+            ctx.seed(&[cond], &[a_u, ne_x_hi]);
+            ctx.seed(&[], &[eq_hi_lo]);
+            ctx.flush();
+
+            assert!(
+                ctx.live(&[cond], &[ne_x_hi]).is_some(),
+                "hyper_at on A(u) must falsify A(u) and expose dominated x != hi"
+            );
+            assert!(
+                ctx.live(&[cond], &[ne_x_lo]).is_some(),
+                "exposed x != hi must rewrite via hi = lo to cond -> x != lo"
+            );
+        });
+    }
+
+    /// Lemma L7 / L9 (fail-first for Neon P1 #1b): `G(v) → B(x) ∨ A(f_e(u))` has `A(f_e(u))`
+    /// dominating `B(x)` under `Rooted::gt` while `pred_ready` refuses the clause. Under
+    /// `gbody` and `sel`, `Eq(f_e(u) ↦ w)` must still fire on `A(f_e(u))` in both arrival
+    /// orders to derive `G(v) → B(x) ∨ A(w)`, where `B(x)` becomes maximal and resolves via
+    /// `B ⊑ ⊥` to the `pred_ready` clause `G(v) → A(w)`.
+    #[test]
+    fn dominated_x_atom_under_fc_atom_is_not_deadlocked_by_gbody_eq() {
+        let _observe = Observe::start(ARMS[0].1);
+        with_ground_total(true, || {
+            let mut sig = Sig::new();
+            let [a, b, c_cls, g, g2, p] = ["A", "B", "C", "G", "G2", "P"].map(|n| sig.class(n));
+            let [u, v, v2, w] = ["u", "v", "v2", "w"].map(|n| sig.ind(n));
+            let r = sig.role("r");
+            let e = sig.some_h(r, c_cls);
+            sig.clause(vec![b], vec![]);
+            let (ix, _) = probe_ix(sig);
+            let run = DlRun::new(false, Default::default());
+            let l = |xl| lit(&ix, &run, xl);
+            let [RTerm::C(u_id), v_t, v2_t, w_t] = [c(u, &ix), c(v, &ix), c(v2, &ix), c(w, &ix)]
+            else {
+                panic!("constants");
+            };
+            let fc = RTerm::Fc(e, u_id);
+            let cond = l(XLit::Atom(g, v_t));
+            let cond2 = l(XLit::Atom(g2, v2_t));
+            let a_fc = l(XLit::Atom(a, fc));
+            let a_w = l(XLit::Atom(a, w_t));
+            let eq_fc_w = l(XLit::Eq(fc, w_t));
+
+            for eq_cond in [false, true] {
+                for clause_first in [true, false] {
+                    let mut ctx = Context::new(&ix, &run, dix(&ix).hyp[&e]);
+                    let parent = Context::new(&ix, &run, p);
+                    ctx.link(&parent, e);
+                    let eb: &[Lit] = if eq_cond { &[cond2] } else { &[] };
+                    let want_b: Vec<Lit> = if eq_cond {
+                        vec![cond, cond2]
+                    } else {
+                        vec![cond]
+                    };
+                    if clause_first {
+                        ctx.seed(&[cond], &[Lit::x(b), a_fc]);
+                        ctx.flush();
+                        ctx.seed(eb, &[eq_fc_w]);
+                        ctx.flush();
+                    } else {
+                        ctx.seed(eb, &[eq_fc_w]);
+                        ctx.flush();
+                        ctx.seed(&[cond], &[Lit::x(b), a_fc]);
+                        ctx.flush();
+                    }
+                    assert!(
+                        ctx.live(&want_b, &[a_w]).is_some(),
+                        "Eq(f_e(u) -> w) must unblock dominated B(x) and derive pred_ready A(w) \
+                         (eq_cond={eq_cond}, clause_first={clause_first})"
+                    );
+                }
+            }
+        });
+    }
+
+    /// Lemma L7 / L9 (fail-first for Neon P1 #1c): `→ B(y) ∨ (x ≉ y)` fails `pred_ready`,
+    /// so `over_y(B(y))` must not hide `x ≉ y` from `maximal_rooted` (which would leave
+    /// `max = []` and deadlock the clause even uncut).
+    #[test]
+    fn over_y_atom_does_not_hide_ne_xy_from_maximal_rooted() {
+        use crate::classify::dl_clause::Rooted;
+        let mut sig = Sig::new();
+        let b = sig.class("B");
+        let _u = sig.ind("u");
+        let (ix, _) = probe_ix(sig);
+        let dx = dix(&ix);
+        let run = DlRun::new(false, Default::default());
+        let inv = |r| dx.inv(&ix, r);
+        let l = |xl| lit(&ix, &run, xl);
+        let ne_xy = l(XLit::Ne(RTerm::X, RTerm::Y));
+        let eq_xy = l(XLit::Eq(RTerm::X, RTerm::Y));
+        for ground_total in [false, true] {
+            let order = Rooted {
+                ix: &ix,
+                lits: &run.lits,
+                inv: &inv,
+                ground_total,
+            };
+            let mut max = Vec::new();
+            clause(&[], &[Lit::y(b), ne_xy]).maximal_rooted(&order, &mut max);
+            assert_eq!(
+                max,
+                vec![ne_xy],
+                "over_y B(y) must not hide non-pred_ready x != y (ground_total={ground_total})"
+            );
+            // Contrast: B(y) still dominates pred_ready x = y so max stays empty.
+            clause(&[], &[Lit::y(b), eq_xy]).maximal_rooted(&order, &mut max);
+            assert!(
+                max.is_empty(),
+                "B(y) v (x = y) is pred_ready and must keep max empty"
+            );
+        }
+    }
+
+    /// Lemma L7 (direct `dl_eq` execution on `r(x, x)`, `y ≈ f_e(u)`, and `y ≉ hi`, plus
+    /// `diagonal_literal`-normalized `r(y, y)`): under full selection, each non-`pred_ready`
+    /// local form fires `dl_eq` in both arrival orders without being sent to a predecessor,
+    /// while `r(y, y)` normalized by `diagonal_literal` to `Atom(Self_r, Y)` passes
+    /// `pred_ready` and transports `y ↦ x` to `Atom(Self_r, X)` in the predecessor.
+    #[test]
+    fn selected_reflexive_roles_and_y_fc_eq_and_ne_stay_local_in_eq() {
+        let _observe = Observe::start(ARMS[0].1);
+        let mut sig = Sig::new();
+        let [a, g, p] = ["A", "G", "P"].map(|n| sig.class(n));
+        let [u, v, w1, w2] = ["u", "v", "w1", "w2"].map(|n| sig.ind(n));
+        let (r, _r_inv) = sig.role_with_inv("r");
+        let (s, _s_inv) = sig.role_with_inv("s");
+        let self_s = sig.self_loop(s);
+        let e = sig.some_h(r, a);
+        let (ix, _) = probe_ix(sig);
+        let dx = dix(&ix);
+        let run = DlRun::new(false, Default::default());
+        let l = |xl| lit(&ix, &run, xl);
+        let [RTerm::C(u_id), v_t, w1_t, w2_t] = [c(u, &ix), c(v, &ix), c(w1, &ix), c(w2, &ix)]
+        else {
+            panic!("constants");
+        };
+        let (hi, lo) = if w1_t > w2_t {
+            (w1_t, w2_t)
+        } else {
+            (w2_t, w1_t)
+        };
+        let fc = RTerm::Fc(e, u_id);
+        let cond = l(XLit::Atom(g, v_t));
+        let r_xx = l(XLit::Role(r, RTerm::X, RTerm::X));
+        let eq_x_fc = l(XLit::Eq(RTerm::X, fc));
+        let r_fc_x = l(XLit::Role(r, fc, RTerm::X));
+        let eq_y_fc = l(XLit::Eq(RTerm::Y, fc));
+        let eq_fc_lo = l(XLit::Eq(fc, lo));
+        let eq_y_lo = l(XLit::Eq(RTerm::Y, lo));
+        let ne_y_hi = l(XLit::Ne(RTerm::Y, hi));
+        let ne_y_lo = l(XLit::Ne(RTerm::Y, lo));
+        let eq_hi_lo = l(XLit::Eq(hi, lo));
+
+        let cases: [(&str, Lit, Lit, Lit); 3] = [
+            ("r(x,x) with x = f_e(u)", r_xx, eq_x_fc, r_fc_x),
+            ("y = f_e(u) with f_e(u) = lo", eq_y_fc, eq_fc_lo, eq_y_lo),
+            ("y != hi with hi = lo", ne_y_hi, eq_hi_lo, ne_y_lo),
+        ];
+        for (label, target, eq_lit, want) in cases {
+            for target_first in [true, false] {
+                let mut ctx = Context::new(&ix, &run, dix(&ix).hyp[&e]);
+                let parent = Context::new(&ix, &run, p);
+                ctx.link(&parent, e);
+                if target_first {
+                    ctx.seed(&[cond], &[target]);
+                    ctx.flush();
+                    ctx.seed(&[], &[eq_lit]);
+                    ctx.flush();
+                } else {
+                    ctx.seed(&[], &[eq_lit]);
+                    ctx.flush();
+                    ctx.seed(&[cond], &[target]);
+                    ctx.flush();
+                }
+                assert!(
+                    ctx.live(&[cond], &[want]).is_some(),
+                    "{label}: must rewrite under full selection (target_first={target_first})"
+                );
+            }
+        }
+
+        // `r(y, y)` without a registered SelfLoop is `over_y` (`maximal_rooted` skips it)
+        // while `local_in` still marks it local; with a SelfLoop on `s`, `diagonal_literal`
+        // normalizes `s(y, y)` to `Atom(self_s, Y)`, which passes `pred_ready` and
+        // transports to `Atom(self_s, X)` in the predecessor.
+        assert!(dl_rules::local_in(
+            &ix,
+            dx,
+            XLit::Role(r, RTerm::Y, RTerm::Y)
+        ));
+        assert_eq!(
+            dl_rules::diagonal_literal(&ix, XLit::Role(s, RTerm::Y, RTerm::Y)),
+            XLit::Atom(self_s, RTerm::Y)
+        );
+        let mut ctx = Context::new(&ix, &run, a);
+        let mut parent = Context::new(&ix, &run, p);
+        parent.state.subs.insert(e);
+        ctx.link(&parent, e);
+        ctx.seed(&[cond], &[Lit::y(self_s)]);
+        ctx.flush();
+        assert!(parent.take_pred(&ctx) >= 1);
+        parent.flush();
+        assert!(
+            parent.live(&[cond], &[Lit::x(self_s)]).is_some(),
+            "diagonalized s(y, y) = Atom(self_s, Y) must transport by Pred to Atom(self_s, X)"
+        );
+    }
+
+    /// Lemma L8 (head-changing two-hop Pred + shared successor isolation):
+    /// 1. On `Q -> H1 -> W`, `W`'s `G(v) -> x ≈ u` passes `pred_ready`, maps to
+    ///    `G(v) -> f_{e2}(x) ≈ u` in `H1` (which fails `pred_ready` and cannot hop directly),
+    ///    fires local forward Eq `f_{e2}(x) ↦ u` against `-> B(f_{e2}(x))` to produce
+    ///    `G(v) -> B(u)`, and transports `G(v) -> B(u)` to `Q` where Join discharges `G(v)`.
+    /// 2. On a shared successor `W` reached by `Q1` (marker `G1(v1)`) and `Q2` (marker
+    ///    `G2(v2)`), `W` retains both markers in bodies and neither predecessor discharges the
+    ///    other's conditional conclusion.
+    #[test]
+    fn chained_and_shared_successors_handle_head_changing_pred_and_isolated_markers() {
+        let _observe = Observe::start(ARMS[0].1);
+        let mut sig = Sig::new();
+        let [q, q2, h1, w_cls, b, b2, g1, g2] =
+            ["Q", "Q2", "H1", "W", "B", "B2", "G1", "G2"].map(|n| sig.class(n));
+        let [u, v1, v2] = ["u", "v1", "v2"].map(|n| sig.ind(n));
+        let [p1, p2] = ["p1", "p2"].map(|n| sig.role(n));
+        let e1 = sig.some_h(p1, h1);
+        let e2 = sig.some_h(p2, w_cls);
+        let (ix, _) = probe_ix(sig);
+        let dx = dix(&ix);
+        let run = DlRun::new(false, Default::default());
+        let l = |xl| lit(&ix, &run, xl);
+        let [u_t, v1_t, v2_t] = [c(u, &ix), c(v1, &ix), c(v2, &ix)];
+        let g1_v1 = l(XLit::Atom(g1, v1_t));
+        let g2_v2 = l(XLit::Atom(g2, v2_t));
+        let eq_x_u = l(XLit::Eq(RTerm::X, u_t));
+        let eq_fx_u = l(XLit::Eq(RTerm::Fx(e2), u_t));
+        let w_u = l(XLit::Atom(w_cls, u_t));
+        let b_u = l(XLit::Atom(b, u_t));
+        let b2_u = l(XLit::Atom(b2, u_t));
+
+        // 1. Two-hop head-changing Pred `Q -> H1 -> W`: `G1(v1) -> x ≈ u` becomes
+        //    non-`pred_ready` `G1(v1) -> f_{e2}(x) ≈ u` in `H1`, then local Eq rewrites
+        //    e2's core atom `W(f_{e2}(x))` to constants-only `G1(v1) -> W(u)`.
+        {
+            let mut cq = Context::new(&ix, &run, q);
+            let mut ch1 = Context::new(&ix, &run, h1);
+            let mut cw = Context::new(&ix, &run, w_cls);
+            cq.state.subs.insert(e1);
+            ch1.state.subs.insert(e2);
+            ch1.link(&cq, e1);
+            cw.link(&ch1, e2);
+
+            cq.seed(&[], &[g1_v1]);
+            cq.flush();
+            let xid1 = cq
+                .out
+                .sent
+                .iter()
+                .find_map(|&(to, msg)| match msg {
+                    Concl::HypL(id) if to == ch1.me => Some(id),
+                    _ => None,
+                })
+                .expect("Q sends G1(v1) to H1");
+            assert!(dl_root::hyp_l(&mut ch1.state, xid1, &mut ch1.out));
+            ch1.flush();
+
+            let xid2 = ch1
+                .out
+                .sent
+                .iter()
+                .find_map(|&(to, msg)| match msg {
+                    Concl::HypL(id) if to == cw.me => Some(id),
+                    _ => None,
+                })
+                .expect("H1 relays G1(v1) to W");
+            assert!(dl_root::hyp_l(&mut cw.state, xid2, &mut cw.out));
+            cw.seed(&[g1_v1], &[eq_x_u]);
+            cw.flush();
+
+            assert!(ch1.take_pred(&cw) >= 1);
+            ch1.flush();
+            assert!(
+                ch1.live(&[g1_v1], &[eq_fx_u]).is_some(),
+                "Pred transforms x = u into f_e2(x) = u in H1"
+            );
+            assert!(
+                !dl_rules::pred_ready(&ix, dx, &run.lits, &clause(&[g1_v1], &[eq_fx_u])),
+                "f_e2(x) = u fails pred_ready so it cannot take a second Pred hop directly"
+            );
+            assert!(
+                ch1.live(&[g1_v1], &[w_u]).is_some(),
+                "local Eq on f_e2(x) = u rewrites W(f_e2(x)) to pred_ready W(u)"
+            );
+            assert!(cq.take_pred(&ch1) >= 1);
+            cq.flush();
+            assert!(
+                cq.live(&[], &[w_u]).is_some(),
+                "constants-only G1(v1) -> W(u) transports to Q and discharges to -> W(u)"
+            );
+        }
+
+        // 2. Shared successor `W` reached from `Q1` and `Q2` with distinct markers.
+        {
+            let mut cq1 = Context::new(&ix, &run, q);
+            let mut cq2 = Context::new(&ix, &run, q2);
+            let mut cw = Context::new(&ix, &run, w_cls);
+            cq1.state.subs.insert(e2);
+            cq2.state.subs.insert(e2);
+            cw.link(&cq1, e2);
+            cw.link(&cq2, e2);
+
+            cq1.seed(&[], &[g1_v1]);
+            cq1.flush();
+            cq2.seed(&[], &[g2_v2]);
+            cq2.flush();
+            let xid1 = cq1
+                .out
+                .sent
+                .iter()
+                .find_map(|&(to, msg)| match msg {
+                    Concl::HypL(id) if to == cw.me => Some(id),
+                    _ => None,
+                })
+                .expect("Q1 sends G1(v1) to shared W");
+            let xid2 = cq2
+                .out
+                .sent
+                .iter()
+                .find_map(|&(to, msg)| match msg {
+                    Concl::HypL(id) if to == cw.me => Some(id),
+                    _ => None,
+                })
+                .expect("Q2 sends G2(v2) to shared W");
+            assert!(dl_root::hyp_l(&mut cw.state, xid1, &mut cw.out));
+            assert!(dl_root::hyp_l(&mut cw.state, xid2, &mut cw.out));
+            cw.seed(&[g1_v1], &[b_u]);
+            cw.seed(&[g2_v2], &[b2_u]);
+            cw.flush();
+
+            assert!(cq1.take_pred(&cw) >= 1);
+            cq1.flush();
+            assert!(cq2.take_pred(&cw) >= 1);
+            cq2.flush();
+            assert!(
+                cq1.live(&[], &[b_u]).is_some(),
+                "Q1 discharges its own G1(v1)"
+            );
+            assert!(
+                cq1.live(&[], &[b2_u]).is_none(),
+                "Q1 must not discharge Q2's assumption G2(v2)"
+            );
+            assert!(
+                cq2.live(&[], &[b2_u]).is_some(),
+                "Q2 discharges its own G2(v2)"
+            );
+            assert!(
+                cq2.live(&[], &[b_u]).is_none(),
+                "Q2 must not discharge Q1's assumption G1(v1)"
+            );
+        }
+    }
+
+    /// Lemma L9 (Origin A rule-level replacement recovery): an outside holder `H` unfolds
+    /// empty-body `-> (∃r.A)(u)` and receives stuck `G(v) -> f_{e2}(u) ≈ w` from `W = hyp[e2]`,
+    /// which fails `pred_ready` and cannot hop to `Q`. Meanwhile `H` transports the plain
+    /// ancestor `-> (∃r.A)(u)` to `Q` by ordinary Pred; `Q` unfolds `f_{e2}(u)` directly with
+    /// an empty body, opens `W`, receives `G(v) -> f_{e2}(u) ≈ w`, and discharges `G(v)` by
+    /// Join to empty-body `-> f_{e2}(u) ≈ w`, where Eq derives `-> B(w)`.
+    #[test]
+    fn origin_a_outside_fc_clause_recovers_in_query_via_plain_existential_ancestor() {
+        let _observe = Observe::start(ARMS[0].1);
+        let mut sig = Sig::new();
+        let [q, h_cls, a, b, g] = ["Q", "H", "A", "B", "G"].map(|n| sig.class(n));
+        let [u, v, w] = ["u", "v", "w"].map(|n| sig.ind(n));
+        let [p1, r] = ["p1", "r"].map(|n| sig.role(n));
+        let e1 = sig.some_h(p1, h_cls);
+        let e2 = sig.some_h(r, a);
+        let (ix, _) = probe_ix(sig);
+        let dx = dix(&ix);
+        let run = DlRun::new(false, Default::default());
+        let l = |xl| lit(&ix, &run, xl);
+        let [RTerm::C(u_id), v_t, w_t] = [c(u, &ix), c(v, &ix), c(w, &ix)] else {
+            panic!("constants");
+        };
+        let u_t = RTerm::C(u_id);
+        let fc = RTerm::Fc(e2, u_id);
+        let g_v = l(XLit::Atom(g, v_t));
+        let ex_u = l(XLit::Atom(e2, u_t));
+        let eq_x_w = l(XLit::Eq(RTerm::X, w_t));
+        let eq_fc_w = l(XLit::Eq(fc, w_t));
+        let b_fc = l(XLit::Atom(b, fc));
+        let b_w = l(XLit::Atom(b, w_t));
+
+        let mut cq = Context::new(&ix, &run, q);
+        let mut ch = Context::new(&ix, &run, h_cls);
+        let mut cw = Context::new(&ix, &run, dx.hyp[&e2]);
+        cq.state.subs.insert(e1);
+        ch.link(&cq, e1);
+
+        // H holds empty-body `-> (∃r.A)(u)` and unfolds `f_{e2}(u)` locally; Q holds `-> G(v)`
+        // and `-> B(f_{e2}(u))`.
+        cq.seed(&[], &[g_v]);
+        cq.seed(&[], &[b_fc]);
+        cq.flush();
+        ch.seed(&[], &[ex_u]);
+        ch.flush();
+
+        // H's constant Hyper registered H on W = hyp[e2], and H sent plain `-> (∃r.A)(u)` to Q.
+        for &(to, msg) in &ch.out.sent {
+            if to == cw.me
+                && let Concl::DEdge(from, e) = msg
+            {
+                assert!(dl_rules::dedge(
+                    &ix,
+                    cw.me,
+                    &mut cw.state,
+                    from,
+                    e,
+                    &mut cw.out
+                ));
+            }
+        }
+        assert!(
+            cq.take_pred(&ch) >= 1,
+            "H transports plain -> (∃r.A)(u) to Q"
+        );
+        cq.flush();
+        assert!(
+            cq.live(&[], &[ex_u]).is_some(),
+            "Q receives empty-body -> (∃r.A)(u) and unfolds f_e2(u) itself"
+        );
+        for &(to, msg) in &cq.out.sent {
+            if to == cw.me
+                && let Concl::DEdge(from, e) = msg
+            {
+                assert!(dl_rules::dedge(
+                    &ix,
+                    cw.me,
+                    &mut cw.state,
+                    from,
+                    e,
+                    &mut cw.out
+                ));
+            }
+        }
+
+        // W derives `G(v) -> x ≈ w` and sends it to both H and Q.
+        cw.seed(&[g_v], &[eq_x_w]);
+        cw.flush();
+        assert!(ch.take_pred(&cw) >= 1);
+        ch.flush();
+        assert!(
+            ch.live(&[g_v], &[eq_fc_w]).is_some(),
+            "H receives stuck G(v) -> f_e2(u) = w"
+        );
+        assert!(
+            !dl_rules::pred_ready(&ix, dx, &run.lits, &clause(&[g_v], &[eq_fc_w])),
+            "stuck G(v) -> f_e2(u) = w fails pred_ready in H"
+        );
+
+        assert!(cq.take_pred(&cw) >= 1);
+        cq.flush();
+        assert!(
+            cq.live(&[], &[eq_fc_w]).is_some(),
+            "Q discharges G(v) by Join to empty-body -> f_e2(u) = w"
+        );
+        assert!(
+            cq.live(&[], &[b_w]).is_some(),
+            "Q fires unblocked empty-body Eq on -> f_e2(u) = w to derive -> B(w)"
+        );
+    }
+
+    /// Lemma L9 (productive `R_{I_0}` rewrite markers vs non-productive `b ≈ c`, plus
+    /// `register_body` + `rpred_c` delivery of `v_r`-only empty-body producers):
+    /// 1. With `b > c > a`, `-> b ≈ a` and `-> c ≈ a` send productive markers to `H`, which
+    ///    rewrites local `r(x, b)` and `x ≉ c` down to normal form `a` without needing a
+    ///    `b ≈ c` producer; meanwhile an injected `(b ≈ c) -> D(u)` in `Q` is not discharged
+    ///    by Join alone (confirming why L9 restricts bodies to productive triggers `M(I_0)`).
+    /// 2. When `-> G(v)` lives only in `v_r`, processing `G(v) -> B(u)` in `Q` calls
+    ///    `register_body`, `v_r` delivers `-> G(v)` via `rpred_c`, and Join discharges `G(v)`.
+    #[test]
+    fn transitive_equality_uses_productive_rewrite_markers_and_root_delivery() {
+        let _observe = Observe::start(ARMS[0].1);
+        let mut sig = Sig::new();
+        let [q, h_cls, d, g, b_cls] = ["Q", "H", "D", "G", "B"].map(|n| sig.class(n));
+        let [i0, i1, i2, v] = ["a", "b", "c", "v"].map(|n| sig.ind(n));
+        let (r, _r_inv) = sig.role_with_inv("r");
+        let e = sig.some_h(r, h_cls);
+        let (ix, root) = probe_ix(sig);
+        let run = DlRun::new(false, Default::default());
+        let l = |xl| lit(&ix, &run, xl);
+        let mut cs = [c(i0, &ix), c(i1, &ix), c(i2, &ix)];
+        cs.sort();
+        let [a_t, c_t, b_t] = cs; // b_t > c_t > a_t
+        let v_t = c(v, &ix);
+        let eq_ba = l(XLit::Eq(b_t, a_t));
+        let eq_ca = l(XLit::Eq(c_t, a_t));
+        let eq_bc = l(XLit::Eq(b_t, c_t));
+        let r_xb = l(XLit::Role(r, RTerm::X, b_t));
+        let r_xa = l(XLit::Role(r, RTerm::X, a_t));
+        let ne_xc = l(XLit::Ne(RTerm::X, c_t));
+        let ne_xa = l(XLit::Ne(RTerm::X, a_t));
+        let d_a = l(XLit::Atom(d, a_t));
+        let g_v = l(XLit::Atom(g, v_t));
+        let b_a = l(XLit::Atom(b_cls, a_t));
+
+        // 1. Productive `R_{I_0}` markers rewrite local literals in H down to `a_t`, while
+        //    non-productive `(b ≈ c) -> D(a)` in Q is not discharged by Join alone.
+        {
+            let mut cq = Context::new(&ix, &run, q);
+            let mut ch = Context::new(&ix, &run, h_cls);
+            cq.state.subs.insert(e);
+            ch.link(&cq, e);
+
+            cq.seed(&[], &[eq_ba]);
+            cq.seed(&[], &[eq_ca]);
+            cq.flush();
+            let mut delivered = 0usize;
+            for &(to, msg) in &cq.out.sent {
+                if to == ch.me
+                    && let Concl::HypL(xid) = msg
+                {
+                    assert!(dl_root::hyp_l(&mut ch.state, xid, &mut ch.out));
+                    delivered += 1;
+                }
+            }
+            assert_eq!(delivered, 2, "Q sends both productive rewrite markers to H");
+            ch.seed(&[], &[r_xb]);
+            ch.seed(&[], &[ne_xc]);
+            ch.flush();
+            assert!(
+                ch.live(&[eq_ba], &[r_xa]).is_some(),
+                "productive marker b = a rewrites local r(x, b) to r(x, a)"
+            );
+            assert!(
+                ch.live(&[eq_ca], &[ne_xa]).is_some(),
+                "productive marker c = a rewrites local x != c to x != a"
+            );
+
+            // Non-productive body spelling `b ≈ c` has no exact Join pivot in Q.
+            cq.seed(&[eq_bc], &[d_a]);
+            cq.flush();
+            assert!(
+                cq.live(&[], &[d_a]).is_none(),
+                "Join matches exact literal IDs and does not discharge congruent b = c"
+            );
+        }
+
+        // 2. `register_body` + `rpred_c` delivery of a `v_r`-only empty-body producer into Q.
+        {
+            let mut cr = Context::new(&ix, &run, root);
+            let mut cq = Context::new(&ix, &run, q);
+            cr.seed(&[], &[g_v]);
+            cr.flush();
+
+            cq.seed(&[g_v], &[b_a]);
+            cq.flush();
+            let mut reg_count = 0usize;
+            for &(to, msg) in &cq.out.sent {
+                if to == root
+                    && let Concl::REdge(from, u_id) = msg
+                {
+                    assert_eq!(from, cq.me);
+                    assert!(dl_root::redge(&mut cr.state, from, u_id, &mut cr.out));
+                    reg_count += 1;
+                }
+            }
+            assert!(
+                reg_count >= 1,
+                "register_body must register Q for v with root"
+            );
+            let mut rpred_count = 0usize;
+            for &(to, msg) in &cr.out.sent {
+                if to == cq.me
+                    && let Concl::RPred(cid) = msg
+                {
+                    assert!(dl_root::rpred_c(&ix, &mut cq.state, cid, &mut cq.out));
+                    rpred_count += 1;
+                }
+            }
+            assert!(rpred_count >= 1, "root must deliver -> G(v) via rpred_c");
+            cq.flush();
+            assert!(
+                cq.live(&[], &[b_a]).is_some(),
+                "Q discharges G(v) -> B(a) via Join once rpred_c delivers -> G(v)"
+            );
+        }
+    }
+
+    /// Lemma L10 (Sol P1 #4): when disjunctive Join produces empty-body `-> M(u) ∨ S(a, b)`
+    /// where `S(a, b) > M(u)` hides `M(u)` from `Maximum::apply`, `M(u)` is inactive on that
+    /// clause alone, yet `I_0 ⊨ (-> M(u) ∨ S(a, b))` with `I_0 ⊭ S(a, b)` guarantees an active
+    /// empty-body producer `-> M(u)` (or falsification of `S(a, b)`), restoring `Maximum::apply`.
+    #[test]
+    fn counting_disjunctive_join_domination_recovers_via_active_empty_body_producer() {
+        let _observe = Observe::start(ARMS[0].1);
+        with_ground_total(true, || {
+            let mut sig = Sig::new();
+            let [q, m] = ["Q", "M"].map(|n| sig.class(n));
+            let [u, v, w, w1, w2] = ["u", "v", "w", "w1", "w2"].map(|n| sig.ind(n));
+            let [r, s_lo, g_hi] = ["r", "s_lo", "g_hi"].map(|n| sig.role(n));
+            sig.at_most(m, 1, r, crate::classify::index::TOP);
+            let (ix, _) = probe_ix(sig);
+            let run = DlRun::new(false, Default::default());
+            let l = |xl| lit(&ix, &run, xl);
+            let [u_t, v_t, w_t, w1_t, w2_t] =
+                [c(u, &ix), c(v, &ix), c(w, &ix), c(w1, &ix), c(w2, &ix)];
+            // Role IDs satisfy `g_hi > s_lo`, and under `ground_total` every role atom > class atom.
+            let g_lit = l(XLit::Role(g_hi, v_t, w_t));
+            let s_lit = l(XLit::Role(s_lo, v_t, w_t));
+            let m_u = l(XLit::Atom(m, u_t));
+            let r_u_w1 = l(XLit::Role(r, u_t, w1_t));
+            let r_u_w2 = l(XLit::Role(r, u_t, w2_t));
+            let eq_w1_w2 = l(XLit::Eq(w1_t, w2_t));
+
+            let mut cq = Context::new(&ix, &run, q);
+            cq.seed(&[g_lit], &[m_u]);
+            cq.seed(&[], &[g_lit, s_lit]);
+            cq.seed(&[], &[r_u_w1]);
+            cq.seed(&[], &[r_u_w2]);
+            cq.flush();
+            assert!(
+                cq.live(&[], &[m_u, s_lit]).is_some(),
+                "Join produces empty-body -> M(u) v S(v, w)"
+            );
+            assert!(
+                cq.live(&[], &[eq_w1_w2]).is_none(),
+                "dominating role residue S(v, w) hides M(u) from Maximum::apply"
+            );
+            // Supply the active maximal empty-body producer `-> M(u)` mandated by `I_0`.
+            cq.seed(&[], &[m_u]);
+            cq.flush();
+            assert!(
+                cq.live(&[], &[eq_w1_w2]).is_some(),
+                "active empty-body producer -> M(u) fires Maximum::apply and derives -> w1 = w2"
+            );
+        });
+    }
+
+    /// Lemma L12 (Sol P1 #5b & P2): two-role split of a reused named-class context `N`.
+    /// 1. As an ordinary successor of `P` (under `Q`), `N` transports `G(v) -> x ≈ u` to `P`
+    ///    as local `G(v) -> f_e(x) ≈ u`; forward Eq against `-> N(f_e(x))` derives
+    ///    `G(v) -> N(u)` (where `hyper_at` for `N ⊑ Goal` is cut in `P` by `gbody`), and
+    ///    constants-only `G(v) -> N(u)` transports `P -> Q` where Join discharges `G(v)` so
+    ///    constant Hyper derives `-> Goal(u)`.
+    /// 2. As top-level query context `Q = N`, Join discharges `G(v)` on `G(v) -> x ≈ u` and
+    ///    reverse query Eq `u ↦ x` rewrites `-> B(u)` to `B(x)`.
+    #[test]
+    fn reused_named_context_recovers_via_forward_eq_and_pred_transport_and_top_level_join() {
+        let _observe = Observe::start(ARMS[0].1);
+        let mut sig = Sig::new();
+        let [q, p, n_cls, b, goal, g] = ["Q", "P", "N", "B", "Goal", "G"].map(|n| sig.class(n));
+        let [u, v] = ["u", "v"].map(|n| sig.ind(n));
+        let [r1, r2] = ["r1", "r2"].map(|n| sig.role(n));
+        let e1 = sig.some_h(r1, p);
+        let e2 = sig.some_h(r2, n_cls);
+        sig.clause(vec![n_cls], vec![goal]);
+        let (ix, _) = probe_ix(sig);
+        let run = DlRun::new(false, Default::default());
+        let l = |xl| lit(&ix, &run, xl);
+        let [u_t, v_t] = [c(u, &ix), c(v, &ix)];
+        let g_v = l(XLit::Atom(g, v_t));
+        let eq_x_u = l(XLit::Eq(RTerm::X, u_t));
+        let n_u = l(XLit::Atom(n_cls, u_t));
+        let goal_u = l(XLit::Atom(goal, u_t));
+        let b_u = l(XLit::Atom(b, u_t));
+
+        // 1. N reused as ordinary successor of P under Q: `G(v) -> N(u)` is cut in P by gbody,
+        //    transports to Q, discharges via Join, and constant Hyper derives `-> Goal(u)`.
+        {
+            let mut cq = Context::new(&ix, &run, q);
+            let mut cp = Context::new(&ix, &run, p);
+            let mut cn = Context::new(&ix, &run, n_cls);
+            cq.state.subs.insert(e1);
+            cp.state.subs.insert(e2);
+            cp.link(&cq, e1);
+            cn.link(&cp, e2);
+
+            cq.seed(&[], &[g_v]);
+            cq.flush();
+            cn.seed(&[g_v], &[eq_x_u]);
+            cn.flush();
+
+            assert!(cp.take_pred(&cn) >= 1);
+            cp.flush();
+            assert!(
+                cp.live(&[g_v], &[n_u]).is_some(),
+                "forward Eq in P derives G(v) -> N(u)"
+            );
+            assert!(
+                cp.live(&[g_v], &[goal_u]).is_none(),
+                "gbody cuts constant Hyper for N ⊑ Goal on G(v) -> N(u) inside P"
+            );
+            assert!(cq.take_pred(&cp) >= 1);
+            cq.flush();
+            assert!(
+                cq.live(&[], &[n_u]).is_some(),
+                "G(v) -> N(u) transports to Q and Join discharges G(v)"
+            );
+            assert!(
+                cq.live(&[], &[goal_u]).is_some(),
+                "constant Hyper in Q derives -> Goal(u) from empty-body -> N(u)"
+            );
+        }
+
+        // 2. N as top-level query context: Join clears sel and reverse query Eq derives B(x).
+        {
+            let mut cn = Context::new(&ix, &run, n_cls);
+            cn.seed(&[], &[g_v]);
+            cn.seed(&[], &[b_u]);
+            cn.seed(&[g_v], &[eq_x_u]);
+            cn.flush();
+            assert!(
+                cn.out.mine.contains(&Concl::Sub(b))
+                    || cn.state.subs.contains(&b)
+                    || cn.live(&[], &[Lit::x(b)]).is_some(),
+                "top-level query N discharges G(v) and runs reverse query Eq to derive B(x)"
+            );
+        }
     }
 }
 

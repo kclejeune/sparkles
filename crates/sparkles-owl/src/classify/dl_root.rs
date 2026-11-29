@@ -2367,6 +2367,15 @@ fn hyper_at<S: Sink>(
 ) -> bool {
     found.rule = "hyperc";
     let dx = dix(ix);
+    let gbody = gbody
+        && !super::dl_rules::has_dominated_local_head(
+            ix,
+            dx,
+            &out.dl().lits,
+            XLit::Atom(d, RTerm::C(u)),
+            &prem.1,
+            None,
+        );
     if gbody {
         if prem.1.is_empty()
             && let Some(l) = out
@@ -2821,6 +2830,14 @@ fn hyper_roles<S: Sink>(
         return true;
     }
     let inv = inv_of(ix, dx);
+    let prem_dom = super::dl_rules::has_dominated_local_head(
+        ix,
+        dx,
+        &out.dl().lits,
+        XLit::Atom(d, RTerm::C(u)),
+        &prem.1,
+        None,
+    );
     let mut failed = false;
     if let Some(x) = dl(st)
         && let Some(r) = x.root.as_deref()
@@ -2831,12 +2848,24 @@ fn hyper_roles<S: Sink>(
                 continue;
             }
             for &l in x.store.maxima(i) {
-                let (ends, n) = from(out.dl().lits.view(l, inv), inv);
+                let lv = out.dl().lits.view(l, inv);
+                let s_dom = super::dl_rules::has_dominated_local_head(
+                    ix,
+                    dx,
+                    &out.dl().lits,
+                    lv,
+                    s.c.head(),
+                    Some(l),
+                );
+                let (ends, n) = from(lv, inv);
                 for &(w, t, f) in &ends[..n] {
                     if w != u {
                         continue;
                     }
-                    if matches!(f, RTerm::C(_) | RTerm::Fc(..)) && (gbody || s.gbody) {
+                    if matches!(f, RTerm::C(_) | RTerm::Fc(..))
+                        && (gbody || s.gbody)
+                        && !(prem_dom || s_dom)
+                    {
                         continue;
                     }
                     if !for_each_all(ix, d, |a, b| {
@@ -2919,7 +2948,15 @@ fn on_role<S: Sink>(
     let dx = dix(ix);
     let inv = inv_of(ix, dx);
     let ground = matches!(f, RTerm::C(_) | RTerm::Fc(..));
-    if ground && gbody {
+    let prem_dom = super::dl_rules::has_dominated_local_head(
+        ix,
+        dx,
+        &out.dl().lits,
+        XLit::Role(s, RTerm::C(u), f),
+        &prem.1,
+        None,
+    );
+    if ground && gbody && !prem_dom {
         return true;
     }
     let over = |b: Ex,
@@ -2963,13 +3000,28 @@ fn on_role<S: Sink>(
     if let Some(r) = x.root.as_deref() {
         for &i in r.by_const.get(&u).into_iter().flatten() {
             let c = &x.store.clauses[i as usize];
-            if c.dead || ground && c.gbody {
+            if c.dead {
                 continue;
             }
             for &l in x.store.maxima(i) {
-                if let XLit::Atom(b, RTerm::C(w)) = out.dl().lits.view(l, inv)
+                let lv = out.dl().lits.view(l, inv);
+                if let XLit::Atom(b, RTerm::C(w)) = lv
                     && w == u
                 {
+                    if ground
+                        && c.gbody
+                        && !(prem_dom
+                            || super::dl_rules::has_dominated_local_head(
+                                ix,
+                                dx,
+                                &out.dl().lits,
+                                lv,
+                                c.c.head(),
+                                Some(l),
+                            ))
+                    {
+                        continue;
+                    }
                     if c.gbody && c.c.head() == [l] {
                         match defer_ground_holder(ix, st, &*out, l, c.c.body()) {
                             Some(true) => continue,
@@ -2989,11 +3041,26 @@ fn on_role<S: Sink>(
             }
             for &i in r.roles_of.get(&u).into_iter().flatten() {
                 let c = &x.store.clauses[i as usize];
-                if c.dead || ground && c.gbody {
+                if c.dead {
                     continue;
                 }
                 for &l in x.store.maxima(i) {
-                    let (ends, n) = from(out.dl().lits.view(l, inv), inv);
+                    let lv = out.dl().lits.view(l, inv);
+                    if ground
+                        && c.gbody
+                        && !(prem_dom
+                            || super::dl_rules::has_dominated_local_head(
+                                ix,
+                                dx,
+                                &out.dl().lits,
+                                lv,
+                                c.c.head(),
+                                Some(l),
+                            ))
+                    {
+                        continue;
+                    }
+                    let (ends, n) = from(lv, inv);
                     for &(w, t, g) in &ends[..n] {
                         if w == u
                             && g == f
@@ -10186,6 +10253,19 @@ pub(super) mod tests {
         pub(in crate::classify) fn at_most(&mut self, guard: Ex, n: u32, r: Role, filler: Ex) {
             self.dl.counting = true;
             self.dl.atmost.push((guard, n, r, filler));
+        }
+        pub(in crate::classify) fn self_loop(&mut self, r: Role) -> Ex {
+            let d = self.it.node(Node::SelfLoop(r));
+            self.sub(d, d);
+            d
+        }
+        pub(in crate::classify) fn self_count(&mut self, r: Role, filler: Ex) -> Ex {
+            let d = self.self_loop(r);
+            let q = self.it.node(Node::Conj(d.min(filler), d.max(filler)));
+            self.sub(q, q);
+            self.dl.self_counts.push((r, filler, q));
+            self.dl.counting = true;
+            q
         }
         fn all(&mut self, r: Role, c: Ex) -> Ex {
             self.it.node(Node::Forall(r, c))

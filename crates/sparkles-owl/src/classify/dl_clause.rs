@@ -951,10 +951,14 @@ impl Clause {
     }
     /// The maximal literals of the head under the order of a rooted run: each literal that
     /// no other literal of the head is above, without the atoms over y alone, in the head's
-    /// order. Empty when no literal of the head but those atoms is maximal.
+    /// order. An atom over y alone is never selected itself and only goes by Pred, so it
+    /// does not hide a non-`pred_ready` inequality (`x ≉ y`). Empty when no literal of the
+    /// head but those atoms is maximal.
     pub fn maximal_rooted(&self, o: &Rooted, out: &mut Vec<Lit>) {
         out.clear();
         let head = self.head();
+        let dominates =
+            |w: XLit, v: XLit| !(Rooted::over_y(w) && matches!(v, XLit::Ne(..))) && o.gt(w, v);
         match head {
             [] => return,
             &[only] => {
@@ -966,10 +970,10 @@ impl Clause {
             &[first, second] => {
                 let a = o.view(first);
                 let b = o.view(second);
-                if !Rooted::over_y(a) && !o.gt(b, a) {
+                if !Rooted::over_y(a) && !dominates(b, a) {
                     out.push(first);
                 }
-                if !Rooted::over_y(b) && !o.gt(a, b) {
+                if !Rooted::over_y(b) && !dominates(a, b) {
                     out.push(second);
                 }
                 return;
@@ -984,7 +988,7 @@ impl Clause {
             if Rooted::over_y(v) {
                 continue;
             }
-            if !views.iter().any(|&w| o.gt(w, v)) {
+            if !views.iter().any(|&w| dominates(w, v)) {
                 out.push(head[i]);
             }
         }
@@ -4244,7 +4248,10 @@ mod tests {
                     .filter(|&lit| {
                         let p = order.view(lit);
                         !Rooted::over_y(p)
-                            && !head.iter().any(|&other| order.gt(order.view(other), p))
+                            && !head.iter().any(|&other| {
+                                let w = order.view(other);
+                                !(Rooted::over_y(w) && matches!(p, XLit::Ne(..))) && order.gt(w, p)
+                            })
                     })
                     .collect();
                 clause.maximal_rooted(&order, &mut actual);

@@ -2,20 +2,30 @@
 
 ## Unreleased
 
-### Proof and locality repair for rooted selection
+### Proof extensions and locality and domination repairs for rooted selection
 
-The completeness proof for the repaired ground-body selection and non-root ground-body cut
-of rooted OWL 2 DL classification is complete relative to item 804's remaining global
-stage-of-facts model construction (roadmap item 1220). The proof extends single-edge Pred,
-holder-local Join and the repaired partner lookups across shared and chained successors,
-establishes exact producer availability and Origin A/B replacement reducts for outside
-clauses with `f_e(u)` heads, lifts counting premises and conclusions across selection and
-the successor delivery filter, and closes query Eq and Factor for loss of maximality,
-reverse query rewriting in reused named contexts and the rooted-edge case. Exhaustive
-falsification testing also uncovered and fixed a locality gap in `dl_rules::local`, which
-now keeps selected equalities mixing `x` or `y` with `f_e(u)`, inequalities mentioning `x`
-or `y`, and reflexive role atoms `r(x, x)` and `r(y, y)` local in Eq and Factor. Rule-level
-falsification tests and eight HermiT-verified targeted fixtures cover every lemma.
+Extended the completeness proof for the repaired ground-body selection and non-root
+ground-body cut of rooted OWL 2 DL classification with Lemmas L7 through L13 (roadmap
+item 1220), relative to item 804's stage-of-facts model construction for uncut empty-body
+clauses. The new lemmas prove transitive marker propagation and constants-only multi-hop
+Pred with single-hop local-calculus preservation, productive-trigger discharge and
+`register_body`/`rpred_c` root producer delivery without congruent body discharge,
+syntactic `f_e(u)` origins over `pred_ready`-residual ancestors and unit or
+constants-residual edges, counting lifting with maximal-pivot recovery at `u↓`, loss of
+maximality in query contexts for reverse query Eq and Factor, two-role reused named
+contexts, and rooted-edge Eq and Factor in query and root contexts, while leaving
+multi-context model-fragment lifting for outside non-`pred_ready` residual heads open in
+item 1220. Falsification checking also uncovered and repaired three calculus defects:
+`dl_rules::local_in` keeps selected equalities mixing `x` or `y` with `f_e(u)`,
+inequalities over `x` or `y`, reflexive role atoms `r(x, x)` and `r(y, y)`, and
+`diagonal_literal`-normalized `SelfLoop` and `self_atoms` `Atom(d, X)` local in `dl_eq`
+(where reflexive roles, diagonal atoms and inequalities are eligible `Eq` targets and
+`Factor` acts on pairs of equalities); `dl_rules::has_dominated_local_head` prevents
+`gbody` and `sel` from deadlocking clauses whose maximal `no_xy` atom or role dominates a
+non-`pred_ready` literal over `x` or `y` without `f_e(x)`; and `Clause::maximal_rooted`
+prevents an `over_y` atom from hiding a non-`pred_ready` inequality `x ≉ y`. Direct
+rule-level falsification tests and eight HermiT-verified targeted fixtures cover every
+repaired path and proved lemma mechanism.
 
 ### Object-key encoding per key
 

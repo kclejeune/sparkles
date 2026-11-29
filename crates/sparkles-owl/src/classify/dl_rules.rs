@@ -4020,6 +4020,93 @@ pub(super) fn local(v: super::dl_clause::XLit) -> bool {
                 ))
 }
 
+/// [`local`], extended with diagonal atoms `XLit::Atom(d, RTerm::X)` produced by
+/// [`diagonal_literal`] for `Node::SelfLoop(_)` and `dx.self_atoms`. `Eqs::admits_parts`
+/// admits `Eq(x ↦ u)` on those atoms in every context while `pred_ready` refuses them, so
+/// full selection must keep them local in `dl_eq`.
+pub(super) fn local_in(ix: &Index, dx: &DlIx, v: super::dl_clause::XLit) -> bool {
+    local(v)
+        || matches!(
+            v,
+            super::dl_clause::XLit::Atom(d, RTerm::X)
+                if matches!(ix.head(d).node, super::index::Node::SelfLoop(_))
+                    || dx.self_atoms.binary_search(&d).is_ok()
+        )
+}
+
+/// Whether a clause's residual head carries a non-`pred_ready` literal mentioning `x` or `y`
+/// (without `f_e(x)`) that can be dominated by a `no_xy` maximal atom or role `v_max`.
+///
+/// Under `Rooted::gt`, a `no_xy` maximal literal dominates a non-`pred_ready` `!no_xy`
+/// literal in exactly two cases:
+/// 1. a plain ground atom `A(u)` or `r(u₁, u₂)` dominating `x ≉ w`, `y ≉ w`, or `x ≉ y`,
+/// 2. a constant-successor atom `A(f_e(u))` or `r(f_e(u), …)` dominating a non-`pred_ready`
+///    literal over `x` or `y` without `f_e(x)` (`B(x)`, `r(x, x)`, `r(x, u)`, `r(y, y)`,
+///    `r(y, u)`, `x ≈ f_e'(w)`, `y ≈ f_e'(w)`, `x ≉ t`, `y ≉ t`).
+///
+/// Leaving such a clause cut on `v_max` deadlocks it because `pred_ready` refuses the clause
+/// while the dominated literal is absent from `maximal_rooted`.
+pub(super) fn has_dominated_local_head(
+    ix: &Index,
+    dx: &DlIx,
+    lits: &Lits,
+    v_max: super::dl_clause::XLit,
+    head: &[Lit],
+    without: Option<Lit>,
+) -> bool {
+    use super::dl_clause::{XLit, terms_of};
+    if head.len() <= usize::from(without.is_some())
+        || !matches!(v_max, XLit::Atom(..) | XLit::Role(..))
+        || !no_xy(v_max)
+    {
+        return false;
+    }
+    let (ts, n) = terms_of(v_max);
+    let has_fc = ts[..n].iter().any(|t| matches!(t, RTerm::Fc(..)));
+    let inv = |r: Role| dx.inv(ix, r);
+    head.iter().copied().any(|m| {
+        if Some(m) == without {
+            return false;
+        }
+        if !has_fc {
+            m.kind() == XL
+                && matches!(
+                    lits.view(m, inv),
+                    XLit::Ne(a, b)
+                        if [a, b].iter().any(|t| matches!(t, RTerm::X | RTerm::Y))
+                            && !matches!(a, RTerm::Fx(_) | RTerm::Fc(..))
+                            && !matches!(b, RTerm::Fx(_) | RTerm::Fc(..))
+                )
+        } else {
+            match m.kind() {
+                X => true,
+                XL => {
+                    let mv = lits.view(m, inv);
+                    let (mts, mn) = terms_of(mv);
+                    let mts = &mts[..mn];
+                    if !mts.iter().any(|t| matches!(t, RTerm::X | RTerm::Y))
+                        || mts.iter().any(|t| matches!(t, RTerm::Fx(_)))
+                    {
+                        return false;
+                    }
+                    !matches!(
+                        mv,
+                        XLit::Eq(a, b)
+                            if [a, b]
+                                .iter()
+                                .all(|t| matches!(t, RTerm::X | RTerm::Y | RTerm::C(_)))
+                    ) && !matches!(
+                        mv,
+                        XLit::Role(_, a, b)
+                            if matches!((a, b), (RTerm::X, RTerm::Y) | (RTerm::Y, RTerm::X))
+                    )
+                }
+                _ => false,
+            }
+        }
+    })
+}
+
 /// Scratch bytes per element needed by [`prune`] on a product premise list with length >= 2:
 /// covers both `sort_by_key` scratch (`size_of::<Side>()`) and `keep`
 /// (`size_of::<(Side, u64, u64, bool)>()`).

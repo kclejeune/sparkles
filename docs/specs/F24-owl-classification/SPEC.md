@@ -1677,157 +1677,285 @@ with a mixed head that cannot go by Pred, Hyper over x can keep the other
 residues, which can still obstruct the ground or successor pivot. A reduct
 argument or a decreasing replacement derivation is required for those cases.
 
-**Completing item 1220's proof of the repaired selection and cut.** The remaining
-obligations of item 1220 and item 1250's first three obligations are discharged by
-seven further lemmas, numbered L7 through L13 after the six earlier lemmas above
-(flags, non-root bodies, holder-local Join, mode `129` return filtering, single-edge
-Pred, and repaired partner lookups). The argument fixes a completed saturation of an
-admitted rooted run and works relative to the stage-of-facts model construction `I_0`
-for the uncut empty-body clauses of the query context `Q` and the root `v_r`.
+**Extending item 1220's proof of the repaired selection and cut.** Seven further lemmas,
+numbered L7 through L13 after the six earlier lemmas above (flags, non-root bodies,
+holder-local Join, mode `129` return filtering, single-edge Pred, and repaired partner
+lookups), discharge the locality, productive-trigger, counting-lifting, and query Eq and
+Factor obligations of item 1220 and narrow item 1250's first three obligations to the
+multi-context model-fragment lifting boundary. The argument fixes a completed saturation of
+an admitted rooted run and works relative to a stage-of-facts model `I_0` (with convergent
+ground rewrite system `R_{I_0}`) of the set `S_0` of uncut empty-body clauses of the query
+context `Q` and the root `v_r`. In `I_0`, every clause `→ Δ ∈ S_0` is satisfied, every
+`R_{I_0}`-irreducible ground atom `A ∈ I_0` has an exact empty-body producer `→ R ∨ A ∈ S_0`
+with `A` strictly maximal and `I_0 ⊭ R`, and every oriented rule `(s ↦ t) ∈ R_{I_0}` has an
+exact empty-body producer `→ R ∨ (s ≈ t) ∈ S_0` with `s ≈ t` strictly maximal and
+`I_0 ⊭ R`. Let `M(I_0)` denote the set of those productive `ground_trigger` literals of `I_0`
+(`R_{I_0}`-irreducible ground atoms true in `I_0` and oriented constant rules `u ↦ v ∈ R_{I_0}`),
+and let `red_{I_0}(H)` denote the ground-reduct obtained from clauses of context `H` whose
+ground body literals all lie in `M(I_0)`.
 
-**Lemma L7 (Exhaustive locality of non-`pred_ready` literals over `x` and `y`).**
-An exhaustive check over every `XLit` shape mentioning `x` or `y` revealed a real
-completeness gap in `dl_rules::local`. The predicate previously returned true only for
-literals holding `f_e(x)` and for role atoms between `x` or `y` and a constant or
-`f_e(u)`. It returned false for equalities mixing `x` or `y` with `f_e(u)`, for
-inequalities over `x` or `y`, and for reflexive role atoms `r(x, x)` and `r(y, y)`,
-even though `pred_ready` rejects all of them. Under ground-body selection, `dl_eq`
-skipped Eq and Factor on a selected clause with one of those literals maximal while no
-predecessor could ever receive that clause. `dl_rules::local` now returns true for any
-literal holding `f_e(x)`, any literal mixing `x` or `y` with `f_e(u)`, any inequality
-mentioning `x` or `y`, and any role atom mentioning `x` or `y` other than `s(y, x)` and
-its canonical inverse form `s⁻(x, y)`. Every literal with neither `x` nor `y` nor
-`f_e(x)` still has `local` false. Because DL normalization registers an inverse for
-every named object property, every literal over `x`, `y`, or `f_e(x)` falls into an
-exhaustive three-way partition: atoms over `x`, which stay unblocked in Hyper over `x`
-because `sel_x = sel && ready` is false and `sel_partners_x` is true; `pred_ready`
-literals accepted by ordinary Pred; and local literals that stay unblocked in Eq and
-Factor.
+**Lemma L7 (Exhaustive locality and non-deadlocking domination over `x`, `y`, and `f_e(x)`).**
+Exhaustive checking over every `XLit` shape mentioning `x` or `y` uncovered three calculus
+defects that are now repaired. First, `dl_rules::local` previously returned true only for
+literals holding `f_e(x)` and for role atoms between `x` or `y` and a constant or `f_e(u)`,
+returning false for equalities mixing `x` or `y` with `f_e(u)`, for inequalities over `x`
+or `y`, and for reflexive role atoms `r(x, x)` and `r(y, y)` even though `pred_ready`
+refuses all of them. Second, `dl_rules::diagonal_literal` (`dl_rules.rs:2803-2816`)
+normalizes `r(x, x)` into `XLit::Atom(d, RTerm::X)` whenever `d` is `Node::SelfLoop(r)` or
+belongs to `dx.self_atoms`; `Eqs::admits_parts` (`dl_eq.rs:209-215`) explicitly admits
+`XLit::Atom(d, RTerm::X)` as an `Eq(x ↦ u)` target in every context while `pred_ready`
+refuses it, yet `local` returned false. `dl_rules::local_in` now extends `dl_rules::local`
+to return true for any literal holding `f_e(x)`, any literal mixing `x` or `y` with `f_e(u)`,
+any inequality mentioning `x` or `y`, any role atom mentioning `x` or `y` other than
+`s(y, x)` and its canonical inverse `s⁻(x, y)`, and any diagonal `XLit::Atom(d, RTerm::X)`
+for `Node::SelfLoop(_)` or `dx.self_atoms` (with `Eqs::query_forms_only` also requiring
+`dx.self_atoms.is_empty()`). Every literal with neither `x` nor `y` nor `f_e(x)` keeps
+`local_in` false. Reflexive roles, diagonal atoms and inequalities are eligible `Eq`
+targets, while `Factor` acts on pairs of equalities. Because DL normalization registers an
+inverse for every named object property, every literal over `x`, `y`, or `f_e(x)` falls into
+an exhaustive partition: ordinary atoms over `x`, which stay unblocked in Hyper over `x`
+because `sel_x = sel && ready` is false and `sel_partners_x` is true; `pred_ready` literals
+accepted by ordinary Pred; and `local_in` literals that stay unblocked in `dl_eq` (Eq and
+Factor). Third, under `Rooted::gt`, a maximal `no_xy` atom or role can dominate a
+non-`pred_ready` literal mentioning `x` or `y` without `f_e(x)` in two exact cases: a plain
+ground atom `A(u)` or `r(u_1, u_2)` dominates `x ≉ w`, `y ≉ w`, or `x ≉ y`, and a
+constant-successor atom `A(f_e(u))` or `r(f_e(u), …)` dominates `B(x)`, `r(x, x)`, `r(x, u)`,
+`r(y, y)`, `r(y, u)`, `x ≈ f_e'(w)`, `y ≈ f_e'(w)`, `x ≉ t`, and `y ≉ t`. Leaving such a
+clause cut on its maximal `no_xy` literal deadlocked it under `gbody` and `sel` because
+`pred_ready` refused the clause while `maximal_rooted` hid the dominated literal.
+`dl_rules::has_dominated_local_head` now detects both shapes and bypasses `gbody` and `sel`
+in `hyper_at`, `hyper_roles`, `on_role`, and `dl_eq` (while `restricted_parts` continues to
+forbid purely `no_xy` conditional conclusions). Likewise, `Clause::maximal_rooted` prevents an
+`over_y` atom such as `B(y)` from hiding a non-`pred_ready` inequality `x ≉ y` (which
+otherwise yielded an empty maximal set on a non-`pred_ready` clause), while keeping `max`
+empty on `pred_ready` clauses such as `B(y) ∨ (x ≈ y)`.
 
-**Lemma L8 (Transitive marker propagation and Pred transport across shared and chained
-successors).** Every processed clause whose maximal literal passes `ground_trigger`
-runs `ground_out`, including ground markers `A → A`. Every productive ground trigger of
-`Q` therefore propagates transitively across any ordinary successor chain
-`Q = v_0 → v_1 → … → v_k`, including chains passing through a shared successor. By
-induction on the chain length `k`, any `pred_ready` clause without `r(x, u)` that `v_k`
-derives under ground markers of `Q` transports along each edge `v_i → v_{i-1}` with
-the edge's core and role partners resolved at each hop, arriving in `Q` with only
-ground literals in its body. A shared successor retains each predecessor's markers as
-body conditions rather than unconditional facts, so clauses transported back to `Q`
-carry only the conditions they actually used and cannot leak another predecessor's
-assumptions into `Q`.
+**Lemma L8 (Transitive marker propagation, constants-only multi-hop Pred, and single-hop
+local handoff across shared and chained successors).** Every processed clause whose maximal
+literal passes `ground_trigger` runs `ground_out` before `!is_marker(c)`
+(`dl_root.rs:3333-3338`), including ground markers `A → A`. Every productive trigger in
+`M(I_0)` therefore propagates transitively down any ordinary successor chain
+`Q = v_0 → v_1 → … → v_k`, including chains passing through a shared successor. A shared
+successor retains every predecessor's markers in clause bodies rather than as unconditional
+facts, so distinct predecessors' assumptions never leak across it and triggers outside
+`M(I_0)` never enter `red_{I_0}(v_i)`. Transport back up the chain divides into two cases.
+First, by induction on the chain length `k`, any `pred_ready` clause `Γ_g → Δ_c` whose head
+mentions only constants (or is empty) transports unchanged along `v_k → … → v_0 = Q`
+whenever each edge `v_i → v_{i-1}` resolves its core and role needs against unit or
+constants-only-residual partners whose bodies lie in `M(I_0)`. Second, when a `pred_ready`
+clause in `v_k` holds `A(y)`, `s(y, x)`, `x ≈ y`, or `x ≈ u`, or meets a disjunctive edge
+partner in `v_{k-1}` whose residue mentions `x` or `f_{e_k}(x)`, one ordinary `pred` hop
+(`dl_rules.rs:9282-9298`) substitutes `y ↦ x` and `x ↦ f_{e_k}(x)` into `A(x)`,
+`s(x, f_{e_k}(x))`, `f_{e_k}(x) ≈ x`, or `f_{e_k}(x) ≈ u`. That image fails `pred_ready` and
+does not take a second Pred hop directly; instead, every substituted literal lands in
+`Atom(_, X)` (unblocked in Hyper over `x` under `sel_x = false` and `sel_partners_x = true`)
+or `local_in` (unblocked in Eq, Factor, and local role and counting rules by Lemma L7), with
+`has_dominated_local_head` preventing ground or successor domination deadlocks in `v_{k-1}`.
+Closing multi-hop chains that retain non-`pred_ready` `!no_xy` disjuncts in an intermediate
+context requires the multi-context model-fragment lifting invariant noted in the boundary
+below.
 
-**Lemma L9 (Producer availability and replacement reducts for outside clauses,
-discharging item 1250's first three obligations).** In the stage-of-facts model `I_0`
-built over the uncut empty-body clauses of `Q` and `v_r`, every ground atom `A` true in
-`I_0` has an exact empty-body producer `→ R ∨ A` in `Q` or `v_r` with `A` strictly
-maximal and `R` false in `I_0`. Likewise every ground equality `b ≈ c` true in `I_0` is
-witnessed by the convergent rewrite system `R_{I_0}` whose oriented rules `u → v` each
-have an exact empty-body producer `→ R ∨ (u ≈ v)` in `Q` or `v_r` with `u ≈ v` strictly
-maximal and `R` false in `I_0`. A transitive congruent equality needs no producer of
-its own spelling because ordered equality resolution rewrites its operands directly by
-the productive rules of `R_{I_0}`. Now take an applicable ground-bodied clause `Γ → Δ`
-with a head false in `I_0` held by a context `H` outside `Q` and `v_r`. If `Δ` contains
-any non-`pred_ready` literal over `x`, `y`, or `f_e(x)`, Lemma L7 and `sel_partners_x`
-keep that literal active locally until only `pred_ready` or `f_e(u)` literals remain.
-When no head literal mentions `f_e(u)`, the residual clause passes `pred_ready` (or
-carries `r(x, u)`, which is local and accepted by rooted Pred) and transports by Lemma
-L8 to `Q`, where holder-local Join discharges `Γ` against `Q`'s exact empty-body
-producers to an uncut empty-body false clause in `Q`. When `Δ` contains a literal over
-`f_e(u)`, structural induction over the syntactic inventory of `f_e(u)` producers shows
-that `f_e(u)` entered `H` in one of two ways. In Origin A, `H` unfolded a plain
-constant existential `(∃r.A)(u)` or minimum witness holder `M(u)` by uncut constant
-Hyper. Because that ancestor atom holds no `f_e(u)`, once any false `x` or `f_e(x)`
-disjuncts resolve, it passes `pred_ready` and transports to `Q` by Lemma L8. `Q`
-unfolds `f_e(u)` itself with an empty body, opens the successor `W = hyp[e]` directly
-by `DEdge`, receives `W`'s `pred_ready` clause in one hop, and discharges its ground
-body by Join in `Q` to an uncut empty-body replacement reduct. In Origin B, `f_e(u)`
-reached `H` through an empty-body root fact delivered from `v_r`. Then `v_r` itself
-opened `W = hyp[e]`, so `W` lies in `reach_set`, `Q`'s ground triggers reach `W`
-through `m_note` and `rmark`, `W` sends its `pred_ready` clause to `v_r`, `v_r`
-discharges any root-only disjunctive body literals by Join under `join_exempt = 2`, and
-`m_offer` (which inspects only the clause's body triggers and never its head) returns
-the remaining conditional `f_e(u)` clause to `Q`. Mode `129` `rret` then discharges the
-remaining body against `Q`'s empty-body producers to an uncut empty-body replacement
-reduct in `Q`.
+**Lemma L9 (Productive-trigger discharge, root producer delivery, and syntactic origins of
+outside `f_e(u)` clauses).** `join_body`, `join_head`, `m_offer`, and `rret` match exact
+literal IDs and `dl_eq` never rewrites body literals, so an arbitrary stored clause
+`(b ≈ c) → D` where `b, c > a` hold in `I_0` only via `b ↦ a` and `c ↦ a` has no exact Join
+pivot in `Q`. Accordingly, `red_{I_0}` restricts ground bodies to productive triggers
+`M(I_0)`. A non-productive congruent equality `b ≈ c` true in `I_0` (`b ↦* a ←* c` under
+`R_{I_0}`) needs no body marker of its own spelling: every local literal over `b` or `c`
+rewrites step by step to `a` under the productive markers of `R_{I_0}` (`local_in` is true,
+unblocked by `gbody` and `sel`), and every `pred_ready` literal over `b` or `c` transports
+to `Q` where uncut empty-body `Eq` rewrites it under `R_{I_0}`. For any top-level query
+clause `Γ_g → Δ` in `Q` with `Γ_g ⊆ M(I_0)` (having `Γ_x = Γ_y = ∅` because top-level query
+derivations use `Q`'s core units rather than predecessor hypotheses), every literal `L ∈ Γ_g`
+has an exact empty-body producer `→ R_L ∨ L ∈ S_0` in `Q` or `v_r` with `L` strictly maximal
+and `I_0 ⊭ R_L`. Whenever that producer lives in `v_r`, processing `Γ_g → Δ` in `Q` calls
+`register_body` (`dl_rules.rs:9873`) for every constant in `Γ_g`, and `v_r` delivers the
+empty-body producer to `Q` via `rpred_c` (`dl_root.rs:3351`). Holder-local Join in `Q` then
+discharges `Γ_g` to an uncut empty-body clause `→ R_* ∨ Δ ∈ S_0` with `I_0 ⊭ R_*`.
 
-**Lemma L10 (Lifting counting premises and conclusions under selection and the delivery
-filter).** Every local or mixed counting inference is unblocked by both `gbody` and
-`sel`. Specifically, `at_most` at `x` looks up selected holders through
-`for_each_holder` and `for_each_partner_x`, `at_most_edge` and `at_most_self` never
-check `gbody` or `sel`, qualification along `on_rl` is unblocked, `count::on_max` and
-`count::on_filler` cut only when both endpoints are ground, and `Maximum::apply` cuts
-only when every participating literal is purely ground. Only pure-ground counting
-inferences over constants and `f_e(u)` are cut while a premise carries a ground body.
-In `Q`, Join discharges those ground bodies to empty-body clauses; in an outside holder
-`H`, Lemmas L8 and L9 supply the uncut empty-body counterparts in `Q` or `v_r`, after
-which item 1229's arrival-order closure derives the counting conclusion. Under
-counting, `meets` returns true unconditionally and both `dedge` and `process` set
-`any = dx.counting || dx.root.is_some()`, so the successor delivery filter drops no
-`pred_ready` counting clause. Non-`pred_ready` counting equalities `x ≈ f_e(u)` and
-inequalities `x ≉ t` stay local by Lemma L7, and currently admitted rooted counting
-runs also exclude inverse roles beside at-most restrictions through `needs_nom`
-(tracked by item 1283).
+For a purely `no_xy` conditional clause `Γ_g → Δ` with `Γ_g ⊆ M(I_0)` containing `f_e(u)`
+in an outside holder `H` (neither `Q` nor `v_r`), the syntactic producer inventory gives
+four origins:
+1. **Origin A (constant Hyper in `H`).** Because `hyper_at` cuts `gbody`, `H` can unfold
+   `(∃e.A)(u)` or a minimum witness holder `M(u)` only from an empty-body clause
+   `→ R ∨ (∃e.A)(u)` with `(∃e.A)(u)` maximal. When `R` is `pred_ready` and every edge along
+   `H → … → Q` resolves against unit or constants-only-residual partners in `M(I_0)` with
+   residues false in `I_0`, `→ R ∨ (∃e.A)(u)` transports to `Q` by Lemma L8, yielding
+   `→ R' ∨ (∃e.A)(u) ∈ S_0` with `I_0 ⊭ R'`. Hence `(∃e.A)(u) ∈ I_0`, so `Q ∪ v_r` holds an
+   exact empty-body producer `→ R_0 ∨ (∃e.A)(u↓)` with `(∃e.A)(u↓)` strictly maximal, which
+   unfolds `f_e(u↓)` directly in `Q` or `v_r`, opens `W = hyp[e]` by `DEdge`, and receives
+   `W`'s `pred_ready` clause directly.
+2. **Origin B (empty-body root delivery and root return).** When `f_e(u)` entered `H` from
+   `v_r` (directly via `rpred_c` or via `rret`), `v_r` itself opened `W = hyp[e]`, so `W`
+   lies in `reach_set`. Every `Q`-owned trigger in `M(I_0)` reaches `v_r` and `W` through
+   `m_note` and `rmark`, root Join discharges every `v_r`-owned trigger of `Γ_g` under
+   `join_exempt = 2`, and `v_r` then either returns the remaining conditional clause to `Q`
+   via `m_offer` and mode `129` `rret` (when `Γ_g` stays non-empty, since every remaining
+   body literal is a `ground_trigger` announced by `Q`) or delivers the resulting empty-body
+   clause to `Q` via `rpred_c` upon constant registration (or derives `→ ⊥` directly in
+   `v_r`).
+3. **Origin C (empty-body Eq rebase `f_e(v) ↦ f_e(u)` in `H`).** Because `Eq(v ↦ u)` on
+   `f_e(v)` is pure `no_xy`, a purely `no_xy` rebase inside `H` requires empty-body
+   `→ R ∨ (v ≈ u)`, which is constants-only and `pred_ready`; under unit or
+   constants-only-residual edges it transports to `Q`, putting `v ↦* u↓` in `R_{I_0}` so
+   `Q` or `v_r` rebases its own `f_e(v)` counterpart to `f_e(u↓)`.
+4. **Origin D (local Eq `f_s(x) ↦ f_e(u)` or `x ↦ f_e(u)` in `H`).** Any `Eq(f_e(u) ↦ w)`
+   on a head derived by `f_s(x) ↦ f_e(u)` or `x ↦ f_e(u)` is simulated locally by rewriting
+   the `local` equality `f_s(x) ≈ f_e(u)` or `x ≈ f_e(u)` to `f_s(x) ≈ w` or `x ≈ w` first;
+   `root_pred` via `W = hyp[e]` (`at_consts`) is never cut by `gbody` or `sel`; universals
+   and mixed counting on `r(u, f_s(x))` or `r(u, x)` fire unblocked before the rewrite; and
+   `has_dominated_local_head` prevents deadlock whenever a non-`pred_ready` `!no_xy` literal
+   such as `B(x)` sits beside `A(f_e(u))`.
 
-**Lemma L11 (Loss of maximality in a query context).** Suppose a selected clause
-`Γ_g → Δ ∨ (x ≈ u)` in a query context `Q` has `x ≈ u` maximal, and Join discharges
-`Γ_g` against empty-body disjunctive producers in `Q`, producing an empty-body clause
-`C' = (→ R ∨ Δ ∨ (x ≈ u))` whose flags `gbody` and `sel` are both false and whose
-residue `R` is wholly false in `I_0`. Even when a literal in `R` dominates `x ≈ u`
-under the shared ground order so `x ≈ u` ceases to be maximal in `C'`, `C'` is uncut
-and belongs to the empty-body stage of facts of `Q`. Since `I_0` satisfies every
-empty-body clause of `Q` while both `R` and `Δ` are false in `I_0`, `I_0` satisfies
-`x ≈ u`. Either uncut empty-body inferences falsify the dominating literals of `R` and
-restore `x ≈ u` as maximal in an empty-body clause, or `Q` already holds a smaller
-productive empty-body clause `→ Δ_0 ∨ (x ≈ u_0)` with `x ≈ u_0` maximal and `sel`
-false. In either case forward and reverse query Eq and Factor fire unblocked on the
-recovered empty-body equality.
+Outside clauses whose Origin A ancestor, intermediate edge partners, or local head retain
+non-`pred_ready` `!no_xy` disjuncts (such as `→ B(x) ∨ (∃e.A)(u)` or `G(v) → A(x) ∨ (x ≈ u)`)
+require constructing per-context local model fragments `I_H` satisfying `red_{I_0}(H)` across
+contexts, which remains open in item 1220 alongside item 804's global model construction.
 
-**Lemma L12 (Reverse query rewriting in a reused named-class context).** A named class
-`N` participates in two distinct roles. When `N` is the top-level query context `Q` for
-`N ⊑ B`, Join discharge and Lemma L11 clear `sel` on `x ≈ u` inside `N`, so reverse
-query Eq `u ↦ x` rewrites named-class atoms `B(u)` to `B(x)` unblocked. When `N` is
-reused as an ordinary successor of a predecessor `P` along an existential edge
-`f_e(x)`, `P` never requires reverse rewriting `u ↦ f_e(x)`. Instead `N` transports
-`x ≈ u` to `P` as `f_e(x) ≈ u`, which is local because it holds `f_e(x)` and orients
-forward `f_e(x) ↦ u`. Forward Eq in `P` rewrites `r(x, f_e(x))`, `N(f_e(x))`, and every
-propagated hypothesis over `f_e(x)` to `u`, so constant Hyper at `u` derives every
-consequence directly without rewriting `u` back to `f_e(x)`.
+**Lemma L10 (Lifting counting premises and conclusions under selection, disjunctive Join,
+and the delivery filter).** Every local or mixed counting inference is unblocked by both
+`gbody` and `sel`. Specifically, `at_most` at `x` looks up selected holders through
+`for_each_holder` and `for_each_partner_x`, `at_most_edge` and `at_most_self` never check
+`gbody` or `sel`, qualification along `on_rl` is unblocked, `count::on_max` and
+`count::on_filler` cut only when both endpoints are ground, and `Maximum::apply` cuts only
+when every participating literal is purely ground. Only pure-ground counting inferences over
+constants and `f_e(u)` are cut while a premise carries a ground body. In `Q`, Join
+discharges `Γ_g ⊆ M(I_0)` on a conditional guard `Γ_g → M(u)` (or counting edge `r(u, w_i)`
+or qualification atom `B(w_i)`) to an empty-body clause `C' = (→ R ∨ M(u)) ∈ S_0` with
+`I_0 ⊭ R`. Even when a false residue in `R` (such as a role atom `S(a, b) > M(u)`) dominates
+the counting pivot so `M(u)` is inactive in `C'`, `I_0 ⊨ C'` and `I_0 ⊭ R` imply
+`M(u) ∈ I_0`. Hence `M(u↓) ∈ I_0`, so `Q ∪ v_r` holds an exact empty-body producer
+`→ R_0 ∨ M(u↓) ∈ S_0` with `M(u↓)` strictly maximal (`gbody = false, sel = false`) and
+`I_0 ⊭ R_0`, and likewise for each qualified counting edge `q(u↓, w_i↓)`. If all producers
+live in `v_r`, `v_r` fires `Maximum::apply` directly; if any lives in `Q`, its maximal
+literal registers `Q` with `v_r` for `u↓` (`on_max`), delivering the remaining `v_r`
+producers via `rpred_c`, so item 1229's arrival-order closure fires `Maximum::apply` unblocked
+at `u↓`. Under counting, `meets` returns true unconditionally (`dl_rules.rs:8859`), `dedge`
+sets `any = dx.counting || dx.root.is_some()` (`dl_rules.rs:8901`), and `process` checks
+`rooted || role_of(ix, e).is_some_and(|r| meets(ix, c, r))` (`dl_rules.rs:9897`), so the
+successor delivery filter drops no `pred_ready` counting clause. Non-`pred_ready` counting
+equalities `x ≈ f_e(u)`, inequalities `x ≉ t`, and diagonal `self_atoms` over `x` stay local
+by Lemma L7, and currently admitted rooted counting runs also exclude inverse roles beside
+at-most restrictions through `needs_nom` (tracked by item 1283).
 
-**Lemma L13 (Rooted-edge Eq and Factor over `f_e(u_0)`).** Take a conditional Eq or
-Factor step over `f_e(u_0)` in holder `H`. If `H` is the root `v_r`, `restricted_parts`
-blocks conditional `no_xy` Eq and Factor inside `v_r`, yet `m_offer` returns the
-conditional `f_e(u_0)` clause to `Q` after any root-local disjunctive Join, and mode
-`129` `rret` discharges its body to an uncut empty-body clause in `Q`, where Eq and
-Factor fire unblocked. If `H` is `Q`, query Join discharges the ground body directly to
-an uncut empty-body clause, with Lemma L11 handling any dominating false residue. If
-`H` is neither `Q` nor `v_r`, Lemma L9 supplies an uncut empty-body replacement reduct
-in `Q` through Origin A or Origin B, where Eq and Factor fire unblocked.
+**Lemma L11 (Loss of maximality in a query context for reverse Eq and Factor).** Suppose a
+selected clause `Γ_g → Δ ∨ (x ≈ u)` in a query context `Q` has `Γ_g ⊆ M(I_0)` and
+`I_0 ⊭ Δ`. Holder-local Join in `Q` (with `register_body` and `rpred_c` supplying any
+`v_r`-owned producers) yields an empty-body clause `C' = (→ R ∨ Δ ∨ (x ≈ u)) ∈ S_0` with
+`gbody = false`, `sel = false`, and `I_0 ⊭ R ∨ Δ`. Since `I_0 ⊨ C'`, `I_0 ⊨ (x ≈ u)`.
+Because `x` is incomparable with constants and has no constant-free smaller term in `S_0`,
+`Q` holds an exact empty-body producer `→ Δ_0 ∨ (x ≈ u↓) ∈ S_0` with `x ≈ u↓` strictly
+maximal (`gbody = false, sel = false`) and `I_0 ⊭ Δ_0`, where `u↓` is the `R_{I_0}`-normal
+form of `u`. For reverse query Eq on any named-class atom `B(u)` true in `I_0` — whether
+originally empty-body or in a selected clause `Γ_B → Δ_B ∨ B(u)` in `Q` whose `Γ_B ⊆ M(I_0)`
+Join discharges to empty-body `→ R_B ∨ Δ_B ∨ B(u) ∈ S_0` — `B(u) ∈ I_0` and `u ↦* u↓` imply
+`B(u↓) ∈ I_0`, so `Q ∪ v_r` holds an exact empty-body producer `→ R'_B ∨ B(u↓) ∈ S_0` with
+`B(u↓)` strictly maximal (`gbody = false, sel = false`) and `I_0 ⊭ R'_B`. Since `u↓` occurs
+in `Q`'s maximal `x ≈ u↓`, `on_max` registers `Q` with `v_r` for `u↓` and delivers
+`→ R'_B ∨ B(u↓)` via `rpred_c` when `v_r`-owned; reverse query Eq `u↓ ↦ x` (`dl_eq.rs:228-232`)
+then fires unblocked on both empty-body premises to derive `→ Δ_0 ∨ R'_B ∨ B(x)` (forcing
+`B(x) ∈ I_0`). For Factor on a selected clause `Γ_g → Δ ∨ (x ≈ u) ∨ (x ≈ w)` in `Q` with
+`Γ_g ⊆ M(I_0)` and `I_0 ⊭ Δ`, Join discharges `Γ_g` to empty-body
+`C'' = (→ R ∨ Δ ∨ (x ≈ u) ∨ (x ≈ w)) ∈ S_0` (`gbody = false, sel = false`, `I_0 ⊭ R ∨ Δ`).
+Because `C''` already belongs to `S_0`, `I_0 ⊨ C''` directly gives
+`I_0 ⊨ (x ≈ u) ∨ (x ≈ w)` (and inside `S_0`'s own model construction, no false literal in
+`R` can dominate the maximal equality of `{x ≈ u, x ≈ w}` in a minimal counterexample, so
+Factor fires unblocked on the actual pair `(x ≈ u, x ≈ w)` in `C''`).
 
-**Proved boundary.** Lemmas L1 through L13 discharge item 1220's obligations for
-ground-body selection, the non-root ground-body cut, outside holders including `f_e(u)`
-heads, counting lifting, and query Eq and Factor. The proof holds relative to a
-completed saturation, the stage-of-facts model construction `I_0` for the uncut
-empty-body clauses of `Q` and `v_r` under item 804's remaining global departures
-(`ground_total`, `eq_block`, and `restricted_parts`, tracked under item 823), item
-1229's arrival-order counting closure, and item 1231's marker repair. It excludes item
-1251's deferred ground-holder optimization (tracked by items 1515 and 1516) and the Nom
-rule (refused by `needs_nom` and tracked by item 1283).
+**Lemma L12 (Reverse query rewriting in a reused named-class context).** A named class `N`
+participates in two distinct roles. When `N` is the top-level query context `Q` for `N ⊑ B`,
+Join discharge and Lemma L11 clear `sel` on both `x ≈ u↓` and `B(u↓)` inside `N`, so reverse
+query Eq `u↓ ↦ x` rewrites named-class atoms `B(u↓)` to `B(x)` unblocked. When `N` is reused
+as an ordinary successor of a predecessor `P` along an existential edge `f_e(x)`, `P` never
+requires reverse rewriting `u ↦ f_e(x)`. Instead `N` transports `Γ_g → x ≈ u` to `P` as
+`Γ_g → f_e(x) ≈ u`, which is `local` because it holds `f_e(x)` and orients forward
+`f_e(x) ↦ u`. Forward Eq in `P` rewrites `r(x, f_e(x))` to `Γ_g → r(x, u)` and `N(f_e(x))`
+and propagated hypotheses over `f_e(x)` to `Γ_g → N(u)`. On `Γ_g → r(x, u)`, `univ_to_const`
+(`dl_root.rs:1435`), `on_role` (`dl_root.rs:2921`, `f = X`), and `hyper_roles`
+(`dl_root.rs:2839`, `f = X`) are never cut by `gbody` or `sel`, so every local role
+consequence fires immediately in `P`. On `Γ_g → N(u)`, `gbody` cuts `hyper_at` inside `P`
+when `P ≠ Q`, yet `Γ_g → N(u)` is constants-only and `pred_ready`, so by Lemma L8 (over unit
+or constants-only-residual edges) it transports to `Q`, where Join discharges `Γ_g` to
+empty-body `→ R ∨ N(u) ∈ S_0` and `I_0` supplies an active maximal empty-body producer
+`→ R_0 ∨ N(u↓)` on which constant Hyper at `u↓` fires unblocked.
 
-Each of Lemmas L7 through L13 has a direct rule-level falsification test in
-`rooted_lemma_tests::rule_cases`, plus eight HermiT-verified targeted fixtures under
-`crates/sparkles-owl/tests/fixtures/dl1220/` (`hchain`, `hfc_a`, `hfc_b`, `hrev`,
-`hmax`, `htrans`, `hcnt`, and `hrfac`). The fail-first test for Lemma L7 reproduced the
-blocked Eq and Factor bug on selected `x ≈ f_e(u)` and `x ≉ c` before the
-`dl_rules::local` repair, and the exhaustive partition test caught `r(x, x)` and
-`r(y, y)` before they were added to `dl_rules::local`. `hfc_a` exercises Origin A with
-ground-bodied `f_e(u)` heads held outside every query context, `hfc_b` and `hrfac`
-exercise Origin B and rooted-edge Eq and Factor through `m_offer` and `rret`, `hchain`
-exercises chained and shared successors, `hrev` exercises both roles of a reused named
-context, `hmax` exercises loss of maximality after query Join, `htrans` exercises
-transitive constant equality through productive rewrite rules, and `hcnt` exercises
-both mixed and pure-ground counting under selection across all three arms and both
-strategies.
+**Lemma L13 (Rooted-edge Eq and Factor over `f_e(u_0)`).** Take a conditional Eq or Factor
+step over `f_e(u_0)` with ground body `Γ_g ⊆ M(I_0)` in holder `H`. If `H` is the root
+`v_r`, `restricted_parts` blocks conditional `no_xy` Eq and Factor inside `v_r`, yet root
+Join discharges any `v_r`-owned triggers of `Γ_g`, and `v_r` either returns the remaining
+conditional `f_e(u_0)` clause to `Q` via `m_offer` and mode `129` `rret` (when `Γ_g` stays
+non-empty) or delivers the resulting empty-body clause to `Q` via `rpred_c` upon constant
+registration (or resolves it directly inside `v_r` where `gbody` and `sel` are always
+false); in `Q`, `rret` discharges the remaining body to an uncut empty-body clause in `S_0`
+where Eq and Factor fire unblocked (with Lemma L11 handling dominating residues). If `H` is
+`Q`, query Join discharges `Γ_g` directly to an uncut empty-body clause in `S_0` where Eq
+and Factor fire unblocked. If `H` is neither `Q` nor `v_r`, Lemma L9's proved origins supply
+the empty-body replacement in `Q` or `v_r` (or local `Eq` simulation for Origin D), subject
+to the remaining multi-context `!no_xy`-residue lifting obligation tracked by item 1220.
+
+**Proved boundary and remaining obligation.** Relative to a completed saturation, the
+stage-of-facts model `I_0` of the uncut empty-body clauses `S_0` of `Q` and `v_r` under item
+804's global departures (`ground_total`, `eq_block`, and `restricted_parts`, tracked under
+item 823), item 1229's arrival-order counting closure, and item 1231's marker repair, Lemmas
+L1 through L13 and the three calculus repairs (`dl_rules::local_in`,
+`dl_rules::has_dominated_local_head`, and `Clause::maximal_rooted` for `over_y` vs
+`XLit::Ne`) prove: flag and body invariants (L1–L2), holder-local Join and `register_body`/
+`rpred_c` delivery over productive triggers `M(I_0)` without congruent body discharge (L3,
+L9), mode `129` return filtering (L4), single-edge Pred and repaired partner lookups (L5–L6),
+exhaustive locality and non-deadlocking domination over `x`, `y`, `f_e(x)`, and diagonal
+`SelfLoop`/`self_atoms` (L7), transitive marker propagation and constants-only multi-hop
+Pred plus single-hop local-calculus preservation (L8), outside `f_e(u)` syntactic origins
+over `pred_ready`-residual ancestors and unit/constants-residual edges (L9), counting
+lifting with maximal-pivot recovery from `I_0` at `u↓` (L10), loss of maximality in `Q` for
+reverse query Eq and Factor (L11), two-role reused named contexts (L12), and rooted-edge Eq
+and Factor in `Q`, `v_r`, and L9's proved outside origins (L13). What remains open in item
+1220 is the multi-context model-fragment lifting invariant (`I_H` satisfying `red_{I_0}(H)`
+across contexts) for outside clauses whose Origin A ancestor, intermediate edge partners, or
+local head retain non-`pred_ready` `!no_xy` disjuncts (such as `→ B(x) ∨ (∃e.A)(u)`,
+`G(v) → A(x) ∨ (x ≈ u)`, or multi-hop non-constants-only chains), which couples directly to
+item 804's global model construction (item 823). The proof also excludes item 1251's deferred
+ground-holder optimization (tracked by items 1515 and 1516) and the Nom rule (refused by
+`needs_nom` and tracked by item 1283).
+
+Direct rule-level falsification tests in `rooted_lemma_tests::rule_cases` exercise every
+repaired rule path and proved lemma mechanism:
+- **L7:** fail-first `dl_eq` tests for selected `x ≈ f_e(u)`, `x ≉ hi`, `r(x, x)`, `r(y, y)`,
+  `y ≈ f_e(u)`, `y ≉ hi`, and `diagonal_literal`-normalized `Node::SelfLoop(r)` /
+  `dx.self_atoms` `Atom(d, X)` (`selected_self_loop_and_self_atom_x_stay_local_in_eq`,
+  `selected_reflexive_roles_and_y_fc_eq_and_ne_stay_local_in_eq`); exhaustive `XLit` +
+  diagonal partition (`local_and_pred_ready_cover_every_xy_xlit_form`); and fail-first
+  domination-deadlock tests for `G(v) → A(u) ∨ (x ≉ hi)`, `G(v) → B(x) ∨ A(f_e(u))`, and
+  `→ B(y) ∨ (x ≉ y)` (`dominated_ne_under_ground_atom_is_not_deadlocked_by_gbody`,
+  `dominated_x_atom_under_fc_atom_is_not_deadlocked_by_gbody_eq`,
+  `over_y_atom_does_not_hide_ne_xy_from_maximal_rooted`).
+- **L8:** two-hop marker relay and constants-only Pred transport, head-changing two-hop
+  `G(v) → x ≈ u` mapping to non-`pred_ready` `G(v) → f_{e2}(x) ≈ u` followed by local Eq
+  to `G(v) → W(u)`, and shared-successor marker isolation between `Q1` and `Q2`
+  (`chained_successors_propagate_markers_and_transport_pred_clauses_to_query`,
+  `chained_and_shared_successors_handle_head_changing_pred_and_isolated_markers`).
+- **L9 and L13:** Origin A rule-level recovery via transported `→ (∃r.A)(u)`
+  (`origin_a_outside_fc_clause_recovers_in_query_via_plain_existential_ancestor`),
+  productive `R_{I_0}` rewrite markers vs non-discharged congruent `(b ≈ c) → D(a)` plus
+  `register_body`/`rpred_c` delivery of `v_r`-only empty-body producers
+  (`transitive_equality_uses_productive_rewrite_markers_and_root_delivery`), and Origin B /
+  rooted-edge Eq and Factor recovery through mixed root Join and `m_offer`/`rret`
+  (`rooted_edge_eq_and_factor_recover_via_root_return_and_mixed_root_join`).
+- **L10:** pure-ground counting discharge, mixed counting feeding local `x ≈ f_e(u)` Eq,
+  selected `x`-holder arrival orders, and disjunctive Join role domination on `M(u)`
+  recovered by an active empty-body producer
+  (`counting_lifts_mixed_premises_immediately_and_pure_ground_after_discharge`,
+  `counting_disjunctive_join_domination_recovers_via_active_empty_body_producer`).
+- **L11 and L12:** loss of maximality after query Join recovering reverse query Eq
+  (`query_join_loss_of_maximality_recovers_reverse_query_eq_when_residue_is_falsified`), and
+  two-role reused named context showing `gbody`-cut `G(v) → N(u)` in `P` transporting to `Q`
+  for constant Hyper alongside top-level reverse query Eq in `N`
+  (`reused_named_context_recovers_via_forward_eq_and_pred_transport_and_top_level_join`).
+
+Eight end-to-end HermiT 1.4.5 taxonomy fixtures under
+`crates/sparkles-owl/tests/fixtures/dl1220/` (`hchain`, `hfc_a`, `hfc_b`, `hrev`, `hmax`,
+`htrans`, `hcnt`, and `hrfac`) provide end-to-end taxonomy and census regression checks
+across the three arms and both strategies without asserting internal per-fixture derivation
+traces beyond the census totals below.
 
 The census tests of `rooted_lemma_tests` check the flags and the bodies after every finished
 saturation of the `shoi` fixtures, the hand cases with nominals, keys and the universal
@@ -1845,9 +1973,10 @@ ground-bodied clauses with a head over `f_e(u)` outside a query context, which a
 holders of the second obligation, and the uncut arm must cut nothing. These totals show that
 the family reaches the cases and do not show it for each file. Each of the nineteen ontologies must give HermiT 1.4.5's unsatisfiable named classes and its
 subsumptions between declared classes with a satisfiable source in full in the arms that cut,
-and the comparison leaves out the records of `owl:Thing`. Two of them, built
-around item 1220's query case, are regressions of the taxonomy only, since no test shows
-that their runs reach a query-shaped Eq or Factor step. A mutation that lets markers carry literals over
+and the comparison leaves out the records of `owl:Thing`. Four of them (`hq1`, `hq2`, `hrev`,
+and `hmax`), built around item 1220's query case, are regressions of the taxonomy only, since
+the fixture harness reports selected query maxima without asserting that those end-to-end
+runs reach a query-shaped Eq or Factor step. A mutation that lets markers carry literals over
 `f_e(u)` makes the census fail on `shoi-000` and on the first hand case. Two ontologies
 with two ground body literals in a successor's clause miss their subsumption with the
 selection on and without the repair of Hyper's partners. A third, whose clause in the query
@@ -8219,8 +8348,9 @@ as `f(x) ≈ u`, where Eq rewrites `f(x)` to `u` as usual and the predecessor re
 `u`. A successor that reuses the context of a named class has that class's query, and
 there Eq and Factor in the form of a query leave out a selected premise. Item 1220's
 [Outcome proof](#outcome) (Lemmas L11 to L13) discharges loss of maximality, reverse
-query rewriting in reused named contexts and the rooted-edge case relative to the
-stage-of-facts model construction. Sequoia blocks the same
+query rewriting in reused named contexts and the rooted-edge case in `Q`, `v_r` and
+proved outside origins relative to the stage-of-facts model construction, while
+multi-context lifting for outside `!no_xy`-residual heads remains open in item 1220. Sequoia blocks the same
 inferences. The journal's observation is about its own calculus, and that it carries over
 to the run without the root's markers is part of the open obligation above. Without the
 blocking the run rewrites every clause over `x` of a context that holds `x ≈ u`, and in
@@ -8230,11 +8360,14 @@ the earlier experiments the blocking was on in every configuration that finished
 whose body holds a literal with neither `x` nor `y` is selected, a marker `A(u) → A(u)`
 included. A selected clause is a premise only of an inference local to the context, of
 Join on its ground body literal as the side with the body, of Pred and of Succ, and it
-still sends the hypotheses and markers of its maximal literals. An inference is local when
-it is on a literal that holds a successor term of the context, mixes `x` or `y` with a
-successor term of a constant, is an inequality mentioning `x` or `y`, or is a role atom
-mentioning `x` or `y` other than `s(y, x)` and its inverse `s⁻(x, y)`, since no
-predecessor sees such a literal and no other context can make the inference. Hyper over
+still sends the hypotheses and markers of its maximal literals. An inference is local when it is on a literal that holds a successor term of the
+context, mixes `x` or `y` with a successor term of a constant, is an inequality
+mentioning `x` or `y`, is a role atom mentioning `x` or `y` other than `s(y, x)` and
+its inverse `s⁻(x, y)`, or is a diagonal `SelfLoop` or `self_atoms` atom over `x`,
+since no predecessor sees such a literal and no other context can make the inference.
+When a maximal `no_xy` atom or role dominates a non-`pred_ready` literal over `x` or
+`y` without `f_e(x)`, `has_dominated_local_head` also keeps that premise unblocked in
+constant Hyper, role Hyper, and `dl_eq` so the clause cannot deadlock. Hyper over
 `x` and `y`, Hyper at a constant and Eq or Factor of ground or `x` literals on a selected
 clause are left to the predecessor, which receives the clause by Pred, discharges the
 ground body by Join against its actual clauses and sends the hypotheses and markers that
@@ -8248,9 +8381,10 @@ processing. The rationale is the measured cause of the remaining work after the 
 three departures. In shoi-005's dominant context 13,731 of 17,384 distinct clauses held a
 ground literal in the body and 9,731 two or more, which is the root's marker explosion
 moved into one context, since the context combined the markers of all its predecessors in
-bodies. A restriction of inferences is sound. The completeness proof for the repaired
-selection and non-root ground-body cut is recorded in the [Outcome](#outcome) (Lemmas L1
-to L13), relative to item 804's remaining global stage-of-facts model construction. A
+bodies. A restriction of inferences is sound. The [Outcome](#outcome) records Lemmas L1
+to L13 for the repaired selection and non-root ground-body cut relative to item 804's
+stage-of-facts model construction, while multi-context model-fragment lifting for outside
+non-`pred_ready` residual heads remains open in item 1220. A
 consult proposed the ontology `Q ⊑ ∃s.D`, `Q ⊑ ∃t.{a}`, `Q ⊑ ∀t.∀r.A`, `D ⊑ ∃r⁻.{a}`,
 `A ⊑ ⊥` as a case where the exception is needed, and it is a regression test, which
 passes. The selection is measured with it on and off, and the run keeps it only if the
