@@ -5395,8 +5395,9 @@ impl Store {
             }
         };
         // A pending group commit is waited for under the same controls, and a head the
-        // wait was stopped before is not answered. The read never leads the fence
-        // itself, which would write and synchronize past those controls.
+        // wait was stopped before is not answered. The read leads no fence of a live
+        // committer, which would write and synchronize past those controls. It leads
+        // only a queue whose committers have all unwound (see `await_led`).
         if self.settle_group(&mut w, o).is_err() {
             o.check()?;
         }
@@ -6711,7 +6712,8 @@ impl Store {
     }
 
     /// [`drain_group`](Self::drain_group) that waits for the committers to lead their
-    /// fences ([`group::Coordinator::await_led`]) instead of leading one.
+    /// fences ([`group::Coordinator::await_led`]) instead of leading one, unless every
+    /// committer of the queue has unwound.
     fn settle_group(&self, w: &mut WriterState, o: &crate::guard::WriteOptions) -> Result<()> {
         self.finish_group(w, |group| group.await_led(self, o))
     }

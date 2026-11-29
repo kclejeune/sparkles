@@ -19,6 +19,10 @@ pub(crate) struct Probe {
     pub cancel: Arc<Mutex<Option<Arc<AtomicBool>>>>,
     /// Nanoseconds added to `StreamControl::check`'s clock for deterministic timeout tests.
     pub clock_advance_ns: Option<Arc<AtomicU64>>,
+    /// Called with a run-history page's prepared body, its deadline and its cancel flag,
+    /// before the handler's last stop check.
+    #[allow(clippy::type_complexity)]
+    pub runs_page_ready: Option<Arc<dyn Fn(&[u8], Option<Instant>, &AtomicBool) + Send + Sync>>,
 }
 
 tokio::task_local! {

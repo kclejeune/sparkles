@@ -430,6 +430,8 @@ impl Coordinator {
                     if !s.busy() {
                         return Err(Error::Poisoned);
                     }
+                    // an earlier prefix still syncs or publishes: wait for its leader
+                    self.changed.wait_for(&mut s, Duration::from_millis(20));
                     false
                 } else if !s.busy() && s.queue.is_empty() {
                     return Ok(());

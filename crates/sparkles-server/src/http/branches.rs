@@ -945,7 +945,9 @@ pub(crate) async fn gate_runs(
         .transpose()?;
     let (cancel, _guard) = cancel_on_drop();
     let deadline = Some(std::time::Instant::now() + st.default_timeout);
-    let j = blocking(move || {
+    #[cfg(test)]
+    let probe = super::algo::probe::current();
+    let body = blocking(move || {
         let b = ds.store.branch(&branch)?;
         let snap = b.snapshot();
         let id = b.branch_id().to_string();
@@ -968,17 +970,36 @@ pub(crate) async fn gate_runs(
                 Ok(r.into_json(Some(&s)))
             })
             .collect::<sparkles::Result<Vec<J>>>()?;
-        // a page assembled after the deadline or the disconnect is no answer
+        // The run values move into the page, and the page is serialized here, so that
+        // nothing of a long page is assembled after the last stop check below.
+        let mut envelope = serde_json::Map::new();
+        envelope.insert("branch".into(), J::String(branch));
+        envelope.insert("runs".into(), J::Array(runs));
+        envelope.insert("next".into(), page.next.map_or(J::Null, J::from));
+        let body = serde_json::to_vec(&J::Object(envelope))
+            .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        #[cfg(test)]
+        if let Some(hook) = &probe.runs_page_ready {
+            hook(&body, deadline, &cancel);
+        }
+        // a page prepared after the deadline or the disconnect is no answer
         if cancel.load(std::sync::atomic::Ordering::Relaxed) {
             return Err(sparkles::Error::Cancelled.into());
         }
         if deadline.is_some_and(|d| std::time::Instant::now() >= d) {
             return Err(sparkles::Error::Timeout.into());
         }
-        Ok(json!({ "branch": branch, "runs": runs, "next": page.next }))
+        Ok(body)
     })
     .await?;
-    Ok(Json(j).into_response())
+    Ok((
+        [(
+            header::CONTENT_TYPE,
+            header::HeaderValue::from_static("application/json"),
+        )],
+        body,
+    )
+        .into_response())
 }
 
 #[derive(serde::Deserialize)]
