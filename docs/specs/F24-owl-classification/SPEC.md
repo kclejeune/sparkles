@@ -456,7 +456,7 @@ data value, an index with rules of the Horn tier, Tier D, the datatype checker, 
 chain or a universal role, and a changed expression other than a class, an intersection
 or an existential restriction with a filler that is not an individual build the index
 as before. The counts add 8 bytes for each interned expression to the kept state, and the
-last index stays live through the next build. Runs that cannot keep their normalized
+last index stays live through the next build instead of being dropped before it. Runs that cannot keep their normalized
 axioms build no counts, and a run that sheds the normalized axioms sheds the counts.
 
 The oracle of item 1254 also compares the index of each patched run with a build over the
@@ -466,13 +466,16 @@ same other tables, counts and logical size, and the build interns nothing new. T
 sequences cover an inclusion that two axioms give, an expression in both polarities,
 ranged and empty roles, a disjointness set removed from the middle, an edit that adds a
 role, compaction, and a seeded randomized sequence of class edits at one and two threads.
-On the 52,668-axiom synthetic ontology on Boat worker `bx_z8s55a5v`, in two sets of three
-rounds of alternating runs of `e45808db` and the change that each passed the check against
-a fresh classifier, the kept index stage fell from 22.8 and 19.2 ms to 16.7 and 17.1 ms
-with one thread and from 22.0 and 16.6 ms to 15.0 and 14.1 ms with four. The worker ran
-about three times slower than in the runs of item 1254, and the whole kept edit, at 0.58 to
-1.03 of the base's time per round, did not move beyond the worker's spread. The counts add
-457,955 bytes, 1.07% of the kept memory with one thread. The kept
+A list that does not fit lays its array out again in the order of the heads with room for
+an eighth of the live entries, since the arrays of a build have no spare room and the first
+spilled list would otherwise double the whole array. On the 52,668-axiom synthetic
+ontology on Boat worker `bx_z8s55a5v`, in three rounds of alternating runs of `e45808db`
+and the change that each passed the check against a fresh classifier, the kept index stage
+fell from 8.7 to 6.3 ms with one thread and from 10.9 to 7.4 ms with four, and the kept
+edit fell from 27.6 to 20.2 ms and from 26.7 to 21.5 ms, at 0.72 to 1.16 of the base's time
+per round with one thread and 0.77 to 0.94 with four. The counts and the room in the
+arrays add 258,099 bytes, 0.60% of the kept memory with one thread. A fresh classifier run
+took 0.81 to 1.11 of the base's time, within the worker's spread. The kept
 index stage still passes over every axiom to check the profile and to look for datatype
 checker components, and edits of assertions, which item 590 waits for, still build the
 whole index. Item 1365 follows both.
