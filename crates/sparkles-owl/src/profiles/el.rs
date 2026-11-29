@@ -1,6 +1,8 @@
 //! OWL 2 EL (OWL 2 Profiles §2).
 
-use super::{Broken, EL_QL_FORBIDDEN_DATATYPES, broken, datatypes, individuals};
+use super::{
+    Broken, BrokenMsg, BrokenRef, EL_QL_FORBIDDEN_DATATYPES, broken, datatypes, individuals,
+};
 use crate::model::*;
 use crate::vocab;
 use std::collections::{BTreeMap, BTreeSet};
@@ -382,101 +384,226 @@ pub(crate) enum ElTopScan {
 }
 
 /// First rule of [`axiom_kind_with`] (with `anonymous = true`) broken by `kind`, returning
-/// on the first structural violation without allocating a `Vec<Broken>` or collecting the
-/// axiom's signature in a `BTreeSet`.
-pub(super) fn first_with_anonymous(kind: &AxiomKind) -> Option<Broken> {
-    fn ope_first(p: &ObjectPropertyExpression) -> Option<Broken> {
+/// a borrowed [`BrokenRef`] without allocating a `Vec<Broken>`, owned `String`s, or a
+/// `BTreeSet` signature, while polling `poll` every `poll_step` AST nodes.
+pub(super) fn first_with_anonymous_polled<'a, E>(
+    kind: &'a AxiomKind,
+    poll_step: usize,
+    visited: &mut usize,
+    poll: &mut impl FnMut() -> Result<(), E>,
+) -> Result<Option<BrokenRef<'a>>, E> {
+    #[inline]
+    fn tick<E>(
+        visited: &mut usize,
+        step: usize,
+        poll: &mut impl FnMut() -> Result<(), E>,
+    ) -> Result<(), E> {
+        *visited += 1;
+        if (*visited).is_multiple_of(step) {
+            poll()?;
+        }
+        Ok(())
+    }
+    #[inline]
+    fn ope_first<'a>(p: &ObjectPropertyExpression) -> Option<BrokenRef<'a>> {
         matches!(p, ObjectPropertyExpression::InverseOf(_))
-            .then(|| broken(PROPERTIES, "ObjectInverseOf is not allowed"))
+            .then(|| BrokenRef::static_msg(PROPERTIES, "ObjectInverseOf is not allowed"))
     }
-    fn dr_first(r: &DataRange) -> Option<Broken> {
-        match r {
-            DataRange::Datatype(_) => None,
-            DataRange::IntersectionOf(rs) => rs.iter().find_map(dr_first),
-            DataRange::OneOf(ls) if ls.len() == 1 => None,
-            DataRange::OneOf(_) => Some(broken(
-                RANGES,
-                "DataOneOf with more than one literal is not allowed",
-            )),
-            DataRange::UnionOf(_) => Some(broken(RANGES, "DataUnionOf is not allowed")),
-            DataRange::ComplementOf(_) => Some(broken(RANGES, "DataComplementOf is not allowed")),
-            DataRange::DatatypeRestriction(..) => {
-                Some(broken(RANGES, "DatatypeRestriction is not allowed"))
-            }
-        }
-    }
-    fn ce_first(c: &ClassExpression) -> Option<Broken> {
-        use ClassExpression as C;
-        match c {
-            C::Class(_) | C::DataHasValue(..) => None,
-            C::ObjectIntersectionOf(cs) => cs.iter().find_map(ce_first),
-            C::ObjectOneOf(is) => (is.len() != 1).then(|| {
-                broken(
-                    CLASSES,
-                    "ObjectOneOf with more than one individual is not allowed",
-                )
-            }),
-            C::ObjectSomeValuesFrom(p, inner) => ope_first(p).or_else(|| ce_first(inner)),
-            C::ObjectHasValue(p, _) | C::ObjectHasSelf(p) => ope_first(p),
-            C::DataSomeValuesFrom(_, r) => dr_first(r),
-            other => Some(broken(
-                CLASSES,
-                format!("{} is not allowed", other.type_name()),
-            )),
-        }
-    }
+    #[inline]
     fn note_dt<'a>(iri: &'a str, best: &mut Option<&'a str>) {
         if EL_QL_FORBIDDEN_DATATYPES.contains(&iri) && best.is_none_or(|b| iri < b) {
             *best = Some(iri);
         }
     }
+    #[inline]
     fn note_lit<'a>(l: &'a Literal, best: &mut Option<&'a str>) {
         if l.language().is_none() {
             note_dt(l.datatype(), best);
         }
     }
-    fn dr_dts<'a>(r: &'a DataRange, best: &mut Option<&'a str>) {
+    fn dr_first<'a, E>(
+        r: &'a DataRange,
+        best: &mut Option<&'a str>,
+        step: usize,
+        visited: &mut usize,
+        poll: &mut impl FnMut() -> Result<(), E>,
+    ) -> Result<Option<BrokenRef<'a>>, E> {
+        tick(visited, step, poll)?;
         match r {
-            DataRange::Datatype(d) => note_dt(d.as_str(), best),
-            DataRange::IntersectionOf(rs) => rs.iter().for_each(|r| dr_dts(r, best)),
-            DataRange::OneOf(ls) => ls.iter().for_each(|l| note_lit(l, best)),
-            DataRange::UnionOf(_)
-            | DataRange::ComplementOf(_)
-            | DataRange::DatatypeRestriction(..) => {}
+            DataRange::Datatype(d) => {
+                note_dt(d.as_str(), best);
+                Ok(None)
+            }
+            DataRange::IntersectionOf(rs) => {
+                for r in rs {
+                    if let Some(b) = dr_first(r, best, step, visited, poll)? {
+                        return Ok(Some(b));
+                    }
+                }
+                Ok(None)
+            }
+            DataRange::OneOf(ls) if ls.len() == 1 => {
+                if let Some(l) = ls.iter().next() {
+                    note_lit(l, best);
+                }
+                Ok(None)
+            }
+            DataRange::OneOf(_) => Ok(Some(BrokenRef::static_msg(
+                RANGES,
+                "DataOneOf with more than one literal is not allowed",
+            ))),
+            DataRange::UnionOf(_) => Ok(Some(BrokenRef::static_msg(
+                RANGES,
+                "DataUnionOf is not allowed",
+            ))),
+            DataRange::ComplementOf(_) => Ok(Some(BrokenRef::static_msg(
+                RANGES,
+                "DataComplementOf is not allowed",
+            ))),
+            DataRange::DatatypeRestriction(..) => Ok(Some(BrokenRef::static_msg(
+                RANGES,
+                "DatatypeRestriction is not allowed",
+            ))),
         }
     }
-    fn ce_dts<'a>(c: &'a ClassExpression, best: &mut Option<&'a str>) {
+    fn ce_first<'a, E>(
+        c: &'a ClassExpression,
+        best: &mut Option<&'a str>,
+        step: usize,
+        visited: &mut usize,
+        poll: &mut impl FnMut() -> Result<(), E>,
+    ) -> Result<Option<BrokenRef<'a>>, E> {
         use ClassExpression as C;
+        tick(visited, step, poll)?;
         match c {
-            C::DataHasValue(_, l) => note_lit(l, best),
-            C::ObjectIntersectionOf(cs) => cs.iter().for_each(|c| ce_dts(c, best)),
-            C::ObjectSomeValuesFrom(_, inner) => ce_dts(inner, best),
-            C::DataSomeValuesFrom(_, r) => dr_dts(r, best),
-            _ => {}
+            C::Class(_) => Ok(None),
+            C::DataHasValue(_, l) => {
+                note_lit(l, best);
+                Ok(None)
+            }
+            C::ObjectIntersectionOf(cs) => {
+                for c in cs {
+                    if let Some(b) = ce_first(c, best, step, visited, poll)? {
+                        return Ok(Some(b));
+                    }
+                }
+                Ok(None)
+            }
+            C::ObjectOneOf(is) => Ok((is.len() != 1).then(|| {
+                BrokenRef::static_msg(
+                    CLASSES,
+                    "ObjectOneOf with more than one individual is not allowed",
+                )
+            })),
+            C::ObjectSomeValuesFrom(p, inner) => {
+                if let Some(b) = ope_first(p) {
+                    return Ok(Some(b));
+                }
+                ce_first(inner, best, step, visited, poll)
+            }
+            C::ObjectHasValue(p, _) | C::ObjectHasSelf(p) => Ok(ope_first(p)),
+            C::DataSomeValuesFrom(_, r) => dr_first(r, best, step, visited, poll),
+            other => Ok(Some(BrokenRef {
+                rule: CLASSES,
+                msg: BrokenMsg::NotAllowed(other.type_name()),
+            })),
         }
     }
 
     use AxiomKind as K;
+    let step = poll_step.max(1);
+    tick(visited, step, poll)?;
+    let mut best: Option<&'a str> = None;
     let structural = match kind {
-        K::SubClassOf(a, b) => ce_first(a).or_else(|| ce_first(b)),
-        K::EquivalentClasses(cs) => cs.iter().find_map(ce_first),
-        K::DisjointClasses(cs) => cs.iter().find_map(ce_first),
-        K::SubObjectPropertyOf(sub, sup) => match sub {
-            SubObjectPropertyExpression::Expression(p) => ope_first(p),
-            SubObjectPropertyExpression::Chain(ps) => ps.iter().find_map(ope_first),
+        K::Declaration(_) => return Ok(None),
+        K::SubClassOf(a, b) => match ce_first(a, &mut best, step, visited, poll)? {
+            Some(b) => Some(b),
+            None => ce_first(b, &mut best, step, visited, poll)?,
+        },
+        K::EquivalentClasses(cs) => {
+            let mut hit = None;
+            for c in cs {
+                if let Some(b) = ce_first(c, &mut best, step, visited, poll)? {
+                    hit = Some(b);
+                    break;
+                }
+            }
+            hit
         }
-        .or_else(|| ope_first(sup)),
-        K::EquivalentObjectProperties(ps) => ps.iter().find_map(ope_first),
-        K::ObjectPropertyDomain(p, c) | K::ObjectPropertyRange(p, c) => {
-            ope_first(p).or_else(|| ce_first(c))
+        K::DisjointClasses(cs) => {
+            let mut hit = None;
+            for c in cs {
+                if let Some(b) = ce_first(c, &mut best, step, visited, poll)? {
+                    hit = Some(b);
+                    break;
+                }
+            }
+            hit
         }
+        K::SubObjectPropertyOf(sub, sup) => {
+            let sub_hit = match sub {
+                SubObjectPropertyExpression::Expression(p) => ope_first(p),
+                SubObjectPropertyExpression::Chain(ps) => {
+                    let mut hit = None;
+                    for p in ps {
+                        tick(visited, step, poll)?;
+                        if let Some(b) = ope_first(p) {
+                            hit = Some(b);
+                            break;
+                        }
+                    }
+                    hit
+                }
+            };
+            sub_hit.or_else(|| ope_first(sup))
+        }
+        K::EquivalentObjectProperties(ps) => {
+            let mut hit = None;
+            for p in ps {
+                tick(visited, step, poll)?;
+                if let Some(b) = ope_first(p) {
+                    hit = Some(b);
+                    break;
+                }
+            }
+            hit
+        }
+        K::ObjectPropertyDomain(p, c) | K::ObjectPropertyRange(p, c) => match ope_first(p) {
+            Some(b) => Some(b),
+            None => ce_first(c, &mut best, step, visited, poll)?,
+        },
         K::ReflexiveObjectProperty(p) | K::TransitiveObjectProperty(p) => ope_first(p),
-        K::DataPropertyDomain(_, c) => ce_first(c),
-        K::DataPropertyRange(_, r) | K::DatatypeDefinition(_, r) => dr_first(r),
-        K::HasKey(c, ops, _) => ce_first(c).or_else(|| ops.iter().find_map(ope_first)),
-        K::ClassAssertion(c, _) => ce_first(c),
+        K::DataPropertyDomain(_, c) => ce_first(c, &mut best, step, visited, poll)?,
+        K::DataPropertyRange(_, r) => dr_first(r, &mut best, step, visited, poll)?,
+        K::DatatypeDefinition(d, r) => {
+            note_dt(d.as_str(), &mut best);
+            dr_first(r, &mut best, step, visited, poll)?
+        }
+        K::HasKey(c, ops, _) => match ce_first(c, &mut best, step, visited, poll)? {
+            Some(b) => Some(b),
+            None => {
+                let mut hit = None;
+                for p in ops {
+                    tick(visited, step, poll)?;
+                    if let Some(b) = ope_first(p) {
+                        hit = Some(b);
+                        break;
+                    }
+                }
+                hit
+            }
+        },
+        K::ClassAssertion(c, _) => ce_first(c, &mut best, step, visited, poll)?,
         K::ObjectPropertyAssertion(p, ..) | K::NegativeObjectPropertyAssertion(p, ..) => {
             ope_first(p)
+        }
+        K::DataPropertyAssertion(_, _, l) | K::NegativeDataPropertyAssertion(_, _, l) => {
+            note_lit(l, &mut best);
+            None
+        }
+        K::AnnotationAssertion(_, _, AnnotationValue::Literal(l)) => {
+            note_lit(l, &mut best);
+            None
         }
         K::DisjointUnion(..)
         | K::DisjointObjectProperties(_)
@@ -486,42 +613,31 @@ pub(super) fn first_with_anonymous(kind: &AxiomKind) -> Option<Broken> {
         | K::IrreflexiveObjectProperty(_)
         | K::SymmetricObjectProperty(_)
         | K::AsymmetricObjectProperty(_)
-        | K::DisjointDataProperties(_) => Some(broken(
-            AXIOMS,
-            format!("{} is not allowed", kind.axiom_type().name()),
-        )),
+        | K::DisjointDataProperties(_) => Some(BrokenRef {
+            rule: AXIOMS,
+            msg: BrokenMsg::NotAllowed(kind.axiom_type().name()),
+        }),
         _ => None,
     };
     if structural.is_some() {
-        return structural;
+        return Ok(structural);
     }
+    Ok(best.map(|d| BrokenRef {
+        rule: ENTITIES,
+        msg: BrokenMsg::ForbiddenDatatype(d),
+    }))
+}
 
-    let mut best: Option<&str> = None;
-    match kind {
-        K::Declaration(_) => return None,
-        K::SubClassOf(a, b) => {
-            ce_dts(a, &mut best);
-            ce_dts(b, &mut best);
-        }
-        K::EquivalentClasses(cs) => cs.iter().for_each(|c| ce_dts(c, &mut best)),
-        K::DisjointClasses(cs) => cs.iter().for_each(|c| ce_dts(c, &mut best)),
-        K::ObjectPropertyDomain(_, c)
-        | K::ObjectPropertyRange(_, c)
-        | K::DataPropertyDomain(_, c)
-        | K::HasKey(c, ..)
-        | K::ClassAssertion(c, _) => ce_dts(c, &mut best),
-        K::DataPropertyRange(_, r) => dr_dts(r, &mut best),
-        K::DatatypeDefinition(d, r) => {
-            note_dt(d.as_str(), &mut best);
-            dr_dts(r, &mut best);
-        }
-        K::DataPropertyAssertion(_, _, l) | K::NegativeDataPropertyAssertion(_, _, l) => {
-            note_lit(l, &mut best);
-        }
-        K::AnnotationAssertion(_, _, AnnotationValue::Literal(l)) => note_lit(l, &mut best),
-        _ => {}
-    }
-    best.map(|d| broken(ENTITIES, format!("the datatype <{d}> is not allowed")))
+/// First rule of [`axiom_kind_with`] (with `anonymous = true`) broken by `kind`, returning
+/// on the first structural violation without allocating a `Vec<Broken>` or collecting the
+/// axiom's signature in a `BTreeSet`.
+pub(super) fn first_with_anonymous(kind: &AxiomKind) -> Option<Broken> {
+    let mut visited = 0usize;
+    first_with_anonymous_polled(kind, usize::MAX, &mut visited, &mut || {
+        Ok::<(), std::convert::Infallible>(())
+    })
+    .unwrap_or_else(|e| match e {})
+    .map(|b| b.to_broken())
 }
 
 /// Fused allocation-free, cooperatively polled EL profile check and item 805 rewrite

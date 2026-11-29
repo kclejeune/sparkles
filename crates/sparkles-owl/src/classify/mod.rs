@@ -4002,126 +4002,60 @@ fn el_break(ax: &AxiomKind) -> Option<profiles::Broken> {
     profiles::el_first(ax)
 }
 
-/// Scans every axiom in parallel and returns the indices and EL profile violations of
-/// logical axioms outside OWL 2 EL.
-fn scan_outside_el(axioms: &[&AxiomKind], threads: usize) -> Vec<(usize, (String, String))> {
-    par_map(axioms, threads, MIN_AXIOMS, |at, chunk| {
-        let mut out = Vec::new();
-        for (i, k) in chunk.iter().enumerate() {
-            if logical(k)
-                && let Some(b) = el_break(k)
-            {
-                out.push((at + i, (b.rule.to_string(), b.message)));
-            }
-        }
-        out
-    })
-    .into_iter()
-    .flatten()
-    .collect()
-}
+/// Conservative per-worker scratch estimate for spawning scoped threads during parallel
+/// pre-planner or profile discovery.
+const SCAN_WORKER_SPAWN_BYTES: usize = 2048;
 
-/// Inline per-chunk outside-EL index buffer for [`scan_for_planner`], keeping planner
-/// discovery completely heap-allocation-free until `!trigger` is confirmed.
-const PRE_SCAN_INLINE_OUTSIDE: usize = 16;
-
-/// Outside-EL axiom indices collected by [`scan_for_planner`] without allocating diagnostic
-/// strings or cloning entity signatures.
-enum PreOutsideIndices {
-    Empty,
-    Inline {
-        buf: [usize; PRE_SCAN_INLINE_OUTSIDE],
-        len: usize,
-    },
-    Chunks {
-        chunks: Vec<([usize; PRE_SCAN_INLINE_OUTSIDE], usize)>,
-        total: usize,
-    },
-}
-
-impl PreOutsideIndices {
-    fn len(&self) -> usize {
-        match self {
-            Self::Empty => 0,
-            Self::Inline { len, .. } => *len,
-            Self::Chunks { total, .. } => *total,
-        }
-    }
-
-    fn is_empty(&self) -> bool {
-        self.len() == 0
-    }
-
-    fn for_each<E>(&self, mut f: impl FnMut(usize) -> Result<(), E>) -> Result<(), E> {
-        match self {
-            Self::Empty => Ok(()),
-            Self::Inline { buf, len } => {
-                for &idx in &buf[..*len] {
-                    f(idx)?;
-                }
-                Ok(())
-            }
-            Self::Chunks { chunks, .. } => {
-                for (buf, len) in chunks {
-                    for &idx in &buf[..*len] {
-                        f(idx)?;
-                    }
-                }
-                Ok(())
-            }
-        }
-    }
+/// Outside-EL status established by [`scan_for_planner`] before [`Saturation::run_once_with`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PreOutside {
+    /// No pre-scan established whether any logical axiom is outside OWL 2 EL.
+    Unknown,
+    /// Pre-scan proved every logical axiom is inside OWL 2 EL (zero outside-EL axioms).
+    None,
+    /// Pre-scan proved at least one logical axiom is outside OWL 2 EL.
+    Some,
 }
 
 /// Result of [`scan_for_planner`] over the input axioms.
 enum PlannerPreScan {
-    /// No axiom triggers item 805's rewrite planner (`HasKey` eligible for rewriting or a
-    /// nontrivial mention of `owl:topObjectProperty`), so `dl_reduce::plan_budgeted_for_data`
-    /// is guaranteed to return `Plan::NotNeeded`.
-    /// When `outside_indices` is `Some`, it lists every outside-EL logical axiom index in
-    /// input order; `None` means a chunk exceeded [`PRE_SCAN_INLINE_OUTSIDE`] and the caller
-    /// should let `run_once_with` run its ordinary scan.
-    NotNeeded {
-        outside_indices: Option<PreOutsideIndices>,
-        start: Instant,
-    },
+    /// No axiom triggers item 805's rewrite planner and every logical axiom is inside
+    /// OWL 2 EL, so `dl_reduce::plan_budgeted_for_data` is guaranteed to return
+    /// `Plan::NotNeeded` and `run_once_with` needs no outside-EL scan.
+    PureEl { start: Instant },
+    /// No axiom triggers item 805's rewrite planner, and at least one logical axiom is
+    /// outside OWL 2 EL; `run_once_with` collects diagnostics via its polled, admitted
+    /// scan.
+    NotNeededWithOutside { start: Instant },
     /// At least one axiom is a rewrite trigger, so `dl_reduce::plan_budgeted_for_data` must
     /// run to decide `NotNeeded`, `Declined`, or `Ready`.
     NeedsPlanner,
 }
 
-enum ChunkPreScan {
-    NoTrigger {
-        outside: [usize; PRE_SCAN_INLINE_OUTSIDE],
-        len: usize,
-        overflow: bool,
-    },
-    Trigger,
-    Aborted,
-    Stopped(Error),
-}
-
 fn scan_chunk_for_planner(
-    at: usize,
     chunk: &[&AxiomKind],
     allow_data_keys: bool,
     limits: &Limits,
     abort: &std::sync::atomic::AtomicBool,
-) -> ChunkPreScan {
-    let mut outside = [0usize; PRE_SCAN_INLINE_OUTSIDE];
-    let mut len = 0usize;
-    let mut overflow = false;
+    saw_trigger: &std::sync::atomic::AtomicBool,
+    saw_outside: &std::sync::atomic::AtomicBool,
+    stopped: &parking_lot::Mutex<Option<Error>>,
+) {
     let mut visited = 0usize;
-    for (i, &k) in chunk.iter().enumerate() {
+    for &k in chunk {
         if !logical(k) || index::top_inclusion(k) {
             visited += 1;
             if visited.is_multiple_of(RANGE_POLL_STEP) {
                 if abort.load(Ordering::Relaxed) {
-                    return ChunkPreScan::Aborted;
+                    return;
                 }
                 if let Err(e) = poll(limits) {
+                    let mut guard = stopped.lock();
+                    if guard.is_none() {
+                        *guard = Some(e);
+                    }
                     abort.store(true, Ordering::Relaxed);
-                    return ChunkPreScan::Stopped(e);
+                    return;
                 }
             }
             continue;
@@ -4147,116 +4081,319 @@ fn scan_chunk_for_planner(
         match scan {
             Ok(profiles::ElTopScan::InEl) => {}
             Ok(profiles::ElTopScan::OutsideEl) => {
-                if len < PRE_SCAN_INLINE_OUTSIDE {
-                    outside[len] = at + i;
-                    len += 1;
-                } else {
-                    overflow = true;
-                }
+                saw_outside.store(true, Ordering::Relaxed);
             }
             Ok(profiles::ElTopScan::RewriteTrigger) => {
+                saw_trigger.store(true, Ordering::Relaxed);
                 abort.store(true, Ordering::Relaxed);
-                return ChunkPreScan::Trigger;
+                return;
             }
-            Err(Some(e)) => return ChunkPreScan::Stopped(e),
-            Err(None) => return ChunkPreScan::Aborted,
+            Err(Some(e)) => {
+                let mut guard = stopped.lock();
+                if guard.is_none() {
+                    *guard = Some(e);
+                }
+                abort.store(true, Ordering::Relaxed);
+                return;
+            }
+            Err(None) => return,
         }
-    }
-    ChunkPreScan::NoTrigger {
-        outside,
-        len,
-        overflow,
     }
 }
 
-/// Allocation-free, cooperatively polled discovery pass before item 805's rewrite planner.
-/// Scans every axiom and operand at `RANGE_POLL_STEP` cadence with zero pre-plan heap
-/// allocations on single-threaded runs and zero diagnostic string/signature allocations on
-/// any run, returning `NeedsPlanner` on any rewrite trigger so `Plan::Declined` and memory
-/// admission behave identically to the unshortened planner.
+/// Cooperatively polled discovery pass before item 805's rewrite planner.
+/// Scans every axiom and operand at `RANGE_POLL_STEP` cadence without allocating handle,
+/// result, or diagnostic vectors. When memory limits or pool charging are active, parallel
+/// worker-spawn overhead is admitted before spawning workers and falls back to serial
+/// zero-allocation discovery if refused. Returns `NeedsPlanner` on any rewrite trigger so
+/// `Plan::Declined` and memory admission behave identically to the unshortened planner.
 fn scan_for_planner(
     axioms: &[&AxiomKind],
     allow_data_keys: bool,
     threads: usize,
     limits: &Limits,
+    admit_workers: &mut impl FnMut(usize) -> bool,
 ) -> Result<PlannerPreScan, Error> {
     let start = Instant::now();
-    let abort = std::sync::atomic::AtomicBool::new(false);
-    let eff_threads = threads.clamp(1, axioms.len().div_ceil(MIN_AXIOMS).max(1));
-    if eff_threads == 1 {
-        return match scan_chunk_for_planner(0, axioms, allow_data_keys, limits, &abort) {
-            ChunkPreScan::Stopped(e) => Err(e),
-            ChunkPreScan::Trigger => Ok(PlannerPreScan::NeedsPlanner),
-            ChunkPreScan::Aborted => {
-                poll(limits)?;
-                Ok(PlannerPreScan::NeedsPlanner)
-            }
-            ChunkPreScan::NoTrigger {
-                outside,
-                len,
-                overflow,
-            } => {
-                let outside_indices = if overflow {
-                    None
-                } else if len == 0 {
-                    Some(PreOutsideIndices::Empty)
-                } else {
-                    Some(PreOutsideIndices::Inline { buf: outside, len })
-                };
-                Ok(PlannerPreScan::NotNeeded {
-                    outside_indices,
-                    start,
-                })
-            }
-        };
-    }
-
-    let chunks = par_map(axioms, eff_threads, MIN_AXIOMS, |at, chunk| {
-        scan_chunk_for_planner(at, chunk, allow_data_keys, limits, &abort)
-    });
-    let mut saw_trigger = false;
-    let mut saw_aborted = false;
-    let mut overflow = false;
-    let mut total = 0usize;
-    for c in &chunks {
-        match c {
-            ChunkPreScan::Stopped(e) => return Err(e.clone()),
-            ChunkPreScan::Trigger => saw_trigger = true,
-            ChunkPreScan::Aborted => saw_aborted = true,
-            ChunkPreScan::NoTrigger {
-                len, overflow: ov, ..
-            } => {
-                overflow |= *ov;
-                total += *len;
-            }
+    let mut eff_threads = threads.clamp(1, axioms.len().div_ceil(MIN_AXIOMS).max(1));
+    if eff_threads > 1 && (limits.max_memory.is_some() || limits.charge.is_some()) {
+        let worker_scratch = (eff_threads - 1).checked_mul(SCAN_WORKER_SPAWN_BYTES);
+        if !worker_scratch.is_some_and(&mut *admit_workers) {
+            eff_threads = 1;
         }
     }
-    if saw_trigger || saw_aborted {
+    let abort = std::sync::atomic::AtomicBool::new(false);
+    let saw_trigger = std::sync::atomic::AtomicBool::new(false);
+    let saw_outside = std::sync::atomic::AtomicBool::new(false);
+    let stopped: parking_lot::Mutex<Option<Error>> = parking_lot::Mutex::new(None);
+
+    if eff_threads == 1 {
+        scan_chunk_for_planner(
+            axioms,
+            allow_data_keys,
+            limits,
+            &abort,
+            &saw_trigger,
+            &saw_outside,
+            &stopped,
+        );
+    } else {
+        let size = axioms.len().div_ceil(eff_threads);
+        let mut chunks = axioms.chunks(size);
+        let first = chunks.next().unwrap_or(&[]);
+        std::thread::scope(|s| {
+            for chunk in chunks {
+                let abort = &abort;
+                let saw_trigger = &saw_trigger;
+                let saw_outside = &saw_outside;
+                let stopped = &stopped;
+                s.spawn(move || {
+                    scan_chunk_for_planner(
+                        chunk,
+                        allow_data_keys,
+                        limits,
+                        abort,
+                        saw_trigger,
+                        saw_outside,
+                        stopped,
+                    );
+                });
+            }
+            scan_chunk_for_planner(
+                first,
+                allow_data_keys,
+                limits,
+                &abort,
+                &saw_trigger,
+                &saw_outside,
+                &stopped,
+            );
+        });
+    }
+
+    if let Some(e) = stopped.into_inner() {
+        return Err(e);
+    }
+    if saw_trigger.load(Ordering::Relaxed) {
         poll(limits)?;
         return Ok(PlannerPreScan::NeedsPlanner);
     }
-    let outside_indices = if overflow {
-        None
-    } else if total == 0 {
-        Some(PreOutsideIndices::Empty)
+    if saw_outside.load(Ordering::Relaxed) {
+        Ok(PlannerPreScan::NotNeededWithOutside { start })
     } else {
-        let mut collected = Vec::new();
-        for c in chunks {
-            if let ChunkPreScan::NoTrigger { outside, len, .. } = c
-                && len > 0
-            {
-                collected.push((outside, len));
+        Ok(PlannerPreScan::PureEl { start })
+    }
+}
+
+/// Allocation-free, cooperatively polled check for whether any logical axiom in `axioms`
+/// is outside OWL 2 EL.
+fn any_outside_el_polled(axioms: &[&AxiomKind], limits: &Limits) -> Result<bool, Error> {
+    let mut visited = 0usize;
+    for &k in axioms {
+        if !logical(k) || index::top_inclusion(k) {
+            visited += 1;
+            if visited.is_multiple_of(RANGE_POLL_STEP) {
+                poll(limits)?;
+            }
+            continue;
+        }
+        if profiles::el_first_polled(k, RANGE_POLL_STEP, &mut visited, &mut || poll(limits))?
+            .is_some()
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Index and `(rule, message)` diagnostic for a logical axiom outside OWL 2 EL.
+type OutsideDiagnostic = (usize, (String, String));
+
+/// Cooperatively polled, memory-admitted outside-EL diagnostic scan.
+/// Uses a zero-vector parallel pure-EL pre-check when `check_pure_el_parallel` is true
+/// and multiple threads are enabled (admitting worker-spawn overhead first when memory
+/// limits or pool charging are active), then collects violation indices and diagnostics
+/// with polled first-violation discovery (`profiles::el_first_polled`) and admits every
+/// vector growth and owned string allocation before creating it.
+fn scan_outside_el_admitted(
+    axioms: &[&AxiomKind],
+    threads: usize,
+    live_base: usize,
+    limits: &Limits,
+    admitted: &std::sync::Arc<AtomicUsize>,
+    check_pure_el_parallel: bool,
+) -> Result<(Vec<OutsideDiagnostic>, usize), Error> {
+    let mut paid = admitted.load(Ordering::Relaxed);
+    let mut peak = 0usize;
+    let charge_fn = limits
+        .charge
+        .as_deref()
+        .map(|f| f as &(dyn Fn(usize) -> bool + Sync));
+    let mut admit = |used: usize| -> bool {
+        let ok = cover_memory(used, limits.max_memory, charge_fn, &mut paid);
+        if ok {
+            peak = peak.max(used);
+            admitted.store(paid, Ordering::Relaxed);
+        }
+        ok
+    };
+
+    if check_pure_el_parallel {
+        let mut eff_threads = threads.clamp(1, axioms.len().div_ceil(MIN_AXIOMS).max(1));
+        if eff_threads > 1 && (limits.max_memory.is_some() || limits.charge.is_some()) {
+            let needed = (eff_threads - 1)
+                .checked_mul(SCAN_WORKER_SPAWN_BYTES)
+                .and_then(|w| live_base.checked_add(w));
+            if !needed.is_some_and(&mut admit) {
+                eff_threads = 1;
             }
         }
-        Some(PreOutsideIndices::Chunks {
-            chunks: collected,
-            total,
-        })
+        if eff_threads > 1 {
+            let abort = std::sync::atomic::AtomicBool::new(false);
+            let saw_outside = std::sync::atomic::AtomicBool::new(false);
+            let stopped: parking_lot::Mutex<Option<Error>> = parking_lot::Mutex::new(None);
+            let scan_chunk = |chunk: &[&AxiomKind]| {
+                let mut visited = 0usize;
+                for &k in chunk {
+                    if !logical(k) || index::top_inclusion(k) {
+                        visited += 1;
+                        if visited.is_multiple_of(RANGE_POLL_STEP) {
+                            if abort.load(Ordering::Relaxed) {
+                                return;
+                            }
+                            if let Err(e) = poll(limits) {
+                                let mut guard = stopped.lock();
+                                if guard.is_none() {
+                                    *guard = Some(e);
+                                }
+                                abort.store(true, Ordering::Relaxed);
+                                return;
+                            }
+                        }
+                        continue;
+                    }
+                    let hit =
+                        profiles::el_first_polled(k, RANGE_POLL_STEP, &mut visited, &mut || {
+                            if abort.load(Ordering::Relaxed) {
+                                return Err(None);
+                            }
+                            match poll(limits) {
+                                Ok(()) => Ok(()),
+                                Err(e) => {
+                                    abort.store(true, Ordering::Relaxed);
+                                    Err(Some(e))
+                                }
+                            }
+                        });
+                    match hit {
+                        Ok(Some(_)) => {
+                            saw_outside.store(true, Ordering::Relaxed);
+                            abort.store(true, Ordering::Relaxed);
+                            return;
+                        }
+                        Ok(None) => {}
+                        Err(Some(e)) => {
+                            let mut guard = stopped.lock();
+                            if guard.is_none() {
+                                *guard = Some(e);
+                            }
+                            abort.store(true, Ordering::Relaxed);
+                            return;
+                        }
+                        Err(None) => return,
+                    }
+                }
+            };
+            let size = axioms.len().div_ceil(eff_threads);
+            let mut chunks = axioms.chunks(size);
+            let first = chunks.next().unwrap_or(&[]);
+            std::thread::scope(|s| {
+                for chunk in chunks {
+                    s.spawn(move || scan_chunk(chunk));
+                }
+                scan_chunk(first);
+            });
+            if let Some(e) = stopped.into_inner() {
+                return Err(e);
+            }
+            if !saw_outside.load(Ordering::Relaxed) {
+                return Ok((Vec::new(), peak));
+            }
+        }
+    }
+
+    let entry_size = std::mem::size_of::<(usize, (String, String))>();
+    let mut out: Vec<(usize, (String, String))> = Vec::new();
+    let mut str_bytes = 0usize;
+    let mut visited = 0usize;
+    let mem_err = |used: usize| Error::Memory {
+        limit: limits.max_memory.unwrap_or(used),
+        used,
     };
-    Ok(PlannerPreScan::NotNeeded {
-        outside_indices,
-        start,
-    })
+
+    for (i, &k) in axioms.iter().enumerate() {
+        if !logical(k) || index::top_inclusion(k) {
+            visited += 1;
+            if visited.is_multiple_of(RANGE_POLL_STEP) {
+                poll(limits)?;
+            }
+            continue;
+        }
+        let Some(broken) =
+            profiles::el_first_polled(k, RANGE_POLL_STEP, &mut visited, &mut || poll(limits))?
+        else {
+            continue;
+        };
+        let rule_bytes = broken.rule_len();
+        let msg_bytes = broken.msg_len();
+        let add_str_bytes = rule_bytes
+            .checked_add(msg_bytes)
+            .ok_or_else(|| mem_err(usize::MAX))?;
+        let next_str_bytes = str_bytes
+            .checked_add(add_str_bytes)
+            .ok_or_else(|| mem_err(usize::MAX))?;
+        let old_cap = out.capacity();
+        let next_cap = if out.len() == old_cap {
+            old_cap
+                .checked_mul(2)
+                .ok_or_else(|| mem_err(usize::MAX))?
+                .max(8)
+        } else {
+            old_cap
+        };
+        let old_vec_bytes = old_cap
+            .checked_mul(entry_size)
+            .ok_or_else(|| mem_err(usize::MAX))?;
+        let next_vec_bytes = next_cap
+            .checked_mul(entry_size)
+            .ok_or_else(|| mem_err(usize::MAX))?;
+        let vec_peak_bytes = if next_cap > old_cap {
+            old_vec_bytes
+                .checked_add(next_vec_bytes)
+                .ok_or_else(|| mem_err(usize::MAX))?
+        } else {
+            old_vec_bytes
+        };
+        let used = live_base
+            .checked_add(vec_peak_bytes)
+            .and_then(|n| n.checked_add(next_str_bytes))
+            .ok_or_else(|| mem_err(usize::MAX))?;
+        if !admit(used) {
+            return Err(mem_err(used));
+        }
+        if next_cap > old_cap {
+            out.reserve_exact(next_cap - out.len());
+        }
+        let (rule, msg) = broken.to_owned_exact();
+        debug_assert_eq!(rule.capacity(), rule_bytes);
+        debug_assert_eq!(msg.capacity(), msg_bytes);
+        str_bytes = str_bytes
+            .saturating_add(rule.capacity())
+            .saturating_add(msg.capacity());
+        out.push((i, (rule, msg)));
+    }
+
+    Ok((out, peak))
 }
 
 /// Allocation-free, cooperatively polled equivalent of `el_break(ax).is_some()`.
@@ -5168,6 +5305,14 @@ impl Saturation {
         limits: &Limits,
         admitted: &std::sync::Arc<AtomicUsize>,
     ) -> Option<std::sync::Arc<dyn Fn(usize) -> bool + Send + Sync>> {
+        Self::charge_drawing_on_credit(limits, admitted, admitted.load(Ordering::Relaxed))
+    }
+
+    fn charge_drawing_on_credit(
+        limits: &Limits,
+        admitted: &std::sync::Arc<AtomicUsize>,
+        credit: usize,
+    ) -> Option<std::sync::Arc<dyn Fn(usize) -> bool + Send + Sync>> {
         limits.charge.clone().map(|f| {
             let a = admitted.clone();
             let counting: std::sync::Arc<dyn Fn(usize) -> bool + Send + Sync> =
@@ -5178,7 +5323,7 @@ impl Saturation {
                     }
                     ok
                 });
-            drawing_on(admitted.load(Ordering::Relaxed), counting)
+            drawing_on(credit, counting)
         })
     }
 
@@ -10768,7 +10913,7 @@ impl Saturation {
                     .saturating_add(self.canon_live_bytes()),
             )
         });
-        let mut pre_outside: Option<Vec<(usize, (String, String))>> = None;
+        let mut pre_outside = PreOutside::Unknown;
         let mut pre_start: Option<Instant> = None;
         if limits.rooted && !self.no_rooted && !limits.el_only && !self.skip_dl {
             #[cfg(test)]
@@ -10785,27 +10930,47 @@ impl Saturation {
             // Item 805's rewrite planner returns `Plan::NotNeeded` without allocating or
             // checking memory admission whenever no axiom is an eligible `HasKey` or a
             // nontrivial mention of `owl:topObjectProperty`. Scan for triggers and
-            // outside-EL indices in one allocation-free, cooperatively polled pass, and
-            // run `plan_budgeted_for_data` whenever any rewrite trigger is present so
+            // outside-EL presence in one cooperatively polled, vector-free pass (admitting
+            // parallel worker-spawn scratch before spawning when limits/charging are active),
+            // and run `plan_budgeted_for_data` whenever any rewrite trigger is present so
             // `Plan::Declined` and canonical-partition cleanup stay unchanged.
-            let pre_scan =
-                match scan_for_planner(axioms, limits.tierd_data, threads_of(limits), limits) {
-                    Ok(s) => s,
-                    Err(e) => {
-                        #[cfg(test)]
-                        admission_test::emit_merge_phase(admission_test::MergePhase::PlanDone {
-                            restarts: self.merge.restarts,
-                            outcome: admission_test::PlanKind::PollErr,
-                        });
-                        self.dirty = true;
-                        return Err(e);
-                    }
+            let mut worker_paid = admitted.load(Ordering::Relaxed);
+            let worker_charge = limits
+                .charge
+                .as_deref()
+                .map(|f| f as &(dyn Fn(usize) -> bool + Sync));
+            let mut admit_workers = |worker_scratch: usize| -> bool {
+                let plan_base = self.pre_plan_live_bytes(held_bytes);
+                let Some(used) = plan_base.checked_add(worker_scratch) else {
+                    return false;
                 };
+                let ok = cover_memory(used, limits.max_memory, worker_charge, &mut worker_paid);
+                if ok {
+                    *call_peak = (*call_peak).max(used);
+                    admitted.store(worker_paid, Ordering::Relaxed);
+                }
+                ok
+            };
+            let pre_scan = match scan_for_planner(
+                axioms,
+                limits.tierd_data,
+                threads_of(limits),
+                limits,
+                &mut admit_workers,
+            ) {
+                Ok(s) => s,
+                Err(e) => {
+                    #[cfg(test)]
+                    admission_test::emit_merge_phase(admission_test::MergePhase::PlanDone {
+                        restarts: self.merge.restarts,
+                        outcome: admission_test::PlanKind::PollErr,
+                    });
+                    self.dirty = true;
+                    return Err(e);
+                }
+            };
             match pre_scan {
-                PlannerPreScan::NotNeeded {
-                    outside_indices,
-                    start,
-                } => {
+                PlannerPreScan::PureEl { start } => {
                     #[cfg(test)]
                     admission_test::emit_merge_phase(admission_test::MergePhase::PlanDone {
                         restarts: self.merge.restarts,
@@ -10813,76 +10978,19 @@ impl Saturation {
                     });
                     #[cfg(test)]
                     drop(_plan_guard);
+                    pre_outside = PreOutside::None;
                     pre_start = Some(start);
-                    if let Some(indices) = outside_indices {
-                        if indices.is_empty() {
-                            pre_outside = Some(Vec::new());
-                        } else {
-                            let plan_base = self.pre_plan_live_bytes(held_bytes);
-                            let mut paid = admitted.load(Ordering::Relaxed);
-                            let charge_fn = limits
-                                .charge
-                                .as_deref()
-                                .map(|f| f as &(dyn Fn(usize) -> bool + Sync));
-                            let mut plan_admit = |used: usize| -> bool {
-                                let ok =
-                                    cover_memory(used, limits.max_memory, charge_fn, &mut paid);
-                                if ok {
-                                    *call_peak = (*call_peak).max(used);
-                                    admitted.store(paid, Ordering::Relaxed);
-                                }
-                                ok
-                            };
-                            if let Some(vec_bytes) = indices
-                                .len()
-                                .checked_mul(std::mem::size_of::<(usize, (String, String))>())
-                                && let Some(init_used) = plan_base.checked_add(vec_bytes)
-                                && plan_admit(init_used)
-                            {
-                                let mut out = Vec::with_capacity(indices.len());
-                                let mut scratch_bytes = vec_bytes;
-                                let mut admitted_ok = true;
-                                let materialize = indices.for_each(|idx| {
-                                    if !admitted_ok {
-                                        return Ok(());
-                                    }
-                                    poll(limits)?;
-                                    if let Some(b) = el_break(axioms[idx]) {
-                                        let Some(str_bytes) =
-                                            b.rule.len().checked_add(b.message.capacity())
-                                        else {
-                                            admitted_ok = false;
-                                            return Ok(());
-                                        };
-                                        let Some(next_scratch) =
-                                            scratch_bytes.checked_add(str_bytes)
-                                        else {
-                                            admitted_ok = false;
-                                            return Ok(());
-                                        };
-                                        let Some(used) = plan_base.checked_add(next_scratch) else {
-                                            admitted_ok = false;
-                                            return Ok(());
-                                        };
-                                        if !plan_admit(used) {
-                                            admitted_ok = false;
-                                            return Ok(());
-                                        }
-                                        scratch_bytes = next_scratch;
-                                        out.push((idx, (b.rule.to_string(), b.message)));
-                                    }
-                                    Ok(())
-                                });
-                                if let Err(e) = materialize {
-                                    self.dirty = true;
-                                    return Err(e);
-                                }
-                                if admitted_ok {
-                                    pre_outside = Some(out);
-                                }
-                            }
-                        }
-                    }
+                }
+                PlannerPreScan::NotNeededWithOutside { start } => {
+                    #[cfg(test)]
+                    admission_test::emit_merge_phase(admission_test::MergePhase::PlanDone {
+                        restarts: self.merge.restarts,
+                        outcome: admission_test::PlanKind::NotNeeded,
+                    });
+                    #[cfg(test)]
+                    drop(_plan_guard);
+                    pre_outside = PreOutside::Some;
+                    pre_start = Some(start);
                 }
                 PlannerPreScan::NeedsPlanner => {
                     let plan_base = self.pre_plan_live_bytes(held_bytes);
@@ -10971,10 +11079,6 @@ impl Saturation {
                                     all.capacity()
                                         .saturating_mul(std::mem::size_of::<&AxiomKind>()),
                                 );
-                                let step_limits = Limits {
-                                    charge: Self::charge_drawing_on(limits, admitted),
-                                    ..limits.clone()
-                                };
                                 // A rooted run over the rewriting that would leave out a Horn axiom
                                 // for lack of counting, which the Horn rules take from the original
                                 // axioms, gives the axioms to the Horn rules. It does not build the
@@ -11007,14 +11111,17 @@ impl Saturation {
                                     if red.data {
                                         self.dl_data = DataMode::Attempt;
                                     }
-                                    Some(self.run_once(
+                                    Some(self.run_once_with(
                                         &all,
                                         Some((&red, axioms)),
                                         None,
                                         held_bytes.saturating_add(red_bytes),
-                                        &step_limits,
+                                        limits,
+                                        admitted,
                                         with_taxonomy,
                                         AttemptProvenance::Ineligible,
+                                        PreOutside::Unknown,
+                                        None,
                                     ))
                                 };
                                 self.dl_data = DataMode::Probe;
@@ -11045,6 +11152,17 @@ impl Saturation {
                                         let with_rewrite = r.2.memory;
                                         r.2.memory = r.2.memory.saturating_sub(red_bytes);
                                         r.2.added = self.source_len.unwrap_or(axioms.len());
+                                        let remaining_credit = admitted
+                                            .load(Ordering::Relaxed)
+                                            .saturating_sub(self.last_paid);
+                                        let step_limits = Limits {
+                                            charge: Self::charge_drawing_on_credit(
+                                                limits,
+                                                admitted,
+                                                remaining_credit,
+                                            ),
+                                            ..limits.clone()
+                                        };
                                         let charge = step_limits
                                             .charge
                                             .as_deref()
@@ -11205,20 +11323,17 @@ impl Saturation {
             self.dl_data_direct = true;
         }
         loop {
-            let pass_limits = Limits {
-                charge: Self::charge_drawing_on(limits, admitted),
-                ..limits.clone()
-            };
             let had_changes = changes.is_some();
             let out = self.run_once_with(
                 axioms,
                 None,
                 changes.take(),
                 held_bytes,
-                &pass_limits,
+                limits,
+                admitted,
                 with_taxonomy,
                 attempt,
-                pre_outside.take(),
+                pre_outside,
                 pre_start.take(),
             );
             self.dl_data_direct = false;
@@ -11280,6 +11395,7 @@ impl Saturation {
     }
 
     /// [`Saturation::run`], with a reason when a run with changes must start again.
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     fn run_once(
         &mut self,
@@ -11291,15 +11407,17 @@ impl Saturation {
         with_taxonomy: bool,
         attempt: AttemptProvenance,
     ) -> Result<RunOutcome, Error> {
+        let local_admitted = std::sync::Arc::new(AtomicUsize::new(0));
         self.run_once_with(
             axioms,
             reduction,
             changes,
             held_bytes,
             limits,
+            &local_admitted,
             with_taxonomy,
             attempt,
-            None,
+            PreOutside::Unknown,
             None,
         )
     }
@@ -11312,9 +11430,10 @@ impl Saturation {
         changes: Option<Changes<'_>>,
         held_bytes: usize,
         limits: &Limits,
+        admitted: &std::sync::Arc<AtomicUsize>,
         with_taxonomy: bool,
         attempt: AttemptProvenance,
-        pre_outside: Option<Vec<(usize, (String, String))>>,
+        mut pre_outside: PreOutside,
         pre_start: Option<Instant>,
     ) -> Result<RunOutcome, Error> {
         let mut stats = Stats::default();
@@ -11340,9 +11459,6 @@ impl Saturation {
         self.last_paid = 0;
         self.report_replaced = false;
         self.rewritten_excluded = false;
-        // the profile check of each axiom, which depends on it alone
-        let outside: Vec<(usize, (String, String))> =
-            pre_outside.unwrap_or_else(|| scan_outside_el(axioms, threads));
         poll(limits)?;
         self.reused = false;
         let changes = changes.filter(|_| !again);
@@ -11375,24 +11491,37 @@ impl Saturation {
                         .any(|k| !tier_neutral(k) && el_break(k).is_some())
             });
         let had_top_chain = self.index.as_ref().is_some_and(|ix| ix.top_chain.is_some());
-        let full = self.entangled
-            || had_top_chain
-            || match (&kept, changes) {
-                (Some(k), Some(c)) => {
-                    self.must_restart(k, c)
-                        // a run kept by the EL rules follows only the premises of the
-                        // changed axioms, and starts again once the interner is stale
-                        // and axioms outside OWL 2 EL are there to choose a tier for.
-                        // A run kept with the Horn rules or Tier D chose its tier with
-                        // what its normalization interned, and starts again when the
-                        // tier it finds after its index is built is another.
-                        || k.tier == KeptTier::El
-                            && stale
-                            && !outside.is_empty()
-                            && !limits.el_only
+        let full = if self.entangled || had_top_chain {
+            true
+        } else if let (Some(k), Some(c)) = (&kept, changes) {
+            if self.must_restart(k, c) {
+                true
+            } else if k.tier == KeptTier::El && stale && !limits.el_only {
+                // a run kept by the EL rules follows only the premises of the
+                // changed axioms, and starts again once the interner is stale
+                // and axioms outside OWL 2 EL are there to choose a tier for.
+                // A run kept with the Horn rules or Tier D chose its tier with
+                // what its normalization interned, and starts again when the
+                // tier it finds after its index is built is another.
+                match pre_outside {
+                    PreOutside::None => false,
+                    PreOutside::Some => true,
+                    PreOutside::Unknown => {
+                        let any = any_outside_el_polled(axioms, limits)?;
+                        pre_outside = if any {
+                            PreOutside::Some
+                        } else {
+                            PreOutside::None
+                        };
+                        any
+                    }
                 }
-                _ => true,
-            };
+            } else {
+                false
+            }
+        } else {
+            true
+        };
         self.stale_tier = stale && !full;
         let kept = kept.filter(|_| !full);
         // an attempt without a probe that cannot keep the last attempt's contexts runs as
@@ -11484,6 +11613,39 @@ impl Saturation {
                 .map(|d| d.capacity() * 4)
                 .sum::<usize>();
         let partial = limits.partial && with_taxonomy;
+        let build_held = held_bytes
+            .saturating_add(old_bytes)
+            .saturating_add(sets_bytes)
+            .saturating_add(excluded_copy_bytes(&self.excluded));
+        // the profile check of each axiom, which depends on it alone, polled and
+        // memory-admitted before allocating diagnostics
+        let (outside, outside_peak) = match pre_outside {
+            PreOutside::None => (Vec::new(), 0),
+            PreOutside::Some | PreOutside::Unknown => {
+                let live_base = build_held
+                    .saturating_add(kept_bytes)
+                    .saturating_add(self.merge_extra_bytes())
+                    .saturating_add(self.interner.bytes());
+                scan_outside_el_admitted(
+                    axioms,
+                    threads,
+                    live_base,
+                    limits,
+                    admitted,
+                    pre_outside == PreOutside::Unknown,
+                )
+                .inspect_err(|e| {
+                    if partial && matches!(e, Error::Memory { .. }) {
+                        self.partial_over = true;
+                    }
+                })?
+            }
+        };
+        let pass_limits = Limits {
+            charge: Self::charge_drawing_on(limits, admitted),
+            ..limits.clone()
+        };
+        let limits = &pass_limits;
         // A kept EL run patches the normalized axioms of the last run with those of its
         // edit, and a kept EL run with an edit that normalizes every axiom keeps them for
         // the next one (roadmap item 1254).
@@ -11494,17 +11656,7 @@ impl Saturation {
         });
         let (mut ax, mut ix, mut normalized_peak, outside_el, visible_named_classes, premises) =
             self.build_with(
-                axioms,
-                &outside,
-                reduction,
-                threads,
-                held_bytes
-                    .saturating_add(old_bytes)
-                    .saturating_add(sets_bytes)
-                    .saturating_add(excluded_copy_bytes(&self.excluded)),
-                kept_bytes,
-                limits,
-                attempt,
+                axioms, &outside, reduction, threads, build_held, kept_bytes, limits, attempt,
                 delta,
             )
             .inspect_err(|e| {
@@ -11518,7 +11670,9 @@ impl Saturation {
             })?;
         // the build asks for a data attempt, or for the pass without it (roadmap item 768)
         if self.dl_data_next.is_some() {
-            return Ok(ControlFlow::Break(LateRestart::Data { normalized_peak }));
+            return Ok(ControlFlow::Break(LateRestart::Data {
+                normalized_peak: normalized_peak.max(outside_peak),
+            }));
         }
         // the normalized premises of the changed axioms, which stay until the
         // invalidation
@@ -11527,7 +11681,7 @@ impl Saturation {
             #[cfg(test)]
             admission_test::hit(admission_test::Point::TopChainKeptPlan);
             return Ok(ControlFlow::Break(LateRestart::NamedDomain {
-                normalized_peak,
+                normalized_peak: normalized_peak.max(outside_peak),
             }));
         }
         let tier_d_disjunctive = outside.iter().any(|&(i, _)| {
@@ -11565,7 +11719,7 @@ impl Saturation {
             self.split_ineligible = true;
             return Err(Error::Memory {
                 limit: limits.max_memory.unwrap_or(usize::MAX),
-                used: normalized_peak,
+                used: normalized_peak.max(outside_peak),
             });
         }
         if self.merge.restarts > 0 && (!disj || ix.dl.as_deref().and_then(|d| d.root).is_none()) {
@@ -11576,7 +11730,7 @@ impl Saturation {
             self.active_hub = None;
             self.merge_disabled = true;
             return Ok(ControlFlow::Break(LateRestart::Incompatible {
-                normalized_peak,
+                normalized_peak: normalized_peak.max(outside_peak),
             }));
         }
         if let Some(d) = &ax.dl {
@@ -11612,7 +11766,7 @@ impl Saturation {
             // the edit changed the rules the ontology needs, which the run decided over
             // an interner that still holds the expressions of removed axioms
             return Ok(ControlFlow::Break(LateRestart::Incompatible {
-                normalized_peak,
+                normalized_peak: normalized_peak.max(outside_peak),
             }));
         }
         let el_indiv_reuse = el_index_diff && !horn && !disj;
@@ -11636,7 +11790,7 @@ impl Saturation {
                     Some(true) => true,
                     Some(false) => {
                         return Ok(ControlFlow::Break(LateRestart::Incompatible {
-                            normalized_peak,
+                            normalized_peak: normalized_peak.max(outside_peak),
                         }));
                     }
                     None => {
@@ -11997,7 +12151,7 @@ impl Saturation {
                         dt_sat::DtAlignOutcome::Aligned(a) => Some(a),
                         dt_sat::DtAlignOutcome::Incompatible => {
                             return Ok(ControlFlow::Break(LateRestart::Incompatible {
-                                normalized_peak,
+                                normalized_peak: normalized_peak.max(outside_peak),
                             }));
                         }
                         dt_sat::DtAlignOutcome::Stopped => {
@@ -12081,7 +12235,7 @@ impl Saturation {
                 )? {
                     ElInvalidateOutcome::Restart => {
                         return Ok(ControlFlow::Break(LateRestart::Incompatible {
-                            normalized_peak,
+                            normalized_peak: normalized_peak.max(outside_peak),
                         }));
                     }
                     ElInvalidateOutcome::Done {
@@ -16565,7 +16719,7 @@ impl Saturation {
         let is_partial = partial_classes.is_some();
         if !with_taxonomy {
             stats.memory = post_drop_held;
-            stats.peak_memory = totals.peak.max(post_drop_held);
+            stats.peak_memory = totals.peak.max(post_drop_held).max(outside_peak);
             stats.contexts = contexts_count;
             poll(limits)?;
             self.last_paid = totals.paid;
@@ -16641,7 +16795,8 @@ impl Saturation {
             .peak
             .max(stats.memory)
             .max(tax_peak.get())
-            .max(paid.get());
+            .max(paid.get())
+            .max(outside_peak);
         stats.taxonomy = t.elapsed();
         stats.contexts = contexts_count;
         self.last_paid = paid.get();

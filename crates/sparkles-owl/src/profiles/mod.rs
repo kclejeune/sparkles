@@ -110,6 +110,75 @@ pub(crate) struct Broken {
     pub message: String,
 }
 
+/// Borrowed message representation for a single OWL 2 EL violation so callers can
+/// compute exact byte lengths and check memory admission before allocating owned strings.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum BrokenMsg<'a> {
+    Static(&'static str),
+    NotAllowed(&'static str),
+    ForbiddenDatatype(&'a str),
+}
+
+/// Borrowed, allocation-free representation of a single OWL 2 EL violation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct BrokenRef<'a> {
+    pub rule: &'static str,
+    pub msg: BrokenMsg<'a>,
+}
+
+impl BrokenRef<'_> {
+    pub(crate) const fn static_msg(rule: &'static str, msg: &'static str) -> Self {
+        Self {
+            rule,
+            msg: BrokenMsg::Static(msg),
+        }
+    }
+
+    pub(crate) fn rule_len(self) -> usize {
+        self.rule.len()
+    }
+
+    pub(crate) fn msg_len(self) -> usize {
+        match self.msg {
+            BrokenMsg::Static(s) => s.len(),
+            BrokenMsg::NotAllowed(name) => name.len() + " is not allowed".len(),
+            BrokenMsg::ForbiddenDatatype(iri) => {
+                "the datatype <".len() + iri.len() + "> is not allowed".len()
+            }
+        }
+    }
+
+    pub(crate) fn message_to_owned_exact(self) -> String {
+        let mut message = String::with_capacity(self.msg_len());
+        match self.msg {
+            BrokenMsg::Static(s) => message.push_str(s),
+            BrokenMsg::NotAllowed(name) => {
+                message.push_str(name);
+                message.push_str(" is not allowed");
+            }
+            BrokenMsg::ForbiddenDatatype(iri) => {
+                message.push_str("the datatype <");
+                message.push_str(iri);
+                message.push_str("> is not allowed");
+            }
+        }
+        message
+    }
+
+    pub(crate) fn to_owned_exact(self) -> (String, String) {
+        let mut rule = String::with_capacity(self.rule.len());
+        rule.push_str(self.rule);
+        (rule, self.message_to_owned_exact())
+    }
+
+    pub(crate) fn to_broken(self) -> Broken {
+        Broken {
+            rule: self.rule,
+            message: self.message_to_owned_exact(),
+        }
+    }
+}
+
 pub(crate) fn broken(rule: &'static str, message: impl Into<String>) -> Broken {
     Broken {
         rule,
@@ -125,10 +194,10 @@ pub(crate) fn el_axiom_with_anonymous(ax: &AxiomKind) -> Vec<Broken> {
     el::axiom_kind_with(ax, true)
 }
 
-/// The first rule of [`el_axiom_with_anonymous`] that one axiom breaks, which allocates
-/// only for an axiom that the allocation-free check cannot pass, so that a classification
-/// checks its axioms without copying their names. That check passes no anonymous
-/// individual, so an axiom that holds one takes the full check.
+/// The first rule of [`el::axiom_kind_with`] (with `anonymous = true`) that one axiom
+/// breaks, which allocates only for an axiom that the allocation-free check cannot pass,
+/// so that a classification checks its axioms without copying their names. That check
+/// passes no anonymous individual, so an axiom that holds one takes the full check.
 pub(crate) fn el_first(ax: &AxiomKind) -> Option<Broken> {
     if el::certainly_el(ax) {
         None
@@ -137,8 +206,20 @@ pub(crate) fn el_first(ax: &AxiomKind) -> Option<Broken> {
     }
 }
 
-/// Whether `ax` breaks any rule of [`el_axiom_with_anonymous`], decided without
-/// allocating and polling `poll` every `poll_step` AST nodes.
+/// The first rule of [`el::axiom_kind_with`] (with `anonymous = true`) that `ax` breaks,
+/// decided without heap allocation in a single pass that polls `poll` every `poll_step`
+/// AST nodes.
+pub(crate) fn el_first_polled<'a, E>(
+    ax: &'a AxiomKind,
+    poll_step: usize,
+    visited: &mut usize,
+    poll: &mut impl FnMut() -> Result<(), E>,
+) -> Result<Option<BrokenRef<'a>>, E> {
+    el::first_with_anonymous_polled(ax, poll_step, visited, poll)
+}
+
+/// Whether `ax` breaks any rule of [`el::axiom_kind_with`] (with `anonymous = true`),
+/// decided without allocating and polling `poll` every `poll_step` AST nodes.
 pub(crate) fn el_breaks_with_anonymous_polled<E>(
     ax: &AxiomKind,
     poll_step: usize,
@@ -614,6 +695,14 @@ mod el_first_tests {
             }
             let all = el_axiom_with_anonymous(&k);
             let first = el_first(&k);
+            let mut visited_first = 0usize;
+            let first_polled = el_first_polled(
+                &k,
+                1,
+                &mut visited_first,
+                &mut || Ok::<(), ()>(()),
+            )
+            .unwrap();
             let breaks = el_breaks_with_anonymous_polled(&k, 1, &mut || Ok::<(), ()>(())).unwrap();
             let mut visited = 0usize;
             let fused = el_breaks_and_top_with_anonymous_polled(
@@ -624,14 +713,24 @@ mod el_first_tests {
                 &mut || Ok::<(), ()>(()),
             )
             .unwrap();
+            prop_assert!(visited_first > 0);
             prop_assert_eq!(breaks, !all.is_empty());
             if fused != ElTopScan::RewriteTrigger {
                 prop_assert_eq!(fused == ElTopScan::OutsideEl, breaks);
             }
+            let expected = all.into_iter().next().map(|b| (b.rule, b.message));
             prop_assert_eq!(
                 first.map(|b| (b.rule, b.message)),
-                all.into_iter().next().map(|b| (b.rule, b.message))
+                expected.clone()
             );
+            if let Some(bref) = first_polled {
+                let (rule, msg) = bref.to_owned_exact();
+                prop_assert_eq!(bref.rule_len(), rule.len());
+                prop_assert_eq!(bref.msg_len(), msg.len());
+                prop_assert_eq!(Some((bref.rule, msg)), expected);
+            } else {
+                prop_assert_eq!(None, expected);
+            }
         }
     }
 
