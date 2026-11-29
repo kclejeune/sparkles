@@ -248,8 +248,9 @@ complements on the left or higher data cardinalities, which the Horn tier now de
 cover over the values of a property that gives different classes and a key over a checker
 property are reported as used in part, while a universal or maximum data restriction on
 the left is reported as left out. Item 768's data attempt takes the covers in unrooted
-Tier D runs without counting. The universals and maxima on the left are item 1388. Item
-1385 takes keys over checker properties and the data atoms of rooted runs without counting.
+Tier D runs without counting, and item 1388 takes the universals and maxima on the left
+there. Item 1385 takes keys over checker properties and the data atoms of rooted runs
+without counting.
 On 26 of the wiring tests' ontologies HermiT 1.4.5
 gives 37 of the 38 answers that the tests pin, and it derives the subsumption whose cover
 a world reports as used in part. The other answer is a
@@ -298,9 +299,10 @@ again, since a removed axiom may be the cause of the decline. Item 1387 follows 
 together with the probe pass. `Limits::tierd_data`, which `SPARKLES_TIERD_DATA=0` turns
 off, compares the two paths.
 Universal, maximum and exact data restrictions on the left, `DisjointDataProperties`,
-datatype definitions outside OWL 2 EL and data assertions decline the attempt, as item 1388
-records. Item 1385 takes data atoms and keys over data properties in rooted runs that
-do not count, and runs that count are item 1386.
+datatype definitions outside OWL 2 EL and data assertions declined the attempt. Item 1388
+takes all of them but the data assertions in unrooted attempts. Item 1385 takes data atoms
+and keys over data properties in rooted runs that do not count, and rooted attempts do
+not take item 1388's constructs. Runs that count are item 1386.
 Among the twelve development files of the ORE 2015 DL sample that the item's design
 selected, two that already ran in Tier D become complete there. An uncommitted
 development build that preceded the commit of the attempt and its later changes to the
@@ -339,6 +341,102 @@ fallback agrees with HermiT on the theory it takes for eleven probes. It proves 
 inconsistent. For the two consistent probes and the enumeration and SWRL probes, the
 whole-ontology consistency result is unknown. Items 1551 and 971 follow the enumeration
 and SWRL probes, which HermiT finds inconsistent.
+
+Item 1388 takes the data constructs that declined item 768's attempt. In a data attempt
+the normalization takes a universal, maximum or exact data restriction over one property
+in a negative position through its dual, which keeps every body atom of the at-least
+kind. `∀d.R ⊑ A` becomes `⊤ ⊑ A ⊔ ∃d.¬R`, `≤n d.R ⊑ A` becomes `⊤ ⊑ A ⊔ ≥(n+1) d.R`, and
+`=n d.R ⊑ A` becomes `≥n d.R ⊑ A ⊔ ≥(n+1) d.R`, whose body is empty when n is zero. A
+`DisjointDataProperties` axiom over checker properties gives its pairs to the local
+problem, and a `DatatypeDefinition` outside OWL 2 EL is taken when the checker converts
+its range, as the Horn tier takes both. The normalization admits a disjointness's pairs
+before it reserves them, against the caller's memory limit and through the build's budget
+with its floor and the pool's grant, both alone and as they join the pairs of earlier
+axioms. While a list of pairs grows, the old list, the new one and the incoming pairs are
+charged in full, since all three are live at once. The lists the normalization keeps stay
+held in the build's budget until it ends, so a later admission, such as a range
+conversion's, sees them, and a check brings the build's baseline up to the interner and the
+axioms, so growth that a conversion already transferred into it is counted once. The Horn
+normalization admits its pairs the same way. Either axiom asks for the attempt when no data restriction does, a
+disjointness when none of its properties is the top or bottom data property and a
+definition when the components that the attempt finds from every axiom are not empty
+and read that definition. The successor of a cardinality is a 64-bit
+count, so the largest cardinality, 4,294,967,295, is taken on the left. Data assertions still decline the attempt, since
+they hold individuals, and a data restriction over several properties is outside the
+checker's atoms. The clause enumeration no longer visits every set of a component's
+atoms. Its elements are the atoms that may occur in a clause's head and the negations of
+its body atoms, which are of the at-most kind, without a head beside the negation of an
+equal atom. A clause is a minimal unsatisfiable set of elements. Two elements are linked
+when one is an at-least atom over a property p, the other an at-most atom over a property
+at or above p, and their ranges may meet, when both are at-least atoms below one
+functional property, or when both are at-least atoms below the two properties of a
+disjoint pair. Every minimal unsatisfiable set is connected under these links and holds
+an at-least atom. Given a model of each part of a split into two unlinked halves, merge
+the halves' minimal realizations, in which every value witnesses an at-least atom and
+carries the closure upward of the properties it witnesses. No value of one half meets an
+at-most atom, a functional property or a disjoint pair of the other, so the merge
+satisfies the whole set, and a set of at-most atoms alone is satisfied by an element
+without values. The enumeration grows connected sets level by level from each at-least
+element and keeps a set only from its canonical parent, the set without its last element
+whose removal leaves a connected set with an at-least element. It extends a set only
+when the set is satisfiable and holds no emitted clause, so its work follows the clauses
+and their satisfiable neighbours rather than the subsets of the component. The cap of
+65,536 now counts the generated sets and the checks. A component declines before its first
+check when it has more heads than the cap or when the square of its element count passes
+64 times the cap, and it declines later when a check meets a checker bound or a value
+space that the checker does not count. The graph of links numbers only the properties of
+the elements and those above them, and it reads the disjoint pairs from lists of
+partners, so a component of 32,768 properties with one atom holds about 1.5 MiB of
+tables, where a table over every pair of properties would hold 128 MiB. The scan of the
+emitted clauses for one inside a set, the scan of the disjoint partners and the scan of
+the words of two rows of properties count each entry, partner or word toward one interval
+of 64 units between reads of the stop.
+Forty atoms that share no link take one check each under a cap of 200, where the
+exhaustive enumeration declined at once, and the same atoms under a functional property
+give their 780 conflicting pairs. A test checks on
+4,000 random components with up to four properties, functional and disjoint properties
+and finite ranges that the clauses equal those of the exhaustive enumeration, which the
+tests keep as a reference. HermiT 1.4.5 gives the answers that the new tests pin for
+every construct the attempt now takes, on nine fixtures with universals, maxima and exact
+cardinalities on the left, an exact zero, disjoint data properties, a datatype definition,
+two universals, a wide functional component, a wide cover, a maximum under a functional
+property and a nested universal.
+
+Item 1387 changes the probe and the reuse of data attempts. A probe that asks for an
+attempt now ends its pass before the Horn normalization and the index, which the restart
+would discard, so a run that takes the attempt builds one index. The probe's scan of the
+Horn share marks a data restriction over several properties as one that the attempt
+declines, so the probe refuses such a run without asking for the attempt. An exact data
+restriction in a negative position no longer marks it. An attempt keeps its contexts for
+the next run. An edit whose axioms are all neutral to the tier names no data property,
+datatype or literal, so it leaves the checker components, their atoms and their clauses as
+they were, and the next run starts with the attempt and keeps the contexts. That run
+checks the Horn share again, since an added axiom may be one that Tier D leaves out and
+the Horn rules take, and it falls back to the probe when the contexts cannot be kept. Any
+other edit starts from nothing, as before. A decline caused by the clauses of a component,
+such as its cap, a checker bound or a value space the checker does not count, rests on the
+data axioms alone, so an edit neutral to the tier runs the pass without the attempt again
+whether it adds or removes axioms, and an edit inside OWL 2 EL keeps that pass's contexts.
+The kept pass keeps the cause of its decline, so each later edit of this kind does the
+same.
+Other declines keep the earlier rule. The
+interner of a kept run can hold what an earlier Horn normalization interned, such as its
+data nodes, which can only add reasons for the probe to refuse. A probe that refuses over
+such an interner for what the interner holds therefore starts the run again from nothing,
+unless the axioms alone refuse the attempt, as a functional object property, a reflexive
+property, the lack of an axiom with case analysis or the Horn share does. A run whose EL
+part itself holds what the probe refuses, such as a self restriction, a nominal or a top
+property, therefore starts again on every edit where it kept the Horn rules' contexts
+before, and item 1597 follows that cost.
+On the twenty development files of the ORE 2015 DL sample, the nineteen that the reader
+parses give the same taxonomy, tier, consistency, completeness and count of axioms left
+out before and after both items. ore_ont_11401 and ore_ont_7525 take the attempt, and a
+test checks that such a run builds one index where it built two. On a Boat worker with
+four threads, in six interleaved rounds of thirty runs each of dca00f03 against this
+change, the median classification time of ore_ont_11401 fell from about 8.2 to 8.0 ms and
+that of ore_ont_7525 from about 5.7 to 5.5 ms, lower in five of the six rounds, so the
+comparison counts as noise. The four `dl603` data fixtures whose default run is now a
+data attempt leave nothing out and give HermiT's taxonomy.
 
 Item 1256 changes the invalidation of a run kept by the EL rules. It recomputed what
 every kept context takes from the index and read every subsumer of every context with

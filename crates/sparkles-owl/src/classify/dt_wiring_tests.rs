@@ -888,11 +888,16 @@ fn a_zero_minimum_in_a_body_holds_of_every_class() {
          SubClassOf(:B :Z)");
     assert!(sub(&sat, "A", "E") && sub(&sat, "B", "E"));
     assert!(gap_of(&sat, &ax[0]).is_none(), "{:?}", sat.excluded());
-    // an exact zero in a body is an at-most, which the Horn tier leaves out
+    // an exact zero in a body is an at-most, which the Horn tier leaves out and a data
+    // attempt takes through its dual, `⊤ ⊑ E ⊔ ∃d.xsd:int` (roadmap item 1388)
     let (sat, ax) = run("SubClassOf(DataExactCardinality(0 :d xsd:int) :E)\n\
          SubClassOf(:A DataAllValuesFrom(:d xsd:int))");
-    assert!(gap_of(&sat, &ax[0]).is_some(), "{:?}", sat.excluded());
+    assert!(gap_of(&sat, &ax[0]).is_none(), "{:?}", sat.excluded());
     assert!(!sub(&sat, "A", "E"));
+    let (sat, ax) = run("SubClassOf(DataExactCardinality(0 :d xsd:int) :E)\n\
+         SubClassOf(:A DataAllValuesFrom(:d DataComplementOf(xsd:int)))");
+    assert!(gap_of(&sat, &ax[0]).is_none(), "{:?}", sat.excluded());
+    assert!(sub(&sat, "A", "E"));
 }
 
 #[test]

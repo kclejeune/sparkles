@@ -343,24 +343,87 @@ fn a_data_property_domain_with_a_union_is_taken() {
     assert!(holds(&a, "A", "E"));
 }
 
+/// A universal, a maximum and an exact cardinality on the left are taken through their
+/// duals (roadmap item 1388): `∀d.R ⊑ C` as `⊤ ⊑ C ⊔ ∃d.¬R`, `≤n d.R ⊑ C` as
+/// `⊤ ⊑ C ⊔ ≥(n+1) d.R` and `=n d.R ⊑ C` as `≥n d.R ⊑ C ⊔ ≥(n+1) d.R`.
 #[test]
-fn a_universal_on_the_left_declines_to_the_run_without_the_attempt() {
+fn universals_maximums_and_exact_cardinalities_on_the_left_are_taken() {
+    let one = |v: &str| format!("DataOneOf(\"{v}\"^^xsd:boolean)");
     let body = format!(
-        "SubClassOf(DataAllValuesFrom(:d DatatypeRestriction(xsd:integer xsd:minInclusive \"5\"^^xsd:integer)) :C)\n\
-         SubClassOf(:A DataSomeValuesFrom(:d xsd:integer))\n{UNION}"
+        "SubClassOf(DataAllValuesFrom(:d xsd:boolean) :C)\n\
+         SubClassOf(:A DataAllValuesFrom(:d {}))\n\
+         SubClassOf(DataAllValuesFrom(:d DatatypeRestriction(xsd:integer xsd:minInclusive \"5\"^^xsd:integer)) :Big)\n\
+         SubClassOf(:G DataAllValuesFrom(:d DatatypeRestriction(xsd:integer xsd:minInclusive \"7\"^^xsd:integer)))\n\
+         SubClassOf(:H DataSomeValuesFrom(:d xsd:integer))\n\
+         SubClassOf(DataMaxCardinality(2 :e xsd:integer) :M)\n\
+         SubClassOf(:B DataMaxCardinality(1 :e xsd:integer))\n\
+         SubClassOf(DataExactCardinality(1 :f xsd:boolean) :X1)\n\
+         SubClassOf(:K DataHasValue(:f \"true\"^^xsd:boolean))\n\
+         SubClassOf(:K DataAllValuesFrom(:f {}))\n\
+         SubClassOf(DataExactCardinality(0 :f xsd:integer) :Z0)\n\
+         SubClassOf(:N DataAllValuesFrom(:f DataComplementOf(xsd:integer)))\n{UNION}",
+        one("true"),
+        one("true"),
     );
-    let (sat, a, _) = run(&body, Opts::default());
-    assert!(!sat.dl_data_last);
-    assert!(sat.dl_data_why.is_some(), "the attempt ran and declined");
-    assert_eq!(a, baseline(&body));
+    let (sat, a, stats) = run(&body, Opts::default());
+    assert!(sat.dl_data_last, "{:?}", sat.dl_data_why);
+    assert!(a.excluded.is_empty(), "{:?}", a.excluded);
+    assert_eq!(stats.tier, Tier::Disjunctive);
+    // ∀d.{true} lies within ∀d.xsd:boolean, and ∀d.[≥7] within ∀d.[≥5]
+    assert!(holds(&a, "A", "C") && holds(&a, "G", "Big"), "{a:?}");
+    // an existential leaves a universal open
+    assert!(!holds(&a, "H", "Big") && !holds(&a, "H", "C"), "{a:?}");
+    // at most one integer is at most two
+    assert!(holds(&a, "B", "M") && !holds(&a, "H", "M"), "{a:?}");
+    // exactly the one boolean value true, and no integer value at all
+    assert!(
+        holds(&a, "K", "X1") && holds(&a, "N", "Z0") && !holds(&a, "H", "Z0"),
+        "{a:?}"
+    );
+    // the values of K are the one value true, so it has no integer value either
+    assert!(holds(&a, "K", "Z0") && !holds(&a, "A", "X1"), "{a:?}");
 }
 
 #[test]
-fn an_exact_cardinality_on_the_left_keeps_the_horn_rules() {
+fn an_exact_cardinality_on_the_left_is_taken() {
     let body = format!("SubClassOf(DataExactCardinality(1 :d) :C)\n{UNION}");
     let (sat, a, _) = run(&body, Opts::default());
-    assert!(!sat.dl_data_last);
-    assert_eq!(a, baseline(&body));
+    assert!(sat.dl_data_last, "{:?}", sat.dl_data_why);
+    assert!(a.excluded.is_empty(), "{:?}", a.excluded);
+}
+
+/// A data restriction over several properties is left out by the attempt's
+/// normalization. In an axiom outside OWL 2 EL the probe's scan finds it and asks for no
+/// attempt (roadmap item 1387), and in one that the EL normalization uses in part the
+/// attempt declines after that normalization; either answers as the run without it.
+#[test]
+fn a_restriction_over_several_properties_asks_for_no_attempt() {
+    for (body, asks) in [
+        (
+            format!(
+                "SubClassOf(:Q ObjectUnionOf(:B DataSomeValuesFrom(:d :e xsd:integer)))\n\
+                 SubClassOf(:A DataSomeValuesFrom(:d xsd:integer))\n{UNION}"
+            ),
+            false,
+        ),
+        (
+            format!(
+                "SubClassOf(DataSomeValuesFrom(:d :e xsd:integer) :C)\n\
+                 SubClassOf(:A DataSomeValuesFrom(:d xsd:integer))\n{UNION}"
+            ),
+            true,
+        ),
+    ] {
+        let (sat, a, _) = run(&body, Opts::default());
+        assert!(!sat.dl_data_last, "{body}");
+        assert_eq!(
+            sat.dl_data_why.is_some(),
+            asks,
+            "{body}: {:?}",
+            sat.dl_data_why
+        );
+        assert_eq!(a, baseline(&body), "{body}");
+    }
 }
 
 #[test]
@@ -447,10 +510,12 @@ fn edits(body: &str, o: Opts, steps: &[(&[&str], &[&str])]) -> Vec<(bool, Option
 #[test]
 fn a_decline_at_the_cap_after_a_valid_clause_answers_as_the_run_without_the_attempt() {
     // the component of :d has one atom, whose conflict is a clause, and the one of :e has
-    // four, whose sets pass the cap before its clauses are in
+    // four values of a functional property, whose pairs pass the cap before its clauses
+    // are in
     let empty = "SubClassOf(:A DataMinCardinality(3 :d DatatypeRestriction(xsd:integer xsd:minInclusive \"1\"^^xsd:integer xsd:maxInclusive \"2\"^^xsd:integer)))";
     let body = format!(
         "{empty}\n\
+         FunctionalDataProperty(:e)\n\
          SubClassOf(:B1 DataHasValue(:e \"1\"^^xsd:integer))\n\
          SubClassOf(:B2 DataHasValue(:e \"2\"^^xsd:integer))\n\
          SubClassOf(:B3 DataHasValue(:e \"3\"^^xsd:integer))\n\
@@ -516,8 +581,9 @@ fn a_range_the_checker_refuses_declines_and_its_removal_lets_the_attempt_take_th
 }
 
 #[test]
-fn a_universal_on_the_left_added_and_removed() {
-    let universal = "SubClassOf(DataAllValuesFrom(:d xsd:boolean) :C)";
+fn a_range_the_checker_refuses_added_and_removed() {
+    let refused =
+        "SubClassOf(:P DataSomeValuesFrom(:d DatatypeRestriction(xsd:string xsd:pattern \"a*\")))";
     let body = format!(
         "SubClassOf(:A DataSomeValuesFrom(:d xsd:boolean))\n\
          SubClassOf(DataHasValue(:d \"true\"^^xsd:boolean) :B)\n\
@@ -526,59 +592,216 @@ fn a_universal_on_the_left_added_and_removed() {
     let seen = edits(
         &body,
         Opts::default(),
-        &[(&[universal], &[]), (&[], &[universal])],
+        &[(&[refused], &[]), (&[], &[refused])],
     );
     assert!(seen[0].0, "{seen:?}");
     assert!(!seen[1].0 && seen[1].1.is_some(), "{seen:?}");
     assert!(seen[2].0, "{seen:?}");
 }
 
-#[test]
-fn a_data_attempt_takes_the_data_and_the_next_edit_runs_from_nothing() {
-    // the run that `dt_wiring_tests` keeps incremental without the attempt; with it the
-    // data axiom is taken, and the attempt keeps no contexts for the next run
-    let base = axioms(
-        "SubClassOf(:X ObjectUnionOf(:Y :Z))\n\
-         SubClassOf(:Y :U)\n\
-         SubClassOf(:Z :U)\n\
-         SubClassOf(:A DataHasValue(:d \"1\"^^xsd:int))",
-    );
-    let add = axioms("SubClassOf(:W :V)");
-    let mut all = base.clone();
-    all.extend(add.clone());
-    let base_refs: Vec<&AxiomKind> = base.iter().collect();
-    let all_refs: Vec<&AxiomKind> = all.iter().collect();
-    let add_refs: Vec<&AxiomKind> = add.iter().collect();
-    let limits = limits(Opts::default());
-    let mut sat = Saturation::new();
-    sat.saturate(&base_refs, None, &limits).unwrap();
-    assert!(sat.dl_data_last);
-    assert!(sat.excluded().is_empty(), "{:?}", sat.excluded());
+/// One run of `base` and then of `base` with `add` and without `remove` on the same
+/// saturation, with the answer of the edit, its statistics and a fresh run's answer.
+fn edit_once(
+    base: &str,
+    add: &str,
+    remove: &str,
+    o: Opts,
+) -> (Saturation, Answer, Stats, Answer, bool) {
+    let held = axioms(base);
+    let add_ax = axioms(add);
+    let rem_ax = axioms(remove);
+    let mut after: Vec<AxiomKind> = held
+        .iter()
+        .filter(|k| !rem_ax.contains(k))
+        .cloned()
+        .collect();
+    after.extend(add_ax.iter().cloned());
+    let held_refs: Vec<&AxiomKind> = held.iter().collect();
+    let after_refs: Vec<&AxiomKind> = after.iter().collect();
+    let add_refs: Vec<&AxiomKind> = add_ax.iter().collect();
+    let rem_refs: Vec<&AxiomKind> = rem_ax.iter().collect();
+    let mut sat = fresh(o);
+    sat.saturate(&held_refs, None, &limits(o)).unwrap();
+    let first_attempt = sat.dl_data_last;
     let out = sat
         .saturate(
-            &all_refs,
+            &after_refs,
             Some(Changes {
                 added: &add_refs,
-                removed: &[],
+                removed: &rem_refs,
             }),
-            &limits,
+            &limits(o),
         )
         .unwrap();
+    let mut names = classes(base);
+    names.extend(classes(add));
+    names.sort();
+    names.dedup();
+    let got = answer(&sat, out.consistent, &names);
+    let mut again = fresh(o);
+    let all: Vec<&AxiomKind> = after.iter().collect();
+    let o2 = again.saturate(&all, None, &limits(o)).unwrap();
+    let want = answer(&again, o2.consistent, &names);
+    (sat, got, out.stats, want, first_attempt)
+}
+
+const KEPT_BASE: &str = "SubClassOf(:X ObjectUnionOf(:Y :Z))\n\
+     SubClassOf(:Y :U)\n\
+     SubClassOf(:Z :U)\n\
+     SubClassOf(:A DataHasValue(:d \"1\"^^xsd:int))\n\
+     SubClassOf(DataAllValuesFrom(:d DataOneOf(\"1\"^^xsd:int)) :One)\n\
+     SubClassOf(:B DataAllValuesFrom(:d DataOneOf(\"1\"^^xsd:int)))";
+
+/// An edit whose axioms are all neutral to the tier leaves the checker components and
+/// their clauses as they were, so the attempt keeps its contexts and answers as a fresh
+/// run (roadmap item 1387).
+#[test]
+fn a_data_attempt_keeps_its_contexts_across_an_edit_neutral_to_the_tier() {
+    for (add, remove) in [
+        ("SubClassOf(:W :V)", ""),
+        ("SubClassOf(:B :W)\nSubClassOf(:W ObjectUnionOf(:Y :Z))", ""),
+        ("", "SubClassOf(:Y :U)"),
+    ] {
+        let (sat, got, stats, want, first) = edit_once(KEPT_BASE, add, remove, Opts::default());
+        assert!(first, "the first run takes the attempt");
+        assert!(sat.dl_data_last, "{add} {remove}: {:?}", sat.dl_data_why);
+        assert!(stats.incremental, "{add} {remove}: the contexts are kept");
+        assert_eq!(got, want, "{add} {remove}");
+        assert!(got.excluded.is_empty(), "{:?}", got.excluded);
+        assert!(holds(&got, "B", "One"), "{got:?}");
+    }
+    // a chain of such edits keeps them each time
+    let (_, got, stats, want, _) = edit_once(
+        &format!("{KEPT_BASE}\nSubClassOf(:W :V)"),
+        "SubClassOf(:V :Q)",
+        "SubClassOf(:W :V)",
+        Opts::default(),
+    );
+    assert!(stats.incremental);
+    assert_eq!(got, want);
+}
+
+/// A decline in a component's clauses rests on the data axioms alone, so an edit whose
+/// axioms are all neutral to the tier runs the pass without the attempt again, whether it
+/// adds or removes axioms, and answers as a fresh run. An edit inside OWL 2 EL keeps that
+/// pass's contexts (roadmap item 1387).
+#[test]
+fn a_component_decline_keeps_the_pass_without_the_attempt_across_neutral_edits() {
+    let body = format!(
+        "FunctionalDataProperty(:e)\n\
+         SubClassOf(:B1 DataHasValue(:e \"1\"^^xsd:integer))\n\
+         SubClassOf(:B2 DataHasValue(:e \"2\"^^xsd:integer))\n\
+         SubClassOf(:B3 DataHasValue(:e \"3\"^^xsd:integer))\n\
+         SubClassOf(:B4 DataHasValue(:e \"4\"^^xsd:integer))\n\
+         SubClassOf(:K :L)\n\
+         SubClassOf(:Y :U)\n{UNION}"
+    );
+    let o = Opts {
+        cap: Some(8),
+        ..Opts::default()
+    };
+    for (add, remove, kept) in [
+        ("SubClassOf(:M :L)", "", true),
+        ("", "SubClassOf(:K :L)", true),
+        (
+            "SubClassOf(:W ObjectUnionOf(:Y :Z))",
+            "SubClassOf(:Y :U)",
+            false,
+        ),
+    ] {
+        let (sat, got, stats, want, first) = edit_once(&body, add, remove, o);
+        assert!(!first, "the first attempt declines");
+        assert!(
+            sat.dl_data_why
+                .as_deref()
+                .is_some_and(|w| w.contains("Cap")),
+            "{:?}",
+            sat.dl_data_why
+        );
+        assert!(!sat.dl_data_last, "{add} {remove}: no attempt");
+        assert_eq!(got, want, "{add} {remove}");
+        if kept {
+            assert!(stats.incremental, "{add} {remove}: the contexts are kept");
+        }
+    }
+}
+
+/// An edit of the data, or one that a probe would answer without an attempt, runs as a
+/// fresh run does.
+#[test]
+fn an_edit_of_the_data_after_an_attempt_runs_from_nothing() {
+    for (add, remove, attempt) in [
+        // a data axiom changes the components' atoms and clauses
+        (
+            "SubClassOf(:C DataHasValue(:d \"2\"^^xsd:int))",
+            "",
+            Some(true),
+        ),
+        (
+            "",
+            "SubClassOf(:A DataHasValue(:d \"1\"^^xsd:int))",
+            Some(true),
+        ),
+        // the Horn rules take a maximum that Tier D without counting leaves out, so the
+        // probe asks for no attempt and the kept attempt declines
+        ("SubClassOf(:P ObjectMaxCardinality(1 :r))", "", Some(false)),
+        // the object union goes, and the run answers as a fresh run, with the attempt or
+        // without it
+        ("", "SubClassOf(:X ObjectUnionOf(:Y :Z))", None),
+    ] {
+        let (sat, got, stats, want, first) = edit_once(KEPT_BASE, add, remove, Opts::default());
+        assert!(first);
+        if let Some(attempt) = attempt {
+            assert_eq!(
+                sat.dl_data_last, attempt,
+                "{add} {remove}: {:?}",
+                sat.dl_data_why
+            );
+        }
+        assert_eq!(got, want, "{add} {remove}");
+        if attempt == Some(true) {
+            assert!(!stats.incremental, "{add} {remove}");
+        }
+    }
+}
+
+/// The probe that asks for an attempt ends its pass before the Horn normalization and the
+/// index, so a run that the attempt takes builds one index (roadmap item 1387).
+#[test]
+fn the_probe_that_asks_for_an_attempt_builds_no_index() {
+    let (sat, _, _) = run(KEPT_BASE, Opts::default());
     assert!(sat.dl_data_last);
-    assert!(!out.stats.incremental);
-    assert!(sat.excluded().is_empty(), "{:?}", sat.excluded());
+    assert_eq!(sat.index_builds, 1);
+    let (sat, _, _) = run(
+        KEPT_BASE,
+        Opts {
+            no_probe: true,
+            ..Opts::default()
+        },
+    );
+    assert!(!sat.dl_data_last);
+    assert_eq!(sat.index_builds, 1);
 }
 
 #[test]
 fn a_component_past_the_cap_declines_before_any_check() {
-    // 80 atoms of one property: 2^80 sets of heads, which decline at once
+    // 80 atoms of one property, which share no link, so the attempt takes them with one
+    // check each, where every set of heads would pass any cap (roadmap item 1388)
     let mut body = String::new();
     for i in 0..80 {
         body.push_str(&format!(
             "SubClassOf(:A{i} DataSomeValuesFrom(:d DataOneOf(\"{i:0>120}\"^^xsd:string \"x{i:0>120}\"^^xsd:string)))\n"
         ));
     }
-    let (sat, a, stats) = run(&body, Opts::default());
+    let (sat, a, _) = run(&body, Opts::default());
+    assert!(sat.dl_data_last, "{:?}", sat.dl_data_why);
+    assert!(a.excluded.is_empty());
+    // a cap below the heads declines before any check
+    let o = Opts {
+        cap: Some(79),
+        ..Opts::default()
+    };
+    let (sat, a, stats) = run(&body, o);
     assert!(!sat.dl_data_last);
     assert!(
         sat.dl_data_why
@@ -607,7 +830,7 @@ fn a_component_past_the_cap_declines_before_any_check() {
 #[test]
 fn an_edit_that_cannot_change_the_tier_after_a_decline_stays_incremental() {
     let body = format!(
-        "SubClassOf(DataAllValuesFrom(:d xsd:boolean) :C)\n\
+        "SubClassOf(:P DataSomeValuesFrom(:d DatatypeRestriction(xsd:string xsd:pattern \"a*\")))\n\
          SubClassOf(:A DataSomeValuesFrom(:d xsd:boolean))\n{UNION}"
     );
     let add = axioms("SubClassOf(:W :V)");
@@ -640,19 +863,40 @@ fn an_edit_that_cannot_change_the_tier_after_a_decline_stays_incremental() {
     assert_eq!(incremental[0], incremental[1], "{incremental:?}");
 }
 
+/// A data property disjointness and a datatype definition outside OWL 2 EL are taken by
+/// the attempt, as the Horn rules take them (roadmap item 1388).
 #[test]
-fn property_disjointness_and_datatype_definitions_answer_as_the_run_without_the_attempt() {
-    for extra in [
-        "DisjointDataProperties(:d :e)\nSubClassOf(:B DataHasValue(:e \"1\"^^xsd:integer))",
-        "DatatypeDefinition(:small DatatypeRestriction(xsd:integer xsd:maxInclusive \"3\"^^xsd:integer))\nSubClassOf(:B DataSomeValuesFrom(:d :small))",
+fn property_disjointness_and_datatype_definitions_are_taken() {
+    for (extra, sub, sup, unsat) in [
+        (
+            "DisjointDataProperties(:d :e)\nSubClassOf(:B DataHasValue(:e \"1\"^^xsd:integer))\n\
+             EquivalentClasses(:AB ObjectIntersectionOf(:A :B))",
+            "",
+            "",
+            "AB",
+        ),
+        (
+            "DatatypeDefinition(:small DatatypeRestriction(xsd:integer xsd:maxInclusive \"3\"^^xsd:integer))\n\
+             SubClassOf(:B DataSomeValuesFrom(:d :small))\n\
+             SubClassOf(DataSomeValuesFrom(:d DatatypeRestriction(xsd:integer xsd:maxInclusive \"5\"^^xsd:integer)) :F)",
+            "B",
+            "F",
+            "",
+        ),
     ] {
         let body = format!(
             "{extra}\n\
              SubClassOf(:A DataHasValue(:d \"1\"^^xsd:integer))\n{UNION}"
         );
         let (sat, a, _) = run(&body, Opts::default());
-        assert!(!sat.dl_data_last, "{body}");
-        assert_eq!(a, baseline(&body), "{body}");
+        assert!(sat.dl_data_last, "{body}: {:?}", sat.dl_data_why);
+        assert!(a.excluded.is_empty(), "{body}: {:?}", a.excluded);
+        if !sub.is_empty() {
+            assert!(holds(&a, sub, sup), "{body}: {a:?}");
+        }
+        if !unsat.is_empty() {
+            assert!(a.unsat.contains(unsat), "{body}: {a:?}");
+        }
     }
 }
 
@@ -746,9 +990,10 @@ fn removing_an_object_maximum_after_a_decline_lets_the_attempt_take_the_run() {
 
 #[test]
 fn a_union_added_after_a_decline_answers_as_a_fresh_run() {
-    let universal = "SubClassOf(DataAllValuesFrom(:d xsd:boolean) :C)";
+    let refused =
+        "SubClassOf(:P DataSomeValuesFrom(:d DatatypeRestriction(xsd:string xsd:pattern \"a*\")))";
     let body = format!(
-        "{universal}\n\
+        "{refused}\n\
          SubClassOf(:A DataSomeValuesFrom(:d xsd:boolean))\n{UNION}"
     );
     let seen = edits(
@@ -756,7 +1001,7 @@ fn a_union_added_after_a_decline_answers_as_a_fresh_run() {
         Opts::default(),
         &[
             (&["SubClassOf(:P ObjectUnionOf(:Q :R))"], &[]),
-            (&[], &[universal]),
+            (&[], &[refused]),
         ],
     );
     assert!(!seen[0].0 && seen[0].1.is_some(), "{seen:?}");
@@ -767,7 +1012,8 @@ fn a_union_added_after_a_decline_answers_as_a_fresh_run() {
 #[test]
 fn a_declined_attempt_ends_its_pass_before_the_clauses() {
     // a key over a checker property is used in part by the EL normalization, and a
-    // universal on the left is left out by Tier D; either ends the attempt's pass at once
+    // maximum in a union is left out by Tier D without counting; either ends the attempt's
+    // pass at once
     let mut why = Vec::new();
     for body in [
         format!(
@@ -776,7 +1022,7 @@ fn a_declined_attempt_ends_its_pass_before_the_clauses() {
              SubClassOf(:A ObjectUnionOf(:C DataHasValue(:d \"2\"^^xsd:integer)))\n{UNION}"
         ),
         format!(
-            "SubClassOf(DataAllValuesFrom(:d xsd:boolean) :C)\n\
+            "SubClassOf(:Q ObjectUnionOf(:B ObjectMaxCardinality(1 :r)))\n\
              SubClassOf(:A DataSomeValuesFrom(:d xsd:boolean))\n{UNION}"
         ),
     ] {
@@ -1230,4 +1476,386 @@ fn the_held_bytes_step_across_the_data_properties() {
         d >= n,
         "{d} steps of the held bytes for {n} more data properties"
     );
+}
+
+/// The pairs of a data property disjointness are admitted before they are reserved, for
+/// one axiom alone and for the pairs of a second one that join those of the first
+/// (roadmap item 1388).
+#[test]
+fn the_pairs_of_a_data_property_disjointness_are_admitted_before_they_are_reserved() {
+    use super::numeric::tests::measure;
+    let group = |p: &str, n: usize| {
+        let mut s = String::from("DisjointDataProperties(");
+        for i in 0..n {
+            s.push_str(&format!(" :{p}{i}"));
+        }
+        s.push(')');
+        s
+    };
+    let pair = std::mem::size_of::<(super::index::Role, super::index::Role)>();
+    let one = 2000usize;
+    let two = 1400usize;
+    let single = format!(
+        "{UNION}\nSubClassOf(:A DataHasValue(:p0 \"1\"^^xsd:integer))\n{}",
+        group("p", one)
+    );
+    let double = format!(
+        "{UNION}\nSubClassOf(:A DataHasValue(:p0 \"1\"^^xsd:integer))\n\
+         SubClassOf(:B DataHasValue(:q0 \"1\"^^xsd:integer))\n{}\n{}",
+        group("p", two),
+        group("q", two)
+    );
+    let buf = two * (two - 1) / 2 * pair;
+    // the pairs and a range of 60,000 values, whose admission while the pairs live sees
+    // them, so the run is refused at the cap rather than at the Tier D attempt's later
+    // need; the range itself holds more than the build admits for it (roadmap item 1598),
+    // so the bytes live are not bounded by the cap here
+    let mut values = String::from("DataOneOf(");
+    for i in 0..60_000 {
+        values.push_str(&format!(" \"{i}\"^^xsd:integer"));
+    }
+    values.push(')');
+    let ranged = format!("{single}\nDataPropertyRange(:p1 {values})");
+    let held = one * (one - 1) / 2 * pair + (3 << 20);
+    for pool in [false, true] {
+        let ax = axioms(&ranged);
+        let all: Vec<&AxiomKind> = ax.iter().collect();
+        let granted = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let g = granted.clone();
+        let l = if pool {
+            Limits {
+                threads: 1,
+                charge: Some(std::sync::Arc::new(move |n| {
+                    g.fetch_add(n, std::sync::atomic::Ordering::Relaxed) + n <= held
+                })),
+                ..Limits::default()
+            }
+        } else {
+            Limits {
+                threads: 1,
+                max_memory: Some(held),
+                ..Limits::default()
+            }
+        };
+        let mut sat = fresh(Opts::default());
+        match sat.saturate(&all, None, &l) {
+            Ok(out) => {
+                assert!(out.stats.dl_over_budget, "pool {pool}");
+                assert!(
+                    out.stats.peak_memory <= held + (64 << 10),
+                    "pool {pool}: refused at {} under the cap of {held}",
+                    out.stats.peak_memory
+                );
+            }
+            Err(Error::Memory { used, .. }) => {
+                assert!(used <= held + (64 << 10), "pool {pool}: {used}");
+            }
+            Err(e) => panic!("{e:?}"),
+        }
+    }
+    for (body, cap, pool) in [
+        // one buffer of every pair, under a cap of half of it, as the caller's limit and
+        // as the pool's grant
+        (&single, one * (one - 1) / 2 * pair / 2, false),
+        (&single, one * (one - 1) / 2 * pair / 2, true),
+        // two buffers of equal size that fit one beside the other, under a cap between
+        // the three buffers that their growth adds and the four that are live while the
+        // aggregate moves, the old one, the new one of twice its size and the incoming one
+        (&double, buf * 7 / 2, false),
+        (&double, buf * 7 / 2, true),
+    ] {
+        let ax = axioms(body);
+        let all: Vec<&AxiomKind> = ax.iter().collect();
+        // the control without a cap takes the attempt
+        let mut sat = fresh(Opts::default());
+        sat.saturate(&all, None, &limits(Opts::default())).unwrap();
+        assert!(sat.dl_data_last, "{:?}", sat.dl_data_why);
+        let granted = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let g = granted.clone();
+        let l = if pool {
+            Limits {
+                threads: 1,
+                charge: Some(std::sync::Arc::new(move |n| {
+                    g.fetch_add(n, std::sync::atomic::Ordering::Relaxed) + n <= cap
+                })),
+                ..Limits::default()
+            }
+        } else {
+            Limits {
+                threads: 1,
+                max_memory: Some(cap),
+                ..Limits::default()
+            }
+        };
+        let mut sat = fresh(Opts::default());
+        let (res, sample) = measure(|| sat.saturate(&all, None, &l));
+        match &res {
+            Err(Error::Memory { .. }) => {}
+            Ok(out) => assert!(
+                out.stats.dl_over_budget || !sat.dl_data_last,
+                "the attempt took the run under the cap of {cap}, pool {pool}"
+            ),
+            Err(e) => panic!("{e:?}"),
+        }
+        assert!(
+            sample.peak <= cap,
+            "{} bytes live under the cap of {cap}, pool {pool}",
+            sample.peak
+        );
+    }
+}
+
+/// A datatype definition outside OWL 2 EL asks for the attempt when the only property of
+/// its component is one that only an axiom outside OWL 2 EL names, and that Tier D takes
+/// without the attempt, whether the probe's components put it on the checker or only the
+/// attempt's do (roadmap item 1388).
+#[test]
+fn a_definition_alone_asks_for_the_attempt() {
+    for filler in [
+        "DataMinCardinality(1 :d xsd:integer)",
+        "DataSomeValuesFrom(:d xsd:integer)",
+    ] {
+        let body = format!(
+            "DatatypeDefinition(:small DatatypeRestriction(xsd:integer xsd:maxInclusive \"3\"^^xsd:integer))\n\
+             SubClassOf(:K ObjectMinCardinality(0 :r {filler}))\n{UNION}"
+        );
+        let (sat, a, _) = run(&body, Opts::default());
+        assert!(sat.dl_data_last, "{filler}: {:?}", sat.dl_data_why);
+        assert!(a.excluded.is_empty(), "{filler}: {:?}", a.excluded);
+    }
+}
+
+/// A component decline keeps the pass without the attempt across successive edits neutral
+/// to the tier, and a data edit that makes the component fit lets the attempt take the
+/// run (roadmap item 1387).
+#[test]
+fn a_component_decline_stays_across_successive_neutral_edits() {
+    let b3 = "SubClassOf(:B3 DataHasValue(:e \"3\"^^xsd:integer))";
+    let b4 = "SubClassOf(:B4 DataHasValue(:e \"4\"^^xsd:integer))";
+    let body = format!(
+        "FunctionalDataProperty(:e)\n\
+         SubClassOf(:B1 DataHasValue(:e \"1\"^^xsd:integer))\n\
+         SubClassOf(:B2 DataHasValue(:e \"2\"^^xsd:integer))\n\
+         {b3}\n{b4}\n\
+         SubClassOf(:K :L)\n\
+         SubClassOf(:M :L)\n{UNION}"
+    );
+    let o = Opts {
+        cap: Some(8),
+        ..Opts::default()
+    };
+    let mut held = axioms(&body);
+    let mut text = body.clone();
+    let names = classes(&body);
+    let mut sat = fresh(o);
+    let all: Vec<&AxiomKind> = held.iter().collect();
+    sat.saturate(&all, None, &limits(o)).unwrap();
+    assert!(!sat.dl_data_last);
+    assert!(
+        sat.dl_data_why
+            .as_deref()
+            .is_some_and(|w| w.contains("Cap")),
+        "{:?}",
+        sat.dl_data_why
+    );
+    let wired = sat.dl_data_wired;
+    for (removed, neutral) in [
+        (vec!["SubClassOf(:K :L)"], true),
+        (vec!["SubClassOf(:M :L)"], true),
+        (vec![b3, b4], false),
+    ] {
+        let rem: Vec<AxiomKind> = removed.iter().flat_map(|a| axioms(a)).collect();
+        for r in &rem {
+            let i = held.iter().position(|k| k == r).expect("a held axiom");
+            held.remove(i);
+        }
+        for r in &removed {
+            text = text.replacen(r, "", 1);
+        }
+        let all: Vec<&AxiomKind> = held.iter().collect();
+        let rem_refs: Vec<&AxiomKind> = rem.iter().collect();
+        let out = sat
+            .saturate(
+                &all,
+                Some(Changes {
+                    added: &[],
+                    removed: &rem_refs,
+                }),
+                &limits(o),
+            )
+            .unwrap();
+        let got = answer(&sat, out.consistent, &names);
+        let mut again = fresh(o);
+        let o2 = again.saturate(&all, None, &limits(o)).unwrap();
+        assert_eq!(got, answer(&again, o2.consistent, &names), "{removed:?}");
+        if neutral {
+            assert!(!sat.dl_data_last, "{removed:?}");
+            assert!(out.stats.incremental, "{removed:?}: the contexts are kept");
+            assert_eq!(sat.dl_data_wired, wired, "{removed:?}: no attempt is wired");
+        } else {
+            assert!(sat.dl_data_last, "{removed:?}: {:?}", sat.dl_data_why);
+            assert!(sat.dl_data_wired > wired, "{removed:?}");
+        }
+    }
+}
+
+/// A disjointness of data properties and a datatype definition outside OWL 2 EL ask for
+/// the attempt when no data restriction does (roadmap item 1388).
+#[test]
+fn a_disjointness_alone_asks_for_the_attempt() {
+    for extra in [
+        "",
+        "DatatypeDefinition(:small DatatypeRestriction(xsd:integer xsd:maxInclusive \"3\"^^xsd:integer))",
+    ] {
+        let body = format!("DisjointDataProperties(:d :e)\n{extra}\n{UNION}");
+        let (sat, a, _) = run(&body, Opts::default());
+        assert!(sat.dl_data_last, "{body}: {:?}", sat.dl_data_why);
+        assert!(a.excluded.is_empty(), "{body}: {:?}", a.excluded);
+        assert!(sat.excluded().is_empty(), "{body}");
+    }
+}
+
+/// The negative maximum and exact data restrictions take the largest cardinality, whose
+/// successor the checker counts (roadmap item 1388).
+#[test]
+fn the_largest_data_cardinality_is_taken_in_negative_positions() {
+    let data = "SubClassOf(:B DataHasValue(:d \"true\"^^xsd:boolean))";
+    // at most 4,294,967,295 booleans always holds, so every class is below :A
+    let body =
+        format!("SubClassOf(DataMaxCardinality(4294967295 :d xsd:boolean) :A)\n{data}\n{UNION}");
+    let (sat, a, _) = run(&body, Opts::default());
+    assert!(sat.dl_data_last, "{:?}", sat.dl_data_why);
+    assert!(a.excluded.is_empty(), "{:?}", a.excluded);
+    for c in ["B", "X", "Y", "Z"] {
+        assert!(holds(&a, c, "A"), "{c}: {a:?}");
+    }
+    // exactly 4,294,967,295 booleans never holds, so nothing is below :A
+    let body =
+        format!("SubClassOf(DataExactCardinality(4294967295 :d xsd:boolean) :A)\n{data}\n{UNION}");
+    let (sat, a, _) = run(&body, Opts::default());
+    assert!(sat.dl_data_last, "{:?}", sat.dl_data_why);
+    assert!(a.excluded.is_empty(), "{:?}", a.excluded);
+    for c in ["B", "X", "Y", "Z"] {
+        assert!(!holds(&a, c, "A"), "{c}: {a:?}");
+    }
+}
+
+/// The probe's view of the attempt's definitions is gone before its charge is released,
+/// so a large definition that a later report copies is not live twice, and a run whose
+/// probe cannot ask for an attempt builds no such view, under the caller's limit and the
+/// pool's grant alone (roadmap item 1388).
+#[test]
+fn the_probe_holds_no_copy_of_the_definitions() {
+    use super::numeric::tests::measure;
+    let mut values = String::from("DataOneOf(");
+    for i in 0..20_000 {
+        values.push_str(&format!(" \"{i}\"^^xsd:integer"));
+    }
+    values.push(')');
+    let def = format!("DatatypeDefinition(:big {values})");
+    let body = format!(
+        "{def}\nSubClassOf(:K ObjectMinCardinality(0 :r DataSomeValuesFrom(:d xsd:integer)))\n{UNION}"
+    );
+    // the definition's range as the definitions hold it
+    let copy = super::dtcheck::range::data_range_bytes(match &axioms(&def)[0] {
+        AxiomKind::DatatypeDefinition(_, r) => r,
+        _ => unreachable!(),
+    });
+    assert!(copy > 1 << 20, "{copy}");
+    let ax = axioms(&body);
+    let all: Vec<&AxiomKind> = ax.iter().collect();
+    for (name, tierd_data, counting, view) in [
+        ("the probe", true, false, true),
+        ("no data attempts", false, false, false),
+        ("counting", true, true, false),
+    ] {
+        for pool in [false, true] {
+            let cap = 1usize << 30;
+            let granted = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let g = granted.clone();
+            let mut l = Limits {
+                threads: 1,
+                tierd_data,
+                counting,
+                ..Limits::default()
+            };
+            if pool {
+                l.charge = Some(std::sync::Arc::new(move |n| {
+                    g.fetch_add(n, std::sync::atomic::Ordering::Relaxed) + n <= cap
+                }));
+            } else {
+                l.max_memory = Some(cap);
+            }
+            super::DEFS_VIEW.with(|v| v.set(None));
+            let mut sat = fresh(Opts::default());
+            let (res, _) = measure(|| sat.saturate(&all, None, &l));
+            res.unwrap();
+            let seen = super::DEFS_VIEW.with(|v| v.take());
+            if view {
+                let (before, after) = seen.expect("the probe builds the view");
+                assert!(
+                    after < before + copy / 2,
+                    "{name}, pool {pool}: {} bytes stay live after the view, for a copy of {copy}",
+                    after.saturating_sub(before)
+                );
+                assert!(sat.dl_data_last, "{name}: {:?}", sat.dl_data_why);
+            } else {
+                assert!(seen.is_none(), "{name}, pool {pool}: the view was built");
+                assert!(!sat.dl_data_last, "{name}");
+            }
+        }
+    }
+}
+
+/// The probe's view keeps nothing that grows with the number of definitions it matches,
+/// on a run that goes on past a probe that refuses the attempt for an individual, under
+/// the caller's limit and the pool's grant alone (roadmap item 1388).
+#[test]
+fn the_probe_keeps_nothing_per_matching_definition() {
+    use super::numeric::tests::measure;
+    let left = |n: usize, pool: bool| {
+        let mut body = String::from(
+            "SubClassOf(:K ObjectMinCardinality(0 :r DataSomeValuesFrom(:d xsd:integer)))\n\
+             ClassAssertion(:A :i)\n",
+        );
+        body.push_str(UNION);
+        for i in 0..n {
+            body.push_str(&format!(
+                "\nDatatypeDefinition(:t{i} DatatypeRestriction(xsd:integer xsd:maxInclusive \"{i}\"^^xsd:integer))"
+            ));
+        }
+        let ax = axioms(&body);
+        let all: Vec<&AxiomKind> = ax.iter().collect();
+        let cap = 1usize << 30;
+        let granted = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let g = granted.clone();
+        let mut l = Limits {
+            threads: 1,
+            ..Limits::default()
+        };
+        if pool {
+            l.charge = Some(std::sync::Arc::new(move |n| {
+                g.fetch_add(n, std::sync::atomic::Ordering::Relaxed) + n <= cap
+            }));
+        } else {
+            l.max_memory = Some(cap);
+        }
+        super::DEFS_VIEW.with(|v| v.set(None));
+        let mut sat = fresh(Opts::default());
+        let (res, _) = measure(|| sat.saturate(&all, None, &l));
+        res.unwrap();
+        assert!(!sat.dl_data_last, "{n}: {:?}", sat.dl_data_why);
+        let (before, after) = super::DEFS_VIEW
+            .with(|v| v.take())
+            .expect("the probe builds the view");
+        after.saturating_sub(before)
+    };
+    for pool in [false, true] {
+        let one = left(1, pool);
+        let wide = left(2000, pool);
+        assert!(
+            wide <= one + 1024,
+            "pool {pool}: {wide} bytes stay after the view of 2,000 definitions, {one} after one"
+        );
+    }
 }

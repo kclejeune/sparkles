@@ -231,9 +231,12 @@ pub fn may_accept(ax: &AxiomKind) -> bool {
 
 /// [`may_accept`] for a run whose data properties are all the datatype checker's (roadmap
 /// item 768): data restrictions over one property are atoms too, and so are the domains,
-/// ranges and functionality of data properties. A universal or maximum data restriction
-/// in a negative position, which [`Norm::neg`] leaves out, is accepted here, since the
-/// answer only selects the axioms whose tier the run reports.
+/// ranges and functionality of data properties. A universal, maximum or exact data
+/// restriction in a negative position is accepted too, since [`Norm::neg`] takes it
+/// through its dual in an unrooted run, and so are a disjointness of data properties and
+/// a datatype definition, which an unrooted attempt takes as the Horn rules do when its
+/// components hold them (roadmap item 1388). The answer only selects the axioms whose
+/// tier the run reports.
 pub fn may_accept_data(ax: &AxiomKind, rooted: bool) -> bool {
     use AxiomKind as K;
     use ClassExpression as C;
@@ -275,7 +278,9 @@ pub fn may_accept_data(ax: &AxiomKind, rooted: bool) -> bool {
         K::ObjectPropertyAssertion(..)
         | K::NegativeObjectPropertyAssertion(..)
         | K::DataPropertyRange(..)
-        | K::FunctionalDataProperty(..) => true,
+        | K::FunctionalDataProperty(..)
+        | K::DisjointDataProperties(..)
+        | K::DatatypeDefinition(..) => true,
         K::DataPropertyAssertion(..) | K::NegativeDataPropertyAssertion(..) => rooted,
         _ => false,
     }
@@ -375,6 +380,8 @@ struct Out {
     /// restrictions as checker atoms (roadmap item 768)
     dt_ranges: Vec<(Role, super::dtcheck::range::Rid)>,
     functional: Vec<Role>,
+    /// the disjoint pairs of checker properties of such a run (roadmap item 1388)
+    dt_disjoint: Vec<(Role, Role)>,
 }
 
 #[derive(Clone, Copy)]
@@ -397,6 +404,7 @@ struct OutMark {
     witnesses: bool,
     dt_ranges: usize,
     functional: usize,
+    dt_disjoint: usize,
 }
 
 impl Out {
@@ -420,6 +428,7 @@ impl Out {
             witnesses: self.witnesses,
             dt_ranges: self.dt_ranges.len(),
             functional: self.functional.len(),
+            dt_disjoint: self.dt_disjoint.len(),
         }
     }
 
@@ -442,6 +451,7 @@ impl Out {
         self.witnesses = m.witnesses;
         self.dt_ranges.truncate(m.dt_ranges);
         self.functional.truncate(m.functional);
+        self.dt_disjoint.truncate(m.dt_disjoint);
     }
 
     fn bytes(&self) -> usize {
@@ -449,8 +459,9 @@ impl Out {
             .unwrap_or_else(|e| match e {})
     }
 
-    fn bytes_poll<E>(&self, tick: &mut impl FnMut(usize) -> Result<(), E>) -> Result<usize, E> {
-        let mut total = self.subs.capacity() * 8
+    /// The bytes of the lists themselves, without the lists their entries hold.
+    fn shallow(&self) -> usize {
+        self.subs.capacity() * 8
             + self.disjoint.capacity() * 24
             + self.ranges.capacity() * 8
             + self.role_subs.capacity() * 8
@@ -465,7 +476,12 @@ impl Out {
             + self.low.capacity() * 4
             + self.least.capacity() * 20
             + self.dt_ranges.capacity() * 8
-            + self.functional.capacity() * 4;
+            + self.functional.capacity() * 4
+            + self.dt_disjoint.capacity() * 8
+    }
+
+    fn bytes_poll<E>(&self, tick: &mut impl FnMut(usize) -> Result<(), E>) -> Result<usize, E> {
+        let mut total = self.shallow();
         for es in &self.disjoint {
             tick(1)?;
             total += 24 + es.capacity() * 4;
@@ -512,6 +528,11 @@ impl Out {
         self.witnesses |= o.witnesses;
         self.dt_ranges.extend(o.dt_ranges);
         self.functional.extend(o.functional);
+        if self.dt_disjoint.is_empty() && self.dt_disjoint.capacity() == 0 {
+            self.dt_disjoint = o.dt_disjoint;
+        } else {
+            self.dt_disjoint.extend(o.dt_disjoint);
+        }
     }
 }
 
@@ -538,6 +559,15 @@ struct Norm<'a, 'b> {
 
 /// The largest minimum that becomes that many existential restrictions.
 pub(super) const MAX_MIN: u32 = 64;
+
+/// A clause head of two disjuncts, sorted and without a repeat.
+fn sorted2(a: Ex, b: Ex) -> Vec<Ex> {
+    match a.cmp(&b) {
+        std::cmp::Ordering::Less => vec![a, b],
+        std::cmp::Ordering::Equal => vec![a],
+        std::cmp::Ordering::Greater => vec![b, a],
+    }
+}
 
 /// Whether a class expression in a positive (`pos`) or negative position needs counting: a
 /// maximum above zero in a positive position or a minimum above one in a negative one, and
@@ -899,6 +929,20 @@ impl Norm<'_, '_> {
         })
     }
 
+    /// The checker's atom `≥n d.R` for a count that may pass the syntax's 32 bits, as the
+    /// dual of a maximum or of an exact restriction in a negative position (roadmap item
+    /// 1388).
+    fn dt_at_least(&mut self, n: u64, d: &DataProperty, r: &Option<DataRange>) -> Result<Ex, Why> {
+        if !self.it.dt_checker(d) {
+            return Err("a data restriction outside the datatype checker");
+        }
+        let x = match r {
+            Some(r) => self.it.dt_range(r)?,
+            None => super::dtcheck::range::Ranges::FULL,
+        };
+        Ok(self.it.dt_node(d, true, n, x))
+    }
+
     /// The singleton classes `N_u` of the individuals of an enumeration, sorted and
     /// without repeats.
     fn singletons(&mut self, is: &std::collections::BTreeSet<Individual>) -> Result<Vec<Ex>, Why> {
@@ -1247,6 +1291,37 @@ impl Norm<'_, '_> {
             C::ObjectHasSelf(_) => return Err("self restrictions"),
             C::DataSomeValuesFrom(..) | C::DataHasValue(..) if self.data => self.el(c)?,
             C::DataMinCardinality(..) if self.data => self.dt(c, false)?,
+            // ∀d.R ⊑ y is ⊤ ⊑ y ⊔ ∃d.¬R, and ≤n d.R ⊑ y is ⊤ ⊑ y ⊔ ≥(n+1) d.R, so the
+            // body keeps only atoms of the at-least kind (roadmap item 1388)
+            C::DataAllValuesFrom(..) if self.data && !self.rooted && self.dual(c).is_some() => {
+                let dual = self.dual(c).expect("a data restriction with a dual");
+                let m = self.pos(&dual, d)?;
+                self.global_or(m)?
+            }
+            // the checker counts in 64 bits, so n + 1 has an atom for every n the syntax
+            // allows
+            C::DataMaxCardinality(n, p, r) if self.data && !self.rooted => {
+                let m = self.dt_at_least(u64::from(*n) + 1, p, r)?;
+                self.global_or(m)?
+            }
+            // =n d.R ⊑ y is ≥n d.R ⊑ y ⊔ ≥(n+1) d.R
+            C::DataExactCardinality(n, p, r) if self.data && !self.rooted => {
+                let lo = self.dt_at_least(u64::from(*n), p, r)?;
+                let hi = self.dt_at_least(u64::from(*n) + 1, p, r)?;
+                if lo == BOTTOM || hi == TOP {
+                    return Ok(BOTTOM);
+                }
+                if lo == TOP && hi == BOTTOM {
+                    return Ok(TOP);
+                }
+                let y = self.it.fresh_class();
+                match (lo, hi) {
+                    (_, BOTTOM) => self.out.subs.push((lo, y)),
+                    (TOP, _) => self.out.clauses.push((Vec::new(), sorted2(hi, y))),
+                    _ => self.out.clauses.push((vec![lo], sorted2(hi, y))),
+                }
+                y
+            }
             _ => return Err("data restrictions"),
         })
     }
@@ -1268,6 +1343,17 @@ impl Norm<'_, '_> {
                 n.checked_add(1)?,
                 p.clone(),
                 f.clone(),
+            )),
+            // the data restrictions of a run whose data are the checker's: `∃d.¬R` for
+            // `∀d.R` and `≥(n+1) d.R` for `≤n d.R`, which keep every body atom of the
+            // at-least kind (roadmap item 1388)
+            C::DataAllValuesFrom(ps, r) if self.data && !self.rooted && ps.len() == 1 => Some(
+                C::DataSomeValuesFrom(ps.clone(), DataRange::ComplementOf(Box::new(r.clone()))),
+            ),
+            C::DataMaxCardinality(n, d, r) if self.data && !self.rooted => Some(C::DataMinCardinality(
+                n.checked_add(1)?,
+                d.clone(),
+                r.clone(),
             )),
             _ => None,
         }
@@ -1858,6 +1944,53 @@ impl Norm<'_, '_> {
                 self.out.functional.push(r);
                 Ok(())
             }
+            // the pairs of a disjointness of checker properties, which the components put
+            // in one component and the checker reads as disjoint pairs, as the Horn rules
+            // take them; one with a property outside the checker, such as the top or
+            // bottom data property, is left out (roadmap item 1388)
+            K::DisjointDataProperties(ps) if self.data && !self.rooted => {
+                let slice = ps.as_slice();
+                let mut work = 0usize;
+                for d in slice {
+                    work += 1;
+                    if work.is_multiple_of(super::index::POLL_WORK) && (self.stop)() {
+                        self.halt = Some(Halt::Stopped);
+                        return Err("cancelled");
+                    }
+                    if !self.it.dt_checker(d) {
+                        return Err("a data property outside the datatype checker");
+                    }
+                }
+                let other_bytes = self
+                    .out
+                    .bytes()
+                    .saturating_sub(self.out.dt_disjoint.capacity() * 8);
+                super::horn::emit_role_pairs(
+                    slice,
+                    false,
+                    self.it,
+                    |it, d| Ok(it.role(RoleName::Data(d.clone()))),
+                    &mut self.out.dt_disjoint,
+                    other_bytes,
+                    self.budget.as_deref_mut(),
+                    self.stop,
+                    &mut self.halt,
+                )
+            }
+            // a definition outside OWL 2 EL, which the checker's atoms read in place of its
+            // datatype, as the Horn rules take it; another definition of the same
+            // datatype and one of a reserved name stay out
+            K::DatatypeDefinition(d, r)
+                if self.data
+                    && !self.rooted
+                    && !vocab::is_reserved(d.as_str())
+                    && self.it.dt_run.as_ref().is_some_and(|run| {
+                        run.defs.map().get(d).map(std::sync::Arc::as_ref) == Some(r)
+                    }) =>
+            {
+                self.it.dt_range(&DataRange::Datatype(d.clone()))?;
+                Ok(())
+            }
             _ => Err("an axiom Tier D does not take"),
         }
     }
@@ -1961,7 +2094,7 @@ fn normalize_within(
     let mut all = Out::default();
     let mut all_chain_inner_bytes = 0usize;
     let mut irreflexive = Vec::new();
-    let mut budget = super::horn::PairBudget::new(limit, ax);
+    let mut budget = super::horn::PairBudget::new(limit, ax).pooled(it);
     for (i, k) in axioms.iter().enumerate() {
         if !Norm::is_role_axiom(k) {
             continue;
@@ -2045,6 +2178,23 @@ fn normalize_within(
         }
     }
     let mut disjunctive = 0;
+    // The budget holds what the role axioms kept, so that the pairs of a
+    // `DisjointDataProperties` are admitted with it before they are reserved. The
+    // lists the entries hold are summed once here and then per axiom, and the lists
+    // themselves are read from their capacities.
+    let mut all_inner_bytes = 0usize;
+    if budget.is_bounded() {
+        all_inner_bytes = all
+            .bytes_poll(&mut |work| {
+                if work != 0 && stop() {
+                    Err(Halt::Stopped)
+                } else {
+                    Ok(())
+                }
+            })?
+            .saturating_sub(all.shallow());
+        budget.set_accum(all.shallow().saturating_add(all_inner_bytes));
+    }
     for (i, k) in axioms.iter().enumerate() {
         if taken[i] || Norm::is_role_axiom(k) {
             continue;
@@ -2059,7 +2209,7 @@ fn normalize_within(
             diagonals_allowed,
             order,
             data: allowed.data,
-            budget: None,
+            budget: Some(&mut budget),
             stop,
             halt: None,
         };
@@ -2073,7 +2223,32 @@ fn normalize_within(
             if !super::dl::shape(k).horn {
                 disjunctive += 1;
             }
-            all.extend(n.out);
+            let out = n.out;
+            if budget.is_bounded() {
+                let out_bytes = out.bytes();
+                // the pairs move into an empty list and otherwise grow it, which
+                // is admitted before the copy
+                if !out.dt_disjoint.is_empty()
+                    && (!all.dt_disjoint.is_empty() || all.dt_disjoint.capacity() > 0)
+                {
+                    let old_cap = all.dt_disjoint.capacity();
+                    let needed = all.dt_disjoint.len().saturating_add(out.dt_disjoint.len());
+                    if needed > old_cap {
+                        // the old list, counted with the budget, the new one and the
+                        // incoming pairs are live together while the list moves
+                        let next_cap = old_cap.saturating_mul(2).max(needed).max(4);
+                        let new_bytes =
+                            next_cap.saturating_mul(std::mem::size_of::<(Role, Role)>());
+                        budget.check(it, out_bytes.saturating_add(new_bytes))?;
+                    }
+                }
+                all_inner_bytes =
+                    all_inner_bytes.saturating_add(out_bytes.saturating_sub(out.shallow()));
+            }
+            all.extend(out);
+            if budget.is_bounded() {
+                budget.set_accum(all.shallow().saturating_add(all_inner_bytes));
+            }
             taken[i] = true;
         }
     }
@@ -2178,6 +2353,8 @@ fn normalize_within(
         {
             return Ok(None);
         }
+        // the retry starts from nothing, and this pass's lists are gone
+        budget.set_accum(0);
         return normalize_within(axioms, it, ax, limit, stop, allowed, relations, false);
     }
     let roles = it.roles.len() as Role;
@@ -2188,6 +2365,21 @@ fn normalize_within(
     }
     drop(self_roles);
     let diagonal_rules = diagonals_allowed && (diagonals || !all.irreflexive.is_empty());
+    // the kept pairs of the data properties grow by the new ones, which is admitted
+    // before the commit copies them
+    if !ax.dt_disjoint.is_empty() && !all.dt_disjoint.is_empty() {
+        let needed = ax.dt_disjoint.len().saturating_add(all.dt_disjoint.len());
+        let old_cap = ax.dt_disjoint.capacity();
+        if needed > old_cap {
+            // `append` reserves as `reserve` does, at least twice the old capacity, and
+            // the old list, counted with the axioms, stays live beside the new one
+            let next_cap = old_cap.saturating_mul(2).max(needed);
+            budget.check(
+                it,
+                next_cap.saturating_mul(std::mem::size_of::<(Role, Role)>()),
+            )?;
+        }
+    }
     // the clauses read their atoms in place, so the axioms commit now
     ax.role_subs = role_subs;
     drop(std::mem::take(&mut all.role_subs));
@@ -2198,6 +2390,11 @@ fn normalize_within(
     ax.ranges.append(&mut all.ranges);
     ax.dt_ranges.append(&mut all.dt_ranges);
     ax.functional.append(&mut all.functional);
+    if ax.dt_disjoint.is_empty() {
+        ax.dt_disjoint = std::mem::take(&mut all.dt_disjoint);
+    } else {
+        ax.dt_disjoint.append(&mut all.dt_disjoint);
+    }
     // a domain of r is a range of r⁻, which the successors of r⁻ take at once
     let domains: Vec<(Role, Ex)> = ax
         .subs

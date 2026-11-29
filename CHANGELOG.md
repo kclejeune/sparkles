@@ -69,6 +69,40 @@ same way. Such runs keep their self and reflexive axioms instead of falling back
 without the rooted option keeps the earlier fallback when it counts a loop and also has a
 minimum of two or more, even on an unrelated property, which item 1555 follows.
 
+### Data attempts in Tier D take more constructs and keep their contexts (items 1387 and 1388)
+
+An unrooted Tier D data attempt now takes universal, maximum and exact data restrictions in
+negative positions through their duals, `DisjointDataProperties` over checker properties
+and datatype definitions outside OWL 2 EL, which declined the attempt before. The valid
+clauses of a checker component are enumerated over connected sets of its atoms, so
+sixteen or more atoms no longer decline a component by themselves. A component
+declines before its first check when it has more heads than the cap of 65,536 or the
+square of its element count passes 64 times the cap, and later when its generated sets
+and checks pass the cap, a check meets a checker bound or a value space is one the checker
+does not count. The graph of links covers only the properties of a component's elements
+and those above them, with lists of disjoint partners, so a component of many properties
+and few atoms holds tables linear in its properties. The pairs of a data property
+disjointness are admitted before they are reserved, against the caller's limit and the
+pool's grant with every list that is live while they move, in Tier D and in the Horn
+normalization, and
+the largest cardinality, 4,294,967,295, is taken on the left. A disjointness of checker
+properties or a datatype definition outside OWL 2 EL asks for the attempt when no data
+restriction does.
+HermiT 1.4.5 gives the answers that the new tests pin for every construct the attempt now
+takes. A probe that asks for an attempt ends its pass before the Horn normalization and
+the index, and a data restriction over several properties no longer asks for an attempt
+that would decline. An attempt keeps its contexts for an edit whose axioms name no data
+property, datatype or literal, and after a decline in a component's clauses such an edit
+runs the pass without the attempt again, whether it adds or removes axioms, and keeps the
+cause of the decline for the next such edit. A kept run
+whose probe refuses for what its interner holds starts again from nothing when the
+interner may hold an earlier Horn normalization, unless the axioms alone refuse the
+attempt.
+A run that takes the attempt builds one index where it built two, and the nineteen ORE
+2015 DL development files that parse give the same answers as before.
+Components past the cap, edits of data axioms and the restarts of kept runs whose EL part
+holds what the probe refuses remain open as items 1595, 1596 and 1597.
+
 ### Deferred marker notices in rooted classification
 
 The marker repair defers notices of processed root units until a ground return body
@@ -370,8 +404,8 @@ current path. The ten other files keep their tier and their axioms left out.
 A data attempt keeps no contexts, so the next edit of such an ontology classifies from
 nothing, and after a declined attempt only an edit that removes no axiom and adds axioms
 inside OWL 2 EL and neutral to the tier keeps the contexts of the pass without it. `Limits::tierd_data`, which `SPARKLES_TIERD_DATA=0` turns off, keeps runs on the
-previous path. The rooted run's data, runs that count and the left-side data universals
-and maximums remain open as items 1385, 1386 and 1388.
+previous path. The rooted run's data and runs that count remain open as items 1385 and
+1386.
 
 ### SERVICE enhancer cache slices, disk tier, management functions and parallel requests
 

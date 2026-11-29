@@ -1118,6 +1118,9 @@ pub(super) struct PairBudget<'a> {
     ax_bytes: Option<usize>,
     dt_static_bytes: Option<usize>,
     accum_bytes: usize,
+    /// the build's budget, which admits the checks too, with its floor, the caller's
+    /// limit and its pool grant, and holds the accumulated bytes while they live
+    pool: Option<std::sync::Arc<super::numeric::Budget>>,
 }
 
 impl<'a> PairBudget<'a> {
@@ -1128,30 +1131,54 @@ impl<'a> PairBudget<'a> {
             ax_bytes: None,
             dt_static_bytes: None,
             accum_bytes: 0,
+            pool: None,
         }
     }
 
+    /// A budget whose checks are also admitted by the build's budget that the interner's
+    /// ranges hold, when the caller's limit or its pool can refuse and the build has
+    /// started the normalization's pairs. A check brings the build's baseline up to the
+    /// interner and the axioms, so growth that a conversion transferred into it is
+    /// counted once, and the accumulated bytes stay held in the build's budget while they
+    /// live, so admissions between checks see them.
+    pub(super) fn pooled(mut self, it: &Interner) -> Self {
+        self.pool = it
+            .ranges
+            .budget
+            .as_ref()
+            .filter(|b| b.may_refuse() && b.pair_base().is_some())
+            .cloned();
+        self
+    }
+
     pub(super) fn is_bounded(&self) -> bool {
-        self.limit.is_some()
+        self.limit.is_some() || self.pool.is_some()
     }
 
     pub(super) fn add_accum(&mut self, bytes: usize) {
-        if self.limit.is_some() {
+        if self.is_bounded() {
             self.accum_bytes = self.accum_bytes.saturating_add(bytes);
+            self.hold();
         }
     }
 
     pub(super) fn set_accum(&mut self, bytes: usize) {
-        if self.limit.is_some() {
+        if self.is_bounded() {
             self.accum_bytes = bytes;
+            self.hold();
+        }
+    }
+
+    fn hold(&self) {
+        if let Some(b) = &self.pool {
+            b.hold_pairs(self.accum_bytes);
         }
     }
 
     pub(super) fn check(&mut self, it: &Interner, extra_bytes: usize) -> Result<(), Halt> {
-        let Some(limit) = self.limit else {
+        if !self.is_bounded() {
             return Ok(());
-        };
-        let ax_bytes = *self.ax_bytes.get_or_insert_with(|| self.ax.bytes());
+        }
         let dt_static = *self
             .dt_static_bytes
             .get_or_insert_with(|| it.dt_run_static_bytes());
@@ -1159,12 +1186,36 @@ impl<'a> PairBudget<'a> {
             .core_bytes()
             .saturating_add(dt_static)
             .saturating_add(it.dt_run_memo_bytes());
-        let total = it_bytes
-            .saturating_add(ax_bytes)
-            .saturating_add(self.accum_bytes)
-            .saturating_add(extra_bytes);
-        if total > limit {
-            return Err(Halt::Memory(total));
+        if let Some(limit) = self.limit {
+            let ax_bytes = *self.ax_bytes.get_or_insert_with(|| self.ax.bytes());
+            let total = it_bytes
+                .saturating_add(ax_bytes)
+                .saturating_add(self.accum_bytes)
+                .saturating_add(extra_bytes);
+            if total > limit {
+                return Err(Halt::Memory(total));
+            }
+        }
+        if let Some(b) = &self.pool
+            && let Some(outside) = b.pair_base()
+        {
+            let memory = |e: crate::classify::Error, more: usize| {
+                Halt::Memory(match e {
+                    crate::classify::Error::Memory { used, .. } => used,
+                    _ => more,
+                })
+            };
+            // the baseline the build would give the interner and the axioms now, which
+            // counts once what a conversion transferred into it, beside the held bytes
+            let live = it_bytes
+                .saturating_add(it.canon_bytes())
+                .saturating_add(outside);
+            b.refresh_base(live).map_err(|e| memory(e, live))?;
+            // charged and released at once, so the build's peak and the pool's grant
+            // keep the bytes, which the held bytes count once they are made
+            b.charge_scratch(extra_bytes)
+                .map_err(|e| memory(e, extra_bytes))?;
+            b.release_scratch(extra_bytes);
         }
         Ok(())
     }
@@ -2253,7 +2304,7 @@ pub fn normalize(
     // the class axioms and the role axioms that need simple roles, which go to `ax` only
     // once one is taken
     let mut class_out: Vec<Out> = Vec::new();
-    let mut budget = PairBudget::new(limit, ax);
+    let mut budget = PairBudget::new(limit, ax).pooled(it);
     if budget.is_bounded() {
         budget.add_accum(roles.bytes());
     }
@@ -3068,5 +3119,79 @@ mod reduction_tests {
         .unwrap();
         assert_eq!(taken_dt, vec![true, true]);
         assert_eq!(ax_dt_ok.dt_disjoint.len(), 400 * 399 / 2 + 1);
+    }
+
+    /// A pair check brings the build's baseline up to the interner once, so interner
+    /// growth that a conversion transferred into the baseline is not charged again, and
+    /// the bytes the normalization holds stay charged until the build ends its pairs, so
+    /// an admission between two checks sees them, under the caller's limit and under the
+    /// pool's grant alone (roadmap item 1388).
+    #[test]
+    fn pair_checks_count_the_interner_once_and_hold_live_pairs() {
+        use crate::classify::Limits;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let cap = 64usize << 20;
+        for pool in [false, true] {
+            let ax = Axioms::default();
+            let mut it = Interner::new();
+            let granted = Arc::new(AtomicUsize::new(0));
+            let g = granted.clone();
+            let limits = if pool {
+                Limits {
+                    charge: Some(Arc::new(move |n| {
+                        // a refused grant is not taken
+                        let was = g.load(Ordering::Relaxed);
+                        if was + n > cap {
+                            return false;
+                        }
+                        g.store(was + n, Ordering::Relaxed);
+                        true
+                    })),
+                    ..Limits::default()
+                }
+            } else {
+                Limits {
+                    max_memory: Some(cap),
+                    ..Limits::default()
+                }
+            };
+            let b = super::super::numeric::Budget::new(&limits, 0, None);
+            it.ranges.begin(b.clone());
+            b.refresh_base(it.bytes()).unwrap();
+            b.begin_pairs(0);
+            let mut pb = PairBudget::new(None, &ax).pooled(&it);
+            assert!(pb.is_bounded());
+            // growth during the normalization that a conversion admitted and transferred
+            // into the baseline
+            let before = it.bytes();
+            for i in 0..20_000 {
+                it.class(&Class::new(format!("http://ex.org/pair_once_{i}")));
+            }
+            let grown = it.bytes() - before;
+            assert!(grown > 1 << 20, "{grown}");
+            b.grow_base(grown).unwrap();
+            // what is live once leaves this much room
+            let room = cap - it.bytes();
+            assert!(
+                pb.check(&it, room - 4096).is_ok(),
+                "pool {pool}: the growth is charged twice"
+            );
+            assert!(pb.check(&it, room + 4096).is_err(), "pool {pool}");
+            // the held bytes take their room from a later admission
+            pb.set_accum(room / 2);
+            assert!(
+                b.charge_scratch(room / 2 + 4096).is_err(),
+                "pool {pool}: an admission beside the pairs passes the cap"
+            );
+            b.charge_scratch(room / 2 - 4096).unwrap();
+            b.release_scratch(room / 2 - 4096);
+            assert!(pb.check(&it, room / 2 + 4096).is_err(), "pool {pool}");
+            // once the build ends the pairs, their bytes give way
+            b.end_pairs();
+            b.charge_scratch(room - 4096).unwrap();
+            b.release_scratch(room - 4096);
+            it.ranges.end();
+        }
     }
 }
