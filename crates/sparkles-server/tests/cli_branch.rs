@@ -324,3 +324,41 @@ fn wait_ready(port: u16) {
         std::thread::sleep(std::time::Duration::from_millis(20));
     }
 }
+
+/// A local merge into a named branch judges its gate suites with the dataset's stored
+/// queries, which live at the owner's root, as a server merge does, not with the
+/// branch directory's (C31).
+#[test]
+fn a_local_merge_into_a_named_branch_reads_the_owner_stored_queries() {
+    const SUITE: &str = "urn:example:release";
+    const CHECK: &str = "urn:example:release#no-bad";
+    let d = tempfile::tempdir().unwrap();
+    let dir = d.path();
+    {
+        let ds = sparkles::Dataset::open(dir.join("db")).unwrap();
+        let text = "SELECT ?s WHERE { ?s a <urn:Bad> }";
+        let def: sparkles::stored::Definition =
+            serde_json::from_value(serde_json::json!({ "query": text })).unwrap();
+        ds.queries().put("bad", def, Default::default()).unwrap();
+        let digest = sparkles::managed::settings_digest(text.as_bytes());
+        ds.update(&format!(
+            "PREFIX chk: <urn:x-sparkles:checks#>
+             INSERT DATA {{ GRAPH <{SUITE}> {{
+               <{SUITE}> a chk:Suite ; chk:check <{CHECK}> .
+               <{CHECK}> a chk:QueryCheck ; chk:storedQuery \"bad\" ;
+                 chk:storedQueryVersion 1 ; chk:storedQueryDigest \"{digest}\" .
+             }} }}"
+        ))
+        .unwrap();
+        ds.create_branch("rel", &Default::default()).unwrap();
+        ds.create_branch("dev", &Default::default()).unwrap();
+        ds.set_branch_protected("rel", true).unwrap();
+        sparkles::gate::merge::require(ds.store(), "rel", &[SUITE.to_string()]).unwrap();
+        ds.branch("dev")
+            .unwrap()
+            .update("INSERT DATA { <urn:x> a <urn:Good> }")
+            .unwrap();
+    }
+    let o = run(dir, &["merge", "--loc", "db", "dev", "--into", "rel"]);
+    assert_eq!(o.status.code(), Some(0), "{}{}", out(&o), err(&o));
+}

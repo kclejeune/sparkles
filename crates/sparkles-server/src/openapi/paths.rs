@@ -3595,7 +3595,7 @@ fn branches(p: &mut Paths) {
     );
     p.add(
         op(POST, "/$/merge/{ds}", "merge", "Branches", "Merge a branch")
-            .doc("Merges `source` into `target` as one commit of kind `merge`: a fast-forward when the target has not moved since the merge base, a three-way merge of quad sets otherwise. With `ff: \"replay\"` and a target that holds the merge base's state, each commit of the source after the base is replayed as its own commit on the target with its kind, message and author, and records the commit it replays. With `squash: true` the changes are one commit of kind `merge` that records no second parent, so the target does not descend from the source, and a squash that changes nothing makes no commit. Conflicts that resolutions and `onConflict` leave answer `409` with the conflict report, and nothing is written. `dryRun: true` answers the write preview of the merge commit with the merge fields under `merge`.")
+            .doc("A target that requires gate suites runs them on the merge candidate under the writer lock. A failing suite answers `422 gate-failed` with the verdict under `gate`, which names both branches with their ids and heads, and nothing is written, unless `gateOverride` names every blocking check, `expect` names both heads and both branch ids and the caller has admin on the target. A target without an installed gate answers `501 gate-missing`, and a replay into such a target answers `409 cannot-replay`. `dryRun: true` runs the gate as the merge would and returns its verdict under `merge.gate`, and `GET /$/merge/{ds}` does not run it. Merges `source` into `target` as one commit of kind `merge`: a fast-forward when the target has not moved since the merge base, a three-way merge of quad sets otherwise. With `ff: \"replay\"` and a target that holds the merge base's state, each commit of the source after the base is replayed as its own commit on the target with its kind, message and author, and records the commit it replays. With `squash: true` the changes are one commit of kind `merge` that records no second parent, so the target does not descend from the source, and a squash that changes nothing makes no commit. Conflicts that resolutions and `onConflict` leave answer `409` with the conflict report, and nothing is written. `dryRun: true` answers the write preview of the merge commit with the merge fields under `merge`.")
             .see("merges")
             .header("Prefer", s(), "`respond-async` runs it as a cancellable task: `202` with the task and `Location: /$/tasks/{id}`.")
             .resp("202", "Started as a task (`Prefer: respond-async`).", Some(json!({ "application/json": { "schema": sref("Task") } })))
@@ -3606,7 +3606,36 @@ fn branches(p: &mut Paths) {
                 "Conflicts remain (`merge-conflict`, with the report), the target moved (`head-moved`), not a fast-forward (`not-fast-forward`), or several merge bases (`ambiguous-merge-base`).",
                 Some(json!({ "application/json": { "schema": sref("ConflictReport") } })),
             )
-            .errors(&[400, 403, 404, 410, 412, 422, 507]),
+            .errors(&[400, 403, 404, 410, 412, 422, 501, 507])
+            .resp(
+                "422",
+                "A required gate suite failed and no override covers it (`gate-failed`, with the verdict under `gate`), or the write guard rejected the merge commit (`validation-failed`).",
+                Some(json!({ "application/json": { "schema": sref("GateRefusal") } })),
+            ),
+    );
+    p.add(
+        op(GET, "/$/gate/{ds}/{name}", "getGate", "Branches", "Get a branch's required gate suites")
+            .doc("The gate suites that merges into the branch must pass, each with the revision the branch pins and its `state` on the branch now: `current`, `changed` when the suite graph holds another revision or a pinned shapes graph another digest, `missing` or `invalid`. Needs read on the branch and grants without graph restrictions.")
+            .see("merges")
+            .json("200", "The required suites.", "GateSuites")
+            .errors(&[403, 404]),
+    );
+    p.add(
+        op(PUT, "/$/gate/{ds}/{name}", "setGate", "Branches", "Require gate suites on a branch")
+            .doc("Requires the listed gate suites on every merge into the branch, each pinned at the revision of the suite graph the branch holds now and at the digest of each shapes graph it reads. The suites are read under the branch's writer lock, so a merge in progress publishes under the old requirement first. Each suite is the graph named by its IRI. An empty list removes the requirement. The branch must be protected (`409 branch-not-protected`), so reverts and cherry-picks onto it are refused, and while it requires suites its protection cannot be removed (`409 gate-suites-required`). A suite that is missing or invalid answers `400`. Needs admin on the branch and grants without graph restrictions.")
+            .see("merges")
+            .json_body(true, "GateRequirement")
+            .json("200", "The required suites.", "GateSuites")
+            .errors(&[400, 403, 404, 409]),
+    );
+    p.add(
+        op(GET, "/$/gate/{ds}/{name}/runs", "listGateRuns", "Branches", "List a branch's gate run records")
+            .doc("A page of the run records of the gated merges into the branch, oldest first, one per suite of each merge, which the merge commit wrote to the graph `urn:x-sparkles:checks:runs`. A page holds whole merges, at least `limit` records when that many remain, and `next` is the `after` of the next page. A record is `stale` when an input it read, the suite, a shapes graph or a pinned stored query, is different on the branch now, and `staleInputs` names those inputs, a stored query by its check's IRI. Needs read on the branch and grants without graph restrictions.")
+            .see("merges")
+            .query("limit", json!({ "type": "integer", "minimum": 1, "maximum": 1000, "default": 100 }), "The fewest records of the page when that many remain.")
+            .query("after", json!({ "type": "integer", "minimum": 0 }), "The `next` of the previous page: the parent commit of its last merge.")
+            .json("200", "The run records.", "GateRuns")
+            .errors(&[403, 404]),
     );
     p.add(
         op(GET, "/$/revert/{ds}", "previewRevert", "Branches", "Preview a revert")

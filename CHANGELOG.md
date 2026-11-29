@@ -557,6 +557,79 @@ reports. The first edit after a run without kept axioms pays a pass over every a
 count the classes they name, which took it from 33.1 to 42.6 ms, and the second edit
 recovers that cost.
 
+### Required gate suites on protected branches
+
+A protected branch can require gate suites, each pinned at its revision with
+`PUT /$/gate/{ds}/{branch}`, and every merge into it runs them on
+the merge candidate under the writer lock. A failing suite answers `422 gate-failed` with
+each failed check, and nothing is written, unless an administrator's `gateOverride`,
+bound to both expected heads, names every blocking check. Each gated merge writes its run
+record into `urn:x-sparkles:checks:runs` in the merge commit, merges never carry that
+graph between branches, and `GET /$/gate/{ds}/{branch}/runs` marks a record stale when the
+suite or a shapes graph it read has changed. A replay into a gated branch answers
+`409 cannot-replay`, and a branch that requires suites keeps its protection. The gate
+always has a deadline, 5 minutes for a merge task and 60 seconds for each check by
+default, and cancelling a merge task stops the running check. A check that timed out
+cannot be overridden. Accepted overrides are audited as `gate_override` on both the
+request and the task path, and refused ones as `gate_override_refused`. This completes
+roadmap item 1136.
+
+The requirement also pins the digest of each shapes graph a suite reads, and a merge
+whose starting state holds other shapes is refused with `suite-input-changed` until the
+suite is required again. Requiring suites waits for the branch's writer lock, so it never
+interleaves with a merge's publication, and a running replay stops once suites are
+required. An override names both branch identities (`expect.sourceId` and
+`expect.targetId`) as well as their heads, which the refusal's `gate.source` and
+`gate.target` give. The gate's checks run under finite memory, row, result and report
+budgets lowered by the server's query limits and memory pool. A dry run returns the
+verdict under `merge.gate`. `GET /$/gate/{ds}/{branch}/runs` is paged with `limit` and
+`after` and reports a run stale when its pinned stored query is gone. Merge tasks are
+visible only to readers of both branches, request merges stop when the client
+disconnects, and replays never carry the runs graph.
+
+A merge task names the incarnations of both branches and is bound to them, so a branch
+listed again under a name neither sees the task nor receives its merge. A cherry-pick
+checks a pinned source identity, and the HTTP pick routes refuse `expect.sourceId`. Each
+check's result is charged against the gate's 64 MiB report budget as it is retained, a
+message keeps at most 4 KiB, and once the budget is spent the later suites are not read.
+A history page selects a bounded set of records, decodes at most 16 MiB past its first
+merge and passes over a merge past 80 MiB. Setting required suites refuses when the
+branch was replaced meanwhile. A graph-restricted MCP merge into a gated branch is also
+refused under the target's writer. The gate and the history read stored queries from
+the dataset's open catalog. `gate_requirement` is written by the worker that saves the
+suites.
+
+The gate also charges each suite the whole run record it writes, and an unjudged suite
+its report, so a record it admits always fits a history page, and a cut message keeps no
+larger allocation. A history page decodes only the properties a record uses, charges a
+literal's datatype and language, and the staleness pass remembers at most 16 MiB of
+suites. Stored-query lookups, the heads a merge reads and the gate status all observe the
+caller's deadline and cancel, and the head read writes a pending commit group only when
+the commit's own writer failed before writing it. A gate budget too small for the
+compact verdicts refuses with `budget-exceeded`, a gate budget above 64 MiB is lowered to
+it, and a gate past its deadline at its last record refuses. A history page bounds the
+subjects it decodes, and a stale revision is answered before any stored-query lookup. A
+local merge into a named branch reads the dataset's stored queries, as a server does,
+and opening a dataset that owns its store reads its stored-query catalog once. The local CLI merge opens the stored-query catalog before it takes the writer.
+An MCP dry run binds its merge fields to the source the verdict judged. An override's
+principal is at most 4096 bytes.
+
+- **Format.** `branches.json` is stamped format 4 while a branch requires gate suites.
+  Older builds refuse such a dataset.
+- **Rust compatibility.** `MergeOptions` has a new public field `gate_override`, and
+  `MergeReport` has `gate`. `Error` has the variants `GateFailed` and `GateMissing`.
+  `sparkles::write_guard::install` also installs the merge gate. `GateControls` has
+  new public fields `cancel` and `pool`. `MergeOptions` also has `expect_source_id` and
+  `gate_limits`, `GateOptions` has `limits`, `GateVerdict` has `source` and `target`,
+  `RequiredSuite` has `inputs`, and `Preview` has `gate`. `MergeOptions` has
+  `whole_access_required`, `GateBudgets` has `gate_report_bytes`, and
+  `DatasetState::queries` is an `Arc<stored::Catalog>`. `sparkles::gate::merge::install`
+  keeps a gate that is already installed. `SuiteGate::new` opens the stored-query
+  catalog of its root when it is made and sees the stored queries of that moment, while
+  a `Dataset` installs its gate with its open catalog. `stored::Catalog` has `get_until`, and
+  `Staleness` has `with_memo_bytes` and `memo_bytes`. `SuiteGate` has `budgets`, and
+  `with_budgets` lowers a report budget above `MAX_GATE_REPORT_BYTES`.
+
 ### View access by grant containment
 
 A caller reads an incremental view when its grants cover every quad of the dataset, when

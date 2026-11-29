@@ -53,6 +53,7 @@ pub mod syntax;
 mod validate;
 pub mod vocab;
 
+pub use data::with_gate_cancel;
 pub use nodeeval::{eval_expression, eval_expression_in_graph};
 pub use nodeexpr::ExprId;
 pub use path::PropertyPath;

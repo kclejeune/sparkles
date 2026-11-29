@@ -626,6 +626,21 @@ python = "Dataset.forms.save"
 jvm = "planned: DatasetGraphSparkles.forms().save, after the Python and Node.js ones"
 node = "planned: Dataset.forms.save, after the form editor settles"
 
+["gate.get"]
+python = "planned: gate management in the bindings, roadmap item 1376"
+jvm = "planned: gate management in the bindings, roadmap item 1376"
+node = "planned: gate management in the bindings, roadmap item 1376"
+
+["gate.runs"]
+python = "planned: gate management in the bindings, roadmap item 1376"
+jvm = "planned: gate management in the bindings, roadmap item 1376"
+node = "planned: gate management in the bindings, roadmap item 1376"
+
+["gate.set"]
+python = "planned: gate management in the bindings, roadmap item 1376"
+jvm = "planned: gate management in the bindings, roadmap item 1376"
+node = "planned: gate management in the bindings, roadmap item 1376"
+
 ["geo.convert"]
 python = "convert_geometries"
 jvm = "SparklesHelpers.convertGeometries"

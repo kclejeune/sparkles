@@ -806,6 +806,252 @@ pub(crate) async fn get_branch(
     Ok(Json(branch_json(&info)).into_response())
 }
 
+/// The gate suites a branch requires, each with its state on the branch now: `current`
+/// when the branch holds the pinned revision, `changed`, `missing` or `invalid`.
+fn gate_json(
+    name: &str,
+    store: &sparkles::store::Store,
+    deadline: Option<std::time::Instant>,
+    cancel: Option<&std::sync::atomic::AtomicBool>,
+) -> sparkles::Result<J> {
+    let required = store.required_suites(name)?;
+    gate_json_of(name, store, &required, deadline, cancel)
+}
+
+/// [`gate_json`] of the suites `required`. A state assembled after the deadline or the
+/// cancel is not answered, whatever the reads found.
+pub(super) fn gate_json_of(
+    name: &str,
+    store: &sparkles::store::Store,
+    required: &[sparkles::store::RequiredSuite],
+    deadline: Option<std::time::Instant>,
+    cancel: Option<&std::sync::atomic::AtomicBool>,
+) -> sparkles::Result<J> {
+    use sparkles::gate::merge::{RunRecord, Staleness, read_suite_stopping};
+    let stopped = || -> sparkles::Result<()> {
+        if cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed)) {
+            return Err(sparkles::Error::Cancelled);
+        }
+        if deadline.is_some_and(|d| std::time::Instant::now() >= d) {
+            return Err(sparkles::Error::Timeout);
+        }
+        Ok(())
+    };
+    stopped()?;
+    let snap = store.branch(name)?.snapshot();
+    // a shapes graph that several suites read is digested once
+    let mut staleness = Staleness::new(&snap, None, deadline, cancel);
+    let suites: Vec<J> = required
+        .iter()
+        .map(|r| {
+            // a read stopped by the deadline or a disconnect is an error, not a state
+            let (state, now) = match read_suite_stopping(&snap, &r.iri, deadline, cancel)? {
+                Ok(s) if s.revision() == r.revision => {
+                    // the shapes graphs it reads are pinned with it too
+                    let record = RunRecord {
+                        suite: r.iri.clone(),
+                        revision: r.revision.clone(),
+                        inputs: r.inputs.clone(),
+                        ..RunRecord::default()
+                    };
+                    let changed = !staleness.of(&record)?.is_empty();
+                    (
+                        if changed { "changed" } else { "current" },
+                        Some(s.revision()),
+                    )
+                }
+                Ok(s) => ("changed", Some(s.revision())),
+                Err(("suite-missing", _)) => ("missing", None),
+                Err(_) => ("invalid", None),
+            };
+            Ok(json!({
+                "suite": r.iri,
+                "revision": r.revision,
+                "inputs": r.inputs,
+                "state": state,
+                "currentRevision": now,
+            }))
+        })
+        .collect::<sparkles::Result<_>>()?;
+    stopped()?;
+    Ok(json!({ "branch": name, "suites": suites }))
+}
+
+/// `GET /$/gate/{ds}/{branch}`: the gate suites that merges into the branch must pass.
+pub(crate) async fn get_gate(
+    State(st): St,
+    Path((name, branch)): Path<(String, String)>,
+    Extension(p): Extension<Principal>,
+) -> ApiResult {
+    let ds = main_dataset(&st, &name)?;
+    check(&p, &name, &branch, Level::Read, None)?;
+    whole(&p, &name, &branch)?;
+    let (cancel, _guard) = cancel_on_drop();
+    let deadline = Some(std::time::Instant::now() + st.default_timeout);
+    let j = blocking(move || Ok(gate_json(&branch, &ds.store, deadline, Some(&cancel))?)).await?;
+    Ok(Json(j).into_response())
+}
+
+/// `PUT /$/gate/{ds}/{branch}`: require gate suites on the branch's merges, each pinned
+/// at the revision the branch holds now (`{"suites": [IRI, …]}`, empty to remove the
+/// requirement). Needs `admin` on the branch, which must be protected.
+pub(crate) async fn put_gate(
+    State(st): St,
+    Path((name, branch)): Path<(String, String)>,
+    Extension(p): Extension<Principal>,
+    body: Bytes,
+) -> ApiResult {
+    writable(&st)?;
+    let ds = main_dataset(&st, &name)?;
+    check(&p, &name, &branch, Level::Admin, None)?;
+    whole(&p, &name, &branch)?;
+    let bad = || invalid("invalid-gate", "the body is {\"suites\": [IRI, …]}");
+    let v: J = serde_json::from_slice(&body).map_err(|_| bad())?;
+    let obj = v.as_object().ok_or_else(bad)?;
+    if obj.keys().any(|k| k != "suites") {
+        return Err(bad());
+    }
+    let iris = obj
+        .get("suites")
+        .and_then(J::as_array)
+        .ok_or_else(bad)?
+        .iter()
+        .map(|i| i.as_str().map(str::to_string).ok_or_else(bad))
+        .collect::<ApiResult<Vec<_>>>()?;
+    let (cancel, _guard) = cancel_on_drop();
+    let deadline = Some(std::time::Instant::now() + st.default_timeout);
+    // The worker that saves the policy writes its audit event, with the list it saved,
+    // under the request's dispatcher, so it is written even when the request is gone
+    // or times out before its answer.
+    let dispatch = tracing::dispatcher::get_default(Clone::clone);
+    let principal = p.log_name().unwrap_or_else(|| "local".into());
+    let j = blocking(move || {
+        let o = sparkles::guard::WriteOptions {
+            cancel: Some(cancel.clone()),
+            deadline,
+            ..Default::default()
+        };
+        let saved = sparkles::gate::merge::require_with(&ds.store, &branch, &iris, &o)?;
+        let listed: Vec<J> = saved
+            .iter()
+            .map(|r| json!({ "suite": r.iri, "revision": r.revision }))
+            .collect();
+        tracing::dispatcher::with_default(&dispatch, || {
+            tracing::info!(
+                target: "sparkles::audit",
+                event = "gate_requirement",
+                principal = %principal,
+                dataset = %name,
+                branch = %branch,
+                suites = %J::Array(listed),
+                "required gate suites changed"
+            );
+        });
+        Ok(gate_json_of(
+            &branch,
+            &ds.store,
+            &saved,
+            deadline,
+            Some(&cancel),
+        )?)
+    })
+    .await?;
+    Ok(Json(j).into_response())
+}
+
+/// The run records one page of `GET /$/gate/{ds}/{branch}/runs` holds unless `limit`
+/// asks for another number.
+const RUNS_PAGE: usize = 100;
+
+/// `GET /$/gate/{ds}/{branch}/runs?limit=&after=`: a page of the run records of the
+/// gated merges into the branch, oldest first, each marked `stale` when an input it
+/// read, the suite, a shapes graph or a pinned stored query, is different on the branch
+/// now. `next`, when set, is the `after` of the next page.
+pub(crate) async fn gate_runs(
+    State(st): St,
+    Path((name, branch)): Path<(String, String)>,
+    Extension(p): Extension<Principal>,
+    uri: Uri,
+) -> ApiResult {
+    let ds = main_dataset(&st, &name)?;
+    check(&p, &name, &branch, Level::Read, None)?;
+    whole(&p, &name, &branch)?;
+    let params = Params::from_query(&uri);
+    let max = sparkles::gate::merge::MAX_RUNS_PAGE;
+    let limit = match params.get("limit") {
+        None => RUNS_PAGE,
+        Some(l) => l
+            .parse::<usize>()
+            .ok()
+            .filter(|n| (1..=max).contains(n))
+            .ok_or_else(|| invalid("invalid-limit", format!("limit: 1 to {max}")))?,
+    };
+    let after = params
+        .get("after")
+        .map(|a| {
+            a.parse::<u64>()
+                .map_err(|_| invalid("invalid-after", "after: a commit number"))
+        })
+        .transpose()?;
+    let (cancel, _guard) = cancel_on_drop();
+    let deadline = Some(std::time::Instant::now() + st.default_timeout);
+    #[cfg(test)]
+    let probe = super::algo::probe::current();
+    let body = blocking(move || {
+        let b = ds.store.branch(&branch)?;
+        let snap = b.snapshot();
+        let id = b.branch_id().to_string();
+        // a branch's runs graph holds the records it inherited from its upstream too,
+        // which the page passes over
+        let page =
+            sparkles::gate::merge::runs_page(&snap, &id, after, limit, deadline, Some(&cancel))?;
+        // the dataset's open catalog of stored queries: no file is read
+        let mut stale = sparkles::gate::merge::Staleness::new(
+            &snap,
+            Some(&*ds.queries),
+            deadline,
+            Some(&cancel),
+        );
+        let runs = page
+            .runs
+            .into_iter()
+            .map(|r| {
+                let s = stale.of(&r)?;
+                Ok(r.into_json(Some(&s)))
+            })
+            .collect::<sparkles::Result<Vec<J>>>()?;
+        // The run values move into the page, and the page is serialized here, so that
+        // nothing of a long page is assembled after the last stop check below.
+        let mut envelope = serde_json::Map::new();
+        envelope.insert("branch".into(), J::String(branch));
+        envelope.insert("runs".into(), J::Array(runs));
+        envelope.insert("next".into(), page.next.map_or(J::Null, J::from));
+        let body = serde_json::to_vec(&J::Object(envelope))
+            .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        #[cfg(test)]
+        if let Some(hook) = &probe.runs_page_ready {
+            hook(&body, deadline, &cancel);
+        }
+        // a page prepared after the deadline or the disconnect is no answer
+        if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+            return Err(sparkles::Error::Cancelled.into());
+        }
+        if deadline.is_some_and(|d| std::time::Instant::now() >= d) {
+            return Err(sparkles::Error::Timeout.into());
+        }
+        Ok(body)
+    })
+    .await?;
+    Ok((
+        [(
+            header::CONTENT_TYPE,
+            header::HeaderValue::from_static("application/json"),
+        )],
+        body,
+    )
+        .into_response())
+}
+
 #[derive(serde::Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct CreateBody {
@@ -1198,6 +1444,19 @@ fn parse_resolution(v: &J) -> ApiResult<Resolution> {
     })
 }
 
+/// The server's limits on the checks of a merge gate: the query limits of its requests
+/// and the server's query memory pool (spec C31).
+pub(crate) fn gate_limits(st: &AppState) -> sparkles::guard::GateLimits {
+    sparkles::guard::GateLimits {
+        max_memory_bytes: st.limits.query_memory_bytes,
+        max_rows: Some(st.limits.max_rows),
+        max_rows_produced: st.limits.max_rows_produced,
+        max_results: None,
+        max_report_bytes: None,
+        pool: st.catalog.pool().cloned(),
+    }
+}
+
 /// What a merge request asks for: source, target and options.
 struct MergeAsk {
     source: String,
@@ -1213,6 +1472,7 @@ fn merge_options(st: &AppState, v: &J, preview: bool) -> ApiResult<MergeAsk> {
     let mut o = MergeOptions {
         max_quads: st.limits.max_rows as u64,
         deadline: Some(std::time::Instant::now() + st.default_timeout.max(Duration::from_secs(60))),
+        gate_limits: gate_limits(st),
         ..Default::default()
     };
     match s("ff").as_deref() {
@@ -1279,12 +1539,20 @@ fn merge_options(st: &AppState, v: &J, preview: bool) -> ApiResult<MergeAsk> {
         };
         o.expect_source = head("source")?;
         o.expect_target = head("target")?;
-        o.expect_target_id = match e.get("targetId") {
-            None => None,
-            Some(id) => Some(id.as_str().and_then(|id| id.parse().ok()).ok_or_else(|| {
-                invalid("invalid-merge", "expect.targetId must be a branch UUID")
-            })?),
+        let id = |field: &str| -> ApiResult<Option<uuid::Uuid>> {
+            e.get(field)
+                .map(|id| {
+                    id.as_str().and_then(|id| id.parse().ok()).ok_or_else(|| {
+                        invalid(
+                            "invalid-merge",
+                            format!("expect.{field} must be a branch UUID"),
+                        )
+                    })
+                })
+                .transpose()
         };
+        o.expect_target_id = id("targetId")?;
+        o.expect_source_id = id("sourceId")?;
     }
     match s("inferences").as_deref() {
         None | Some("exclude") => {}
@@ -1305,12 +1573,48 @@ fn merge_options(st: &AppState, v: &J, preview: bool) -> ApiResult<MergeAsk> {
     if let Some(m) = s("message") {
         o.write.message = sparkles::annotations::validate_user_message(&m)?;
     }
+    if let Some(g) = v.get("gateOverride") {
+        o.gate_override = Some(gate_override(g)?);
+    }
     let dry_run = v.get("dryRun").and_then(J::as_bool).unwrap_or(false) && !preview;
     Ok(MergeAsk {
         source,
         target,
         o,
         dry_run,
+    })
+}
+
+/// `gateOverride` of a merge body: the reason and the blocking checks it accepts. The
+/// principal is the caller, filled in once `admin` on the target is checked.
+fn gate_override(v: &J) -> ApiResult<sparkles::guard::GateOverride> {
+    let bad = || {
+        invalid(
+            "invalid-merge",
+            "gateOverride: an object with a reason and the IRIs of the checks it accepts",
+        )
+    };
+    let obj = v.as_object().ok_or_else(bad)?;
+    if obj.keys().any(|k| k != "reason" && k != "checks") {
+        return Err(bad());
+    }
+    let reason = obj
+        .get("reason")
+        .and_then(J::as_str)
+        .filter(|r| !r.trim().is_empty())
+        .ok_or_else(bad)?
+        .to_string();
+    let checks = obj
+        .get("checks")
+        .and_then(J::as_array)
+        .ok_or_else(bad)?
+        .iter()
+        .map(|c| c.as_str().map(str::to_string).ok_or_else(bad))
+        .collect::<ApiResult<Vec<_>>>()?;
+    Ok(sparkles::guard::GateOverride {
+        principal: String::new(),
+        reason,
+        checks,
     })
 }
 
@@ -1357,6 +1661,9 @@ pub(crate) fn merge_json(r: &MergeReport, stale: Option<bool>) -> J {
     if let Some(v) = r.commit.as_ref().and_then(|rc| rc.validation.as_ref()) {
         j["validation"] = json!(v.as_ref());
     }
+    if let Some(g) = &r.gate {
+        j["gate"] = g.to_json();
+    }
     if let Some(c) = &r.conflicts
         && let (Some(obj), Ok(J::Object(cj))) = (j.as_object_mut(), serde_json::to_value(c))
     {
@@ -1399,6 +1706,14 @@ impl Op {
         }
     }
 
+    /// The branch whose changes are merged: the source, or the reverted branch.
+    fn source(&self) -> &str {
+        match self {
+            Op::Merge { source, .. } | Op::CherryPick { source, .. } => source,
+            Op::Revert { branch, .. } => branch,
+        }
+    }
+
     fn run(&self, s: &sparkles::store::Store, o: &MergeOptions) -> sparkles::Result<MergeOutcome> {
         match self {
             Op::Merge { source, target } => s.merge(source, target, o),
@@ -1430,11 +1745,7 @@ impl Op {
     /// The caller's access: read on what is merged, write on the target, from grants
     /// without graph restrictions.
     fn access(&self, p: &Principal, ds: &str) -> ApiResult<()> {
-        let source = match self {
-            Op::Merge { source, .. } => source,
-            Op::Revert { branch, .. } => branch,
-            Op::CherryPick { source, .. } => source,
-        };
+        let source = self.source();
         check(p, ds, source, Level::Read, Some(Endpoint::Merge))?;
         check(p, ds, self.target(), Level::Write, Some(Endpoint::Merge))?;
         whole(p, ds, source)?;
@@ -1699,6 +2010,12 @@ fn pick_options(st: &AppState, body: &Bytes, preview: bool) -> ApiResult<(J, Mer
     let obj = v
         .as_object_mut()
         .ok_or_else(|| invalid("invalid-merge", "the body is a JSON object"))?;
+    if obj.contains_key("gateOverride") {
+        return Err(invalid(
+            "invalid-merge",
+            "gateOverride applies to merges: a branch that requires gate suites is protected, and a protected branch refuses reverts and cherry-picks",
+        ));
+    }
     for k in ["source", "target", "ff", "squash", "base"] {
         if obj.contains_key(k) {
             return Err(invalid(
@@ -1708,11 +2025,11 @@ fn pick_options(st: &AppState, body: &Bytes, preview: bool) -> ApiResult<(J, Mer
         }
     }
     if let Some(e) = obj.get("expect")
-        && e.get("source").is_some()
+        && (e.get("source").is_some() || e.get("sourceId").is_some())
     {
         return Err(invalid(
             "invalid-merge",
-            "expect takes target here: a commit does not move",
+            "expect takes target and targetId here: the query names the commit, which does not move",
         ));
     }
     obj.insert("source".into(), MAIN.into());
@@ -1790,26 +2107,50 @@ async fn execute(
     mut o: MergeOptions,
     dry_run: bool,
 ) -> ApiResult {
-    op.access(p, name)?;
+    // A gate override is an administrator's decision about this target, recorded under
+    // the name the caller authenticated with (spec C31). Every refusal of a merge that
+    // asked for one is audited, from the first access check on.
+    if let Some(g) = &mut o.gate_override {
+        // without authentication, the server's operator
+        g.principal = p.log_name().unwrap_or_else(|| "local".into());
+    }
+    if let Err(e) = op.access(p, name) {
+        if let Some(g) = &o.gate_override {
+            audit_override_refused(name, op.target(), g, api_code(&e));
+        }
+        return Err(e);
+    }
     if let Some(a) = p.log_name() {
         o.write.author = Some(a.into());
     }
-    let params = analysis_parameters(v)?;
-    let requested = params.get("entailments").is_some();
-    if requested && !dry_run {
-        return Err(invalid("invalid-merge", "entailments requires a dry run"));
+    if let Some(g) = &o.gate_override
+        && let Err(e) = check(p, name, op.target(), Level::Admin, None)
+    {
+        audit_override_refused(name, op.target(), g, api_code(&e));
+        return Err(e);
     }
-    let retained = if requested {
-        let mut parameters = Params(params.0.clone());
-        parameters.0.push(("dryRun".into(), "true".into()));
-        dry_run::parse(st, &parameters, headers)?
-    } else {
-        None
+    // The steps before the merge runs refuse a parsed override's merge on the record.
+    let prepared = (|| -> ApiResult<_> {
+        let params = analysis_parameters(v)?;
+        let requested = params.get("entailments").is_some();
+        if requested && !dry_run {
+            return Err(invalid("invalid-merge", "entailments requires a dry run"));
+        }
+        let retained = if requested {
+            let mut parameters = Params(params.0.clone());
+            parameters.0.push(("dryRun".into(), "true".into()));
+            dry_run::parse(st, &parameters, headers)?
+        } else {
+            None
+        };
+        Ok((params, requested, retained))
+    })();
+    let (params, requested, retained) = match prepared {
+        Ok(p) => p,
+        Err(e) => return Err(refused_override(name, &op, &o, dry_run, e)),
     };
     let (cancel, _analysis_guard) = cancel_on_drop();
     if requested {
-        o.cancel = Some(cancel.clone());
-        o.write.cancel = Some(cancel);
         o.write.deadline = o.deadline;
     }
     let dr = dry_run.then(|| sparkles::preview::DryRun {
@@ -1824,24 +2165,45 @@ async fn execute(
         state_max_memory: retained.as_ref().and_then(|dry| dry.state_max_memory),
     });
     o.write.dry_run = dr.clone();
-    let tds = st.branch_dataset(&ds, op.target())?;
+    let tds = match st.branch_dataset(&ds, op.target()) {
+        Ok(t) => t,
+        Err(e) => return Err(refused_override(name, &op, &o, dry_run, e.into())),
+    };
     if dr.is_none() && respond_async(headers) {
         return start_task(st, name, ds, op, o);
     }
-    let response = dr
+    // a request merge stops when its client goes away, before anything is published
+    o.cancel = Some(cancel.clone());
+    o.write.cancel = Some(cancel);
+    let response = match dr
         .as_ref()
         .map(|dry| {
             dry_run::Request::for_write(st, headers, &params, dry, false, Some(p), &tds, &o.write)
         })
-        .transpose()?;
+        .transpose()
+    {
+        Ok(r) => r,
+        Err(e) => return Err(refused_override(name, &op, &o, dry_run, e)),
+    };
     let reasoned = tds.read_reasoning().is_some();
     let d = ds.clone();
     let (op2, o2) = (op.clone(), o.clone());
     let t0 = std::time::Instant::now();
+    // The override's audit event is written by the worker that merged, under the
+    // request's dispatcher, so it is written even when the client is gone by then.
+    let dispatch = tracing::dispatcher::get_default(Clone::clone);
+    let audited = name.to_string();
     let out = blocking(move || {
         Ok(match op2.run(&d.store, &o2) {
             Err(Error::DryRun(p)) => Err(*p),
-            Ok(o) => Ok(o),
+            Ok(o) => {
+                if let MergeOutcome::Merged(r) = &o {
+                    tracing::dispatcher::with_default(&dispatch, || {
+                        audit_gate_override(&audited, r)
+                    });
+                }
+                Ok(o)
+            }
             Err(e) => return Err(e.into()),
         })
     })
@@ -1851,6 +2213,9 @@ async fn execute(
         Ok(o) => o,
         Err(e) => {
             count_merge(st, name, "refused", None, secs);
+            if let Some(g) = o.gate_override.as_ref().filter(|_| !dry_run) {
+                audit_override_refused(name, op.target(), g, api_code(&e));
+            }
             return Err(e);
         }
     };
@@ -1869,17 +2234,18 @@ async fn execute(
             }
             let preview_id = preview.branch_id;
             let preview_head = preview.head.seq;
+            let gate = preview.gate.clone();
             // a dry run: the C15 preview of the merge commit, with the merge fields
             let req = response.expect("only a dry run previews");
             let target = tds.clone();
             let mut doc = blocking(move || req.json_checked(&target, &preview)).await?;
             let d = ds.clone();
             let mut po = o;
-            po.write.dry_run = None;
-            po.expect_target_id = Some(preview_id);
-            po.expect_target = Some(preview_head);
+            bind_preview(&mut po, preview_id, preview_head, gate.as_ref());
             let op2 = op.clone();
-            let fields = blocking(move || Ok(op2.preview(&d.store, &po)?)).await?;
+            let mut fields = blocking(move || Ok(op2.preview(&d.store, &po)?)).await?;
+            // the preview does not run the gate: the dry run's own verdict is the one
+            fields.gate = gate;
             if let Some(obj) = doc.as_object_mut() {
                 obj.insert("merge".into(), op.json(&fields, None));
             }
@@ -1890,10 +2256,15 @@ async fn execute(
                 preview_head,
             ))
         }
-        Ok(MergeOutcome::Conflicts(c)) => Err(ApiError(
-            StatusCode::CONFLICT,
-            serde_json::to_value(c.as_ref()).unwrap_or_default(),
-        )),
+        Ok(MergeOutcome::Conflicts(c)) => {
+            if let Some(g) = o.gate_override.as_ref().filter(|_| !dry_run) {
+                audit_override_refused(name, op.target(), g, MERGE_CONFLICT);
+            }
+            Err(ApiError(
+                StatusCode::CONFLICT,
+                serde_json::to_value(c.as_ref()).unwrap_or_default(),
+            ))
+        }
         Ok(MergeOutcome::UpToDate(r)) => {
             let mut doc = op.json(&r, None);
             if requested {
@@ -1928,6 +2299,34 @@ async fn execute(
     }
 }
 
+/// `e`, after auditing it as the refusal of the gate override `o` names, if any. A dry
+/// run would not merge in any case, so its refusals here are not audited.
+fn refused_override(name: &str, op: &Op, o: &MergeOptions, dry_run: bool, e: ApiError) -> ApiError {
+    if let Some(g) = o.gate_override.as_ref().filter(|_| !dry_run) {
+        audit_override_refused(name, op.target(), g, api_code(&e));
+    }
+    e
+}
+
+/// The options of the preview that gives a dry run's merge fields: no dry run, and
+/// bound to the target the dry run wrote to and, when it ran a gate, to the source the
+/// verdict judged, so the fields and the verdict describe one candidate. The MCP
+/// `merge_branch` dry run binds its preview the same way.
+pub(crate) fn bind_preview(
+    po: &mut MergeOptions,
+    target_id: uuid::Uuid,
+    target_head: u64,
+    gate: Option<&sparkles::guard::GateVerdict>,
+) {
+    po.write.dry_run = None;
+    po.expect_target_id = Some(target_id);
+    po.expect_target = Some(target_head);
+    if let Some(source) = gate.and_then(|g| g.source.as_ref()) {
+        po.expect_source_id = Some(source.branch_id);
+        po.expect_source = Some(source.seq);
+    }
+}
+
 /// Whether the request asks for an asynchronous answer (RFC 7240 `Prefer:
 /// respond-async`).
 fn respond_async(h: &HeaderMap) -> bool {
@@ -1949,55 +2348,112 @@ fn start_task(
     op: Op,
     o: MergeOptions,
 ) -> ApiResult {
-    task_start_check(st, None, name)?;
+    if let Err(e) = task_start_check(st, None, name) {
+        if let Some(g) = &o.gate_override {
+            audit_override_refused(name, op.target(), g, api_code(&e));
+        }
+        return Err(e);
+    }
+    // the task's audit events go where the request's go
+    let dispatch = tracing::dispatcher::get_default(Clone::clone);
     let kind = match &op {
         Op::Merge { .. } => "merge",
         Op::Revert { .. } => "revert",
         Op::CherryPick { .. } => "cherry-pick",
     };
     let (st2, n) = (st.clone(), name.to_string());
-    let task = st.start_task_opts(st.next_task_id(), kind, name, None, true, move |h| {
-        let ctl = h.control();
-        // a task has no request deadline: it runs until it ends or is cancelled
-        let mut o = o.with_control(&ctl);
-        o.deadline = None;
-        o.write.deadline = None;
-        let t0 = std::time::Instant::now();
-        let out = op.run(&ds.store, &o);
-        let secs = t0.elapsed().as_secs_f64();
-        match out {
-            Err(e) => {
-                count_merge(&st2, &n, "refused", None, secs);
-                Err(e.into())
+    // The task shows the gate verdict and the conflicts of both branches, so it is
+    // visible only to callers who may read both whole, and only while the names list
+    // the incarnations it runs on. The queued merge is bound to the same incarnations.
+    let ids = (|| -> sparkles::Result<(uuid::Uuid, uuid::Uuid)> {
+        Ok((
+            ds.store.branch_id_of(op.source())?,
+            ds.store.branch_id_of(op.target())?,
+        ))
+    })();
+    let (source_id, target_id) = match ids {
+        Ok(ids) => ids,
+        Err(e) => {
+            let e = ApiError::from(e);
+            if let Some(g) = &o.gate_override {
+                audit_override_refused(name, op.target(), g, api_code(&e));
             }
-            Ok(out) => {
-                count_outcome(&st2, &n, &out, secs);
+            return Err(e);
+        }
+    };
+    let mut o = o;
+    o.expect_source_id.get_or_insert(source_id);
+    o.expect_target_id.get_or_insert(target_id);
+    let branches = vec![
+        (op.source().to_string(), source_id),
+        (op.target().to_string(), target_id),
+    ];
+    let dataset_id = ds.store.owner_dataset_id();
+    let task = st.start_task_branches(
+        st.next_task_id(),
+        kind,
+        name,
+        dataset_id,
+        branches,
+        move |h| {
+            tracing::dispatcher::with_default(&dispatch, || {
+                let ctl = h.control();
+                // A task has no request deadline. It keeps its own, and the merge gate applies
+                // its default bound, since it runs under the target's writer lock.
+                let mut o = o;
+                o.deadline = None;
+                o.write.deadline = None;
+                let o = o.with_control(&ctl);
+                let t0 = std::time::Instant::now();
+                let out = op.run(&ds.store, &o);
+                let secs = t0.elapsed().as_secs_f64();
                 match out {
-                    MergeOutcome::Conflicts(c) => {
-                        h.set_detail(serde_json::to_value(c.as_ref()).unwrap_or_default());
-                        Err(anyhow::anyhow!("{}", c.error))
+                    Err(e) => {
+                        count_merge(&st2, &n, "refused", None, secs);
+                        if let Some(g) = &o.gate_override {
+                            audit_override_refused(&n, op.target(), g, e.code());
+                        }
+                        if let Error::GateFailed(v) = &e {
+                            h.set_detail(json!({ "code": "gate-failed", "gate": v.to_json() }));
+                        }
+                        Err(e.into())
                     }
-                    MergeOutcome::UpToDate(r) => {
-                        h.set_detail(op.json(&r, None));
-                        Ok("up to date: nothing to change".into())
-                    }
-                    MergeOutcome::Merged(r) => {
-                        h.set_detail(op.json(&r, None));
-                        Ok(match r.commit.as_ref() {
-                            Some(c) => format!(
-                                "commit {} on {}: +{} -{}",
-                                c.commit.seq,
-                                op.target(),
-                                r.inserted,
-                                r.deleted
-                            ),
-                            None => format!("+{} -{}", r.inserted, r.deleted),
-                        })
+                    Ok(out) => {
+                        if let MergeOutcome::Merged(r) = &out {
+                            audit_gate_override(&n, r);
+                        }
+                        count_outcome(&st2, &n, &out, secs);
+                        match out {
+                            MergeOutcome::Conflicts(c) => {
+                                if let Some(g) = &o.gate_override {
+                                    audit_override_refused(&n, op.target(), g, MERGE_CONFLICT);
+                                }
+                                h.set_detail(serde_json::to_value(c.as_ref()).unwrap_or_default());
+                                Err(anyhow::anyhow!("{}", c.error))
+                            }
+                            MergeOutcome::UpToDate(r) => {
+                                h.set_detail(op.json(&r, None));
+                                Ok("up to date: nothing to change".into())
+                            }
+                            MergeOutcome::Merged(r) => {
+                                h.set_detail(op.json(&r, None));
+                                Ok(match r.commit.as_ref() {
+                                    Some(c) => format!(
+                                        "commit {} on {}: +{} -{}",
+                                        c.commit.seq,
+                                        op.target(),
+                                        r.inserted,
+                                        r.deleted
+                                    ),
+                                    None => format!("+{} -{}", r.inserted, r.deleted),
+                                })
+                            }
+                        }
                     }
                 }
-            }
-        }
-    });
+            })
+        },
+    );
     let loc = format!("/$/tasks/{}", task.id);
     Ok((
         StatusCode::ACCEPTED,
@@ -2012,6 +2468,81 @@ fn start_task(
     )
         .into_response())
 }
+
+/// The longest override reason and the most checks an audit event repeats. The core
+/// limits apply only once the caller is authorized, and a refused caller's text is
+/// logged too.
+const AUDIT_REASON_CHARS: usize = 512;
+const AUDIT_CHECKS: usize = 32;
+
+fn audit_reason(g: &sparkles::guard::GateOverride) -> String {
+    g.reason.chars().take(AUDIT_REASON_CHARS).collect()
+}
+
+fn audit_checks(g: &sparkles::guard::GateOverride) -> Vec<&str> {
+    g.checks
+        .iter()
+        .take(AUDIT_CHECKS)
+        .map(|c| match c.char_indices().nth(AUDIT_REASON_CHARS) {
+            Some((i, _)) => &c[..i],
+            None => c.as_str(),
+        })
+        .collect()
+}
+
+/// The `code` of an API error's body, or one for its status when the body has none.
+fn api_code(e: &ApiError) -> &str {
+    if let Some(c) = e.1.get("code").and_then(J::as_str) {
+        return c;
+    }
+    match e.0 {
+        StatusCode::FORBIDDEN => "forbidden",
+        StatusCode::NOT_FOUND => "not-found",
+        StatusCode::CONFLICT => "conflict",
+        StatusCode::SERVICE_UNAVAILABLE => "unavailable",
+        _ => "error",
+    }
+}
+
+/// Write the `gate_override` audit event of a merge that an override let through. The
+/// worker that ran the merge writes it, on the request and the task path alike.
+pub(crate) fn audit_gate_override(name: &str, r: &MergeReport) {
+    if let Some(ov) = r.gate.as_ref().and_then(|g| g.overridden.as_ref()) {
+        tracing::info!(
+            target: "sparkles::audit",
+            event = "gate_override",
+            principal = %ov.principal,
+            dataset = %name,
+            target_branch = ?r.target.branch,
+            reason = %audit_reason(ov),
+            checks = ?audit_checks(ov),
+            "a failing merge gate was overridden"
+        );
+    }
+}
+
+/// Write the `gate_override_refused` audit event of a merge that asked for a gate
+/// override and did not merge: the caller lacks `admin` on the target, the override
+/// does not cover the verdict, the merge failed otherwise, or it conflicts. `code` is
+/// the refusal's error code. A dry run that fails after the authorization check
+/// writes none, since it would not have merged in any case.
+fn audit_override_refused(name: &str, target: &str, g: &sparkles::guard::GateOverride, code: &str) {
+    tracing::warn!(
+        target: "sparkles::audit",
+        event = "gate_override_refused",
+        principal = %g.principal,
+        dataset = %name,
+        target_branch = %target,
+        code = %code,
+        reason = %audit_reason(g),
+        checks = ?audit_checks(g),
+        checks_named = g.checks.len(),
+        "a merge gate override was refused"
+    );
+}
+
+/// The code of a merge's conflict refusal.
+const MERGE_CONFLICT: &str = "merge-conflict";
 
 /// Count a merge's outcome in the merge metrics.
 pub(crate) fn count_outcome(st: &AppState, name: &str, out: &MergeOutcome, secs: f64) {

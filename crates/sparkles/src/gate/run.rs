@@ -4,11 +4,16 @@
 use super::{Check, CheckKind, DataGraph, Query, Severity, Shapes, Suite};
 use crate::store::Snapshot;
 use std::sync::Arc;
-use std::sync::atomic::AtomicU64;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 /// The most messages one result keeps.
 pub const MAX_MESSAGES: usize = 20;
+
+/// The most bytes of one message a result keeps. A longer message is cut at a character
+/// boundary and ends with `…`, so a result retains at most about 80 KiB of messages and a
+/// suite of [`super::MAX_CHECKS`] checks about 21 MiB.
+pub const MAX_MESSAGE_BYTES: usize = 4096;
 
 /// What a check found.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -97,25 +102,50 @@ impl SuiteReport {
             "suite": self.suite.as_str(),
             "revision": self.revision,
             "passed": self.passed(),
-            "results": self.results.iter().map(|r| serde_json::json!({
-                "check": r.check.as_str(),
-                "type": r.kind,
-                "severity": r.severity.name(),
-                "status": r.status.name(),
-                "blocks": r.blocks(),
-                "findings": r.findings,
-                "code": r.code,
-                "messages": r.messages,
-                "notes": r.notes.iter().map(|n| serde_json::json!({
-                    "severity": n.severity.name(),
-                    "code": n.code,
-                    "count": n.count,
-                    "message": n.message,
-                })).collect::<Vec<_>>(),
-                "millis": r.millis,
-            })).collect::<Vec<_>>(),
+            "results": self.results.iter().map(CheckResult::to_json).collect::<Vec<_>>(),
         })
     }
+}
+
+impl CheckResult {
+    /// The result as JSON, as a suite report lists it.
+    pub fn to_json(&self) -> serde_json::Value {
+        serde_json::json!({
+            "check": self.check.as_str(),
+            "type": self.kind,
+            "severity": self.severity.name(),
+            "status": self.status.name(),
+            "blocks": self.blocks(),
+            "findings": self.findings,
+            "code": self.code,
+            "messages": self.messages,
+            "notes": self.notes.iter().map(|n| serde_json::json!({
+                "severity": n.severity.name(),
+                "code": n.code,
+                "count": n.count,
+                "message": n.message,
+            })).collect::<Vec<_>>(),
+            "millis": self.millis,
+        })
+    }
+}
+
+/// The bytes of `v` serialized as compact JSON, counted without building the text.
+pub fn json_len(v: &serde_json::Value) -> usize {
+    struct Count(usize);
+    impl std::io::Write for Count {
+        fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+            self.0 = self.0.saturating_add(b.len());
+            Ok(b.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut c = Count(0);
+    // writing to a counter cannot fail
+    serde_json::to_writer(&mut c, v).ok();
+    c.0
 }
 
 /// What a suite runs against.
@@ -142,6 +172,9 @@ pub struct GateControls {
     pub budgets: crate::Budgets,
     /// An enclosing operation's deadline. Each check uses the earliest bound.
     pub deadline: Option<Instant>,
+    /// An enclosing operation's cancel flag. A check that sees it set stops with
+    /// `check-cancelled`, and the checks after it do not start.
+    pub cancel: Option<Arc<AtomicBool>>,
     /// Retained validation results in one check, including SHACL result details.
     /// ShEx counts its expanded associations. Diagnostics count findings across
     /// the selected diagnostics and may report a proven violation if the cap is hit.
@@ -150,6 +183,8 @@ pub struct GateControls {
     /// result entries, terms, paths, labels, diagnostic evidence and messages.
     /// This allowance covers the report. Nested query work uses `budgets`.
     pub max_report_bytes: Option<u64>,
+    /// A server-wide memory pool the checks' queries take their memory from.
+    pub pool: Option<Arc<sparkles_core::sparql::pool::QueryPool>>,
 }
 
 /// Run every check of `suite`, in its order. A check that cannot run is an
@@ -162,15 +197,39 @@ pub fn run(suite: &Suite, inputs: &Inputs<'_>) -> SuiteReport {
 /// cooperative and include reading and compiling pinned inputs. A late check
 /// keeps an already-proven violation. An incomplete check returns an error.
 pub fn run_controlled(suite: &Suite, inputs: &Inputs<'_>, controls: &GateControls) -> SuiteReport {
-    SuiteReport {
+    let mut unbounded = usize::MAX;
+    match run_charged(suite, inputs, controls, &mut unbounded) {
+        Ok(r) => r,
+        Err(_) => unreachable!("an unbounded report budget is never exhausted"),
+    }
+}
+
+/// [`run_controlled`] within a report budget shared with other suites: each result is
+/// charged the bytes of its JSON as it is retained, and `budget` keeps what is left.
+/// When the next result would pass it, no further check runs, and `Err` holds the number
+/// of checks that ran.
+pub fn run_charged(
+    suite: &Suite,
+    inputs: &Inputs<'_>,
+    controls: &GateControls,
+    budget: &mut usize,
+) -> Result<SuiteReport, usize> {
+    let mut results = Vec::with_capacity(suite.checks().len());
+    for (ran, c) in suite.checks().iter().enumerate() {
+        let r = run_check(c, inputs, controls);
+        // the result's JSON and the comma that separates it from the next
+        let cost = json_len(&r.to_json()).saturating_add(1);
+        match budget.checked_sub(cost) {
+            Some(left) => *budget = left,
+            None => return Err(ran + 1),
+        }
+        results.push(r);
+    }
+    Ok(SuiteReport {
         suite: suite.iri().clone(),
         revision: suite.revision(),
-        results: suite
-            .checks()
-            .iter()
-            .map(|c| run_check(c, inputs, controls))
-            .collect(),
-    }
+        results,
+    })
 }
 
 /// What a checker answers: the findings, their messages and its notes, or why it could
@@ -186,6 +245,9 @@ struct Bound<'a> {
 
 impl Bound<'_> {
     fn check(&self) -> Result<(), (&'static str, String)> {
+        if cancelled(self.controls) {
+            return Err(cancelled_error());
+        }
         if expired_at(self.deadline, Instant::now()) {
             return Err(timed_out());
         }
@@ -195,9 +257,11 @@ impl Bound<'_> {
     fn query_options(&self) -> crate::sparql::QueryOptions {
         let mut opts = crate::sparql::QueryOptions {
             deadline: self.deadline,
+            cancel: self.controls.cancel.clone(),
             no_cache: true,
             forbid_service: true,
             work: self.work.clone(),
+            pool: self.controls.pool.clone(),
             ..Default::default()
         };
         self.controls.budgets.lower(&mut opts);
@@ -217,6 +281,20 @@ fn timed_out() -> (&'static str, String) {
     )
 }
 
+fn cancelled(controls: &GateControls) -> bool {
+    controls
+        .cancel
+        .as_ref()
+        .is_some_and(|c| c.load(Ordering::Relaxed))
+}
+
+fn cancelled_error() -> (&'static str, String) {
+    (
+        "check-cancelled",
+        "the operation the check ran for was cancelled".to_string(),
+    )
+}
+
 fn expired_at(deadline: Option<Instant>, now: Instant) -> bool {
     deadline.is_some_and(|deadline| now >= deadline)
 }
@@ -227,6 +305,9 @@ fn run_check(c: &Check, inputs: &Inputs<'_>, controls: &GateControls) -> CheckRe
     if matches!(c.kind, CheckKind::UnsatisfiableClasses { .. }) {
         let deferred = Err(("check-unavailable", UNSATISFIABLE_DEFERRED.to_string()));
         return result(c, deferred, t0);
+    }
+    if cancelled(controls) {
+        return result(c, Err(cancelled_error()), t0);
     }
     let outcome = (|| {
         let mut deadline = controls.deadline;
@@ -250,9 +331,31 @@ fn run_check(c: &Check, inputs: &Inputs<'_>, controls: &GateControls) -> CheckRe
                 .max_rows_produced
                 .map(|_| Arc::new(AtomicU64::new(0))),
         };
-        within_deadline(deadline, Instant::now, || dispatch(c, inputs, &bound))
+        let outcome = within_deadline(deadline, Instant::now, || dispatch(c, inputs, &bound));
+        // a cancel that came while the check ran outweighs what the checker answered
+        if cancelled(controls) {
+            return Err(cancelled_error());
+        }
+        outcome
     })();
     result(c, outcome, t0)
+}
+
+/// Cut `m` to at most [`MAX_MESSAGE_BYTES`] at a character boundary, ending it with `…`.
+/// The message keeps no allocation past its length.
+pub(super) fn cut_message(m: &mut String) {
+    if m.len() <= MAX_MESSAGE_BYTES {
+        m.shrink_to_fit();
+        return;
+    }
+    let mut end = MAX_MESSAGE_BYTES - '…'.len_utf8();
+    while !m.is_char_boundary(end) {
+        end -= 1;
+    }
+    let mut cut = String::with_capacity(end + '…'.len_utf8());
+    cut.push_str(&m[..end]);
+    cut.push('…');
+    *m = cut;
 }
 
 fn within_deadline(
@@ -299,12 +402,18 @@ fn dispatch(c: &Check, inputs: &Inputs<'_>, bound: &Bound<'_>) -> Outcome {
 }
 
 fn result(c: &Check, outcome: Outcome, t0: Instant) -> CheckResult {
-    let (status, findings, code, mut messages, notes) = match outcome {
+    let (status, findings, code, mut messages, mut notes) = match outcome {
         Ok((0, m, notes)) => (Status::Passed, 0, None, m, notes),
         Ok((n, m, notes)) => (Status::Failed, n, None, m, notes),
         Err((code, m)) => (Status::Error, 0, Some(code), vec![m], Vec::new()),
     };
+    // the report keeps no capacity past what it is charged for
     messages.truncate(MAX_MESSAGES);
+    messages.shrink_to_fit();
+    for m in &mut messages {
+        cut_message(m);
+    }
+    notes.shrink_to_fit();
     CheckResult {
         check: c.iri.clone(),
         kind: c.kind.type_name(),
@@ -354,12 +463,15 @@ fn shacl(
     let mut exclude = vec![super::RUNS_GRAPH.to_string()];
     let shapes = match shapes {
         Shapes::Graph(g) => {
-            let Some(shapes) = sparkles_shacl::Shapes::from_store_for_gate(
-                inputs.before,
-                g.as_str(),
-                bound.deadline,
-            )
-            .map_err(|e| failure(&e))?
+            let Some(shapes) =
+                sparkles_shacl::with_gate_cancel(bound.controls.cancel.clone(), || {
+                    sparkles_shacl::Shapes::from_store_for_gate(
+                        inputs.before,
+                        g.as_str(),
+                        bound.deadline,
+                    )
+                })
+                .map_err(|e| failure(&e))?
             else {
                 return Err((
                     "input-missing",
@@ -372,13 +484,17 @@ fn shacl(
             exclude.push(g.as_str().to_string());
             shapes
         }
-        Shapes::Inline(text) => sparkles_shacl::Shapes::parse_for_gate(
-            text,
-            ShapesSyntax::Rdf(oxrdfio::RdfFormat::Turtle),
-            None,
-            bound.deadline,
-        )
-        .map_err(|e| failure(&e))?,
+        Shapes::Inline(text) => {
+            sparkles_shacl::with_gate_cancel(bound.controls.cancel.clone(), || {
+                sparkles_shacl::Shapes::parse_for_gate(
+                    text,
+                    ShapesSyntax::Rdf(oxrdfio::RdfFormat::Turtle),
+                    None,
+                    bound.deadline,
+                )
+            })
+            .map_err(|e| failure(&e))?
+        }
     };
     bound.check()?;
     // a shape that `sh:deactivated true` turns off selects no focus node
@@ -415,6 +531,7 @@ fn shacl(
         extra_graphs: graphs.extra_graphs,
         exclude_graphs: graphs.exclude_graphs,
         deadline: bound.deadline,
+        cancel: bound.controls.cancel.clone(),
         max_results: bound.controls.max_results,
         ..Default::default()
     };
@@ -498,6 +615,7 @@ fn shex(schema: &str, map: &str, inputs: &Inputs<'_>, bound: &Bound<'_>) -> Outc
     bound.check()?;
     let opts = sparkles_shex::ValidateOptions {
         deadline: bound.deadline,
+        cancel: bound.controls.cancel.clone(),
         max_results: bound.controls.max_results,
         selector_query: Some(bound.query_options()),
         ..Default::default()
@@ -611,6 +729,70 @@ fn diagnostics_check(_: Vec<String>, _: bool, _: &Inputs<'_>, _: &Bound<'_>) -> 
     unreachable!("an unavailable check does not run")
 }
 
+/// The text of version `version` of stored query `name`, checked as a gate check runs
+/// it: the suite pins its digest, the catalog holds the version, it takes no parameters
+/// and its text has the pinned digest.
+///
+/// The catalog lookup waits for a catalog write only while `stop` answers `Ok`, and
+/// otherwise answers what `stop` answered.
+pub(super) fn resolve_stored(
+    stored: Option<&crate::stored::Catalog>,
+    name: &str,
+    version: u64,
+    digest: Option<&String>,
+    stop: &mut dyn FnMut() -> Result<(), (&'static str, String)>,
+) -> Result<String, (&'static str, String)> {
+    let Some(digest) = digest else {
+        return Err((
+            "input-invalid",
+            format!(
+                "the stored query {name:?} is not pinned by chk:storedQueryDigest, so its text could change under the same version"
+            ),
+        ));
+    };
+    let catalog = stored.ok_or_else(|| {
+        (
+            "input-missing",
+            "the dataset's stored queries are not available".to_string(),
+        )
+    })?;
+    let mut stopped = None;
+    let found = catalog.get_until(name, Some(version), &mut || {
+        stop().map_err(|e| {
+            stopped = Some(e);
+            sparkles_core::Error::Cancelled
+        })
+    });
+    let s = match found {
+        Ok(Some(s)) => s,
+        Ok(None) => {
+            return Err((
+                "input-missing",
+                format!("no version {version} of the stored query {name:?}"),
+            ));
+        }
+        Err(e) => {
+            return Err(stopped.unwrap_or_else(|| ("input-missing", e.to_string())));
+        }
+    };
+    if !s.definition.parameters.is_empty() {
+        return Err((
+            "input-invalid",
+            format!("the stored query {name:?} takes parameters, which a check cannot give"),
+        ));
+    }
+    let found = sparkles_core::managed::settings_digest(s.definition.query.as_bytes());
+    if *digest != found {
+        return Err((
+            "input-invalid",
+            format!(
+                "version {version} of the stored query {name:?} is not the query the suite pinned"
+            ),
+        ));
+    }
+    Ok(s.definition.query)
+}
+
 fn query(q: &Query, inputs: &Inputs<'_>, bound: &Bound<'_>) -> Outcome {
     let text = match q {
         Query::Inline(t) => t.clone(),
@@ -618,46 +800,9 @@ fn query(q: &Query, inputs: &Inputs<'_>, bound: &Bound<'_>) -> Outcome {
             name,
             version,
             digest,
-        } => {
-            let Some(digest) = digest else {
-                return Err((
-                    "input-invalid",
-                    format!(
-                        "the stored query {name:?} is not pinned by chk:storedQueryDigest, so its text could change under the same version"
-                    ),
-                ));
-            };
-            let catalog = inputs.stored.ok_or_else(|| {
-                (
-                    "input-missing",
-                    "the dataset's stored queries are not available".to_string(),
-                )
-            })?;
-            let s = catalog.get(name, Some(*version)).ok_or_else(|| {
-                (
-                    "input-missing",
-                    format!("no version {version} of the stored query {name:?}"),
-                )
-            })?;
-            if !s.definition.parameters.is_empty() {
-                return Err((
-                    "input-invalid",
-                    format!(
-                        "the stored query {name:?} takes parameters, which a check cannot give"
-                    ),
-                ));
-            }
-            let found = sparkles_core::managed::settings_digest(s.definition.query.as_bytes());
-            if *digest != found {
-                return Err((
-                    "input-invalid",
-                    format!(
-                        "version {version} of the stored query {name:?} is not the query the suite pinned"
-                    ),
-                ));
-            }
-            s.definition.query
-        }
+        } => resolve_stored(inputs.stored, name, *version, digest.as_ref(), &mut || {
+            bound.check()
+        })?,
     };
     bound.check()?;
     let opts = bound.query_options();
@@ -702,6 +847,60 @@ fn holds_data(snap: &Arc<Snapshot>, iri: &str) -> sparkles_core::Result<bool> {
 mod tests {
     use super::*;
     use std::cell::Cell;
+
+    /// A message past MAX_MESSAGE_BYTES is cut at a character boundary.
+    #[test]
+    fn a_long_message_is_cut_at_a_character_boundary() {
+        let check = Check {
+            iri: oxrdf::NamedNode::new_unchecked("urn:check"),
+            severity: Severity::Violation,
+            label: None,
+            kind: CheckKind::Query(Query::Inline("ASK {}".into())),
+        };
+        let long = "é".repeat(MAX_MESSAGE_BYTES);
+        let r = result(
+            &check,
+            Ok((1, vec![long, "short".into()], Vec::new())),
+            Instant::now(),
+        );
+        assert!(
+            r.messages[0].len() <= MAX_MESSAGE_BYTES,
+            "{}",
+            r.messages[0].len()
+        );
+        assert!(r.messages[0].ends_with('…'));
+        assert_eq!(r.messages[1], "short");
+    }
+
+    /// A message cut to its limit keeps no more than the limit allocated, and one within
+    /// it keeps no spare capacity, so the report holds only what it is charged for.
+    #[test]
+    fn a_cut_message_keeps_no_allocation_past_its_limit() {
+        let check = Check {
+            iri: oxrdf::NamedNode::new_unchecked("urn:check"),
+            severity: Severity::Violation,
+            label: None,
+            kind: CheckKind::Query(Query::Inline("ASK {}".into())),
+        };
+        let long = "x".repeat(1 << 20);
+        let mut short = String::with_capacity(1 << 20);
+        short.push_str("short");
+        let r = result(
+            &check,
+            Ok((2, vec![long, short], Vec::new())),
+            Instant::now(),
+        );
+        assert!(
+            r.messages[0].capacity() <= MAX_MESSAGE_BYTES,
+            "{}",
+            r.messages[0].capacity()
+        );
+        assert!(
+            r.messages[1].capacity() <= MAX_MESSAGE_BYTES,
+            "{}",
+            r.messages[1].capacity()
+        );
+    }
 
     #[test]
     fn gate_deadline_is_checked_after_dispatch() {

@@ -935,6 +935,15 @@ fn conflicts_json(c: &ConflictReport) -> J {
 
 fn local_merge(loc: &Path, a: &MergeArgs, res: Option<&J>, opts: StoreOptions) -> Result<Out> {
     let s = Store::open(loc, opts)?;
+    // The merge gate reads the dataset's stored queries, which live at the owner's root
+    // whatever the target, as on a server. Core prefers the gate of the store the merge
+    // runs on, so the gate goes there, with the catalog opened before the merge takes a
+    // writer. It goes first, so that the write validation of main keeps it and opens
+    // the catalog no second time.
+    sparkles::gate::merge::install_with_catalog(
+        &s,
+        std::sync::Arc::new(sparkles::stored::Catalog::open_or_broken(s.root())),
+    );
     // the target's write-time validation, as for any write
     if a.into == MAIN {
         crate::write_validation::install(&s)?;

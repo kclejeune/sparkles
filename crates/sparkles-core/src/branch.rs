@@ -269,6 +269,8 @@ pub struct MergeOptions {
     pub expect_target: Option<u64>,
     /// The target store UUID the caller saw, including the branch incarnation.
     pub expect_target_id: Option<uuid::Uuid>,
+    /// The source store UUID the caller saw, including the branch incarnation.
+    pub expect_source_id: Option<uuid::Uuid>,
     /// the merge base to use when there are several
     pub base: Option<CommitRef>,
     /// merge the inferred graph like any other graph
@@ -283,6 +285,18 @@ pub struct MergeOptions {
     pub deadline: Option<Instant>,
     /// where the merge reports how far it got
     pub progress: crate::task::Progress,
+    /// an administrator's override of a failing merge gate (spec C31). The caller
+    /// authorizes it. The merge requires `expect_source`, `expect_target`,
+    /// `expect_source_id` and `expect_target_id` with it, so the override applies to
+    /// one incarnation of each branch at one head.
+    pub gate_override: Option<crate::guard::GateOverride>,
+    /// The caller's resource limits on the target's merge gate (spec C31).
+    pub gate_limits: crate::guard::GateLimits,
+    /// Refuse with `forbidden` when the target requires gate suites, read under the
+    /// target's writer before the candidate is built. A caller whose access is limited
+    /// to some graphs sets it, since a gate judges the whole candidate and writes a
+    /// record that caller cannot see.
+    pub whole_access_required: bool,
 }
 
 impl MergeOptions {
@@ -363,6 +377,9 @@ pub struct MergeReport {
     /// a replayed fast-forward: the source commits replayed, in order
     #[serde(skip)]
     pub replayed: Vec<ReplayedCommit>,
+    /// the gate verdict, when the target has required suites (C31)
+    #[serde(skip)]
+    pub gate: Option<crate::guard::GateVerdict>,
 }
 
 /// One commit of a replayed fast-forward.
@@ -397,6 +414,7 @@ impl MergeReport {
             inferences_excluded: None,
             conflicts: None,
             replayed: Vec::new(),
+            gate: None,
         }
     }
 }

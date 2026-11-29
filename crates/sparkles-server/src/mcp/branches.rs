@@ -202,6 +202,9 @@ fn store_error(e: Error, request_id: &str) -> ToolError {
         Error::Timeout => ToolError::new("timeout", 408, "the call exceeded its timeout"),
         Error::StorageFull(m) => ToolError::new("storage-full", 507, m),
         Error::Rejected(r) => ToolError::new("validation-failed", 422, r.to_string()),
+        Error::GateFailed(v) => ToolError::new("gate-failed", 422, format!("merge gate failed: {v}"))
+            .hint("nothing was merged: fix the source branch so that the required gate suites pass, or ask an administrator to override the gate through the HTTP API"),
+        Error::GateMissing(m) => ToolError::new("gate-missing", 503, m),
         e => {
             tracing::error!(request_id, "MCP branch tool failed: {e}");
             ToolError::internal(request_id)
@@ -580,9 +583,26 @@ impl Tools<'_> {
             deadline: Some(deadline),
             cancel: Some(self.call.cancel.clone()),
             squash: a.squash.unwrap_or(false),
+            gate_limits: crate::http::branches::gate_limits(&self.server.state),
             ..Default::default()
         };
         if restricted {
+            // A gate judges the whole candidate and writes its run record to a graph
+            // the caller cannot see, so gated merges need whole-branch access (C31).
+            // Core checks the requirement again under the target's writer, so a suite
+            // required after this check still refuses before the gate runs.
+            o.whole_access_required = true;
+            let gated = !ds
+                .store
+                .required_suites(&target)
+                .map_err(|e| store_error(e, rid))?
+                .is_empty();
+            if gated {
+                return Err(forbidden(format!(
+                    "branch {target} of dataset {} requires gate suites, and your access is limited to some graphs or triples: gated merges need access to whole branches",
+                    ds.name
+                )));
+            }
             // C17 §5.7: only its own scratch branches, and only into graphs it may write
             let info = ds
                 .store
@@ -626,8 +646,16 @@ impl Tools<'_> {
             });
             let prefix_map = dataset_prefixes(&ds);
             let prefixes = Prefixes::new(&prefix_map);
+            // the preview below is bound to the target and source the dry run judged
+            let mut bound = o.clone();
             let mut out = match ds.store.merge(&source, &target, &po) {
                 Err(Error::DryRun(pv)) => {
+                    crate::http::branches::bind_preview(
+                        &mut bound,
+                        pv.branch_id,
+                        pv.head.seq,
+                        pv.gate.as_ref(),
+                    );
                     let mut doc = super::update::preview_json(
                         &ds.name,
                         &pv,
@@ -637,6 +665,9 @@ impl Tools<'_> {
                         elapsed(),
                     );
                     doc["mergeable"] = true.into();
+                    if let Some(g) = &pv.gate {
+                        doc["gate"] = g.to_json();
+                    }
                     doc
                 }
                 Ok(MergeOutcome::Conflicts(c)) => {
@@ -667,10 +698,11 @@ impl Tools<'_> {
                 }
                 Err(e) => return Err(refused(e)),
             };
-            // the heads the merge itself must send as `expect`
+            // the heads the merge itself must send as `expect`, of the candidate the dry
+            // run judged: a head that moved since is refused with head-moved
             let fields = ds
                 .store
-                .preview_merge(&source, &target, &o)
+                .preview_merge(&source, &target, &bound)
                 .map_err(refused)?;
             out["expect"] = json!({ "source": fields.source.seq, "target": fields.target.seq });
             let mut m = crate::http::branches::merge_json(&fields, None);

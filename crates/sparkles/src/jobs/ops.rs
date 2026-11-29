@@ -395,6 +395,8 @@ fn refused(e: &Error) -> bool {
             | Error::Invalid(_)
             | Error::Rejected(_)
             | Error::GuardMissing(_)
+            | Error::GateFailed(_)
+            | Error::GateMissing(_)
             | Error::BudgetExceeded(_)
             | Error::NotFound(_)
             | Error::Unsupported(_)

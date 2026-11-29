@@ -235,6 +235,13 @@ pub struct Task {
     pub detail: Option<serde_json::Value>,
     /// set by a cancel request; the work checks it
     pub cancel: Arc<AtomicBool>,
+    /// The branches of `dataset` whose contents the task's detail can show, such as both
+    /// sides of a merge, each with the id of the incarnation the task runs on. Only
+    /// callers who may read each of them whole see the task, and once a name lists
+    /// another incarnation, only server admins do. Not serialized.
+    pub branches: Vec<(String, uuid::Uuid)>,
+    /// The id of the dataset `branches` belong to. Not serialized.
+    pub dataset_id: Option<uuid::Uuid>,
 }
 
 impl Serialize for Task {
@@ -1911,7 +1918,7 @@ impl AppState {
         cancellable: bool,
         work: impl FnOnce(&TaskHandle) -> Result<String> + Send + 'static,
     ) -> Task {
-        let mut task = Task {
+        let task = Task {
             id: id.clone(),
             kind: kind.to_string(),
             dataset: dataset.to_string(),
@@ -1924,7 +1931,56 @@ impl AppState {
             cancellable,
             detail: None,
             cancel: Arc::new(AtomicBool::new(false)),
+            branches: Vec::new(),
+            dataset_id: None,
         };
+        self.start_listed_task(task, work)
+    }
+
+    /// [`start_task_opts`](Self::start_task_opts) for a cancellable task on `dataset`,
+    /// whose id is `dataset_id`, and whose detail can show the contents of `branches`,
+    /// each named with its incarnation's id. Only callers who may read each of them
+    /// whole see it, while each name still lists that incarnation.
+    pub fn start_task_branches(
+        self: &Arc<Self>,
+        id: String,
+        kind: &str,
+        dataset: &str,
+        dataset_id: uuid::Uuid,
+        branches: Vec<(String, uuid::Uuid)>,
+        work: impl FnOnce(&TaskHandle) -> Result<String> + Send + 'static,
+    ) -> Task {
+        let task = Task {
+            id,
+            kind: kind.to_string(),
+            dataset: dataset.to_string(),
+            target: None,
+            state: task_state::RUNNING.into(),
+            started_at: now(),
+            finished_at: None,
+            message: None,
+            progress: Some(0.0),
+            cancellable: true,
+            detail: None,
+            cancel: Arc::new(AtomicBool::new(false)),
+            branches,
+            dataset_id: Some(dataset_id),
+        };
+        self.start_listed_task(task, work)
+    }
+
+    fn start_listed_task(
+        self: &Arc<Self>,
+        mut task: Task,
+        work: impl FnOnce(&TaskHandle) -> Result<String> + Send + 'static,
+    ) -> Task {
+        let (id, kind, dataset, cancellable) = (
+            task.id.clone(),
+            task.kind.clone(),
+            task.dataset.clone(),
+            task.cancellable,
+        );
+        let (kind, dataset) = (kind.as_str(), dataset.as_str());
         let cancel = task.cancel.clone();
         // backup tasks wait for their own slots (`--backup-max-tasks`)
         let counted = !kind.starts_with("backup-");

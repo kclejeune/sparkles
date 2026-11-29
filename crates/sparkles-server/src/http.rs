@@ -361,6 +361,11 @@ pub fn router(state: Arc<AppState>) -> Router {
         )
         .route("/$/branches/{ds}/{name}/relink", post(branches::relink))
         .route(
+            "/$/gate/{ds}/{name}",
+            get(branches::get_gate).put(branches::put_gate),
+        )
+        .route("/$/gate/{ds}/{name}/runs", get(branches::gate_runs))
+        .route(
             "/$/merge/{ds}",
             get(branches::preview).post(branches::merge),
         )
@@ -1002,7 +1007,8 @@ impl From<Error> for ApiError {
             Error::HistoryUnsupported(_) => StatusCode::NOT_IMPLEMENTED,
             Error::Conflict(_) | Error::Locked { .. } => StatusCode::CONFLICT,
             Error::Rejected(_) => StatusCode::UNPROCESSABLE_ENTITY,
-            Error::GuardMissing(_) => StatusCode::NOT_IMPLEMENTED,
+            Error::GuardMissing(_) | Error::GateMissing(_) => StatusCode::NOT_IMPLEMENTED,
+            Error::GateFailed(_) => StatusCode::UNPROCESSABLE_ENTITY,
             Error::PreconditionFailed(_) => StatusCode::PRECONDITION_FAILED,
             Error::Patch(p) if p.kind == sparkles::patch::PatchErrorKind::PrevMismatch => {
                 StatusCode::PRECONDITION_FAILED
@@ -1038,6 +1044,10 @@ impl From<Error> for ApiError {
             Error::PreconditionFailed(_) => json!({ "error": msg, "code": "precondition-failed" }),
             Error::Patch(p) => json!({ "error": msg, "code": p.kind.code() }),
             Error::Branch(b) => branches::error_body(&b),
+            Error::GateFailed(v) => {
+                json!({ "error": msg, "code": "gate-failed", "gate": v.to_json() })
+            }
+            Error::GateMissing(_) => json!({ "error": msg, "code": "gate-missing" }),
             Error::Managed(m) => json!({ "error": m.message, "code": m.code }),
             Error::Component(c) if c.component == "views" => {
                 json!({ "error": c.message, "code": c.code })
@@ -6105,6 +6115,25 @@ fn task_visible(st: &AppState, p: &Principal, t: &crate::state::Task) -> bool {
     }
     // a task acts on a whole dataset: hidden from callers who see only some of its graphs
     let sees = |ds: &str| p.can(ds, Level::Read) && !p.restricted(ds);
+    // A task whose detail shows branches, such as a merge's gate verdict and conflicts,
+    // is visible only to callers who may read each of those branches whole. A grant on
+    // a name follows the branch listed under it now, so once the dataset or a branch
+    // was replaced or renamed, only server admins see the task.
+    if !t.branches.is_empty() {
+        let same = st.get(&t.dataset).is_some_and(|ds| {
+            Some(ds.store.owner_dataset_id()) == t.dataset_id
+                && t.branches
+                    .iter()
+                    .all(|(b, id)| ds.store.branch_id_of(b).is_ok_and(|now| now == *id))
+        });
+        if !same {
+            return p.has(crate::auth::ServerPerm::ServerAdmin);
+        }
+        return t.branches.iter().all(|(b, _)| {
+            let q = crate::auth::on_branch(&t.dataset, b);
+            p.level(&q).is_some_and(|l| l >= Level::Read) && !p.restricted(&q)
+        });
+    }
     sees(&t.dataset) || t.target.as_deref().is_some_and(sees)
 }
 

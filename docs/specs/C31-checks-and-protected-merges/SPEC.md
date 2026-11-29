@@ -1,6 +1,6 @@
 # C31: Checks and protected merges
 
-> **Status:** in progress.
+> **Status:** in progress. Gate suites and required checks shipped.
 >
 > **Roadmap:** [item 459](../../ROADMAP.md) holds this work. Each candidate phase below gets
 > its own numbered roadmap item when it is ready to start, and the items already numbered
@@ -73,9 +73,93 @@ This design derives from Sparkles' existing specs and code. Its phases also draw
 
 ## Outcome
 
-The gate-suite and required-check phases are in progress under
-[item 1136](../../ROADMAP.md). The other checks, workflow and badge phases are not built,
-and [item 459](../../ROADMAP.md) tracks them.
+The gate-suite and required-check phases shipped under [item 1136](../../ROADMAP.md). The
+other checks, workflow and badge phases are not built, and [item 459](../../ROADMAP.md)
+tracks them.
+
+A suite is stored in the named graph whose name is its IRI, and a protected branch pins
+each suite it requires at its revision in `branches.json`. A table that requires suites is
+stamped format 4, so an older build refuses the dataset instead of merging without the
+checks. Requiring suites needs a protected branch, and a branch keeps its protection while
+it requires them. The requirement is read from the branch table by the target's id on
+every merge, so a store opened without the gate refuses with
+`gate-missing` rather than merging unchecked. `sparkles::write_guard::install`, which
+every surface calls when it opens a dataset, installs the gate.
+
+The gate reads each suite and its shapes graphs from the state the merge starts from and
+runs them on the candidate after the merge's changes are applied and before the commit,
+under the target's writer lock, so the verdict describes the commit that lands. The
+write guard's `bypass_validation` does not reach the gate. A suite that is missing,
+invalid or no longer at its pinned revision fails and cannot be overridden. An
+administrator's override is bound to both expected heads and must name every blocking
+check, and the HTTP route records the caller's authenticated name. A check that timed out
+or could not run leaves its suite unjudged, so no override covers it. Accepted overrides
+are audited as `gate_override` on the request and the task path alike, and refused ones
+as `gate_override_refused` with the refusal's code. The gate always runs with a deadline,
+since it holds the target's writer lock. A request brings its own, and a merge task gets
+the gate's default of 5 minutes, with 60 seconds for each check. The checks poll the
+task's cancel flag as their queries and validators run, so cancelling a merge task stops
+the running check. A replay into a gated
+branch is refused, since the gate judges one merge commit, and
+[item 1377](../../ROADMAP.md) covers gated replays.
+
+The requirement pins each suite's revision together with the digest of each shapes graph
+it reads, and `PUT /$/gate` computes them from the branch's head under the branch's
+writer lock. A merge reads the requirement under the same lock, so a change of the
+requirement and a merge publication never interleave, and a replay checks it again at
+each replayed commit. A merge that changes a pinned shapes graph is judged by the old
+shapes, and later merges are refused with `suite-input-changed` until an administrator
+requires the suite again, so an ordinary merge cannot change the rules that later merges
+meet. An override must name the source and target branch identities as well as their
+heads, so a branch deleted and made again under its name cannot reuse one. The gate's
+checks run under finite budgets, the server's query limits and memory pool lowered to
+the gate's own defaults, and a blocking check past a budget leaves its suite unjudged.
+An advisory check's error is reported without changing the verdict, and a check that
+proved a violation before it stopped is a judged failure. Each check's result is charged
+against the gate's 64 MiB report budget as it is retained, with at most 20 messages of
+4 KiB, and once the budget is spent the later suites are marked unjudged without being
+read. Each suite, judged or not, is also charged the whole run record it writes, as a
+page of run history charges it, so a record a gate admits is never passed over by the
+history. The gate reads stored queries from a catalog opened before the merge takes the
+writer, and a lookup behind a stored-query write stops at the check's bound. The gate
+reads a suite up to its 1 MiB limit and digests a shapes graph up to 64 MiB of N-Triples
+without holding a joined copy. The catalog is opened when the gate is installed, so the
+gate's clock covers no file read, the reading of SHACL shapes stops at a cancel as well as at the deadline, and a
+merge's wait for each branch's writer when it reads the heads stops at its cancel and
+deadline. That read waits for a pending group commit under the same controls and leaves
+the commit's own writer to write it, unless that writer failed before writing it, when
+the read writes it as the next writer would. A budget too small for the compact
+verdicts refuses the merge, a gate budget is at most 64 MiB, and a gate past its own
+deadline at its last record refuses. ShEx polls between its stages only, and [item 1455](../../ROADMAP.md) makes
+the bounds configurable. A request merge stops when its client disconnects. A merge's
+dry run, through HTTP or MCP, returns the verdict it would merge under, and its merge
+fields describe the same source head. The task of a merge is visible only to callers who may read both branches
+whole, and it is bound to the incarnations of both, so a branch listed again under a
+name neither inherits the task's visibility nor receives its queued merge. Setting the
+required suites checks that the branch table still lists the incarnation whose writer it
+holds. A page of run history is bounded in the records it selects and the bytes it
+decodes. It decodes only the properties a record uses and charges each kept term before
+it keeps it, and the staleness pass remembers at most 16 MiB of the suites it read. It still scans the subjects of the whole runs graph, and
+[item 1378](../../ROADMAP.md) covers an index. MCP callers limited to some graphs cannot
+merge into a gated branch, a refusal that core makes again under the target's writer
+([item 1457](../../ROADMAP.md)), and the UI has no gate view
+([item 1456](../../ROADMAP.md)).
+
+The record design writes each run into `urn:x-sparkles:checks:runs` in the merge commit
+itself rather than in a second write after it, so a crash cannot leave an overridden merge
+without its record. Three-way merges leave both sides' changes to the runs graph out of
+the plan, so a record never reaches another branch and a source branch cannot forge one.
+An unprotected branch still accepts ordinary writes to that graph, and
+[item 1378](../../ROADMAP.md) registers it as a managed graph. A record keeps the digest of
+each shapes graph its suite read, and a record is stale when the suite's revision or one
+of those digests differs on the branch now, or when a stored query that the suite pins no
+longer resolves to its digest. Replays leave the runs graph out as three-way merges do.
+The run history reads a page of the branch's records by their IRIs without decoding the
+rest of the graph, so it stays available past the gate's graph read cap. Reverts and cherry-picks never reach a gated branch,
+since a protected branch refuses them. A merge with `dryRun` runs the gate as the merge
+would, but the merge preview does not ([item 1375](../../ROADMAP.md)), and the CLI, MCP and bindings run the gate on their
+merges but cannot require suites or override ([item 1376](../../ROADMAP.md)). Commits of
+the embedding worker, which a protected branch accepts beside merges, are not gated.
 
 Item 1136 leaves lint out of the gate suites, since lint reads document text and not a
 dataset state, and [item 1138](../../ROADMAP.md) adds a lint check for stored queries and

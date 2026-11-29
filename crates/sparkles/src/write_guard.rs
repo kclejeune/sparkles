@@ -342,7 +342,12 @@ pub fn mode_name(m: crate::guard::GuardMode) -> &'static str {
 /// nothing is installed. An error, such as a configuration that cannot be loaded or a
 /// language this build has no feature for, leaves the store refusing writes: it fails
 /// closed.
+///
+/// It also installs the merge gate ([`crate::gate::merge::install`]) first, whatever
+/// the configuration, so that a store opened by any surface runs the gate suites its
+/// branches require on their merges.
 pub fn install(store: &Store) -> Result<Option<WriteGuard>> {
+    crate::gate::merge::install(store);
     let Some(root) = store.root() else {
         return Ok(None);
     };

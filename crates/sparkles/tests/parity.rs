@@ -389,6 +389,17 @@ fn entries() -> Vec<(&'static str, Entry)> {
         op!("getCommitGraph", "branches.commit_graph", |ds| {
             ds.commit_graph(&Default::default());
         }),
+        // ------------------------------------------------- required gate suites
+        op!("getGate", "gate.get", |ds| {
+            ds.store().required_suites("main");
+            sparkles::gate::merge::read_suite(&ds.store().snapshot(), "urn:s", None);
+        }),
+        op!("setGate", "gate.set", |ds| {
+            sparkles::gate::merge::require(ds.store(), "main", &[]);
+        }),
+        op!("listGateRuns", "gate.runs", |ds| {
+            sparkles::gate::merge::runs(&ds.store().snapshot());
+        }),
         // ----------------------------------------------------------- search indexes
         op!("getTextIndex", "indexes.text.status", |ds| {
             ds.indexes().text().status();

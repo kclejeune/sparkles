@@ -13041,6 +13041,295 @@
         ],
         "type": "object"
       },
+      "GateOverride": {
+        "additionalProperties": false,
+        "description": "An override of a failing merge gate. It needs admin on the target and `expect` with both heads and both branch ids, and it must name every blocking check. A suite that was not judged cannot be overridden: a missing, invalid or changed suite, changed shapes, a blocking check that timed out, could not run or exceeded a budget before it proved a violation, and a gate past its report budget. An advisory check's error is reported and does not change the verdict, and a blocking check that proved a violation before it stopped is a judged failure. The run record keeps the caller's name and the reason.",
+        "properties": {
+          "checks": {
+            "description": "The IRIs of the blocking checks the override accepts.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "reason": {
+            "maxLength": 4096,
+            "type": "string"
+          }
+        },
+        "required": [
+          "reason",
+          "checks"
+        ],
+        "type": "object"
+      },
+      "GateRefusal": {
+        "additionalProperties": true,
+        "description": "A merge refused by its target's gate (`gate-failed`, with the verdict) or by the write guard (`validation-failed`): the `Error` body with the gate's verdict.",
+        "properties": {
+          "at": {
+            "description": "The canonical original selector when a history-gone error cannot resolve its commit.",
+            "type": "string"
+          },
+          "code": {
+            "description": "A machine-readable reason, such as `precondition-failed`, `history-gone`, `dataset-restoring` or a backup error code.",
+            "type": "string"
+          },
+          "column": {
+            "description": "1-based column of a syntax error, in characters.",
+            "type": "integer"
+          },
+          "commit": {
+            "description": "The resolved commit for a history-gone error. Omitted when pruned time metadata leaves the sequence unknown.",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "detail": {
+            "description": "The whole message when `error` was cut.",
+            "type": "string"
+          },
+          "error": {
+            "description": "What went wrong, for people.",
+            "type": "string"
+          },
+          "gate": {
+            "$ref": "#/components/schemas/GateVerdict"
+          },
+          "line": {
+            "description": "1-based line of a syntax error.",
+            "type": "integer"
+          },
+          "requestId": {
+            "description": "The response's `X-Request-Id`.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "error"
+        ],
+        "type": "object"
+      },
+      "GateRequirement": {
+        "properties": {
+          "suites": {
+            "description": "The IRIs of the suites, each stored in the graph of that name.",
+            "items": {
+              "type": "string"
+            },
+            "maxItems": 32,
+            "type": "array"
+          }
+        },
+        "required": [
+          "suites"
+        ],
+        "type": "object"
+      },
+      "GateRuns": {
+        "properties": {
+          "branch": {
+            "type": "string"
+          },
+          "next": {
+            "description": "The `after` of the next page, when there is one.",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "runs": {
+            "items": {
+              "additionalProperties": true,
+              "properties": {
+                "created": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "inputs": {
+                  "additionalProperties": {
+                    "type": "string"
+                  },
+                  "type": "object"
+                },
+                "overridden": {
+                  "type": [
+                    "object",
+                    "null"
+                  ]
+                },
+                "passed": {
+                  "type": "boolean"
+                },
+                "report": {
+                  "type": "object"
+                },
+                "revision": {
+                  "type": "string"
+                },
+                "run": {
+                  "type": "string"
+                },
+                "source": {
+                  "type": "object"
+                },
+                "stale": {
+                  "type": "boolean"
+                },
+                "staleInputs": {
+                  "items": {
+                    "type": "string"
+                  },
+                  "type": "array"
+                },
+                "suite": {
+                  "type": "string"
+                },
+                "target": {
+                  "type": "object"
+                }
+              },
+              "required": [
+                "run",
+                "suite",
+                "revision",
+                "passed",
+                "stale"
+              ],
+              "type": "object"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "branch",
+          "runs"
+        ],
+        "type": "object"
+      },
+      "GateSuites": {
+        "properties": {
+          "branch": {
+            "type": "string"
+          },
+          "suites": {
+            "items": {
+              "properties": {
+                "currentRevision": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "inputs": {
+                  "additionalProperties": {
+                    "type": "string"
+                  },
+                  "description": "The digest of each shapes graph the suite reads, pinned with it.",
+                  "type": "object"
+                },
+                "revision": {
+                  "type": "string"
+                },
+                "state": {
+                  "enum": [
+                    "current",
+                    "changed",
+                    "missing",
+                    "invalid"
+                  ],
+                  "type": "string"
+                },
+                "suite": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "suite",
+                "revision",
+                "state"
+              ],
+              "type": "object"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "branch",
+          "suites"
+        ],
+        "type": "object"
+      },
+      "GateVerdict": {
+        "additionalProperties": true,
+        "description": "The verdict of the target's required gate suites on a merge candidate.",
+        "properties": {
+          "overridden": {
+            "description": "The override that let a failed gate merge.",
+            "type": [
+              "object",
+              "null"
+            ]
+          },
+          "passed": {
+            "type": "boolean"
+          },
+          "source": {
+            "description": "The source branch, its `branchId` and head `seq`, which an override names in `expect`.",
+            "type": [
+              "object",
+              "null"
+            ]
+          },
+          "suites": {
+            "items": {
+              "additionalProperties": true,
+              "properties": {
+                "blocked": {
+                  "items": {
+                    "type": "string"
+                  },
+                  "type": "array"
+                },
+                "error": {
+                  "description": "Why the suite was not judged, such as `suite-missing`, `suite-invalid`, `suite-revision-mismatch`, `suite-input-changed`, `check-timeout`, `budget-exceeded` or `gate-report-too-large`. No override covers it.",
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "passed": {
+                  "type": "boolean"
+                },
+                "report": {
+                  "type": "object"
+                },
+                "revision": {
+                  "type": "string"
+                },
+                "suite": {
+                  "type": "string"
+                }
+              },
+              "type": "object"
+            },
+            "type": "array"
+          },
+          "target": {
+            "description": "The target branch, its `branchId` and head `seq`, which an override names in `expect`.",
+            "type": [
+              "object",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "passed",
+          "suites"
+        ],
+        "type": "object"
+      },
       "GcRequest": {
         "description": "A garbage collection of a repository.",
         "externalDocs": {
@@ -17833,12 +18122,16 @@
             "type": "array"
           },
           "expect": {
-            "description": "The heads the caller saw: `409 head-moved` when either moved. Optional targetId pins the target branch incarnation and returns 412 when it changed. Supplied heads must be unsigned 64-bit integers. A malformed expect object, head or UUID returns 400 invalid-merge; null is invalid. Omitted fields and an empty object are allowed.",
+            "description": "The heads the caller saw: `409 head-moved` when either moved. Optional sourceId and targetId pin the branch incarnations and return 412 when one changed, and a gate override needs all four fields. Supplied heads must be unsigned 64-bit integers. A malformed expect object, head or UUID returns 400 invalid-merge; null is invalid. Omitted fields and an empty object are allowed.",
             "properties": {
               "source": {
                 "maximum": 18446744073709551615,
                 "minimum": 0,
                 "type": "integer"
+              },
+              "sourceId": {
+                "format": "uuid",
+                "type": "string"
               },
               "target": {
                 "maximum": 18446744073709551615,
@@ -17859,6 +18152,9 @@
               "replay"
             ],
             "type": "string"
+          },
+          "gateOverride": {
+            "$ref": "#/components/schemas/GateOverride"
           },
           "geoDefaultGeometry": {
             "type": "boolean"
@@ -18031,6 +18327,11 @@
           },
           "fastForward": {
             "type": "boolean"
+          },
+          "gate": {
+            "additionalProperties": true,
+            "description": "The verdict of the target's required gate suites: `passed`, `overridden` and each suite's report.",
+            "type": "object"
           },
           "inferences": {
             "type": [
@@ -22426,7 +22727,7 @@
             "type": "array"
           },
           "expect": {
-            "description": "The head of the branch written to that the caller saw: `409 head-moved` when it moved. Optional targetId pins the target branch incarnation and returns 412 when it changed. Supplied heads must be unsigned 64-bit integers. A malformed expect object, head or UUID returns 400 invalid-merge; null is invalid. Omitted fields and an empty object are allowed.",
+            "description": "The head of the branch written to that the caller saw: `409 head-moved` when it moved. Optional targetId pins the target branch incarnation and returns 412 when it changed. Supplied heads must be unsigned 64-bit integers. A malformed expect object, head or UUID returns 400 invalid-merge; null is invalid, and source and sourceId return 400 invalid-merge, since the query names the commit. Omitted fields and an empty object are allowed.",
             "properties": {
               "target": {
                 "maximum": 18446744073709551615,
@@ -39806,6 +40107,197 @@
         "x-sparkles-permission": "read"
       }
     },
+    "/$/gate/{ds}/{name}": {
+      "get": {
+        "description": "The gate suites that merges into the branch must pass, each with the revision the branch pins and its `state` on the branch now: `current`, `changed` when the suite graph holds another revision or a pinned shapes graph another digest, `missing` or `invalid`. Needs read on the branch and grants without graph restrictions.",
+        "externalDocs": {
+          "url": "https://github.com/kclejeune/sparkles/blob/main/docs/API.md#merges"
+        },
+        "operationId": "getGate",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/ds"
+          },
+          {
+            "$ref": "#/components/parameters/name"
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/GateSuites"
+                }
+              }
+            },
+            "description": "The required suites."
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Get a branch's required gate suites",
+        "tags": [
+          "Branches"
+        ],
+        "x-sparkles-permission": "read"
+      },
+      "put": {
+        "description": "Requires the listed gate suites on every merge into the branch, each pinned at the revision of the suite graph the branch holds now and at the digest of each shapes graph it reads. The suites are read under the branch's writer lock, so a merge in progress publishes under the old requirement first. Each suite is the graph named by its IRI. An empty list removes the requirement. The branch must be protected (`409 branch-not-protected`), so reverts and cherry-picks onto it are refused, and while it requires suites its protection cannot be removed (`409 gate-suites-required`). A suite that is missing or invalid answers `400`. Needs admin on the branch and grants without graph restrictions.",
+        "externalDocs": {
+          "url": "https://github.com/kclejeune/sparkles/blob/main/docs/API.md#merges"
+        },
+        "operationId": "setGate",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/ds"
+          },
+          {
+            "$ref": "#/components/parameters/name"
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/GateRequirement"
+              }
+            }
+          },
+          "description": "",
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/GateSuites"
+                }
+              }
+            },
+            "description": "The required suites."
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "security": [
+          {
+            "basicAuth": []
+          },
+          {
+            "apiToken": []
+          },
+          {
+            "oidcAccessToken": []
+          },
+          {
+            "csrfToken": [],
+            "sessionCookie": []
+          },
+          {
+            "cloudflareAccess": []
+          }
+        ],
+        "summary": "Require gate suites on a branch",
+        "tags": [
+          "Branches"
+        ],
+        "x-sparkles-permission": "read"
+      }
+    },
+    "/$/gate/{ds}/{name}/runs": {
+      "get": {
+        "description": "A page of the run records of the gated merges into the branch, oldest first, one per suite of each merge, which the merge commit wrote to the graph `urn:x-sparkles:checks:runs`. A page holds whole merges, at least `limit` records when that many remain, and `next` is the `after` of the next page. A record is `stale` when an input it read, the suite, a shapes graph or a pinned stored query, is different on the branch now, and `staleInputs` names those inputs, a stored query by its check's IRI. Needs read on the branch and grants without graph restrictions.",
+        "externalDocs": {
+          "url": "https://github.com/kclejeune/sparkles/blob/main/docs/API.md#merges"
+        },
+        "operationId": "listGateRuns",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/ds"
+          },
+          {
+            "$ref": "#/components/parameters/name"
+          },
+          {
+            "description": "The fewest records of the page when that many remain.",
+            "in": "query",
+            "name": "limit",
+            "schema": {
+              "default": 100,
+              "maximum": 1000,
+              "minimum": 1,
+              "type": "integer"
+            }
+          },
+          {
+            "description": "The `next` of the previous page: the parent commit of its last merge.",
+            "in": "query",
+            "name": "after",
+            "schema": {
+              "minimum": 0,
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/GateRuns"
+                }
+              }
+            },
+            "description": "The run records."
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "List a branch's gate run records",
+        "tags": [
+          "Branches"
+        ],
+        "x-sparkles-permission": "read"
+      }
+    },
     "/$/geo/convert": {
       "post": {
         "description": "Converts WKT and GeoJSON literals for the UI's maps. Reads no dataset.",
@@ -46704,7 +47196,7 @@
         "x-sparkles-permission": "read"
       },
       "post": {
-        "description": "Merges `source` into `target` as one commit of kind `merge`: a fast-forward when the target has not moved since the merge base, a three-way merge of quad sets otherwise. With `ff: \"replay\"` and a target that holds the merge base's state, each commit of the source after the base is replayed as its own commit on the target with its kind, message and author, and records the commit it replays. With `squash: true` the changes are one commit of kind `merge` that records no second parent, so the target does not descend from the source, and a squash that changes nothing makes no commit. Conflicts that resolutions and `onConflict` leave answer `409` with the conflict report, and nothing is written. `dryRun: true` answers the write preview of the merge commit with the merge fields under `merge`.",
+        "description": "A target that requires gate suites runs them on the merge candidate under the writer lock. A failing suite answers `422 gate-failed` with the verdict under `gate`, which names both branches with their ids and heads, and nothing is written, unless `gateOverride` names every blocking check, `expect` names both heads and both branch ids and the caller has admin on the target. A target without an installed gate answers `501 gate-missing`, and a replay into such a target answers `409 cannot-replay`. `dryRun: true` runs the gate as the merge would and returns its verdict under `merge.gate`, and `GET /$/merge/{ds}` does not run it. Merges `source` into `target` as one commit of kind `merge`: a fast-forward when the target has not moved since the merge base, a three-way merge of quad sets otherwise. With `ff: \"replay\"` and a target that holds the merge base's state, each commit of the source after the base is replayed as its own commit on the target with its kind, message and author, and records the commit it replays. With `squash: true` the changes are one commit of kind `merge` that records no second parent, so the target does not descend from the source, and a squash that changes nothing makes no commit. Conflicts that resolutions and `onConflict` leave answer `409` with the conflict report, and nothing is written. `dryRun: true` answers the write preview of the merge commit with the merge fields under `merge`.",
         "externalDocs": {
           "url": "https://github.com/kclejeune/sparkles/blob/main/docs/API.md#merges"
         },
@@ -46783,7 +47275,17 @@
             "$ref": "#/components/responses/PreconditionFailed"
           },
           "422": {
-            "$ref": "#/components/responses/Unprocessable"
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/GateRefusal"
+                }
+              }
+            },
+            "description": "A required gate suite failed and no override covers it (`gate-failed`, with the verdict under `gate`), or the write guard rejected the merge commit (`validation-failed`)."
+          },
+          "501": {
+            "$ref": "#/components/responses/NotImplemented"
           },
           "507": {
             "$ref": "#/components/responses/InsufficientStorage"

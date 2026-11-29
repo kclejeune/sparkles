@@ -1226,6 +1226,50 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/$/gate/{ds}/{name}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get a branch's required gate suites
+         * @description The gate suites that merges into the branch must pass, each with the revision the branch pins and its `state` on the branch now: `current`, `changed` when the suite graph holds another revision or a pinned shapes graph another digest, `missing` or `invalid`. Needs read on the branch and grants without graph restrictions.
+         */
+        get: operations["getGate"];
+        /**
+         * Require gate suites on a branch
+         * @description Requires the listed gate suites on every merge into the branch, each pinned at the revision of the suite graph the branch holds now and at the digest of each shapes graph it reads. The suites are read under the branch's writer lock, so a merge in progress publishes under the old requirement first. Each suite is the graph named by its IRI. An empty list removes the requirement. The branch must be protected (`409 branch-not-protected`), so reverts and cherry-picks onto it are refused, and while it requires suites its protection cannot be removed (`409 gate-suites-required`). A suite that is missing or invalid answers `400`. Needs admin on the branch and grants without graph restrictions.
+         */
+        put: operations["setGate"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/$/gate/{ds}/{name}/runs": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * List a branch's gate run records
+         * @description A page of the run records of the gated merges into the branch, oldest first, one per suite of each merge, which the merge commit wrote to the graph `urn:x-sparkles:checks:runs`. A page holds whole merges, at least `limit` records when that many remain, and `next` is the `after` of the next page. A record is `stale` when an input it read, the suite, a shapes graph or a pinned stored query, is different on the branch now, and `staleInputs` names those inputs, a stored query by its check's IRI. Needs read on the branch and grants without graph restrictions.
+         */
+        get: operations["listGateRuns"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/$/geo/convert": {
         parameters: {
             query?: never;
@@ -2468,7 +2512,7 @@ export interface paths {
         put?: never;
         /**
          * Merge a branch
-         * @description Merges `source` into `target` as one commit of kind `merge`: a fast-forward when the target has not moved since the merge base, a three-way merge of quad sets otherwise. With `ff: "replay"` and a target that holds the merge base's state, each commit of the source after the base is replayed as its own commit on the target with its kind, message and author, and records the commit it replays. With `squash: true` the changes are one commit of kind `merge` that records no second parent, so the target does not descend from the source, and a squash that changes nothing makes no commit. Conflicts that resolutions and `onConflict` leave answer `409` with the conflict report, and nothing is written. `dryRun: true` answers the write preview of the merge commit with the merge fields under `merge`.
+         * @description A target that requires gate suites runs them on the merge candidate under the writer lock. A failing suite answers `422 gate-failed` with the verdict under `gate`, which names both branches with their ids and heads, and nothing is written, unless `gateOverride` names every blocking check, `expect` names both heads and both branch ids and the caller has admin on the target. A target without an installed gate answers `501 gate-missing`, and a replay into such a target answers `409 cannot-replay`. `dryRun: true` runs the gate as the merge would and returns its verdict under `merge.gate`, and `GET /$/merge/{ds}` does not run it. Merges `source` into `target` as one commit of kind `merge`: a fast-forward when the target has not moved since the merge base, a three-way merge of quad sets otherwise. With `ff: "replay"` and a target that holds the merge base's state, each commit of the source after the base is replayed as its own commit on the target with its kind, message and author, and records the commit it replays. With `squash: true` the changes are one commit of kind `merge` that records no second parent, so the target does not descend from the source, and a squash that changes nothing makes no commit. Conflicts that resolutions and `onConflict` leave answer `409` with the conflict report, and nothing is written. `dryRun: true` answers the write preview of the merge commit with the merge fields under `merge`.
          */
         post: operations["merge"];
         delete?: never;
@@ -9483,6 +9527,98 @@ export interface components {
             };
             derivedTableCache?: components["schemas"]["DerivedTableCache"];
         };
+        /** @description An override of a failing merge gate. It needs admin on the target and `expect` with both heads and both branch ids, and it must name every blocking check. A suite that was not judged cannot be overridden: a missing, invalid or changed suite, changed shapes, a blocking check that timed out, could not run or exceeded a budget before it proved a violation, and a gate past its report budget. An advisory check's error is reported and does not change the verdict, and a blocking check that proved a violation before it stopped is a judged failure. The run record keeps the caller's name and the reason. */
+        GateOverride: {
+            /** @description The IRIs of the blocking checks the override accepts. */
+            checks: string[];
+            reason: string;
+        };
+        /** @description A merge refused by its target's gate (`gate-failed`, with the verdict) or by the write guard (`validation-failed`): the `Error` body with the gate's verdict. */
+        GateRefusal: {
+            /** @description The canonical original selector when a history-gone error cannot resolve its commit. */
+            at?: string;
+            /** @description A machine-readable reason, such as `precondition-failed`, `history-gone`, `dataset-restoring` or a backup error code. */
+            code?: string;
+            /** @description 1-based column of a syntax error, in characters. */
+            column?: number;
+            /** @description The resolved commit for a history-gone error. Omitted when pruned time metadata leaves the sequence unknown. */
+            commit?: number;
+            /** @description The whole message when `error` was cut. */
+            detail?: string;
+            /** @description What went wrong, for people. */
+            error: string;
+            gate?: components["schemas"]["GateVerdict"];
+            /** @description 1-based line of a syntax error. */
+            line?: number;
+            /** @description The response's `X-Request-Id`. */
+            requestId?: string;
+        } & {
+            [key: string]: unknown;
+        };
+        GateRequirement: {
+            /** @description The IRIs of the suites, each stored in the graph of that name. */
+            suites: string[];
+        };
+        GateRuns: {
+            branch: string;
+            /** @description The `after` of the next page, when there is one. */
+            next?: number | null;
+            runs: ({
+                created?: string | null;
+                inputs?: {
+                    [key: string]: string;
+                };
+                overridden?: Record<string, never> | null;
+                passed: boolean;
+                report?: Record<string, never>;
+                revision: string;
+                run: string;
+                source?: Record<string, never>;
+                stale: boolean;
+                staleInputs?: string[];
+                suite: string;
+                target?: Record<string, never>;
+            } & {
+                [key: string]: unknown;
+            })[];
+        };
+        GateSuites: {
+            branch: string;
+            suites: {
+                currentRevision?: string | null;
+                /** @description The digest of each shapes graph the suite reads, pinned with it. */
+                inputs?: {
+                    [key: string]: string;
+                };
+                revision: string;
+                /** @enum {string} */
+                state: "current" | "changed" | "missing" | "invalid";
+                suite: string;
+            }[];
+        };
+        /** @description The verdict of the target's required gate suites on a merge candidate. */
+        GateVerdict: {
+            /** @description The override that let a failed gate merge. */
+            overridden?: Record<string, never> | null;
+            passed: boolean;
+            /** @description The source branch, its `branchId` and head `seq`, which an override names in `expect`. */
+            source?: Record<string, never> | null;
+            suites: ({
+                blocked?: string[];
+                /** @description Why the suite was not judged, such as `suite-missing`, `suite-invalid`, `suite-revision-mismatch`, `suite-input-changed`, `check-timeout`, `budget-exceeded` or `gate-report-too-large`. No override covers it. */
+                error?: string | null;
+                passed?: boolean;
+                report?: Record<string, never>;
+                revision?: string;
+                suite?: string;
+            } & {
+                [key: string]: unknown;
+            })[];
+            /** @description The target branch, its `branchId` and head `seq`, which an override names in `expect`. */
+            target?: Record<string, never> | null;
+        } & {
+            [key: string]: unknown;
+        };
         /** @description A garbage collection of a repository. */
         GcRequest: {
             /** @default false */
@@ -10902,15 +11038,18 @@ export interface components {
             entailments?: boolean;
             /** @description Predicate IRIs whose cells never conflict in this merge, besides the dataset's. */
             exempt?: string[];
-            /** @description The heads the caller saw: `409 head-moved` when either moved. Optional targetId pins the target branch incarnation and returns 412 when it changed. Supplied heads must be unsigned 64-bit integers. A malformed expect object, head or UUID returns 400 invalid-merge; null is invalid. Omitted fields and an empty object are allowed. */
+            /** @description The heads the caller saw: `409 head-moved` when either moved. Optional sourceId and targetId pin the branch incarnations and return 412 when one changed, and a gate override needs all four fields. Supplied heads must be unsigned 64-bit integers. A malformed expect object, head or UUID returns 400 invalid-merge; null is invalid. Omitted fields and an empty object are allowed. */
             expect?: {
                 source?: number;
+                /** Format: uuid */
+                sourceId?: string;
                 target?: number;
                 /** Format: uuid */
                 targetId?: string;
             };
             /** @enum {string} */
             ff?: "auto" | "only" | "replay";
+            gateOverride?: components["schemas"]["GateOverride"];
             geoDefaultGeometry?: boolean;
             /** @enum {string} */
             inferences?: "exclude" | "include";
@@ -10958,6 +11097,10 @@ export interface components {
             entailments?: components["schemas"]["EntailmentDiff"] | null;
             entailmentsUnavailable?: string;
             fastForward: boolean;
+            /** @description The verdict of the target's required gate suites: `passed`, `overridden` and each suite's report. */
+            gate?: {
+                [key: string]: unknown;
+            };
             inferences?: Record<string, never> | null;
             merged: boolean;
             previewOutcome?: string;
@@ -12457,7 +12600,7 @@ export interface components {
             /** @description Include complete candidate entailment changes. Requires dryRun=true. */
             entailments?: boolean;
             exempt?: string[];
-            /** @description The head of the branch written to that the caller saw: `409 head-moved` when it moved. Optional targetId pins the target branch incarnation and returns 412 when it changed. Supplied heads must be unsigned 64-bit integers. A malformed expect object, head or UUID returns 400 invalid-merge; null is invalid. Omitted fields and an empty object are allowed. */
+            /** @description The head of the branch written to that the caller saw: `409 head-moved` when it moved. Optional targetId pins the target branch incarnation and returns 412 when it changed. Supplied heads must be unsigned 64-bit integers. A malformed expect object, head or UUID returns 400 invalid-merge; null is invalid, and source and sourceId return 400 invalid-merge, since the query names the commit. Omitted fields and an empty object are allowed. */
             expect?: {
                 target?: number;
                 /** Format: uuid */
@@ -18987,6 +19130,104 @@ export interface operations {
             default: components["responses"]["Error"];
         };
     };
+    getGate: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description The dataset name. */
+                ds: components["parameters"]["ds"];
+                /** @description The name of the stored query, snapshot, vector index, branch, ingest profile or model secret. */
+                name: components["parameters"]["name"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The required suites. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["GateSuites"];
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            default: components["responses"]["Error"];
+        };
+    };
+    setGate: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description The dataset name. */
+                ds: components["parameters"]["ds"];
+                /** @description The name of the stored query, snapshot, vector index, branch, ingest profile or model secret. */
+                name: components["parameters"]["name"];
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["GateRequirement"];
+            };
+        };
+        responses: {
+            /** @description The required suites. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["GateSuites"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            409: components["responses"]["Conflict"];
+            default: components["responses"]["Error"];
+        };
+    };
+    listGateRuns: {
+        parameters: {
+            query?: {
+                /** @description The fewest records of the page when that many remain. */
+                limit?: number;
+                /** @description The `next` of the previous page: the parent commit of its last merge. */
+                after?: number;
+            };
+            header?: never;
+            path: {
+                /** @description The dataset name. */
+                ds: components["parameters"]["ds"];
+                /** @description The name of the stored query, snapshot, vector index, branch, ingest profile or model secret. */
+                name: components["parameters"]["name"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The run records. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["GateRuns"];
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            default: components["responses"]["Error"];
+        };
+    };
     convertGeometries: {
         parameters: {
             query?: never;
@@ -22084,7 +22325,16 @@ export interface operations {
             };
             410: components["responses"]["Gone"];
             412: components["responses"]["PreconditionFailed"];
-            422: components["responses"]["Unprocessable"];
+            /** @description A required gate suite failed and no override covers it (`gate-failed`, with the verdict under `gate`), or the write guard rejected the merge commit (`validation-failed`). */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["GateRefusal"];
+                };
+            };
+            501: components["responses"]["NotImplemented"];
             507: components["responses"]["InsufficientStorage"];
             default: components["responses"]["Error"];
         };

@@ -1154,6 +1154,37 @@ impl Catalog {
         self.get_visible(name, version, Viewer::TRUSTED)
     }
 
+    /// [`get`](Self::get), the dataset-visible lookup, that waits for a catalog write, which holds the catalog while
+    /// it saves the file, only while `check` answers `Ok`, and answers its error
+    /// otherwise. A merge gate looks stored queries up this way under a branch writer.
+    pub fn get_until(
+        &self,
+        name: &str,
+        version: Option<u64>,
+        check: &mut dyn FnMut() -> Result<()>,
+    ) -> Result<Option<Stored>> {
+        let doc = loop {
+            check()?;
+            if let Some(doc) = self.doc.try_read_for(std::time::Duration::from_millis(20)) {
+                break doc;
+            }
+        };
+        let Some(e) = doc.queries.get(name) else {
+            return Ok(None);
+        };
+        Ok(match version {
+            None => e.versions.last().cloned(),
+            Some(v) => e.versions.iter().find(|s| s.version.version == v).cloned(),
+        })
+    }
+
+    /// Hold the catalog as a write does while it saves, until the guard is dropped. Tests
+    /// of lookups behind a write use it.
+    #[cfg(any(test, feature = "failpoints"))]
+    pub fn hold_writes(&self) -> impl Sized + '_ {
+        self.doc.write()
+    }
+
     /// The kept versions of the dataset-visible query `name`, newest first.
     pub fn versions(&self, name: &str) -> Option<Vec<Version>> {
         self.versions_visible(name, Viewer::TRUSTED)

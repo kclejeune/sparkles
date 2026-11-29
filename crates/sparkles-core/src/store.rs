@@ -19,6 +19,8 @@ mod branch_tests;
 mod branching;
 pub mod caches;
 mod changelog;
+#[cfg(test)]
+mod gate_tests;
 #[doc(hidden)]
 pub mod source_manifests;
 pub(crate) use changelog::HistoryPages;
@@ -133,7 +135,7 @@ pub(crate) use branching::BRANCH_FILE as BRANCH_FILE_NAME;
 pub(crate) use branching::write_initial_table;
 pub use branching::{
     BRANCHES_DIR, BRANCHES_FILE, BranchCommit, BranchSet, BranchStore, ListedBranches,
-    read_branch_table,
+    MAX_REQUIRED_SUITES, RequiredSuite, read_branch_table,
 };
 pub use changelog::{
     CHANGE_LOG_FILE, CHANGES_DIR, ChangeCommit, ChangeLog, ChangeLogSettings, ChangeLogStatus,
@@ -2737,6 +2739,8 @@ pub struct Store {
     guard_required: AtomicBool,
     /// why the required guard is not installed, for the error of a refused commit
     guard_missing_reason: parking_lot::RwLock<Option<String>>,
+    /// merge gate checked on merge candidates of branches with required suites (C31)
+    merge_gate: parking_lot::RwLock<Option<Arc<dyn crate::guard::MergeGate>>>,
     /// write transactions waiting for the writer lock
     writers_waiting: AtomicUsize,
     /// the newest published commit, for waiters on new commits (change feeds)
@@ -3164,6 +3168,7 @@ impl Store {
             guard_observer: parking_lot::RwLock::new(None),
             guard_required: AtomicBool::new(false),
             guard_missing_reason: parking_lot::RwLock::new(None),
+            merge_gate: parking_lot::RwLock::new(None),
             writers_waiting: Default::default(),
             wal_end: AtomicU64::new(0),
             commits: tokio::sync::watch::Sender::new(root.seq),
@@ -3822,6 +3827,7 @@ impl Store {
             guard_observer: parking_lot::RwLock::new(None),
             guard_required: AtomicBool::new(guard_required_by(root)),
             guard_missing_reason: parking_lot::RwLock::new(None),
+            merge_gate: parking_lot::RwLock::new(None),
             writers_waiting: Default::default(),
             wal_end: AtomicU64::new(wal_len),
             commits: tokio::sync::watch::Sender::new(head.seq),
@@ -5401,6 +5407,33 @@ impl Store {
         self.guarded_writer().head
     }
 
+    /// [`head_commit`](Self::head_commit), waiting for the writer lock only until `o`
+    /// is cancelled or past its deadline (see
+    /// [`WriteOptions::check`](crate::guard::WriteOptions::check)).
+    pub(crate) fn head_commit_until(&self, o: &crate::guard::WriteOptions) -> Result<CommitInfo> {
+        if o.cancel.is_none() && o.cancellation.is_none() && o.deadline.is_none() {
+            return Ok(self.head_commit());
+        }
+        crate::sparql::extensions::assert_family(self.owner_dataset_id());
+        let mut w = loop {
+            o.check()?;
+            if let Some(w) = self
+                .writer
+                .try_lock_for(std::time::Duration::from_millis(20))
+            {
+                break w;
+            }
+        };
+        // A pending group commit is waited for under the same controls, and a head the
+        // wait was stopped before is not answered. The read leads no fence of a live
+        // committer, which would write and synchronize past those controls. It leads
+        // only a queue whose committers have all unwound (see `await_led`).
+        if self.settle_group(&mut w, o).is_err() {
+            o.check()?;
+        }
+        Ok(w.head)
+    }
+
     /// A receiver that sees each newly published commit's number (the newest only, as
     /// a watch channel does). Change feeds wait on it for new commits.
     pub fn subscribe_commits(&self) -> tokio::sync::watch::Receiver<u64> {
@@ -6766,8 +6799,23 @@ impl Store {
         w: &mut WriterState,
         o: Option<&crate::guard::WriteOptions>,
     ) -> Result<()> {
+        self.finish_group(w, |group| group.drain(self, o))
+    }
+
+    /// [`drain_group`](Self::drain_group) that waits for the committers to lead their
+    /// fences ([`group::Coordinator::await_led`]) instead of leading one, unless every
+    /// committer of the queue has unwound.
+    fn settle_group(&self, w: &mut WriterState, o: &crate::guard::WriteOptions) -> Result<()> {
+        self.finish_group(w, |group| group.await_led(self, o))
+    }
+
+    fn finish_group(
+        &self,
+        w: &mut WriterState,
+        wait: impl FnOnce(&group::Coordinator) -> Result<()>,
+    ) -> Result<()> {
         if let Some(group) = &self.group {
-            if let Err(e) = group.drain(self, o) {
+            if let Err(e) = wait(group) {
                 if group.failed() {
                     w.poisoned = true;
                     let durable = self.current.load().commit;
@@ -7093,6 +7141,20 @@ impl Store {
     pub fn set_guard_required(&self, required: bool) {
         crate::sparql::extensions::assert_family(self.owner_dataset_id());
         self.guard_required.store(required, Ordering::Relaxed);
+    }
+
+    /// Install (or remove) the merge gate checked on merge candidates of branches with
+    /// required gate suites (spec C31, roadmap item 1136). A merge looks for the gate on
+    /// the dataset's own store and then on the target branch's store, and refuses with
+    /// `gate-missing` when a required suite finds neither. The write guard's
+    /// `bypass_validation` does not reach this gate.
+    pub fn set_merge_gate(&self, g: Option<Arc<dyn crate::guard::MergeGate>>) {
+        *self.merge_gate.write() = g;
+    }
+
+    /// The installed merge gate, if any.
+    pub fn merge_gate(&self) -> Option<Arc<dyn crate::guard::MergeGate>> {
+        self.merge_gate.read().clone()
     }
 
     /// Run the write guard on a candidate commit (writer lock held): `Ok(None)` when no

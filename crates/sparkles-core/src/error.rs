@@ -87,6 +87,13 @@ pub enum Error {
     /// its code and status); nothing was written.
     #[error("{0}")]
     Branch(Box<crate::branch::BranchError>),
+    /// A merge gate refused the merge: a required gate suite did not pass and no
+    /// authorized override was recorded. Nothing was written.
+    #[error("merge gate failed: {0}")]
+    GateFailed(Box<crate::guard::GateVerdict>),
+    /// The branch requires gate suites but no merge gate is installed in this process.
+    #[error("gate suites required but not installed: {0}")]
+    GateMissing(String),
     /// A write refused by the managed-graph boundary (see [`crate::managed`]): it would
     /// change a graph a profile manages, or the registry cannot be enforced. Its code is
     /// `profile-managed-graph`, `managed-unavailable` or `unsupported-profile`; nothing
@@ -343,6 +350,8 @@ impl Error {
             Error::Component(c) => &c.code,
             Error::Branch(b) => b.code,
             Error::Managed(m) => m.code,
+            Error::GateFailed(_) => "gate-failed",
+            Error::GateMissing(_) => "gate-missing",
         }
     }
 

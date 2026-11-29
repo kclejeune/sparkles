@@ -122,6 +122,8 @@ impl From<sparkles::Error> for FfiError {
             E::Conflict(_) => ErrorKind::Conflict,
             E::Rejected(_) => ErrorKind::Rejected,
             E::GuardMissing(_) => ErrorKind::GuardMissing,
+            E::GateFailed(_) => ErrorKind::Rejected,
+            E::GateMissing(_) => ErrorKind::GuardMissing,
             E::NotPermitted(_) => ErrorKind::NotPermitted,
             E::StorageFull(_) => ErrorKind::StorageFull,
             E::PreconditionFailed(_) => ErrorKind::PreconditionFailed,
