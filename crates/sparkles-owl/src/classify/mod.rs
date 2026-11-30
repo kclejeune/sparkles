@@ -5303,6 +5303,83 @@ enum DataMode {
     Off,
 }
 
+/// The checker cannot interpret a string pattern. Omit only this whole positive
+/// axiom from the original data attempt, before normalization can intern its scope
+/// or any atom. A pattern in another position still follows the normal decline path.
+fn isolated_string_pattern(axiom: &AxiomKind) -> bool {
+    use crate::vocab;
+    use ClassExpression::{Class, DataSomeValuesFrom};
+    use DataRange::DatatypeRestriction;
+
+    let AxiomKind::SubClassOf(Class(class), DataSomeValuesFrom(properties, range)) = axiom else {
+        return false;
+    };
+    let ([property], DatatypeRestriction(datatype, facets)) = (properties.as_slice(), range) else {
+        return false;
+    };
+    !matches!(class.as_str(), vocab::OWL_THING | vocab::OWL_NOTHING)
+        && !matches!(
+            property.as_str(),
+            vocab::OWL_TOP_DATA_PROPERTY | vocab::OWL_BOTTOM_DATA_PROPERTY
+        )
+        && datatype.as_str() == vocab::XSD_STRING
+        && facets.len() == 1
+        && facets.first().is_some_and(|f| {
+            f.facet.as_str() == "http://www.w3.org/2001/XMLSchema#pattern"
+                && f.value.datatype() == vocab::XSD_STRING
+                && f.value.language().is_none()
+        })
+}
+
+const DATA_CANDIDATE_POLL_STEP: usize = 1024;
+
+fn count_data_candidates(candidates: &[&AxiomKind], limits: &Limits) -> Result<usize, Error> {
+    let mut retained = 0;
+    for (i, &key) in candidates.iter().enumerate() {
+        if i.is_multiple_of(DATA_CANDIDATE_POLL_STEP) {
+            #[cfg(test)]
+            admission_test::hit(admission_test::Point::DataSelectionCount(i));
+            poll(limits)?;
+        }
+        retained += usize::from(!isolated_string_pattern(key));
+    }
+    poll(limits)?;
+    Ok(retained)
+}
+
+/// Admits the accepted-key table and the box for the returned rules before allocation.
+fn reserve_accepted_data_keys(
+    budget: &std::sync::Arc<numeric::Budget>,
+    taken: &mut FxHashSet<&AxiomKind>,
+    count: usize,
+) -> Result<usize, Error> {
+    debug_assert_eq!(taken.capacity(), 0);
+    let overflow = || Error::Memory {
+        limit: budget.memory_limit(),
+        used: usize::MAX,
+    };
+    let slot = std::mem::size_of::<&AxiomKind>();
+    let box_bytes = std::mem::size_of::<dl_norm::DlAx>();
+    let publication = |cap| dl_clause::checked_hash_table_bytes(cap, slot)?.checked_add(box_bytes);
+    let bytes = publication(count).ok_or_else(overflow)?;
+    #[cfg(test)]
+    {
+        let (base, scratch) = budget.retained_storage();
+        admission_test::hit(admission_test::Point::DataSelectionPublish {
+            base,
+            scratch,
+            ledger: budget.ledger().as_ref().map_or(0, |l| l.bytes()),
+            peak: budget.peak(),
+            bytes,
+        });
+    }
+    let storage = budget.reserve(bytes)?;
+    taken.try_reserve(count).map_err(|_| overflow())?;
+    let actual = publication(taken.capacity());
+    storage.retain(actual)?;
+    actual.ok_or_else(overflow)
+}
+
 /// What a data attempt declined for (roadmap item 1387).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum DeclineCause {
@@ -10508,23 +10585,39 @@ impl Saturation {
                     .budget
                     .clone()
                     .expect("build installs a numeric budget");
-                let (mut comps, dt_defs, guard) = dt_comps(axioms, axioms, &budget, limits)?;
+                let mut view = dt_comps(axioms, axioms, &budget, limits)?;
                 if data_attempt {
-                    comps.set_all_checker();
+                    view.comps.set_all_checker();
                 }
-                if comps.any() {
-                    let retained = comps.bytes().saturating_add(dt_defs.bytes());
+                if view.comps.any() {
+                    let mut tick = dt_probe_tick(limits);
+                    let retained = view
+                        .comps
+                        .bytes_poll(&mut tick)?
+                        .saturating_add(view.defs.map_bytes_poll(&mut tick)?)
+                        .saturating_add(view.defs.memo_bytes());
+                    let extra = retained.saturating_sub(view.guard.bytes());
+                    grow_dt_scratch(&mut view.guard, extra, limits)?;
+                    let DtComponents { comps, defs, guard } = view;
+                    guard.commit_retained(retained)?;
+                    #[cfg(test)]
+                    {
+                        let (base, scratch) = budget.retained_storage();
+                        admission_test::hit(admission_test::Point::DatatypeComponentsRetained {
+                            base,
+                            scratch,
+                        });
+                    }
                     self.interner.dt_run = Some(Box::new(dtcheck::atoms::DtRun {
                         comps,
-                        defs: dt_defs,
+                        defs,
                         stop: dtcheck::atoms::Stop {
                             deadline: limits.deadline,
                             cancelled: limits.cancelled.clone(),
                         },
-                        budget: Some(budget.clone()),
+                        budget: Some(budget),
                         stopped: None,
                     }));
-                    guard.commit_retained(retained)?;
                 }
             }
         }
@@ -10898,6 +10991,7 @@ impl Saturation {
         let mark = TierMark::of(&self.interner);
         // The Horn rules take what they can of these (items 603 and 692).
         let mut taken: FxHashSet<&AxiomKind> = FxHashSet::default();
+        let mut projected_profile_bytes = 0;
         let stop = || poll(limits).is_err();
         let halt = |h: index::Halt| match h {
             index::Halt::Memory(used) => Error::Memory {
@@ -10932,94 +11026,89 @@ impl Saturation {
             && !limits.el_only
             && !self.skip_dl;
         // Whether a data attempt from this pass would be rooted, given that the pass has
-        // data. Roadmap item 1388's disjointness of data properties and datatype
-        // definitions count only for an unrooted attempt.
+        // data. Disjointness of data properties counts only for an unrooted attempt.
         let rooted_capable = allow_rooted
             && (data_attempt || probe_data)
             && ax.keys.is_empty()
             && horn_share::has_individual(&candidates, &self.interner, &stop).map_err(halt)?;
-        // A property disjointness or a datatype definition outside OWL 2 EL counts when an
-        // unrooted attempt can take it: the disjointness when it names neither the top nor
-        // the bottom data property, since the attempt puts every other data property on the
-        // checker, and the definition when the attempt's components, which it finds from
-        // every axiom and puts on the checker, are not empty and read that definition
-        // (roadmap item 1388). A probe without a checker component of its own builds them
-        // as the attempt would, only when a definition asks and the probe can ask for an
-        // attempt, and keeps only whether a definition matches, so the components and their
-        // copies of the definitions are gone before their charge is released and nothing
-        // that follows the number of definitions outlives it.
-        let attempt_takes = if probe_data
-            && !rooted_capable
-            && self.interner.dt_run.is_none()
-            && candidates.iter().any(|k| {
-                matches!(k, AxiomKind::DatatypeDefinition(d, _)
-                    if !crate::vocab::is_reserved(d.as_str()))
-            }) {
-            let budget = self
-                .interner
-                .ranges
-                .budget
-                .clone()
-                .expect("build installs a numeric budget");
-            #[cfg(test)]
-            let live_before = numeric::tests::sample().live;
-            // a refusal of the components' memory asks for no attempt, as the probe would
-            // have answered without them
-            let takes = match dt_comps(axioms, axioms, &budget, limits) {
-                Ok((comps, defs, guard)) => {
-                    let takes = !comps.is_empty()
-                        && candidates.iter().any(|k| match k {
-                            AxiomKind::DatatypeDefinition(d, r) => {
-                                !crate::vocab::is_reserved(d.as_str())
-                                    && defs.map().get(d).map(std::sync::Arc::as_ref) == Some(r)
-                            }
-                            _ => false,
-                        });
-                    drop(defs);
-                    drop(comps);
-                    drop(guard);
-                    takes
-                }
-                Err(Error::Memory { .. }) => false,
-                Err(e) => return Err(e),
-            };
-            #[cfg(test)]
-            DEFS_VIEW.with(|v| v.set(Some((live_before, numeric::tests::sample().live))));
-            takes
-        } else {
-            false
-        };
-        let data_candidates = probe_data
-            && candidates.iter().any(|k| {
-                !dl_norm::may_accept(k)
-                    && dl_norm::may_accept_data(k, allow_rooted)
-                    && match k {
+        // A datatype definition outside OWL 2 EL can ask for either kind of data attempt.
+        // The attempt must have data property components, and its checker must read this
+        // definition and convert its range. A probe without a checker component of its
+        // own builds the components as the attempt would. It keeps only whether a
+        // definition matches, so the components and their copies of the definitions are
+        // gone before their charge is released. The attempt validates the conversion
+        // during normalization.
+        let mut data_candidates = false;
+        if probe_data {
+            let mut comparison_steps = 0;
+            if self.interner.dt_run.is_none()
+                && dt_probe_has_definition(&candidates, None, &mut comparison_steps, limits)?
+            {
+                let budget = self
+                    .interner
+                    .ranges
+                    .budget
+                    .clone()
+                    .expect("build installs a numeric budget");
+                #[cfg(test)]
+                let live_before = numeric::tests::sample().live;
+                // A refusal of the components' memory asks for no attempt, as the probe
+                // would have answered without them.
+                data_candidates = match dt_comps(axioms, axioms, &budget, limits) {
+                    Ok(view) => {
+                        !view.comps.is_empty()
+                            && dt_probe_has_definition(
+                                &candidates,
+                                Some(&view.defs),
+                                &mut comparison_steps,
+                                limits,
+                            )?
+                    }
+                    Err(Error::Memory { .. }) => false,
+                    Err(e) => return Err(e),
+                };
+                #[cfg(test)]
+                DEFS_VIEW.with(|v| v.set(Some((live_before, numeric::tests::sample().live))));
+            }
+            if !data_candidates {
+                let mut tick = dt_probe_tick(limits);
+                for &k in &candidates {
+                    tick()?;
+                    if dl_norm::may_accept(k) || !dl_norm::may_accept_data(k, allow_rooted) {
+                        continue;
+                    }
+                    data_candidates = match k {
                         AxiomKind::DisjointDataProperties(ps) => {
                             !rooted_capable
                                 && ps.iter().all(|d| {
                                     *d != DataProperty::top() && *d != DataProperty::bottom()
                                 })
                         }
-                        // the definition is the one the checker reads, as the attempt's
-                        // normalization asks
+                        // The definition must be the one the checker reads, as the
+                        // attempt's normalization asks.
                         AxiomKind::DatatypeDefinition(d, r) => {
-                            !rooted_capable
-                                && match &self.interner.dt_run {
-                                    Some(run) => {
-                                        !run.comps.is_empty()
-                                            && !crate::vocab::is_reserved(d.as_str())
-                                            && run.defs.map().get(d).map(std::sync::Arc::as_ref)
-                                                == Some(r)
-                                    }
-                                    // whether any definition matches, which answers for each
-                                    // definition since the gate asks whether any candidate
-                                    // counts
-                                    None => attempt_takes,
-                                }
+                            if let Some(run) = &self.interner.dt_run {
+                                !run.comps.is_empty()
+                                    && !crate::vocab::is_reserved(d.as_str())
+                                    && dt_definition_matches(
+                                        &run.defs,
+                                        d,
+                                        r,
+                                        &mut comparison_steps,
+                                        &|| poll(limits),
+                                    )?
+                            } else {
+                                false
+                            }
                         }
                         _ => true,
+                    };
+                    if data_candidates {
+                        break;
                     }
-            });
+                }
+            }
+        }
         let has_data = probe_data
             && (data_candidates
                 || self
@@ -11194,13 +11283,88 @@ impl Saturation {
         }
         if tier_d && !horn_keeps_share {
             self.dl_tried = true;
-            self.begin_pairs(&ax, chain_ranges_bytes, limits)?;
+            // A tier-neutral edit cannot change which axiom keys this omits. Recompute
+            // their positions anyway, since an added object axiom can move them.
+            let original_source = reduction.is_none();
+            #[cfg(test)]
+            let original_source = original_source
+                && !self
+                    .split_cfg
+                    .as_ref()
+                    .is_some_and(|cfg| cfg.forked || cfg.top_case);
+            let retained = if data_attempt && original_source {
+                count_data_candidates(&candidates, limits)?
+            } else {
+                candidates.len()
+            };
+            let projecting = retained < candidates.len();
+            let slot = std::mem::size_of::<&AxiomKind>();
+            let overflow = || Error::Memory {
+                limit: limits.max_memory.unwrap_or(usize::MAX),
+                used: usize::MAX,
+            };
+            let candidate_bytes = if projecting {
+                // Sorting and deduplication leave the original allocation live at
+                // full capacity, including while the smaller slice is normalized.
+                candidates
+                    .capacity()
+                    .checked_mul(slot)
+                    .ok_or_else(overflow)?
+            } else {
+                0
+            };
+            let normalization_extra = chain_ranges_bytes
+                .checked_add(candidate_bytes)
+                .ok_or_else(overflow)?;
+            self.begin_pairs(&ax, normalization_extra, limits)?;
+            let projection = if projecting {
+                let budget = self.interner.ranges.budget.as_ref().expect("build budget");
+                if !budget.may_refuse() {
+                    // Even without a cap or pool the numeric ledger and the reported
+                    // peak must count all the live storage beside this allocation.
+                    let (live, _) = self.pair_live(&ax, normalization_extra, limits)?;
+                    budget.refresh_base(live)?;
+                }
+                let bytes = retained.checked_mul(slot).ok_or_else(overflow)?;
+                #[cfg(test)]
+                {
+                    let (base, scratch) = budget.retained_storage();
+                    admission_test::hit(admission_test::Point::DataSelectionReserve {
+                        base,
+                        scratch,
+                        ledger: budget.ledger().as_ref().map_or(0, |l| l.bytes()),
+                        peak: budget.peak(),
+                        original: candidate_bytes,
+                        selected: bytes,
+                    });
+                }
+                let storage = budget.reserve(bytes)?;
+                let mut selected = Vec::with_capacity(retained);
+                for (i, &key) in candidates.iter().enumerate() {
+                    if i.is_multiple_of(DATA_CANDIDATE_POLL_STEP) {
+                        #[cfg(test)]
+                        admission_test::hit(admission_test::Point::DataSelectionFill(i));
+                        budget.poll()?;
+                    }
+                    if !isolated_string_pattern(key) {
+                        selected.push(key);
+                    }
+                }
+                budget.poll()?;
+                Some((selected, storage))
+            } else {
+                None
+            };
+            let selected = projection
+                .as_ref()
+                .map_or(candidates.as_slice(), |(keys, _)| keys.as_slice());
+            let stopped = std::cell::OnceCell::new();
             let normalized = dl_norm::normalize(
-                &candidates,
+                selected,
                 &mut self.interner,
                 &mut ax,
                 limits.max_memory,
-                &stop,
+                &|| record_stop(limits, &stopped),
                 dl_norm::Allowed {
                     counting: counts,
                     rooted,
@@ -11210,31 +11374,151 @@ impl Saturation {
                     data: data_attempt,
                 },
             );
-            let ended = self.end_pairs(&ax, chain_ranges_bytes, limits);
-            let normalized = normalized.map_err(halt)?;
-            ended?;
-            if let Some((flags, d)) = normalized {
+            if let Some(err) = stopped.into_inner() {
+                #[cfg(test)]
+                let pair_before = self
+                    .interner
+                    .ranges
+                    .budget
+                    .as_ref()
+                    .and_then(|budget| budget.pair_base());
+                if let Some(budget) = &self.interner.ranges.budget {
+                    budget.end_pairs();
+                }
+                #[cfg(test)]
+                if let Some(budget) = &self.interner.ranges.budget {
+                    let (_, scratch) = budget.retained_storage();
+                    admission_test::hit(admission_test::Point::DataSelectionStopped {
+                        projecting,
+                        pair_before,
+                        pair: budget.pair_base(),
+                        scratch,
+                    });
+                }
+                return Err(err);
+            }
+            let normalized = if projecting {
+                self.interner.check_dt_stop(limits)?;
+                self.interner.ranges.check()?;
+                let normalized = normalized.map_err(halt)?;
+                let budget = self.interner.ranges.budget.as_ref().unwrap();
+                if let Some((flags, d)) = &normalized {
+                    let mut work = 0usize;
+                    let mut tick = |n| -> Result<(), Error> {
+                        work += n;
+                        if work >= index::POLL_CHANGED {
+                            work = 0;
+                            budget.poll()?;
+                        }
+                        Ok(())
+                    };
+                    let interner_bytes = self.interner.bytes_poll(&mut tick)?;
+                    let axiom_bytes = ax.bytes_poll(&mut tick)?;
+                    let rule_bytes = d.bytes_poll(&mut tick)?;
+                    let flag_bytes = flags.capacity();
+                    let live = interner_bytes
+                        .checked_add(axiom_bytes)
+                        .and_then(|n| n.checked_add(normalization_extra))
+                        .and_then(|n| n.checked_add(rule_bytes))
+                        .and_then(|n| n.checked_add(flag_bytes))
+                        .ok_or_else(overflow)?;
+                    #[cfg(test)]
+                    let (_, pair_scratch) = budget.retained_storage();
+                    #[cfg(test)]
+                    let pair = budget.pair_base();
+                    budget.finish_pairs(live)?;
+                    #[cfg(test)]
+                    {
+                        let (base, scratch) = budget.retained_storage();
+                        admission_test::hit(admission_test::Point::DataSelectionNormalized {
+                            held: held_bytes,
+                            interner: interner_bytes,
+                            axioms: axiom_bytes,
+                            chain_ranges: chain_ranges_bytes,
+                            original: vec_bytes(&candidates),
+                            base,
+                            scratch,
+                            pair,
+                            pair_scratch,
+                            ledger: budget.ledger().as_ref().map_or(0, |l| l.bytes()),
+                            peak: budget.peak(),
+                            rules: rule_bytes,
+                            flags: flag_bytes,
+                        });
+                    }
+                } else {
+                    budget.end_pairs();
+                }
+                normalized
+            } else {
+                let ended = self.end_pairs(&ax, normalization_extra, limits);
+                let normalized = normalized.map_err(halt)?;
+                ended?;
+                normalized
+            };
+            let dl = if let Some((flags, d)) = normalized {
+                assert_eq!(flags.len(), selected.len());
                 if data_attempt && let Some(i) = flags.iter().position(|t| !*t) {
+                    let original = if projecting {
+                        candidates
+                            .binary_search(&selected[i])
+                            .expect("original candidate")
+                    } else {
+                        i
+                    };
                     self.decline_data(format!(
-                        "Tier D leaves out axiom {i} of the {} outside OWL 2 EL",
+                        "Tier D leaves out axiom {original} of the {} outside OWL 2 EL",
                         candidates.len()
                     ));
                     return self.declined_build(limits);
                 }
-                taken.extend(
-                    candidates
-                        .iter()
-                        .zip(flags)
-                        .filter(|(_, t)| *t)
-                        .map(|(k, _)| *k),
-                );
+                if projecting {
+                    // All flags are true and the candidates are distinct. Reserve the
+                    // empty set's entire table and the box for the returned rules
+                    // before either allocation, with both readers and flags live.
+                    let budget = self.interner.ranges.budget.as_ref().unwrap();
+                    let bytes = reserve_accepted_data_keys(budget, &mut taken, flags.len())?;
+                    projected_profile_bytes =
+                        candidate_bytes.checked_add(bytes).ok_or_else(overflow)?;
+                    for (i, &key) in selected.iter().enumerate() {
+                        if i.is_multiple_of(DATA_CANDIDATE_POLL_STEP) {
+                            budget.poll()?;
+                        }
+                        taken.insert(key);
+                    }
+                    drop(flags);
+                } else {
+                    taken.extend(
+                        selected
+                            .iter()
+                            .zip(flags)
+                            .filter(|(_, t)| *t)
+                            .map(|(k, _)| *k),
+                    );
+                }
+                Some(d)
+            } else {
+                None
+            };
+            // The tuple drops the reference vector before its scratch reservation.
+            drop(projection);
+            #[cfg(test)]
+            if projecting {
+                let budget = self.interner.ranges.budget.as_ref().unwrap();
+                let (_, scratch) = budget.retained_storage();
+                admission_test::hit(admission_test::Point::DataSelectionDropped { scratch });
+            }
+            if let Some(d) = dl {
                 ax.dl = Some(Box::new(d));
                 dl_taken = true;
                 if data_attempt {
                     // a conversion that the run's stop interrupted stops the run, before
                     // the clauses of the checker components read the atoms
                     self.interner.check_dt_stop(limits)?;
-                    self.wire_data(&mut ax, limits, chain_ranges_bytes)?;
+                    let extra = chain_ranges_bytes
+                        .checked_add(projected_profile_bytes)
+                        .ok_or_else(overflow)?;
+                    self.wire_data(&mut ax, limits, extra)?;
                     if self.dl_data_next.is_some() {
                         return self.declined_build(limits);
                     }
@@ -11309,6 +11593,7 @@ impl Saturation {
                 .bytes()
                 .checked_add(ax.bytes())
                 .and_then(|n| n.checked_add(chain_ranges_bytes))
+                .and_then(|n| n.checked_add(projected_profile_bytes))
                 .ok_or(Error::Memory {
                     limit: limits.max_memory.unwrap_or(usize::MAX),
                     used: usize::MAX,
@@ -11536,9 +11821,8 @@ impl Saturation {
         }
         self.interner.dt_run = None;
         self.interner.end_run();
-        // Reduced report construction and restoration overlap the tier buffers; the live
-        // `outside` profile diagnostics (vector and string capacities) are already in the
-        // build budget's floor for their entire lifetime on both ordinary and reduced paths.
+        // Projected report construction and reduced report restoration overlap the
+        // tier buffers. The live `outside` diagnostics are already in the build floor.
         let profile_bytes = if reduction.is_some() {
             candidates
                 .capacity()
@@ -11548,7 +11832,7 @@ impl Saturation {
                     std::mem::size_of::<&AxiomKind>(),
                 ))
         } else {
-            0
+            projected_profile_bytes
         };
         let outside = outside.iter().filter(|(i, _)| !taken.contains(axioms[*i]));
         let (entries, report_bytes) =
@@ -11771,7 +12055,7 @@ impl Saturation {
         &mut self,
         ax: &mut Axioms,
         limits: &Limits,
-        chain_ranges_bytes: usize,
+        base_extra: usize,
     ) -> Result<(), Error> {
         #[cfg(test)]
         {
@@ -11784,7 +12068,7 @@ impl Saturation {
         );
         #[cfg(not(test))]
         let (all_body, cap) = (false, dl_data::CAP);
-        match dl_data::wire(&mut self.interner, ax, all_body, cap, chain_ranges_bytes) {
+        match dl_data::wire(&mut self.interner, ax, all_body, cap, base_extra) {
             dl_data::Wired::Added {
                 comps,
                 heads,
@@ -20528,28 +20812,96 @@ fn normalize_admitted(
     Ok(why)
 }
 
-/// Runs the datatype component pre-pass under `budget`, pre-admitting non-reserved
-/// datatype definitions and component scratch before allocation and propagating any
-/// cancellation, deadline or memory halt immediately.
+/// Ticks once per axiom or range operand during datatype definition preparation.
+fn dt_probe_tick(limits: &Limits) -> impl FnMut() -> Result<(), Error> + '_ {
+    let mut visited = 0usize;
+    move || {
+        if visited.is_multiple_of(RANGE_POLL_STEP) {
+            poll(limits)?;
+        }
+        visited = visited.wrapping_add(1);
+        Ok(())
+    }
+}
+
+fn dt_definition_matches(
+    defs: &dtcheck::range::Defs,
+    d: &Datatype,
+    r: &DataRange,
+    comparison_steps: &mut usize,
+    poll: &dyn Fn() -> Result<(), Error>,
+) -> Result<bool, Error> {
+    match defs.map().get(d) {
+        Some(active) => polled::data_range_eq_checked(active, r, comparison_steps, poll),
+        None => Ok(false),
+    }
+}
+
+/// With a definition map, only an exact match can ask for the attempt.
+fn dt_probe_has_definition(
+    candidates: &[&AxiomKind],
+    defs: Option<&dtcheck::range::Defs>,
+    comparison_steps: &mut usize,
+    limits: &Limits,
+) -> Result<bool, Error> {
+    let mut tick = dt_probe_tick(limits);
+    for &k in candidates {
+        tick()?;
+        if let AxiomKind::DatatypeDefinition(d, r) = k
+            && !crate::vocab::is_reserved(d.as_str())
+            && match defs {
+                Some(defs) => {
+                    dt_definition_matches(defs, d, r, comparison_steps, &|| poll(limits))?
+                }
+                None => true,
+            }
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// The component view owns its scratch grant until both tables have been dropped.
+struct DtComponents {
+    comps: dtcheck::comp::Comps,
+    defs: dtcheck::range::Defs,
+    guard: numeric::ScratchGuard,
+}
+
+fn grow_dt_scratch(
+    guard: &mut numeric::ScratchGuard,
+    bytes: usize,
+    limits: &Limits,
+) -> Result<(), Error> {
+    guard.grow(bytes).or_else(|err| {
+        // The pool may request cancellation as it refuses a grant.
+        if matches!(err, Error::Memory { .. }) {
+            poll(limits)?;
+        }
+        Err(err)
+    })
+}
+
+/// Admits and copies non-reserved definitions in source order, then discovers the
+/// ordinary data property components under the same scratch grant.
 fn dt_comps(
     axioms: &[&AxiomKind],
     all_axioms: &[&AxiomKind],
     budget: &std::sync::Arc<numeric::Budget>,
     limits: &Limits,
-) -> Result<
-    (
-        dtcheck::comp::Comps,
-        dtcheck::range::Defs,
-        numeric::ScratchGuard,
-    ),
-    Error,
-> {
-    let mut guard = budget.scratch_guard();
+) -> Result<DtComponents, Error> {
+    let mut guard = std::cell::RefCell::new(budget.scratch_guard());
     let mut dt_defs: FxHashMap<Datatype, std::sync::Arc<DataRange>> = FxHashMap::default();
+    let mut tick = dt_probe_tick(limits);
+    tick()?;
     for &k in all_axioms {
         if let AxiomKind::DatatypeDefinition(d, r) = k
             && !crate::vocab::is_reserved(d.as_str())
         {
+            #[cfg(test)]
+            admission_test::hit(admission_test::Point::DatatypeDefinitionVisit);
+
             let map_growth = if dt_defs.len() == dt_defs.capacity() {
                 dt_defs.capacity().max(8).saturating_add(8).saturating_mul(
                     std::mem::size_of::<(Datatype, std::sync::Arc<DataRange>)>() + 1,
@@ -20557,44 +20909,68 @@ fn dt_comps(
             } else {
                 0
             };
+            let range_bytes = dtcheck::range::data_range_bytes_poll(r, &mut tick)?;
+            // The Arc owns the root slot. Only the name and the range's heap
+            // are credit for the copier's per-allocation requests.
+            let root_bytes = std::mem::size_of::<DataRange>();
+            let mut prepaid = d.as_str().len().saturating_add(range_bytes - root_bytes);
             let est = map_growth
                 .saturating_add(std::mem::size_of::<(Datatype, std::sync::Arc<DataRange>)>())
-                .saturating_add(d.as_str().len())
-                .saturating_add(dtcheck::range::data_range_bytes(r))
-                .saturating_add(48);
-            guard.grow(est)?;
-            dt_defs.insert(d.clone(), std::sync::Arc::new(r.clone()));
+                .saturating_add(root_bytes)
+                .saturating_add(48)
+                .saturating_add(prepaid);
+            let guard = guard.get_mut();
+            grow_dt_scratch(guard, est, limits)?;
+            let AxiomKind::DatatypeDefinition(name, range) =
+                copy::copy_axiom_checked(k, |bytes| {
+                    // Zero-byte requests come from checkpoints inside text and set comparisons.
+                    poll(limits)?;
+                    let covered = bytes.min(prepaid);
+                    prepaid -= covered;
+                    grow_dt_scratch(guard, bytes - covered, limits)
+                })?
+            else {
+                unreachable!("the copier preserves the axiom kind");
+            };
+            dt_defs.insert(name, std::sync::Arc::new(range));
         }
+        tick()?;
     }
-    let dt_defs = dtcheck::range::Defs::new(dt_defs);
-    let guard = std::cell::RefCell::new(guard);
-    let mem_used = std::cell::Cell::new(0usize);
-    let admit = |bytes: usize| -> bool {
-        match guard.borrow_mut().grow(bytes) {
+    let defs = dtcheck::range::Defs::from_non_reserved(dt_defs);
+    let failure = std::cell::OnceCell::new();
+    let admit = |bytes: usize| {
+        if failure.get().is_some() {
+            return false;
+        }
+        match grow_dt_scratch(&mut guard.borrow_mut(), bytes, limits) {
             Ok(()) => true,
-            Err(Error::Memory { used, .. }) => {
-                mem_used.set(used.max(1));
+            Err(err) => {
+                let _ = failure.set(err);
                 false
             }
-            Err(_) => false,
         }
     };
-    let comps =
-        match dtcheck::comp::Comps::of_bounded(axioms, &dt_defs, &|| poll(limits).is_err(), &admit)
-        {
-            Ok(c) => c,
-            Err(dtcheck::comp::CompFail::Stopped) => {
-                poll(limits)?;
-                return Err(Error::Cancelled);
-            }
-            Err(dtcheck::comp::CompFail::Memory) => {
-                return Err(Error::Memory {
-                    limit: limits.max_memory.unwrap_or(usize::MAX),
-                    used: mem_used.get().max(1),
-                });
-            }
-        };
-    Ok((comps, dt_defs, guard.into_inner()))
+    let result =
+        dtcheck::comp::Comps::of_bounded(axioms, &defs, &|| record_stop(limits, &failure), &admit);
+    if let Some(err) = failure.into_inner() {
+        return Err(err);
+    }
+    let comps = match result {
+        Ok(c) => c,
+        Err(dtcheck::comp::CompFail::Stopped) => return Err(Error::Cancelled),
+        Err(dtcheck::comp::CompFail::Memory) => {
+            poll(limits)?;
+            return Err(Error::Memory {
+                limit: limits.max_memory.unwrap_or(usize::MAX),
+                used: 1,
+            });
+        }
+    };
+    Ok(DtComponents {
+        comps,
+        defs,
+        guard: guard.into_inner(),
+    })
 }
 
 /// The axioms a chunk of a parallel normalization reads between two reports of what it
@@ -22828,6 +23204,15 @@ pub(super) fn deadline_passed(deadline: Instant) -> bool {
         return true;
     }
     Instant::now() >= deadline
+}
+
+/// Preserves the first typed error for a walk that takes a boolean stop callback.
+fn record_stop(limits: &Limits, stopped: &std::cell::OnceCell<Error>) -> bool {
+    stopped.get().is_some()
+        || poll(limits).is_err_and(|err| {
+            let _ = stopped.set(err);
+            true
+        })
 }
 
 fn poll(limits: &Limits) -> Result<(), Error> {

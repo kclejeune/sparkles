@@ -1,0 +1,11 @@
+Prefix(:=<urn:ore603:>)
+Prefix(xsd:=<http://www.w3.org/2001/XMLSchema#>)
+Ontology(
+ Declaration(Datatype(:Small))
+ DatatypeDefinition(:Small DatatypeRestriction(xsd:integer xsd:minInclusive "1"^^xsd:integer xsd:maxInclusive "2"^^xsd:integer))
+ ClassAssertion(:Anchor :a)
+ SubClassOf(:Source ObjectUnionOf(
+   DataSomeValuesFrom(:d :Small)
+   DataSomeValuesFrom(:d DatatypeRestriction(xsd:integer xsd:minInclusive "3"^^xsd:integer))))
+ SubClassOf(DataSomeValuesFrom(:d DatatypeRestriction(xsd:integer xsd:minInclusive "1"^^xsd:integer)) :Target)
+)
