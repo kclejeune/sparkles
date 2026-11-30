@@ -1356,9 +1356,11 @@ pub(super) fn adaptive_alloc_count() -> usize {
 }
 
 /// Harvested constant-equality pairs and their retained vector capacity in bytes.
+#[cfg(test)]
 pub(super) type MergedPairs = (Vec<(u32, u32)>, usize);
 
 /// Rooted equality splitting mode for the current saturation epoch.
+#[cfg(test)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[repr(u8)]
 pub(super) enum SplitMode {
@@ -1382,6 +1384,7 @@ pub(super) enum SplitMode {
     EagerPureOrTop = 5,
 }
 
+#[cfg(test)]
 impl SplitMode {
     #[inline]
     fn from_u8(v: u8) -> Self {
@@ -1426,6 +1429,7 @@ impl SplitMode {
 }
 
 /// Full-width candidate disjunctive constant equality discovered in the root context.
+#[cfg(test)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct SplitCand {
     pub(crate) epoch: u32,
@@ -1439,6 +1443,7 @@ pub(crate) struct SplitCand {
     pub(crate) clause_id: u32,
 }
 
+#[cfg(test)]
 impl SplitCand {
     #[inline]
     pub(crate) fn cmp_key(&self) -> (std::cmp::Reverse<u8>, u32, u32, u32) {
@@ -1452,6 +1457,7 @@ impl SplitCand {
 }
 
 /// Synchronized candidate discovery and immutable winning-stop payload slot (inline, 0 B heap).
+#[cfg(test)]
 #[derive(Default)]
 pub(crate) struct SplitSlot {
     pub(crate) best: Option<SplitCand>,
@@ -1517,33 +1523,46 @@ pub struct DlRun {
     pub(super) full_eq_scan: bool,
     /// whether item 1061 phase 2 root unit constant-equality discovery is active during
     /// the current saturation round (default off, disabled after the main round)
+    #[cfg(test)]
     pub(super) merge: std::sync::atomic::AtomicBool,
     /// constant ID excluded from experimental merge discovery
+    #[cfg(test)]
     pub(super) merge_skip: Option<u32>,
     /// winning merge-stop payload `(pairs, retained_vec_bytes)` moved in once after
     /// winning `STOP_MERGE` and taken by move after workers join; its bytes are carried
     /// in `Run::memory` via `DlGuard::commit`, not in `DlRun::bytes()`
+    #[cfg(test)]
     merged: parking_lot::Mutex<Option<MergedPairs>>,
     /// active item 1075 equality-splitting mode (`SplitMode as u8`), disabled outside the
     /// primary saturation round
+    #[cfg(test)]
     split_mode: std::sync::atomic::AtomicU8,
     /// work threshold after which post-activation probe splitting activates
+    #[cfg(test)]
     split_probe: usize,
     /// work threshold after which universal-property case splitting activates
+    #[cfg(test)]
     top_probe: usize,
     /// whether `top_probe` is checked against `work_total()` (true at depth 0) or epoch `work()`
+    #[cfg(test)]
     top_probe_total: bool,
     /// branch/merge epoch tag validated against `SplitCand::epoch`
+    #[cfg(test)]
     split_epoch: u32,
     /// epoch-local individual ID -> 0-based sorted rank in original genuine named individuals
     /// (`u32::MAX` for ineligible anonymous witnesses and generated hubs)
+    #[cfg(test)]
     pub(super) const_rank: Box<[u32]>,
     /// sorted deduplicated epoch-local `(id_lo, id_hi)` pairs already decided unequal in `D`
+    #[cfg(test)]
     pub(super) branch_neq: Box<[(u32, u32)]>,
     /// leaf lock protecting mutable `best` and immutable winning `winner`
+    #[cfg(test)]
     pub(crate) split_slot: parking_lot::Mutex<SplitSlot>,
     /// atomic hints updated strictly while holding `split_slot`
+    #[cfg(test)]
     pub(crate) has_split_cand: std::sync::atomic::AtomicBool,
+    #[cfg(test)]
     pub(crate) best_split_prio: std::sync::atomic::AtomicU8,
     /// the repair's counts, for measurements: the notices of held triggers the root took,
     /// the markers it sent and the clauses it returned
@@ -1654,6 +1673,7 @@ impl DlRun {
     pub(super) fn forwards_facts(&self) -> bool {
         self.shared_facts && self.forward_facts
     }
+    #[cfg(test)]
     pub(super) fn split_meta_bytes(&self) -> usize {
         self.const_rank
             .len()
@@ -1670,36 +1690,51 @@ impl DlRun {
     pub(super) fn mtab_bytes(&self) -> usize {
         self.mtab.get().map_or(0, |t| t.bytes())
     }
+    pub(super) fn retained_metadata_bytes(&self) -> usize {
+        let bytes = self.table.bytes() + self.lits.bytes();
+        #[cfg(test)]
+        let bytes = bytes + self.split_meta_bytes();
+        bytes
+    }
+
     pub fn bytes(&self) -> usize {
-        self.table.unadmitted_bytes()
+        let bytes = self.table.unadmitted_bytes()
             + self.lits.unadmitted_bytes()
-            + self.stores.load(Ordering::Relaxed)
-            + self.split_meta_bytes()
+            + self.stores.load(Ordering::Relaxed);
+        #[cfg(test)]
+        let bytes = bytes + self.split_meta_bytes();
+        bytes
             + self
                 .adaptive
                 .as_ref()
                 .map_or(0, |_| std::mem::size_of::<AdaptiveState>())
     }
+    #[cfg(test)]
     #[inline]
     pub(super) fn merge_enabled(&self) -> bool {
         self.merge.load(Ordering::Relaxed)
     }
+    #[cfg(test)]
     #[inline]
     pub(super) fn set_merge(&self, on: bool) {
         self.merge.store(on, Ordering::Relaxed);
     }
+    #[cfg(test)]
     #[inline]
     pub(super) fn split_mode(&self) -> SplitMode {
         SplitMode::from_u8(self.split_mode.load(Ordering::Relaxed))
     }
+    #[cfg(test)]
     #[inline]
     pub(super) fn set_split_mode(&self, mode: SplitMode) {
         self.split_mode.store(mode as u8, Ordering::Relaxed);
     }
+    #[cfg(test)]
     #[inline]
     pub(super) fn split_epoch(&self) -> u32 {
         self.split_epoch
     }
+    #[cfg(test)]
     #[inline]
     pub(super) fn split_probe(&self) -> usize {
         self.split_probe
@@ -1711,6 +1746,7 @@ impl DlRun {
         self.top_probe_total = use_total;
     }
     /// Whether the universal-property fallback threshold has been reached in this epoch.
+    #[cfg(test)]
     #[inline]
     pub(super) fn top_probe_reached(&self) -> bool {
         let work = if self.top_probe_total {
@@ -1744,6 +1780,7 @@ impl DlRun {
     /// Records an eligible root disjunctive constant-equality candidate while no immutable
     /// winner has been published. Always populates `best` and both atomic hints regardless
     /// of current work count.
+    #[cfg(test)]
     pub(crate) fn record_split_cand(&self, cand: SplitCand) {
         let mut slot = self.split_slot.lock();
         if slot.winner.is_some() {
@@ -1757,6 +1794,7 @@ impl DlRun {
     }
     /// Updates `slot.best` and both atomic hints together while the caller already holds
     /// `self.split_slot`.
+    #[cfg(test)]
     pub(crate) fn refresh_split_best_locked(&self, slot: &mut SplitSlot, best: Option<SplitCand>) {
         slot.best = best;
         match best {
@@ -1771,10 +1809,12 @@ impl DlRun {
         }
     }
     /// Takes the immutable winning split payload after all workers have joined.
+    #[cfg(test)]
     pub(super) fn take_winning_split(&self) -> Option<SplitCand> {
         self.split_slot.lock().winner.take()
     }
     /// Fast lock-free check of whether a probe split checkpoint is due.
+    #[cfg(test)]
     #[inline]
     pub(super) fn split_probe_reached(&self) -> bool {
         let mode = self.split_mode();
@@ -1794,6 +1834,7 @@ impl DlRun {
             || (mode.eager_pure() && self.best_split_prio.load(Ordering::Acquire) >= 2)
     }
     /// Total conclusions counted against this run's bound, including carried prefix work.
+    #[cfg(test)]
     pub fn work_total(&self) -> usize {
         self.carried.saturating_add(self.work())
     }
@@ -1804,10 +1845,12 @@ impl DlRun {
     }
     /// Adds `n` prefix conclusions from earlier merge restarts without overwriting any
     /// carried history from reused contexts.
+    #[cfg(test)]
     pub(super) fn add_carried(&mut self, n: usize) {
         self.carried = self.carried.saturating_add(n);
     }
     /// Stores the single harvested pair buffer after winning `STOP_MERGE`.
+    #[cfg(test)]
     pub(super) fn set_merged(&self, pairs: Vec<(u32, u32)>, bytes: usize) {
         let mut slot = self.merged.lock();
         debug_assert!(
@@ -1817,6 +1860,7 @@ impl DlRun {
         *slot = Some((pairs, bytes));
     }
     /// Takes the harvested pair buffer by move after workers join.
+    #[cfg(test)]
     pub(super) fn take_merged(&self) -> Option<(Vec<(u32, u32)>, usize)> {
         self.merged.lock().take()
     }
@@ -1840,23 +1884,26 @@ impl DlRun {
         *self.width_limit.get_mut() = 0;
         *self.exhausted.get_mut() = false;
         *self.root_empty.get_mut() = false;
-        *self.merge.get_mut() = false;
-        self.merge_skip = None;
-        *self.merged.get_mut() = None;
         for c in &mut self.mcount {
             *c.get_mut() = 0;
         }
         self.adaptive = None;
-        *self.split_mode.get_mut() = SplitMode::Disabled as u8;
-        self.split_probe = 0;
-        self.top_probe = 0;
-        self.top_probe_total = false;
-        self.split_epoch = 0;
-        self.const_rank = Box::new([]);
-        self.branch_neq = Box::new([]);
-        *self.split_slot.get_mut() = SplitSlot::default();
-        *self.has_split_cand.get_mut() = false;
-        *self.best_split_prio.get_mut() = 0;
+        #[cfg(test)]
+        {
+            *self.merge.get_mut() = false;
+            self.merge_skip = None;
+            *self.merged.get_mut() = None;
+            *self.split_mode.get_mut() = SplitMode::Disabled as u8;
+            self.split_probe = 0;
+            self.top_probe = 0;
+            self.top_probe_total = false;
+            self.split_epoch = 0;
+            self.const_rank = Box::new([]);
+            self.branch_neq = Box::new([]);
+            *self.split_slot.get_mut() = SplitSlot::default();
+            *self.has_split_cand.get_mut() = false;
+            *self.best_split_prio.get_mut() = 0;
+        }
     }
     /// Enables Option 2 (`rawQ`) adaptive tracking for this attempt. When `enforce` is
     /// `true`, also sets `work_limit = policy.ceiling` and arms the adaptive stop latch;
@@ -4138,6 +4185,24 @@ pub(super) fn test_arm() -> Option<TestArm> {
 #[cfg(test)]
 pub(super) fn set_test_arm(a: Option<TestArm>) {
     TEST_ARM.with(|c| c.set(a));
+}
+
+/// Restores the thread's prior arm when the guard is dropped.
+#[cfg(test)]
+pub(super) struct TestArmGuard(Option<TestArm>);
+
+#[cfg(test)]
+impl TestArmGuard {
+    pub(super) fn install(arm: Option<TestArm>) -> Self {
+        Self(TEST_ARM.with(|current| current.replace(arm)))
+    }
+}
+
+#[cfg(test)]
+impl Drop for TestArmGuard {
+    fn drop(&mut self) {
+        set_test_arm(self.0);
+    }
 }
 
 /// Whether a context other than the root cuts clauses with a ground or `f_e(u)` body

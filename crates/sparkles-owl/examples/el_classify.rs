@@ -122,13 +122,19 @@ fn main() {
             "--coverage-work" => coverage_work = args.next().and_then(|v| v.parse().ok()),
             "--dl-attempt-work" => dl_attempt_work = args.next().and_then(|v| v.parse().ok()),
             "--dl-attempt-width" => dl_attempt_width = args.next().and_then(|v| v.parse().ok()),
+            "--" => {
+                if let Some(path) = args.last() {
+                    input = Some(path);
+                }
+                break;
+            }
             _ if a.starts_with('-') => panic!("unknown option {a}"),
             _ => input = Some(a),
         }
     }
     let Some(input) = input else {
         eprintln!(
-            "usage: el_classify [--threads N] [--expansion cautious|eager] [--max-memory BYTES] [--dl-work N] [--dl-attempt-work N] [--dl-attempt-width N] [--el-only] [--eager] [--ofn-out FILE] [--taxonomy FILE] INPUT"
+            "usage: el_classify [--threads N] [--expansion cautious|eager] [--max-memory BYTES] [--dl-work N] [--dl-attempt-work N] [--dl-attempt-width N] [--el-only] [--eager] [--ofn-out FILE] [--taxonomy FILE] [--] INPUT"
         );
         std::process::exit(2);
     };

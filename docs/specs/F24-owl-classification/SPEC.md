@@ -2375,10 +2375,9 @@ without counting, so counting stayed off by default, and the calculus change for
 equality reasoning over conditional successors that remains is item 894, which also takes
 the design's third part, the witnesses' shared context.
 
-Item 894 delivers [the order between number restrictions](#the-order-between-number-restrictions)
-as the option `Limits::number_order`, which is on by default and applies to a run that
-counts. Its changes to the rules of the
-calculus, the cases of a union filler and the merge of successor terms, made no file
+Item 894 delivered [the order between number restrictions](#the-order-between-number-restrictions)
+for counting runs and exposed it through the historical `Limits::number_order` option,
+which defaulted to true. Its changes to the rules of the calculus, the cases of a union filler and the merge of successor terms, made no file
 classify and are not kept, and its exploration round stayed on paper. The order changes
 the clause set instead. A counting run without the root names each minimum, tells itself
 the entailments between minimums and their contradictions with maximums, and makes no
@@ -2869,8 +2868,8 @@ Item 693 reduces the automata by which a run with the Horn rules unfolds its uni
 and negative existential restrictions, as [the Horn rules](#the-horn-rules) describe. It
 merges the states that accept the same words, drops a transition that a superproperty
 covers and drops the transitions by properties that no link of the run can have.
-`SPARKLES_HORN_AUTOMATA` selects the reductions for a comparison, and the default
-applies all three. Six rounds of alternating order on the benchmark host compared the
+The comparison used `SPARKLES_HORN_AUTOMATA` to select reductions. The default
+applied all three. Six rounds of alternating order on the benchmark host compared the
 build with the base and with itself without the reductions. Without their disjunctive
 attempt the Horn rules classify ore_ont_14817 in 0.80 times the base's time on one
 thread and 0.85 times on four, 2.0 against 2.5 s on one thread, and ore_ont_9663 in 0.75
@@ -3152,7 +3151,7 @@ counts a loop and has a minimum of two or more normalizes again with the encodin
 rooted run. Each such minimum gets a holder of its own whose witness terms differ under
 it, so no condition relates the witnesses of different holders and a witness may be its
 own holder. That attempt disables number-order rewrites, although the discarded first pass
-still depends on `Limits::number_order` and can shift expression IDs and derived work.
+still applies the order and can shift expression IDs and derived work.
 When the holder-conditional attempt passes the bound on derived conclusions, the run
 retries without holder-conditional witnesses before dropping counting. If OWL 2 EL took no
 self or reflexive axiom, the retry uses globally disjoint witness classes, leaves the self
@@ -4054,9 +4053,8 @@ link of the ontology has. Each state becomes a class in every unfolding, and eac
 transition a universal restriction that R3 and R4 carry to every context on the way, so
 a redundant state or transition is paid for at each of those contexts. The automaton of
 the inverse of `part_of` in ore_ont_14817 has 4 states and 10 transitions after the
-closure and 2 states and 2 transitions after the reductions. There are three, and
-`SPARKLES_HORN_AUTOMATA` set to 0, 1 or 2 turns off all of them, the last two or the
-last one for a comparison.
+closure and 2 states and 2 transitions after the reductions. Horn normalization
+applies all three reductions.
 
 1. **States that accept the same words by the same transitions become one.** The run
    takes the coarsest partition of the states in which the states of a block are final
@@ -5107,9 +5105,9 @@ model of the ontology extends to this encoding by choosing n different neighbour
 each holder as its witnesses, which may include the holder itself, so it keeps the
 models that the disjoint classes lose. The attempt disables number-order rewrites,
 whose names and blockers stand for the disjoint classes, although the discarded first
-pass still depends on `Limits::number_order` and can shift expression IDs and derived
-work. When the attempt passes the bound on derived conclusions, the run retries without
-holder-conditional witnesses before it classifies without counting. If OWL 2 EL took no
+pass still applies the order and can shift expression IDs and derived work. When the
+attempt passes the bound on derived conclusions, the run retries without holder-conditional
+witnesses before it classifies without counting. If OWL 2 EL took no
 self or reflexive axiom, that retry uses the disjoint classes and leaves out self and
 reflexive axioms outside OWL 2 EL, preserving the one-thread schedule retry when
 `Limits::dl_steps` is false on multiple threads. If OWL 2 EL already took a diagonal,
@@ -5201,12 +5199,14 @@ and at least 2,097,152, past which it falls back in the same way and sets
 product of its rules has more than `Limits::dl_attempt_width` choices (item 1011). ore_ont_3215 of the ORE 2015 DL sample, with
 18,323 unions over a transitive property, needs this, item 713.
 
-Counting is part of the same rules and is on by default since item 896. `counting: false`,
-`el_classify --no-counting` and `SPARKLES_COUNTING=0` turn it off. A run that does not
-count leaves the axioms that need counting out and reports them, and takes a minimum as
-the existential restriction it implies, so it costs what the classifier cost before
-counting. A counting attempt that passes its bound starts again as such a run. Before
-item 896, five files of the ORE 2015 DL development set attempted counting. Without the
+Counting is part of the disjunctive rules and became the default in item 896. The
+classifier attempts counting when the ontology calls for it and the caller allows
+rules beyond OWL 2 EL. Callers can select EL-only classification with `Limits::el_only`
+or the example's `--el-only` option. If the counting attempt passes its bound, the
+classifier can retry without counting. That retry reports the axioms that need counting
+and treats a minimum as the existential restriction it implies.
+
+Before item 896, five files of the ORE 2015 DL development set attempted counting. Without the
 order between number restrictions none of them finished, and with it the two versions of
 the Protein Ontology finished, as [its subsection](#the-order-between-number-restrictions)
 records. The other three spent their attempt before they gave up where the run without
@@ -6567,15 +6567,11 @@ an optional experiment for the record rather than a path to the item's acceptanc
 
 #### The order between number restrictions
 
-This subsection records what item 894 delivers. The rounds above changed rules of the
-calculus and left the three files past the bound. This one changes the clause set that the
-normalization gives the calculus in a run that counts without the root, and no inference
-rule. `Limits::number_order` controls it. It is on by default, and false turns it off. It
-changes nothing without `Limits::counting`, in a rooted run, or in a run whose axioms need
-no counting, so a run with the default limits, which does not count, is unchanged. With
-it, ore_ont_6952 and ore_ont_10140 classify with counting on and give HermiT's and
-Konclude's taxonomies, and ore_ont_6485 still passes the bound, as the measurements below
-state.
+Item 894 changed the normalized clause set for unrooted counting. The earlier changes
+to the inference rules left three files past the bound. The item 894 comparison used the
+then-available `Limits::number_order` switch. Counting was disabled by default at the time.
+With counting and the order enabled, ore_ont_6952 and ore_ont_10140 gave the same taxonomy
+as HermiT and Konclude. The ore_ont_6485 attempt still exceeded the bound.
 
 The traces of the earlier rounds show where the two versions of the Protein Ontology spend
 the bound. The normalization relates no two number restrictions. `PR_000026735` holds
@@ -6764,8 +6760,7 @@ long, and 688 against 245 ms on four, and the counts of derivations in the rest 
 paragraph are of that run. With a context that gives way, the attempt on one thread
 spends its 262,144 conclusions differently. The Pred rule and the lazy witnesses make
 60,038 and 45,432 of them, which are cheap, and the universal rule and the qualified
-roles make 50,841 and 9,688. A
-caller for whom that attempt matters sets `Limits::number_order` to false. The order removes the cheap
+roles make 50,841 and 9,688. The order removes the cheap
 derivations of the disjointness rule, which fall from 110,800 to 1,078, and the bound is
 then spent on the universal rule and the qualified roles, which rise from 30,563 and
 10,036 derivations to 118,258 and 68,900 and cost more each. What remains is the
@@ -6820,8 +6815,8 @@ restrictions, and nothing in any other run. A minimum is blocked by a stronger m
 that holds under the same clause and not only as a unit. A generated inclusion between two
 minimums is applied to units only. An existential restriction over a simple role in a
 negative position gets a name of its own. An exact or minimum cardinality on the left side
-of an axiom keeps the axiom's other conjuncts as its guard. `Limits::number_order` controls
-all four with the order, so the field set to false turns them off with it. The second
+of an axiom keeps the axiom's other conjuncts as its guard. The historical
+`Limits::number_order` switch disabled all four along with the order. The second
 idea of item 894's subsection, a positive existential restriction that stays unexpanded
 where the context holds its negative name, is not built, and the last part of this
 subsection gives the reason.
@@ -7897,9 +7892,8 @@ existential restriction `∃r.F ⊑ G` as `F ⊑ ∀r⁻.G`. Each state `s` beco
 `X_s`, the holder of the restriction gets `X_start`, each transition by `l` from `p` to `q`
 gives `X_p ⊑ ∀l.X_q`, and each final state gives `X_s ⊑ C`. The restriction itself stays,
 which is sound on the direct links. Item 712 reduces each automaton before the unfolding
-with the first two reductions of [the Horn rules](#the-horn-rules), and
-`Limits::dl_automata` or `SPARKLES_DL_AUTOMATA` set to 0 or 1 turns off both or the second
-for a comparison. The default is 2, which applies both.
+with the first two reductions of [the Horn rules](#the-horn-rules). Disjunctive
+normalization applies both reductions.
 
 `X_s` stands for the universal restriction over every word that `s` accepts, in which a
 link meets a letter `l` when its property is under `l`. The rules read universals in that

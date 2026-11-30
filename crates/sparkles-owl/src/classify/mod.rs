@@ -360,7 +360,9 @@ pub(crate) enum WinningStop {
     Memory,
     Timeout,
     Cancelled,
+    #[cfg(test)]
     Merge,
+    #[cfg(test)]
     Split,
 }
 
@@ -372,7 +374,9 @@ impl WinningStop {
             Some(Stop::Memory { .. }) => Self::Memory,
             Some(Stop::Timeout) => Self::Timeout,
             Some(Stop::Cancelled) => Self::Cancelled,
+            #[cfg(test)]
             Some(Stop::Merge { .. }) => Self::Merge,
+            #[cfg(test)]
             Some(Stop::Split { .. }) => Self::Split,
         }
     }
@@ -391,7 +395,9 @@ impl WinningStop {
             Self::Memory => "memory",
             Self::Timeout => "timeout",
             Self::Cancelled => "cancelled",
+            #[cfg(test)]
             Self::Merge => "merge",
+            #[cfg(test)]
             Self::Split => "split",
         }
     }
@@ -921,15 +927,9 @@ impl Limits {
         }
     }
 
+    #[cfg(test)]
     fn rooted_merge(&self) -> bool {
-        #[cfg(test)]
-        {
-            self.rooted_merge
-        }
-        #[cfg(not(test))]
-        {
-            false
-        }
+        self.rooted_merge
     }
 
     #[cfg(test)]
@@ -2301,8 +2301,10 @@ pub struct Saturation {
     adaptive_attempts: u32,
     /// item 1061 phase 2 dense union-find and cached canonical map for rooted constant
     /// merging; cleared at the end of every `run_with_all`
+    #[cfg(test)]
     merge: Merge,
     /// canonical map requested for the current `run` / `run_once` attempt
+    #[cfg(test)]
     canon_want: Option<std::sync::Arc<index::CanonMap>>,
     /// generated hub of the currently active item 805 reduction, if any
     active_hub: Option<NamedIndividual>,
@@ -2310,6 +2312,7 @@ pub struct Saturation {
     #[cfg(test)]
     merge_stop: Option<MergeStop>,
     /// set for the remainder of a call when `collect_same` declines on memory refusal
+    #[cfg(test)]
     merge_disabled: bool,
     /// retained self-contained answer published by a completed item 1075 split tree
     #[cfg(test)]
@@ -2971,6 +2974,7 @@ fn rep_key<'a>(n: &'a NamedIndividual, active_hub: Option<&NamedIndividual>) -> 
     (tier, n.as_str())
 }
 
+#[cfg(test)]
 #[inline]
 fn same_canon(
     a: &Option<std::sync::Arc<index::CanonMap>>,
@@ -2986,6 +2990,7 @@ fn same_canon(
 /// Dense integer union-find for item 1061 phase 2 constant merging, storing each
 /// participating individual string once with exact Item 1291 byte tracking and
 /// pre-admission before every allocation or container growth.
+#[cfg(test)]
 #[derive(Default)]
 struct Merge {
     names: Vec<NamedIndividual>,
@@ -3002,6 +3007,7 @@ struct Merge {
     frozen_bound: Option<usize>,
 }
 
+#[cfg(test)]
 impl Merge {
     fn clear(&mut self) {
         self.names = Vec::new();
@@ -5299,11 +5305,14 @@ impl Saturation {
             last_roots: Vec::new(),
             adaptive_run_id: 0,
             adaptive_attempts: 0,
+            #[cfg(test)]
             merge: Merge::default(),
+            #[cfg(test)]
             canon_want: None,
             active_hub: None,
             #[cfg(test)]
             merge_stop: None,
+            #[cfg(test)]
             merge_disabled: false,
             #[cfg(test)]
             split_answer: None,
@@ -9023,14 +9032,14 @@ impl Saturation {
         let force_no_track = false;
         self.el_no_track = force_no_track;
         self.el_track_memory_stop = None;
-        self.merge.clear();
-        self.canon_want = None;
         self.active_hub = None;
         #[cfg(test)]
         {
+            self.merge.clear();
+            self.canon_want = None;
             self.merge_stop = None;
+            self.merge_disabled = false;
         }
-        self.merge_disabled = false;
         let mut call_peak = 0usize;
         #[cfg(test)]
         if limits.rooted() && limits.rooted_merge() && !limits.el_only {
@@ -9074,8 +9083,11 @@ impl Saturation {
             // Its charges draw first on what the pool admitted. Whether it passed a bound
             // on derived conclusions, or withdrew a rooted answer, is the new run's to say.
             self.reset_empty();
-            self.merge.clear();
-            self.canon_want = None;
+            #[cfg(test)]
+            {
+                self.merge.clear();
+                self.canon_want = None;
+            }
             self.dl_worked.store(false, Ordering::Relaxed);
             self.rooted_declined = false;
             self.el_track_memory_stop = None;
@@ -9105,8 +9117,11 @@ impl Saturation {
             #[cfg(test)]
             el_test_hooks::hit_no_track_retry();
             self.reset_empty();
-            self.merge.clear();
-            self.canon_want = None;
+            #[cfg(test)]
+            {
+                self.merge.clear();
+                self.canon_want = None;
+            }
             self.dl_worked.store(false, Ordering::Relaxed);
             self.rooted_declined = false;
             self.el_track_memory_stop = None;
@@ -9169,8 +9184,11 @@ impl Saturation {
             // already took a diagonal), under a bound of its own, before it goes without
             // counting. Its charges draw first on what the pool admitted.
             self.reset_empty();
-            self.merge.clear();
-            self.canon_want = None;
+            #[cfg(test)]
+            {
+                self.merge.clear();
+                self.canon_want = None;
+            }
             self.dl_worked.store(false, Ordering::Relaxed);
             self.no_per_holder = true;
             r = self.run_attempt(
@@ -9231,8 +9249,11 @@ impl Saturation {
             // 1395), before it falls back to the Horn rules. Its charges draw first on what
             // the pool admitted.
             self.reset_empty();
-            self.merge.clear();
-            self.canon_want = None;
+            #[cfg(test)]
+            {
+                self.merge.clear();
+                self.canon_want = None;
+            }
             self.dl_worked.store(false, Ordering::Relaxed);
             self.no_counting = true;
             #[cfg(test)]
@@ -9292,10 +9313,10 @@ impl Saturation {
             // paths it takes without the option and the axioms outside OWL 2 EL are left
             // out and reported, before it falls back further. Its charges draw first on
             // what the pool admitted.
-            self.merge.clear();
-            self.canon_want = None;
             #[cfg(test)]
             {
+                self.merge.clear();
+                self.canon_want = None;
                 self.merge_stop = None;
             }
             self.reset_empty();
@@ -9331,10 +9352,10 @@ impl Saturation {
             // Tier D passed its budget or the caller's: the run starts again with the Horn
             // rules, which leave the disjunctive axioms out. Its charges draw first on
             // what the pool admitted for the run of Tier D.
-            self.merge.clear();
-            self.canon_want = None;
             #[cfg(test)]
             {
+                self.merge.clear();
+                self.canon_want = None;
                 self.merge_stop = None;
             }
             self.reset_empty();
@@ -9369,10 +9390,10 @@ impl Saturation {
             // classifier did before the Horn rules and as the ELK mode does. Its charges
             // draw first on what the pool admitted for the Horn run, which the grant
             // still holds.
-            self.merge.clear();
-            self.canon_want = None;
             #[cfg(test)]
             {
+                self.merge.clear();
+                self.canon_want = None;
                 self.merge_stop = None;
             }
             self.reset_empty();
@@ -9406,14 +9427,14 @@ impl Saturation {
         if r.is_err() && self.dirty {
             self.reset_empty();
         }
-        self.merge.clear();
-        self.canon_want = None;
         self.active_hub = None;
         #[cfg(test)]
         {
+            self.merge.clear();
+            self.canon_want = None;
             self.merge_stop = None;
+            self.merge_disabled = false;
         }
-        self.merge_disabled = false;
         if let Ok((_, _, stats)) = &mut r {
             stats.peak_memory = stats.peak_memory.max(call_peak);
         }
@@ -9714,10 +9735,10 @@ impl Saturation {
             Err(Error::Memory { used, .. }) => *used,
             _ => 0,
         };
-        self.merge.clear();
-        self.canon_want = None;
         #[cfg(test)]
         {
+            self.merge.clear();
+            self.canon_want = None;
             self.merge_stop = None;
         }
         self.reset_empty();
@@ -11748,29 +11769,30 @@ impl Saturation {
         if attempt_kept && !direct {
             self.kept = None;
         }
-        let use_partition = limits.rooted_merge() && !self.merge_disabled;
         #[cfg(test)]
-        let use_partition = use_partition || self.split_cfg.is_some();
-        let want_canon = if limits.rooted()
-            && use_partition
-            && !self.no_rooted
-            && !limits.el_only
-            && !self.skip_dl
         {
-            self.merge.shared.clone()
-        } else {
-            None
-        };
-        if !same_canon(&self.interner.canon, &want_canon) {
-            self.reset_empty();
+            let use_partition =
+                (limits.rooted_merge() && !self.merge_disabled) || self.split_cfg.is_some();
+            let want_canon = if limits.rooted()
+                && use_partition
+                && !self.no_rooted
+                && !limits.el_only
+                && !self.skip_dl
+            {
+                self.merge.shared.clone()
+            } else {
+                None
+            };
+            if !same_canon(&self.interner.canon, &want_canon) {
+                self.reset_empty();
+            }
+            self.canon_want = want_canon;
         }
-        self.canon_want = want_canon;
         // the Horn share that a build over the rewriting gave up belongs to this run only
         self.horn_share = false;
         let reduce_mem = limits.max_memory.map(|m| {
             m.saturating_sub(
-                self.merge
-                    .uf_bytes()
+                self.merge_uf_bytes()
                     .saturating_add(self.canon_live_bytes()),
             )
         });
@@ -11892,10 +11914,14 @@ impl Saturation {
                         }
                         ok
                     };
+                    #[cfg(test)]
+                    let canon = self.canon_want.as_deref();
+                    #[cfg(not(test))]
+                    let canon = None;
                     let planned = match dl_reduce::plan_budgeted_for_data(
                         axioms,
                         reduce_mem,
-                        self.canon_want.as_deref(),
+                        canon,
                         plan_base,
                         &mut || poll(limits),
                         &mut plan_admit,
@@ -11935,12 +11961,10 @@ impl Saturation {
                     };
                     #[cfg(test)]
                     drop(_plan_guard);
-                    let mut declined = false;
+                    #[cfg(test)]
+                    let mut declined = matches!(planned, dl_reduce::Plan::Declined);
                     match planned {
-                        dl_reduce::Plan::NotNeeded => {}
-                        dl_reduce::Plan::Declined => {
-                            declined = true;
-                        }
+                        dl_reduce::Plan::NotNeeded | dl_reduce::Plan::Declined => {}
                         dl_reduce::Plan::Ready(mut red) => {
                             let all_bytes = red
                                 .all_len(axioms)
@@ -11950,7 +11974,10 @@ impl Saturation {
                                 .saturating_add(all_bytes);
                             if !plan_admit(red_live) {
                                 drop(red);
-                                declined = true;
+                                #[cfg(test)]
+                                {
+                                    declined = true;
+                                }
                             } else {
                                 // the interner of an earlier run holds names and individuals that
                                 // decide the tiers, so the rewritten axioms start from nothing
@@ -12110,6 +12137,7 @@ impl Saturation {
                                                 used: *call_peak,
                                             });
                                         }
+                                        #[cfg(test)]
                                         if self.merge.restarts > 0
                                             || self.merge.active_hub.is_some()
                                             || self.canon_want.is_some()
@@ -12134,6 +12162,7 @@ impl Saturation {
                             used: *call_peak,
                         });
                     }
+                    #[cfg(test)]
                     if declined
                         && (self.merge.restarts > 0
                             || self.merge.active_hub.is_some()
@@ -12465,7 +12494,10 @@ impl Saturation {
         self.query_cache = std::sync::OnceLock::new();
         if full {
             self.interner = Interner::default();
-            self.interner.canon = self.canon_want.clone();
+            #[cfg(test)]
+            {
+                self.interner.canon = self.canon_want.clone();
+            }
             self.ctx = Vec::new();
             self.disjoint = Vec::new();
             self.dynamic = None;
@@ -12505,9 +12537,10 @@ impl Saturation {
         let dyn_retained_bytes = self.dynamic.as_ref().map_or(0, |d| d.retained_bytes());
         let old_bytes = old_ix_bytes
             + dyn_retained_bytes
-            + self.dl_run.as_ref().map_or(0, |d| {
-                d.table.bytes() + d.lits.bytes() + d.split_meta_bytes()
-            })
+            + self
+                .dl_run
+                .as_ref()
+                .map_or(0, dl_rules::DlRun::retained_metadata_bytes)
             + self.last_roots.capacity() * 4
             + if keep_el_state {
                 self.worlds_bytes().saturating_add(self.el_deps.bytes())
@@ -12699,10 +12732,10 @@ impl Saturation {
                 used: normalized_peak.max(outside_peak),
             });
         }
-        let check_rooted_eligibility = self.merge.restarts > 0;
         #[cfg(test)]
         let check_rooted_eligibility =
-            check_rooted_eligibility && !self.split_cfg.as_ref().is_some_and(|c| c.top_case);
+            self.merge.restarts > 0 && !self.split_cfg.as_ref().is_some_and(|c| c.top_case);
+        #[cfg(test)]
         if check_rooted_eligibility && (!disj || ix.dl.as_deref().and_then(|d| d.root).is_none()) {
             // Rooted eligibility was lost after a derived merge restart: never answer in
             // Horn/EL/unrooted-DL using aliases derived by the discarded rooted theory.
@@ -13479,13 +13512,13 @@ impl Saturation {
                     policy,
                     fallback_fixed,
                 );
-                let effective_cap = self
-                    .merge
-                    .frozen_bound
-                    .unwrap_or_else(|| selected.work_limit());
+                let effective_cap = selected.work_limit();
+                #[cfg(test)]
+                let effective_cap = self.merge.frozen_bound.unwrap_or(effective_cap);
                 #[cfg(test)]
                 LAST_ROOTED_WORK_LIMIT.with(|c| c.set(effective_cap));
                 d.set_work_limit(effective_cap);
+                #[cfg(test)]
                 if self.merge.spent > 0 {
                     d.add_carried(self.merge.spent);
                 }
@@ -13824,10 +13857,12 @@ impl Saturation {
             Stop::Timeout => Error::Timeout,
             // the bound on derived conclusions goes back as the memory error that the
             // fallback chain of `run_with` takes
-            Stop::Memory { used }
-            | Stop::Work { used }
-            | Stop::Merge { used }
-            | Stop::Split { used } => Error::Memory {
+            Stop::Memory { used } | Stop::Work { used } => Error::Memory {
+                limit: limits.max_memory.unwrap_or(usize::MAX),
+                used,
+            },
+            #[cfg(test)]
+            Stop::Merge { used } | Stop::Split { used } => Error::Memory {
                 limit: limits.max_memory.unwrap_or(usize::MAX),
                 used,
             },
@@ -13888,10 +13923,10 @@ impl Saturation {
         }
         let mut totals = match (sat_totals, sat_stop) {
             (t, None) => t,
+            #[cfg(test)]
             (_, Some(Stop::Merge { used })) => {
                 // Disable merge and split discovery outside the main round and inspect the
                 // winning payload after all workers have joined.
-                #[cfg(test)]
                 if let Some(d) = &dl_run {
                     d.set_merge(false);
                     d.set_split_mode(dl_rules::SplitMode::Disabled);
@@ -13919,7 +13954,6 @@ impl Saturation {
                         });
                     }
                     self.dl_worked.store(true, Ordering::Relaxed);
-                    #[cfg(test)]
                     PASSED_AT.with(|p| p.set(d.work()));
                 }
                 return Err(Error::Memory {
@@ -13927,8 +13961,8 @@ impl Saturation {
                     used,
                 });
             }
+            #[cfg(test)]
             (_, Some(Stop::Split { used })) => {
-                #[cfg(test)]
                 if let Some(d) = &dl_run {
                     let allow_top = d.split_mode().allows_top();
                     d.set_merge(false);
@@ -13979,7 +14013,6 @@ impl Saturation {
                         });
                     }
                     self.dl_worked.store(true, Ordering::Relaxed);
-                    #[cfg(test)]
                     PASSED_AT.with(|p| p.set(d.work()));
                 }
                 return Err(Error::Memory {
@@ -13993,6 +14026,7 @@ impl Saturation {
                         Some(peak_after_pre.max(t.admitted_peak).max(t.paid));
                     return Err(stopped(s));
                 }
+                #[cfg(test)]
                 if let Some(d) = &dl_run {
                     let _ = d.take_merged();
                     let _ = d.take_winning_split();
@@ -14007,6 +14041,7 @@ impl Saturation {
                         Some(peak_after_pre.max(t.admitted_peak).max(t.paid));
                     return Err(stopped(s));
                 }
+                #[cfg(test)]
                 if let Some(d) = &dl_run {
                     let _ = d.take_merged();
                     let _ = d.take_winning_split();
@@ -14020,6 +14055,7 @@ impl Saturation {
                 return Err(stopped(s));
             }
         };
+        #[cfg(test)]
         if let Some(d) = &dl_run {
             // Never trigger merge or split discovery in later marking/test rounds.
             d.set_merge(false);
@@ -17937,9 +17973,14 @@ impl Saturation {
             && !root.is_some_and(bottom)
     }
 
+    #[cfg(not(test))]
+    fn canon_live_bytes(&self) -> usize {
+        self.interner.canon_bytes()
+    }
+
     /// Exact live bytes of all distinct `Arc<CanonMap>` allocations currently owned by
-    /// `self`, counting each distinct `Arc` allocation once even when shared across
-    /// `interner.canon`, `canon_want`, and `merge.shared`.
+    /// `self`, accounting for sharing across `interner.canon`, `canon_want`, and `merge.shared`.
+    #[cfg(test)]
     fn canon_live_bytes(&self) -> usize {
         let mut ptrs: [Option<*const index::CanonMap>; 3] = [None; 3];
         let mut n = 0usize;
@@ -17960,6 +18001,15 @@ impl Saturation {
 
     /// Deterministic logical bytes of all distinct `Arc<CanonMap>` allocations owned by
     /// `self`.
+    #[cfg(not(test))]
+    fn canon_logical_bytes(&self) -> usize {
+        self.interner
+            .canon
+            .as_ref()
+            .map_or(0, |arc| arc.logical_bytes())
+    }
+
+    #[cfg(test)]
     fn canon_logical_bytes(&self) -> usize {
         let mut ptrs: [Option<*const index::CanonMap>; 3] = [None; 3];
         let mut n = 0usize;
@@ -17978,11 +18028,21 @@ impl Saturation {
         sum
     }
 
+    fn merge_uf_bytes(&self) -> usize {
+        #[cfg(test)]
+        {
+            self.merge.uf_bytes()
+        }
+        #[cfg(not(test))]
+        {
+            0
+        }
+    }
+
     /// Merge/canonical-map/hub bytes live on `self` beyond what `self.interner.bytes()`
     /// already counts.
     fn merge_extra_bytes(&self) -> usize {
-        self.merge
-            .uf_bytes()
+        self.merge_uf_bytes()
             .saturating_add(
                 self.canon_live_bytes()
                     .saturating_sub(self.interner.canon_bytes()),
@@ -18048,16 +18108,18 @@ impl Saturation {
                         .as_ref()
                         .map_or(Ok(0), |d| d.retained_bytes_poll(tick))?,
                 )
-                .saturating_add(self.dl_run.as_ref().map_or(0, |d| {
-                    d.table.bytes() + d.lits.bytes() + d.split_meta_bytes()
-                }))
+                .saturating_add(
+                    self.dl_run
+                        .as_ref()
+                        .map_or(0, dl_rules::DlRun::retained_metadata_bytes),
+                )
         } else {
             base.saturating_add(
                 self.interner
                     .bytes_poll(tick)?
                     .saturating_sub(self.interner.canon_bytes()),
             )
-            .saturating_add(self.merge.uf_bytes())
+            .saturating_add(self.merge_uf_bytes())
             .saturating_add(self.canon_live_bytes())
             .saturating_add(self.active_hub.as_ref().map_or(0, |h| h.as_str().len()))
         })
@@ -18085,7 +18147,7 @@ impl Saturation {
                 .map_or(0, |l| l.bytes())
             + ix.bytes_poll(tick)?
             + self.canon_live_bytes()
-            + self.merge.uf_bytes()
+            + self.merge_uf_bytes()
             + self.active_hub.as_ref().map_or(0, |h| h.as_str().len())
             + self.disjoint.capacity() * 24
             + self.retained_norm.as_ref().map_or(0, |r| r.bytes());
@@ -18097,6 +18159,10 @@ impl Saturation {
     }
 
     fn logical_index_bytes(&self, ix: &Index) -> usize {
+        #[cfg(test)]
+        let merge = self.merge.uf_logical_bytes();
+        #[cfg(not(test))]
+        let merge = 0;
         self.interner.len() * 40
             + self.interner.classes.logical_bytes()
             + self.interner.classes.name_bytes()
@@ -18108,7 +18174,7 @@ impl Saturation {
             + ix.logical_bytes()
             + self.interner.logical_scope_bytes()
             + self.canon_logical_bytes()
-            + self.merge.uf_logical_bytes()
+            + merge
             + self.disjoint.len() * 24
             + self.disjoint.iter().map(|d| d.len() * 4).sum::<usize>()
     }
@@ -18153,9 +18219,11 @@ impl Saturation {
                 .saturating_sub(self.merge.uf_bytes())
                 .saturating_add(self.context_bytes())
                 .saturating_add(self.dynamic.as_ref().map_or(0, |d| d.retained_bytes()))
-                .saturating_add(self.dl_run.as_ref().map_or(0, |d| {
-                    d.table.bytes() + d.lits.bytes() + d.split_meta_bytes()
-                }))
+                .saturating_add(
+                    self.dl_run
+                        .as_ref()
+                        .map_or(0, dl_rules::DlRun::retained_metadata_bytes),
+                )
                 .saturating_add(self.worlds_bytes())
                 .saturating_add(self.el_deps.bytes())
                 .saturating_add(self.chain_ranged_bytes())
@@ -18191,9 +18259,10 @@ impl Saturation {
             + root_bytes
             + self.context_bytes()
             + self.dynamic.as_ref().map_or(0, |d| d.retained_bytes())
-            + self.dl_run.as_ref().map_or(0, |d| {
-                d.table.bytes() + d.lits.bytes() + d.split_meta_bytes()
-            })
+            + self
+                .dl_run
+                .as_ref()
+                .map_or(0, dl_rules::DlRun::retained_metadata_bytes)
             + leaf_bytes
             + world_bytes
             + self.el_deps.bytes()

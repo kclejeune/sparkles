@@ -3218,15 +3218,24 @@ SubClassOf(:A ObjectMaxCardinality(2 :r :B))
 )
 ";
 
-/// The default of counting (roadmap item 896): `sparkles ontology classify` counts, and
-/// `SPARKLES_COUNTING=0` turns the default off for diagnostics, which leaves the number
-/// restrictions out.
+fn classification_result(o: &Output) -> serde_json::Value {
+    assert_eq!(o.status.code(), Some(0), "{}", err(o));
+    let mut result: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
+    let fields = result.as_object_mut().unwrap();
+    // Runtime stats and the temporary store and result IDs vary between invocations.
+    for key in ["stats", "classificationSource", "resultId"] {
+        fields.remove(key);
+    }
+    result
+}
+
+/// The CLI counts by default and ignores the retired counting environment switch.
 #[test]
 fn classify_counts_by_default() {
     let d = tempfile::tempdir().unwrap();
     let dir = d.path();
     std::fs::write(dir.join("count.ofn"), COUNTING_CLASH).unwrap();
-    let classify = |off: bool| {
+    let classify = |set_retired_switch: bool| {
         let mut c = Command::new(BIN);
         c.args([
             "ontology",
@@ -3239,30 +3248,24 @@ fn classify_counts_by_default() {
         .current_dir(dir)
         .env_remove("SPARKLES_SERVER")
         .env_remove("SPARKLES_COUNTING");
-        if off {
+        if set_retired_switch {
             c.env("SPARKLES_COUNTING", "0");
         }
-        let o = c.output().unwrap();
-        assert_eq!(o.status.code(), Some(0), "{}", err(&o));
-        serde_json::from_slice::<serde_json::Value>(&o.stdout).unwrap()
+        classification_result(&c.output().unwrap())
     };
     let j = classify(false);
     assert_eq!(j["complete"], true, "{j}");
     assert_eq!(j["unsatisfiableCount"], 1, "{j}");
-    let j = classify(true);
-    assert_eq!(j["complete"], false, "{j}");
-    assert_eq!(j["unsatisfiableCount"], 0, "{j}");
+    assert_eq!(classify(true), j);
 }
 
-/// The default of rooted classification (roadmap item 823): `sparkles ontology classify`
-/// runs rooted by default, and `SPARKLES_ROOTED=0` turns the default off for diagnostics,
-/// which leaves the union beside the assertion out.
+/// The CLI classifies with rooted rules by default and ignores the retired environment switch.
 #[test]
 fn classify_is_rooted_by_default() {
     let d = tempfile::tempdir().unwrap();
     let dir = d.path();
     std::fs::write(dir.join("irl1.ofn"), IRL1).unwrap();
-    let classify = |off: bool| {
+    let classify = |set_retired_switch: bool| {
         let mut c = Command::new(BIN);
         c.args([
             "ontology",
@@ -3277,12 +3280,10 @@ fn classify_is_rooted_by_default() {
         .current_dir(dir)
         .env_remove("SPARKLES_SERVER")
         .env_remove("SPARKLES_ROOTED");
-        if off {
+        if set_retired_switch {
             c.env("SPARKLES_ROOTED", "0");
         }
-        let o = c.output().unwrap();
-        assert_eq!(o.status.code(), Some(0), "{}", err(&o));
-        serde_json::from_slice::<serde_json::Value>(&o.stdout).unwrap()
+        classification_result(&c.output().unwrap())
     };
     let j = classify(false);
     assert_eq!(j["complete"], true, "{j}");
@@ -3293,13 +3294,5 @@ fn classify_is_rooted_by_default() {
             .contains(&serde_json::json!("http://example.org/irl#Ans")),
         "{j}"
     );
-    let j = classify(true);
-    assert_eq!(j["complete"], false, "{j}");
-    assert!(
-        !j["class"]["superClasses"]
-            .as_array()
-            .unwrap()
-            .contains(&serde_json::json!("http://example.org/irl#Ans")),
-        "{j}"
-    );
+    assert_eq!(classify(true), j);
 }

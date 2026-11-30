@@ -1002,57 +1002,60 @@ pub fn flush<S: Sink>(ix: &Index, st: &mut State, out: &mut S, budget: usize) ->
             x.store.interrupted = true;
             break;
         }
-        if max_guard.dl().merge_enabled()
-            && const_eq(&max_guard, &x.store.clauses[id as usize].c, inv, aux).is_some()
+        #[cfg(test)]
         {
-            if !harvest_and_halt_merge(x, inv, aux, &mut max_guard) {
-                x.store.interrupted = true;
-            }
-            break;
-        }
-        let split_mode = max_guard.dl().split_mode();
-        if split_mode.discovers_eq() {
-            let mut scan = Scan(0);
-            let cand = disj_const_eq_sink(
-                &x.store.clauses[id as usize].c,
-                id as usize,
-                &mut max_guard,
-                inv,
-                &mut scan,
-            );
-            scan.charge_pending(&mut max_guard);
-            if max_guard.stopped() {
-                x.store.interrupted = true;
+            if max_guard.dl().merge_enabled()
+                && const_eq(&max_guard, &x.store.clauses[id as usize].c, inv, aux).is_some()
+            {
+                if !harvest_and_halt_merge(x, inv, aux, &mut max_guard) {
+                    x.store.interrupted = true;
+                }
                 break;
             }
-            if let Some(cand) = cand {
-                // ALWAYS POPULATE `best` + atomic hints for both pure and mixed clauses,
-                // regardless of current work count.
-                max_guard.dl().record_split_cand(cand);
-                if cand.prio == 2
-                    && (split_mode.eager_pure()
-                        || (split_mode.eq_at_probe() && max_guard.dl().split_probe() == 0))
-                {
-                    let won = {
-                        let mut slot = max_guard.dl().split_slot.lock();
-                        if slot.winner.is_none() {
-                            slot.winner = Some(cand);
-                            let won = max_guard.publish_split_stop();
-                            if !won {
-                                slot.winner = None;
+            let split_mode = max_guard.dl().split_mode();
+            if split_mode.discovers_eq() {
+                let mut scan = Scan(0);
+                let cand = disj_const_eq_sink(
+                    &x.store.clauses[id as usize].c,
+                    id as usize,
+                    &mut max_guard,
+                    inv,
+                    &mut scan,
+                );
+                scan.charge_pending(&mut max_guard);
+                if max_guard.stopped() {
+                    x.store.interrupted = true;
+                    break;
+                }
+                if let Some(cand) = cand {
+                    // ALWAYS POPULATE `best` + atomic hints for both pure and mixed clauses,
+                    // regardless of current work count.
+                    max_guard.dl().record_split_cand(cand);
+                    if cand.prio == 2
+                        && (split_mode.eager_pure()
+                            || (split_mode.eq_at_probe() && max_guard.dl().split_probe() == 0))
+                    {
+                        let won = {
+                            let mut slot = max_guard.dl().split_slot.lock();
+                            if slot.winner.is_none() {
+                                slot.winner = Some(cand);
+                                let won = max_guard.publish_split_stop();
+                                if !won {
+                                    slot.winner = None;
+                                }
+                                won
+                            } else {
+                                false
                             }
-                            won
-                        } else {
-                            false
+                        };
+                        if won {
+                            max_guard.wake_split_stop();
+                            break;
                         }
-                    };
-                    if won {
-                        max_guard.wake_split_stop();
-                        break;
-                    }
-                    if max_guard.stopped() {
-                        x.store.interrupted = true;
-                        break;
+                        if max_guard.stopped() {
+                            x.store.interrupted = true;
+                            break;
+                        }
                     }
                 }
             }
@@ -1137,6 +1140,7 @@ pub fn flush<S: Sink>(ix: &Index, st: &mut State, out: &mut S, budget: usize) ->
 /// equality `⊤ → u ≈ v` with `u != v` and neither constant skipped by `DlRun::merge_skip`.
 /// Strictly rejects non-empty bodies, disjunctions, inequalities, and function/variable
 /// terms.
+#[cfg(test)]
 fn const_eq<S: Sink>(
     out: &S,
     c: &Clause,
@@ -1169,6 +1173,7 @@ fn const_eq<S: Sink>(
 /// Returns `true` only when this call won `STOP_MERGE` and published the payload.
 /// Returns `false` if any bound, memory refusal, cancellation, timeout, or racing stop
 /// intervened, leaving no leaked debit or stale payload.
+#[cfg(test)]
 fn harvest_and_halt_merge<S: Sink>(
     x: &mut DlSt,
     inv: impl Fn(Role) -> Option<Role> + Copy,
@@ -1233,8 +1238,10 @@ fn harvest_and_halt_merge<S: Sink>(
 }
 
 /// Literals scanned between cooperative polls in [`disj_const_eq`].
+#[cfg(test)]
 const HEAD_POLL_EVERY: usize = 1024;
 
+#[cfg(test)]
 fn inspect_split_lit(
     lit: Lit,
     dl: &super::dl_rules::DlRun,
@@ -1273,6 +1280,7 @@ fn inspect_split_lit(
 
 /// Inspects a live empty-body root clause with `head().len() >= 2` during `dl_root::flush`,
 /// charging every completed block of reads to `out` before polling `out.go_on()`.
+#[cfg(test)]
 fn disj_const_eq_sink<S: Sink>(
     c: &Clause,
     slot_id: usize,
@@ -1316,6 +1324,7 @@ fn disj_const_eq_sink<S: Sink>(
 /// Scans every literal in `c.head()`, metering reads under `scan` and polling `poll()`
 /// every [`HEAD_POLL_EVERY`] literals. Returns `None` when stopped, ineligible, or when
 /// every constant-equality disjunct is already decided in `dl.branch_neq`.
+#[cfg(test)]
 pub(crate) fn disj_const_eq(
     c: &Clause,
     slot_id: usize,
@@ -1353,6 +1362,7 @@ pub(crate) fn disj_const_eq(
 
 /// Metered, cooperatively polled rescan of the root clause store under `root_st` when
 /// `SplitSlot::best` was killed by subsumption or was empty at probe time.
+#[cfg(test)]
 pub(super) fn rescan_split_cand(
     ix: &Index,
     x: &DlSt,
@@ -4942,11 +4952,12 @@ fn m_stopped<S: Sink>(st: &mut State, out: &S) -> bool {
     true
 }
 
-/// A scan of the repair whose reads mostly send nothing: it counts them, charges a
-/// conclusion for each [`WORK_READS`] of them and checks the run's bounds after every
-/// [`M_SCAN`] of them.
+/// Counts reads during experimental merge and split scans. The scan charges one conclusion
+/// per [`WORK_READS`] reads and checks the run's bounds every [`M_SCAN`] reads.
+#[cfg(test)]
 pub(crate) struct Scan(usize);
 
+#[cfg(test)]
 impl Scan {
     /// Counts `n` reads, false when a check of the bounds stopped the scan.
     fn read<S: Sink>(&mut self, n: usize, out: &mut S) -> bool {
@@ -5004,6 +5015,7 @@ fn m_poll<S: Sink>(k: usize, st: &mut State, out: &mut S) -> bool {
 const M_POLL: usize = 64;
 
 /// The reads between two polls of the run's bounds in the repair's scans.
+#[cfg(test)]
 const M_SCAN: usize = 1024;
 
 /// Makes the repair's state of a context with its first use, and counts it.

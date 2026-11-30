@@ -196,6 +196,46 @@ fn oracle_pairs(
 }
 
 #[test]
+fn parallel_saturation_applies_the_test_arm_on_helpers() {
+    use crate::classify::dl_rules::{TestArm, TestArmGuard, test_arm};
+    use crate::classify::saturate::{HELPER, WORKER, with_force_helper_work};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let arm = TestArm {
+        select_ground: false,
+        ground_body_cut: false,
+        sel_partners_x: false,
+        join_exempt: 2,
+    };
+    let _arm = TestArmGuard::install(Some(arm));
+    let axioms = ofn_read::parse(CASE).unwrap().axioms;
+    let observed = Arc::new(AtomicBool::new(false));
+    let helper_observed = Arc::clone(&observed);
+    let answer = with_force_helper_work(|| {
+        Classifier::of(&axioms).classify(&Limits {
+            threads: 4,
+            rooted: true,
+            dl_steps: false,
+            cancelled: Some(Arc::new(move || {
+                if WORKER.get() == HELPER {
+                    assert_eq!(test_arm(), Some(arm));
+                    helper_observed.store(true, Ordering::Relaxed);
+                }
+                false
+            })),
+            ..Limits::default()
+        })
+    })
+    .unwrap();
+    assert!(answer.complete);
+    assert!(
+        observed.load(Ordering::Relaxed),
+        "a helper must apply the arm"
+    );
+}
+
+#[test]
 fn a_tautological_return_product_is_owed_nothing() {
     use crate::classify::dl_rules::{TestArm, set_test_arm};
     set_test_arm(Some(TestArm {

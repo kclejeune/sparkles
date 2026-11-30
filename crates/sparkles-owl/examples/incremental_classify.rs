@@ -83,12 +83,18 @@ fn main() {
             "--el-only" => el_only = true,
             "--check" => check = true,
             "--abox" => abox = true,
+            "--" => {
+                if let Some(path) = args.last() {
+                    input = Some(path);
+                }
+                break;
+            }
             _ if a.starts_with('-') => panic!("unknown option {a}"),
             _ => input = Some(a),
         }
     }
     let input = input.expect(
-        "usage: incremental_classify [--threads N] [--edits N] [--seed N] [--check] [--abox] [--el-only] INPUT",
+        "usage: incremental_classify [--threads N] [--edits N] [--seed N] [--check] [--abox] [--el-only] [--] INPUT",
     );
     let text = std::fs::read_to_string(&input).expect("the input file");
     let doc = ofn_read::parse(&text).expect("functional-style syntax");
