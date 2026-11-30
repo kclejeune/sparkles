@@ -2416,3 +2416,309 @@ fn incompatible_refusal_preserves_concurrent_kept_read_lru_touch() {
         );
     }
 }
+
+#[test]
+fn kept_assertions_horn_individuals_keys_universal_data_and_eager_parity() {
+    use crate::DatasetOptions;
+    use crate::store::Store;
+    use sparkles_core::sparql::pool::QueryPool;
+
+    // 1. Persistent dataset with Horn + individuals + HasKey + owl:topObjectProperty + data
+    //    restrictions under default `assertions: true` (coordinating item 753 with item 590).
+    let dir = tempfile::tempdir().unwrap();
+    let pool = QueryPool::with_retained_capacity(64 << 20, 64 << 20).unwrap();
+    let ds = Dataset::from_store_with(
+        Store::open(&dir.path().join("horn_db"), Default::default()).unwrap(),
+        DatasetOptions {
+            pool: Some(pool.clone()),
+            ..Default::default()
+        },
+    );
+    ds.update(
+        "PREFIX : <http://ex.org/>
+         PREFIX owl: <http://www.w3.org/2002/07/owl#>
+         PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>
+         PREFIX xsd: <http://www.w3.org/2001/XMLSchema#>
+         INSERT DATA {
+           :r a owl:ObjectProperty .
+           :rinv a owl:ObjectProperty ; owl:inverseOf :r .
+           :code a owl:DatatypeProperty , owl:FunctionalProperty .
+           :Person a owl:Class ; owl:hasKey ( :r :code ) ;
+             rdfs:subClassOf [ a owl:Restriction ; owl:onProperty :r ; owl:allValuesFrom :Tag ] .
+           :Tag a owl:Class .
+           :Trigger a owl:Class ;
+             rdfs:subClassOf [ a owl:Restriction ; owl:onProperty owl:topObjectProperty ; owl:allValuesFrom :Global ] .
+           :Global a owl:Class .
+           :K a owl:Class ; rdfs:subClassOf :L .
+           :L a owl:Class .
+           :alice a :Person ; :r :x ; :code 7 .
+           :bob a :Person ; :r :x ; :code 7 .
+           :t1 a :Trigger .
+         }",
+    )
+    .unwrap();
+
+    let creq = ClassifyRequest {
+        assertions: true,
+        threads: 1,
+        ..Default::default()
+    };
+    let fresh_opts = QueryOptions {
+        no_cache: true,
+        ..opts()
+    };
+    let check_parity = |ds: &Dataset, creq: &ClassifyRequest, label: &str| {
+        let kept = ds.ontology().classify(&req(), creq, &opts()).unwrap();
+        let fresh = ds.ontology().classify(&req(), creq, &fresh_opts).unwrap();
+        assert_eq!(
+            kept.classification.consistent, fresh.classification.consistent,
+            "{label}: consistent"
+        );
+        assert_eq!(
+            kept.classification.consistency, fresh.classification.consistency,
+            "{label}: consistency"
+        );
+        assert_eq!(
+            kept.classification.complete, fresh.classification.complete,
+            "{label}: complete"
+        );
+        assert_eq!(
+            kept.classification.taxonomy.axioms(),
+            fresh.classification.taxonomy.axioms(),
+            "{label}: taxonomy"
+        );
+        assert_eq!(kept.excluded.as_ref(), fresh.excluded.as_ref(), "{label}");
+        kept
+    };
+
+    let c0 = check_parity(&ds, &creq, "horn cold");
+    assert!(c0.retained());
+    let pub0 = c0.publication.id;
+
+    // ABox-only commit: exercises item 590's WAL log diff + item 753's incremental Horn+indiv.
+    ds.update(
+        "PREFIX : <http://ex.org/>
+         INSERT DATA { :charlie a :K . }",
+    )
+    .unwrap();
+    let c1 = check_parity(&ds, &creq, "horn abox insert");
+    assert!(c1.retained());
+    assert!(
+        c1.classification.stats.incremental,
+        "expected incremental Horn+indiv classification after ABox edit"
+    );
+
+    // Pre-mutation refusal (deadline, cancellation, tight memory) preserves the prior kept slot.
+    ds.update(
+        "PREFIX : <http://ex.org/>
+         INSERT DATA { :dave a :L . }",
+    )
+    .unwrap();
+    let pub_before_refusal = result_slot(&ds, true, false).unwrap().id;
+    let expired = QueryOptions {
+        deadline: Some(std::time::Instant::now() - Duration::from_secs(1)),
+        ..opts()
+    };
+    assert!(matches!(
+        ds.ontology().classify(&req(), &creq, &expired),
+        Err(Error::Timeout)
+    ));
+    assert_eq!(
+        result_slot(&ds, true, false).unwrap().id,
+        pub_before_refusal
+    );
+    let cancelled = QueryOptions {
+        cancel: Some(Arc::new(std::sync::atomic::AtomicBool::new(true))),
+        ..opts()
+    };
+    assert!(matches!(
+        ds.ontology().classify(&req(), &creq, &cancelled),
+        Err(Error::Cancelled)
+    ));
+    assert_eq!(
+        result_slot(&ds, true, false).unwrap().id,
+        pub_before_refusal
+    );
+    let tight_mem = QueryOptions {
+        max_memory_bytes: Some(1),
+        ..opts()
+    };
+    assert!(matches!(
+        ds.ontology().classify(&req(), &creq, &tight_mem),
+        Err(Error::BudgetExceeded(_))
+    ));
+    assert_eq!(
+        result_slot(&ds, true, false).unwrap().id,
+        pub_before_refusal
+    );
+    assert_ne!(pub_before_refusal, pub0);
+
+    // Normal classification after refusals succeeds incrementally and matches fresh.
+    let c2 = check_parity(&ds, &creq, "horn after refusals");
+    assert!(c2.classification.stats.incremental);
+
+    // 2. Disjunctive counting ontology with Expansion::Eager across SPARQL edits.
+    let ds_dl = Dataset::memory();
+    ds_dl
+        .update(
+            "PREFIX : <http://ex.org/>
+             PREFIX owl: <http://www.w3.org/2002/07/owl#>
+             PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>
+             INSERT DATA {
+               :r a owl:ObjectProperty .
+               :A a owl:Class ;
+                 rdfs:subClassOf [ a owl:Class ; owl:unionOf ( :B :C ) ] ;
+                 rdfs:subClassOf [ a owl:Restriction ; owl:onProperty :r ; owl:maxQualifiedCardinality \"1\"^^<http://www.w3.org/2001/XMLSchema#nonNegativeInteger> ; owl:onClass :Q ] .
+               :B a owl:Class ; rdfs:subClassOf [ a owl:Restriction ; owl:onProperty :r ; owl:someValuesFrom :F1 ] , [ a owl:Restriction ; owl:onProperty :r ; owl:someValuesFrom :F2 ] .
+               :C a owl:Class ; rdfs:subClassOf [ a owl:Restriction ; owl:onProperty :r ; owl:someValuesFrom :F1 ] , [ a owl:Restriction ; owl:onProperty :r ; owl:someValuesFrom :F2 ] .
+               :F1 a owl:Class ; rdfs:subClassOf :Q ; owl:disjointWith :F2 .
+               :F2 a owl:Class ; rdfs:subClassOf :Q .
+               :Q a owl:Class .
+               :K a owl:Class ; rdfs:subClassOf :L .
+               :L a owl:Class .
+             }",
+        )
+        .unwrap();
+    let eager_req = ClassifyRequest {
+        assertions: true,
+        expansion: Expansion::Eager,
+        threads: 1,
+        ..Default::default()
+    };
+    let d0 = check_parity(&ds_dl, &eager_req, "counting eager cold");
+    assert!(d0.retained());
+    ds_dl
+        .update("PREFIX : <http://ex.org/> PREFIX owl: <http://www.w3.org/2002/07/owl#> PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#> INSERT DATA { :Leaf a owl:Class ; rdfs:subClassOf :K . }")
+        .unwrap();
+    let d1 = check_parity(&ds_dl, &eager_req, "counting eager leaf");
+    assert!(d1.classification.stats.incremental);
+}
+
+#[test]
+fn durable_classify_job_preserves_item_589_with_incremental_horn_individuals() {
+    use crate::jobs::{Caller, ClassifyRun, Submission};
+    use oxrdf::NamedNode;
+    use sparkles_core::jobs::{Definition, Settings};
+    use std::sync::atomic::AtomicBool;
+
+    let dir = tempfile::tempdir().unwrap();
+    let ds = Dataset::open(dir.path().join("job_db")).unwrap();
+    ds.update(
+        "PREFIX : <http://ex.org/>
+         PREFIX owl: <http://www.w3.org/2002/07/owl#>
+         PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>
+         INSERT DATA {
+           :r a owl:ObjectProperty .
+           :rinv a owl:ObjectProperty ; owl:inverseOf :r .
+           :A a owl:Class ;
+             rdfs:subClassOf [ a owl:Restriction ; owl:onProperty :r ; owl:allValuesFrom :B ] .
+           :B a owl:Class .
+           :K a owl:Class ; rdfs:subClassOf :L .
+           :L a owl:Class .
+           :A owl:disjointWith :K .
+           :a a :A .
+         }",
+    )
+    .unwrap();
+
+    let jobs = ds.jobs();
+    let mut settings = Settings {
+        enabled: true,
+        ..Settings::default()
+    };
+    settings.definitions.insert(
+        "horn-auto".into(),
+        Definition::classify(Some("urn:inferred:horn-auto".into())),
+    );
+    jobs.configure(&settings).unwrap();
+
+    let admin = Caller::admin(NamedNode::new_unchecked("http://ex.org/admin"));
+    let worker = Caller::builtin();
+    let stop = Arc::new(AtomicBool::new(false));
+
+    let run_once = |key: &str, label: &str| {
+        jobs.submit(
+            &Submission::new("horn-auto", json!({"assertions": true, "threads": 1}), key),
+            &admin,
+        )
+        .unwrap();
+        let claimed = jobs.claim_builtin(&[], &worker).unwrap().expect("claimed");
+        match jobs.run_classify(&claimed, &worker, opts(), &stop).unwrap() {
+            ClassifyRun::Published { checkpoint, .. } => checkpoint,
+            other => panic!("{label}: expected Published, got {other:?}"),
+        }
+    };
+
+    let cp1 = run_once("k1", "initial durable horn classify");
+    assert!(cp1.assertions);
+    assert!(cp1.complete);
+    assert!(cp1.retained);
+    assert_eq!(cp1.consistency, "consistent");
+
+    // The assertion edit makes the ontology inconsistent and changes the published taxonomy.
+    let collapsed = "ASK {
+        GRAPH <urn:inferred:horn-auto> {
+            <http://www.w3.org/2002/07/owl#Thing>
+                (<http://www.w3.org/2002/07/owl#equivalentClass>|
+                 ^<http://www.w3.org/2002/07/owl#equivalentClass>) ?class .
+        }
+    }";
+    assert!(!ds.ask(collapsed).unwrap());
+    ds.update(&format!("{P} INSERT DATA {{ :a a :K . }}"))
+        .unwrap();
+    let cp2 = run_once("k2", "incremental durable horn classify");
+    assert!(cp2.assertions);
+    assert!(cp2.complete);
+    assert!(cp2.retained);
+    assert!(cp2.commit > cp1.commit);
+    assert_eq!(cp2.consistency, "inconsistent");
+    assert!(ds.ask(collapsed).unwrap());
+    let at_cp2 = OntologyRequest {
+        at: Some(At::Commit(cp2.commit)),
+        ..req()
+    };
+    let kept = read(
+        &ds,
+        &at_cp2,
+        &KeptQuery {
+            assertions: true,
+            ..Default::default()
+        },
+    );
+    assert_eq!(kept.status, Status::Available);
+    assert_eq!(kept.commit, cp2.commit);
+    let published = result_slot(&ds, true, false).unwrap();
+    assert_eq!(
+        published.classification.stats.tier,
+        sparkles_owl::classify::Tier::Horn
+    );
+    assert!(published.classification.stats.incremental);
+    let fresh = ds
+        .ontology()
+        .classify(
+            &at_cp2,
+            &ClassifyRequest {
+                assertions: true,
+                threads: 1,
+                ..Default::default()
+            },
+            &QueryOptions {
+                no_cache: true,
+                ..opts()
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        published.classification.taxonomy,
+        fresh.classification.taxonomy
+    );
+    assert_eq!(
+        published.classification.consistency,
+        fresh.classification.consistency
+    );
+    assert_eq!(
+        published.classification.complete,
+        fresh.classification.complete
+    );
+    assert_eq!(published.excluded.as_ref(), fresh.excluded.as_ref());
+}

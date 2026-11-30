@@ -2302,7 +2302,7 @@ mod classification {
         assert!(after.classification.complete, "{:?}", after.excluded);
         assert!(after.retained && !after.reused);
         assert!(after.publication.metadata().assertions);
-        // the kept run of the terminology at this commit read that assertion too
+        // the kept run of the terminology at this commit keeps its own slot
         let tbox = h.classify(&req, &terminology(), &opts()).unwrap();
         assert!(!tbox.classification.complete && tbox.retained);
         let last = h
@@ -2311,6 +2311,7 @@ mod classification {
         assert!(last.classification.complete && last.retained && last.reused);
         assert_eq!(last.publication.id, after.publication.id);
         assert!(last.publication.metadata().assertions);
+        assert_eq!(last.publication.id, after.publication.id);
     }
 
     /// A default run that writes its taxonomy refuses a commit between the
@@ -2500,8 +2501,8 @@ mod classification {
         .unwrap();
         let h = ds.ontology();
         let req = OntologyRequest::default();
-        // Both the default assertion-inclusive slot and the terminology-only slot keep
-        // their incomplete answers independently and reuse them on repeat calls.
+        // Terminology and assertions keep independent slots (item 590); both see the
+        // SWRL rule triple as unmapped and reuse their own kept publication on repeat.
         let first = h
             .classify(&req, &ClassifyRequest::default(), &opts())
             .unwrap();
@@ -2511,6 +2512,13 @@ mod classification {
         incomplete(&tbox.classification, "terminology");
         assert!(tbox.retained && !tbox.reused, "terminology");
         assert_ne!(tbox.publication.id, first.publication.id, "terminology");
+        let tbox_again = h.classify(&req, &terminology(), &opts()).unwrap();
+        incomplete(&tbox_again.classification, "terminology repeat");
+        assert!(
+            tbox_again.retained && tbox_again.reused,
+            "terminology repeat"
+        );
+        assert_eq!(tbox_again.publication.id, tbox.publication.id);
         let again = h
             .classify(&req, &ClassifyRequest::default(), &opts())
             .unwrap();
@@ -3273,9 +3281,9 @@ AnnotationAssertion(Annotation(rdfs:label \"two\") swrl:body :rule rdf:nil)
                 )
                 .unwrap();
             let k = &c.classification;
-            // terminology-only and assertion-inclusive runs keep separate slots, so each
-            // classifies the new commit independently rather than reusing the other slot
-            assert!(!c.reused, "assertions {assertions}");
+            // terminology and assertions keep independent slots (item 590), so each
+            // updates at the new commit and reuses on a repeat call
+            assert!(!c.reused && c.retained, "assertions {assertions}");
             assert!(
                 k.stats.unmapped > 0,
                 "assertions {assertions}: {:?}",

@@ -35,7 +35,7 @@ use super::saturate::{Concl, Out, Sink, Small, State};
 use rustc_hash::{FxHashMap, FxHashSet};
 
 /// What a context keeps for the Horn rules.
-#[derive(Default, Clone)]
+#[derive(Clone)]
 pub struct HornSt {
     /// the successors, by role and context
     pub succ: Small<(Role, Ex)>,
@@ -65,6 +65,10 @@ pub struct HornSt {
     /// an at-most restriction of a singular successor counts the context, which makes it
     /// a witness when it is not real
     pub counted: bool,
+    /// first causal parent that marked this context real (`REAL_NONE`, `REAL_ROOT`, or a
+    /// parent context id), packed alongside the flags above for incremental Horn
+    /// invalidation with individuals (roadmap item 753)
+    pub real_parent: Ex,
     /// the predecessors that are real
     pub real_preds: Small<Ex>,
     /// the contexts that stand for the same element, which take what this one holds
@@ -91,6 +95,35 @@ pub struct HornSt {
     /// not resend old universal fillers to nominal successors (roadmap item 1620)
     pub flushed_alls: u32,
     pub flushed_succ: u32,
+}
+
+impl Default for HornSt {
+    fn default() -> Self {
+        Self {
+            succ: Small::default(),
+            alls: Vec::new(),
+            all_roles: Vec::new(),
+            atmost: Vec::new(),
+            succ_in: Small::default(),
+            pred_in: Small::default(),
+            fills: Vec::new(),
+            pending: Vec::new(),
+            dirty: false,
+            merges: Vec::new(),
+            singular: false,
+            counted: false,
+            real_parent: super::saturate::REAL_NONE,
+            real_preds: Small::default(),
+            same: Small::default(),
+            told_singular: Small::default(),
+            live: Vec::new(),
+            meta: Vec::new(),
+            cores: Vec::new(),
+            dominated: Small::default(),
+            sorted: 0,
+            told: Small::default(),
+        }
+    }
 }
 
 impl HornSt {

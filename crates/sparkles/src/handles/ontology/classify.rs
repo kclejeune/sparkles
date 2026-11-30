@@ -1550,7 +1550,8 @@ impl Ontologies {
                 reset_work();
                 return Err(e);
             }
-            // Map added triples against `o.ontology` and removed triples against `prev_ont`.
+            // Map added triples against `o.ontology` and removed triples against `prev_ont`,
+            // keeping SWRL rule triples unmapped (item 1302).
             let mapped = classified(
                 if *added {
                     o.ontology.map_assertion(&t)

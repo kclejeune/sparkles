@@ -460,7 +460,7 @@ fn inferred_browse_kept_roots_report_empty_bottom_inconsistent_and_incomplete_ou
         if !data.is_empty() {
             ds.update(&format!("INSERT DATA {{ {data} }}")).unwrap();
         }
-        call(&ds, "classify", json!({"threads":1, "assertions":false})).unwrap();
+        call(&ds, "classify", json!({"assertions": false, "threads": 1})).unwrap();
         let page = call(
             &ds,
             "keptClassification",

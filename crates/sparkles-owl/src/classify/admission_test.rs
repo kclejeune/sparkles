@@ -94,6 +94,9 @@ pub(super) enum Point {
     RebaseDynamicStart,
     RebaseDynamicEnd,
     CompareScratchHeadChunk(usize),
+    DlTableCompared,
+    DlClauseKeysBuilt,
+    DlClauseDifferenceWalked,
     CompareAdmit {
         live_base: usize,
         old_ix_bytes: usize,
@@ -113,6 +116,14 @@ pub(super) enum Point {
     InvalidateLargeCoreEnd,
     InvalidateClosureStart,
     InvalidateClosureEnd,
+    HornForwardScratch {
+        real_broken: bool,
+        slots: usize,
+        len: usize,
+        capacity: usize,
+        peak_entries: usize,
+    },
+    HornPhase2Memory,
     InvalidateScratch {
         slots: usize,
         affected_len: usize,

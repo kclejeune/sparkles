@@ -461,7 +461,7 @@ const SCOPE_BYTES: usize = 48;
 pub(super) const POLL_CHANGED: usize = 4096;
 
 #[inline]
-fn tick_changed(ticks: &mut usize, stop: &dyn Fn() -> bool) -> bool {
+pub(super) fn tick_changed(ticks: &mut usize, stop: &dyn Fn() -> bool) -> bool {
     *ticks += 1;
     if *ticks >= POLL_CHANGED {
         *ticks = 0;
@@ -471,32 +471,41 @@ fn tick_changed(ticks: &mut usize, stop: &dyn Fn() -> bool) -> bool {
     }
 }
 
-fn slice_eq_poll<T: PartialEq>(
+pub(super) fn slice_eq_poll<T: PartialEq>(
     a: &[T],
     b: &[T],
     ticks: &mut usize,
     stop: &dyn Fn() -> bool,
 ) -> Option<bool> {
+    slice_eq_with_poll(a, b, ticks, &|| if stop() { Err(()) } else { Ok(()) }).ok()
+}
+
+pub(super) fn slice_eq_with_poll<T: PartialEq, E>(
+    a: &[T],
+    b: &[T],
+    ticks: &mut usize,
+    poll: &impl Fn() -> Result<(), E>,
+) -> Result<bool, E> {
     if a.len() != b.len() {
-        return Some(false);
+        return Ok(false);
     }
     let mut i = 0;
     while i < a.len() {
         let step = POLL_CHANGED.saturating_sub(*ticks).max(1);
         let end = (i + step).min(a.len());
-        if a[i..end] != b[i..end] {
-            return Some(false);
-        }
+        // Charge the chunk even if it differs near the end.
+        let equal = a[i..end] == b[i..end];
         *ticks += end - i;
         i = end;
         if *ticks >= POLL_CHANGED {
             *ticks = 0;
-            if stop() {
-                return None;
-            }
+            poll()?;
+        }
+        if !equal {
+            return Ok(false);
         }
     }
-    Some(true)
+    Ok(true)
 }
 
 struct ValueInsertionPlan {
@@ -3180,9 +3189,9 @@ impl Index {
         self.same_tables_inner(old, false, stop)
     }
 
-    /// Like [`Index::same_tables_with_stop`], for strictly OWL 2 EL runs that track
+    /// Like [`Index::same_tables_with_stop`], for OWL 2 EL and Horn runs that track
     /// individuals, keys, merges, universal roles, and conditional worlds incrementally
-    /// (roadmap item 664).
+    /// (roadmap items 664 and 753).
     pub fn same_tables_el_with_stop(&self, old: &Index, stop: &dyn Fn() -> bool) -> Option<bool> {
         self.same_tables_inner(old, true, stop)
     }
@@ -3213,9 +3222,7 @@ impl Index {
             return Some(false);
         }
         if el_individuals {
-            if old.horn.is_some()
-                || self.horn.is_some()
-                || old.dl.is_some()
+            if old.dl.is_some()
                 || self.dl.is_some()
                 || old.nominal_selfs != self.nominal_selfs
                 || (old.tops[0].is_some() && old.tops[0] != self.tops[0])
@@ -3240,7 +3247,11 @@ impl Index {
         }
         match (&old.dl, &self.dl) {
             (None, None) => {}
-            (Some(da), Some(db)) if da.keyed_by_expressions() && db.keyed_by_expressions() => {}
+            (Some(da), Some(db)) => {
+                if !db.same_tables_with_stop(da, stop)? {
+                    return Some(false);
+                }
+            }
             _ => return Some(false),
         }
         let mut ticks = 0usize;
@@ -3303,10 +3314,18 @@ impl Index {
         {
             return Some(false);
         }
-        if let (Some(oh), Some(sh)) = (&old.horn, &self.horn)
-            && !slice_eq_poll(&oh.top_atmost, &sh.top_atmost, &mut ticks, stop)?
-        {
-            return Some(false);
+        if let (Some(ha), Some(hb)) = (&old.horn, &self.horn) {
+            if !slice_eq_poll(&ha.top_atmost, &hb.top_atmost, &mut ticks, stop)? {
+                return Some(false);
+            }
+            for r in 0..n as Role {
+                if tick_changed(&mut ticks, stop) {
+                    return None;
+                }
+                if ha.counts_back(r) != hb.counts_back(r) {
+                    return Some(false);
+                }
+            }
         }
         if let (Some(a_dt), Some(b_dt)) = (&old.dt, &self.dt)
             && !b_dt.modes_compatible_with_stop(a_dt, n, stop)?
@@ -3577,7 +3596,7 @@ impl Index {
         drop(new_sets);
         poll()?;
         if let (Some(a), Some(b)) = (&old.dl, &self.dl) {
-            b.changed(a, &mut changed);
+            b.changed(a, &mut changed, poll)?;
         }
         Ok(changed)
     }

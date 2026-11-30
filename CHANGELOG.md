@@ -2,6 +2,33 @@
 
 ## Unreleased
 
+### Incremental native DL classification
+
+Incremental OWL 2 DL classification now keeps contexts across Horn ontologies
+with individuals, keys, universal properties (`owl:topObjectProperty`) and data
+restrictions, across unrooted counting disjunctive runs under both cautious and
+eager expansion, and across `tierd_data` data attempts under default counting
+(roadmap item 753). Horn runs with individuals reuse EL dependency tracking
+(`ElDeps`, conditional worlds, key merges and inline `HornSt::real_parent`
+chains across static and dynamic contexts) and coordinate assertion edits with
+item 590's `KeptAssertions` and item 589's durable and automatic `classify`
+jobs. Unrooted counting and `tierd_data` runs verify counting-table,
+data-attempt and pending-queue equality and fall back cleanly to fresh
+classification on rooted runs, counting or property table changes, universal
+support loss or passed work bounds while preserving budget, cancellation and
+deadline enforcement. `examples/incremental_classify.rs` adds `--eager`. In
+approximate development measurements on Boat worker `bx_z8s55a5v` (`crates`
+tree `325f4dfd`), 120 removals matched fresh taxonomies and exclusions, and
+120 returns matched the initial cold taxonomy. Relative to the fresh removal
+median, kept small edits run 9.25× to 26.7× faster on the Horn workload with
+individuals, keys, universal properties and data restrictions, 2.16× to 5.74×
+faster on unrooted counting ALCHIQ, and 1.84× to 2.85× faster on the
+`tierd_data` counting workload. Retained classifier memory stays within 0.4%
+of cold. Counting peak memory rises by 6,995 bytes under cautious expansion
+and 1,035 bytes under eager expansion. See the
+[comparison](docs/benchmarks/el-classification/RESULTS.md#incremental-native-dl-classification)
+and roadmap item 1725 for benchmark-host confirmation on `atlas`.
+
 ### Proof extensions and locality and domination repairs for rooted selection
 
 Extended the completeness proof for the repaired ground-body selection and non-root

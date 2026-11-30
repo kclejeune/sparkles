@@ -2958,11 +2958,12 @@ impl<'a> World<'a> {
         let has_dt = self.ix.dt.is_some();
         let global = self.global();
         let mut stop_err = false;
+        let global_end = self.local.base();
         for (&e, slot) in &self.slots {
             poll_step(1)?;
             #[cfg(test)]
             super::el_test_hooks::scan_progress(super::el_test_hooks::ScanKind::WorldBuildDep);
-            if (e as usize) < self.ctx.len() {
+            if e < global_end {
                 used_contexts_count = used_contexts_count.saturating_add(1);
             }
             if let Some(st) = slot.st.as_ref() {
@@ -3111,7 +3112,7 @@ impl<'a> World<'a> {
             poll_step(1)?;
             #[cfg(test)]
             super::el_test_hooks::scan_progress(super::el_test_hooks::ScanKind::WorldBuildDep);
-            if (e as usize) < self.ctx.len() {
+            if e < global_end {
                 used_contexts.push(e);
             }
             if let Some(st) = slot.st.as_ref() {

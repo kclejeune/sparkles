@@ -99,7 +99,7 @@ fn producer_identity_survives_compatible_reuse_and_later_dl_inputs() {
         partial: true,
         expansion: Expansion::Eager,
         threads: 1,
-        ..Default::default()
+        ..term()
     };
     let first = ds.ontology().classify(&req(), &c, &opts()).unwrap();
     let id = first.publication.id;
@@ -1949,7 +1949,7 @@ fn el_only_and_full_classifications_are_keyed_separately_and_never_clobber() {
     let el_req = ClassifyRequest {
         assertions: false,
         el_only: true,
-        ..Default::default()
+        ..term()
     };
 
     let full1 = ds.ontology().classify(&req(), &full_req, &opts()).unwrap();
@@ -2538,10 +2538,7 @@ fn a_waiter_reenters_only_after_classifier_flight_and_work_unlock() {
                         )
                         .is_ok()
                         && unlocked
-                        && ds
-                            .ontology()
-                            .classify(&req(), &ClassifyRequest::default(), &opts())
-                            .is_ok()
+                        && ds.ontology().classify(&req(), &term(), &opts()).is_ok()
                     {
                         observed.store(3, Ordering::SeqCst);
                     }
@@ -4015,7 +4012,7 @@ fn edited_kept_ontology_charges_only_incremental_saturation_growth() {
             assertions: false,
             threads: 1,
             el_only: true,
-            ..Default::default()
+            ..term()
         };
         let initial = ds
             .ontology()

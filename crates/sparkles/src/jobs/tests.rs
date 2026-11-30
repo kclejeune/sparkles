@@ -2707,6 +2707,7 @@ mod classify_kind {
             .classify(
                 &OntologyRequest::default(),
                 &ClassifyRequest {
+                    assertions: false,
                     el_only: true,
                     ..ClassifyRequest::default()
                 },
