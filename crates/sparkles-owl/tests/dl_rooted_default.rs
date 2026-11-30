@@ -77,8 +77,13 @@ fn el_only_reports_the_disjunction() {
             ..Limits::default()
         })
         .unwrap();
-    assert_eq!(out.stats.tier, Tier::El);
+    assert_eq!(out.stats.tier, Tier::Disjunctive);
+    assert_eq!(out.stats.dl_contexts, 0);
+    assert_eq!(out.stats.clauses, 0);
     assert!(!out.complete);
-    assert!(!classifier.excluded().is_empty());
+    assert!(classifier.excluded().iter().any(|e| matches!(
+        &e.axiom,
+        AxiomKind::SubClassOf(_, ClassExpression::ObjectUnionOf(_))
+    )));
     assert!(!out.taxonomy.is_subclass(&c("K"), &c("Ans")));
 }
