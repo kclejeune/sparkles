@@ -2465,6 +2465,25 @@ impl Jobs {
         Ok(Some(run.view(attempt.as_ref(), publication.as_ref())))
     }
 
+    /// The write-once source checkpoint recorded when `run_id` was submitted, for callers
+    /// permitted to inspect the run.
+    #[doc(hidden)]
+    pub fn run_input_checkpoint(&self, run_id: Uuid, caller: &Caller) -> Result<Option<String>> {
+        let state = self.published()?;
+        let mut l = Ledger::new(&state);
+        let Some(run) = l.run_header(run_id)? else {
+            return Ok(None);
+        };
+        let attempt = match run.current_attempt {
+            Some(a) => l.attempt(a)?,
+            None => None,
+        };
+        if !visible(&run, attempt.as_ref(), caller) {
+            return Ok(None);
+        }
+        l.run_input_checkpoint(run_id)
+    }
+
     /// The payload `run` was submitted with, for an administrator and for its submitter.
     /// `None` when the run is unknown or the caller is neither.
     pub fn payload(&self, run_id: Uuid, caller: &Caller) -> Result<Option<serde_json::Value>> {

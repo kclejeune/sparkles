@@ -58,6 +58,10 @@ name = "kept_assertions_bench"
 required-features = ["ontology"]
 
 [[example]]
+name = "kept_restart_bench"
+required-features = ["ontology"]
+
+[[example]]
 name = "auto_latency"
 required-features = ["reasoning"]
 

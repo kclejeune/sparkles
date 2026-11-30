@@ -48,6 +48,10 @@ impl<T> Multiset<T> {
         &self.0
     }
 
+    pub(crate) fn from_sorted_vec(values: Vec<T>) -> Self {
+        Self(values)
+    }
+
     pub fn into_vec(self) -> Vec<T> {
         self.0
     }
@@ -170,10 +174,75 @@ pub fn parse_iri(s: &str) -> Result<Iri, ModelError> {
     oxrdf::NamedNode::new(s).map_err(|e| ModelError(format!("invalid IRI <{s}>: {e}")))
 }
 
+// The normal order uses the same field order as the derived implementations.
+macro_rules! impl_copy_order {
+    ($name:ty, $a:ident, $b:ident, $plain:expr) => {
+        impl PartialOrd for $name {
+            #[inline]
+            fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+                Some(self.cmp(other))
+            }
+        }
+
+        impl Ord for $name {
+            #[inline]
+            fn cmp(&self, other: &Self) -> Ordering {
+                if let Some(order) = crate::classify::compare_during_set_insert(self, other) {
+                    return order;
+                }
+                let ($a, $b) = (self, other);
+                $plain
+            }
+        }
+    };
+}
+
+macro_rules! enum_with_copy_order {
+    (
+        $(#[$meta:meta])* pub enum $name:ident {
+            $($(#[$variant_meta:meta])* $variant:ident($($field:ident : $ty:ty),+)),+ $(,)?
+        }
+    ) => {
+        $(#[$meta])*
+        #[derive(Clone, Debug, PartialEq, Eq, Hash)]
+        pub enum $name {
+            $($(#[$variant_meta])* $variant($($ty),+)),+
+        }
+
+        impl_copy_order!($name, a, b, {
+            #[derive(PartialEq, Eq, PartialOrd, Ord)]
+            enum Variant {
+                $($variant),+
+            }
+            fn variant(value: &$name) -> Variant {
+                match value {
+                    $($name::$variant(..) => Variant::$variant),+
+                }
+            }
+            let order = variant(a).cmp(&variant(b));
+            if order.is_ne() {
+                return order;
+            }
+            match a {
+                $($name::$variant($($field),+) => {
+                    let left = ($($field,)+);
+                    let $name::$variant($($field),+) = b else {
+                        unreachable!("variant was checked above");
+                    };
+                    left.cmp(&($($field,)+))
+                }),+
+            }
+        });
+    };
+}
+
 macro_rules! entity {
     ($(#[$m:meta])* $name:ident) => {
+        entity!(@entity $(#[$m])* #[derive(PartialOrd, Ord)] $name);
+    };
+    (@entity $(#[$m:meta])* $name:ident) => {
         $(#[$m])*
-        #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+        #[derive(Clone, Debug, PartialEq, Eq, Hash)]
         pub struct $name(pub Iri);
 
         impl $name {
@@ -221,9 +290,11 @@ entity!(
     ObjectProperty
 );
 entity!(
+    @entity
     /// A data property (§5.4).
     DataProperty
 );
+impl_copy_order!(DataProperty, a, b, a.0.cmp(&b.0));
 entity!(
     /// An annotation property (§5.5).
     AnnotationProperty
@@ -281,11 +352,12 @@ impl AnonymousIndividual {
     }
 }
 
-/// An individual: named or anonymous.
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub enum Individual {
-    Named(NamedIndividual),
-    Anonymous(AnonymousIndividual),
+enum_with_copy_order! {
+    /// An individual: named or anonymous.
+    pub enum Individual {
+        Named(individual: NamedIndividual),
+        Anonymous(individual: AnonymousIndividual),
+    }
 }
 
 impl Individual {
@@ -329,21 +401,12 @@ impl Literal {
     }
 }
 
-impl PartialOrd for Literal {
-    fn partial_cmp(&self, other: &Literal) -> Option<Ordering> {
-        Some(self.cmp(other))
-    }
-}
-
-impl Ord for Literal {
-    fn cmp(&self, other: &Literal) -> Ordering {
-        (self.value(), self.datatype(), self.language()).cmp(&(
-            other.value(),
-            other.datatype(),
-            other.language(),
-        ))
-    }
-}
+impl_copy_order!(
+    Literal,
+    a,
+    b,
+    (a.value(), a.datatype(), a.language()).cmp(&(b.value(), b.datatype(), b.language()))
+);
 
 impl From<oxrdf::Literal> for Literal {
     fn from(l: oxrdf::Literal) -> Literal {
@@ -469,11 +532,12 @@ impl EntityKind {
     }
 }
 
-/// An object property expression (§6.1): a property or its inverse.
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub enum ObjectPropertyExpression {
-    Property(ObjectProperty),
-    InverseOf(ObjectProperty),
+enum_with_copy_order! {
+    /// An object property expression (§6.1): a property or its inverse.
+    pub enum ObjectPropertyExpression {
+        Property(property: ObjectProperty),
+        InverseOf(property: ObjectProperty),
+    }
 }
 
 impl ObjectPropertyExpression {
@@ -512,21 +576,29 @@ impl From<&ObjectPropertyExpression> for ObjectPropertyExpression {
 }
 
 /// A facet restriction of a datatype restriction.
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct FacetRestriction {
     pub facet: Iri,
     pub value: Literal,
 }
 
-/// A data range (§7).
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub enum DataRange {
-    Datatype(Datatype),
-    IntersectionOf(BTreeSet<DataRange>),
-    UnionOf(BTreeSet<DataRange>),
-    ComplementOf(Box<DataRange>),
-    OneOf(BTreeSet<Literal>),
-    DatatypeRestriction(Datatype, BTreeSet<FacetRestriction>),
+impl_copy_order!(
+    FacetRestriction,
+    a,
+    b,
+    (&a.facet, &a.value).cmp(&(&b.facet, &b.value))
+);
+
+enum_with_copy_order! {
+    /// A data range (§7).
+    pub enum DataRange {
+        Datatype(datatype: Datatype),
+        IntersectionOf(ranges: BTreeSet<DataRange>),
+        UnionOf(ranges: BTreeSet<DataRange>),
+        ComplementOf(range: Box<DataRange>),
+        OneOf(literals: BTreeSet<Literal>),
+        DatatypeRestriction(datatype: Datatype, facets: BTreeSet<FacetRestriction>),
+    }
 }
 
 impl From<Datatype> for DataRange {
@@ -535,28 +607,29 @@ impl From<Datatype> for DataRange {
     }
 }
 
-/// A class expression (§8).
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub enum ClassExpression {
-    Class(Class),
-    ObjectIntersectionOf(BTreeSet<ClassExpression>),
-    ObjectUnionOf(BTreeSet<ClassExpression>),
-    ObjectComplementOf(Box<ClassExpression>),
-    ObjectOneOf(BTreeSet<Individual>),
-    ObjectSomeValuesFrom(ObjectPropertyExpression, Box<ClassExpression>),
-    ObjectAllValuesFrom(ObjectPropertyExpression, Box<ClassExpression>),
-    ObjectHasValue(ObjectPropertyExpression, Individual),
-    ObjectHasSelf(ObjectPropertyExpression),
-    ObjectMinCardinality(u32, ObjectPropertyExpression, Option<Box<ClassExpression>>),
-    ObjectMaxCardinality(u32, ObjectPropertyExpression, Option<Box<ClassExpression>>),
-    ObjectExactCardinality(u32, ObjectPropertyExpression, Option<Box<ClassExpression>>),
-    /// The data properties are a list: their number is the data range's arity.
-    DataSomeValuesFrom(Vec<DataProperty>, DataRange),
-    DataAllValuesFrom(Vec<DataProperty>, DataRange),
-    DataHasValue(DataProperty, Literal),
-    DataMinCardinality(u32, DataProperty, Option<DataRange>),
-    DataMaxCardinality(u32, DataProperty, Option<DataRange>),
-    DataExactCardinality(u32, DataProperty, Option<DataRange>),
+enum_with_copy_order! {
+    /// A class expression (§8).
+    pub enum ClassExpression {
+        Class(class: Class),
+        ObjectIntersectionOf(classes: BTreeSet<ClassExpression>),
+        ObjectUnionOf(classes: BTreeSet<ClassExpression>),
+        ObjectComplementOf(class: Box<ClassExpression>),
+        ObjectOneOf(individuals: BTreeSet<Individual>),
+        ObjectSomeValuesFrom(property: ObjectPropertyExpression, filler: Box<ClassExpression>),
+        ObjectAllValuesFrom(property: ObjectPropertyExpression, filler: Box<ClassExpression>),
+        ObjectHasValue(property: ObjectPropertyExpression, value: Individual),
+        ObjectHasSelf(property: ObjectPropertyExpression),
+        ObjectMinCardinality(count: u32, property: ObjectPropertyExpression, filler: Option<Box<ClassExpression>>),
+        ObjectMaxCardinality(count: u32, property: ObjectPropertyExpression, filler: Option<Box<ClassExpression>>),
+        ObjectExactCardinality(count: u32, property: ObjectPropertyExpression, filler: Option<Box<ClassExpression>>),
+        /// The data properties are a list: their number is the data range's arity.
+        DataSomeValuesFrom(properties: Vec<DataProperty>, range: DataRange),
+        DataAllValuesFrom(properties: Vec<DataProperty>, range: DataRange),
+        DataHasValue(property: DataProperty, value: Literal),
+        DataMinCardinality(count: u32, property: DataProperty, range: Option<DataRange>),
+        DataMaxCardinality(count: u32, property: DataProperty, range: Option<DataRange>),
+        DataExactCardinality(count: u32, property: DataProperty, range: Option<DataRange>),
+    }
 }
 
 impl ClassExpression {

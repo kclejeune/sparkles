@@ -555,6 +555,14 @@ impl<'a> Ledger<'a> {
         Ok(Some(run))
     }
 
+    /// The write-once source checkpoint recorded on `id`'s submission input record, even
+    /// after a publication replaces the run's current checkpoint.
+    pub fn run_input_checkpoint(&mut self, id: Uuid) -> Result<Option<String>> {
+        let key = input_key(id);
+        let input: Option<RunInput> = self.get(&key)?;
+        Ok(input.and_then(|i| i.checkpoint))
+    }
+
     /// The record of run `id` without its payload, checkpoint and inputs, which a
     /// scheduling decision over many runs does not need and must not retain. `payload`
     /// is empty, `checkpoint` is `None` and `inputs` holds nothing in the result.

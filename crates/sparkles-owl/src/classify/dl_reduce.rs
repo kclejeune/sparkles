@@ -56,11 +56,16 @@ use super::{Error, Excluded, ScratchBudget};
 use crate::model::*;
 use crate::vocab;
 use rustc_hash::FxHasher;
+pub(crate) use sparkles_budget::sizes::btree_map_bytes;
 use std::collections::{BTreeMap, BTreeSet};
 use std::hash::{Hash, Hasher};
 
 /// The IRI prefix of the names that the reductions make up.
 pub const PREFIX: &str = "urn:sparkles:internal:";
+
+/// The [`Gap::Partial`] reason used when a key's bounding axiom was not fully used.
+pub(super) const KEY_BOUND_PARTIAL: &str =
+    "the axiom bounding this key's subjects was not fully used";
 const U_IRI: &str = "urn:sparkles:internal:u";
 const HUB_IRI: &str = "urn:sparkles:internal:hub";
 const KEY_LINK_IRI: &str = "urn:sparkles:internal:data-key-link";
@@ -203,8 +208,7 @@ impl Reduction {
                 }
                 let missing = first.contains_key(&bound)
                     || (!self.replaced[bound] && reported(axioms[bound]));
-                static GAP: Gap =
-                    Gap::Partial("the axiom bounding this key's subjects was not fully used");
+                static GAP: Gap = Gap::Partial(KEY_BOUND_PARTIAL);
                 missing.then_some((axioms[key], &GAP))
             });
             first
@@ -868,27 +872,6 @@ pub(crate) fn btree_set_bytes<T>(len: usize) -> usize {
     )
 }
 
-/// Safe upper bound on heap bytes owned by a `BTreeMap<K, V>` of `len` entries at any height.
-///
-/// Only `len <= 10` is guaranteed to occupy a single leaf; `len == 11` can retain a 3-node
-/// shape (5 + 1 + 5) after removal and across `clone()`.
-#[inline]
-pub(crate) fn btree_map_bytes<K, V>(len: usize) -> usize {
-    if len == 0 {
-        return 0;
-    }
-    let entry = std::mem::size_of::<K>().saturating_add(std::mem::size_of::<V>());
-    let leaf = 32usize.saturating_add(11usize.saturating_mul(entry));
-    if len <= 10 {
-        return leaf;
-    }
-    let leaves = len.div_ceil(5);
-    let internals = (leaves / 4).saturating_add(1);
-    leaves.saturating_mul(leaf).saturating_add(
-        internals.saturating_mul(128usize.saturating_add(11usize.saturating_mul(entry))),
-    )
-}
-
 #[inline]
 pub(super) fn ind_retained_bytes(i: &Individual) -> usize {
     match i {
@@ -898,7 +881,7 @@ pub(super) fn ind_retained_bytes(i: &Individual) -> usize {
 }
 
 #[inline]
-fn lit_retained_bytes(l: &Literal) -> usize {
+pub(super) fn lit_retained_bytes(l: &Literal) -> usize {
     l.value()
         .len()
         .saturating_add(l.datatype().len())
@@ -1030,10 +1013,6 @@ fn ce_retained_bytes_poll<E>(
     })
 }
 
-/// Exact allocation-free upper bound on heap bytes owned inside `k` (all strings,
-/// anonymous blank-node labels, literals, `BTreeSet` nodes, `Box`ed subexpressions, `Vec`
-/// capacities, and repeated AST payloads without deduplication), excluding the inline
-/// `size_of::<AxiomKind>()` itself.
 pub(crate) fn axiom_retained_heap_bytes(k: &AxiomKind) -> usize {
     axiom_retained_heap_bytes_poll(k, &mut |_| Ok::<(), std::convert::Infallible>(()))
         .unwrap_or_else(|e| match e {})

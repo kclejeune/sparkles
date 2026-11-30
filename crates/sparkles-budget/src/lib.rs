@@ -627,3 +627,66 @@ impl LiveCredit {
         self.lease
     }
 }
+
+/// Order a slice in place, allowing its caller to stop within a wide sort.
+#[doc(hidden)]
+pub fn sort_checked<T: Ord, E>(
+    values: &mut [T],
+    poll: impl FnMut() -> Result<(), E>,
+) -> Result<(), E> {
+    sort_checked_by(values, poll, |a, b| Ok(a.cmp(b)))
+}
+
+/// Order a slice in place using a comparator that can also stop inside a comparison.
+#[doc(hidden)]
+pub fn sort_checked_by<T, E>(
+    values: &mut [T],
+    mut poll: impl FnMut() -> Result<(), E>,
+    mut compare: impl FnMut(&T, &T) -> Result<std::cmp::Ordering, E>,
+) -> Result<(), E> {
+    fn sift<T, E>(
+        values: &mut [T],
+        mut root: usize,
+        poll: &mut impl FnMut() -> Result<(), E>,
+        compare: &mut impl FnMut(&T, &T) -> Result<std::cmp::Ordering, E>,
+    ) -> Result<(), E> {
+        while root < values.len() / 2 {
+            poll()?;
+            let left = 2 * root + 1;
+            let child =
+                if left + 1 < values.len() && compare(&values[left], &values[left + 1])?.is_lt() {
+                    left + 1
+                } else {
+                    left
+                };
+            if !compare(&values[root], &values[child])?.is_lt() {
+                break;
+            }
+            values.swap(root, child);
+            root = child;
+        }
+        Ok(())
+    }
+
+    poll()?;
+    let mut sorted = true;
+    for pair in values.windows(2) {
+        poll()?;
+        if compare(&pair[0], &pair[1])?.is_gt() {
+            sorted = false;
+            break;
+        }
+    }
+    if sorted {
+        return Ok(());
+    }
+    for root in (0..values.len() / 2).rev() {
+        sift(values, root, &mut poll, &mut compare)?;
+    }
+    for end in (1..values.len()).rev() {
+        poll()?;
+        values.swap(0, end);
+        sift(&mut values[..end], 0, &mut poll, &mut compare)?;
+    }
+    Ok(())
+}

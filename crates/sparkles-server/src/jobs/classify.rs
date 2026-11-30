@@ -465,11 +465,84 @@ pub(crate) fn auto_tick(st: &AppState, pending: &mut HashMap<String, Pending>, n
                 continue;
             }
         };
-        auto_dataset(&ds, &setting, pending, now);
+        auto_dataset(st, &ds, &setting, pending, now);
     }
 }
 
+/// Prefix for the write-once submission checkpoint tagging which durable
+/// [`AutoSetting::activation`] submitted an automatic classification run.
+const AUTO_ACTIVATION_PREFIX: &str = "auto-activation:";
+
+/// Whether `head` is already covered on startup by a succeeded run of the current
+/// durable setting activation, definition revision and payload whose persisted kept
+/// classification reloaded cleanly.
+fn already_classified_on_startup(
+    st: &AppState,
+    ds: &Dataset,
+    s: &AutoSetting,
+    revision: Option<&str>,
+    payload_digest: &str,
+    head: u64,
+) -> bool {
+    let Some(revision) = revision else {
+        return false;
+    };
+    let Some(activation) = s.activation.as_deref() else {
+        return false;
+    };
+    let expected_checkpoint = format!("{AUTO_ACTIVATION_PREFIX}{activation}");
+    let Ok(payload) = ClassifyPayload::parse(&s.payload) else {
+        return false;
+    };
+    let jobs = ds.dataset.jobs();
+    let worker = Caller::builtin();
+    let Ok(runs) = jobs.list(
+        &ListFilter {
+            state: Some(RunState::Succeeded),
+            definition: Some(s.definition.clone()),
+            limit: Some(1000),
+        },
+        &worker,
+    ) else {
+        return false;
+    };
+    let Some(classified_commit) = runs.iter().find_map(|r| {
+        if r.revision != revision || r.payload_digest != payload_digest {
+            return None;
+        }
+        let cp: ClassifyCheckpoint = serde_json::from_str(r.checkpoint.as_deref()?).ok()?;
+        if cp.el_only != payload.el_only
+            || cp.assertions != Some(payload.assertions)
+            || !cp.retained
+        {
+            return None;
+        }
+        let covers_head = cp.commit == head
+            || r.publication.as_ref().is_some_and(|pub_| {
+                pub_.committed && pub_.commit == cp.commit + 1 && pub_.commit == head
+            });
+        if !covers_head {
+            return None;
+        }
+        let run_activation = jobs.run_input_checkpoint(r.id, &worker).ok().flatten();
+        (run_activation.as_deref() == Some(expected_checkpoint.as_str())).then_some(cp.commit)
+    }) else {
+        return false;
+    };
+    ds.dataset
+        .ontology()
+        .kept_covers_durable(
+            &payload.request,
+            classified_commit,
+            payload.assertions,
+            payload.el_only,
+            &worker_options(st, ds),
+        )
+        .unwrap_or(false)
+}
+
 fn auto_dataset(
+    st: &AppState,
     ds: &Dataset,
     s: &AutoSetting,
     pending: &mut HashMap<String, Pending>,
@@ -498,16 +571,20 @@ fn auto_dataset(
         s.activation,
         revision
     ])));
-    let p = pending.entry(ds.name.clone()).or_insert_with(|| Pending {
-        head,
-        changed: now,
-        since: now,
-        run: None,
-        done: None,
-        config: config.clone(),
-        activation: uuid::Uuid::new_v4(),
-        retry_at: None,
-        backoff: Duration::ZERO,
+    let p = pending.entry(ds.name.clone()).or_insert_with(|| {
+        let done = already_classified_on_startup(st, ds, s, revision.as_deref(), &digest, head)
+            .then_some(head);
+        Pending {
+            head,
+            changed: now,
+            since: now,
+            run: None,
+            done,
+            config: config.clone(),
+            activation: uuid::Uuid::new_v4(),
+            retry_at: None,
+            backoff: Duration::ZERO,
+        }
     });
     // a changed setting, a new activation of it or an edited definition classifies the
     // head again
@@ -596,6 +673,10 @@ fn auto_dataset(
         &digest[digest.len().saturating_sub(16)..]
     );
     let submission = Submission {
+        checkpoint: s
+            .activation
+            .as_deref()
+            .map(|a| format!("{AUTO_ACTIVATION_PREFIX}{a}")),
         message: Some(format!(
             "jobs: automatic classification after commit {head}"
         )),

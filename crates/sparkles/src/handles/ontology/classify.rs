@@ -418,6 +418,10 @@ pub struct CacheEntry {
     /// which a DL query's run over the saturation leaves as it is
     pub(super) result: Option<Arc<KeptClassification>>,
     memory: Option<crate::reasoning::memory::Memory>,
+    /// Whether `memory` holds a finalized caller `PoolGrant::report_memory_parent` lease
+    /// (which cannot grow after the caller grant drops and must be replaced with
+    /// `cache_parent(pool)` on any later resize).
+    grant_backed_memory: bool,
 }
 
 impl CacheEntry {
@@ -434,6 +438,7 @@ impl CacheEntry {
             saturation: Saturation::new(),
             result: None,
             memory: None,
+            grant_backed_memory: false,
         }
     }
     /// The estimated bytes of the kept streamed assertions, 0 when none are kept.
@@ -486,20 +491,46 @@ impl CacheEntry {
         self.admit_retention_bytes(pool, bytes)
     }
 
+    pub(super) fn admit_retention_bytes_result(
+        &mut self,
+        pool: Option<&Arc<sparkles_core::sparql::pool::QueryPool>>,
+        bytes: u64,
+    ) -> Result<()> {
+        let Some(pool) = pool else { return Ok(()) };
+        if self.grant_backed_memory {
+            self.memory = None;
+            self.grant_backed_memory = false;
+        }
+        let held = self.memory.get_or_insert_with(|| {
+            crate::reasoning::memory::Memory::new(None, Some(super::kept::cache_parent(pool)))
+        });
+        held.cover(bytes)?;
+        held.shrink_to(bytes);
+        Ok(())
+    }
+
+    /// Charge `bytes` directly from a caller's work-only [`PoolGrant`] via its surviving
+    /// report parent so a work-only pool does not double-reserve while the grant holds its
+    /// granules.
+    pub(super) fn admit_retention_bytes_from_grant(
+        &mut self,
+        grant: &Arc<sparkles_core::sparql::pool::PoolGrant>,
+        bytes: u64,
+    ) -> Result<()> {
+        let mut held =
+            crate::reasoning::memory::Memory::new(None, Some(grant.report_memory_parent()));
+        held.grow(bytes)?;
+        self.memory = Some(held);
+        self.grant_backed_memory = true;
+        Ok(())
+    }
+
     fn admit_retention_bytes(
         &mut self,
         pool: Option<&Arc<sparkles_core::sparql::pool::QueryPool>>,
         bytes: u64,
     ) -> bool {
-        let Some(pool) = pool else { return true };
-        let held = self.memory.get_or_insert_with(|| {
-            crate::reasoning::memory::Memory::new(None, Some(super::kept::cache_parent(pool)))
-        });
-        if held.cover(bytes).is_err() {
-            return false;
-        }
-        held.shrink_to(bytes);
-        true
+        self.admit_retention_bytes_result(pool, bytes).is_ok()
     }
 
     pub(super) fn credit(&self) -> u64 {
@@ -533,7 +564,8 @@ impl CacheEntry {
         opts: &QueryOptions,
         work: &Working,
     ) {
-        if Self::shares_work(pool, opts)
+        if !self.grant_backed_memory
+            && Self::shares_work(pool, opts)
             && let Some(parent) = self.memory.as_ref().and_then(|memory| memory.parent())
         {
             let mut work = work.lock();
@@ -550,7 +582,7 @@ impl CacheEntry {
         work: &Working,
         bytes: u64,
     ) -> bool {
-        if !Self::shares_work(pool, opts) {
+        if self.grant_backed_memory || !Self::shares_work(pool, opts) {
             return self.admit_retention_bytes(pool, bytes);
         }
         let old = self.credit();
@@ -1143,6 +1175,15 @@ impl Ontologies {
         // Projection names read the already triple-masked snapshot, where policy
         // triples can be absent. Re-deciding there could widen the graph grant.
         opts.graphs = opts.graphs.as_ref().map(|access| access.bound(&snap));
+        if !opts.no_cache && opts.graphs.is_none() && snap.cacheable && !c.skip_coverage {
+            let expected = InputKey::of(self, req, &snap);
+            self.ensure_kept_loaded(
+                &snap,
+                super::kept::SlotKey::new(c.assertions, c.el_only),
+                &expected,
+                &opts,
+            )?;
+        }
         let idle_kept_possible = !opts.no_cache
             && opts.graphs.is_none()
             && snap.cacheable
@@ -1299,11 +1340,13 @@ impl Ontologies {
         Ok(classified)
     }
 
-    /// Whether a run at `snap` may replace the dataset's kept classification state. A
-    /// handle pinned to a commit older than the live head never does, so a read of a
-    /// held transaction or historical view cannot evict the head's kept result.
+    /// Whether a run at `snap` may replace the dataset's kept classification state. Any
+    /// read of a commit or generation older than the live head (whether via a pinned
+    /// handle, an explicit `At::Commit` selector, or a delayed request whose captured
+    /// head was superseded before taking the flight) never replaces the head's kept slot.
     pub(super) fn may_replace_kept(&self, snap: &Snapshot) -> bool {
-        self.pinned.is_none() || snap.commit == self.ds.store().snapshot().commit
+        let head = self.ds.store().snapshot();
+        snap.commit == head.commit && snap.generation.name == head.generation.name
     }
 
     /// Whether an idle kept publication already matches `req`, `snap`, `assertions`, and
@@ -1332,12 +1375,13 @@ impl Ontologies {
                     && p.source.commit == snap.commit
                     && p.source.assertions == assertions
                     && p.source.el_only == el_only
+                    && p.matches_snapshot(snap)
             })
     }
 
     /// The kept publication of exactly the opened inputs and commit, if the slot holds
     /// one, read without taking the flight.
-    fn kept_publication_at(
+    pub(super) fn kept_publication_at(
         &self,
         req: &OntologyRequest,
         o: &Opened,
@@ -1351,6 +1395,7 @@ impl Ontologies {
             && p.source.commit == o.snapshot.commit
             && p.source.assertions == assertions
             && p.source.el_only == el_only
+            && p.matches_snapshot(&o.snapshot)
         {
             cache.touch(assertions, el_only);
             Some(p)
@@ -1845,8 +1890,8 @@ impl Ontologies {
         })
     }
 
-    /// A classification through the dataset's kept classifier, or `None` when the
-    /// handle's pin is no longer the head once the flight is held.
+    /// A classification through the dataset's kept classifier, or `None` when `snap` is
+    /// no longer the head once the flight is held.
     fn classify_kept(
         &self,
         o: &Opened,
@@ -1867,6 +1912,7 @@ impl Ontologies {
                     && p.source.commit == o.snapshot.commit
                     && p.source.assertions == c.assertions
                     && p.source.el_only == c.el_only
+                    && p.matches_snapshot(&o.snapshot)
             }) {
                 cache.touch(c.assertions, c.el_only);
                 return Ok(Some((p, true)));
@@ -1886,6 +1932,7 @@ impl Ontologies {
                     && p.source.commit == o.snapshot.commit
                     && p.source.assertions == c.assertions
                     && p.source.el_only == c.el_only
+                    && p.matches_snapshot(&o.snapshot)
                 {
                     return Ok(((p.clone(), true), true));
                 }
@@ -2034,7 +2081,30 @@ impl Ontologies {
                     false
                 };
                 let p = p.seal();
-                e.result = (keep && publish).then(|| p.clone());
+                let persisted = keep && publish;
+                e.result = persisted.then(|| p.clone());
+                if persisted && self.ds.store().root().is_some() {
+                    let slot = super::kept::SlotKey::new(p.source.assertions, p.source.el_only);
+                    let _reload = loop {
+                        if let Some(g) =
+                            state.classify_reload[slot.index()].try_lock_for(Duration::from_millis(20))
+                        {
+                            break g;
+                        }
+                        check(opts)?;
+                    };
+                    match super::kept::persist::write_slot(self.ds.store(), slot, &p, opts) {
+                        Ok(()) => {}
+                        Err(err @ Error::Unsupported(_)) => return Err(err),
+                        Err(err) => {
+                            tracing::warn!(
+                                slot = slot.file_name(),
+                                error = %err,
+                                "could not persist kept classification to disk"
+                            );
+                        }
+                    }
+                }
                 Ok(((p, false), keep))
             },
         )
@@ -2117,7 +2187,13 @@ impl Ontologies {
             );
             match f(&mut flight) {
                 Ok((out, keep)) => {
-                    flight.finish(keep);
+                    let store = self.ds.store();
+                    let head = if keep {
+                        store.try_pin_published_writer()
+                    } else {
+                        None
+                    };
+                    flight.finish(head.is_some() && self.may_replace_kept(&o.snapshot), head);
                     Ok(Some(out))
                 }
                 Err(err) => {

@@ -285,30 +285,41 @@ pub(super) fn cache_parent(
     }
 }
 
+pub(super) mod persist;
+pub(super) use persist::{LoadOutcome, SlotKey, SnapshotPin};
+
+/// Acquire independent dataset cache credit before returning the caller's credit.
+pub(super) fn admit_cached_memory_result(
+    opts: &QueryOptions,
+    pool: &Arc<sparkles_core::sparql::pool::QueryPool>,
+    memory: &mut crate::reasoning::memory::Memory,
+) -> Result<()> {
+    if opts.grant.is_none()
+        && opts.pool.as_ref().is_some_and(|p| Arc::ptr_eq(p, pool))
+        && pool.domain_stats().retained_capacity == 0
+    {
+        return Ok(());
+    }
+    let mut cached = crate::reasoning::memory::Memory::new(None, Some(cache_parent(pool)));
+    cached.grow(memory.bytes())?;
+    *memory = cached;
+    Ok(())
+}
+
 /// Acquire independent dataset cache credit before returning the caller's credit.
 pub(super) fn admit_cached_memory(
     opts: &QueryOptions,
     pool: &Arc<sparkles_core::sparql::pool::QueryPool>,
     memory: &mut crate::reasoning::memory::Memory,
 ) -> bool {
-    if opts.grant.is_none()
-        && opts.pool.as_ref().is_some_and(|p| Arc::ptr_eq(p, pool))
-        && pool.domain_stats().retained_capacity == 0
-    {
-        return true;
-    }
-    let mut cached = crate::reasoning::memory::Memory::new(None, Some(cache_parent(pool)));
-    if cached.grow(memory.bytes()).is_err() {
-        return false;
-    }
-    *memory = cached;
-    true
+    admit_cached_memory_result(opts, pool, memory).is_ok()
 }
 
 /// One immutable computation, published only when the retained policy permits it.
 pub(super) struct KeptClassification {
     pub id: Uuid,
     pub source: Arc<Provenance>,
+    pub(super) pin: SnapshotPin,
     pub classification: Arc<Classification>,
     pub excluded: Arc<ClassifiedExclusions>,
     pub content_fingerprint: String,
@@ -339,9 +350,11 @@ impl KeptClassification {
         );
         let opts = &controls;
         let source = Arc::new(Provenance::capture(h, req, c, o, opts)?);
+        let pin = SnapshotPin::of(&o.snapshot);
         let content_fingerprint = content_fingerprint(&classification, &excluded, opts)?;
         let auxiliary_bytes = size_of::<Self>()
             .saturating_add(source.owned_bytes())
+            .saturating_add(pin.owned_bytes())
             .saturating_add(excluded_bytes)
             .saturating_add(classification.incomplete_bytes())
             .saturating_add(super::classify::unmapped_bytes(&classification.unmapped))
@@ -352,6 +365,7 @@ impl KeptClassification {
         Ok(Self {
             id: Uuid::new_v4(),
             source,
+            pin,
             classification: Arc::new(classification),
             excluded: Arc::new(ClassifiedExclusions::new(excluded)),
             content_fingerprint,
@@ -361,18 +375,40 @@ impl KeptClassification {
         })
     }
 
+    pub(super) fn admit_retention_result(
+        &mut self,
+        opts: &QueryOptions,
+        pool: Option<&Arc<sparkles_core::sparql::pool::QueryPool>>,
+    ) -> Result<()> {
+        if let Some(pool) = pool {
+            admit_cached_memory_result(
+                opts,
+                pool,
+                self.memory.as_mut().expect("unpublished memory"),
+            )?;
+        }
+        Ok(())
+    }
+
     pub(super) fn admit_retention(
         &mut self,
         opts: &QueryOptions,
         pool: Option<&Arc<sparkles_core::sparql::pool::QueryPool>>,
     ) -> bool {
-        pool.is_none_or(|pool| {
-            admit_cached_memory(
-                opts,
-                pool,
-                self.memory.as_mut().expect("unpublished memory"),
-            )
-        })
+        self.admit_retention_result(opts, pool).is_ok()
+    }
+
+    /// Release any caller-owned memory lease before sealing into an unpooled dataset cache.
+    pub(super) fn clear_memory(&mut self) {
+        self.memory = None;
+    }
+
+    /// Whether this publication's pinned snapshot invariants (`quad_count` and `dvocab_len`
+    /// floor) are consistent with `snap` when both refer to the same commit.
+    pub(super) fn matches_snapshot(&self, snap: &Snapshot) -> bool {
+        self.pin.quad_count == snap.len()
+            && (self.pin.generation != snap.generation.name
+                || snap.dvocab_len >= self.pin.dvocab_len)
     }
 
     pub(super) fn seal(mut self) -> Arc<Self> {
@@ -405,12 +441,27 @@ pub(super) struct Active {
     pub commit: u64,
     pub kind: &'static str,
 }
-/// One mode slot (`(assertions, el_only)`) of the dataset's kept cache.
+/// On-disk reload state of one kept classification slot.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(super) enum DiskState {
+    /// Persisted disk file has not been inspected yet.
+    #[default]
+    Unchecked,
+    /// No readable persisted file exists (absent, in-memory store, or corrupt).
+    Absent,
+    /// Checked against the named generation and found pinned to another generation.
+    MismatchedGen(String),
+    /// Loaded from disk or populated by a live classification in this process.
+    Loaded,
+}
+
+/// One `(assertions, el_only)` slot of the dataset's kept cache.
 #[derive(Default)]
 pub(super) struct KeptSlot {
     pub(super) entry: Option<CacheEntry>,
     pub(super) publication: Option<Arc<KeptClassification>>,
     pub(super) active: Option<Arc<Active>>,
+    pub(super) disk_state: DiskState,
     last_used: u64,
 }
 /// The cache owns separate slots for each `(assertions, el_only)` mode so they never
@@ -421,19 +472,58 @@ pub(crate) struct KeptCache {
     clock: u64,
 }
 impl KeptCache {
-    fn index(assertions: bool, el_only: bool) -> usize {
-        (usize::from(assertions) << 1) | usize::from(el_only)
+    pub(super) fn slot_for(&self, key: SlotKey) -> &KeptSlot {
+        &self.slots[key.index()]
+    }
+    pub(super) fn slot_for_mut(&mut self, key: SlotKey) -> &mut KeptSlot {
+        &mut self.slots[key.index()]
     }
     pub(super) fn slot(&self, assertions: bool, el_only: bool) -> &KeptSlot {
-        &self.slots[Self::index(assertions, el_only)]
+        self.slot_for(SlotKey::new(assertions, el_only))
     }
     pub(super) fn slot_mut(&mut self, assertions: bool, el_only: bool) -> &mut KeptSlot {
-        &mut self.slots[Self::index(assertions, el_only)]
+        self.slot_for_mut(SlotKey::new(assertions, el_only))
     }
     pub(super) fn touch(&mut self, assertions: bool, el_only: bool) {
         self.clock = self.clock.wrapping_add(1);
         let tick = self.clock;
         self.slot_mut(assertions, el_only).last_used = tick;
+
+    }
+
+    /// Evict the least recently used other slots until the incoming entry fits.
+    fn evict_others_for_cap(
+        &mut self,
+        keep_idx: usize,
+        incoming_bytes: usize,
+    ) -> Vec<(Option<CacheEntry>, Option<Arc<KeptClassification>>)> {
+        let cap = retention_cap();
+        let mut other_total: usize = self
+            .slots
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| *i != keep_idx)
+            .map(|(_, s)| s.entry.as_ref().map_or(0, |e| e.retained_bytes))
+            .fold(0usize, usize::saturating_add);
+        let mut evicted = Vec::new();
+        if incoming_bytes.saturating_add(other_total) <= cap {
+            return evicted;
+        }
+        let mut others = [0, 1, 2, 3];
+        others.sort_by_key(|&i| self.slots[i].last_used);
+        for i in others {
+            if i == keep_idx || incoming_bytes.saturating_add(other_total) <= cap {
+                continue;
+            }
+            let slot = &mut self.slots[i];
+            if let Some(entry) = slot.entry.take() {
+                other_total = other_total.saturating_sub(entry.retained_bytes);
+                let publication = slot.publication.take();
+                slot.disk_state = DiskState::Unchecked;
+                evicted.push((Some(entry), publication));
+            }
+        }
+        evicted
     }
 }
 
@@ -521,40 +611,16 @@ impl<'a> KeptFlight<'a> {
             drop((prior_entry, prior_pub, detached_pub));
         }
     }
-    pub fn finish(mut self, keep: bool) {
+    pub fn finish(mut self, keep: bool, head: Option<sparkles_core::store::PublishedWriter>) {
         let entry = if keep { self.entry.take() } else { None };
         let publication = entry.as_ref().and_then(|e| e.result.clone());
         let prior = self.prior.take();
+        let this_idx = SlotKey::new(self.assertions, self.el_only).index();
         let retired = {
             let mut cache = self.state.classify_cache.lock();
-            let this_idx = KeptCache::index(self.assertions, self.el_only);
-            let mut evicted = Vec::new();
-            if let Some(ref kept) = entry {
-                let cap = retention_cap();
-                let mut total = kept.retained_bytes;
-                let mut others: Vec<(usize, u64, usize)> = Vec::new();
-                for (i, slot) in cache.slots.iter().enumerate() {
-                    if i == this_idx {
-                        continue;
-                    }
-                    let bytes = slot.entry.as_ref().map_or(0, |o| o.retained_bytes);
-                    if bytes > 0 || slot.entry.is_some() || slot.publication.is_some() {
-                        total = total.saturating_add(bytes);
-                        others.push((i, slot.last_used, bytes));
-                    }
-                }
-                if total > cap {
-                    others.sort_by_key(|&(_, last_used, _)| last_used);
-                    for (i, _, bytes) in others {
-                        if total <= cap {
-                            break;
-                        }
-                        let other = &mut cache.slots[i];
-                        evicted.push((other.entry.take(), other.publication.take()));
-                        total = total.saturating_sub(bytes);
-                    }
-                }
-            }
+            let evicted = entry.as_ref().map_or_else(Vec::new, |kept| {
+                cache.evict_others_for_cap(this_idx, kept.retained_bytes)
+            });
             cache.clock = cache.clock.wrapping_add(1);
             let tick = cache.clock;
             let slot = &mut cache.slots[this_idx];
@@ -562,12 +628,18 @@ impl<'a> KeptFlight<'a> {
             let old_entry = std::mem::replace(&mut slot.entry, entry);
             let old_result = std::mem::replace(&mut slot.publication, publication);
             let old_active = slot.active.take();
+            if slot.publication.is_some() {
+                slot.disk_state = DiskState::Loaded;
+            } else if matches!(slot.disk_state, DiskState::Loaded) {
+                slot.disk_state = DiskState::Unchecked;
+            }
             if slot.entry.is_some() || slot.publication.is_some() {
                 slot.last_used = tick;
             }
             (old_entry, old_result, old_active, evicted)
         };
         self.finalized = true;
+        drop(head);
         drop((retired, prior, self.entry.take()));
     }
     /// Finalize a failed flight. When `preserve` is true (pre-mutation refusal), restore
@@ -576,7 +648,7 @@ impl<'a> KeptFlight<'a> {
     /// publication; otherwise discard the slot conservatively.
     pub fn finish_err(mut self, preserve: bool) {
         if !preserve {
-            self.finish(false);
+            self.finish(false, None);
             return;
         }
         let (restored_entry, restored_pub, unused) =
@@ -609,11 +681,13 @@ impl Drop for KeptFlight<'_> {
             let mut cache = self.state.classify_cache.lock();
             let slot = cache.slot_mut(self.assertions, self.el_only);
             if slot.active.as_ref().is_some_and(|a| a.token == self.token) {
-                (
-                    slot.entry.take(),
-                    slot.publication.take(),
-                    slot.active.take(),
-                )
+                let entry = slot.entry.take();
+                let publication = slot.publication.take();
+                let active = slot.active.take();
+                if matches!(slot.disk_state, DiskState::Loaded) {
+                    slot.disk_state = DiskState::Unchecked;
+                }
+                (entry, publication, active)
             } else {
                 (None, None, None)
             }
@@ -915,6 +989,228 @@ impl KeptRead {
     }
 }
 impl Ontologies {
+    /// Lazily reload a persisted kept classification for `slot_key` from disk into the
+    /// in-memory cache when the slot has not yet been populated or checked for this
+    /// generation. Never touches disk for in-memory stores, restricted graph views, or
+    /// uncacheable snapshots.
+    ///
+    /// Propagates [`Error::Unsupported`] (unknown newer format version, leaving the file
+    /// untouched), caller stops (`Cancelled` / `Timeout`), and memory budget refusals.
+    /// Logs and ignores corrupt files as a cache miss without modifying them.
+    pub(super) fn ensure_kept_loaded(
+        &self,
+        snapshot: &Snapshot,
+        slot_key: SlotKey,
+        expected_input: &InputKey,
+        opts: &QueryOptions,
+    ) -> Result<()> {
+        if opts.graphs.is_some() || !snapshot.cacheable {
+            return Ok(());
+        }
+        let state = self.ds.state();
+        let should_check = {
+            let mut cache = state.classify_cache.lock();
+            let slot = cache.slot_for_mut(slot_key);
+            if slot.publication.is_some() || slot.active.is_some() {
+                false
+            } else {
+                match &slot.disk_state {
+                    DiskState::Absent => false,
+                    DiskState::MismatchedGen(gen_name) if gen_name == &snapshot.generation.name => {
+                        false
+                    }
+                    DiskState::Unchecked | DiskState::Loaded | DiskState::MismatchedGen(_) => {
+                        if self.ds.store().root().is_none() {
+                            slot.disk_state = DiskState::Absent;
+                            false
+                        } else {
+                            true
+                        }
+                    }
+                }
+            }
+        };
+        if !should_check {
+            return Ok(());
+        }
+        let Some(root) = self.ds.store().root() else {
+            return Ok(());
+        };
+        // Acquire and drop `classify_reload[slot]` inside `with_deferred_release_wakes` so
+        // any pool wake triggered when dropping credit on an error or eviction runs only
+        // after the reload mutex is unlocked.
+        sparkles_core::sparql::pool::QueryPool::with_deferred_release_wakes(|| {
+            let _reload = loop {
+                if let Some(g) = state.classify_reload[slot_key.index()]
+                    .try_lock_for(std::time::Duration::from_millis(20))
+                {
+                    break g;
+                }
+                check(opts)?;
+            };
+            check(opts)?;
+            // Double-check after acquiring the per-slot reload lock.
+            {
+                let cache = state.classify_cache.lock();
+                let slot = cache.slot_for(slot_key);
+                if slot.publication.is_some() || slot.active.is_some() {
+                    return Ok(());
+                }
+                match &slot.disk_state {
+                    DiskState::Absent => return Ok(()),
+                    DiskState::MismatchedGen(gen_name) if gen_name == &snapshot.generation.name => {
+                        return Ok(());
+                    }
+                    DiskState::Unchecked | DiskState::Loaded | DiskState::MismatchedGen(_) => {}
+                }
+            }
+
+            let pool = self.ds.pool();
+            let head_commit = self.ds.store().snapshot().commit;
+            let same_work_only_grant = opts.grant.as_ref().filter(|g| {
+                pool.is_some_and(|p| {
+                    p.domain_stats().retained_capacity == 0 && Arc::ptr_eq(g.pool(), p)
+                })
+            });
+            match persist::read_slot(
+                root,
+                slot_key,
+                self.ds.store().branch_id(),
+                snapshot,
+                head_commit,
+                expected_input,
+                opts,
+                pool,
+            ) {
+                Ok(LoadOutcome::NotFound) => {
+                    let mut cache = state.classify_cache.lock();
+                    let slot = cache.slot_for_mut(slot_key);
+                    if slot.publication.is_none() && slot.active.is_none() {
+                        slot.disk_state = DiskState::Absent;
+                    }
+                    Ok(())
+                }
+                Ok(LoadOutcome::MismatchedPin) => {
+                    let mut cache = state.classify_cache.lock();
+                    let slot = cache.slot_for_mut(slot_key);
+                    if slot.publication.is_none() && slot.active.is_none() {
+                        slot.disk_state =
+                            DiskState::MismatchedGen(snapshot.generation.name.clone());
+                    }
+                    Ok(())
+                }
+                Ok(LoadOutcome::MismatchedScope) => Ok(()),
+                Ok(LoadOutcome::Loaded(mut p)) => {
+                    check(opts)?;
+                    let mut entry = CacheEntry::new(p.source.input.clone(), p.source.assertions, p.source.el_only);
+                    let entry_aux = entry_aux_bytes(&entry);
+                    let pub_bytes = p
+                        .classification
+                        .stats
+                        .taxonomy_memory
+                        .saturating_add(p.auxiliary_bytes);
+                    let total = entry_aux.saturating_add(pub_bytes);
+                    if total > retention_cap() {
+                        return Err(Error::BudgetExceeded(crate::Budget {
+                            kind: crate::BudgetKind::Memory,
+                            limit: retention_cap() as u64,
+                            requested: total as u64,
+                        }));
+                    }
+                    if let Some(grant) = same_work_only_grant {
+                        // `read_slot` already charged `p` through `grant.report_memory_parent()`,
+                        // transferring work ownership without double-reserving the pool.
+                        entry.admit_retention_bytes_from_grant(grant, entry_aux as u64)?;
+                    } else {
+                        if opts.grant.is_some() || opts.pool.is_some() {
+                            if pool.is_some() {
+                                // Acquire independent dataset cache credit before returning caller credit.
+                                p.admit_retention_result(opts, pool)?;
+                            } else {
+                                // Unpooled dataset: decode already enforced the caller's budget;
+                                // release the caller lease so the cache never pins a PoolGrant.
+                                p.clear_memory();
+                            }
+                        }
+                        entry.admit_retention_bytes_result(pool, entry_aux as u64)?;
+                    }
+                    entry.retained_bytes = total;
+                    let sealed = p.seal();
+                    entry.result = Some(sealed.clone());
+                    let retired = {
+                        let mut cache = state.classify_cache.lock();
+                        check(opts)?;
+                        let slot_idx = slot_key.index();
+                        let slot = cache.slot_for(slot_key);
+                        if slot.publication.is_some() || slot.active.is_some() {
+                            // A live classification published or started while we read disk.
+                            (Some(entry), Some(sealed), Vec::new())
+                        } else {
+                            let evicted = cache.evict_others_for_cap(slot_idx, total);
+                            let slot = cache.slot_for_mut(slot_key);
+                            let old_entry = slot.entry.replace(entry);
+                            let old_pub = slot.publication.replace(sealed);
+                            slot.disk_state = DiskState::Loaded;
+                            cache.touch(slot_key.assertions, slot_key.el_only);
+                            (old_entry, old_pub, evicted)
+                        }
+                    };
+                    drop(retired);
+                    Ok(())
+                }
+                Err(e @ Error::Unsupported(_)) => Err(e),
+                Err(e @ (Error::Cancelled | Error::Timeout | Error::BudgetExceeded(_))) => Err(e),
+                Err(Error::Corrupt(msg)) => {
+                    tracing::warn!(
+                        slot = slot_key.file_name(),
+                        error = %msg,
+                        "ignoring corrupt persisted kept classification"
+                    );
+                    let mut cache = state.classify_cache.lock();
+                    let slot = cache.slot_for_mut(slot_key);
+                    if slot.publication.is_none() && slot.active.is_none() {
+                        slot.disk_state = DiskState::Absent;
+                    }
+                    Ok(())
+                }
+                Err(Error::Io(err)) => {
+                    tracing::warn!(
+                        slot = slot_key.file_name(),
+                        error = %err,
+                        "could not read persisted kept classification"
+                    );
+                    Ok(())
+                }
+                Err(other) => Err(other),
+            }
+        })
+    }
+
+    /// Whether the kept classification for `req` at `commit` (reloading from disk if
+    /// needed) is available for the assertion mode of the durable run.
+    #[doc(hidden)]
+    pub fn kept_covers_durable(
+        &self,
+        req: &OntologyRequest,
+        commit: u64,
+        assertions: bool,
+        el_only: bool,
+        opts: &QueryOptions,
+    ) -> Result<bool> {
+        let mut pinned_req = req.clone();
+        if self.ds.store().snapshot().commit != commit {
+            pinned_req.at = Some(crate::history::At::Commit(commit));
+        }
+        let (snapshot, opts) = self.state(&pinned_req, opts)?;
+        if snapshot.commit != commit {
+            return Ok(false);
+        }
+        let expected = InputKey::of(self, &pinned_req, &snapshot);
+        self.ensure_kept_loaded(&snapshot, SlotKey::new(assertions, el_only), &expected, &opts)?;
+        let (_, selected) = self.kept_select(&pinned_req, &snapshot, &opts, None, assertions, el_only);
+        Ok(selected.is_some_and(|p| p.source.commit == commit))
+    }
+
     /// Inspect an existing immutable classification without starting or waiting for
     /// classification, mapping the ontology or admitting algorithm workers.
     pub fn kept_classification(
@@ -926,6 +1222,13 @@ impl Ontologies {
         query.validate_for(req, self.pinned.is_some())?;
         let (snapshot, opts) = self.state(req, opts)?;
         check(&opts)?;
+        let expected = InputKey::of(self, req, &snapshot);
+        self.ensure_kept_loaded(
+            &snapshot,
+            SlotKey::new(query.assertions, query.el_only),
+            &expected,
+            &opts,
+        )?;
         let (mut reply, selected) = self.kept_select(
             req,
             &snapshot,
@@ -975,6 +1278,7 @@ impl Ontologies {
             p.source.input == key
                 && p.source.assertions == assertions
                 && p.source.el_only == el_only
+                && (p.source.commit != snapshot.commit || p.matches_snapshot(snapshot))
         });
         let active = active.filter(|a| {
             a.key == key
@@ -1077,6 +1381,13 @@ impl Ontologies {
         opts: &QueryOptions,
     ) -> Result<KeptEntityRead> {
         check(opts)?;
+        let expected = InputKey::of(self, req, snapshot);
+        self.ensure_kept_loaded(
+            snapshot,
+            SlotKey::new(query.assertions, query.el_only),
+            &expected,
+            opts,
+        )?;
         let (mut read, selected) = self.kept_select(
             req,
             snapshot,
@@ -1132,6 +1443,13 @@ impl Ontologies {
         query.validate_for(req, self.pinned.is_some())?;
         let (snapshot, opts) = self.state(req, opts)?;
         check(&opts)?;
+        let expected = InputKey::of(self, req, &snapshot);
+        self.ensure_kept_loaded(
+            &snapshot,
+            SlotKey::new(query.assertions, query.el_only),
+            &expected,
+            &opts,
+        )?;
         let (read, selected) = self.kept_select(
             req,
             &snapshot,
@@ -1697,5 +2015,7 @@ fn ordered_classes(classes: &[sparkles_owl::Class]) -> impl Iterator<Item = &spa
     })
 }
 
+#[cfg(test)]
+mod persist_tests;
 #[cfg(test)]
 mod tests;

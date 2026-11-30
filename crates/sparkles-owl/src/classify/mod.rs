@@ -74,6 +74,7 @@
 
 #[cfg(test)]
 mod admission_test;
+mod copy;
 #[cfg(test)]
 mod coverage_memory_tests;
 mod data;
@@ -82,6 +83,7 @@ mod dl_clause;
 mod dl_data;
 mod dl_eq;
 mod dl_norm;
+pub use copy::copy_axiom_checked;
 mod dl_reduce;
 pub(crate) use dl_clause::{hash_table_bytes as hash_table_size, next_hash_table_bytes};
 pub(crate) use dl_reduce::{axiom_retained_heap_bytes, btree_map_bytes, btree_set_bytes};
@@ -112,6 +114,7 @@ mod numeric;
 pub(crate) use numeric::tests::measure as measure_allocations;
 mod partial;
 mod polled;
+pub(crate) use polled::compare_during_set_insert;
 #[cfg(test)]
 mod pred_audit_tests;
 mod query;
@@ -150,7 +153,7 @@ pub use dl::{OutsideEl, Tier};
 pub use dl_root::marker_test_mode;
 pub use index::Gap;
 pub use query::Description;
-pub use taxonomy::{Node as TaxonomyNode, Taxonomy};
+pub use taxonomy::{BOTTOM_NODE, Node as TaxonomyNode, TOP_NODE, Taxonomy};
 
 use crate::model::*;
 use crate::profiles;
@@ -2126,6 +2129,31 @@ impl Excluded {
             Gap::Partial(why) => format!("{ax} (used only in part: {why})"),
         }
     }
+}
+
+/// Resolve a persisted [`Gap::Partial`] reason text back to its static string constant,
+/// returning `None` if the text is not a known classifier partial-usage reason.
+#[doc(hidden)]
+pub fn known_partial_reason(text: &str) -> Option<&'static str> {
+    let candidates = [
+        index::TOP_CHAIN,
+        index::OPAQUE,
+        index::DT_TOP,
+        index::DT_KEY,
+        index::DT_SUPERSEDED,
+        index::NESTED_TOO_DEEPLY,
+        index::INVERSE_PROPERTIES,
+        index::EMPTY_ENUMERATION,
+        index::OUTSIDE_EL_EXPRESSION,
+        dtcheck::atoms::REFUSED,
+        dtcheck::atoms::STOPPED,
+        dt_sat::reason(dt_sat::COVER),
+        dt_sat::reason(dt_sat::BOUND),
+        dt_sat::reason(dt_sat::UNCOUNTED),
+        dt_sat::reason(dt_sat::STOPPED),
+        dl_reduce::KEY_BOUND_PARTIAL,
+    ];
+    candidates.into_iter().find(|&c| c == text)
 }
 
 /// One axiom the classifier holds: how many times it is added now and was at the start
@@ -4947,13 +4975,27 @@ fn excluded_slice_copy_bytes_poll<E>(
     for e in excluded {
         tick(1)?;
         let ax_bytes = dl_reduce::axiom_retained_heap_bytes_poll(&e.axiom, tick)?;
-        let gap_bytes = match &e.gap {
-            Gap::Outside { rule, message } => rule.capacity().saturating_add(message.capacity()),
-            Gap::Partial(_) => 0,
-        };
+        let gap_bytes = excluded_gap_heap_bytes(&e.gap);
         total = total.saturating_add(ax_bytes).saturating_add(gap_bytes);
     }
     Ok(total)
+}
+
+/// Heap owned by an exclusion, excluding the containing slot.
+#[doc(hidden)]
+pub fn excluded_heap_bytes_checked<E>(
+    exclusion: &Excluded,
+    mut poll: impl FnMut() -> Result<(), E>,
+) -> Result<usize, E> {
+    Ok(dl_reduce::axiom_retained_heap_bytes_poll(&exclusion.axiom, &mut |_| poll())?
+        .saturating_add(excluded_gap_heap_bytes(&exclusion.gap)))
+}
+
+fn excluded_gap_heap_bytes(gap: &Gap) -> usize {
+    match gap {
+        Gap::Outside { rule, message } => rule.capacity().saturating_add(message.capacity()),
+        Gap::Partial(_) => 0,
+    }
 }
 
 /// The threads a run takes.
@@ -20503,6 +20545,8 @@ pub(super) const RANGE_POLL_STEP: usize = 1024;
 
 /// Budget and cooperative polling interface for temporary scratch allocations.
 pub(super) trait ScratchBudget {
+    const POLL_EVERY: usize = RANGE_POLL_STEP;
+
     fn poll(&self) -> Result<(), Error>;
     fn grow(&mut self, more: usize) -> Result<(), Error>;
     fn release(&mut self, less: usize);

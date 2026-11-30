@@ -2231,12 +2231,12 @@ fn normalize_axiom(
         }
         K::SubObjectPropertyOf(sub, sup) => {
             let Some(s) = object_role(sup, it) else {
-                return Err("inverse properties");
+                return Err(INVERSE_PROPERTIES);
             };
             match sub {
                 SubObjectPropertyExpression::Expression(p) => {
                     let Some(r) = object_role(p, it) else {
-                        return Err("inverse properties");
+                        return Err(INVERSE_PROPERTIES);
                     };
                     out.role_subs.push((r, s));
                 }
@@ -2244,7 +2244,7 @@ fn normalize_axiom(
                     let mut rs = Vec::with_capacity(ps.len());
                     for p in ps {
                         let Some(r) = object_role(p, it) else {
-                            return Err("inverse properties");
+                            return Err(INVERSE_PROPERTIES);
                         };
                         rs.push(r);
                     }
@@ -2408,7 +2408,7 @@ fn normalize_axiom(
                 .as_ref()
                 .is_some_and(|run| run.defs.map().get(d).map(std::sync::Arc::as_ref) != Some(range))
             {
-                partial = Some("another definition of the same datatype supersedes this one");
+                partial = Some(DT_SUPERSEDED);
             }
             if it.ranges.range(range).1 {
                 partial = Some(OPAQUE);
@@ -2424,7 +2424,7 @@ fn normalize_axiom(
             let mut objects = Vec::with_capacity(ops.len());
             for p in ops {
                 let Some(r) = object_role(p, it) else {
-                    return Err("inverse properties");
+                    return Err(INVERSE_PROPERTIES);
                 };
                 objects.push(r);
             }
@@ -2457,7 +2457,7 @@ fn normalize_axiom(
         // ¬p(a, b) is {a} ⊓ ∃p.{b} ⊑ ⊥
         K::NegativeObjectPropertyAssertion(p, a, b) => {
             let Some(r) = object_role(p, it) else {
-                return Err("inverse properties");
+                return Err(INVERSE_PROPERTIES);
             };
             let a = it.individual(a);
             let b = it.individual(b);
@@ -2558,6 +2558,17 @@ pub const DT_TOP: &str =
     "a data restriction or axiom over the top or bottom data property beside the datatype checker";
 /// A key over a property of a checker component, whose values the worlds do not compare.
 pub const DT_KEY: &str = "a key over a data property that the datatype checker takes";
+/// A duplicate datatype definition superseded by another definition of the same datatype.
+pub(super) const DT_SUPERSEDED: &str =
+    "another definition of the same datatype supersedes this one";
+/// A class expression exceeding [`MAX_DEPTH`].
+pub(super) const NESTED_TOO_DEEPLY: &str = "class expressions nested too deeply";
+/// An object property expression using an inverse property outside OWL 2 EL.
+pub(super) const INVERSE_PROPERTIES: &str = "inverse properties";
+/// An empty nominal enumeration.
+pub(super) const EMPTY_ENUMERATION: &str = "an empty enumeration";
+/// A class expression outside OWL 2 EL.
+pub(super) const OUTSIDE_EL_EXPRESSION: &str = "a class expression outside OWL 2 EL";
 
 /// The interned form of a class expression and, when the classifier may miss some of
 /// its consequences, why. An expression the classifier cannot represent is an error
@@ -2572,7 +2583,7 @@ pub fn class_expression(
 ) -> Result<(Ex, Option<&'static str>), &'static str> {
     use ClassExpression as C;
     if depth > MAX_DEPTH {
-        return Err("class expressions nested too deeply");
+        return Err(NESTED_TOO_DEEPLY);
     }
     Ok(match c {
         C::Class(c) => (it.class(c), None),
@@ -2614,7 +2625,7 @@ pub fn class_expression(
                     }
                     (it.node(Node::Exist(r, f)), partial)
                 }
-                ObjectPropertyExpression::InverseOf(_) => return Err("inverse properties"),
+                ObjectPropertyExpression::InverseOf(_) => return Err(INVERSE_PROPERTIES),
             }
         }
         C::ObjectHasValue(p, i) => {
@@ -2624,12 +2635,12 @@ pub fn class_expression(
                     let r = it.object_role(p);
                     (it.node(Node::Exist(r, f)), None)
                 }
-                ObjectPropertyExpression::InverseOf(_) => return Err("inverse properties"),
+                ObjectPropertyExpression::InverseOf(_) => return Err(INVERSE_PROPERTIES),
             }
         }
         C::ObjectOneOf(is) if is.len() == 1 => match is.iter().next() {
             Some(i) => (it.individual(i), None),
-            None => return Err("an empty enumeration"),
+            None => return Err(EMPTY_ENUMERATION),
         },
         C::ObjectHasSelf(ObjectPropertyExpression::Property(p)) => {
             let r = it.object_role(p);
@@ -2672,7 +2683,7 @@ pub fn class_expression(
             (it.node(Node::DataSome(role, v)), opaque.then_some(OPAQUE))
         }
         // outside OWL 2 EL: the profile check has already left the axiom out
-        _ => return Err("a class expression outside OWL 2 EL"),
+        _ => return Err(OUTSIDE_EL_EXPRESSION),
     })
 }
 

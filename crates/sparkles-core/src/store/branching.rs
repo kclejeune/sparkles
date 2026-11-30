@@ -685,6 +685,10 @@ pub(crate) struct Branching {
     pub name: parking_lot::RwLock<String>,
     /// the branch was deleted and is kept only for the branches created from it
     pub retired: AtomicBool,
+    /// the branch was deleted and its storage is being removed (no further sidecar writes)
+    pub deleted: AtomicBool,
+    /// serializes derived sidecar publication against branch deletion or retirement
+    pub sidecar_fence: parking_lot::RwLock<()>,
     pub set: SetRef,
     /// writes other than merges are refused
     pub protected: AtomicBool,
@@ -1807,6 +1811,38 @@ impl Store {
     /// Whether the branch refuses writes other than merges.
     pub fn branch_protected(&self) -> bool {
         self.branching.protected.load(Ordering::Relaxed)
+    }
+
+    /// Run `f` with this store's root directory while fenced against branch deletion or
+    /// retirement. Returns `Ok(None)` without invoking `f` for in-memory stores, deleted
+    /// or retired branches, or when the store root directory no longer exists.
+    #[doc(hidden)]
+    pub fn with_sidecar_write_fence<T>(
+        &self,
+        f: impl FnOnce(&Path) -> Result<T>,
+    ) -> Result<Option<T>> {
+        let Some(root) = self.root() else {
+            return Ok(None);
+        };
+        let _fence = self.branching.sidecar_fence.read();
+        if self.branching.deleted.load(Ordering::Acquire)
+            || self.branching.retired.load(Ordering::Acquire)
+        {
+            return Ok(None);
+        }
+        if self.branching.ident.is_some() {
+            let Some(set) = self.branching.set() else {
+                return Ok(None);
+            };
+            let id = self.branch_id();
+            if !set.table.lock().branches.iter().any(|b| b.id == id) {
+                return Ok(None);
+            }
+        }
+        if !root.is_dir() {
+            return Ok(None);
+        }
+        f(root).map(Some)
     }
 
     /// `BranchProtected` for a commit of `kind` on a protected branch: merges and the
@@ -3707,8 +3743,9 @@ impl Store {
         self.failpoint("branch-delete-committed");
         if retire {
             // its store stays for the branches created from it, read-only
-            if let Some(s) = set.stores.lock().get(&e.id) {
-                s.branching.retired.store(true, Ordering::Relaxed);
+            if let Some(s) = set.stores.lock().get(&e.id).cloned() {
+                let _fence = s.branching.sidecar_fence.write();
+                s.branching.retired.store(true, Ordering::Release);
                 s.branching.protected.store(true, Ordering::Relaxed);
             }
         }
@@ -3730,6 +3767,10 @@ impl Store {
             set.broken.lock().remove(id);
         }
         for store in &removed_stores {
+            // Fence against any in-flight derived sidecar publication on a retained handle
+            // before removing the branch directory.
+            let _fence = store.branching.sidecar_fence.write();
+            store.branching.deleted.store(true, Ordering::Release);
             if let Some(mem) = &store.mem_history {
                 mem.lock().branch_bases.clear();
             }

@@ -1,0 +1,96 @@
+{
+ "suite": "el-classification",
+ "scale": "Gene Ontology 2026-07-26 (51,986 classes), ChEBI lite 256 (238,150 classes) and a deterministic 370,001-class SNOMED-scale synthetic OWL 2 EL ontology, 5 rounds each on 8 threads",
+ "kind": "kept-restart-measurement",
+ "host": {
+  "name": "atlas",
+  "cpu": "13th Gen Intel(R) Core(TM) i5-13500",
+  "cpus": 20,
+  "ram_mib": 15614,
+  "kernel": "7.3.3"
+ },
+ "manifest": {
+  "base_commit": "99691a712582bdca1448120c569a15043e8fcf05",
+  "crates_tree": "1900f74c10c309433f987e0bcb8d3a294969cc04",
+  "binary": "crates/sparkles/examples/kept_restart_bench.rs",
+  "binary_sha256": "8a124ed0147f9aeb71e9928f0639a0d2ab2ba2903b4baa7a2bdca44dec0d4c45",
+  "build": "mbx build --release -p sparkles --features ontology --example kept_restart_bench on wally (rustc 1.99.1, mbx 1.29.1), copied to atlas",
+  "build_note": "Built from the exact formatted crates/ tree 1900f74c10c309433f987e0bcb8d3a294969cc04 before committing the benchmark documentation.",
+  "started": "2026-11-29T19:03:22Z",
+  "ended": "2026-11-29T19:06:57Z",
+  "host_load_before": "0.06 0.04 0.02",
+  "host_load_after": "1.41 0.63 0.25",
+  "data": {
+   "go": {
+    "release": "2026-07-26",
+    "ofn_sha256": "fd3f1a9962e4693bd3d62c8e2a4c8f0fadbdae0d8fd4be583ee813e77c68a375"
+   },
+   "chebi_lite": {
+    "release": "256",
+    "ofn_sha256": "be39711a4cfe44c245f5a5406445ad7f8284d7df1cb80d0c67a4450057a7c3f4"
+   },
+   "synthetic_snomed_370k": {
+    "generator": "kept_restart_bench --synthetic-snomed 370000",
+    "note": "SNOMED CT is not available to the project; this deterministic OWL 2 EL generator matches SNOMED CT's ~370,000-class scale with four-way subclass hierarchy and existential role definitions."
+   }
+  }
+ },
+ "settings": {
+  "harness": "crates/sparkles/examples/kept_restart_bench.rs",
+  "threads": 8,
+  "rounds": 5,
+  "el_only": false,
+  "scope": "systemd-run --user --scope -p MemoryMax=13G -p MemorySwapMax=0 -p OOMPolicy=continue under /home/kclejeune/lanes/.bench.lock"
+ },
+ "method": "For each ontology, load the functional-style axioms into a fresh persistent Dataset once, then run five rounds: remove kept-classification/, open Dataset and time cold Dataset::ontology().classify() (both end-to-end and pure classifier stages), reopen Dataset and time kept_classification(Part::Status) reloading the persisted SPKCLSF v1 file, and reopen Dataset again to time classify() reusing the reloaded publication. Verify identical resultId, contentFingerprint, kept_axioms total and Taxonomy across cold and reloaded runs in every round.",
+ "measurement": {
+  "parity_all_ok": true,
+  "summary": {
+   "go": {
+    "classes": 51986,
+    "axioms": 135031,
+    "quads": 267499,
+    "persisted_bytes": 3110298,
+    "median_cold_total_ms": 789.5,
+    "median_cold_stage_ms": 215.74,
+    "median_reload_kept_ms": 15.71,
+    "median_reload_classify_ms": 517.35,
+    "speedup_total_vs_reload_kept": 50.3,
+    "speedup_stage_vs_reload_kept": 13.7,
+    "content_fingerprint": "sha256:ef49837442bc4bb1e73e19365d34ab588cf327e192912f02024807536d2a4140"
+   },
+   "chebi_lite": {
+    "classes": 238150,
+    "axioms": 647721,
+    "quads": 975615,
+    "persisted_bytes": 14831712,
+    "median_cold_total_ms": 2862.81,
+    "median_cold_stage_ms": 625.61,
+    "median_reload_kept_ms": 78.99,
+    "median_reload_classify_ms": 2057.41,
+    "speedup_total_vs_reload_kept": 36.2,
+    "speedup_stage_vs_reload_kept": 7.9,
+    "content_fingerprint": "sha256:1b23a207ec3b75f4e08d3a388220480c55b7759e4610253ded4025f8d5f93107"
+   },
+   "synthetic_snomed_370k": {
+    "classes": 370001,
+    "axioms": 740004,
+    "quads": 1405968,
+    "persisted_bytes": 18049367,
+    "median_cold_total_ms": 4526.21,
+    "median_cold_stage_ms": 1030.27,
+    "median_reload_kept_ms": 110.62,
+    "median_reload_classify_ms": 3140.41,
+    "speedup_total_vs_reload_kept": 40.9,
+    "speedup_stage_vs_reload_kept": 9.3,
+    "content_fingerprint": "sha256:c30c146aea1b05666ebf82711de0c647faa5d7b1cb77bdcc9bf1e06010ee819f"
+   }
+  },
+  "raw": {
+   "meta.txt": "7f10df2cbe90ac514c15b7bce3841e92ff09105a22ae35497f088e22e02ad76d",
+   "go.json": "55e0c138d03fec2e78d05f7d000aac1e1074c0b072ed1666dcbd27d88cb18de4",
+   "chebi_lite.json": "94445bc3d81d0dd1595fb0ef7b34ab986a552df5d322bb50d032e3940837beac",
+   "synthetic_snomed_370k.json": "050ae7914921b4dc45cfcaf4df715483f2dfdde29abb46e978e1df0853902720"
+  }
+ }
+}

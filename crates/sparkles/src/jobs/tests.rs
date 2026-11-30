@@ -3400,6 +3400,54 @@ mod classify_kind {
     }
 
     #[test]
+    fn durable_classify_reuses_persisted_kept_classification_after_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let commit1 = {
+            let ds = Dataset::open(dir.path()).unwrap();
+            ds.jobs().configure(&classify_settings(None)).unwrap();
+            ontology(&ds);
+            let _ = submit_classify(&ds, "k1", serde_json::json!({})).unwrap();
+            let worker = Caller::builtin();
+            let claimed = ds.jobs().claim_builtin(&[], &worker).unwrap().unwrap();
+            let stop = Arc::new(AtomicBool::new(false));
+            let ended = ds
+                .jobs()
+                .run_classify(&claimed, &worker, Default::default(), &stop)
+                .unwrap();
+            match ended {
+                ClassifyRun::Published { checkpoint, .. } => {
+                    assert!(checkpoint.retained, "{checkpoint:?}");
+                    assert!(!checkpoint.reused, "{checkpoint:?}");
+                    checkpoint.commit
+                }
+                other => panic!("expected Published, got {other:?}"),
+            }
+        };
+
+        // Reopen the persistent dataset and run another durable classify at the same commit.
+        let ds2 = Dataset::open(dir.path()).unwrap();
+        let _ = submit_classify(&ds2, "k2", serde_json::json!({})).unwrap();
+        let worker = Caller::builtin();
+        let claimed = ds2.jobs().claim_builtin(&[], &worker).unwrap().unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let ended = ds2
+            .jobs()
+            .run_classify(&claimed, &worker, Default::default(), &stop)
+            .unwrap();
+        match ended {
+            ClassifyRun::Published { checkpoint, .. } => {
+                assert_eq!(checkpoint.commit, commit1);
+                assert!(checkpoint.retained, "{checkpoint:?}");
+                assert!(
+                    checkpoint.reused,
+                    "durable classify after restart must reuse persisted kept classification: {checkpoint:?}"
+                );
+            }
+            other => panic!("expected Published, got {other:?}"),
+        }
+    }
+
+    #[test]
     fn the_waiting_scan_finds_an_older_run_behind_other_revisions() {
         let ds = Dataset::memory();
         ds.jobs().configure(&classify_settings(None)).unwrap();
