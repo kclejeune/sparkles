@@ -1755,10 +1755,10 @@ sparkles load --loc db --mapping people.yml
 sparkles map convert people.yml             # the same mapping as RML-Core Turtle
 ```
 
-`map render FILE` takes `--format nq|nt|ttl`, `-o FILE` and the input options. It reads
-mapping sources, including read-only SQLite connections, without opening a Sparkles
-store. It refuses `--loc`, `--server`, `--dataset`, `--mode`, `--dry-run` and `--message`
-as usage errors with status `2`.
+`map render FILE` takes `--format nq|nt|ttl`, `--output FILE` or `-o FILE`, and the
+input options. It reads mapping sources, including read-only SQLite connections,
+without opening a Sparkles store. It refuses `--loc`, `--server`, `--dataset`,
+`--insecure-http`, `--mode`, `--dry-run` and `--message` with usage status `2`.
 
 A file source resolves against the mapping file's directory, and `--source NAME=PATH`
 gives the path of a source by the name the mapping uses. Each source is read once, row by
@@ -1809,8 +1809,9 @@ sparkles map apply people --loc db --mode replace
 ```
 
 With `--server URL --dataset ds` instead of `--loc`, `put`, `get`, `list`, `delete` and
-`apply` act on a server, and `apply` sends the `--source` files. On a server, uploads take
-mappings as a part or by name, and the Graph Store protocol takes CSV bodies
+`apply` act on a server. Server targets require a build with the `auth` feature.
+`apply` sends the `--source` files. On a server, uploads take mappings as a part or by
+name, and the Graph Store protocol takes CSV bodies
 ([API](API.md#stored-mappings)).
 
 `map apply NAME` needs exactly one stored target, either `--loc DIR` or `--server URL` with

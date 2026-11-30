@@ -2,7 +2,10 @@
 
 ## Unreleased
 
-### Explicit mapping render and apply commands
+### CLI help and explicit mapping commands
+
+`sparkles --help` groups commands by task, and `sparkles serve --help` groups options by
+purpose. The usage guide summarizes command exit statuses for scripts.
 
 `sparkles map render FILE` reads mapping sources and writes RDF to standard output or
 `-o FILE` without opening a Sparkles store. `sparkles map apply NAME` runs a stored
