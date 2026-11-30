@@ -210,10 +210,11 @@ fn axioms_outside_el_are_reported() {
     ]);
     let out = k
         .classify(&Limits {
-            rooted: false,
+            dl_work: Some(1),
             ..Limits::default()
         })
         .unwrap();
+    assert!(out.stats.dl_rooted_over);
     assert!(out.taxonomy.is_subclass(&c("A"), &c("D")));
     // classes of axioms left out are still in the taxonomy
     assert!(out.taxonomy.node_of(&c("B")).is_some());
@@ -231,8 +232,7 @@ fn axioms_outside_el_are_reported() {
 
 type Excl = sparkles_owl::classify::Excluded;
 
-/// With `Limits::rooted`, the rooted run of Tier D takes the same axioms, which an ontology
-/// with an individual otherwise leaves out, and reports nothing.
+/// When the rooted attempt finishes, it takes the union and the axioms about individuals.
 #[test]
 fn a_rooted_run_takes_the_axioms_outside_el_beside_an_individual() {
     let mut k = Classifier::of(&[
@@ -244,12 +244,7 @@ fn a_rooted_run_takes_the_axioms_outside_el_beside_an_individual() {
         ),
         ax(AxiomKind::InverseObjectProperties(ope("r"), ope("s"))),
     ]);
-    let out = k
-        .classify(&Limits {
-            rooted: true,
-            ..Limits::default()
-        })
-        .unwrap();
+    let out = k.classify(&Limits::default()).unwrap();
     assert!(out.complete);
     assert!(out.taxonomy.is_subclass(&c("A"), &c("D")));
     assert!(out.taxonomy.node_of(&c("B")).is_some());
@@ -1350,6 +1345,7 @@ fn the_property_closure_polls_the_cancellation() {
         let n = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let m = n.clone();
         let limits = Limits {
+            threads: 1,
             cancelled: Some(Arc::new(move || {
                 m.fetch_add(1, Ordering::Relaxed) + 1 >= stop_at
             })),

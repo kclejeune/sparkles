@@ -1,5 +1,4 @@
 mod anonymous_individuals;
-mod classify;
 mod coverage;
 mod disjoint_duplicates;
 mod dl_automata;
