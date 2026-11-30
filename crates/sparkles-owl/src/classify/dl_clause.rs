@@ -845,15 +845,10 @@ fn packed_pair(kind: u64, a: RTerm, b: RTerm) -> Option<Lit> {
     }
 }
 
-/// The key of the total order on the atoms over x: the at-least conjunctions of item
-/// 728's clauses first, so that a context resolves the fresh class and the defined class
-/// before it expands them, then the fresh classes of the normalization, then the named
-/// classes, then the other expressions, each by id.
+/// The key of the total order on atoms over x. Fresh classes come first, then named
+/// classes, then other expressions, ordered by ID within each group.
 #[inline]
 pub fn rank(ix: &Index, a: Ex) -> (u8, Ex) {
-    if ix.dl.as_deref().is_some_and(|d| d.is_low(a)) {
-        return (0, a);
-    }
     let r = match ix.head(a).node {
         // the name of a minimum ranks with the conjunction of its witnesses
         Node::Fresh(_) if ix.dl.as_deref().is_some_and(|d| d.is_least(a)) => 3,
@@ -1103,14 +1098,13 @@ pub(crate) fn with_ground_total<R>(on: bool, f: impl FnOnce() -> R) -> R {
 }
 
 /// Whether every context compares two ground literals by one shared order, item 804's
-/// second departure. `SPARKLES_ROOTED_GROUND_ORDER=0` turns it off, for measurement.
+/// second departure.
 pub fn ground_total() -> bool {
     #[cfg(test)]
     if let Some(v) = GROUND_TOTAL_TEST.with(|c| c.get()) {
         return v;
     }
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("SPARKLES_ROOTED_GROUND_ORDER").is_none_or(|v| v != "0"))
+    true
 }
 
 /// A term of the rooted order: true, an a-term or an atom.
@@ -1789,19 +1783,14 @@ pub(crate) fn with_anchor_contradictions<R>(on: bool, f: impl FnOnce() -> R) -> 
 /// Whether a store keeps each clause with an empty head and a nonempty body under one
 /// literal of its body, so that the search for a clause that subsumes a new one reads only
 /// the buckets of the new clause's body literals (item 1525).
-/// `SPARKLES_DL_ANCHOR_CONTRADICTIONS=0` keeps every clause with an empty head in one
-/// list that every search reads, for measurement. The answer of the search is the same
-/// either way, and a store that holds clauses from both settings still answers exactly,
-/// since the search reads both the list and the buckets.
+/// Tests can compare this with the flat contradiction list, which the search reads as
+/// well as the buckets.
 pub fn anchor_contradictions() -> bool {
     #[cfg(test)]
     if let Some(v) = ANCHOR_TEST.with(|c| c.get()) {
         return v;
     }
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        std::env::var_os("SPARKLES_DL_ANCHOR_CONTRADICTIONS").is_none_or(|v| v != "0")
-    })
+    true
 }
 
 /// The census of item 1525 for the tests: the stored clauses that the boolean search for

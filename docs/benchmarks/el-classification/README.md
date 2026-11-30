@@ -28,6 +28,10 @@ memory of the process after reading and at the end. `--heap` also counts the byt
 the last classification held at once beyond the axioms read, which slows the run and
 checks the estimate. `--taxonomy FILE` writes the direct taxonomy as
 sorted `EQ` and `SUB` lines, so that two runs or two reasoners can be compared.
+Use `--el-only` for an ELK comparison. The example accepts `--expansion cautious`
+or `--expansion eager` and keeps `--eager` as an alias. Set `--max-memory BYTES`
+for memory and `--dl-work` for the counting and rooted work limit. Unrooted attempts
+have their own `--dl-attempt-work` and `--dl-attempt-width` limits.
 
 A classification time starts with the axioms in memory and ends with the taxonomy built.
 It includes the collection of the axioms' references, normalization and indexing,
@@ -116,13 +120,14 @@ and ROBOT is the OWL API tool that OBO release pipelines classify with.
 
 ## Correctness evidence
 
-The [rooted at-most comparison](RESULTS.md#rooted-at-most-agreement) runs
-`el_classify --rooted --counting` on generated ontologies with both expansion strategies.
-It compares the transitive closure of each complete named taxonomy with HermiT, including
-equivalent and unsatisfiable classes and the consistency of the ontology. It records parse
-failures and answers outside the work bound separately. Ratios of derived conclusions
-pair the same input, thread count and strategy on the two builds and include only
-configurations that finish on both.
+The [rooted at-most comparison](RESULTS.md#rooted-at-most-agreement) ran the base and
+repaired builds of `el_classify` on generated ontologies with both expansion strategies.
+The historical invocation recorded in [RUNS.json](RUNS.json) used
+`el_classify --rooted --counting`. The comparison checked the transitive closure of each
+complete named taxonomy with HermiT, including equivalent and unsatisfiable classes and
+the consistency of the ontology. It recorded parse failures and answers outside the work
+bound separately. Ratios of derived conclusions pair the same input, thread count and
+strategy on the two builds and include configurations that finished on both.
 
 The property tests in `crates/sparkles-owl/tests/classify.rs` compare the classifier with
 an independent naive implementation of the EL++ completion rules on random ontologies,

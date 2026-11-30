@@ -96,6 +96,7 @@ impl Saturation {
         if self.dirty {
             return None;
         }
+        #[cfg(test)]
         if let Some(split) = &self.split_answer {
             return split.describe(c);
         }

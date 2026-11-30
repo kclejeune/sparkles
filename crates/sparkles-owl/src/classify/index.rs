@@ -196,6 +196,7 @@ impl<T: Named> Names<T> {
     }
 
     /// Exact retained heap bytes of this table, including the hashbrown bucket allocation.
+    #[cfg(test)]
     pub fn exact_bytes(&self) -> usize {
         self.items
             .capacity()
@@ -365,6 +366,7 @@ pub struct Interner {
 
 /// Exact heap allocation size of an `Arc<T>`'s `ArcInner<T>` control block and payload,
 /// accounting for both atomic reference counts and target alignment.
+#[cfg(test)]
 pub fn arc_payload_bytes<T>() -> Option<usize> {
     let header = std::alloc::Layout::array::<std::sync::atomic::AtomicUsize>(2).ok()?;
     let (layout, _) = header.extend(std::alloc::Layout::new::<T>()).ok()?;
@@ -389,6 +391,7 @@ pub struct CanonMap {
 }
 
 impl CanonMap {
+    #[cfg(test)]
     pub fn new_from_parts(
         reps: Vec<NamedIndividual>,
         map: FxHashMap<NamedIndividual, u32>,
@@ -416,6 +419,7 @@ impl CanonMap {
     }
 
     #[inline]
+    #[cfg(test)]
     pub fn len(&self) -> usize {
         self.map.len()
     }
@@ -1531,10 +1535,6 @@ pub struct Roles {
     pub comp_fwd: FxHashMap<(Role, Role), Vec<Role>>,
 }
 
-/// The variable that turns the left-linear composition of [`Roles::finish_chains`] off
-/// when it is `0`, for measurements (roadmap item 956).
-pub const LINEAR_CHAINS_ENV: &str = "SPARKLES_LINEAR_CHAINS";
-
 /// No role, in [`Roles::inv`].
 pub const NO_ROLE: Role = Role::MAX;
 
@@ -1691,18 +1691,12 @@ impl Roles {
     ) -> Result<(), E> {
         let n = self.sup.len();
         let mut linear = vec![false; n];
-        // a switch for measurements, which composes every pair as before
-        static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        let off =
-            *OFF.get_or_init(|| std::env::var_os(LINEAR_CHAINS_ENV).is_some_and(|v| v == "0"));
         // the roles that two of their own links compose into, and the pairs with a link
         // by each of them on the right, which one pass over the table finds
         let mut right_of: FxHashMap<Role, Vec<Role>> = FxHashMap::default();
-        if !off {
-            for t in 0..n as Role {
-                if self.keeps_forward(t) && self.comp(t, t).contains(&t) {
-                    right_of.insert(t, Vec::new());
-                }
+        for t in 0..n as Role {
+            if self.keeps_forward(t) && self.comp(t, t).contains(&t) {
+                right_of.insert(t, Vec::new());
             }
         }
         if !right_of.is_empty() {
@@ -4082,8 +4076,7 @@ impl Index {
         // premise in the index) into `HornIx::top_atmost`, so contexts read them from
         // the index instead of copying each restriction into every context's subsumers,
         // Horn state and pending merges (roadmap item 1620, level 5).
-        if super::horn_rules::spare() >= 5
-            && ax.dl.is_none()
+        if ax.dl.is_none()
             && let Some(hi) = ix.horn.as_mut()
         {
             let mut work = 0usize;
@@ -5525,7 +5518,7 @@ fn horn_index(
         }
         Ok(())
     };
-    let mut range_dedup = if super::horn_rules::spare() >= 6 && !ax.ranges.is_empty() {
+    let mut range_dedup = if !ax.ranges.is_empty() {
         Some(RangeDedup::new(
             ax,
             roles,
@@ -5599,7 +5592,7 @@ fn horn_index(
     let mut unfold: Vec<(Ex, Role, Ex)> = Vec::new();
     let mut alls: Vec<(Ex, Ex)> = Vec::new();
     let mut direct_gone: Vec<Ex> = Vec::new();
-    let drop_direct = super::horn_rules::spare() >= 7 && ax.dl.is_none();
+    let drop_direct = ax.dl.is_none();
     for &(f, (r, e)) in &b.exist {
         if f == TOP {
             continue;
@@ -8290,28 +8283,18 @@ mod horn_subsumers_index_tests {
 
     #[test]
     fn top_atmost_lifts_functional_property_and_same_tables_detects_change() {
-        let lifted = super::super::horn_rules::spare() >= 5;
         let ix1 = build_index(
             "FunctionalObjectProperty(:f)
              ObjectPropertyAssertion(:f :a :b)",
         );
         let h1 = ix1.horn.as_ref().expect("Horn index");
-        if lifted {
-            assert_eq!(h1.top_atmost.len(), 1, "functional :f lifted to top_atmost");
-            assert!(
-                !ix1.told_of(ix1.head(TOP))
-                    .iter()
-                    .any(|&e| matches!(ix1.head(e).node, Node::AtMost1(..))),
-                "lifted AtMost1 must leave told_of(TOP)"
-            );
-        } else {
-            assert!(h1.top_atmost.is_empty());
-            assert!(
-                ix1.told_of(ix1.head(TOP))
-                    .iter()
-                    .any(|&e| matches!(ix1.head(e).node, Node::AtMost1(..)))
-            );
-        }
+        assert_eq!(h1.top_atmost.len(), 1, "functional :f lifted to top_atmost");
+        assert!(
+            !ix1.told_of(ix1.head(TOP))
+                .iter()
+                .any(|&e| matches!(ix1.head(e).node, Node::AtMost1(..))),
+            "lifted AtMost1 must leave told_of(TOP)"
+        );
 
         let ix2 = build_index(
             "FunctionalObjectProperty(:f)
@@ -8324,7 +8307,6 @@ mod horn_subsumers_index_tests {
 
     #[test]
     fn range_inverse_dedup_reuses_equivalent_domain_existential() {
-        let dedup = super::super::horn_rules::spare() >= 6;
         let ix = build_index(
             "InverseObjectProperties(:p :q)
              EquivalentObjectProperties(:q :q2)
@@ -8336,29 +8318,20 @@ mod horn_subsumers_index_tests {
              SubClassOf(:Trigger ObjectAllValuesFrom(:other :C))",
         );
         let top_ex = ix.exist_of(ix.head(TOP));
-        if dedup {
-            assert_eq!(
-                top_ex.len(),
-                1,
-                "Range(:p, :D) and Range(:p, :E) reuse equivalent Domain(:q2, :D)'s single Exist(:q2, TOP), got {top_ex:?}"
-            );
-            let (_, e_q) = top_ex[0];
-            assert!(
-                ix.told_of(ix.head(e_q)).len() >= 2,
-                "reused Exist(:q2, TOP) carries both :D and :E"
-            );
-        } else {
-            assert_eq!(
-                top_ex.len(),
-                2,
-                "below level 6, Range(:p, ...) creates a separate Exist(:q, TOP) beside Domain(:q2, :D), got {top_ex:?}"
-            );
-        }
+        assert_eq!(
+            top_ex.len(),
+            1,
+            "Range(:p, :D) and Range(:p, :E) reuse equivalent Domain(:q2, :D)'s single Exist(:q2, TOP), got {top_ex:?}"
+        );
+        let (_, e_q) = top_ex[0];
+        assert!(
+            ix.told_of(ix.head(e_q)).len() >= 2,
+            "reused Exist(:q2, TOP) carries both :D and :E"
+        );
     }
 
     #[test]
     fn direct_forall_drops_duplicate_exist_entry_when_unfolded_not_used() {
-        let dropped = super::super::horn_rules::spare() >= 7;
         let (ax, mut it) = normalize_horn(
             "InverseObjectProperties(:r :ri)
              SubClassOf(ObjectSomeValuesFrom(:r :F) :G)
@@ -8375,10 +8348,9 @@ mod horn_subsumers_index_tests {
                 .any(|&t| matches!(ix.head(t).node, Node::Forall(..))),
             ":F must receive the direct Forall(r⁻, e) rule"
         );
-        assert_eq!(
+        assert!(
             ix.exist_of(ix.head(f_ex)).is_empty(),
-            dropped,
-            "direct Forall(r⁻, e) drops duplicate b.exist entry from exist_of(:F) at level 7+"
+            "direct Forall(r⁻, e) drops the duplicate entry from exist_of(:F)"
         );
     }
 
@@ -8404,9 +8376,6 @@ mod horn_subsumers_index_tests {
 
     #[test]
     fn level6_wide_sparse_roles_avoid_quadratic_scan_and_poll_inner_lookup() {
-        if super::super::horn_rules::spare() < 6 {
-            return;
-        }
         // 1. N unrelated inverse-role pairs, each with its own domain, range and asserted link.
         let n = 256usize;
         let mut distinct = String::from("SubClassOf(:Trigger ObjectAllValuesFrom(:other :C))\n");
@@ -8478,9 +8447,6 @@ mod horn_subsumers_index_tests {
 
     #[test]
     fn level6_range_dedup_admits_scratch_and_skips_when_ranges_empty() {
-        if super::super::horn_rules::spare() < 6 {
-            return;
-        }
         use super::super::Limits;
         use super::super::numeric::Budget;
 
@@ -8580,9 +8546,6 @@ mod horn_subsumers_index_tests {
 
     #[test]
     fn level5_top_atmost_admits_scratch_and_polls_filtering() {
-        if super::super::horn_rules::spare() < 5 {
-            return;
-        }
         use super::super::Limits;
         use super::super::numeric::Budget;
 
@@ -8693,9 +8656,6 @@ mod horn_subsumers_index_tests {
 
     #[test]
     fn level5_top_atmost_keeps_charge_through_dt_index_admission() {
-        if super::super::horn_rules::spare() < 5 {
-            return;
-        }
         use super::super::Limits;
         use super::super::dtcheck::{
             atoms::{DtKey, DtRun, Stop},

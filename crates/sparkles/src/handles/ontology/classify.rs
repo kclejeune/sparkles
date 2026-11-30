@@ -2086,8 +2086,8 @@ impl Ontologies {
                 if persisted && self.ds.store().root().is_some() {
                     let slot = super::kept::SlotKey::new(p.source.assertions, p.source.el_only);
                     let _reload = loop {
-                        if let Some(g) =
-                            state.classify_reload[slot.index()].try_lock_for(Duration::from_millis(20))
+                        if let Some(g) = state.classify_reload[slot.index()]
+                            .try_lock_for(Duration::from_millis(20))
                         {
                             break g;
                         }

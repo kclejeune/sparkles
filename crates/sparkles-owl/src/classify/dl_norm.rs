@@ -70,12 +70,7 @@ pub struct DlAx {
     /// to, the role, the filler's negative form B (⊤ when unqualified), and the head's
     /// atoms over x
     pub lazy: Vec<LazyAx>,
-    /// the at-least conjunctions `H` that a cardinality in a negative position makes,
-    /// which the order of a run without the root ranks below every class
-    pub low: Vec<Ex>,
-    /// whether the run orders its number restrictions by entailment, which
-    /// [`Limits::number_order`](super::Limits::number_order) asks of a run that counts
-    /// without the root (F24, "The order between number restrictions")
+    /// Whether an unrooted counting run orders its number restrictions by entailment.
     pub order: bool,
     /// with the order, the name of each minimum, a fresh class, with the conjunction of
     /// its witnesses, its told subsumer. A name that is told below an equivalent minimum's
@@ -111,7 +106,6 @@ impl DlAx {
             + self.irreflexive.capacity() * size_of::<Role>()
             + self.ne.capacity() * std::mem::size_of::<(Ex, Vec<Ex>)>()
             + self.lazy.capacity() * std::mem::size_of::<LazyAx>()
-            + self.low.capacity() * 4
             + self.least.capacity() * std::mem::size_of::<(Ex, Option<Ex>)>()
             + self.self_counts.capacity() * 12
             + super::saturate::table_bytes(
@@ -162,7 +156,6 @@ impl DlAx {
                 .iter()
                 .map(|(_, _, _, _, h)| h.len() * 4)
                 .sum::<usize>()
-            + self.low.len() * 4
             + self.least.len() * std::mem::size_of::<(Ex, Option<Ex>)>()
             + self.self_counts.len() * 12
             + super::saturate::table_bytes(
@@ -369,8 +362,6 @@ struct Out {
     ne: Vec<(Ex, Vec<Ex>)>,
     /// item 728 / item 896 (R4) clauses of a cardinality in a negative position, as [`DlAx::lazy`]
     lazy: Vec<LazyAx>,
-    /// the at-least conjunctions ranked lowest, as [`DlAx::low`]
-    low: Vec<Ex>,
     /// the minimums of a run that orders its number restrictions: the name, the
     /// conjunction of the witnesses, the minimum, the role and the filler
     least: Vec<(Ex, Ex, u32, Role, Ex)>,
@@ -405,7 +396,6 @@ struct OutMark {
     reflexive: usize,
     ne: usize,
     lazy: usize,
-    low: usize,
     least: usize,
     inverse: bool,
     witnesses: bool,
@@ -462,7 +452,6 @@ impl Out {
             reflexive: self.reflexive.len(),
             ne: self.ne.len(),
             lazy: self.lazy.len(),
-            low: self.low.len(),
             least: self.least.len(),
             inverse: self.inverse,
             witnesses: self.witnesses,
@@ -486,7 +475,6 @@ impl Out {
         self.reflexive.truncate(m.reflexive);
         self.ne.truncate(m.ne);
         self.lazy.truncate(m.lazy);
-        self.low.truncate(m.low);
         self.least.truncate(m.least);
         self.inverse = m.inverse;
         self.witnesses = m.witnesses;
@@ -547,7 +535,6 @@ impl Out {
             + self.reflexive.capacity() * 4
             + self.ne.capacity() * 32
             + self.lazy.capacity() * std::mem::size_of::<LazyAx>()
-            + self.low.capacity() * 4
             + self.least.capacity() * 20
             + self.dt_ranges.capacity() * 8
             + self.functional.capacity() * 4
@@ -578,7 +565,6 @@ impl Out {
         add(vec_grow_for(&self.reflexive, o.reflexive.len()))?;
         add(vec_grow_for(&self.ne, o.ne.len()))?;
         add(vec_grow_for(&self.lazy, o.lazy.len()))?;
-        add(vec_grow_for(&self.low, o.low.len()))?;
         add(vec_grow_for(&self.least, o.least.len()))?;
         add(vec_grow_for(&self.dt_ranges, o.dt_ranges.len()))?;
         add(vec_grow_for(&self.functional, o.functional.len()))?;
@@ -638,7 +624,6 @@ impl Out {
         self.reflexive.extend(o.reflexive);
         self.ne.extend(o.ne);
         self.lazy.extend(o.lazy);
-        self.low.extend(o.low);
         self.least.extend(o.least);
         self.inverse |= o.inverse;
         self.witnesses |= o.witnesses;
@@ -847,6 +832,7 @@ fn disjoint_operands_count(
 /// reads its repeated classes as `C ⊑ ⊥` and the others in both positions. It allocates
 /// nothing and calls `stop` every [`COUNTING_POLL_STEP`] visited nodes, giving
 /// [`Halt::Stopped`] when `stop` holds.
+#[cfg(test)]
 pub(super) fn axiom_counts(
     ax: &AxiomKind,
     rooted: bool,
@@ -1751,16 +1737,6 @@ impl Norm<'_, '_> {
                         this.with_scratch(head_bytes, |this| {
                             for &c in &moved {
                                 let h = this.pos_dual(c, d)?;
-                                // with counting the at-least conjunction of a moved maximum ranks
-                                // lowest, item 728
-                                if this.counting
-                                    && matches!(c, C::ObjectMaxCardinality(n, ..) if *n >= 1)
-                                    && h != TOP
-                                    && h != BOTTOM
-                                {
-                                    this.check_budget(vec_grow_for(&this.out.low, 1))?;
-                                    this.out.low.push(h);
-                                }
                                 head.push(h);
                             }
                             Ok(())
@@ -1905,11 +1881,6 @@ impl Norm<'_, '_> {
                     None => *n,
                 };
                 let m = self.pos_min_card(n1, p, f.as_deref(), d)?;
-                // with counting the at-least conjunction of ≥(n+1) ranks lowest, item 728
-                if self.counting && *n >= 1 && m != TOP && m != BOTTOM {
-                    self.check_budget(vec_grow_for(&self.out.low, 1))?;
-                    self.out.low.push(m);
-                }
                 self.global_or(m)?
             }
             C::ObjectExactCardinality(0, p, f) => {
@@ -1971,10 +1942,6 @@ impl Norm<'_, '_> {
                     return Ok(BOTTOM);
                 }
                 let y = self.fresh_class_checked(Some(0))?;
-                if hi != BOTTOM {
-                    self.check_budget(vec_grow_for(&self.out.low, 1))?;
-                    self.out.low.push(hi);
-                }
                 if *n == 1 {
                     let e = self.node_checked(Node::Exist(r, b), Some(0))?;
                     if hi == BOTTOM {
@@ -2396,18 +2363,18 @@ impl Norm<'_, '_> {
             Option<&ClassExpression>,
             usize,
         )> = Vec::new();
-        let mut right: Vec<(SubRhs<'_>, bool, usize)> = Vec::new();
+        let mut right: Vec<(SubRhs<'_>, usize)> = Vec::new();
         let mut todo_l: Vec<(&ClassExpression, usize)> = match self.alloc_vec(lhs.len()) {
             Ok(v) => v,
             Err(why) => return Some(Err(why)),
         };
         todo_l.extend(lhs.iter().map(|&c| (c, depth)));
-        let mut todo_r: Vec<(SubRhs<'_>, bool, usize)> =
+        let mut todo_r: Vec<(SubRhs<'_>, usize)> =
             match self.with_scratch(vec_bytes(&todo_l), |this| this.alloc_vec(rhs.len())) {
                 Ok(v) => v,
                 Err(why) => return Some(Err(why)),
             };
-        todo_r.extend(rhs.iter().map(|&c| (SubRhs::Expr(c), false, depth)));
+        todo_r.extend(rhs.iter().map(|&c| (SubRhs::Expr(c), depth)));
         let mut steps = 0usize;
         while !todo_l.is_empty() || !todo_r.is_empty() {
             if let Err(why) = self.poll() {
@@ -2445,7 +2412,7 @@ impl Norm<'_, '_> {
                         if let Err(why) = self.admit_vec_grow(&todo_r, 1, live) {
                             return Some(Err(why));
                         }
-                        todo_r.push((SubRhs::MinCard(1, p, f.as_deref()), false, nd));
+                        todo_r.push((SubRhs::MinCard(1, p, f.as_deref()), nd));
                     }
                     C::ObjectExactCardinality(n, p, f) => {
                         if let Err(why) = self.admit_vec_grow(&exacts_l, 1, live) {
@@ -2467,19 +2434,19 @@ impl Norm<'_, '_> {
                         if let Err(why) = self.admit_vec_grow(&todo_r, 1, live) {
                             return Some(Err(why));
                         }
-                        todo_r.push((SubRhs::MinCard(n1, p, f.as_deref()), *n >= 1, cd));
+                        todo_r.push((SubRhs::MinCard(n1, p, f.as_deref()), cd));
                     }
                     C::ObjectComplementOf(f) => {
                         if let Err(why) = self.admit_vec_grow(&todo_r, 1, live) {
                             return Some(Err(why));
                         }
-                        todo_r.push((SubRhs::Expr(f.as_ref()), false, nd));
+                        todo_r.push((SubRhs::Expr(f.as_ref()), nd));
                     }
                     c if self.has_dual(c) => {
                         if let Err(why) = self.admit_vec_grow(&todo_r, 1, live) {
                             return Some(Err(why));
                         }
-                        todo_r.push((SubRhs::Dual(c), false, cd));
+                        todo_r.push((SubRhs::Dual(c), cd));
                     }
                     C::Class(k) if k.as_str() == vocab::OWL_THING => {}
                     c => {
@@ -2491,7 +2458,7 @@ impl Norm<'_, '_> {
                 }
                 continue;
             }
-            if let Some((item, is_low, cd)) = todo_r.pop() {
+            if let Some((item, cd)) = todo_r.pop() {
                 if cd > 256 {
                     return Some(Err("class expressions nested too deeply"));
                 }
@@ -2501,7 +2468,7 @@ impl Norm<'_, '_> {
                         if let Err(why) = self.admit_vec_grow(&todo_r, cs.len(), live) {
                             return Some(Err(why));
                         }
-                        todo_r.extend(cs.iter().map(|x| (SubRhs::Expr(x), false, nd)));
+                        todo_r.extend(cs.iter().map(|x| (SubRhs::Expr(x), nd)));
                     }
                     SubRhs::Expr(C::ObjectComplementOf(f)) => {
                         if let Err(why) = self.admit_vec_grow(&todo_l, 1, live) {
@@ -2514,7 +2481,7 @@ impl Norm<'_, '_> {
                         if let Err(why) = self.admit_vec_grow(&right, 1, live) {
                             return Some(Err(why));
                         }
-                        right.push((item, is_low, cd));
+                        right.push((item, cd));
                     }
                 }
             }
@@ -2540,7 +2507,7 @@ impl Norm<'_, '_> {
             Option<&'e ClassExpression>,
             usize,
         )>,
-        right: Vec<(SubRhs<'e>, bool, usize)>,
+        right: Vec<(SubRhs<'e>, usize)>,
         as_neg: bool,
     ) -> Result<Ex, Why> {
         // Normalize every subexpression before tautology short-circuits so unsupported
@@ -2616,12 +2583,8 @@ impl Norm<'_, '_> {
                 let mut head = this.alloc_vec(head_cap)?;
                 let head_bytes = vec_bytes(&head);
                 this.with_scratch(head_bytes, |this| {
-                    for &(item, is_low, cd) in &right {
+                    for &(item, cd) in &right {
                         let h = this.pos_rhs(item, cd)?;
-                        if is_low && this.counting && h != TOP && h != BOTTOM {
-                            this.check_budget(vec_grow_for(&this.out.low, 1))?;
-                            this.out.low.push(h);
-                        }
                         head.push(h);
                     }
                     Ok(())
@@ -2649,10 +2612,6 @@ impl Norm<'_, '_> {
                 }
                 let n1 = n.checked_add(1).ok_or("a cardinality too large")?;
                 let h = this.pos_min_card(n1, p, f, cd)?;
-                if this.counting && h != TOP && h != BOTTOM {
-                    this.check_budget(vec_grow_for(&this.out.low, 1))?;
-                    this.out.low.push(h);
-                }
                 head.push(h);
                 if n == 1 {
                     body.push(this.node_checked(Node::Exist(r, b), Some(0))?);
@@ -3171,7 +3130,7 @@ pub struct Allowed {
     /// a loop (item 1555), which a run that passed its bound with them goes without
     pub per_holder: bool,
     /// how far the automata that unfold the universals are reduced, as
-    /// [`super::horn::dl_reduction`] reads the levels
+    /// Levels below two are used by differential tests.
     pub automata: u8,
     /// the data restrictions and data axioms of a run whose data properties are all the
     /// datatype checker's, as atoms that [`super::dl_data`] relates (roadmap item 768)
@@ -3478,7 +3437,7 @@ fn normalize_within(
     // with counting has it for its at-most restrictions (roadmap item 1283), which cover
     // negative cardinalities too since rooted normalization translates them to at-most
     // restrictions; keep the defensive check on `all.lazy`.
-    let nom_built = counting && super::dl_root::count::enabled();
+    let nom_built = counting;
     let needs_nom =
         rooted && all.inverse && ((!nom_built && !all.atmost.is_empty()) || !all.lazy.is_empty());
     let self_roles = if diagonals_allowed {
@@ -3729,7 +3688,6 @@ fn normalize_within(
         counting,
         ne: all.ne,
         lazy: all.lazy,
-        low: all.low,
         order,
         blockers,
         skip_weaken,
@@ -7008,7 +6966,6 @@ mod tests {
         a.rdis.push((0, 1));
         a.irreflexive.push(0);
         a.reflexive.push(1);
-        a.low.push(21);
         a.least.push((22, 23, 2, 0, TOP));
         a.functional.push(2);
         assert_eq!(a.bytes_fast(), a.bytes());

@@ -251,9 +251,6 @@ pub struct DlIx {
     /// guarded lazy clause ids indexed by their guard expression over x
     lazy_by_guard: FxHashMap<Ex, Vec<u32>>,
     counting_rules: Option<Box<CountingRules>>,
-    /// for each expression, whether it is an at-least conjunction that the order of a run
-    /// without the root ranks below every class, item 728
-    low: Vec<bool>,
     /// the pairs of disjoint roles, closed under inverses and order
     pub(super) rdis: Vec<(Role, Role)>,
     /// By role, whether it is simple and below a declared irreflexive role or its inverse.
@@ -312,21 +309,24 @@ pub struct DlIx {
 
 /// The default bound Λ on the depth of the auxiliary constants of the Nom rule.
 const NOM_DEPTH: u32 = 4;
-/// The maximum depth Λ accepted from `SPARKLES_ROOTED_NOM_DEPTH`.
+/// The maximum depth Λ accepted by the auxiliary constant index.
 pub(super) const NOM_DEPTH_MAX: u32 = 32;
 /// The constants of a rooted run stay below this bound, so that every id fits a `u32`
 /// with room to spare.
 const NOM_IDS: u64 = 1 << 30;
 
 pub(super) fn nom_depth() -> u32 {
-    static D: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
-    *D.get_or_init(|| {
-        std::env::var("SPARKLES_ROOTED_NOM_DEPTH")
-            .ok()
-            .and_then(|v| v.parse::<u32>().ok())
-            .unwrap_or(NOM_DEPTH)
-            .min(NOM_DEPTH_MAX)
-    })
+    #[cfg(test)]
+    if let Some(depth) = NOM_DEPTH_TEST.with(|depth| depth.get()) {
+        return depth.min(NOM_DEPTH_MAX);
+    }
+    NOM_DEPTH
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(super) static NOM_DEPTH_TEST: std::cell::Cell<Option<u32>> =
+        const { std::cell::Cell::new(None) };
 }
 
 /// The auxiliary constants `o_{ρ·S·i}` of the journal's Nom rule. A constant's nominal
@@ -798,12 +798,6 @@ impl DlIx {
                 }
             }
         }
-        d.low = vec![false; nodes];
-        for &h in &dl.low {
-            if let Some(x) = d.low.get_mut(h as usize) {
-                *x = true;
-            }
-        }
         for &(a, b) in &dl.rdis {
             let mut add = |x: Role, y: Role| {
                 d.rdis.push((x, y));
@@ -958,7 +952,6 @@ impl DlIx {
                 || d.quals_of.contains_key(&e)
                 || d.self_atoms.binary_search(&e).is_ok()
                 || d.is_least(e)
-                || d.is_low(e)
                 || d.hyp.contains_key(&e)
                 || d.of_hyp.contains_key(&e)
                 || d.root == Some(e)
@@ -1309,7 +1302,6 @@ impl DlIx {
             let e = e as Ex;
             work.tick(1)?;
             *c |= self.hyp.get(&e) != old.hyp.get(&e)
-                || self.is_low(e) != old.is_low(e)
                 || self.is_least(e) != old.is_least(e)
                 || match (self.cores.get(&e), old.cores.get(&e)) {
                     (Some(a), Some(b)) => !work.eq(a, b)?,
@@ -1541,14 +1533,6 @@ impl DlIx {
     /// The core of the successor that the EL rules give e.
     pub(super) fn core(&self, e: Ex) -> &[Ex] {
         self.cores.get(&e).map_or(&[][..], |c| c)
-    }
-
-    /// Whether `a` is an at-least conjunction of item 728's clauses that the order of a
-    /// run without the root ranks below every class, which `SPARKLES_DL_LOW_H=1` asks for
-    /// and is off by default until [`low_h`]'s measurement.
-    #[inline]
-    pub fn is_low(&self, a: Ex) -> bool {
-        self.root.is_none() && low_h() && self.low.get(a as usize).copied().unwrap_or(false)
     }
 
     /// Whether `a` is the name of a minimum of a run that orders its number restrictions.
@@ -1837,26 +1821,22 @@ thread_local! {
         const { std::cell::Cell::new(0) };
 }
 
-/// Whether Option 2 (`rawQ`) adaptive rooted stopping is enabled
-/// (`SPARKLES_ROOTED_ADAPTIVE_BOUND=1`), off by default.
+/// Whether to enable the experimental adaptive rooted bound in a test.
 pub(super) fn rooted_adaptive_bound() -> bool {
     #[cfg(test)]
     if let Some(on) = ROOTED_ADAPTIVE_BOUND_TEST.with(|c| c.get()) {
         return on;
     }
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("SPARKLES_ROOTED_ADAPTIVE_BOUND").is_some_and(|v| v == "1"))
+    false
 }
 
-/// Whether observe-only / streamed adaptive diagnostics are enabled
-/// (`SPARKLES_ROOTED_ADAPTIVE_DIAG=1`), off by default.
+/// Whether to observe the experimental adaptive rooted bound in a test.
 pub(super) fn rooted_adaptive_diag() -> bool {
     #[cfg(test)]
     if let Some(on) = ROOTED_ADAPTIVE_DIAG_TEST.with(|c| c.get()) {
         return on;
     }
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("SPARKLES_ROOTED_ADAPTIVE_DIAG").is_some_and(|v| v == "1"))
+    false
 }
 
 /// Active [`AdaptivePolicy`] for the current thread (always [`AdaptivePolicy::PROVISIONAL`]
@@ -1951,9 +1931,11 @@ pub(super) fn adaptive_alloc_count() -> usize {
 }
 
 /// Harvested constant-equality pairs and their retained vector capacity in bytes.
+#[cfg(test)]
 pub(super) type MergedPairs = (Vec<(u32, u32)>, usize);
 
 /// Rooted equality splitting mode for the current saturation epoch.
+#[cfg(test)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[repr(u8)]
 pub(super) enum SplitMode {
@@ -1977,6 +1959,7 @@ pub(super) enum SplitMode {
     EagerPureOrTop = 5,
 }
 
+#[cfg(test)]
 impl SplitMode {
     #[inline]
     fn from_u8(v: u8) -> Self {
@@ -2021,6 +2004,7 @@ impl SplitMode {
 }
 
 /// Full-width candidate disjunctive constant equality discovered in the root context.
+#[cfg(test)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct SplitCand {
     pub(crate) epoch: u32,
@@ -2034,6 +2018,7 @@ pub(crate) struct SplitCand {
     pub(crate) clause_id: u32,
 }
 
+#[cfg(test)]
 impl SplitCand {
     #[inline]
     pub(crate) fn cmp_key(&self) -> (std::cmp::Reverse<u8>, u32, u32, u32) {
@@ -2047,6 +2032,7 @@ impl SplitCand {
 }
 
 /// Synchronized candidate discovery and immutable winning-stop payload slot (inline, 0 B heap).
+#[cfg(test)]
 #[derive(Default)]
 pub(crate) struct SplitSlot {
     pub(crate) best: Option<SplitCand>,
@@ -2081,8 +2067,7 @@ pub struct DlRun {
     /// the most choices of one product that the run makes before it passes its bound on
     /// derived conclusions, zero for no limit (roadmap item 1011)
     width_limit: AtomicUsize,
-    /// row 1231's marker repair (PLAN v3.1's rule M), which
-    /// [`Limits::rooted_marker_repair`](super::Limits) turns on by default: [`MREPAIR_ON`]
+    /// row 1231's filtered marker repair, [`MREPAIR_ON`]
     /// with [`MREPAIR_CF`] (M-return-cf, item 1250), with [`MREPAIR_HOLDER`],
     /// [`MREPAIR_UNITS`] and [`MREPAIR_WIDE`] for measurements, and [`MREPAIR_NO_RETURN`]
     /// and [`MREPAIR_NO_REPLAY`] for the diagnostic's tests
@@ -2090,58 +2075,69 @@ pub struct DlRun {
     /// the marker repair's state of the run's contexts, made with its first use (item 1247)
     pub(super) mtab: std::sync::OnceLock<std::sync::Arc<super::dl_root::MTab>>,
     /// whether item 1061 phase 1 unit-only provenance-tagged shared root facts and
-    /// constants-only successor replay deduplication are enabled (default off, behind
-    /// `SPARKLES_ROOTED_SHARED_FACTS=1`)
+    /// constants-only successor replay deduplication are enabled for a test
     pub(super) shared_facts: bool,
     /// whether a context other than the root sends a root unit it holds to a predecessor
     /// other than the root as the root's own message (`Concl::RPred` with the root's table
     /// id) in place of Pred, item 1061's forwarding of facts. It holds only with
-    /// [`DlRun::shared_facts`], and `SPARKLES_ROOTED_FACT_FORWARD=0` turns it off
+    /// [`DlRun::shared_facts`]
     pub(super) forward_facts: bool,
     /// Skip a constant-to-x rewrite when its new atom is already a query unit.
     pub(super) skip_known_eq_atoms: bool,
     /// whether Eq leaves out a rewriting whose rewritten literal is a live unit of the
-    /// context's store, item 1406 (on unless `SPARKLES_ROOTED_EQ_UNITS=0`)
+    /// context's store (item 1406)
     pub(super) eq_units: bool,
     /// whether a rooted non-counting run leaves out conclusions (and partial fold unions)
     /// that a derivation-stable live clause of the context's store already subsumes,
-    /// item 1435 (on unless `SPARKLES_ROOTED_SUBSUMED=0`)
+    /// item 1435
     pub(super) rooted_subsumed: bool,
     /// Give head literals extra weight in the rooted clause queue.
     pub(super) weight_clause_heads: bool,
     /// whether Eq scans every partner of `x ≈ u` instead of the ones the blocking admits,
-    /// item 1521's oracle (default off, `SPARKLES_ROOTED_EQ_PRESCAN=0` turns it on)
+    /// item 1521's test oracle
     pub(super) full_eq_scan: bool,
     /// whether item 1061 phase 2 root unit constant-equality discovery is active during
     /// the current saturation round (default off, disabled after the main round)
+    #[cfg(test)]
     pub(super) merge: std::sync::atomic::AtomicBool,
-    /// constant ID excluded from merge discovery (e.g. generated hub when
-    /// `SPARKLES_ROOTED_MERGE_HUB=0`); inline so skipping the hub never allocates
+    /// constant ID excluded from experimental merge discovery
+    #[cfg(test)]
     pub(super) merge_skip: Option<u32>,
     /// winning merge-stop payload `(pairs, retained_vec_bytes)` moved in once after
     /// winning `STOP_MERGE` and taken by move after workers join; its bytes are carried
     /// in `Run::memory` via `DlGuard::commit`, not in `DlRun::bytes()`
+    #[cfg(test)]
     merged: parking_lot::Mutex<Option<MergedPairs>>,
     /// active item 1075 equality-splitting mode (`SplitMode as u8`), disabled outside the
     /// primary saturation round
+    #[cfg(test)]
     split_mode: std::sync::atomic::AtomicU8,
     /// work threshold after which post-activation probe splitting activates
+    #[cfg(test)]
     split_probe: usize,
     /// work threshold after which universal-property case splitting activates
+    #[cfg(test)]
     top_probe: usize,
     /// whether `top_probe` is checked against `work_total()` (true at depth 0) or epoch `work()`
+    #[cfg(test)]
     top_probe_total: bool,
     /// branch/merge epoch tag validated against `SplitCand::epoch`
+    #[cfg(test)]
     split_epoch: u32,
     /// epoch-local individual ID -> 0-based sorted rank in original genuine named individuals
     /// (`u32::MAX` for ineligible anonymous witnesses and generated hubs)
+    #[cfg(test)]
     pub(super) const_rank: Box<[u32]>,
     /// sorted deduplicated epoch-local `(id_lo, id_hi)` pairs already decided unequal in `D`
+    #[cfg(test)]
     pub(super) branch_neq: Box<[(u32, u32)]>,
     /// leaf lock protecting mutable `best` and immutable winning `winner`
+    #[cfg(test)]
     pub(crate) split_slot: parking_lot::Mutex<SplitSlot>,
     /// atomic hints updated strictly while holding `split_slot`
+    #[cfg(test)]
     pub(crate) has_split_cand: std::sync::atomic::AtomicBool,
+    #[cfg(test)]
     pub(crate) best_split_prio: std::sync::atomic::AtomicU8,
     /// the repair's counts, for measurements: the notices of held triggers the root took,
     /// the markers it sent and the clauses it returned
@@ -2178,9 +2174,7 @@ pub const MREPAIR_NO_REPLAY: u8 = 64;
 /// function terms of constants, while permitting `x`-only bodies), at both initial return
 /// arrival and late-premise replay. A product with a ground body then never arises, which
 /// would go back to the root and out again through each alternative condition of its body
-/// atoms. On whenever [`Limits::rooted_marker_repair`](super::Limits) is, which it is by
-/// default (`MREPAIR_ON | MREPAIR_CF`, items 1250 and 1231);
-/// `SPARKLES_ROOTED_MARKER_REPAIR=1` selects unfiltered [`MREPAIR_ON`] for comparison.
+/// atoms. The classifier uses this filter with [`MREPAIR_ON`] in a rooted run.
 pub const MREPAIR_CF: u8 = 128;
 
 impl DlRun {
@@ -2190,7 +2184,7 @@ impl DlRun {
             worked,
             shared_facts: shared_facts_switch(),
             forward_facts: forward_facts_switch(),
-            skip_known_eq_atoms: super::dl_eq::skip_known_atoms_switch(),
+            skip_known_eq_atoms: false,
             eq_units: super::dl_eq::eq_units_switch(),
             rooted_subsumed: rooted_subsumed_switch(),
             weight_clause_heads: false,
@@ -2254,6 +2248,7 @@ impl DlRun {
     pub(super) fn forwards_facts(&self) -> bool {
         self.shared_facts && self.forward_facts
     }
+    #[cfg(test)]
     pub(super) fn split_meta_bytes(&self) -> usize {
         self.const_rank
             .len()
@@ -2270,46 +2265,63 @@ impl DlRun {
     pub(super) fn mtab_bytes(&self) -> usize {
         self.mtab.get().map_or(0, |t| t.bytes())
     }
+    pub(super) fn retained_metadata_bytes(&self) -> usize {
+        let bytes = self.table.bytes() + self.lits.bytes();
+        #[cfg(test)]
+        let bytes = bytes + self.split_meta_bytes();
+        bytes
+    }
+
     pub fn bytes(&self) -> usize {
-        self.table.unadmitted_bytes()
+        let bytes = self.table.unadmitted_bytes()
             + self.lits.unadmitted_bytes()
-            + self.stores.load(Ordering::Relaxed)
-            + self.split_meta_bytes()
+            + self.stores.load(Ordering::Relaxed);
+        #[cfg(test)]
+        let bytes = bytes + self.split_meta_bytes();
+        bytes
             + self
                 .adaptive
                 .as_ref()
                 .map_or(0, |_| std::mem::size_of::<AdaptiveState>())
     }
+    #[cfg(test)]
     #[inline]
     pub(super) fn merge_enabled(&self) -> bool {
         self.merge.load(Ordering::Relaxed)
     }
+    #[cfg(test)]
     #[inline]
     pub(super) fn set_merge(&self, on: bool) {
         self.merge.store(on, Ordering::Relaxed);
     }
+    #[cfg(test)]
     #[inline]
     pub(super) fn split_mode(&self) -> SplitMode {
         SplitMode::from_u8(self.split_mode.load(Ordering::Relaxed))
     }
+    #[cfg(test)]
     #[inline]
     pub(super) fn set_split_mode(&self, mode: SplitMode) {
         self.split_mode.store(mode as u8, Ordering::Relaxed);
     }
+    #[cfg(test)]
     #[inline]
     pub(super) fn split_epoch(&self) -> u32 {
         self.split_epoch
     }
+    #[cfg(test)]
     #[inline]
     pub(super) fn split_probe(&self) -> usize {
         self.split_probe
     }
     /// Sets the universal-property fallback threshold for the current branch epoch.
+    #[cfg(test)]
     pub(super) fn set_top_probe(&mut self, top_probe: usize, use_total: bool) {
         self.top_probe = top_probe;
         self.top_probe_total = use_total;
     }
     /// Whether the universal-property fallback threshold has been reached in this epoch.
+    #[cfg(test)]
     #[inline]
     pub(super) fn top_probe_reached(&self) -> bool {
         let work = if self.top_probe_total {
@@ -2320,6 +2332,7 @@ impl DlRun {
         work >= self.top_probe
     }
     /// Configures item 1075 equality splitting metadata for a fresh rooted branch epoch.
+    #[cfg(test)]
     pub(super) fn configure_split(
         &mut self,
         mode: SplitMode,
@@ -2342,6 +2355,7 @@ impl DlRun {
     /// Records an eligible root disjunctive constant-equality candidate while no immutable
     /// winner has been published. Always populates `best` and both atomic hints regardless
     /// of current work count.
+    #[cfg(test)]
     pub(crate) fn record_split_cand(&self, cand: SplitCand) {
         let mut slot = self.split_slot.lock();
         if slot.winner.is_some() {
@@ -2355,6 +2369,7 @@ impl DlRun {
     }
     /// Updates `slot.best` and both atomic hints together while the caller already holds
     /// `self.split_slot`.
+    #[cfg(test)]
     pub(crate) fn refresh_split_best_locked(&self, slot: &mut SplitSlot, best: Option<SplitCand>) {
         slot.best = best;
         match best {
@@ -2369,10 +2384,12 @@ impl DlRun {
         }
     }
     /// Takes the immutable winning split payload after all workers have joined.
+    #[cfg(test)]
     pub(super) fn take_winning_split(&self) -> Option<SplitCand> {
         self.split_slot.lock().winner.take()
     }
     /// Fast lock-free check of whether a probe split checkpoint is due.
+    #[cfg(test)]
     #[inline]
     pub(super) fn split_probe_reached(&self) -> bool {
         let mode = self.split_mode();
@@ -2392,19 +2409,23 @@ impl DlRun {
             || (mode.eager_pure() && self.best_split_prio.load(Ordering::Acquire) >= 2)
     }
     /// Total conclusions counted against this run's bound, including carried prefix work.
+    #[cfg(test)]
     pub fn work_total(&self) -> usize {
         self.carried.saturating_add(self.work())
     }
     /// Current work bound, or 0 when unbounded.
+    #[cfg(test)]
     pub fn work_limit(&self) -> usize {
         self.work_limit.load(Ordering::Relaxed)
     }
     /// Adds `n` prefix conclusions from earlier merge restarts without overwriting any
     /// carried history from reused contexts.
+    #[cfg(test)]
     pub(super) fn add_carried(&mut self, n: usize) {
         self.carried = self.carried.saturating_add(n);
     }
     /// Stores the single harvested pair buffer after winning `STOP_MERGE`.
+    #[cfg(test)]
     pub(super) fn set_merged(&self, pairs: Vec<(u32, u32)>, bytes: usize) {
         let mut slot = self.merged.lock();
         debug_assert!(
@@ -2414,6 +2435,7 @@ impl DlRun {
         *slot = Some((pairs, bytes));
     }
     /// Takes the harvested pair buffer by move after workers join.
+    #[cfg(test)]
     pub(super) fn take_merged(&self) -> Option<(Vec<(u32, u32)>, usize)> {
         self.merged.lock().take()
     }
@@ -2437,23 +2459,26 @@ impl DlRun {
         *self.width_limit.get_mut() = 0;
         *self.exhausted.get_mut() = false;
         *self.root_empty.get_mut() = false;
-        *self.merge.get_mut() = false;
-        self.merge_skip = None;
-        *self.merged.get_mut() = None;
         for c in &mut self.mcount {
             *c.get_mut() = 0;
         }
         self.adaptive = None;
-        *self.split_mode.get_mut() = SplitMode::Disabled as u8;
-        self.split_probe = 0;
-        self.top_probe = 0;
-        self.top_probe_total = false;
-        self.split_epoch = 0;
-        self.const_rank = Box::new([]);
-        self.branch_neq = Box::new([]);
-        *self.split_slot.get_mut() = SplitSlot::default();
-        *self.has_split_cand.get_mut() = false;
-        *self.best_split_prio.get_mut() = 0;
+        #[cfg(test)]
+        {
+            *self.merge.get_mut() = false;
+            self.merge_skip = None;
+            *self.merged.get_mut() = None;
+            *self.split_mode.get_mut() = SplitMode::Disabled as u8;
+            self.split_probe = 0;
+            self.top_probe = 0;
+            self.top_probe_total = false;
+            self.split_epoch = 0;
+            self.const_rank = Box::new([]);
+            self.branch_neq = Box::new([]);
+            *self.split_slot.get_mut() = SplitSlot::default();
+            *self.has_split_cand.get_mut() = false;
+            *self.best_split_prio.get_mut() = 0;
+        }
     }
     /// Enables Option 2 (`rawQ`) adaptive tracking for this attempt. When `enforce` is
     /// `true`, also sets `work_limit = policy.ceiling` and arms the adaptive stop latch;
@@ -4149,20 +4174,11 @@ fn partners_rf(ix: &Index, st: &State, t: Role, allow_uncarried: bool) -> Vec<(E
     out
 }
 
-/// Whether a ground inference makes no clause that holds neither x nor y and has a body,
-/// item 804's first departure's restriction (F24). `SPARKLES_ROOTED_GROUND_RESTRICT=0`
-/// turns it off, for measurement.
-pub fn ground_restrict() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("SPARKLES_ROOTED_GROUND_RESTRICT").is_none_or(|v| v != "0"))
-}
-
 /// Whether the restriction on ground inferences leaves out the conclusion `s` of one: it
 /// has a body and holds neither x nor y, so that every literal is over constants and
 /// successor terms `f_e(u)` of constants.
 pub(super) fn restricted(lits: &Lits, inv: impl Fn(Role) -> Option<Role> + Copy, s: &Side) -> bool {
-    ground_restrict()
-        && !s.0.is_empty()
+    !s.0.is_empty()
         && s.0
             .iter()
             .chain(&s.1)
@@ -4179,14 +4195,6 @@ pub(super) fn no_xy(v: super::dl_clause::XLit) -> bool {
         .all(|t| matches!(t, RTerm::C(_) | RTerm::Fc(..)))
 }
 
-/// Whether an existential restriction into a singleton class names its constant in place of
-/// a successor term, item 822's departure (F24). `SPARKLES_ROOTED_NOMINAL_SUCC=0` turns it
-/// off, for measurement.
-pub fn nominal_succ() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("SPARKLES_ROOTED_NOMINAL_SUCC").is_none_or(|v| v != "0"))
-}
-
 /// For an existential restriction `d = ∃r.N_v` into a singleton class, in a rooted run, its
 /// role and the constant v, so that `d(t)` gives `r(t, v)` and the successor's context
 /// over v in place of a successor term of t.
@@ -4194,7 +4202,7 @@ pub(super) fn into_nominal(ix: &Index, d: Ex) -> Option<(Role, u32)> {
     let dx = dix(ix);
     // a maximum must still merge r(x, v) with the other r-successors, which the counting
     // rules do over successor terms
-    if !nominal_succ() || dx.root.is_none() || dx.counting {
+    if dx.root.is_none() || dx.counting {
         return None;
     }
     let h = ix.head(d);
@@ -4275,33 +4283,16 @@ const SINGLETON_SEEN: usize = 65;
 /// The classes [`singleton_of`] holds on the stack to visit.
 const SINGLETON_OPEN: usize = 256;
 
-/// Whether a hypothetical successor sends its conclusions with an empty body over constants
-/// and their successor terms to the root as facts in place of keeping them, item 804's
-/// promotion (F24). `SPARKLES_ROOTED_PROMOTE=0` turns it off, for measurement.
-pub fn promote() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("SPARKLES_ROOTED_PROMOTE").is_none_or(|v| v != "0"))
-}
-
 /// Whether the context of `st` is a hypothetical successor that [`derive`] lets send a
 /// conclusion with an empty body over constants to the root in place of storing it, item
-/// 804's promotion: the run has the root, promotion is on, and the context has the empty
+/// 804's promotion: the run has the root and the context has the empty
 /// core, takes no fact and holds no negative assumption.
 pub(super) fn can_promote(dx: &DlIx, st: &State) -> bool {
-    dx.root.is_some() && promote() && dl(st).is_some_and(|x| x.empty_core && x.neg.is_empty())
+    dx.root.is_some() && dl(st).is_some_and(|x| x.empty_core && x.neg.is_empty())
 }
 
 fn promotes(dx: &DlIx, st: &State) -> bool {
     can_promote(dx, st) && dl(st).is_some_and(|x| !x.taking_fact)
-}
-
-/// Whether the at-least conjunctions of item 728's clauses rank below every class, which
-/// `SPARKLES_DL_LOW_H=1` turns on. It is off until its measurement, since with it
-/// `sriq-010` of the counting fixtures passes a bound of 8 million conclusions on one
-/// thread where the present rank finishes it.
-pub fn low_h() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("SPARKLES_DL_LOW_H").is_some_and(|v| v == "1"))
 }
 
 /// For the unit `d`, the name of a minimum that another can entail, the conjunction of
@@ -4453,24 +4444,14 @@ fn blocked_clause<S: Sink>(
 /// whose replay takes only the literal that made the edge. In these runs Pred's conclusion
 /// can name the restriction's own successor term, in a role atom over it with counting or
 /// in an equality with a constant in a rooted run, so the late restriction could miss what
-/// the clause gives it. By default the context replays every clause the successor sent
-/// with the late restriction in Pred, item 1229's repair, which is adopted on a measured
-/// gate and not proved. `SPARKLES_COUNTING_LATE_UNIT=1` gives the containment instead,
-/// in which a rooted run passes its bound on derived conclusions and classifies again
-/// without counting or without the rooted rules, and `=0` turns both off, for
-/// measurement.
+/// the clause gives it. The context replays every clause the successor sent with the
+/// late restriction in Pred. Tests exercise the containment and the original behavior.
 pub fn late_unit_mode() -> u8 {
     #[cfg(test)]
     if let Some(m) = LATE_UNIT_MODE_TEST.with(|c| c.get()) {
         return m;
     }
-    static ON: OnceLock<u8> = OnceLock::new();
-    *ON.get_or_init(|| {
-        std::env::var("SPARKLES_COUNTING_LATE_UNIT")
-            .ok()
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(2)
-    })
+    2
 }
 
 #[cfg(test)]
@@ -4503,16 +4484,13 @@ pub(super) fn with_late_unit_mode_override<R>(mode: u8, f: impl FnOnce() -> R) -
     f()
 }
 
-/// Whether item 1061 phase 1 unit-only shared root facts and constants-only successor
-/// deduplication are enabled (`SPARKLES_ROOTED_SHARED_FACTS=1`). Off by default until
-/// measured on `ore_ont_14924`, `ore_ont_15803`, `dl1061` and merged `shoi-022`.
+/// Whether to enable item 1061's experimental shared root facts in a test.
 pub fn shared_facts_switch() -> bool {
     #[cfg(test)]
     if let Some(on) = SHARED_FACTS_TEST.with(|c| c.get()) {
         return on;
     }
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("SPARKLES_ROOTED_SHARED_FACTS").is_some_and(|v| v == "1"))
+    false
 }
 
 #[cfg(test)]
@@ -4522,14 +4500,13 @@ thread_local! {
 }
 
 /// Whether item 1061's forwarding of root units to predecessors is on when shared facts
-/// are ([`DlRun::forward_facts`]). It is on unless `SPARKLES_ROOTED_FACT_FORWARD=0`.
+/// are enabled in a test.
 pub fn forward_facts_switch() -> bool {
     #[cfg(test)]
     if let Some(on) = FORWARD_FACTS_TEST.with(|c| c.get()) {
         return on;
     }
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("SPARKLES_ROOTED_FACT_FORWARD").is_none_or(|v| v != "0"))
+    true
 }
 
 #[cfg(test)]
@@ -4840,34 +4817,13 @@ pub(super) fn late<S: Sink>(
 
 /// What the replay of a new unit over the successor of its earlier edge leaves out, item
 /// 1232: the clauses none of whose needs holds of the unit's successor term, as [`late`]
-/// says. `SPARKLES_COUNTING_LATE_EDGED=0` replays every clause, for measurement, and `=2`
-/// replays none, a control that is not sound and that the tests use to show that the
-/// replay is needed. Every other value keeps the filtered replay.
+/// says. Tests can replay every clause or omit the replay to exercise the repair.
 pub fn late_edged_mode() -> u8 {
     #[cfg(test)]
     if let Some(m) = LATE_EDGED_TEST.with(|c| c.get()) {
         return m;
     }
-    static ON: OnceLock<u8> = OnceLock::new();
-    *ON.get_or_init(|| {
-        late_edged_mode_of(
-            std::env::var("SPARKLES_COUNTING_LATE_EDGED")
-                .ok()
-                .as_deref(),
-        )
-    })
-}
-
-/// The mode of [`late_edged_mode`] that a value of `SPARKLES_COUNTING_LATE_EDGED` names:
-/// exactly `0` and `2`, but for surrounding white space, name themselves, and any other
-/// value or none names the filtered replay, `1`, so that a mistyped or differently spelled
-/// value cannot select the control that is not sound.
-fn late_edged_mode_of(v: Option<&str>) -> u8 {
-    match v.map(str::trim) {
-        Some("0") => 0,
-        Some("2") => 2,
-        _ => 1,
-    }
+    1
 }
 
 #[cfg(test)]
@@ -4942,14 +4898,12 @@ fn unit_need<S: Sink + ?Sized>(
 /// without that repair two selected clauses of one context never meet in Hyper over x, so
 /// that a run could report itself complete and miss an entailed subsumption. The repair is
 /// adopted on a measured gate and its completeness is not proved.
-/// `SPARKLES_ROOTED_SELECT_GROUND=0` turns the selection off, for measurement.
 pub fn select_ground() -> bool {
     #[cfg(test)]
     if let Some(a) = test_arm() {
         return a.select_ground;
     }
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| !std::env::var_os("SPARKLES_ROOTED_SELECT_GROUND").is_some_and(|v| v == "0"))
+    true
 }
 
 /// Whether a rooted clause queue counts each of its head literals twice.
@@ -4958,10 +4912,7 @@ pub(super) fn weight_rooted_clause_heads() -> bool {
     if let Some(on) = TEST_WEIGHT_CLAUSE_HEADS.with(|value| value.get()) {
         return on;
     }
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        std::env::var_os("SPARKLES_ROOTED_WEIGHT_CLAUSE_HEADS").is_some_and(|value| value == "1")
-    })
+    false
 }
 
 #[cfg(test)]
@@ -4982,9 +4933,7 @@ pub(super) fn with_weighted_clause_heads<T>(on: bool, f: impl FnOnce() -> T) -> 
 }
 
 /// The settings of [`select_ground`], [`ground_body_cut`], [`sel_partners_x`] and
-/// [`join_exempt`] that a
-/// unit test sets for its own thread, so that one test binary can run every arm of item
-/// 1220's lemmas. The switches read the environment once per process otherwise.
+/// [`join_exempt`] used by a test of item 1220's lemmas.
 #[cfg(test)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct TestArm {
@@ -5011,37 +4960,46 @@ pub(super) fn set_test_arm(a: Option<TestArm>) {
     TEST_ARM.with(|c| c.set(a));
 }
 
+/// Restores the thread's prior arm when the guard is dropped.
+#[cfg(test)]
+pub(super) struct TestArmGuard(Option<TestArm>);
+
+#[cfg(test)]
+impl TestArmGuard {
+    pub(super) fn install(arm: Option<TestArm>) -> Self {
+        Self(TEST_ARM.with(|current| current.replace(arm)))
+    }
+}
+
+#[cfg(test)]
+impl Drop for TestArmGuard {
+    fn drop(&mut self) {
+        set_test_arm(self.0);
+    }
+}
+
 /// Whether a context other than the root cuts clauses with a ground or `f_e(u)` body
 /// literal from non-local ground Hyper, head-side Join, and purely ground/Fc Eq/Factor
-/// even when [`select_ground`] is off (item 1250). On by default; setting both
-/// `SPARKLES_ROOTED_SELECT_GROUND=0` and `SPARKLES_ROOTED_GROUND_BODY_CUT=0` reproduces
-/// the original uncut containment arm for measurement.
+/// (item 1250). Tests can disable this cut independently of ground selection.
 pub fn ground_body_cut() -> bool {
     #[cfg(test)]
     if let Some(a) = test_arm() {
         return a.ground_body_cut;
     }
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        !std::env::var_os("SPARKLES_ROOTED_GROUND_BODY_CUT").is_some_and(|v| v == "0")
-    })
+    true
 }
 
 /// Whether Hyper over x takes selected clauses as partners, item 1220's repair R1 of the
 /// selection: the partners of an atom over x, and in Pred from a successor over `f_e(u)`
 /// the partners of an atom over `f_e(u)` ([`super::dl_root::root_pred`]). Without it two
 /// selected clauses of one context never meet in such an inference. It matters only while
-/// [`select_ground`] is on. It is on by default, and `SPARKLES_ROOTED_SEL_PARTNERS_X=0`
-/// turns it off, for measurement.
+/// [`select_ground`] is on.
 pub fn sel_partners_x() -> bool {
     #[cfg(test)]
     if let Some(a) = test_arm() {
         return a.sel_partners_x;
     }
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        !std::env::var_os("SPARKLES_ROOTED_SEL_PARTNERS_X").is_some_and(|v| v == "0")
-    })
+    true
 }
 
 /// Which Joins the restriction on ground inferences exempts, part of item 1220's repair.
@@ -5049,20 +5007,13 @@ pub fn sel_partners_x() -> bool {
 /// them, and one Join, which resolves a single literal, leaves a ground clause with a body
 /// that the restriction would drop before the next Join could discharge it. A Join whose
 /// premise on the side of the head has no ground literal in its body is exempt, whatever
-/// the residual head. `SPARKLES_ROOTED_JOIN_EXEMPT=0` restricts
-/// every Join and `=1` exempts every Join, for measurement.
+/// the residual head. Tests can apply the restriction to every Join or exempt every Join.
 pub fn join_exempt() -> u8 {
     #[cfg(test)]
     if let Some(a) = test_arm() {
         return a.join_exempt;
     }
-    static ON: OnceLock<u8> = OnceLock::new();
-    *ON.get_or_init(|| {
-        std::env::var("SPARKLES_ROOTED_JOIN_EXEMPT")
-            .ok()
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(2)
-    })
+    2
 }
 
 /// Whether the restriction leaves out the conclusion `c` of a Join whose premise on the
@@ -5089,9 +5040,6 @@ pub(super) fn join_restricted_parts(
             false
         }
         _ => {
-            if !ground_restrict() {
-                return false;
-            }
             let has_body = !b1.is_empty() || b2.iter().any(|&l| Some(l) != without_b2);
             if !has_body {
                 return false;
@@ -5684,10 +5632,9 @@ impl Found {
     pub(super) fn ground_products(&mut self, lists: Vec<Vec<Side>>, base: Side) {
         self.products_of(lists, base, true);
     }
-    /// [`Found::ground_products`] with ground-restriction-aware list pruning: when
-    /// [`ground_restrict`] is active and `base` contains no `!no_xy` literal, a pure
-    /// `no_xy` side must not prune a side carrying a `!no_xy` literal because the smaller
-    /// choice can be discarded by [`restricted`] while the larger survives.
+    /// A pure ground side cannot prune a side that mentions `x` or `y` when
+    /// the base is ground. [`restricted`] can discard the smaller ground choice
+    /// while the larger choice survives.
     pub(super) fn ground_products_in(
         &mut self,
         mut lists: Vec<Vec<Side>>,
@@ -5698,7 +5645,7 @@ impl Found {
         if lists.iter().any(|l| l.is_empty()) {
             return;
         }
-        if !ground_restrict() || side_has_xy(lits, inv, &base) {
+        if side_has_xy(lits, inv, &base) {
             for l in &mut lists {
                 prune(l);
             }
@@ -6104,14 +6051,12 @@ pub(super) fn with_rooted_subsumed<R>(on: bool, f: impl FnOnce() -> R) -> R {
 
 /// Whether a rooted non-counting run leaves out conclusions (and partial fold unions) that
 /// a derivation-stable live clause of the context's store already subsumes (item 1435).
-/// `SPARKLES_ROOTED_SUBSUMED=0` turns it off, restoring the previous derivations.
 pub(super) fn rooted_subsumed_switch() -> bool {
     #[cfg(test)]
     if let Some(v) = ROOTED_SUBSUMED_OVERRIDE.with(|c| c.get()) {
         return v;
     }
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("SPARKLES_ROOTED_SUBSUMED").is_none_or(|v| v != "0"))
+    true
 }
 
 /// Whether item 1435's pre-derivation subsumption pruning is active in this context: rooted
@@ -7431,16 +7376,14 @@ fn drain_with_covered<S: Sink, D: Deriver>(
 /// The most fresh choices of a ground product that wait for [`derive_least`], item 1232.
 const GROUND_PRUNE: usize = FOLD_PRUNE;
 
-/// Whether a ground product derives only the least of its fresh choices, item 1232. It is
-/// on unless `SPARKLES_ROOTED_GROUND_PRUNE=0`, which derives every fresh choice, for
-/// measurement.
+/// Whether a ground product derives only the least of its fresh choices (item 1232).
+/// Tests can compare the result with the full product.
 pub(super) fn ground_prune() -> bool {
     #[cfg(test)]
     if let Some(on) = GROUND_PRUNE_TEST.with(|c| c.get()) {
         return on;
     }
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("SPARKLES_ROOTED_GROUND_PRUNE").is_none_or(|v| v != "0"))
+    true
 }
 
 #[cfg(test)]
@@ -8061,7 +8004,6 @@ pub(super) fn derive<S: Sink>(ix: &Index, st: &mut State, (mut body, mut head): 
         let need_from_root = out.dl().rooted_subsumed
             && !dx.counting
             && dx.root.is_some()
-            && promote()
             && x.empty_core
             && x.neg.is_empty();
         let exact_root = incoming_root_clause
@@ -8905,7 +8847,7 @@ pub(super) fn at_most<S: Sink>(
     };
 
     // 2. Count unit successor terms and non-unit stored role clause references (0 allocs).
-    let mixed = dx.root.is_some() && super::dl_root::count::enabled();
+    let mixed = dx.root.is_some();
     // Pred checks this body atom against the predecessor's actual role premises.
     let has_y = dx
         .inv(ix, q)
@@ -9634,7 +9576,7 @@ fn on_filler<S: Sink>(
         return true;
     };
     // Rooted Eq can supply role premises outside the implicit witness estimate.
-    let mixed = dx.root.is_some() && super::dl_root::count::enabled();
+    let mixed = dx.root.is_some();
     for &q in qs {
         let r = dx.quals[((q - dx.base) / 2) as usize].0;
         if dx.carries(r) || mixed {
@@ -9680,9 +9622,6 @@ fn on_filler<S: Sink>(
 /// Replay the stored maxima, making only products that need the predecessor.
 fn replay_counting_predecessor<S: Sink>(ix: &Index, st: &mut State, out: &mut S) {
     let dx = dix(ix);
-    if !super::dl_root::count::enabled() {
-        return;
-    }
     let maxima =
         dx.atmosts
             .iter()
@@ -10272,7 +10211,7 @@ fn rooted_max<S: Sink>(
     if l.kind() == X && !super::dl_root::univ_from_x(ix, st, l.atom(), prem, found, guard) {
         return false;
     }
-    if dx.counting && matches!(l.kind(), X | Y | F) && super::dl_root::count::enabled() {
+    if dx.counting && matches!(l.kind(), X | Y | F) {
         let inv = |s| dx.inv(ix, s);
         if let super::dl_clause::XLit::Atom(a, t) = guard.dl().lits.view(l, inv)
             && !super::dl_root::count::on_filler(ix, st, a, t, prem, gbody, found, guard)
@@ -10280,7 +10219,7 @@ fn rooted_max<S: Sink>(
             return false;
         }
     }
-    if dx.counting && l.kind() == XL && super::dl_root::count::enabled() {
+    if dx.counting && l.kind() == XL {
         let inv = |s| dx.inv(ix, s);
         if let Some((s, t)) = super::dl_root::count::local_edge(guard.dl().lits.view(l, inv), inv)
             && !at_most_edge(ix, st, s, t, prem, found, guard)
@@ -10330,7 +10269,7 @@ fn rooted_unit<S: Sink>(
         root: false,
         query: query_of(ix, me),
     };
-    let count = dx.counting && super::dl_root::count::enabled();
+    let count = dx.counting;
     if count && !super::dl_root::count::on_filler(ix, st, d, RTerm::X, &u, false, found, guard) {
         return false;
     }
@@ -13356,8 +13295,7 @@ mod tests {
         derive.0.into_inner()
     }
 
-    /// A ground product derives only its fresh choices that contain no other, and with
-    /// `SPARKLES_ROOTED_GROUND_PRUNE=0` every fresh choice (item 1232).
+    /// Compare the least choices with the full product (item 1232).
     #[test]
     fn a_ground_product_derives_only_its_least_choices() {
         let lists = || vec![vec![side(&[1]), side(&[2])], vec![side(&[1]), side(&[3])]];
@@ -13459,34 +13397,8 @@ mod tests {
         (s.0.capacity() + s.1.capacity()) * std::mem::size_of::<Lit>()
     }
 
-    /// `SPARKLES_COUNTING_LATE_EDGED` takes `0` for the full replay and `2` for the control
-    /// that replays nothing, spelled exactly so but for surrounding white space, and any
-    /// other value or none for the filtered replay (item 1232).
-    #[test]
-    fn the_edged_replay_mode_takes_only_two_as_the_control() {
-        for (v, mode) in [
-            (Some("0"), 0),
-            (Some("1"), 1),
-            (Some("2"), 2),
-            (Some("3"), 1),
-            (Some("255"), 1),
-            (Some("256"), 1),
-            (Some("all"), 1),
-            (Some("02"), 1),
-            (Some("+2"), 1),
-            (Some("00"), 1),
-            (Some("+0"), 1),
-            (Some(" 2 "), 2),
-            (Some("0\n"), 0),
-            (None, 1),
-        ] {
-            assert_eq!(late_edged_mode_of(v), mode, "{v:?}");
-        }
-    }
-
     /// [`derive_least`] polls the run's bounds while it reads the sides for their
-    /// signatures, so that two wide sides, which make one comparison, stop the run before
-    /// it, and within the bounds both are derived (item 1232).
+    /// signatures, so that two wide sides stop the run before the first comparison.
     #[test]
     fn the_least_choices_poll_before_their_first_comparison() {
         let ix = index();

@@ -2,17 +2,23 @@
 
 ## Unreleased
 
+### One default OWL 2 DL classifier
+
+Classification now selects counting, rooted rules and datatype attempts from the ontology.
+The Rust classifier limits and benchmark examples drop their old mode switches. Use
+`--el-only` for ELK parity and the existing expansion and resource controls to configure
+a run. Bounded retries still report excluded axioms and return partial results when
+requested (roadmap item 1430).
+
 ### Kept classification across restarts
 
 Persistent datasets now persist their kept OWL classifications across restarts under
 `<store-root>/kept-classification/` in version 1 of the `SPKCLSF` binary format
 (`kept-classification` in `crates/sparkles-core/src/formats.rs`, roadmap item 1495).
 Writes stream through a SHA-256 digest into a temporary file, sync and rename atomically
-into place, and refuse to overwrite files carrying an unknown format version. The format
-reserves four `(assertions, el_only)` slot names; the current implementation publishes and
-reloads the two terminology slots (including default runs whose assertions add no logical
-content), while the two `assertions-*` slots are reserved for roadmap item 590. Each slot
-is pinned to dataset family UUID, bound store or
+into place, and refuse to overwrite files carrying an unknown format version. Each of
+item 590's four `(assertions, el_only)` slots has its own file pinned to the
+dataset family UUID, bound store or
 branch UUID, generation name, commit sequence, quad count, delta vocabulary length floor
 and normalized input scope. After a restart, kept reads, named-class DL queries and
 `classify` calls reload the persisted snapshot lazily under caller memory limits or the
@@ -120,7 +126,8 @@ work units even without opt-in switches. See the
 
 ### Subsumers in the Horn rules with individuals
 
-The Horn classifier adds levels 5 to 8 of `SPARKLES_HORN_RULES` (default 8) to eliminate
+The Horn classifier enables the rules measured at levels 5 to 8 of the former
+`SPARKLES_HORN_RULES` switch to eliminate
 avoidable subsumers and repeated sends on assertion-heavy ontologies (roadmap item 1620).
 Direct non-premise `owl:Thing` at-most restrictions are stored once on the index
 (`HornIx::top_atmost`) instead of copied into every context, range inverses reuse

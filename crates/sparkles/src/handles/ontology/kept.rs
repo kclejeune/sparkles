@@ -440,6 +440,7 @@ pub(super) struct Active {
     pub el_only: bool,
     pub commit: u64,
     pub kind: &'static str,
+    retained_bytes: usize,
 }
 /// On-disk reload state of one kept classification slot.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -464,6 +465,8 @@ pub(super) struct KeptSlot {
     pub(super) disk_state: DiskState,
     last_used: u64,
 }
+type EvictedSlots = Vec<(CacheEntry, Option<Arc<KeptClassification>>)>;
+
 /// The cache owns separate slots for each `(assertions, el_only)` mode so they never
 /// clobber or mis-serve each other, while total retained bytes stay within [`retention_cap`].
 #[derive(Default)]
@@ -488,7 +491,6 @@ impl KeptCache {
         self.clock = self.clock.wrapping_add(1);
         let tick = self.clock;
         self.slot_mut(assertions, el_only).last_used = tick;
-
     }
 
     /// Evict the least recently used other slots until the incoming entry fits.
@@ -496,23 +498,36 @@ impl KeptCache {
         &mut self,
         keep_idx: usize,
         incoming_bytes: usize,
-    ) -> Vec<(Option<CacheEntry>, Option<Arc<KeptClassification>>)> {
+    ) -> Result<EvictedSlots> {
         let cap = retention_cap();
-        let mut other_total: usize = self
-            .slots
-            .iter()
-            .enumerate()
-            .filter(|(i, _)| *i != keep_idx)
-            .map(|(_, s)| s.entry.as_ref().map_or(0, |e| e.retained_bytes))
-            .fold(0usize, usize::saturating_add);
+        let mut other_total = 0usize;
+        let mut required = incoming_bytes;
+        for (i, slot) in self.slots.iter().enumerate() {
+            if i != keep_idx {
+                if let Some(active) = &slot.active {
+                    required = required.saturating_add(active.retained_bytes);
+                }
+                if let Some(entry) = &slot.entry {
+                    other_total = other_total.saturating_add(entry.retained_bytes);
+                }
+            }
+        }
+        // A concurrent classifying request may need to restore its borrowed entry.
+        if required > cap {
+            return Err(Error::BudgetExceeded(crate::Budget {
+                kind: crate::BudgetKind::Memory,
+                limit: cap as u64,
+                requested: required as u64,
+            }));
+        }
         let mut evicted = Vec::new();
-        if incoming_bytes.saturating_add(other_total) <= cap {
-            return evicted;
+        if required.saturating_add(other_total) <= cap {
+            return Ok(evicted);
         }
         let mut others = [0, 1, 2, 3];
         others.sort_by_key(|&i| self.slots[i].last_used);
         for i in others {
-            if i == keep_idx || incoming_bytes.saturating_add(other_total) <= cap {
+            if i == keep_idx || required.saturating_add(other_total) <= cap {
                 continue;
             }
             let slot = &mut self.slots[i];
@@ -520,10 +535,10 @@ impl KeptCache {
                 other_total = other_total.saturating_sub(entry.retained_bytes);
                 let publication = slot.publication.take();
                 slot.disk_state = DiskState::Unchecked;
-                evicted.push((Some(entry), publication));
+                evicted.push((entry, publication));
             }
         }
-        evicted
+        Ok(evicted)
     }
 }
 
@@ -551,14 +566,15 @@ impl<'a> KeptFlight<'a> {
         kind: &'static str,
     ) -> Self {
         let token = Uuid::new_v4();
-        let active = Arc::new(Active {
+        let mut active = Active {
             token,
             key: key.clone(),
             assertions,
             el_only,
             commit,
             kind,
-        });
+            retained_bytes: 0,
+        };
         let (entry, prior) = {
             let mut cache = state.classify_cache.lock();
             let slot = cache.slot_mut(assertions, el_only);
@@ -566,7 +582,8 @@ impl<'a> KeptFlight<'a> {
             let same = existing.as_ref().is_some_and(|e| {
                 e.key == key && e.assertions == assertions && e.el_only == el_only
             });
-            slot.active = Some(active);
+            active.retained_bytes = existing.as_ref().map_or(0, |e| e.retained_bytes);
+            slot.active = Some(Arc::new(active));
             if same {
                 (existing.expect("same implies existing"), None)
             } else {
@@ -619,7 +636,9 @@ impl<'a> KeptFlight<'a> {
         let retired = {
             let mut cache = self.state.classify_cache.lock();
             let evicted = entry.as_ref().map_or_else(Vec::new, |kept| {
-                cache.evict_others_for_cap(this_idx, kept.retained_bytes)
+                cache
+                    .evict_others_for_cap(this_idx, kept.retained_bytes)
+                    .expect("the only active flight has already admitted its retained size")
             });
             cache.clock = cache.clock.wrapping_add(1);
             let tick = cache.clock;
@@ -1102,7 +1121,11 @@ impl Ontologies {
                 Ok(LoadOutcome::MismatchedScope) => Ok(()),
                 Ok(LoadOutcome::Loaded(mut p)) => {
                     check(opts)?;
-                    let mut entry = CacheEntry::new(p.source.input.clone(), p.source.assertions, p.source.el_only);
+                    let mut entry = CacheEntry::new(
+                        p.source.input.clone(),
+                        p.source.assertions,
+                        p.source.el_only,
+                    );
                     let entry_aux = entry_aux_bytes(&entry);
                     let pub_bytes = p
                         .classification
@@ -1146,7 +1169,7 @@ impl Ontologies {
                             // A live classification published or started while we read disk.
                             (Some(entry), Some(sealed), Vec::new())
                         } else {
-                            let evicted = cache.evict_others_for_cap(slot_idx, total);
+                            let evicted = cache.evict_others_for_cap(slot_idx, total)?;
                             let slot = cache.slot_for_mut(slot_key);
                             let old_entry = slot.entry.replace(entry);
                             let old_pub = slot.publication.replace(sealed);
@@ -1206,8 +1229,14 @@ impl Ontologies {
             return Ok(false);
         }
         let expected = InputKey::of(self, &pinned_req, &snapshot);
-        self.ensure_kept_loaded(&snapshot, SlotKey::new(assertions, el_only), &expected, &opts)?;
-        let (_, selected) = self.kept_select(&pinned_req, &snapshot, &opts, None, assertions, el_only);
+        self.ensure_kept_loaded(
+            &snapshot,
+            SlotKey::new(assertions, el_only),
+            &expected,
+            &opts,
+        )?;
+        let (_, selected) =
+            self.kept_select(&pinned_req, &snapshot, &opts, None, assertions, el_only);
         Ok(selected.is_some_and(|p| p.source.commit == commit))
     }
 

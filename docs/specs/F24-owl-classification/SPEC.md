@@ -77,14 +77,26 @@ This design derives from Sparkles' existing specs and code. Its phases also draw
 
 ## Outcome
 
+Item 1430 consolidates the default OWL 2 DL classifier. The input selects the EL,
+Horn and disjunctive rules, including counting, rooted classification and datatype-checker
+attempts. Tier D uses the entailment order for number restrictions where its encoding
+allows it, deterministic scheduling for its bounded counting and rooted attempts, and
+filtered marker returns. The internal bounded retries preserve exclusions and partial
+answers. Eligible unrooted Tier D runs can still reuse contexts across edits.
+`Limits::el_only` selects ELK parity, and the caller can still choose the expansion
+strategy and resource limits. Item 663's named-domain top-property projection stays
+active on the default path when no disjunctive rewrite runs. Switch names in the
+recorded comparisons below refer to the earlier classifier.
+
+Item 823 made rooted classification the default. The differential runs below use the
+comparison controls from that implementation.
+
 Item 1495 persists kept classifications across restarts under
 `<store-root>/kept-classification/` using version 1 of the binary `SPKCLSF` format
-registered in `crates/sparkles-core/src/formats.rs` as `KEPT_CLASSIFICATION`. The format
-reserves four slot file names keyed by `(assertions, el_only)`: `terminology-default.bin`,
-`terminology-el-only.bin`, `assertions-default.bin` and `assertions-el-only.bin`. The
-current implementation publishes and reloads the two terminology slots (including default
-runs whose assertions add no logical content), while the two `assertions-*` slot names are
-reserved for roadmap item 590. Writes stream through a SHA-256
+registered in `crates/sparkles-core/src/formats.rs` as `KEPT_CLASSIFICATION`. Each of item 590's independently
+retained `(assertions, el_only)` slots has its own file. The files are
+`terminology-default.bin`, `terminology-el-only.bin`, `assertions-default.bin` and
+`assertions-el-only.bin`. Writes stream through a SHA-256
 hasher into a sibling temporary file, sync the file, atomically rename it into place and
 sync the directory. Temporary growth shares the dataset's quota and free-space reserve
 with RDF writes. The rename requires the classified commit and generation to still be
@@ -121,13 +133,6 @@ stages, 40.9x and 9.3x) on a deterministic 370,001-class SNOMED-scale OWL 2 EL o
 with exact taxonomy, fingerprint and axiom-count parity in every round. SNOMED CT itself
 is not available to the project. See the
 [kept-classification reload measurements](../../benchmarks/el-classification/RESULTS.md#kept-classification-reload).
-
-Item 823 turns rooted classification on by default. `Limits::default()` sets `rooted` to
-`true` unless `SPARKLES_ROOTED=0` is set in the environment, `el_classify` and
-`incremental_classify` take `--no-rooted`, and `rooted: false` stays available for
-differential comparison until item 1430 consolidates the switches. Default rooted runs keep
-`AttemptProvenance::OriginalDefault` rather than `Ineligible` so item 663's named-domain
-top-property projection stays active on the default path when no disjunctive rewrite runs.
 
 On Boat worker `bx_azx7qhs7`, four-thread release `el_classify` runs built from commit
 `65d0e0e2` (tree `4ea2de5d`, Rust 1.99.1 and Boxington) across all 206 readable
@@ -1639,8 +1644,8 @@ all sets, with 1.20 times on `av`, 1.26 times on the fixtures and 4.4 times on i
 family. On `p2`, `g2` and `g6`, 93 to 98% of the added conclusions are the conclusion that
 each notice of a held literal charges, and most of those notices send no marker and return
 no clause. On `av` and `ps` the products of returned clauses and their consequences make up
-about half. Three repeated runs with
-`--no-dl-steps` on four threads, whose saturation does run four workers, on six sets, among
+about half. Three repeated runs used the former `--no-dl-steps` flag to saturate
+on four workers on six sets, among
 them `av`, `ps` and the fixtures, and a run through `Classifier` on nine sets give no
 answer that differs from HermiT. On the forest set a run through `Classifier` claims the
 same 976 answers with and without the repair. The 18 forest answers that it does not claim
@@ -1713,7 +1718,7 @@ run with the repair off falls by a multiple of 8 bytes, at most 1,488 bytes. Wit
 repair on it rises by a median of 0.03% and at most 512 bytes, which is what the table and
 its slots cost beyond the pointers they replace. Those rows come from the same two
 configurations as item 1231's, so their `4e` rows also saturate on one thread. Two repeated
-runs with `--no-dl-steps` on four threads, whose saturation runs four workers that share
+runs used the former `--no-dl-steps` flag to saturate on four workers that share
 the table, on six sets, among them `av`, `ps` and the fixtures, give no answer that differs
 from HermiT.
 
@@ -2494,10 +2499,10 @@ to 384,946 conclusions with the ordinary queue and gives HermiT's named taxonomy
 In part022 p01 the original cut permits 75,579 more Eq and 47,590 more Eq-into
 conclusions in the one-thread trace. The repeated rewrites involve successor
 terms of a constant. A shorter-clause schedule makes more of the clauses that
-subsume those rewrites available early. Set `SPARKLES_ROOTED_WEIGHT_CLAUSE_HEADS=1`
-to order a rooted queue by the body length plus twice the head length. Ties
-prefer Horn clauses and then the earlier insertion. The switch applies to rooted
-contexts, including the root and restarts. It defaults to off.
+subsume those rewrites available early. The comparison used the former setting
+`SPARKLES_ROOTED_WEIGHT_CLAUSE_HEADS=1` to order a rooted queue by the body length plus
+twice the head length. Ties preferred Horn clauses and then the earlier insertion.
+The setting applied to rooted contexts, including the root and restarts, and defaulted to off.
 
 The same switch skips a normalized product union before storing it in the final
 product table when one of its first 16 head literals is an interned literal
@@ -2601,7 +2606,7 @@ un-admitted `Lits::lit` calls outside root initialization, which remain post-cou
 described below.
 
 Item 1075 delivers demand-driven binary case splitting over disjunctive constant
-equalities in rooted runs behind the default-off `Limits::rooted_eq_split` switch, as
+equalities in rooted runs. It originally used the default-off `Limits::rooted_eq_split` switch, as
 [item 1075](#item-1075-binary-splitting-over-disjunctive-equalities-of-constants)
 describes. When enabled on full classifications, branches that reach the probe threshold
 or derive a pure constant-equality disjunction at depth one and below fork into equality
@@ -2812,10 +2817,9 @@ without counting, so counting stayed off by default, and the calculus change for
 equality reasoning over conditional successors that remains is item 894, which also takes
 the design's third part, the witnesses' shared context.
 
-Item 894 delivers [the order between number restrictions](#the-order-between-number-restrictions)
-as the option `Limits::number_order`, which is on by default and applies to a run that
-counts. Its changes to the rules of the
-calculus, the cases of a union filler and the merge of successor terms, made no file
+Item 894 delivered [the order between number restrictions](#the-order-between-number-restrictions)
+for counting runs and exposed it through the historical `Limits::number_order` option,
+which defaulted to true. Its changes to the rules of the calculus, the cases of a union filler and the merge of successor terms, made no file
 classify and are not kept, and its exploration round stayed on paper. The order changes
 the clause set instead. A counting run without the root names each minimum, tells itself
 the entailments between minimums and their contradictions with maximums, and makes no
@@ -2885,10 +2889,7 @@ these items, which item 1415 also follows. Only the run with counting answers th
 in full, and the default of counting waits on that file as item
 896 states.
 
-Item 896 turns counting on by default. `Limits::default()` sets `counting`, the
-command-line tools and the server take that default, and `counting: false` or
-`SPARKLES_COUNTING=0` gives the run without counting for diagnostics until item 1430
-consolidates the switches. An ontology without an axiom that needs counting makes no
+Item 896 turned counting on by default. An ontology without an axiom that needs counting makes no
 counting attempt, and its run is the run without counting. The probe of item 768's data
 attempt refused every run with counting requested, so the default alone would have left
 out the data restrictions of ore_ont_11401 and ore_ont_7525, whose runs without counting
@@ -2904,9 +2905,9 @@ and the cancellation every 1,024 nodes it reads or compares, since the data prob
 normalization call it before their own bounds apply. A refused run loses nothing that the run
 without counting had, because a data attempt declines when Tier D leaves an axiom out, and
 a run without counting leaves out every axiom that needs counting. The universal-property
-cases of a rooted run, which `SPARKLES_ROOTED_TOP_CASES=1` turns on, likewise split a run
-that may count but has no axiom that needs counting, and their leaves run without
-counting. On a Boat worker the 207 development files
+cases of a rooted run, enabled for comparison by the former `SPARKLES_ROOTED_TOP_CASES=1`
+setting, also split runs that were allowed to count but had no counting axioms. Their
+leaves ran without counting. On a Boat worker the 207 development files
 of the ORE 2015 DL sample were classified on four threads with the default, without
 counting and with counting requested in the earlier build. The reader refuses ore_ont_9881
 in every run. On 203 of the others the default gives the taxonomy, the completeness, the
@@ -3334,8 +3335,8 @@ Item 693 reduces the automata by which a run with the Horn rules unfolds its uni
 and negative existential restrictions, as [the Horn rules](#the-horn-rules) describe. It
 merges the states that accept the same words, drops a transition that a superproperty
 covers and drops the transitions by properties that no link of the run can have.
-`SPARKLES_HORN_AUTOMATA` selects the reductions for a comparison, and the default
-applies all three. Six rounds of alternating order on the benchmark host compared the
+The comparison used `SPARKLES_HORN_AUTOMATA` to select reductions. The default
+applied all three. Six rounds of alternating order on the benchmark host compared the
 build with the base and with itself without the reductions. Without their disjunctive
 attempt the Horn rules classify ore_ont_14817 in 0.80 times the base's time on one
 thread and 0.85 times on four, 2.0 against 2.5 s on one thread, and ore_ont_9663 in 0.75
@@ -3617,7 +3618,7 @@ counts a loop and has a minimum of two or more normalizes again with the encodin
 rooted run. Each such minimum gets a holder of its own whose witness terms differ under
 it, so no condition relates the witnesses of different holders and a witness may be its
 own holder. That attempt disables number-order rewrites, although the discarded first pass
-still depends on `Limits::number_order` and can shift expression IDs and derived work.
+still applies the order and can shift expression IDs and derived work.
 When the holder-conditional attempt passes the bound on derived conclusions, the run
 retries without holder-conditional witnesses before dropping counting. If OWL 2 EL took no
 self or reflexive axiom, the retry uses globally disjoint witness classes, leaves the self
@@ -4525,9 +4526,8 @@ link of the ontology has. Each state becomes a class in every unfolding, and eac
 transition a universal restriction that R3 and R4 carry to every context on the way, so
 a redundant state or transition is paid for at each of those contexts. The automaton of
 the inverse of `part_of` in ore_ont_14817 has 4 states and 10 transitions after the
-closure and 2 states and 2 transitions after the reductions. There are three, and
-`SPARKLES_HORN_AUTOMATA` set to 0, 1 or 2 turns off all of them, the last two or the
-last one for a comparison.
+closure and 2 states and 2 transitions after the reductions. Horn normalization
+applies all three reductions.
 
 1. **States that accept the same words by the same transitions become one.** The run
    takes the coarsest partition of the states in which the states of a block are final
@@ -5632,9 +5632,9 @@ model of the ontology extends to this encoding by choosing n different neighbour
 each holder as its witnesses, which may include the holder itself, so it keeps the
 models that the disjoint classes lose. The attempt disables number-order rewrites,
 whose names and blockers stand for the disjoint classes, although the discarded first
-pass still depends on `Limits::number_order` and can shift expression IDs and derived
-work. When the attempt passes the bound on derived conclusions, the run retries without
-holder-conditional witnesses before it classifies without counting. If OWL 2 EL took no
+pass still applies the order and can shift expression IDs and derived work. When the
+attempt passes the bound on derived conclusions, the run retries without holder-conditional
+witnesses before it classifies without counting. If OWL 2 EL took no
 self or reflexive axiom, that retry uses the disjoint classes and leaves out self and
 reflexive axioms outside OWL 2 EL, preserving the one-thread schedule retry when
 `Limits::dl_steps` is false on multiple threads. If OWL 2 EL already took a diagonal,
@@ -5726,12 +5726,14 @@ and at least 2,097,152, past which it falls back in the same way and sets
 product of its rules has more than `Limits::dl_attempt_width` choices (item 1011). ore_ont_3215 of the ORE 2015 DL sample, with
 18,323 unions over a transitive property, needs this, item 713.
 
-Counting is part of the same rules and is on by default since item 896. `counting: false`,
-`el_classify --no-counting` and `SPARKLES_COUNTING=0` turn it off. A run that does not
-count leaves the axioms that need counting out and reports them, and takes a minimum as
-the existential restriction it implies, so it costs what the classifier cost before
-counting. A counting attempt that passes its bound starts again as such a run. Before
-item 896, five files of the ORE 2015 DL development set attempted counting. Without the
+Counting is part of the disjunctive rules and became the default in item 896. The
+classifier attempts counting when the ontology calls for it and the caller allows
+rules beyond OWL 2 EL. Callers can select EL-only classification with `Limits::el_only`
+or the example's `--el-only` option. If the counting attempt passes its bound, the
+classifier can retry without counting. That retry reports the axioms that need counting
+and treats a minimum as the existential restriction it implies.
+
+Before item 896, five files of the ORE 2015 DL development set attempted counting. Without the
 order between number restrictions none of them finished, and with it the two versions of
 the Protein Ontology finished, as [its subsection](#the-order-between-number-restrictions)
 records. The other three spent their attempt before they gave up where the run without
@@ -7092,15 +7094,11 @@ an optional experiment for the record rather than a path to the item's acceptanc
 
 #### The order between number restrictions
 
-This subsection records what item 894 delivers. The rounds above changed rules of the
-calculus and left the three files past the bound. This one changes the clause set that the
-normalization gives the calculus in a run that counts without the root, and no inference
-rule. `Limits::number_order` controls it. It is on by default, and false turns it off. It
-changes nothing without `Limits::counting`, in a rooted run, or in a run whose axioms need
-no counting, so a run with the default limits, which does not count, is unchanged. With
-it, ore_ont_6952 and ore_ont_10140 classify with counting on and give HermiT's and
-Konclude's taxonomies, and ore_ont_6485 still passes the bound, as the measurements below
-state.
+Item 894 changed the normalized clause set for unrooted counting. The earlier changes
+to the inference rules left three files past the bound. The item 894 comparison used the
+then-available `Limits::number_order` switch. Counting was disabled by default at the time.
+With counting and the order enabled, ore_ont_6952 and ore_ont_10140 gave the same taxonomy
+as HermiT and Konclude. The ore_ont_6485 attempt still exceeded the bound.
 
 The traces of the earlier rounds show where the two versions of the Protein Ontology spend
 the bound. The normalization relates no two number restrictions. `PR_000026735` holds
@@ -7289,8 +7287,7 @@ long, and 688 against 245 ms on four, and the counts of derivations in the rest 
 paragraph are of that run. With a context that gives way, the attempt on one thread
 spends its 262,144 conclusions differently. The Pred rule and the lazy witnesses make
 60,038 and 45,432 of them, which are cheap, and the universal rule and the qualified
-roles make 50,841 and 9,688. A
-caller for whom that attempt matters sets `Limits::number_order` to false. The order removes the cheap
+roles make 50,841 and 9,688. The order removes the cheap
 derivations of the disjointness rule, which fall from 110,800 to 1,078, and the bound is
 then spent on the universal rule and the qualified roles, which rise from 30,563 and
 10,036 derivations to 118,258 and 68,900 and cost more each. What remains is the
@@ -7345,8 +7342,8 @@ restrictions, and nothing in any other run. A minimum is blocked by a stronger m
 that holds under the same clause and not only as a unit. A generated inclusion between two
 minimums is applied to units only. An existential restriction over a simple role in a
 negative position gets a name of its own. An exact or minimum cardinality on the left side
-of an axiom keeps the axiom's other conjuncts as its guard. `Limits::number_order` controls
-all four with the order, so the field set to false turns them off with it. The second
+of an axiom keeps the axiom's other conjuncts as its guard. The historical
+`Limits::number_order` switch disabled all four along with the order. The second
 idea of item 894's subsection, a positive existential restriction that stays unexpanded
 where the context holds its negative name, is not built, and the last part of this
 subsection gives the reason.
@@ -7768,7 +7765,8 @@ cancellation still stop a run when their checks see them, and the Horn rules' fa
 their memory budget is unchanged.
 
 Two runs have such a bound, a run that counts and a rooted run. A run that counts is one
-that `Limits::counting` allows on an ontology with an axiom that needs counting. The run
+over an ontology with an axiom that needs counting. At the time, `Limits::counting`
+selected this attempt. The run
 that starts again without counting after a run that counted passed its bound has the bound
 of item 990 since items 1395 and 1396 and keeps the driver without steps, so on several
 threads its outcome near that bound can depend on the schedule. The counting fixture
@@ -7780,8 +7778,8 @@ answers in full, as it can for the memory budget. A run of the disjunctive rules
 any bound finishes with the same answer on every schedule, so
 the steps would change only its cost, and it keeps the driver without steps whatever the
 option says. Counting and the root were off by default then, so a classification under
-the default limits ran as it did before this item. `dl_steps: false`, and `--no-dl-steps`
-of `el_classify`, give a run with the bound the driver without steps. Its workers
+the default limits ran as it did before this item. The former `dl_steps: false` setting
+and `el_classify --no-dl-steps` flag selected the driver without steps for a bounded run. Its workers
 deliver their messages during the saturation, with no step between them, a run near its
 bound can then answer in full on one schedule and fall back on another, and an attempt
 on several threads that passed the bound is repeated on one thread before the run falls
@@ -8422,9 +8420,8 @@ existential restriction `∃r.F ⊑ G` as `F ⊑ ∀r⁻.G`. Each state `s` beco
 `X_s`, the holder of the restriction gets `X_start`, each transition by `l` from `p` to `q`
 gives `X_p ⊑ ∀l.X_q`, and each final state gives `X_s ⊑ C`. The restriction itself stays,
 which is sound on the direct links. Item 712 reduces each automaton before the unfolding
-with the first two reductions of [the Horn rules](#the-horn-rules), and
-`Limits::dl_automata` or `SPARKLES_DL_AUTOMATA` set to 0 or 1 turns off both or the second
-for a comparison. The default is 2, which applies both.
+with the first two reductions of [the Horn rules](#the-horn-rules). Disjunctive
+normalization applies both reductions.
 
 `X_s` stands for the universal restriction over every word that `s` accepts, in which a
 link meets a letter `l` when its property is under `l`. The rules read universals in that
@@ -8490,16 +8487,11 @@ classes of an unfolding are numbered by its automaton's states.
 ### Nominals in the disjunctive rules
 
 This section is the design of item 603's sixth phase, which extends the disjunctive rules
-to nominals. The rules it describes are built, including keys and the universal property of
-item 805, and run by default since item 823 (`Limits::rooted` defaults to `true`, with
-`rooted: false` and `SPARKLES_ROOTED=0` as explicit opt-outs until item 1430), while the
-completeness proof for item 804's departures remains open under item 1220. Two of the 50 `shoi` fixtures of the phase's gate pass the work
-bound of a rooted run without item 1061's merging and item 1075's equality split. With `rooted: false` the disjunctive rules
-refuse ontologies with individuals and nominals as the section above says, and every run
-takes the paths it took before these rules existed. The option changes nothing for an
-ontology without individuals, nominals or the universal object property. The measurements of the journal's rules are at the end of
-this section, and the departures of item 804 that follow them are the design the run
-follows where this section says so.
+to nominals. The rules include the keys and universal property of item 805 and run when
+the ontology needs them. The completeness proof for item 804's departures remains open
+under item 1220. Two of the 50 `shoi` fixtures in the phase's gate exceed the rooted
+work bound under the rules now selected. The measurements of the journal's rules and
+the departures of item 804 follow.
 
 A run of the disjunctive rules with nominals uses the general rooted calculus of Tena
 Cucala, Cuenca Grau and Horrocks in the journal version, *Pay-As-You-Go Consequence-Based
@@ -9685,8 +9677,8 @@ marks a unit that the root delivers to another context as the root's. That conte
 leaves out a ground inference whose premises are all such units and whose conclusion is a
 unit over constants it is registered for, because the root derives the same conclusion and
 delivers it. The context also takes a successor's clause over constants alone once for
-each successor instead of once for each edge to it. `Limits::rooted_merge`, or
-`SPARKLES_ROOTED_MERGE=1`, merges two individuals when the ontology asserts their equality
+each successor instead of once for each edge to it. The former settings
+`Limits::rooted_merge` and `SPARKLES_ROOTED_MERGE=1` enabled merging of two individuals when the ontology asserts their equality
 or the root derives it as a unit, and starts the run again on the merged ontology within
 the same work bound. Merging alone, with shared facts off, takes shoi-022 within the bound
 with 455,548 derived conclusions on one thread and 479,366 on four eager threads, in one
@@ -9964,10 +9956,10 @@ restarted). GO and ChEBI lite remained taxonomy-identical.
 
 #### Item 1075: binary splitting over disjunctive equalities of constants
 
-When a rooted non-counting classification enables `Limits::rooted_eq_split` or sets
-`SPARKLES_ROOTED_EQ_SPLIT=1`, the classifier resolves explosive root disjunctive
-equalities between named constants by binary semantic case splitting outside the
-consequence-based calculus. The switch is off by default, and the alternative block-order
+The original implementation used `Limits::rooted_eq_split` or
+`SPARKLES_ROOTED_EQ_SPLIT=1` to resolve explosive root disjunctive equalities in a
+rooted non-counting run. It used binary semantic case splitting outside the
+consequence-based calculus. The switch defaulted to off, and the alternative block-order
 restriction on the rooted literal order remains deferred because its global transitivity
 and completeness transfer across mixed contexts are unproved.
 
@@ -10007,12 +9999,11 @@ Every branch partition, disequality list, clause and dynamic conjunction inserti
 leaf closure, taxonomy construction and retained answer is pre-admitted against the
 single memory ledger and caller pool before allocation.
 
-On the `shoi-042` fixture, enabling `Limits::rooted_eq_split` with `Limits::rooted_merge`
-completes across one and four threads under both cautious and eager expansion and both
+On the `shoi-042` fixture, historical comparisons enabled both the equality split and
+merging. That combination completed across one and four threads under both cautious and eager expansion and both
 stepped and unstepped drivers, with two splits, three consistent leaves, two merge
 restarts, 18,103 prefix conclusions and 21,144 leaf conclusions for a total of 39,247
-derived conclusions against the 524,288 bound. With `Limits::rooted_merge` off it
-completes across all configurations with 18,032 prefix conclusions and 30,595 leaf
+derived conclusions against the 524,288 bound. The arm with merging disabled completed across all configurations with 18,032 prefix conclusions and 30,595 leaf
 conclusions for a total of 48,627 conclusions. Every configuration matches the checked-in
 HermiT taxonomy oracle and the exact individual instances of `shoi-042` with zero excluded
 axioms and no fallback. Across all 50 `shoi` fixtures with both switches on, all 50
@@ -10021,13 +10012,11 @@ HermiT oracles. Benchmark-host timings remain for default-on qualification under
 
 #### Item 1405: cases over the universal property
 
-A full rooted run without counting can try cases over class expressions that use the
-universal object property. `SPARKLES_ROOTED_TOP_CASES=1` enables the route. Since item
-896 a run that may count and has no axiom that needs counting takes the route too, and its
-leaves run without counting. The
-classifier starts over the existing hub rewriting. When that run reaches the split
-probe, it can replace the hub with explicit cases. Ontologies outside the supported
-shape or case limits continue along the usual rooted route.
+Item 1405 tested case splits over class expressions that use the universal object
+property. The former `SPARKLES_ROOTED_TOP_CASES=1` setting enabled the route for full
+rooted runs without counting axioms. The classifier began with the hub rewriting and
+could replace it with explicit cases at the split probe. Ontologies outside the
+supported shape or case limits continued along the usual rooted route.
 
 The expression `∃top.C` denotes the whole domain when `C` has an instance and the
 empty class otherwise. The classifier uses the same decision for the dual
@@ -10749,7 +10738,7 @@ inverse properties beside OWL 2 EL axioms in ChEBI, which the EL rules then
 saturate. Horn runs that combine both a datatype table and a universal data
 property still start again after edits. Second, an unrooted run of the
 disjunctive rules keeps its contexts under both `Expansion::Cautious` and
-`Expansion::Eager`, with or without counting (`Limits::counting`, default on)
+`Expansion::Eager`, with or without counting
 and across `tierd_data` data attempts when an edit is tier-neutral and leaves
 the counting and data-attempt tables unchanged. Both tiers keep their contexts,
 the contexts of conjunctions or tests, and for the disjunctive rules the table

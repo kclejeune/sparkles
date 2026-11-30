@@ -947,11 +947,13 @@ pub enum Stop {
     },
     /// Rooted constant merging discovered an unconditional unit constant equality in the
     /// root context and halted the prefix cleanly for a quotient restart
+    #[cfg(test)]
     Merge {
         used: usize,
     },
     /// Rooted equality splitting selected a disjunctive constant equality in the root
     /// context and halted the prefix cleanly for a binary case split
+    #[cfg(test)]
     Split {
         used: usize,
     },
@@ -1001,7 +1003,9 @@ pub struct Bounds<'a> {
 }
 
 const STOP_NONE: u8 = 0;
+#[cfg(test)]
 pub(super) const STOP_SPLIT: u8 = 1;
+#[cfg(test)]
 pub(super) const STOP_MERGE: u8 = 2;
 pub(super) const STOP_CANCEL: u8 = 3;
 const STOP_TIMEOUT: u8 = 4;
@@ -1021,6 +1025,7 @@ struct MemLedger {
     /// exact monotonic high-water mark of committed `live_memory(...)`
     committed_peak: usize,
     /// true iff committed arithmetic or committed `live_memory` overflowed `usize`
+    #[cfg(test)]
     committed_overflow: bool,
     /// caller-charged peak credit
     paid: usize,
@@ -1496,7 +1501,7 @@ thread_local! {
     /// and [`HELPER`] in a run without steps, [`STEP_CALLER`] and [`STEP_HELPER`] in a run
     /// in steps, so that a test's callback knows where it is called.
     pub(super) static WORKER: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
-    /// Lets helpers pick up a context before the calling worker in split-enabled test runs.
+    /// Lets helpers pick up a context before the calling worker in differential test runs.
     static FORCE_HELPER_WORK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
@@ -1934,12 +1939,15 @@ impl<S: Sink> Sink for Guard<'_, S> {
     fn stopped(&self) -> bool {
         self.out.stopped()
     }
+    #[cfg(test)]
     fn halt_merge(&self) -> bool {
         self.out.halt_merge()
     }
+    #[cfg(test)]
     fn publish_split_stop(&self) -> bool {
         self.out.publish_split_stop()
     }
+    #[cfg(test)]
     fn wake_split_stop(&mut self) {
         self.out.wake_split_stop();
     }
@@ -2101,12 +2109,15 @@ impl<S: Sink> Sink for DlGuard<'_, S> {
     fn stopped(&self) -> bool {
         self.out.stopped()
     }
+    #[cfg(test)]
     fn halt_merge(&self) -> bool {
         self.out.halt_merge()
     }
+    #[cfg(test)]
     fn publish_split_stop(&self) -> bool {
         self.out.publish_split_stop()
     }
+    #[cfg(test)]
     fn wake_split_stop(&mut self) {
         self.out.wake_split_stop();
     }
@@ -2232,12 +2243,15 @@ impl<S: Sink> Sink for CreditGuard<'_, S> {
     fn stopped(&self) -> bool {
         self.out.stopped()
     }
+    #[cfg(test)]
     fn halt_merge(&self) -> bool {
         self.out.halt_merge()
     }
+    #[cfg(test)]
     fn publish_split_stop(&self) -> bool {
         self.out.publish_split_stop()
     }
+    #[cfg(test)]
     fn wake_split_stop(&mut self) {
         self.out.wake_split_stop();
     }
@@ -2405,6 +2419,7 @@ pub fn saturate_counted_tracked(
             committed: bounds.base_memory,
             queued: bounds.base_queued as isize,
             committed_peak: init_live.unwrap_or(usize::MAX).max(bounds.base_memory),
+            #[cfg(test)]
             committed_overflow: init_live.is_none(),
             paid: bounds.paid_memory,
         }),
@@ -2489,18 +2504,23 @@ pub fn saturate_counted_tracked(
             queued: run.queued.load(Ordering::Relaxed),
         });
     }
-    let mut ledger = run.admission.into_inner();
+    let ledger = run.admission.into_inner();
+    #[cfg(test)]
+    let mut ledger = ledger;
     let memory = if run.serialized_admission {
         ledger.committed
     } else {
         run.memory.load(Ordering::Relaxed)
     };
-    let mut peak = run
+    let peak = run
         .peak
         .load(Ordering::Relaxed)
         .max(memory)
         .max(ledger.committed_peak);
-    let mut raw_stop = run.stop.load(Ordering::SeqCst);
+    let raw_stop = run.stop.load(Ordering::SeqCst);
+    #[cfg(test)]
+    let (mut raw_stop, mut peak) = (raw_stop, peak);
+    #[cfg(test)]
     if matches!(raw_stop, STOP_SPLIT | STOP_MERGE) {
         if ledger.committed_overflow {
             raw_stop = STOP_MEMORY;
@@ -2547,7 +2567,7 @@ pub fn saturate_counted_tracked(
     // `Real` from the rule of an existential restriction, since each is real from its
     // initialization in this run (roadmap item 1025)
     #[cfg(debug_assertions)]
-    if raw_stop == STOP_NONE && run.horn && horn_rules::spare() >= 4 && ix.has_individuals() {
+    if raw_stop == STOP_NONE && run.horn && ix.has_individuals() {
         for &e in std::iter::once(&TOP).chain(&ix.nominals) {
             if let Some(c) = ctx.get(e as usize).and_then(|c| c.get()) {
                 let st = c.st.lock();
@@ -2585,7 +2605,9 @@ pub fn saturate_counted_tracked(
         // the most counted, waiting messages included, which is what passed the limit
         STOP_MEMORY => Some(Stop::Memory { used: peak }),
         STOP_WORK => Some(Stop::Work { used: peak }),
+        #[cfg(test)]
         STOP_MERGE => Some(Stop::Merge { used: peak }),
+        #[cfg(test)]
         STOP_SPLIT => Some(Stop::Split { used: peak }),
         _ => None,
     };
@@ -2625,6 +2647,7 @@ pub(super) struct Out<'r, 'a> {
     kept: usize,
     /// set when `publish_split_stop` won under `root_st -> split_slot`, so `Run::process`
     /// wakes idle workers strictly after releasing `root_st`
+    #[cfg(test)]
     wake_split: bool,
     /// whether this thread was already panicking when `Out` was created, so a classifier
     /// invoked inside a `Drop` during an unrelated outer panic is not treated as unwinding
@@ -2991,16 +3014,19 @@ pub trait Sink {
     }
     /// Publishes an unambiguous internal merge stop if allowed by the stop transition
     /// matrix, waking idle workers. Returns `true` only for the winning publisher.
+    #[cfg(test)]
     fn halt_merge(&self) -> bool {
         false
     }
     /// Lock-free CAS attempting to publish `STOP_SPLIT` (called under `root_st -> split_slot`
     /// without acquiring `queue`). Returns `true` iff this call won `STOP_SPLIT`.
+    #[cfg(test)]
     fn publish_split_stop(&self) -> bool {
         false
     }
     /// Schedules waking idle workers for a winning `STOP_SPLIT` strictly after releasing
     /// `split_slot` and `root_st`.
+    #[cfg(test)]
     fn wake_split_stop(&mut self) {}
     /// Dispatches `horn_rules::sync` into `.text.sparkles_sat` for [`Out`] and ordinary
     /// `.text` for other sinks so cold sink edits do not shift `.text.sparkles_sat`.
@@ -3232,8 +3258,14 @@ impl Sink for Out<'_, '_> {
     }
     fn retained_overflow(&mut self) {
         let won = if self.run.serialized_admission {
+            #[cfg(not(test))]
+            let _ledger = self.run.admission.lock();
+            #[cfg(test)]
             let mut ledger = self.run.admission.lock();
-            ledger.committed_overflow = true;
+            #[cfg(test)]
+            {
+                ledger.committed_overflow = true;
+            }
             self.run.peak.fetch_max(usize::MAX, Ordering::Relaxed);
             self.run.publish_stop(STOP_MEMORY)
         } else {
@@ -3374,7 +3406,6 @@ impl Sink for Out<'_, '_> {
 
     fn real_from_start(&self, ix: &Index, n: Ex) -> bool {
         self.run.horn
-            && horn_rules::spare() >= 4
             && ix.has_individuals()
             && (n == TOP || matches!(ix.head(n).node, Node::Nominal(_)))
     }
@@ -3463,14 +3494,17 @@ impl Sink for Out<'_, '_> {
         self.run.stopped()
     }
 
+    #[cfg(test)]
     fn halt_merge(&self) -> bool {
         self.run.halt_merge()
     }
 
+    #[cfg(test)]
     fn publish_split_stop(&self) -> bool {
         self.run.publish_split_stop()
     }
 
+    #[cfg(test)]
     fn wake_split_stop(&mut self) {
         self.wake_split = true;
     }
@@ -4238,6 +4272,7 @@ impl<'a> Run<'a> {
         }
     }
 
+    #[cfg(test)]
     fn halt_merge(&self) -> bool {
         if self.publish_stop(STOP_MERGE) {
             self.wake_stopped(STOP_MERGE);
@@ -4247,17 +4282,25 @@ impl<'a> Run<'a> {
         }
     }
 
+    #[cfg(test)]
     fn publish_split_stop(&self) -> bool {
         self.publish_stop(STOP_SPLIT)
     }
 
+    #[cfg(test)]
     fn wake_split_stop(&self) {
         self.wake_stopped(STOP_SPLIT);
+    }
+
+    #[cfg(not(test))]
+    fn publish_stop(&self, why: u8) -> bool {
+        self.publish_stop_if_running(why)
     }
 
     /// CAS stop transition matrix:
     /// `STOP_NONE -> any`, `STOP_SPLIT -> STOP_MERGE | external`, `STOP_MERGE -> external`.
     /// First external stop is terminal.
+    #[cfg(test)]
     fn publish_stop(&self, why: u8) -> bool {
         let mut cur = self.stop.load(Ordering::Acquire);
         loop {
@@ -4292,6 +4335,7 @@ impl<'a> Run<'a> {
     /// Acquires `root_st -> split_slot`, validates liveness or performs a metered/polled
     /// rescan, commits immutable `slot.winner` + `publish_stop(STOP_SPLIT)` atomically under
     /// `root_st -> split_slot`, and wakes waiters strictly outside all locks.
+    #[cfg(test)]
     fn try_probe_split(&self) {
         let Some(dl) = self.bounds.dl else {
             return;
@@ -4474,6 +4518,8 @@ impl<'a> Run<'a> {
         let late = super::dl_rules::late_unit_mode_test();
         #[cfg(test)]
         let edged = super::dl_rules::late_edged_mode_test();
+        #[cfg(test)]
+        let arm = super::dl_rules::test_arm();
         super::helpers::scope(|s| {
             // a helper's closure
             let helper = move || {
@@ -4485,6 +4531,8 @@ impl<'a> Run<'a> {
                         super::dl_rules::set_late_unit_mode_test(late);
                         super::dl_rules::set_late_edged_mode_test(edged);
                     }
+                    #[cfg(test)]
+                    let _arm = super::dl_rules::TestArmGuard::install(arm);
                     self.worker::<R>(None);
                     // a kept thread runs the helpers of later saturations
                     #[cfg(test)]
@@ -4562,10 +4610,11 @@ impl<'a> Run<'a> {
         #[cfg(test)]
         if R::DISJ
             && FORCE_HELPER_WORK.with(|f| f.get())
-            && self
-                .bounds
-                .dl
-                .is_some_and(|d| d.split_mode() != super::dl_rules::SplitMode::Disabled)
+            && (super::dl_rules::test_arm().is_some()
+                || self
+                    .bounds
+                    .dl
+                    .is_some_and(|d| d.split_mode() != super::dl_rules::SplitMode::Disabled))
             && let Some(o) = others.take()
         {
             (o.start)(true);
@@ -4630,6 +4679,7 @@ impl<'a> Run<'a> {
                 if tally.applied > 0 || tally.stored > 0 || tally.queued != 0 {
                     self.flush(tally);
                 }
+                #[cfg(test)]
                 if R::DISJ
                     && !self.stopped()
                     && self.bounds.dl.is_some_and(|d| d.split_probe_reached())
@@ -4694,6 +4744,7 @@ impl<'a> Run<'a> {
                 self.helper_worked.store(true, Ordering::Release);
             }
             self.process::<R>(next, &mut mine, tally, &mut local, outbox, &mut marks);
+            #[cfg(test)]
             if R::DISJ && !self.stopped() && self.bounds.dl.is_some_and(|d| d.split_probe_reached())
             {
                 self.try_probe_split();
@@ -4748,6 +4799,7 @@ impl<'a> Run<'a> {
             sent: 0,
             work: 0,
             kept: 0,
+            #[cfg(test)]
             wake_split: false,
             already_panicking: std::thread::panicking(),
             meter: Default::default(),
@@ -4807,6 +4859,8 @@ impl<'a> Run<'a> {
         let late = super::dl_rules::late_unit_mode_test();
         #[cfg(test)]
         let edged = super::dl_rules::late_edged_mode_test();
+        #[cfg(test)]
+        let arm = super::dl_rules::test_arm();
         std::thread::scope(|s| {
             // dropped last, so that the helpers end however this thread leaves
             let _helpers = Helpers::new(self, &sh);
@@ -4853,6 +4907,8 @@ impl<'a> Run<'a> {
                                 super::dl_rules::set_late_unit_mode_test(late);
                                 super::dl_rules::set_late_edged_mode_test(edged);
                             }
+                            #[cfg(test)]
+                            let _arm = super::dl_rules::TestArmGuard::install(arm);
                             let mut seen = 0;
                             loop {
                                 let phase = {
@@ -5042,7 +5098,10 @@ impl<'a> Run<'a> {
                     self.peak.fetch_max(used, Ordering::Relaxed);
                 }
                 None => {
-                    ledger.committed_overflow = true;
+                    #[cfg(test)]
+                    {
+                        ledger.committed_overflow = true;
+                    }
                     self.peak.fetch_max(usize::MAX, Ordering::Relaxed);
                 }
             }
@@ -5071,7 +5130,10 @@ impl<'a> Run<'a> {
                     self.peak.fetch_max(used, Ordering::Relaxed);
                 }
                 None => {
-                    ledger.committed_overflow = true;
+                    #[cfg(test)]
+                    {
+                        ledger.committed_overflow = true;
+                    }
                     self.peak.fetch_max(usize::MAX, Ordering::Relaxed);
                 }
             }
@@ -5109,7 +5171,10 @@ impl<'a> Run<'a> {
         };
         let ledger = guard.ledger.as_mut().unwrap();
         let Some(used) = self.estimate_memory(ledger.committed, ledger.queued) else {
-            ledger.committed_overflow = true;
+            #[cfg(test)]
+            {
+                ledger.committed_overflow = true;
+            }
             self.peak.fetch_max(usize::MAX, Ordering::Relaxed);
             let won = self.publish_stop(STOP_MEMORY);
             drop(guard);
@@ -5182,7 +5247,10 @@ impl<'a> Run<'a> {
                 self.queued.store(ledger.queued, Ordering::Relaxed);
             }
             let Some(next_committed) = ledger.committed.checked_add(bytes) else {
-                ledger.committed_overflow = true;
+                #[cfg(test)]
+                {
+                    ledger.committed_overflow = true;
+                }
                 self.peak.fetch_max(usize::MAX, Ordering::Relaxed);
                 let won = self.publish_stop(STOP_MEMORY);
                 drop(guard);
@@ -5194,7 +5262,10 @@ impl<'a> Run<'a> {
             ledger.committed = next_committed;
             self.memory.store(next_committed, Ordering::Relaxed);
             let Some(used) = self.estimate_memory(next_committed, ledger.queued) else {
-                ledger.committed_overflow = true;
+                #[cfg(test)]
+                {
+                    ledger.committed_overflow = true;
+                }
                 self.peak.fetch_max(usize::MAX, Ordering::Relaxed);
                 let won = self.publish_stop(STOP_MEMORY);
                 drop(guard);
@@ -5421,7 +5492,10 @@ impl<'a> Run<'a> {
                     ledger.queued = ledger.queued.saturating_add(queued);
                     self.queued.store(ledger.queued, Ordering::Relaxed);
                 }
-                ledger.committed_overflow = true;
+                #[cfg(test)]
+                {
+                    ledger.committed_overflow = true;
+                }
                 self.peak.fetch_max(usize::MAX, Ordering::Relaxed);
                 self.publish_stop(STOP_MEMORY)
             } else {
@@ -5470,6 +5544,7 @@ impl<'a> Run<'a> {
             sent: 0,
             work: 0,
             kept: 0,
+            #[cfg(test)]
             wake_split: false,
             already_panicking: std::thread::panicking(),
             meter: Default::default(),
@@ -5620,6 +5695,7 @@ impl<'a> Run<'a> {
                     if !out.local.is_empty() {
                         continue;
                     }
+                    #[cfg(test)]
                     if self.bounds.dl.is_some_and(|d| d.split_probe_reached()) {
                         gave_way = true;
                         break;
@@ -5728,9 +5804,11 @@ impl<'a> Run<'a> {
             word.fetch_or(1u64 << (me & 63), Ordering::Relaxed);
         }
         // the activation charges what it kept as it ends
+        #[cfg(test)]
         let wake_split = out.wake_split;
         drop(out);
         drop(st);
+        #[cfg(test)]
         if wake_split {
             self.wake_split_stop();
         }
@@ -7290,6 +7368,7 @@ mod horn_accounting_tests {
                 committed: bounds.base_memory,
                 queued: 1,
                 committed_peak: init_live.unwrap_or(usize::MAX).max(bounds.base_memory),
+                #[cfg(test)]
                 committed_overflow: init_live.is_none(),
                 paid: bounds.paid_memory,
             }),
@@ -11140,7 +11219,7 @@ mod horn_delivery_tests {
         );
         let (m, n, o) = (f.class("M"), f.class("N"), f.class("O"));
         let (r, q) = (f.role("r"), f.role("q"));
-        let filtered = horn_rules::spare() >= 3;
+        let filtered = true;
         let orders = [
             [Concl::Real(REAL_ROOT), Concl::Succ(r, n), Concl::Succ(q, o)],
             [Concl::Succ(r, n), Concl::Succ(q, o), Concl::Real(REAL_ROOT)],

@@ -68,37 +68,153 @@ fn persisted_kept_classification_reloads_all_four_slots() {
         ))
         .unwrap();
         slots.map(|(assertions, el_only)| {
-            let run = ds.ontology().classify(&req, &ClassifyRequest {
-                assertions,
-                el_only,
-                ..Default::default()
-            }, &opts).unwrap();
+            let run = ds
+                .ontology()
+                .classify(
+                    &req,
+                    &ClassifyRequest {
+                        assertions,
+                        el_only,
+                        ..Default::default()
+                    },
+                    &opts,
+                )
+                .unwrap();
             assert!(run.retained());
             assert_eq!(run.classification.consistent, !assertions);
-            assert!(SlotKey::new(assertions, el_only).path_in(dir.path()).is_file());
+            assert!(
+                SlotKey::new(assertions, el_only)
+                    .path_in(dir.path())
+                    .is_file()
+            );
             run.publication.id
         })
     };
     let ds = Dataset::open(dir.path()).unwrap();
-    assert_eq!(expected.iter().collect::<std::collections::HashSet<_>>().len(), 4);
+    assert_eq!(
+        expected
+            .iter()
+            .collect::<std::collections::HashSet<_>>()
+            .len(),
+        4
+    );
     for ((assertions, el_only), id) in slots.into_iter().zip(expected) {
         let h = ds.ontology();
-        let kept = h.kept_classification(&req, &KeptQuery {
-            assertions,
-            el_only,
-            ..Default::default()
-        }, &opts).unwrap();
+        let kept = h
+            .kept_classification(
+                &req,
+                &KeptQuery {
+                    assertions,
+                    el_only,
+                    ..Default::default()
+                },
+                &opts,
+            )
+            .unwrap();
         assert_eq!(kept.status, Status::Available);
         assert_eq!(kept.result.unwrap().result_id, id);
-        let run = h.classify(&req, &ClassifyRequest {
-            assertions,
-            el_only,
-            ..Default::default()
-        }, &opts).unwrap();
+        let run = h
+            .classify(
+                &req,
+                &ClassifyRequest {
+                    assertions,
+                    el_only,
+                    ..Default::default()
+                },
+                &opts,
+            )
+            .unwrap();
         assert!(run.reused);
         assert_eq!(run.publication.id, id);
         assert_eq!(run.classification.consistent, !assertions);
     }
+}
+
+#[test]
+fn reload_respects_retention_reserved_by_another_slot_flight() {
+    let dir = tempfile::tempdir().unwrap();
+    let req = OntologyRequest::default();
+    let opts = QueryOptions::default();
+    let assertions = KeptQuery {
+        assertions: true,
+        ..Default::default()
+    };
+    {
+        let ds = Dataset::open(dir.path()).unwrap();
+        ds.update(&sample_ontology_update()).unwrap();
+        for request in [terminology_request(), ClassifyRequest::default()] {
+            assert!(
+                ds.ontology()
+                    .classify(&req, &request, &opts)
+                    .unwrap()
+                    .retained()
+            );
+        }
+    }
+
+    let ds = Dataset::open(dir.path()).unwrap();
+    let h = ds.ontology();
+    for query in [&KeptQuery::default(), &assertions] {
+        assert_eq!(
+            h.kept_classification(&req, query, &opts).unwrap().status,
+            Status::Available
+        );
+    }
+    let state = ds.state();
+    let (prior_id, cap) = {
+        let mut cache = state.classify_cache.lock();
+        let tbox = cache.slot(false, false);
+        let prior_id = tbox.publication.as_ref().unwrap().id;
+        let active_bytes = tbox.entry.as_ref().unwrap().retained_bytes;
+        let abox = cache.slot_mut(true, false);
+        let reload_bytes = abox.entry.as_ref().unwrap().retained_bytes;
+        *abox = KeptSlot::default();
+        assert!(active_bytes > 0 && reload_bytes > 0);
+        (prior_id, active_bytes.max(reload_bytes))
+    };
+    struct RestoreCap(usize);
+    impl Drop for RestoreCap {
+        fn drop(&mut self) {
+            TEST_RETENTION_CAP.with(|c| c.set(self.0));
+        }
+    }
+    let _restore = RestoreCap(TEST_RETENTION_CAP.with(|c| c.replace(cap)));
+
+    let snapshot = ds.store().snapshot();
+    let flight = KeptFlight::begin(
+        state,
+        state.classify_flight.lock(),
+        InputKey::of(&h, &req, &snapshot),
+        false,
+        false,
+        snapshot.commit,
+        "classify",
+    );
+    let result = h.kept_classification(&req, &assertions, &opts);
+    assert!(matches!(result, Err(Error::BudgetExceeded(_))));
+    flight.finish_err(true);
+    {
+        let cache = state.classify_cache.lock();
+        assert_eq!(
+            cache.slot(false, false).publication.as_ref().unwrap().id,
+            prior_id
+        );
+        assert!(cache.slot(true, false).publication.is_none());
+    }
+    assert_eq!(
+        h.kept_classification(&req, &assertions, &opts)
+            .unwrap()
+            .status,
+        Status::Available
+    );
+    assert!(
+        state
+            .classify_cache
+            .lock()
+            .slot(false, false)
+            .publication
+            .is_none()
+    );
 }
 
 #[test]
@@ -517,11 +633,10 @@ fn unknown_newer_format_version_is_refused_without_modifying_file() {
         "{err_axioms:?}"
     );
 
-    let err_classify =
-        match h2.classify(&req, &terminology_request(), &QueryOptions::default()) {
-            Ok(_) => panic!("expected Unsupported from classify on unknown version"),
-            Err(e) => e,
-        };
+    let err_classify = match h2.classify(&req, &terminology_request(), &QueryOptions::default()) {
+        Ok(_) => panic!("expected Unsupported from classify on unknown version"),
+        Err(e) => e,
+    };
     assert!(
         matches!(err_classify, Error::Unsupported(_)),
         "{err_classify:?}"
@@ -765,11 +880,7 @@ fn stale_commit_wrong_generation_wrong_branch_and_different_scope() {
         ))
         .unwrap();
         ds.ontology()
-            .classify(
-                &g_req,
-                &terminology_request(),
-                &QueryOptions::default(),
-            )
+            .classify(&g_req, &terminology_request(), &QueryOptions::default())
             .unwrap();
     }
     {
@@ -1367,14 +1478,16 @@ fn r1_p1_3_writer_preserves_unreadable_and_readable_future_version_files_through
         // Advance commit and classify while the live publication suppresses reload.
         ds.update(&format!("{PREFIXES} INSERT DATA {{ :B a owl:Class . }}"))
             .unwrap();
-        let err = match ds.ontology().classify(
-            &req,
-            &terminology_request(),
-            &QueryOptions::default(),
-        ) {
-            Err(e) => e,
-            Ok(_) => panic!("write-time future format refusal must propagate Error::Unsupported"),
-        };
+        let err =
+            match ds
+                .ontology()
+                .classify(&req, &terminology_request(), &QueryOptions::default())
+            {
+                Err(e) => e,
+                Ok(_) => {
+                    panic!("write-time future format refusal must propagate Error::Unsupported")
+                }
+            };
         assert!(
             matches!(err, Error::Unsupported(_)),
             "write-time future format refusal must propagate Error::Unsupported, got {err:?}"
@@ -1406,9 +1519,9 @@ fn r1_p1_3_writer_preserves_unreadable_and_readable_future_version_files_through
         let ds2 = Dataset::open(dir.path()).unwrap();
         ds2.update(&format!("{PREFIXES} INSERT DATA {{ :B a owl:Class . }}"))
             .unwrap();
-        let _ =
-            ds2.ontology()
-                .classify(&req, &terminology_request(), &QueryOptions::default());
+        let _ = ds2
+            .ontology()
+            .classify(&req, &terminology_request(), &QueryOptions::default());
 
         std::fs::set_permissions(&slot_path, std::fs::Permissions::from_mode(0o644)).unwrap();
         assert_eq!(
@@ -1715,11 +1828,7 @@ fn r1_p2_6_mismatched_scope_does_not_consume_reload_budget_and_stays_retryable()
         ))
         .unwrap();
         ds.ontology()
-            .classify(
-                &req_a,
-                &terminology_request(),
-                &QueryOptions::default(),
-            )
+            .classify(&req_a, &terminology_request(), &QueryOptions::default())
             .unwrap()
             .publication
             .id
@@ -1771,11 +1880,7 @@ fn r1_p2_7_dl_query_on_other_scope_does_not_suppress_reload_of_persisted_scope()
         ))
         .unwrap();
         ds.ontology()
-            .classify(
-                &req_a,
-                &terminology_request(),
-                &QueryOptions::default(),
-            )
+            .classify(&req_a, &terminology_request(), &QueryOptions::default())
             .unwrap()
             .publication
             .id
@@ -2485,11 +2590,7 @@ fn r3_p2_oversized_scope_prefix_mismatch_does_not_consume_reload_budget() {
     let id = {
         let ds = Dataset::open(dir.path()).unwrap();
         ds.ontology()
-            .classify(
-                &req_a,
-                &terminology_request(),
-                &QueryOptions::default(),
-            )
+            .classify(&req_a, &terminology_request(), &QueryOptions::default())
             .unwrap()
             .publication
             .id

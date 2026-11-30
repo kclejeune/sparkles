@@ -1933,12 +1933,15 @@ impl Sink for WorldSink<'_> {
     fn stopped(&self) -> bool {
         self.halted.get()
     }
+    #[cfg(test)]
     fn halt_merge(&self) -> bool {
         false
     }
+    #[cfg(test)]
     fn publish_split_stop(&self) -> bool {
         false
     }
+    #[cfg(test)]
     fn wake_split_stop(&mut self) {}
 
     fn top_chain_sub(

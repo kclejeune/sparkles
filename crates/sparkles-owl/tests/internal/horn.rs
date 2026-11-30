@@ -494,7 +494,7 @@ fn axioms_the_horn_rules_cannot_take_stay_left_out() {
         assert_eq!(out.stats.tier, Tier::Disjunctive);
     }
     // without it Tier D takes the union and the universals, and the maximum when it
-    // counts, as it does by default (roadmap item 896) unless `SPARKLES_COUNTING=0`
+    // counts, as it does by default (roadmap item 896)
     let (out, ex) = run("SubClassOf(:A ObjectAllValuesFrom(:r :B))
          SubClassOf(:A ObjectUnionOf(:B :C))
          SubClassOf(ObjectAllValuesFrom(:r :B) :D)

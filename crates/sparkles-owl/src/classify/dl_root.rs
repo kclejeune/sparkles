@@ -61,7 +61,7 @@ use super::dl_rules::{
     Bill, DlIx, DlSt, Found, MREPAIR_CF, MREPAIR_HOLDER, MREPAIR_NO_REPLAY, MREPAIR_NO_RETURN,
     MREPAIR_ON, MREPAIR_UNITS, MREPAIR_WIDE, Meter, PRUNE_SCRATCH_ELEM, RECORD_SLACK, RootDerive,
     Side, WORK_READS, dix, dl, drain, drain_admitted, drain_with_admitted, ds, ds_admit,
-    for_each_all, ground_restrict, mark_interrupted, merge_parts, no_xy, pred_id, restricted, side,
+    for_each_all, mark_interrupted, merge_parts, no_xy, pred_id, restricted, side,
     side_exact_bytes, side_parts_bytes, unit,
 };
 use super::index::{BOTTOM, Ex, Index, Node, Role, TOP};
@@ -1002,57 +1002,60 @@ pub fn flush<S: Sink>(ix: &Index, st: &mut State, out: &mut S, budget: usize) ->
             x.store.interrupted = true;
             break;
         }
-        if max_guard.dl().merge_enabled()
-            && const_eq(&max_guard, &x.store.clauses[id as usize].c, inv, aux).is_some()
+        #[cfg(test)]
         {
-            if !harvest_and_halt_merge(x, inv, aux, &mut max_guard) {
-                x.store.interrupted = true;
-            }
-            break;
-        }
-        let split_mode = max_guard.dl().split_mode();
-        if split_mode.discovers_eq() {
-            let mut scan = Scan(0);
-            let cand = disj_const_eq_sink(
-                &x.store.clauses[id as usize].c,
-                id as usize,
-                &mut max_guard,
-                inv,
-                &mut scan,
-            );
-            scan.charge_pending(&mut max_guard);
-            if max_guard.stopped() {
-                x.store.interrupted = true;
+            if max_guard.dl().merge_enabled()
+                && const_eq(&max_guard, &x.store.clauses[id as usize].c, inv, aux).is_some()
+            {
+                if !harvest_and_halt_merge(x, inv, aux, &mut max_guard) {
+                    x.store.interrupted = true;
+                }
                 break;
             }
-            if let Some(cand) = cand {
-                // ALWAYS POPULATE `best` + atomic hints for both pure and mixed clauses,
-                // regardless of current work count.
-                max_guard.dl().record_split_cand(cand);
-                if cand.prio == 2
-                    && (split_mode.eager_pure()
-                        || (split_mode.eq_at_probe() && max_guard.dl().split_probe() == 0))
-                {
-                    let won = {
-                        let mut slot = max_guard.dl().split_slot.lock();
-                        if slot.winner.is_none() {
-                            slot.winner = Some(cand);
-                            let won = max_guard.publish_split_stop();
-                            if !won {
-                                slot.winner = None;
+            let split_mode = max_guard.dl().split_mode();
+            if split_mode.discovers_eq() {
+                let mut scan = Scan(0);
+                let cand = disj_const_eq_sink(
+                    &x.store.clauses[id as usize].c,
+                    id as usize,
+                    &mut max_guard,
+                    inv,
+                    &mut scan,
+                );
+                scan.charge_pending(&mut max_guard);
+                if max_guard.stopped() {
+                    x.store.interrupted = true;
+                    break;
+                }
+                if let Some(cand) = cand {
+                    // ALWAYS POPULATE `best` + atomic hints for both pure and mixed clauses,
+                    // regardless of current work count.
+                    max_guard.dl().record_split_cand(cand);
+                    if cand.prio == 2
+                        && (split_mode.eager_pure()
+                            || (split_mode.eq_at_probe() && max_guard.dl().split_probe() == 0))
+                    {
+                        let won = {
+                            let mut slot = max_guard.dl().split_slot.lock();
+                            if slot.winner.is_none() {
+                                slot.winner = Some(cand);
+                                let won = max_guard.publish_split_stop();
+                                if !won {
+                                    slot.winner = None;
+                                }
+                                won
+                            } else {
+                                false
                             }
-                            won
-                        } else {
-                            false
+                        };
+                        if won {
+                            max_guard.wake_split_stop();
+                            break;
                         }
-                    };
-                    if won {
-                        max_guard.wake_split_stop();
-                        break;
-                    }
-                    if max_guard.stopped() {
-                        x.store.interrupted = true;
-                        break;
+                        if max_guard.stopped() {
+                            x.store.interrupted = true;
+                            break;
+                        }
                     }
                 }
             }
@@ -1137,6 +1140,7 @@ pub fn flush<S: Sink>(ix: &Index, st: &mut State, out: &mut S, budget: usize) ->
 /// equality `⊤ → u ≈ v` with `u != v` and neither constant skipped by `DlRun::merge_skip`.
 /// Strictly rejects non-empty bodies, disjunctions, inequalities, and function/variable
 /// terms.
+#[cfg(test)]
 fn const_eq<S: Sink>(
     out: &S,
     c: &Clause,
@@ -1169,6 +1173,7 @@ fn const_eq<S: Sink>(
 /// Returns `true` only when this call won `STOP_MERGE` and published the payload.
 /// Returns `false` if any bound, memory refusal, cancellation, timeout, or racing stop
 /// intervened, leaving no leaked debit or stale payload.
+#[cfg(test)]
 fn harvest_and_halt_merge<S: Sink>(
     x: &mut DlSt,
     inv: impl Fn(Role) -> Option<Role> + Copy,
@@ -1233,8 +1238,10 @@ fn harvest_and_halt_merge<S: Sink>(
 }
 
 /// Literals scanned between cooperative polls in [`disj_const_eq`].
+#[cfg(test)]
 const HEAD_POLL_EVERY: usize = 1024;
 
+#[cfg(test)]
 fn inspect_split_lit(
     lit: Lit,
     dl: &super::dl_rules::DlRun,
@@ -1273,6 +1280,7 @@ fn inspect_split_lit(
 
 /// Inspects a live empty-body root clause with `head().len() >= 2` during `dl_root::flush`,
 /// charging every completed block of reads to `out` before polling `out.go_on()`.
+#[cfg(test)]
 fn disj_const_eq_sink<S: Sink>(
     c: &Clause,
     slot_id: usize,
@@ -1316,6 +1324,7 @@ fn disj_const_eq_sink<S: Sink>(
 /// Scans every literal in `c.head()`, metering reads under `scan` and polling `poll()`
 /// every [`HEAD_POLL_EVERY`] literals. Returns `None` when stopped, ineligible, or when
 /// every constant-equality disjunct is already decided in `dl.branch_neq`.
+#[cfg(test)]
 pub(crate) fn disj_const_eq(
     c: &Clause,
     slot_id: usize,
@@ -1353,6 +1362,7 @@ pub(crate) fn disj_const_eq(
 
 /// Metered, cooperatively polled rescan of the root clause store under `root_st` when
 /// `SplitSlot::best` was killed by subsumption or was empty at probe time.
+#[cfg(test)]
 pub(super) fn rescan_split_cand(
     ix: &Index,
     x: &DlSt,
@@ -1522,14 +1532,10 @@ fn at_consts<S: Sink>(
     gbody: bool,
 ) -> bool {
     let dx = dix(ix);
-    if dx.counting && count::enabled() && !count::on_max(ix, st, v, prem, gbody, found, out) {
+    if dx.counting && !count::on_max(ix, st, v, prem, gbody, found, out) {
         return false;
     }
-    if dx.counting
-        && count::enabled()
-        && !dx.is_root(me)
-        && !count::nom(ix, st, v, prem, found, out)
-    {
+    if dx.counting && !dx.is_root(me) && !count::nom(ix, st, v, prem, found, out) {
         return false;
     }
     let (ts, n) = terms_of(v);
@@ -1984,7 +1990,7 @@ fn restricted_parts_read<S: Sink + ?Sized>(
     without: Option<Lit>,
     add: Option<Lit>,
 ) -> Option<bool> {
-    if !ground_restrict() || (prem_body.is_empty() && part_body.is_empty()) {
+    if prem_body.is_empty() && part_body.is_empty() {
         return Some(false);
     }
     let g = |l: Lit| l.kind() == XL && no_xy(lits.view(l, inv));
@@ -2149,7 +2155,7 @@ pub(super) fn restricted_parts(
     without: Option<Lit>,
     add: Option<Lit>,
 ) -> bool {
-    if !ground_restrict() || (prem_body.is_empty() && part_body.is_empty()) {
+    if prem_body.is_empty() && part_body.is_empty() {
         return false;
     }
     prem_body
@@ -3921,9 +3927,6 @@ fn join_restricted_parts_read<S: Sink + ?Sized>(
         2 if meter.scan(hb, out, |&l| !g(l))? => return Some(false),
         _ => {}
     }
-    if !ground_restrict() {
-        return Some(false);
-    }
     let has_body = !b1.is_empty() || !meter.scan(b2, out, |&l| Some(l) == without_b2)?;
     if !has_body {
         return Some(false);
@@ -5176,47 +5179,26 @@ fn root_pred_of_admitted<S: Sink>(
     }
 }
 
-/// Resolves the active marker-repair bitmask from explicit environment override `env`,
-/// test override `test` (`0` = unset), and [`Limits::rooted_marker_repair`](super::Limits)
-/// flag `on`.
-fn marker_repair_mode(env: Option<u8>, test: u8, on: bool) -> u8 {
-    env.unwrap_or(if test != 0 {
-        test
-    } else if on {
-        MREPAIR_ON | MREPAIR_CF
-    } else {
-        0
-    })
-}
-
-/// Row 1231's marker repair for a run, as [`DlRun::mrepair`](super::dl_rules::DlRun)
-/// holds it: `on` is [`Limits::rooted_marker_repair`](super::Limits), which is on by
-/// default (item 1231) and gives [`MREPAIR_ON`] | [`MREPAIR_CF`] (M-return-cf, item
-/// 1250), and `SPARKLES_ROOTED_MARKER_REPAIR` overrides it for measurements with `0` (off), `1`
-/// (unfiltered [`MREPAIR_ON`]) or a sum of the bits [`MREPAIR_ON`], [`MREPAIR_HOLDER`],
-/// [`MREPAIR_UNITS`], [`MREPAIR_WIDE`] and [`MREPAIR_CF`].
+/// The filtered marker return of items 1231 and 1250. Differential tests can
+/// override the repair bits for their calling thread.
 pub(super) fn marker_repair(on: bool) -> u8 {
-    static ENV: std::sync::OnceLock<Option<u8>> = std::sync::OnceLock::new();
-    let env = *ENV.get_or_init(|| {
-        std::env::var("SPARKLES_ROOTED_MARKER_REPAIR")
-            .ok()
-            .and_then(|v| v.parse().ok())
-    });
-    let test = TEST_MODE.load(std::sync::atomic::Ordering::Relaxed);
-    marker_repair_mode(env, test, on)
+    #[cfg(test)]
+    if let Some(mode) = MARKER_TEST.with(|mode| mode.get()) {
+        return mode;
+    }
+    if on { MREPAIR_ON | MREPAIR_CF } else { 0 }
 }
 
-/// The repair's mode and the diagnostic that [`marker_test_mode`] sets, for the deficits'
-/// tests, which run in a test binary of their own.
-static TEST_MODE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
-static TEST_DIAG: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+#[cfg(test)]
+thread_local! {
+    static MARKER_TEST: std::cell::Cell<Option<u8>> = const { std::cell::Cell::new(None) };
+}
 
-/// Sets the repair's mode for the runs that start from here on, which the environment
-/// overrides, `0` for [`Limits::rooted_marker_repair`](super::Limits)'s, and turns on the
-/// diagnostic's deficits in [`Stats::dl_marker_deficits`](super::Stats), for tests.
-pub fn marker_test_mode(mode: u8, diag: bool) {
-    TEST_MODE.store(mode, std::sync::atomic::Ordering::Relaxed);
-    TEST_DIAG.store(diag, std::sync::atomic::Ordering::Relaxed);
+/// Install or clear the repair and diagnostic overrides for a differential test.
+#[cfg(test)]
+pub(super) fn marker_test_mode(mode: u8, diag: bool) {
+    MARKER_TEST.with(|test| test.set((mode != 0).then_some(mode)));
+    MARKER_DIAG_TEST.with(|test| test.set(diag.then_some(true)));
 }
 
 /// M-send in the context `me`, other than the root, on its new premise `prem` whose maximal
@@ -5479,11 +5461,12 @@ fn m_stopped<S: Sink>(st: &mut State, out: &S) -> bool {
     true
 }
 
-/// A scan of the repair whose reads mostly send nothing: it counts them, charges a
-/// conclusion for each [`WORK_READS`] of them and checks the run's bounds after every
-/// [`M_SCAN`] of them.
+/// Counts reads during experimental merge and split scans. The scan charges one conclusion
+/// per [`WORK_READS`] reads and checks the run's bounds every [`M_SCAN`] reads.
+#[cfg(test)]
 pub(crate) struct Scan(usize);
 
+#[cfg(test)]
 impl Scan {
     /// Counts `n` reads, false when a check of the bounds stopped the scan.
     fn read<S: Sink>(&mut self, n: usize, out: &mut S) -> bool {
@@ -5541,6 +5524,7 @@ fn m_poll<S: Sink>(k: usize, st: &mut State, out: &mut S) -> bool {
 const M_POLL: usize = 64;
 
 /// The reads between two polls of the run's bounds in the repair's scans.
+#[cfg(test)]
 const M_SCAN: usize = 1024;
 
 /// Makes the repair's state of a context with its first use, and counts it.
@@ -6516,7 +6500,7 @@ pub(super) fn marker_diag() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
         std::env::var_os("SPARKLES_ROOTED_MARKER_DIAG").is_some_and(|v| v == "1" || v == "2")
-    }) || TEST_DIAG.load(std::sync::atomic::Ordering::Relaxed)
+    })
 }
 
 #[cfg(test)]
@@ -6544,27 +6528,10 @@ fn marker_detail() -> bool {
     *ON.get_or_init(|| std::env::var_os("SPARKLES_ROOTED_MARKER_DIAG").is_some_and(|v| v == "2"))
 }
 
-/// The tier of [`marker_trips`] at which row 1231's decline withdraws a rooted run's answer,
-/// or `None` for no decline. A finished rooted run with a pair at that tier makes no claim:
-/// the classifier starts again without the rooted rules and reports
-/// `Stats::dl_rooted_declined`. `on` is [`Limits::rooted_decline`](super::Limits), which is
-/// off by default (item 1231) and gives tier 4, and `SPARKLES_ROOTED_MARKER_DECLINE`
-/// overrides it for measurements, with `off` for no decline or a tier.
+/// The diagnostic tier used by differential tests of the old decline.
 pub(super) fn marker_decline(on: bool) -> Option<usize> {
-    static ENV: std::sync::OnceLock<Option<Option<usize>>> = std::sync::OnceLock::new();
-    let env = *ENV.get_or_init(|| {
-        let v = std::env::var("SPARKLES_ROOTED_MARKER_DECLINE").ok()?;
-        Some(if v == "off" {
-            None
-        } else {
-            v.parse().ok().filter(|&t| t < MARKER_TIERS)
-        })
-    });
-    env.unwrap_or(if on { Some(MARKER_DECLINE_TIER) } else { None })
+    on.then_some(4)
 }
-
-/// The tier of [`marker_trips`] at which the decline is on by default.
-pub(super) const MARKER_DECLINE_TIER: usize = 4;
 
 /// The tiers of [`marker_trips`].
 pub(super) const MARKER_TIERS: usize = 5;
@@ -12118,20 +12085,12 @@ pub(super) mod tests {
     #[test]
     fn marker_repair_defaults_to_cf_and_handles_denial_arrival_orders() {
         use super::super::dl_clause::Rooted;
-        assert_eq!(marker_repair_mode(None, 0, true), MREPAIR_ON | MREPAIR_CF);
-        assert_eq!(marker_repair_mode(None, 0, false), 0);
-        assert_eq!(marker_repair_mode(None, MREPAIR_ON, true), MREPAIR_ON);
-        assert_eq!(marker_repair_mode(None, MREPAIR_ON, false), MREPAIR_ON);
-        assert_eq!(marker_repair_mode(Some(0), MREPAIR_ON, true), 0);
-        assert_eq!(marker_repair_mode(Some(MREPAIR_ON), 0, true), MREPAIR_ON);
-        assert_eq!(
-            marker_repair_mode(Some(MREPAIR_ON | MREPAIR_CF), MREPAIR_ON, false),
-            MREPAIR_ON | MREPAIR_CF
-        );
-        if std::env::var_os("SPARKLES_ROOTED_MARKER_REPAIR").is_none() {
-            assert_eq!(marker_repair(true), MREPAIR_ON | MREPAIR_CF);
-            assert_eq!(marker_repair(false), 0);
-        }
+        assert_eq!(marker_repair(true), MREPAIR_ON | MREPAIR_CF);
+        assert_eq!(marker_repair(false), 0);
+        marker_test_mode(MREPAIR_ON, false);
+        assert_eq!(marker_repair(true), MREPAIR_ON);
+        assert_eq!(marker_repair(false), MREPAIR_ON);
+        marker_test_mode(0, false);
 
         let mut sig = Sig::new();
         let [a, b, h, k] = ["A", "B", "H", "K"].map(|n| sig.class(n));
@@ -13294,7 +13253,7 @@ pub(super) mod tests {
         // A(x) only, and the disjunction over x stays over x
         let mixed = d.has(&[XLit::Atom(b, o), XLit::Atom(cc, RTerm::X)])
             && d.has(&[XLit::Atom(b, RTerm::X), XLit::Atom(cc, o)]);
-        assert_eq!(mixed, !super::super::dl_eq::eq_block());
+        assert!(!mixed);
         assert!(!d.has(&[XLit::Atom(b, o)]));
     }
 
@@ -14474,7 +14433,7 @@ pub(super) mod tests {
                     b.sort_unstable();
                     h.sort_unstable();
                 }
-                if registered || !super::super::dl_eq::eq_block() {
+                if registered {
                     assert_eq!(sides, vec![(body, head)], "{registered}");
                 } else {
                     assert!(sides.is_empty(), "an unregistered conjunction stays over x");
@@ -15283,11 +15242,10 @@ pub(super) mod tests {
                                 rules.extend(made.iter().map(|(_, rule)| *rule));
                                 let shaped =
                                     |rule: &str| made.iter().filter(|m| m.1 == rule).count();
-                                if me.is_none() && super::super::dl_eq::eq_block() {
+                                if me.is_none() {
                                     assert_eq!(shaped("eq:x>c") + shaped("eq:c>x"), 0, "{case}");
                                 }
-                                if super::super::dl_eq::eq_block()
-                                    && me == Some(query)
+                                if me == Some(query)
                                     && si == 0
                                     && !fact
                                     && !stored_sel
@@ -15591,7 +15549,7 @@ pub(super) mod tests {
         assert!(d.has(&[XLit::Atom(b, o)]), "B(o) reached A's context");
         assert!(d.has(&[XLit::Atom(f, o)]), "F(o) reached A's context");
         assert!(d.subs(b), "B(x)");
-        assert_eq!(d.subs(f), !super::super::dl_eq::eq_block());
+        assert!(!d.subs(f));
     }
 
     #[test]
@@ -15621,7 +15579,7 @@ pub(super) mod tests {
         assert!(has(XLit::Eq(RTerm::X, o)), "B(x) → x ≈ o in {cs:?}");
         assert!(has(XLit::Atom(g, RTerm::X)), "B(x) → G(x)");
         let ground = has(XLit::Atom(g, o)) || has(XLit::Atom(b, o));
-        assert_eq!(ground, !super::super::dl_eq::eq_block(), "{cs:?}");
+        assert!(!ground, "{cs:?}");
     }
 
     #[test]
@@ -15630,9 +15588,6 @@ pub(super) mod tests {
         // holds the restriction as a unit after its universal, D's in a clause, and each
         // holds r(x, o) and C(o) and no literal over the restriction's successor term
         // (item 822)
-        if !super::super::dl_rules::nominal_succ() {
-            return;
-        }
         for named in ["A", "D"] {
             let mut s = Sig::new();
             let no = s.ind("o");
@@ -17659,7 +17614,7 @@ pub(super) mod tests {
         let made = cs.iter().any(|(bd, hd)| {
             bd.len() == 2 && hd.iter().any(|l| matches!(l, XLit::Atom(k, _) if *k == h))
         });
-        assert_eq!(made, !super::super::dl_rules::ground_restrict(), "{cs:?}");
+        assert!(!made, "{cs:?}");
     }
 
     #[test]

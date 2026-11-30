@@ -1154,7 +1154,6 @@ impl Ontologies {
                             describe(&mut Saturation::new(), &axioms, None, par, 0, opts, &work)?;
                         (c, d, ex)
                     }
-
                 };
                 retained += 1024 + sparkles_owl::classify::excluded_copy_bytes(&excluded) * 3;
                 retained += [

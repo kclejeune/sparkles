@@ -460,7 +460,8 @@ impl Nfa {
 pub enum RangeUniversals {
     /// every one but those whose paths the ranges of their last links cover, the default
     Covered,
-    /// every one, which `SPARKLES_HORN_RANGES=keep` selects for the comparison of the forms
+    /// every one, for comparison in tests
+    #[cfg(test)]
     Keep,
     /// none, which is incomplete and only the tests use, to show which answers need them
     #[cfg(test)]
@@ -488,17 +489,13 @@ pub fn with_range_universals<T>(mode: RangeUniversals, f: impl FnOnce() -> T) ->
     f()
 }
 
-/// The range universals of a run: the tests' override, then `SPARKLES_HORN_RANGES`.
+/// The range universals of a run, with an override for tests.
 pub fn range_universals() -> RangeUniversals {
     #[cfg(test)]
     if let Some(m) = RANGES_OVERRIDE.with(|c| c.get()) {
         return m;
     }
-    static MODE: std::sync::OnceLock<RangeUniversals> = std::sync::OnceLock::new();
-    *MODE.get_or_init(|| match std::env::var("SPARKLES_HORN_RANGES").as_deref() {
-        Ok("keep") => RangeUniversals::Keep,
-        _ => RangeUniversals::Covered,
-    })
+    RangeUniversals::Covered
 }
 
 /// Whether the table of existentials keeps the negative existential restrictions that
@@ -507,7 +504,8 @@ pub fn range_universals() -> RangeUniversals {
 pub enum UnfoldedExist {
     /// each one whose automaton keeps the word of one letter leaves the table, the default
     Dropped,
-    /// every one stays, which `SPARKLES_HORN_UNFOLDED=keep` selects for the comparison
+    /// every one stays, for comparison in tests
+    #[cfg(test)]
     Kept,
 }
 
@@ -532,19 +530,13 @@ pub fn with_unfolded_exist<T>(mode: UnfoldedExist, f: impl FnOnce() -> T) -> T {
     f()
 }
 
-/// The table of existentials of a run: the tests' override, then `SPARKLES_HORN_UNFOLDED`.
+/// The table of existentials of a run, with an override for tests.
 pub fn unfolded_exist() -> UnfoldedExist {
     #[cfg(test)]
     if let Some(m) = UNFOLDED_OVERRIDE.with(|c| c.get()) {
         return m;
     }
-    static MODE: std::sync::OnceLock<UnfoldedExist> = std::sync::OnceLock::new();
-    *MODE.get_or_init(
-        || match std::env::var("SPARKLES_HORN_UNFOLDED").as_deref() {
-            Ok("keep") => UnfoldedExist::Kept,
-            _ => UnfoldedExist::Dropped,
-        },
-    )
+    UnfoldedExist::Dropped
 }
 
 /// Whether the told ranges already give `c` at the end of every path that implies `r`,
@@ -627,33 +619,9 @@ fn ends_in_range(
 /// 0 leaves them as the ε-closure gives them, 1 merges the states that accept the same
 /// words by the same transitions, 2 also drops a transition that another from the same
 /// state to the same target covers by a superrole, and 3, the default, first drops the
-/// transitions by roles that no link or loop of the run can have. `SPARKLES_HORN_AUTOMATA`
-/// sets it, for the comparison of the forms.
+/// transitions by roles that no link or loop of the run can have.
 pub fn reduction() -> u8 {
-    static LEVEL: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
-    *LEVEL.get_or_init(|| {
-        std::env::var("SPARKLES_HORN_AUTOMATA")
-            .ok()
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(3)
-    })
-}
-
-/// How far a run of Tier D reduces the automata that unfold its universals (roadmap
-/// item 712), when [`Limits::dl_automata`](super::Limits::dl_automata) does not say: 0
-/// leaves them as the ε-closure gives them, 1 merges the states that accept the same words
-/// by the same transitions, and 2, the default, also drops a transition that another from
-/// the same state to the same target covers by a superrole. `SPARKLES_DL_AUTOMATA` sets
-/// it, for the comparison of the forms, and a value above 2 is 2. Tier D does not drop the
-/// transitions by dead roles, the Horn rules' third reduction.
-pub fn dl_reduction() -> u8 {
-    static LEVEL: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
-    *LEVEL.get_or_init(|| {
-        std::env::var("SPARKLES_DL_AUTOMATA")
-            .ok()
-            .and_then(|v| v.parse::<u8>().ok())
-            .map_or(2, |l| l.min(2))
-    })
+    3
 }
 
 /// The steps a reduction of one automaton takes at most. A step is a state or a transition
@@ -2554,6 +2522,7 @@ pub fn normalize(
                 ends_in_range(&mut rb, &mut labels, told, &tops, r, limit, stop)?
             }
             RangeUniversals::Covered => false,
+            #[cfg(test)]
             RangeUniversals::Keep => false,
             #[cfg(test)]
             RangeUniversals::Drop => true,

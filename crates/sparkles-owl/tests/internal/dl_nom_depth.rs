@@ -11,8 +11,7 @@ const EX: &str = "http://ex.org/";
 
 #[test]
 fn a_constant_past_the_depth_bound_passes_the_counting_bound() {
-    // SAFETY: this binary has one test, which sets the variable before any thread reads it
-    unsafe { std::env::set_var("SPARKLES_ROOTED_NOM_DEPTH", "1") };
+    crate::classify::dl_rules::NOM_DEPTH_TEST.with(|test| test.set(Some(1)));
     let ax = ofn_read::parse(&format!(
         "Prefix(:=<{EX}>)\nPrefix(owl:=<http://www.w3.org/2002/07/owl#>)\nOntology(
          InverseFunctionalObjectProperty(:r)

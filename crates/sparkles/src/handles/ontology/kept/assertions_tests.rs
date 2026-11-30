@@ -2650,7 +2650,7 @@ fn durable_classify_job_preserves_item_589_with_incremental_horn_individuals() {
     };
 
     let cp1 = run_once("k1", "initial durable horn classify");
-    assert!(cp1.assertions);
+    assert_eq!(cp1.assertions, Some(true));
     assert!(cp1.complete);
     assert!(cp1.retained);
     assert_eq!(cp1.consistency, "consistent");
@@ -2667,7 +2667,7 @@ fn durable_classify_job_preserves_item_589_with_incremental_horn_individuals() {
     ds.update(&format!("{P} INSERT DATA {{ :a a :K . }}"))
         .unwrap();
     let cp2 = run_once("k2", "incremental durable horn classify");
-    assert!(cp2.assertions);
+    assert_eq!(cp2.assertions, Some(true));
     assert!(cp2.complete);
     assert!(cp2.retained);
     assert!(cp2.commit > cp1.commit);

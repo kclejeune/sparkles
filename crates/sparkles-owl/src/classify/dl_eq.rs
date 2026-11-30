@@ -13,7 +13,7 @@
 //! false, which is the Ineq rule. Factor takes two equalities with one left side in a head.
 //!
 //! The equality `x ≈ u` as the rewriting equality is blocked outside query contexts (F24,
-//! item 804's third departure, behind `SPARKLES_ROOTED_EQ_BLOCK`): it rewrites `x` to `u`
+//! item 804's third departure): it rewrites `x` to `u`
 //! only in the unit of a core atom of the context of a named class, and `u` to `x` only
 //! in a named-class atom over `u` in such a context or that of `owl:Thing` (item 1070), the two forms the journal's Lemmas 21
 //! and 22 use. A diagonal role atom can also cross this equality. A mixed edge between
@@ -43,42 +43,23 @@
 use super::dl_clause::{Lit, Lits, Made, RTerm, Rooted, XLit, admit_lit, rank, terms_of};
 use super::dl_root::{merge_parts_read, side_parts_bytes_read};
 use super::dl_rules::{
-    DlIx, Found, Meter, Side, dl, has_dominated_local_head, local_in, merge_parts, no_xy, rooted_subsumed_active,
-    side_exact_bytes, side_parts_bytes, stably_subsumed_with, unit,
+    DlIx, Found, Meter, Side, dl, has_dominated_local_head, local_in, merge_parts, no_xy,
+    rooted_subsumed_active, side_exact_bytes, side_parts_bytes, stably_subsumed_with, unit,
 };
 use super::index::{BOTTOM, Ex, Index, Node, Role, TOP};
 use super::saturate::{Guard, Sink, State};
-use std::sync::OnceLock;
-
-/// Whether `x ≈ u` rewrites only in the two forms of a query context, item 804's third
-/// departure. `SPARKLES_ROOTED_EQ_BLOCK=0` turns the blocking off, for measurement.
-pub fn eq_block() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("SPARKLES_ROOTED_EQ_BLOCK").is_none_or(|v| v != "0"))
-}
-
-/// Whether a rooted query skips Eq products whose rewritten atom it already holds.
-/// The experiment is off unless `SPARKLES_ROOTED_EQ_KNOWN=1`.
-pub(super) fn skip_known_atoms_switch() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("SPARKLES_ROOTED_EQ_KNOWN").is_some_and(|v| v == "1"))
-}
 
 /// Whether Eq leaves out a rewriting whose rewritten literal the context holds as a unit,
 /// item 1406. Every conclusion of such a rewriting holds the literal in its head, so the
-/// unit subsumes it and the store would discard it. `SPARKLES_ROOTED_EQ_UNITS=0` turns it
-/// off, and the run then derives exactly what it derived before.
+/// unit subsumes it and the store would discard it.
 pub(super) fn eq_units_switch() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("SPARKLES_ROOTED_EQ_UNITS").is_none_or(|v| v != "0"))
+    true
 }
 
 /// Whether Eq looks up the partners of `x ≈ u` that the blocking admits instead of
-/// scanning for them, item 1521. `SPARKLES_ROOTED_EQ_PRESCAN=0` restores the full scans,
-/// for measurement and as the test oracle.
+/// scanning for them (item 1521).
 pub(super) fn prescan_switch() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("SPARKLES_ROOTED_EQ_PRESCAN").is_none_or(|v| v != "0"))
+    true
 }
 
 /// The partners of `s₁ ↦ t₁` in `Eqs::on_max`, decided from the orientation alone.
@@ -243,26 +224,22 @@ impl Eqs<'_> {
             }
         }
         match (s1, t1) {
-            (X, C(_)) => {
-                !eq_block()
-                    || self.query.is_some_and(|me| {
-                        body.is_empty()
-                            && !head.iter().any(|&l| Some(l) != without)
-                            && v == XLit::Atom(me, X)
-                    })
-            }
+            (X, C(_)) => self.query.is_some_and(|me| {
+                body.is_empty()
+                    && !head.iter().any(|&l| Some(l) != without)
+                    && v == XLit::Atom(me, X)
+            }),
             (C(u), X) => {
-                !eq_block()
-                    || self.query.is_some()
-                        && matches!(v, XLit::Atom(b, C(w)) if w == u && rank(self.ix, b).0 == 2)
+                self.query.is_some()
+                    && matches!(v, XLit::Atom(b, C(w)) if w == u && rank(self.ix, b).0 == 2)
             }
             _ => true,
         }
     }
 
     /// Whether the two query forms of [`Eqs::admits_parts`] are the only partners `x ≈ u`
-    /// can rewrite in either direction, which item 1521's lookups need. The blocking must
-    /// be on and `full_scan` off. A rule that admits another partner of `x ≈ u`, inside
+    /// can rewrite in either direction, which item 1521's lookups need. The full-scan
+    /// oracle disables the shortcut. A rule that admits another partner of `x ≈ u`, inside
     /// `admits_parts` or beside it, must make this false whenever it can apply. Item 1285's
     /// diagonal roles and self-restriction atoms are such partners, so an index with a self
     /// restriction in any position takes the full scans. Item 1326's irreflexive roles
@@ -270,7 +247,6 @@ impl Eqs<'_> {
     /// irreflexive role takes them too.
     fn query_forms_only(&self, full_scan: bool) -> bool {
         !full_scan
-            && eq_block()
             && !self.dx.self_loops
             && self.ix.selfs.is_empty()
             && self.dx.self_atoms.is_empty()
@@ -1114,7 +1090,7 @@ impl Eqs<'_> {
         if x.taking_fact || x.taking_root_id.is_some() {
             return None;
         }
-        let promotes = !self.root && super::dl_rules::promote() && x.empty_core && x.neg.is_empty();
+        let promotes = !self.root && x.empty_core && x.neg.is_empty();
         Some(promotes)
     }
 

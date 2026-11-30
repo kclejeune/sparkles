@@ -2,7 +2,7 @@
 //! that starts again, for roadmap item 753.
 //!
 //! ```text
-//! incremental_classify [--threads N] [--edits N] [--seed N] [--counting|--no-counting] [--rooted|--no-rooted] [--eager] [--check] [--abox] INPUT
+//! incremental_classify [--threads N] [--edits N] [--seed N] [--check] [--abox] [--el-only] [--eager] INPUT
 //! ```
 //!
 //! INPUT is functional-style syntax. The classifier runs once over the file, the cold
@@ -69,8 +69,7 @@ fn main() {
     let mut threads = 4usize;
     let mut edits = 20usize;
     let mut seed = 0x9E37_79B9_7F4A_7C15u64;
-    let mut counting = sparkles_owl::classify::Limits::default().counting;
-    let mut rooted = sparkles_owl::classify::Limits::default().rooted;
+    let mut el_only = false;
     let mut eager = false;
     let mut check = false;
     let mut abox = false;
@@ -82,26 +81,29 @@ fn main() {
             "--threads" => threads = number().expect("--threads N") as usize,
             "--edits" => edits = number().expect("--edits N") as usize,
             "--seed" => seed = number().expect("--seed N") | 1,
-            "--counting" => counting = true,
-            "--no-counting" => counting = false,
-            "--rooted" => rooted = true,
-            "--no-rooted" => rooted = false,
+            "--el-only" => el_only = true,
             "--eager" => eager = true,
             "--check" => check = true,
             "--abox" => abox = true,
+            "--" => {
+                if let Some(path) = args.last() {
+                    input = Some(path);
+                }
+                break;
+            }
+            _ if a.starts_with('-') => panic!("unknown option {a}"),
             _ => input = Some(a),
         }
     }
     let input = input.expect(
-        "usage: incremental_classify [--threads N] [--edits N] [--seed N] [--counting|--no-counting] [--rooted|--no-rooted] [--eager] [--check] [--abox] INPUT",
+        "usage: incremental_classify [--threads N] [--edits N] [--seed N] [--check] [--abox] [--el-only] [--eager] [--] INPUT",
     );
     let text = std::fs::read_to_string(&input).expect("the input file");
     let doc = ofn_read::parse(&text).expect("functional-style syntax");
     let mut held: Vec<Axiom> = doc.axioms;
     let limits = Limits {
         threads,
-        counting,
-        rooted,
+        el_only,
         expansion: if eager {
             sparkles_owl::classify::Expansion::Eager
         } else {
@@ -238,7 +240,7 @@ fn main() {
     let c = &cold.stats;
     let (ci, cs, ct, cmk) = (ms(c.index), ms(c.saturation), ms(c.taxonomy), ms(c.marking));
     println!(
-        "{{\"file\":\"{}\",\"threads\":{threads},\"counting\":{counting},\"eager\":{eager},\"tier\":\"{:?}\",\
+        "{{\"file\":\"{}\",\"threads\":{threads},\"eager\":{eager},\"tier\":\"{:?}\",\
          \"axioms\":{},\"classes\":{},\"contexts\":{contexts},\"cold_ms\":{cold_ms:.2},\
          \"runs\":{runs},\"incremental\":{incremental},\
          \"removal_ms\":[{rm:.3},{rlo:.3},{rhi:.3}],\"return_ms\":[{am:.3},{alo:.3},{ahi:.3}],\

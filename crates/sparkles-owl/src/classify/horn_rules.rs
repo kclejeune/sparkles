@@ -122,6 +122,8 @@ impl Default for HornSt {
             dominated: Small::default(),
             sorted: 0,
             told: Small::default(),
+            flushed_alls: 0,
+            flushed_succ: 0,
         }
     }
 }
@@ -173,35 +175,14 @@ enum Member {
     Loop(Role),
 }
 
-/// How much of the work that roadmap items 1025 and 1620 found beside the rules of
-/// individuals a run leaves out: 0 runs the rules as they were, 1 leaves out work that
-/// changes no conclusion, 2 passes over covered Horn links and R6 self-cores, 3 sends no
-/// `RealBack` along uncounted roles, 4 sends `owl:Thing` and individuals no `Real` from
-/// the existential rule, 5 reads `owl:Thing`'s direct at-most restrictions from
-/// [`HornIx::top_atmost`], 6 reuses equivalent or covering negative `∃r.⊤` entries for
-/// range inverses, 7 drops direct `b.exist` entries duplicated by non-automaton
-/// `Forall(r⁻, e)` rules, and 8 skips R3 sends to nominal successors already covered by
-/// R4 or an earlier real flush, the default.
-/// `SPARKLES_HORN_RULES` sets it, for the comparison of the forms.
-#[inline]
-pub fn spare() -> u8 {
-    static LEVEL: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
-    *LEVEL.get_or_init(|| {
-        std::env::var("SPARKLES_HORN_RULES")
-            .ok()
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(8)
-    })
-}
-
 /// Whether a context with an instance tells a successor linked by `r` that it is real
 /// (`RealBack`). R7 reads it at the successor only of a predecessor that an at-most
 /// restriction counts, which a link by a role that [`HornIx::uncounted`] lists never is,
 /// at the successor or at a context that stands for the same element and takes the link
-/// by the same role, so from level 3 the link carries none (roadmap item 1025).
+/// by the same role (roadmap item 1025).
 #[inline]
 pub fn real_back_along(ix: &Index, r: Role) -> bool {
-    spare() < 3 || ix.horn.as_ref().is_none_or(|h| h.counts_back(r))
+    ix.horn.as_ref().is_none_or(|h| h.counts_back(r))
 }
 
 /// The at-most restrictions that `owl:Thing` holds directly on the index (level 5).
@@ -295,7 +276,7 @@ fn r4_covers_poll<S: Sink>(
 
 /// Whether a context with the Horn state `h` passes over a link by `r` to `n` that the
 /// Horn rules give it, because it links to `n` by a subrole of `r` already
-/// ([`spare`], level 2). [`succ`] asks it for a context of few successors, and the
+/// (item 1025). [`succ`] asks it for a context of few successors, and the
 /// search for witnesses for any, since a context may have passed over the link while it
 /// had few.
 pub fn covered(ix: &Index, h: &HornSt, r: Role, n: Ex) -> bool {
@@ -306,11 +287,10 @@ pub fn covered(ix: &Index, h: &HornSt, r: Role, n: Ex) -> bool {
         None => true,
         Some(i) => roles.inv(r2).is_some_and(|i2| roles.sub(i2, i)),
     };
-    spare() >= 2
-        && h.succ
-            .list
-            .iter()
-            .any(|&(r2, n2)| n2 == n && r2 != r && roles.sub(r2, r) && inverse(r2))
+    h.succ
+        .list
+        .iter()
+        .any(|&(r2, n2)| n2 == n && r2 != r && roles.sub(r2, r) && inverse(r2))
 }
 
 /// The successors past which a context keeps every link the Horn rules give it, so
@@ -719,8 +699,7 @@ fn succ_body<S: Sink>(
     let back = &st.back;
     let h = &mut st.extra.as_mut().expect("the context's Horn state").horn;
     if !h.dirty && h.all_roles.iter().any(|&s| roles.sub(r, s)) {
-        let mut skip =
-            spare() >= 8 && real && !bottom && matches!(ix.head(n).node, Node::Nominal(_));
+        let mut skip = real && !bottom && matches!(ix.head(n).node, Node::Nominal(_));
         if skip {
             let mut work = 0usize;
             for &(s, a) in &h.alls {
@@ -743,16 +722,6 @@ fn succ_body<S: Sink>(
         if !skip {
             h.pending.push((r, n));
         }
-    }
-    if spare() == 0 {
-        let mut atmost = top_atmost(ix).to_vec();
-        atmost.extend_from_slice(&hs(st).atmost);
-        for (s, b) in atmost {
-            if roles.sub(r, s) && held_succ(st, n, b) {
-                counted(ix, me, st, s, b, Member::Link(r, n), out);
-            }
-        }
-        return true;
     }
     let mut i = 0;
     while let Some((s, b)) = atmost_at(ix, st, i) {
@@ -965,7 +934,7 @@ fn flush_body<S: Sink>(ix: &Index, me: Ex, st: &mut State, out: &mut S) -> bool 
     h.dirty = false;
     // the fillers of the universals that apply to each role of the successors
     let roles = &ix.roles;
-    let use_nom_fast = spare() >= 8 && real && !bottom;
+    let use_nom_fast = real && !bottom;
     let mut nom_fs: Vec<Ex> = Vec::new();
     // a short list for the few roles of most contexts, and a map beyond them
     let mut few: Vec<(Role, Vec<Ex>)> = Vec::new();
@@ -1086,7 +1055,7 @@ pub fn forall<S: Sink>(ix: &Index, _me: Ex, st: &mut State, s: Role, a: Ex, out:
         h.all_roles.push(s);
     }
     if !h.dirty {
-        let nom_fast = spare() >= 8 && real && !bottom;
+        let nom_fast = real && !bottom;
         let inv_s = if nom_fast && !back.is_empty() && !matches!(ix.head(a).node, Node::Nominal(_))
         {
             roles.inv(s)
@@ -1278,7 +1247,7 @@ fn identify<S: Sink>(
             }
             // a predecessor holds for good the core it was sent once, and one that is
             // the successor itself holds its own
-            if (m != n2 || spare() < 2) && told.first(m, n2) {
+            if m != n2 && told.first(m, n2) {
                 send_core(ix, m, n2, out);
             }
             if let Some(i) = roles.inv(r2) {
@@ -1650,23 +1619,6 @@ fn propagate_singular<S: Sink>(ix: &Index, st: &mut State, out: &mut S) {
     if !is_singular(st) {
         return;
     }
-    if spare() == 0 {
-        let mut atmost = top_atmost(ix).to_vec();
-        atmost.extend_from_slice(&hs(st).atmost);
-        let mut told = Vec::new();
-        for (s, b) in atmost {
-            for (m, _) in preds(ix, st, s, b) {
-                told.push(m);
-            }
-        }
-        let h = hs(st);
-        for m in told {
-            if h.told_singular.insert(m) {
-                out.send(m, Concl::Singular);
-            }
-        }
-        return;
-    }
     let mut i = 0;
     while let Some((s, b)) = atmost_at(ix, st, i) {
         for (m, _) in preds(ix, st, s, b) {
@@ -1686,57 +1638,7 @@ fn r7<S: Sink>(ix: &Index, me: Ex, st: &mut State, only: Option<Ex>, out: &mut S
     if !is_singular(st) {
         return;
     }
-    if spare() >= 1 {
-        return r7_spare(ix, me, st, only, out);
-    }
-    let Some(x) = &st.extra else { return };
-    let mut atmost = top_atmost(ix).to_vec();
-    atmost.extend_from_slice(&x.horn.atmost);
-    for (s, b) in atmost {
-        let real: Vec<(Ex, Role)> = preds(ix, st, s, b)
-            .into_iter()
-            .filter(|&(m, _)| {
-                st.extra
-                    .as_ref()
-                    .is_some_and(|x| x.horn.real_preds.contains(&m))
-            })
-            .collect();
-        let looped = members(ix, st, s, b)
-            .iter()
-            .any(|m| matches!(m, Member::Loop(_)));
-        // the pairs to consider: all of them, or those with the one predecessor the
-        // trigger named
-        let firsts: Vec<(Ex, Role)> = match only {
-            Some(o) => real.iter().copied().filter(|&(m, _)| m == o).collect(),
-            None => real.clone(),
-        };
-        let mut work = 0usize;
-        for &(m1, r1) in &firsts {
-            if looped {
-                out.send(m1, Concl::Same(me));
-                out.me(Concl::Same(m1));
-            }
-            for &(m2, r2) in &real {
-                work += 1;
-                if work.is_multiple_of(64) && !out.go_on() {
-                    return;
-                }
-                if m2 == m1 || (only.is_none() && m2 > m1) {
-                    continue;
-                }
-                if clash(ix, r1, r2) {
-                    out.send(m1, Concl::Sub(BOTTOM));
-                    out.send(m2, Concl::Sub(BOTTOM));
-                } else {
-                    out.send(m1, Concl::Same(m2));
-                    out.send(m2, Concl::Same(m1));
-                }
-            }
-        }
-        if !out.go_on() {
-            return;
-        }
-    }
+    r7_spare(ix, me, st, only, out);
 }
 
 /// The steps of reading after which [`r7_spare`] checks the run's bounds: one for an
@@ -2148,22 +2050,15 @@ mod tests {
     /// comes second is kept, as is a link by another role (item 1025).
     #[test]
     fn a_link_beside_one_by_a_subrole_is_passed_over() {
-        // the levels below 2 keep every link, which the comparison of the forms runs
-        let pass = spare() >= 2;
         let (ix, me, n) = roles_index();
         let mut st = State::default();
         let mut out = Polled::new();
         assert!(succ(&ix, me, &mut st, 0, n, false, &mut out));
         assert_eq!(out.sent, vec![(n, Concl::Back(me, 0))]);
         let mut out = Polled::new();
-        assert_eq!(succ(&ix, me, &mut st, 1, n, false, &mut out), !pass);
-        if pass {
-            assert!(out.sent.is_empty() && out.local.is_empty());
-            assert_eq!(hs(&mut st).succ.list, vec![(0, n)]);
-        } else {
-            assert_eq!(out.sent, vec![(n, Concl::Back(me, 1))]);
-            assert_eq!(hs(&mut st).succ.list, vec![(0, n), (1, n)]);
-        }
+        assert!(!succ(&ix, me, &mut st, 1, n, false, &mut out));
+        assert!(out.sent.is_empty() && out.local.is_empty());
+        assert_eq!(hs(&mut st).succ.list, vec![(0, n)]);
         // a link by a role with an inverse stays beside a subrole's link whose inverse
         // the run does not have, since the target reads its links through the inverse
         let mut other =
@@ -2205,7 +2100,7 @@ mod tests {
                 uncounted: Vec::new(),
                 top_atmost: Vec::new(),
             }));
-            let over = under && pass;
+            let over = under;
             let mut st3 = State::default();
             let mut out = Polled::new();
             assert!(succ(&both, me, &mut st3, 0, n, false, &mut out));
@@ -2251,25 +2146,23 @@ mod tests {
         st.back[0].1.insert(m);
         st.back.push((1, Small::default()));
         st.back[1].1.insert(me);
-        // the rules as they were check the bounds after every restriction
-        let spared = spare() >= 1;
         // no predecessor is real
         let mut out = Polled::new();
         r7(&ix, me, &mut st, Some(n), &mut out);
         assert!(out.sent.is_empty() && out.local.is_empty());
-        assert!(!spared || out.checks.get() == 0);
+        assert_eq!(out.checks.get(), 0);
         // one real predecessor makes no pair
         hs(&mut st).real_preds.insert(n);
         let mut out = Polled::new();
         r7(&ix, me, &mut st, Some(n), &mut out);
         assert!(out.sent.is_empty());
-        assert!(!spared || out.checks.get() == 0);
+        assert_eq!(out.checks.get(), 0);
         // a real predecessor that the restriction does not count is in no pair
         hs(&mut st).real_preds.insert(me);
         let mut out = Polled::new();
         r7(&ix, me, &mut st, Some(me), &mut out);
         assert!(out.sent.is_empty());
-        assert!(!spared || out.checks.get() == 0);
+        assert_eq!(out.checks.get(), 0);
         // two real predecessors that it counts are one element
         hs(&mut st).real_preds.insert(m);
         let mut out = Polled::new();
@@ -2387,7 +2280,7 @@ mod tests {
             let mut out = Polled::new();
             r7(&ix, me, st, only, &mut out);
             assert!(out.sent.is_empty());
-            let least = if spare() >= 1 { srcs.len() / 64 } else { 1 };
+            let least = srcs.len() / 64;
             assert!(out.checks.get() >= least, "for {only:?}");
         }
     }
@@ -2425,10 +2318,8 @@ mod tests {
         // not real; the rules as they were check first after the pair
         let mut out = stopped(1);
         r7(&ix, me, &mut st, None, &mut out);
-        if spare() >= 1 {
-            assert!(all >= 500 / 64);
-            assert_eq!((out.sent, out.checks.get()), (0, 2));
-        }
+        assert!(all >= 500 / 64);
+        assert_eq!((out.sent, out.checks.get()), (0, 2));
         // 200 real predecessors that the restriction counts, of which the first triggers
         // the rule: after its pairs the rule passes the other 199 as first members, and
         // the eighth check, which ends the run, falls among them
@@ -2443,9 +2334,7 @@ mod tests {
         let mut out = stopped(7);
         r7(&ix, me, &mut st, Some(100), &mut out);
         assert_eq!(out.sent, 2 * 199);
-        if spare() >= 1 {
-            assert_eq!(out.checks.get(), 8);
-        }
+        assert_eq!(out.checks.get(), 8);
         // loops by roles that the restriction does not count, and one real predecessor
         let mut st = State::default();
         hs(&mut st).singular = true;
@@ -2470,9 +2359,7 @@ mod tests {
         hs(&mut st).real_preds.insert(m);
         let mut out = stopped(0);
         r7(&ix, me, &mut st, None, &mut out);
-        if spare() >= 1 {
-            assert_eq!((out.sent, out.checks.get()), (0, 1));
-        }
+        assert_eq!((out.sent, out.checks.get()), (0, 1));
         let mut out = Polled::new();
         r7(&ix, me, &mut st, None, &mut out);
         assert_eq!(out.sent.len(), 2);
@@ -2963,18 +2850,12 @@ mod tests {
         out.sent.clear();
 
         // Adding successor (0, b1): covered by R4, so level 8 does not queue R3 pending.
-        let fast = spare() >= 8;
         succ(&ix, a, &mut st, 0, b1, true, &mut out);
-        assert_eq!(
-            flush(&ix, a, &mut st, &mut out),
-            !fast,
-            "R4-covered nominal successor needs no R3 flush at level 8"
+        assert!(
+            !flush(&ix, a, &mut st, &mut out),
+            "R4-covered nominal successor needs no R3 flush"
         );
-        if fast {
-            assert!(out.sent.is_empty());
-        } else {
-            assert_eq!(out.sent, vec![(b1, Concl::Sub(c1))]);
-        }
+        assert!(out.sent.is_empty());
         out.sent.clear();
 
         // Adding uncovered nominal successor (0, b2): R3 sends c1 to b2.
@@ -2989,15 +2870,11 @@ mod tests {
         assert_eq!(out.sent, vec![(b1, Concl::Sub(c2))]);
         out.sent.clear();
         assert!(flush(&ix, a, &mut st, &mut out));
-        if fast {
-            assert_eq!(
-                out.sent,
-                vec![(b2, Concl::Sub(c1)), (b2, Concl::Sub(c2))],
-                "first dirty flush advances flushed_alls/flushed_succ"
-            );
-        } else {
-            assert!(out.sent.contains(&(b2, Concl::Sub(c2))));
-        }
+        assert_eq!(
+            out.sent,
+            vec![(b2, Concl::Sub(c1)), (b2, Concl::Sub(c2))],
+            "first dirty flush advances flushed_alls/flushed_succ"
+        );
         out.sent.clear();
 
         // A third universal ∀0.c3 on a later dirty flush must send only c3 to b2 at level 8,
@@ -3006,15 +2883,11 @@ mod tests {
         assert_eq!(out.sent, vec![(b1, Concl::Sub(c3))]);
         out.sent.clear();
         assert!(flush(&ix, a, &mut st, &mut out));
-        if fast {
-            assert_eq!(
-                out.sent,
-                vec![(b2, Concl::Sub(c3))],
-                "second dirty flush sends only the new universal c3 to b2"
-            );
-        } else {
-            assert!(out.sent.contains(&(b2, Concl::Sub(c3))));
-        }
+        assert_eq!(
+            out.sent,
+            vec![(b2, Concl::Sub(c3))],
+            "second dirty flush sends only the new universal c3 to b2"
+        );
     }
 
     /// A sink that defers R4 sends (like real saturation) and cancels on its first `go_on`
@@ -3056,9 +2929,6 @@ mod tests {
     /// flush must not advance `(flushed_alls, flushed_succ)`.
     #[test]
     fn nominal_r3_all_covered_scans_poll_and_do_not_advance_flushed_prefix() {
-        if spare() < 8 {
-            return;
-        }
         let n_succ = 64usize;
         let m_irrel = 64usize;
         let full_product = n_succ * (m_irrel + 1);
