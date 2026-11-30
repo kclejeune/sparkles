@@ -351,6 +351,17 @@ profiles or the screen's own scripts runs it, as the
 parity list, the doc paths and the script tests in minutes, and runs on the merged batch
 before the gate starts.
 
+Once `scripts/premerge.sh` passes on an assembled batch, the coordinator may run the
+independent merge audit and `scripts/gate/gate.sh` in parallel, and may assemble and audit
+the next batch on top of that tip while the current batch gates or screens. A batch still
+pushes only after both its audit and its gate and query screen pass on the final commit
+SHA; any fix commit re-runs the affected gate checks and fix re-review, and a stacked next
+batch rebases onto the pushed tip if the earlier batch changes. When a stacked batch runs
+its query screen, it may reuse the previous batch's Arm B binary as its Arm A only when
+that binary's commit matches the pushed base, both arms run on the same screen host, and
+the build host, compiler versions, environment, and runtime closure match Arm B
+identically.
+
 The nightly gate (`scripts/gate/nightly.sh`) runs every check with `--force` on
 `origin/main`. A nightly failure is bisected across the merges since the last nightly pass
 and fixed forward in a follow-up commit, and a check that the batch selection should have
