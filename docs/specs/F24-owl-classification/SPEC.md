@@ -10913,8 +10913,21 @@ unrooted counting ALCHIQ workload, kept edits run 2.16× to 5.74× faster across
 cautious and eager expansion on one and four threads. The classifier's peak grows
 by 6,995 bytes with cautious expansion and 1,035 bytes with eager expansion. The
 `tierd_data` counting workload runs 1.84× to 2.85× faster and rebuilds after the
-sampled data-restriction edit. Benchmark-host
-confirmation on `atlas` is tracked in roadmap item 1725. Earlier laptop
+sampled data-restriction edit.
+
+Item 1725 repeats the generated workloads on Atlas. All 150 removals and 150
+returns match their reference classifications, including exact taxonomy,
+consistency and coverage. The 12 primary configurations reuse state on 232 of
+240 edit operations. The measured removal speedup against fresh classification
+is 12.03–39.04× for Horn, 3.24–4.96× for ALCHIQ and 2.45–3.24× for Tier D by
+pooled medians. The largest increase in median retained classifier memory is
+under 0.34%. The Tier D
+edit peak rises from 5.15 MiB to 6.45 MiB during index comparison. Same-tier
+ALCHIQ rebuilds spend 10.3–11.4% longer in classification than matched fresh
+removals. The [Atlas report](../../benchmarks/el-classification/RESULTS.md#atlas-confirmation)
+records first-edit results, process resident memory and observed round ranges.
+
+Earlier laptop
 development measurements on ORE 2015 DL files, Gene Ontology and ChEBI lite
 follow below.
 

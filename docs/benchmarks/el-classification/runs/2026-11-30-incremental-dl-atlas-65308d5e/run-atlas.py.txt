@@ -1,0 +1,640 @@
+#!/usr/bin/env python3
+"""Replayable Atlas qualification runner for Wave C item 1725.
+
+Executes:
+1. Workload generation & exact SHA-256 verification against item 753 Boat pins.
+2. Phase 1 (outside measured sections): native parity & receipt verification
+   (`--mode check`) across all 12 primary cells + 10 genuine fallback controls.
+3. Phase 2 (clean timed sections): interleaved ABBA (`kept, fresh, fresh, kept`)
+   OS-isolated runs pinned to physical P-cores, with zero parity checks or
+   cross-arm contamination inside timed processes.
+4. Phase 3: deterministic summary generation (`analyze.py`) and SHA-256 manifest.
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+import platform
+import subprocess
+import sys
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+EXPECTED_WORKLOAD_SHA256 = {
+    "horn_indiv_keys_univ_data.ofn": "0deb95d3a081060f85933e0eb64b691a4de485bb5165025d135c85ad54c52836",
+    "counting_alchiq.ofn": "16998d75cc05183c298a45576dcda1d0826707e8ba5480edc1c9c3d4b624ec48",
+    "tierd_data_disj.ofn": "e8248fb5623b2d0c71b2e35ce8e58712f5318e31cbb997cfd8dd9c0f2ad102d4",
+}
+
+HORN_FALLBACK_AXIOMS = [
+    "ClassAssertion(:Trigger :t_global)",
+    "SubClassOf(:Trigger ObjectAllValuesFrom(owl:topObjectProperty :Broadcast))",
+    'SubClassOf(:Adult DataSomeValuesFrom(:age DatatypeRestriction(xsd:integer xsd:minInclusive "18"^^xsd:integer xsd:maxInclusive "65"^^xsd:integer)))',
+]
+
+COUNTING_FALLBACK_AXIOMS = [
+    "SubClassOf(:A_0 ObjectMaxCardinality(1 :r :Q_0))",
+    "SubClassOf(ObjectMinCardinality(2 :r :Q_0) :M_0)",
+    "SubClassOf(:A_1 ObjectMaxCardinality(1 :r :Q_1))",
+]
+
+TIERD_DATA_FALLBACK_AXIOMS = [
+    'SubClassOf(:B_0 DataSomeValuesFrom(:age DatatypeRestriction(xsd:integer xsd:minInclusive "10"^^xsd:integer xsd:maxInclusive "20"^^xsd:integer)))',
+    'SubClassOf(:C_0 DataSomeValuesFrom(:age DatatypeRestriction(xsd:integer xsd:minInclusive "15"^^xsd:integer xsd:maxInclusive "25"^^xsd:integer)))',
+    'SubClassOf(DataSomeValuesFrom(:age DatatypeRestriction(xsd:integer xsd:minInclusive "10"^^xsd:integer xsd:maxInclusive "25"^^xsd:integer)) :InRange)',
+]
+
+
+def build_cell_matrix(rounds_horn: int, rounds_dl: int, edits: int, seed: int) -> list[dict[str, Any]]:
+    cells: list[dict[str, Any]] = [
+        # 12 primary cells matching Wave C item 753 Boat qualification table
+        {
+            "cell_id": "horn_tbox_1t",
+            "group": "primary",
+            "label": "Horn + indiv/keys/univ/data, TBox",
+            "file": "horn_indiv_keys_univ_data.ofn",
+            "threads": 1,
+            "abox": False,
+            "eager": False,
+            "selection_mode": "seeded",
+            "edits": edits,
+            "seed": seed,
+            "edit_ofns": [],
+            "expect_removal_fallback": False,
+            "expected_tier": "horn",
+            "rounds": rounds_horn,
+        },
+        {
+            "cell_id": "horn_tbox_4t",
+            "group": "primary",
+            "label": "Horn + indiv/keys/univ/data, TBox",
+            "file": "horn_indiv_keys_univ_data.ofn",
+            "threads": 4,
+            "abox": False,
+            "eager": False,
+            "selection_mode": "seeded",
+            "edits": edits,
+            "seed": seed,
+            "edit_ofns": [],
+            "expect_removal_fallback": False,
+            "expected_tier": "horn",
+            "rounds": rounds_horn,
+        },
+        {
+            "cell_id": "horn_abox_1t",
+            "group": "primary",
+            "label": "Horn + indiv/keys/univ/data, ABox",
+            "file": "horn_indiv_keys_univ_data.ofn",
+            "threads": 1,
+            "abox": True,
+            "eager": False,
+            "selection_mode": "seeded",
+            "edits": edits,
+            "seed": seed,
+            "edit_ofns": [],
+            "expect_removal_fallback": False,
+            "expected_tier": "horn",
+            "rounds": rounds_horn,
+        },
+        {
+            "cell_id": "horn_abox_4t",
+            "group": "primary",
+            "label": "Horn + indiv/keys/univ/data, ABox",
+            "file": "horn_indiv_keys_univ_data.ofn",
+            "threads": 4,
+            "abox": True,
+            "eager": False,
+            "selection_mode": "seeded",
+            "edits": edits,
+            "seed": seed,
+            "edit_ofns": [],
+            "expect_removal_fallback": False,
+            "expected_tier": "horn",
+            "rounds": rounds_horn,
+        },
+        {
+            "cell_id": "counting_cautious_1t",
+            "group": "primary",
+            "label": "Counting ALCHIQ, cautious",
+            "file": "counting_alchiq.ofn",
+            "threads": 1,
+            "abox": False,
+            "eager": False,
+            "selection_mode": "seeded",
+            "edits": edits,
+            "seed": seed,
+            "edit_ofns": [],
+            "expect_removal_fallback": False,
+            "expected_tier": "disjunctive",
+            "rounds": rounds_dl,
+        },
+        {
+            "cell_id": "counting_cautious_4t",
+            "group": "primary",
+            "label": "Counting ALCHIQ, cautious",
+            "file": "counting_alchiq.ofn",
+            "threads": 4,
+            "abox": False,
+            "eager": False,
+            "selection_mode": "seeded",
+            "edits": edits,
+            "seed": seed,
+            "edit_ofns": [],
+            "expect_removal_fallback": False,
+            "expected_tier": "disjunctive",
+            "rounds": rounds_dl,
+        },
+        {
+            "cell_id": "counting_eager_1t",
+            "group": "primary",
+            "label": "Counting ALCHIQ, eager",
+            "file": "counting_alchiq.ofn",
+            "threads": 1,
+            "abox": False,
+            "eager": True,
+            "selection_mode": "seeded",
+            "edits": edits,
+            "seed": seed,
+            "edit_ofns": [],
+            "expect_removal_fallback": False,
+            "expected_tier": "disjunctive",
+            "rounds": rounds_dl,
+        },
+        {
+            "cell_id": "counting_eager_4t",
+            "group": "primary",
+            "label": "Counting ALCHIQ, eager",
+            "file": "counting_alchiq.ofn",
+            "threads": 4,
+            "abox": False,
+            "eager": True,
+            "selection_mode": "seeded",
+            "edits": edits,
+            "seed": seed,
+            "edit_ofns": [],
+            "expect_removal_fallback": False,
+            "expected_tier": "disjunctive",
+            "rounds": rounds_dl,
+        },
+        {
+            "cell_id": "tierd_data_cautious_1t",
+            "group": "primary",
+            "label": "Tier D data + counting, cautious",
+            "file": "tierd_data_disj.ofn",
+            "threads": 1,
+            "abox": False,
+            "eager": False,
+            "selection_mode": "seeded",
+            "edits": edits,
+            "seed": seed,
+            "edit_ofns": [],
+            "expect_removal_fallback": False,
+            "expected_tier": "disjunctive",
+            "rounds": rounds_dl,
+        },
+        {
+            "cell_id": "tierd_data_cautious_4t",
+            "group": "primary",
+            "label": "Tier D data + counting, cautious",
+            "file": "tierd_data_disj.ofn",
+            "threads": 4,
+            "abox": False,
+            "eager": False,
+            "selection_mode": "seeded",
+            "edits": edits,
+            "seed": seed,
+            "edit_ofns": [],
+            "expect_removal_fallback": False,
+            "expected_tier": "disjunctive",
+            "rounds": rounds_dl,
+        },
+        {
+            "cell_id": "tierd_data_eager_1t",
+            "group": "primary",
+            "label": "Tier D data + counting, eager",
+            "file": "tierd_data_disj.ofn",
+            "threads": 1,
+            "abox": False,
+            "eager": True,
+            "selection_mode": "seeded",
+            "edits": edits,
+            "seed": seed,
+            "edit_ofns": [],
+            "expect_removal_fallback": False,
+            "expected_tier": "disjunctive",
+            "rounds": rounds_dl,
+        },
+        {
+            "cell_id": "tierd_data_eager_4t",
+            "group": "primary",
+            "label": "Tier D data + counting, eager",
+            "file": "tierd_data_disj.ofn",
+            "threads": 4,
+            "abox": False,
+            "eager": True,
+            "selection_mode": "seeded",
+            "edits": edits,
+            "seed": seed,
+            "edit_ofns": [],
+            "expect_removal_fallback": False,
+            "expected_tier": "disjunctive",
+            "rounds": rounds_dl,
+        },
+        # 10 genuine fallback controls (axioms already in workloads, pure production defaults)
+        {
+            "cell_id": "fallback_horn_1t",
+            "group": "fallback_control",
+            "label": "Horn fallback control (universal/datatype)",
+            "file": "horn_indiv_keys_univ_data.ofn",
+            "threads": 1,
+            "abox": False,
+            "eager": False,
+            "selection_mode": "explicit_ofn",
+            "edits": len(HORN_FALLBACK_AXIOMS),
+            "seed": seed,
+            "edit_ofns": HORN_FALLBACK_AXIOMS,
+            "expect_removal_fallback": True,
+            "expected_tier": "horn",
+            "rounds": rounds_horn,
+        },
+        {
+            "cell_id": "fallback_horn_4t",
+            "group": "fallback_control",
+            "label": "Horn fallback control (universal/datatype)",
+            "file": "horn_indiv_keys_univ_data.ofn",
+            "threads": 4,
+            "abox": False,
+            "eager": False,
+            "selection_mode": "explicit_ofn",
+            "edits": len(HORN_FALLBACK_AXIOMS),
+            "seed": seed,
+            "edit_ofns": HORN_FALLBACK_AXIOMS,
+            "expect_removal_fallback": True,
+            "expected_tier": "horn",
+            "rounds": rounds_horn,
+        },
+        {
+            "cell_id": "fallback_counting_cautious_1t",
+            "group": "fallback_control",
+            "label": "Counting fallback control (cardinality table), cautious",
+            "file": "counting_alchiq.ofn",
+            "threads": 1,
+            "abox": False,
+            "eager": False,
+            "selection_mode": "explicit_ofn",
+            "edits": len(COUNTING_FALLBACK_AXIOMS),
+            "seed": seed,
+            "edit_ofns": COUNTING_FALLBACK_AXIOMS,
+            "expect_removal_fallback": True,
+            "expected_tier": "disjunctive",
+            "rounds": rounds_dl,
+        },
+        {
+            "cell_id": "fallback_counting_cautious_4t",
+            "group": "fallback_control",
+            "label": "Counting fallback control (cardinality table), cautious",
+            "file": "counting_alchiq.ofn",
+            "threads": 4,
+            "abox": False,
+            "eager": False,
+            "selection_mode": "explicit_ofn",
+            "edits": len(COUNTING_FALLBACK_AXIOMS),
+            "seed": seed,
+            "edit_ofns": COUNTING_FALLBACK_AXIOMS,
+            "expect_removal_fallback": True,
+            "expected_tier": "disjunctive",
+            "rounds": rounds_dl,
+        },
+        {
+            "cell_id": "fallback_counting_eager_1t",
+            "group": "fallback_control",
+            "label": "Counting fallback control (cardinality table), eager",
+            "file": "counting_alchiq.ofn",
+            "threads": 1,
+            "abox": False,
+            "eager": True,
+            "selection_mode": "explicit_ofn",
+            "edits": len(COUNTING_FALLBACK_AXIOMS),
+            "seed": seed,
+            "edit_ofns": COUNTING_FALLBACK_AXIOMS,
+            "expect_removal_fallback": True,
+            "expected_tier": "disjunctive",
+            "rounds": rounds_dl,
+        },
+        {
+            "cell_id": "fallback_counting_eager_4t",
+            "group": "fallback_control",
+            "label": "Counting fallback control (cardinality table), eager",
+            "file": "counting_alchiq.ofn",
+            "threads": 4,
+            "abox": False,
+            "eager": True,
+            "selection_mode": "explicit_ofn",
+            "edits": len(COUNTING_FALLBACK_AXIOMS),
+            "seed": seed,
+            "edit_ofns": COUNTING_FALLBACK_AXIOMS,
+            "expect_removal_fallback": True,
+            "expected_tier": "disjunctive",
+            "rounds": rounds_dl,
+        },
+        {
+            "cell_id": "fallback_tierd_data_cautious_1t",
+            "group": "fallback_control",
+            "label": "Tier D data fallback control (datatype edit), cautious",
+            "file": "tierd_data_disj.ofn",
+            "threads": 1,
+            "abox": False,
+            "eager": False,
+            "selection_mode": "explicit_ofn",
+            "edits": len(TIERD_DATA_FALLBACK_AXIOMS),
+            "seed": seed,
+            "edit_ofns": TIERD_DATA_FALLBACK_AXIOMS,
+            "expect_removal_fallback": True,
+            "expected_tier": "disjunctive",
+            "rounds": rounds_dl,
+        },
+        {
+            "cell_id": "fallback_tierd_data_cautious_4t",
+            "group": "fallback_control",
+            "label": "Tier D data fallback control (datatype edit), cautious",
+            "file": "tierd_data_disj.ofn",
+            "threads": 4,
+            "abox": False,
+            "eager": False,
+            "selection_mode": "explicit_ofn",
+            "edits": len(TIERD_DATA_FALLBACK_AXIOMS),
+            "seed": seed,
+            "edit_ofns": TIERD_DATA_FALLBACK_AXIOMS,
+            "expect_removal_fallback": True,
+            "expected_tier": "disjunctive",
+            "rounds": rounds_dl,
+        },
+        {
+            "cell_id": "fallback_tierd_data_eager_1t",
+            "group": "fallback_control",
+            "label": "Tier D data fallback control (datatype edit), eager",
+            "file": "tierd_data_disj.ofn",
+            "threads": 1,
+            "abox": False,
+            "eager": True,
+            "selection_mode": "explicit_ofn",
+            "edits": len(TIERD_DATA_FALLBACK_AXIOMS),
+            "seed": seed,
+            "edit_ofns": TIERD_DATA_FALLBACK_AXIOMS,
+            "expect_removal_fallback": True,
+            "expected_tier": "disjunctive",
+            "rounds": rounds_dl,
+        },
+        {
+            "cell_id": "fallback_tierd_data_eager_4t",
+            "group": "fallback_control",
+            "label": "Tier D data fallback control (datatype edit), eager",
+            "file": "tierd_data_disj.ofn",
+            "threads": 4,
+            "abox": False,
+            "eager": True,
+            "selection_mode": "explicit_ofn",
+            "edits": len(TIERD_DATA_FALLBACK_AXIOMS),
+            "seed": seed,
+            "edit_ofns": TIERD_DATA_FALLBACK_AXIOMS,
+            "expect_removal_fallback": True,
+            "expected_tier": "disjunctive",
+            "rounds": rounds_dl,
+        },
+    ]
+    return cells
+
+
+def sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def read_text_quiet(path: str) -> str:
+    try:
+        return Path(path).read_text().strip()
+    except OSError:
+        return ""
+
+
+def run_cmd_stdout(cmd: list[str]) -> str:
+    p = subprocess.run(cmd, check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    return p.stdout
+
+
+def build_bench_cmd(
+    bin_path: Path,
+    mode: str,
+    cell: dict[str, Any],
+    workload_path: Path,
+    pin_cpus: str | None,
+) -> list[str]:
+    cmd: list[str] = []
+    if pin_cpus:
+        cmd.extend(["taskset", "-c", pin_cpus])
+    cmd.extend([str(bin_path), "--mode", mode, "--threads", str(cell["threads"])])
+    if cell["abox"]:
+        cmd.append("--abox")
+    if cell["eager"]:
+        cmd.append("--eager")
+    if cell["edit_ofns"]:
+        for ax in cell["edit_ofns"]:
+            cmd.extend(["--edit-ofn", ax])
+        if mode == "check" and cell["expect_removal_fallback"]:
+            cmd.append("--expect-removal-fallback")
+    else:
+        cmd.extend(["--edits", str(cell["edits"]), "--seed", str(cell["seed"])])
+    cmd.extend(["--", str(workload_path)])
+    return cmd
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser(description="Atlas qualification runner for Wave C item 1725.")
+    ap.add_argument("--bin", type=Path, required=True, help="Path to release wc1725_incremental_bench binary")
+    ap.add_argument("--out-dir", type=Path, required=True, help="Output directory for receipts, raw JSON, and summaries")
+    ap.add_argument("--bin-sha256", type=str, default=None, help="Optional expected SHA-256 of --bin")
+    ap.add_argument("--rounds-horn", type=int, default=3, help="ABBA rounds for Horn cells (default: 3)")
+    ap.add_argument("--rounds-dl", type=int, default=5, help="ABBA rounds for Counting/Tier D cells (default: 5)")
+    ap.add_argument("--edits", type=int, default=10, help="Seeded edit count per primary cell (default: 10)")
+    ap.add_argument("--seed", type=int, default=7, help="Seed for primary cells (default: 7)")
+    ap.add_argument("--pin-1t", type=str, default="0", help="CPU list for 1T taskset (default: 0)")
+    ap.add_argument("--pin-4t", type=str, default="0,2,4,6", help="CPU list for 4T taskset (default: 0,2,4,6)")
+    ap.add_argument("--no-pin", action="store_true", help="Disable taskset CPU pinning (for local smoke checks)")
+    ap.add_argument("--cells", type=str, default=None, help="Comma-separated subset of cell_ids to run")
+    ap.add_argument("--check-only", action="store_true", help="Run only Phase 1 native parity checks")
+    args = ap.parse_args()
+
+    stage_dir = Path(__file__).resolve().parent
+    gen_script = stage_dir / "gen_workloads.py"
+    analyze_script = stage_dir / "analyze.py"
+
+    if not args.bin.is_file():
+        print(f"error: binary not found: {args.bin}", file=sys.stderr)
+        sys.exit(2)
+
+    actual_bin_sha = sha256_file(args.bin)
+    if args.bin_sha256 and actual_bin_sha != args.bin_sha256:
+        print(
+            f"error: binary SHA-256 mismatch: expected {args.bin_sha256}, got {actual_bin_sha}",
+            file=sys.stderr,
+        )
+        sys.exit(2)
+
+    out_dir = args.out_dir.resolve()
+    workloads_dir = out_dir / "workloads"
+    parity_dir = out_dir / "parity"
+    raw_dir = out_dir / "raw"
+    workloads_dir.mkdir(parents=True, exist_ok=True)
+    parity_dir.mkdir(parents=True, exist_ok=True)
+    raw_dir.mkdir(parents=True, exist_ok=True)
+
+    # Generate and strictly verify workloads against pinned item 753 digests.
+    subprocess.run([sys.executable, str(gen_script), str(workloads_dir)], check=True)
+    verified_workloads: dict[str, str] = {}
+    for fname, expected_sha in EXPECTED_WORKLOAD_SHA256.items():
+        wpath = workloads_dir / fname
+        got_sha = sha256_file(wpath)
+        if got_sha != expected_sha:
+            print(
+                f"error: workload {fname} SHA-256 mismatch: expected {expected_sha}, got {got_sha}",
+                file=sys.stderr,
+            )
+            sys.exit(2)
+        verified_workloads[fname] = got_sha
+
+    cells = build_cell_matrix(args.rounds_horn, args.rounds_dl, args.edits, args.seed)
+    if args.cells:
+        wanted = {c.strip() for c in args.cells.split(",") if c.strip()}
+        cells = [c for c in cells if c["cell_id"] in wanted]
+        if not cells:
+            print(f"error: no cells matched --cells {args.cells}", file=sys.stderr)
+            sys.exit(2)
+
+    started_utc = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    load_before = read_text_quiet("/proc/loadavg")
+    governor = read_text_quiet("/sys/devices/system/cpu/cpu0/cpufreq/scaling_governor")
+    lscpu_out = ""
+    try:
+        lscpu_out = run_cmd_stdout(["lscpu"])
+    except Exception:
+        pass
+    free_out = ""
+    try:
+        free_out = run_cmd_stdout(["free", "-m"])
+    except Exception:
+        pass
+
+    meta: dict[str, Any] = {
+        "schema": "wc1725.meta.v1",
+        "source_pin": {
+            "commit": "65308d5e4dd550d69588033b7acbb64fba290d17",
+            "tree": "e9af5feb7aae49929aaa340b10c8e0971f27f01b",
+            "crates_tree": "a06229f80518710634d1a4686284ac3a502ee6c0",
+        },
+        "hostname": platform.node(),
+        "uname": " ".join(platform.uname()),
+        "started_utc": started_utc,
+        "ended_utc": None,
+        "load_before": load_before,
+        "load_after": None,
+        "cpu_governor": governor,
+        "lscpu": lscpu_out,
+        "free_m": free_out,
+        "binary_path": str(args.bin.resolve()),
+        "binary_sha256": actual_bin_sha,
+        "workloads_sha256": verified_workloads,
+        "pin_1t": None if args.no_pin else args.pin_1t,
+        "pin_4t": None if args.no_pin else args.pin_4t,
+        "rounds_horn": args.rounds_horn,
+        "rounds_dl": args.rounds_dl,
+        "edits": args.edits,
+        "seed": args.seed,
+        "check_only": args.check_only,
+        "cells": cells,
+    }
+    (out_dir / "meta.json").write_text(json.dumps(meta, indent=2) + "\n")
+
+    # Phase 1: Native parity & receipt verification strictly outside timed runs.
+    print(f"[phase 1] Running native parity & receipt checks on {len(cells)} cells...", flush=True)
+    for cell in cells:
+        cid = cell["cell_id"]
+        wpath = workloads_dir / cell["file"]
+        pin = None if args.no_pin else (args.pin_1t if cell["threads"] == 1 else args.pin_4t)
+        cmd = build_bench_cmd(args.bin, "check", cell, wpath, pin)
+        out = run_cmd_stdout(cmd).strip()
+        rec = json.loads(out)
+        (parity_dir / f"{cid}.json").write_text(json.dumps(rec, indent=2) + "\n")
+        if not rec.get("parity_all_ok"):
+            print(f"ERROR: parity check failed for {cid}", file=sys.stderr)
+            sys.exit(1)
+        if not rec["limits"].get("production_defaults_preserved"):
+            print(f"ERROR: production defaults not preserved for {cid}", file=sys.stderr)
+            sys.exit(1)
+        cold_tier = rec["cold_receipt"].get("actual_tier")
+        if cold_tier != cell["expected_tier"]:
+            print(
+                f"ERROR: unexpected actual_tier for {cid}: expected {cell['expected_tier']}, got {cold_tier}",
+                file=sys.stderr,
+            )
+            sys.exit(1)
+        print(
+            f"  [ok] {cid}: parity=true tier={cold_tier} incr={rec['incremental_runs']}/{rec['total_edit_runs']} rem_fb={rec['removal_fallbacks']} ret_fb={rec['return_fallbacks']}",
+            flush=True,
+        )
+
+    # Phase 2: Clean timed interleaved ABBA runs (kept, fresh, fresh, kept).
+    if not args.check_only:
+        print(f"[phase 2] Running clean timed interleaved ABBA rounds...", flush=True)
+        abba_order = ["kept", "fresh", "fresh", "kept"]
+        for cell in cells:
+            cid = cell["cell_id"]
+            wpath = workloads_dir / cell["file"]
+            pin = None if args.no_pin else (args.pin_1t if cell["threads"] == 1 else args.pin_4t)
+            cell_raw_dir = raw_dir / cid
+            cell_raw_dir.mkdir(parents=True, exist_ok=True)
+            rounds = int(cell["rounds"])
+            print(f"  [cell] {cid}: {rounds} ABBA rounds (pin={pin})", flush=True)
+            for rnd in range(1, rounds + 1):
+                for pos, arm in enumerate(abba_order, start=1):
+                    cmd = build_bench_cmd(args.bin, arm, cell, wpath, pin)
+                    out = run_cmd_stdout(cmd).strip()
+                    # Validate JSON before writing.
+                    parsed = json.loads(out)
+                    assert parsed["mode"] == arm
+                    (cell_raw_dir / f"r{rnd}_p{pos}_{arm}.json").write_text(out + "\n")
+            print(f"  [done] {cid}", flush=True)
+
+    meta["ended_utc"] = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    meta["load_after"] = read_text_quiet("/proc/loadavg")
+    (out_dir / "meta.json").write_text(json.dumps(meta, indent=2) + "\n")
+
+    # Phase 3: Deterministic analysis + output checksum manifest.
+    if not args.check_only:
+        subprocess.run([sys.executable, str(analyze_script), str(out_dir)], check=True)
+
+    # Emit checksum manifest of all generated run artifacts.
+    checksum_lines: list[str] = []
+    for rel_root in ["meta.json", "summary.json", "summary.md"]:
+        p = out_dir / rel_root
+        if p.is_file():
+            checksum_lines.append(f"{sha256_file(p)}  {rel_root}")
+    for sub in ["workloads", "parity", "raw"]:
+        sp = out_dir / sub
+        if sp.exists():
+            for p in sorted(sp.rglob("*")):
+                if p.is_file():
+                    rel = p.relative_to(out_dir).as_posix()
+                    checksum_lines.append(f"{sha256_file(p)}  {rel}")
+    (out_dir / "RESULTS.SHA256SUMS").write_text("\n".join(checksum_lines) + "\n")
+    print(f"[complete] Artifacts and RESULTS.SHA256SUMS written under {out_dir}", flush=True)
+
+
+if __name__ == "__main__":
+    main()

@@ -59,7 +59,10 @@ faster on unrooted counting ALCHIQ, and 1.84× to 2.85× faster on the
 of cold. Counting peak memory rises by 6,995 bytes under cautious expansion
 and 1,035 bytes under eager expansion. See the
 [comparison](docs/benchmarks/el-classification/RESULTS.md#incremental-native-dl-classification)
-and roadmap item 1725 for benchmark-host confirmation on `atlas`.
+and the [Atlas confirmation](docs/benchmarks/el-classification/RESULTS.md#atlas-confirmation)
+under item 1725. Atlas matched all 150 removals and 150 returns, including
+same-tier rebuilds, and confirmed latency and memory results on the three
+generated workloads.
 
 ### Proof extensions and locality and domination repairs for rooted selection
 

@@ -96,8 +96,7 @@ memory columns report `Stats::memory` and `Stats::peak_memory` in MiB (bytes
 divided by 1,048,576) after the cold run and across the kept edits, and
 process resident memory reports the first edit's `VmRSS` / `VmHWM` from
 `/proc/self/status`. Both timing ratios use the fresh removal median. These are
-approximate Boat development measurements
-pending confirmation on `atlas` (roadmap item 1725).
+approximate Boat development measurements.
 
 | Workload and mode | Threads | Incremental | Cold (ms) | Fresh removal median (ms) | Kept removal median (ms) | Kept return median (ms) | Kept / fresh removal saturation (ms) | Cold / kept retained (MiB) | Cold / kept peak (MiB) | First-edit RSS peak (MiB) |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
@@ -122,8 +121,105 @@ classifier memory matches the cold run on the Horn workload. The counting
 workload's peak rises by 6,995 bytes with cautious expansion and 1,035 bytes
 with eager expansion at both thread counts. The peak rises from 5.14 MiB to
 6.40 MiB (+24.5%) on `tierd_data_disj.ofn` where the old and new indexes overlap
-during comparison. Item 1725 tracks quiet Intel confirmation of the incremental
-comparison.
+during comparison.
+
+### Atlas confirmation
+
+Item 1725 repeats the same generated workloads and seeded edits on the Intel
+Core i5-13500 at `atlas` with the release example in the
+[run record](runs/2026-11-30-incremental-dl-atlas-65308d5e/record.json). The record pins classifier source,
+benchmark overlay, build, workload hashes and the verified raw archive. Each
+ABBA position runs in a separate process, pinned to one or four P-cores under
+both host locks. The six Horn cells use three rounds each. The sixteen counting
+cells use five rounds each. Host load was sampled at the start and end.
+
+All 150 removals matched fresh classification and all 150 returns matched the
+initial answer, including consistency, taxonomy, exclusions and coverage. The
+primary matrix reused state on 232 of 240 edits. The remaining eight operations
+remove or restore the sampled Tier D datatype restriction and rebuild.
+
+The timer covers classification through taxonomy completion. It excludes
+parsing, classifier construction and the edit itself. Cold is the first
+classification of the unedited ontology in each process. The kept arm reuses
+one classifier. The fresh arm creates a classifier for each removal in the
+same process. The latency columns give pooled fresh removal, kept removal
+and kept return medians in milliseconds. Later edits omit each process's
+first edit. The speedup columns show the observed minimum and maximum ratios
+across whole ABBA rounds. Each round divides the mean of two fresh process
+medians by the mean of two kept process medians. The first-edit ratios use
+first removal times in place of process medians.
+
+| Workload | Threads | Cold kept / fresh | All edits | Later edits | First edit | All-edit round speedup | First-edit round speedup |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Horn TBox | 1 | 2260.59 / 2269.52 | 2241.88 / 57.43 / 57.22 | 2241.88 / 57.76 / 57.68 | 2238.15 / 56.92 / 56.54 | 38.85–39.14× | 39.15–39.73× |
+| Horn TBox | 4 | 1013.23 / 929.38 | 881.98 / 69.72 / 68.85 | 873.91 / 69.72 / 68.61 | 890.92 / 69.72 / 74.23 | 12.30–13.83× | 11.19–15.21× |
+| Horn ABox | 1 | 2186.02 / 2186.03 | 2179.25 / 57.53 / 57.06 | 2181.11 / 57.54 / 57.15 | 2175.35 / 56.36 / 56.71 | 37.83–38.33× | 38.44–39.11× |
+| Horn ABox | 4 | 927.25 / 944.15 | 837.27 / 69.63 / 67.77 | 833.35 / 69.63 / 67.56 | 915.38 / 69.54 / 72.64 | 11.64–12.39× | 11.42–15.13× |
+| ALCHIQ cautious | 1 | 7.31 / 7.29 | 6.65 / 1.92 / 1.89 | 6.65 / 1.88 / 1.89 | 6.82 / 2.10 / 1.90 | 3.46–3.47× | 3.17–3.27× |
+| ALCHIQ cautious | 4 | 11.03 / 10.96 | 10.36 / 2.09 / 2.07 | 10.35 / 2.07 / 2.06 | 10.53 / 2.29 / 2.13 | 4.82–5.13× | 4.52–4.93× |
+| ALCHIQ eager | 1 | 7.29 / 7.32 | 6.65 / 1.99 / 1.94 | 6.65 / 1.92 / 1.93 | 6.96 / 2.01 / 2.06 | 3.16–3.42× | 2.24–3.49× |
+| ALCHIQ eager | 4 | 7.99 / 7.95 | 6.78 / 2.09 / 2.05 | 6.78 / 2.07 / 2.04 | 6.88 / 2.20 / 2.08 | 3.22–3.27× | 2.78–3.18× |
+| Tier D cautious | 1 | 7.71 / 7.68 | 7.14 / 2.91 / 2.90 | 7.13 / 2.90 / 2.91 | 7.26 / 2.94 / 2.90 | 2.45–2.47× | 2.45–2.49× |
+| Tier D cautious | 4 | 10.33 / 10.45 | 9.91 / 3.05 / 3.06 | 9.89 / 3.03 / 3.04 | 9.96 / 3.33 / 3.11 | 3.22–3.31× | 2.95–3.14× |
+| Tier D eager | 1 | 7.71 / 7.71 | 7.12 / 2.91 / 2.90 | 7.12 / 2.91 / 2.91 | 7.26 / 2.94 / 2.90 | 2.44–2.45× | 2.43–2.49× |
+| Tier D eager | 4 | 10.07 / 10.07 | 9.64 / 3.03 / 3.04 | 9.63 / 3.02 / 3.03 | 9.67 / 3.30 / 3.12 | 3.10–3.28× | 2.82–3.10× |
+
+The smallest first-edit round speedup was 2.24×. The four-thread Horn cold
+samples varied substantially, so the comparisons support the incremental
+effect in these fixtures. They provide limited precision for smaller effects.
+
+Classifier memory estimates include retained classifier state and taxonomy.
+Process figures use Linux resident memory snapshots and high-water marks
+after resetting the high-water mark before each call. Values are medians in
+MiB. Each edit peak is the median of the maximum per process after initial
+classification. Kept peaks cover both removals and returns, and the final
+kept RSS is the snapshot just after the last return. Fresh peaks cover
+fresh removals. A reset includes the memory already resident before the call.
+
+| Workload | Threads | Classifier retained cold / max edit / final | Classifier peak cold / max edit / fresh max | Classifier peak first removal / return | Process HWM cold / first removal / first return | Process max edit HWM / final RSS / fresh max HWM |
+|---|---:|---:|---:|---:|---:|---:|
+| Horn TBox | 1 | 147.79 / 147.79 / 147.79 | 294.22 / 148.58 / 294.22 | 147.77 / 147.79 | 467.24 / 293.38 / 293.38 | 293.75 / 201.26 / 495.67 |
+| Horn TBox | 4 | 199.74 / 199.84 / 199.83 | 387.62 / 199.84 / 413.91 | 199.72 / 199.74 | 819.69 / 751.21 / 703.84 | 751.21 / 338.62 / 882.49 |
+| Horn ABox | 1 | 147.79 / 147.79 / 147.77 | 294.22 / 147.79 / 294.22 | 147.77 / 147.79 | 483.30 / 260.63 / 260.63 | 260.63 / 203.97 / 510.63 |
+| Horn ABox | 4 | 197.46 / 197.46 / 196.97 | 401.70 / 197.46 / 414.94 | 197.44 / 197.46 | 805.66 / 805.44 / 641.17 | 805.44 / 333.16 / 916.80 |
+| ALCHIQ cautious | 1 | 6.83 / 6.85 / 6.83 | 6.84 / 6.85 / 6.87 | 6.83 / 6.83 | 27.65 / 29.67 / 29.67 | 29.67 / 29.67 / 33.67 |
+| ALCHIQ cautious | 4 | 6.83 / 6.85 / 6.83 | 6.84 / 6.85 / 6.87 | 6.83 / 6.83 | 31.96 / 32.00 / 32.00 | 32.04 / 32.04 / 57.96 |
+| ALCHIQ eager | 1 | 6.87 / 6.89 / 6.87 | 6.89 / 6.89 / 6.91 | 6.87 / 6.87 | 27.59 / 27.66 / 29.66 | 29.66 / 29.66 / 33.66 |
+| ALCHIQ eager | 4 | 6.87 / 6.89 / 6.87 | 6.89 / 6.89 / 6.91 | 6.87 / 6.87 | 29.92 / 29.97 / 30.02 | 31.95 / 31.95 / 35.92 |
+| Tier D cautious | 1 | 5.00 / 5.00 / 5.00 | 5.15 / 6.45 / 5.15 | 6.45 / 6.45 | 25.76 / 25.79 / 25.79 | 25.79 / 25.79 / 35.76 |
+| Tier D cautious | 4 | 5.00 / 5.00 / 5.00 | 5.15 / 6.45 / 5.15 | 6.45 / 6.45 | 28.28 / 30.28 / 30.28 | 30.32 / 30.32 / 52.23 |
+| Tier D eager | 1 | 5.00 / 5.00 / 5.00 | 5.15 / 6.45 / 5.15 | 6.45 / 6.45 | 25.79 / 25.79 / 25.79 | 25.79 / 25.79 / 35.78 |
+| Tier D eager | 4 | 5.00 / 5.00 / 5.00 | 5.15 / 6.45 / 5.15 | 6.45 / 6.45 | 28.29 / 30.28 / 30.28 | 30.36 / 30.36 / 52.35 |
+
+The largest increase in median retained classifier memory was under 0.34%. The Tier D
+classifier estimate rose from 5.15 MiB cold to 6.45 MiB on the first edit,
+when old and new indexes overlap. Process memory includes parsed axioms and
+allocator retention.
+
+The control cells remove and restore axioms that invalidate retained state.
+Each removal rebuilds at the original tier. All counting returns and two of
+the three Horn returns rebuild. The third Horn return restores the assertion
+that supported a universal broadcast and reuses state. The return column
+below includes only rebuilds. Edit latency medians are in milliseconds.
+
+| Control and threads | Fresh removal / kept rebuild removal / kept rebuild return (ms) | Kept/fresh removal medians | Observed kept/fresh round range |
+|---|---:|---:|---:|
+| Horn 1T | 2165.68 / 2188.87 / 2202.41 | 1.011× | 1.004–1.019× |
+| Horn 4T | 929.37 / 920.72 / 852.56 | 0.991× | 0.956–1.109× |
+| ALCHIQ cautious 1T | 6.65 / 7.41 / 7.35 | 1.114× | 1.111–1.115× |
+| ALCHIQ cautious 4T | 10.57 / 11.77 / 11.73 | 1.113× | 1.088–1.127× |
+| ALCHIQ eager 1T | 6.63 / 7.34 / 7.35 | 1.107× | 1.105–1.112× |
+| ALCHIQ eager 4T | 6.81 / 7.51 / 7.50 | 1.103× | 1.089–1.115× |
+| Tier D cautious 1T | 7.10 / 7.08 / 7.09 | 0.997× | 0.996–1.003× |
+| Tier D cautious 4T | 9.93 / 9.92 / 10.13 | 0.998× | 0.974–1.019× |
+| Tier D eager 1T | 7.08 / 7.10 / 7.11 | 1.003× | 0.999–1.006× |
+| Tier D eager 4T | 9.83 / 9.79 / 9.94 | 0.996× | 0.963–1.010× |
+
+The four-thread Horn support removal uses one conditional-world run in both
+arms. Its kept-removal median was 1,016.49 ms against 918.65 ms fresh, with
+observed round ratios of 1.095–1.121×. The other two four-thread Horn control
+ranges reach parity. The counting ALCHIQ rebuilds cost 10.3–11.4% above fresh
+removal by pooled medians, and the Tier D rebuild medians stay close to fresh.
 
 ## Rooted classification by default
 

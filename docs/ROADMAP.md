@@ -32,6 +32,7 @@ dependency. The numbered tiers give item-level scope, impact and acceptance.
 - [Tier 5: backlog](#tier-5-backlog)
 - [Tier 6: later operational completion](#tier-6-later-operational-completion)
 - [Tier 7: compatibility leftovers](#tier-7-compatibility-leftovers)
+- [Completed](#completed)
 - [Keeping this current](#keeping-this-current)
 
 ## How the roadmap is organized
@@ -131,8 +132,8 @@ and default activation shipped in items 1283 and 823. Item 1495 retains compatib
 kept results across restart. Phase 7's public controls and outcome reporting are
 available. Item 603 still owns the engine portion, remaining coverage and the
 speed gate. Item 1220 owns the proof, items 1705 and 1706 own the rooted coverage
-and failed-attempt work, and 1695, 1720 and 1725 own the remaining layout,
-Horn and incremental Intel cells. Co-editing and governance are available under
+and failed-attempt work, and 1695 and 1720 own the remaining layout and Horn
+Intel cells. Co-editing and governance are available under
 629 and 627. The editable schema diagram remains in U07/U12.
 
 ### Wave D. Core database and standards completeness
@@ -175,7 +176,7 @@ Qualify workloads at scale and deliver the agent memory reference workflow.
 | Competitive benchmark coverage under X06 and items 1, 91, 452 and 454. Route measured costs to the relevant engine owners, including 40, 88, 210, 448 and 845. | Wave D harnesses and the executor baseline for merge-sensitive tuning. | Check 10M and 100M BSBM Explore/BI, 100M and 1B analytical and Wikidata-shaped workloads, and sustained SPB. Record every unsupported query or failure. Report first and last row, latency distributions and resource limits. |
 | Filtered hybrid search and GeoSPARQL under 24, 34, 35, 50, 82, 250, 251, 1030, 1031 and 464. Item 23's delivered text index changes provide the baseline. | Authorized input and pinned index identity from Wave D. | Measure authorized recall, hit and citation precision, relevance and update lag. Verify scoped top-k, indistinguishable hidden and missing results, boundary geometry and unsupported coordinate systems. |
 | Item 462 delivers the agent workflow over 81, 341, 396 and 340. The [fixture contract](#pre-release-fixtures) defines the application slice. | Authorized snapshot and write publication contracts. | Deliver Demo 2.1 over CLI, MCP, Python and TypeScript with the same IDs, errors and replay. Record installation through first accepted claim and withdrawal, then qualify memory retrieval and temporal and citation accuracy. |
-| Ontology and schema under F21, F24, C30 and C31. Finish the remaining 603 gates, 793, 1380, 1381 and 1725. Pull forward bounded migration checks from 1730 and 1733 where needed. | Pinned schema and read context. F24 internals can advance independently. | Report external EL/DL agreement by fragment, partial coverage and fresh and kept costs. Rehearse protected migration with affected axioms and shapes, a review receipt and rollback. |
+| Ontology and schema under F21, F24, C30 and C31. Finish the remaining 603 gates, 793, 1380 and 1381. Pull forward bounded migration checks from 1730 and 1733 where needed. | Pinned schema and read context. F24 internals can advance independently. | Report external EL/DL agreement by fragment, partial coverage and fresh and kept costs. Rehearse protected migration with affected axioms and shapes, a review receipt and rollback. |
 | Views and events under F13, F22, 36 and 467. Admit 995–999 after item 1000 shows need. | Write evidence precedes 421. Item 223 precedes 427, 420 and 421 precede 422, and 837 and 958 precede the rules portion of 999. | Check recomputation on edits, replay, expiry and restart under grants. Measure baseline, asynchronous, commit-time and graph views. Deliver the maritime and replay-only supply-chain demos with a stated throughput envelope. |
 
 The initial mixed-load target is eight hours at 100M quads on a recorded 16 GiB
@@ -326,8 +327,8 @@ matched HermiT under a bound of 524,288 conclusions with its recorded switches.
 
 Item 1220 owns the four residual proof obligations. Items 1705 and 1706 own
 large-frontier and failed-attempt work, and 1425, 1540 and 1541 own the remaining
-shoi-022 and part022 p01 cases. Item 1725 owns Intel timing for item 753's
-delivered incremental scope. The milestone requires coverage of accepted
+shoi-022 and part022 p01 cases. The [Atlas run](benchmarks/el-classification/RESULTS.md#atlas-confirmation)
+qualifies item 753's incremental scope. The milestone requires coverage of accepted
 inputs, a global proof and a quiet Intel ORE comparison with Konclude.
 
 ### Acceptance by milestone
@@ -417,7 +418,7 @@ published aggregate counts and pinned MONDO or IDO. Replay a late correction and
 definition change. Verify authorized aggregates, suppressed cells, import versions and
 policy across queries, explanations and generated answers.
 
-Use 458 import and licence locks, 1733 crosswalk probes, 603/793/1725 classifier checks,
+Use 458 import and licence locks, 1733 crosswalk probes, 603 and 793 classifier checks,
 459 migration receipts, 395 aggregate disclosure tests and fixture-defined metric
 grain. Use item 466 for post-release policy and audit extensions. Use C27, GeoSPARQL and maintained views for reporting cutoffs.
 
@@ -495,7 +496,7 @@ approval and spending cap and keep model, corpus and budget matched.
 
 | Cell | Workload and comparator | Qualification and delivery |
 |---|---|---|
-| Cell 1 | ORE/GO/ChEBI incremental classification against ELK, with held-out DL against Konclude and HermiT. | Wave D pins the oracle under 793, and E tests seeded edits and fallback under 603/1725. Report consistency, coverage and edit-to-complete p95, separating parsing, JVM startup and warm edits. |
+| Cell 1 | ORE/GO/ChEBI incremental classification against ELK, with held-out DL against Konclude and HermiT. | Wave D pins the oracle under 793, and E extends the seeded edit and fallback comparison under 603. Report consistency, coverage and edit-to-complete p95, separating parsing, JVM startup and warm edits. |
 | Cell 2 | WDBench and Wikidata Scaling against QLever, MillenniumDB and Virtuoso Open Source. | Wave D pins standard and custom slices separately, and E compares matched full responses. Report failures, RDF term identity, load and index size, and per-family tail latency. |
 | Cell 3 | Geographica 2 against Jena, QLever, Virtuoso, GraphDB and Strabon. | Waves D and E match CRS, axis order, units, predicates and geodesic semantics under 24. Report boundary cases, unsupported cells, index cost and latency. |
 | Cell 4 | Big-ANN YFCC-10M filtered ANN with a separate ACL-aware hybrid arm against Qdrant, pgvector with ParadeDB, and LanceDB. | Waves D and E test exact authorized top-k under 34, 82, 1031 and 464 with zero disallowed outputs. Match distance, recall, selectivity and concurrency, and report fill, update lag and memory. |
@@ -629,7 +630,7 @@ and deferrals. Any accepted slowdown keeps its named follow-up under the enginee
 | [F17](specs/F17-query-time-reasoning.md#outcome) | 19, 190, 193 | Finish the remaining Phase 2 follow-ups (OWL 2 QL extensions in 985, query-page helpers in 986, declared settings lock in 909, binding parity in 913 and per-pattern `auto` selection in 910), then Phase 3 F13-maintained tables and provenance. Close Phase 1's DESCRIBE and per-query costs with demand/materialization equivalence tests. |
 | [F18](specs/F18-explanations-and-entailment-diffs.md#outcome) | 18, 285, 286 | Add F13-backed supported visibility and reviewed-only derivations, result-cell actions and the explicitly extended unbound why-not contract. Compare filtered answers with fresh derivation after support withdrawal and policy changes, including multiple supports and truncated witnesses. |
 | [F21](specs/F21-ontology-api.md#outcome) | 457, 539, 559 | Enforce the read budget, measure A7 and fetch imports under the outbound policy. Finish the adopted syntax and refactoring work. |
-| [F24](specs/F24-owl-classification/SPEC.md#outcome) | 457, 603, 1220, 1705, 1706, 1725 | Close native DL proof, coverage and speed. Qualify bounded incremental reuse and preserve report and fallback behavior. The external bridge and justification phases remain in 457. |
+| [F24](specs/F24-owl-classification/SPEC.md#outcome) | 457, 603, 1220, 1705, 1706 | Close native DL proof, coverage and speed. Qualify bounded incremental reuse and preserve report and fallback behavior. The external bridge and justification phases remain in 457. |
 | [C30](specs/C30-resource-catalog/SPEC.md#outcome) | 458, 526, 1390, 1391, 1470, 1471 | Complete the source store, mirrors, publication and provenance bounds. X18 composition also depends on 455. |
 | [C31](specs/C31-checks-and-protected-merges/SPEC.md#outcome) | 459, 1138, 1139, 1730 | Finish lint and general proposed merges and qualify the shared semantic conservativity contract independently. |
 | [F25](specs/F25-git-sync-and-remotes/SPEC.md#outcome) | 460, 1600–1604 | Close Git import operating bounds and qualify Phase 4 server remotes after the relevant clone, patch and replication work. |
@@ -685,7 +686,7 @@ when related work would otherwise repeat a comparison or implementation.
 | EL layout and cost | Run 1224's historical four-thread drift, 1695's confirmed one-thread cost, 890's wider historical cohort and 1028's Horn-era equal-conclusion costs as separately attributed cells. Compare results within each matched host and build configuration. |
 | Default-route safety | Items 1605, 1415 and 1608 share the counting checklist, with distinct few-thread, several-thread and small-cost cells. Items 1690 and 1691 share rooted qualification for EL and failed DL setup. Item 1706 owns the algorithmic work on assertion-heavy and universal-heavy inputs. |
 | Rooted regression cases | Item 1540 owns the shoi-022 gate and its queue cell, with the eager merge-only cell under 1425. Item 1541 qualifies dependent part022 p01. Items 1410, 1706 and 1715 each retain the root-unit, assertion-heavy and universal-probe fixtures respectively. |
-| Incremental classification | Apply matched kept-versus-fresh taxonomy, coverage, peak and retained memory and first-edit evidence across 953, 1010, 1596 and 1725. Items 954, 955 and 1365 own residual comparison, repeat-work and EL patch costs. Identify bounds, changed data tables and index rebuilds per edit. |
+| Incremental classification | Apply matched kept-versus-fresh taxonomy, coverage, peak and retained memory and first-edit evidence across 953, 1010 and 1596. Items 954, 955 and 1365 own residual comparison, repeat-work and EL patch costs. Identify bounds, changed data tables and index rebuilds per edit. |
 | Cold ontology preparation | Item 539 owns admission, cancellation and cold-read acceptance. Items 736, 1297 and 749 own whole-ontology mapping, fast-head fallbacks and Individuals scans respectively. |
 | Merge review | Item 1139 owns general proposed merges. Item 1730 owns the shared semantic conservativity contract. Items 1655–1659 retain the governed-vocabulary extensions and item 459 retains non-semantic usage checks. |
 | Locality and mapping | Items 1731 and 1733 own locality and semantic SSSOM certification under 457. MIREOT and import refresh are separate from locality. SSSOM interchange and candidate matching remain independent of semantic proof and clash probes. |
@@ -891,7 +892,6 @@ and shared capability work above. Each phase keeps its declared prerequisites an
 | 1264 | **Admission before allocation in kept and full runs.** The context table grows before its admission, changed premises are normalized and interned before the build budget is installed, the general index buffers, the role closure, the profile check's list and the roots allocate before they are counted, and `Axioms::bytes` counts each disjointness set's header twice. Admit each of them before it allocates, and make the diagnostic of `Gauge::tell` report the numeric budget's own refusal. | [F24](specs/F24-owl-classification/SPEC.md#outcome) | M | Low |
 | 603 | **Native OWL 2 DL classification at EL speed.** Finish the Phase 7 engine work and the [Phase 8 coverage, proof and Intel gates](#native-dl-acceptance). | [F24](specs/F24-owl-classification/SPEC.md#non-goals) | XL | High |
 | 1025 | **Assertion-heavy Horn realness.** Item 1621 owns the remaining Intel checklist. The [shared timing rules](#shared-acceptance-and-ownership) separate it from the subsumer and unchanged-input comparisons. | [F24](specs/F24-owl-classification/SPEC.md#outcome), [measurements](benchmarks/el-classification/RESULTS.md#realness-in-the-horn-rules-with-individuals) | M | Low |
-| 1725 | **Benchmark-host confirmation of incremental native DL classification.** Confirm item 753's small-edit latencies, fallback costs, retained classifier memory and process resident memory on `atlas` against cold and fresh full classification across Horn ontologies with individuals, keys, universal properties and data restrictions, unrooted counting ALCHIQ workloads under cautious and eager expansion, and `tierd_data` counting workloads, checking exact taxonomy and consistency parity on every edit and publishing the `atlas` run record in the EL classification benchmark report. | [F24](specs/F24-owl-classification/SPEC.md#incremental-native-dl-classification), [measurements](benchmarks/el-classification/RESULTS.md#incremental-native-dl-classification) | S | Medium |
 | 1292 | **The Horn memory budget on `ore_ont_9724`.** The Horn rules pass their memory budget on `ore_ont_9724`, which is the larger of 1 GiB and 64 times the bytes of the run's index and axioms and does not depend on the host's memory. The run then leaves out the file's 1,149 functional, inverse-functional and inverse-property axioms, and their modules reach 20,463 classes. Find why the saturation grows past the budget, then reduce its cost or give the budget a measured exception, while item 693 follows the two Uberon-based files that pass the same budget. | [F24](specs/F24-owl-classification/SPEC.md#the-horn-rules) | M | Medium |
 | 1705 | **Incomparable named-class cross-products in rooted classification.** Under rooted Condition C2, named classes over `x` are pairwise incomparable, so multi-level covering disjunction trees such as BFO 1.1 generate tens of thousands of non-subsumed frontier disjunctions per context and pass 524,288 conclusions on `ore_ont_5359` and ablated `ore_ont_13545` and `ore_ont_9890` even after item 1284's self- and partner-subsumed elision. Recover exact HermiT taxonomies within 524,288 conclusions on those three files without weakening Condition C2 completeness or ordinary Horn coverage. | [F24](specs/F24-owl-classification/SPEC.md#the-rooted-work-bound-on-development-files) | M | Medium |
 | 1706 | **Assertion-heavy and universal-heavy rooted files under work and memory bounds.** After item 1284's pure top-universal indexing, `ore_ont_1199` (260k assertions), `ore_ont_8480` (42k assertions), ablated `ore_ont_9654` (604k assertions), `ore_ont_13928` (53k classes) and `ore_ont_7914` (transitive universal propagation) still exceed the rooted work bound or DL memory budget on the diagnostic uncounted route, while HermiT times out or runs out of heap on all five. Reduce per-assertion and universal-propagation work and memory on those files while preserving ordinary Horn coverage, and verify held-out ORE 2015 DL final-set behavior at item 603 Phase 8. | [F24](specs/F24-owl-classification/SPEC.md#the-rooted-work-bound-on-development-files) | M | Medium |
@@ -1511,6 +1511,11 @@ for them.
 |---|---|---|---|
 | 69 | **ARQ extras.** JavaScript functions, `afn:context`, the Leviathan library, the `JSON` query form, ARQ's `EXISTS { … }` group element, `AGG` with more than one argument, printing in `afn:print` and `afn:execTime`, and locale collation. This lower-priority extension is outside the completion path of server and Fuseki integration. | [G06](specs/G06-arq-query-extensions.md#roadmap-follow-ups-2026-10-12) | M each |
 | 70 | **Jena-compatible GeoSPARQL mode.** Not adopted. Sparkles keeps the answers that [COMPARISON.md](COMPARISON.md#geosparql) describes, and the number stays listed so that it is not reused. | [G01](specs/G01-geosparql/OUTCOME.md#roadmap-follow-ups-2026-10-12) | M |
+
+## Completed
+
+- Item 1725 qualifies item 753's incremental classifier and same-tier rebuilds on
+  [Atlas](benchmarks/el-classification/RESULTS.md#atlas-confirmation).
 
 ## Keeping this current
 

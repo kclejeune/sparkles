@@ -1,0 +1,119 @@
+#!/usr/bin/env bash
+# Pinned Wally build script for the Wave C item 1725 isolated timing-only overlay.
+#
+# Verifies the pinned base source commit/tree (`65308d5e4dd550d69588033b7acbb64fba290d17`),
+# checks the staged overlay patch SHA-256, applies the single-file example overlay cleanly
+# without modifying any tracked library or manifest file, runs Clippy and overlay unit
+# tests, builds `--locked --release -p sparkles-owl --example wc1725_incremental_bench`,
+# and writes `binaries.SHA256SUMS` + toolchain version receipts.
+#
+# Usage (on wally):
+#   ./build_overlay_wally.sh --source-tar /path/to/source.tar.gz --source-commit /path/to/source.commit --job-dir /path/to/wally-overlay-job
+set -euo pipefail
+
+BASE_COMMIT="65308d5e4dd550d69588033b7acbb64fba290d17"
+BASE_TREE="e9af5feb7aae49929aaa340b10c8e0971f27f01b"
+BASE_CRATES_TREE="a06229f80518710634d1a4686284ac3a502ee6c0"
+OVERLAY_REL="crates/sparkles-owl/examples/wc1725_incremental_bench.rs"
+
+stage_dir=$(cd -- "$(dirname -- "$0")" && pwd)
+source_tar=""
+source_commit=""
+job_dir=""
+
+while (($# > 0)); do
+    case "$1" in
+        --source-tar)
+            source_tar="$2"
+            shift 2
+            ;;
+        --source-commit)
+            source_commit="$2"
+            shift 2
+            ;;
+        --job-dir)
+            job_dir="$2"
+            shift 2
+            ;;
+        *)
+            echo "unknown option: $1" >&2
+            exit 2
+            ;;
+    esac
+done
+
+test -n "$source_tar" && test -f "$source_tar"
+test -n "$source_commit" && test -f "$source_commit"
+test -n "$job_dir"
+
+mkdir -p "$job_dir"
+job=$(cd -- "$job_dir" && pwd)
+exec > "$job/build.log" 2>&1
+finish() {
+    local code=$?
+    printf "%s\n" "$code" > "$job/exit"
+    date -u +%FT%TZ > "$job/finished"
+}
+trap finish EXIT
+
+# Verify staged bundle checksums before touching anything.
+(cd "$stage_dir" && sha256sum -c SHA256SUMS)
+
+mkdir -p "$HOME/lanes"
+exec 9>>"$HOME/lanes/.heavy.lock"
+flock -w 1800 9
+
+df -BG "$job"
+free -h
+test "$(df --output=avail -B1 "$job" | tail -1)" -ge 42949672960
+
+mkdir "$job/src"
+tar xzf "$source_tar" -C "$job/src"
+cd "$job/src"
+git init -q
+git add --force --all
+test "$(git write-tree)" = "$BASE_TREE"
+test "$(git hash-object -w -t commit "$source_commit")" = "$BASE_COMMIT"
+printf "%s\n" "$BASE_COMMIT" > .git/shallow
+git update-ref HEAD "$BASE_COMMIT"
+git diff --quiet HEAD
+test "$(git rev-parse HEAD:crates)" = "$BASE_CRATES_TREE"
+
+# Apply the isolated timing-only overlay patch (adds only OVERLAY_REL).
+git apply --check "$stage_dir/wc1725-timing-overlay.patch"
+git apply "$stage_dir/wc1725-timing-overlay.patch"
+
+# Prove zero tracked files were modified and only the single isolated example was added.
+git diff --quiet HEAD
+untracked=$(git ls-files --others --exclude-standard)
+test "$untracked" = "$OVERLAY_REL"
+expected_overlay_sha=$(awk '$2 == "wc1725_incremental_bench.rs" {print $1}' "$stage_dir/OVERLAY_TARGET.SHA256SUMS")
+actual_overlay_sha=$(sha256sum "$OVERLAY_REL" | awk '{print $1}')
+test "$actual_overlay_sha" = "$expected_overlay_sha"
+
+export RUSTUP_TOOLCHAIN=1.99.1
+export RUSTUP_AUTO_INSTALL=0
+export CARGO_BUILD_JOBS=4
+export CARGO_TERM_COLOR=never
+export PATH="$HOME/.local/share/mbx/bin:$HOME/.local/share/mise/installs/mr-boxington/1.29.1/.mise-bins:$HOME/.cargo/bin:$PATH"
+
+mbx --version | tee "$job/mbx.version"
+rustc --version --verbose | tee "$job/rustc.version"
+cargo --version | tee "$job/cargo.version"
+test "$(command -v cargo)" = "$HOME/.local/share/mbx/bin/cargo"
+
+# Native lint + unit tests on the overlay target, then release build.
+mbx clippy --locked -p sparkles-owl --example wc1725_incremental_bench -- -D warnings
+mbx test --locked -p sparkles-owl --example wc1725_incremental_bench
+mbx build --locked --release -p sparkles-owl --example wc1725_incremental_bench
+
+mkdir -p "$job/bin"
+mbx sparkles-task -- cp target/release/examples/wc1725_incremental_bench "$job/bin/"
+
+# Re-verify tracked files remain 100% untouched.
+git diff --quiet HEAD
+
+printf "%s\n%s\n%s\n" "$BASE_COMMIT" "$BASE_TREE" "$BASE_CRATES_TREE" > "$job/source.tsv"
+cp "$stage_dir/wc1725-timing-overlay.patch" "$job/wc1725-timing-overlay.patch"
+cd "$job"
+sha256sum bin/wc1725_incremental_bench wc1725-timing-overlay.patch source.tsv mbx.version rustc.version cargo.version > binaries.SHA256SUMS
