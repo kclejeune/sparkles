@@ -1199,7 +1199,8 @@ of a nonzero status depends on the command.
 | `compare` | `1`, `2` | Different RDF graphs use `1`. A comparison error uses `2`. |
 | `fmt --check`, `lint` | `1`, `2` | A formatting change or lint finding uses `1`. A tool error uses `2`. |
 | `merge`, `revert`, `cherry-pick` | `2` | Conflicts prevent the operation from completing. |
-| A write rejected by the validation guard | `3` | The guard refused that write. See the findings on standard error. |
+| Local `update` or `load` rejected by the validation guard | `3` | The guard refused the write. See the findings on standard error. |
+| Remote `update`, `load`, or `patch` rejected by the server | `1` | The HTTP refusal is a command error. See the returned status and message on standard error. |
 | `memory` | `3`, `75` | A partial operation uses `3`. An unreachable server uses `75`. |
 | Backup and branch operations with interrupt handling | `130` | The operation was interrupted. |
 

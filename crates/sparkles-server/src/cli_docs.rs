@@ -110,6 +110,11 @@ pub(crate) fn group_root_help(cmd: Command) -> Command {
     for (heading, names) in COMMAND_GROUPS {
         let commands = names.iter().filter_map(|name| cmd.find_subcommand(name));
         write_group(&mut help, heading, commands);
+        if *heading == "Datasets and history" {
+            help.push_str(
+                "  Use log for commits, diff for state differences, and history for changes.\n\n",
+            );
+        }
     }
     // Keep newly added commands discoverable while their group is being assigned.
     let ungrouped = cmd.get_subcommands().filter(|command| {
