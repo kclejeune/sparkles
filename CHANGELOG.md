@@ -2,6 +2,47 @@
 
 ## Unreleased
 
+### Proof extensions and locality and domination repairs for rooted selection
+
+Extended the completeness proof for the repaired ground-body selection and non-root
+ground-body cut of rooted OWL 2 DL classification with Lemmas L7 through L13 (roadmap
+item 1220), relative to item 804's stage-of-facts model construction for uncut empty-body
+clauses. The new lemmas prove transitive marker propagation and constants-only multi-hop
+Pred (preserving constants-only shape with enlarged residues) alongside single-hop
+local-calculus preservation, productive-trigger discharge and `register_body`/`rpred_c` root
+producer delivery for bodies already in `M(I_0)`, restricted outside `f_e(u)` replacement
+for false-residue constants-only Origin A and C cases, counting lifting with maximal-pivot
+recovery at `u↓`, Join discharge to `S_0` and unblocked reverse query Eq once an active
+maximal `x ≈ u↓` producer is available, two-role reused named contexts, and `S_0` discharge
+for rooted-edge Eq and Factor in query and root contexts. Multi-context model-fragment
+lifting for outside non-`pred_ready` residual heads, body-side lifting for clauses derived
+from excluded non-productive or congruent ground triggers, outside-origin residual and
+producer induction across Origins A, C, and D, and ordered Eq and Factor pivot recovery in
+query contexts and over `f_e(u_0)` remain open in item 1220. Falsification checking also
+uncovered and repaired three calculus defects: `dl_rules::local_in` keeps selected equalities
+mixing `x` or `y` with `f_e(u)`, inequalities over `x` or `y`, reflexive role atoms
+`r(x, x)` and `r(y, y)` (where raw `r(y, y)` is omitted by `Rooted::over_y` while
+`diagonal_literal` normalizes registered `SelfLoop` roles to `pred_ready` `Self_s(y)`), and
+`diagonal_literal`-normalized `SelfLoop` and `self_atoms` `Atom(d, X)` local in `dl_eq`
+(where `r(x, x)`, diagonal atoms over `x`, and inequalities are eligible `Eq` targets and
+`Factor` acts on pairs of equalities); `dl_rules::has_dominated_local_head` prevents `gbody`
+and `sel` from deadlocking clauses whose maximal `no_xy` atom or role dominates a
+non-`pred_ready` literal over `x`, `y`, or `f_s(x)` under `Rooted::gt` symmetrically across
+arrival orders on participating alternatives in `dl_eq`, `hyper_at` (including 2- and
+3+-body `dx.by_body` partners), `hyper_roles`, `on_role`, and pure-ground counting in
+`dl_root/count.rs` (`on_max`, `on_filler`, `on_self_filler`, `Maximum::apply` with
+eligible-subset and per-subset product payload accounting, and `Maximum::product` with
+disjoint uncut/domination products and ground-restriction-aware pruning in
+`Found::ground_products_in`), with metered head and product-selection scans; and
+`Clause::maximal_rooted` prevents an `over_y` atom from hiding a non-`pred_ready`
+inequality `x ≉ y`. Direct rule-level falsification tests compare cut and uncut controls
+across arrival orders for `dl_eq`, unary, binary, and 3-body `hyper_at`, `on_role`,
+`hyper_roles`, `on_max`, `on_filler`, `on_self_filler`, competing-subrole pruning, and
+`over_y` vs `x ≉ y`, alongside separate default-cut tests for disjoint empty-body
+domination queuing, counting eligible-subset and payload-multiplier hard bounds, metered
+domination and product-selection scans with refusal checks, injected-pivot checks, and
+told-denial checks, plus eight HermiT-verified targeted fixtures.
+
 ### Rooted redundancy elision and pure top-universal indexing
 
 Rooted OWL 2 DL classification adds three sound redundancy reductions (roadmap item 1284)

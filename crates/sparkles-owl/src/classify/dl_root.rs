@@ -1766,13 +1766,36 @@ fn for_each_partner_of(
     true
 }
 
-/// Visits each live, un-`gbody`-cut premise of `a(u)` directly from the borrowed store in
-/// store order without allocating an intermediate partner buffer or interning missing
-/// literals, calling `f` with `(partner_body, partner_head, without_lit, fact)`. Each
-/// entry of the store's index that it reads is a read of `meter` (item 1280), and the visit
-/// is false once a check of the bounds stopped the meter. The visit `f` reads the
-/// partner's literals that it touches through the same meter, as the `_read` helpers below
-/// do, and answers false once the meter stopped, which ends the visit false.
+/// How [`for_each_partner_at_mode`] filters `gbody`-cut stored partners of a constant atom.
+#[derive(Clone, Copy)]
+enum PartnerMode {
+    /// Empty-body incoming premise without a dominated local head (binary rules): accept
+    /// `!s.gbody` plus `s.gbody` clauses whose head carries a dominated local literal under
+    /// `a(u)`.
+    Normal,
+    /// Uncut, non-dominated partners only (`!s.gbody && !dom`): keeps the uncut product
+    /// of a 3+-body rule strictly disjoint from the per-position dominated products.
+    UncutNonDom,
+    /// Every live stored partner: used when another participating premise in this product
+    /// is guaranteed to carry a dominated local head.
+    AnyLive,
+    /// Only live stored partners whose head carries a dominated local literal under `a(u)`.
+    DominatedOnly,
+    /// Only live stored partners whose head does NOT carry a dominated local literal under
+    /// `a(u)`: keeps earlier positions disjoint across per-position dominated products in
+    /// 3+-body rules.
+    NonDom,
+}
+
+/// Visits each live, un-`gbody`-cut (or dominated-local-head) premise of `a(u)` directly from
+/// the borrowed store in store order without allocating an intermediate partner buffer or
+/// interning missing literals, calling `f` with `(partner_body, partner_head, without_lit,
+/// fact)`. Each entry of the store's index and each head literal inspected by the domination
+/// predicate is a read of `meter` (item 1280), and the visit is false once a check of the
+/// bounds stopped the meter. The visit `f` reads the partner's literals that it touches
+/// through the same meter, as the `_read` helpers below do, and answers false once the meter
+/// stopped, which ends the visit false.
+#[cfg(test)]
 fn for_each_partner_at<S: Sink>(
     ix: &Index,
     st: &State,
@@ -1780,16 +1803,38 @@ fn for_each_partner_at<S: Sink>(
     meter: &Meter,
     a: Ex,
     u: u32,
+    f: impl FnMut(&[Lit], &[Lit], Option<Lit>, bool) -> bool,
+) -> bool {
+    for_each_partner_at_mode(ix, st, out, meter, a, u, PartnerMode::Normal, f)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn for_each_partner_at_mode<S: Sink>(
+    ix: &Index,
+    st: &State,
+    out: &S,
+    meter: &Meter,
+    a: Ex,
+    u: u32,
+    mode: PartnerMode,
     mut f: impl FnMut(&[Lit], &[Lit], Option<Lit>, bool) -> bool,
 ) -> bool {
     if a == TOP {
-        return f(&[], &[], None, true);
+        return match mode {
+            PartnerMode::DominatedOnly => true,
+            PartnerMode::Normal
+            | PartnerMode::UncutNonDom
+            | PartnerMode::AnyLive
+            | PartnerMode::NonDom => f(&[], &[], None, true),
+        };
     }
     let Some(d) = dl(st) else {
         return true;
     };
-    let inv = inv_of(ix, dix(ix));
-    let Some(l) = out.dl().lits.get(XLit::Atom(a, RTerm::C(u)), inv) else {
+    let dx = dix(ix);
+    let inv = inv_of(ix, dx);
+    let av = XLit::Atom(a, RTerm::C(u));
+    let Some(l) = out.dl().lits.get(av, inv) else {
         return true;
     };
     for &i in d.store.by_xl.get(&l).into_iter().flatten() {
@@ -1797,11 +1842,131 @@ fn for_each_partner_at<S: Sink>(
             return false;
         }
         let s = &d.store.clauses[i as usize];
-        if !s.dead && !s.gbody && !f(s.c.body(), s.c.head(), Some(l), s.fact) {
+        if s.dead {
+            continue;
+        }
+        let allowed = match mode {
+            PartnerMode::Normal => {
+                if !s.gbody {
+                    true
+                } else {
+                    let Some(dom) = super::dl_rules::has_dominated_local_head(
+                        meter,
+                        out,
+                        ix,
+                        dx,
+                        &out.dl().lits,
+                        av,
+                        s.c.head(),
+                        Some(l),
+                    ) else {
+                        return false;
+                    };
+                    dom
+                }
+            }
+            PartnerMode::UncutNonDom => {
+                if s.gbody {
+                    false
+                } else {
+                    let Some(dom) = super::dl_rules::has_dominated_local_head(
+                        meter,
+                        out,
+                        ix,
+                        dx,
+                        &out.dl().lits,
+                        av,
+                        s.c.head(),
+                        Some(l),
+                    ) else {
+                        return false;
+                    };
+                    !dom
+                }
+            }
+            PartnerMode::AnyLive => true,
+            PartnerMode::DominatedOnly => {
+                let Some(dom) = super::dl_rules::has_dominated_local_head(
+                    meter,
+                    out,
+                    ix,
+                    dx,
+                    &out.dl().lits,
+                    av,
+                    s.c.head(),
+                    Some(l),
+                ) else {
+                    return false;
+                };
+                dom
+            }
+            PartnerMode::NonDom => {
+                let Some(dom) = super::dl_rules::has_dominated_local_head(
+                    meter,
+                    out,
+                    ix,
+                    dx,
+                    &out.dl().lits,
+                    av,
+                    s.c.head(),
+                    Some(l),
+                ) else {
+                    return false;
+                };
+                !dom
+            }
+        };
+        if allowed && !f(s.c.body(), s.c.head(), Some(l), s.fact) {
             return false;
         }
     }
     true
+}
+
+/// Whether `a(u)` has at least one live stored partner carrying a dominated local head,
+/// metered through `meter`. Returns `None` once a bounds check stops the meter.
+fn has_dominated_partner_at<S: Sink>(
+    ix: &Index,
+    st: &State,
+    out: &S,
+    meter: &Meter,
+    a: Ex,
+    u: u32,
+) -> Option<bool> {
+    if a == TOP {
+        return Some(false);
+    }
+    let Some(d) = dl(st) else {
+        return Some(false);
+    };
+    let dx = dix(ix);
+    let inv = inv_of(ix, dx);
+    let av = XLit::Atom(a, RTerm::C(u));
+    let Some(l) = out.dl().lits.get(av, inv) else {
+        return Some(false);
+    };
+    for &i in d.store.by_xl.get(&l).into_iter().flatten() {
+        if !meter.read(1, out) {
+            return None;
+        }
+        let s = &d.store.clauses[i as usize];
+        if s.dead {
+            continue;
+        }
+        if super::dl_rules::has_dominated_local_head(
+            meter,
+            out,
+            ix,
+            dx,
+            &out.dl().lits,
+            av,
+            s.c.head(),
+            Some(l),
+        )? {
+            return Some(true);
+        }
+    }
+    Some(false)
 }
 
 /// [`restricted_parts`], reading each literal it tests through `meter` in spans, `None`
@@ -2177,6 +2342,7 @@ pub(super) fn trace_shared_parts(
 /// allocating an intermediate partner buffer, pre-admitting `Found::one` growth and every
 /// emitted `Side` buffer through `out` before allocation. Returns `false` on memory refusal
 /// or overflow (marking `st` interrupted).
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(super) fn push_partners_admitted<S: Sink>(
     ix: &Index,
@@ -2189,11 +2355,38 @@ pub(super) fn push_partners_admitted<S: Sink>(
     prem: &Side,
     found: &mut Found,
 ) -> bool {
+    push_partners_admitted_mode(
+        ix,
+        st,
+        out,
+        partner_ex,
+        u,
+        add_ex,
+        check_fact,
+        prem,
+        PartnerMode::Normal,
+        found,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn push_partners_admitted_mode<S: Sink>(
+    ix: &Index,
+    st: &mut State,
+    out: &mut Guard<'_, S>,
+    partner_ex: Ex,
+    u: u32,
+    add_ex: Option<Ex>,
+    check_fact: bool,
+    prem: &Side,
+    mode: PartnerMode,
+    found: &mut Found,
+) -> bool {
     let dx = dix(ix);
     let inv = inv_of(ix, dx);
     let meter = Meter::checks();
     let mut any_partner = false;
-    if !for_each_partner_at(ix, st, out, &meter, partner_ex, u, |_, _, _, _| {
+    if !for_each_partner_at_mode(ix, st, out, &meter, partner_ex, u, mode, |_, _, _, _| {
         any_partner = true;
         true
     }) {
@@ -2217,13 +2410,14 @@ pub(super) fn push_partners_admitted<S: Sink>(
     let mut add_count = 0usize;
     let mut side_bytes = 0usize;
     let mut overflow = false;
-    let go = for_each_partner_at(
+    let go = for_each_partner_at_mode(
         ix,
         st,
         out,
         &meter,
         partner_ex,
         u,
+        mode,
         |pb, ph, without, fact| {
             if overflow {
                 return true;
@@ -2286,13 +2480,14 @@ pub(super) fn push_partners_admitted<S: Sink>(
         mark_interrupted(st);
         return false;
     }
-    let go = for_each_partner_at(
+    let go = for_each_partner_at_mode(
         ix,
         st,
         out,
         &meter,
         partner_ex,
         u,
+        mode,
         |pb, ph, without, fact| {
             let o: &Guard<'_, S> = out;
             let lits = &o.dl().lits;
@@ -2509,7 +2704,7 @@ fn defer_ground_holder<S: Sink>(
 /// premise cut by `gbody` (including a marker) takes only the universals over the role
 /// atoms from u that are local to the context ([`super::dl_rules::local`]).
 #[allow(clippy::too_many_arguments)]
-fn hyper_at<S: Sink>(
+pub(super) fn hyper_at<S: Sink>(
     ix: &Index,
     st: &mut State,
     out: &mut Guard<'_, S>,
@@ -2521,68 +2716,96 @@ fn hyper_at<S: Sink>(
 ) -> bool {
     found.rule = "hyperc";
     let dx = dix(ix);
-    if gbody {
-        if prem.1.is_empty()
-            && let Some(l) = out
-                .dl()
-                .lits
-                .get(XLit::Atom(d, RTerm::C(u)), inv_of(ix, dx))
-        {
-            match defer_ground_holder(ix, st, &*out, l, &prem.0) {
-                Some(true) => return true,
-                Some(false) => {}
-                None => return false,
-            }
-        }
-        return hyper_roles(ix, st, out, d, u, prem, found, gbody);
-    }
+    let raw_gbody = gbody;
+    let head_meter = Meter::checks();
+    let Some(prem_dom) = super::dl_rules::has_dominated_local_head(
+        &head_meter,
+        &*out,
+        ix,
+        dx,
+        &out.dl().lits,
+        XLit::Atom(d, RTerm::C(u)),
+        &prem.1,
+        None,
+    ) else {
+        mark_interrupted(st);
+        return false;
+    };
+    let cut_prem = raw_gbody && !prem_dom;
     let h = ix.head(d);
-    match h.node {
-        Node::Conj(a, b) => {
-            let Some(la) = atom_admitted(ix, out, a, u) else {
-                mark_interrupted(st);
-                return false;
-            };
-            let Some(lb) = atom_admitted(ix, out, b, u) else {
-                mark_interrupted(st);
-                return false;
-            };
-            if !put_with_fact_parts_admitted(
-                ix,
-                st,
-                out,
-                found,
-                true,
-                true,
-                prem,
-                &[],
-                &[],
-                None,
-                Some(la),
-            ) || !put_with_fact_parts_admitted(
-                ix,
-                st,
-                out,
-                found,
-                true,
-                true,
-                prem,
-                &[],
-                &[],
-                None,
-                Some(lb),
-            ) {
-                mark_interrupted(st);
-                return false;
+    if !cut_prem {
+        match h.node {
+            Node::Conj(a, b) => {
+                let Some(la) = atom_admitted(ix, out, a, u) else {
+                    mark_interrupted(st);
+                    return false;
+                };
+                let Some(lb) = atom_admitted(ix, out, b, u) else {
+                    mark_interrupted(st);
+                    return false;
+                };
+                if !put_with_fact_parts_admitted(
+                    ix,
+                    st,
+                    out,
+                    found,
+                    true,
+                    true,
+                    prem,
+                    &[],
+                    &[],
+                    None,
+                    Some(la),
+                ) || !put_with_fact_parts_admitted(
+                    ix,
+                    st,
+                    out,
+                    found,
+                    true,
+                    true,
+                    prem,
+                    &[],
+                    &[],
+                    None,
+                    Some(lb),
+                ) {
+                    mark_interrupted(st);
+                    return false;
+                }
             }
-        }
-        Node::Exist(r, _) => {
-            let f = match super::dl_rules::into_nominal(ix, d) {
-                Some((_, v)) => RTerm::C(v),
-                None => RTerm::Fc(d, u),
-            };
-            for xl in [XLit::Role(r, RTerm::C(u), f), XLit::Atom(h.succ, f)] {
-                let Some(made) = lit_admitted(ix, out, xl) else {
+            Node::Exist(r, _) => {
+                let f = match super::dl_rules::into_nominal(ix, d) {
+                    Some((_, v)) => RTerm::C(v),
+                    None => RTerm::Fc(d, u),
+                };
+                for xl in [XLit::Role(r, RTerm::C(u), f), XLit::Atom(h.succ, f)] {
+                    let Some(made) = lit_admitted(ix, out, xl) else {
+                        mark_interrupted(st);
+                        return false;
+                    };
+                    if let Made::Lit(l) = made
+                        && !put_with_fact_parts_admitted(
+                            ix,
+                            st,
+                            out,
+                            found,
+                            true,
+                            true,
+                            prem,
+                            &[],
+                            &[],
+                            None,
+                            Some(l),
+                        )
+                    {
+                        mark_interrupted(st);
+                        return false;
+                    }
+                }
+            }
+            // N_v(x) → x ≈ v
+            Node::Nominal(v) if v != u => {
+                let Some(made) = lit_admitted(ix, out, XLit::Eq(RTerm::C(v), RTerm::C(u))) else {
                     mark_interrupted(st);
                     return false;
                 };
@@ -2605,102 +2828,99 @@ fn hyper_at<S: Sink>(
                     return false;
                 }
             }
+            _ => {}
         }
-        // N_v(x) → x ≈ v
-        Node::Nominal(v) if v != u => {
-            let Some(made) = lit_admitted(ix, out, XLit::Eq(RTerm::C(v), RTerm::C(u))) else {
-                mark_interrupted(st);
-                return false;
-            };
-            if let Made::Lit(l) = made
-                && !put_with_fact_parts_admitted(
-                    ix,
-                    st,
-                    out,
-                    found,
-                    true,
-                    true,
-                    prem,
-                    &[],
-                    &[],
-                    None,
-                    Some(l),
-                )
-            {
-                mark_interrupted(st);
-                return false;
-            }
-        }
-        _ => {}
-    }
-    // M(x) → f_i(x) ≉ f_j(x) of a minimum's holder
-    if let Some(es) = dx.ne_of.get(&d) {
-        for (i, &a) in es.iter().enumerate() {
-            for &b in &es[i + 1..] {
-                let Some(made) = lit_admitted(ix, out, XLit::Ne(RTerm::Fc(a, u), RTerm::Fc(b, u)))
-                else {
-                    mark_interrupted(st);
-                    return false;
-                };
-                if let Made::Lit(n) = made
-                    && !put_with_fact_parts_admitted(
-                        ix,
-                        st,
-                        out,
-                        found,
-                        true,
-                        true,
-                        prem,
-                        &[],
-                        &[],
-                        None,
-                        Some(n),
-                    )
-                {
-                    mark_interrupted(st);
-                    return false;
+        // M(x) → f_i(x) ≉ f_j(x) of a minimum's holder
+        if let Some(es) = dx.ne_of.get(&d) {
+            for (i, &a) in es.iter().enumerate() {
+                for &b in &es[i + 1..] {
+                    let Some(made) =
+                        lit_admitted(ix, out, XLit::Ne(RTerm::Fc(a, u), RTerm::Fc(b, u)))
+                    else {
+                        mark_interrupted(st);
+                        return false;
+                    };
+                    if let Made::Lit(n) = made
+                        && !put_with_fact_parts_admitted(
+                            ix,
+                            st,
+                            out,
+                            found,
+                            true,
+                            true,
+                            prem,
+                            &[],
+                            &[],
+                            None,
+                            Some(n),
+                        )
+                    {
+                        mark_interrupted(st);
+                        return false;
+                    }
                 }
             }
         }
+        let meter = Meter::checks();
+        for &t in ix.told_of(h) {
+            if !meter.read(1, &*out) {
+                mark_interrupted(st);
+                return false;
+            }
+            if dx.is_top_pure_univ(t) {
+                continue;
+            }
+            let Some(lt) = atom_admitted(ix, out, t, u) else {
+                mark_interrupted(st);
+                return false;
+            };
+            if !put_with_fact_parts_admitted(
+                ix,
+                st,
+                out,
+                found,
+                true,
+                true,
+                prem,
+                &[],
+                &[],
+                None,
+                Some(lt),
+            ) {
+                mark_interrupted(st);
+                return false;
+            }
+        }
     }
-    let meter = Meter::checks();
-    for &t in ix.told_of(h) {
-        if !meter.read(1, &*out) {
-            mark_interrupted(st);
-            return false;
-        }
-        if dx.is_top_pure_univ(t) {
-            continue;
-        }
-        let Some(lt) = atom_admitted(ix, out, t, u) else {
-            mark_interrupted(st);
-            return false;
-        };
-        if !put_with_fact_parts_admitted(
-            ix,
-            st,
-            out,
-            found,
-            true,
-            true,
-            prem,
-            &[],
-            &[],
-            None,
-            Some(lt),
-        ) {
-            mark_interrupted(st);
-            return false;
-        }
-    }
+    let binary_mode = if prem_dom {
+        PartnerMode::AnyLive
+    } else if cut_prem {
+        PartnerMode::DominatedOnly
+    } else {
+        PartnerMode::Normal
+    };
     for &(p, k) in ix.conj_of(h) {
-        if !push_partners_admitted(ix, st, out, p, u, Some(k), true, prem, found) {
+        if !push_partners_admitted_mode(ix, st, out, p, u, Some(k), true, prem, binary_mode, found)
+        {
             return false;
         }
     }
     for &set in ix.disjoint_of(h) {
         for &m in &dx.sets[set as usize] {
-            if m != d && !push_partners_admitted(ix, st, out, m, u, None, false, prem, found) {
+            if m != d
+                && !push_partners_admitted_mode(
+                    ix,
+                    st,
+                    out,
+                    m,
+                    u,
+                    None,
+                    false,
+                    prem,
+                    binary_mode,
+                    found,
+                )
+            {
                 return false;
             }
         }
@@ -2710,8 +2930,219 @@ fn hyper_at<S: Sink>(
         let empty_side = unit();
         // one meter for every clause of d, which reads each body position it visits
         let meter = Meter::checks();
+        let emit_product = |body: &[Ex],
+                            head: &[Ex],
+                            st: &mut State,
+                            out: &mut Guard<'_, S>,
+                            found: &mut Found,
+                            pos_mode: &dyn Fn(usize) -> PartnerMode|
+         -> bool {
+            let Some(mut lists_bytes) = body.len().checked_mul(std::mem::size_of::<Vec<Side>>())
+            else {
+                out.speculative_overflow();
+                mark_interrupted(st);
+                return false;
+            };
+            let mut empty_pos = false;
+            let mut max_list_len = 0usize;
+            let mut overflow = false;
+            for (idx, &a) in body.iter().enumerate() {
+                if !meter.read(1, out) {
+                    mark_interrupted(st);
+                    return false;
+                }
+                let mut count = 0usize;
+                let mut sides_bytes = 0usize;
+                if a == d {
+                    count = 1;
+                    let Some(b) = side_exact_bytes(prem.0.len(), prem.1.len()) else {
+                        overflow = true;
+                        break;
+                    };
+                    sides_bytes = b;
+                } else {
+                    let mode = pos_mode(idx);
+                    let go = for_each_partner_at_mode(
+                        ix,
+                        st,
+                        out,
+                        &meter,
+                        a,
+                        u,
+                        mode,
+                        |pb, ph, without, _| {
+                            if overflow {
+                                return true;
+                            }
+                            let Some(b) = side_parts_bytes_read(
+                                &meter,
+                                out,
+                                &empty_side,
+                                pb,
+                                ph,
+                                without,
+                                None,
+                            ) else {
+                                return false;
+                            };
+                            let Some(sb) = b.and_then(|b| sides_bytes.checked_add(b)) else {
+                                overflow = true;
+                                return true;
+                            };
+                            let Some(nc) = count.checked_add(1) else {
+                                overflow = true;
+                                return true;
+                            };
+                            count = nc;
+                            sides_bytes = sb;
+                            true
+                        },
+                    );
+                    if !go {
+                        mark_interrupted(st);
+                        return false;
+                    }
+                    if overflow {
+                        break;
+                    }
+                }
+                if count == 0 {
+                    empty_pos = true;
+                    break;
+                }
+                max_list_len = max_list_len.max(count);
+                let Some(pos_bytes) = count
+                    .checked_mul(std::mem::size_of::<Side>())
+                    .and_then(|b| b.checked_add(sides_bytes))
+                    .and_then(|b| lists_bytes.checked_add(b))
+                else {
+                    overflow = true;
+                    break;
+                };
+                lists_bytes = pos_bytes;
+            }
+            if overflow {
+                out.speculative_overflow();
+                mark_interrupted(st);
+                return false;
+            }
+            if empty_pos {
+                return true;
+            }
+            let Some(base_bytes) = side_exact_bytes(0, head.len()) else {
+                out.speculative_overflow();
+                mark_interrupted(st);
+                return false;
+            };
+            let Some(prod_bytes) = lists_bytes.checked_add(base_bytes) else {
+                out.speculative_overflow();
+                mark_interrupted(st);
+                return false;
+            };
+            let prune_scratch = if max_list_len < 2 {
+                0
+            } else {
+                let Some(ps) = max_list_len.checked_mul(PRUNE_SCRATCH_ELEM) else {
+                    out.speculative_overflow();
+                    mark_interrupted(st);
+                    return false;
+                };
+                ps
+            };
+            if !found.reserve_prod_admitted(prod_bytes, prune_scratch, 0, out) {
+                mark_interrupted(st);
+                return false;
+            }
+            let mut h_lits = Vec::with_capacity(head.len());
+            for &a in head.iter() {
+                let Some(la) = atom_admitted(ix, out, a, u) else {
+                    drop(h_lits);
+                    out.release_to(found.held_bytes());
+                    mark_interrupted(st);
+                    return false;
+                };
+                h_lits.push(la);
+            }
+            // the build reads each body position and copies the fixed premise in spans
+            // through the meter of the sizing, as it reads each partner it copies
+            let mut lists = Vec::with_capacity(body.len());
+            for (idx, &a) in body.iter().enumerate() {
+                if !meter.read(1, out) {
+                    drop((lists, h_lits));
+                    out.release_to(found.held_bytes());
+                    mark_interrupted(st);
+                    return false;
+                }
+                if a == d {
+                    let mut pb = Vec::with_capacity(prem.0.len());
+                    let mut ph = Vec::with_capacity(prem.1.len());
+                    if !meter.extend(&mut pb, &prem.0, &*out)
+                        || !meter.extend(&mut ph, &prem.1, &*out)
+                    {
+                        drop((pb, ph, lists, h_lits));
+                        out.release_to(found.held_bytes());
+                        mark_interrupted(st);
+                        return false;
+                    }
+                    lists.push(vec![(pb, ph)]);
+                } else {
+                    let mode = pos_mode(idx);
+                    let mut count = 0usize;
+                    let mut v = Vec::new();
+                    let go =
+                        for_each_partner_at_mode(ix, st, out, &meter, a, u, mode, |_, _, _, _| {
+                            count += 1;
+                            true
+                        }) && {
+                            v.reserve_exact(count);
+                            for_each_partner_at_mode(
+                                ix,
+                                st,
+                                out,
+                                &meter,
+                                a,
+                                u,
+                                mode,
+                                |pb, ph, without, _| {
+                                    let Some(m) = merge_parts_read(
+                                        &meter,
+                                        out,
+                                        &empty_side,
+                                        pb,
+                                        ph,
+                                        without,
+                                        None,
+                                    ) else {
+                                        return false;
+                                    };
+                                    v.push(m);
+                                    true
+                                },
+                            )
+                        };
+                    if !go {
+                        drop((v, lists, h_lits));
+                        out.release_to(found.held_bytes());
+                        mark_interrupted(st);
+                        return false;
+                    }
+                    lists.push(v);
+                }
+            }
+            let base: Side = (Vec::new(), h_lits);
+            debug_assert_eq!(
+                super::dl_rules::prod_inner_bytes(lists.capacity(), &lists, &base),
+                prod_bytes
+            );
+            found.ground_products_in(lists, base, &out.dl().lits, inv_of(ix, dx));
+            out.release_to(found.held_bytes());
+            true
+        };
         for &cl in ids {
             let (body, head) = &dx.clauses[cl as usize];
+            if cut_prem && body.len() <= 1 {
+                continue;
+            }
             // Unit-only specialization: every certified root unit (including implicit TOP)
             // has the empty residual, which subsumes every alternative at its position.
             // If every body position has such a witness, pruning leaves only `base`, which
@@ -2780,182 +3211,74 @@ fn hyper_at<S: Sink>(
                 }
                 continue;
             }
-            let Some(mut lists_bytes) = body.len().checked_mul(std::mem::size_of::<Vec<Side>>())
-            else {
-                out.speculative_overflow();
-                mark_interrupted(st);
-                return false;
-            };
-            let mut empty_pos = false;
-            let mut max_list_len = 0usize;
-            let mut overflow = false;
-            for &a in body.iter() {
-                if !meter.read(1, out) {
-                    mark_interrupted(st);
+            if prem_dom {
+                if !emit_product(body, head, st, out, found, &|_| PartnerMode::AnyLive) {
                     return false;
                 }
-                let mut count = 0usize;
-                let mut sides_bytes = 0usize;
-                if a == d {
-                    count = 1;
-                    let Some(b) = side_exact_bytes(prem.0.len(), prem.1.len()) else {
-                        overflow = true;
-                        break;
-                    };
-                    sides_bytes = b;
+            } else if body.len() <= 2 {
+                let mode = if cut_prem {
+                    PartnerMode::DominatedOnly
                 } else {
-                    let go =
-                        for_each_partner_at(ix, st, out, &meter, a, u, |pb, ph, without, _| {
-                            if overflow {
-                                return true;
-                            }
-                            let Some(b) = side_parts_bytes_read(
-                                &meter,
-                                out,
-                                &empty_side,
-                                pb,
-                                ph,
-                                without,
-                                None,
-                            ) else {
-                                return false;
-                            };
-                            let Some(sb) = b.and_then(|b| sides_bytes.checked_add(b)) else {
-                                overflow = true;
-                                return true;
-                            };
-                            let Some(nc) = count.checked_add(1) else {
-                                overflow = true;
-                                return true;
-                            };
-                            count = nc;
-                            sides_bytes = sb;
-                            true
-                        });
-                    if !go {
-                        mark_interrupted(st);
-                        return false;
-                    }
-                    if overflow {
-                        break;
-                    }
-                }
-                if count == 0 {
-                    empty_pos = true;
-                    break;
-                }
-                max_list_len = max_list_len.max(count);
-                let Some(pos_bytes) = count
-                    .checked_mul(std::mem::size_of::<Side>())
-                    .and_then(|b| b.checked_add(sides_bytes))
-                    .and_then(|b| lists_bytes.checked_add(b))
-                else {
-                    overflow = true;
-                    break;
+                    PartnerMode::Normal
                 };
-                lists_bytes = pos_bytes;
-            }
-            if overflow {
-                out.speculative_overflow();
-                mark_interrupted(st);
-                return false;
-            }
-            if empty_pos {
-                continue;
-            }
-            let Some(base_bytes) = side_exact_bytes(0, head.len()) else {
-                out.speculative_overflow();
-                mark_interrupted(st);
-                return false;
-            };
-            let Some(prod_bytes) = lists_bytes.checked_add(base_bytes) else {
-                out.speculative_overflow();
-                mark_interrupted(st);
-                return false;
-            };
-            let prune_scratch = if max_list_len < 2 {
-                0
+                if !emit_product(body, head, st, out, found, &|_| mode) {
+                    return false;
+                }
             } else {
-                let Some(ps) = max_list_len.checked_mul(PRUNE_SCRATCH_ELEM) else {
-                    out.speculative_overflow();
-                    mark_interrupted(st);
-                    return false;
-                };
-                ps
-            };
-            if !found.reserve_prod_admitted(prod_bytes, prune_scratch, 0, out) {
-                mark_interrupted(st);
-                return false;
-            }
-            let mut h_lits = Vec::with_capacity(head.len());
-            for &a in head.iter() {
-                let Some(la) = atom_admitted(ix, out, a, u) else {
-                    drop(h_lits);
-                    out.release_to(found.held_bytes());
-                    mark_interrupted(st);
-                    return false;
-                };
-                h_lits.push(la);
-            }
-            // the build reads each body position and copies the fixed premise in spans
-            // through the meter of the sizing, as it reads each partner it copies
-            let mut lists = Vec::with_capacity(body.len());
-            for &a in body.iter() {
-                if !meter.read(1, out) {
-                    drop((lists, h_lits));
-                    out.release_to(found.held_bytes());
-                    mark_interrupted(st);
+                // Enforce per-alternative domination for 3+-body rules: admit uncut
+                // non-dominated tuples when `!cut_prem`, plus strictly disjoint
+                // per-position dominated products where `dom_pos` forces a dominated
+                // partner, earlier positions take `!dom`, and later positions take any
+                // live partner.
+                if !cut_prem
+                    && !emit_product(body, head, st, out, found, &|_| PartnerMode::UncutNonDom)
+                {
                     return false;
                 }
-                if a == d {
-                    let mut pb = Vec::with_capacity(prem.0.len());
-                    let mut ph = Vec::with_capacity(prem.1.len());
-                    if !meter.extend(&mut pb, &prem.0, &*out)
-                        || !meter.extend(&mut ph, &prem.1, &*out)
-                    {
-                        drop((pb, ph, lists, h_lits));
-                        out.release_to(found.held_bytes());
+                for (dom_pos, &dom_a) in body.iter().enumerate() {
+                    if !meter.read(1, out) {
                         mark_interrupted(st);
                         return false;
                     }
-                    lists.push(vec![(pb, ph)]);
-                } else {
-                    let mut count = 0usize;
-                    let mut v = Vec::new();
-                    let go = for_each_partner_at(ix, st, out, &meter, a, u, |_, _, _, _| {
-                        count += 1;
-                        true
-                    }) && {
-                        v.reserve_exact(count);
-                        for_each_partner_at(ix, st, out, &meter, a, u, |pb, ph, without, _| {
-                            let Some(m) =
-                                merge_parts_read(&meter, out, &empty_side, pb, ph, without, None)
-                            else {
-                                return false;
-                            };
-                            v.push(m);
-                            true
-                        })
+                    if dom_a == d {
+                        continue;
+                    }
+                    let Some(has_dom) = has_dominated_partner_at(ix, st, &*out, &meter, dom_a, u)
+                    else {
+                        mark_interrupted(st);
+                        return false;
                     };
-                    if !go {
-                        drop((v, lists, h_lits));
-                        out.release_to(found.held_bytes());
-                        mark_interrupted(st);
+                    if has_dom
+                        && !emit_product(body, head, st, out, found, &|idx| {
+                            if idx == dom_pos {
+                                PartnerMode::DominatedOnly
+                            } else if idx < dom_pos {
+                                PartnerMode::NonDom
+                            } else {
+                                PartnerMode::AnyLive
+                            }
+                        })
+                    {
                         return false;
                     }
-                    lists.push(v);
                 }
             }
-            let base: Side = (Vec::new(), h_lits);
-            debug_assert_eq!(
-                super::dl_rules::prod_inner_bytes(lists.capacity(), &lists, &base),
-                prod_bytes
-            );
-            found.ground_products(lists, base);
-            out.release_to(found.held_bytes());
         }
     }
-    hyper_roles(ix, st, out, d, u, prem, found, gbody)
+    if cut_prem
+        && prem.1.is_empty()
+        && let Some(l) = out
+            .dl()
+            .lits
+            .get(XLit::Atom(d, RTerm::C(u)), inv_of(ix, dx))
+    {
+        match defer_ground_holder(ix, st, &*out, l, &prem.0) {
+            Some(true) => return true,
+            Some(false) => {}
+            None => return false,
+        }
+    }
+    hyper_roles(ix, st, out, d, u, prem, found, raw_gbody)
 }
 
 /// The universals `d(u)` stands for, over the role atoms from u in the context. A role atom
@@ -2984,6 +3307,19 @@ fn hyper_roles<S: Sink>(
     }
     let inv = inv_of(ix, dx);
     let meter = Meter::checks();
+    let Some(prem_dom) = super::dl_rules::has_dominated_local_head(
+        &meter,
+        &*out,
+        ix,
+        dx,
+        &out.dl().lits,
+        XLit::Atom(d, RTerm::C(u)),
+        &prem.1,
+        None,
+    ) else {
+        mark_interrupted(st);
+        return false;
+    };
     let mut failed = false;
     if let Some(x) = dl(st)
         && let Some(r) = x.root.as_deref()
@@ -3002,13 +3338,37 @@ fn hyper_roles<S: Sink>(
                     failed = true;
                     break 'outer;
                 }
-                let (ends, n) = from(out.dl().lits.view(l, inv), inv);
+                let lv = out.dl().lits.view(l, inv);
+                let mut s_dom = None;
+                let (ends, n) = from(lv, inv);
                 for &(w, t, f) in &ends[..n] {
                     if w != u {
                         continue;
                     }
-                    if matches!(f, RTerm::C(_) | RTerm::Fc(..)) && (gbody || s.gbody) {
-                        continue;
+                    if matches!(f, RTerm::C(_) | RTerm::Fc(..)) && (gbody || s.gbody) && !prem_dom {
+                        let dom = match s_dom {
+                            Some(b) => b,
+                            None => {
+                                let Some(b) = super::dl_rules::has_dominated_local_head(
+                                    &meter,
+                                    &*out,
+                                    ix,
+                                    dx,
+                                    &out.dl().lits,
+                                    lv,
+                                    s.c.head(),
+                                    Some(l),
+                                ) else {
+                                    failed = true;
+                                    break 'outer;
+                                };
+                                s_dom = Some(b);
+                                b
+                            }
+                        };
+                        if !dom {
+                            continue;
+                        }
                     }
                     if !for_each_all(ix, d, |a, b| {
                         if !meter.read(1, &*out) {
@@ -3096,10 +3456,19 @@ fn on_role<S: Sink>(
     let dx = dix(ix);
     let inv = inv_of(ix, dx);
     let ground = matches!(f, RTerm::C(_) | RTerm::Fc(..));
-    if ground && gbody {
-        return true;
-    }
     let meter = Meter::checks();
+    let Some(prem_dom) = super::dl_rules::has_dominated_local_head(
+        &meter,
+        &*out,
+        ix,
+        dx,
+        &out.dl().lits,
+        XLit::Role(s, RTerm::C(u), f),
+        &prem.1,
+        None,
+    ) else {
+        return false;
+    };
     let over = |b: Ex,
                 pb: &[Lit],
                 ph: &[Lit],
@@ -3140,10 +3509,10 @@ fn on_role<S: Sink>(
             true
         })
     };
-    if !over(TOP, &[], &[], None, true, found, out) {
+    if !(ground && gbody && !prem_dom) && !over(TOP, &[], &[], None, true, found, out) {
         return false;
     }
-    if !dx.top_alls.is_empty() {
+    if !(ground && gbody && !prem_dom) && !dx.top_alls.is_empty() {
         // `dx.top_alls` is sorted by `(role, filler)`, and `ix.roles.sup[s]` is the
         // transitively closed, deduplicated set of superroles of `s` (including `s` itself).
         // Visit only the matching role ranges instead of scanning unrelated roles.
@@ -3198,13 +3567,31 @@ fn on_role<S: Sink>(
     if let Some(r) = x.root.as_deref() {
         for &i in r.by_const.get(&u).into_iter().flatten() {
             let c = &x.store.clauses[i as usize];
-            if c.dead || ground && c.gbody {
+            if c.dead {
                 continue;
             }
             for &l in x.store.maxima(i) {
-                if let XLit::Atom(b, RTerm::C(w)) = out.dl().lits.view(l, inv)
+                let lv = out.dl().lits.view(l, inv);
+                if let XLit::Atom(b, RTerm::C(w)) = lv
                     && w == u
                 {
+                    if ground && (gbody || c.gbody) && !prem_dom {
+                        let Some(dom) = super::dl_rules::has_dominated_local_head(
+                            &meter,
+                            &*out,
+                            ix,
+                            dx,
+                            &out.dl().lits,
+                            lv,
+                            c.c.head(),
+                            Some(l),
+                        ) else {
+                            return false;
+                        };
+                        if !dom {
+                            continue;
+                        }
+                    }
                     if c.gbody && c.c.head() == [l] {
                         match defer_ground_holder(ix, st, &*out, l, c.c.body()) {
                             Some(true) => continue,
@@ -3224,11 +3611,29 @@ fn on_role<S: Sink>(
             }
             for &i in r.roles_of.get(&u).into_iter().flatten() {
                 let c = &x.store.clauses[i as usize];
-                if c.dead || ground && c.gbody {
+                if c.dead {
                     continue;
                 }
                 for &l in x.store.maxima(i) {
-                    let (ends, n) = from(out.dl().lits.view(l, inv), inv);
+                    let lv = out.dl().lits.view(l, inv);
+                    if ground && (gbody || c.gbody) && !prem_dom {
+                        let Some(dom) = super::dl_rules::has_dominated_local_head(
+                            &meter,
+                            &*out,
+                            ix,
+                            dx,
+                            &out.dl().lits,
+                            lv,
+                            c.c.head(),
+                            Some(l),
+                        ) else {
+                            return false;
+                        };
+                        if !dom {
+                            continue;
+                        }
+                    }
+                    let (ends, n) = from(lv, inv);
                     for &(w, t, g) in &ends[..n] {
                         if w == u
                             && g == f
@@ -8525,6 +8930,164 @@ pub(super) mod tests {
             n / METER_CHECK,
             "a refusal at each check inside the copy"
         );
+        // A wide gbody-cut partner of Hyper whose head holds A(u) plus n ground atoms with
+        // no dominated local literal: `for_each_partner_at_mode` rejects it without invoking
+        // the visitor, yet must meter every head literal and stop cleanly on refusal.
+        let wide_rejected = |n: usize, after: Option<usize>| {
+            let mut sig = Sig::new();
+            let [a, d, g, h] = ["A", "D", "G", "H"].map(|n| sig.class(n));
+            let ks: Vec<Ex> = (0..n).map(|i| sig.class(&format!("K{i}"))).collect();
+            let u = sig.ind("u");
+            let v = sig.ind("v");
+            sig.dl.clauses.push((vec![d, a], vec![h]));
+            let (ix, _) = probe_ix(sig);
+            let run = DlRun::new(false, Default::default());
+            let ga = glit(&run, &ix, a, u);
+            let gv = glit(&run, &ix, g, v);
+            let mut head = Vec::with_capacity(n + 1);
+            head.push(ga);
+            head.extend(ks.iter().map(|&k| glit(&run, &ix, k, u)));
+            let mut st = State::default();
+            let id = ds(&mut st).store.clauses.len() as u32;
+            assert!(ds(&mut st).store.add(Clause::new(vec![gv], head)).is_some());
+            ds(&mut st).store.clauses[id as usize].gbody = true;
+            ds(&mut st).store.by_xl.entry(ga).or_default().push(id);
+            let RTerm::C(cu) = c(u, &ix) else {
+                unreachable!()
+            };
+            let mut out = Stops::new(&run);
+            if let Some(k) = after {
+                out.refuse = true;
+                out.after = k;
+            }
+            let mut found = Found::default();
+            let _ = meter_probe::take_refused();
+            let _ = meter_probe::take_gap();
+            let empty_prem = unit();
+            let go = {
+                let mut g = Guard::new(&mut out);
+                let go = hyper_at(&ix, &mut st, &mut g, d, cu, &empty_prem, &mut found, false);
+                assert_eq!(g.bytes(), found.held_bytes(), "held with the guard");
+                go
+            };
+            let refused = meter_probe::take_refused();
+            let gap = meter_probe::take_gap();
+            (
+                go,
+                found.products_len(),
+                out.polls.get(),
+                out.held,
+                refused,
+                gap,
+            )
+        };
+        meter_grows(
+            "a wide rejected partner of Hyper",
+            METER_CHECK,
+            [1024, 2048, 4096, 8192],
+            |n| {
+                let (go, prods, polls, held, refused, gap) = wide_rejected(n, None);
+                assert!(
+                    go && prods == 0 && held == 0 && refused == 0 && gap <= METER_CHECK,
+                    "{n}: go={go} prods={prods} held={held} refused={refused} gap={gap}"
+                );
+                (n, polls)
+            },
+        );
+        let n = 3 * METER_CHECK;
+        let (_, _, granted, _, _, _) = wide_rejected(n, None);
+        assert!(granted >= 3, "{granted}");
+        for k in 0..granted {
+            let _ = meter_probe::take();
+            let (go, prods, _, held, refused, gap) = wide_rejected(n, Some(k));
+            let (reads, checks, _) = meter_probe::take();
+            assert!(
+                !go && prods == 0
+                    && held == 0
+                    && refused == 0
+                    && gap <= METER_CHECK
+                    && checks == k + 1
+                    && reads == (k + 1) * METER_CHECK,
+                "wide rejected partner at {k}: go={go} prods={prods} held={held} refused={refused} gap={gap} reads={reads} checks={checks}"
+            );
+        }
+        // A wide 3+-body Hyper rule with a cut, non-dominated given premise and absent
+        // postings for every other body atom: the uncut product is skipped, so the
+        // `dom_pos` loop must still meter every body position and stop cleanly on refusal.
+        let wide_absent_body = |n: usize, after: Option<usize>| {
+            let mut sig = Sig::new();
+            let [d, g, h] = ["D", "G", "H"].map(|n| sig.class(n));
+            let ks: Vec<Ex> = (0..n).map(|i| sig.class(&format!("K{i}"))).collect();
+            let u = sig.ind("u");
+            let v = sig.ind("v");
+            let mut body = Vec::with_capacity(n + 1);
+            body.push(d);
+            body.extend_from_slice(&ks);
+            sig.dl.clauses.push((body, vec![h]));
+            let (ix, _) = probe_ix(sig);
+            let run = DlRun::new(false, Default::default());
+            let gv = glit(&run, &ix, g, v);
+            let mut st = State::default();
+            let _ = ds(&mut st);
+            let RTerm::C(cu) = c(u, &ix) else {
+                unreachable!()
+            };
+            let mut out = Stops::new(&run);
+            if let Some(k) = after {
+                out.refuse = true;
+                out.after = k;
+            }
+            let mut found = Found::default();
+            let _ = meter_probe::take_refused();
+            let _ = meter_probe::take_gap();
+            let cut_prem: Side = (vec![gv], Vec::new());
+            let go = {
+                let mut g = Guard::new(&mut out);
+                let go = hyper_at(&ix, &mut st, &mut g, d, cu, &cut_prem, &mut found, true);
+                assert_eq!(g.bytes(), found.held_bytes(), "held with the guard");
+                go
+            };
+            let refused = meter_probe::take_refused();
+            let gap = meter_probe::take_gap();
+            (
+                go,
+                found.products_len(),
+                out.polls.get(),
+                out.held,
+                refused,
+                gap,
+            )
+        };
+        meter_grows(
+            "a wide 3+-body Hyper rule with absent postings",
+            METER_CHECK,
+            [1024, 2048, 4096, 8192],
+            |n| {
+                let (go, prods, polls, held, refused, gap) = wide_absent_body(n, None);
+                assert!(
+                    go && prods == 0 && held == 0 && refused == 0 && gap <= METER_CHECK,
+                    "{n}: go={go} prods={prods} held={held} refused={refused} gap={gap}"
+                );
+                (n, polls)
+            },
+        );
+        let n = 3 * METER_CHECK;
+        let (_, _, granted, _, _, _) = wide_absent_body(n, None);
+        assert!(granted >= 3, "{granted}");
+        for k in 0..granted {
+            let _ = meter_probe::take();
+            let (go, prods, _, held, refused, gap) = wide_absent_body(n, Some(k));
+            let (reads, checks, _) = meter_probe::take();
+            assert!(
+                !go && prods == 0
+                    && held == 0
+                    && refused == 0
+                    && gap <= METER_CHECK
+                    && checks == k + 1
+                    && reads == (k + 1) * METER_CHECK,
+                "wide absent Hyper body at {k}: go={go} prods={prods} held={held} refused={refused} gap={gap} reads={reads} checks={checks}"
+            );
+        }
         // Join's premise of n body literals on the ground literal of a given clause
         let join = |n: usize, after: Option<usize>| {
             let mut sig = Sig::new();
@@ -10436,6 +10999,12 @@ pub(super) mod tests {
             self.it
                 .role(RoleName::Object(ObjectProperty::new(format!("urn:t:{n}"))))
         }
+        pub(in crate::classify) fn role_with_inv(&mut self, n: &str) -> (Role, Role) {
+            let p = ObjectProperty::new(format!("urn:t:{n}"));
+            let r = self.it.role(RoleName::Object(p.clone()));
+            let ri = self.it.role(RoleName::Inverse(p));
+            (r, ri)
+        }
         fn some(&mut self, r: Role, c: Ex) -> Ex {
             self.it.node(Node::Exist(r, c))
         }
@@ -10450,8 +11019,34 @@ pub(super) mod tests {
         pub(in crate::classify) fn clause(&mut self, body: Vec<Ex>, head: Vec<Ex>) {
             self.dl.clauses.push((body, head));
         }
-        fn all(&mut self, r: Role, c: Ex) -> Ex {
+        pub(in crate::classify) fn at_most(&mut self, guard: Ex, n: u32, r: Role, filler: Ex) {
+            self.dl.counting = true;
+            self.dl.atmost.push((guard, n, r, filler));
+        }
+        pub(in crate::classify) fn self_loop(&mut self, r: Role) -> Ex {
+            let d = self.it.node(Node::SelfLoop(r));
+            self.sub(d, d);
+            d
+        }
+        pub(in crate::classify) fn self_count(&mut self, r: Role, filler: Ex) -> Ex {
+            let d = self.self_loop(r);
+            let q = self.it.node(Node::Conj(d.min(filler), d.max(filler)));
+            self.sub(q, q);
+            self.dl.self_counts.push((r, filler, q));
+            self.dl.counting = true;
+            q
+        }
+        pub(in crate::classify) fn all(&mut self, r: Role, c: Ex) -> Ex {
             self.it.node(Node::Forall(r, c))
+        }
+        pub(in crate::classify) fn disjoint_classes(&mut self, classes: Vec<Ex>) {
+            self.ax.disjoint.push(classes);
+        }
+        pub(in crate::classify) fn disjoint_roles(&mut self, a: Role, b: Role) {
+            self.dl.rdis.push((a, b));
+        }
+        pub(in crate::classify) fn role_sub(&mut self, sub: Role, sup: Role) {
+            self.ax.role_subs.push((sub, sup));
         }
         fn sub(&mut self, a: Ex, b: Ex) {
             self.ax.subs.push((a, b));

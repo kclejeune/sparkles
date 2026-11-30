@@ -1,0 +1,4 @@
+SUB http://example.org/hrev#P http://example.org/hrev#Goal
+SUB http://example.org/hrev#QTop http://example.org/hrev#B
+SUB http://example.org/hrev#QTop http://example.org/hrev#N
+END
