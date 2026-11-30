@@ -605,7 +605,7 @@ operations across the API, CLI and MCP where those operations are exposed. Items
 565 and 578 delivered inferred reads and entity reports on MCP and CLI. Items
 586 and 661 added classification over MCP and DL Query and Manchester parsing
 over MCP and CLI. Full Manchester documents,
-broad refactoring and semantic diffs remain open. The [roadmap](../ROADMAP.md)
+broad refactoring and semantic diffs remain open. The [Wave G roadmap](../ROADMAP.md#wave-g)
 assigns locality extraction, semantic SSSOM certification and coverage-aware
 first-order or SMT export to items 1731, 1733 and 1734.
 

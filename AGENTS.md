@@ -148,7 +148,7 @@ adds to this file and does not override it.
 - Public docs describe the project as it is now. README, FEATURES, BENCHMARKS, ROADMAP
   and the guides carry no progress dates, "Done (date)" notes, superseded measurements,
   review history or mentions of agents and lanes. History belongs in CHANGELOG.md and in
-  the specs' Outcome sections. Finished roadmap items go to the roadmap's Completed list.
+  the specs' Outcome sections. Remove a roadmap row after its remaining acceptance passes.
 - `docs/plans/` holds private working notes. Never link to it from tracked files.
 
 ## Multi-agent workflow
