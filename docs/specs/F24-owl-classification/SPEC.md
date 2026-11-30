@@ -77,6 +77,16 @@ This design derives from Sparkles' existing specs and code. Its phases also draw
 
 ## Outcome
 
+The [item 603 Phase 8 sweep](../../benchmarks/el-classification/RESULTS.md#ore-2015-dl-held-out-and-final-set-item-603-phase-8)
+recorded all 197 held-out and 187 final ORE 2015 DL inputs. Konclude agreed with
+all 249 complete results, 126 held-out and 123 final. HermiT agreed with all 236
+complete results for which it returned a taxonomy, with seven timeouts and six
+errors on the other 13. There were no soundness mismatches in the complete
+comparisons. All 300 EL taxonomies and their compared statuses matched Batch
+87. The 132 partial results, one Sparkles timeout and two final invalid-IRI
+parse rejects delimit coverage. Full coverage of accepted inputs, a global DL
+proof and qualified Intel timings remain separate requirements under item 603.
+
 Item 1430 consolidates the default OWL 2 DL classifier. The input selects the EL,
 Horn and disjunctive rules, including counting, rooted classification and datatype-checker
 attempts. Tier D uses the entailment order for number restrictions where its encoding

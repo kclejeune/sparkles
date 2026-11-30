@@ -4,6 +4,61 @@ This report is a manual import of the retained run records and includes
 working measurements where noted. Read the [methodology](README.md) with
 each result.
 
+## ORE 2015 DL held-out and final set (item 603 Phase 8)
+
+The sweep recorded all 384 inputs on Boat worker `bx_azx7qhs7` using Sparkles
+commit `d8c62b2128351aae5e5363701121db32e8208ed8`. The SHA-256 of
+`ore2015_sample.zip` is
+`775064eb6dfee404d8f0b0e8500974eb420006b656f5cf413e05a9b33c2252e7`.
+The release `el_classify` SHA-256 is
+`69ff52941e13041363a17ef68a26e12475ad450323ebd085700f47e56d750cdc`.
+Sparkles used four threads and default settings. Each reference received the
+original functional-style input. Konclude used one worker thread and its
+converted direct hierarchy was transitively reduced. The strict comparison
+checks equivalence and the named-class hierarchy and treats an absent class as
+a difference. The sweep records consistency independently. Boat timings are
+approximate development-run measurements. Intel speed acceptance requires a
+separate run on a quiet benchmark host.
+
+| Split | Inputs | Complete | Partial | Sparkles timeout | Parse rejected | Inconsistent | Konclude exact | HermiT exact | HermiT timeouts | HermiT errors |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| Held-out | 197 | 126 | 70 | 1 | 0 | 3 | 126/126 | 120/120 | 4 | 2 |
+| Final | 187 | 123 | 62 | 0 | 2 | 4 | 123/123 | 116/116 | 3 | 4 |
+| Combined | 384 | 249 | 132 | 1 | 2 | 7 | 249/249 | 236/236 | 7 | 6 |
+
+The reference columns count comparisons on complete Sparkles results. There
+were zero soundness mismatches in those comparisons. Both final parse rejects
+contain invalid IRIs. Inconsistency is a separate status and can overlap
+partial coverage. The EL regression check returned complete results for
+298 ORE EL ontologies, GO and ChEBI lite. All 300 taxonomies were byte-identical
+to the Batch 87 baseline at `bf77c294077ca308778f16b97657e3d8ec8194a7`, and
+all compared status fields matched.
+
+| Split | Stratum | Inputs | Parsable | Complete | Partial | Files with open classes | Open classes | Inconsistent | Konclude exact | HermiT exact |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| Held-out | `dl` | 5 | 5 | 3 | 2 | 2 | 110,736 | 0 | 3 | 3 |
+| Held-out | `dl-i` | 10 | 10 | 6 | 4 | 4 | 40,793 | 0 | 6 | 6 |
+| Held-out | `dl-o` | 4 | 4 | 0 | 4 | 4 | 392 | 0 | 0 | 0 |
+| Held-out | `dl-oiq` | 43 | 43 | 0 | 43 | 41 | 332,663 | 1 | 0 | 0 |
+| Held-out | `dl-q` | 27 | 27 | 11 | 16 | 14 | 83,314 | 2 | 11 | 11 |
+| Held-out | `el` | 36 | 36 | 36 | 0 | 0 | 0 | 0 | 36 | 36 |
+| Held-out | `horn` | 72 | 71 | 70 | 1 | 1 | 9,311 | 0 | 70 | 64 |
+| Final | `dl` | 5 | 5 | 5 | 0 | 0 | 0 | 0 | 5 | 4 |
+| Final | `dl-i` | 8 | 8 | 6 | 2 | 2 | 16,257 | 0 | 6 | 6 |
+| Final | `dl-o` | 3 | 3 | 0 | 3 | 3 | 353 | 0 | 0 | 0 |
+| Final | `dl-oiq` | 41 | 40 | 1 | 39 | 37 | 416,651 | 1 | 1 | 1 |
+| Final | `dl-q` | 25 | 25 | 7 | 18 | 15 | 183,756 | 3 | 7 | 6 |
+| Final | `el` | 34 | 34 | 34 | 0 | 0 | 0 | 0 | 34 | 33 |
+| Final | `horn` | 71 | 70 | 70 | 0 | 0 | 0 | 0 | 70 | 66 |
+
+The `dl-oiq` stratum accounts for 82 partial results and 749,314 open
+classes across the two splits. The `dl-q` stratum accounts for 34 partial
+results and 267,070 open classes. Open classes are summed per input. Partial
+results disclose omitted axioms or unresolved classes, so agreement on the
+complete cases establishes the sampled parity result. Item 603 still tracks
+the residual coverage, proof obligations and Intel timing requirements.
+See the [classification spec](../../specs/F24-owl-classification/SPEC.md#outcome).
+
 ## Incremental native DL classification
 
 The item 753 development comparison runs the release `incremental_classify`
