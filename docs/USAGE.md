@@ -1749,11 +1749,16 @@ mappings:
 ```
 
 ```sh
-sparkles map check people.yml            # triples maps, sources, joins, missing columns
-sparkles map run people.yml -o people.nq # the quads, without loading them
+sparkles map check people.yml               # triples maps, sources, joins, missing columns
+sparkles map render people.yml -o people.nq # the quads, without loading them
 sparkles load --loc db --mapping people.yml
-sparkles map convert people.yml          # the same mapping as RML-Core Turtle
+sparkles map convert people.yml             # the same mapping as RML-Core Turtle
 ```
+
+`map render FILE` takes `--format nq|nt|ttl`, `-o FILE` and the input options. It reads
+mapping sources, including read-only SQLite connections, without opening a Sparkles
+store. It refuses `--loc`, `--server`, `--dataset`, `--mode`, `--dry-run` and `--message`
+as usage errors with status `2`.
 
 A file source resolves against the mapping file's directory, and `--source NAME=PATH`
 gives the path of a source by the name the mapping uses. Each source is read once, row by
@@ -1799,14 +1804,31 @@ changes nothing:
 ```sh
 sparkles map put people people.yml --loc db --description "People and cities"
 sparkles map list --loc db
-sparkles map run people --loc db --mode replace --dry-run
-sparkles map run people --loc db --mode replace
+sparkles map apply people --loc db --mode replace --dry-run
+sparkles map apply people --loc db --mode replace
 ```
 
 With `--server URL --dataset ds` instead of `--loc`, `put`, `get`, `list`, `delete` and
-`run` act on a server, and `run` sends the `--source` files. On a server, uploads take
+`apply` act on a server, and `apply` sends the `--source` files. On a server, uploads take
 mappings as a part or by name, and the Graph Store protocol takes CSV bodies
 ([API](API.md#stored-mappings)).
+
+`map apply NAME` needs exactly one stored target, either `--loc DIR` or `--server URL` with
+`--dataset NAME`. A missing, partial or second target, and the file options `-o`,
+`--output`, `--format` and `--mapping-kind`, are usage errors with status `2`, and the
+command stops before it opens a database or sends a request. No `map` command reads
+`SPARKLES_SERVER` or the saved login default to choose a server, so a variable set in the
+environment never turns a render into a write. Use `--connection` and `--max-json-mb`
+with `--loc`, and `--insecure-http` with `--server`. `map apply --dry-run` requires
+`--loc`. It reports generated rows and quads without submitting a write for validation
+or quota checks. Its counts describe the generated RDF, so some quads may already
+exist in the store. A remote dry run exits with status `2` before sending a request.
+
+`map run` keeps its earlier behaviour for existing scripts. It renders a mapping file when
+neither `--loc` nor `--server` is given, and runs the stored mapping of that name into the
+target when one is given. It accepts the options of both actions and ignores `--format`
+and `-o` on a stored run. When both spellings accept an invocation, `map render` and
+`map apply` give the same output and status as the matching `map run` invocation.
 
 ### Resource catalog commands
 

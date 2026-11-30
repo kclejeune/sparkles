@@ -2,6 +2,17 @@
 
 ## Unreleased
 
+### Explicit mapping render and apply commands
+
+`sparkles map render FILE` reads mapping sources and writes RDF to standard output or
+`-o FILE` without opening a Sparkles store. `sparkles map apply NAME` runs a stored
+mapping into the target given by `--loc DIR` or by `--server URL --dataset NAME`. Its
+`--dry-run` option is local only and reports generated rows and quads without submitting
+a write. It refuses a missing, partial or second target and the file output options with
+status `2` before it opens a store or sends a request. Both commands share the code of `map run`,
+which keeps its options, its choice of action by the presence of a target, its output and
+its statuses. No `map` command reads `SPARKLES_SERVER` to choose a target.
+
 ### One default OWL 2 DL classifier
 
 Classification now selects counting, rooted rules and datatype attempts from the ontology.

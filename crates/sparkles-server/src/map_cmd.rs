@@ -1,6 +1,14 @@
 //! `sparkles map` (spec F19 §2.1): run, check and convert R2RML, RML and YARRRML
 //! mappings, draft an R2RML mapping from a SQLite database, and manage the mappings
 //! stored with a database (`--loc`) or on a server (`--server` and `--dataset`).
+//!
+//! `map render FILE` and `map apply NAME` each select one action of `map run`. `render`
+//! takes no target and reads the mapping's sources without opening a Sparkles store.
+//! `apply` requires exactly one explicit stored target and takes no output options.
+//! Both call the same
+//! code as `map run`, which keeps choosing its action by whether `--loc` or `--server`
+//! is given. No `map` route reads `SPARKLES_SERVER` or the saved login default to
+//! choose a target.
 
 use crate::csv_cmd;
 use anyhow::{Context, Result, bail};
@@ -56,8 +64,106 @@ pub struct Target {
     pub insecure_http: bool,
 }
 
+/// The inputs of a stored mapping's run. The stored definition gives the mapping's kind.
+#[derive(Args, Debug, Clone, Default)]
+pub struct ApplyInputs {
+    /// A file that a logical source names: NAME=PATH (repeatable). Other relative names
+    /// resolve against the current directory. A run on a server uploads these files
+    #[arg(long, value_name = "NAME=PATH")]
+    pub source: Vec<String>,
+    /// A database connection of a run with --loc: NAME=URL with sqlite:PATH (repeatable)
+    #[arg(long, value_name = "NAME=URL", conflicts_with = "server")]
+    pub connection: Vec<String>,
+    /// The base IRI of generated relative IRIs, over the mapping's own
+    #[arg(long, value_name = "IRI")]
+    pub base: Option<String>,
+    /// JSON sources of a run with --loc: the largest document, in MiB (default 512)
+    #[arg(long, value_name = "MB", conflicts_with = "server")]
+    pub max_json_mb: Option<u64>,
+}
+
+impl From<ApplyInputs> for RunInputs {
+    fn from(a: ApplyInputs) -> RunInputs {
+        RunInputs {
+            source: a.source,
+            connection: a.connection,
+            base: a.base,
+            mapping_kind: None,
+            max_json_mb: a.max_json_mb,
+        }
+    }
+}
+
+/// The stored target of `map apply`: one database directory, or one server and dataset.
+/// Clap refuses a missing, partial or second target before the command runs.
+#[derive(Args, Debug, Clone)]
+pub struct ApplyTarget {
+    /// The database directory that stores the mapping and receives its quads
+    #[arg(
+        long,
+        value_name = "DIR",
+        conflicts_with_all = ["server", "dataset", "insecure_http"],
+        required_unless_present = "server"
+    )]
+    pub loc: Option<PathBuf>,
+    /// The server URL that stores the mapping, with --dataset. SPARKLES_SERVER and the
+    /// saved login default are not read
+    #[arg(long, value_name = "URL", requires = "dataset")]
+    pub server: Option<String>,
+    /// The server's dataset that receives the quads
+    #[arg(long, value_name = "NAME", requires = "server")]
+    pub dataset: Option<String>,
+    /// Allow plain http:// to a server that is not on this machine
+    #[arg(long, requires = "server")]
+    pub insecure_http: bool,
+}
+
+impl From<ApplyTarget> for Target {
+    fn from(t: ApplyTarget) -> Target {
+        Target {
+            loc: t.loc,
+            server: t.server,
+            dataset: t.dataset,
+            insecure_http: t.insecure_http,
+        }
+    }
+}
+
 #[derive(Subcommand, Debug)]
 pub enum MapCmd {
+    /// Run a mapping file and write its quads to standard output or a file without
+    /// opening a Sparkles store
+    Render {
+        /// The mapping file
+        file: PathBuf,
+        #[command(flatten)]
+        inputs: RunInputs,
+        /// Output syntax: nq (default), nt or ttl
+        #[arg(long, default_value = "nq", value_parser = ["nq", "nt", "ttl"])]
+        format: String,
+        /// Write here instead of standard output, through a temporary file
+        #[arg(long, short = 'o', value_name = "FILE")]
+        output: Option<PathBuf>,
+    },
+    /// Run a stored mapping into a database (--loc) or a server's dataset (--server and
+    /// --dataset) and commit its quads
+    Apply {
+        /// The stored mapping's name
+        name: String,
+        #[command(flatten)]
+        inputs: ApplyInputs,
+        #[command(flatten)]
+        target: ApplyTarget,
+        /// Add the quads (default) or replace the graphs the mapping writes
+        #[arg(long, value_parser = ["add", "replace"])]
+        mode: Option<String>,
+        /// With --loc, report generated rows and quads without validating a write
+        #[arg(long, conflicts_with = "server")]
+        dry_run: bool,
+        /// The commit message
+        #[arg(long)]
+        message: Option<String>,
+    },
     /// Run a mapping file and write its quads (or, with --loc or --server and a stored
     /// mapping's NAME, run that mapping into the dataset)
     Run {
@@ -205,6 +311,34 @@ fn run_options(a: &RunInputs) -> mapping::RunOptions {
 
 pub fn run(args: MapArgs, opts: StoreOptions) -> Result<()> {
     match args.cmd {
+        MapCmd::Render {
+            file,
+            inputs,
+            format,
+            output,
+        } => render(
+            &file.display().to_string(),
+            &file,
+            &inputs,
+            &format,
+            output.as_deref(),
+        ),
+        MapCmd::Apply {
+            name,
+            inputs,
+            target,
+            mode,
+            dry_run,
+            message,
+        } => run_stored(
+            &name,
+            &RunInputs::from(inputs),
+            &Target::from(target),
+            mode.as_deref(),
+            dry_run,
+            message.as_deref(),
+            opts,
+        ),
         MapCmd::Run {
             mapping: m,
             inputs,
@@ -215,6 +349,7 @@ pub fn run(args: MapArgs, opts: StoreOptions) -> Result<()> {
             dry_run,
             message,
         } => {
+            // the legacy dispatch: a target selects the stored run, else the file renders
             if target.is_set() {
                 return run_stored(
                     &m,
@@ -231,37 +366,7 @@ pub fn run(args: MapArgs, opts: StoreOptions) -> Result<()> {
                     "--mode, --dry-run and --message run a stored mapping: give --loc or --server"
                 );
             }
-            let path = PathBuf::from(&m);
-            let kind = engine_kind(&path, inputs.mapping_kind.as_deref())?;
-            let mapping = csv_cmd::read_mapping(&path, kind)?;
-            let ins = inputs_for(&mapping, Some(&path), &inputs)?;
-            let format = match format.as_str() {
-                "nt" => oxrdfio::RdfFormat::NTriples,
-                "ttl" => oxrdfio::RdfFormat::Turtle,
-                _ => oxrdfio::RdfFormat::NQuads,
-            };
-            let staged = match &output {
-                Some(p) => Some(crate::tools::out_file::OutFile::create(
-                    p,
-                    [path.as_path()],
-                )?),
-                None => None,
-            };
-            let mut out: Box<dyn Write> = match &staged {
-                Some(o) => Box::new(std::io::BufWriter::new(o.file()?)),
-                None => Box::new(std::io::BufWriter::new(std::io::stdout().lock())),
-            };
-            let stats = mapping::write(&mapping, &ins, &run_options(&inputs), &mut out, format)?;
-            out.flush()?;
-            drop(out);
-            if let Some(o) = staged {
-                o.commit()?;
-            }
-            for w in &stats.warnings {
-                eprintln!("{m}: warning: {w}");
-            }
-            eprintln!("{m}: {} rows, {} quads", stats.rows, stats.quads);
-            Ok(())
+            render(&m, Path::new(&m), &inputs, &format, output.as_deref())
         }
         MapCmd::Check {
             mapping: m,
@@ -412,6 +517,45 @@ pub fn run(args: MapArgs, opts: StoreOptions) -> Result<()> {
             remote(&target, |r, ds| remote_delete(r, ds, &name))
         }
     }
+}
+
+/// A mapping file run to RDF on standard output or in `output`, the action of
+/// `map render` and of `map run` without a target. `label` names
+/// the mapping in the summary on standard error.
+fn render(
+    label: &str,
+    path: &Path,
+    inputs: &RunInputs,
+    format: &str,
+    output: Option<&Path>,
+) -> Result<()> {
+    let kind = engine_kind(path, inputs.mapping_kind.as_deref())?;
+    let mapping = csv_cmd::read_mapping(path, kind)?;
+    let ins = inputs_for(&mapping, Some(path), inputs)?;
+    let format = match format {
+        "nt" => oxrdfio::RdfFormat::NTriples,
+        "ttl" => oxrdfio::RdfFormat::Turtle,
+        _ => oxrdfio::RdfFormat::NQuads,
+    };
+    let staged = match output {
+        Some(p) => Some(crate::tools::out_file::OutFile::create(p, [path])?),
+        None => None,
+    };
+    let mut out: Box<dyn Write> = match &staged {
+        Some(o) => Box::new(std::io::BufWriter::new(o.file()?)),
+        None => Box::new(std::io::BufWriter::new(std::io::stdout().lock())),
+    };
+    let stats = mapping::write(&mapping, &ins, &run_options(inputs), &mut out, format)?;
+    out.flush()?;
+    drop(out);
+    if let Some(o) = staged {
+        o.commit()?;
+    }
+    for w in &stats.warnings {
+        eprintln!("{label}: warning: {w}");
+    }
+    eprintln!("{label}: {} rows, {} quads", stats.rows, stats.quads);
+    Ok(())
 }
 
 fn open_catalog(loc: &Path) -> Result<Catalog> {
@@ -805,4 +949,70 @@ fn remote_run(
     _: Option<&str>,
 ) -> Result<()> {
     unreachable!("remote() refuses")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::MapCmd;
+    use clap::{Command, Subcommand, error::ErrorKind};
+
+    #[test]
+    fn explicit_mapping_arguments() {
+        let cli = MapCmd::augment_subcommands(Command::new("map"));
+        let parse = |args: &str| {
+            cli.clone()
+                .try_get_matches_from(std::iter::once("map").chain(args.split_whitespace()))
+        };
+        for (kind, cases) in [
+            (
+                ErrorKind::MissingRequiredArgument,
+                &[
+                    "apply people",
+                    "apply people --dataset ds",
+                    "apply people --server localhost",
+                    "apply --loc db",
+                ][..],
+            ),
+            (
+                ErrorKind::ArgumentConflict,
+                &[
+                    "apply people --loc db --server localhost --dataset ds",
+                    "apply people --loc db --dataset ds",
+                    "apply people --loc db --insecure-http",
+                    "apply people --server localhost --dataset ds --dry-run",
+                    "apply people --server localhost --dataset ds --dry-run --source input=a.csv",
+                    "apply people --server localhost --dataset ds --max-json-mb 1",
+                    "apply people --server localhost --dataset ds --connection default=sqlite:db",
+                ][..],
+            ),
+            (
+                ErrorKind::UnknownArgument,
+                &[
+                    "apply people --loc db -o out.nq",
+                    "apply people --loc db --output out.nq",
+                    "apply people --loc db --format nt",
+                    "apply people --loc db --mapping-kind rml",
+                    "render map.yml --loc db",
+                    "render map.yml --server localhost",
+                    "render map.yml --dataset ds",
+                    "render map.yml --insecure-http",
+                    "render map.yml --mode add",
+                    "render map.yml --dry-run",
+                    "render map.yml --message m",
+                ][..],
+            ),
+        ] {
+            for args in cases {
+                let error = parse(args).expect_err(args);
+                assert_eq!(error.kind(), kind, "{args}: {error}");
+            }
+        }
+        for args in [
+            "apply people --loc db --dry-run --max-json-mb 1 --connection default=sqlite:db",
+            "apply people --server localhost --dataset ds --insecure-http",
+            "run people --server localhost --dataset ds --dry-run",
+        ] {
+            parse(args).unwrap_or_else(|e| panic!("{args}: {e}"));
+        }
+    }
 }
