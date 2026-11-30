@@ -3168,22 +3168,35 @@ mod tests {
     /// the smallest that the switch-off merge was found to fit at, to 4 KiB or twice the
     /// bound above it, is tried in steps of 8 bytes, for a caller that releases each
     /// batch before the next pull and for one that holds it across the pull.
-    #[test]
-    fn pair_conditions_stay_within_the_bound_on_the_full_batch_fixtures() {
+    fn sweep_pair_condition_budgets(shard: usize) {
         let store = Store::in_memory(StoreOptions::default());
         let snap = store.snapshot();
         let budget = |e: &Error| matches!(e, Error::BudgetExceeded(_));
-        let (mut failed, mut differ, mut worst) = (Vec::new(), 0, (0u64, String::new()));
+        let (mut failed, mut worst) = (Vec::new(), (0u64, String::new()));
         let cases = pair_condition_fixtures();
-        for (name, node, caps) in &cases {
+        if shard == 0 {
+            // Keep the batch-boundary assertion over the full fixture set.
+            let mut differ = 0;
+            for (_, node, caps) in &cases {
+                let (_, off_sizes) = pulled(&snap, node, caps, u64::MAX, false, false).unwrap();
+                let (_, on_sizes) = pulled(&snap, node, caps, u64::MAX, true, false).unwrap();
+                differ += usize::from(on_sizes != off_sizes);
+            }
+            println!(
+                "PAIRBOUND {differ} of {} cases end batches elsewhere",
+                cases.len()
+            );
+            // The switch changes where batches end on most fixtures, so the sweep
+            // exercises two different paths.
+            assert!(differ * 2 > cases.len(), "{differ} of {}", cases.len());
+        }
+        // Round-robin assignment spreads the longest left runs across five tests.
+        for (name, node, caps) in cases.iter().skip(shard).step_by(5) {
             let bound = pair_bound(node, caps.iter().copied().max().unwrap());
-            let (mut expected, off_sizes) =
-                pulled(&snap, node, caps, u64::MAX, false, false).unwrap();
+            let (mut expected, _) = pulled(&snap, node, caps, u64::MAX, false, false).unwrap();
             let keys: Vec<Id> = expected.iter().map(|row| row[0]).collect();
             assert!(keys.is_sorted(), "{name}");
             expected.sort();
-            let (_, on_sizes) = pulled(&snap, node, caps, u64::MAX, true, false).unwrap();
-            differ += usize::from(on_sizes != off_sizes);
             for hold in [false, true] {
                 let fits =
                     |limit: u64, pairs: bool| match pulled(&snap, node, caps, limit, pairs, hold) {
@@ -3239,14 +3252,32 @@ mod tests {
             }
         }
         println!("PAIRBOUND worst {}", worst.1);
-        println!(
-            "PAIRBOUND {differ} of {} cases end batches elsewhere",
-            cases.len()
-        );
         assert!(failed.is_empty(), "{}", failed.join("\n"));
-        // The switch changes where batches end on most fixtures, so the sweep compares
-        // two different paths and not one path with itself.
-        assert!(differ * 2 > cases.len(), "{differ} of {}", cases.len());
+    }
+
+    #[test]
+    fn pair_conditions_stay_within_the_bound_on_the_full_batch_fixtures_part_1_of_5() {
+        sweep_pair_condition_budgets(0);
+    }
+
+    #[test]
+    fn pair_conditions_stay_within_the_bound_on_the_full_batch_fixtures_part_2_of_5() {
+        sweep_pair_condition_budgets(1);
+    }
+
+    #[test]
+    fn pair_conditions_stay_within_the_bound_on_the_full_batch_fixtures_part_3_of_5() {
+        sweep_pair_condition_budgets(2);
+    }
+
+    #[test]
+    fn pair_conditions_stay_within_the_bound_on_the_full_batch_fixtures_part_4_of_5() {
+        sweep_pair_condition_budgets(3);
+    }
+
+    #[test]
+    fn pair_conditions_stay_within_the_bound_on_the_full_batch_fixtures_part_5_of_5() {
+        sweep_pair_condition_budgets(4);
     }
 
     /// With the switch off, the test after the batch reserves its scratch, which holds

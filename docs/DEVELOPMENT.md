@@ -1431,9 +1431,12 @@ they compile. When the build and a test shard run on runners with different chec
 paths, the shard links the build's path to its own checkout, which needs `sudo` and
 assumes one job at a time on a machine, as on ephemeral runners. A job on a runner with
 at least 24 GiB of memory adds no swap, and a job that adds swap removes it at the end. On a runner that
-refuses a swap file or a zram device, the job warns and continues. On a large runner the server candidate's
-container keeps its process limit and drops its 4 CPU and 14 GB limits, and Cargo runs one
-compiler job for each CPU instead of two in total.
+refuses a swap file or a zram device, the job warns and continues. The server candidate
+uses a 32 GiB large runner for ThinLTO. Its container allows 30 GiB of RAM and up to
+4 GiB of swap when the host has swap. Cargo runs one compiler job for each CPU on the
+large runner. The GitHub-hosted fallback uses four CPUs, 14 GiB of RAM and two compiler
+jobs. The candidate build logs the cgroup memory limit, peak and event counters before
+and after the build step.
 
 No workflow uses a remote build cache, so a build job needs no OIDC token. Every job keeps
 its caches in GitHub Actions, which serves self-hosted runners as it serves its own. Boat
@@ -1451,9 +1454,10 @@ day limit fails. To set it up, the owner of the repository runs these steps.
 2. Allow this public repository's runs with `boat ci public kclejeune on --users kclejeune`.
    Boat refuses public-repository jobs by default, which also keeps other people's pull
    requests off it.
-3. Set `SPARKLES_RUNNER_LARGE` to `boat-xlarge` (16 vCPU and 32 GB) or `boat-large`
-   (8 vCPU and 16 GB), and optionally `SPARKLES_RUNNER` to `boat` (4 vCPU and 8 GB) or
-   `boat-large`, under Settings, Secrets and variables, Actions, Variables. With
+3. Set `SPARKLES_RUNNER_LARGE` to `boat-xlarge` for server artifact candidates. It has
+   16 vCPU and 32 GiB. Other jobs that use this variable can also use `boat-large`,
+   with 8 vCPU and 16 GiB. Set these values under Settings, Secrets and variables,
+   Actions, Variables. You can also set `SPARKLES_RUNNER` to `boat` or `boat-large`. With
    `SPARKLES_RUNNER` at `boat-large`, `SPARKLES_TEST_SLICES` at 2 gives about the same
    shard times as four 4-vCPU shards with two fewer jobs.
 
