@@ -1081,9 +1081,9 @@ async fn automatic_classification_skips_redundant_run_after_restart_when_kept_re
 
         // Kept classification HTTP read serves immediately without reclassifying.
         let uri = if with_graph {
-            format!("/$/ontology/d/classification?at=commit:{classified_commit}")
+            format!("/$/ontology/d/classification?assertions=true&at=commit:{classified_commit}")
         } else {
-            "/$/ontology/d/classification".to_string()
+            "/$/ontology/d/classification?assertions=true".to_string()
         };
         let (s, j) = call(&app2, "GET", &uri, None).await;
         assert_eq!(s, StatusCode::OK, "{j}");

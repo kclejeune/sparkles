@@ -609,7 +609,8 @@ impl<'a> KeptFlight<'a> {
     }
     /// Commit to mutating or replacing the slot: release any incompatible prior entry
     /// and its published slot pointer outside the cache lock before saturation runs so
-    /// its retained pool credit is available to the replacement.
+    /// its retained pool credit is available to the replacement. Then release the
+    /// slot's reservation for those bytes so other slots can reload.
     pub fn begin_mutation(&mut self) {
         self.entry().mutated = true;
         if let Some((prior_entry, prior_pub)) = self.prior.take() {
@@ -626,6 +627,11 @@ impl<'a> KeptFlight<'a> {
                 }
             };
             drop((prior_entry, prior_pub, detached_pub));
+            let mut cache = self.state.classify_cache.lock();
+            let slot = cache.slot_mut(self.assertions, self.el_only);
+            let active = slot.active.as_mut().expect("owned flight");
+            assert_eq!(active.token, self.token);
+            Arc::make_mut(active).retained_bytes = 0;
         }
     }
     pub fn finish(mut self, keep: bool, head: Option<sparkles_core::store::PublishedWriter>) {

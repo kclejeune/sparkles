@@ -1268,10 +1268,10 @@ off. The repair is adopted on that measured gate, and its completeness is not pr
 item 1220 stays open for the proof. Against the run before item 1220, 48 of the 50 `shoi`
 fixtures are exact again, and two runs pass the bound that finished before, s2-g2-011 on
 one thread and on four and a version of shoi-022 with its individuals merged on four
-threads, which are items 1227 and 1228. `SPARKLES_ROOTED_SELECT_GROUND=0`,
-`SPARKLES_ROOTED_SEL_PARTNERS_X=0` and `SPARKLES_ROOTED_JOIN_EXEMPT=0` turn each part off
-for measurement, and reproducing the original uncut selection-off control after item 1250
-also sets `SPARKLES_ROOTED_GROUND_BODY_CUT=0`.
+threads, which are items 1227 and 1228. The comparison builds used
+`SPARKLES_ROOTED_SELECT_GROUND=0`, `SPARKLES_ROOTED_SEL_PARTNERS_X=0` and
+`SPARKLES_ROOTED_JOIN_EXEMPT=0` to turn each part off for measurement. After item 1250,
+the original uncut selection-off control also used `SPARKLES_ROOTED_GROUND_BODY_CUT=0`.
 
 #### Recovered bounds after repaired selection
 
@@ -1451,17 +1451,17 @@ repair on and the check off.
 a ground literal as a condition tells the root, which sends the literal as a marker to the
 contexts registered for its individuals that the root reaches, also to a context that
 registers or becomes reachable later. The root returns its clauses whose bodies hold such
-literals to the contexts that hold them. Enabling `Limits::rooted_marker_repair` defaults
-to mode `129` (`MREPAIR_ON | MREPAIR_CF`), in which both return arrival paths exclude any
+literals to the contexts that hold them. The classifier uses mode `129`
+(`MREPAIR_ON | MREPAIR_CF`), in which both return arrival paths exclude any
 holder premise whose body holds a literal mentioning neither `x` nor `y`, namely a constant
 literal or a constant-successor `f_e(u)` literal. On initial return arrival the holder
 records the returned clause under every literal of its body before filtering its candidate
 premises, and on late premise arrival the holder registers itself with the root before
 excluding an ineligible premise from replay. The sends and the returns count against the
-work bound. `SPARKLES_ROOTED_MARKER_REPAIR=1` selects the unfiltered return rule that
-resolves against all live non-marker holder premises on both arrival paths, `=0` turns the
-repair off, and an explicit environment value takes precedence over test overrides and
-`Limits::rooted_marker_repair`. With the diagnostic `SPARKLES_ROOTED_MARKER_DIAG=1`, a run
+work bound. The earlier comparison builds used `SPARKLES_ROOTED_MARKER_REPAIR=1` for
+unfiltered returns that resolve against all live non-marker holder premises on both
+arrival paths. They used `SPARKLES_ROOTED_MARKER_REPAIR=0` to disable the repair.
+With the diagnostic `SPARKLES_ROOTED_MARKER_DIAG=1`, a run
 reports in `Stats::dl_marker_deficits` the markers and returned products that its quiescent
 contexts still owe; when mode `129` is active, the second deficit measures only the
 eligible filtered return products, while mode `1` measures unfiltered products. In the
@@ -1587,23 +1587,23 @@ out now builds the run without counting that follows the counting bound. The dis
 of row 1304 keeps its rewriting, and its test checks a consequence that only the rewriting
 gives the rooted rules.
 
-Item 1250 decouples the non-root ground-body cut from full ground-body selection and makes
-mode `129` the default when `Limits::rooted_marker_repair` is enabled. Each stored clause
-in a non-root context carries `Stored::gbody` alongside `Stored::sel`, while root clauses
-keep both flags false. A non-root clause whose body holds a literal mentioning neither `x`
+Item 1250 decoupled the non-root ground-body cut from full ground-body selection. The
+classifier uses both with item 1220's repaired selection and mode `129` for filtered
+marker returns. Each stored clause in a non-root context carries `Stored::gbody`
+alongside `Stored::sel`, while root clauses keep both flags false. A non-root clause
+whose body holds a literal mentioning neither `x`
 nor `y` sets `Stored::gbody` whenever either full selection or the decoupled cut is active
 and sets `Stored::sel` only when full selection is active. `Stored::gbody` cuts non-local
 ground Hyper, role-universal inferences with constant or `f_e(u)` fillers, head-side Join,
-and purely constant or `f_e(u)` binary Eq and Factor even when
-`SPARKLES_ROOTED_SELECT_GROUND=0`. Mixed non-local Eq and Factor, including query-form
-`x ≈ u` equalities, remain gated by `Stored::sel`, and Hyper over `x` and `f_e(u)` Pred
-partners remain gated by `Stored::sel` and `SPARKLES_ROOTED_SEL_PARTNERS_X`.
-`SPARKLES_ROOTED_GROUND_BODY_CUT` is on by default and `=0` disables the decoupled cut;
-reproducing the original uncut selection-off control therefore sets
+and purely constant or `f_e(u)` binary Eq and Factor. Mixed non-local Eq and Factor,
+including query-form `x ≈ u` equalities, remain gated by `Stored::sel`. The repaired
+selection lets Hyper over `x` and Pred over `f_e(u)` take selected clauses as partners.
+The original uncut selection-off comparison used
 `SPARKLES_ROOTED_SELECT_GROUND=0`, `SPARKLES_ROOTED_GROUND_BODY_CUT=0` and
 `SPARKLES_ROOTED_SEL_PARTNERS_X=0`, together with `SPARKLES_ROOTED_MARKER_REPAIR=1` for
-unfiltered returns. With the decoupled cut active under `SPARKLES_ROOTED_SELECT_GROUND=0`
-and `SPARKLES_ROOTED_SEL_PARTNERS_X=0`, the full 19-axiom `g1-051_p0012` finishes complete
+unfiltered returns. In a comparison build with the decoupled cut active under
+`SPARKLES_ROOTED_SELECT_GROUND=0` and `SPARKLES_ROOTED_SEL_PARTNERS_X=0`, the full
+19-axiom `g1-051_p0012` finishes complete
 within the default 524,288 rooted work bound with zero marker deficits and matches HermiT
 1.4.5's taxonomy (`C1` unsatisfiable and `C0` equivalent to `owl:Thing`) across repair off,
 default filtered mode `129` and unfiltered mode `1`: on one thread cautious with default
@@ -2938,21 +2938,22 @@ times, the cost of the only run that gives its complete taxonomy. That file stay
 item 896's bound of twice the run without counting, and the maintainer granted item 896's
 exception for it, since only the run with counting gives its complete taxonomy. Item 1606
 follows that cost. The maintainer waived the Intel confirmation that item 1415 asked for before
-the change, and item 1605 takes these figures to `atlas` and Konclude. A run that counts starts again after every edit, so an ontology whose
-disjunctive rules count, or fall back from counting, no longer keeps its contexts across
-edits by default. The edits
-of the `dl897` fixtures keep contexts in none of 486 steps, where the run without counting
-keeps them in 286, and item 953 follows that cost. On ore_ont_6952 an edit with the
+the change, and item 1605 takes these figures to `atlas` and Konclude. At item 896's
+delivery, a run that counted or fell back from counting started again after every edit.
+Item 753 later enabled reuse for eligible unrooted counting runs. In the item 896
+comparison, the `dl897` fixtures kept contexts in none of 486 steps. The run without
+counting kept them in 286 steps, and item 953 follows that cost. On ore_ont_6952 an edit with the
 default still takes 957 ms on one thread against 1,904 ms for the kept run without
 counting, since its run with counting is the faster one. A run that counts without the root rests on the replay of late
 restrictions of item 1229, whose lemma is checked and not proved, so the answers of the
 default rest on it too.
 
-Item 727 makes the disjunctive rules
-[proceed in steps](#steps-for-a-bound-that-every-schedule-shares) in a run that has a
-bound on its derived conclusions. `Limits::dl_steps` controls the steps and is on by
-default. Such a run derives the same conclusions on one thread and on eight, so that it
-keeps or passes its bound, and answers in full or falls back, in the same way on every
+Item 727 introduced deterministic scheduling for bounded counting and rooted attempts.
+Eligible attempts [proceed in steps](#steps-for-a-bound-that-every-schedule-shares), with
+one-thread saturation for the remaining deterministic attempts. The former
+`Limits::dl_steps` control selected this scheduling and was on by default. An attempt
+with deterministic scheduling derives the same conclusions on one thread and on eight,
+so it keeps or passes its bound and answers in full or falls back in the same way on every
 schedule. The 150 counting fixtures and the generated ontologies of items 894 and 897
 show it, with the answers of a run without steps. Since items 1395 and 1396 a fixture
 that passes the counting bound, such as `shiq-028`, passes it on every number of threads
@@ -2962,8 +2963,8 @@ without steps. On `atlas` on four threads the two ORE
 whose attempt fails take 1.3 to 2.6 times less. With the steps ore_ont_6485's
 classification with counting requested takes 213 ms with the order between number
 restrictions against 188 ms without it on one thread. Item 950 follows the cost of the steps on
-ontologies that classify in a few milliseconds. A rooted run and a run with the eager
-strategy that counts take one thread with the option, which item 951 follows.
+ontologies that classify in a few milliseconds. A rooted run and an eager counting
+run saturate on one thread, which item 951 follows.
 
 Item 962 composes each pair of links into the least properties of a chain's result. The
 property hierarchy of the Horn rules is closed under inverses and every chain holds in its
@@ -3307,7 +3308,8 @@ report](../../benchmarks/el-classification/RESULTS.md#realness-in-the-horn-rules
 gives the attribution, the levels and the evidence.
 
 Item 1620 attributed the remaining extra subsumers on the four assertion-heavy
-ORE 2015 DL files and added levels 5 to 8 of `SPARKLES_HORN_RULES` (default 8).
+ORE 2015 DL files. The comparison builds measured the added reductions using levels
+5 to 8 of the former `SPARKLES_HORN_RULES` selector.
 On `ore_ont_4510` on one thread, lifting `owl:Thing`'s direct at-most
 restriction into `HornIx::top_atmost` (level 5) removes 60,990 subsumers,
 reusing equivalent and covering `∃r.⊤` entries for range inverses (level 6)
@@ -3476,11 +3478,12 @@ files classify in, and at most 17.4 ms on one file, `ore_ont_9151`. The item clo
 without a change, since a criterion with an argument of its own would save less than
 that.
 
-Item 753 makes a run after an edit of class axioms
+Item 753 first let a run after an edit of class axioms
 [keep the contexts](#incremental-native-dl-classification) of a run with the Horn rules
 without individuals and of a run of the disjunctive rules that does not count, with the
-answer of a run that starts again. Horn runs with individuals stay with the item, and
-runs that count, rooted runs and the run after a passed counting bound are item 953.
+answer of a run that starts again. The subsequent delivery adds eligible Horn runs with
+individuals and unrooted disjunctive runs with counting. Rooted runs and the run after
+a passed counting bound remain outside that reuse.
 
 The bounded named-class read phase of items 588 and 622, and the availability route
 of item 726, publish an immutable completed result beside the incremental saturation.
@@ -3622,9 +3625,10 @@ still applies the order and can shift expression IDs and derived work.
 When the holder-conditional attempt passes the bound on derived conclusions, the run
 retries without holder-conditional witnesses before dropping counting. If OWL 2 EL took no
 self or reflexive axiom, the retry uses globally disjoint witness classes, leaves the self
-and reflexive axioms outside OWL 2 EL out and reported, and preserves the one-thread
-schedule retry when `Limits::dl_steps` is false on multiple threads. If OWL 2 EL already
-took a self or reflexive axiom, disjunctive normalization declines the disjoint-witness
+and reflexive axioms outside OWL 2 EL out and reported. The historical comparison with
+`Limits::dl_steps` disabled retained the one-thread schedule retry after a parallel
+attempt. If OWL 2 EL already took a self or reflexive axiom, disjunctive normalization
+declines the disjoint-witness
 route and the classifier falls back to the Horn rules while keeping that EL axiom. On the
 640 fixtures of item 603 with counting, 25 fixtures leave fewer axioms out and 24 of them
 take every axiom. The runs that take every axiom rise from 416 to 440, the axioms left
@@ -5340,8 +5344,8 @@ saturation the rule of an existential restriction sends them no `Real`. A world 
 of the EL rules over the index still send it, since a world can reach an individual that
 the global saturation never initialized and makes it real only then.
 
-`SPARKLES_HORN_RULES` selects the comparison level. Level 0 uses the earlier
-rule bodies. Level 1 adds guarded R7 and reads restrictions without copying
+The former `SPARKLES_HORN_RULES` switch selected the comparison level. Level 0 uses the
+earlier rule bodies. Level 1 adds guarded R7 and reads restrictions without copying
 the list. Level 2 also uses covered links and omits the repeated core. Level 3
 also sends `RealBack` only along a link that a restriction can count, and level
 4 also sends `owl:Thing` and the individuals no `Real` from the rule of an
@@ -5350,8 +5354,8 @@ from the index instead of copying them into every context, level 6 reuses
 equivalent or covering negative `∃r.⊤` entries for range inverses, level 7
 drops duplicate direct `∃r.F` index entries when an unfolded-free universal
 `∀r⁻.∃r.F` propagates the same pair, and level 8 skips R3 sends to nominal
-successors already covered by R4 or an earlier real flush. Level 8 is the
-default.
+successors already covered by R4 or an earlier real flush. The classifier uses all of
+the level 8 reductions under their structural guards.
 
 **At-most restrictions of `owl:Thing` on the index (level 5).** In a Horn run
 without disjunctive rules, an at-most restriction `≤1 S.B` told directly of
@@ -5636,9 +5640,10 @@ pass still applies the order and can shift expression IDs and derived work. When
 attempt passes the bound on derived conclusions, the run retries without holder-conditional
 witnesses before it classifies without counting. If OWL 2 EL took no
 self or reflexive axiom, that retry uses the disjoint classes and leaves out self and
-reflexive axioms outside OWL 2 EL, preserving the one-thread schedule retry when
-`Limits::dl_steps` is false on multiple threads. If OWL 2 EL already took a diagonal,
-disjunctive normalization declines the disjoint-witness route and the classifier falls
+reflexive axioms outside OWL 2 EL. The historical comparison with `Limits::dl_steps`
+disabled retained the one-thread schedule retry after a parallel attempt. If OWL 2 EL
+already took a diagonal, disjunctive normalization declines the disjoint-witness route
+and the classifier falls
 back to the Horn rules while keeping that EL axiom. The earlier
 fallback also covers a role that is not simple in a number restriction, a disjointness,
 an irreflexivity or a self restriction, and the cases of the Nom rule. It retries
@@ -5763,10 +5768,10 @@ that is not simple. A minimum above 64 is left out and reported, as in the Horn 
 
 The equalities can make a context derive millions of conclusions that subsumption
 discards, which the memory budget does not see. A run that counts therefore has a bound
-of 262,144 derived conclusions, kept or redundant, which `Limits::dl_work` sets. With
-`Limits::dl_steps` off, a run that passes it on several threads starts again on one,
-since how many conclusions a parallel run derives depends on the order in which the
-threads deliver them. A run in steps keeps or passes its bound in the same way on every
+of 262,144 derived conclusions, kept or redundant, which `Limits::dl_work` sets. In the
+earlier comparison with `Limits::dl_steps` off, a run that passed it on several threads
+started again on one because its count depended on the order of message delivery.
+A run in steps keeps or passes its bound in the same way on every
 number of threads and does not repeat on one. When the run that counts passes the bound,
 on one thread or in steps, the run starts again without counting. That run leaves the
 axioms that need counting out and reports them, as the classifier did before it counted,
@@ -5791,8 +5796,9 @@ Such a run checks its bounds before each of these scans and again after every 25
 entries the scan reads, whether they match or not. Pred can read millions of entries in such a run and derive nothing from them,
 and without the charge the bound would not see that work. The entries an activation reads
 depend on its premises alone, so a run in steps still keeps or passes its bound in the
-same way on every schedule. With `Limits::dl_steps` off, a run that counts on several
-threads keeps or passes its bound by the schedule, as it did before the charge. Of the 150 counting fixtures, all but four derive at most 21,747 conclusions on
+same way on every schedule. In the earlier comparison with `Limits::dl_steps` off,
+a parallel counting run's schedule still determined whether it passed its bound.
+Of the 150 counting fixtures, all but four derive at most 21,747 conclusions on
 one thread. `sriq-004` derives 369,367, `shiq-038` 815,758 and `shiq-046` 1.1 million, and
 these need a raised `Limits::dl_work`. `shiq-028` passes any bound, which item 729
 follows. `shq-041` derives 17,844 conclusions with the order between number restrictions
@@ -5827,16 +5833,13 @@ bound of 8 million with the step, and it passes the default bound either way. Sh
 and of one clause move ontologies across the bound in both directions. The step does not
 make the bound deterministic, which the steps of item 727 do.
 
-A run without those steps, which `dl_steps: false` asks for, has a limit that this
-section states plainly. Near the bound, the thread schedule can decide whether the run
-answers in full or falls back, since the clauses stored at the fixpoint vary with the
-schedule, for example 3,229 to 6,762 on `sriq-010` at four threads against 3,253 on one.
+A comparison run using the former `dl_steps: false` setting could answer in full or
+fall back near the bound depending on the thread schedule. For `sriq-010`, the store
+at the fixpoint held 3,229 to 6,762 clauses on four threads against 3,253 on one.
 A fallback is always reported through the statistics and the axioms left out and is
 never a different complete answer, so a caller learns from `dl_counting_over` whether
-counting finished. `Limits::dl_steps`, which is on by default, removes the dependence. A
-run with the bound then
-[proceeds in steps](#steps-for-a-bound-that-every-schedule-shares) and derives the same
-conclusions on every number of threads.
+counting finished. [Deterministic scheduling](#steps-for-a-bound-that-every-schedule-shares)
+removes this dependence for bounded counting attempts.
 
 The generated `shq`, `shiq` and `sriq` fixtures equal HermiT 1.4.5.519 on every case that
 Tier D takes whole with counting on, on one and four threads and under both strategies. Of 50 cases each,
@@ -7756,12 +7759,12 @@ remains between schedules is the subject of item 727.
 
 #### Steps for a bound that every schedule shares
 
-This subsection records what item 727 delivers. `Limits::dl_steps`, which is on by
-default, makes every saturation of the disjunctive rules proceed in steps in a run that
-has one of the two bounds below on its derived conclusions. With it such a run derives the same conclusions,
-passes or keeps its bound on them, and so answers in full or falls back, in the same way
-on every number of threads and every schedule. The memory budget, the deadline and a
-cancellation still stop a run when their checks see them, and the Horn rules' fallback on
+Item 727 introduced deterministic scheduling for the two bounded attempts below. An
+eligible unrooted cautious attempt proceeds in steps. Rooted and eager counting
+attempts use one saturation thread. The scheduling policy derives the same conclusions
+and keeps or passes the work bound in the same way for every requested thread count.
+The memory budget, the deadline and a cancellation still stop a run when their checks
+see them, and the Horn rules' fallback on
 their memory budget is unchanged.
 
 Two runs have such a bound, a run that counts and a rooted run. A run that counts is one
@@ -7776,8 +7779,8 @@ bound keeps the driver without steps, since the steps made the attempts that fin
 1.9 times slower on eight threads on the laptop, so near it a schedule can decide whether a run on several threads
 answers in full, as it can for the memory budget. A run of the disjunctive rules without
 any bound finishes with the same answer on every schedule, so
-the steps would change only its cost, and it keeps the driver without steps whatever the
-option says. Counting and the root were off by default then, so a classification under
+the steps would change only its cost, and it keeps the driver without steps.
+Counting and the root were off by default at item 727's delivery, so a classification under
 the default limits ran as it did before this item. The former `dl_steps: false` setting
 and `el_classify --no-dl-steps` flag selected the driver without steps for a bounded run. Its workers
 deliver their messages during the saturation, with no step between them, a run near its
@@ -7863,11 +7866,11 @@ shared among the workers, on one, three and eight threads, and cancels runs at s
 points, after which the same classifier gives the outcome of a new one. Eager and rooted
 runs give one outcome on one, four and eight threads. Runs without counting on the `alc`
 and `shi` fixtures, which have no bound on their conclusions, give HermiT's answer on
-one, four and eight threads with the option and without it. A unit test reads from the
-poll of a cancellation which driver calls it. A run that counts is in steps under the
-default limits and without them with `dl_steps: false`, with one answer, and a run
-without counting is without steps either way. A rooted run that counts falls back twice
-past a bound of one conclusion with the option as without it. One inference that derives
+one, four and eight threads in both comparison arms. A unit test reads from the
+poll of a cancellation which driver calls it. An eligible counting run proceeds in steps
+and gives the same answer with steps disabled by the test override. An unrooted run
+without counting proceeds without steps in both arms. A rooted counting run falls back
+twice past a bound of one conclusion in both arms. One inference that derives
 3,600 new conclusions ends within 1,000 at a bound of 300, where its reservations of
 memory did not look at the count. A callback that panics in a helper or in the calling
 thread ends the run with the panic, with the step driver and with the driver without
@@ -9670,11 +9673,11 @@ disposition. Item 1410 keeps the exact-taxonomy gate for both development files.
 
 #### Item 1061: shared ground reasoning across contexts
 
-Item 1061 shares the ground part of a rooted run's reasoning between the root and the
-other contexts, and the bound of a rooted run scales with the named classes. Two switches,
-both off by default, control the sharing. `SPARKLES_ROOTED_SHARED_FACTS=1`
-marks a unit that the root delivers to another context as the root's. That context then
-leaves out a ground inference whose premises are all such units and whose conclusion is a
+Item 1061 evaluated sharing ground reasoning between the root and the other contexts.
+Shared root facts are disabled in the classifier. In the comparison builds,
+`SPARKLES_ROOTED_SHARED_FACTS=1` marked a unit that the root delivers to another context
+as the root's. In that arm the receiving context leaves out a ground inference whose
+premises are all such units and whose conclusion is a
 unit over constants it is registered for, because the root derives the same conclusion and
 delivers it. The context also takes a successor's clause over constants alone once for
 each successor instead of once for each edge to it. The former settings
@@ -9682,9 +9685,9 @@ each successor instead of once for each edge to it. The former settings
 or the root derives it as a unit, and starts the run again on the merged ontology within
 the same work bound. Merging alone, with shared facts off, takes shoi-022 within the bound
 with 455,548 derived conclusions on one thread and 479,366 on four eager threads, in one
-run each of the build before forwarding. The bound of a rooted run without counting is 32
-conclusions for each visible named class when that is more than 524,288, which is the case
-above 16,384 classes, and `SPARKLES_ROOTED_BOUND_PER_CLASS=0` keeps the fixed bound.
+run each of the build before forwarding. The class-scaled fallback bound for a rooted
+run without counting is 32 conclusions for each visible named class when that exceeds
+524,288. The comparison setting `SPARKLES_ROOTED_BOUND_PER_CLASS=0` kept the fixed bound.
 
 With shared facts on, a context that holds a root unit and would send it to a predecessor
 other than the root by Pred sends it as the root's own delivery instead, under the root's
@@ -9701,8 +9704,9 @@ predecessor therefore takes the unit once, however many successors send it, and 
 as the root's, so the rule for root units applies there too. The predecessor
 still makes every inference it made before, except those that the rule for root units
 leaves out, so forwarding is complete if that rule is. That rule's completeness is not
-proved, as for the rest of the rooted run. `SPARKLES_ROOTED_FACT_FORWARD=0` turns
-forwarding off, and the run then derives exactly what it derived before forwarding.
+proved, as for the rest of the rooted run. The comparison setting
+`SPARKLES_ROOTED_FACT_FORWARD=0` turned forwarding off and reproduced the earlier
+run's conclusions.
 
 The forwarding work counts below come from the forwarding build measured before the
 canonical-ID arrival-order fix. On ore_ont_14924, the rooted run with shared facts and without forwarding needs 5,073,778
@@ -9726,13 +9730,12 @@ is easy for each class. ore_ont_15803 needs 3,779,775 conclusions on one thread,
 for each of its 398,583 named classes, and no sharing of ground work brings it under
 524,288. Under its bound of 12,754,656 it finishes with HermiT's taxonomy of 2,432,194
 entailed pairs on one thread and on four eager threads, with and without shared facts and
-merging, and with `SPARKLES_ROOTED_BOUND_PER_CLASS=0` it passes the bound and gives its
+merging. With the fixed-bound comparison setting it passes the bound and gives its
 default answer. An explicit `Limits::dl_work` still wins, item 1284's adaptive bound keeps
 its own ceiling of 2^25 on the stepped schedule, a run that counts keeps the counting bound,
 and the restarts of merging charge their work against the bound of the first attempt. The
 bound counts derived conclusions, so it bounds neither the time nor the memory of a run,
-which the memory budget governs as before. Only a rooted run is affected, and it is off by
-default.
+which the memory budget governs as before.
 
 At ac994f48 with shared facts and merging on, shoi-022 finishes within the bound with
 HermiT's taxonomy after 431,740 conclusions on one thread and 384,071 to 453,378 on four

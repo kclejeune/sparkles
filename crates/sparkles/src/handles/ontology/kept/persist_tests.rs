@@ -215,6 +215,46 @@ fn reload_respects_retention_reserved_by_another_slot_flight() {
             .publication
             .is_none()
     );
+
+    let terminology = KeptQuery::default();
+    assert_eq!(
+        h.kept_classification(&req, &terminology, &opts)
+            .unwrap()
+            .result
+            .unwrap()
+            .result_id,
+        prior_id
+    );
+    let replacement = OntologyRequest {
+        imports: ImportMode::None,
+        ..req.clone()
+    };
+    let mut flight = KeptFlight::begin(
+        state,
+        state.classify_flight.lock(),
+        InputKey::of(&h, &replacement, &snapshot),
+        false,
+        false,
+        snapshot.commit,
+        "classify",
+    );
+    let result = h.kept_classification(&req, &assertions, &opts);
+    assert!(matches!(result, Err(Error::BudgetExceeded(_))));
+
+    flight.begin_mutation();
+    assert_eq!(
+        h.kept_classification(&req, &assertions, &opts)
+            .unwrap()
+            .status,
+        Status::Available
+    );
+    assert_eq!(
+        h.kept_classification(&replacement, &terminology, &opts)
+            .unwrap()
+            .status,
+        Status::Running
+    );
+    flight.finish_err(false);
 }
 
 #[test]
