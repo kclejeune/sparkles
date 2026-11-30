@@ -150,32 +150,49 @@ async fn kept_classification_and_projection_responses_match_typed_schemas() {
     )
     .await;
     assert_eq!(frame["frame"]["equivalents"]["items"][0]["iri"], "urn:B");
+    assert_eq!(frame["frame"]["result"]["assertions"], true);
+    let terminology = checked(
+        &doc,
+        &app,
+        "GET",
+        path,
+        "/$/ontology/kept/classification",
+        None,
+    )
+    .await;
+    assert_eq!(terminology["status"], "unavailable");
     let status = checked(
         &doc,
         &app,
         "GET",
         path,
-        "/$/ontology/kept/classification?about=urn%3AA",
+        "/$/ontology/kept/classification?assertions=true&about=urn%3AA",
         None,
     )
     .await;
     assert_eq!(status["status"], "available");
     assert_eq!(status["entity"]["incomplete"], false);
+    assert_eq!(
+        status["result"]["resultId"],
+        frame["frame"]["result"]["resultId"]
+    );
     for part in ["parents", "equivalents", "sources", "excluded"] {
         let about = if matches!(part, "parents" | "equivalents") {
             "&about=urn%3AA"
         } else {
             ""
         };
-        checked(
+        let reply = checked(
             &doc,
             &app,
             "GET",
             path,
-            &format!("/$/ontology/kept/classification?part={part}{about}&limit=1"),
+            &format!("/$/ontology/kept/classification?assertions=true&part={part}{about}&limit=1"),
             None,
         )
         .await;
+        assert_eq!(reply["status"], "available");
+        assert!(reply["page"].is_object());
     }
     let full = checked(
         &doc,
@@ -204,12 +221,13 @@ async fn kept_classification_and_projection_responses_match_typed_schemas() {
         &app,
         "GET",
         path,
-        "/$/ontology/kept/classification?elOnly=true",
+        "/$/ontology/kept/classification?elOnly=true&assertions=true",
         None,
     )
     .await;
     assert_eq!(kept_elk["status"], "available");
     assert_eq!(kept_elk["result"]["elOnly"], true);
+    assert_eq!(kept_elk["result"]["resultId"], elk["resultId"]);
     let abox = checked(
         &doc,
         &app,

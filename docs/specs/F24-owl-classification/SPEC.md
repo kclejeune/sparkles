@@ -975,8 +975,10 @@ before mutating the slot, so admission refusal, cancellation or deadline expirat
 mutation preserves the prior kept entry and publication, and `KeptAssertions` bytes count
 against the slot's retention cap while remaining excluded from `Saturation`'s reused
 credit. EL DL-query instance retrieval reuses the `(true, el_only)` kept slot,
-`GET /$/ontology/{ds}/classification` accepts an `assertions` boolean selector, and
-durable and automatic `classify` jobs accept `assertions` in their payload and record it
+`GET /$/ontology/{ds}/classification` and the Rust, Python, Node.js and JVM kept
+classification reads accept an `assertions` boolean selector. It defaults to false.
+Select true to read the result of classification with the default options.
+Durable and automatic `classify` jobs accept `assertions` in their payload and record it
 in their checkpoint.
 
 In approximate development measurements on Boat worker `bx_z8s55a5v` using the release
@@ -10098,8 +10100,7 @@ roadmap item 1302 records.
 
 The Ontology Workbench reads the kept classification for its tree, its frames and its
 pages of a full taxonomy, so its explicit classification actions ask for `assertions`
-false and keep their kept pages. Roadmap item 590 records keeping a classification with
-the assertions, after which those actions can follow the default.
+false so their kept reads select the terminology-only result.
 
 The cost was measured on an 8-vCPU, 16-GiB Boat worker with a release build of the change
 and the server's query memory limits off, so these are approximate single-host numbers

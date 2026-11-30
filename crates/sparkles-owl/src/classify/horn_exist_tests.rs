@@ -399,8 +399,8 @@ fn dir(name: &str) -> PathBuf {
 }
 
 /// The cases of the differential fixtures, of the range universals and of the Horn rules
-/// with individuals, with the disjunctive attempt bounded so that the Horn rules answer
-/// whatever they take, on one and four threads.
+/// with individuals. Disable the rooted run and bound the unrooted disjunctive attempt
+/// so that the Horn rules answer whatever they take, on one and four threads.
 #[test]
 fn the_fixture_suites_answer_the_same_without_the_entries() {
     let mut cases: Vec<PathBuf> = ["dl603", "horn_ranges", "horn_individuals"]
@@ -442,6 +442,7 @@ fn the_fixture_suites_answer_the_same_without_the_entries() {
             let limits = Limits {
                 threads,
                 dl_attempt_work: Some(1),
+                rooted: false,
                 ..Limits::default()
             };
             let mut ka = Classifier::of(&axioms);

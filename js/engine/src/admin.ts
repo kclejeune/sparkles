@@ -1211,7 +1211,8 @@ export class Administration {
     };
     this.ontology = {
       /** Read kept state only. A miss never starts classification. Continuations
-       * require the returned resultId and exact commit as at. */
+       * require the returned resultId and exact commit as at. Pass assertions: true
+       * to read the result of classification with assertions. */
       keptClassification: (
         o: Omit<OntologyRead, 'inferences'> &
           OperationOptions & {
@@ -1221,6 +1222,7 @@ export class Administration {
             offset?: number;
             limit?: number;
             lang?: string | string[];
+            assertions?: boolean;
             elOnly?: boolean;
           } = {},
       ) => {
@@ -1237,6 +1239,7 @@ export class Administration {
             offset: o.offset,
             limit: o.limit,
             lang: o.lang,
+            assertions: o.assertions,
             elOnly: o.elOnly,
           },
           o,

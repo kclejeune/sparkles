@@ -499,9 +499,10 @@ impl PyOntologies {
 
     /// Read an existing kept classification without classifying on a miss. Page
     /// continuations require its `result_id` and exact returned commit as `at`.
+    /// Pass `assertions=True` to read the result of classification with assertions.
     /// With `el_only=True`, reads the kept EL-only (ELK) classification instead of
     /// the default classification.
-    #[pyo3(signature=(graph=None, *, part="status", about=None, offset=0, limit=100, result_id=None, lang=None, el_only=false, imports=true, mode="lenient", at=None, cancel=None, timeout=None))]
+    #[pyo3(signature=(graph=None, *, part="status", about=None, offset=0, limit=100, result_id=None, lang=None, assertions=false, el_only=false, imports=true, mode="lenient", at=None, cancel=None, timeout=None))]
     #[allow(clippy::too_many_arguments)]
     fn kept_classification<'py>(
         &self,
@@ -513,6 +514,7 @@ impl PyOntologies {
         limit: usize,
         result_id: Option<&str>,
         lang: Option<&Bound<'py, PyAny>>,
+        assertions: bool,
         el_only: bool,
         imports: bool,
         mode: &str,
@@ -529,6 +531,7 @@ impl PyOntologies {
         a.insert("limit".into(), json!(limit));
         a.insert("resultId".into(), json!(result_id));
         a.insert("lang".into(), names_json(lang)?);
+        a.insert("assertions".into(), json!(assertions));
         a.insert("elOnly".into(), json!(el_only));
         let j = self.run(py, "keptClassification", a, cancel, timeout, false)?;
         answer(py, j, &[])

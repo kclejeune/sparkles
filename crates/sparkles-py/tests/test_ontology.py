@@ -415,10 +415,15 @@ def test_classify(ds: sparkles.Dataset) -> None:
     assert r["consistency"] == "unknown"
     assert not r["reused"]
     assert EX + "Teacher" in r["class"]["superClasses"]
-    # the dataset keeps the terminology alone, and not the run with the assertions
+    # The two modes retain and reuse independent results.
     again = ds.ontology.classify(assertions=False)
-    assert again["reused"]
-    assert not ds.ontology.classify()["reused"]
+    assert again["reused"] and again["resultId"] == r["resultId"]
+    again = ds.ontology.classify()
+    assert again["reused"] and again["resultId"] == full["resultId"]
+    kept_terms = ds.ontology.kept_classification()
+    kept_full = ds.ontology.kept_classification(assertions=True)
+    assert kept_terms["result"]["resultId"] == r["resultId"]
+    assert kept_full["result"]["resultId"] == full["resultId"]
     page = ds.ontology.classify(nodes=True, limit=2)
     assert len(page["nodes"]) == 2 and page["next"] == 2
     with pytest.raises(sparkles.NotFoundError):
@@ -711,12 +716,13 @@ def test_el_only_classify_kept_and_dl_query() -> None:
     elk2 = d.ontology.classify(about=EX + "A", el_only=True)
     assert elk2["reused"] is True and elk2["resultId"] == elk["resultId"]
 
-    kept_full = d.ontology.kept_classification()
+    assert d.ontology.kept_classification()["status"] == "unavailable"
+    kept_full = d.ontology.kept_classification(assertions=True)
     assert kept_full["status"] == "available"
     assert kept_full["result"]["elOnly"] is False
     assert kept_full["result"]["resultId"] == full["resultId"]
 
-    kept_elk = d.ontology.kept_classification(el_only=True)
+    kept_elk = d.ontology.kept_classification(assertions=True, el_only=True)
     assert kept_elk["status"] == "available"
     assert kept_elk["result"]["elOnly"] is True
     assert kept_elk["result"]["resultId"] == elk["resultId"]

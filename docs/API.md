@@ -2387,8 +2387,10 @@ and name buffers, not scan work or arbitrary scalar IRI/axiom sizes.
 The same read is `Ontologies::kept_classification`, `OntologyScope::kept_classification`,
 Python `Dataset.ontology.kept_classification`, Node.js
 `Dataset.ontology.keptClassification` and JVM `SparklesOntology.keptClassification`,
-with a `SparklesOnt` convenience and an operation/cancellation overload. These adapters
-omit the inherited false inferences default rather than sending a refused selector.
+with a `SparklesOnt` convenience and an operation/cancellation overload. Pass
+`assertions=true` to read the result of a default classification. A continuation must
+use the same `assertions` and EL-only selectors as its first page. These adapters
+omit the inherited false inferences default.
 The library's `Ontologies::kept_entity` and `Ontologies::kept_axioms` are typed reads of
 the kept classification in their own right, and the `classification=kept` selector
 belongs to HTTP and the wire calls. `Ontologies::at_snapshot` pins a handle to a snapshot

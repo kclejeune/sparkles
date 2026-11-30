@@ -1024,12 +1024,13 @@ test('kept classifications read immutable pages and native frame defaults', asyn
   assert.equal(projected.frame.retention.kept, true);
   assert.equal(projected.class, undefined);
   assert.equal(projected.nodes, undefined);
-  const status = await onto.keptClassification({ about: 'http://ex.org/A' });
+  assert.equal((await onto.keptClassification()).status, 'unavailable');
+  const status = await onto.keptClassification({ assertions: true, about: 'http://ex.org/A' });
   assert.equal(status.status, 'available');
   assert.equal(status.entity.present, true);
   assert.equal(typeof status.result.classifiedCommit, 'bigint');
   assert.equal(status.result.classifiedCommit, status.commit);
-  const pin = { at: status.commit, resultId: status.result.resultId };
+  const pin = { assertions: true, at: status.commit, resultId: status.result.resultId };
   const first = await onto.keptClassification({
     ...pin,
     part: 'equivalents',
@@ -1050,7 +1051,7 @@ test('kept classifications read immutable pages and native frame defaults', asyn
   assert.equal(last.page.nextOffset, null);
   assert.deepEqual(last.result, status.result);
   await ds.update('INSERT DATA { <urn:New> a <http://www.w3.org/2002/07/owl#Class> }');
-  const mismatch = await onto.keptClassification();
+  const mismatch = await onto.keptClassification({ assertions: true });
   assert.equal(mismatch.status, 'mismatch');
   assert.equal(mismatch.staleCommit, status.commit);
 });
@@ -1070,8 +1071,10 @@ test('kept and projected native exclusions carry typed gaps and legacy source id
   const diagnostic = projection.frame.excluded.items[0];
   assert.equal(diagnostic.gap.kind, 'partiallyUsed');
   assert.equal(typeof diagnostic.gap.reason, 'string');
-  const status = await ds.ontology.keptClassification();
+  const status = await ds.ontology.keptClassification({ assertions: true });
+  assert.equal(status.status, 'available');
   const page = await ds.ontology.keptClassification({
+    assertions: true,
     at: status.commit,
     resultId: status.result.resultId,
     part: 'excluded',
@@ -1429,12 +1432,12 @@ test('ontology elOnly classifies, queries and caches separately from default run
   assert.equal(elk2.reused, true);
   assert.equal(elk2.resultId, elk.resultId);
 
-  const keptFull = await onto.keptClassification();
+  const keptFull = await onto.keptClassification({ assertions: true });
   assert.equal(keptFull.status, 'available');
   assert.equal(keptFull.result.elOnly, false);
   assert.equal(keptFull.result.resultId, full.resultId);
 
-  const keptElk = await onto.keptClassification({ elOnly: true });
+  const keptElk = await onto.keptClassification({ assertions: true, elOnly: true });
   assert.equal(keptElk.status, 'available');
   assert.equal(keptElk.result.elOnly, true);
   assert.equal(keptElk.result.resultId, elk.resultId);

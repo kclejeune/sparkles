@@ -1115,14 +1115,14 @@ struct Tally {
 /// Seeded removals and returns of axioms over each ontology, on 1, 4 and 8 threads:
 /// a few axioms leave, a run, they come back, a run, and each run of the kept
 /// classifier answers as a classifier that starts again.
-fn edits_of_files(
-    files: &[std::path::PathBuf],
+fn edits_of_files<'a>(
+    files: impl Iterator<Item = (usize, &'a std::path::PathBuf)>,
     rounds: usize,
     limits_of: &dyn Fn(usize) -> Limits,
 ) -> Tally {
     use sparkles_owl::classify::Tier;
     let mut tally = Tally::default();
-    for (n, path) in files.iter().enumerate() {
+    for (n, path) in files {
         let text = std::fs::read_to_string(path).unwrap();
         let Ok(doc) = ofn_read::parse(&text) else {
             continue;
@@ -1189,29 +1189,68 @@ fn edits_of_files(
     tally
 }
 
-/// The fixtures of roadmap item 603: generated families of ALC to SROIQ and
-/// hand-written cases, with the limits of a default run. The floors are about half of
-/// what the run counted, so that a rule that makes most steps start again fails here.
-#[test]
-fn edits_of_the_dl603_fixtures_answer_as_a_fresh_run() {
-    let tally = edits_of_files(&fixture_files("dl603"), 2, &limits);
-    eprintln!("TALLY dl603 {tally:?}");
-    // The run counted 640 files and 7680 steps, of which 1298 kept contexts, 953 of
-    // them with Tier D and 287 with the Horn rules, and 800 kept a class's context.
-    // The other steps start again: they change a declaration of a property, a role
-    // axiom or an axiom with data or an individual, or the ontology counts.
-    assert!(tally.files >= 600, "{tally:?}");
-    assert!(tally.incremental >= 650, "{tally:?}");
-    assert!(tally.disjunctive >= 475, "{tally:?}");
-    assert!(tally.horn >= 140, "{tally:?}");
-    assert!(tally.kept_a_class >= 400, "{tally:?}");
+const DL603_SHARDS: usize = 8;
+
+/// Keep the original seed for each fixture and spread the sorted test cases across shards.
+/// The eager and on-demand routes both exercise unrooted Tier D context reuse.
+fn dl603_edits(shard: usize, limits_of: fn(usize) -> Limits, min_horn: usize) {
+    let files = fixture_files("dl603");
+    let tally = edits_of_files(
+        files.iter().enumerate().skip(shard).step_by(DL603_SHARDS),
+        2,
+        &|threads| Limits {
+            rooted: false,
+            ..limits_of(threads)
+        },
+    );
+    eprintln!("TALLY dl603 shard {shard} {tally:?}");
+    // Across all shards the original floors were 600 files, 650 incremental steps,
+    // 475 with Tier D and 400 that kept a class context. On-demand also had a floor
+    // of 140 Horn steps.
+    let share = |total| total / DL603_SHARDS + usize::from(shard < total % DL603_SHARDS);
+    assert!(tally.files >= share(600), "{tally:?}");
+    assert!(tally.incremental >= share(650), "{tally:?}");
+    assert!(tally.disjunctive >= share(475), "{tally:?}");
+    assert!(tally.horn >= share(min_horn), "{tally:?}");
+    assert!(tally.kept_a_class >= share(400), "{tally:?}");
 }
+
+macro_rules! dl603_tests {
+    ($($part:ident => $shard:literal),+ $(,)?) => {
+        $(
+            mod $part {
+                use super::{dl603_edits, eager_limits, limits};
+
+                #[test]
+                fn edits_of_the_dl603_fixtures_answer_as_a_fresh_run() {
+                    dl603_edits($shard, limits, 140);
+                }
+
+                #[test]
+                fn eager_edits_of_the_dl603_fixtures_answer_as_a_fresh_run() {
+                    dl603_edits($shard, eager_limits, 0);
+                }
+            }
+        )+
+    };
+}
+
+dl603_tests!(
+    part_1 => 0,
+    part_2 => 1,
+    part_3 => 2,
+    part_4 => 3,
+    part_5 => 4,
+    part_6 => 5,
+    part_7 => 6,
+    part_8 => 7,
+);
 
 /// The generated ontologies of roadmap item 897, whose number restrictions have
 /// compound qualifiers.
 #[test]
 fn edits_of_the_dl897_fixtures_answer_as_a_fresh_run() {
-    let tally = edits_of_files(&fixture_files("dl897"), 3, &limits);
+    let tally = edits_of_files(fixture_files("dl897").iter().enumerate(), 3, &limits);
     eprintln!("TALLY dl897 {tally:?}");
     // The run counted 27 files and 486 steps, of which 286 kept contexts, 285 of them
     // with Tier D, and 254 kept a class's context.
@@ -1241,7 +1280,7 @@ fn edits_of_ore_files_answer_as_a_fresh_run() {
         })
         .collect();
     files.sort();
-    let tally = edits_of_files(&files, 2, &limits);
+    let tally = edits_of_files(files.iter().enumerate(), 2, &limits);
     eprintln!("TALLY ore {tally:?}");
     assert!(tally.files > 0, "no file of {dir} was read");
 }
@@ -1961,18 +2000,8 @@ fn eager_seeded_edits_keep_contexts_often_enough_to_test_them() {
 }
 
 #[test]
-fn eager_edits_of_the_dl603_fixtures_answer_as_a_fresh_run() {
-    let tally = edits_of_files(&fixture_files("dl603"), 2, &eager_limits);
-    eprintln!("TALLY eager dl603 {tally:?}");
-    assert!(tally.files >= 600, "{tally:?}");
-    assert!(tally.incremental >= 650, "{tally:?}");
-    assert!(tally.disjunctive >= 475, "{tally:?}");
-    assert!(tally.kept_a_class >= 400, "{tally:?}");
-}
-
-#[test]
 fn eager_edits_of_the_dl897_fixtures_answer_as_a_fresh_run() {
-    let tally = edits_of_files(&fixture_files("dl897"), 3, &eager_limits);
+    let tally = edits_of_files(fixture_files("dl897").iter().enumerate(), 3, &eager_limits);
     eprintln!("TALLY eager dl897 {tally:?}");
     assert!(tally.files >= 25, "{tally:?}");
     assert!(tally.disjunctive >= 140, "{tally:?}");

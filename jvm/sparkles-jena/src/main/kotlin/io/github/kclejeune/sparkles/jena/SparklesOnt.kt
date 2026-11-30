@@ -946,6 +946,8 @@ public data class KeptClassificationQuery @JvmOverloads public constructor(
     public val languages: List<String> = emptyList(),
     /** read the kept EL-only classification instead of the default classification */
     public val elOnly: Boolean = false,
+    /** read the result of classification with assertions */
+    public val assertions: Boolean = false,
 ) {
     @Deprecated(
         message = "Binary compatibility with pre-elOnly callers.",
@@ -981,7 +983,46 @@ public data class KeptClassificationQuery @JvmOverloads public constructor(
         limit: Int = this.limit,
         resultId: String? = this.resultId,
         languages: List<String> = this.languages,
-    ): KeptClassificationQuery = copy(part, about, offset, limit, resultId, languages, this.elOnly)
+    ): KeptClassificationQuery = copy(part, about, offset, limit, resultId, languages, this.elOnly, this.assertions)
+
+    @Deprecated(
+        message = "Binary compatibility with callers before the assertions selector.",
+        level = DeprecationLevel.HIDDEN,
+    )
+    public constructor(
+        part: String?,
+        about: String?,
+        offset: Long,
+        limit: Int,
+        resultId: String?,
+        languages: List<String>?,
+        elOnly: Boolean,
+        mask: Int,
+        @Suppress("UNUSED_PARAMETER") marker: kotlin.jvm.internal.DefaultConstructorMarker?,
+    ) : this(
+        part = if (mask and 0x01 != 0) "status" else part!!,
+        about = if (mask and 0x02 != 0) null else about,
+        offset = if (mask and 0x04 != 0) 0 else offset,
+        limit = if (mask and 0x08 != 0) 100 else limit,
+        resultId = if (mask and 0x10 != 0) null else resultId,
+        languages = if (mask and 0x20 != 0) emptyList() else languages!!,
+        elOnly = mask and 0x40 == 0 && elOnly,
+        assertions = false,
+    )
+
+    @Deprecated(
+        message = "Binary compatibility with callers before the assertions selector.",
+        level = DeprecationLevel.HIDDEN,
+    )
+    public fun copy(
+        part: String = this.part,
+        about: String? = this.about,
+        offset: Long = this.offset,
+        limit: Int = this.limit,
+        resultId: String? = this.resultId,
+        languages: List<String> = this.languages,
+        elOnly: Boolean = this.elOnly,
+    ): KeptClassificationQuery = copy(part, about, offset, limit, resultId, languages, elOnly, this.assertions)
 
     internal fun into(j: JsonObject) {
         require(limit in 1..1000 && offset >= 0)
@@ -992,5 +1033,6 @@ public data class KeptClassificationQuery @JvmOverloads public constructor(
         resultId?.let { j.put("resultId", it) }
         if (languages.isNotEmpty()) j.put("lang", languages.joinToString(","))
         if (elOnly) j.put("elOnly", true)
+        if (assertions) j.put("assertions", true)
     }
 }
