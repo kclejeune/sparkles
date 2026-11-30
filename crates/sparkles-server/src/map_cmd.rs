@@ -45,7 +45,7 @@ pub struct Target {
     /// A database directory
     #[arg(long, conflicts_with = "server")]
     pub loc: Option<PathBuf>,
-    /// A server (or SPARKLES_SERVER)
+    /// A server URL. With --dataset, run a stored mapping on that server.
     #[arg(long)]
     pub server: Option<String>,
     /// The server's dataset

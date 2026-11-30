@@ -748,6 +748,9 @@ the routes and their parameters.
 
 ## Command-line tools
 
+Run `sparkles --help` to find commands by task. Use `sparkles help COMMAND` for a
+command's arguments, or `sparkles serve --help` for server options grouped by purpose.
+
 Ontology classification includes assertions unless you pass `--no-assertions`.
 See [default rule selection](reasoning/README.md#owl-2-classification),
 [pinned kept reads](API.md#reading-a-kept-classification) and
@@ -1181,6 +1184,28 @@ still be readable, as they must be for `query --at`. The
 server offers the same as `GET /$/schema/{ds}/profiles` and `GET /$/schema/{ds}/diff`,
 and the UI's schema browser shows the profile of the selected class and has a
 **Compare** dialog ([API](API.md#class-profiles)).
+
+### CLI exit status
+
+An exit status of `0` means the command completed successfully. A successful SPARQL ASK
+query returns `true` or `false` in its result and exits `0` in either case. The meaning
+of a nonzero status depends on the command.
+
+| Command | Status | Meaning |
+| --- | --- | --- |
+| Commands parsed by the CLI | `2` | The invocation has an unknown option or another usage error. |
+| `check` | `1`, `2` | Errors or a failed check use `1`. A check that found only warnings uses `2`. |
+| `shacl`, `shex`, `infer --check` | `1` | The reported data do not conform or have a finding. `infer --check` uses `2` for an incomplete check. |
+| `compare` | `1`, `2` | Different RDF graphs use `1`. A comparison error uses `2`. |
+| `fmt --check`, `lint` | `1`, `2` | A formatting change or lint finding uses `1`. A tool error uses `2`. |
+| `merge`, `revert`, `cherry-pick` | `2` | Conflicts prevent the operation from completing. |
+| A write rejected by the validation guard | `3` | The guard refused that write. See the findings on standard error. |
+| `memory` | `3`, `75` | A partial operation uses `3`. An unreachable server uses `75`. |
+| Backup and branch operations with interrupt handling | `130` | The operation was interrupted. |
+
+Use a command's documented result format for scripts. `query --results json` emits a
+SPARQL results document, and `check --format json` emits an integrity report. Some
+commands use the same nonzero status for an operational error and a negative result.
 
 ### File tools
 
