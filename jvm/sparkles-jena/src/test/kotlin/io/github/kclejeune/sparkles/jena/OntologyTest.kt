@@ -514,19 +514,23 @@ class OntologyTest {
             main.branch("kept-dev").use { branch ->
                 val old = branch.headCommit().seq
                 branch.snapshots().create("kept-before")
+                val read = OntologyRead(graphs = listOf("http://ex.org/onto"), imports = false, mode = "strict")
+                val query = ClassifyQuery(about = "http://ex.org/Professor", projection = "frame", assertions = true)
+                val kept = branch.ontology().classify(read, query).get("frame").asObject.get("result").asObject
                 UpdateAction.parseExecute("$prefixes INSERT DATA { GRAPH <http://ex.org/onto> { :OnlyAtHead a owl:Class } }", branch)
-                val read = OntologyRead(graphs = listOf("http://ex.org/onto"), imports = false, mode = "strict", at = "commit:$old")
-                val projected = branch.ontology().classify(read, ClassifyQuery(about = "http://ex.org/Professor", projection = "frame"))
+                val pinned = read.copy(at = "commit:$old")
+                val projected = branch.ontology().classify(pinned, query)
                 val result = projected.get("frame").asObject.get("result").asObject
+                assertEquals(kept.getString("resultId"), result.getString("resultId"))
                 assertEquals(old, result.getNumber("classifiedCommit").toLong())
                 assertEquals(info.id, result.getString("boundStoreId"))
-                val status = branch.ontology().keptClassification(read, KeptClassificationQuery(about = "http://ex.org/OnlyAtHead", resultId = result.getString("resultId"), assertions = true))
+                val status = branch.ontology().keptClassification(pinned, KeptClassificationQuery(about = "http://ex.org/OnlyAtHead", resultId = result.getString("resultId"), assertions = true))
                 assertEquals("available", status.getString("status"))
                 assertFalse(status.get("entity").asObject.getBoolean("present"))
                 assertEquals("strict", status.get("result").asObject.getString("mode"))
                 assertEquals("none", status.get("result").asObject.getString("imports"))
-                assertEquals("mismatch", branch.ontology().keptClassification(read.copy(at = null), KeptClassificationQuery(assertions = true)).getString("status"))
-                assertEquals("unavailable", main.ontology().keptClassification(read, KeptClassificationQuery(assertions = true)).getString("status"))
+                assertEquals("mismatch", branch.ontology().keptClassification(read, KeptClassificationQuery(assertions = true)).getString("status"))
+                assertEquals("unavailable", main.ontology().keptClassification(pinned, KeptClassificationQuery(assertions = true)).getString("status"))
             }
         }
     }

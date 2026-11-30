@@ -2700,6 +2700,7 @@ mod classify_kind {
         assert!(!receipt.committed, "a checkpoint alone changes no quad");
         assert_eq!(checkpoint.commit, head);
         assert!(checkpoint.el_only);
+        assert_eq!(checkpoint.assertions, Some(true));
         assert!(checkpoint.retained);
         assert_eq!(ds.store().head_commit().seq, head);
         let again = ds
@@ -2707,7 +2708,7 @@ mod classify_kind {
             .classify(
                 &OntologyRequest::default(),
                 &ClassifyRequest {
-                    assertions: false,
+                    assertions: true,
                     el_only: true,
                     ..ClassifyRequest::default()
                 },

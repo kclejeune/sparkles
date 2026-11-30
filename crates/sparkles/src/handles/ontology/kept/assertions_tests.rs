@@ -1325,6 +1325,8 @@ fn wal_reuse_does_not_deadlock_when_caller_holds_write_txn() {
     };
     let first = ds.ontology().classify(&req(), &c, &opts()).unwrap();
     assert!(first.retained);
+    let sidecar = SlotKey::new(true, false).path_in(ds.store().root().unwrap());
+    let first_bytes = std::fs::read(&sidecar).unwrap();
 
     // Advance by an assertion-only commit so both `ontology_cache` and `classify_cache`
     // hold commit N while head is commit N+1.
@@ -1343,17 +1345,11 @@ fn wal_reuse_does_not_deadlock_when_caller_holds_write_txn() {
         let cl = ds_bg
             .ontology()
             .at_snapshot(base)
-            .classify(
-                &req(),
-                &ClassifyRequest {
-                    assertions: true,
-                    threads: 1,
-                    ..Default::default()
-                },
-                &opts(),
-            )
+            .classify(&req(), &c, &opts())
             .unwrap();
-        assert!(cl.retained);
+        assert_eq!(cl.publication.source.commit, opened.snapshot.commit);
+        assert!(cl.classification.complete);
+        assert!(!cl.retained, "the writer pin must be available to publish");
         drop(txn);
         // `edit_from_head` callback calling public `open_at` on the writer head after an
         // assertion-only commit must also not deadlock.
@@ -1380,6 +1376,7 @@ fn wal_reuse_does_not_deadlock_when_caller_holds_write_txn() {
     });
     rx.recv_timeout(Duration::from_secs(10))
         .expect("public open_at and classify on txn.base() must not deadlock on writer lock");
+    assert_eq!(std::fs::read(sidecar).unwrap(), first_bytes);
 }
 
 #[test]
