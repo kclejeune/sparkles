@@ -5,7 +5,7 @@ use crate::handles::ontology::classify::{
     self, ASSERTION_DIFF_HITS, ASSERTION_SCAN_HITS, BEFORE_ADMIT, ClassifyRequest,
     REFUSE_ADMISSION, RETAINED_PATCH_LOOP_RESIZES,
 };
-use crate::handles::ontology::dl_query::{DlAnswers, DlQueryRequest};
+use crate::handles::ontology::dl_query::{DlAnswers, DlQueryRequest, DlReasoning};
 use crate::store::Store;
 use crate::{Dataset, DatasetOptions};
 use sparkles_core::sparql::pool::QueryPool;
@@ -1068,18 +1068,47 @@ fn kept_assertions_unmapped_strict_and_dl_query_interleaving() {
     );
 
     // 4. Interleave classify(assertions: true) -> dl_query(instances: true) -> edit -> classify!
+    ds.update(&format!(
+        "{P} PREFIX swrl: <http://www.w3.org/2003/11/swrl#> INSERT DATA {{ :var a swrl:Variable . }}"
+    ))
+    .unwrap();
     let _warm = assert_parity_with_fresh(&ds, &req(), false, "dlq-warm");
     let mut dlq = DlQueryRequest::new(ClassExpression::Class(Class::new("http://ex.org/C")));
+    dlq.reasoning = DlReasoning::El;
     dlq.answers = DlAnswers {
         instances: true,
         ..DlAnswers::none()
     };
-    let ans = ds.ontology().dl_query(&req(), &dlq, &opts()).unwrap();
-    assert!(ans.incremental);
-    assert_eq!(
-        ans.instances,
-        Some(vec![Individual::named("http://ex.org/y")])
-    );
+    let mut top = dlq.clone();
+    top.expression = ClassExpression::Class(Class::thing());
+    let check_instances = |q: &DlQueryRequest, expected: &[&str]| {
+        let h = ds.ontology();
+        let request = req();
+        let kept = h.dl_query(&request, q, &opts()).unwrap();
+        let fresh = h
+            .dl_query(
+                &request,
+                q,
+                &QueryOptions {
+                    no_cache: true,
+                    ..opts()
+                },
+            )
+            .unwrap();
+        assert!(kept.incremental);
+        assert!(!fresh.incremental);
+        assert_eq!(kept.instances, fresh.instances);
+        assert_eq!(kept.consistent, fresh.consistent);
+        assert_eq!(kept.satisfiable, fresh.satisfiable);
+        assert_eq!(kept.reasoning, fresh.reasoning);
+        let expected = expected
+            .iter()
+            .map(|name| Individual::named(format!("http://ex.org/{name}")))
+            .collect();
+        assert_eq!(kept.instances, Some(expected));
+    };
+    check_instances(&dlq, &["y"]);
+    check_instances(&top, &["x", "y", "z"]);
     // Kept publication at this commit survives the DL query!
     assert_eq!(
         read(
@@ -1094,17 +1123,10 @@ fn kept_assertions_unmapped_strict_and_dl_query_interleaving() {
         Status::Available
     );
     // Add another instance via assertion edit, verify both dl_query and classify match fresh.
-    ds.update(&format!("{P} INSERT DATA {{ :z :r :x . }}"))
+    ds.update(&format!("{P} INSERT DATA {{ :z :r :x . :w a :A . }}"))
         .unwrap();
-    let ans2 = ds.ontology().dl_query(&req(), &dlq, &opts()).unwrap();
-    assert!(ans2.incremental);
-    assert_eq!(
-        ans2.instances,
-        Some(vec![
-            Individual::named("http://ex.org/y"),
-            Individual::named("http://ex.org/z"),
-        ])
-    );
+    check_instances(&dlq, &["y", "z"]);
+    check_instances(&top, &["w", "x", "y", "z"]);
     let _after = assert_parity_with_fresh(&ds, &req(), false, "after-dlq-edit");
 }
 

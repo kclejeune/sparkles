@@ -10055,24 +10055,17 @@ while `--assertions` stays accepted and contradicts `--no-assertions`. ROBOT's `
 `reduce` and `materialize` classify the document they read, whose assertions they
 already took, and are unchanged.
 
-The dataset keeps a classification only of the terminology alone, since its kept
-saturation compares the terminology between commits and not the assertions. A default
-run therefore first decides whether the assertions add nothing to the terminology, which
-holds when none has logical content and every one maps to an axiom. The run with the
-assertions then reads the same logical axioms and the same unmapped triples as the run
-of the terminology alone, whose modules' pass reads every assertion and counts nothing
-as left out, so the two answer alike. Such a default run takes the kept path as a run of
-the terminology alone, is kept, reuses the kept saturation at the same commit and
-incrementally at a later one, and names that run as its `classificationSource`, whose
-`producer.assertions` is false. A kept run of the terminology at the same commit already
-read the assertions up to the first that has logical content or maps to no axiom, so its
-`assertion-not-read` entry and its count of unmapped triples decide without a read, and
-otherwise the run streams the assertions and stops at the first such one. That read
-decodes each triple under the request's memory budget and its share of the query memory
-pool, as the run's own read of the assertions does, so an oversized assertion is refused
-before it is decoded. A store with an
-assertion that has logical content classifies with its assertions, and the dataset keeps
-nothing, as before for `assertions` true. A default run that writes its taxonomy refuses
+Item 1279 originally used a retention shortcut. A default run first checked that every
+assertion mapped to an axiom and that none had logical content. A kept terminology run at
+the same commit could answer that check from its `assertion-not-read` entry and unmapped
+triple count. Otherwise the run streamed assertions under the request's memory budget
+until it found one with logical content or with no mapped axiom. When the check passed,
+the run used the terminology-only kept saturation and reported
+`classificationSource.producer.assertions` as false. A run with logical assertions
+classified them and kept no saturation. [Item 590's outcome](#kept-classification-with-assertions-item-590)
+describes the separate kept slots that replaced this shortcut.
+
+A default run that writes its taxonomy refuses
 any commit between the classification and the write, as a run with the assertions always
 did, since that commit can add an assertion with logical content.
 

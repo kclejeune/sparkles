@@ -139,8 +139,9 @@ impl ClassifyPayload {
 pub struct Checkpoint {
     /// The commit that was classified.
     pub commit: u64,
-    #[serde(default)]
-    pub assertions: bool,
+    /// Whether the run classified assertions, when recorded by the worker.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub assertions: Option<bool>,
     pub el_only: bool,
     /// Whether no axiom was left out or used only in part.
     pub complete: bool,
@@ -442,7 +443,7 @@ fn prepare(
     let commit = classified.opened.snapshot.commit;
     let checkpoint = Checkpoint {
         commit,
-        assertions: payload.assertions,
+        assertions: Some(payload.assertions),
         el_only: payload.el_only,
         complete: classified.complete(),
         consistency: match classified.classification.consistency {

@@ -41,7 +41,7 @@
 //! # Ok::<_, sparkles::Error>(())
 //! ```
 
-use super::classify::{Working, admit, logical_axioms, saturate, working};
+use super::classify::{Working, admit, classified, logical_axioms, saturate, working};
 use super::{Ontologies, OntologyRequest, Opened, check};
 use crate::Dataset;
 use crate::error::{Error, Result};
@@ -957,8 +957,8 @@ impl Ontologies {
                 }
                 None => {
                     let mut assertions: Vec<Axiom> = Vec::new();
-                    o.assertions_with_memory(&inst_opts, Some(&inst_work), |a, _, _| {
-                        if let Some(a) = a {
+                    o.assertions_with_memory(&inst_opts, Some(&inst_work), |a, t, _| {
+                        if let Some(a) = classified(a, t) {
                             stage_assertion(&inst_work, &a)?;
                             assertions.push(a);
                         }

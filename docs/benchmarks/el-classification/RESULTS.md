@@ -495,8 +495,8 @@ one-thread cohort runs were observed to change `dl_stored`, and
 | `dl1061` family (76 files), shared facts and merge, 1T | 76 -> 76 | -11.0% | 0 |
 | `dl1061` family (76 files), plain rooted, 1T | 76 -> 76 | -46.7% | 0 |
 
-On the 206 readable ORE 2015 DL development files, default classification keeps all 130
-completions with identical counted work (11,014,292) and zero taxonomy differences.
+On the 206 readable ORE 2015 DL development files, the historical unrooted default kept
+all 130 completions with identical counted work (11,014,292) and zero taxonomy differences.
 Forced rooted classification with shared facts and merging keeps all 141 completions and
 zero taxonomy differences while cutting total counted work from 16,054,421 to 15,259,228
 (-5.0%). On GO and ChEBI lite, taxonomies are identical. The [F24 argument](../../specs/F24-owl-classification/SPEC.md#item-1435-pre-derivation-subsumption-pruning-in-rooted-runs)

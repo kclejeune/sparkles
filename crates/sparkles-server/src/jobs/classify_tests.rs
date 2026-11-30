@@ -992,6 +992,50 @@ async fn an_older_current_run_behind_fenced_runs_holds_the_tick_back() {
 }
 
 #[tokio::test]
+async fn auto_classify_status_preserves_stored_checkpoint_assertions() {
+    let (_dir, _st, app, ds) = served().await;
+    put_auto(&app, json!({"enabled": true})).await;
+    let jobs = ds.dataset.jobs();
+    let worker = Caller::builtin();
+    for (i, assertions) in [None, Some(true), Some(false)].into_iter().enumerate() {
+        ontology(&ds, &format!(":x{i} a :A ."));
+        let commit = ds.store.head_commit().seq;
+        let mut checkpoint = json!({
+            "commit": commit,
+            "elOnly": false,
+            "complete": true,
+            "consistency": "consistent",
+            "classes": 5,
+            "unsatisfiable": 0,
+            "retained": true,
+            "reused": false,
+            "graph": TAXONOMY,
+        });
+        if let Some(assertions) = assertions {
+            checkpoint["assertions"] = json!(assertions);
+        }
+        let submitted = jobs
+            .submit(
+                &Submission::new("classify", J::Null, &format!("checkpoint-{i}")),
+                &worker,
+            )
+            .unwrap();
+        let claimed = jobs.claim_builtin(&[], &worker).unwrap().unwrap();
+        assert_eq!(claimed.run, submitted.run);
+        let mut publication = Publication::new(Uuid::new_v4());
+        publication.checkpoint = Some(checkpoint.to_string());
+        jobs.publish(claimed.run, &claimed.token, &publication, &worker)
+            .unwrap();
+        let run = jobs.get(claimed.run, &worker).unwrap().unwrap();
+        assert_eq!(run.state, RunState::Succeeded);
+
+        let (status, body) = call(&app, "GET", "/$/ontology/d/auto", None).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["classified"], checkpoint);
+    }
+}
+
+#[tokio::test]
 async fn durable_and_automatic_classification_keeps_and_updates_assertions() {
     let (_dir, st, app, ds) = served().await;
     ontology(&ds, ":D a owl:Class . :A owl:disjointWith :D . :x a :A .");

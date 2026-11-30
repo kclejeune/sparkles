@@ -2750,7 +2750,7 @@ definition's `workers` list is empty or names that principal alone, and
 
 A submission's payload takes `graph`, `imports`, `mode`, `assertions`, `elOnly`,
 `expansion` and `threads` with the meaning they have on `POST /$/ontology/{ds}/classify`
-(`assertions` defaults to `false`), and refuses other members, `at` and `inferences`. A
+(`assertions` defaults to `true`), and refuses other members, `at` and `inferences`. A
 payload that reads the definition's graph is
 refused, and so is a recurring job whose payload is. The submitter must read every graph,
 write the definition's graph under a view that protects no triple and have a durable
