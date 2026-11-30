@@ -402,10 +402,13 @@ with a pinned OSV snapshot. Replay withdrawn advisories, diamond and cyclic depe
 and a vendor-only source. Check affected deployments against a component-version oracle
 and test path witnesses, latency and grants.
 
-Use F22/340 and 17 for invalidation, 18/416 and 836 for witnesses, 459 for protected
-checks, F26/F27 for temporal paths and impact, and 466/467 for purpose-limited audit and
-delivery. Check version ranges, cycle and witness bounds and bind assessments to pinned
-inputs and policy.
+Use F22/340 and 17 for invalidation, 18/416 and 836 for witnesses, and 459 for
+protected checks. In the Wave E replay-only demo, bounded SPARQL property-path queries
+and application adapters supply temporal paths, impact traversal, version-range checks
+and static fixture delivery, while graph grants and pinned commits supply access checks.
+Engine-native temporal path and impact extensions under F26/F27 wait for Wave G, and
+purpose-limited audit and broker delivery checks under 466 and 467 wait for their
+post-release phases.
 
 ### Demo 2.4 Public Health Outbreak Surveillance
 
