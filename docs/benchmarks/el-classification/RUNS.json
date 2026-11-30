@@ -2327,6 +2327,64 @@
     }
    },
    "metadata_note": "Manual measurement record of persisted kept-classification reload after restart against cold classification on atlas (roadmap item 1495)."
+  },
+  {
+   "run_id": "sha256-29ebbd421281dd765230558b7ebe85cc2e187976a40e8a8b334cfb17396a48c0",
+   "path": "runs/item-823-rooted-default/ore-dev-hermit-summary.json",
+   "sha256": "29ebbd421281dd765230558b7ebe85cc2e187976a40e8a8b334cfb17396a48c0",
+   "format": "legacy-assessment",
+   "context": {
+    "suite": null,
+    "scale": null,
+    "manifest": null,
+    "settings": null,
+    "durability_classes": [],
+    "legacy_metadata": {}
+   }
+  },
+  {
+   "run_id": "sha256-77d75ad19ddefee1d4848e3fc1532f99ed3ae7264f8694fe772a722de11c2e56",
+   "path": "runs/item-823-rooted-default/gen3000-report.json",
+   "sha256": "77d75ad19ddefee1d4848e3fc1532f99ed3ae7264f8694fe772a722de11c2e56",
+   "format": "legacy-assessment",
+   "context": {
+    "suite": null,
+    "scale": null,
+    "manifest": null,
+    "settings": null,
+    "durability_classes": [],
+    "legacy_metadata": {}
+   }
+  },
+  {
+   "run_id": "sha256-1cb19dde589578438f9a16d52d1d1cd9821b3f0a5edb207ccf4c7c01bc269add",
+   "path": "runs/item-823-rooted-default/el-parity-boat-timing.json",
+   "sha256": "1cb19dde589578438f9a16d52d1d1cd9821b3f0a5edb207ccf4c7c01bc269add",
+   "format": "legacy-assessment",
+   "context": {
+    "suite": null,
+    "scale": null,
+    "manifest": null,
+    "settings": null,
+    "durability_classes": [],
+    "legacy_metadata": {}
+   }
+  },
+  {
+   "run_id": "sha256-5ece141a14a2a107641f6e902706dbf9260c1fcacb00369c89dc712dc0947ece",
+   "path": "runs/item-823-rooted-default/intel-el-atlas-r3.json",
+   "sha256": "5ece141a14a2a107641f6e902706dbf9260c1fcacb00369c89dc712dc0947ece",
+   "format": "legacy-assessment",
+   "context": {
+    "suite": null,
+    "scale": null,
+    "manifest": null,
+    "settings": null,
+    "durability_classes": [],
+    "legacy_metadata": {
+     "host": "atlas"
+    }
+   }
   }
  ]
 }

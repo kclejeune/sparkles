@@ -1150,29 +1150,11 @@ measurement on a quiet Intel host and removes the cost if it holds.
   capacity gauges without a `dataset` label are built as X08 Phase 1 specifies. The
   [X08 Outcome](X08-disk-spill-and-server-memory.md#outcome) records the differences. Phase 3's
   concurrency limit stays with the rate limiter's per-class caps, as written above.
-* **Bind-before-open and degraded startup** (item 64, release tier). OTLP metric export
-  and the separate metrics listener (`--metrics-addr`) already shipped, as the Outcome
-  records, so this item is the startup states alone. Sketch: `serve` binds its listeners,
-  then opens datasets on a bounded pool of threads. `AppState` keeps each dataset in a
-  state of `opening`, `open`, `failed(error)` or `degraded(reason)`, where degraded means
-  open with a derived index (full-text, vector, spatial) unavailable. A request to an
-  opening dataset answers `503` with `Retry-After`, and one to a failed dataset answers
-  `503` with the error's kind. `/$/ready` reports each state and is ready when every
-  declared dataset is open or degraded. Today the server opens every dataset in
-  `Catalog::open` before it binds (`state.rs`), so one dataset that fails to open stops
-  the server. `--require-all-datasets` keeps that behaviour. WAL replay reports its progress in the dataset's state. The
-  release work around it is in [X12](X12-release-engineering.md).
-
-  *Shipped (2026-10-30), except the derived-index state and replay progress.* The
-  Outcome's bind-before-open entry records the delivery, and item 402 tracks the rest.
-* **Phase 2 JSON and OTLP metrics parity** (item 342). *Shipped.* The
-  [Outcome](#outcome) entry for item 342 records the delivery against the
-  [Metrics parity](#metrics-parity) acceptance contract below.
+* Item 64 delivered bind-before-open with opening, open and failed dataset
+  states. Item 402 tracks degraded derived-index state and WAL replay progress.
+  The [Outcome](#outcome) records startup behavior and item 342 metrics parity.
 
 ### Metrics parity
-
-*Shipped.* The [Outcome](#outcome) entry for item 342 records the implementation of this
-contract.
 
 Roadmap item 342 specified parity for the Phase 2 produced-row, query-memory-peak, and
 rebuild series across Prometheus, `/$/metrics?format=json`, and OTLP metric export.

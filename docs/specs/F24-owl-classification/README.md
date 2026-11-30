@@ -1,9 +1,12 @@
 # F24: OWL classification
 
-> **Status:** implemented in part (OWL 2 EL classifier)
+> **Status:** EL complete, native DL implemented in part.
 
-This spec covers an OWL 2 EL classifier and a bridge to external DL reasoners over the F21 axiom model, with inferred-axiom export, justifications for any entailed axiom and repair suggestions. Its OWL 2 EL classifier is delivered as roadmap item 580, and
-[roadmap item 457](../../ROADMAP.md) holds the other phases.
+The classifier selects EL, Horn and bounded disjunctive rules from the input,
+including rooted nominal handling, counting and datatype attempts. Supported edits
+reuse classifier state, and kept results survive restart in persistent datasets.
+[Roadmap item 603](../../ROADMAP.md) tracks remaining native DL work, and item 457
+indexes the external bridge and explanation work.
 
 Read the [design](SPEC.md), its [candidate phases](SPEC.md#candidate-phases), its
 [acceptance gates](SPEC.md#acceptance-gates) and its [Outcome](SPEC.md#outcome). Its [Provenance](SPEC.md#provenance) records

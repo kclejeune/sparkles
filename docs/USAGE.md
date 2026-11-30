@@ -748,6 +748,11 @@ the routes and their parameters.
 
 ## Command-line tools
 
+Ontology classification includes assertions unless you pass `--no-assertions`.
+See [default rule selection](reasoning/README.md#owl-2-classification),
+[pinned kept reads](API.md#reading-a-kept-classification) and
+[automatic classification after restart](API.md#automatic-classification).
+
 The equivalents of Jena's `tdb2.*` and `arq` tools work on a database directory
 directly. A running server locks the databases it holds, so use the HTTP API instead, or
 `--server` where a command takes it:
@@ -798,7 +803,7 @@ sparkles ontology entity   ex:Professor --loc db --assertions --inferences   # e
 sparkles ontology check    --loc db --profile el,rl --inferences   # OWL 2 profile checks (exit 1 when outside one)
 sparkles ontology check   onto.ttl --profile all     # check a file without a database
 sparkles ontology edit    --loc db --add new.json --remove old.json   # JSON axioms, in one commit
-sparkles ontology classify --loc db --format text   # OWL 2 EL taxonomy (exit 1 when unsatisfiable)
+sparkles ontology classify --loc db --format text   # OWL 2 taxonomy (exit 1 when unsatisfiable)
 sparkles ontology classify --loc db --no-assertions   # the terminology alone, without the assertions
 sparkles ontology classify go.ofn > go-taxonomy.ofn  # classify a file without a database (--format ofn|owx|omn|obo|obographs)
 sparkles ontology classify go.ofn --el-only --format text   # OWL 2 EL rules alone: ELK's taxonomy

@@ -214,6 +214,10 @@ validation reuse Sparkles' own F09, F10, C15 and SHACL implementations.
 
 ## Outcome
 
+Items 1655–1659 track governance extensions. Items 1630 and 1631 cover broader
+co-editing broadcasts and pool admission. The editable schema diagram remains
+in [U07](../U07-data-quality-and-schema-diagram.md) and U12.
+
 ### Visual SHACL shape editor
 
 Item 617 adds **SHACL shapes** to the Workbench at `/ui/workbench/shapes`, beside the
@@ -852,7 +856,8 @@ blocks are not read, and stay with F21's syntaxes phase.
 
 The DL Query phase is built as the **DL Query** tab of the Ontology page and the
 `POST /$/ontology/{ds}/dl-query` route, with `ds.ontology().dl_query()` in the library
-and `dl_query` or `dlQuery` in the Python, Node.js and JVM bindings. A query answers a
+and `dl_query` or `dlQuery` in the Python, Node.js and JVM bindings. The CLI
+exposes `sparkles ontology dl-query` and MCP exposes `ontology_dl_query`. A query answers a
 class expression's equivalent classes, direct and inferred superclasses and subclasses,
 and instances. The tab's Manchester editor completes names, `Enter` runs the query, and
 the query is kept in the page's address so that a link runs it again. The answers are
@@ -860,13 +865,16 @@ lists of names that open each entity's frame beside them, and the commit the pag
 runs the query again when it changes.
 
 Inside OWL 2 EL the EL classifier of [F24](../F24-owl-classification/SPEC.md#outcome)
-answers. The dataset's kept saturation reads `EquivalentClasses(urn:x-sparkles:dl-query C)`
+answers. Instance reads reuse an eligible assertion-inclusive kept slot.
+Terminology reads use their compatible slot. The dataset's kept saturation reads `EquivalentClasses(urn:x-sparkles:dl-query C)`
 beside the ontology's axioms, which it reads in place, saturates again only what the
 axiom and any change since its last run reach, and gives the answers from the saturated
 contexts without building a taxonomy. The next run over the kept state lets the axiom go,
 so the ontology's classification is reused and its taxonomy left as it was. Outside EL the OWL 2 RL rules answer by demand reasoning over a copy in
 memory of the terminology, the defining axioms and the assertions. Automatic reasoning
-chooses EL when the expression and every logical axiom are inside it. Every answer
+chooses EL when the expression and every logical axiom are inside it. Explicit
+EL-only refuses an expression outside EL and reports omitted ontology axioms.
+Every answer
 carries its reasoning label, which names the engine and why it was chosen, says whether
 the class answers and the instances are complete, and lists the axioms outside the
 profile. The tab shows the label as badges, with the gaps in a collapsed list. The RL

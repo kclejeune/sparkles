@@ -848,6 +848,9 @@ registry error and is not evidence of this feature's implementation.
 
 ## Outcome
 
+Item 1731 proposes optional locality-based retrieval slices alongside the
+existing online GraphRAG and memory paths.
+
 A build's ledger prices the prompt cache of an `anthropic` provider. An attempt whose
 body marks a cached prefix reserves its input bound at the write price of its TTL, 1.25
 or 2 times, since the provider may write every input token, and settles with each class

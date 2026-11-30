@@ -3954,7 +3954,7 @@ provider's daily budget and cost estimates price cache writes and reads apart fr
 uncached input, and the `tool` level of the `anthropic` kind no longer forces its tool.
 Whether Ask's accuracy changes with the new order of the grounding is measured by the
 evaluation of §11, and the cache hit rate of real calls is checked from the
-`cacheReadInputTokens` of their records. The remaining evaluation, ingestion, verified-rewrite, grounding and latency work is tracked under items 6, 15, 27, 77, 81, 263 and 914.
+`cacheReadInputTokens` of their records. The remaining evaluation, ingestion, verified-rewrite, grounding and latency work is tracked under items 6, 15, 27, 81, 263 and 914. The [delivery record](OUTCOME.md#outcome) covers the shipped redaction and named VALUES rewrite. Item 1731 proposes optional locality-based grounding on top of the available grounders.
 
 Ask consumes recognized candidate evidence for full choice identities and conservative
 ordering of explicitly named kinds. Every ambiguous mention still requires a

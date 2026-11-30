@@ -599,6 +599,16 @@ capabilities and remaining work are described by the spec status and Outcome.
 
 ## Outcome
 
+The adopted ontology API includes typed axiom and inferred named-class reads,
+functional and Manchester expression or frame syntax, and term and hierarchy
+operations across the API, CLI and MCP where those operations are exposed. Items
+565 and 578 delivered inferred reads and entity reports on MCP and CLI. Items
+586 and 661 added classification over MCP and DL Query and Manchester parsing
+over MCP and CLI. Full Manchester documents,
+broad refactoring and semantic diffs remain open. The [roadmap](../ROADMAP.md)
+assigns locality extraction, semantic SSSOM certification and coverage-aware
+first-order or SMT export to items 1731, 1733 and 1734.
+
 Phase 1 is delivered as roadmap item 71, Phase 2 as roadmap item 537 and Phase 3 as
 roadmap item 538.
 
@@ -917,11 +927,13 @@ OWL 2 test cases agree as before, and profile tests cover each datatype and face
 
 ### Classification
 
-Roadmap item 580 adds OWL 2 EL classification to the handle as F24's first phase.
+Item 580 first delivered OWL 2 EL classification through the handle. The current
+classifier selects supported native tiers from the input.
 `OntologyScope::classify` classifies the ontology that `open` reads, and the wire
 operation `classify` and `POST /$/ontology/{ds}/classify` answer it in the same JSON form
-for every surface. The handle keeps one classification per dataset and reuses it
-incrementally when the ontology changes. [F24's Outcome](F24-owl-classification/SPEC.md#outcome)
+for every surface. CLI and MCP expose classification and axiom operations. The
+handle retains four independent slots scoped by assertion inclusion and EL mode,
+reuses compatible state on eligible edits, and reads pinned named-class results. [F24's Outcome](F24-owl-classification/SPEC.md#outcome)
 describes the classifier.
 
 A classification can write its direct taxonomy into a named graph through the handle's
@@ -1095,7 +1107,7 @@ These phases belong to [ROADMAP](../ROADMAP.md) item 457, the ontology workbench
 
 **Module extraction and import refresh.** Extract syntactic locality modules (top, bot, star) and MIREOT term lists into import graphs and refresh them against a new source version. It is the standard OBO way to manage imports. It depends on item 71.
 
-**Ontology release pipeline.** Run checks, reason, produce ODK base, full and simple artifacts in chosen syntaxes, bump the version IRI, take a named snapshot and publish files as a durable job from a branch head. It follows ODK and OBO practice and makes Sparkles the ontology build system. It depends on item 339.
+**Ontology release pipeline.** Run checks, reason, produce ODK base, full and simple artifacts in chosen syntaxes, bump the version IRI, take a named snapshot and publish files as a durable job from a branch head. It follows ODK and OBO practice and needs a specialized consumer of the [durable job substrate](C26-durable-jobs-and-delivery.md#outcome).
 
 **ROBOT templates and DOS-DP patterns.** Read ROBOT template strings and DOS-DP YAML patterns over CSV or TSV to generate axioms, using the Manchester parser. CSVW, Tarql and RML produce triples, not axioms. It depends on item 71.
 

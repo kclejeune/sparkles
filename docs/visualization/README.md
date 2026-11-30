@@ -724,9 +724,12 @@ are tracked in the [central roadmap](../ROADMAP.md).
   depend on F24 and roadmap item 1380. IRI policy lives in browser storage per
   dataset (item 610), and rename does not cover IRIs inside triple terms; triple-term
   rename and an editable schema diagram are tracked in roadmap item 457. DL Query instance
-  answers reclassify assertions per query, and queries outside OWL 2 EL copy the ontology
-  into memory for RL rules, where class answers may be incomplete (roadmap item 662).
-* **Kept and materialized inference frames.** Named-class frames display up to 1,000 rows
+  reuse an eligible assertion-inclusive kept saturation. In automatic mode, queries outside
+  OWL 2 EL still copy the ontology into memory for RL rules, where class answers may be
+  incomplete (roadmap item 662).
+* **Kept and materialized inference frames.** The inferred tree and named-class frames
+  read the kept taxonomy. Property and individual frames use materialized inference.
+  Named-class frames display up to 1,000 rows
   per part, including emitted taxonomy axioms. Materialized sources report unknown
   completeness and consistency. Explanation links wait for F24 justifications under
   roadmap item 1381. The full **Classify tree** action uses explicit POST pages.
@@ -746,9 +749,8 @@ are tracked in the [central roadmap](../ROADMAP.md).
   reads the graph twice per opened commit. Browse edit mode leaves SKOS-XL labels and
   collection members to the thesaurus editor and property assertions, keys, and chains to
   raw axiom entry (item 706); its first preview on a large ontology waits on full axiom
-  loading (item 707); derived frames are read-only (item 622); search reads the branch
-  head only so historical views hide the search box (item 658); and cross-server term reuse
-  is tracked in item 461. Thesaurus label search and DL Query completion use separate name
+  loading (item 707). Derived frames are read-only. Search reads the branch head, so
+  historical views hide the search box (item 658). See [server-local term publishing](../server/README.md#linked-data-publishing). Thesaurus label search and DL Query completion use separate name
   lookups rather than entity search (item 660). Deleting a selected entity can leave an
   unhandled tree-reveal rejection (item 751).
 
@@ -775,8 +777,8 @@ requirements in [U13](../specs/U13-desktop-application/README.md)
 ([roadmap item 746](../ROADMAP.md)). The current interface is served by the Sparkles
 server.
 
-The remaining UI work described above refers to [item 622](../ROADMAP.md),
-[item 630](../ROADMAP.md), [item 658](../ROADMAP.md), [item 461](../ROADMAP.md),
+The remaining UI work includes governance items 1655–1659, presence and query-pool
+items 1630 and 1631, and [item 658](../ROADMAP.md),
 [item 612](../ROADMAP.md), [item 613](../ROADMAP.md), [item 614](../ROADMAP.md),
 [item 615](../ROADMAP.md), [item 27](../ROADMAP.md), [item 29](../ROADMAP.md),
 [item 75](../ROADMAP.md), [item 101](../ROADMAP.md), [item 120](../ROADMAP.md),

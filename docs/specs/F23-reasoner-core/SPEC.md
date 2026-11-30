@@ -128,6 +128,9 @@ W3C Member Submission. No code from another project is copied.
 
 ## Outcome
 
+Item 1732 tracks offline certificate export and independent verification over
+rule-named derivations. Item 836 retains ownership of core derivation records.
+
 The quick-fixes phase is built. Roadmap items 485 and 486 shipped. The planner of item 487
 was measured and not adopted, and item 939 orders rule bodies from sampled bindings
 instead. The reasoner also records witnesses for F18 under item 416.

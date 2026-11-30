@@ -2,7 +2,7 @@
 
 > **Status:** implemented for server-local publishing.
 >
-> **Roadmap:** [item 461](../../ROADMAP.md#completed) delivered server-local publishing.
+> Item 461 delivered server-local publishing, as the [Outcome](#outcome) records.
 
 The design covers content negotiation for hosted namespaces, term and ontology pages with generated documentation, catalog-wide term search and an OLS API subset.
 

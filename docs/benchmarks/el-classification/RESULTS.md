@@ -1,8 +1,18 @@
-# OWL 2 EL classification results
+# OWL 2 EL and native DL classification results
 
 This report is a manual import of the retained run records and includes
 working measurements where noted. Read the [methodology](README.md) with
-each result.
+each result. Switch names and comparison arms before item 1430 describe their
+recorded builds. The current classifier selects its execution tier and bounded
+attempts from the input.
+
+## Result index
+
+- [ELK comparison](#against-elk) and [Phase 8 held-out and final DL parity](#ore-2015-dl-held-out-and-final-set-item-603-phase-8).
+- [Rooted default 823](#rooted-classification-by-default), [counting default 896](#counting-by-default-on-ore-2015-dl-development-files), [data attempts 1386](#data-attempts-in-counting-classification) and [recovered bounds 1220](#recovered-bounds-after-repaired-selection).
+- [Rooted pruning 1435](#pre-derivation-subsumption-pruning-in-rooted-runs), [universal probes 1500](#universal-property-cases-in-rooted-classification), [redundancy reductions 1284](#rooted-redundancy-elision-and-pure-top-universals-on-development-files) and [Horn subsumers 1620](#subsumers-in-the-horn-rules-with-individuals).
+- [Incremental DL 753](#incremental-native-dl-classification), [kept assertions 590](#kept-classification-with-assertions), [restart reload 1495](#kept-classification-reload-after-a-restart) and [incremental EL 1365](#incremental-el-index-and-assertion-edits-item-1365).
+- [Layout and timing 722, 1224 and 1288](#page-aligned-hot-sections-and-four-element-list-checks).
 
 ## ORE 2015 DL held-out and final set (item 603 Phase 8)
 
@@ -112,19 +122,20 @@ classifier memory matches the cold run on the Horn workload. The counting
 workload's peak rises by 6,995 bytes with cautious expansion and 1,035 bytes
 with eager expansion at both thread counts. The peak rises from 5.14 MiB to
 6.40 MiB (+24.5%) on `tierd_data_disj.ofn` where the old and new indexes overlap
-during comparison.
+during comparison. Item 1725 tracks quiet Intel confirmation of the incremental
+comparison.
 
 ## Rooted classification by default
 
-The item 823 development corpus measurements use release `el_classify` binaries built from
+The historical item 823 development corpus measurements use release `el_classify` binaries built from
 commit `65d0e0e2` (tree `4ea2de5d`) with Rust 1.99.1 and Boxington on Boat worker
 `bx_azx7qhs7` (8 vCPU, 15 GiB RAM). Boat timings are approximate development measurements
 and do not replace a quiet Intel comparison. All ORE runs use only the unsealed ORE 2015 DL
 development corpus (207 files, of which `ore_ont_9881` fails to parse in both arms, leaving
 206 readable files), the ORE EL corpus (298 files), `go.ofn` and `chebi_lite.ofn`. Raw
-sweep records are retained under `.artifacts/lanes/wc-823-rooted-default/ore-dev-hermit-summary.json`,
-`.artifacts/lanes/wc-823-rooted-default/gen3000-report.json` and
-`.artifacts/lanes/wc-823-rooted-default/el-parity-boat-timing.json`.
+sweep records are retained under [ore-dev-hermit-summary.json](runs/item-823-rooted-default/ore-dev-hermit-summary.json),
+[gen3000-report.json](runs/item-823-rooted-default/gen3000-report.json) and
+[el-parity-boat-timing.json](runs/item-823-rooted-default/el-parity-boat-timing.json).
 
 In a four-thread sweep of all 206 readable ORE 2015 DL development files comparing
 `--no-rooted` against default (`Limits::rooted == true`), 120 files name individuals,
@@ -166,7 +177,7 @@ Across 302 EL parity runs (all 298 `ore-el` files at one thread plus `go.ofn` an
 default rooted classification produces zero byte-for-byte taxonomy differences against
 `--no-rooted`.
 
-Quiet Intel EL timing qualification ran on `atlas` (13th Gen Intel Core i5-13500, running
+The separate item 1690 partial EL timing qualification ran on `atlas` (13th Gen Intel Core i5-13500, running
 alone under both `.heavy.lock` and `.bench.lock`) using one release `el_classify` binary
 built on `wally` (`rustc 1.99.1`, `mbx 1.29.1`, `clang 21.1.8`,
 `MBX_LEARNED_INCREMENTAL=false`, commit `fdf32b0b`, `crates` tree `177b8307`, SHA-256
@@ -176,7 +187,7 @@ byte-for-byte identical taxonomy output and identical tier between `--no-rooted`
 rooted before six interleaved `A,B,B,A` rounds (`--repeat 5` on `go.ofn` and
 `chebi_lite.ofn`, `--repeat 3` on the six largest `ore-el` files), pinned to physical
 P-cores (`taskset -c 0` for one thread, `taskset -c 0,2,4,6` for four threads). The raw run
-record is retained in `.artifacts/lanes/wc-823-rooted-default/intel-el-atlas-r3.json`. Seven
+record is retained in [intel-el-atlas-r3.json](runs/item-823-rooted-default/intel-el-atlas-r3.json). Seven
 of ten benchmark cells stay within the Intel noise floor (both paired and round-level 95%
 bootstrap intervals include `1.0`), including `go.ofn` at one and four threads,
 `chebi_lite.ofn` at one and four threads, `ore_ont_15059.owl`, `ore_ont_3836.owl` and
@@ -2086,8 +2097,8 @@ also move with the code's layout. Commit 70a5234c, whose run on one thread is th
 and which differs from it only in code that runs on several threads, gave in ten rounds of an earlier run 0.998 of the time before
 on GO, 0.998 on ChEBI lite, 1.000 on `ore_ont_3836`, 1.005 on `ore_ont_13482` and 1.003 on
 `ore_ont_7914`, with the same user-space cycle counts as before within 0.3%. The base
-spent 1.3% more cycles than before on GO and 2.2% more on `ore_ont_3836`. Roadmap item
-722 follows the layout. On four and eight threads the candidate is within the spread of the
+spent 1.3% more cycles than before on GO and 2.2% more on `ore_ont_3836`. Item 722 later addressed code layout. See the
+[matched layout comparison](#page-aligned-hot-sections-and-four-element-list-checks). On four and eight threads the candidate is within the spread of the
 base's rounds on all five files, and ChEBI lite's eight-thread rounds spread by 9 to 13%.
 
 One run of `ore_ont_8737` of each side in a scope with a 13 GiB cap gave the following
@@ -2998,7 +3009,8 @@ conclusions. The one fact that every context reads from `owl:Thing` is an at-mos
 restriction, which adds 60,990 subsumers, one per context. The Horn rules apply 438
 thousand more subsumers than the EL rules in all. Besides that restriction they include
 87 thousand universal restrictions, which the EL rules do not have, and 248 thousand more
-repeats of a known subsumer. Item 1620 follows them.
+repeats of a known subsumer on this earlier build. Item 1620 later reduced that
+work in the [Horn subsumer comparison](#subsumers-in-the-horn-rules-with-individuals).
 
 Level 3 of `SPARKLES_HORN_RULES` sends `RealBack` only along links that an at-most
 restriction can count, and level 4, the default, also sends `owl:Thing` and the
@@ -3764,8 +3776,8 @@ cells.
 slower, and `ore_ont_9855` classifies 1.0% slower on one thread, 9.4 ms, with its
 saturation and its process 0.9% slower. On the laptop commit 3f20f7db, the composition
 before its table was charged, counts 0.3% and 0.2% fewer instructions per classification
-of the two files than the base on one pinned thread. Roadmap item 1224 follows the two
-costs.
+of the two files than the base on one pinned thread. Item 1224 tracks the
+remaining timing check after the [later layout reruns](#page-aligned-hot-sections-and-four-element-list-checks).
 
 On the laptop commit 3f20f7db also counted 0.5% and 0.8% more instructions than the base
 in whole processes of `ore_ont_13482` and `ore_ont_3836`, an increase that lies outside
@@ -3904,7 +3916,9 @@ fewer instructions than the check. The saturation's worker function has the same
 base's is 10,848 bytes, since the inlining in the crate moved with the check's change. On `atlas`, a build of the tip that
 copies the IRI at each role it finds, as the base did, ran GO at 1.058 of the check's
 time and the tip at 1.057 in seven rounds, so the move comes from where the code lies
-and not from the heap. Roadmap item 1288 holds GO's 1.0% on one thread, with item 722.
+and not from the heap. Item 1288 recorded GO's 1.0% on one thread in this
+historical arm. The [later layout runs](#page-aligned-hot-sections-and-four-element-list-checks)
+describe its matched reruns.
 
 Two further ideas for the index stage were not built. The negative occurrences of the whole index
 took 4 ms on `ore_ont_13482` on the laptop, so a reused stack can save less than that,
