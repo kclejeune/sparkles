@@ -387,6 +387,7 @@ type BeforeKeptSort = Box<dyn FnOnce(usize)>;
 
 #[cfg(test)]
 thread_local! {
+    pub(super) static KEPT_SORT_CHUNK: std::cell::Cell<Option<fn()>> = const { std::cell::Cell::new(None) };
     pub(super) static BEFORE_KEPT_SORT: std::cell::RefCell<Option<BeforeKeptSort>> = const { std::cell::RefCell::new(None) };
 }
 
@@ -435,16 +436,7 @@ fn describe_from_kept(
         if let Some(before) = BEFORE_KEPT_SORT.with(|hook| hook.borrow_mut().take()) {
             before(out.len());
         }
-        let mut steps = 0usize;
-        sparkles_budget::sort_checked(&mut out, || {
-            let step = steps;
-            steps += 1;
-            if step.is_multiple_of(1024) {
-                check(opts)
-            } else {
-                Ok(())
-            }
-        })?;
+        sort_kept_classes(&mut out, opts)?;
         // Taxonomy nodes partition the classes, and each input node id is distinct.
         check(opts)?;
         Ok(out)
@@ -540,6 +532,49 @@ fn describe_from_kept(
     ))
 }
 
+pub(super) fn sort_kept_classes(classes: &mut [Class], opts: &QueryOptions) -> Result<()> {
+    const POLL_BYTES: usize = 64 * 1024;
+    let mut steps = 0usize;
+    let mut remaining = POLL_BYTES;
+    sparkles_budget::sort_checked_by(
+        classes,
+        || {
+            let step = steps;
+            steps += 1;
+            if step.is_multiple_of(1024) {
+                check(opts)
+            } else {
+                Ok(())
+            }
+        },
+        |a, b| {
+            let a = a.as_str().as_bytes();
+            let b = b.as_str().as_bytes();
+            let common_len = a.len().min(b.len());
+            let mut start = 0;
+            while start < common_len {
+                let size = remaining.min(common_len - start);
+                let end = start + size;
+                let order = a[start..end].cmp(&b[start..end]);
+                #[cfg(test)]
+                if let Some(after_chunk) = KEPT_SORT_CHUNK.get() {
+                    after_chunk();
+                }
+                remaining -= size;
+                if remaining == 0 {
+                    check(opts)?;
+                    remaining = POLL_BYTES;
+                }
+                if order.is_ne() {
+                    return Ok(order);
+                }
+                start = end;
+            }
+            Ok(a.len().cmp(&b.len()))
+        },
+    )
+}
+
 fn copy_kept_text(text: &str, opts: &QueryOptions) -> Result<String> {
     const CHUNK: usize = 64 * 1024;
     let mut out = String::with_capacity(text.len());
@@ -584,7 +619,7 @@ fn kept_gaps(
         let axiom = Some(Axiom::new(sparkles_owl::classify::copy_axiom_checked(
             &e.axiom,
             |bytes| {
-                if steps.is_multiple_of(1024) {
+                if bytes == 0 || steps.is_multiple_of(1024) {
                     check(opts)?;
                 }
                 steps += 1;

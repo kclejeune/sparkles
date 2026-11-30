@@ -89,6 +89,7 @@ static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 thread_local! {
     pub(super) static BEFORE_STAGE: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
     pub(super) static AFTER_STAGE: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
+    pub(super) static RETAINED_EXCLUSION_POLL: std::cell::RefCell<Option<Box<dyn FnMut()>>> = const { std::cell::RefCell::new(None) };
     pub(super) static TYPED_DECODE_POLL: std::cell::RefCell<Option<Box<dyn FnMut()>>> = const { std::cell::RefCell::new(None) };
 }
 
@@ -1606,6 +1607,15 @@ pub(crate) fn read_slot(
             ));
         }
     };
+    if matches!(
+        (consistent, consistency),
+        (true, Consistency::Inconsistent) | (false, Consistency::Consistent)
+    ) {
+        return Err(Error::Corrupt(format!(
+            "{}: kept classification consistency value disagrees with the consistent flag",
+            path.display()
+        )));
+    }
     let tier = match r.read_u8()? {
         0 => Tier::El,
         1 => Tier::Horn,
@@ -1802,6 +1812,8 @@ pub(crate) fn read_slot(
     let excluded_count = r.read_count(2)?;
     mem.grow(checked_mul_u64(excluded_count, size_of::<Excluded>())?)?;
     let mut excluded = Vec::with_capacity(excluded_count);
+    let mut excluded_bytes = excluded.capacity().saturating_mul(size_of::<Excluded>());
+    let mut sizing_steps = 0usize;
     for i in 0..excluded_count {
         if i.is_multiple_of(POLL_EVERY) {
             check(opts)?;
@@ -1835,9 +1847,20 @@ pub(crate) fn read_slot(
             axiom: ax.kind,
             gap,
         };
-        let entry_retained =
-            sparkles_owl::classify::excluded_slice_copy_bytes(std::slice::from_ref(&entry))
-                - size_of::<Excluded>();
+        let entry_retained = sparkles_owl::classify::excluded_heap_bytes_checked(&entry, || {
+            if sizing_steps.is_multiple_of(POLL_EVERY) {
+                #[cfg(test)]
+                RETAINED_EXCLUSION_POLL.with(|hook| {
+                    if let Some(poll) = hook.borrow_mut().as_mut() {
+                        poll();
+                    }
+                });
+                check(opts)?;
+            }
+            sizing_steps += 1;
+            Ok::<_, Error>(())
+        })?;
+        excluded_bytes = excluded_bytes.saturating_add(entry_retained);
         let after_mem = base_mem.saturating_add(entry_retained as u64);
         mem.cover(after_mem)?;
         mem.shrink_to(after_mem);
@@ -2016,7 +2039,6 @@ pub(crate) fn read_slot(
         imports,
         warnings,
     });
-    let excluded_bytes = sparkles_owl::classify::excluded_copy_bytes(&excluded);
     let auxiliary_bytes = size_of::<KeptClassification>()
         .saturating_add(source.owned_bytes())
         .saturating_add(pin.owned_bytes())
@@ -2029,6 +2051,7 @@ pub(crate) fn read_slot(
     let publication_bytes = taxonomy_memory.saturating_add(auxiliary_bytes) as u64;
     mem.cover(publication_bytes)?;
     mem.shrink_to(publication_bytes);
+    check(opts)?;
 
     Ok(LoadOutcome::Loaded(KeptClassification {
         id: result_id,

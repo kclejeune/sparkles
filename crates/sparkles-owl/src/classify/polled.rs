@@ -1,12 +1,13 @@
 //! Cooperatively polled structural hashing, equality, ordering, and cached-hash sets for
 //! [`AxiomKind`] and [`ClassExpression`]. Resizing uses only cached `u64` hashes without
 //! structurally rehashing keys, and all structural traversals poll the caller's budget
-//! every [`RANGE_POLL_STEP`] steps.
+//! at the budget's polling interval.
 
-use super::{Error, RANGE_POLL_STEP, ScratchBudget, hash_table_bytes};
+use super::{Error, ScratchBudget, hash_table_bytes};
 use crate::model::*;
 use hashbrown::HashTable;
 use rustc_hash::FxHasher;
+use std::cell::{Cell, RefCell};
 use std::cmp::Ordering;
 use std::collections::BTreeSet;
 use std::hash::{Hash, Hasher};
@@ -14,12 +15,176 @@ use std::hash::{Hash, Hasher};
 const STR_CHUNK_BYTES: usize = 4096;
 
 #[inline]
-fn tick(steps: &mut usize, budget: &impl ScratchBudget) -> Result<(), Error> {
+fn tick<B: ScratchBudget>(steps: &mut usize, budget: &B) -> Result<(), Error> {
     *steps += 1;
-    if (*steps).is_multiple_of(RANGE_POLL_STEP) {
+    if (*steps).is_multiple_of(B::POLL_EVERY) {
         budget.poll()?;
     }
     Ok(())
+}
+
+thread_local! {
+    static SET_INSERT_COMPARISON: Cell<*const ()> = const { Cell::new(std::ptr::null()) };
+}
+
+struct SetInsertScope(*const ());
+
+impl SetInsertScope {
+    fn replace(next: *const ()) -> Self {
+        Self(SET_INSERT_COMPARISON.replace(next))
+    }
+}
+
+impl Drop for SetInsertScope {
+    fn drop(&mut self) {
+        SET_INSERT_COMPARISON.set(self.0);
+    }
+}
+
+pub(crate) struct SetInsertComparison<'a> {
+    poll: &'a dyn Fn() -> Result<(), Error>,
+    steps: Cell<usize>,
+    stopped: Cell<bool>,
+}
+
+impl ScratchBudget for SetInsertComparison<'_> {
+    const POLL_EVERY: usize = 64 * 1024 / STR_CHUNK_BYTES;
+
+    fn poll(&self) -> Result<(), Error> {
+        // User code can run other OWL comparisons during the poll. Those
+        // comparisons use their usual ordering and cannot reenter this callback.
+        let _suspended = SetInsertScope::replace(std::ptr::null());
+        (self.poll)()
+    }
+
+    fn grow(&mut self, _: usize) -> Result<(), Error> {
+        unreachable!("a structural comparison allocates no scratch")
+    }
+
+    fn release(&mut self, _: usize) {
+        unreachable!("a structural comparison allocates no scratch")
+    }
+
+    fn overflow(&self) -> Error {
+        unreachable!("a structural comparison allocates no scratch")
+    }
+}
+
+pub(crate) trait CopySetKey: Ord {
+    fn cmp_for_insert(
+        &self,
+        other: &Self,
+        steps: &mut usize,
+        control: &SetInsertComparison<'_>,
+    ) -> Result<Ordering, Error>;
+}
+
+macro_rules! copy_set_keys {
+    ($($key:ty => $compare:ident),+ $(,)?) => {
+        $(impl CopySetKey for $key {
+            fn cmp_for_insert(
+                &self,
+                other: &Self,
+                steps: &mut usize,
+                control: &SetInsertComparison<'_>,
+            ) -> Result<Ordering, Error> {
+                $compare(self, other, steps, control)
+            }
+        })+
+    };
+}
+
+copy_set_keys! {
+    ClassExpression => cmp_ce_polled,
+    DataRange => cmp_dr_polled,
+    DataProperty => cmp_dp_polled,
+    FacetRestriction => cmp_facet_polled,
+    Individual => cmp_ind_polled,
+    Literal => cmp_lit_polled,
+    ObjectPropertyExpression => cmp_ope_polled,
+}
+
+#[inline]
+pub(crate) fn compare_during_set_insert<T: CopySetKey>(a: &T, b: &T) -> Option<Ordering> {
+    let pointer = SET_INSERT_COMPARISON.get();
+    if pointer.is_null() {
+        return None;
+    }
+    Some(compare_set_key(pointer, a, b))
+}
+
+#[cold]
+fn compare_set_key<T: CopySetKey>(pointer: *const (), a: &T, b: &T) -> Ordering {
+    // SAFETY: the only nonnull value comes from the current thread's
+    // insert_checked stack frame. Its comparison outlives the restoration
+    // guard, which resets the TLS even when insertion unwinds. The poll
+    // suspends this scope before calling user code, including reentrant Ord.
+    let control = unsafe { &*pointer.cast::<SetInsertComparison<'_>>() };
+    if control.stopped.get() {
+        return Ordering::Equal;
+    }
+    let mut steps = control.steps.get();
+    let order = a.cmp_for_insert(b, &mut steps, control);
+    control.steps.set(steps);
+    match order {
+        Ok(order) => order,
+        Err(_) => {
+            control.stopped.set(true);
+            // Finish this insertion as a duplicate. The caller discards the
+            // private set immediately after the error, before it can escape.
+            Ordering::Equal
+        }
+    }
+}
+
+pub(super) fn insert_checked<T: CopySetKey, E>(
+    set: &mut BTreeSet<T>,
+    value: T,
+    steps: &mut usize,
+    poll: impl FnMut() -> Result<(), E>,
+) -> Result<(), E> {
+    let poll = RefCell::new(poll);
+    let error = RefCell::new(None);
+    let compare = SetInsertComparison {
+        poll: &|| {
+            (poll.borrow_mut())().map_err(|err| {
+                error.replace(Some(err));
+                Error::Cancelled
+            })
+        },
+        steps: Cell::new(*steps),
+        stopped: Cell::new(false),
+    };
+    {
+        let _scope = SetInsertScope::replace(std::ptr::from_ref(&compare).cast());
+        set.insert(value);
+    }
+    *steps = compare.steps.get();
+    error.into_inner().map_or(Ok(()), Err)
+}
+
+#[cfg(test)]
+#[test]
+fn checked_set_insert_suspends_polling_for_reentrant_ordering_and_restores_scope_on_unwind() {
+    let prefix = String::from("urn:") + &"x".repeat(128 * 1024);
+    let first = DataProperty::new(format!("{prefix}a"));
+    let second = DataProperty::new(format!("{prefix}b"));
+    let mut set = BTreeSet::from([first.clone()]);
+    let mut reentered = false;
+
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        insert_checked(&mut set, second.clone(), &mut 0, || -> Result<(), ()> {
+            assert!(first < second);
+            reentered = true;
+            panic!("poll unwind");
+        })
+    }));
+
+    assert!(result.is_err());
+    assert!(reentered);
+    assert!(SET_INSERT_COMPARISON.get().is_null());
+    assert!(set.insert(second));
+    assert_eq!(set.len(), 2);
 }
 
 fn hash_str_polled(

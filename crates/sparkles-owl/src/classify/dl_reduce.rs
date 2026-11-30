@@ -889,187 +889,232 @@ pub(super) fn lit_retained_bytes(l: &Literal) -> usize {
 }
 
 pub(super) fn dr_retained_bytes(r: &DataRange) -> usize {
-    match r {
-        DataRange::Datatype(d) => d.as_str().len(),
-        DataRange::IntersectionOf(rs) | DataRange::UnionOf(rs) => {
-            btree_set_bytes::<DataRange>(rs.len())
-                .saturating_add(rs.iter().map(dr_retained_bytes).sum::<usize>())
-        }
-        DataRange::ComplementOf(inner) => {
-            std::mem::size_of::<DataRange>().saturating_add(dr_retained_bytes(inner))
-        }
-        DataRange::OneOf(ls) => btree_set_bytes::<Literal>(ls.len())
-            .saturating_add(ls.iter().map(lit_retained_bytes).sum::<usize>()),
-        DataRange::DatatypeRestriction(d, fs) => d
-            .as_str()
-            .len()
-            .saturating_add(btree_set_bytes::<FacetRestriction>(fs.len()))
-            .saturating_add(
-                fs.iter()
-                    .map(|f| {
-                        f.facet
-                            .as_str()
-                            .len()
-                            .saturating_add(lit_retained_bytes(&f.value))
-                    })
-                    .sum::<usize>(),
-            ),
-    }
+    RetainedSize { poll: || Ok(()) }
+        .range(r)
+        .unwrap_or_else(|never: std::convert::Infallible| match never {})
 }
 
 pub(super) fn ce_retained_bytes(c: &ClassExpression) -> usize {
-    use ClassExpression as C;
-    match c {
-        C::Class(cl) => cl.as_str().len(),
-        C::ObjectIntersectionOf(cs) | C::ObjectUnionOf(cs) => {
-            btree_set_bytes::<ClassExpression>(cs.len())
-                .saturating_add(cs.iter().map(ce_retained_bytes).sum::<usize>())
-        }
-        C::ObjectComplementOf(f) => {
-            std::mem::size_of::<ClassExpression>().saturating_add(ce_retained_bytes(f))
-        }
-        C::ObjectOneOf(is) => btree_set_bytes::<Individual>(is.len())
-            .saturating_add(is.iter().map(ind_retained_bytes).sum::<usize>()),
-        C::ObjectSomeValuesFrom(p, f) | C::ObjectAllValuesFrom(p, f) => p
-            .named()
-            .as_str()
-            .len()
-            .saturating_add(std::mem::size_of::<ClassExpression>())
-            .saturating_add(ce_retained_bytes(f)),
-        C::ObjectHasValue(p, i) => p
-            .named()
-            .as_str()
-            .len()
-            .saturating_add(ind_retained_bytes(i)),
-        C::ObjectHasSelf(p) => p.named().as_str().len(),
-        C::ObjectMinCardinality(_, p, f)
-        | C::ObjectMaxCardinality(_, p, f)
-        | C::ObjectExactCardinality(_, p, f) => {
-            p.named()
-                .as_str()
-                .len()
-                .saturating_add(f.as_deref().map_or(0, |inner| {
-                    std::mem::size_of::<ClassExpression>().saturating_add(ce_retained_bytes(inner))
-                }))
-        }
-        C::DataSomeValuesFrom(ps, r) | C::DataAllValuesFrom(ps, r) => ps
-            .capacity()
-            .saturating_mul(std::mem::size_of::<DataProperty>())
-            .saturating_add(ps.iter().map(|p| p.as_str().len()).sum::<usize>())
-            .saturating_add(dr_retained_bytes(r)),
-        C::DataHasValue(p, l) => p.as_str().len().saturating_add(lit_retained_bytes(l)),
-        C::DataMinCardinality(_, p, r)
-        | C::DataMaxCardinality(_, p, r)
-        | C::DataExactCardinality(_, p, r) => p
-            .as_str()
-            .len()
-            .saturating_add(r.as_ref().map_or(0, dr_retained_bytes)),
-    }
+    RetainedSize { poll: || Ok(()) }
+        .class(c)
+        .unwrap_or_else(|never: std::convert::Infallible| match never {})
 }
 
-/// Exact allocation-free upper bound on heap bytes owned inside `k` (all strings,
-/// anonymous blank-node labels, literals, `BTreeSet` nodes, `Box`ed subexpressions, `Vec`
-/// capacities, and repeated AST payloads without deduplication), excluding the inline
-/// `size_of::<AxiomKind>()` itself.
 pub(crate) fn axiom_retained_heap_bytes(k: &AxiomKind) -> usize {
-    use AxiomKind as K;
-    match k {
-        K::Declaration(e) => e.iri().as_str().len(),
-        K::SubClassOf(a, b) => ce_retained_bytes(a).saturating_add(ce_retained_bytes(b)),
-        K::EquivalentClasses(cs) => btree_set_bytes::<ClassExpression>(cs.len())
-            .saturating_add(cs.iter().map(ce_retained_bytes).sum::<usize>()),
-        K::DisjointClasses(cs) => cs
-            .capacity()
-            .saturating_mul(std::mem::size_of::<ClassExpression>())
-            .saturating_add(cs.iter().map(ce_retained_bytes).sum::<usize>()),
-        K::DisjointUnion(c, cs) => c
-            .as_str()
-            .len()
-            .saturating_add(
-                cs.capacity()
-                    .saturating_mul(std::mem::size_of::<ClassExpression>()),
-            )
-            .saturating_add(cs.iter().map(ce_retained_bytes).sum::<usize>()),
-        K::SubObjectPropertyOf(s, sup) => sup.named().as_str().len().saturating_add(match s {
-            SubObjectPropertyExpression::Expression(p) => p.named().as_str().len(),
-            SubObjectPropertyExpression::Chain(ps) => ps
+    axiom_retained_heap_bytes_checked(k, || Ok(()))
+        .unwrap_or_else(|never: std::convert::Infallible| match never {})
+}
+
+pub(super) fn axiom_retained_heap_bytes_checked<E>(
+    k: &AxiomKind,
+    poll: impl FnMut() -> Result<(), E>,
+) -> Result<usize, E> {
+    RetainedSize { poll }.axiom(k)
+}
+
+struct RetainedSize<F> {
+    poll: F,
+}
+
+impl<E, F: FnMut() -> Result<(), E>> RetainedSize<F> {
+    fn sum<T>(
+        &mut self,
+        values: impl IntoIterator<Item = T>,
+        size: impl Fn(&mut Self, T) -> Result<usize, E>,
+    ) -> Result<usize, E> {
+        let mut bytes = 0usize;
+        for value in values {
+            (self.poll)()?;
+            bytes = bytes.saturating_add(size(self, value)?);
+        }
+        Ok(bytes)
+    }
+
+    fn range(&mut self, r: &DataRange) -> Result<usize, E> {
+        (self.poll)()?;
+        Ok(match r {
+            DataRange::Datatype(d) => d.as_str().len(),
+            DataRange::IntersectionOf(rs) | DataRange::UnionOf(rs) => {
+                btree_set_bytes::<DataRange>(rs.len()).saturating_add(self.sum(rs, Self::range)?)
+            }
+            DataRange::ComplementOf(inner) => {
+                std::mem::size_of::<DataRange>().saturating_add(self.range(inner)?)
+            }
+            DataRange::OneOf(ls) => btree_set_bytes::<Literal>(ls.len())
+                .saturating_add(self.sum(ls, |_, l| Ok(lit_retained_bytes(l)))?),
+            DataRange::DatatypeRestriction(d, fs) => d
+                .as_str()
+                .len()
+                .saturating_add(btree_set_bytes::<FacetRestriction>(fs.len()))
+                .saturating_add(self.sum(fs, |_, f| {
+                    Ok(f.facet
+                        .as_str()
+                        .len()
+                        .saturating_add(lit_retained_bytes(&f.value)))
+                })?),
+        })
+    }
+
+    fn class(&mut self, c: &ClassExpression) -> Result<usize, E> {
+        (self.poll)()?;
+        use ClassExpression as C;
+        Ok(match c {
+            C::Class(cl) => cl.as_str().len(),
+            C::ObjectIntersectionOf(cs) | C::ObjectUnionOf(cs) => {
+                btree_set_bytes::<ClassExpression>(cs.len())
+                    .saturating_add(self.sum(cs.iter(), Self::class)?)
+            }
+            C::ObjectComplementOf(f) => {
+                std::mem::size_of::<ClassExpression>().saturating_add(self.class(f)?)
+            }
+            C::ObjectOneOf(is) => btree_set_bytes::<Individual>(is.len())
+                .saturating_add(self.sum(is.iter(), |_, i| Ok(ind_retained_bytes(i)))?),
+            C::ObjectSomeValuesFrom(p, f) | C::ObjectAllValuesFrom(p, f) => p
+                .named()
+                .as_str()
+                .len()
+                .saturating_add(std::mem::size_of::<ClassExpression>())
+                .saturating_add(self.class(f)?),
+            C::ObjectHasValue(p, i) => p
+                .named()
+                .as_str()
+                .len()
+                .saturating_add(ind_retained_bytes(i)),
+            C::ObjectHasSelf(p) => p.named().as_str().len(),
+            C::ObjectMinCardinality(_, p, f)
+            | C::ObjectMaxCardinality(_, p, f)
+            | C::ObjectExactCardinality(_, p, f) => p.named().as_str().len().saturating_add(
+                f.as_deref()
+                    .map(|inner| {
+                        Ok(std::mem::size_of::<ClassExpression>()
+                            .saturating_add(self.class(inner)?))
+                    })
+                    .transpose()?
+                    .unwrap_or(0),
+            ),
+            C::DataSomeValuesFrom(ps, r) | C::DataAllValuesFrom(ps, r) => ps
+                .capacity()
+                .saturating_mul(std::mem::size_of::<DataProperty>())
+                .saturating_add(self.sum(ps.iter(), |_, p| Ok(p.as_str().len()))?)
+                .saturating_add(self.range(r)?),
+            C::DataHasValue(p, l) => p.as_str().len().saturating_add(lit_retained_bytes(l)),
+            C::DataMinCardinality(_, p, r)
+            | C::DataMaxCardinality(_, p, r)
+            | C::DataExactCardinality(_, p, r) => p.as_str().len().saturating_add(
+                r.as_ref()
+                    .map(|inner| self.range(inner))
+                    .transpose()?
+                    .unwrap_or(0),
+            ),
+        })
+    }
+
+    /// Exact allocation-free upper bound on heap bytes owned inside `k` (all strings,
+    /// anonymous blank-node labels, literals, `BTreeSet` nodes, `Box`ed subexpressions, `Vec`
+    /// capacities, and repeated AST payloads without deduplication), excluding the inline
+    /// `size_of::<AxiomKind>()` itself.
+    fn axiom(&mut self, k: &AxiomKind) -> Result<usize, E> {
+        (self.poll)()?;
+        use AxiomKind as K;
+        Ok(match k {
+            K::Declaration(e) => e.iri().as_str().len(),
+            K::SubClassOf(a, b) => self.class(a)?.saturating_add(self.class(b)?),
+            K::EquivalentClasses(cs) => btree_set_bytes::<ClassExpression>(cs.len())
+                .saturating_add(self.sum(cs.iter(), Self::class)?),
+            K::DisjointClasses(cs) => cs
+                .capacity()
+                .saturating_mul(std::mem::size_of::<ClassExpression>())
+                .saturating_add(self.sum(cs.iter(), Self::class)?),
+            K::DisjointUnion(c, cs) => c
+                .as_str()
+                .len()
+                .saturating_add(
+                    cs.capacity()
+                        .saturating_mul(std::mem::size_of::<ClassExpression>()),
+                )
+                .saturating_add(self.sum(cs.iter(), Self::class)?),
+            K::SubObjectPropertyOf(s, sup) => sup.named().as_str().len().saturating_add(match s {
+                SubObjectPropertyExpression::Expression(p) => p.named().as_str().len(),
+                SubObjectPropertyExpression::Chain(ps) => ps
+                    .capacity()
+                    .saturating_mul(std::mem::size_of::<ObjectPropertyExpression>())
+                    .saturating_add(self.sum(ps.iter(), |_, p| Ok(p.named().as_str().len()))?),
+            }),
+            K::EquivalentObjectProperties(ps) => {
+                btree_set_bytes::<ObjectPropertyExpression>(ps.len())
+                    .saturating_add(self.sum(ps.iter(), |_, p| Ok(p.named().as_str().len()))?)
+            }
+            K::DisjointObjectProperties(ps) => ps
                 .capacity()
                 .saturating_mul(std::mem::size_of::<ObjectPropertyExpression>())
-                .saturating_add(ps.iter().map(|p| p.named().as_str().len()).sum::<usize>()),
-        }),
-        K::EquivalentObjectProperties(ps) => btree_set_bytes::<ObjectPropertyExpression>(ps.len())
-            .saturating_add(ps.iter().map(|p| p.named().as_str().len()).sum::<usize>()),
-        K::DisjointObjectProperties(ps) => ps
-            .capacity()
-            .saturating_mul(std::mem::size_of::<ObjectPropertyExpression>())
-            .saturating_add(ps.iter().map(|p| p.named().as_str().len()).sum::<usize>()),
-        K::InverseObjectProperties(a, b) => a
-            .named()
-            .as_str()
-            .len()
-            .saturating_add(b.named().as_str().len()),
-        K::ObjectPropertyDomain(p, c) | K::ObjectPropertyRange(p, c) => p
-            .named()
-            .as_str()
-            .len()
-            .saturating_add(ce_retained_bytes(c)),
-        K::FunctionalObjectProperty(p)
-        | K::InverseFunctionalObjectProperty(p)
-        | K::ReflexiveObjectProperty(p)
-        | K::IrreflexiveObjectProperty(p)
-        | K::SymmetricObjectProperty(p)
-        | K::AsymmetricObjectProperty(p)
-        | K::TransitiveObjectProperty(p) => p.named().as_str().len(),
-        K::SubDataPropertyOf(a, b) => a.as_str().len().saturating_add(b.as_str().len()),
-        K::EquivalentDataProperties(ps) => btree_set_bytes::<DataProperty>(ps.len())
-            .saturating_add(ps.iter().map(|p| p.as_str().len()).sum::<usize>()),
-        K::DisjointDataProperties(ps) => ps
-            .capacity()
-            .saturating_mul(std::mem::size_of::<DataProperty>())
-            .saturating_add(ps.iter().map(|p| p.as_str().len()).sum::<usize>()),
-        K::DataPropertyDomain(p, c) => p.as_str().len().saturating_add(ce_retained_bytes(c)),
-        K::DataPropertyRange(p, r) => p.as_str().len().saturating_add(dr_retained_bytes(r)),
-        K::FunctionalDataProperty(p) => p.as_str().len(),
-        K::DatatypeDefinition(d, r) => d.as_str().len().saturating_add(dr_retained_bytes(r)),
-        K::HasKey(c, ops, dps) => ce_retained_bytes(c)
-            .saturating_add(btree_set_bytes::<ObjectPropertyExpression>(ops.len()))
-            .saturating_add(ops.iter().map(|p| p.named().as_str().len()).sum::<usize>())
-            .saturating_add(btree_set_bytes::<DataProperty>(dps.len()))
-            .saturating_add(dps.iter().map(|p| p.as_str().len()).sum::<usize>()),
-        K::SameIndividual(is) => btree_set_bytes::<Individual>(is.len())
-            .saturating_add(is.iter().map(ind_retained_bytes).sum::<usize>()),
-        K::DifferentIndividuals(is) => is
-            .capacity()
-            .saturating_mul(std::mem::size_of::<Individual>())
-            .saturating_add(is.iter().map(ind_retained_bytes).sum::<usize>()),
-        K::ClassAssertion(c, i) => ce_retained_bytes(c).saturating_add(ind_retained_bytes(i)),
-        K::ObjectPropertyAssertion(p, a, b) | K::NegativeObjectPropertyAssertion(p, a, b) => p
-            .named()
-            .as_str()
-            .len()
-            .saturating_add(ind_retained_bytes(a))
-            .saturating_add(ind_retained_bytes(b)),
-        K::DataPropertyAssertion(p, a, l) | K::NegativeDataPropertyAssertion(p, a, l) => p
-            .as_str()
-            .len()
-            .saturating_add(ind_retained_bytes(a))
-            .saturating_add(lit_retained_bytes(l)),
-        K::AnnotationAssertion(p, s, v) => p
-            .as_str()
-            .len()
-            .saturating_add(match s {
-                AnnotationSubject::Iri(i) => i.as_str().len(),
-                AnnotationSubject::Anonymous(a) => a.0.capacity(),
-            })
-            .saturating_add(match v {
-                AnnotationValue::Iri(i) => i.as_str().len(),
-                AnnotationValue::Literal(l) => lit_retained_bytes(l),
-                AnnotationValue::Anonymous(a) => a.0.capacity(),
-            }),
-        K::SubAnnotationPropertyOf(a, b) => a.as_str().len().saturating_add(b.as_str().len()),
-        K::AnnotationPropertyDomain(p, d) | K::AnnotationPropertyRange(p, d) => {
-            p.as_str().len().saturating_add(d.as_str().len())
-        }
+                .saturating_add(self.sum(ps.iter(), |_, p| Ok(p.named().as_str().len()))?),
+            K::InverseObjectProperties(a, b) => a
+                .named()
+                .as_str()
+                .len()
+                .saturating_add(b.named().as_str().len()),
+            K::ObjectPropertyDomain(p, c) | K::ObjectPropertyRange(p, c) => {
+                p.named().as_str().len().saturating_add(self.class(c)?)
+            }
+            K::FunctionalObjectProperty(p)
+            | K::InverseFunctionalObjectProperty(p)
+            | K::ReflexiveObjectProperty(p)
+            | K::IrreflexiveObjectProperty(p)
+            | K::SymmetricObjectProperty(p)
+            | K::AsymmetricObjectProperty(p)
+            | K::TransitiveObjectProperty(p) => p.named().as_str().len(),
+            K::SubDataPropertyOf(a, b) => a.as_str().len().saturating_add(b.as_str().len()),
+            K::EquivalentDataProperties(ps) => btree_set_bytes::<DataProperty>(ps.len())
+                .saturating_add(self.sum(ps.iter(), |_, p| Ok(p.as_str().len()))?),
+            K::DisjointDataProperties(ps) => ps
+                .capacity()
+                .saturating_mul(std::mem::size_of::<DataProperty>())
+                .saturating_add(self.sum(ps.iter(), |_, p| Ok(p.as_str().len()))?),
+            K::DataPropertyDomain(p, c) => p.as_str().len().saturating_add(self.class(c)?),
+            K::DataPropertyRange(p, r) => p.as_str().len().saturating_add(self.range(r)?),
+            K::FunctionalDataProperty(p) => p.as_str().len(),
+            K::DatatypeDefinition(d, r) => d.as_str().len().saturating_add(self.range(r)?),
+            K::HasKey(c, ops, dps) => self
+                .class(c)?
+                .saturating_add(btree_set_bytes::<ObjectPropertyExpression>(ops.len()))
+                .saturating_add(self.sum(ops, |_, p| Ok(p.named().as_str().len()))?)
+                .saturating_add(btree_set_bytes::<DataProperty>(dps.len()))
+                .saturating_add(self.sum(dps, |_, p| Ok(p.as_str().len()))?),
+            K::SameIndividual(is) => btree_set_bytes::<Individual>(is.len())
+                .saturating_add(self.sum(is.iter(), |_, i| Ok(ind_retained_bytes(i)))?),
+            K::DifferentIndividuals(is) => is
+                .capacity()
+                .saturating_mul(std::mem::size_of::<Individual>())
+                .saturating_add(self.sum(is.iter(), |_, i| Ok(ind_retained_bytes(i)))?),
+            K::ClassAssertion(c, i) => self.class(c)?.saturating_add(ind_retained_bytes(i)),
+            K::ObjectPropertyAssertion(p, a, b) | K::NegativeObjectPropertyAssertion(p, a, b) => p
+                .named()
+                .as_str()
+                .len()
+                .saturating_add(ind_retained_bytes(a))
+                .saturating_add(ind_retained_bytes(b)),
+            K::DataPropertyAssertion(p, a, l) | K::NegativeDataPropertyAssertion(p, a, l) => p
+                .as_str()
+                .len()
+                .saturating_add(ind_retained_bytes(a))
+                .saturating_add(lit_retained_bytes(l)),
+            K::AnnotationAssertion(p, s, v) => p
+                .as_str()
+                .len()
+                .saturating_add(match s {
+                    AnnotationSubject::Iri(i) => i.as_str().len(),
+                    AnnotationSubject::Anonymous(a) => a.0.capacity(),
+                })
+                .saturating_add(match v {
+                    AnnotationValue::Iri(i) => i.as_str().len(),
+                    AnnotationValue::Literal(l) => lit_retained_bytes(l),
+                    AnnotationValue::Anonymous(a) => a.0.capacity(),
+                }),
+            K::SubAnnotationPropertyOf(a, b) => a.as_str().len().saturating_add(b.as_str().len()),
+            K::AnnotationPropertyDomain(p, d) | K::AnnotationPropertyRange(p, d) => {
+                p.as_str().len().saturating_add(d.as_str().len())
+            }
+        })
     }
 }
 

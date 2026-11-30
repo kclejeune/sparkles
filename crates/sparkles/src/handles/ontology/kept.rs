@@ -1029,6 +1029,7 @@ impl Ontologies {
                 }
                 Ok(LoadOutcome::MismatchedScope) => Ok(()),
                 Ok(LoadOutcome::Loaded(mut p)) => {
+                    check(opts)?;
                     let mut entry = CacheEntry::new(p.source.input.clone(), p.source.el_only);
                     let entry_aux = entry_aux_bytes(&entry);
                     let pub_bytes = p
@@ -1066,6 +1067,7 @@ impl Ontologies {
                     entry.result = Some(sealed.clone());
                     let retired = {
                         let mut cache = state.classify_cache.lock();
+                        check(opts)?;
                         let slot_idx = slot_key.index();
                         let slot = cache.slot_for(slot_key);
                         if slot.publication.is_some() || slot.active.is_some() {

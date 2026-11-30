@@ -2622,6 +2622,7 @@ fn r3_taxonomy_consistency_mismatch(consistent: bool) {
         assert!(snap.generation.name.len() < 128);
         let flags = 3 * 16 + 8 + 1 + snap.generation.name.len() + 2 * 8;
         body[flags] &= !(1 << 4);
+        body[flags + 4] = 1; // Keep the enum consistent with the mutated flag.
     }
     let slot = persist::SlotKey::terminology(false);
     let path = slot.path_in(dir.path());
@@ -2696,4 +2697,182 @@ fn r3_p2_wide_kept_answer_polls_while_ordering_classes() {
         matches!(result, Err(Error::Cancelled)),
         "ordering a wide kept answer ignored cancellation"
     );
+}
+
+fn r4_consistency_fixture(consistent: bool, tag: u8) -> Result<persist::LoadOutcome> {
+    let dir = tempfile::tempdir().unwrap();
+    let ds = Dataset::open(dir.path()).unwrap();
+    let snap = ds.store().snapshot();
+    let thing = sparkles_owl::vocab::OWL_THING;
+    let nothing = sparkles_owl::vocab::OWL_NOTHING;
+    let top: &[&str] = if consistent { &[thing] } else { &[] };
+    let bottom: &[&str] = if consistent {
+        &[nothing]
+    } else {
+        &[nothing, thing]
+    };
+    let mut body = craft_v1_body(&ds, &snap, &[], &[(top, &[], &[]), (bottom, &[], &[])], &[]);
+    assert!(snap.generation.name.len() < 128);
+    let flags = 3 * 16 + 8 + 1 + snap.generation.name.len() + 2 * 8;
+    if !consistent {
+        body[flags] &= !(1 << 4);
+    }
+    if tag == 2 {
+        body[flags] &= !(1 << 5); // Unknown can be reported by an incomplete classification.
+    }
+    assert_eq!(body[flags + 4], 0);
+    body[flags + 4] = tag;
+    let slot = persist::SlotKey::terminology(false);
+    let path = slot.path_in(dir.path());
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(&path, wrap_spkclsf_v1(&body)).unwrap();
+    let expected = InputKey::of(&ds.ontology(), &OntologyRequest::default(), &snap);
+    persist::read_slot(
+        dir.path(),
+        slot,
+        ds.store().branch_id(),
+        &snap,
+        snap.commit,
+        &expected,
+        &QueryOptions::default(),
+        None,
+    )
+}
+
+#[test]
+fn r4_consistent_bit_rejects_inconsistent_enum() {
+    assert!(
+        matches!(r4_consistency_fixture(true, 1), Err(Error::Corrupt(_))),
+        "inconsistent enum passed reload with a consistent taxonomy and bit"
+    );
+}
+
+#[test]
+fn r4_inconsistent_bit_rejects_consistent_enum() {
+    assert!(matches!(
+        r4_consistency_fixture(false, 1),
+        Ok(persist::LoadOutcome::Loaded(_))
+    ));
+    assert!(
+        matches!(r4_consistency_fixture(false, 0), Err(Error::Corrupt(_))),
+        "consistent enum passed reload with an inconsistent taxonomy and bit"
+    );
+}
+
+#[test]
+fn r4_unknown_consistency_round_trips() {
+    for consistent in [true, false] {
+        let Ok(persist::LoadOutcome::Loaded(loaded)) = r4_consistency_fixture(consistent, 2) else {
+            panic!("unknown consistency should be accepted for consistent={consistent}");
+        };
+        assert_eq!(
+            loaded.classification.consistency,
+            sparkles_owl::classify::Consistency::Unknown
+        );
+        assert_eq!(loaded.classification.consistent, consistent);
+    }
+}
+
+#[test]
+fn r4_reload_stops_inside_retained_exclusion_sizing() {
+    use std::sync::atomic::Ordering;
+
+    let dir = tempfile::tempdir().unwrap();
+    let ds = Dataset::open(dir.path()).unwrap();
+    let snap = ds.store().snapshot();
+    let classes: Vec<_> = (0..3000).map(|i| format!("urn:class:{i}")).collect();
+    let json = serde_json::json!({
+        "type": "EquivalentClasses",
+        "classes": ["urn:outer", serde_json::json!({"type": "ObjectIntersectionOf", "classes": classes})]
+    }).to_string();
+    let body = craft_v1_body(
+        &ds,
+        &snap,
+        &[(&json, 0, "el", "outside")],
+        &[
+            (&[sparkles_owl::vocab::OWL_THING], &[], &[]),
+            (&[sparkles_owl::vocab::OWL_NOTHING], &[], &[]),
+        ],
+        &[],
+    );
+    let slot = persist::SlotKey::terminology(false);
+    let path = slot.path_in(dir.path());
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(&path, wrap_spkclsf_v1(&body)).unwrap();
+    let expected = InputKey::of(&ds.ontology(), &OntologyRequest::default(), &snap);
+    let cancel = Arc::new(AtomicBool::new(false));
+    let flag = cancel.clone();
+    persist::RETAINED_EXCLUSION_POLL.with(|hook| {
+        let mut polls = 0;
+        *hook.borrow_mut() = Some(Box::new(move || {
+            polls += 1;
+            if polls == 3 {
+                flag.store(true, Ordering::Relaxed);
+            }
+        }));
+    });
+    let result = ds.ontology().ensure_kept_loaded(
+        &snap,
+        slot,
+        &expected,
+        &QueryOptions {
+            cancel: Some(cancel),
+            ..Default::default()
+        },
+    );
+    persist::RETAINED_EXCLUSION_POLL.with(|hook| hook.borrow_mut().take());
+    assert!(
+        matches!(result, Err(Error::Cancelled)),
+        "retained exclusion sizing did not stop"
+    );
+    let cache = ds.state().classify_cache.lock();
+    assert!(cache.slot_for(slot).publication.is_none());
+}
+
+#[test]
+fn r4_kept_order_polls_within_long_iri_prefixes() {
+    use super::super::dl_query::{KEPT_SORT_CHUNK, sort_kept_classes};
+    use std::sync::atomic::Ordering;
+
+    thread_local! {
+        static CONTROL: std::cell::RefCell<(usize, Arc<AtomicBool>)> = Default::default();
+    }
+
+    let prefix = "urn:".to_owned() + &"x".repeat(256 * 1024);
+    let small = Class::new(format!("{prefix}a"));
+    let large = Class::new(format!("{prefix}z"));
+    // With two elements, the sorted input exercises the prepass and the reversed
+    // input also reaches the heap. Two long comparisons each consume multiple chunks.
+    for (classes, stop_at) in [
+        ([small.clone(), large.clone()], 2),
+        ([large.clone(), small.clone()], 7),
+    ] {
+        let mut classes = classes;
+        let flag = Arc::new(AtomicBool::new(false));
+        CONTROL.with(|state| *state.borrow_mut() = (stop_at, flag.clone()));
+        KEPT_SORT_CHUNK.set(Some(|| {
+            CONTROL.with(|state| {
+                let (remaining, flag) = &mut *state.borrow_mut();
+                *remaining -= 1;
+                if *remaining == 0 {
+                    flag.store(true, Ordering::Relaxed);
+                }
+            });
+        }));
+        let result = sort_kept_classes(
+            &mut classes,
+            &QueryOptions {
+                cancel: Some(flag),
+                ..Default::default()
+            },
+        );
+        KEPT_SORT_CHUNK.set(None);
+        assert!(
+            matches!(result, Err(Error::Cancelled)),
+            "long IRI comparison did not stop"
+        );
+    }
+    let mut classes = [large.clone(), small.clone()];
+    sort_kept_classes(&mut classes, &QueryOptions::default()).unwrap();
+    assert_eq!(classes, [small, large]);
 }

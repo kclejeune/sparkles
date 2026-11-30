@@ -114,6 +114,7 @@ mod numeric;
 pub(crate) use numeric::tests::measure as measure_allocations;
 mod partial;
 mod polled;
+pub(crate) use polled::compare_during_set_insert;
 #[cfg(test)]
 mod pred_audit_tests;
 mod query;
@@ -4313,15 +4314,30 @@ pub fn excluded_slice_copy_bytes(excluded: &[Excluded]) -> usize {
             excluded
                 .iter()
                 .map(|e| {
-                    dl_reduce::axiom_retained_heap_bytes(&e.axiom).saturating_add(match &e.gap {
-                        Gap::Outside { rule, message } => {
-                            rule.capacity().saturating_add(message.capacity())
-                        }
-                        Gap::Partial(_) => 0,
-                    })
+                    dl_reduce::axiom_retained_heap_bytes(&e.axiom)
+                        .saturating_add(excluded_gap_heap_bytes(&e.gap))
                 })
                 .sum::<usize>(),
         )
+}
+
+/// Heap owned by an exclusion, excluding the containing slot.
+#[doc(hidden)]
+pub fn excluded_heap_bytes_checked<E>(
+    exclusion: &Excluded,
+    poll: impl FnMut() -> Result<(), E>,
+) -> Result<usize, E> {
+    Ok(
+        dl_reduce::axiom_retained_heap_bytes_checked(&exclusion.axiom, poll)?
+            .saturating_add(excluded_gap_heap_bytes(&exclusion.gap)),
+    )
+}
+
+fn excluded_gap_heap_bytes(gap: &Gap) -> usize {
+    match gap {
+        Gap::Outside { rule, message } => rule.capacity().saturating_add(message.capacity()),
+        Gap::Partial(_) => 0,
+    }
 }
 
 /// The threads a run takes.
@@ -18598,6 +18614,8 @@ pub(super) const RANGE_POLL_STEP: usize = 1024;
 
 /// Budget and cooperative polling interface for temporary scratch allocations.
 pub(super) trait ScratchBudget {
+    const POLL_EVERY: usize = RANGE_POLL_STEP;
+
     fn poll(&self) -> Result<(), Error>;
     fn grow(&mut self, more: usize) -> Result<(), Error>;
     fn release(&mut self, less: usize);
