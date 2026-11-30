@@ -1,4 +1,4 @@
-"""A loopback proxy and a cost ledger for paid Anthropic and OpenAI evaluation runs.
+"""A loopback proxy and a cost ledger for paid model evaluation runs.
 
 The proxy alone holds the API key. Children of the evaluator hold a random token
 and reach this proxy, which forwards each request once to the provider's Messages
@@ -36,7 +36,7 @@ LEDGER_VERSION = 3
 # 50 to 95 and the OpenAI wallet from USD 40 to 50. A ledger's cap is fixed in its
 # header, so each raise closed a ledger and a second one holds what the first did not
 # spend.
-HARD_CAPS = {"anthropic": 105 * 10**9, "openai": 50 * 10**9}
+HARD_CAPS = {"anthropic": 105 * 10**9, "openai": 50 * 10**9, "gemini": 40 * 10**9}
 HARD_CAP = HARD_CAPS["anthropic"]
 MODELS = ("claude-haiku-5-5", "claude-sonnet-5-5", "claude-opus-5-5")
 REQUEST_CAP, RESPONSE_CAP = 128 * 1024, 1024 * 1024
@@ -104,6 +104,16 @@ OPENAI_FIELDS = {
     "service_tier",
 }
 OPENAI_ROLES = {"system", "developer", "user", "assistant"}
+
+GEMINI_MODELS = ("gemini-4-hydrogen", "gemini-4-neon")
+# AI Studio Standard rates in USD nanodollars per input, cached input and output
+# token, including thinking in output. Implicit caching has no write charge.
+# https://aistudio.google.com/docs/pricing, read on 2026-11-30.
+GEMINI_RATES = {
+    GEMINI_MODELS[0]: (1500, 75, 7500),
+    GEMINI_MODELS[1]: (3000, 150, 15000),
+}
+PROVIDER_RATES = {"anthropic": RATES, "openai": OPENAI_RATES, "gemini": GEMINI_RATES}
 
 
 class CapExceeded(Invalid):
@@ -323,6 +333,42 @@ def openai_cost(model, usage, limit=0, service_tier=None):
     return max(limit, exact * UNKNOWN_PREMIUM)
 
 
+def gemini_output_tokens(usage):
+    if not isinstance(usage, dict):
+        return None
+    try:
+        output = count(usage.get("total_tokens")) - count(usage.get("prompt_tokens"))
+    except ValueError:
+        return None
+    return output if output >= 0 else None
+
+
+def gemini_cost(model, usage):
+    """Price the Gemini total, which includes hidden thinking tokens."""
+    if not isinstance(usage, dict) or model not in GEMINI_RATES:
+        return None
+    try:
+        prompt = count(usage.get("prompt_tokens"))
+        completion = count(usage.get("completion_tokens"))
+        output = gemini_output_tokens(usage)
+        details = usage.get("prompt_tokens_details")
+        cached = None if details is None else details.get("cached_tokens")
+        read = 0 if cached is None else count(cached)
+        completion_details = usage.get("completion_tokens_details")
+        if completion_details is not None:
+            if not isinstance(completion_details, dict):
+                return None
+            if "reasoning_tokens" in completion_details:
+                if completion + count(completion_details["reasoning_tokens"]) != output:
+                    return None
+    except (AttributeError, ValueError):
+        return None
+    if output is None or read > prompt or completion > output:
+        return None
+    input_rate, read_rate, output_rate = GEMINI_RATES[model]
+    return (prompt - read) * input_rate + read * read_rate + output * output_rate
+
+
 def has_key(value, name):
     if isinstance(value, dict):
         return name in value or any(has_key(v, name) for v in value.values())
@@ -367,13 +413,14 @@ class Ledger:
         if provider not in HARD_CAPS:
             raise Invalid("unknown provider")
         self.provider, self.hard_cap = provider, HARD_CAPS[provider]
-        self.rates = RATES if provider == "anthropic" else OPENAI_RATES
+        self.rates = PROVIDER_RATES[provider]
         self.mutex = threading.Lock()
         self.reserved, self.settled, self.next_id = {}, 0, 1
         self.carryover = 0
         self.carryover_name = None
         self.requests = 0
         self.over_bound = 0
+        self.output_limit_exceeded = False
         # Every settled request by id, with its case, model, bound, status and charge.
         self.charges = {}
         self.reconciled = {}  # target -> its reconcile line
@@ -523,6 +570,9 @@ class Ledger:
 
     def book(self, reserve, settle):
         self.settled += settle["cost"]
+        self.over_bound += int(settle["cost"] > reserve["bound"])
+        if settle["status"] == "failure:output-limit":
+            self.output_limit_exceeded = True
         self.charges[reserve["id"]] = {
             "case": reserve.get("case"),
             "model": reserve["model"],
@@ -576,6 +626,8 @@ class Ledger:
 
     def reserve(self, model, request_bound, case=None):
         with self.mutex:
+            if self.output_limit_exceeded:
+                raise CapExceeded("the provider exceeded its output limit")
             if self.spent() + self.outstanding(but=case) + request_bound > self.cap:
                 raise CapExceeded("cost cap")
             ident = self.next_id
@@ -597,7 +649,6 @@ class Ledger:
         with self.mutex:
             reserve = self.reserved[ident]
             over = amount > reserve["bound"]
-            self.over_bound += int(over)
             line = {
                 "op": "settle",
                 "overBound": over,
@@ -802,6 +853,11 @@ def clean_key(raw, name="ANTHROPIC_API_KEY"):
     return key
 
 
+def take_key(api):
+    """Remove the paid API key from the environment before starting any child."""
+    return clean_key(os.environ.pop(api.key_env, ""), api.key_env)
+
+
 def text_messages(body):
     """Whether every message of an Anthropic body holds text alone."""
     return text_content(body.get("system", "")) and not any(
@@ -817,7 +873,7 @@ class AnthropicAPI:
 
     name = "anthropic"
     host = "api.anthropic.com"
-    path = "/v1/messages"
+    child_path = path = "/v1/messages"
     key_env = "ANTHROPIC_API_KEY"
     models = MODELS
     rates = RATES
@@ -913,7 +969,7 @@ class OpenAIAPI:
 
     name = "openai"
     host = "api.openai.com"
-    path = "/v1/chat/completions"
+    child_path = path = "/v1/chat/completions"
     key_env = "OPENAI_API_KEY"
     models = OPENAI_MODELS
     rates = OPENAI_RATES
@@ -995,7 +1051,7 @@ class OpenAIAPI:
 
     def served_model(self, reply):
         """The table's model that served a reply, or None for one it does not know."""
-        return next((m for m in OPENAI_RATES if self.served(m, reply)), None)
+        return next((m for m in self.rates if self.served(m, reply)), None)
 
     def any_cost(self, model, reply, limit):
         return self.cost(model, reply, limit)[0]
@@ -1027,8 +1083,42 @@ class OpenAIAPI:
         return reply["choices"][0]["message"]["content"]
 
 
-ANTHROPIC, OPENAI = AnthropicAPI(), OpenAIAPI()
-APIS = {"anthropic": ANTHROPIC, "openai": OPENAI}
+class GeminiAPI(OpenAIAPI):
+    """Google AI Studio's OpenAI-compatible endpoint for text and JSON output."""
+
+    name = "gemini"
+    host = "generativelanguage.googleapis.com"
+    path = "/v1beta/openai/chat/completions"
+    key_env = "GEMINI_API_KEY"
+    models = GEMINI_MODELS
+    rates = GEMINI_RATES
+    dropped_headers = OpenAIAPI.dropped_headers + ("x-goog", "x-cloud", "x-guploader")
+
+    def prepare(self, body, proxy):
+        body = super().prepare(body, proxy)
+        body.pop("service_tier")
+        # Google's max_tokens limits visible output and thinking together.
+        body["max_tokens"] = body.pop("max_completion_tokens")
+        return body
+
+    def bound(self, model, payload_len, body):
+        input_rate, _, output_rate = self.rates[model]
+        return (2 * payload_len + 8192) * input_rate + body["max_tokens"] * output_rate
+
+    def cost(self, model, reply, limit):
+        if not isinstance(reply, dict):
+            return None, None
+        usage = reply.get("usage")
+        return gemini_cost(model, usage), usage
+
+    def preflight_request(self, name, proxy):
+        request = super().preflight_request(name, proxy)
+        request["max_completion_tokens"] = min(256, proxy.max_output_tokens)
+        return request
+
+
+ANTHROPIC, OPENAI, GEMINI = AnthropicAPI(), OpenAIAPI(), GeminiAPI()
+APIS = {api.name: api for api in (ANTHROPIC, OPENAI, GEMINI)}
 
 
 class HTTPUpstream:
@@ -1245,9 +1335,10 @@ class Proxy:
             return 402, [], error_body("evaluation_budget", "the cost cap is reached")
         with self.mutex:
             self.request_bytes.append(len(payload))
-        return self.forward(ident, model, limit, payload, case)
+        output_limit = body["max_tokens"] if self.api is GEMINI else None
+        return self.forward(ident, model, limit, payload, case, output_limit)
 
-    def forward(self, ident, model, limit, payload, case=None):
+    def forward(self, ident, model, limit, payload, case, output_limit):
         try:
             status, headers, data = self.upstream.send(
                 self.api.path, payload, self.timeout
@@ -1266,15 +1357,20 @@ class Proxy:
             self.ledger.settle(ident, limit, "failure:internal-" + type(error).__name__)
             return 502, [], error_body("api_error", "the proxy failed")
         self.last_headers = headers
-        passed = [(k, v) for k, v in headers if k.lower() in REPLY_HEADERS]
+        passed = [
+            (k, v) for k, v in headers if k.lower() in REPLY_HEADERS and self.key not in v
+        ]
         request_id = next(
-            (v for k, v in headers if k.lower() in ("request-id", "x-request-id")), None
+            (v for k, v in passed if k.lower() in ("request-id", "x-request-id")), None
         )
         if not 200 <= status < 300:
             # The API does not bill an error reply, which is an assumption. A gateway
             # error after generation could be billed. The cap's margin absorbs it.
             # The child's own retries see the reply.
-            self.ledger.settle(ident, 0, f"http-{status}", request_id=request_id)
+            charge, status_text = 0, f"http-{status}"
+            if self.api is GEMINI and status >= 500:
+                charge, status_text = limit, "failure:" + status_text
+            self.ledger.settle(ident, charge, status_text, request_id=request_id)
             self.record(
                 ident, case, model, payload, status, self.clean_bytes(data), request_id
             )
@@ -1294,6 +1390,8 @@ class Proxy:
                 charged, status_text = limit, "usage-unknown"
             else:
                 charged, status_text = amount, "ok"
+            if output_limit is not None and (gemini_output_tokens(usage) or 0) > output_limit:
+                charged, status_text = max(limit, charged), "failure:output-limit"
         except Exception as error:  # noqa: BLE001 -- a reply the tables cannot price
             # A reply that breaks the pricing is charged its bound like a lost one,
             # recorded, and kept from the child.
@@ -1304,7 +1402,7 @@ class Proxy:
             ident,
             charged,
             status_text,
-            usage=usage if isinstance(usage, dict) else None,
+            usage=redact(usage, self.key)[0] if isinstance(usage, dict) else None,
             request_id=request_id,
         )
         self.record(
@@ -1312,6 +1410,8 @@ class Proxy:
         )
         if reply is None:
             return 502, [], error_body("api_error", "the upstream reply is not JSON")
+        if status_text == "failure:output-limit":
+            return 502, [], error_body("api_error", "the upstream exceeded its output limit")
         if mismatch:
             return 502, [], error_body("api_error", "another model served the request")
         clean, _ = redact(reply, self.key)
@@ -1412,7 +1512,7 @@ class Proxy:
                 token = proxy.api.child_token(self.headers)
                 length = self.headers.get("Content-Length", "")
                 case = proxy.case_for(token) if token.isascii() else False
-                if self.path != proxy.api.path or case is False:
+                if self.path != proxy.api.child_path or case is False:
                     return self.reply(
                         401, [], error_body("authentication_error", "bad route")
                     )
@@ -1491,7 +1591,11 @@ def preflight(proxy, upstream, timeout=30):
     api = proxy.api
 
     def keep(headers):
-        return [[k, v] for k, v in headers if not k.lower().startswith(api.dropped_headers)]
+        return [
+            [k, v]
+            for k, v in headers
+            if not k.lower().startswith(api.dropped_headers) and proxy.key not in v
+        ]
 
     counted = None
     if api is ANTHROPIC:
@@ -1513,11 +1617,18 @@ def preflight(proxy, upstream, timeout=30):
         if status != 200:
             raise Invalid(f"preflight failed for {name} with status {status}")
         try:
-            valid = isinstance(strict_json(api.reply_text(strict_json(body))), dict)
+            reply = strict_json(body)
+            valid = isinstance(strict_json(api.reply_text(reply)), dict)
         except (Invalid, KeyError, IndexError, TypeError, AttributeError):
             valid = False
         if not valid:
             raise Invalid(f"preflight reply of {name} is not the requested JSON")
+        if api is GEMINI:
+            usage = reply.get("usage")
+            if gemini_cost(name, usage) is None or (
+                gemini_output_tokens(usage) > request["max_completion_tokens"]
+            ):
+                raise Invalid(f"preflight usage of {name} does not match the token limit")
         models[name] = {
             "status": status,
             "headers": keep(proxy.last_headers),
