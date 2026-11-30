@@ -2863,6 +2863,31 @@ until item 1621 repeats the timings on `atlas`. The [benchmark
 report](../../benchmarks/el-classification/RESULTS.md#realness-in-the-horn-rules-with-individuals)
 gives the attribution, the levels and the evidence.
 
+Item 1620 attributed the remaining extra subsumers on the four assertion-heavy
+ORE 2015 DL files and added levels 5 to 8 of `SPARKLES_HORN_RULES` (default 8).
+On `ore_ont_4510` on one thread, lifting `owl:Thing`'s direct at-most
+restriction into `HornIx::top_atmost` (level 5) removes 60,990 subsumers,
+reusing equivalent and covering `∃r.⊤` entries for range inverses (level 6)
+removes 113,421 conclusions, dropping direct `b.exist` entries duplicated by
+non-automaton `∀r⁻.e` rules (level 7) removes 37,616 repeated sends, and
+skipping R3 sends to nominal successors covered by R4 or an earlier real flush
+(level 8) removes 47,652 conclusions. Total conclusions on `ore_ont_4510` drop
+from 1,690,752 to 1,431,073 (−15.4%, closing 47.7% of the Horn-over-EL gap),
+and per-classification instructions drop by 7.6% to 9.3% across the four files
+at level 8 against level 4 of the same binary. On Boat worker `bx_8s6zyqwr`,
+the candidate classifies the four assertion-heavy files in 0.885 to 0.924 times
+the base time on one thread and 0.911 to 0.963 times on four, cutting Horn/EL
+one-thread saturation ratios from 2.19–2.66 to 1.99–2.23, and classifies six
+further heavily affected development files in 0.764 to 0.921 times the base
+time on one thread (faster in 6 of 6 rounds on every file). Parity holds byte
+for byte across all 410 passing 5 GiB ORE 2015 DL development pairs (74 files
+with fewer conclusions, none with more), `ore_ont_7192` at 13 GiB, GO, ChEBI
+lite, 1,800 generated Horn pairs, 2,714 fixture pairs and 1,948 debug-assertion
+runs. Item 1720 repeats the timings on `atlas`. The [benchmark
+report](../../benchmarks/el-classification/RESULTS.md#subsumers-in-the-horn-rules-with-individuals)
+gives the full attribution, per-lever A/Bs, instruction counts and parity
+evidence.
+
 Item 693 reduces the automata by which a run with the Horn rules unfolds its universal
 and negative existential restrictions, as [the Horn rules](#the-horn-rules) describe. It
 merges the states that accept the same words, drops a transition that a superproperty
@@ -4872,7 +4897,61 @@ rule bodies. Level 1 adds guarded R7 and reads restrictions without copying
 the list. Level 2 also uses covered links and omits the repeated core. Level 3
 also sends `RealBack` only along a link that a restriction can count, and level
 4 also sends `owl:Thing` and the individuals no `Real` from the rule of an
-existential restriction. Level 4 is the default.
+existential restriction. Level 5 reads `owl:Thing`'s direct at-most restrictions
+from the index instead of copying them into every context, level 6 reuses
+equivalent or covering negative `∃r.⊤` entries for range inverses, level 7
+drops duplicate direct `∃r.F` index entries when an unfolded-free universal
+`∀r⁻.∃r.F` propagates the same pair, and level 8 skips R3 sends to nominal
+successors already covered by R4 or an earlier real flush. Level 8 is the
+default.
+
+**At-most restrictions of `owl:Thing` on the index (level 5).** In a Horn run
+without disjunctive rules, an at-most restriction `≤1 S.B` told directly of
+`owl:Thing` that appears as no premise of any told subsumption, conjunction,
+existential, disjointness, universal-role fact or at-most filler is lifted out
+of `owl:Thing`'s told list into `HornIx::top_atmost`. Every Horn rule that
+reads a context's at-most restrictions (`succ`, `back`, `fill`, `succ_in`,
+`pred_in`, `self_loop`, `propagate_singular` and R7) reads `HornIx::top_atmost`
+ahead of the context's own list, and `at_most` passes over restrictions already
+present on the index. Contexts therefore derive neither `Sub(≤1 S.B)` nor a
+private copy of the restriction or pending merge, and a leaf context with no
+loops and no successors returns from `back` without allocating `Extra`. In
+absorption, any `≤1 S.B` listed in `HornIx::top_atmost` is treated as global,
+and incremental table reuse checks `HornIx::top_atmost` for equality.
+
+**Equivalent and covered range inverses (level 6).** A property range `Range(s, C)`
+with an inverse role `i = s⁻` acts as the negative existential `∃i.⊤ ⊑ C` on
+`owl:Thing`. When `owl:Thing`'s existential table already holds a negative
+entry `(r, e_r)` with `i ⊑ r` and `e_r` already implies `C`, every link under
+`i` already derives `C` through `e_r`, so the index adds no second entry. When
+an existing entry `(r, e_r)` has an equivalent role `i ≡ r` with `e_r = ∃r.⊤`,
+the index attaches `(e_r, C)` to `e_r`'s told subsumers instead of allocating a
+duplicate `Node::Exist(i, ⊤)` and duplicate backward links into `owl:Thing`.
+
+**Direct negative existentials beside universal restrictions (level 7).** In a
+Horn run without disjunctive rules, a negative existential `∃r.F ⊑ G` whose
+filler `F ≠ ⊤` has an inverse role `i = r⁻` that is linked, is not universal
+and has no chain automaton receives the told subsumption `F ⊑ ∀i.∃r.F`. Because
+`∀i.∃r.F` is neither unfolded nor global and `i⁻ = r`, R4 on `∀i.∃r.F` pushes
+the identical `(r, ∃r.F)` pair onto `props` and sends `∃r.F` along every
+backward link under `r`. Dropping `(r, ∃r.F)` from `F`'s direct existential
+table avoids pushing the pair twice and sending `∃r.F` twice across every
+backward link.
+
+**Nominal successors covered by R4 and flushed prefixes (level 8).** When a
+real, satisfiable context holds a universal `∀s.A` whose filler `A` is not a
+nominal, and links by `r ⊑ s` to a nominal successor `n` from which the context
+already holds a backward link under `s⁻`, R4 over that backward link already
+sends `Sub(A)` to `n` (and `BOTTOM` reaches `n` if the context later becomes
+unsatisfiable). Because extending `n` at a real context with non-nominal
+fillers only calls `send_named(n, ...)` without creating a conjunction context
+or a new link, R3 skips queuing or sending any non-nominal filler already
+covered by R4. When domination tracking is off, `HornSt` also records the
+prefix `(flushed_alls, flushed_succ)` already flushed during a real,
+satisfiable dirty flush, so later dirty flushes inspect only new universals for
+previously flushed nominal successors while still inspecting all universals for
+newly added nominal successors and falling back to full `extend` whenever a
+filler is a nominal.
 
 **Witnesses and worlds.** The reachability condition of the EL rules of individuals stays
 the mechanism that makes a conclusion that depends on a class having an instance hold

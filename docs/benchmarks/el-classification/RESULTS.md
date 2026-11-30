@@ -2928,6 +2928,105 @@ commit `86223126` within 0.05%. The
 [review record](runs/2026-11-29-horn-realness-review-boat/record.json) holds these runs,
 the raw rounds of the level comparison and the generator.
 
+### Subsumers in the Horn rules with individuals
+
+Roadmap item 1620 diagnosed the extra subsumers that the Horn rules with individuals still
+derived beyond the EL rules on the four assertion-heavy ORE 2015 DL development files after
+items 1025 and 693, and added levels 5 to 8 of `SPARKLES_HORN_RULES` (default 8), as
+[F24](../../specs/F24-owl-classification/SPEC.md#the-horn-rules-with-individuals)
+describes. All measurements below come from Boat worker `bx_8s6zyqwr`, an eight-vCPU AMD
+EPYC sandbox with 16 GiB of memory. Its timings are approximate, and roadmap item 1720
+repeats them on `atlas`. Both the base at commit `99691a71` and the candidate build were
+compiled on the worker with Rust 1.99.1 and Mr. Boxington 1.29.1 by
+`mbx build --release -p sparkles-owl --example el_classify`.
+
+At commit `99691a71` on one thread, the Horn rules apply 1,690,752 conclusions on
+`ore_ont_4510` against 1,146,258 for the EL rules, a gap of 544,494 conclusions (of which
+370,116 are subsumers: 644,533 new and 626,030 repeated against 455,146 new and 445,301
+repeated). Four mechanisms explain most of that excess across all four Phenoscape files:
+`FunctionalObjectProperty(BFO_0000052)` inserts an at-most restriction into `owl:Thing`'s
+told list that every context copies (60,990 subsumers on `ore_ont_4510`, removed at
+level 5); `ObjectPropertyRange(BFO_0000052, BFO_0000004)` created a second negative
+existential on `owl:Thing` beside the equivalent inverse `ObjectPropertyDomain(BFO_0000053,
+BFO_0000004)` (113,421 conclusions, removed at level 6); non-automaton negative
+existentials kept their direct `b.exist` entries beside the equivalent direct universal
+`∀r⁻.e` (37,616 repeated sends, removed at level 7); and R3 sent non-nominal universal
+fillers to nominal successors that R4 had already sent over `st.back`, and resent old
+universal prefixes on later dirty flushes (47,652 conclusions, removed at level 8).
+
+The table gives one-thread conclusions and `perf stat -e instructions:u` per classification
+(from `--repeat 1` and `--repeat 6`) across levels 4 to 8 of the single candidate binary.
+
+| Ontology | Level 4 concl | Level 5 | Level 6 | Level 7 | Level 8 | Level 4 insn | Level 5 | Level 6 | Level 7 | Level 8 | Level 8 / 4 |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| `ore_ont_4510` | 1,690,752 | 1,629,762 | 1,516,341 | 1,478,725 | 1,431,073 | 1,855.1M | 1,787.5M | 1,759.7M | 1,749.9M | 1,701.4M | 0.917 |
+| `ore_ont_12901` | 1,295,992 | 1,246,389 | 1,151,555 | 1,121,846 | 1,090,710 | 1,442.2M | 1,388.2M | 1,364.4M | 1,357.2M | 1,321.4M | 0.916 |
+| `ore_ont_14375` | 267,367 | 257,987 | 241,310 | 236,775 | 231,259 | 281.7M | 271.2M | 267.2M | 266.0M | 260.4M | 0.924 |
+| `ore_ont_10951` | 131,162 | 126,295 | 116,747 | 113,511 | 109,797 | 133.8M | 128.3M | 125.8M | 125.1M | 121.4M | 0.908 |
+
+Each individual lever ran ten alternating two-arm interleaved rounds on one thread
+(`--repeat 11`, single candidate binary). Across the four files, median paired ratios were
+0.902 to 1.133 for level 5 against level 4 (with 6, 8 and 5 of 10 faster on `10951`,
+`14375` and `4510`), 0.929 to 1.085 for level 6 against level 5 (7, 7 and 6 of 10 faster on
+`10951`, `12901` and `4510`), 0.962 to 1.012 for level 7 against level 6 (5, 6 and 6 of 10
+faster on `10951`, `12901` and `4510`), and 0.944 to 0.991 for level 8 against level 7
+(faster in 6 to 8 of 10 rounds on all four files). Together, level 8 against level 4 of the
+same binary on one thread gave median paired ratios of 0.872 (10 of 10 faster) on
+`ore_ont_10951`, 0.911 (9 of 10) on `ore_ont_14375`, 0.913 (9 of 10) on `ore_ont_4510` and
+0.986 (6 of 10) on `ore_ont_12901`.
+
+Ten alternating rounds of the base binary, the candidate binary (level 8) and the candidate
+binary with `--el-only` ran on one and four threads (`--repeat 11`).
+
+| Ontology | Threads | Base ms | Candidate ms | Cand / base | Faster rounds | Base Horn/EL saturation | Candidate Horn/EL saturation |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| `ore_ont_10951` | 1 | 11.01 | 9.92 | 0.924 | 7 of 10 | 2.46 | 2.15 |
+| `ore_ont_10951` | 4 | 10.02 | 8.65 | 0.924 | 9 of 10 | 2.14 | 1.76 |
+| `ore_ont_12901` | 1 | 181.94 | 167.96 | 0.885 | 7 of 10 | 2.44 | 2.02 |
+| `ore_ont_12901` | 4 | 123.50 | 116.75 | 0.963 | 7 of 10 | 2.45 | 1.97 |
+| `ore_ont_14375` | 1 | 25.27 | 23.85 | 0.917 | 8 of 10 | 2.66 | 2.23 |
+| `ore_ont_14375` | 4 | 21.87 | 20.21 | 0.955 | 6 of 10 | 2.27 | 1.74 |
+| `ore_ont_4510` | 1 | 256.06 | 230.12 | 0.888 | 9 of 10 | 2.19 | 1.99 |
+| `ore_ont_4510` | 4 | 167.06 | 148.15 | 0.911 | 10 of 10 | 3.26 | 2.62 |
+
+Six further ORE 2015 DL development files with large conclusion drops ran six alternating
+rounds (`--repeat 5`) and one-thread instruction counts. Every one was faster in all six
+one-thread rounds.
+
+| Ontology | Conclusions, base | Candidate | Insn cand / base | One thread, cand / base | Faster rounds | Four threads, cand / base | Faster rounds |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| `ore_ont_10621` | 10,730,361 | 7,149,056 | 0.652 | 0.764 | 6 of 6 | 0.941 | 4 of 6 |
+| `ore_ont_9855` | 9,502,228 | 7,487,843 | 0.799 | 0.845 | 6 of 6 | 0.861 | 6 of 6 |
+| `ore_ont_9654` | 6,918,571 | 5,948,177 | 0.915 | 0.921 | 6 of 6 | 0.992 | 3 of 6 |
+| `ore_ont_786` | 2,148,814 | 1,552,796 | 0.740 | 0.832 | 6 of 6 | 0.885 | 6 of 6 |
+| `ore_ont_9151` | 1,018,237 | 671,784 | 0.754 | 0.800 | 6 of 6 | 0.926 | 5 of 6 |
+| `ore_ont_11378` | 553,536 | 394,261 | 0.789 | 0.806 | 6 of 6 | 0.841 | 6 of 6 |
+
+On six unchanged development control files (`ore_ont_16444`, `ore_ont_10016`,
+`ore_ont_5566`, `ore_ont_12414`, `ore_ont_10073`, `ore_ont_4755`) and on `go.ofn` and
+`chebi_lite.ofn`, level 8 executes within 0.01% of level 4's instructions per
+classification (0.31% on `ore_ont_16444`), and no unchanged control file stayed slower than
+the base in every round of six alternating rounds. Against the separate base binary,
+`go.ofn` counted 1.022 times the base's instructions at both level 4 and level 8 (0.005%
+difference between levels), reflecting build-state codegen sensitivity rather than the new
+rules; item 1720 checks it on `atlas`.
+
+Full parity sweeps compared the base and candidate binaries on one and four threads across
+all 207 ORE 2015 DL development files in a 5 GiB scope (`ore_ont_9881` rejected for an
+invalid IRI in both, `ore_ont_7192` hitting 5 GiB in both and matching at 13 GiB with hash
+`116564162182aa0f` and 80,566,604 conclusions on 1 and 4 threads). All 410 passing 5 GiB
+pairs matched byte for byte in sorted taxonomy hash, tier, completeness and consistency; 74
+files derived fewer conclusions on one thread and none derived more. `go.ofn` and
+`chebi_lite.ofn` matched in taxonomy and one-thread conclusions on one and four threads.
+All 1,800 pairs across the 900 generated Horn ontologies (`gen692`, `gen1025`, `genchain`,
+one and eight threads) and all 2,714 valid input pairs across the 3,875 files in
+`crates/sparkles-owl/tests/fixtures` matched in taxonomy (with 5,036 reference-file pairs
+rejected by both). A release build with `CARGO_PROFILE_RELEASE_DEBUG_ASSERTIONS=true`
+matched the release build on all 74 changed development files (one and four threads) and
+all 900 generated ontologies (one and eight threads), 1,948 runs with zero failures. The
+[Horn subsumers record](runs/2026-11-29-horn-subsumers-boat/record.json) holds the raw
+summaries, instruction counts, parity logs and binary digests.
+
 ### The default Uberon attempt with unchanged automata
 
 A separate four-round Atlas comparison of `eda22fce` against `48344bca`

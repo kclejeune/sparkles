@@ -1272,3 +1272,127 @@ fn r7_reads_the_realness_of_the_source_of_a_composed_link_that_an_at_most_restri
     assert_eq!(out.stats.tier, Tier::Horn, "the Horn rules ran");
     assert_eq!(out.consistency, Consistency::Inconsistent);
 }
+
+#[test]
+fn top_at_most_from_index_drives_r5_r6_r7_and_loops() {
+    // FunctionalObjectProperty(:f) and qualified owl:Thing ⊑ ≤1 :q.:F are lifted to
+    // HornIx::top_atmost. Verify R5 (merging two :f-successors), R6 (identifying a
+    // predecessor with a loop over :f), qualified R6/R7 with late filler :F, and R7 on
+    // a singular context.
+    check(
+        "FunctionalObjectProperty(:f)
+         SubClassOf(:A ObjectSomeValuesFrom(:f :B))
+         SubClassOf(:A ObjectSomeValuesFrom(:f :C))
+         SubClassOf(ObjectIntersectionOf(:B :C) :BC)
+         SubClassOf(ObjectSomeValuesFrom(:f :BC) :HitR5)
+         SubClassOf(:LoopCtx ObjectHasSelf(:f))
+         SubClassOf(:LoopCtx :LoopMark)
+         SubClassOf(:Pred ObjectSomeValuesFrom(ObjectInverseOf(:f) :LoopCtx))
+         SubClassOf(owl:Thing ObjectMaxCardinality(1 ObjectInverseOf(:q) :F))
+         SubClassOf(:P1 ObjectSomeValuesFrom(:q ObjectOneOf(:a)))
+         SubClassOf(:P1 :Mid)
+         SubClassOf(:Mid :F)
+         SubClassOf(:P2 ObjectSomeValuesFrom(:q ObjectOneOf(:a)))
+         ClassAssertion(:P2 :b)
+         ClassAssertion(:F :b)
+         ClassAssertion(:Target :b)",
+        &[
+            ("A", "HitR5"),
+            ("Pred", "LoopMark"),
+            ("P1", "P2"),
+            ("P1", "Target"),
+        ],
+        &[("B", "C"), ("P2", "P1"), ("Target", "P1")],
+    );
+}
+
+#[test]
+fn range_inverse_dedup_reuses_equivalent_domain_and_respects_extra_ranges() {
+    // :p and :q are inverses, :q has domain :D, and :p has both range :D (already
+    // covered by :q's domain) and range :E (new superconcept on the reused Exist(:q, ⊤)).
+    // A strict subrole :p_sub ⊑ :p with range :D is covered, while range :SubOnly on
+    // :p_sub must apply only to :p_sub and not to :p.
+    check(
+        "InverseObjectProperties(:p :q)
+         SubObjectPropertyOf(:p_sub :p)
+         ObjectPropertyDomain(:q :D)
+         ObjectPropertyRange(:p :D)
+         ObjectPropertyRange(:p :E)
+         ObjectPropertyRange(:p_sub :D)
+         ObjectPropertyRange(:p_sub :SubOnly)
+         ObjectPropertyAssertion(:p :x :y)
+         ObjectPropertyAssertion(:q :y :x)
+         ObjectPropertyAssertion(:p_sub :u :v)
+         SubClassOf(:HasQ ObjectSomeValuesFrom(:q owl:Thing))
+         SubClassOf(:YProbe ObjectOneOf(:y))
+         SubClassOf(:VProbe ObjectOneOf(:v))",
+        &[
+            ("YProbe", "D"),
+            ("YProbe", "E"),
+            ("HasQ", "D"),
+            ("HasQ", "E"),
+            ("VProbe", "D"),
+            ("VProbe", "E"),
+            ("VProbe", "SubOnly"),
+        ],
+        &[("YProbe", "SubOnly"), ("HasQ", "SubOnly")],
+    );
+}
+
+#[test]
+fn direct_negative_existential_via_forall_propagates_through_links_and_loops() {
+    // ∃:r.:F ⊑ :G is rewritten to :F ⊑ ∀:ri.∃:r.:F with direct b.exist dropped (level 7).
+    // Verify propagation across property assertions, class existentials, and self-loops.
+    check(
+        "InverseObjectProperties(:r :ri)
+         SubClassOf(ObjectSomeValuesFrom(:r :F) :G)
+         ObjectPropertyAssertion(:r :a :b)
+         ClassAssertion(:F :b)
+         SubClassOf(:AProbe ObjectOneOf(:a))
+         SubClassOf(:X ObjectSomeValuesFrom(:r :Y))
+         SubClassOf(:Y :F)
+         SubClassOf(:LoopS ObjectHasSelf(:r))
+         SubClassOf(:LoopS :F)
+         SubClassOf(:NoF ObjectSomeValuesFrom(:r :Other))",
+        &[("AProbe", "G"), ("X", "G"), ("LoopS", "G")],
+        &[("NoF", "G"), ("Y", "G")],
+    );
+}
+
+#[test]
+fn r3_nominal_fast_path_handles_r4_covered_uncovered_multi_flush_and_nominal_filler() {
+    // Case 1: paired inverse assertions (:r(:a,:b) and :ri(:b,:a)) so R4 covers ∀:r.:C1.
+    // Case 2: unpaired assertion (:r(:a,:b2) with no :ri(:b2,:a)) so R3 must still send.
+    // Case 3: second universal ∀:r.:C2 derived in a later chain reaches both :b and :b2.
+    check(
+        "InverseObjectProperties(:r :ri)
+         SubClassOf(:A1 ObjectAllValuesFrom(:r :C1))
+         SubClassOf(:A1 :A2)
+         SubClassOf(:A2 ObjectAllValuesFrom(:r :C2))
+         ObjectPropertyAssertion(:r :a :b)
+         ObjectPropertyAssertion(:ri :b :a)
+         ObjectPropertyAssertion(:r :a :b2)
+         ClassAssertion(:A1 :a)
+         SubClassOf(:BProbe ObjectOneOf(:b))
+         SubClassOf(:B2Probe ObjectOneOf(:b2))
+         SubClassOf(:OtherProbe ObjectOneOf(:other))",
+        &[
+            ("BProbe", "C1"),
+            ("BProbe", "C2"),
+            ("B2Probe", "C1"),
+            ("B2Probe", "C2"),
+        ],
+        &[("OtherProbe", "C1"), ("OtherProbe", "C2")],
+    );
+    // Case 4: universal with a nominal filler must still identify the two nominals
+    // (contradicting DifferentIndividuals).
+    let (out, ex) = run("InverseObjectProperties(:r :ri)
+         SubClassOf(:A ObjectAllValuesFrom(:r ObjectOneOf(:c)))
+         ObjectPropertyAssertion(:r :a :b)
+         ObjectPropertyAssertion(:ri :b :a)
+         ClassAssertion(:A :a)
+         DifferentIndividuals(:b :c)");
+    assert!(ex.is_empty(), "left out: {ex:#?}");
+    assert_eq!(out.stats.tier, Tier::Horn, "the Horn rules ran");
+    assert_eq!(out.consistency, Consistency::Inconsistent);
+}

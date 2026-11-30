@@ -100,6 +100,11 @@ pub struct HornIx {
     /// realness, so the table is empty, and every role counts, when the result of a
     /// composition is a role that a restriction counts.
     pub uncounted: Vec<bool>,
+    /// at-most restrictions `≤1 S.B` that `owl:Thing` holds directly (and that appear as
+    /// no premise in the index), sorted and deduplicated. Reading them from the index
+    /// spares every context a copy of the restriction in its subsumers, its Horn state
+    /// and its pending merges (roadmap item 1620).
+    pub top_atmost: Vec<(Role, Ex)>,
 }
 
 impl HornIx {
@@ -126,11 +131,17 @@ impl HornIx {
     }
 
     pub fn bytes(&self) -> usize {
-        self.flags.capacity() + self.dead.capacity() * size_of::<Role>() + self.uncounted.capacity()
+        self.flags.capacity()
+            + self.dead.capacity() * size_of::<Role>()
+            + self.uncounted.capacity()
+            + self.top_atmost.capacity() * size_of::<(Role, Ex)>()
     }
 
     pub fn logical_bytes(&self) -> usize {
-        self.flags.len() + self.dead.len() * size_of::<Role>() + self.uncounted.len()
+        self.flags.len()
+            + self.dead.len() * size_of::<Role>()
+            + self.uncounted.len()
+            + self.top_atmost.len() * size_of::<(Role, Ex)>()
     }
 
     /// Whether an at-most restriction of the index can count a predecessor linked to its
@@ -198,6 +209,23 @@ pub fn absorb(ix: &mut super::index::Index, stop: &dyn Fn() -> bool) {
                 return;
             }
             stack.extend(told.iter().copied());
+        }
+    }
+    let top_atmost = &ix
+        .horn
+        .as_ref()
+        .expect("a run with the Horn rules")
+        .top_atmost;
+    if !top_atmost.is_empty() {
+        for (e, g) in global.iter_mut().enumerate() {
+            if tick(1) {
+                return;
+            }
+            if let Node::AtMost1(s, b) = ix.head(e as Ex).node
+                && top_atmost.binary_search(&(s, b)).is_ok()
+            {
+                *g = true;
+            }
         }
     }
     let flags = &ix.horn.as_ref().expect("a run with the Horn rules").flags;
