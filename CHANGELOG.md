@@ -2,6 +2,28 @@
 
 ## Unreleased
 
+### Rooted redundancy elision and pure top-universal indexing
+
+Rooted OWL 2 DL classification adds three sound redundancy reductions (roadmap item 1284)
+while leaving unrooted runs and ordinary Horn coverage unchanged. `dl_rules::process`
+elides self- and partner-subsumed `Disj` and `Conj` conclusions when a live stored premise
+survives `derive`'s simplification unchanged. `Index::build` collects pure top-universals
+reachable from `owl:Thing` into `top_pure_univ`, `top_emit` and `top_alls` under its
+cooperative stop and scratch-admission budget so `dl_root::init`, `hyper_at`,
+`hyper_roles`, `univ_to_const`, `univ_from_x` and `on_role` avoid storing per-constant
+ground pure top-universal units and apply `dx.top_alls` selectively across matching
+superroles on eligible constant role premises under cooperative metering. Rooted
+`hyper_clause`, `unfold`, `told`, `conj`, `univ_over`, `all`, `sub` and `pred` also skip
+held-head and body-head tautologies before conclusion admission while preserving
+test-context denials and sharing a cooperative polling cadence across posting lists and
+replay passes. On Boat worker `bx_pf8y6tj5`, `ore_ont_15803` drops from 3,778,885 to
+381,444 DL work units (−89.9%) with HermiT's exact taxonomy on one thread and four eager
+threads, `ore_ont_5857` drops from 510,055 to 328,683 (−35.6%), `ore_ont_5184` with shared
+switches drops from 430,437 to 300,452 (−30.2%), and on the diagnostic uncounted route
+`ore_ont_10006` (432,512) and ablated `ore_ont_5502` (232,574) now finish below 524,288 DL
+work units even without opt-in switches. See the
+[development results](docs/benchmarks/el-classification/RESULTS.md#rooted-redundancy-elision-and-pure-top-universals-on-development-files).
+
 ### Subsumers in the Horn rules with individuals
 
 The Horn classifier adds levels 5 to 8 of `SPARKLES_HORN_RULES` (default 8) to eliminate

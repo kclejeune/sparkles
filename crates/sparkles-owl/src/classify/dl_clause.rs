@@ -3485,6 +3485,35 @@ impl Store {
         }
     }
 
+    /// Like [`Store::max_of`], billing each scanned maximal literal in `multi` to `read`.
+    /// Returns `None` if `read` stops the scan, otherwise `Some(found)`.
+    #[inline]
+    pub fn max_of_metered(
+        &self,
+        i: u32,
+        mut read: impl FnMut(usize) -> bool,
+        p: impl Fn(Lit) -> bool,
+    ) -> Option<Option<Lit>> {
+        match self.clauses[i as usize].max {
+            Some(l) if p(l) => Some(Some(l)),
+            _ if self.multi.is_empty() => Some(None),
+            _ => {
+                let Some(ms) = self.multi.get(&i) else {
+                    return Some(None);
+                };
+                for &l in ms.iter() {
+                    if !read(1) {
+                        return None;
+                    }
+                    if p(l) {
+                        return Some(Some(l));
+                    }
+                }
+                Some(None)
+            }
+        }
+    }
+
     /// The bytes processing added to the indexes since the last call, for the run's
     /// estimate.
     #[cfg(test)]
@@ -3539,6 +3568,76 @@ impl Store {
                 self.max_of(i, |l| matches!(l.kind(), F | RL | EQ | NE) && l.fun() == f)
                     .map(|l| (i, l))
             })
+    }
+
+    /// Visits each live clause whose maximal literal is `l` over a successor term, billing
+    /// every raw posting in `by_succ` and any multi-maxima scan to `read` before filtering.
+    /// Returns `true` if traversal completed, `false` if `read` refused or `cb` returned `false`.
+    pub fn for_each_with_succ_metered(
+        &self,
+        l: Lit,
+        mut read: impl FnMut(usize) -> bool,
+        mut cb: impl FnMut(u32) -> bool,
+    ) -> bool {
+        let Some(ids) = self.by_succ.get(&l) else {
+            return true;
+        };
+        for &i in ids {
+            if !read(1) {
+                return false;
+            }
+            let s = &self.clauses[i as usize];
+            if s.dead {
+                continue;
+            }
+            let matched = if s.max == Some(l) {
+                true
+            } else {
+                match self.max_of_metered(i, &mut read, |m| m == l) {
+                    Some(found) => found.is_some(),
+                    None => return false,
+                }
+            };
+            if matched && !cb(i) {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Visits each live clause whose maximal literal is over `f(x)`, billing every raw
+    /// posting in `by_f` and any multi-maxima scan to `read` before dead or maxima filtering.
+    /// Returns `true` if traversal completed, `false` if `read` refused or `cb` returned `false`.
+    pub fn for_each_over_metered(
+        &self,
+        f: Ex,
+        mut read: impl FnMut(usize) -> bool,
+        mut cb: impl FnMut(u32, Lit) -> bool,
+    ) -> bool {
+        let Some(ids) = self.by_f.get(&f) else {
+            return true;
+        };
+        for &i in ids {
+            if !read(1) {
+                return false;
+            }
+            let s = &self.clauses[i as usize];
+            if s.dead {
+                continue;
+            }
+            let found = match self.max_of_metered(i, &mut read, |l| {
+                matches!(l.kind(), F | RL | EQ | NE) && l.fun() == f
+            }) {
+                Some(found) => found,
+                None => return false,
+            };
+            if let Some(l) = found
+                && !cb(i, l)
+            {
+                return false;
+            }
+        }
+        true
     }
 }
 

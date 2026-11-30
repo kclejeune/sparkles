@@ -710,7 +710,7 @@ fn seed_top<S: Sink>(ix: &Index, st: &mut State, u: u32, out: &mut S) -> bool {
             }
         }
     }
-    for &t in ix.told_of(top_h) {
+    for &t in &dx.top_emit {
         let Some(l) = atom_admitted(ix, out, t, u) else {
             ds(st).store.interrupted = true;
             return false;
@@ -720,7 +720,7 @@ fn seed_top<S: Sink>(ix: &Index, st: &mut State, u: u32, out: &mut S) -> bool {
         }
     }
     for &(p, k) in ix.conj_of(top_h) {
-        if p == TOP {
+        if p == TOP && !dx.is_top_pure_univ(k) {
             let Some(l) = atom_admitted(ix, out, k, u) else {
                 ds(st).store.interrupted = true;
                 return false;
@@ -1600,6 +1600,7 @@ fn univ_to_const<S: Sink>(
 ) -> bool {
     found.rule = "univc";
     let dx = dix(ix);
+    let meter = Meter::checks();
     let over = |b: Ex,
                 pb: &[Lit],
                 ph: &[Lit],
@@ -1608,7 +1609,10 @@ fn univ_to_const<S: Sink>(
                 out: &mut Guard<'_, S>|
      -> bool {
         for_each_all(ix, b, |t, c| {
-            if dx.sub(ix, s, t) {
+            if !meter.read(1, &*out) {
+                return false;
+            }
+            if dx.sub(ix, s, t) && !dx.is_top_pure_univ(c) {
                 let Some(made) = lit_admitted(ix, out, XLit::Atom(c, RTerm::C(u))) else {
                     return false;
                 };
@@ -1633,6 +1637,9 @@ fn univ_to_const<S: Sink>(
         return false;
     }
     for &b in &st.subs {
+        if !meter.read(1, &*out) {
+            return false;
+        }
         if b != TOP && !over(b, &[], &[], None, found, out) {
             return false;
         }
@@ -1641,10 +1648,16 @@ fn univ_to_const<S: Sink>(
     let mut holders: Vec<Ex> = d.store.by_x.keys().copied().collect();
     holders.sort_unstable();
     for b in holders {
+        if !meter.read(1, &*out) {
+            return false;
+        }
         if st.subs.contains(&b) {
             continue;
         }
         for i in d.store.with_x(b) {
+            if !meter.read(1, &*out) {
+                return false;
+            }
             let cl = &d.store.clauses[i as usize].c;
             if !over(b, cl.body(), cl.head(), Some(Lit::x(b)), found, out) {
                 return false;
@@ -1680,20 +1693,30 @@ pub(super) fn univ_from_x<S: Sink>(
         return true;
     };
     let inv = inv_of(ix, dx);
+    let meter = Meter::checks();
     let mut ids: Vec<u32> = r.roles_of.values().flatten().copied().collect();
     ids.sort_unstable();
     ids.dedup();
     for i in ids {
+        if !meter.read(1, &*out) {
+            return false;
+        }
         let c = &x.store.clauses[i as usize];
         if c.dead {
             continue;
         }
         for &l in x.store.maxima(i) {
+            if !meter.read(1, &*out) {
+                return false;
+            }
             let Some((s, u)) = to_const(out.dl().lits.view(l, inv), inv) else {
                 continue;
             };
             if !for_each_all(ix, d, |t, b| {
-                if dx.sub(ix, s, t) {
+                if !meter.read(1, &*out) {
+                    return false;
+                }
+                if dx.sub(ix, s, t) && !dx.is_top_pure_univ(b) {
                     let Some(made) = lit_admitted(ix, out, XLit::Atom(b, RTerm::C(u))) else {
                         return false;
                     };
@@ -2640,7 +2663,15 @@ fn hyper_at<S: Sink>(
             }
         }
     }
+    let meter = Meter::checks();
     for &t in ix.told_of(h) {
+        if !meter.read(1, &*out) {
+            mark_interrupted(st);
+            return false;
+        }
+        if dx.is_top_pure_univ(t) {
+            continue;
+        }
         let Some(lt) = atom_admitted(ix, out, t, u) else {
             mark_interrupted(st);
             return false;
@@ -2952,16 +2983,25 @@ fn hyper_roles<S: Sink>(
         return true;
     }
     let inv = inv_of(ix, dx);
+    let meter = Meter::checks();
     let mut failed = false;
     if let Some(x) = dl(st)
         && let Some(r) = x.root.as_deref()
     {
         'outer: for &i in r.roles_of.get(&u).into_iter().flatten() {
+            if !meter.read(1, &*out) {
+                failed = true;
+                break 'outer;
+            }
             let s = &x.store.clauses[i as usize];
             if s.dead {
                 continue;
             }
             for &l in x.store.maxima(i) {
+                if !meter.read(1, &*out) {
+                    failed = true;
+                    break 'outer;
+                }
                 let (ends, n) = from(out.dl().lits.view(l, inv), inv);
                 for &(w, t, f) in &ends[..n] {
                     if w != u {
@@ -2971,7 +3011,13 @@ fn hyper_roles<S: Sink>(
                         continue;
                     }
                     if !for_each_all(ix, d, |a, b| {
+                        if !meter.read(1, &*out) {
+                            return false;
+                        }
                         if dx.sub(ix, t, a) {
+                            if matches!(f, RTerm::C(_)) && dx.is_top_pure_univ(b) {
+                                return true;
+                            }
                             let Some(made) = lit_admitted(ix, out, XLit::Atom(b, f)) else {
                                 return false;
                             };
@@ -3053,6 +3099,7 @@ fn on_role<S: Sink>(
     if ground && gbody {
         return true;
     }
+    let meter = Meter::checks();
     let over = |b: Ex,
                 pb: &[Lit],
                 ph: &[Lit],
@@ -3062,7 +3109,13 @@ fn on_role<S: Sink>(
                 out: &mut Guard<'_, S>|
      -> bool {
         for_each_all(ix, b, |t, c| {
+            if !meter.read(1, &*out) {
+                return false;
+            }
             if dx.sub(ix, s, t) {
+                if matches!(f, RTerm::C(_)) && dx.is_top_pure_univ(c) {
+                    return true;
+                }
                 let Some(made) = lit_admitted(ix, out, XLit::Atom(c, f)) else {
                     return false;
                 };
@@ -3089,6 +3142,57 @@ fn on_role<S: Sink>(
     };
     if !over(TOP, &[], &[], None, true, found, out) {
         return false;
+    }
+    if !dx.top_alls.is_empty() {
+        // `dx.top_alls` is sorted by `(role, filler)`, and `ix.roles.sup[s]` is the
+        // transitively closed, deduplicated set of superroles of `s` (including `s` itself).
+        // Visit only the matching role ranges instead of scanning unrelated roles.
+        let supers: &[Role] = if s < dx.base {
+            ix.roles
+                .sup
+                .get(s as usize)
+                .filter(|v| !v.is_empty())
+                .map_or(std::slice::from_ref(&s), |v| v.as_slice())
+        } else {
+            std::slice::from_ref(&s)
+        };
+        for &t in supers {
+            if !meter.read(1, &*out) {
+                return false;
+            }
+            let start = dx.top_alls.partition_point(|&(rt, _)| rt < t);
+            for &(rt, c) in &dx.top_alls[start..] {
+                if rt != t {
+                    break;
+                }
+                if !meter.read(1, &*out) {
+                    return false;
+                }
+                if matches!(f, RTerm::C(_)) && dx.is_top_pure_univ(c) {
+                    continue;
+                }
+                let Some(made) = lit_admitted(ix, out, XLit::Atom(c, f)) else {
+                    return false;
+                };
+                if let Made::Lit(m) = made
+                    && !put_with_fact_parts_admitted(
+                        ix,
+                        st,
+                        out,
+                        found,
+                        ground,
+                        true,
+                        prem,
+                        &[],
+                        &[],
+                        None,
+                        Some(m),
+                    )
+                {
+                    return false;
+                }
+            }
+        }
     }
     let Some(x) = dl(st) else { return true };
     if let Some(r) = x.root.as_deref() {
@@ -20275,6 +20379,380 @@ Ontology(<http://example.org/g6>
     }
 
     #[test]
+    fn pure_top_universals_skip_per_constant_seeding_and_preserve_range_and_transitive_entailments()
+    {
+        use std::fmt::Write as _;
+
+        // 30 named individuals and 20 ObjectPropertyRange axioms (which normalize to
+        // `⊤ ⊑ ∀r_i.R_i`), plus a transitive property range `⊤ ⊑ ∀t.Tgt` (which generates a
+        // `Node::Fresh` automaton state reachable from `⊤`). Pure top-universals stay out of
+        // per-constant root seeding while `on_role` still applies `dx.top_alls` on every
+        // constant role atom and transitive chain.
+        let mut src = String::from(
+            "Prefix(:=<http://ex.org/>) Ontology(
+                SubClassOf(:Seed ObjectUnionOf(:P :Q))
+                TransitiveObjectProperty(:t)
+                ObjectPropertyRange(:t :Tgt)
+                ObjectPropertyAssertion(:t :i0 :i1)
+                ObjectPropertyAssertion(:t :i1 :i2)
+                ObjectPropertyAssertion(:r0 :i0 :i3)
+                SubClassOf(:Src ObjectSomeValuesFrom(:r1 :Fill))
+                ClassAssertion(:Src :i4)
+                EquivalentClasses(:TgtCheck ObjectOneOf(:i2))
+                EquivalentClasses(:R0Check ObjectOneOf(:i3))
+                SubClassOf(ObjectSomeValuesFrom(:r1 :R1) :HasR1)
+            ",
+        );
+        for k in 0..20 {
+            writeln!(
+                src,
+                "SubClassOf(owl:Thing ObjectAllValuesFrom(:r{k} :R{k}))"
+            )
+            .unwrap();
+        }
+        for i in 0..30 {
+            writeln!(src, "ClassAssertion(:Seed :i{i})").unwrap();
+        }
+        src.push(')');
+        let doc = crate::ofn_read::parse(&src).unwrap();
+
+        // Check DlIx tables and byte accounting directly.
+        let mut it = super::super::index::Interner::new();
+        let mut ax = super::super::index::Axioms::default();
+        let kinds: Vec<_> = doc.axioms.iter().map(|a| &a.kind).collect();
+        for kind in &kinds {
+            super::super::index::normalize(kind, &mut it, &mut ax);
+        }
+        let (_, dl_ax) = super::super::dl_norm::normalize(
+            &kinds,
+            &mut it,
+            &mut ax,
+            None,
+            &|| false,
+            super::super::dl_norm::Allowed {
+                rooted: true,
+                counting: true,
+                ..Default::default()
+            },
+        )
+        .unwrap()
+        .unwrap();
+        ax.dl = Some(Box::new(dl_ax));
+        let ix = Index::build(&ax, &mut it, None, &|| false).unwrap();
+        let dx = dix(&ix);
+        assert!(
+            dx.top_pure_univ.len() >= 21,
+            "expected at least 21 pure top universals (20 ranges + transitive), got {}",
+            dx.top_pure_univ.len()
+        );
+        assert!(
+            dx.top_alls.len() >= 21,
+            "expected top_alls to hold all pure top universals, got {}",
+            dx.top_alls.len()
+        );
+        assert!(
+            dx.top_emit.iter().all(|&e| !dx.is_top_pure_univ(e)),
+            "top_emit must exclude pure top universals"
+        );
+        let polled = dx.bytes_poll(&mut |_| Ok::<(), ()>(())).unwrap();
+        assert!(polled >= dx.logical_bytes());
+
+        // Classify end-to-end and verify exact entailments + reduced root work.
+        let limits = super::super::Limits {
+            threads: 1,
+            rooted: true,
+            rooted_decline: false,
+            ..super::super::Limits::default()
+        };
+        let mut k = super::super::Classifier::of(&doc.axioms);
+        let res = k.classify(&limits).unwrap();
+        assert!(res.complete);
+        assert_eq!(k.excluded().len(), 0);
+        let cls = |n: &str| crate::model::Class::new(format!("http://ex.org/{n}"));
+        assert!(
+            res.taxonomy.is_subclass(&cls("TgtCheck"), &cls("Tgt")),
+            "transitive top range must propagate to :i2"
+        );
+        assert!(
+            res.taxonomy.is_subclass(&cls("R0Check"), &cls("R0")),
+            "direct top range must propagate to :i3"
+        );
+        assert!(
+            res.taxonomy.is_subclass(&cls("Src"), &cls("HasR1")),
+            "top range must apply on existential successor too"
+        );
+
+        // Also check `ObjectPropertyRange(:bad owl:Nothing)` still detects inconsistency.
+        let bad_doc = crate::ofn_read::parse(
+            "Prefix(:=<http://ex.org/>) Ontology(
+                SubClassOf(:A ObjectUnionOf(:B :C))
+                ObjectPropertyRange(:bad owl:Nothing)
+                ObjectPropertyAssertion(:bad :a :b)
+            )",
+        )
+        .unwrap();
+        let mut kb = super::super::Classifier::of(&bad_doc.axioms);
+        let bad_res = kb.classify(&limits).unwrap();
+        assert!(bad_res.complete);
+        assert!(
+            !bad_res.consistent,
+            "top range owl:Nothing must trigger inconsistency"
+        );
+    }
+
+    #[test]
+    fn non_pure_top_universals_stay_emitted_for_counting_and_disjunctions() {
+        // When a `Forall` reachable from `owl:Thing` also appears as the body of a
+        // disjunctive clause or as a qualified at-most filler, `is_pure` must reject it so
+        // it remains in `top_emit` and preserves exact entailments.
+        let doc = crate::ofn_read::parse(
+            "Prefix(:=<http://ex.org/>) Ontology(
+                ObjectPropertyRange(:r :B)
+                SubClassOf(ObjectAllValuesFrom(:r :B) ObjectUnionOf(:X :Y))
+                SubClassOf(:X :Goal)
+                SubClassOf(:Y :Goal)
+                EquivalentClasses(:ICheck ObjectOneOf(:a))
+                ClassAssertion(:A :a)
+            )",
+        )
+        .unwrap();
+        let limits = super::super::Limits {
+            threads: 1,
+            rooted: true,
+            rooted_decline: false,
+            ..super::super::Limits::default()
+        };
+        let mut k = super::super::Classifier::of(&doc.axioms);
+        let res = k.classify(&limits).unwrap();
+        assert!(res.complete);
+        let cls = |n: &str| crate::model::Class::new(format!("http://ex.org/{n}"));
+        assert!(
+            res.taxonomy.is_subclass(&cls("ICheck"), &cls("Goal")),
+            "non-pure top universal must remain emitted so disjunctive consequence fires on :a"
+        );
+    }
+
+    #[test]
+    fn on_role_top_alls_polls_bounds_and_stops_cleanly() {
+        // 1. With 2,500 pure top-universals on unrelated roles, `on_role` on `r0` must look up
+        // only `r0`'s role range instead of scanning all 2,500 pairs.
+        let mut s = Sig::new();
+        let na = s.ind("a");
+        let nb = s.ind("b");
+        let r0 = s.role("r0");
+        for i in 0..2500 {
+            let ri = s.role(&format!("p{i}"));
+            let ci = s.class(&format!("T{i}"));
+            let u = s.all(ri, ci);
+            s.sub(TOP, u);
+        }
+        let (ix, _) = probe_ix(s);
+        let dx = dix(&ix);
+        assert_eq!(dx.top_alls.len(), 2500);
+        let RTerm::C(ua) = c(na, &ix) else {
+            unreachable!()
+        };
+        let RTerm::C(ub) = c(nb, &ix) else {
+            unreachable!()
+        };
+        {
+            let run = DlRun::new(false, Default::default());
+            let mut out = Stops::new(&run);
+            let st = State {
+                init: true,
+                ..State::default()
+            };
+            let _ = super::super::dl_rules::meter_probe::take();
+            let mut g = Guard::new(&mut out);
+            let mut found = Found::default();
+            let ok = on_role(
+                &ix,
+                &st,
+                &mut g,
+                r0,
+                ua,
+                RTerm::C(ub),
+                &unit(),
+                &mut found,
+                false,
+            );
+            drop(found);
+            drop(g);
+            let (reads, _, _) = super::super::dl_rules::meter_probe::take();
+            assert!(ok);
+            assert!(
+                reads < 32,
+                "unrelated role lookup must be selective, not linear scan: reads={reads}"
+            );
+        }
+
+        // 2. With 2,500 pure top-universals on a matching superrole, `on_role` must poll
+        // cooperatively and stop cleanly once `go_on()` returns false.
+        let mut s2 = Sig::new();
+        let na2 = s2.ind("a");
+        let nb2 = s2.ind("b");
+        let sub_r = s2.role("sub_r");
+        let sup_r = s2.role("sup_r");
+        s2.ax.role_subs.push((sub_r, sup_r));
+        for i in 0..2500 {
+            let ci = s2.class(&format!("M{i}"));
+            let u = s2.all(sup_r, ci);
+            s2.sub(TOP, u);
+        }
+        let (ix2, _) = probe_ix(s2);
+        let dx2 = dix(&ix2);
+        assert_eq!(dx2.top_alls.len(), 2500);
+        let RTerm::C(ua2) = c(na2, &ix2) else {
+            unreachable!()
+        };
+        let RTerm::C(ub2) = c(nb2, &ix2) else {
+            unreachable!()
+        };
+        for refuse in [false, true] {
+            let run = DlRun::new(false, Default::default());
+            let mut out = Stops::new(&run);
+            out.refuse = refuse;
+            out.after = 1;
+            let st = State {
+                init: true,
+                ..State::default()
+            };
+            let _ = super::super::dl_rules::meter_probe::take_gap();
+            let mut g = Guard::new(&mut out);
+            let mut found = Found::default();
+            let ok = on_role(
+                &ix2,
+                &st,
+                &mut g,
+                sub_r,
+                ua2,
+                RTerm::C(ub2),
+                &unit(),
+                &mut found,
+                false,
+            );
+            drop(found);
+            drop(g);
+            let gap = super::super::dl_rules::meter_probe::take_gap();
+            assert!(gap <= METER_CHECK, "refuse={refuse}: gap={gap}");
+            assert_eq!(ok, !refuse, "refuse={refuse}");
+            assert!(out.polls.get() >= 1, "refuse={refuse}");
+        }
+    }
+
+    #[test]
+    fn on_role_top_alls_matches_superrole_and_inverse() {
+        // 1. Direct `on_role` check on a fixture with zero ordinary role-range entries where
+        // both the forward superrole pair `(sup, SupRange)` and the inverse superrole pair
+        // `(sup_inv, SupDom)` live solely in `dx.top_alls`.
+        let mut s = Sig::new();
+        let na = s.ind("a");
+        let nb = s.ind("b");
+        let sup_range = s.class("SupRange");
+        let sup_dom = s.class("SupDom");
+        let sub_r = s.role("sub");
+        let sup_r = s.role("sup");
+        let sub_inv =
+            s.it.role(RoleName::Inverse(ObjectProperty::new("urn:t:sub")));
+        let sup_inv =
+            s.it.role(RoleName::Inverse(ObjectProperty::new("urn:t:sup")));
+        s.ax.role_subs.push((sub_r, sup_r));
+        s.ax.role_subs.push((sub_inv, sup_inv));
+        let u_fwd = s.all(sup_r, sup_range);
+        let u_inv = s.all(sup_inv, sup_dom);
+        s.sub(TOP, u_fwd);
+        s.sub(TOP, u_inv);
+        let (ix, _) = probe_ix(s);
+        let dx = dix(&ix);
+        assert!(
+            ix.roles.range.iter().all(|r| r.is_none()),
+            "fixture must have no ordinary role-range entries"
+        );
+        assert!(ix.roles.sub(sub_r, sup_r));
+        assert!(ix.roles.sub(sub_inv, sup_inv));
+        assert!(dx.top_alls.contains(&(sup_r, sup_range)));
+        assert!(dx.top_alls.contains(&(sup_inv, sup_dom)));
+
+        let RTerm::C(ua) = c(na, &ix) else {
+            unreachable!()
+        };
+        let RTerm::C(ub) = c(nb, &ix) else {
+            unreachable!()
+        };
+        let inv_fn = |r: Role| dx.inv(&ix, r);
+        let check_emits = |role: Role, src: u32, dst: u32, expected: Ex| {
+            let run = DlRun::new(false, Default::default());
+            let mut out = Stops::new(&run);
+            let st = State {
+                init: true,
+                ..State::default()
+            };
+            let mut g = Guard::new(&mut out);
+            let mut found = Found::default();
+            assert!(on_role(
+                &ix,
+                &st,
+                &mut g,
+                role,
+                src,
+                RTerm::C(dst),
+                &unit(),
+                &mut found,
+                false,
+            ));
+            let emitted = found.one_sides().iter().any(|side| {
+                side.0.is_empty()
+                    && side.1.iter().any(|&l| {
+                        g.dl().lits.view(l, inv_fn) == XLit::Atom(expected, RTerm::C(dst))
+                    })
+            });
+            drop(found);
+            drop(g);
+            assert!(
+                emitted,
+                "expected on_role({role}, {src}, {dst}) to emit Atom({expected}, C({dst})) from top_alls"
+            );
+        };
+        check_emits(sub_r, ua, ub, sup_range);
+        check_emits(sub_inv, ub, ua, sup_dom);
+
+        // 2. End-to-end taxonomy check using explicit `owl:Thing ⊑ ∀r.C` restrictions (no
+        // `ObjectPropertyRange` or `ObjectPropertyDomain` entries): both `B ⊑ SupRange` (via
+        // forward superrole) and `A ⊑ SupDom` (via inverse superrole) must be derived.
+        let doc = crate::ofn_read::parse(
+            "Prefix(:=<http://ex.org/>) Ontology(
+                SubClassOf(:Trigger ObjectUnionOf(:X :Y))
+                SubObjectPropertyOf(:sub :sup)
+                InverseObjectProperties(:sup :supInv)
+                SubClassOf(owl:Thing ObjectAllValuesFrom(:sup :SupRange))
+                SubClassOf(owl:Thing ObjectAllValuesFrom(:supInv :SupDom))
+                ObjectPropertyAssertion(:sub :a :b)
+                EquivalentClasses(:A ObjectOneOf(:a))
+                EquivalentClasses(:B ObjectOneOf(:b))
+            )",
+        )
+        .unwrap();
+        let limits = super::super::Limits {
+            threads: 1,
+            rooted: true,
+            rooted_decline: false,
+            ..super::super::Limits::default()
+        };
+        let mut k = super::super::Classifier::of(&doc.axioms);
+        let res = k.classify(&limits).unwrap();
+        assert!(res.complete);
+        let cls = |n: &str| crate::model::Class::new(format!("http://ex.org/{n}"));
+        assert!(
+            res.taxonomy.is_subclass(&cls("B"), &cls("SupRange")),
+            "superrole top universal must propagate to :b"
+        );
+        assert!(
+            res.taxonomy.is_subclass(&cls("A"), &cls("SupDom")),
+            "inverse superrole top universal must propagate to :a"
+        );
+    }
+
+    #[test]
     fn nom_partner_pruning_charges_work_and_stops_when_cancelled() {
         // 256 pairwise-incomparable partner clauses S(o, x) ∨ D_k(x) force quadratic pruning
         // (~32,640 comparisons = >= 2,040 work units at 16 reads/unit).
@@ -20530,5 +21008,206 @@ Ontology(<http://example.org/g6>
         });
         assert!(stopped.is_err());
         assert_eq!(stop_ticks, 512);
+    }
+
+    #[test]
+    fn dl_ix_top_univ_build_enforces_peak_budget_stop_and_exact_bytes() {
+        use super::super::dl_norm::{Allowed, normalize};
+        use super::super::index::{Axioms, Halt, Index, Interner};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        // Build an ontology with 600 pure top-universals so temporary `visited` and `top_alls`
+        // allocations during construction exceed the completed retained tables by several KiB.
+        let mut src = String::from(
+            "Prefix(:=<http://ex.org/>) Ontology(
+                SubClassOf(:A ObjectUnionOf(:B :C))
+                ClassAssertion(:A :i0)\n",
+        );
+        for i in 0..600 {
+            src.push_str(&format!(
+                "SubClassOf(owl:Thing ObjectAllValuesFrom(:r{i} :T{i}))\n"
+            ));
+        }
+        src.push(')');
+        let doc = crate::ofn_read::parse(&src).unwrap();
+
+        let mut it = Interner::new();
+        let mut ax = Axioms::default();
+        let kinds: Vec<_> = doc.axioms.iter().map(|a| &a.kind).collect();
+        for kind in &kinds {
+            super::super::index::normalize(kind, &mut it, &mut ax);
+        }
+        let (_, dl_ax) = normalize(
+            &kinds,
+            &mut it,
+            &mut ax,
+            None,
+            &|| false,
+            Allowed {
+                rooted: true,
+                ..Allowed::default()
+            },
+        )
+        .unwrap()
+        .unwrap();
+        ax.dl = Some(Box::new(dl_ax));
+
+        // 1. Unbounded build succeeds and accounts for the three new tables non-vacuously.
+        let mut ix = Index::build(&ax, &mut it, None, &|| false).unwrap();
+        let dx = ix.dl.as_mut().expect("Tier D index");
+        let top_cap = dx.top_pure_univ.capacity() * 4
+            + dx.top_emit.capacity() * 4
+            + dx.top_alls.capacity() * 8;
+        let top_log = dx.top_pure_univ.len() * 4 + dx.top_emit.len() * 4 + dx.top_alls.len() * 8;
+        assert!(top_cap > 0 && top_log > 0);
+        let polled_with = dx.bytes_poll(&mut |_| Ok::<(), ()>(())).unwrap();
+        let logical_with = dx.logical_bytes();
+        let saved_pure = std::mem::take(&mut dx.top_pure_univ);
+        let saved_emit = std::mem::take(&mut dx.top_emit);
+        let saved_alls = std::mem::take(&mut dx.top_alls);
+        let polled_without = dx.bytes_poll(&mut |_| Ok::<(), ()>(())).unwrap();
+        let logical_without = dx.logical_bytes();
+        assert_eq!(polled_with - polled_without, top_cap);
+        assert_eq!(logical_with - logical_without, top_log);
+        dx.top_pure_univ = saved_pure;
+        dx.top_emit = saved_emit;
+        dx.top_alls = saved_alls;
+
+        // 2. Cap strictly above completed retained bytes, but below construction peak (which
+        // holds `visited` beside the three tables), must fail with `Halt::Memory` under both
+        // direct `PairBudget` and `numeric::Budget` (`ScratchGuard`).
+        let retained_total = it.core_bytes() + ax.bytes() + ix.bytes();
+        let tight_cap = retained_total + 128;
+        let err = Index::build(&ax, &mut it, Some(tight_cap), &|| false);
+        assert!(
+            matches!(err, Err(Halt::Memory(_))),
+            "expected construction peak above retained cap to halt on memory, got {}",
+            if err.is_ok() { "Ok" } else { "Stopped" }
+        );
+        let budget_cap = it.bytes() + ax.bytes() + ix.bytes() + 128;
+        let budget = super::super::numeric::Budget::new(
+            &super::super::Limits {
+                max_memory: Some(budget_cap),
+                ..super::super::Limits::default()
+            },
+            0,
+            None,
+        );
+        budget.baseline(it.bytes() + ax.bytes()).unwrap();
+        it.ranges.budget = Some(budget);
+        let err_budget = Index::build(&ax, &mut it, Some(budget_cap), &|| false);
+        it.ranges.budget = None;
+        assert!(
+            matches!(err_budget, Err(Halt::Memory(_))),
+            "expected ScratchGuard peak above retained cap to halt on memory"
+        );
+
+        // 3. Cancellation predicate returning true mid-traversal (after the initial entry check)
+        // must halt pure-top-universal construction with `Halt::Stopped`.
+        let polls = AtomicUsize::new(0);
+        let stop = || polls.fetch_add(1, Ordering::Relaxed) >= 2;
+        let stopped = Index::build(&ax, &mut it, None, &stop);
+        assert!(
+            matches!(stopped, Err(Halt::Stopped)),
+            "expected stop predicate to halt top-universal construction mid-traversal"
+        );
+        assert!(
+            polls.load(Ordering::Relaxed) >= 3,
+            "expected multiple polls through traversal, got {}",
+            polls.load(Ordering::Relaxed)
+        );
+    }
+
+    #[test]
+    fn dl_ix_top_univ_build_polls_leaf_dequeue_final_sort_and_pre_return() {
+        use super::super::dl_norm::{Allowed, normalize};
+        use super::super::index::{Axioms, Halt, Index, Interner};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        // 600 leaf pure top-universals (each with an empty `told_of` row) produce 600 entries
+        // in `pure_univ` and 600 pairs in `top_alls` with no irreflexive roles.
+        // Leaf dequeue, polled sorting/dedup, and the final pre-return stop check must all
+        // poll cooperatively and halt with `Halt::Stopped` without committing retained bytes.
+        let mut src = String::from(
+            "Prefix(:=<http://ex.org/>) Ontology(
+                SubClassOf(:A ObjectUnionOf(:B :C))
+                ClassAssertion(:A :i0)\n",
+        );
+        for i in 0..600 {
+            src.push_str(&format!(
+                "SubClassOf(owl:Thing ObjectAllValuesFrom(:r{i} :T{i}))\n"
+            ));
+        }
+        src.push(')');
+        let doc = crate::ofn_read::parse(&src).unwrap();
+
+        let mut it = Interner::new();
+        let mut ax = Axioms::default();
+        let kinds: Vec<_> = doc.axioms.iter().map(|a| &a.kind).collect();
+        for kind in &kinds {
+            super::super::index::normalize(kind, &mut it, &mut ax);
+        }
+        let (_, dl_ax) = normalize(
+            &kinds,
+            &mut it,
+            &mut ax,
+            None,
+            &|| false,
+            Allowed {
+                rooted: true,
+                ..Allowed::default()
+            },
+        )
+        .unwrap()
+        .unwrap();
+        ax.dl = Some(Box::new(dl_ax));
+
+        // 1. Count total `stop()` polls across the full build.
+        // Without polling leaf dequeue (~5 polls), `pure_univ` sort (~7 polls), `top_alls`
+        // sort+dedup (~12 polls), and final pre-return check (1 poll), total polls stay ~15.
+        // With all phases polled, total polls exceed 30.
+        let total = AtomicUsize::new(0);
+        let count_stop = || {
+            total.fetch_add(1, Ordering::Relaxed);
+            false
+        };
+        let ix = Index::build(&ax, &mut it, None, &count_stop).unwrap();
+        let total_polls = total.load(Ordering::Relaxed);
+        assert_eq!(dix(&ix).top_alls.len(), 600);
+        assert!(
+            total_polls >= 30,
+            "expected leaf dequeue, sorts/dedup, and pre-return checks to poll (got {total_polls})"
+        );
+
+        // 2. Stopping inside final pair ordering/dedup (`total_polls - 3`) and on the very
+        // last pre-return poll (`total_polls`) must both return `Halt::Stopped` and leave
+        // the numeric budget's retained bytes uncommitted.
+        for stop_at in [total_polls - 3, total_polls] {
+            let budget = super::super::numeric::Budget::new(
+                &super::super::Limits {
+                    max_memory: Some(128 * 1024 * 1024),
+                    ..super::super::Limits::default()
+                },
+                0,
+                None,
+            );
+            let base = it.bytes() + ax.bytes();
+            budget.baseline(base).unwrap();
+            let used_before = budget.retained_storage();
+            it.ranges.budget = Some(budget);
+            let seen = AtomicUsize::new(0);
+            let stop = || seen.fetch_add(1, Ordering::Relaxed) + 1 >= stop_at;
+            let res = Index::build(&ax, &mut it, Some(128 * 1024 * 1024), &stop);
+            let used_after = it.ranges.budget.as_ref().unwrap().retained_storage();
+            it.ranges.budget = None;
+            assert!(
+                matches!(res, Err(Halt::Stopped)),
+                "stop_at={stop_at} (total={total_polls}): expected Halt::Stopped"
+            );
+            assert_eq!(
+                used_after, used_before,
+                "stop_at={stop_at}: stopped build must not commit retained bytes"
+            );
+        }
     }
 }
