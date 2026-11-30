@@ -27,8 +27,8 @@ while decoding and validating the taxonomy structure. Unknown newer format versi
 refused with `Error::Unsupported` without modifying disk, while corrupt files degrade to
 a cache miss and commit-mismatched snapshots preserve `Mismatch` (`staleCommit`) at head
 and `Available` at the pinned commit. On server startup, automatic classification checks
-whether the reloaded kept classification already covers the latest succeeded durable run
-and skips redundant reclassification. On `atlas` (8 threads, 5 rounds), kept reads reload
+for an eligible succeeded checkpoint covering the head and skips redundant classification
+when the matching kept result is available. On `atlas` (8 threads, 5 rounds), kept reads reload
 in 15.71 ms on GO (50.3x faster than cold `classify`), 78.99 ms on ChEBI lite (36.2x) and
 110.62 ms on a 370,001-class SNOMED-scale synthetic EL ontology (40.9x) with exact
 taxonomy parity. See the

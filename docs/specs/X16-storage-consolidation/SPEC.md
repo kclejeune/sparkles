@@ -701,9 +701,10 @@ read-only branch reads of `branching/readonly.rs` replay their logs through the 
 to stage 3. No query path, executor, index reader or spill path changed in this stage,
 so the X14 gate and the spill matrices of `test:w3c` have nothing of it to measure, and
 the batch screen covers the query paths as usual.
-<a id="item-1062-read-only-change-log-reader"></a>
+#### Item 1062 read-only change-log reader
 
-Item 1062 addressed the read-only change-log reader. `changelog/readonly.rs` reads captured descriptors into borrowed record views,
+Item 1062 consolidated the recovery path. `changelog/readonly.rs` reads captured
+descriptors into borrowed record views,
 while `changelog.rs` reads its in-memory segment index into owned records, so the two
 share only their codec and are not twins of one reader.
 

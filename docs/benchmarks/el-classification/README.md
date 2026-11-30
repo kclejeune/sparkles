@@ -21,10 +21,12 @@ and the [EL index and assertion edit results](RESULTS.md#incremental-el-index-an
 
 The [kept assertion comparison](RESULTS.md#kept-classification-with-assertions)
 measures reuse when assertions change. The [restart comparison](RESULTS.md#kept-classification-reload-after-a-restart)
-measures a pinned read after reopening a persistent dataset. Report store open
-and file parsing, a direct classification after reopen, and dedicated lazy
-sidecar reload separately. The reload measurement includes cache verification and
-result reconstruction. Direct classification follows its own build path.
+reports three measurements. A cold `classify()` opens the ontology and builds
+a new taxonomy. A first `classify()` with a compatible sidecar after reopening
+also opens the ontology, then reuses the reloaded taxonomy. The harness requires
+`reused = true` for that arm. A dedicated kept read after a separate reopen
+verifies and decodes the sidecar without opening the ontology. Dataset reopen
+and initial file parsing are outside these call timings.
 
 ## What is measured
 

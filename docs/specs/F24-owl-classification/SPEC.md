@@ -132,8 +132,9 @@ files degrade to a cache miss without modifying disk, while a commit-mismatched 
 the same generation reloads so reads report `Mismatch` with `staleCommit` at head and
 `Available` at the pinned commit. Named-class `dl_query` calls reuse the reloaded kept
 taxonomy directly without re-saturating, and the server's automatic classification loop
-inspects the latest succeeded durable run and `kept_covers_durable` at startup so a
-restart skips redundant reclassification when the persisted snapshot reloads cleanly.
+checks eligible succeeded runs and calls `kept_covers_durable` at startup. A matching
+checkpoint and available kept result can suppress redundant classification under
+the [startup contract](../../API.md#automatic-classification).
 In-memory datasets never write to disk, and branch or dataset deletion removes the
 persisted files with the store directory.
 
@@ -4283,9 +4284,10 @@ had before and when two changes come between the tick's passes. The server stops
 failure before the runtime ends, and the worker looks for runs with the claim's own rules
 of eligibility. The idempotency key
 also names the process's boot epoch, so if the persisted kept classification is missing,
-corrupt or stale after a restart, the first automatic run classifies the head again and
-restores it; when the persisted snapshot reloads cleanly and covers the latest succeeded
-durable run's commit, startup marks that commit done and skips a redundant run. Each run stays in the
+corrupt or stale after a restart, the next eligible automatic run can rebuild it.
+Startup skips a redundant run when an eligible succeeded checkpoint covers the head
+and the matching kept result is available. The [API restart contract](../../API.md#automatic-classification)
+details checkpoint eligibility. Each run stays in the
 ledger as a terminal record, and item 934 covers the retention of terminal records. A caller who does not
 read every graph reads the setting without its payload and without the latest checkpoint.
 The classification reads a snapshot, so writers do not wait while a run classifies. The

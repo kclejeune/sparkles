@@ -15,10 +15,10 @@ dependency. The numbered tiers give item-level scope, impact and acceptance.
 
 - [How the roadmap is organized](#how-the-roadmap-is-organized)
 - [Delivery priorities](#delivery-priorities)
-  - [Wave D. Foundation contracts and verified baselines](#wave-d)
-  - [Wave E. Scale evidence and the agent memory reference workflow](#wave-e)
-  - [Wave F. Release, adoption and reliable operation](#wave-f)
-  - [Wave G. Evidence-gated breadth and distributed operation](#wave-g)
+  - [Wave D. Foundation contracts and verified baselines](#wave-d-core-database-and-standards-completeness)
+  - [Wave E. Scale evidence and the agent memory reference workflow](#wave-e-competitive-benchmarks-and-scale-optimization)
+  - [Wave F. Release, adoption and reliable operation](#wave-f-bindings-parity-web-ui-and-operational-completion)
+  - [Wave G. Evidence-gated breadth and distributed operation](#wave-g-evidence-gated-breadth-and-distributed-operation)
   - [Parallel execution map](#parallel-execution-map)
 - [Demo portfolio](#demo-portfolio)
 - [Open Knowledge Graphs catalog and comparators](#open-knowledge-graphs-catalog-and-comparators)
@@ -71,7 +71,6 @@ The Size column estimates the remaining effort.
 The Value column in Tiers 1 to 3 rates expected impact. Use the wave dependencies
 to schedule ready items across tiers.
 
-
 ## Delivery priorities
 
 The remaining engine, memory and ontology work from Waves A through C continues
@@ -92,17 +91,38 @@ first release. The later encryption phases in 65 and the work under 47, 92, 280,
 The F10 design in 280 can proceed during Wave D. Wave E can exercise a bounded
 agent reference workflow before item 468's broader ecosystem work.
 
-<a id="wave-a-engine-quality-and-consolidation"></a>
-<a id="wave-b-memory-and-entities"></a>
-<a id="wave-c-ontology-and-data-platform"></a>
+### Engine, memory and ontology prerequisites
 
-### Prerequisites and remaining acceptance
+#### Wave A. Engine quality and consolidation
+
+The existing executor, conformance and benchmark checks carry forward into Wave D.
+Wave E uses their baselines for competitive coverage and measured engine follow-ups.
+
+#### Wave B. Memory and entities
+
+C25 evidence and C27 time semantics underpin the remaining shared-entity and
+memory work. Wave D establishes the authorized input and publication contracts
+for the Wave E agent workflow.
+
+#### Wave C. Ontology and data platform
 
 F21's axiom model in item 71 supports current OWL syntax, classification and
 workbench surfaces. The catalog's verified loads, gate suites, protected merges
 and Git ref imports are available under 458–460. Item 461 delivered
 [server-local publishing](specs/C32-linked-data-publishing/SPEC.md#outcome).
-The remaining ontology and data-platform work is indexed by 457–460.
+Items 457–460 index the remaining ontology and data-platform work. Workbench
+follow-ups include whole Manchester documents, refactoring and semantic diffs,
+RDF-to-OWL and SHACL translation, an external DL bridge, general justifications
+and repairs, and the U07/U12 diagram. Items 1731 and 1733 own locality extraction
+and semantic SSSOM certification, and 1380 and 1381 own the remaining
+classifier-backed frames.
+
+The catalog's remaining scope includes credentialed ingestion, vocabulary usage
+and deprecation, and branch lock-bump proposals. Monitoring uses C26. Source
+storage follows 61, reservation protection uses 81, and X18 follows 455. The
+merge-check scope includes non-semantic usage analysis, check records, comments,
+an embedded CI runner and status checks. Items 1655–1659 own vocabulary
+governance extensions.
 
 Items 590 and 664 provided assertion-inclusive retention and dependency tracking
 for item 753's delivered affected-module maintenance. Native classification uses
@@ -115,10 +135,9 @@ and failed-attempt work, and 1695, 1720 and 1725 own the remaining layout,
 Horn and incremental Intel cells. Co-editing and governance are available under
 629 and 627. The editable schema diagram remains in U07/U12.
 
-<a id="wave-d"></a>
-<a id="wave-d-core-database-and-standards-completeness"></a>
+### Wave D. Core database and standards completeness
 
-### Wave D. Foundation contracts and verified baselines
+Define the shared contracts and qualify the baselines that later waves use.
 
 1. Define one authorized, commit-pinned read and write contract across items 81, 341
    and 395. Requests identify the snapshot or branch, current grants, review and
@@ -147,17 +166,16 @@ Horn and incremental Intel cells. Co-editing and governance are available under
    Qualify installed packages under 58–60 and 800 and preserve the encryption
    boundaries under 65.
 
-<a id="wave-e"></a>
-<a id="wave-e-competitive-benchmarks-and-scale-optimization"></a>
+### Wave E. Competitive benchmarks and scale optimization
 
-### Wave E. Scale evidence and the agent memory reference workflow
+Qualify workloads at scale and deliver the agent memory reference workflow.
 
 | Workstream | Dependency | Exit evidence |
 |---|---|---|
 | Competitive benchmark coverage under X06 and items 1, 91, 452 and 454. Route measured costs to the relevant engine owners, including 40, 88, 210, 448 and 845. | Wave D harnesses and the executor baseline for merge-sensitive tuning. | Check 10M and 100M BSBM Explore/BI, 100M and 1B analytical and Wikidata-shaped workloads, and sustained SPB. Record every unsupported query or failure. Report first and last row, latency distributions and resource limits. |
 | Filtered hybrid search and GeoSPARQL under 24, 34, 35, 50, 82, 250, 251, 1030, 1031 and 464. Item 23's delivered text index changes provide the baseline. | Authorized input and pinned index identity from Wave D. | Measure authorized recall, hit and citation precision, relevance and update lag. Verify scoped top-k, indistinguishable hidden and missing results, boundary geometry and unsupported coordinate systems. |
-| Agent workflow under 462 and 468 with the necessary parts of 1331 and 1332 over 81, 341, 396 and 340. Leave source structure in 1329/1333 and grounding in 263, 593–599 and 655. | Authorized snapshot and write publication contracts. | Deliver Demo 2.1 over CLI, MCP, Python and TypeScript with the same IDs, errors and replay. Record installation through first accepted claim and withdrawal, then qualify memory retrieval and temporal and citation accuracy. |
-| Ontology and schema under F21, F24, C30 and C31. Finish the remaining 603 gates, 793, 1380, 1381 and 1725. Pull forward bounded migration work from 1330, 1730 and 1733 where needed. | Pinned schema and read context. F24 internals can advance independently. | Report external EL/DL agreement by fragment, partial coverage and fresh and kept costs. Rehearse protected migration with affected axioms and shapes, a review receipt and rollback. |
+| Item 462 delivers the agent workflow over 81, 341, 396 and 340. The [fixture contract](#pre-release-fixtures) defines the application slice. | Authorized snapshot and write publication contracts. | Deliver Demo 2.1 over CLI, MCP, Python and TypeScript with the same IDs, errors and replay. Record installation through first accepted claim and withdrawal, then qualify memory retrieval and temporal and citation accuracy. |
+| Ontology and schema under F21, F24, C30 and C31. Finish the remaining 603 gates, 793, 1380, 1381 and 1725. Pull forward bounded migration checks from 1730 and 1733 where needed. | Pinned schema and read context. F24 internals can advance independently. | Report external EL/DL agreement by fragment, partial coverage and fresh and kept costs. Rehearse protected migration with affected axioms and shapes, a review receipt and rollback. |
 | Views and events under F13, F22, 36 and 467. Admit 995–999 after item 1000 shows need. | Write evidence precedes 421. Item 223 precedes 427, 420 and 421 precede 422, and 837 and 958 precede the rules portion of 999. | Check recomputation on edits, replay, expiry and restart under grants. Measure baseline, asynchronous, commit-time and graph views. Deliver the maritime and replay-only supply-chain demos with a stated throughput envelope. |
 
 The initial mixed-load target is eight hours at 100M quads on a recorded 16 GiB
@@ -168,15 +186,14 @@ hybrid p95 below 50 ms at declared selectivities, and zero unauthorized outputs.
 Measure the baseline and publish missed targets. These pilot objectives are separate
 from repository regression gates.
 
-<a id="wave-f"></a>
-<a id="wave-f-bindings-parity-web-ui-and-operational-completion"></a>
+### Wave F. Bindings parity, web UI and operational completion
 
-### Wave F. Release, adoption and reliable operation
+Qualify release artifacts, adoption workflows and recovery.
 
 - Qualify packages, server artifacts, API compatibility, supported runtimes and backup
   under 58–61 and 800 on installed artifacts. Finish the adopted completion paths
   for reasoning 9 and 19, graph analytics 8 and 276, GeoSPARQL 24, history 45
-  and 52, GraphQL 37, Fuseki and ARQ 51, 69 and 76, SERVICE 1125, 1340, 1341, 1349 and
+  and 52, GraphQL 37, Fuseki and ARQ 51 and 76, SERVICE 1125, 1340, 1341, 1349 and
   1609, stored-query CLI 1355, forms 612–615 and startup 402.
 - Maintain binding owners for 25, 32, 33, 329 and 405, UI owners for 27, 29, 31, 101,
   120, 121, 140–142, 737–739 and 746, and mapping and virtual graph owners for 43,
@@ -191,9 +208,8 @@ from repository regression gates.
 - Deliver the outbreak, architecture, regulatory and literature demos as separate
   applications. Exercise any new generic API in at least two demos. Each installable
   pack records source licences and hashes, schemas, shapes, imports, crosswalks, roles
-  and competency queries.
-
-<a id="wave-g"></a>
+  and competency queries. The [pre-release fixture contract](#pre-release-fixtures)
+  specifies what these demos can use before the corresponding engine features ship.
 
 ### Wave G. Evidence-gated breadth and distributed operation
 
@@ -202,7 +218,7 @@ from repository regression gates.
   lag and stale promotion before synchronous acknowledgement and fenced failover.
   Two-way 460 follows 45, 66 and 74. Horizontal partitioning and distributed writes
   require a measured capacity limit and an explicit topology decision.
-- Pilot item 1334's commit-pinned read-only property-graph projection with an SNB answer
+- Implement the property-graph export pilot in item 1334 after release, with an SNB answer
   manifest, RDF term and reifier identity, edge multiplicity and caller grants. Advance
   20 and 465, including Bolt and GQL, when the projection establishes an adoption or
   performance need. Extend 43, F14, 463 and F26–F28 when a workload qualifies.
@@ -211,7 +227,9 @@ from repository regression gates.
   bounded slice into Wave E or F only when a demo depends on it. Other operational,
   compatibility and backlog work proceeds as its prerequisites and workloads warrant.
 
-### Parallel execution map
+### How the waves share capacity
+
+#### Parallel execution map
 
 Each concurrent cohort has disjoint write sets. Split a change that crosses a boundary
 into substrate and integration steps. Use the pinned contract or fixtures for independent
@@ -219,19 +237,61 @@ work while the shared integration waits. The coordinating change owns root `Carg
 and `Cargo.lock`, shared API and OpenAPI registration, generated clients, gate selection,
 common documentation and version bumps.
 
-| Cohort | Exclusive write sets | Serialized integration |
-|---|---|---|
-| D1 baseline and contracts | Executor owns core `src/sparql/` and its tests. Store owns core `src/store/`, `src/history/`, `src/commit.rs`, `src/jobs.rs` and write or compaction tests. OWL owns `sparkles-owl/src/classify/` and classifier fixtures. Benchmarks own new harness files and run outputs. Applications own their own fixtures outside product source. | Store integrates evidence authorization and commit hooks after baseline instrumentation. Executor cursor and budget changes follow a shared-contract revision. Reserve core `store.rs`, global flags and shared fixtures separately. |
-| D2 evidence and reasoning | Evidence and access own core `src/evidence/`, `src/access/`, `src/guard/` and server `src/evidence/` and `src/auth/`. Rules and maintenance own `sparkles-reasoner`, `sparkles-shacl` and core `src/incr/`. OWL keeps its D1 boundary. Release preparation owns `deploy/`, assigned package workflows and standalone smoke fixtures. | Store integrates shared commit APIs. Cross-role or derived visibility follows policy and witness contracts. OWL uses existing F21 APIs. |
-| E1 product slices | Search owns core `src/text/`, `src/vector/` and `src/geo/` and their tests. Agent work owns server `src/mcp/memory/`, `src/ask/` and `sparkles-memory-import`. Ontology surfaces own server `src/http/ontology/`, ontology-only UI and tests. Views own core `src/incr/` after D2. Clients and demos own separate packages and fixture paths. | Search work that edits SPARQL follows the executor boundary. One server owner integrates MCP search and history, `mcp/mod.rs`, `mcp/tools.rs` and OpenAPI. Sequence inferred views and 958 under the core owner. Generate binding code and update the shared UI shell after API changes. |
-| E2 and F operations and workloads | Backup owns `sparkles-backup` and server `src/backup/`. Recovery owns server `src/startup.rs` and its tests. Adapters own demo fixtures and broker-specific files. Evaluation owns assigned benchmark drivers or fixture generators. | Store owns WAL, control, commit and recovery hooks. Item 421 follows the improved write baseline. Item 66 and two-way 460 use the same integration boundary in sequence. |
-| G gated follow-ups | Replica work owns the F10 implementation boundary. Property-graph work owns the read-only projection adapter and fixtures. Connector and federation own `src/mapping/` internals against pinned planner interfaces. | Partitioning, translation planner changes and disk formats follow their spec decisions. Serialize Bolt, API schema and authentication registration under the responsible server owner. |
+##### D1 baseline and contracts
+
+Executor owns core `src/sparql/` and its tests. Store owns core `src/store/`,
+`src/history/`, `src/commit.rs`, `src/jobs.rs` and write or compaction tests. OWL owns
+`sparkles-owl/src/classify/` and classifier fixtures. Benchmarks own new harness files
+and run outputs. Applications own their own fixtures outside product source.
+
+Store integrates evidence authorization and commit hooks after baseline instrumentation.
+Executor cursor and budget changes follow a shared-contract revision. Reserve core
+`store.rs`, global flags and shared fixtures separately.
+
+##### D2 evidence and reasoning
+
+Evidence and access own core `src/evidence/`, `src/access/`, `src/guard/` and server
+`src/evidence/` and `src/auth/`. Rules and maintenance own `sparkles-reasoner`,
+`sparkles-shacl` and core `src/incr/`. OWL keeps its D1 boundary. Release preparation
+owns `deploy/`, assigned package workflows and standalone smoke fixtures.
+
+Store integrates shared commit APIs. Cross-role or derived visibility follows policy and
+witness contracts. OWL uses existing F21 APIs.
+
+##### E1 product slices
+
+Search owns core `src/text/`, `src/vector/` and `src/geo/` and their tests. Agent work
+owns server `src/mcp/memory/`, `src/ask/` and `sparkles-memory-import`. Ontology
+surfaces own server `src/http/ontology/`, ontology-only UI and tests. Views own core
+`src/incr/` after D2. Clients and demos own separate packages and fixture paths.
+
+Search work that edits SPARQL follows the executor boundary. One server owner integrates
+MCP search and history, `mcp/mod.rs`, `mcp/tools.rs` and OpenAPI. Sequence inferred
+views and 958 under the core owner. Generate binding code and update the shared UI shell
+after API changes.
+
+##### E2 and F operations and workloads
+
+Backup owns `sparkles-backup` and server `src/backup/`. Recovery owns server
+`src/startup.rs` and its tests. Adapters own demo fixtures and broker-specific files.
+Evaluation owns assigned benchmark drivers or fixture generators.
+
+Store owns WAL, control, commit and recovery hooks. Item 421 follows the improved write
+baseline. Item 66 and two-way 460 use the same integration boundary in sequence.
+
+##### G gated follow-ups
+
+Replica work owns the F10 implementation boundary. Property-graph work owns the
+read-only projection adapter and fixtures. Connector and federation own `src/mapping/`
+internals against pinned planner interfaces.
+
+Partitioning, translation planner changes and disk formats follow their spec decisions.
+Serialize Bolt, API schema and authentication registration under the responsible server
+owner.
 
 Check each diff against its write set before merging. Reserve an integration slot for
 shared files before editing them. Run timing arms on the same quiet host, keep raw
 records outside the compiler target and serialize screens of the same commit.
-
-<a id="how-the-waves-share-capacity"></a>
 
 ### Production readiness
 
@@ -255,6 +315,21 @@ index state and WAL replay progress.
   adapters and triggers. Further report configurations in 100, JSON query
   languages in 72 and model access in 344 retain their dependencies.
 
+### Native DL acceptance
+
+Item 603 retains Phase 7 engine work and Phase 8 coverage, proof and Intel
+acceptance. The [held-out and final report](benchmarks/el-classification/RESULTS.md#ore-2015-dl-held-out-and-final-set-item-603-phase-8)
+records 249 complete Konclude matches, 236 complete HermiT matches, 132 partial
+results, one Sparkles timeout and two invalid-IRI rejects. The separate
+[historical shoi-042 split arm](specs/F24-owl-classification/SPEC.md#item-1075-binary-splitting-over-disjunctive-equalities-of-constants)
+matched HermiT under a bound of 524,288 conclusions with its recorded switches.
+
+Item 1220 owns the four residual proof obligations. Items 1705 and 1706 own
+large-frontier and failed-attempt work, and 1425, 1540 and 1541 own the remaining
+shoi-022 and part022 p01 cases. Item 1725 owns Intel timing for item 753's
+delivered incremental scope. The milestone requires coverage of accepted
+inputs, a global proof and a quiet Intel ORE comparison with Konclude.
+
 ### Acceptance by milestone
 
 | Milestone | Acceptance |
@@ -272,15 +347,106 @@ different grants, a late correction or withdrawal, and a one-command local run.
 An approved model-backed run can exercise extraction separately. Application adapters
 own domain rules and prompts, while the numbered items own shared primitives.
 
-| Demo | Replay and acceptance | Shared primitives and owners |
-|---|---|---|
-| **2.1 Agent Memory & Reviewed Ontology Evolution** | Replay 200 project episodes over 12 releases, 20 late or corrected instructions, a withdrawal, 30 schema changes and a hidden same-name project. Check known time against valid time, citations, stable replay IDs, protected rejection of an incomplete or inconsistent proposal and unchanged historical answers after discarding a scratch branch. | Use C25 claims and source spans, C27 time, 1332 episode and timeline APIs, 396 identity, 462 typed tools, and 340 invalidation. Use 459/1730 for conservativity, 457/603 for classifier status and 1331 for guarded publication with a versioned migration receipt. Item 1330 owns explicitly configured closed-world checks. Qualify permission filtering before top-k and complete, partial or fallback reporting across surfaces. |
-| **2.2 Maritime Sensor/Track Fusion** | Replay public AIS and seeded radar and camera tracks, starting at 10k observations and scaling to 10M. Check crossing tracks, clock skew, duplicates, delayed events and correction of a false join. Report association accuracy, lookup p99, expiry memory and catch-up lag. | Use GeoSPARQL 24, source provenance, C27, reviewed identity, diff and SSE. Item 996 owns source cursors and backpressure, 997 watermarks and retraction, 998 uncertain associations, and 467/C26 broker delivery and resume. Item 1000 owns the workload and demonstrates demand for 995–999. |
-| **2.3 Supply Chain & Defensive Threat Monitoring** | Use a synthetic 10k-product BOM with EPCIS events and a 100k-component CycloneDX fixture with a pinned OSV snapshot. Replay withdrawn advisories, diamond and cyclic dependencies and a vendor-only source. Check affected deployments against a component-version oracle and test path witnesses, latency and grants. | Use F22/340 and 17 for invalidation, 18/416 and 836 for witnesses, 459 for protected checks, F26/F27 for temporal paths and impact, and 466/467 for purpose-limited audit and delivery. Check version ranges, cycle and witness bounds and bind assessments to pinned inputs and policy. |
-| **2.4 Public Health Outbreak Surveillance** | Use synthetic Synthea FHIR case records and fictional county polygons alongside published aggregate counts and pinned MONDO or IDO. Replay a late correction and a case definition change. Verify authorized aggregates, suppressed cells, import versions and policy across queries, explanations and generated answers. | Use 458 import and licence locks, 1733 crosswalk probes, 603/793/1725 classifier checks, 459 migration receipts, 395/466 aggregate disclosure tests and 1328 governed metric grain. Use C27, GeoSPARQL and maintained views for reporting cutoffs. |
-| **2.5 Codebase & Architecture Memory** | Compare a pinned Sparkles checkout and a second public Rust repository with build metadata, symbol edges and ADRs. Replay scripted renames and moves. Check cited files and symbols, dependency answers and invalidation of stale briefs. | Use 1329/1333 for stable, rename-aware selectors and incremental imports, 1332 for briefs, 340 for invalidation and 1334 for pinned projections. Use SHACL for architectural constraints and Git identity for scope. Keep language parsers in adapters. |
-| **2.6 Financial & Regulatory Lineage** | Replay SEC company facts and GLEIF identifier and parent changes for 30 issuers. Check amount, unit, period, filing availability and corporate parent at close after a restatement or identity correction. Include a read-only FinBench panel. | Use 1328 for typed grain, allocation and routing, item 43 for a bounded virtual SQL arm, 459/1733 for crosswalk review, and 466 for audit export and post-restore grants. Check exact decimals, C25 evidence and C27 time. |
-| **2.7 Scientific Literature Evidence Synthesis** | Pin 1,000 open-license Europe PMC articles and a small GO annotation corpus. Replay a conflicting source and a withdrawal. Score passage support, relation semantics, independent evidence, contradiction and abstention at equal token budgets. | Use 340 for invalidation, 1329/1333 for passage identity, 1731 for import-pinned locality modules and 1732 for offline certificates where needed. Use ECO/RO/GO/ChEBI links, hybrid retrieval and hypothesis branches. |
+### Pre-release fixtures
+
+Wave E can ship a reference workflow over item 462 and the existing C25 and C27
+interfaces. Use application wrappers for episode and timeline reads, reviewed
+stored updates and migration receipts. Use explicitly authored SHACL guards and
+keep the generic APIs in items 1330–1332 and broader ecosystem work under 468
+in their post-release scope. Grounding follow-ups stay with items 263, 593–599
+and 655.
+
+In Wave F, use versioned stored queries and fixture-defined counting grain and
+allocation for item 1328's demos. Use a checked-in manifest of document or
+source structure, content digests and revision-specific anchors for the
+1329/1333 workflows. Application adapters can rerun the scripted imports and
+verify changed passages. The product metric router, structural index and
+pre-parsed import API remain post-release under those items.
+
+Use existing authorized F14 projections for engine Graphalytics runs and a
+pinned edge manifest for the read-only property-graph comparison. Match commit,
+allowed edges, identifiers, direction, multiplicity and weights. Reuse the
+manifest contract for FinBench and SNB read cases. Item 1334 owns the optional
+server export and the Wave G property-graph integration after release.
+
+### Demo 2.1 Agent Memory & Reviewed Ontology Evolution
+
+Replay 200 project episodes over 12 releases, 20 late or corrected instructions, a
+withdrawal, 30 schema changes and a hidden same-name project. Check known time against
+valid time, citations, stable replay IDs, protected rejection of an incomplete or
+inconsistent proposal and unchanged historical answers after discarding a scratch
+branch.
+
+Use C25 claims and source spans, C27 time, 396 identity, 462 typed tools and 340
+invalidation. Use 459/1730 for conservativity and 457/603 for classifier status. Replay
+guarded publication with the pre-release wrappers, versioned migration receipts and
+authored closed-world guards. Qualify permission filtering before top-k and complete,
+partial or fallback reporting across surfaces.
+
+### Demo 2.2 Maritime Sensor/Track Fusion
+
+Replay public AIS and seeded radar and camera tracks, starting at 10k observations and
+scaling to 10M. Check crossing tracks, clock skew, duplicates, delayed events and
+correction of a false join. Report association accuracy, lookup p99, expiry memory and
+catch-up lag.
+
+Use GeoSPARQL 24, source provenance, C27, reviewed identity, diff and SSE. Item 996 owns
+source cursors and backpressure, 997 watermarks and retraction, 998 uncertain
+associations, and 467/C26 broker delivery and resume. Item 1000 owns the workload and
+demonstrates demand for 995–999.
+
+### Demo 2.3 Supply Chain & Defensive Threat Monitoring
+
+Use a synthetic 10k-product BOM with EPCIS events and a 100k-component CycloneDX fixture
+with a pinned OSV snapshot. Replay withdrawn advisories, diamond and cyclic dependencies
+and a vendor-only source. Check affected deployments against a component-version oracle
+and test path witnesses, latency and grants.
+
+Use F22/340 and 17 for invalidation, 18/416 and 836 for witnesses, 459 for protected
+checks, F26/F27 for temporal paths and impact, and 466/467 for purpose-limited audit and
+delivery. Check version ranges, cycle and witness bounds and bind assessments to pinned
+inputs and policy.
+
+### Demo 2.4 Public Health Outbreak Surveillance
+
+Use synthetic Synthea FHIR case records and fictional county polygons alongside
+published aggregate counts and pinned MONDO or IDO. Replay a late correction and a case
+definition change. Verify authorized aggregates, suppressed cells, import versions and
+policy across queries, explanations and generated answers.
+
+Use 458 import and licence locks, 1733 crosswalk probes, 603/793/1725 classifier checks,
+459 migration receipts, 395 aggregate disclosure tests and fixture-defined metric
+grain. Use item 466 for post-release policy and audit extensions. Use C27, GeoSPARQL and maintained views for reporting cutoffs.
+
+### Demo 2.5 Codebase & Architecture Memory
+
+Compare a pinned Sparkles checkout and a second public Rust repository with build
+metadata, symbol edges and ADRs. Replay scripted renames and moves. Check cited files
+and symbols, dependency answers and invalidation of stale briefs.
+
+Use manifest-backed selectors, a pinned edge fixture, existing SHACL checks and Git
+revision identity. Use application-generated briefs and item 340 for invalidation. Keep
+language parsers in adapters.
+
+### Demo 2.6 Financial & Regulatory Lineage
+
+Replay SEC company facts and GLEIF identifier and parent changes for 30 issuers. Check
+amount, unit, period, filing availability and corporate parent at close after a
+restatement or identity correction. Include a read-only FinBench panel.
+
+Use fixture-defined grain and allocation with versioned stored queries, item 43 for a
+bounded virtual SQL arm and 459/1733 for crosswalk review. Check exact decimals,
+C25 evidence, C27 time and existing grants after restore. Item 466 covers later audit export.
+
+### Demo 2.7 Scientific Literature Evidence Synthesis
+
+Pin 1,000 open-license Europe PMC articles and a small GO annotation corpus. Replay a
+conflicting source and a withdrawal. Score passage support, relation semantics,
+independent evidence, contradiction and abstention at equal token budgets.
+
+Use 340 for invalidation and manifest-backed passage identity. Items 1731 and 1732 can
+add import-pinned locality modules and offline certificates where a demo depends on
+them. Use ECO/RO/GO/ChEBI links, hybrid retrieval and hypothesis branches.
 
 ## Open Knowledge Graphs catalog and comparators
 
@@ -326,22 +492,22 @@ approval and spending cap and keep model, corpus and budget matched.
 
 | Cell | Workload and comparator | Qualification and delivery |
 |---|---|---|
-| Cell 1 | ORE/GO/ChEBI incremental classification against ELK, with held-out DL against Konclude and HermiT. | D oracle under 793 and E under 603/1725. Predeclare fragments, run seeded edits and full fallback, and report consistency, coverage and edit-to-complete p95. Separate parsing, cold JVM start and warm edits. [Phase 8 parity](benchmarks/el-classification/RESULTS.md#ore-2015-dl-held-out-and-final-set-item-603-phase-8) is available. |
-| Cell 2 | WDBench and Wikidata Scaling against QLever, MillenniumDB and Virtuoso Open Source. | D pins direct-property and scaling inputs, E runs matched coverage and full-response comparisons. Report failures, RDF term identity, load, index size and per-family tail latency. Keep standard and custom slices separate. |
-| Cell 3 | Geographica 2 against Jena, QLever, Virtuoso, GraphDB and Strabon. | D and E under 24. Match CRS, axis order, units, predicates and geodesic semantics where supported. Publish boundary cases and unsupported cells with index cost and latency. |
-| Cell 4 | Big-ANN YFCC-10M filtered ANN with a separate ACL-aware hybrid arm against Qdrant, pgvector with ParadeDB, and LanceDB. | D defines exact authorized top-k and E runs under 34, 82, 1031 and 464. Match distance, recall, selectivity and concurrency, then report result fill, update lag and index memory. Verify zero disallowed outputs on the fixture. |
-| Cell 5 | Incremental SHACL at 100M quads against GraphDB, RDF4J, Jena and pySHACL. | D pins the edit stream, E measures validation tails with the same durability. Verify accept or reject parity and normalized reports against fresh validation. Distinguish correctness oracles from incremental timing peers for deletes, broad shapes and SPARQL constraints. |
-| Cell 6 | LDBC SPB SF1 durable mixed load and recovery against GraphDB, Virtuoso and RDFox. | D writer baseline, E mixed-load qualification, F single-node restore and G replica recovery. Match sync, rule profiles and topology. Track throughput at stated read p99 and inference lag, acknowledged-write loss and time to correct authorized service. |
-| Cell 7 | LongMemEval temporal/update and Demo 2.1 withdrawal replay against Graphiti, Zep, Mem0, Cognee and TrustGraph. | E first qualifies fixed replay, with LoCoMo as a second memory workload. Score temporal and update accuracy, abstention, citations and cost at equal model and token budgets. Keep the product withdrawal extension separate from the published benchmark. |
-| Cell 8 | LDBC Graphalytics at two sizes and a read-only FinBench panel in Demo 2.6. | E and F under 8 and 1334. Verify graph, algorithm parameters and output against the reference. Report projection, kernel, result materialization and memory separately. Reuse the authorized projection for the FinBench and SNB read cases. |
-| Cell 9 | Text2KGBench extraction with OWL and SHACL guardrails. | E and F under 1330 and 459. Compare guarded and unguarded extraction with identical model, schema, prompts and budgets. Score relation accuracy, constraint violations, counted refusals and provenance. |
-| Cell 10 | RDF 1.2 reification and Wikidata statements, qualifiers and references against QLever, GraphDB, Oxigraph, Jena and Blazegraph. | E under the scale harness. Pin a statement-heavy slice and check RDF identity and matching answers. Measure import, storage amplification and provenance query latency. Label legacy encodings by supported semantics. |
-| Cell 11 | Versioned graph branching and time travel against Fluree, TerminusDB, QuitStore and Dolt. | F and G under 45, 52 and 460. Rehearse as-of reads, commits, branch divergence, merges and rollback under matched history, durability and data mappings. Use public Fluree documentation for clean-room comparison. |
-| Cell 12 | Embedded deployment and cold startup against Oxigraph, Kùzu, LadybugDB, CozoDB, DuckDB and SQLite. | F with pinned installed artifacts and separate embedded and server paths. Measure time to first checked query and durable write, package size, RSS and setup steps with named adapters and storage settings. |
-| Cell 13 | Fine-grained ACL overhead and formal leak-resistance cases against Stardog, GraphDB, Fluree and PostgreSQL row-level security. | D establishes the model, F qualifies cases under 395 and 466. Compare only equivalent policy boundaries and score both cost and oracle results for direct reads, history, search, inference, stale grants and repeated-query disclosure. |
-| Cell 14 | QALD-10 and LC-QuAD 2.0 ontology-grounded Ask against prompt-only GraphRAG and CypherQA. | E and F under C18 and 263. Use matched model, corpus and budgets. Report strict and projected answer scores, supported evidence, abstention and cost separately from execution-only measurements. |
-| Cell 15 | CityBench and CSRBench streams and incremental views against Memgraph, RDFox and Materialize. | E under 17 and 467 after the write and replay contracts. Check window semantics, late events, retractions and replay against recomputation. Measure sustained updates, output lag, bounds and recovery. |
-| Cell 16 | RepoBench-R and SWE-bench-lite codebase retrieval against vector RAG, Zoekt and SQLite-backed retrieval. | F under Demo 2.5 and 1329/1333. Pin repository state, gold retrieval targets and budgets. Score recall, citation validity after renames and staleness. Report any downstream task-solving score separately. |
+| Cell 1 | ORE/GO/ChEBI incremental classification against ELK, with held-out DL against Konclude and HermiT. | Wave D pins the oracle under 793, and E tests seeded edits and fallback under 603/1725. Report consistency, coverage and edit-to-complete p95, separating parsing, JVM startup and warm edits. |
+| Cell 2 | WDBench and Wikidata Scaling against QLever, MillenniumDB and Virtuoso Open Source. | Wave D pins standard and custom slices separately, and E compares matched full responses. Report failures, RDF term identity, load and index size, and per-family tail latency. |
+| Cell 3 | Geographica 2 against Jena, QLever, Virtuoso, GraphDB and Strabon. | Waves D and E match CRS, axis order, units, predicates and geodesic semantics under 24. Report boundary cases, unsupported cells, index cost and latency. |
+| Cell 4 | Big-ANN YFCC-10M filtered ANN with a separate ACL-aware hybrid arm against Qdrant, pgvector with ParadeDB, and LanceDB. | Waves D and E test exact authorized top-k under 34, 82, 1031 and 464 with zero disallowed outputs. Match distance, recall, selectivity and concurrency, and report fill, update lag and memory. |
+| Cell 5 | Incremental SHACL at 100M quads against GraphDB, RDF4J, Jena and pySHACL. | Waves D and E pin edits and verify admission and normalized reports against fresh validation. Measure incremental tails at equal durability for deletes, broad shapes and SPARQL constraints. |
+| Cell 6 | LDBC SPB SF1 durable mixed load and recovery against GraphDB, Virtuoso and RDFox. | Waves D–G cover baseline writes, mixed load, single-node restore and replica recovery at matched sync, rules and topology. Report throughput, read p99, inference lag, acknowledged-write loss and time to authorized service. |
+| Cell 7 | LongMemEval temporal/update and Demo 2.1 withdrawal replay against Graphiti, Zep, Mem0, Cognee and TrustGraph. | Wave E qualifies fixed replay and LoCoMo, then scores temporal and update accuracy, abstention, citations and cost at matched model and token budgets. Report the withdrawal extension separately. |
+| Cell 8 | LDBC Graphalytics at two sizes and a read-only FinBench panel in Demo 2.6. | Wave E and F use item 8 and the pre-release edge manifest. Check algorithm parameters and outputs, then report projection, kernel, result materialization and memory separately. |
+| Cell 9 | Text2KGBench extraction with OWL and SHACL guardrails. | Wave E and F use authored guards and item 459. Compare guarded and unguarded accuracy, violations, refusals and provenance with the same model, schema, prompts and budget. |
+| Cell 10 | RDF 1.2 reification and Wikidata statements, qualifiers and references against QLever, GraphDB, Oxigraph, Jena and Blazegraph. | Wave E pins a statement-heavy slice and checks RDF identity and answer parity per encoding. Report import cost, storage amplification and provenance query latency. |
+| Cell 11 | Versioned graph branching and time travel against Fluree, TerminusDB, QuitStore and Dolt. | Wave F exercises history, branching, merges and rollback under 45 and 52. Wave G adds 460 remotes, with matched durability and mappings and public Fluree documentation for clean-room comparison. |
+| Cell 12 | Embedded deployment and cold startup against Oxigraph, Kùzu, LadybugDB, CozoDB, DuckDB and SQLite. | Wave F tests embedded and server paths separately on pinned artifacts. Report first checked query and durable write, package size, RSS, setup steps, adapters and storage settings. |
+| Cell 13 | Fine-grained ACL overhead and formal leak-resistance cases against Stardog, GraphDB, Fluree and PostgreSQL row-level security. | Waves D and F measure equivalent policies under 395 across reads, history, search, inference, stale grants and repeated-query disclosure. Item 466 extends policy and audit coverage after release. |
+| Cell 14 | QALD-10 and LC-QuAD 2.0 ontology-grounded Ask against prompt-only GraphRAG and CypherQA. | Waves E and F compare under C18 and 263 with matched models, corpora and budgets. Report strict and projected scores, evidence, abstention and cost apart from execution-only measurements. |
+| Cell 15 | CityBench and CSRBench streams and incremental views against Memgraph, RDFox and Materialize. | Wave E follows the write and replay contracts under 17 and 467. Check windows, late events, retractions and replay against recomputation, and report throughput, lag, bounds and recovery. |
+| Cell 16 | RepoBench-R and SWE-bench-lite codebase retrieval against vector RAG, Zoekt and SQLite-backed retrieval. | Wave F uses Demo 2.5’s manifest and pinned gold retrieval targets under equal budgets. Score recall, citation validity after renames and staleness separately from downstream task solving. |
 
 ## Tracks and decisions
 
@@ -627,8 +793,8 @@ the write screen, which item 1134 qualifies on Boat or a local host.
 
 ### Numbered phases of items 453, 455 and 456
 
-These phases of the engine workstreams are ready to start. Each row names its
-workstream, and the spec that holds the design gives its gates. They run in Wave A.
+Each row names its workstream and design gates. Wave D owns the baseline and
+shared contracts. Dependent implementation and scale work follow the named owners.
 
 | # | Item | Spec | Size | Workstream |
 |---|---|---|---|---|
@@ -712,7 +878,7 @@ and shared capability work above. Each phase keeps its declared prerequisites an
 | 19 | **Query-time reasoning.** Phase 2 has `auto` with its cost model, the dataset setting, reuse of tables across commits, the MCP argument, the G08 mapping, the UI selector, OWL 2 QL rewriting and hybrid Jena rules under `@hybrid jena`. Item 985 covers what the OWL 2 QL rewriting leaves out. Phase 3 keeps tables current through F13 after item 417, and adds `why` provenance on tables for F18. Items 190 and 193 cover Phase 1's remaining per-query costs and DESCRIBE support, and item 909 the C19 lock of the query-time setting. | [F17](specs/F17-query-time-reasoning.md#outcome) | L | High |
 | 25 | **Query extension completion.** Dynamic dispatch, foreign callbacks, batching, additional aggregate arities and measurements remain, including native Java dispatch beside ARQ. | [P03](specs/P03-query-extensions.md#roadmap-follow-ups-2026-10-12) | M | Medium |
 | 27 | **Live query profiling and verified rewrites.** The static plan overlay is available. The running-query registry, live operator progress and hotspot views remain planned, followed by C18 Phase 6's result-equivalent rewrite suggestions and their integration in the live plan. | [U04](specs/U04-live-query-profiling.md), [C18](specs/C18-natural-language-questions-and-ingest/README.md) Phase 6 | M | Medium |
-| 457 | **Ontology workbench.** This parent indexes remaining whole Manchester documents, ontology refactoring, semantic diffs, RDF-to-OWL and SHACL translation, the external DL bridge, general justifications and repairs, and the U07/U12 diagram. Items 1731 and 1733 own locality extraction and semantic SSSOM certification, while 1380 and 1381 own the remaining classifier-backed frames. The linked Outcomes record the delivered ontology API and editing baseline. | [F21](specs/F21-ontology-api.md#ontology-workbench-workstream), [U12](specs/U12-ontology-workbench/SPEC.md#outcome) | XL | High |
+| 457 | **Ontology workbench.** Complete syntax, refactoring, reasoning and diagram work in the [ontology prerequisites](#wave-c-ontology-and-data-platform). The linked Outcomes record the editing baseline. | [F21](specs/F21-ontology-api.md#ontology-workbench-workstream), [U12](specs/U12-ontology-workbench/SPEC.md#outcome) | XL | High |
 | 539 | **Ontology read budget, controls and scale.** Refuse reads above F21 §4.5's configured triple count with `507` and code `ontology-size`, and measure reads, checks and edits on LUBM and large OBO ontologies against A7. Carry primary and composed cancellation and deadlines through retained-state resolution, cache access, cold generation decoding and replay, with request and server admission accounting for complete preparation. Cold historical preparation currently polls primary cancellation and deadlines, while additional composed cancellation is checked around that preparation. | [F21](specs/F21-ontology-api.md#outcome) | S | Medium |
 | 559 | **Fetched ontology imports.** Let an ontology read fetch an `owl:imports` target that is not a graph of the dataset, through the outbound policy and only when the caller asks for it, as the reasoner's `imports: fetch` does. Reads now follow imports to graphs of the dataset only, through the import map and the resource catalog's vocabularies, and the ontology editor's explicit fetch stores a remote import as a graph. | [F21](specs/F21-ontology-api.md#outcome) | S | Medium |
 | 1339 | **Kept classification selectors in Python and Node.js.** Give the Python and Node.js `axioms` and `entity` methods the `classification`, `elOnly` and `resultId` selectors that the library, HTTP and the JVM take for kept entity reports and inferred axiom listings, with their tests. Their typed wrappers build fixed arguments, so neither binding can pass the selector. | [F24](specs/F24-owl-classification/SPEC.md#outcome) | S | Low |
@@ -720,8 +886,8 @@ and shared capability work above. Each phase keeps its declared prerequisites an
 | 1497 | **Classification publication off the writer.** A `classify` publication encodes the taxonomy and scans the definition's graph while it holds the dataset writer, so other writers wait for a time that grows with the taxonomy. Compute the change against a snapshot before taking the writer, check under the writer only that the graph did not change since, and measure the writer's hold time on SNOMED CT before and after. | [F24](specs/F24-owl-classification/SPEC.md#durable-and-automatic-classification) | M | Medium |
 | 1498 | **Submitter recheck at classification publication.** The worker checks a `classify` run's submitter when it claims the run, so a grant revoked during a run of several hours does not stop the publication. Check the submitter's grants again under the writer before the publication commits, through the publish fence, and test a revocation during a run. | [F24](specs/F24-owl-classification/SPEC.md#durable-and-automatic-classification) | S | Medium |
 | 1264 | **Admission before allocation in kept and full runs.** The context table grows before its admission, changed premises are normalized and interned before the build budget is installed, the general index buffers, the role closure, the profile check's list and the roots allocate before they are counted, and `Axioms::bytes` counts each disjointness set's header twice. Admit each of them before it allocates, and make the diagnostic of `Gauge::tell` report the numeric budget's own refusal. | [F24](specs/F24-owl-classification/SPEC.md#outcome) | M | Low |
-| 603 | **Native OWL 2 DL classification at EL speed.** Item 603 indexes remaining Phase 7 engine scope and Phase 8 coverage, proof and Intel acceptance. On held-out and final inputs, Konclude matched all 249 complete results and HermiT matched all 236 returned complete comparisons. The sweep recorded 132 partial results, one Sparkles timeout and two invalid-IRI rejects. Item 1220 owns the four residual rooted proof obligations, 1705 and 1706 own large frontiers and failed rooted attempts, and 1425, 1540 and 1541 own the remaining shoi-022 and part022 p01 cases. The [historical shoi-042 split arm](specs/F24-owl-classification/SPEC.md#item-1075-binary-splitting-over-disjunctive-equalities-of-constants) completed with HermiT parity under the 524,288 bound. Keep that switch configuration separate from the current default evidence. Item 1725 owns incremental timing for the delivered item 753 scope. Complete accepted-input coverage and a global proof remain gates alongside the quiet Intel ORE comparison with Konclude and the speed target in the milestone above. See the [Phase 8 report](benchmarks/el-classification/RESULTS.md#ore-2015-dl-held-out-and-final-set-item-603-phase-8). | [F24](specs/F24-owl-classification/SPEC.md#non-goals) | XL | High |
-| 1025 | **Assertion-heavy Horn realness.** This parent closes with the single Intel timing checklist in item 1621. Item 1720 separately qualifies the later subsumer reductions of item 1620. Item 1028 retains unchanged-input and layout costs. The linked measurements preserve the historical realness arms. | [F24](specs/F24-owl-classification/SPEC.md#outcome), [measurements](benchmarks/el-classification/RESULTS.md#realness-in-the-horn-rules-with-individuals) | M | Low |
+| 603 | **Native OWL 2 DL classification at EL speed.** Finish the Phase 7 engine work and the [Phase 8 coverage, proof and Intel gates](#native-dl-acceptance). | [F24](specs/F24-owl-classification/SPEC.md#non-goals) | XL | High |
+| 1025 | **Assertion-heavy Horn realness.** Item 1621 owns the remaining Intel checklist. The [shared timing rules](#shared-acceptance-and-ownership) separate it from the subsumer and unchanged-input comparisons. | [F24](specs/F24-owl-classification/SPEC.md#outcome), [measurements](benchmarks/el-classification/RESULTS.md#realness-in-the-horn-rules-with-individuals) | M | Low |
 | 1725 | **Benchmark-host confirmation of incremental native DL classification.** Confirm item 753's small-edit latencies, fallback costs, retained classifier memory and process resident memory on `atlas` against cold and fresh full classification across Horn ontologies with individuals, keys, universal properties and data restrictions, unrooted counting ALCHIQ workloads under cautious and eager expansion, and `tierd_data` counting workloads, checking exact taxonomy and consistency parity on every edit and publishing the `atlas` run record in the EL classification benchmark report. | [F24](specs/F24-owl-classification/SPEC.md#incremental-native-dl-classification), [measurements](benchmarks/el-classification/RESULTS.md#incremental-native-dl-classification) | S | Medium |
 | 1292 | **The Horn memory budget on `ore_ont_9724`.** The Horn rules pass their memory budget on `ore_ont_9724`, which is the larger of 1 GiB and 64 times the bytes of the run's index and axioms and does not depend on the host's memory. The run then leaves out the file's 1,149 functional, inverse-functional and inverse-property axioms, and their modules reach 20,463 classes. Find why the saturation grows past the budget, then reduce its cost or give the budget a measured exception, while item 693 follows the two Uberon-based files that pass the same budget. | [F24](specs/F24-owl-classification/SPEC.md#the-horn-rules) | M | Medium |
 | 1705 | **Incomparable named-class cross-products in rooted classification.** Under rooted Condition C2, named classes over `x` are pairwise incomparable, so multi-level covering disjunction trees such as BFO 1.1 generate tens of thousands of non-subsumed frontier disjunctions per context and pass 524,288 conclusions on `ore_ont_5359` and ablated `ore_ont_13545` and `ore_ont_9890` even after item 1284's self- and partner-subsumed elision. Recover exact HermiT taxonomies within 524,288 conclusions on those three files without weakening Condition C2 completeness or ordinary Horn coverage. | [F24](specs/F24-owl-classification/SPEC.md#the-rooted-work-bound-on-development-files) | M | Medium |
@@ -774,14 +940,14 @@ and shared capability work above. Each phase keeps its declared prerequisites an
 | 687 | **`reason --prevent-invalid-references`.** ROBOT checks the axioms for references to deprecated and dangling entities before it reasons, logs them and fails with `--prevent-invalid-references true`. `sparkles ontology reason` accepts `false` and refuses `true`. | [F24](specs/F24-owl-classification/SPEC.md#outcome) | S | Low |
 | 688 | **ROBOT's figures for `reduce`, `relax`, `materialize` and the chains on the benchmark host.** The ROBOT workflows comparison takes `robot reason` from the benchmark host and `robot reduce`, `relax`, `materialize` and `reason relax reduce` from one run on a loaded laptop. Run ROBOT 1.9.11's commands on the benchmark host with the same files and rounds as the Sparkles commands, compare their outputs axiom for axiom with the Sparkles outputs on GO, ChEBI lite and an ORE 2015 EL sample, including each option, and replace the laptop figures. For `materialize` this covers regulates on GO, every property on GO, ChEBI lite and the ORE sample, and the chain `reason materialize reduce`, whose outputs are compared with ROBOT's only on part of and has role. | [EL results](benchmarks/el-classification/RESULTS.md#robot) | S | Low |
 | 691 | **`reason --reasoner emr`.** ROBOT's `reason` with the expression materializing reasoner also asserts the direct superclasses `ObjectSomeValuesFrom(p C)` for every object property, as `materialize` does with no term. `sparkles ontology reason` accepts `emr` with a warning and asserts named superclasses only. | [F24](specs/F24-owl-classification/SPEC.md#outcome) | S | Low |
-| 458 | **Resource catalog.** This parent indexes source storage and credentialed ingestion, mirrors, monitoring, vocabulary usage and deprecation, and branch lock-bump proposals. Monitoring uses the delivered C26 substrate. Source storage follows 61, reservation protection uses 81, and X18 follows 455. The C30 Outcome records verified loads and catalog policies. | [C30](specs/C30-resource-catalog/README.md) | L | High |
+| 458 | **Resource catalog.** Complete the source store, credentialed ingestion, mirrors, monitoring and vocabulary workflows. See the [catalog dependencies](#wave-c-ontology-and-data-platform). | [C30](specs/C30-resource-catalog/README.md) | L | High |
 | 1390 | **Resume catalog distribution downloads.** Keep authenticated partial files by pinned digest, resume with HTTP Range through the outbound policy, and verify the finished stream. Exercise interruption and a server that changes its response before satisfying C30’s second acceptance gate. | [C30](specs/C30-resource-catalog/SPEC.md#phase-2-verified-source-loads-and-vocabulary-policies) | S–M | Medium |
 | 1391 | **Keep the current source manifest past commit pruning.** A historical manifest follows its retained commit annotation. Keep commit-bound graph provenance so a dataset can reload from its sources and apply their terms when the original annotation ages out. | [C30](specs/C30-resource-catalog/SPEC.md#phase-2-verified-source-loads-and-vocabulary-policies) | S–M | Medium |
 | 1470 | **Licence gates for catalog search and OLS4 discovery.** Apply the redistribution verdict when JSON discovery routes expose restricted ontology data. Keep inaccessible terms and graphs from affecting the verdict. | [C30](specs/C30-resource-catalog/SPEC.md#licences) | M | Medium |
 | 1471 | **Licence gates for offline repository copies.** Repository copies have no catalog association and do not check Phase 2 manifests retained in backups. Give copies a way to resolve the applicable catalog terms and check every selected backup before transfer. | [C30](specs/C30-resource-catalog/SPEC.md#licences) | M | Medium |
 | 1472 | **Confirm Graph Store licence check latency on Intel.** Time named-graph GETs with empty and populated catalogs, one retained source manifest and about 128 retained manifests. Compare the pre-525 base `a599af6a` against the landed item 525 revision on one Intel worker with release binaries. | [C30](specs/C30-resource-catalog/SPEC.md#licences) | S | Medium |
 | 526 | **Croissant export of the resource catalog.** ML consumers read dataset metadata as MLCommons Croissant, and the catalog describes itself only in DCAT 3. | [C30](specs/C30-resource-catalog/SPEC.md#description-in-dcat-3-prov-o-spdx-vann-and-void) | S | Low |
-| 459 | **Checks and protected merges.** This parent indexes lint in 1138, general proposed merges in 1139, semantic conservativity in 1730, and remaining usage analysis, check records, comments, CI runner and status phases. Items 1655–1659 extend governed vocabulary change requests independently of the general workflow. The C31 Outcome records required gate suites. | [C31](specs/C31-checks-and-protected-merges/README.md) | L | Medium–high |
+| 459 | **Checks and protected merges.** Items 1138, 1139 and 1730 own lint, general proposed merges and conservativity. The [ontology prerequisites](#wave-c-ontology-and-data-platform) track broader review and check work. | [C31](specs/C31-checks-and-protected-merges/README.md) | L | Medium–high |
 | 1138 | **C31 lint check.** Gate suites have no lint check, since lint reads document text and not a dataset state. Add a check that lints the SPARQL of stored queries and the `sh:select` and `sh:ask` literals of the target's shapes as a gate check. | [C31](specs/C31-checks-and-protected-merges/SPEC.md#candidate-phases) | S | Low |
 | 1139 | **Merge requests.** Gate results attach to the merge response, the task detail and the record in the merge commit, and no object describes a proposed merge before it runs. Item 627's change requests hold a proposal and its review state for governed vocabularies. Add a merge request for any protected branch that also holds the gate results of the proposal before it merges. | [C31](specs/C31-checks-and-protected-merges/SPEC.md#candidate-phases) | M | Medium |
 | 1375 | **Gate verdicts in merge previews.** The merge preview `GET /$/merge` does not run the target's required gate suites, so a caller learns of a failing gate only from the merge or its dry run. Build the candidate for a preview of a gated target and return the verdict it would meet, bounded like the merge. | [C31](specs/C31-checks-and-protected-merges/SPEC.md#outcome) | S | Medium |
@@ -977,7 +1143,7 @@ spec sections.
 | 1244 | **Small costs of the closure operators in demand programs.** It holds one line per accepted small cost. On `forge`, `owl-rl` uncached demand `q6` of `5ef06e3f` was 2.5 to 3.6% slower than `5f3f69c2` in 29 of 30 rounds at about 1.6 s. On `forge`, `owl-rl` uncached demand `q5` of `5ef06e3f` was 4 to 8% slower than `5f3f69c2` in 27 of 30 rounds at about 35 ms. Count instructions for both queries, and if the sort of a session's exported facts causes the cost, sort only the tables that are cached or reused, by the next F23 Phase 2 change or 2026-12-04, whichever comes first. | [F23](specs/F23-reasoner-core/PLAN.md#phase-2-closure-operators-in-demand-programs-item-521s-first-half), [measurements](benchmarks/reasoning/RESULTS.md#query-time-closure-operators-on-owl2bench) | S |
 | 445 | **First-call cost of a Python file-object load.** A one-triple load from a file object in a new process measured 6.4 ms on atlas, against 2.7 ms for the previous binding's transaction. Find where the 4 ms go, such as the start of the signal watcher and of the request's thread, and remove the fixed cost. | [Loading results](benchmarks/loading/RESULTS.md#python-file-objects) | S |
 | 1 | **Benchmark refresh.** Later X06 batches, BSBM at 100M, a rerun of the BSBM BI driver cells and the regeneration of the published tables remain. | [X06](specs/X06-benchmark-coverage.md), [F16](specs/F16-materialization-at-scale.md), [X08](specs/X08-disk-spill-and-server-memory.md#33-the-default-and-small-profiles) §3.3 | M |
-| 452 | **Benchmark gates and competitive coverage.** Several areas that the engine rewrites touch have no performance gate, and several comparisons are missing, such as a reasoning suite and BSBM Explore throughput. Items 469 to 473 add the gates before any rewrite. Competitive coverage then runs one benchmark at a time, weakest claims first, and each loss it finds becomes a Wave A item. | [X06](specs/X06-benchmark-coverage.md#benchmark-gates-and-competitive-coverage-workstream) | XL |
+| 452 | **Benchmark coverage.** Use the existing gates in items 469–473. Wave E starts with the weakest comparisons, including reasoning and BSBM Explore throughput, and assigns measured losses to the relevant implementation owners. | [X06](specs/X06-benchmark-coverage.md#benchmark-gates-and-competitive-coverage-workstream) | XL |
 | 791 | **An OWL 2 RL reference engine.** Konclude, HermiT and ELK do not materialize OWL 2 RL. Nemo, an open-source Rust Datalog engine, is the reference, with the OWL 2 RL/RDF rules written as a Nemo program, and its closures equal Sparkles' triple for triple on LUBM, OWL2Bench and the W3C OWL 2 RL test cases. `mise run bench:rl-reference` times full materialization on one and all threads, incremental insertion and deletion and peak memory. [Full materialization times and memory](benchmarks/reasoning/RESULTS.md#against-nemo) on a benchmark worker are published for LUBM(10), LUBM(100) and OWL2Bench(1) and (5) under the `owl-rl` and `rdfs` profiles, and Sparkles is ahead of Nemo on every row. The remaining work runs the same measurement on the benchmark host, adds OWL2Bench(2) to (4) and the incremental runs, and records each loss as its own item. | [X06](specs/X06-benchmark-coverage.md#owl-2-rl-reference-engine), [Reasoning methodology](benchmarks/reasoning/README.md#the-owl-2-rl-reference) | S |
 | 797 | **RDFox as an OWL 2 RL reference.** RDFox is the fastest published OWL 2 RL and Datalog materializer, but its evaluation agreement allows results to be published only after an application to its vendor at least 30 days in advance and forbids naming it without the vendor's approval. Revisit it if item 791's measurements show that Nemo is too slow to be a meaningful baseline, with the maintainer's decision on an evaluation key and on the vendor's written approval to publish. | [X06](specs/X06-benchmark-coverage.md#owl-2-rl-reference-engine) | S |
 | 815 | **Witness preparation within the deletion's bound.** An incremental run with witnesses prepares them for the removed facts before the deletion starts, and the bound on the deletion's visits and memory leaves that work out and counts what it keeps as part of its starting point. A deletion whose witness preparation reaches most of a large closure can therefore exceed a full run's memory before the bound applies. Count the preparation's rule instances and charges against the same bound, or fall back before a preparation that cannot be bounded. | [Reasoning](reasoning/README.md#reasoning-and-validation), [F18](specs/F18-explanations-and-entailment-diffs.md#reasoner-witnesses-item-416) | S |

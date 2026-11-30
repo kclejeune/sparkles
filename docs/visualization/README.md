@@ -723,14 +723,14 @@ are tracked in the [central roadmap](../ROADMAP.md).
 * **Ontology editor and DL Query.** Classifier-backed property and individual entailments
   depend on F24 and roadmap item 1380. IRI policy lives in browser storage per
   dataset (item 610), and rename does not cover IRIs inside triple terms; triple-term
-  rename and an editable schema diagram are tracked in roadmap item 457. DL Query instance
-  reuse an eligible assertion-inclusive kept saturation. In automatic mode, queries outside
+  rename and an editable schema diagram are tracked in roadmap item 457. DL Query
+  instance answers reuse an eligible assertion-inclusive kept saturation. In automatic mode, queries outside
   OWL 2 EL still copy the ontology into memory for RL rules, where class answers may be
   incomplete (roadmap item 662).
-* **Kept and materialized inference frames.** The inferred tree and named-class frames
-  read the kept taxonomy. Property and individual frames use materialized inference.
-  Named-class frames display up to 1,000 rows
-  per part, including emitted taxonomy axioms. Materialized sources report unknown
+* The inferred named-class tree and named-class frames read the kept taxonomy.
+  Inferred object-property and data-property trees, individual listings, and property
+  and individual frames use materialized inference. Named-class frames display up to
+  1,000 rows per part, including emitted taxonomy axioms. Materialized sources report unknown
   completeness and consistency. Explanation links wait for F24 justifications under
   roadmap item 1381. The full **Classify tree** action uses explicit POST pages.
 * **Thesaurus editor.** The editor reads up to 2,000 narrower concepts per concept and
