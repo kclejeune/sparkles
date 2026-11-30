@@ -141,6 +141,19 @@ fn holds(a: &Answer, sub: &str, sup: &str) -> bool {
 }
 
 const UNION: &str = "SubClassOf(:X ObjectUnionOf(:Y :Z))";
+const NESTED_PATTERN: &str = r#"SubClassOf(:P ObjectUnionOf(:B DataSomeValuesFrom(:d DatatypeRestriction(xsd:string xsd:pattern "a*"))))"#;
+
+fn assert_pattern_decline(sat: &Saturation) {
+    assert!(!sat.dl_data_last);
+    assert!(
+        sat.dl_data_why
+            .as_deref()
+            .is_some_and(|why| why.starts_with("Tier D leaves out axiom ")),
+        "{:?}",
+        sat.dl_data_why
+    );
+    assert_eq!(sat.dl_data_wired, 0);
+}
 
 #[test]
 fn functional_data_properties_no_longer_keep_tier_d_from_object_unions() {
@@ -731,9 +744,797 @@ fn a_decline_at_the_cap_after_a_valid_clause_answers_as_the_run_without_the_atte
 }
 
 #[test]
+fn a_standalone_pattern_preserves_supported_datatype_entailments() {
+    let pattern = r#"SubClassOf(:Pattern DataSomeValuesFrom(:d DatatypeRestriction(xsd:string xsd:pattern "[A-Z]")))"#;
+    let numeric = r#"
+        SubClassOf(:Source ObjectUnionOf(
+            DataSomeValuesFrom(:d DatatypeRestriction(xsd:float xsd:minInclusive "0.0"^^xsd:float))
+            DataSomeValuesFrom(:d DatatypeRestriction(xsd:double xsd:minInclusive "0.0"^^xsd:double))))
+        SubClassOf(DataSomeValuesFrom(:d DataUnionOf(xsd:float xsd:double)) :Target)
+        SubClassOf(:Other DataSomeValuesFrom(:d DatatypeRestriction(xsd:integer xsd:minInclusive "1"^^xsd:integer)))
+        SubClassOf(:ObjectSource ObjectUnionOf(:Left :Right))
+        SubClassOf(:Left :ObjectTarget)
+        SubClassOf(:Right :ObjectTarget)
+    "#;
+    let opts = Opts {
+        counting: true,
+        rooted: true,
+        ..Opts::default()
+    };
+    let (control, expected, _) = run(numeric, opts);
+    assert!(control.dl_data_last);
+    assert!(control.excluded().is_empty());
+    assert!(holds(&expected, "Source", "Target"));
+
+    let (sat, got, _) = run(&format!("{pattern}\n{numeric}"), opts);
+    assert!(got.consistent);
+    assert!(holds(&got, "ObjectSource", "ObjectTarget"));
+    assert!(
+        holds(&got, "Source", "Target"),
+        "standalone pattern discarded supported datatype entailments: {got:?}"
+    );
+    assert!(sat.dl_data_last);
+    let [refused] = sat.excluded() else {
+        panic!("expected exactly the pattern exclusion: {:?}", got.excluded);
+    };
+    assert_eq!(refused.axiom, axioms(pattern)[0]);
+    assert!(matches!(refused.gap, Gap::Outside { .. }));
+
+    let float_only = numeric.replace("DataUnionOf(xsd:float xsd:double)", "xsd:float");
+    let (sat, got, _) = run(&format!("{pattern}\n{float_only}"), opts);
+    assert!(sat.dl_data_last, "{:?}", sat.dl_data_why);
+    assert_eq!(
+        sat.excluded(),
+        [profile_exclusion(axioms(pattern).remove(0))]
+    );
+    assert!(got.consistent && !got.unsat.contains("Source"));
+    assert!(!holds(&got, "Source", "Target"));
+    assert!(holds(&got, "ObjectSource", "ObjectTarget"));
+}
+
+const STANDALONE_PATTERN: &str =
+    r#"SubClassOf(:P DataSomeValuesFrom(:d DatatypeRestriction(xsd:string xsd:pattern "a*")))"#;
+
+fn profile_exclusion(axiom: AxiomKind) -> Excluded {
+    let why = el_break(&axiom).expect("out-of-profile axiom");
+    Excluded {
+        axiom,
+        gap: Gap::Outside {
+            rule: why.rule.to_owned(),
+            message: why.message,
+        },
+    }
+}
+
+#[test]
+fn the_standalone_pattern_preserves_functional_and_boolean_proofs_without_counting() {
+    let functional = r#"
+        FunctionalDataProperty(:d)
+        SubClassOf(:A ObjectUnionOf(:B DataHasValue(:d "1"^^xsd:integer)))
+        SubClassOf(:A ObjectUnionOf(:C DataHasValue(:d "2"^^xsd:integer)))
+        SubClassOf(:B :E)
+        SubClassOf(:C :E)
+    "#;
+    let boolean = r#"
+        SubClassOf(:A DataSomeValuesFrom(:d xsd:boolean))
+        SubClassOf(DataHasValue(:d "true"^^xsd:boolean) :B)
+        SubClassOf(DataHasValue(:d "false"^^xsd:boolean) :B)
+    "#;
+    let expected = profile_exclusion(axioms(STANDALONE_PATTERN).remove(0));
+    for (premises, target) in [(functional, "E"), (boolean, "B")] {
+        let body = format!("{STANDALONE_PATTERN}\n{premises}\n{UNION}");
+        let (sat, answer, _) = run(&body, Opts::default());
+        assert!(sat.dl_data_last, "{:?}", sat.dl_data_why);
+        assert_eq!(sat.dl_data_wired, 1);
+        assert_eq!(sat.excluded(), std::slice::from_ref(&expected));
+        assert!(!answer.unsat.contains("A"));
+        assert!(holds(&answer, "A", target), "{answer:?}");
+    }
+}
+
+#[test]
+fn only_whole_named_string_pattern_axioms_are_selected_out() {
+    let eligible = |body: &str| isolated_string_pattern(&axioms(body)[0]);
+    assert!(eligible(STANDALONE_PATTERN));
+    let typed = STANDALONE_PATTERN.replace("\"a*\"", "\"a*\"^^xsd:string");
+    assert!(eligible(&typed));
+    for body in [
+        STANDALONE_PATTERN.replace(":P ", "owl:Thing "),
+        STANDALONE_PATTERN.replace(":P ", "owl:Nothing "),
+        STANDALONE_PATTERN.replace(":d ", "owl:topDataProperty "),
+        STANDALONE_PATTERN.replace(":d ", "owl:bottomDataProperty "),
+        STANDALONE_PATTERN.replace(":d ", ":d :e "),
+        STANDALONE_PATTERN.replace("xsd:string", "xsd:integer"),
+        STANDALONE_PATTERN.replace("xsd:string", ":Alias"),
+        STANDALONE_PATTERN.replace("xsd:pattern", ":pattern"),
+        STANDALONE_PATTERN.replace("\"a*\"", "\"a*\"@en"),
+        STANDALONE_PATTERN.replace("\"a*\"", "\"1\"^^xsd:integer"),
+        STANDALONE_PATTERN.replace("\"a*\"", "\"a*\" xsd:minLength \"1\"^^xsd:integer"),
+        STANDALONE_PATTERN.replace("SubClassOf", "EquivalentClasses"),
+        NESTED_PATTERN.to_owned(),
+        r#"SubClassOf(DataSomeValuesFrom(:d DatatypeRestriction(xsd:string xsd:pattern "a*")) :P)"#
+            .to_owned(),
+        r#"SubClassOf(:P ObjectIntersectionOf(:B DataSomeValuesFrom(:d DatatypeRestriction(xsd:string xsd:pattern "a*"))))"#
+            .to_owned(),
+    ] {
+        assert!(!eligible(&body), "{body}");
+    }
+}
+
+fn build_data_attempt(
+    sat: &mut Saturation,
+    all: &[&AxiomKind],
+    l: &Limits,
+) -> Result<(Axioms, Index, usize, OutsideEl, usize), Error> {
+    let outside = all
+        .iter()
+        .enumerate()
+        .filter_map(|(i, k)| el_break(k).map(|why| (i, (why.rule.to_owned(), why.message))))
+        .collect();
+    sat.dl_data = DataMode::Attempt;
+    sat.build(
+        all,
+        &outside,
+        None,
+        1,
+        0,
+        0,
+        l,
+        AttemptProvenance::Ineligible,
+    )
+}
+
+#[test]
+fn the_selection_preserves_atoms_clauses_and_original_candidate_ordinals() {
+    let declarations = axioms(
+        "Declaration(Class(:A)) Declaration(Class(:C)) Declaration(Class(:L))
+         Declaration(Class(:M)) Declaration(Class(:R)) Declaration(Class(:T))
+         Declaration(Class(:Z))",
+    );
+    let retained = axioms(
+        r#"
+        FunctionalDataProperty(:d)
+        SubClassOf(:C ObjectUnionOf(:L DataHasValue(:d "1"^^xsd:integer)))
+        SubClassOf(:T ObjectUnionOf(:R DataHasValue(:d "2"^^xsd:integer)))
+        SubClassOf(DataHasValue(:d "1"^^xsd:integer) :L)
+        "#,
+    );
+    let skipped: Vec<_> = ["A", "M", "Z"]
+        .iter()
+        .flat_map(|name| axioms(&STANDALONE_PATTERN.replace(":P", &format!(":{name}"))))
+        .collect();
+    let expected: Vec<_> = skipped.iter().cloned().map(profile_exclusion).collect();
+    let control: Vec<_> = declarations.iter().chain(&retained).collect();
+    let mixed: Vec<_> = declarations
+        .iter()
+        .chain(skipped.iter().rev())
+        .chain(retained.iter().rev())
+        .chain(&skipped[..1])
+        .collect();
+    let o = Opts::default();
+    let l = limits(o);
+    let mut plain = fresh(o);
+    let (plain_ax, _, _, plain_shape, _) = build_data_attempt(&mut plain, &control, &l).unwrap();
+    let mut projected = fresh(o);
+    let (ax, _, _, shape, _) = build_data_attempt(&mut projected, &mixed, &l).unwrap();
+    assert_eq!(projected.dl_data_wired, 1);
+    assert_eq!(plain_shape.taken, 2);
+    assert_eq!(shape.horn, plain_shape.horn + 3);
+    assert_eq!(shape.taken, plain_shape.taken);
+    assert_eq!(projected.excluded(), expected);
+    assert_eq!(projected.interner.nodes, plain.interner.nodes);
+    let atoms = &projected.interner.dt.atoms;
+    assert!(!atoms.is_empty());
+    assert_eq!(atoms, &plain.interner.dt.atoms);
+    let ranges = projected.interner.dt.ranges().unwrap();
+    let plain_ranges = plain.interner.dt.ranges().unwrap();
+    for atom in atoms {
+        assert_eq!(ranges.nf(atom.range), plain_ranges.nf(atom.range));
+    }
+    // With the same signature, the body occurrences and emitted clauses have the same
+    // expression IDs, including the implications that the checker adds as subsumptions.
+    let as_set = |subs: &[(Ex, Ex)]| subs.iter().copied().collect::<BTreeSet<_>>();
+    assert_eq!(as_set(&ax.subs), as_set(&plain_ax.subs));
+    assert_eq!(ax.dl.unwrap().clauses, plain_ax.dl.unwrap().clauses);
+    for key in &skipped {
+        assert!(projected.interner.scope_axiom_growth(key).unwrap() > 0);
+    }
+
+    let refused = axioms(NESTED_PATTERN).remove(0);
+    let mut blocked = mixed.clone();
+    blocked.push(&refused);
+    let mut sorted: Vec<_> = blocked
+        .iter()
+        .copied()
+        .filter(|k| el_break(k).is_some())
+        .collect();
+    sorted.sort();
+    sorted.dedup();
+    assert_eq!(sorted.len(), 6);
+    let ordinal = sorted.binary_search(&&refused).unwrap();
+    assert_eq!(ordinal, 3);
+    let mut declined = fresh(o);
+    build_data_attempt(&mut declined, &blocked, &l).unwrap();
+    assert_pattern_decline(&declined);
+    assert_eq!(declined.dl_data_next, Some(DataMode::Off));
+    assert_eq!(declined.dl_data_cause, DeclineCause::Other);
+    assert_eq!(
+        declined.dl_data_why.as_deref(),
+        Some("Tier D leaves out axiom 3 of the 6 outside OWL 2 EL")
+    );
+    assert!(!declined.report_replaced);
+    assert!(declined.excluded().is_empty());
+}
+
+fn selection_scan_fixture() -> Vec<AxiomKind> {
+    use std::fmt::Write as _;
+    let mut body =
+        format!("{STANDALONE_PATTERN}\nSubClassOf(:B DataSomeValuesFrom(:d xsd:boolean))");
+    for i in 0..=DATA_CANDIDATE_POLL_STEP {
+        write!(body, "\nSubClassOf(:X{i} ObjectUnionOf(:Y :Z))").unwrap();
+    }
+    // The original vector still holds every duplicate slot after its sort and dedup.
+    for _ in 0..3 {
+        body.push_str("\nSubClassOf(:X0 ObjectUnionOf(:Y :Z))");
+    }
+    axioms(&body)
+}
+
+#[test]
+fn only_the_original_split_input_enters_selection() {
+    use std::cell::Cell;
+    use std::rc::Rc;
+
+    let o = Opts {
+        rooted: true,
+        ..Opts::default()
+    };
+    let original =
+        format!("{STANDALONE_PATTERN}\n{UNION}\nSubClassOf(:A DataSomeValuesFrom(:d xsd:boolean))");
+    // Exercise the shared entry after branch source assembly.
+    for (forked, top_case, extra) in [
+        (false, false, ""),
+        (true, false, "DifferentIndividuals(:a :b)"),
+        (false, true, "SubClassOf(:Replacement :A)"),
+    ] {
+        let ax = axioms(&format!("{extra}\n{original}"));
+        let refs: Vec<_> = ax.iter().collect();
+        let mut sat = fresh(o);
+        sat.split_cfg = Some(SplitBranchCfg {
+            mode: dl_rules::SplitMode::Disabled,
+            probe: 0,
+            top_probe: 0,
+            top_probe_total: false,
+            epoch: 1,
+            forked,
+            top_case,
+            orig_individuals: std::sync::Arc::default(),
+            neq: Vec::new(),
+        });
+        let scanned = Rc::new(Cell::new(false));
+        let scan_hook = scanned.clone();
+        admission_test::with_hook(
+            move |point| {
+                if matches!(point, admission_test::Point::DataSelectionCount(_)) {
+                    scan_hook.set(true);
+                }
+            },
+            || build_data_attempt(&mut sat, &refs, &limits(o)),
+        )
+        .unwrap();
+        assert_eq!(scanned.get(), !forked && !top_case);
+        if forked || top_case {
+            assert_pattern_decline(&sat);
+            assert_eq!(sat.dl_data_next, Some(DataMode::Off));
+            assert!(!sat.report_replaced);
+        } else {
+            assert_eq!(sat.dl_data_wired, 1);
+            assert_eq!(
+                sat.excluded(),
+                [profile_exclusion(axioms(STANDALONE_PATTERN).remove(0))]
+            );
+        }
+    }
+}
+
+fn publication_selection_fixture() -> Vec<AxiomKind> {
+    use std::fmt::Write as _;
+
+    // The clauses keep a substantial rule buffer live. The distinct tautologies
+    // exercise both scan checkpoints and the key table without adding clauses.
+    let mut body =
+        format!("{STANDALONE_PATTERN}\nSubClassOf(:B DataSomeValuesFrom(:d xsd:boolean))\n");
+    for i in 0..32 {
+        writeln!(body, "SubClassOf(:Clause{i} ObjectUnionOf(:Y :Z))").unwrap();
+    }
+    for i in 0..1536 {
+        writeln!(
+            body,
+            "SubClassOf(:Tautology{i} ObjectUnionOf(:Tautology{i} :Y))"
+        )
+        .unwrap();
+    }
+    // The original reader keeps these slots even after deduplication.
+    for _ in 0..3 {
+        body.push_str("\nSubClassOf(:Clause0 ObjectUnionOf(:Y :Z))");
+    }
+    axioms(&body)
+}
+
+fn accepted_key_table_allocation(count: usize) -> (usize, usize) {
+    // Use the allocator's requested layout as the oracle for the table, independently
+    // of the publication estimate and of the box, which this control never allocates.
+    let mut keys = FxHashSet::<&AxiomKind>::default();
+    let ((), storage) = numeric::tests::measure(|| keys.try_reserve(count).unwrap());
+    assert_eq!(storage.alloc_events, 1);
+    assert_eq!(storage.realloc_events, 0);
+    (keys.capacity(), storage.requested_alloc_bytes)
+}
+
+#[test]
+fn data_selection_admits_live_storage_before_allocation_and_keeps_the_reservation() {
+    use admission_test::{Point, with_hook};
+    use numeric::tests::{measure, sample};
+    use std::cell::{Cell, RefCell};
+    use std::rc::Rc;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    let ax = publication_selection_fixture();
+    let all: Vec<_> = ax.iter().collect();
+    let o = Opts::default();
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Pool {
+        Off,
+        Accept,
+        DenyProjection,
+    }
+
+    let run = |max_memory: Option<usize>, pool: Pool, cancel_publication: bool| {
+        let pool_armed = Arc::new(AtomicBool::new(false));
+        let pool_delta = Arc::new(AtomicUsize::new(0));
+        let (blocked, observed) = (pool_armed.clone(), pool_delta.clone());
+        let charge = (pool != Pool::Off).then(|| -> Arc<dyn Fn(usize) -> bool + Send + Sync> {
+            Arc::new(move |more| {
+                if blocked.swap(false, Ordering::Relaxed) {
+                    observed.store(more, Ordering::Relaxed);
+                    return false;
+                }
+                true
+            })
+        });
+        let cancel_armed = Arc::new(AtomicBool::new(false));
+        let cancel_polls = Arc::new(AtomicUsize::new(0));
+        let (armed, polls) = (cancel_armed.clone(), cancel_polls.clone());
+        let cancelled = cancel_publication.then(|| -> Arc<dyn Fn() -> bool + Send + Sync> {
+            Arc::new(move || {
+                let cancelled = armed.swap(false, Ordering::Relaxed);
+                if cancelled {
+                    polls.fetch_add(1, Ordering::Relaxed);
+                }
+                cancelled
+            })
+        });
+        let l = Limits {
+            max_memory,
+            charge,
+            cancelled,
+            ..limits(o)
+        };
+        let points = Rc::new(RefCell::new(Vec::with_capacity(8)));
+        let allocation_checkpoint = Rc::new(Cell::new(None));
+        let watched = points.clone();
+        let checkpoint = allocation_checkpoint.clone();
+        let allocation_events = || {
+            let s = sample();
+            (s.alloc_events, s.realloc_events)
+        };
+        let mut sat = fresh(o);
+        assert_eq!(sat.merge_extra_bytes(), 0);
+        // Keep a real payload on the shared ledger. Interning it as a value would
+        // disqualify the checker-backed attempt before the selection scan.
+        let (value, opaque) = sat.interner.ranges.literal(&Literal::typed(
+            "123456789012345678901234567890123456789012345678901",
+            crate::vocab::XSD_INTEGER,
+        ));
+        assert!(!opaque);
+        let ledger = sat.interner.ranges.ledger.clone().unwrap();
+        let live = ledger.bytes();
+        let (result, measured) = with_hook(
+            move |point| {
+                match point {
+                    Point::DataSelectionReserve { .. } => {
+                        if !cancel_publication {
+                            checkpoint.set(Some(allocation_events()));
+                        }
+                        pool_armed.store(pool == Pool::DenyProjection, Ordering::Relaxed);
+                    }
+                    Point::DataSelectionNormalized { .. } if cancel_publication => {
+                        checkpoint.set(Some(allocation_events()));
+                    }
+                    Point::DataSelectionPublish { .. } if cancel_publication => {
+                        cancel_armed.store(true, Ordering::Relaxed);
+                    }
+                    _ => {}
+                }
+                if matches!(
+                    point,
+                    Point::DataSelectionCount(_)
+                        | Point::DataSelectionReserve { .. }
+                        | Point::DataSelectionFill(_)
+                        | Point::DataSelectionNormalized { .. }
+                        | Point::DataSelectionPublish { .. }
+                        | Point::DataSelectionDropped { .. }
+                ) {
+                    watched.borrow_mut().push(point);
+                }
+            },
+            || measure(|| build_data_attempt(&mut sat, &all, &l)),
+        );
+        assert_eq!(ledger.bytes(), live);
+        assert!(Arc::ptr_eq(
+            &ledger,
+            sat.interner.ranges.ledger.as_ref().unwrap()
+        ));
+        drop(value);
+        assert!(ledger.bytes() < live);
+        if result.is_err() {
+            assert_eq!(
+                Some((measured.alloc_events, measured.realloc_events)),
+                allocation_checkpoint.get(),
+                "allocated after the last successful admission"
+            );
+            assert_eq!(sat.dl_data_wired, 0);
+            assert!(!sat.report_replaced);
+            assert!(sat.excluded().is_empty());
+        }
+        assert_eq!(
+            cancel_polls.load(Ordering::Relaxed),
+            usize::from(cancel_publication),
+            "the publication reserve must consume the one-shot cancellation"
+        );
+        (
+            sat,
+            points.take(),
+            result,
+            pool_delta.load(Ordering::Relaxed),
+        )
+    };
+
+    let successful = |max_memory, pool| {
+        let (sat, points, result, _) = run(max_memory, pool, false);
+        let (ax, _, peak, shape, _) = result.unwrap();
+        assert_eq!(sat.dl_data_wired, 1, "{:?}", sat.dl_data_why);
+        assert_eq!(shape.taken, 32 + 1536 + 1);
+        assert!(ax.dl.unwrap().clauses.len() >= 32);
+        let [
+            Point::DataSelectionCount(0),
+            Point::DataSelectionCount(DATA_CANDIDATE_POLL_STEP),
+            Point::DataSelectionReserve {
+                base,
+                scratch: 0,
+                ledger,
+                peak: projection_peak,
+                original,
+                selected,
+            },
+            Point::DataSelectionFill(0),
+            Point::DataSelectionFill(DATA_CANDIDATE_POLL_STEP),
+            Point::DataSelectionNormalized {
+                held,
+                interner,
+                axioms,
+                chain_ranges,
+                original: norm_original,
+                base: norm_base,
+                scratch: norm_scratch,
+                pair,
+                pair_scratch,
+                ledger: norm_ledger,
+                peak: norm_peak,
+                rules,
+                flags,
+            },
+            Point::DataSelectionPublish {
+                base: key_base,
+                scratch: key_scratch,
+                ledger: key_ledger,
+                peak: key_peak,
+                bytes,
+            },
+            Point::DataSelectionDropped { scratch: 0 },
+        ] = points[..]
+        else {
+            panic!("unexpected selection events: {points:?}");
+        };
+        let slot = std::mem::size_of::<&AxiomKind>();
+        assert_eq!(selected, shape.taken * slot);
+        assert_eq!(original, selected + 4 * slot);
+        assert_eq!(flags, shape.taken * std::mem::size_of::<bool>());
+        assert!(rules > 1024);
+        assert!(ledger > 64);
+        assert_eq!(norm_ledger, ledger);
+        assert_eq!(norm_original, original);
+        // The fresh build has no kept contexts or merge storage. Its floor is the
+        // held input diagnostics. Use the interner after all scope growth.
+        assert_eq!(
+            norm_base,
+            held + interner + axioms + chain_ranges + norm_original + rules + flags,
+            "exact live baseline at normalization return"
+        );
+        assert_eq!(norm_scratch, selected);
+        assert_eq!(pair.is_some(), max_memory.is_some() || pool != Pool::Off);
+        if let Some(pair) = pair {
+            assert!(pair >= original);
+            assert!(pair_scratch >= selected + flags + rules);
+        } else {
+            assert_eq!(pair_scratch, selected);
+        }
+        assert!(norm_peak >= norm_base + norm_scratch + norm_ledger);
+        assert_eq!(
+            (key_base, key_scratch, key_ledger, key_peak),
+            (norm_base, norm_scratch, norm_ledger, norm_peak)
+        );
+        let (_, table_bytes) = accepted_key_table_allocation(shape.taken);
+        assert_eq!(bytes, table_bytes + std::mem::size_of::<dl_norm::DlAx>());
+        let projection_need = base + ledger + selected;
+        let publication_need = key_base + key_scratch + key_ledger + bytes;
+        assert!(peak >= projection_need.max(publication_need).max(norm_peak));
+        (projection_need, projection_peak)
+    };
+    successful(None, Pool::Off);
+    let (required, before) = successful(Some(usize::MAX), Pool::Off);
+    let (pool_required, pool_before) = successful(None, Pool::Accept);
+
+    let denied_projection = |points: &[Point]| {
+        let Some(Point::DataSelectionReserve {
+            base,
+            scratch,
+            ledger,
+            peak,
+            selected,
+            ..
+        }) = points.last()
+        else {
+            panic!("projection refusal did not stop at the reader reservation: {points:?}");
+        };
+        let used = base + scratch + ledger + selected;
+        assert!(used > *peak);
+        (used, *peak)
+    };
+    let cap = required - 1;
+    let (_, points, result, _) = run(Some(cap), Pool::Off, false);
+    assert_eq!(denied_projection(&points), (required, before));
+    assert_eq!(
+        result.err(),
+        Some(Error::Memory {
+            limit: cap,
+            used: required
+        })
+    );
+
+    let (_, points, result, delta) = run(None, Pool::DenyProjection, false);
+    assert_eq!(denied_projection(&points), (pool_required, pool_before));
+    assert_eq!(
+        result.err(),
+        Some(Error::Memory {
+            limit: usize::MAX,
+            used: pool_required
+        })
+    );
+    assert_eq!(delta, pool_required - pool_before);
+
+    let (_, points, result, _) = run(None, Pool::Off, true);
+    assert_eq!(result.err(), Some(Error::Cancelled));
+    assert!(
+        matches!(
+            points.as_slice(),
+            [
+                ..,
+                Point::DataSelectionNormalized { .. },
+                Point::DataSelectionPublish { .. }
+            ]
+        ),
+        "{points:?}"
+    );
+}
+
+#[test]
+fn accepted_key_publication_refuses_before_allocating() {
+    use numeric::tests::{measure, sample};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    let ax = publication_selection_fixture();
+    let count = 17;
+    let keys = &ax[1..count + 2];
+    let slot = std::mem::size_of::<&AxiomKind>();
+    let original_bytes = keys.len() * slot;
+    let selected_bytes = count * slot;
+    let (expected_capacity, table_bytes) = accepted_key_table_allocation(count);
+    let publication_bytes = table_bytes + std::mem::size_of::<dl_norm::DlAx>();
+
+    for (shortfall, reject_pool) in [(Some(1), false), (None, true), (Some(0), false)] {
+        let mut interner = Interner::new();
+        let (payload, opaque) = interner.ranges.literal(&Literal::typed(
+            "123456789012345678901234567890123456789012345678901",
+            crate::vocab::XSD_INTEGER,
+        ));
+        assert!(!opaque);
+        let ledger = interner.ranges.ledger.clone().unwrap();
+        let live_payload_bytes = ledger.bytes();
+        assert!(live_payload_bytes > 64);
+        let live = original_bytes + selected_bytes + live_payload_bytes;
+        let required = live + publication_bytes;
+        let max_memory = shortfall.map(|n| required - n);
+        let exact_fit = max_memory == Some(required);
+
+        let armed = Arc::new(AtomicBool::new(false));
+        let delta = Arc::new(AtomicUsize::new(0));
+        let (blocked, observed) = (armed.clone(), delta.clone());
+        let charge = reject_pool.then(|| -> Arc<dyn Fn(usize) -> bool + Send + Sync> {
+            Arc::new(move |more| {
+                if blocked.swap(false, Ordering::Relaxed) {
+                    observed.store(more, Ordering::Relaxed);
+                    return false;
+                }
+                true
+            })
+        });
+        let first_poll_events = Arc::new(AtomicUsize::new(usize::MAX));
+        let first = first_poll_events.clone();
+        let cancelled = exact_fit.then(|| -> Arc<dyn Fn() -> bool + Send + Sync> {
+            Arc::new(move || {
+                let s = sample();
+                let _ = first.compare_exchange(
+                    usize::MAX,
+                    s.alloc_events + s.realloc_events,
+                    Ordering::Relaxed,
+                    Ordering::Relaxed,
+                );
+                false
+            })
+        });
+        let l = Limits {
+            max_memory,
+            charge,
+            cancelled,
+            ..Limits::default()
+        };
+        let budget = numeric::Budget::new(&l, 0, Some(ledger.clone()));
+        budget.baseline(original_bytes).unwrap();
+        let mut original: Vec<&AxiomKind> = Vec::with_capacity(keys.len());
+        original.extend(keys);
+        let selection = budget.reserve(selected_bytes).unwrap();
+        let mut selected = Vec::with_capacity(count);
+        selected.extend_from_slice(&original[..count]);
+        assert_eq!(
+            (vec_bytes(&original), vec_bytes(&selected)),
+            (original_bytes, selected_bytes)
+        );
+        assert_eq!(budget.retained_storage(), (original_bytes, selected_bytes));
+        let prior_peak = budget.peak();
+        assert_eq!(prior_peak, live);
+
+        let mut taken = FxHashSet::default();
+        armed.store(reject_pool, Ordering::Relaxed);
+        first_poll_events.store(usize::MAX, Ordering::Relaxed);
+        let (result, measured) =
+            measure(|| reserve_accepted_data_keys(&budget, &mut taken, selected.len()));
+
+        if exact_fit {
+            assert_eq!(first_poll_events.load(Ordering::Relaxed), 0);
+            assert_eq!(result, Ok(publication_bytes));
+            assert_eq!((measured.alloc_events, measured.realloc_events), (1, 0));
+            assert_eq!(measured.requested_alloc_bytes, table_bytes);
+            assert_eq!(taken.capacity(), expected_capacity);
+            assert_eq!(budget.peak(), required);
+            assert_eq!(
+                budget.retained_storage(),
+                (original_bytes + publication_bytes, selected_bytes)
+            );
+        } else {
+            assert_eq!(
+                result,
+                Err(Error::Memory {
+                    limit: max_memory.unwrap_or(usize::MAX),
+                    used: required
+                })
+            );
+            assert_eq!(measured.events, 0);
+            assert_eq!(taken.capacity(), 0);
+            assert_eq!(budget.peak(), prior_peak);
+            assert_eq!(budget.retained_storage(), (original_bytes, selected_bytes));
+        }
+        assert!(taken.is_empty());
+        assert_eq!(
+            delta.load(Ordering::Relaxed),
+            if reject_pool {
+                required - prior_peak
+            } else {
+                0
+            }
+        );
+        assert_eq!(ledger.bytes(), live_payload_bytes);
+        drop(payload);
+        assert!(ledger.bytes() < live_payload_bytes);
+        drop(selected);
+        drop(selection);
+        assert_eq!(budget.retained_storage().1, 0);
+    }
+}
+
+#[test]
+fn data_selection_honors_the_first_stop_in_either_scan() {
+    use admission_test::{Point, with_hook};
+    use std::cell::Cell;
+    use std::rc::Rc;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    let ax = selection_scan_fixture();
+    let all: Vec<_> = ax.iter().collect();
+    let o = Opts::default();
+    for target in [
+        Point::DataSelectionCount(DATA_CANDIDATE_POLL_STEP),
+        Point::DataSelectionFill(DATA_CANDIDATE_POLL_STEP),
+    ] {
+        let armed = Arc::new(AtomicBool::new(false));
+        let seen = Arc::new(AtomicUsize::new(0));
+        let armed_cb = armed.clone();
+        let seen_cb = seen.clone();
+        let l = Limits {
+            cancelled: Some(Arc::new(move || {
+                if armed_cb.swap(false, Ordering::Relaxed) {
+                    seen_cb.fetch_add(1, Ordering::Relaxed);
+                    return true;
+                }
+                false
+            })),
+            ..limits(o)
+        };
+        let last = Rc::new(Cell::new(None));
+        let watch = last.clone();
+        let mut sat = fresh(o);
+        let result = with_hook(
+            move |point| {
+                if point == target {
+                    armed.store(true, Ordering::Relaxed);
+                }
+                if matches!(
+                    point,
+                    Point::DataSelectionCount(_)
+                        | Point::DataSelectionReserve { .. }
+                        | Point::DataSelectionFill(_)
+                        | Point::DataSelectionNormalized { .. }
+                ) {
+                    watch.set(Some(point));
+                }
+            },
+            || sat.saturate(&all, None, &l),
+        );
+        assert!(
+            matches!(result, Err(Error::Cancelled)),
+            "{target:?}: {result:?}"
+        );
+        assert_eq!(seen.load(Ordering::Relaxed), 1);
+        assert_eq!(last.get(), Some(target));
+        assert_eq!(sat.dl_data_wired, 0);
+        assert!(!sat.report_replaced);
+        assert!(sat.excluded().is_empty());
+        let recovered = sat.saturate(&all, None, &limits(o)).unwrap();
+        assert!(recovered.consistent && sat.dl_data_last);
+        assert_eq!(
+            sat.excluded(),
+            [profile_exclusion(axioms(STANDALONE_PATTERN).remove(0))]
+        );
+    }
+}
+
+#[test]
 fn a_range_the_checker_refuses_declines_and_its_removal_lets_the_attempt_take_the_run() {
-    let refused =
-        "SubClassOf(:P DataSomeValuesFrom(:d DatatypeRestriction(xsd:string xsd:pattern \"a*\")))";
+    let refused = NESTED_PATTERN;
     let body = format!(
         "{refused}\n\
          FunctionalDataProperty(:d)\n\
@@ -742,6 +1543,7 @@ fn a_range_the_checker_refuses_declines_and_its_removal_lets_the_attempt_take_th
          SubClassOf(:B :E)\n\
          SubClassOf(:C :E)"
     );
+    assert_pattern_decline(&run(&body, Opts::default()).0);
     let seen = edits(&body, Opts::default(), &[(&[], &[refused])]);
     assert!(!seen[0].0, "{seen:?}");
     assert!(
@@ -753,13 +1555,13 @@ fn a_range_the_checker_refuses_declines_and_its_removal_lets_the_attempt_take_th
 
 #[test]
 fn a_range_the_checker_refuses_added_and_removed() {
-    let refused =
-        "SubClassOf(:P DataSomeValuesFrom(:d DatatypeRestriction(xsd:string xsd:pattern \"a*\")))";
+    let refused = NESTED_PATTERN;
     let body = format!(
         "SubClassOf(:A DataSomeValuesFrom(:d xsd:boolean))\n\
          SubClassOf(DataHasValue(:d \"true\"^^xsd:boolean) :B)\n\
          SubClassOf(DataHasValue(:d \"false\"^^xsd:boolean) :B)\n{UNION}"
     );
+    assert_pattern_decline(&run(&format!("{body}\n{refused}"), Opts::default()).0);
     let seen = edits(
         &body,
         Opts::default(),
@@ -768,6 +1570,17 @@ fn a_range_the_checker_refuses_added_and_removed() {
     assert!(seen[0].0, "{seen:?}");
     assert!(!seen[1].0 && seen[1].1.is_some(), "{seen:?}");
     assert!(seen[2].0, "{seen:?}");
+}
+
+#[test]
+fn a_refused_pattern_union_does_not_prove_its_supported_disjunct() {
+    let refused = NESTED_PATTERN.replace(":B", ":UnusedDisjunct");
+    let body = format!("{refused}\n{UNION}\nSubClassOf(:A DataSomeValuesFrom(:d xsd:boolean))");
+    let (sat, got, _) = run(&body, Opts::default());
+    assert_pattern_decline(&sat);
+    assert_eq!(got, baseline(&body));
+    assert!(got.consistent && !got.unsat.contains("P"));
+    assert!(!holds(&got, "P", "UnusedDisjunct"));
 }
 
 /// One run of `base` and then of `base` with `add` and without `remove` on the same
@@ -822,6 +1635,34 @@ const KEPT_BASE: &str = "SubClassOf(:X ObjectUnionOf(:Y :Z))\n\
      SubClassOf(:A DataHasValue(:d \"1\"^^xsd:int))\n\
      SubClassOf(DataAllValuesFrom(:d DataOneOf(\"1\"^^xsd:int)) :One)\n\
      SubClassOf(:B DataAllValuesFrom(:d DataOneOf(\"1\"^^xsd:int)))";
+
+#[test]
+fn shifting_a_pattern_candidate_keeps_the_direct_attempt_and_its_contexts() {
+    let neutral = "SubClassOf(:Before ObjectUnionOf(:Y :Z))";
+    let base = format!("{KEPT_BASE}\n{STANDALONE_PATTERN}");
+    let with_neutral = format!("{base}\n{neutral}");
+    let edit = axioms(neutral).remove(0);
+    let pattern = axioms(STANDALONE_PATTERN).remove(0);
+    assert!(tier_neutral(&edit) && el_break(&edit).is_some());
+    assert!(edit < pattern);
+    for (before, added, removed) in [
+        (base.as_str(), neutral, ""),
+        (with_neutral.as_str(), "", neutral),
+    ] {
+        let (sat, got, stats, want, first) = edit_once(before, added, removed, Opts::default());
+        assert!(first);
+        assert!(
+            sat.dl_data_last && sat.dl_data_kept,
+            "{:?}",
+            sat.dl_data_why
+        );
+        assert_eq!(sat.dl_data_wired, 2);
+        assert!(stats.incremental, "{added} {removed}");
+        assert_eq!(got, want);
+        assert!(holds(&got, "B", "One"));
+        assert_eq!(sat.excluded(), [profile_exclusion(pattern.clone())]);
+    }
+}
 
 /// An edit whose axioms are all neutral to the tier leaves the checker components and
 /// their clauses as they were, so the attempt keeps its contexts and answers as a fresh
@@ -1001,7 +1842,7 @@ fn a_component_past_the_cap_declines_before_any_check() {
 #[test]
 fn an_edit_that_cannot_change_the_tier_after_a_decline_stays_incremental() {
     let body = format!(
-        "SubClassOf(:P DataSomeValuesFrom(:d DatatypeRestriction(xsd:string xsd:pattern \"a*\")))\n\
+        "{NESTED_PATTERN}\n\
          SubClassOf(:A DataSomeValuesFrom(:d xsd:boolean))\n{UNION}"
     );
     let add = axioms("SubClassOf(:W :V)");
@@ -1017,6 +1858,9 @@ fn an_edit_that_cannot_change_the_tier_after_a_decline_stays_incremental() {
         let all: Vec<&AxiomKind> = held.iter().collect();
         sat.saturate(&all, None, &limits(o)).unwrap();
         assert!(!sat.dl_data_last);
+        if !no_probe {
+            assert_pattern_decline(&sat);
+        }
         held.extend(add.iter().cloned());
         let all: Vec<&AxiomKind> = held.iter().collect();
         let out = sat
@@ -1068,6 +1912,139 @@ fn property_disjointness_and_datatype_definitions_are_taken() {
         if !unsat.is_empty() {
             assert!(a.unsat.contains(unsat), "{body}: {a:?}");
         }
+    }
+}
+
+const ROOTED_DEFINITION: &str = r#"DatatypeDefinition(:small DatatypeRestriction(xsd:integer xsd:minInclusive "1"^^xsd:integer xsd:maxInclusive "2"^^xsd:integer))"#;
+const ROOTED_DEFINITION_USE: &str = r#"ClassAssertion(:Source :a)
+       SubClassOf(:Source ObjectUnionOf(
+           DataSomeValuesFrom(:d :small)
+           DataSomeValuesFrom(:d DatatypeRestriction(xsd:integer xsd:minInclusive "3"^^xsd:integer))))
+       SubClassOf(DataSomeValuesFrom(:d DatatypeRestriction(xsd:integer xsd:minInclusive "1"^^xsd:integer)) :Target)"#;
+
+#[test]
+fn a_rooted_data_attempt_takes_a_converted_datatype_definition() {
+    let defined = format!("{ROOTED_DEFINITION}\n{ROOTED_DEFINITION_USE}");
+    let inlined = ROOTED_DEFINITION_USE.replace(
+        ":small",
+        r#"DatatypeRestriction(xsd:integer xsd:minInclusive "1"^^xsd:integer xsd:maxInclusive "2"^^xsd:integer)"#,
+    );
+    let clash = "ClassAssertion(ObjectComplementOf(:Target) :a)";
+    for counting in [false, true] {
+        let counting_axiom = if counting {
+            "SubClassOf(:Counted ObjectMinCardinality(2 :r :Filler))"
+        } else {
+            ""
+        };
+        let inlined = format!("{inlined}\n{counting_axiom}");
+        let defined = format!("{defined}\n{counting_axiom}");
+        let o = Opts {
+            rooted: true,
+            counting,
+            ..Opts::default()
+        };
+        let (inline_sat, inline, inline_stats) = run(&inlined, o);
+        assert!(inline_sat.dl_data_last, "{:?}", inline_sat.dl_data_why);
+        assert!(!inline_stats.dl_over_budget);
+        assert!(
+            inline.consistent && inline.excluded.is_empty(),
+            "{inline:?}"
+        );
+        assert!(!inline.unsat.contains("Source"));
+        assert!(holds(&inline, "Source", "Target"));
+
+        let (sat, got, stats) = run(&defined, o);
+        assert!(sat.dl_data_last, "{:?}", sat.dl_data_why);
+        assert!(!stats.dl_over_budget);
+        assert_eq!(got, inline);
+        assert_eq!(sat.interner.individuals.len(), 1);
+        assert_eq!(
+            sat.interner.dt.atoms.len(),
+            inline_sat.interner.dt.atoms.len()
+        );
+
+        // The implication also applies at the root that holds :Source.
+        for body in [&inlined, &defined] {
+            let (sat, got, _) = run(&format!("{body}\n{clash}"), o);
+            assert!(sat.dl_data_last, "{:?}", sat.dl_data_why);
+            assert!(got.excluded.is_empty() && !got.consistent, "{got:?}");
+        }
+    }
+}
+
+#[test]
+fn a_rooted_data_attempt_leaves_out_ineligible_datatype_definitions() {
+    let o = Opts {
+        rooted: true,
+        ..Opts::default()
+    };
+    // Seed the probe with a supported use of data even when the definition is unused.
+    let seed = r#"ClassAssertion(:Anchor :a)
+                  SubClassOf(:Source ObjectUnionOf(:Other DataSomeValuesFrom(:d xsd:integer)))"#;
+    let (sat, got, _) = run(seed, o);
+    assert!(sat.dl_data_last && got.excluded.is_empty(), "{got:?}");
+
+    for definitions in [
+        r#"DatatypeDefinition(:small DatatypeRestriction(xsd:string xsd:pattern "[A-Z]"))"#,
+        "DatatypeDefinition(:small DataUnionOf(:small xsd:integer))",
+        r#"DatatypeDefinition(xsd:integer DatatypeRestriction(xsd:integer xsd:minInclusive "1"^^xsd:integer))"#,
+        &format!(
+            "{ROOTED_DEFINITION}\nDatatypeDefinition(:small DataUnionOf(xsd:integer xsd:string))"
+        ),
+        &format!("DatatypeDefinition(:small xsd:integer)\n{ROOTED_DEFINITION}"),
+    ] {
+        let (sat, _, _) = run(&format!("{seed}\n{definitions}"), o);
+        assert!(!sat.dl_data_last, "{definitions}");
+        assert_eq!(sat.dl_data_wired, 0, "{definitions}");
+        let why = sat.dl_data_why.as_deref().unwrap();
+        assert!(
+            why.starts_with("Tier D leaves out axiom") || why.ends_with("axioms used in part"),
+            "{definitions}: {why}"
+        );
+        let rejected = axioms(definitions);
+        assert!(
+            sat.excluded().iter().any(|e| rejected.contains(&e.axiom)),
+            "{definitions}: {:?}",
+            sat.excluded()
+        );
+    }
+
+    let (sat, _, _) = run(
+        &format!("ClassAssertion(:Anchor :a)\n{UNION}\n{ROOTED_DEFINITION}"),
+        o,
+    );
+    assert!(!sat.dl_data_last);
+    assert!(sat.dl_data_why.is_none(), "{:?}", sat.dl_data_why);
+    assert!(
+        sat.excluded()
+            .iter()
+            .any(|e| matches!(&e.axiom, AxiomKind::DatatypeDefinition(..)))
+    );
+}
+
+#[test]
+fn a_rooted_definition_does_not_admit_other_unrooted_data_constructs() {
+    let o = Opts {
+        rooted: true,
+        ..Opts::default()
+    };
+    for unsupported in [
+        "DisjointDataProperties(:d :e)",
+        "SubClassOf(DataMaxCardinality(0 :d xsd:integer) :Bound)",
+        "SubClassOf(DataExactCardinality(1 :d xsd:integer) :Bound)",
+        "SubClassOf(DataAllValuesFrom(:d xsd:integer) :Bound)",
+    ] {
+        let body = format!("{ROOTED_DEFINITION}\n{ROOTED_DEFINITION_USE}\n{unsupported}");
+        let (sat, _, _) = run(&body, o);
+        assert!(!sat.dl_data_last, "{unsupported}");
+        assert_eq!(sat.dl_data_wired, 0, "{unsupported}");
+        assert!(
+            sat.dl_data_why
+                .as_deref()
+                .is_some_and(|why| why.starts_with("Tier D leaves out axiom")),
+            "{unsupported}: {:?}",
+            sat.dl_data_why
+        );
     }
 }
 
@@ -1167,12 +2144,12 @@ fn removing_an_object_maximum_after_a_decline_lets_the_attempt_take_the_run() {
 
 #[test]
 fn a_union_added_after_a_decline_answers_as_a_fresh_run() {
-    let refused =
-        "SubClassOf(:P DataSomeValuesFrom(:d DatatypeRestriction(xsd:string xsd:pattern \"a*\")))";
+    let refused = NESTED_PATTERN;
     let body = format!(
         "{refused}\n\
          SubClassOf(:A DataSomeValuesFrom(:d xsd:boolean))\n{UNION}"
     );
+    assert_pattern_decline(&run(&body, Opts::default()).0);
     let seen = edits(
         &body,
         Opts::default(),
@@ -1801,6 +2778,601 @@ fn a_definition_alone_asks_for_the_attempt() {
         assert!(sat.dl_data_last, "{filler}: {:?}", sat.dl_data_why);
         assert!(a.excluded.is_empty(), "{filler}: {:?}", a.excluded);
     }
+}
+
+#[test]
+fn a_definition_alone_asks_for_a_rooted_data_attempt() {
+    let o = Opts {
+        rooted: true,
+        ..Opts::default()
+    };
+    for filler in [
+        "DataMinCardinality(1 :d xsd:integer)",
+        "DataSomeValuesFrom(:d xsd:integer)",
+    ] {
+        let body = format!(
+            "ClassAssertion(:Anchor :a)\n\
+             SubClassOf(:K ObjectMinCardinality(0 :r {filler}))\n{UNION}"
+        );
+        let (sat, _, _) = run(&body, o);
+        assert!(!sat.dl_data_last);
+        let (sat, got, _) = run(&format!("{body}\n{ROOTED_DEFINITION}"), o);
+        assert!(sat.dl_data_last, "{filler}: {:?}", sat.dl_data_why);
+        assert!(got.excluded.is_empty(), "{filler}: {:?}", got.excluded);
+    }
+}
+
+#[test]
+fn datatype_component_preparation_stops_during_the_definition_copy() {
+    use super::admission_test::TestDeadline;
+    use super::numeric::tests::measure;
+    use std::sync::{Arc, atomic::AtomicUsize};
+
+    let width = 16 * RANGE_POLL_STEP;
+    let range = DataRange::OneOf(
+        (0..width)
+            .map(|i| {
+                Literal::typed(
+                    format!("{i:0128}"),
+                    "http://www.w3.org/2001/XMLSchema#integer",
+                )
+            })
+            .collect(),
+    );
+    let mut held = axioms(&format!(
+        "ClassAssertion(:Anchor :a)\n\
+         SubClassOf(:K ObjectMinCardinality(0 :r DataSomeValuesFrom(:d xsd:integer)))\n{UNION}"
+    ));
+    held.push(AxiomKind::DatatypeDefinition(
+        Datatype::new("urn:dt:first"),
+        range.clone(),
+    ));
+    held.push(AxiomKind::DatatypeDefinition(
+        Datatype::new("urn:dt:next"),
+        range,
+    ));
+    let all: Vec<&AxiomKind> = held.iter().collect();
+    for error in [Error::Cancelled, Error::Timeout] {
+        let deadline = Arc::new(TestDeadline::future());
+        let grants = Arc::new(AtomicUsize::new(0));
+        let copy_polls = Arc::new(AtomicUsize::new(0));
+        let expire_on_grant = error == Error::Timeout;
+        let l = Limits {
+            deadline: Some(deadline.instant()),
+            charge: Some(Arc::new({
+                let grants = grants.clone();
+                let deadline = deadline.clone();
+                move |_| {
+                    if grants.fetch_add(1, Ordering::Relaxed) == 0 && expire_on_grant {
+                        deadline.expire();
+                    }
+                    true
+                }
+            })),
+            cancelled: Some(Arc::new({
+                let grants = grants.clone();
+                let copy_polls = copy_polls.clone();
+                move || {
+                    if grants.load(Ordering::Relaxed) == 0
+                        || copy_polls.fetch_add(1, Ordering::Relaxed) != 1
+                    {
+                        return false;
+                    }
+                    // A re-poll would see Timeout in place of this one-shot Cancelled.
+                    deadline.expire();
+                    true
+                }
+            })),
+            ..Limits::default()
+        };
+        let budget = numeric::Budget::new(&l, 0, None);
+        let (result, sample) = measure(|| dt_comps(&all, &all, &budget, &l));
+        assert_eq!(
+            grants.load(Ordering::Relaxed),
+            1,
+            "the stop must prevent admission of the second definition"
+        );
+        assert!(
+            sample.peak < width * 128 / 2,
+            "the stop must prevent most of the first copy, peak was {}",
+            sample.peak
+        );
+        assert_eq!(result.err(), Some(error));
+        assert_eq!(budget.retained_storage(), (0, 0));
+    }
+}
+
+#[test]
+fn datatype_component_preparation_stops_inside_nested_definition_comparison() {
+    use super::admission_test::{Point, TestDeadline, with_point_hook};
+    use super::numeric::tests::measure;
+    use std::cell::Cell;
+    use std::rc::Rc;
+    use std::sync::{Arc, atomic::AtomicBool};
+
+    let facet =
+        |n| format!(r#"DatatypeRestriction(xsd:integer xsd:minInclusive "{n}"^^xsd:integer)"#);
+    let common = (100..132).map(facet).collect::<Vec<_>>().join(" ");
+    let wide = format!(
+        "DatatypeDefinition(:wide DataUnionOf(DataIntersectionOf({common} {}) \
+         DataIntersectionOf({common} {})))",
+        facet(198),
+        facet(199)
+    );
+    let source = format!("ClassAssertion(:Anchor :a)\n{UNION}\n{wide}\n{ROOTED_DEFINITION}");
+    let with_property = |d| {
+        format!(
+            "{source}\nSubClassOf(:K ObjectMinCardinality(0 :r DataSomeValuesFrom({d} xsd:integer)))"
+        )
+    };
+    let hidden = with_property(":d");
+    let held = axioms(&hidden);
+    let all: Vec<_> = held.iter().collect();
+    for expected in [Some(Error::Cancelled), Some(Error::Timeout), None] {
+        let deadline = Arc::new(TestDeadline::future());
+        let armed = Arc::new(AtomicBool::new(false));
+        let visits = Rc::new(Cell::new(0));
+        let comparison_polls = Rc::new(Cell::new(0));
+        let timeout = expected == Some(Error::Timeout);
+        let limits = Limits {
+            deadline: Some(deadline.instant()),
+            cancelled: Some(Arc::new({
+                let deadline = deadline.clone();
+                let armed = armed.clone();
+                move || {
+                    if !armed.swap(false, Ordering::Relaxed) {
+                        return false;
+                    }
+                    // The one-shot cancellation must survive a later deadline check.
+                    deadline.expire();
+                    true
+                }
+            })),
+            ..Limits::default()
+        };
+        let budget = numeric::Budget::new(&limits, 0, None);
+        let mut baseline = budget.scratch_guard();
+        baseline.grow(128).unwrap();
+        let (result, sample) = with_point_hook(
+            {
+                let visits = visits.clone();
+                let comparison_polls = comparison_polls.clone();
+                let stopping = expected.is_some();
+                move |point| match point {
+                    Point::DatatypeDefinitionVisit => visits.set(visits.get() + 1),
+                    Point::AxiomCopySetComparePoll { operands: 2 } if visits.get() == 1 => {
+                        // Only the union has two operands. Its sole key comparison is
+                        // between the two wide intersections. By its second checkpoint
+                        // it has descended into their common prefix.
+                        comparison_polls.set(comparison_polls.get() + 1);
+                        if stopping && comparison_polls.get() == 2 {
+                            armed.store(true, Ordering::Relaxed);
+                            if timeout {
+                                deadline.expire();
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            },
+            || measure(|| dt_comps(&all, &all, &budget, &limits).map(drop)),
+        );
+        assert!(
+            comparison_polls.get() >= 2,
+            "the nested comparison was not polled"
+        );
+        if expected.is_some() {
+            assert_eq!(
+                comparison_polls.get(),
+                2,
+                "comparison continued after its stop"
+            );
+            assert_eq!(
+                visits.get(),
+                1,
+                "the stop must prevent visiting the later definition"
+            );
+        } else {
+            assert_eq!(visits.get(), 2, "both definitions should be visited");
+            assert_eq!(sample.live, 0);
+            assert!(sample.peak > 0 && sample.peak <= budget.peak() - baseline.bytes());
+        }
+        assert_eq!(result.err(), expected);
+        assert_eq!(budget.retained_storage(), (0, baseline.bytes()));
+    }
+
+    let o = Opts {
+        rooted: true,
+        ..Opts::default()
+    };
+    let (sat, got, _) = run(&hidden, o);
+    assert!(sat.dl_data_last, "{:?}", sat.dl_data_why);
+    assert!(got.consistent && got.excluded.is_empty(), "{got:?}");
+    for body in [
+        source.clone(),
+        with_property("owl:topDataProperty"),
+        with_property("owl:bottomDataProperty"),
+    ] {
+        let (sat, got, _) = run(&body, o);
+        assert!(!sat.dl_data_last && sat.dl_data_why.is_none(), "{body}");
+        assert!(got.excluded.iter().any(|k| k.contains("wide")), "{got:?}");
+    }
+}
+
+/// A typed stop at a checked definition comparison inside Tier D normalization, with the
+/// projected reader and the bounded pair scope live, ends that scope and returns the
+/// first stop before any measurement or publication (roadmap items 1303 and 1599).
+#[test]
+fn a_stop_in_a_projected_definition_comparison_ends_the_pair_scope_with_its_first_error() {
+    use super::admission_test::{Point, TestDeadline, with_point_hook};
+    use std::cell::{Cell, RefCell};
+    use std::rc::Rc;
+    use std::sync::{Arc, atomic::AtomicBool};
+
+    let facet =
+        |n| format!(r#"DatatypeRestriction(xsd:integer xsd:minInclusive "{n}"^^xsd:integer)"#);
+    let common = (100..132).map(facet).collect::<Vec<_>>().join(" ");
+    let wide = format!(
+        "DatatypeDefinition(:wide DataUnionOf(DataIntersectionOf({common} {}) \
+         DataIntersectionOf({common} {})))",
+        facet(198),
+        facet(199)
+    );
+    let pattern = profile_exclusion(axioms(STANDALONE_PATTERN).remove(0));
+    for rooted in [false, true] {
+        let anchor = if rooted {
+            "ClassAssertion(:Anchor :a)\n"
+        } else {
+            ""
+        };
+        let body = format!(
+            "{anchor}{UNION}\n{wide}\n{ROOTED_DEFINITION}\n{STANDALONE_PATTERN}\n\
+             SubClassOf(:K ObjectMinCardinality(0 :r DataSomeValuesFrom(:d xsd:integer)))"
+        );
+        let held = axioms(&body);
+        let all: Vec<_> = held.iter().collect();
+        // The unstopped control runs first and shows that the stop's poll is reached.
+        for stop_at in [None, Some(2)] {
+            let deadline = Arc::new(TestDeadline::future());
+            let armed = Arc::new(AtomicBool::new(false));
+            let l = Limits {
+                threads: 1,
+                rooted,
+                counting: false,
+                // A cap that refuses nothing still opens the bounded pair scope.
+                max_memory: Some(usize::MAX),
+                deadline: Some(deadline.instant()),
+                cancelled: Some(Arc::new({
+                    let deadline = deadline.clone();
+                    let armed = armed.clone();
+                    move || {
+                        if !armed.swap(false, Ordering::Relaxed) {
+                            return false;
+                        }
+                        // A re-poll would see Timeout in place of this one-shot Cancelled.
+                        deadline.expire();
+                        true
+                    }
+                })),
+                ..Limits::default()
+            };
+            let filled = Rc::new(Cell::new(false));
+            let comparison_polls = Rc::new(Cell::new(0usize));
+            let points = Rc::new(RefCell::new(Vec::new()));
+            let mut sat = fresh(Opts::default());
+            let result = with_point_hook(
+                {
+                    let filled = filled.clone();
+                    let comparison_polls = comparison_polls.clone();
+                    let points = points.clone();
+                    move |point| match point {
+                        Point::DataSelectionFill(_) => filled.set(true),
+                        // Only Tier D normalization reports this poll. After the fill,
+                        // the selected reader and the pair scope are live.
+                        Point::TierDDefinitionComparePoll if filled.get() => {
+                            comparison_polls.set(comparison_polls.get() + 1);
+                            if stop_at == Some(comparison_polls.get()) {
+                                armed.store(true, Ordering::Relaxed);
+                            }
+                        }
+                        Point::DataSelectionReserve { .. }
+                        | Point::DataSelectionNormalized { .. }
+                        | Point::DataSelectionPublish { .. }
+                        | Point::DataSelectionDropped { .. }
+                        | Point::DataSelectionStopped { .. } => points.borrow_mut().push(point),
+                        _ => {}
+                    }
+                },
+                || build_data_attempt(&mut sat, &all, &l),
+            );
+            let points = points.take();
+            let [
+                Point::DataSelectionReserve {
+                    scratch: reserved,
+                    selected,
+                    ..
+                },
+                rest @ ..,
+            ] = points.as_slice()
+            else {
+                panic!("rooted {rooted}: the projected reader was not reserved: {points:?}");
+            };
+            match stop_at {
+                Some(n) => {
+                    assert_eq!(
+                        comparison_polls.get(),
+                        n,
+                        "rooted {rooted}: the comparison continued after its stop"
+                    );
+                    let [
+                        Point::DataSelectionStopped {
+                            projecting: true,
+                            pair_before,
+                            pair,
+                            scratch,
+                        },
+                    ] = rest
+                    else {
+                        panic!("rooted {rooted}: the stop missed its latched exit: {points:?}");
+                    };
+                    assert!(
+                        pair_before.is_some(),
+                        "rooted {rooted}: the bounded pair scope was not live"
+                    );
+                    assert_eq!(
+                        *pair, None,
+                        "rooted {rooted}: the stop left the pair scope open"
+                    );
+                    assert_eq!(
+                        *scratch,
+                        reserved + selected,
+                        "rooted {rooted}: the stop left pair storage held"
+                    );
+                    assert_eq!(
+                        result.err(),
+                        Some(Error::Cancelled),
+                        "rooted {rooted}: the first typed stop was lost"
+                    );
+                    assert_eq!(sat.dl_data_wired, 0);
+                }
+                None => {
+                    assert!(
+                        comparison_polls.get() >= 2,
+                        "rooted {rooted}: the definition comparison was not polled"
+                    );
+                    assert!(
+                        matches!(
+                            rest,
+                            [
+                                Point::DataSelectionNormalized { .. },
+                                Point::DataSelectionPublish { .. },
+                                Point::DataSelectionDropped { .. },
+                            ]
+                        ),
+                        "rooted {rooted}: {points:?}"
+                    );
+                    result.unwrap();
+                    assert_eq!(sat.dl_data_wired, 1, "{:?}", sat.dl_data_why);
+                    assert_eq!(sat.excluded(), std::slice::from_ref(&pattern));
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn datatype_definition_preparation_keeps_the_grant_floor_and_refusal_kind() {
+    use super::numeric::tests::measure;
+    use std::sync::{Arc, atomic::AtomicBool};
+
+    let held = axioms("DatatypeDefinition(:only xsd:integer)");
+    let [AxiomKind::DatatypeDefinition(d, r)] = held.as_slice() else {
+        unreachable!();
+    };
+    let all: Vec<_> = held.iter().collect();
+    let entry = std::mem::size_of::<(Datatype, Arc<DataRange>)>();
+    let floor =
+        16 * (entry + 1) + entry + d.as_str().len() + dtcheck::range::data_range_bytes(r) + 48;
+    let limits = Limits {
+        max_memory: Some(floor),
+        ..Limits::default()
+    };
+    let budget = numeric::Budget::new(&limits, 0, None);
+    let (result, sample) = measure(|| dt_comps(&all, &all, &budget, &limits).map(drop));
+    result.unwrap();
+    assert_eq!(
+        budget.peak(),
+        floor,
+        "the copier already has credit for both IRIs"
+    );
+    assert_eq!(budget.retained_storage(), (0, 0));
+    assert_eq!(sample.live, 0);
+
+    for (limits, limit) in [
+        (
+            Limits {
+                max_memory: Some(floor - 1),
+                ..Limits::default()
+            },
+            floor - 1,
+        ),
+        (
+            Limits {
+                charge: Some(Arc::new(|_| false)),
+                ..Limits::default()
+            },
+            usize::MAX,
+        ),
+    ] {
+        let budget = numeric::Budget::new(&limits, 0, None);
+        let err = dt_comps(&all, &all, &budget, &limits).err();
+        assert_eq!(err, Some(Error::Memory { limit, used: floor }));
+        assert_eq!(budget.retained_storage(), (0, 0));
+    }
+
+    let component =
+        axioms("SubClassOf(:K ObjectMinCardinality(0 :r DataSomeValuesFrom(:d xsd:integer)))");
+    let component: Vec<_> = component.iter().collect();
+    for axioms in [&all, &component] {
+        let armed = Arc::new(AtomicBool::new(false));
+        let limits = Limits {
+            charge: Some(Arc::new({
+                let armed = armed.clone();
+                move |_| {
+                    armed.store(true, Ordering::Relaxed);
+                    false
+                }
+            })),
+            cancelled: Some(Arc::new(move || armed.swap(false, Ordering::Relaxed))),
+            ..Limits::default()
+        };
+        let budget = numeric::Budget::new(&limits, 0, None);
+        assert_eq!(
+            dt_comps(axioms, axioms, &budget, &limits).err(),
+            Some(Error::Cancelled),
+            "the stop signaled by the refusing pool takes precedence"
+        );
+        assert_eq!(budget.retained_storage(), (0, 0));
+    }
+}
+
+#[test]
+fn datatype_definition_backing_stays_in_the_installed_and_refreshed_baseline() {
+    use super::admission_test::{Point, with_point_hook};
+    use super::numeric::tests::{measure, sample};
+    use std::cell::Cell;
+    use std::rc::Rc;
+    use std::sync::{Arc, atomic::AtomicBool};
+
+    let mut held = axioms(&format!(
+        "ClassAssertion(:Anchor :a)\n\
+         SubClassOf(:K ObjectMinCardinality(0 :r DataSomeValuesFrom(:d xsd:integer)))\n{UNION}"
+    ));
+    let definition = AxiomKind::DatatypeDefinition(
+        Datatype::new("urn:dt:wide"),
+        DataRange::OneOf(
+            (0..20)
+                .map(|i| Literal::typed(i.to_string(), "http://www.w3.org/2001/XMLSchema#integer"))
+                .collect(),
+        ),
+    );
+    let (bulk, bulk_sample) = measure(|| definition.clone());
+    let (rebuilt, rebuilt_sample) =
+        measure(|| copy::copy_axiom_checked(&definition, |_| Ok::<(), Error>(())).unwrap());
+    assert_eq!(bulk, rebuilt);
+    // A bulk-built set has two leaves. The checked copy inserts in order and has three.
+    assert_eq!(rebuilt_sample.alloc_events, bulk_sample.alloc_events + 1);
+    assert!(rebuilt_sample.live > bulk_sample.live);
+    held.push(definition);
+    let all: Vec<_> = held.iter().collect();
+
+    let stopped = Arc::new(AtomicBool::new(false));
+    let cap = 32 * 1024;
+    let limits = Limits {
+        max_memory: Some(cap),
+        rooted: true,
+        cancelled: Some(Arc::new({
+            let stopped = stopped.clone();
+            move || stopped.swap(false, Ordering::Relaxed)
+        })),
+        ..Limits::default()
+    };
+    let budget = numeric::Budget::new(&limits, 0, None);
+    let mut sat = Saturation::new();
+    sat.dl_data = DataMode::Attempt;
+    let initial = sat.interner.bytes();
+    budget.baseline(initial).unwrap();
+    sat.interner.ranges.begin(budget.clone());
+
+    let installed = Rc::new(Cell::new(None));
+    let (result, _) = with_point_hook(
+        {
+            let installed = installed.clone();
+            let mut before = None;
+            move |point| match point {
+                Point::DatatypeDefinitionVisit => before = Some(sample().live),
+                Point::DatatypeComponentsRetained { base, scratch } => {
+                    let live =
+                        sample().live - before.expect("definition visit before installation");
+                    installed.set(Some((base, scratch, live)));
+                    // Stop before serial normalization replaces the installed baseline.
+                    stopped.store(true, Ordering::Relaxed);
+                }
+                _ => {}
+            }
+        },
+        || {
+            measure(|| {
+                sat.build_inner(
+                    &all,
+                    &Vec::new(),
+                    None,
+                    1,
+                    0,
+                    &limits,
+                    AttemptProvenance::OriginalDefault,
+                    None,
+                    None,
+                )
+            })
+        },
+    );
+    assert_eq!(result.err(), Some(Error::Cancelled));
+    let (base, scratch, live) = installed.get().expect("checker tables were installed");
+    assert_eq!((base, scratch), budget.retained_storage());
+    assert_eq!(scratch, 0);
+    assert!(live >= rebuilt_sample.live);
+    assert!(
+        base - initial >= live,
+        "installed checker baseline misses live storage: retained {}, live {live}",
+        base - initial
+    );
+
+    let run = sat.interner.dt_run.as_ref().expect("retained checker");
+    assert!(run.comps.checker(&DataProperty::new("urn:dt:d")));
+    let retained = sat.interner.dt_run_static_bytes();
+    let mut checks = 0;
+    let polled = sat
+        .interner
+        .dt_run_static_bytes_poll(&mut || {
+            checks += 1;
+            Ok::<(), Error>(())
+        })
+        .unwrap();
+    assert_eq!(checks, 23); // component, definition, range and 20 literals
+    assert_eq!(polled, retained);
+    assert_eq!(retained, base - initial);
+
+    let mut out = Normalized::default();
+    let without_checker =
+        sat.interner.core_bytes() + sat.interner.canon_bytes() + out.ax.rough_bytes();
+    normalize_axioms(
+        &all[1..2],
+        0,
+        &[false],
+        &mut sat.interner,
+        &mut out,
+        &limits,
+        None,
+    )
+    .unwrap();
+    assert_eq!(budget.retained_storage(), (without_checker + retained, 0));
+    // This request would pass if the refreshed baseline omitted the live leaf.
+    let request = cap - without_checker - live + 1;
+    assert_eq!(
+        budget.reserve(request).err(),
+        Some(Error::Memory {
+            limit: cap,
+            used: without_checker + retained + request,
+        })
+    );
+    assert_eq!(budget.retained_storage(), (without_checker + retained, 0));
+    drop(sat.interner.dt_run.take());
+    let after_drop = sat.interner.bytes() + out.ax.rough_bytes();
+    budget.refresh_base(after_drop).unwrap();
+    let reservation = budget.reserve(request).unwrap();
+    drop(reservation);
+    assert_eq!(budget.retained_storage(), (after_drop, 0));
 }
 
 /// A component decline keeps the pass without the attempt across successive edits neutral

@@ -10,6 +10,7 @@
 //! by the other. Ids are therefore cache keys: whether one range is within another is
 //! decided through sizes, never by comparing ids.
 
+use super::super::dl_reduce::dr_retained_bytes_poll;
 use super::bcp47;
 use super::sets::{CAP, Dense, Disc, End, Rat, Size, Step};
 use super::value::{self, DVal, NAN, Unsupported, double_key, float_key};
@@ -1652,6 +1653,13 @@ impl Defs {
         // OWL 2 forbids redefining reserved datatype IRIs; never let an illegal
         // definition shadow a built-in datatype.
         map.retain(|d, _| !vocab::is_reserved(d.as_str()));
+        Self::from_non_reserved(map)
+    }
+
+    /// Uses a map already filtered while its definitions were collected.
+    pub(in crate::classify) fn from_non_reserved(
+        map: FxHashMap<Datatype, std::sync::Arc<DataRange>>,
+    ) -> Defs {
         Defs {
             map,
             memo: FxHashMap::default(),
@@ -1677,24 +1685,22 @@ impl Defs {
     /// The bytes of the definition map and shared `DataRange` ASTs (immutable after
     /// construction).
     pub fn map_bytes(&self) -> usize {
-        map_backing_bytes(&self.map).saturating_add(
-            self.map
-                .iter()
-                .map(|(d, r)| d.as_str().len() + data_range_bytes(r) + 16)
-                .sum::<usize>(),
-        )
+        self.map_bytes_poll(&mut || Ok::<(), std::convert::Infallible>(()))
+            .unwrap_or_else(|e| match e {})
     }
 
     /// [`Defs::map_bytes`], calling `tick` once for each definition and each node of its
     /// range.
     pub fn map_bytes_poll<E>(&self, tick: &mut impl FnMut() -> Result<(), E>) -> Result<usize, E> {
         let mut total = map_backing_bytes(&self.map);
+        // Count the Arc's root slot and header beside the range's owned backing storage.
+        let root_bytes = std::mem::size_of::<DataRange>() + 16;
         for (d, r) in &self.map {
             tick()?;
             total = total
                 .saturating_add(d.as_str().len())
-                .saturating_add(data_range_bytes_poll(r, tick)?)
-                .saturating_add(16);
+                .saturating_add(root_bytes)
+                .saturating_add(dr_retained_bytes_poll(r, &mut |_| tick())?);
         }
         Ok(total)
     }

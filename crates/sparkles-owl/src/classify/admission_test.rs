@@ -51,6 +51,52 @@ pub(super) enum Point {
         peak: usize,
         scratch: usize,
     },
+    DataSelectionCount(usize),
+    DataSelectionFill(usize),
+    DataSelectionReserve {
+        base: usize,
+        scratch: usize,
+        ledger: usize,
+        peak: usize,
+        original: usize,
+        selected: usize,
+    },
+    DataSelectionNormalized {
+        held: usize,
+        interner: usize,
+        axioms: usize,
+        chain_ranges: usize,
+        original: usize,
+        base: usize,
+        scratch: usize,
+        pair: Option<usize>,
+        pair_scratch: usize,
+        ledger: usize,
+        peak: usize,
+        rules: usize,
+        flags: usize,
+    },
+    DataSelectionPublish {
+        base: usize,
+        scratch: usize,
+        ledger: usize,
+        peak: usize,
+        bytes: usize,
+    },
+    DataSelectionDropped {
+        scratch: usize,
+    },
+    /// A poll of the checked comparison of a datatype definition in Tier D
+    /// normalization (roadmap item 1599).
+    TierDDefinitionComparePoll,
+    /// The return of a typed stop latched during Tier D normalization, after the stop
+    /// ended the bounded pair scope (roadmap items 1303 and 1599).
+    DataSelectionStopped {
+        projecting: bool,
+        pair_before: Option<usize>,
+        pair: Option<usize>,
+        scratch: usize,
+    },
     BuildDiagnosticAllocated,
     BuildMissingConsumeEnd {
         peak: usize,
@@ -63,6 +109,14 @@ pub(super) enum Point {
         scratch: usize,
     },
     OutsideElBeforeShape,
+    DatatypeDefinitionVisit,
+    DatatypeComponentsRetained {
+        base: usize,
+        scratch: usize,
+    },
+    AxiomCopySetComparePoll {
+        operands: usize,
+    },
     OutsideElBeforeDropBits,
     OutsideElAfterDropBits,
     OutsideElBeforeDropMissing,

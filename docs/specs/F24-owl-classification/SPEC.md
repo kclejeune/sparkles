@@ -520,8 +520,8 @@ clause subsumes, where `S` ranges over every atom of the component and `Q` over 
 that occur in negative positions. A clause with at most one disjunct becomes an inclusion,
 and Tier D's saturation needs no theory rule. The enumeration visits `S` by size and then
 `Q` by size, and it stops at 65,536 visited sets and checks per component, so a component
-with sixteen or more atoms declines before its first check. The pass
-declines as a whole, and the run builds as before data attempts, when the EL
+with sixteen or more atoms declines before its first check. The original pass
+declined as a whole and rebuilt as before data attempts when the EL
 normalization uses an axiom in part, when Tier D leaves out any axiom outside OWL 2 EL,
 when an enumeration passes its cap or a checker bound, or when it meets a value space the
 checker does not count. A deadline, cancellation or memory stop during the enumeration
@@ -535,9 +535,10 @@ off, compares the two paths.
 Universal, maximum and exact data restrictions on the left, `DisjointDataProperties`,
 datatype definitions outside OWL 2 EL and data assertions declined the attempt. Item 1388
 takes all of them but the data assertions in unrooted attempts. Item 1385 takes data atoms
-and keys over data properties in rooted runs, rooted attempts do not take item 1388's
-constructs, which item 1599 follows, and item 1386 takes the data atoms into runs that
-count.
+and keys over data properties in rooted runs, and item 1386 takes the data atoms into runs
+that count. Item 1599 admits converted datatype definitions in rooted attempts. The
+remaining rooted cases are disjoint data properties and universal, maximum and exact data
+restrictions in negative positions.
 Among the twelve development files of the ORE 2015 DL sample that the item's design
 selected, two that already ran in Tier D become complete there. An uncommitted
 development build that preceded the commit of the attempt and its later changes to the
@@ -567,6 +568,26 @@ and functionality constraints. Other components use the enumeration of item 768.
 The rooted attempt takes mixed object and data keys in the singleton fragment described
 under [the datatype checker](#the-datatype-checker). The key rewrite uses a fresh object
 property to connect named subjects and preserves the original object domain.
+
+The rooted attempt takes a datatype definition outside OWL 2 EL when the checker has
+data property components, reads that exact definition for a non-reserved name, and
+converts the range. Conversion resolves the name to the same value set as the inlined
+range. Each checker atom tests the values of one property on one subject, so the same
+component clauses apply when the rooted rules bring its facts together. The definition
+itself adds no object clause, ground fact or term. A competing definition outside
+OWL 2 EL that mismatches the active range is left out, and a superseded definition in
+the EL part is reported as used in part. Both cause the whole data attempt to decline.
+Reserved names, cycles and failed conversions also prevent the attempt from taking the
+definition. The probe can ask for the attempt when the definition is the only candidate
+that needs the checker.
+
+Definition preparation checks the deadline and cancellation while scanning the source,
+sizing and copying the ranges, and comparing nested operands during set insertion.
+The last non-reserved definition for a name wins in source order. The probe and Tier D
+normalization compare the active right-hand side structurally and check for a stop
+between chunks of long literals and IRIs. The probe holds its scratch grant until it
+drops the temporary component and definition tables. A memory refusal declines that
+probe, and an observed deadline or cancellation stops the run.
 
 On the ORE 2015 DL development files, ore_ont_9904 classifies completely and matches
 HermiT's consistency and taxonomy. Without counting, ore_ont_10321 retains its object
@@ -678,7 +699,7 @@ Item 1386 takes the data attempt into runs that count. The probe, the rooted att
 the rewriting of data keys no longer require a run without counting. A run that counts
 does not ask the filter that keeps uncounted runs on the Horn rules for functional and
 inverse functional object properties and maxima, since its Tier D takes them, and its
-attempt still declines as a whole when Tier D leaves any axiom out. When data attempts
+original attempt declined as a whole when Tier D left any axiom out. When data attempts
 are active, counting detection also checks object cardinality restrictions in positive
 position inside `DataPropertyDomain` axioms. A data atom holds of one element, so the
 valid clauses of each component apply wherever the rules bring an element's facts
@@ -693,6 +714,17 @@ normalizes without counting and declines when Tier D leaves a counting axiom out
 producing the same answer and coverage as an uncounted rooted run. An edit after a
 declined attempt keeps the pass without the attempt only when the declined pass matched
 the new run's effective counting and rooted permissions.
+
+Item 1303 adds a narrow exception for a data attempt on the original ontology.
+The attempt can omit a standalone inclusion from an ordinary named class to a
+data existential on one ordinary named data property with an `xsd:string`
+restriction containing one `xsd:pattern` facet with an untagged string value.
+Tier D normalizes the remaining candidates, and the original ontology still
+supplies the public signature, exclusion diagnostics and coverage. The omitted
+axiom stays in the exclusion report. A derived contradiction remains conclusive,
+and a consistent answer for the accepted axioms uses full-input coverage to
+decide whether the original consistency is known. Other refusals during Tier D
+normalization still cause the whole data attempt to decline.
 
 With counting, the six ORE 2015 DL development files that item 768 named, ore_ont_1445,
 ore_ont_3231, ore_ont_7584, ore_ont_7639, ore_ont_13306 and ore_ont_15273, classify
@@ -8340,9 +8372,9 @@ disjoint properties of the local problem. In a run with a checker component, a
 since every property its datatype is used on is then in a checker component and reads the
 definition through its atoms. `Stats::tier` still counts a data union, an enumeration of
 several values, a complement on the left or a higher data cardinality as disjunctive, so
-it reads `Disjunctive` for a run whose only such axioms are data restrictions, while Tier
-D, which refuses every data restriction, takes no axiom of the run and the Horn tier
-decides it.
+it reads `Disjunctive` for a run whose only such axioms are data restrictions. Ordinary
+Tier D leaves these restrictions to the Horn tier. A Tier D data attempt can take them
+through the checker.
 
 **Tier D.** Unrooted and rooted runs without counting can take checker atoms
 and their valid clauses. The clause builder has a separate path for rooted data components
@@ -8381,9 +8413,14 @@ data key witnesses.
 `{a} ⊑ ∃d.{v}`. Its negative form adds `{a} ⊑ ≤0 d.{v}`. The checker relates these atoms
 to the other atoms of the component. The rooted rules apply those clauses where a
 constant's asserted or derived facts meet, including after equality.
+A converted datatype definition gives its name the same value set as its right-hand
+side. Substituting that set in a data atom preserves the atom at the same subject,
+including after grounding or equality. The definition itself adds no atom or clause.
 
-**Representation and incremental checking.** An attempt builds data tables only when
-its index has a data atom. A runtime theory rule would keep processed clauses with a
+**Representation and incremental checking.** Normalization can intern a range when it
+converts an active datatype definition, including in an attempt that emits no data atoms.
+Saturation preparation builds checker jobs and clauses for components with data atoms.
+A runtime theory rule would keep processed clauses with a
 maximal data atom by the component of its property, with the cached answers of the checker
 for the sets it has asked about. The run would keep the cells of each component's ranges. A
 new maximal data atom is checked only with the atoms of its component, and the answers
@@ -8391,9 +8428,9 @@ for the same sets of atoms are shared by every context through a run-level cache
 checks and the minimal pairs count toward the run's work bound and memory budget as the
 case analysis of an inference does.
 
-**Cost without data.** An ontology without data atoms builds no data tables, interns no
-ranges and adds no rule. The run chooses its clause loop once, before saturation, so a
-run without data atoms executes no added test per processed clause. Phase 3 compares instruction counts of the
+**Cost without data.** A run without data atoms has no checker jobs or clauses in
+saturation. The run chooses its clause loop once, before saturation, so a run without
+data atoms executes no added test per processed clause. Phase 3 compares instruction counts of the
 disjunctive fixtures with and without the change, and its timing A/B runs on a quiet
 Intel host.
 
