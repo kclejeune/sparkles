@@ -231,6 +231,11 @@ and hierarchical budget have shipped. Stage 5's join-kernel library has shipped,
 other phases follow the [plan](PLAN.md#order-of-work). [Item 453](../../ROADMAP.md) tracks
 the rest of the work.
 
+Item 1153 verifies the range top-k wave bound for item 7. The scheduler test counts live
+morsel results in one- and two-thread pools and checks ordered consumption and release
+before the next wave. The [X05 outcome](../X05-streaming-query-execution.md#streaming-range-top-k-2026-10-18)
+also describes the cursor's answer and memory checks.
+
 Item 675 links materialization, demand reasoning, OWL 2 QL rewriting, bounded ontology
 analysis and incremental view circuits to the query pool. A nested reasoner uses the
 query's parent handle, so its reservations also count against the query's local limit.

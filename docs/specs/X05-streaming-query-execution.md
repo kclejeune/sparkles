@@ -1368,10 +1368,11 @@ within an eighth of the first. On two threads both peaks must stay within twice 
 one-thread peak of the smaller store, plus an eighth. The peak grows with the number of
 threads instead, since each holds a morsel at once, so the test fixes its pools. A
 two-thread peak depends on how far two morsels overlap in time, so the bound comes from
-the one-thread peaks, which do not. The test does not prove that at most one morsel per
-thread is live, because a third morsel's first charge is smaller than the margin.
-Running the morsels in waves of one per
-thread keeps a waiting worker from starting further morsels by work stealing.
+the one-thread peaks, which do not. Running the morsels in waves of one per thread
+keeps a waiting worker from starting further morsels by work stealing. Item 1153 tests
+the scheduler directly with five morsels in one- and two-thread pools. The test counts
+live results and verifies that each wave is consumed in index order and released before
+the next wave starts.
 
 Reading the morsels one after another was 1.72 times slower than eager execution at eight
 threads on the Namespace instance, so the morsels run in parallel. At 10.5M the range
