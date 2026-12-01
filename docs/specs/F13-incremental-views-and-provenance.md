@@ -876,6 +876,11 @@ capabilities and remaining work are described by the spec status and Outcome.
 
 ## Outcome
 
+Item 1101 delivered [bounded settling and draining across mode changes](#view-read-deadlines-across-mode-changes).
+Items 1346–1348 track remaining grant containment work. The maintained operator
+and online witness machinery supply inputs for future offline certificates in
+[item 1732](../ROADMAP.md).
+
 **Phase 1 delivered on 2026-10-24.** Item 413, the load-time checks and the split of the
 runtime into modules, was delivered on 2026-10-31, and so were the internal circuits of
 item 414, which [Internal circuits](#internal-circuits) records. The provenance algebra of

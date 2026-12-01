@@ -3,8 +3,166 @@
 
 use anyhow::{Context, Result};
 use clap::Command;
+use std::fmt::Write as _;
 use std::io::Write;
 use std::path::PathBuf;
+
+const COMMAND_GROUPS: &[(&str, &[&str])] = &[
+    (
+        "Server and SPARQL",
+        &[
+            "serve", "ping", "query", "update", "queries", "views", "graphql",
+        ],
+    ),
+    (
+        "Load and export data",
+        &["load", "dump", "patch", "csv", "map"],
+    ),
+    (
+        "Datasets and history",
+        &[
+            "dataset",
+            "branch",
+            "snapshot",
+            "log",
+            "diff",
+            "history",
+            "merge",
+            "revert",
+            "cherry-pick",
+            "clone",
+            "git",
+        ],
+    ),
+    (
+        "Search, reasoning, and validation",
+        &[
+            "text-index",
+            "text-dict",
+            "geo-index",
+            "vector",
+            "schema",
+            "infer",
+            "ontology",
+            "shacl",
+            "shex",
+            "algo",
+        ],
+    ),
+    (
+        "Administration and maintenance",
+        &[
+            "auth",
+            "settings",
+            "secrets",
+            "validation",
+            "quota",
+            "compaction",
+            "describe-settings",
+            "notify",
+            "backup",
+            "repo",
+            "config",
+            "check",
+            "stats",
+            "compact",
+            "migrate",
+            "vocab-index",
+        ],
+    ),
+    (
+        "Documents, models, and agents",
+        &[
+            "source", "ingest", "models", "ask", "memory", "graphrag", "mcp",
+        ],
+    ),
+    (
+        "RDF, SPARQL, and developer tools",
+        &[
+            "convert",
+            "compare",
+            "qparse",
+            "uparse",
+            "rsparql",
+            "rupdate",
+            "rset",
+            "rdfpatch",
+            "iri",
+            "langtag",
+            "fmt",
+            "lint",
+            "lsp",
+            "openapi",
+            "completions",
+            "man",
+        ],
+    ),
+];
+
+/// Change the root help layout without changing the command tree.
+pub(crate) fn group_root_help(cmd: Command) -> Command {
+    const EXAMPLES: &str = "Start a server or load and query a local Turtle file:\n  \
+        sparkles serve --mem demo\n  \
+        sparkles load --loc ./db data.ttl\n  \
+        sparkles query --loc ./db 'SELECT * WHERE { ?s ?p ?o } LIMIT 10'\n\n";
+
+    let mut help = String::from(EXAMPLES);
+    for (heading, names) in COMMAND_GROUPS {
+        let commands = names.iter().filter_map(|name| cmd.find_subcommand(name));
+        write_group(&mut help, heading, commands);
+        if *heading == "Datasets and history" {
+            help.push_str(
+                "  Use log for commits, diff for state differences, and history for changes.\n\n",
+            );
+        }
+    }
+    // Keep newly added commands discoverable while their group is being assigned.
+    let ungrouped = cmd.get_subcommands().filter(|command| {
+        !COMMAND_GROUPS
+            .iter()
+            .any(|(_, names)| names.contains(&command.get_name()))
+    });
+    write_group(&mut help, "Other commands", ungrouped);
+    help.push_str("Run 'sparkles help COMMAND' for command options.");
+
+    cmd.before_help(help).help_template(
+        "{about-with-newline}\n{usage-heading} {usage}\n\n{before-help}Options:\n{options}\n",
+    )
+}
+
+fn write_group<'a>(help: &mut String, heading: &str, commands: impl Iterator<Item = &'a Command>) {
+    let mut commands = commands.filter(|command| !command.is_hide_set()).peekable();
+    if commands.peek().is_none() {
+        return;
+    }
+    writeln!(help, "{heading}:").unwrap();
+    let mut column = 0;
+    for (index, command) in commands.enumerate() {
+        let name = command.get_name();
+        let aliases: Vec<_> = command.get_visible_aliases().collect();
+        let label = if aliases.is_empty() {
+            std::borrow::Cow::Borrowed(name)
+        } else {
+            format!("{name} ({})", aliases.join(", ")).into()
+        };
+        if index != 0 {
+            if column + 2 + label.len() > 79 {
+                help.push_str(",\n");
+                column = 0;
+            } else {
+                help.push_str(", ");
+                column += 2;
+            }
+        }
+        if column == 0 {
+            help.push_str("  ");
+            column = 2;
+        }
+        help.push_str(&label);
+        column += label.len();
+    }
+    help.push_str("\n\n");
+}
 
 #[derive(clap::Args)]
 pub struct CompletionsArgs {

@@ -18,6 +18,9 @@ fn completions_for_each_shell() {
     let zsh = run(&["completions", "zsh"]);
     assert!(zsh.status.success());
     assert!(out(&zsh).starts_with("#compdef sparkles"));
+    for alias in ["(riot)", "(rdfcompare)", "(rdfdiff)"] {
+        assert!(out(&zsh).contains(alias), "{alias}");
+    }
     // subcommands and their flags are completed
     assert!(out(&zsh).contains("--auth-config"));
     // `memory sync --no-ingest` exists only with the memory feature
@@ -66,6 +69,15 @@ fn man_pages() {
         assert!(text.contains(".TH"), "{page}");
     }
     assert!(!man.join("sparkles-help.1").exists());
+    let serve = std::fs::read_to_string(man.join("sparkles-serve.1")).unwrap();
+    let (_, memory) = serve.split_once(".SH \"MEMORY AND SPILL\"\n").unwrap();
+    assert!(
+        memory
+            .split("\n.SH ")
+            .next()
+            .unwrap()
+            .contains(r"\-\-spill\-dir")
+    );
     let stdout = run(&["man"]);
     assert!(out(&stdout).contains(".SH SUBCOMMANDS"));
 }
@@ -113,6 +125,66 @@ fn openapi_document() {
 
 #[test]
 fn help_and_unknown_option_exit_codes() {
-    assert_eq!(run(&["--help"]).status.code(), Some(0));
+    for flag in ["-h", "--help", "help"] {
+        let output = run(&[flag]);
+        assert_eq!(output.status.code(), Some(0), "{flag}");
+        assert!(output.stderr.is_empty(), "{flag}");
+        let help = out(&output);
+        assert!(help.contains("sparkles load --loc ./db data.ttl"), "{help}");
+        assert!(help.contains("Server and SPARQL:"), "{help}");
+        assert!(help.contains("Load and export data:"), "{help}");
+        assert!(help.contains("Datasets and history:"), "{help}");
+        assert!(
+            help.contains("Use log for commits, diff for state differences"),
+            "{help}"
+        );
+        assert!(help.contains("convert (riot)"), "{help}");
+        assert!(help.contains("compare (rdfcompare, rdfdiff)"), "{help}");
+        assert!(help.contains("--cache-mb"), "{help}");
+        assert!(!help.contains("Other commands:"), "{help}");
+        let (groups, _) = help.split_once("\nOptions:\n").unwrap();
+        assert!(groups.lines().all(|line| line.len() <= 80), "{groups}");
+    }
     assert_eq!(run(&["--item60-unknown-option"]).status.code(), Some(2));
+}
+
+#[test]
+fn serve_and_map_help() {
+    let serve = run(&["serve", "--help"]);
+    assert!(serve.status.success());
+    let help = out(&serve);
+    for (heading, option) in [
+        ("Network and HTTP", "--port"),
+        ("Datasets and storage", "--data"),
+        ("Queries and request limits", "--max-rows"),
+        ("Memory and spill", "--spill-dir"),
+        ("Search, reasoning, and validation", "--query-reasoning"),
+        ("Authentication and access", "--auth-config"),
+        ("Logging, metrics, and tracing", "--no-access-log"),
+        ("Optional services and models", "--models-dir"),
+    ] {
+        let (_, section) = help
+            .split_once(&format!("{heading}:\n"))
+            .unwrap_or_else(|| panic!("{heading}: {help}"));
+        assert!(
+            section
+                .lines()
+                .take_while(|line| line.is_empty() || line.starts_with(' '))
+                .any(|line| line.split_whitespace().next() == Some(option)),
+            "{heading}: {option}"
+        );
+    }
+
+    assert_eq!(help.contains("--format-endpoint"), cfg!(feature = "fmt"));
+
+    for command in ["run", "get"] {
+        let map = run(&["map", command, "--help"]);
+        assert!(map.status.success());
+        let help = out(&map);
+        assert!(
+            help.contains("Server URL for the stored mapping operation"),
+            "{help}"
+        );
+        assert!(!help.contains("SPARKLES_SERVER"), "{help}");
+    }
 }

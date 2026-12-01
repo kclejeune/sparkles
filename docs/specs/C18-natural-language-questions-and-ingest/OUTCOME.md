@@ -1440,7 +1440,7 @@ correction and the schema change above fixed those. Two limits remain. An ingest
 profile without a predicate list gives every predicate any object on such a report,
 which [API.md](../../API.md#schema-reports-from-statistics) states, and the VALUES rewrite
 misses a table under `GRAPH` and a branch filter that reads the table, which
-[Roadmap](../../ROADMAP.md) item 90 tracks. Item 90 below removed the second limit.
+item 90 originally tracked. Item 90 below records the delivered rewrite and its bounds.
 
 <a id="item-90-values-pushdown-in-more-shapes"></a>
 **Item 90: VALUES pushdown in more shapes.** The rewrite in `sparql/valuespush.rs` now

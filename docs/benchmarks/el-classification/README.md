@@ -1,16 +1,32 @@
-# OWL 2 EL classification
+# OWL 2 EL and native DL classification
 
-These measurements cover the OWL 2 EL classifier of `sparkles-owl` on two large
-biomedical ontologies, the Gene Ontology and ChEBI, and on the largest ontologies of the
-ORE 2015 EL classification sample, its agreement with the hierarchy
-those ontologies publish and with ELK, the Java EL reasoner, and its time and memory
-beside ELK's. The classifier and its limits are described in
-[F24](../../specs/F24-owl-classification/SPEC.md#outcome) and the
-[reasoning guide](../../reasoning/README.md#owl-2-ontologies).
+The [results](RESULTS.md) report taxonomy agreement, coverage, time and memory.
+GO, ChEBI lite and the ORE 2015 EL sample support the EL comparison with ELK.
+The ORE 2015 DL development, held-out and final splits and generated differential
+suites measure distinct native DL fragments, bounded attempts and reference
+agreement. HermiT and Konclude have their own syntax, consistency and completeness
+contracts. The [run catalog](RUNS.json) indexes retained evidence, and the
+[classification spec](../../specs/F24-owl-classification/SPEC.md#outcome) and
+[reasoning guide](../../reasoning/README.md#owl-2-classification) document supported rules.
 
-Read the [results](RESULTS.md), a
-[manual report](../README.md#evidence-and-generated-reports) of the retained run records,
-and the [run catalog](RUNS.json).
+## Incremental edits and restart
+
+The `incremental_classify` example compares a kept run after seeded removals and
+returns with fresh classification. Compare the taxonomy, excluded axioms and
+fallback status for each edit before timing. Use matched compiler and release
+profiles and record thread count, rule expansion, resource limits, assertion scope
+and default or EL-only mode. Record whether each arm starts a fresh process or
+uses an already-open store. See the [incremental DL results](RESULTS.md#incremental-native-dl-classification)
+and the [EL index and assertion edit results](RESULTS.md#incremental-el-index-and-assertion-edits-item-1365).
+
+The [kept assertion comparison](RESULTS.md#kept-classification-with-assertions)
+measures reuse when assertions change. The [restart comparison](RESULTS.md#kept-classification-reload-after-a-restart)
+reports three measurements. A cold `classify()` opens the ontology and builds
+a new taxonomy. A first `classify()` with a compatible sidecar after reopening
+also opens the ontology, then reuses the reloaded taxonomy. The harness requires
+`reused = true` for that arm. A dedicated kept read after a separate reopen
+verifies and decodes the sidecar without opening the ontology. Dataset reopen
+and initial file parsing are outside these call timings.
 
 ## What is measured
 
@@ -38,7 +54,7 @@ It includes the collection of the axioms' references, normalization and indexing
 saturation and the transitive reduction, and it excludes reading the file. The peak resident memory includes the axioms read, which the
 caller holds in any case, and so it is an upper bound for the classifier.
 
-The inputs are functional-style files that `el_classify --ofn-out` wrote from each
+The EL benchmark inputs are functional-style files that `el_classify --ofn-out` wrote from each
 release's RDF/XML file, with the annotation assertions left out. The classifier ignores
 annotations, so both reasoners read the same logical axioms from a smaller file. The
 records give each file's SHA-256.

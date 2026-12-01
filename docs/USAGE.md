@@ -748,6 +748,14 @@ the routes and their parameters.
 
 ## Command-line tools
 
+Run `sparkles --help` to find commands by task. Use `sparkles help COMMAND` for a
+command's arguments, or `sparkles serve --help` for server options grouped by purpose.
+
+Ontology classification includes assertions unless you pass `--no-assertions`.
+See [default rule selection](reasoning/README.md#owl-2-classification),
+[pinned kept reads](API.md#reading-a-kept-classification) and
+[automatic classification after restart](API.md#automatic-classification).
+
 The equivalents of Jena's `tdb2.*` and `arq` tools work on a database directory
 directly. A running server locks the databases it holds, so use the HTTP API instead, or
 `--server` where a command takes it:
@@ -798,7 +806,7 @@ sparkles ontology entity   ex:Professor --loc db --assertions --inferences   # e
 sparkles ontology check    --loc db --profile el,rl --inferences   # OWL 2 profile checks (exit 1 when outside one)
 sparkles ontology check   onto.ttl --profile all     # check a file without a database
 sparkles ontology edit    --loc db --add new.json --remove old.json   # JSON axioms, in one commit
-sparkles ontology classify --loc db --format text   # OWL 2 EL taxonomy (exit 1 when unsatisfiable)
+sparkles ontology classify --loc db --format text   # OWL 2 taxonomy (exit 1 when unsatisfiable)
 sparkles ontology classify --loc db --no-assertions   # the terminology alone, without the assertions
 sparkles ontology classify go.ofn > go-taxonomy.ofn  # classify a file without a database (--format ofn|owx|omn|obo|obographs)
 sparkles ontology classify go.ofn --el-only --format text   # OWL 2 EL rules alone: ELK's taxonomy
@@ -1176,6 +1184,29 @@ still be readable, as they must be for `query --at`. The
 server offers the same as `GET /$/schema/{ds}/profiles` and `GET /$/schema/{ds}/diff`,
 and the UI's schema browser shows the profile of the selected class and has a
 **Compare** dialog ([API](API.md#class-profiles)).
+
+### CLI exit status
+
+An exit status of `0` means the command completed successfully. A successful SPARQL ASK
+query returns `true` or `false` in its result and exits `0` in either case. The meaning
+of a nonzero status depends on the command.
+
+| Command | Status | Meaning |
+| --- | --- | --- |
+| Commands parsed by the CLI | `2` | The invocation has an unknown option or another usage error. |
+| `check` | `1`, `2` | Errors or a failed check use `1`. A check that found only warnings uses `2`. |
+| `shacl`, `shex`, `infer --check` | `1` | The reported data do not conform or have a finding. `infer --check` uses `2` for an incomplete check. |
+| `compare` | `1`, `2` | Different RDF graphs use `1`. A comparison error uses `2`. |
+| `fmt --check`, `lint` | `1`, `2` | A formatting change or lint finding uses `1`. A tool error uses `2`. |
+| `merge`, `revert`, `cherry-pick` | `2` | Conflicts prevent the operation from completing. |
+| Local `update` or `load` rejected by the validation guard | `3` | The guard refused the write. See the findings on standard error. |
+| Remote `update`, `load`, or `patch` rejected by the server | `1` | The HTTP refusal is a command error. See the returned status and message on standard error. |
+| `memory` | `3`, `75` | A partial operation uses `3`. An unreachable server uses `75`. |
+| Backup and branch operations with interrupt handling | `130` | The operation was interrupted. |
+
+Use a command's documented result format for scripts. `query --results json` emits a
+SPARQL results document, and `check --format json` emits an integrity report. Some
+commands use the same nonzero status for an operational error and a negative result.
 
 ### File tools
 
@@ -1718,11 +1749,16 @@ mappings:
 ```
 
 ```sh
-sparkles map check people.yml            # triples maps, sources, joins, missing columns
-sparkles map run people.yml -o people.nq # the quads, without loading them
+sparkles map check people.yml               # triples maps, sources, joins, missing columns
+sparkles map render people.yml -o people.nq # the quads, without loading them
 sparkles load --loc db --mapping people.yml
-sparkles map convert people.yml          # the same mapping as RML-Core Turtle
+sparkles map convert people.yml             # the same mapping as RML-Core Turtle
 ```
+
+`map render FILE` takes `--format nq|nt|ttl`, `--output FILE` or `-o FILE`, and the
+input options. It reads mapping sources, including read-only SQLite connections,
+without opening a Sparkles store. It refuses `--loc`, `--server`, `--dataset`,
+`--insecure-http`, `--mode`, `--dry-run` and `--message` with usage status `2`.
 
 A file source resolves against the mapping file's directory, and `--source NAME=PATH`
 gives the path of a source by the name the mapping uses. Each source is read once, row by
@@ -1768,14 +1804,32 @@ changes nothing:
 ```sh
 sparkles map put people people.yml --loc db --description "People and cities"
 sparkles map list --loc db
-sparkles map run people --loc db --mode replace --dry-run
-sparkles map run people --loc db --mode replace
+sparkles map apply people --loc db --mode replace --dry-run
+sparkles map apply people --loc db --mode replace
 ```
 
 With `--server URL --dataset ds` instead of `--loc`, `put`, `get`, `list`, `delete` and
-`run` act on a server, and `run` sends the `--source` files. On a server, uploads take
-mappings as a part or by name, and the Graph Store protocol takes CSV bodies
+`apply` act on a server. Server targets require a build with the `auth` feature.
+`apply` sends the `--source` files. On a server, uploads take mappings as a part or by
+name, and the Graph Store protocol takes CSV bodies
 ([API](API.md#stored-mappings)).
+
+`map apply NAME` needs exactly one stored target, either `--loc DIR` or `--server URL` with
+`--dataset NAME`. A missing, partial or second target, and the file options `-o`,
+`--output`, `--format` and `--mapping-kind`, are usage errors with status `2`, and the
+command stops before it opens a database or sends a request. No `map` command reads
+`SPARKLES_SERVER` or the saved login default to choose a server, so a variable set in the
+environment never turns a render into a write. Use `--connection` and `--max-json-mb`
+with `--loc`, and `--insecure-http` with `--server`. `map apply --dry-run` requires
+`--loc`. It reports generated rows and quads without submitting a write for validation
+or quota checks. Its counts describe the generated RDF, so some quads may already
+exist in the store. A remote dry run exits with status `2` before sending a request.
+
+`map run` keeps its earlier behaviour for existing scripts. It renders a mapping file when
+neither `--loc` nor `--server` is given, and runs the stored mapping of that name into the
+target when one is given. It accepts the options of both actions and ignores `--format`
+and `-o` on a stored run. When both spellings accept an invocation, `map render` and
+`map apply` give the same output and status as the matching `map run` invocation.
 
 ### Resource catalog commands
 

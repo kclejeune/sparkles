@@ -22,6 +22,7 @@ const NOTHING: &str = "http://www.w3.org/2002/07/owl#Nothing";
 /// whole: all 50 of `horn-shiq` and all 50 of `horn-sroiq`, including the 15 cases with
 /// at-least restrictions above one beside individuals (roadmap item 867).
 const HORN_WHOLE: usize = 100;
+const SOUNDNESS_SHARDS: usize = 32;
 
 fn fixtures() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/dl603")
@@ -83,8 +84,7 @@ fn family(name: &str) -> &str {
     }
 }
 
-#[test]
-fn the_classifier_is_sound_everywhere_and_complete_on_what_it_takes_whole() {
+fn check_soundness_and_completeness(shard: usize) {
     let dir = fixtures();
     let mut cases: Vec<PathBuf> = std::fs::read_dir(&dir)
         .unwrap()
@@ -97,10 +97,17 @@ fn the_classifier_is_sound_everywhere_and_complete_on_what_it_takes_whole() {
         .collect();
     cases.sort();
     assert_eq!(cases.len(), 640);
+    let is_horn = |name| matches!(family(name), "horn-shiq" | "horn-sroiq");
+    let horn_cases = cases
+        .iter()
+        .filter(|case| is_horn(case.file_stem().unwrap().to_str().unwrap()))
+        .count();
+    assert_eq!(horn_cases, HORN_WHOLE);
     let mut failures = Vec::new();
     // by family: cases, cases taken whole
     let mut counts: BTreeMap<String, (usize, usize)> = BTreeMap::new();
-    for case in &cases {
+    // Distribute neighboring fixtures across shards so each runs cases from every family.
+    for case in cases.iter().skip(shard).step_by(SOUNDNESS_SHARDS) {
         let stem = case
             .file_stem()
             .and_then(|n| n.to_str())
@@ -180,7 +187,7 @@ fn the_classifier_is_sound_everywhere_and_complete_on_what_it_takes_whole() {
             }
         }
         let fam = family(stem);
-        if matches!(fam, "horn-shiq" | "horn-sroiq") && fell.iter().any(|&f| f) {
+        if is_horn(stem) && fell.iter().any(|&f| f) {
             failures.push(format!("{stem}: Horn fixture fell back or was incomplete"));
         }
         let c = counts.entry(fam.to_string()).or_default();
@@ -189,12 +196,59 @@ fn the_classifier_is_sound_everywhere_and_complete_on_what_it_takes_whole() {
     }
     eprintln!("{counts:?}");
     assert!(failures.is_empty(), "{}", failures.join("\n"));
-    let horn: usize = ["horn-shiq", "horn-sroiq"]
-        .iter()
-        .map(|f| counts.get(*f).map_or(0, |c| c.1))
-        .sum();
-    assert_eq!(horn, HORN_WHOLE, "{counts:?}");
+    for family in ["horn-shiq", "horn-sroiq"] {
+        let (seen, whole) = counts[family];
+        assert_eq!(whole, seen, "{counts:?}");
+    }
 }
+
+macro_rules! soundness_shards {
+    ($($part:ident => $shard:literal),+ $(,)?) => {
+        $(
+            mod $part {
+                #[test]
+                fn the_classifier_is_sound_everywhere_and_complete_on_what_it_takes_whole() {
+                    super::check_soundness_and_completeness($shard);
+                }
+            }
+        )+
+    };
+}
+
+soundness_shards!(
+    part_01 => 0,
+    part_02 => 1,
+    part_03 => 2,
+    part_04 => 3,
+    part_05 => 4,
+    part_06 => 5,
+    part_07 => 6,
+    part_08 => 7,
+    part_09 => 8,
+    part_10 => 9,
+    part_11 => 10,
+    part_12 => 11,
+    part_13 => 12,
+    part_14 => 13,
+    part_15 => 14,
+    part_16 => 15,
+    part_17 => 16,
+    part_18 => 17,
+    part_19 => 18,
+    part_20 => 19,
+    part_21 => 20,
+    part_22 => 21,
+    part_23 => 22,
+    part_24 => 23,
+    part_25 => 24,
+    part_26 => 25,
+    part_27 => 26,
+    part_28 => 27,
+    part_29 => 28,
+    part_30 => 29,
+    part_31 => 30,
+    part_32 => 31,
+);
 
 /// The counting cases whose equalities of successor terms once grew past any bound: each is
 /// taken whole by Tier D, within a raised bound on derived conclusions, on one thread and on

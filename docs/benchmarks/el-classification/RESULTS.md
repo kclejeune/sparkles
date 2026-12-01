@@ -1,8 +1,73 @@
-# OWL 2 EL classification results
+# OWL 2 EL and native DL classification results
 
 This report is a manual import of the retained run records and includes
 working measurements where noted. Read the [methodology](README.md) with
-each result.
+each result. Switch names and comparison arms before item 1430 describe their
+recorded builds. The current classifier selects its execution tier and bounded
+attempts from the input.
+
+## Result index
+
+- [ELK comparison](#against-elk) and [Phase 8 held-out and final DL parity](#ore-2015-dl-held-out-and-final-set-item-603-phase-8).
+- [Rooted default 823](#rooted-classification-by-default), [counting default 896](#counting-by-default-on-ore-2015-dl-development-files), [data attempts 1386](#data-attempts-in-counting-classification) and [recovered bounds 1220](#recovered-bounds-after-repaired-selection).
+- [Rooted pruning 1435](#pre-derivation-subsumption-pruning-in-rooted-runs), [universal probes 1500](#universal-property-cases-in-rooted-classification), [redundancy reductions 1284](#rooted-redundancy-elision-and-pure-top-universals-on-development-files) and [Horn subsumers 1620](#subsumers-in-the-horn-rules-with-individuals).
+- [Incremental DL 753](#incremental-native-dl-classification), [kept assertions 590](#kept-classification-with-assertions), [restart reload 1495](#kept-classification-reload-after-a-restart) and [incremental EL 1365](#incremental-el-index-and-assertion-edits-item-1365).
+- [Layout and timing 722, 1224 and 1288](#page-aligned-hot-sections-and-four-element-list-checks).
+
+## ORE 2015 DL held-out and final set (item 603 Phase 8)
+
+The sweep recorded all 384 inputs on Boat worker `bx_azx7qhs7` using Sparkles
+commit `d8c62b2128351aae5e5363701121db32e8208ed8`. The SHA-256 of
+`ore2015_sample.zip` is
+`775064eb6dfee404d8f0b0e8500974eb420006b656f5cf413e05a9b33c2252e7`.
+The release `el_classify` SHA-256 is
+`69ff52941e13041363a17ef68a26e12475ad450323ebd085700f47e56d750cdc`.
+Sparkles used four threads and default settings. Each reference received the
+original functional-style input. Konclude used one worker thread and its
+converted direct hierarchy was transitively reduced. The strict comparison
+checks equivalence and the named-class hierarchy and treats an absent class as
+a difference. The sweep records consistency independently. Boat timings are
+approximate development-run measurements. Intel speed acceptance requires a
+separate run on a quiet benchmark host.
+
+| Split | Inputs | Complete | Partial | Sparkles timeout | Parse rejected | Inconsistent | Konclude exact | HermiT exact | HermiT timeouts | HermiT errors |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| Held-out | 197 | 126 | 70 | 1 | 0 | 3 | 126/126 | 120/120 | 4 | 2 |
+| Final | 187 | 123 | 62 | 0 | 2 | 4 | 123/123 | 116/116 | 3 | 4 |
+| Combined | 384 | 249 | 132 | 1 | 2 | 7 | 249/249 | 236/236 | 7 | 6 |
+
+The reference columns count comparisons on complete Sparkles results. There
+were zero soundness mismatches in those comparisons. Both final parse rejects
+contain invalid IRIs. Inconsistency is a separate status and can overlap
+partial coverage. The EL regression check returned complete results for
+298 ORE EL ontologies, GO and ChEBI lite. All 300 taxonomies were byte-identical
+to the Batch 87 baseline at `bf77c294077ca308778f16b97657e3d8ec8194a7`, and
+all compared status fields matched.
+
+| Split | Stratum | Inputs | Parsable | Complete | Partial | Files with open classes | Open classes | Inconsistent | Konclude exact | HermiT exact |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| Held-out | `dl` | 5 | 5 | 3 | 2 | 2 | 110,736 | 0 | 3 | 3 |
+| Held-out | `dl-i` | 10 | 10 | 6 | 4 | 4 | 40,793 | 0 | 6 | 6 |
+| Held-out | `dl-o` | 4 | 4 | 0 | 4 | 4 | 392 | 0 | 0 | 0 |
+| Held-out | `dl-oiq` | 43 | 43 | 0 | 43 | 41 | 332,663 | 1 | 0 | 0 |
+| Held-out | `dl-q` | 27 | 27 | 11 | 16 | 14 | 83,314 | 2 | 11 | 11 |
+| Held-out | `el` | 36 | 36 | 36 | 0 | 0 | 0 | 0 | 36 | 36 |
+| Held-out | `horn` | 72 | 71 | 70 | 1 | 1 | 9,311 | 0 | 70 | 64 |
+| Final | `dl` | 5 | 5 | 5 | 0 | 0 | 0 | 0 | 5 | 4 |
+| Final | `dl-i` | 8 | 8 | 6 | 2 | 2 | 16,257 | 0 | 6 | 6 |
+| Final | `dl-o` | 3 | 3 | 0 | 3 | 3 | 353 | 0 | 0 | 0 |
+| Final | `dl-oiq` | 41 | 40 | 1 | 39 | 37 | 416,651 | 1 | 1 | 1 |
+| Final | `dl-q` | 25 | 25 | 7 | 18 | 15 | 183,756 | 3 | 7 | 6 |
+| Final | `el` | 34 | 34 | 34 | 0 | 0 | 0 | 0 | 34 | 33 |
+| Final | `horn` | 71 | 70 | 70 | 0 | 0 | 0 | 0 | 70 | 66 |
+
+The `dl-oiq` stratum accounts for 82 partial results and 749,314 open
+classes across the two splits. The `dl-q` stratum accounts for 34 partial
+results and 267,070 open classes. Open classes are summed per input. Partial
+results disclose omitted axioms or unresolved classes, so agreement on the
+complete cases establishes the sampled parity result. Item 603 still tracks
+the residual coverage, proof obligations and Intel timing requirements.
+See the [classification spec](../../specs/F24-owl-classification/SPEC.md#outcome).
 
 ## Incremental native DL classification
 
@@ -31,8 +96,7 @@ memory columns report `Stats::memory` and `Stats::peak_memory` in MiB (bytes
 divided by 1,048,576) after the cold run and across the kept edits, and
 process resident memory reports the first edit's `VmRSS` / `VmHWM` from
 `/proc/self/status`. Both timing ratios use the fresh removal median. These are
-approximate Boat development measurements
-pending confirmation on `atlas` (roadmap item 1725).
+approximate Boat development measurements.
 
 | Workload and mode | Threads | Incremental | Cold (ms) | Fresh removal median (ms) | Kept removal median (ms) | Kept return median (ms) | Kept / fresh removal saturation (ms) | Cold / kept retained (MiB) | Cold / kept peak (MiB) | First-edit RSS peak (MiB) |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
@@ -59,17 +123,115 @@ with eager expansion at both thread counts. The peak rises from 5.14 MiB to
 6.40 MiB (+24.5%) on `tierd_data_disj.ofn` where the old and new indexes overlap
 during comparison.
 
+### Atlas confirmation
+
+Item 1725 repeats the same generated workloads and seeded edits on the Intel
+Core i5-13500 at `atlas` with the release example in the
+[run record](runs/2026-11-30-incremental-dl-atlas-65308d5e/record.json). The record pins classifier source,
+benchmark overlay, build, workload hashes and the verified raw archive. Each
+ABBA position runs in a separate process, pinned to one or four P-cores under
+both host locks. The six Horn cells use three rounds each. The sixteen counting
+cells use five rounds each. Host load was sampled at the start and end.
+
+All 150 removals matched fresh classification and all 150 returns matched the
+initial answer, including consistency, taxonomy, exclusions and coverage. The
+primary matrix reused state on 232 of 240 edits. The remaining eight operations
+remove or restore the sampled Tier D datatype restriction and rebuild.
+
+The timer covers classification through taxonomy completion. It excludes
+parsing, classifier construction and the edit itself. Cold is the first
+classification of the unedited ontology in each process. The kept arm reuses
+one classifier. The fresh arm creates a classifier for each removal in the
+same process. The latency columns give pooled fresh removal, kept removal
+and kept return medians in milliseconds. Later edits omit each process's
+first edit. The speedup columns show the observed minimum and maximum ratios
+across whole ABBA rounds. Each round divides the mean of two fresh process
+medians by the mean of two kept process medians. The first-edit ratios use
+first removal times in place of process medians.
+
+| Workload | Threads | Cold kept / fresh | All edits | Later edits | First edit | All-edit round speedup | First-edit round speedup |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Horn TBox | 1 | 2260.59 / 2269.52 | 2241.88 / 57.43 / 57.22 | 2241.88 / 57.76 / 57.68 | 2238.15 / 56.92 / 56.54 | 38.85–39.14× | 39.15–39.73× |
+| Horn TBox | 4 | 1013.23 / 929.38 | 881.98 / 69.72 / 68.85 | 873.91 / 69.72 / 68.61 | 890.92 / 69.72 / 74.23 | 12.30–13.83× | 11.19–15.21× |
+| Horn ABox | 1 | 2186.02 / 2186.03 | 2179.25 / 57.53 / 57.06 | 2181.11 / 57.54 / 57.15 | 2175.35 / 56.36 / 56.71 | 37.83–38.33× | 38.44–39.11× |
+| Horn ABox | 4 | 927.25 / 944.15 | 837.27 / 69.63 / 67.77 | 833.35 / 69.63 / 67.56 | 915.38 / 69.54 / 72.64 | 11.64–12.39× | 11.42–15.13× |
+| ALCHIQ cautious | 1 | 7.31 / 7.29 | 6.65 / 1.92 / 1.89 | 6.65 / 1.88 / 1.89 | 6.82 / 2.10 / 1.90 | 3.46–3.47× | 3.17–3.27× |
+| ALCHIQ cautious | 4 | 11.03 / 10.96 | 10.36 / 2.09 / 2.07 | 10.35 / 2.07 / 2.06 | 10.53 / 2.29 / 2.13 | 4.82–5.13× | 4.52–4.93× |
+| ALCHIQ eager | 1 | 7.29 / 7.32 | 6.65 / 1.99 / 1.94 | 6.65 / 1.92 / 1.93 | 6.96 / 2.01 / 2.06 | 3.16–3.42× | 2.24–3.49× |
+| ALCHIQ eager | 4 | 7.99 / 7.95 | 6.78 / 2.09 / 2.05 | 6.78 / 2.07 / 2.04 | 6.88 / 2.20 / 2.08 | 3.22–3.27× | 2.78–3.18× |
+| Tier D cautious | 1 | 7.71 / 7.68 | 7.14 / 2.91 / 2.90 | 7.13 / 2.90 / 2.91 | 7.26 / 2.94 / 2.90 | 2.45–2.47× | 2.45–2.49× |
+| Tier D cautious | 4 | 10.33 / 10.45 | 9.91 / 3.05 / 3.06 | 9.89 / 3.03 / 3.04 | 9.96 / 3.33 / 3.11 | 3.22–3.31× | 2.95–3.14× |
+| Tier D eager | 1 | 7.71 / 7.71 | 7.12 / 2.91 / 2.90 | 7.12 / 2.91 / 2.91 | 7.26 / 2.94 / 2.90 | 2.44–2.45× | 2.43–2.49× |
+| Tier D eager | 4 | 10.07 / 10.07 | 9.64 / 3.03 / 3.04 | 9.63 / 3.02 / 3.03 | 9.67 / 3.30 / 3.12 | 3.10–3.28× | 2.82–3.10× |
+
+The smallest first-edit round speedup was 2.24×. The four-thread Horn cold
+samples varied substantially, so the comparisons support the incremental
+effect in these fixtures. They provide limited precision for smaller effects.
+
+Classifier memory estimates include retained classifier state and taxonomy.
+Process figures use Linux resident memory snapshots and high-water marks
+after resetting the high-water mark before each call. Values are medians in
+MiB. Each edit peak is the median of the maximum per process after initial
+classification. Kept peaks cover both removals and returns, and the final
+kept RSS is the snapshot just after the last return. Fresh peaks cover
+fresh removals. A reset includes the memory already resident before the call.
+
+| Workload | Threads | Classifier retained cold / max edit / final | Classifier peak cold / max edit / fresh max | Classifier peak first removal / return | Process HWM cold / first removal / first return | Process max edit HWM / final RSS / fresh max HWM |
+|---|---:|---:|---:|---:|---:|---:|
+| Horn TBox | 1 | 147.79 / 147.79 / 147.79 | 294.22 / 148.58 / 294.22 | 147.77 / 147.79 | 467.24 / 293.38 / 293.38 | 293.75 / 201.26 / 495.67 |
+| Horn TBox | 4 | 199.74 / 199.84 / 199.83 | 387.62 / 199.84 / 413.91 | 199.72 / 199.74 | 819.69 / 751.21 / 703.84 | 751.21 / 338.62 / 882.49 |
+| Horn ABox | 1 | 147.79 / 147.79 / 147.77 | 294.22 / 147.79 / 294.22 | 147.77 / 147.79 | 483.30 / 260.63 / 260.63 | 260.63 / 203.97 / 510.63 |
+| Horn ABox | 4 | 197.46 / 197.46 / 196.97 | 401.70 / 197.46 / 414.94 | 197.44 / 197.46 | 805.66 / 805.44 / 641.17 | 805.44 / 333.16 / 916.80 |
+| ALCHIQ cautious | 1 | 6.83 / 6.85 / 6.83 | 6.84 / 6.85 / 6.87 | 6.83 / 6.83 | 27.65 / 29.67 / 29.67 | 29.67 / 29.67 / 33.67 |
+| ALCHIQ cautious | 4 | 6.83 / 6.85 / 6.83 | 6.84 / 6.85 / 6.87 | 6.83 / 6.83 | 31.96 / 32.00 / 32.00 | 32.04 / 32.04 / 57.96 |
+| ALCHIQ eager | 1 | 6.87 / 6.89 / 6.87 | 6.89 / 6.89 / 6.91 | 6.87 / 6.87 | 27.59 / 27.66 / 29.66 | 29.66 / 29.66 / 33.66 |
+| ALCHIQ eager | 4 | 6.87 / 6.89 / 6.87 | 6.89 / 6.89 / 6.91 | 6.87 / 6.87 | 29.92 / 29.97 / 30.02 | 31.95 / 31.95 / 35.92 |
+| Tier D cautious | 1 | 5.00 / 5.00 / 5.00 | 5.15 / 6.45 / 5.15 | 6.45 / 6.45 | 25.76 / 25.79 / 25.79 | 25.79 / 25.79 / 35.76 |
+| Tier D cautious | 4 | 5.00 / 5.00 / 5.00 | 5.15 / 6.45 / 5.15 | 6.45 / 6.45 | 28.28 / 30.28 / 30.28 | 30.32 / 30.32 / 52.23 |
+| Tier D eager | 1 | 5.00 / 5.00 / 5.00 | 5.15 / 6.45 / 5.15 | 6.45 / 6.45 | 25.79 / 25.79 / 25.79 | 25.79 / 25.79 / 35.78 |
+| Tier D eager | 4 | 5.00 / 5.00 / 5.00 | 5.15 / 6.45 / 5.15 | 6.45 / 6.45 | 28.29 / 30.28 / 30.28 | 30.36 / 30.36 / 52.35 |
+
+The largest increase in median retained classifier memory was under 0.34%. The Tier D
+classifier estimate rose from 5.15 MiB cold to 6.45 MiB on the first edit,
+when old and new indexes overlap. Process memory includes parsed axioms and
+allocator retention.
+
+The control cells remove and restore axioms that invalidate retained state.
+Each removal rebuilds at the original tier. All counting returns and two of
+the three Horn returns rebuild. The third Horn return restores the assertion
+that supported a universal broadcast and reuses state. The return column
+below includes only rebuilds. Edit latency medians are in milliseconds.
+
+| Control and threads | Fresh removal / kept rebuild removal / kept rebuild return (ms) | Kept/fresh removal medians | Observed kept/fresh round range |
+|---|---:|---:|---:|
+| Horn 1T | 2165.68 / 2188.87 / 2202.41 | 1.011× | 1.004–1.019× |
+| Horn 4T | 929.37 / 920.72 / 852.56 | 0.991× | 0.956–1.109× |
+| ALCHIQ cautious 1T | 6.65 / 7.41 / 7.35 | 1.114× | 1.111–1.115× |
+| ALCHIQ cautious 4T | 10.57 / 11.77 / 11.73 | 1.113× | 1.088–1.127× |
+| ALCHIQ eager 1T | 6.63 / 7.34 / 7.35 | 1.107× | 1.105–1.112× |
+| ALCHIQ eager 4T | 6.81 / 7.51 / 7.50 | 1.103× | 1.089–1.115× |
+| Tier D cautious 1T | 7.10 / 7.08 / 7.09 | 0.997× | 0.996–1.003× |
+| Tier D cautious 4T | 9.93 / 9.92 / 10.13 | 0.998× | 0.974–1.019× |
+| Tier D eager 1T | 7.08 / 7.10 / 7.11 | 1.003× | 0.999–1.006× |
+| Tier D eager 4T | 9.83 / 9.79 / 9.94 | 0.996× | 0.963–1.010× |
+
+The four-thread Horn support removal uses one conditional-world run in both
+arms. Its kept-removal median was 1,016.49 ms against 918.65 ms fresh, with
+observed round ratios of 1.095–1.121×. The other two four-thread Horn control
+ranges reach parity. The counting ALCHIQ rebuilds cost 10.3–11.4% above fresh
+removal by pooled medians, and the Tier D rebuild medians stay close to fresh.
+
 ## Rooted classification by default
 
-The item 823 development corpus measurements use release `el_classify` binaries built from
+The historical item 823 development corpus measurements use release `el_classify` binaries built from
 commit `65d0e0e2` (tree `4ea2de5d`) with Rust 1.99.1 and Boxington on Boat worker
 `bx_azx7qhs7` (8 vCPU, 15 GiB RAM). Boat timings are approximate development measurements
 and do not replace a quiet Intel comparison. All ORE runs use only the unsealed ORE 2015 DL
 development corpus (207 files, of which `ore_ont_9881` fails to parse in both arms, leaving
 206 readable files), the ORE EL corpus (298 files), `go.ofn` and `chebi_lite.ofn`. Raw
-sweep records are retained under `.artifacts/lanes/wc-823-rooted-default/ore-dev-hermit-summary.json`,
-`.artifacts/lanes/wc-823-rooted-default/gen3000-report.json` and
-`.artifacts/lanes/wc-823-rooted-default/el-parity-boat-timing.json`.
+sweep records are retained under [ore-dev-hermit-summary.json](runs/item-823-rooted-default/ore-dev-hermit-summary.json),
+[gen3000-report.json](runs/item-823-rooted-default/gen3000-report.json) and
+[el-parity-boat-timing.json](runs/item-823-rooted-default/el-parity-boat-timing.json).
 
 In a four-thread sweep of all 206 readable ORE 2015 DL development files comparing
 `--no-rooted` against default (`Limits::rooted == true`), 120 files name individuals,
@@ -111,7 +273,7 @@ Across 302 EL parity runs (all 298 `ore-el` files at one thread plus `go.ofn` an
 default rooted classification produces zero byte-for-byte taxonomy differences against
 `--no-rooted`.
 
-Quiet Intel EL timing qualification ran on `atlas` (13th Gen Intel Core i5-13500, running
+The separate item 1690 partial EL timing qualification ran on `atlas` (13th Gen Intel Core i5-13500, running
 alone under both `.heavy.lock` and `.bench.lock`) using one release `el_classify` binary
 built on `wally` (`rustc 1.99.1`, `mbx 1.29.1`, `clang 21.1.8`,
 `MBX_LEARNED_INCREMENTAL=false`, commit `fdf32b0b`, `crates` tree `177b8307`, SHA-256
@@ -121,7 +283,7 @@ byte-for-byte identical taxonomy output and identical tier between `--no-rooted`
 rooted before six interleaved `A,B,B,A` rounds (`--repeat 5` on `go.ofn` and
 `chebi_lite.ofn`, `--repeat 3` on the six largest `ore-el` files), pinned to physical
 P-cores (`taskset -c 0` for one thread, `taskset -c 0,2,4,6` for four threads). The raw run
-record is retained in `.artifacts/lanes/wc-823-rooted-default/intel-el-atlas-r3.json`. Seven
+record is retained in [intel-el-atlas-r3.json](runs/item-823-rooted-default/intel-el-atlas-r3.json). Seven
 of ten benchmark cells stay within the Intel noise floor (both paired and round-level 95%
 bootstrap intervals include `1.0`), including `go.ofn` at one and four threads,
 `chebi_lite.ofn` at one and four threads, `ore_ont_15059.owl`, `ore_ont_3836.owl` and
@@ -2031,8 +2193,8 @@ also move with the code's layout. Commit 70a5234c, whose run on one thread is th
 and which differs from it only in code that runs on several threads, gave in ten rounds of an earlier run 0.998 of the time before
 on GO, 0.998 on ChEBI lite, 1.000 on `ore_ont_3836`, 1.005 on `ore_ont_13482` and 1.003 on
 `ore_ont_7914`, with the same user-space cycle counts as before within 0.3%. The base
-spent 1.3% more cycles than before on GO and 2.2% more on `ore_ont_3836`. Roadmap item
-722 follows the layout. On four and eight threads the candidate is within the spread of the
+spent 1.3% more cycles than before on GO and 2.2% more on `ore_ont_3836`. Item 722 later addressed code layout. See the
+[matched layout comparison](#page-aligned-hot-sections-and-four-element-list-checks). On four and eight threads the candidate is within the spread of the
 base's rounds on all five files, and ChEBI lite's eight-thread rounds spread by 9 to 13%.
 
 One run of `ore_ont_8737` of each side in a scope with a 13 GiB cap gave the following
@@ -2943,7 +3105,8 @@ conclusions. The one fact that every context reads from `owl:Thing` is an at-mos
 restriction, which adds 60,990 subsumers, one per context. The Horn rules apply 438
 thousand more subsumers than the EL rules in all. Besides that restriction they include
 87 thousand universal restrictions, which the EL rules do not have, and 248 thousand more
-repeats of a known subsumer. Item 1620 follows them.
+repeats of a known subsumer on this earlier build. Item 1620 later reduced that
+work in the [Horn subsumer comparison](#subsumers-in-the-horn-rules-with-individuals).
 
 Level 3 of `SPARKLES_HORN_RULES` sends `RealBack` only along links that an at-most
 restriction can count, and level 4, the default, also sends `owl:Thing` and the
@@ -3709,8 +3872,8 @@ cells.
 slower, and `ore_ont_9855` classifies 1.0% slower on one thread, 9.4 ms, with its
 saturation and its process 0.9% slower. On the laptop commit 3f20f7db, the composition
 before its table was charged, counts 0.3% and 0.2% fewer instructions per classification
-of the two files than the base on one pinned thread. Roadmap item 1224 follows the two
-costs.
+of the two files than the base on one pinned thread. Item 1224 tracks the
+remaining timing check after the [later layout reruns](#page-aligned-hot-sections-and-four-element-list-checks).
 
 On the laptop commit 3f20f7db also counted 0.5% and 0.8% more instructions than the base
 in whole processes of `ore_ont_13482` and `ore_ont_3836`, an increase that lies outside
@@ -3849,7 +4012,9 @@ fewer instructions than the check. The saturation's worker function has the same
 base's is 10,848 bytes, since the inlining in the crate moved with the check's change. On `atlas`, a build of the tip that
 copies the IRI at each role it finds, as the base did, ran GO at 1.058 of the check's
 time and the tip at 1.057 in seven rounds, so the move comes from where the code lies
-and not from the heap. Roadmap item 1288 holds GO's 1.0% on one thread, with item 722.
+and not from the heap. Item 1288 recorded GO's 1.0% on one thread in this
+historical arm. The [later layout runs](#page-aligned-hot-sections-and-four-element-list-checks)
+describe its matched reruns.
 
 Two further ideas for the index stage were not built. The negative occurrences of the whole index
 took 4 ms on `ore_ont_13482` on the laptop, so a reused stack can save less than that,

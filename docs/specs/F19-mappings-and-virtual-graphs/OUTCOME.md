@@ -70,6 +70,13 @@ roadmap item 43.
   every mapping kind, with `--source`, `--connection`, `--csvw-mode`, `--csvw-check`,
   `--lookup` and `--max-json-mb`. `sparkles csv convert` takes the CSVW options and
   leaves engine mappings to `sparkles map run`.
+* `sparkles map render FILE` renders a mapping to RDF without opening a Sparkles store.
+  `sparkles map apply NAME` runs a stored mapping with `--loc DIR` or with both
+  `--server URL` and `--dataset NAME`. For `map apply`, `--dry-run` requires a local
+  store and reports generated rows and quads without submitting a write. The two commands
+  share the corresponding execution paths of `sparkles map run`, which remains
+  available with its original syntax. The [usage guide](../../USAGE.md#mappings-r2rml-rml-and-yarrrml)
+  documents the target and input options.
 * **CSVW.** `tabular::Options.standard` adds the table group, table and row
   descriptions of §6.1, and the metadata's notes and common properties as RDF, where a
   node object becomes a blank node and a value object keeps its datatype or language. `tabular::KeyRegistry` keeps the primary and foreign key values of a load

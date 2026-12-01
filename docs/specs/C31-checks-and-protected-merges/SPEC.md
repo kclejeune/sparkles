@@ -1,6 +1,6 @@
 # C31: Checks and protected merges
 
-> **Status:** in progress. Gate suites and required checks shipped.
+> **Status:** implemented in part. Gate suites and required checks are available.
 >
 > **Roadmap:** [item 459](../../ROADMAP.md) holds this work. Each candidate phase below gets
 > its own numbered roadmap item when it is ready to start, and the items already numbered
@@ -10,8 +10,8 @@ The design covers gate suites of SHACL, ShEx, lint, reasoning and quality checks
 
 ## Problem and goal
 
-Protected branches accept merges that pass the write guard, but nothing else is
-checked. A vocabulary release can break the datasets that depend on it without warning,
+Before gate suites, protected branches accepted merges that passed only the
+write guard. A vocabulary release can break the datasets that depend on it without warning,
 and review on branches has no states, required reviewers or comments.
 
 The goal is continuous integration for knowledge graphs inside the server.
@@ -26,9 +26,9 @@ override recorded otherwise. Check results are kept per commit.
 
 **Ontology quality report pack.** Ship SPARQL and SHACL checks for the ROBOT report set, OOPS! pitfalls, qSKOS and SKOS integrity, OBO principles and FOOPS! FAIR checks with ERROR, WARN and INFO levels, a report UI and sparkles ontology report, usable as a guard and a release gate. The checks are cheap and declarative. It depends on item 31.
 
-**Gate suites.** Define in RDF a suite of checks (SHACL, ShEx, lint, RL diagnostics, unsatisfiable classes, quality packs, stored-query must-be-empty, breaking-change) with severities. It is continuous integration for knowledge graphs. [Item 1136](../../ROADMAP.md) holds this phase.
+**Gate suites.** Item 1136 delivered SHACL, ShEx, reasoning diagnostics and stored-query checks with severities. The [Outcome](#outcome) gives the contract. Lint, broader quality checks and semantic change checks remain planned.
 
-**Required checks on protected branches.** Run the gate suite on the merge candidate's dry-run state, attach results to the merge request and refuse the merge unless it passes or an authorized override is recorded. Protected branches accept merges but require no checks beyond the write guard. [Item 1136](../../ROADMAP.md) holds this phase together with gate suites.
+**Required checks on protected branches.** Item 1136 delivered required suites on the merge candidate, including failure and authorized override handling. The [Outcome](#outcome) describes it. Item 1139 tracks general proposed merges.
 
 **Breaking-change analysis for vocabularies.** Diff a vocabulary release against dependents' pinned usage, classify it as major, minor or patch, and block or warn. Shared vocabularies must not silently break datasets.
 
@@ -73,9 +73,10 @@ This design derives from Sparkles' existing specs and code. Its phases also draw
 
 ## Outcome
 
-The gate-suite and required-check phases shipped under [item 1136](../../ROADMAP.md). The
-other checks, workflow and badge phases are not built, and [item 459](../../ROADMAP.md)
-tracks them.
+Item 1136 delivered gate suites and required checks. Item 627 delivered the
+separate [governed vocabulary workflow](../U12-ontology-workbench/SPEC.md#outcome).
+Items 1138 and 1139 cover lint and general proposed merges. Item 1730 owns the
+shared conservativity contract. [Item 459](../../ROADMAP.md) indexes remaining phases.
 
 A suite is stored in the named graph whose name is its IRI, and a protected branch pins
 each suite it requires at its revision in `branches.json`. A table that requires suites is

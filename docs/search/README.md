@@ -98,8 +98,11 @@ Each limit below cites the [central roadmap](../ROADMAP.md) item tracking it.
 * **Query forms.** Nearest-neighbour searches require a constant query geometry rather than a per-row binding, and QLever `spatialSearch:` syntax, metric-property rewrites, and polygon approximations beyond the cell grid are not implemented (roadmap [item 24](../ROADMAP.md)).
 * **Geometry boundaries.** GML solids, 3D constructions, and exact curve arithmetic are outside scope; constructions produce 2D results. Line unions do not split crossing lines at intersections, and Sparkles has no Jena-compatible behavior mode ([COMPARISON.md](../COMPARISON.md#geosparql)).
 
+Catalog term search and OLS4 use the caller-visible catalog data. Item 1470
+tracks licence-aware discovery. See [linked-data publishing](../server/README.md#linked-data-publishing).
+
 ## Roadmap
 
 Core design specifications for this area are [F03](../specs/F03-full-text-search/SPEC.md), [F04](../specs/F04-vector-search.md), [F07](../specs/F07-path-search.md), [F12](../specs/F12-local-embeddings.md), [F14](../specs/F14-graph-algorithms.md), [G01](../specs/G01-geosparql/SPEC.md), and [U09](../specs/U09-path-finder.md). Entity search measurements live in [docs/benchmarks/entity-search/README.md](../benchmarks/entity-search/README.md).
 
-The central [roadmap](../ROADMAP.md) owns priorities and dependencies, and its [completion paths](../ROADMAP.md#completion-paths-for-partially-complete-specs) cover items 8, 20, 23, 24, 34, 35, 79, 80, 82, 250, 251, 491–493, and 657–659.
+The central [roadmap](../ROADMAP.md) owns priorities and dependencies, and its [completion paths](../ROADMAP.md#completion-paths-for-partially-complete-specs) cover items 8, 20, 24, 34, 35, 79, 80, 82, 250, 251, 491–493, and 657–659.

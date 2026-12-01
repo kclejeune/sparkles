@@ -2327,6 +2327,132 @@
     }
    },
    "metadata_note": "Manual measurement record of persisted kept-classification reload after restart against cold classification on atlas (roadmap item 1495)."
+  },
+  {
+   "run_id": "sha256-29ebbd421281dd765230558b7ebe85cc2e187976a40e8a8b334cfb17396a48c0",
+   "path": "runs/item-823-rooted-default/ore-dev-hermit-summary.json",
+   "sha256": "29ebbd421281dd765230558b7ebe85cc2e187976a40e8a8b334cfb17396a48c0",
+   "format": "legacy-assessment",
+   "context": {
+    "suite": null,
+    "scale": null,
+    "manifest": null,
+    "settings": null,
+    "durability_classes": [],
+    "legacy_metadata": {}
+   }
+  },
+  {
+   "run_id": "sha256-77d75ad19ddefee1d4848e3fc1532f99ed3ae7264f8694fe772a722de11c2e56",
+   "path": "runs/item-823-rooted-default/gen3000-report.json",
+   "sha256": "77d75ad19ddefee1d4848e3fc1532f99ed3ae7264f8694fe772a722de11c2e56",
+   "format": "legacy-assessment",
+   "context": {
+    "suite": null,
+    "scale": null,
+    "manifest": null,
+    "settings": null,
+    "durability_classes": [],
+    "legacy_metadata": {}
+   }
+  },
+  {
+   "run_id": "sha256-1cb19dde589578438f9a16d52d1d1cd9821b3f0a5edb207ccf4c7c01bc269add",
+   "path": "runs/item-823-rooted-default/el-parity-boat-timing.json",
+   "sha256": "1cb19dde589578438f9a16d52d1d1cd9821b3f0a5edb207ccf4c7c01bc269add",
+   "format": "legacy-assessment",
+   "context": {
+    "suite": null,
+    "scale": null,
+    "manifest": null,
+    "settings": null,
+    "durability_classes": [],
+    "legacy_metadata": {}
+   }
+  },
+  {
+   "run_id": "sha256-5ece141a14a2a107641f6e902706dbf9260c1fcacb00369c89dc712dc0947ece",
+   "path": "runs/item-823-rooted-default/intel-el-atlas-r3.json",
+   "sha256": "5ece141a14a2a107641f6e902706dbf9260c1fcacb00369c89dc712dc0947ece",
+   "format": "legacy-assessment",
+   "context": {
+    "suite": null,
+    "scale": null,
+    "manifest": null,
+    "settings": null,
+    "durability_classes": [],
+    "legacy_metadata": {
+     "host": "atlas"
+    }
+   }
+  },
+  {
+   "run_id": "sha256-fba039401f6c75280a52a1f5371fa4ab2fc01409a61bca3b7e88bde80d9b1afd",
+   "path": "runs/2026-11-30-incremental-dl-atlas-65308d5e/record.json",
+   "sha256": "fba039401f6c75280a52a1f5371fa4ab2fc01409a61bca3b7e88bde80d9b1afd",
+   "format": "legacy-assessment",
+   "context": {
+    "suite": "el-classification",
+    "scale": "Three item 753 generated DL workloads on Atlas",
+    "manifest": {
+     "commit": "65308d5e4dd550d69588033b7acbb64fba290d17",
+     "tree": "e9af5feb7aae49929aaa340b10c8e0971f27f01b",
+     "crates_tree": "a06229f80518710634d1a4686284ac3a502ee6c0",
+     "binary_sha256": "21c818dd4ccc5fbf3fe178e03c99befe96f87d50e546baf3b665e3b46395ea41",
+     "overlay_sha256": "a43d3ec8db3be4d90c7f80e8bfbb00b2bf5ecebb1ca067f783466fbe7a9ad0e6",
+     "build": "MBX_LEARNED_INCREMENTAL=false mbx build --locked --release -p sparkles-owl --example wc1725_incremental_bench",
+     "build_host": "wally",
+     "compiler": "Rust 1.99.1 (58cf8f9c3), LLVM 23.1.1, Boxington 1.29.1",
+     "started": "2026-11-30T14:16:49Z",
+     "ended": "2026-11-30T14:30:18Z",
+     "workloads_sha256": {
+      "horn_indiv_keys_univ_data.ofn": "0deb95d3a081060f85933e0eb64b691a4de485bb5165025d135c85ad54c52836",
+      "counting_alchiq.ofn": "16998d75cc05183c298a45576dcda1d0826707e8ba5480edc1c9c3d4b624ec48",
+      "tierd_data_disj.ofn": "e8248fb5623b2d0c71b2e35ce8e58712f5318e31cbb997cfd8dd9c0f2ad102d4"
+     }
+    },
+    "settings": {
+     "limits": "Production defaults with one or four threads and explicit cautious or eager counting modes as applicable.",
+     "seed": 7,
+     "seeded_edits": 10,
+     "explicit_rebuild_edits": 3,
+     "order": [
+      "kept",
+      "fresh",
+      "fresh",
+      "kept"
+     ],
+     "horn_rounds": 3,
+     "counting_rounds": 5,
+     "affinity": {
+      "1": [
+       2
+      ],
+      "4": [
+       2,
+       4,
+       6,
+       8
+      ]
+     },
+     "isolated_by": [
+      "benchmark lock",
+      "heavy-work lock"
+     ],
+     "load_samples": "Endpoints only."
+    },
+    "durability_classes": [],
+    "legacy_metadata": {
+     "host": {
+      "name": "atlas",
+      "cpu": "Intel Core i5-13500",
+      "kernel": "Linux atlas 7.3.3 #1-NixOS SMP PREEMPT_DYNAMIC @1793989110 x86_64 "
+     },
+     "method": "One process per ABBA position. The timer covers classification through taxonomy completion. Kept removals match fresh removals of the same axiom. Kept returns restore the initial ontology. Report medians and observed whole-round ratios. The receiver summaries in the archive preserve their original process-bootstrap intervals.",
+     "kind": "measurement"
+    }
+   },
+   "metadata_note": "Native Atlas confirmation of item 753's incremental classifier and same-tier rebuild controls."
   }
  ]
 }

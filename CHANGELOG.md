@@ -2,6 +2,20 @@
 
 ## Unreleased
 
+### CLI help and explicit mapping commands
+
+`sparkles --help` groups commands by task, and `sparkles serve --help` groups options by
+purpose. The usage guide summarizes command exit statuses for scripts.
+
+`sparkles map render FILE` reads mapping sources and writes RDF to standard output or
+`-o FILE` without opening a Sparkles store. `sparkles map apply NAME` runs a stored
+mapping into the target given by `--loc DIR` or by `--server URL --dataset NAME`. Its
+`--dry-run` option is local only and reports generated rows and quads without submitting
+a write. It refuses a missing, partial or second target and the file output options with
+status `2` before it opens a store or sends a request. Both commands share the code of `map run`,
+which keeps its options, its choice of action by the presence of a target, its output and
+its statuses. No `map` command reads `SPARKLES_SERVER` to choose a target.
+
 ### One default OWL 2 DL classifier
 
 Classification now selects counting, rooted rules and datatype attempts from the ontology.
@@ -27,8 +41,8 @@ while decoding and validating the taxonomy structure. Unknown newer format versi
 refused with `Error::Unsupported` without modifying disk, while corrupt files degrade to
 a cache miss and commit-mismatched snapshots preserve `Mismatch` (`staleCommit`) at head
 and `Available` at the pinned commit. On server startup, automatic classification checks
-whether the reloaded kept classification already covers the latest succeeded durable run
-and skips redundant reclassification. On `atlas` (8 threads, 5 rounds), kept reads reload
+for an eligible succeeded checkpoint covering the head and skips redundant classification
+when the matching kept result is available. On `atlas` (8 threads, 5 rounds), kept reads reload
 in 15.71 ms on GO (50.3x faster than cold `classify`), 78.99 ms on ChEBI lite (36.2x) and
 110.62 ms on a 370,001-class SNOMED-scale synthetic EL ontology (40.9x) with exact
 taxonomy parity. See the
@@ -59,7 +73,10 @@ faster on unrooted counting ALCHIQ, and 1.84× to 2.85× faster on the
 of cold. Counting peak memory rises by 6,995 bytes under cautious expansion
 and 1,035 bytes under eager expansion. See the
 [comparison](docs/benchmarks/el-classification/RESULTS.md#incremental-native-dl-classification)
-and roadmap item 1725 for benchmark-host confirmation on `atlas`.
+and the [Atlas confirmation](docs/benchmarks/el-classification/RESULTS.md#atlas-confirmation)
+under item 1725. Atlas matched all 150 removals and 150 returns, including
+same-tier rebuilds, and confirmed latency and memory results on the three
+generated workloads.
 
 ### Proof extensions and locality and domination repairs for rooted selection
 
@@ -5351,3 +5368,121 @@ DIR` before downgrade. A data directory owned by another user needs `--secrets-k
 SOURCE` or `--secrets-key none` until ownership is corrected. The format registry now
 records the existing sealed v1 envelope and raw generated key without changing their
 bytes or requiring a dataset migration. Unknown envelope versions are refused.
+
+## Earlier roadmap completion records
+
+The [prior roadmap ledger](https://github.com/kclejeune/sparkles/blob/de6141d347de586a7d62535957a071fab129fc7d/docs/ROADMAP.md#L1342-L1781)
+preserves the full completion inventory and its links to spec Outcomes and
+benchmark records. The entries below retain records that did not point to a
+spec Outcome or workload report in that ledger. References to retired systems
+and past measurements describe the state at delivery.
+
+- **1085.** Test servers bind kernel-assigned ports by default. Subprocess harnesses read the child’s bind record before connecting. Startup tests verify that overlapping launches serve their own datasets and that an occupied explicit port fails to bind. [DEVELOPMENT](docs/DEVELOPMENT.md#known-flaky-tests)
+
+- **654.** Memory estimate of a class and predicate lookup. The estimated plan for an ASK joining two graph unions now applies initial bindings before sizing its scans and join. On a fixture with unrelated quads, the bound and inlined forms have the same largest estimated table and similar charged execution peaks. [Query guide](docs/querying/README.md#planning-and-execution)
+
+- **1094.** The gate's JUnit check accepts a reused Rust test pass when its receipt names the source run and the original manifest and report verify. Missing or changed source evidence fails the receipt check. [DEVELOPMENT](docs/DEVELOPMENT.md#batch-gate)
+
+- **1265.** A rooted run with keys that item 805's rewriting declines no longer panics. When the only individuals were in axioms outside OWL 2 EL, the disjunctive rules took the run, the normalization made it rooted, and the keys marked the contexts real in rules that do not take those marks. Such a run is now not rooted and answers as a run without the option. Rooted runs that completed before give the same answers, except that some now take axioms they used to leave out. Regression tests cover each reason the rewriting declines a key, its bound, data, the bottom property, a construct without a reduction and a name with the prefix of the made-up names, and one more covers a run that now takes a minimum cardinality it used to leave out.
+
+- **1275.** The reasoner's random closure sessions run as three tests of two seeds each, so that none of them approaches nextest's 600 s limit on GitHub's four-CPU runners, where `random_sessions_derive_what_the_joins_derive` timed out as one test. Its seeds, checks and `SPARKLES_CLOSURE_CASES` setting are unchanged. Item 930 holds the other tests near the time limit.
+
+- **1248.** The script tests under `scripts/bench-tests` run Git without the host's settings. Every test module imports `git_isolation.py` first. The import removes every `GIT_*` variable, turns off the global and system configuration and gives new repositories an empty template directory and a fixed identity, so a `GIT_DIR` set by a hook or shell cannot make a fixture commit into another repository and no host hook, fsmonitor or signing setting runs. `test_git_isolation.py` runs three fixture tests, each alone, under a hostile `GIT_DIR`, global configuration and `GIT_CONFIG_*` settings and checks that the decoy repository is unchanged and no hook ran, and it checks that every test module imports the isolation first.
+
+- **1233.** The OWL 2 EL classification cell of FEATURES.md is three short sentences. The detail it held, such as the taxonomies that equal ELK's and Konclude's, the time of `ore_ont_8737`, the rooted run's nominal fixtures, the surfaces of a partial answer and item 661's DL queries over MCP and the CLI, is in the OWL 2 section of the reasoning guide, which also loses a broken sentence about the bound of rooted runs.
+
+- **1230.** The Node test of a lowered query limit no longer waits a fixed 200 ms for its two slow queries to take their permits. It probes with `noWait` queries at the original limit of two until one is refused with a `ConflictError`, which shows that both slow queries hold a permit, and fails with a message after 10 s. The engine's behaviour is unchanged. Under the old wait, a second slow query that took its permit after the first was cancelled let the next `noWait` query in, and batch 43's gate failed on that rejection that never came. The tests of the query limit, of the graph overview's wait for a permit and of existing cursors after reconfiguration share that probe in place of the same fixed wait, and their slow queries have a timeout longer than its deadline and are cancelled once the assertions are done. The file passed 20 runs in a row beside 40 busy loops on a 20-thread host.
+
+- **1132.** The unwaited process that the benchmark-script tests left on the GitHub runner came from `test_request_insn`, whose counter test killed its child without waiting for it when the host had no performance counters and the test skipped. The test now waits for the child, the interrupt test of `test_nsc_build_host`, which left its run behind when a wait failed under load, now reaps it, and `test_zz_process_leaks`, which sorts last in `scripts/bench-tests`, records where each `subprocess.Popen` was created and fails the suite with that stack for any process left unwaited, so a new leak is named where it starts rather than as a warning in a later test.
+
+- **1130.** `scripts/remote-ci.sh` and the gate apply a free-disk floor on ssh hosts as on Boat workers. Under the heavy lock a lane CI job needs 85 GiB free and a gate part 110 GiB, and an ssh host that is short runs `mbx gc` with `gc.min_free_size` raised to the floor before the job refuses with exit 4. On an ssh host a lane CI job also watches the free space while it runs and stops with exit 5 under 4 GiB, so the server's tests do not fail against their 1 GiB reserve, and its `TMPDIR` lives beside its worktree. The gate driver's own check only reads and warns. Both refusals write `disk-below-floor` to the job's outcome file, the driver and `remote-ci.sh` report it, and `gate.sh --hosts` shows each host against the floors.
+
+- **1131.** A local `mise run ui:e2e` builds the formatter's WebAssembly module before the UI. The Pattern pane, the plan's pattern and Apply to query in the facets of a query need it, and the setup stops with a message when the directory that `SPARKLES_UI_DIR` names, or else `ui/build` for the default debug binary, lacks it, unless `SPARKLES_E2E_NO_WASM=1` is set. The lens tests find unlabelled nodes under their full IRIs, as the rendering preferences draw them. The outbound-policy import test asks for a link-local address, which the open server's policy refuses before it connects, although it allows private addresses.
+
+- **775.** Each workflow that saves Boxington stores or rust-cache entries on `main` ends with a job that keeps the newest entry of each job kind and platform and deletes the superseded ones, so one push's set of about 7 GB stays under GitHub's 10 GB repository cache. The server candidate build no longer saves a store, and item 1078 looks for a smaller one. [DEVELOPMENT](docs/DEVELOPMENT.md#caches)
+
+- **805.** The rooted run takes keys over object properties and the universal object property. A key becomes class axioms that mark the values of each named individual with a universal restriction and make two named instances that share a named value for every property equal, and the universal property becomes a symmetric transitive property that links every element to a fresh hub individual. The made-up names never reach an answer. On 392 generated ontologies with keys or the universal property, every subsumption of a rooted run is HermiT's, and every rooted run that finished agreed with HermiT but one, whose gap item 823 records. The hand cases `key-disjunction`, `top-forall` and `top-forall-conditional` agree with HermiT. ore_ont_14924, ore_ont_15803 and part of the generated ontologies pass the run's bound and give their default answer, which item 1061 follows.
+
+- **822.** A rooted run names the individual of an existential restriction into a singleton, or into a class below one through told subsumers and conjunctions, in place of an anonymous successor term, which is F24's fifth recorded departure from the journal's rules. shoi-005, 027 and 032 of the nominal fixtures now finish within the bound with HermiT's taxonomy, 48 of the 50 in all, and 339 of 393 generated ontologies with keys or the universal property finish within the bound. Items 1061 and 1075 cover the two fixtures that still pass it.
+
+- **1070.** A rooted run gives the subsumptions of `owl:Thing` that follow from a nominal covering the domain, since the context of `owl:Thing` is a query context and rewrites its named-class atoms over a constant back over x.
+
+- **547.** `RuleProgram` on the fixed-point operator was measured against the reasoner's maintenance on LUBM with one and ten universities and the RDFS rules both run. Its changes and undos of 100 and 1,000 triples took 4 to 1,600 times as long, and it kept about 1,000 bytes per derived fact against the derived tier's 57 to 82, so item 837 moves the reasoner onto the operator as an exact program over its own tier.
+
+- **827.** A query has one plan whatever its execution mode. `spk:hasPredicate` reads the predicate patterns through a resumable cursor a block of subjects at a time, and the planner, not the cursor, deduplicates a DISTINCT below its ORDER BY when the query may spill and orients an ASK or a `LIMIT 1` over a keyed join or a filtered product. Every ASK and every LIMIT without ORDER BY pulls its input through cursor operators that stop at the rows it needs, in eager and automatic execution as in streaming, unless exact index counts show its input small enough that the planner runs it whole, and a UNION under such a limit reads its branch with the lowest estimated cost to the first rows first. The eager limited executor, the first-work estimator and the filtered ASK admission are gone, and the accounting mode is read in four places.
+
+- **701.** WatDiv `S4-2` and `S4-4` are slower under the node sets because their two candidate plans tie on estimated cost, not because the planner cannot tell spread keys from close ones. A perf profile puts the 704-key probe of `familyName` at 3 to 5 times what the galloping terms price, but the reader already reads a block whole when the keys ahead touch over a quarter of its segments, and pricing the probe honestly raises both plans alike and favours the all-merge plan, which runs 4 to 7 times slower than either. WatDiv's other probes, such as `C2-1`'s 825 keys over 123,572 rows, touch the blocks random spread predicts and still beat merges by 4 to 6 times, so no cost term was added. Item 874 follows the cause, the join estimate against a constant-object restriction.
+
+- **702.** On atlas, keeping each group's holdings table and star factors across the candidate plans measured no faster. Planning of WatDiv `F4-2`, `F4-3` and `F4-5` took 13 microseconds less, of `S1-2` 30 microseconds more and of the short queries 0.4 to 1.8 microseconds more, with no plan changed, so the change is reverted and the [experiment](docs/PERFORMANCE-EXPERIMENTS.md#query-execution) is recorded. Item 876 keeps the per-split cost.
+
+- **874.** A join against a pattern that a constant restricts is divided by the predicate's distinct subjects or objects at least, on the leaf and through the joins above it, behind the `domain_estimates` switch, on by default. WatDiv `S4-2` and `S4-4` take a third plan and run 0.37 and 0.34 times as long on atlas, the 32 changed WatDiv plans 0.825 by geometric mean and 2.30 ms against 2.65 ms in sum, with no query above 0.3 ms slower, and the median join q-error falls from 2.00 to 1.67 on WatDiv and holds on the synthetic store and DBpedia. The nine slower queries, 6 to 24 microseconds each, go to item 877, and the restriction's identity to item 875. The Namespace screen shows no query 10% or more slower after the rerun.
+
+- **479.** The first release's storage formats start at `dataset.json` format 2 and generation index format 5, which lists its features and requires `vocab.idx`. Every pre-release form, the unsegmented index, the optional vocabulary index, the headerless write-ahead log, delta vocabulary version 1, dataset readers below 5 and backup key slot format 1, is refused with a message that names `sparkles dump` from the release that wrote it and `sparkles load`, no `migrate` step is registered, and the readers of those forms and the legacy framing of the log are gone. A fixture written at the cutoff commit joins the two pre-release fixtures, whose refusal the format tests check.
+
+- **451, 667.** The tests that failed batch gates on a loaded host now hold on one. The family gate's cohort test enters under a deadline rather than with `no_wait`, since the waiter may hold the gate's mutex for a moment, and it holds that mutex itself to make the moment happen on every run. The schema-heavy demand differential skips a query only past the reasoner's limit of derived facts, not a deadline, and runs in three parts. The JSON-LD probe test counts the bytes it expands instead of timing them. The MCP plan-limit test, the all-classes justification test and the galloping index join test no longer depend on the host's speed, the last because it compares answers as interned term numbers. The cursor OPTIONAL plan test bypasses the result cache that a slow host had filled.
+
+- **692.** The Horn rules run on ontologies with individuals, functional data properties and top properties, in one saturation with the EL rules of individuals. A context with at most one instance is singular, R7 identifies two real predecessors that an at-most restriction of a singular context counts, R8 derives `owl:Nothing` from roles that clash through a singular context, a universal restriction on the top property held by a real context is a fact, and the worlds extend to the conjunction contexts with a table of their own. At-least restrictions above one initially stayed out beside individuals until item 867 enabled them. F24, "The Horn rules with individuals".
+
+- **728.** With counting, an exact or minimum cardinality in a negative position is the calculus's own at-most clause with the neighbours in its body and the definition's class and at-least conjunction in its head, in place of a clause of every context with a holder, an exact cardinality of one is `∃r.F ⊑ y ⊔ ≥2 r.F`, so that no context speculates about its predecessor's type, and a product derives each distinct conclusion once, with its record charged to the memory budget. A lazy clause over a non-simple role fails the simple-role check as an at-most clause does, and rooted runs keep their former translation. Ranking the at-least conjunction first diverges on `sriq-010` and was removed in item 1430, and the hypothetical successor keyed by its predecessor measured no faster and was not kept. The three files of the item still fall back, and counting stays off by default, which item 894 follows. F24, "Item 728's clauses for counting over definitions".
+
+- **894.** A counting run of the disjunctive rules without the root orders its number restrictions by entailment, using a fixed rule. Each minimum in a positive position gets a name, the run tells itself that `≥m r.F` entails `≥n s.G` when `m ≥ n`, `r ⊑ s` and `F ⊑ G` are told and that it contradicts `≤k s.G` when `m > k`, and a context that holds a minimum makes no witnesses for a minimum that it entails. With it ore_ont_6952 and ore_ont_10140 of the ORE 2015 DL sample classify with counting and give HermiT's and Konclude's taxonomies, 6.3 and 6.5 times faster than Konclude 0.7.0 on four threads on `atlas`, and the fixture `shq-041` finishes. The item's changes to the rules of the calculus, the cases of a union filler and the merge of successor terms, and two other changes to the clause set, shared names and named negative existential restrictions, made no file classify and are recorded in PERFORMANCE-EXPERIMENTS.md. ore_ont_6485 still passes the bound and its classification with counting requested takes 1.28 times as long with the order, 157 ms against 123 ms on one thread, which item 896 follows with the default of counting, and item 897 repairs a maximum over a compound qualifier. F24, "The order between number restrictions".
+
+- **897.** A counting run of the disjunctive rules gives the compound qualifier of a maximum cardinality of one or more, and of a minimum or exact cardinality of two or more in a negative position, a name of its own, `P ⊓ Q ⊑ N` for an intersection and `F ⊑ ∀s⁻.N` for `∃s.F`, or `∃s.F ⊑ N` in a rooted run, so that a neighbour derives the qualifier and is counted. The ORE 2015 DL development set keeps its taxonomies. Counting those neighbours costs work on ontologies with such qualifiers, and of the generated fixtures `shiq-038` derives 815,758 conclusions on one thread against 246,957 without the names, passes the default bound of 262,144 and classifies again without counting, which item 729 follows. A context that has processed 256 clauses gives way to the contexts it woke, which keeps a generated ontology whose successors have no model within the bound on one thread. F24, "Compound qualifiers of number restrictions".
+
+- **727.** A run of the disjunctive rules that has a bound on its derived conclusions proceeds in steps. Such a run is one that counts, the run without counting that follows it past the bound, or a rooted run. A step activates the waiting contexts on the workers and delivers their messages at its end in a fixed order, and the bound is compared between steps, so the run derives the same conclusions and answers in full or falls back in the same way on every number of threads, and it does not repeat a failed attempt on one thread. A run without the bound keeps the driver without steps, as does every run with the field set to false. On `atlas` on four threads the two ORE 2015 DL files that finish with counting take 4.0 and 4.9% longer in steps and the three whose attempt fails take 1.3 to 2.6 times less. On one thread the fallback of ore_ont_14817 takes 10 s in steps against 132 s without them. Item 950 follows the cost of the steps, and item 951 the one thread that rooted and eager runs take with them. F24, "Steps for a bound that every schedule shares".
+
+- **812.** A Boat worker's local Boxington store now lives in `~/.local/share/mbx-cache`, which the provider's stop snapshot keeps, and every job names it with `MBX_CACHE_DIR`. After a normal stop and a resume onto a new machine, the store came back unchanged with about 5 GiB of objects and a 5 GiB managed target, and a rebuild of the server at its stable path took 259 seconds with no misses and gave the same binary, against about 29 minutes for a cold build. Admission refuses a resumed worker until the provider reports its files restored, since a build that ran during the restore failed when its registry sources changed under the compiler. Keeping the saved files under the provider's restore limit is item 858. [Remote executors](docs/REMOTE-EXECUTORS.md)
+
+- **817.** On atlas, the small OWL 2 RL and RDFS steps of `lubm keep` on 100 universities ran within 0.98 to 1.08 of the build before item 798, inside their spread, with equal inferred counts at every step, so the bounded deletion adds no measurable cost to small updates.
+
+- **801.** On a warm Boat worker, a rebuild of an unchanged commit at its stable path takes about 2 minutes with no store misses and gives the same binary, and a repeated screen of two revisions with the worker's own binaries takes 280 seconds from start to results, against a 271-second instance lifetime for the same screen on Namespace. A one-file server rebuild takes about 17 minutes, and the first build after a resume starts from an empty store because the snapshot does not keep it (items 812 and 814). Local screen builds need the stable path too (item 813). [Remote executors](docs/REMOTE-EXECUTORS.md)
+
+- **788.** The metadata probe also accepts a stat-only status that has cleared before its own listing. The helper's status hash must equal that of ` M` lines of tracked symbolic links whose index entry and worktree target match HEAD, and a later observation must equal the recording or be stat-only by its own listing. Any other drift on a reread is refused. [Boat package](scripts/boat/README.md#refusal-records-and-the-diagnostic-hold)
+
+- **802.** A resume answered `accepted` with the status `running` counts as acknowledged when the worker was stopped just before it and its first running state shows the lifetime this resume requested. Any other running reply stays uncertain and the worker is stopped. [Boat package](scripts/boat/README.md#qualification-and-source-binding)
+
+- **46.** Notifications go to webhook, ntfy and email channels, each with its own queue, through routes from event types. Failed background backups, verifications and GCs and pending memory reviews raise events, and the server page manages channels and routes. The repository refresh event and the overdue rule for a policy that has never succeeded are item 785.
+
+- **789.** A remote build moves its source to a stable path named by the commit and its cargo flags while it holds the host's heavy lock, so a rebuild of an unchanged commit finds its own Boxington predictions. A rebuild at a new path would follow another revision's predictions, recompile about ten crates and give a different binary. A Boat screen reuses a cached binary only when the same worker built it, and a Boat write screen keys its entries by worker. [Remote executors](docs/REMOTE-EXECUTORS.md#source-results-and-cleanup)
+
+- **790.** A remote build runs detached in its named scope and survives a dropped connection. The caller polls it, every remote step is retried within bounds without starting a second build, a cancellation fences later starts, and the host enforces an absolute expiry that ends the build before the closure watch's lead. A Boat screen's units get the same expiry. [Remote executors](docs/REMOTE-EXECUTORS.md#source-results-and-cleanup)
+
+- **776.** The closure watch and `boat:finish` accept a guard unit that systemd collected after its clean exit, using the receipt the guard writes with its own invocation and boot as its last act, and still refuse a replaced, signalled or failed guard. [Boat package](scripts/boat/README.md#closure-and-normal-stop)
+
+- **777.** A resume's outcome keeps a bounded summary of the provider's reply, with its size, line count, parse form, known key names and the acknowledgement fields from fixed word sets, including a reply that times out. [Boat package](scripts/boat/README.md#qualification-and-source-binding)
+
+- **778.** A metadata source drift keeps up to 200 status lines with their kind, size and mode, and the size and mode of the index entries of the first 20 tracked paths among them. The intermittent status change on the startup checkout is the ` M` line of its only symbolic link, whose size differs from its index entry, and the probe accepts that case when the link's target matches HEAD. [Boat package](scripts/boat/README.md#refusal-records-and-the-diagnostic-hold)
+
+- **773.** The binding workflows and the server candidate build run Boxington in local mode with no remote cache and no OIDC token, as `ci.yml` does. The runner-built JVM natives and Node addon keep their dependencies in `Swatinem/rust-cache`, and the main-push jobs save Boxington's object store for each commit through `actions/cache`. Items 774 and 775 follow up on the Node addon's reuse and the cache budget. [DEVELOPMENT](docs/DEVELOPMENT.md#caches)
+
+- **760.** Normal CI and batch gates retain each selected nextest profile’s JUnit report and managed-target metadata under the original target lease. The retained manifest distinguishes test results from retention failures, and verification checks the retained bytes without compiler targets. [DEVELOPMENT](docs/DEVELOPMENT.md#batch-gate)
+
+- **758.** Server builds without ontology retain its registered HTTP routes with an explicit `501` response. GraphRAG authorization tests keep stored-answer visibility coverage without MCP, and the optional-feature test and lint sets include reasoning with authentication. [DEVELOPMENT](docs/DEVELOPMENT.md#feature-builds-and-cited-paths)
+
+- **633.** Web UI design review. Every page follows one layout, checked at large, medium and phone widths in both themes against the mock and a real server. A page has one row of tabs, a page head with its buttons level with the title and a More menu for those that do not fit, and counts as one row of chips. The rail separates Browse, the reader, from a Workbench group of editors, with Similar, Memory, Datasets and an Admin group. Browse term pages lead with every definition, comment and note under its predicate, show the frame in Manchester syntax in an Axioms card, and read in two balanced columns. Edit previews and history show change sets as blocks named by labels, the Prefixed and Full IRI switch applies everywhere, Memory shows facts as cards with their provenance and a timeline of replaced values, a dataset's communities draw as a treemap, and every screenshot in `docs/images` was regenerated. [Web UI](docs/visualization/README.md#web-ui)
+
+- **631.** Command palette. `Ctrl+K` or `Cmd+K` opens the top bar's search as a palette with recent picks, the open page's commands and the pages, and a query searches entities, commands, pages, datasets, branches and saved queries. The prefixes `>`, `@`, `#` and `?` and their chips show one kind, pages register commands with a shortcut and an `active` predicate through `useCommands`, and `/` focuses a page's own search where it has one. [Web UI](docs/visualization/README.md#app-shell)
+
+- **632.** Web UI shell and design system. Every page shares a top bar with the dataset switcher, an entity search that `Ctrl+K`, `Cmd+K` and `/` focus and that item 631 extends through `launcher.register`, and a rail that shows icons at medium width and becomes a drawer on a phone, where the search expands over the bar. Light and dark tokens meet WCAG AA contrast, the pages share panels, buttons, count badges, tables, form rows and equal-height list and detail panes, and the ontology editor's trees show labels on ontologies larger than its axiom listing. [Web UI](docs/visualization/README.md#app-shell)
+
+- **636.** `sparkles ontology materialize`. It asserts the direct superclasses `ObjectSomeValuesFrom(p C)` for the properties of `--term` and `--term-file`, or every property, with ROBOT 1.9.11's options, validation and exit statuses, from a file or a database and in chains with the other ROBOT-compatible commands. Its outputs equal ROBOT's on GO with part of and ChEBI lite with has role. [Reasoning](docs/reasoning/README.md#owl-2-ontologies)
+
+- **606.** HermiT on the benchmark host. HermiT 1.4.5.519 classifies GO in 29 s, ChEBI lite in 112 s and the largest ORE 2015 EL ontologies in 30 to 525 s on forge, with taxonomies equal to the classifier's except for the 7 GO edges that come from GO's inverse property, which Konclude gives too.
+
+- **604.** ROBOT workflow parity and more reference reasoners. ROBOT, ELK, HermiT, Whelk and Konclude are flake packages from checksum-pinned releases that `scripts/elk-compare/elk.sh` runs. Konclude agrees with the classifier on the 298 ORE ontologies and ChEBI lite, Whelk agrees on ChEBI lite and 296 of them, differs on one and exceeded its memory cap on another, ROBOT's reason, reduce, relax and materialize assert the classifier's hierarchy on GO and ChEBI lite, and on forge the classifier is ahead of Konclude everywhere and `sparkles ontology classify` runs 3.1 to 3.3 times as fast as `robot reason`.
+
+- **566.** Faster batch gates. The gate selects its checks from the batch's diff and runs them with the task cache, a nightly gate runs every check on `origin/main`, the conformance half goes to a second gate host when one is free, the compile jobs follow each host's memory, the W3C suite runs its tests in parallel, the binding checks key their cache on the crates the bindings compile, and seven more slow tests run in parallel parts. [DEVELOPMENT](docs/DEVELOPMENT.md#checks-a-batch-selects)
+
+- **562.** Faster test and gate iteration. The four longest tests run as one test per configuration, `mise run test:partitioned` runs the nextest suite in shares on several machines from one archive with a coverage check, `scripts/ci.sh --changed` narrows a lane's checks to the packages its change can affect, known flaky tests get visible retries, `scripts/premerge.sh` checks generated and copied files before a gate, `bench:nsc` reruns its flagged queries, and the gate driver checks free disk before it starts. [DEVELOPMENT](docs/DEVELOPMENT.md#partitioned-test-runs)
+
+- **553.** Concurrent `mise run bench:nsc` runs of one commit, which build in private source directories under a lock per cache entry, so the second run waits and reuses the first build. [BENCHMARKING](docs/BENCHMARKING.md)
+
+- **109.** `order-by-full` with one codegen unit for sparkles-core, which runs the same instructions and keeps the setting. [Benchmarking](docs/BENCHMARKING.md#release-build-settings)
+
+- **181.** Compiler provenance in the Namespace query screen. [Benchmarking](docs/BENCHMARKING.md#query-screens)
+
+- **182.** `subquery-agg` after the U02 forms, U11 Phase 3 and item 94 merges, which forge measured unchanged. [Benchmarking](docs/BENCHMARKING.md#query-screens)
+
+- **433.** A FILTER over two variables of different UNION branches keeps the rows that a later pattern of the group completes. [Querying](docs/querying/README.md#standards-conformance)
+
+- **434.** A FILTER on a variable that `VALUES … { UNDEF }` leaves unbound keeps the rows that a later property path binds. [Querying](docs/querying/README.md#standards-conformance)

@@ -854,6 +854,12 @@ implementation status. This spec's status and Outcome describe its delivery.
 
 ## Outcome
 
+Item 339 delivered the generic durable ledger, transactional delivery outbox
+and recurring definitions. [Ontology classification](../API.md#automatic-classification)
+and [Git sync](F25-git-sync-and-remotes/SPEC.md#outcome) are built-in consumers.
+Specialized analysis and batch publication, current-grant fencing, retention
+and restore retain the acceptance described below.
+
 Phase 1 shipped for the `quads` kind, with the ledger in the control keyspace of §2.3 and
 §7 that roadmap item 933 added. The jobs owner `OwnerKind::Jobs` of the managed-graph
 registry owns no graph. Its entry records `jobs.json`, which keeps the definitions at

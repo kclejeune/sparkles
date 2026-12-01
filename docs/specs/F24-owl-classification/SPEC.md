@@ -1,6 +1,6 @@
 # F24: OWL classification
 
-> **Status:** partially complete. The OWL 2 EL classifier is delivered as roadmap item 580.
+> **Status:** EL complete under item 580. Native Horn and bounded disjunctive classification, supported incremental edits, and persisted results are available.
 >
 > **Roadmap:** [item 457](../../ROADMAP.md) holds this work. Each candidate phase below gets
 > its own numbered roadmap item when it is ready to start, and the items already numbered
@@ -9,13 +9,16 @@
 > **User docs:** [OWL 2 ontologies](../../reasoning/README.md#owl-2-ontologies) and
 > [API: Ontology](../../API.md#ontology).
 
-The design covers an OWL 2 EL classifier and a bridge to external DL reasoners over the F21 axiom model, with inferred-axiom export, justifications for any entailed axiom and repair suggestions.
+The design covers EL and native DL classification over the F21 axiom model,
+with inferred-axiom export and plans for an external bridge, full justifications
+and repair suggestions.
 
 ## Problem and goal
 
 SNOMED CT, GO, ChEBI and most OBO ontologies are in OWL 2 EL, and OWL 2 RL is
 incomplete for classification. Ontology editors rely on the inferred class hierarchy,
-unsatisfiable classes and justifications, which Sparkles does not compute.
+unsatisfiable classes and justifications. The classifier provides the first two,
+and general axiom justifications remain planned.
 
 The goal is classification and its explanations over the axiom model of
 [F21](../F21-ontology-api.md).
@@ -77,6 +80,16 @@ This design derives from Sparkles' existing specs and code. Its phases also draw
 
 ## Outcome
 
+The [item 603 Phase 8 sweep](../../benchmarks/el-classification/RESULTS.md#ore-2015-dl-held-out-and-final-set-item-603-phase-8)
+recorded all 197 held-out and 187 final ORE 2015 DL inputs. Konclude agreed with
+all 249 complete results, 126 held-out and 123 final. HermiT agreed with all 236
+complete results for which it returned a taxonomy, with seven timeouts and six
+errors on the other 13. There were no soundness mismatches in the complete
+comparisons. All 300 EL taxonomies and their compared statuses matched Batch
+87. The 132 partial results, one Sparkles timeout and two final invalid-IRI
+parse rejects delimit coverage. Full coverage of accepted inputs, a global DL
+proof and qualified Intel timings remain separate requirements under item 603.
+
 Item 1430 consolidates the default OWL 2 DL classifier. The input selects the EL,
 Horn and disjunctive rules, including counting, rooted classification and datatype-checker
 attempts. Tier D uses the entailment order for number restrictions where its encoding
@@ -119,8 +132,9 @@ files degrade to a cache miss without modifying disk, while a commit-mismatched 
 the same generation reloads so reads report `Mismatch` with `staleCommit` at head and
 `Available` at the pinned commit. Named-class `dl_query` calls reuse the reloaded kept
 taxonomy directly without re-saturating, and the server's automatic classification loop
-inspects the latest succeeded durable run and `kept_covers_durable` at startup so a
-restart skips redundant reclassification when the persisted snapshot reloads cleanly.
+checks eligible succeeded runs and calls `kept_covers_durable` at startup. A matching
+checkpoint and available kept result can suppress redundant classification under
+the [startup contract](../../API.md#automatic-classification).
 In-memory datasets never write to disk, and branch or dataset deletion removes the
 persisted files with the store directory.
 
@@ -192,16 +206,16 @@ now takes 32 of them on one and four threads under both strategies. Every answer
 against HermiT. Seventeen are taken whole within the bounds with HermiT's taxonomy, among
 them `nominal-bounded-count`, `nominal-predecessor-cases` and `sroiq-014`, whose
 inconsistency the run finds. Six leave out other axioms and give HermiT's subsumptions
-between the classes they answer, and nine pass the rooted or counting bound, which item
-1284 follows. The other nine give the same consistency as before and miss
+between the classes they answer. Nine exceeded the rooted or counting bound
+before the item 1284 reductions. The other nine give the same consistency as before and miss
 as many of HermiT's subsumptions. Seven have self restrictions, whose counting item 1450 follows, and `mixed-002` and
 `mixed-007` have data properties beside counting. `sroiq-034` now leaves out an axiom and reports its consistency
 as unknown, where the run that declined found it consistent.
 
 On the ORE 2015 DL development and final sets, the census found 12 and 7 files whose
 rooted run with counting the refusal declined. On four threads with a deadline of 300 s,
-the rooted run of all 19 now starts and passes its rooted or counting bound, which item 1284
-follows. It then starts again without counting and leaves out as many axioms as before on
+all 19 rooted runs started and exceeded the rooted or counting bound in this
+pre-1284 comparison. The retry without counting left out as many axioms as before on
 16 of them. On `ore_ont_3250` it leaves out 15 axioms in place of 19, and on `ore_ont_10006`
 and `ore_ont_1938` it leaves out the two functional properties in place of 12 axioms and
 answers every class. With the data axioms and the axioms with anonymous individuals
@@ -257,7 +271,7 @@ describes.
 Items 1606 and 950 measure [the cost of the completing counting run](#counting-cost-on-ore_ont_6485)
 and the step driver on the development file `ore_ont_6485`.
 
-Item 1284 delivers three rooted redundancy reductions in [the rooted work bound on development files](#the-rooted-work-bound-on-development-files). It elides self- and partner-subsumed `Disj` and `Conj` conclusions, indexes pure top-universals in `DlIx` instead of storing per-constant ground universal units and skips held-head and body-head tautologies before conclusion admission. Unrooted runs and ordinary Horn coverage stay unchanged, tested taxonomies remain exact against HermiT, and sealed ORE 2015 DL final-set verification runs at item 603 Phase 8. Remaining development bottlenecks move to items 1705 and 1706 beside items 1283, 1410 and 1666.
+Item 1284 delivers three rooted redundancy reductions in [the rooted work bound on development files](#the-rooted-work-bound-on-development-files). It elides self- and partner-subsumed `Disj` and `Conj` conclusions, indexes pure top-universals in `DlIx` instead of storing per-constant ground universal units and skips held-head and body-head tautologies before conclusion admission. Unrooted runs and ordinary Horn coverage stay unchanged, tested taxonomies remain exact against HermiT, and item 603 Phase 8 records the held-out and final comparisons above. Items 1705, 1706, 1410 and 1666 track the residual development bottlenecks.
 Item 1410 records the [shared root atom experiment](#the-shared-root-atom-experiment).
 The equality cut preserves the conclusions of the implemented calculus and polls
 for stops while scanning redundant partners. It remains opt-in while routing
@@ -922,8 +936,9 @@ with four. The counts and the room in the arrays add 258,099 bytes, 0.60% of the
 memory with one thread. A fresh classifier run took 0.90 to 1.05 of the base's time, within
 the worker's spread. These timings are approximate Boat timings. The kept index stage still
 passes over every axiom to check the profile and to look for datatype checker components,
-and edits that name individuals, keys or data, which item 590 waits for, still build the
-whole index. Item 1365 follows both.
+and edits that named individuals, keys
+or data still built the whole index at that revision. Item 1365 tracks the remaining
+fallbacks and measured costs after the delivered assertion reuse.
 
 A kept run over a base with individuals, keys or data tracks its contexts by comparing the
 last index with the new one. When its edit holds only class axioms that the normalized
@@ -1248,8 +1263,8 @@ whose premise on the side of the head has no ground literal in its body is exemp
 restriction, whatever its residual head. Generated ontologies found both losses, and with
 the two changes no generated or fixture run that finished within the bound, reported itself
 complete and left no axiom out differed from HermiT, apart from g2-150, whose difference
-is HermiT's. That is evidence and not a proof, and a complete rooted answer is not a
-certificate of completeness while item 823 is open. shoi-005 and shoi-027 then passed the bound and gave their default answer, so 46 of the
+is HermiT's. That result is differential evidence. Item 1220 tracks the proof obligations
+that remain after item 823 made the rooted rules the default. In that comparison, shoi-005 and shoi-027 then passed the bound and gave their default answer, so 46 of the
 50 `shoi` fixtures were exact against HermiT, and 14 more of the 393 generated ontologies
 with keys or the universal property passed the bound.
 
@@ -1649,8 +1664,7 @@ on four workers on six sets, among
 them `av`, `ps` and the fixtures, and a run through `Classifier` on nine sets give no
 answer that differs from HermiT. On the forest set a run through `Classifier` claims the
 same 976 answers with and without the repair. The 18 forest answers that it does not claim
-against the saturation's pass the rooted bound without the repair too. The repair's
-completeness is not proved, which item 823 records for the rooted run as a whole.
+against the saturation's pass the rooted bound without the repair too. The comparison validates the repair on these inputs. Item 1220 retains the global rooted proof obligations.
 
 Item 1337 defers a holder notice when its literal is already a processed live root unit and
 the root has yet to index a return body containing it. A ground trigger eligible for the
@@ -2216,8 +2230,9 @@ item 1229's arrival-order closure fires `Maximum::apply` unblocked at `u↓`. Un
 `rooted || role_of(ix, e).is_some_and(|r| meets(ix, c, r))`, so the successor delivery filter
 drops no `pred_ready` counting clause. Non-`pred_ready` counting equalities `x ≈ f_e(u)`,
 inequalities `x ≉ t`, and diagonal `self_atoms` over `x` stay local by Lemma L7, and
-currently admitted rooted counting runs also exclude inverse roles beside at-most
-restrictions through `needs_nom` (tracked by item 1283).
+rooted counting runs in this proof model exclude inverse roles beside at-most
+restrictions through the historical `needs_nom` guard. Item 1283 added bounded Nom
+handling in the implementation.
 
 **Lemma L11 (Loss of maximality in a query context for reverse Eq and Factor).** Suppose a
 selected clause `Γ_g → Δ ∨ (x ≈ u)` in a query context `Q` has `Γ_g ⊆ M(I_0)` and
@@ -2248,7 +2263,7 @@ Factor product on `C''`: when `R` contains a larger false residue such as a role
 `S(a, b)` dominating both `x ≈ u` and `x ≈ w` in the shared ground order, neither equality
 is maximal in `C''` and Factor is not invoked there. Proving that `S_0`'s model construction
 eliminates the dominating residue or recovers an executable Factor product on `(x ≈ u, x ≈ w)`
-is part of the open Eq and Factor pivot-recovery obligation coupled to item 823.
+is part of the open Eq and Factor pivot-recovery obligation in item 1220.
 
 **Lemma L12 (Reverse query rewriting in a reused named-class context).** A named class `N`
 participates in two distinct roles. When `N` is the top-level query context `Q` for `N ⊑ B`,
@@ -2305,8 +2320,8 @@ counting lifting with maximal-pivot recovery from `I_0` at `u↓` (L10), Join di
 `S_0` and unblocked reverse query Eq once an active maximal `x ≈ u↓` producer is present in
 `Q` (L11), two-role reused named contexts up to L11's producer obligation (L12), and
 discharge to `S_0` for rooted-edge Eq and Factor in `Q` and `v_r` when `f_e(u_0)` pivots are
-maximal and co-located (L13). Four open proof obligations remain in item 1220, coupled to
-item 804's global model construction (item 823):
+maximal and co-located (L13). Four open proof obligations remain in item 1220, coupled to item 804's
+global model construction under item 603:
 1. **Multi-context model-fragment lifting** (`I_H` satisfying `red_{I_0}(H)` across contexts)
    for outside clauses whose Origin A or C ancestors, intermediate edge partners, or local
    heads retain non-`pred_ready` `!no_xy` disjuncts (such as `→ B(x) ∨ (∃e.A)(u)`,
@@ -2328,7 +2343,8 @@ item 804's global model construction (item 823):
    Factor pairs in L13.
 
 The proof also excludes item 1251's deferred ground-holder optimization (tracked by items
-1515 and 1516) and the Nom rule (refused by `needs_nom` and tracked by item 1283).
+1515 and 1516) and the bounded Nom rule added in item 1283. The rule introduces
+auxiliary constants up to depth four, subject to the constant ID space.
 
 Direct rule-level falsification tests in `rooted_lemma_tests::rule_cases` exercise the
 repaired rule paths and proved lemma mechanisms:
@@ -2616,7 +2632,8 @@ instances under one shared work bound and pre-admitted memory ledger, and retain
 across all thread, expansion and step configurations with zero taxonomy differences against
 the checked-in HermiT oracle and exact `describe` instances, and across all 50 `shoi`
 fixtures it completes within the bound with zero taxonomy differences against HermiT.
-Enabling the switch by default waits on benchmark-host qualification under item 823.
+This historical arm predates item 823 default activation. Items 1690 and 1691
+track the outstanding Intel qualification and ORE costs.
 
 Before item 1280, a returned clause reserved a bound on the tables of its product that is
 not ground before the product ran, both on initial arrival and when a late premise replayed
@@ -3301,9 +3318,8 @@ uncounted. The index now sends realness along every role when a chain's result i
 counted role. A generated family of 300 such ontologies, on which the first version and
 level 2 gave different taxonomies in 51 cases, gives the same taxonomies at every level
 with the fix, and the four files keep their conclusions. A narrower propagation of
-singular contexts measured no faster and was reverted. Item 1620 follows the at-most
-restriction from `owl:Thing` and the other extra subsumers, and item 1025 stays open
-until item 1621 repeats the timings on `atlas`. The [benchmark
+singular contexts measured no faster and was reverted. Item 1620 later reduced the extra subsumers. Item 1621 owns the remaining
+realness timing and item 1720 owns the later subsumer panel. The [benchmark
 report](../../benchmarks/el-classification/RESULTS.md#realness-in-the-horn-rules-with-individuals)
 gives the attribution, the levels and the evidence.
 
@@ -4268,9 +4284,10 @@ had before and when two changes come between the tick's passes. The server stops
 failure before the runtime ends, and the worker looks for runs with the claim's own rules
 of eligibility. The idempotency key
 also names the process's boot epoch, so if the persisted kept classification is missing,
-corrupt or stale after a restart, the first automatic run classifies the head again and
-restores it; when the persisted snapshot reloads cleanly and covers the latest succeeded
-durable run's commit, startup marks that commit done and skips a redundant run. Each run stays in the
+corrupt or stale after a restart, the next eligible automatic run can rebuild it.
+Startup skips a redundant run when an eligible succeeded checkpoint covers the head
+and the matching kept result is available. The [API restart contract](../../API.md#automatic-classification)
+details checkpoint eligibility. Each run stays in the
 ledger as a terminal record, and item 934 covers the retention of terminal records. A caller who does not
 read every graph reads the setting without its payload and without the latest checkpoint.
 The classification reads a snapshot, so writers do not wait while a run classifies. The
@@ -4784,7 +4801,8 @@ GiB and takes 90.7 against 95.8 s, while its run on four threads keeps its 28 s 
 to 7.9 GiB, which item 818 follows against Konclude's 11 s. The one-thread times of GO,
 ChEBI lite, `ore_ont_3836`, `ore_ont_13482` and `ore_ont_7914` moved by up to 2% between
 builds that differ only in code that one thread never runs. The build of item 720 is 0.6%
-faster to 0.9% slower than the base on them, and item 722 stays open for the layout.
+faster to 0.9% slower than the base on them in this historical arm. Item 722 later
+delivered the layout work. Items 1695 and 1224 track the remaining layout and timing costs.
 Two more variants that measured no better are in
 [PERFORMANCE-EXPERIMENTS.md](../../PERFORMANCE-EXPERIMENTS.md), together with a
 deduplication of congested deliveries that slowed the one-thread run of `ore_ont_8737`
@@ -4949,8 +4967,8 @@ classification 1.39 s against 9.07 s on four threads, and its peak resident set 
 instead of 6.3 GiB on four threads and 2.1 instead of 3.8 GiB on one. ChEBI lite
 classifies in 0.81 times the time on one thread, 0.69 on four and 0.48 on twelve, and
 GO and `ore_ont_3836` within the noise. `ore_ont_13482` classifies 2.5% slower on four
-threads and `ore_ont_9855` 1.0% slower on one, with the same conclusions in those
-cells, which item 1224 follows. The six timed files give the same taxonomies on
+threads and `ore_ont_9855` 1.0% slower on one, with the same
+conclusions in those historical cells. Item 1224 retains the outstanding check. The six timed files give the same taxonomies on
 both builds. On the laptop so do the 298 ORE 2015 EL files, GO and ChEBI lite on one and
 four threads with commit 3f20f7db, and 205 of the 207 files of the ORE 2015 DL
 development set on four with commit 05838a64, which has the item's engine code, where
@@ -4967,7 +4985,7 @@ table of role ids. On forge `ore_ont_13482` classifies on one thread in 898 ms a
 999 ms, with an index stage of 216 against 345 ms, and in 0.918 of the time on four
 threads. ChEBI lite classifies in 0.964 and 0.956 of the time. GO's index stage is
 faster, but its saturation moved with the code's layout, and its classification takes
-1.0% longer on one thread, which item 1288 holds. On GO, ChEBI lite, the 298 ORE 2015 EL
+1.0% longer on one thread, which item 1288 recorded for that historical arm. The [later layout report](../../benchmarks/el-classification/RESULTS.md#page-aligned-hot-sections-and-four-element-list-checks) gives the matched reruns. On GO, ChEBI lite, the 298 ORE 2015 EL
 files and the 207 DL development files on one and four threads, the 1,010 pairs that both
 builds classify give the base's taxonomies and the base's axioms left out, with their
 rules and messages, and both builds fail on the same two DL files. The
@@ -9058,8 +9076,8 @@ disjunctive equalities here do not give.
 
 **The landed run.** Item 804 lands the rooted run as the option `Limits::rooted`, off by
 default, under the policy that it becomes the default only after 0 taxonomy differences on
-the ORE 2015 DL sample, several thousand generated fixtures against HermiT and the `shoi`
-and nominal fixtures, which item 823 holds. A rooted run without counting has a bound of
+the ORE 2015 DL sample, several thousand generated fixtures against HermiT and the `shoi` and nominal fixtures used for item 823 default activation. Items 1220
+and 603 track remaining proof and coverage, and items 1690 and 1691 track timing. A rooted run without counting has a bound of
 524,288 derived conclusions, or 32 for each visible named class when that is more, which
 `Limits::dl_work` changes, since the 45 fixtures that
 finish derive under 190,000 on one and on four threads and the five that do not derive
@@ -9619,9 +9637,8 @@ the per-class bound in stock one-thread (4,679,658) and shared one- and
 four-thread eager runs (2,182,847 and 2,176,928, HermiT 0/0), and
 `ore_ont_16462` drops from 4,434,826 to 2,444,024 DL work units (HermiT 0/0).
 The [development results](../../benchmarks/el-classification/RESULTS.md#rooted-redundancy-elision-and-pure-top-universals-on-development-files)
-record the full table and build provenance. Remaining unsealed diagnostic gaps
-move to items 1705 and 1706 alongside items 1283, 1410 and 1666, and the sealed
-ORE 2015 DL final set stays deferred to item 603's Phase 8 acceptance gate.
+record the full table and build provenance. Items 1705, 1706, 1410 and 1666 track the remaining development gaps.
+The [Phase 8 report](../../benchmarks/el-classification/RESULTS.md#ore-2015-dl-held-out-and-final-set-item-603-phase-8) records the separate held-out and final sets.
 
 #### The shared root atom experiment
 
@@ -10011,7 +10028,8 @@ conclusions for a total of 48,627 conclusions. Every configuration matches the c
 HermiT taxonomy oracle and the exact individual instances of `shoi-042` with zero excluded
 axioms and no fallback. Across all 50 `shoi` fixtures with both switches on, all 50
 complete within the 524,288 bound with zero taxonomy differences against the checked-in
-HermiT oracles. Benchmark-host timings remain for default-on qualification under item 823.
+HermiT oracles. Item 823 later selected the rooted route by default. Items 1690 and 1691 track
+remaining Intel timing.
 
 #### Item 1405: cases over the universal property
 
@@ -10059,8 +10077,8 @@ entailments across the consistent leaves. A completed Horn or OWL 2 EL leaf can
 contribute. An incomplete leaf prevents a complete split answer. Declarations
 preserve names erased from logical axioms by substitution. An individual that has
 no remaining occurrence or real nominal context receives the types entailed for
-`owl:Thing`. The model partition preserves the original entailments. The
-completeness of the implemented rooted calculus remains open under item 823.
+`owl:Thing`. The model partition preserves the original entailments. The completeness proof for the implemented rooted
+calculus remains open under item 1220.
 
 With shared facts, merging, named equality splitting and known-atom equality pruning
 enabled, all 36 item 805 inputs from the original work-bound cohort complete within
@@ -10176,8 +10194,7 @@ individuals, counts anonymous ones too.
 An anonymous individual is an individual for the choice of tier. The disjunctive rules
 without the rooted run take no individuals, so an ontology whose only individuals are
 anonymous, and which has axioms that need case analysis, now leaves those axioms out
-instead of its assertions. No file of the census is such an ontology, and the rooted run
-takes it, which item 823 follows.
+instead of its assertions. No file of the census is such an ontology, and the default rooted run takes it. Item 1220 tracks the residual proof.
 
 A class assertion of a named class whose anonymous individual occurs in no other
 logical axiom, and only once in it, says that the class has an instance and no more. Two
@@ -10896,8 +10913,21 @@ unrooted counting ALCHIQ workload, kept edits run 2.16× to 5.74× faster across
 cautious and eager expansion on one and four threads. The classifier's peak grows
 by 6,995 bytes with cautious expansion and 1,035 bytes with eager expansion. The
 `tierd_data` counting workload runs 1.84× to 2.85× faster and rebuilds after the
-sampled data-restriction edit. Benchmark-host
-confirmation on `atlas` is tracked in roadmap item 1725. Earlier laptop
+sampled data-restriction edit.
+
+Item 1725 repeats the generated workloads on Atlas. All 150 removals and 150
+returns match their reference classifications, including exact taxonomy,
+consistency and coverage. The 12 primary configurations reuse state on 232 of
+240 edit operations. The measured removal speedup against fresh classification
+is 12.03–39.04× for Horn, 3.24–4.96× for ALCHIQ and 2.45–3.24× for Tier D by
+pooled medians. The largest increase in median retained classifier memory is
+under 0.34%. The Tier D
+edit peak rises from 5.15 MiB to 6.45 MiB during index comparison. Same-tier
+ALCHIQ rebuilds spend 10.3–11.4% longer in classification than matched fresh
+removals. The [Atlas report](../../benchmarks/el-classification/RESULTS.md#atlas-confirmation)
+records first-edit results, process resident memory and observed round ranges.
+
+Earlier laptop
 development measurements on ORE 2015 DL files, Gene Ontology and ChEBI lite
 follow below.
 

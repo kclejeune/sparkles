@@ -125,6 +125,7 @@ use std::time::{Duration, Instant};
 #[command(
     name = "sparkles",
     version,
+    defer(cli_docs::group_root_help),
     about = "High-performance RDF/SPARQL database (Jena/Fuseki compatible)"
 )]
 struct Cli {
@@ -1024,60 +1025,73 @@ enum Cmd {
     /// Run the SPARQL server with the web UI
     Serve {
         /// Directory holding the dataset registry, databases and backups
-        #[arg(long, default_value = "./data")]
+        #[arg(long, default_value = "./data", help_heading = "Datasets and storage")]
         data: PathBuf,
         /// Address to listen on; a non-loopback address needs --auth-config or
         /// --allow-open-network
-        #[arg(long, default_value = "127.0.0.1")]
+        #[arg(long, default_value = "127.0.0.1", help_heading = "Network and HTTP")]
         host: String,
-        #[arg(long, default_value_t = 3030)]
+        #[arg(long, default_value_t = 3030, help_heading = "Network and HTTP")]
         port: u16,
         /// Add an in-memory dataset (not persisted), e.g. --mem ds
-        #[arg(long)]
+        #[arg(long, help_heading = "Datasets and storage")]
         mem: Vec<String>,
         /// Start from a Fuseki configuration: a config.ttl, or a Fuseki base directory
         /// with config.ttl, configuration/ and shiro.ini. Its datasets, indexes,
         /// inference, timeouts and access rules are converted at each start, and the
         /// flags given here win; a part with no Sparkles equivalent stops the start
-        #[arg(long, value_name = "PATH")]
+        #[arg(long, value_name = "PATH", help_heading = "Datasets and storage")]
         fuseki_config: Option<PathBuf>,
         /// Serve an existing database directory, e.g. --loc ds=/path/to/db
-        #[arg(long)]
+        #[arg(long, help_heading = "Datasets and storage")]
         loc: Vec<String>,
         /// The directory of the dictionaries of the ja-dict, zh-dict and ko-dict
         /// full-text analyzers, which `sparkles text-dict` installs [default:
         /// DATA/text-dicts]
-        #[arg(long, value_name = "DIR", env = "SPARKLES_TEXT_DICTS")]
+        #[arg(
+            long,
+            value_name = "DIR",
+            env = "SPARKLES_TEXT_DICTS",
+            help_heading = "Search, reasoning, and validation"
+        )]
         text_dicts: Option<PathBuf>,
         /// Default query timeout in seconds [default: 60]
-        #[arg(long, value_name = "TIMEOUT")]
+        #[arg(
+            long,
+            value_name = "TIMEOUT",
+            help_heading = "Queries and request limits"
+        )]
         timeout: Option<f64>,
         /// Largest `timeout` a query or update may ask for, in seconds (0: unlimited);
         /// never below --timeout or --update-timeout
-        #[arg(long, default_value_t = 1800.0)]
+        #[arg(
+            long,
+            default_value_t = 1800.0,
+            help_heading = "Queries and request limits"
+        )]
         max_timeout: f64,
         /// How a query runs when its request names no `execution`: `auto` streams the
         /// plans that measured faster and runs the rest eagerly, `eager` runs every query
         /// eagerly
-        #[arg(long, value_name = "MODE", default_value = "auto", value_parser = ["auto", "eager"])]
+        #[arg(long, value_name = "MODE", default_value = "auto", value_parser = ["auto", "eager"], help_heading = "Queries and request limits")]
         default_execution: String,
         /// Reject updates, uploads and admin changes
-        #[arg(long)]
+        #[arg(long, help_heading = "Authentication and access")]
         read_only: bool,
         /// Disable federated SERVICE calls
-        #[arg(long)]
+        #[arg(long, help_heading = "Queries and request limits")]
         no_service: bool,
-        #[command(flatten)]
+        #[command(flatten, next_help_heading = "Queries and request limits")]
         outbound: outbound::OutboundArgs,
-        #[command(flatten)]
+        #[command(flatten, next_help_heading = "Optional services and models")]
         models: models::ModelArgs,
-        #[command(flatten)]
+        #[command(flatten, next_help_heading = "Optional services and models")]
         model_store: model_store::ModelStoreArgs,
         /// Declared dataset settings, as JSON (spec C19 §5): defaults and per-dataset
         /// values of the assistant, memory and ingest settings, and the fields that cannot
         /// be changed at runtime, including server.locked for the model configuration and
         /// its secrets. Read again on SIGHUP, together with --model-config
-        #[arg(long, value_name = "FILE")]
+        #[arg(long, value_name = "FILE", help_heading = "Datasets and storage")]
         settings: Option<PathBuf>,
         /// Seal the runtime secret values of `/$/server/secrets` in the data directory
         /// with this key, read once at the start: file:PATH, env:VAR, credential:NAME
@@ -1086,111 +1100,146 @@ enum Cmd {
         /// sparkles-secrets-key, then <data>/secrets.key, which it generates when it
         /// first stores a value. Plaintext values are sealed at the start. `none` keeps
         /// the values as plaintext files
-        #[arg(long, value_name = "SOURCE", env = "SPARKLES_SECRETS_KEY")]
+        #[arg(
+            long,
+            value_name = "SOURCE",
+            env = "SPARKLES_SECRETS_KEY",
+            help_heading = "Authentication and access"
+        )]
         secrets_key: Option<String>,
         #[cfg(feature = "mcp")]
-        #[command(flatten)]
+        #[command(flatten, next_help_heading = "Optional services and models")]
         ingest: ingest::IngestServeArgs,
         /// How many days each principal's ask history is kept, for datasets whose
         /// assistant settings do not say (0: no history; spec C18 §6.4)
-        #[arg(long, value_name = "DAYS", default_value_t = assistant::DEFAULT_HISTORY_DAYS)]
+        #[arg(long, value_name = "DAYS", default_value_t = assistant::DEFAULT_HISTORY_DAYS, help_heading = "Optional services and models")]
         ask_history_days: u32,
         /// A secret vector indexes may name as their embedding API key, read from an
         /// environment variable or a file when a request is made: NAME=env:VARIABLE or
         /// NAME=file:PATH (repeatable)
-        #[arg(long, value_name = "NAME=SOURCE")]
+        #[arg(
+            long,
+            value_name = "NAME=SOURCE",
+            help_heading = "Optional services and models"
+        )]
         embedding_secret: Vec<String>,
         /// Compute no embeddings: no worker sends text to a provider, and searches
         /// cannot pass text (the configurations are kept)
-        #[arg(long)]
+        #[arg(long, help_heading = "Optional services and models")]
         no_embedding: bool,
         /// Let `LOAD <file:…>` read the files under this directory (and nothing else);
         /// without it, the server refuses file loads
-        #[arg(long, value_name = "DIR")]
+        #[arg(long, value_name = "DIR", help_heading = "Datasets and storage")]
         load_dir: Option<PathBuf>,
         /// Let datasets sync from the Git repositories under this directory (and nothing
         /// else); without it, the server refuses Git sync remotes
-        #[arg(long, value_name = "DIR")]
+        #[arg(long, value_name = "DIR", help_heading = "Datasets and storage")]
         git_sync_root: Option<PathBuf>,
         /// Return free heap memory to the OS after this many idle milliseconds (0: never)
-        #[arg(long, default_value_t = 1000)]
+        #[arg(long, default_value_t = 1000, help_heading = "Datasets and storage")]
         idle_release_ms: u64,
         /// Do not run the query that builds the query path's one-time state before the
         /// server reports ready
-        #[arg(long)]
+        #[arg(long, help_heading = "Datasets and storage")]
         no_warm_up: bool,
         /// Do not map the executable's code into memory at start, which keeps about 100 MB
         /// of shared file pages out of the resident set
-        #[arg(long)]
+        #[arg(long, help_heading = "Datasets and storage")]
         no_code_prefault: bool,
         /// Record the index blocks and file pages that each persistent dataset used, at
         /// shutdown and every --prewarm-interval seconds, and after a start is ready read
         /// the ones recorded before in the background (off by default)
-        #[arg(long)]
+        #[arg(long, help_heading = "Datasets and storage")]
         prewarm: bool,
         /// Seconds between two recordings of the prewarm lists (with --prewarm)
-        #[arg(long, value_name = "SECONDS", default_value_t = 300.0)]
+        #[arg(
+            long,
+            value_name = "SECONDS",
+            default_value_t = 300.0,
+            help_heading = "Datasets and storage"
+        )]
         prewarm_interval: f64,
         /// Enable full-text search for a dataset: NAME, or NAME=CONFIG.json
-        #[arg(long)]
+        #[arg(long, help_heading = "Search, reasoning, and validation")]
         text: Vec<String>,
         /// Enable the spatial index (GeoSPARQL) for a dataset: NAME, or NAME=geo.json
-        #[arg(long)]
+        #[arg(long, help_heading = "Search, reasoning, and validation")]
         geo: Vec<String>,
         /// Set a dataset's write-time validation at startup from NAME=CONFIG.json (the
         /// body of PUT /$/validation/{ds}), or with NAME alone validate it with the
         /// configuration it has; the data is validated in full and the result logged
-        #[arg(long, value_name = "NAME[=CONFIG]")]
+        #[arg(
+            long,
+            value_name = "NAME[=CONFIG]",
+            help_heading = "Search, reasoning, and validation"
+        )]
         validate: Vec<String>,
         /// Answer a dataset's queries over the RDFS closure of its graphs with respect to
         /// the schema in FILE, as Fuseki's --rdfs does (NAME=FILE, repeatable); the
         /// setting is kept like one made with PUT /$/rdfs/{ds}
-        #[arg(long, value_name = "NAME=FILE")]
+        #[arg(
+            long,
+            value_name = "NAME=FILE",
+            help_heading = "Search, reasoning, and validation"
+        )]
         rdfs: Vec<String>,
         /// Set a dataset's query-time reasoning profile at startup (NAME=PROFILE,
         /// repeatable; spec F17 §2.2): rdfs, rdfs-simple, owl-rl or a Jena rules file as
         /// rules:FILE. The setting is kept like one made with PUT /$/reason/{ds}/query,
         /// and a setting the dataset already has keeps its other members
-        #[arg(long, value_name = "NAME=PROFILE")]
+        #[arg(
+            long,
+            value_name = "NAME=PROFILE",
+            help_heading = "Search, reasoning, and validation"
+        )]
         query_reasoning: Vec<String>,
         /// Memory for each dataset's spatial index, in MiB; a build that would exceed it
         /// is refused and queries run without the index
-        #[arg(long, default_value_t = 4096)]
+        #[arg(long, default_value_t = 4096, help_heading = "Memory and spill")]
         geo_mb: u64,
         /// Largest sum of input vertices of one geometry operation (overlay, buffer,
         /// hull, relate); larger ones are a type error
-        #[arg(long, default_value_t = 2_000_000)]
+        #[arg(
+            long,
+            default_value_t = 2_000_000,
+            help_heading = "Search, reasoning, and validation"
+        )]
         geo_op_vertices: u64,
         /// Never rewrite GeoSPARQL topological properties, whatever a dataset's geo.json
         /// says
-        #[arg(long)]
+        #[arg(long, help_heading = "Search, reasoning, and validation")]
         no_geo_rewrite: bool,
         /// A MapLibre style JSON for the UI's maps (an http(s) URL whose origin the UI's
         /// Content Security Policy allows; the style's tiles, glyphs and sprites must come
         /// from that origin too); without it the UI draws its bundled basemap
-        #[arg(long, value_name = "URL")]
+        #[arg(
+            long,
+            value_name = "URL",
+            help_heading = "Search, reasoning, and validation"
+        )]
         map_style_url: Option<String>,
         /// Largest number of classes, and of predicates, a schema report may have
-        #[arg(long, default_value_t = sparkles::schema::DEFAULT_MAX_ENTRIES)]
+        #[arg(long, default_value_t = sparkles::schema::DEFAULT_MAX_ENTRIES, help_heading = "Search, reasoning, and validation")]
         schema_max_entries: usize,
         /// Above this many quads, the schema reports of the MCP tools, `check_query` and
         /// the asking pipeline count classes and predicates from the index statistics
         /// instead of scanning the indexes; `off` always scans. `/{ds}/schema` always
         /// scans
-        #[arg(long, value_name = "QUADS", default_value_t = state::StatisticsAbove::default())]
+        #[arg(long, value_name = "QUADS", default_value_t = state::StatisticsAbove::default(), help_heading = "Search, reasoning, and validation")]
         schema_statistics_above: state::StatisticsAbove,
         // the ceilings of GraphQL requests
         #[cfg(feature = "graphql")]
-        #[command(flatten)]
+        #[command(flatten, next_help_heading = "Optional services and models")]
         graphql: graphql::GraphqlServeArgs,
         // what the imports of a ShEx schema may read
-        #[command(flatten)]
+        #[command(flatten, next_help_heading = "Search, reasoning, and validation")]
         shex_imports: shex_cmd::ImportArgs,
         /// Fuseki's Graph Store direct naming: a request to /{ds}/{path} that names no
         /// endpoint reads or writes the graph whose IRI is the request URL. Alone, the
         /// flag turns it on for every dataset. `--gsp-direct-naming=NAME` does so for
         /// one dataset, and `=NAME=read` or `=NAME=read-write` sets what it allows.
         #[arg(
+            help_heading = "Optional services and models",
             long,
             num_args = 0..=1,
             require_equals = true,
@@ -1200,26 +1249,35 @@ enum Cmd {
         )]
         gsp_direct_naming: Vec<String>,
         /// Do not log one line per request (target `sparkles::access`)
-        #[arg(long)]
+        #[arg(long, help_heading = "Logging, metrics, and tracing")]
         no_access_log: bool,
         /// Disable /$/metrics and stop recording request metrics
-        #[arg(long)]
+        #[arg(long, help_heading = "Logging, metrics, and tracing")]
         no_metrics: bool,
         /// Datasets with their own metric labels; the others share `$other`
-        #[arg(long, default_value_t = obs::DEFAULT_METRICS_MAX_DATASETS)]
+        #[arg(long, default_value_t = obs::DEFAULT_METRICS_MAX_DATASETS, help_heading = "Logging, metrics, and tracing")]
         metrics_max_datasets: usize,
         /// Also expose Fuseki's metric names (fuseki_requests, fuseki_requests_good,
         /// fuseki_requests_bad, ...) on /$/metrics, for dashboards built for Fuseki
-        #[arg(long, conflicts_with = "no_metrics")]
+        #[arg(
+            long,
+            conflicts_with = "no_metrics",
+            help_heading = "Logging, metrics, and tracing"
+        )]
         metrics_fuseki_names: bool,
         /// Also serve /$/metrics on this address (HOST:PORT), under the same
         /// authentication; a non-loopback address without --auth-config needs
         /// --allow-open-network
-        #[arg(long, value_name = "HOST:PORT", conflicts_with = "no_metrics")]
+        #[arg(
+            long,
+            value_name = "HOST:PORT",
+            conflicts_with = "no_metrics",
+            help_heading = "Logging, metrics, and tracing"
+        )]
         metrics_addr: Option<String>,
         /// Budget for the estimated memory of a query's intermediate results, in MiB
         /// (0: unlimited; default 8192, `small`: 1024)
-        #[arg(long)]
+        #[arg(long, help_heading = "Memory and spill")]
         query_memory_mb: Option<u64>,
         /// Estimated memory that all queries and updates may hold together, in MiB: the
         /// query memory pool. A request waits for a share of it before it runs, and a
@@ -1227,11 +1285,11 @@ enum Cmd {
         /// half of the memory available to the process (its cgroup limit or the physical
         /// memory) less the caches, and at least 256 MiB; `small` sets 2048. 0 turns the
         /// pool off.
-        #[arg(long)]
+        #[arg(long, help_heading = "Memory and spill")]
         total_query_memory_mb: Option<u64>,
         /// Seconds a request waits for the query memory pool before it answers `503`
         /// with `Retry-After`
-        #[arg(long, default_value_t = 2.0)]
+        #[arg(long, default_value_t = 2.0, help_heading = "Memory and spill")]
         query_admission_wait: f64,
         /// Whether streamed sorts, groupings, DISTINCT and joins that outgrow their memory
         /// budget write their excess to disk (`on`, the default), do so with every spill
@@ -1239,229 +1297,325 @@ enum Cmd {
         /// their memory budget (`off`). When spill is on by default and its directory
         /// cannot be used, the server warns and runs without spill. `--spill on` and
         /// `--spill encrypted` fail the start instead.
-        #[arg(long, value_enum)]
+        #[arg(long, value_enum, help_heading = "Memory and spill")]
         spill: Option<SpillMode>,
         /// Directory of the spill files, on a local disk, owned by the server's user and
         /// writable by no other user; a tmpfs or ramfs is refused (default:
         /// `<data>/.spill`)
-        #[arg(long, value_name = "DIR")]
+        #[arg(long, value_name = "DIR", help_heading = "Memory and spill")]
         spill_dir: Option<PathBuf>,
         /// Disk all queries' spill files may reserve together, in MiB, at least 1 (default:
         /// a quarter of the free space of the spill directory at start, at most 64 GiB)
-        #[arg(long)]
+        #[arg(long, help_heading = "Memory and spill")]
         spill_max_mb: Option<u64>,
         /// Disk one query's spill files may reserve, in MiB; a request may lower it with
         /// `spill-mb`
-        #[arg(long, default_value_t = 16384)]
+        #[arg(long, default_value_t = 16384, help_heading = "Memory and spill")]
         query_spill_mb: u64,
         /// Budget for the serialized body of a SPARQL query response, in MiB (0: unlimited)
-        #[arg(long, default_value_t = 1024)]
+        #[arg(long, default_value_t = 1024, help_heading = "Memory and spill")]
         max_result_mb: u64,
         /// Budget for the serialized body of a Graph Store GET (a graph or whole-dataset
         /// export), in MiB (0: unlimited)
-        #[arg(long, default_value_t = 0)]
+        #[arg(long, default_value_t = 0, help_heading = "Memory and spill")]
         max_export_mb: u64,
         /// Maximum number of rows of any intermediate result
-        #[arg(long, default_value_t = 200_000_000)]
+        #[arg(
+            long,
+            default_value_t = 200_000_000,
+            help_heading = "Queries and request limits"
+        )]
         max_rows: usize,
         /// Budget for the rows all the operators of one query produce together (0:
         /// unlimited); `max-rows-produced=` lowers it per request
-        #[arg(long, default_value_t = 0)]
+        #[arg(long, default_value_t = 0, help_heading = "Queries and request limits")]
         max_rows_produced: u64,
         /// Honor `validate=false` on writes, which skips write-time validation
-        #[arg(long)]
+        #[arg(long, help_heading = "Authentication and access")]
         allow_unvalidated_writes: bool,
         /// Timeout of SPARQL updates without a `timeout` parameter, in seconds (0: none)
         /// [default: 0]
-        #[arg(long, value_name = "UPDATE_TIMEOUT")]
+        #[arg(
+            long,
+            value_name = "UPDATE_TIMEOUT",
+            help_heading = "Queries and request limits"
+        )]
         update_timeout: Option<f64>,
         /// Re-materialize stale inferences automatically once a dataset has had no
         /// commit for this many seconds (off by default; each run holds the writer lock)
-        #[arg(long, value_name = "SECS")]
+        #[arg(
+            long,
+            value_name = "SECS",
+            help_heading = "Search, reasoning, and validation"
+        )]
         auto_reason: Option<f64>,
         /// With --auto-reason: run at the latest this many seconds after the inferences
         /// became stale, even while writes continue (default: 12 x the debounce)
-        #[arg(long, value_name = "SECS", requires = "auto_reason")]
+        #[arg(
+            long,
+            value_name = "SECS",
+            requires = "auto_reason",
+            help_heading = "Search, reasoning, and validation"
+        )]
         auto_reason_max_delay: Option<f64>,
         /// Keep the closure of each dataset's last materialization in memory, up to this
         /// many derived triples, so that the next run updates it incrementally (0: keep
         /// none; a run then reads it back from a persistent dataset)
-        #[arg(long, value_name = "N", default_value_t = state::DEFAULT_REASON_CACHE_TRIPLES)]
+        #[arg(long, value_name = "N", default_value_t = state::DEFAULT_REASON_CACHE_TRIPLES, help_heading = "Memory and spill")]
         reason_cache_triples: usize,
         /// The most live queries (`GET /{ds}/live`) running at once on one dataset
-        #[arg(long, value_name = "N", default_value_t = 1000)]
+        #[arg(
+            long,
+            value_name = "N",
+            default_value_t = 1000,
+            help_heading = "Queries and request limits"
+        )]
         max_live_queries: usize,
         /// The most live queries one principal runs on a dataset at once
-        #[arg(long, value_name = "N", default_value_t = 20)]
+        #[arg(
+            long,
+            value_name = "N",
+            default_value_t = 20,
+            help_heading = "Queries and request limits"
+        )]
         max_live_queries_per_principal: usize,
         /// A view's maintenance pass that runs longer suspends the view
-        #[arg(long, value_name = "SECS", default_value_t = 30.0)]
+        #[arg(
+            long,
+            value_name = "SECS",
+            default_value_t = 30.0,
+            help_heading = "Queries and request limits"
+        )]
         view_pass_timeout: f64,
         /// The memory all views of a dataset may keep together, in MiB (default: no
         /// limit beyond each view's memoryBytes)
-        #[arg(long, value_name = "MB")]
+        #[arg(long, value_name = "MB", help_heading = "Memory and spill")]
         views_memory: Option<u64>,
         /// Threads that materializations evaluate rules on, shared by all runs (default:
         /// half the cores; 0: all of them, on the pool queries also use)
-        #[arg(long, value_name = "N")]
+        #[arg(
+            long,
+            value_name = "N",
+            help_heading = "Search, reasoning, and validation"
+        )]
         reason_threads: Option<usize>,
         /// The derived triples a materialization may produce before it fails, for every
         /// run of the server; a request may ask for fewer with `maxInferred` (0: no limit)
-        #[arg(long, value_name = "N", default_value_t = state::DEFAULT_REASON_MAX_INFERRED)]
+        #[arg(long, value_name = "N", default_value_t = state::DEFAULT_REASON_MAX_INFERRED, help_heading = "Search, reasoning, and validation")]
         reason_max_inferred: usize,
         /// The facts one query's query-time reasoning (`reasoning=demand`) may derive,
         /// magic facts aside; a request may ask for fewer with `maxDerived` (0: no limit)
-        #[arg(long, value_name = "N", default_value_t = state::DEFAULT_REASON_MAX_DERIVED)]
+        #[arg(long, value_name = "N", default_value_t = state::DEFAULT_REASON_MAX_DERIVED, help_heading = "Search, reasoning, and validation")]
         reason_max_derived: usize,
         /// Compress responses for clients that accept it: auto or off
-        #[arg(long, default_value = "auto", value_name = "MODE")]
+        #[arg(
+            long,
+            default_value = "auto",
+            value_name = "MODE",
+            help_heading = "Network and HTTP"
+        )]
         http_compression: String,
         /// Maximum time ready response data or EOF can remain unread, in seconds
-        #[arg(long, env = "SPARKLES_STREAM_IDLE_TIMEOUT", default_value = "60", value_name = "SECONDS", value_parser = parse_stream_timeout)]
+        #[arg(long, env = "SPARKLES_STREAM_IDLE_TIMEOUT", default_value = "60", value_name = "SECONDS", value_parser = parse_stream_timeout, help_heading = "Network and HTTP")]
         stream_idle_timeout: Duration,
         /// Optional absolute streamed-response transfer deadline, in seconds
-        #[arg(long, env = "SPARKLES_STREAM_TRANSFER_TIMEOUT", value_name = "SECONDS", value_parser = parse_stream_timeout)]
+        #[arg(long, env = "SPARKLES_STREAM_TRANSFER_TIMEOUT", value_name = "SECONDS", value_parser = parse_stream_timeout, help_heading = "Network and HTTP")]
         stream_transfer_timeout: Option<Duration>,
         /// Response compression level: fastest, default (zstd 3, brotli 4, gzip 6), best
         /// or a number for the chosen algorithm
-        #[arg(long, default_value = "default", value_name = "LEVEL")]
+        #[arg(
+            long,
+            default_value = "default",
+            value_name = "LEVEL",
+            help_heading = "Network and HTTP"
+        )]
         http_compression_level: String,
         /// Response encodings offered, comma-separated
-        #[arg(long, default_value = "zstd,br,gzip,deflate", value_name = "LIST")]
+        #[arg(
+            long,
+            default_value = "zstd,br,gzip,deflate",
+            value_name = "LIST",
+            help_heading = "Network and HTTP"
+        )]
         http_compression_algorithms: String,
         /// Largest decompressed request body or RDF source size, including plain RDF, in MiB
         /// (0: unlimited)
-        #[arg(long, default_value_t = 65536)]
+        #[arg(
+            long,
+            default_value_t = 65536,
+            help_heading = "Queries and request limits"
+        )]
         max_decompressed_mb: u64,
         /// Largest request body of a SPARQL query (also explain and a /shacl shapes
         /// graph), in MiB (0: unlimited)
-        #[arg(long, default_value_t = 16)]
+        #[arg(
+            long,
+            default_value_t = 16,
+            help_heading = "Queries and request limits"
+        )]
         max_query_body_mb: u64,
         /// Largest request body of a SPARQL update, in MiB (0: unlimited); bulk data
         /// goes through the Graph Store or upload endpoints
-        #[arg(long, default_value_t = 256)]
+        #[arg(
+            long,
+            default_value_t = 256,
+            help_heading = "Queries and request limits"
+        )]
         max_update_body_mb: u64,
         /// Largest request body of an admin (/$/…) request or a prefix change, in MiB
         /// (0: unlimited)
-        #[arg(long, default_value_t = 16)]
+        #[arg(
+            long,
+            default_value_t = 16,
+            help_heading = "Queries and request limits"
+        )]
         max_admin_body_mb: u64,
         /// Largest body of a Graph Store write or upload, in MiB, counted after HTTP
         /// decompression (0: unlimited)
-        #[arg(long, default_value_t = 4096)]
+        #[arg(
+            long,
+            default_value_t = 4096,
+            help_heading = "Queries and request limits"
+        )]
         max_upload_mb: u64,
         /// Refuse (507) to spool a request body to the temporary directory, and to commit
         /// to a persistent dataset or write an N-Quads backup in the data directory,
         /// once that would leave less than this much free disk space, in MiB (0: no
         /// check)
-        #[arg(long, default_value_t = 1024)]
+        #[arg(long, default_value_t = 1024, help_heading = "Datasets and storage")]
         min_free_disk_mb: u64,
         /// Largest size of an in-memory dataset, in MiB: a commit that would grow one
         /// past it is refused with 507 (0: unlimited)
-        #[arg(long, default_value_t = 4096)]
+        #[arg(long, default_value_t = 4096, help_heading = "Datasets and storage")]
         max_mem_dataset_mb: u64,
         /// Default storage quota of a persistent dataset, in MiB of its directory on
         /// disk: a write that would take a dataset past it is refused with 507 (0:
         /// unlimited); PUT /$/quota/{ds} or `sparkles quota` sets one per dataset
-        #[arg(long, default_value_t = 0)]
+        #[arg(long, default_value_t = 0, help_heading = "Datasets and storage")]
         max_dataset_mb: u64,
         /// On SIGTERM or SIGINT, seconds to let requests in flight finish before they
         /// are cancelled (a cancelled write commits nothing)
-        #[arg(long, default_value_t = 20.0, value_name = "SECS")]
+        #[arg(
+            long,
+            default_value_t = 20.0,
+            value_name = "SECS",
+            help_heading = "Queries and request limits"
+        )]
         shutdown_grace: f64,
         /// Report ready while a dataset that failed to open stays closed; the server is
         /// still `degraded` in GET /$/ready
-        #[arg(long)]
+        #[arg(long, help_heading = "Datasets and storage")]
         ready_ignore_failed: bool,
         /// What the licence gate of the resource catalog does with data that may not be
         /// redistributed: `warn` reports it, `enforce` refuses it
-        #[arg(long, value_enum, default_value_t = resources::license::Policy::Warn)]
+        #[arg(long, value_enum, default_value_t = resources::license::Policy::Warn, help_heading = "Datasets and storage")]
         license_policy: resources::license::Policy,
         /// Stop the server when a dataset fails to open, instead of serving the others
         /// degraded
-        #[arg(long)]
+        #[arg(long, help_heading = "Datasets and storage")]
         require_all_datasets: bool,
         /// Datasets opened at once at startup (default: the number of cores, at most 4)
-        #[arg(long, value_name = "N", value_parser = clap::value_parser!(u32).range(1..))]
+        #[arg(long, value_name = "N", value_parser = clap::value_parser!(u32).range(1..), help_heading = "Datasets and storage")]
         open_threads: Option<u32>,
         /// Where request work runs on a processor with performance and efficiency cores:
         /// `auto` runs it on the performance cores while at most one request per
         /// performance core is in flight and sizes the query pool to leave room for it,
         /// `all` lets every thread run anywhere. RAYON_NUM_THREADS still sets the query
         /// pool's size
-        #[arg(long, value_enum, default_value_t = RequestCpus::Auto)]
+        #[arg(long, value_enum, default_value_t = RequestCpus::Auto, help_heading = "Queries and request limits")]
         request_cpus: RequestCpus,
         /// Background tasks (compaction, clones, reasoning, full-text builds, N-Quads
         /// backups) that run at once; more wait, queued (0: no limit). Backup repository
         /// tasks have their own --backup-max-tasks
-        #[arg(long, default_value_t = state::DEFAULT_MAX_TASKS)]
+        #[arg(long, default_value_t = state::DEFAULT_MAX_TASKS, help_heading = "Queries and request limits")]
         max_tasks: usize,
         /// Clones that run at once, within --max-tasks; more wait, queued (0: only
         /// --max-tasks limits them)
-        #[arg(long, default_value_t = state::DEFAULT_MAX_CLONES)]
+        #[arg(long, default_value_t = state::DEFAULT_MAX_CLONES, help_heading = "Queries and request limits")]
         max_clones: usize,
-        #[command(flatten)]
+        #[command(flatten, next_help_heading = "Datasets and storage")]
         auto_compact: compaction::AutoCompactArgs,
         /// Limit a request class per client: CLASS[@DATASET]=RATE[,burst=N]
         /// [,concurrency=N][,client-concurrency=N][,failure-cost=N] or CLASS=off; classes
         /// auth, query, update, admin (e.g. query=100/s,burst=200)
-        #[arg(long, value_name = "SPEC")]
+        #[arg(long, value_name = "SPEC", help_heading = "Queries and request limits")]
         rate_limit: Vec<String>,
         /// JSON file of rate limits (re-read on SIGHUP); --rate-limit flags apply on top
-        #[arg(long, value_name = "FILE")]
+        #[arg(long, value_name = "FILE", help_heading = "Queries and request limits")]
         rate_limit_config: Option<PathBuf>,
         /// Proxy (address, CIDR, or `unix` for the Unix socket) whose forwarding header
         /// names the client for rate limiting and the auth layer's limits
-        #[arg(long, value_name = "CIDR")]
+        #[arg(long, value_name = "CIDR", help_heading = "Queries and request limits")]
         rate_limit_trusted_proxy: Vec<String>,
         /// The header trusted proxies name the client in: x-forwarded-for (the default)
         /// or forwarded; the other one is ignored
-        #[arg(long, value_name = "HEADER")]
+        #[arg(
+            long,
+            value_name = "HEADER",
+            help_heading = "Queries and request limits"
+        )]
         rate_limit_trusted_proxy_header: Option<String>,
         /// Export traces and metrics over OTLP (also enabled by OTEL_EXPORTER_OTLP_ENDPOINT
         /// and the other OTEL_* variables)
-        #[arg(long)]
+        #[arg(long, help_heading = "Logging, metrics, and tracing")]
         otel: bool,
         /// Record query and update text (db.query.text) and plan operator descriptions in
         /// spans; they may hold data
-        #[arg(long)]
+        #[arg(long, help_heading = "Logging, metrics, and tracing")]
         otel_query_text: bool,
         /// One span per executed plan operator, synthesized from the recorded timings
-        #[arg(long)]
+        #[arg(long, help_heading = "Logging, metrics, and tracing")]
         otel_plan_spans: bool,
         /// Export log events over OTLP too (also OTEL_LOGS_EXPORTER=otlp)
-        #[arg(long)]
+        #[arg(long, help_heading = "Logging, metrics, and tracing")]
         otel_logs: bool,
         /// Enable authentication and per-dataset authorization from this TOML file
         /// (re-read on SIGHUP); without it the server is open
-        #[arg(long, value_name = "FILE")]
+        #[arg(long, value_name = "FILE", help_heading = "Authentication and access")]
         auth_config: Option<PathBuf>,
         /// Backup repositories and policies from this TOML file (read-only through the
         /// API; re-read on SIGHUP)
         #[cfg(feature = "backup")]
-        #[arg(long, value_name = "FILE", env = "SPARKLES_BACKUP_CONFIG")]
+        #[arg(
+            long,
+            value_name = "FILE",
+            env = "SPARKLES_BACKUP_CONFIG",
+            help_heading = "Datasets and storage"
+        )]
         backup_config: Option<PathBuf>,
         /// Backup, restore, verify and GC tasks that run at once; more wait, queued
         #[cfg(feature = "backup")]
-        #[arg(long, default_value_t = 2)]
+        #[arg(long, default_value_t = 2, help_heading = "Datasets and storage")]
         backup_max_tasks: usize,
         /// Serve HTTPS with this PEM certificate chain (the server's certificate first;
         /// with --tls-key). HTTP/2 and HTTP/1.1 are negotiated through ALPN, and the files
         /// are read again on SIGHUP and when they change. Most deployments terminate TLS
         /// at a reverse proxy instead
-        #[arg(long, value_name = "FILE", requires = "tls_key")]
+        #[arg(
+            long,
+            value_name = "FILE",
+            requires = "tls_key",
+            help_heading = "Authentication and access"
+        )]
         tls_cert: Option<PathBuf>,
         /// The PEM private key of --tls-cert (PKCS#8, PKCS#1 or SEC1)
-        #[arg(long, value_name = "FILE", requires = "tls_cert")]
+        #[arg(
+            long,
+            value_name = "FILE",
+            requires = "tls_cert",
+            help_heading = "Authentication and access"
+        )]
         tls_key: Option<PathBuf>,
         /// Listen on this Unix socket (mode 0660) instead of TCP; with auth, trusted
         /// proxy headers can then be limited to the socket (`proxy.trusted = ["unix"]`)
-        #[arg(long, value_name = "PATH")]
+        #[arg(long, value_name = "PATH", help_heading = "Network and HTTP")]
         unix_socket: Option<PathBuf>,
         /// Reload when a file of --settings, --model-config, --auth-config,
         /// --backup-config or --rate-limit-config changes, as on SIGHUP. The files are
         /// read every 2 s, through symlinks, so an updated Kubernetes ConfigMap or Secret
         /// volume is seen too
         #[arg(
+            help_heading = "Datasets and storage",
             long,
             env = "SPARKLES_WATCH_CONFIG",
             value_parser = clap::builder::BoolishValueParser::new()
@@ -1471,6 +1625,7 @@ enum Cmd {
         /// otherwise: every client that can reach the port may then read, write and
         /// administer every dataset
         #[arg(
+            help_heading = "Authentication and access",
             long,
             env = exposure::ALLOW_OPEN_NETWORK_ENV,
             value_parser = clap::builder::BoolishValueParser::new()
@@ -1480,7 +1635,11 @@ enum Cmd {
         /// cross-origin, without credentials (repeatable; with --auth-config, added to
         /// `cors.origins`). Without auth, such a page may do everything the server
         /// allows. By default no other origin gets CORS headers
-        #[arg(long, value_name = "ORIGIN")]
+        #[arg(
+            long,
+            value_name = "ORIGIN",
+            help_heading = "Authentication and access"
+        )]
         cors_origin: Vec<String>,
         /// A host name clients reach the server by without --auth-config, such as a
         /// reverse proxy's (repeatable). An open server answers only IP addresses,
@@ -1488,23 +1647,32 @@ enum Cmd {
         /// which stops web pages that rebind their DNS name to it; with auth, the same
         /// holds for requests carrying trusted proxy headers from loopback or the Unix
         /// socket
-        #[arg(long, value_name = "NAME")]
+        #[arg(long, value_name = "NAME", help_heading = "Network and HTTP")]
         public_host: Vec<String>,
         /// Who may use POST /$/format: on (every caller the server admits), authenticated
         /// (not the anonymous principal) or off
         #[cfg(feature = "fmt")]
-        #[arg(long, value_enum, default_value_t = state::FormatEndpoint::On, value_name = "MODE")]
+        #[arg(long, value_enum, default_value_t = state::FormatEndpoint::On, value_name = "MODE", help_heading = "Optional services and models")]
         format_endpoint: state::FormatEndpoint,
         /// Largest request body of POST /$/format, in MiB (0: unlimited)
         #[cfg(feature = "fmt")]
-        #[arg(long, default_value_t = 16)]
+        #[arg(
+            long,
+            default_value_t = 16,
+            help_heading = "Optional services and models"
+        )]
         format_max_mb: u64,
         /// Seconds a POST /$/format request may take, waiting for a slot included
         #[cfg(feature = "fmt")]
-        #[arg(long, default_value_t = 10.0, value_name = "SECS")]
+        #[arg(
+            long,
+            default_value_t = 10.0,
+            value_name = "SECS",
+            help_heading = "Optional services and models"
+        )]
         format_timeout: f64,
         #[cfg(feature = "mcp")]
-        #[command(flatten)]
+        #[command(flatten, next_help_heading = "Optional services and models")]
         mcp: mcp::http::ServeArgs,
     },
     /// Authentication: hashes, tokens, configuration checks

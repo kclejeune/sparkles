@@ -61,7 +61,7 @@ Vocabularies are per server.
 
 **Overlays on mirrors.** Let an owned dataset pin a mirror and add graphs, first as a branch of the mirror upgraded by merging the new upstream, later as a union view over a multi-base reference. It allows local additions without forking upstream.
 
-**Source update monitoring.** Check ETag, Last-Modified or Databus and OBO version IRIs on a schedule, notify through C21 and optionally fetch under a pin policy. It keeps catalogued sources current. It depends on item 339.
+**Source update monitoring.** Check ETag, Last-Modified or Databus and OBO version IRIs on a schedule, notify through C21 and optionally fetch under a pin policy. It keeps catalogued sources current. It uses the [delivered job and schedule substrate](../C26-durable-jobs-and-delivery.md#outcome) and needs a catalog-specific consumer.
 
 **Per-server vocabulary scope.** Record in a spec Outcome why a vocabulary shared across datasets is not adopted (lifecycle coupling, renumbering, term-existence leak, format blast radius). Sharing one vocabulary across datasets would couple their lifecycles, force renumbering, leak which terms exist and widen the reach of a format change, so each dataset keeps its own.
 
@@ -347,7 +347,11 @@ settings documentation. The curated records link their publisher sources.
 
 ## Outcome
 
-Phases 1 and 2 have shipped. [Item 458](../../ROADMAP.md) keeps the remaining phases.
+[Catalog model and vocabulary policies](#phase-1-catalog-model-licences-and-vocabularies)
+and [verified source loads](#phase-2-verified-source-loads-and-vocabulary-policies)
+are available. [Item 458](../../ROADMAP.md) keeps the source store, mirrors and
+monitoring open. The [X18 compose path](../X18-fragment-composition/README.md)
+remains planned.
 Phase 2 meets the reproducible load gate for the supported pinned URL sources. It uses
 the outbound policy and verifies raw digests. Interrupted transfers restart from
 byte zero under item 1390, so the download-resume acceptance gate remains open.

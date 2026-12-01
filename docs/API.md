@@ -2321,12 +2321,17 @@ terminology mapping cost and type/bucket budgets still apply. Term axioms and st
 retain their actual graph provenance, including facts also asserted in an input graph.
 These facts do not establish classifier completeness or provide entailment proofs.
 
+### Reading a kept classification
+
 `GET /$/ontology/{ds}/classification` reads an existing classification without running
 one. It never maps an ontology on a miss, reserves classifier workers, materializes
 inferences or writes. `graph`, `imports`, `mode`, `branch`, `at`, `assertions` and
 `elOnly` select the asserted source and whether to read the terminology-only or
 assertion-inclusive, default or EL-only kept classification (`assertions` and `elOnly`
-default to `false`). Its named-class capabilities are direct parent and child
+default to `false`). Each of the four slots can reload lazily from a matching
+sidecar in a persistent dataset. Browse and Workbench typically use the terminology
+slot. Use the producing run's selectors for a dedicated read of its pinned result.
+Its named-class capabilities are direct parent and child
 equivalence groups, roots, equivalent named classes and unsatisfiability. The entity and
 axiom routes read the terminology-only kept result with `classification=kept`, and
 `GET /$/ontology/{ds}/axioms?classification=kept` refuses `assertions=true`. Property
@@ -2413,6 +2418,8 @@ transaction at the head or at `OntologyRead.at`. An `OntologyRead.at` other than
 commit is refused. They throw `JenaTransactionException` in a write transaction before
 anything is flushed, since kept and materialized state describe commits and not pending
 writes. The other ontology methods keep their existing behavior.
+
+### Classifying an ontology
 
 `POST /$/ontology/{ds}/classify` classifies the ontology's terminology and, by default, the
 assertions the store holds, choosing the OWL 2 EL, Horn or disjunctive rules that the axioms
@@ -2784,7 +2791,11 @@ classified `commit`, `assertions`, `elOnly`, `complete`, `consistency`, the coun
 of the whole
 dataset becomes the dataset's kept classification of that commit when it fits the kept
 classification's bound, as an interactive one does, so later reads of that commit answer
-from it. The kept classification lives in memory, and a restart loses it.
+from it. A persistent dataset reloads an eligible retained result on demand from
+the matching checksummed sidecar. The next edit rebuilds the mutable classifier
+state. On a cache miss, an explicit classification can build a fresh result within
+its bounds. A dedicated kept GET reports the requested result's availability and
+starts no build. See [reading a kept classification](#reading-a-kept-classification).
 
 `GET`, `PUT` and `DELETE /$/ontology/{ds}/auto` read and change the dataset's automatic
 classification, which `<db>/ontology-classify.json` keeps as format 1. The body of `PUT`
@@ -2813,10 +2824,20 @@ full, is tried again after a delay that starts at the debounce, at least one sec
 doubles up to ten minutes, and a change of the definition or the payload classifies the
 head again, also when the setting returns to an earlier value between two of the worker's
 passes, while a change of the timing alone does not. A
-hand-edited file whose timing is out of range is skipped and logged. After a restart the worker classifies the head once
-more, which restores the kept classification that the restart lost. Each run stays in the
-job ledger as a terminal record, and roadmap item 934 covers the retention of
-terminal records. A classification reads a snapshot, so it never blocks a writer. Its
+hand-edited file whose timing is out of range is skipped and logged.
+
+On startup the worker checks up to 1,000 succeeded runs of the configured definition.
+It looks for a retained checkpoint that matches the current automatic activation,
+definition revision, payload digest, assertion scope and EL mode. The checkpoint
+must cover the current head directly or through the run's own committed taxonomy
+publication, exactly one commit after the classified commit. The worker skips a new
+run if the matching kept slot can supply the result for that input and classified
+commit. A newer unrelated success leaves an older eligible checkpoint in
+consideration. When no eligible result is available, the worker follows the normal
+automatic scheduling and bounded classification path.
+
+Each run stays in the job ledger as a terminal record. Roadmap item 934 covers
+record retention. A classification reads a snapshot, so it never blocks a writer. Its
 publication holds the writer while it encodes the taxonomy and compares it with the
 graph, so writers wait for a time that grows with the size of the taxonomy, and roadmap
 item 1497 moves that work off the writer. The answer reports the setting,

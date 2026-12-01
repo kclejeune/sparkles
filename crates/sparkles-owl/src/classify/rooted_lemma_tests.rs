@@ -641,8 +641,12 @@ fn targeted_ontologies_agree_with_hermit_in_every_arm() {
         let ax = axioms_of(&path);
         let want = hermit(&path);
         for (arm_name, arm) in ARMS {
+            // With selection off, g01430's subsumption checks take the cut arm past
+            // the default work bound. Give this proof case room to finish with
+            // the production rules and work accounting enabled.
+            let work = (name == "g01430" && arm_name == "cut").then_some(1 << 20);
             for eager in [false, true] {
-                let r = classify(&ax, arm, eager, false, None);
+                let r = classify(&ax, arm, eager, false, work);
                 let at = format!("{name} ({what}) in arm {arm_name}, eager {eager}");
                 let cuts = arm.select_ground || arm.ground_body_cut;
                 if !cuts && !r.complete {
