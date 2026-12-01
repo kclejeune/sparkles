@@ -11238,6 +11238,38 @@ pub(super) mod tests {
         }
     }
 
+    /// Both event orders for the scalar checker's ordered-conjunction witness. The
+    /// points and their unfolded disjuncts are below the inert data head in the literal
+    /// order. Their already interned conjunction can join the maximum at its own rank.
+    pub(in crate::classify) fn scalar_prefix_delivers_residual(denial: &[u32]) {
+        for max_first in [true, false] {
+            let mut sig = Sig::new();
+            let [p, q, m, d] = [0, 1, 2, 3].map(|id| sig.it.node(Node::DtAtom(id)));
+            let j = sig.it.conj(p, q);
+            let at = sig.class("Context");
+            let values = [p, q, m];
+            let full = super::super::dl_norm::conj_in(
+                &mut sig.it,
+                denial.iter().map(|&i| values[i as usize]).collect(),
+            );
+            assert_eq!(sig.it.nodes[full as usize], Node::Conj(m, j));
+            sig.sub(full, BOTTOM);
+            let done = saturate_at(sig, Some(at));
+            let x = |a| XLit::Atom(a, RTerm::X);
+            let max = [x(m)];
+            let side = [x(j), x(d)];
+            let (first, last): (&[_], &[_]) = if max_first {
+                (&max, &side)
+            } else {
+                (&side, &max)
+            };
+            done.add_last(&[], first);
+            assert!(!done.subs(d));
+            done.add_last(&[], last);
+            assert!(done.subs(d) && !done.bottom(), "maximum first: {max_first}");
+        }
+    }
+
     /// Item 1220's repair R1 in Pred from a successor over `f_e(u)`: two selected clauses
     /// `H(u) → A(f_e(u)) ∨ Z(x)` and `H(u) → B(f_e(u)) ∨ Z(x)` are the premises of the
     /// successor's `A(x) ∧ B(x) → Z(y)` only when selected partners count, with no fixed

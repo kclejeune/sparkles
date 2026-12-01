@@ -427,6 +427,69 @@ impl Nf {
         self.base_contains(v)
     }
 
+    /// Whether this is the normal form of the entire xsd:string value space.
+    pub(in super::super) fn is_string_space(&self) -> bool {
+        self.tiny == Tiny::PLAIN
+            && self.inc.is_empty()
+            && self.int.is_empty()
+            && self.only_scalar_parts()
+            && self
+                .cells
+                .iter()
+                .zip(CELL_MIN)
+                .all(|(cell, min)| cell.iv.as_slice() == [(End::At(min), End::Max)])
+    }
+
+    /// The kind of a canonical singleton in the scalar component grammar. The two
+    /// string representations are disjoint and integer points have one closed interval,
+    /// so two such singletons have the same value exactly when they intern to one ID.
+    pub(in super::super) fn scalar_point_is_string(&self) -> Option<bool> {
+        if !self.cells.iter().all(Disc::is_empty) || !self.only_scalar_parts() {
+            return None;
+        }
+        if self.int.is_empty() {
+            if self.inc.is_empty() && self.tiny.count_ones() == 1 && self.tiny & Tiny::PLAIN != 0 {
+                return Some(true);
+            }
+            if self.tiny == 0
+                && self.inc.len() == 1
+                && let Some(v @ DVal::Str(_)) = self.inc.first()
+                && Tiny::of(v).is_none()
+            {
+                return Some(true);
+            }
+        } else if self.tiny == 0
+            && self.inc.is_empty()
+            && let [(End::At(lo), End::At(hi))] = self.int.iv.as_slice()
+            && lo == hi
+        {
+            return Some(false);
+        }
+        None
+    }
+
+    /// The only populated parts may be the integer, plain string and inclusion fields.
+    fn only_scalar_parts(&self) -> bool {
+        self.exc.is_empty()
+            && self.dec.is_empty()
+            && self.rat.is_empty()
+            && self.irr.is_empty()
+            && self.float.is_empty()
+            && !self.float_nan
+            && self.double.is_empty()
+            && !self.double_nan
+            && self.tags.default.is_empty()
+            && self.tags.over.is_empty()
+            && self.uri.is_empty()
+            && self.hex.is_empty()
+            && self.b64.is_empty()
+            && self.boolean == 0
+            && self.toff.is_empty()
+            && self.tloc.is_empty()
+            && !self.xml
+            && !self.other
+    }
+
     /// The range of one value.
     pub fn point(v: &DVal) -> Nf {
         let mut n = Nf::empty();
@@ -1814,5 +1877,28 @@ pub enum Fail {
 impl From<Unsupported> for Fail {
     fn from(u: Unsupported) -> Fail {
         Fail::Unsupported(u)
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn scalar_recognition_rejects_both_language_tag_forms() {
+    let (string, _) = datatype_nf(vocab::XSD_STRING).unwrap();
+    let point = Nf::point(&DVal::Str("scalar".into()));
+    let (tagged, _) = datatype_nf(vocab::RDF_LANG_STRING).unwrap();
+
+    assert!(string.is_string_space());
+    assert_eq!(point.scalar_point_is_string(), Some(true));
+    for (mut with_default, mut with_override) in [(string.clone(), string), (point.clone(), point)]
+    {
+        with_default.tags.default = tagged.tags.default.clone();
+        with_override
+            .tags
+            .over
+            .insert("en".into(), tagged.tags.default.clone());
+        for range in [with_default, with_override] {
+            assert!(!range.is_string_space());
+            assert_eq!(range.scalar_point_is_string(), None);
+        }
     }
 }

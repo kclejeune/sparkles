@@ -539,6 +539,16 @@ and keys over data properties in rooted runs, and item 1386 takes the data atoms
 that count. Item 1599 admits converted datatype definitions in rooted attempts. The
 remaining rooted cases are disjoint data properties and universal, maximum and exact data
 restrictions in negative positions.
+
+Item 1595 adds direct clause generation for large components of one data property
+with exact singleton values and an optional existence requirement or unqualified
+maximum of one. It recognizes supported integer and string values by checker identity.
+The resulting clauses use the existing indexes in the same order as the general
+enumeration. An explicit maximum may still produce quadratically many clauses.
+Generation observes the existing component and memory bounds. ORE 6446 now wires its
+datatype components and reaches the counting work bound during saturation, so the
+returned coverage still excludes one source axiom.
+
 Among the twelve development files of the ORE 2015 DL sample that the item's design
 selected, two that already ran in Tier D become complete there. An uncommitted
 development build that preceded the commit of the attempt and its later changes to the

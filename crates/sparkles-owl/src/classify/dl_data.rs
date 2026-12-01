@@ -48,6 +48,7 @@ use super::dtcheck::atoms::Halted;
 use super::dtcheck::range::{Ranges, Rid};
 use super::dtcheck::solve::{self, Answer, Atom, Bounds, Problem, Prop, Why};
 use super::index::{Axioms, BOTTOM, Ex, Interner, Node, Role as IxRole, RoleName};
+use crate::vocab;
 use std::cell::Cell;
 
 /// A data property of a component: the properties above it, closed and without itself,
@@ -127,6 +128,7 @@ pub const LINKS: u64 = 64;
 /// injected at the n-th admission or poll of the meter.
 #[cfg(test)]
 pub(super) mod probe {
+    use super::Halted;
     use std::cell::Cell;
 
     /// One phase under the counting allocator: its allocation events, the most bytes it
@@ -140,6 +142,21 @@ pub(super) mod probe {
         pub after_refusal: usize,
     }
 
+    #[derive(Clone, Copy, Debug)]
+    pub struct RowAdmission {
+        pub base: usize,
+        pub scratch: usize,
+        pub ledger: usize,
+        pub peak: usize,
+        pub bytes: usize,
+    }
+
+    impl RowAdmission {
+        pub fn required(self) -> usize {
+            self.base + self.scratch + self.ledger + self.bytes
+        }
+    }
+
     #[derive(Clone, Copy, Default, Debug)]
     pub struct Report {
         pub prepare: Phase,
@@ -148,6 +165,8 @@ pub(super) mod probe {
         /// enumeration, 3 the publication
         pub refused_in: u8,
         pub stopped_in: u8,
+        /// the first stop carried from the meter to the run
+        pub halted: Option<Halted>,
         /// the loop steps the meter saw after it latched a stop
         pub after_latch: usize,
         /// the bytes the axioms kept past the scratch the guard held at its commit
@@ -168,6 +187,16 @@ pub(super) mod probe {
         pub root_ticks: usize,
         pub held_ticks: usize,
         pub publish_ticks: usize,
+        pub scalar: usize,
+        pub scalar_work: usize,
+        pub scalar_entry_poll: usize,
+        pub scalar_entry_grow: usize,
+        pub definition_memo: usize,
+        pub scalar_row_admission: Option<RowAdmission>,
+        pub ground_work: usize,
+        pub connected_work: usize,
+        pub connected_solves: usize,
+        pub connected_width: usize,
     }
 
     thread_local! {
@@ -181,15 +210,21 @@ pub(super) mod probe {
         pub static REFUSE: Cell<Option<usize>> = const { Cell::new(None) };
         /// stop at the n-th poll, from 1
         pub static STOP: Cell<Option<usize>> = const { Cell::new(None) };
+        pub static STOP_AS_TIMEOUT: Cell<bool> = const { Cell::new(false) };
+        /// Force or disable the scalar route for tests of the same component.
+        pub static SCALAR: Cell<Option<bool>> = const { Cell::new(None) };
         pub static PHASE: Cell<u8> = const { Cell::new(0) };
         pub static REFUSED_AT: Cell<usize> = const { Cell::new(0) };
         pub static REPORT: Cell<Report> = const { Cell::new(Report {
             prepare: Phase { events: 0, admitted: 0, over: 0, after_refusal: 0 },
             publish: Phase { events: 0, admitted: 0, over: 0, after_refusal: 0 },
-            refused_in: 0, stopped_in: 0, after_latch: 0, excess: 0, grows: 0, polls: 0,
+            refused_in: 0, stopped_in: 0, halted: None, after_latch: 0, excess: 0, grows: 0, polls: 0,
             table: Phase { events: 0, admitted: 0, over: 0, after_refusal: 0 },
             tables: 0, base: 0, dl_clauses: 0, dl_capacity: 0, root_ticks: 0, held_ticks: 0,
-            publish_ticks: 0,
+            publish_ticks: 0, scalar: 0, scalar_work: 0, ground_work: 0,
+            scalar_entry_poll: 0, scalar_entry_grow: 0,
+            definition_memo: 0, scalar_row_admission: None,
+            connected_work: 0, connected_solves: 0, connected_width: 0,
         }) };
     }
 
@@ -206,6 +241,8 @@ pub(super) mod probe {
         REPORT.with(|r| r.set(Report::default()));
         REFUSE.with(|c| c.set(None));
         STOP.with(|c| c.set(None));
+        STOP_AS_TIMEOUT.with(|c| c.set(false));
+        SCALAR.with(|c| c.set(None));
         SPARE.with(|c| c.set(0));
         PHASE.with(|c| c.set(0));
     }
@@ -748,6 +785,8 @@ impl Run<'_, '_> {
         next: &mut Level,
     ) -> Result<(), End> {
         let nh = self.c.heads.len();
+        #[cfg(test)]
+        probe::update(|p| p.connected_width = level.sets.first().map_or(0, |t| t.len() + 1));
         for t in &level.sets {
             // the neighbours of the set without its elements; one that clashes with an
             // element is skipped below
@@ -926,6 +965,8 @@ impl Run<'_, '_> {
     /// Whether the heads `s` with the negations of the body atoms `q` are unsatisfiable.
     fn unsat(&mut self, r: &mut Ranges, s: &[usize], q: &[usize]) -> Result<bool, End> {
         self.step()?;
+        #[cfg(test)]
+        probe::update(|p| p.connected_solves += 1);
         let roles = self.c.roles;
         let atoms = s
             .iter()
@@ -1157,13 +1198,16 @@ pub fn clauses(r: &mut Ranges, c: &Component<'_>, l: &Limits<'_>) -> Outcome {
     if (l.stop)() {
         return Outcome::Stopped;
     }
-    // Every head is checked as a conflict, and the link of every pair of elements is read,
-    // so a component whose heads or pairs pass the cap declines before any check.
-    let n = c.heads.len().saturating_add(c.body.len()) as u64;
-    if c.heads.len() > l.cap || n.saturating_mul(n) > (l.cap as u64).saturating_mul(LINKS) {
+    if !fits_entry(c, l) {
         return Outcome::Declined(Declined::Cap);
     }
     start(r, c, l, |run, r| run.connected(r))
+}
+
+/// Every head is checked as a conflict and every pair of elements read for its link.
+fn fits_entry(c: &Component<'_>, l: &Limits<'_>) -> bool {
+    let n = c.heads.len().saturating_add(c.body.len()) as u64;
+    c.heads.len() <= l.cap && n.saturating_mul(n) <= (l.cap as u64).saturating_mul(LINKS)
 }
 
 /// The valid clauses by the enumeration of every set of heads and, for each, every set of
@@ -1215,6 +1259,8 @@ fn start(
         temp: 0,
     };
     let end = f(&mut run, r);
+    #[cfg(test)]
+    probe::update(|p| p.connected_work = run.work);
     (l.mem)(-isize::try_from(run.temp).unwrap_or(isize::MAX));
     drop(run.neg);
     (l.mem)(-neg_bytes);
@@ -1250,12 +1296,14 @@ fn ground_clauses(
     if !(l.mem)(bytes) {
         return Some(Outcome::Stopped);
     }
-    let mut run = Ground {
+    let mut run = ClauseBuilder {
         l,
         work: 0,
         clauses: Vec::new(),
     };
-    let result = run.component(r, c, positive);
+    let result = run.ground(r, c, positive);
+    #[cfg(test)]
+    probe::update(|p| p.ground_work = run.work);
     (l.mem)(-bytes);
     match result {
         Ok(true) => Some(Outcome::Clauses(run.clauses)),
@@ -1265,13 +1313,13 @@ fn ground_clauses(
     }
 }
 
-struct Ground<'a> {
+struct ClauseBuilder<'a> {
     l: &'a Limits<'a>,
     work: usize,
     clauses: Vec<Clause>,
 }
 
-impl Ground<'_> {
+impl ClauseBuilder<'_> {
     fn step(&mut self) -> Result<(), End> {
         self.work = self
             .work
@@ -1298,11 +1346,11 @@ impl Ground<'_> {
                 .and_then(|n| n.checked_mul(std::mem::size_of::<Clause>()))
                 .ok_or(End::Declined(Declined::Cap))?
         };
-        if !(self.l.keep)(
-            growth
-                .saturating_add(std::mem::size_of_val(s))
-                .saturating_add(std::mem::size_of_val(q)),
-        ) {
+        let bytes = growth
+            .checked_add(std::mem::size_of_val(s))
+            .and_then(|n| n.checked_add(std::mem::size_of_val(q)))
+            .ok_or(End::Declined(Declined::Cap))?;
+        if !(self.l.keep)(bytes) {
             return Err(End::Stopped);
         }
         self.clauses.reserve_exact(more);
@@ -1366,7 +1414,7 @@ impl Ground<'_> {
         Ok(false)
     }
 
-    fn component(
+    fn ground(
         &mut self,
         r: &mut Ranges,
         c: &Component<'_>,
@@ -1457,6 +1505,227 @@ impl Ground<'_> {
     }
 }
 
+const SCALAR_EXISTS: Atom = Atom::AtLeast(0, 1, Ranges::FULL);
+const SCALAR_MAX: Atom = Atom::AtMost(0, 1, Ranges::FULL);
+
+/// Select direct enumeration when the estimated eager work exceeds the component cap.
+/// Check the shape and estimate before entering either eager enumerator.
+fn scalar_clauses(
+    r: &Ranges,
+    c: &Component<'_>,
+    positive: Option<impl Fn(usize) -> bool>,
+    l: &Limits<'_>,
+) -> Option<Outcome> {
+    #[cfg(test)]
+    let force = probe::SCALAR.with(Cell::get);
+    #[cfg(not(test))]
+    let force: Option<bool> = None;
+    let [role] = c.roles else {
+        return None;
+    };
+    let query = match c.body {
+        [] => false,
+        [SCALAR_EXISTS] => true,
+        _ => return None,
+    };
+    if force == Some(false)
+        || role.functional
+        || !role.supers.is_empty()
+        || !c.disjoint.is_empty()
+        || !fits_entry(c, l)
+    {
+        return None;
+    }
+    // A cheap upper bound keeps the scan off the ordinary small-component path.
+    let h = c.heads.len();
+    if force.is_none()
+        && ground_work(h, h, h, query, role.ranges.len()).is_none_or(|n| n <= l.cap)
+        && connected_work(h, true, true, query).is_none_or(|n| n <= l.cap)
+    {
+        return None;
+    }
+    let string_only = match role.ranges.as_slice() {
+        [] | [Ranges::FULL] => false,
+        [range] if r.nf(*range).is_string_space() => true,
+        _ => return None,
+    };
+    #[cfg(test)]
+    probe::update(|p| {
+        p.scalar_entry_poll = p.polls;
+        p.scalar_entry_grow = p.grows;
+    });
+    if (l.stop)() {
+        return Some(Outcome::Stopped);
+    }
+    let mut run = ClauseBuilder {
+        l,
+        work: 0,
+        clauses: Vec::new(),
+    };
+    let result = run.scalar(r, c, &positive, string_only, query, force == Some(true));
+    #[cfg(test)]
+    probe::update(|p| p.scalar_work = run.work);
+    match result {
+        Ok(false) => None,
+        _ if (l.stop)() => Some(Outcome::Stopped),
+        Ok(true) => Some(Outcome::Clauses(run.clauses)),
+        Err(End::Declined(why)) => Some(Outcome::Declined(why)),
+        Err(End::Stopped) => Some(Outcome::Stopped),
+    }
+}
+
+impl ClauseBuilder<'_> {
+    /// Qualify before emitting. The supplied point set itself witnesses satisfiability,
+    /// with one fresh value if existence is required and it is empty. A maximum of one
+    /// rules out two distinct points. When the existence query is false the only
+    /// possible witness is an empty set.
+    fn scalar(
+        &mut self,
+        r: &Ranges,
+        c: &Component<'_>,
+        positive: &Option<impl Fn(usize) -> bool>,
+        string_only: bool,
+        query: bool,
+        force: bool,
+    ) -> Result<bool, End> {
+        let (mut points, mut live, mut exists, mut maximum) = (0, 0, None, None);
+        for (i, &head) in c.heads.iter().enumerate() {
+            self.step()?;
+            match head {
+                SCALAR_EXISTS if exists.is_none() => exists = Some(i),
+                SCALAR_MAX if maximum.is_none() => maximum = Some(i as u32),
+                Atom::AtLeast(0, 1, range) => {
+                    let Some(is_string) = r.nf(range).scalar_point_is_string() else {
+                        return Ok(false);
+                    };
+                    points += 1;
+                    live += usize::from(!string_only || is_string);
+                }
+                _ => return Ok(false),
+            }
+        }
+        let ground = maximum.is_none()
+            && positive
+                .as_ref()
+                .is_some_and(|positive| !exists.is_some_and(positive));
+        let eager = if ground {
+            ground_work(points, live, c.heads.len(), query, c.roles[0].ranges.len())
+        } else {
+            connected_work(live, exists.is_some(), maximum.is_some(), query)
+        };
+        if !force && eager.is_none_or(|n| n <= self.l.cap) {
+            return Ok(false);
+        }
+        #[cfg(test)]
+        probe::update(|p| p.scalar += 1);
+
+        // Only a maximum needs a list of live points. The clauses themselves are
+        // published through the ordinary told and conjunction indexes.
+        let bytes = live
+            .checked_mul(usize::from(maximum.is_some()))
+            .and_then(|n| n.checked_mul(std::mem::size_of::<(u32, Rid)>()))
+            .and_then(|n| isize::try_from(n).ok())
+            .ok_or(End::Declined(Declined::Cap))?;
+        if (self.l.stop)() || (bytes > 0 && !(self.l.mem)(bytes)) {
+            return Err(End::Stopped);
+        }
+        let result = self.scalar_rows(r, c, string_only, query, maximum, live);
+        if bytes > 0 {
+            (self.l.mem)(-bytes);
+        }
+        result.map(|()| true)
+    }
+
+    fn scalar_rows(
+        &mut self,
+        r: &Ranges,
+        c: &Component<'_>,
+        string_only: bool,
+        query: bool,
+        maximum: Option<u32>,
+        live: usize,
+    ) -> Result<(), End> {
+        let mut points = Vec::with_capacity(if maximum.is_some() { live } else { 0 });
+        for (i, &head) in c.heads.iter().enumerate() {
+            self.step()?;
+            if let Atom::AtLeast(0, 1, range) = head
+                && head != SCALAR_EXISTS
+            {
+                if string_only && r.nf(range).scalar_point_is_string() == Some(false) {
+                    self.emit(&[i as u32], &[])?;
+                } else if maximum.is_some() {
+                    points.push((i as u32, range));
+                }
+            }
+        }
+        if query {
+            for (i, &head) in c.heads.iter().enumerate() {
+                self.step()?;
+                if let Atom::AtLeast(0, 1, range) = head
+                    && head != SCALAR_EXISTS
+                    && (!string_only || r.nf(range).scalar_point_is_string() == Some(true))
+                {
+                    self.emit(&[i as u32], &[0])?;
+                }
+            }
+        }
+        if let Some(m) = maximum {
+            for (at, &(p, v)) in points.iter().enumerate() {
+                self.step()?;
+                for &(q, w) in &points[at + 1..] {
+                    self.step()?;
+                    if v != w {
+                        // The eager parent of a triple removes its larger point. Emit
+                        // the same rows in that order and let conj_in sort expression
+                        // IDs as usual. The prefix it interns participates in selection.
+                        let mut s = [p, q, m];
+                        s.sort_unstable();
+                        self.emit(&s, &[])?;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Ground scan work for this shape. Each pair of live, distinct points costs two
+/// steps, and every live point scans all heads and body queries.
+fn ground_work(k: usize, live: usize, h: usize, query: bool, ranges: usize) -> Option<usize> {
+    let b = usize::from(query);
+    b.checked_add(h)?
+        .checked_add(k.checked_mul(ranges.checked_add(2)?)?)?
+        .checked_add(live.checked_mul(h.checked_add(b)?.checked_add(1)?)?)?
+        .checked_add(live.checked_mul(live.saturating_sub(1))?)
+}
+
+/// Connected work with all points live and distinct. The optional broad existential
+/// contributes one lower bound. Each lower bound pairs with M, and each point with
+/// the negated existence query. A surviving {E, point, M} generates one extension per
+/// other point and per query. Dropping impossible points gives a lower bound.
+fn connected_work(k: usize, exists: bool, maximum: bool, query: bool) -> Option<usize> {
+    let s = k.checked_add(usize::from(exists))?;
+    let b = usize::from(query);
+    let singles_and_queries = s.checked_add(k.checked_mul(b)?)?.checked_mul(2)?;
+    if !maximum {
+        return Some(singles_and_queries);
+    }
+    let pairs = s.checked_mul(2)?;
+    let pair_extensions = s.checked_mul(s.saturating_sub(1))?;
+    let triples = pair_extensions / 2;
+    let fourth = if exists {
+        k.checked_mul(k.saturating_sub(1).checked_add(b)?)?
+    } else {
+        0
+    };
+    singles_and_queries
+        .checked_add(pairs)?
+        .checked_add(pair_extensions)?
+        .checked_add(k.checked_mul(b)?)?
+        .checked_add(triples)?
+        .checked_add(fourth)
+}
+
 fn reaches(c: &Component<'_>, from: usize, to: usize) -> bool {
     from == to || c.roles[from].supers.binary_search(&to).is_ok()
 }
@@ -1464,11 +1733,11 @@ fn reaches(c: &Component<'_>, from: usize, to: usize) -> bool {
 /// What [`wire`] did for a run.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Wired {
-    /// the clauses are in the axioms: the components with atoms, the most head and body
-    /// atoms of one of them, the clauses and the run's atoms, which no later step of the
-    /// run may add to
+    /// The clauses are in the axioms. Reports the number of components with atoms and
+    /// how many used the scalar route, maximum component dimensions, and clause and atom counts.
     Added {
         comps: usize,
+        scalar: usize,
         heads: usize,
         body: usize,
         clauses: usize,
@@ -1563,7 +1832,12 @@ impl Meter<'_> {
             if probe::STOP.with(std::cell::Cell::get) == Some(n) {
                 let ph = probe::PHASE.with(std::cell::Cell::get);
                 probe::update(|r| r.stopped_in = ph);
-                self.latched.set(Some(Halted::Cancelled));
+                let halt = if probe::STOP_AS_TIMEOUT.with(Cell::get) {
+                    Halted::Timeout
+                } else {
+                    Halted::Cancelled
+                };
+                self.latched.set(Some(halt));
                 return true;
             }
         }
@@ -2376,6 +2650,8 @@ fn latch(run: &mut Option<Box<super::dtcheck::atoms::DtRun>>, m: &Meter<'_>) -> 
     let h = m.latched.get().unwrap_or(Halted::Cancelled);
     if let Some(run) = run.as_deref_mut() {
         run.stopped.get_or_insert(h);
+        #[cfg(test)]
+        probe::update(|r| r.halted = r.halted.or(run.stopped));
     }
     Wired::Stopped
 }
@@ -2442,6 +2718,7 @@ pub fn wire(
     probe::update(|r| {
         r.held_ticks = m.ticks.get().wrapping_sub(ticks0);
         r.base = before;
+        r.definition_memo = it.dt_run_memo_bytes();
     });
     // The EL side last set the budget's baseline, before the Tier D normalization added
     // its axioms, so the baseline is brought up to what the interner and the axioms hold,
@@ -2484,6 +2761,36 @@ pub fn wire(
         mem: &mem,
         keep: &grow,
     };
+    #[cfg(test)]
+    let scalar_limits = Limits {
+        keep: &|bytes| {
+            if probe::ON.with(Cell::get)
+                && let Some(budget) = &budget
+            {
+                let (base, scratch) = budget.retained_storage();
+                let current = probe::RowAdmission {
+                    base,
+                    scratch,
+                    ledger: budget.ledger().as_ref().map_or(0, |ledger| ledger.bytes()),
+                    peak: budget.peak(),
+                    bytes,
+                };
+                probe::update(|r| {
+                    if r.scalar_row_admission
+                        .is_none_or(|old| current.required() > old.required())
+                    {
+                        r.scalar_row_admission = Some(current);
+                    }
+                });
+            }
+            grow(bytes)
+        },
+        ..limits
+    };
+    #[cfg(not(test))]
+    let scalar_limits = &limits;
+    #[cfg(test)]
+    let scalar_limits = &scalar_limits;
     // The shared ranges, whose first table the guard admits at the bytes of a new table
     // before it is made. An attempt without jobs makes none.
     let made = jobs.is_empty()
@@ -2516,7 +2823,7 @@ pub fn wire(
     let mut found: Vec<Vec<Clause>> = Vec::with_capacity(prepared.len());
     #[cfg(test)]
     probe::PHASE.with(|c| c.set(2));
-    let (mut max_heads, mut max_body) = (0, 0);
+    let (mut max_heads, mut max_body, mut scalar) = (0, 0, 0);
     for (j, (heads, body)) in jobs.iter().zip(&prepared) {
         max_heads = max_heads.max(heads.len());
         max_body = max_body.max(body.len());
@@ -2529,26 +2836,68 @@ pub fn wire(
         let ranges = table
             .as_deref_mut()
             .expect("the table of an attempt with jobs");
-        let outcome = positive
+        let positive_head = positive
             .as_ref()
-            .and_then(|positive| {
-                ground_clauses(ranges, &c, |i| positive[j.heads[i] as usize], &limits)
-            })
-            .unwrap_or_else(|| clauses(ranges, &c, &limits));
+            .map(|positive| move |i: usize| positive[j.heads[i] as usize]);
+        let scalar_role = match j.roles.as_slice() {
+            [role] => match &it.roles[*role as usize] {
+                RoleName::Data(d)
+                    if !matches!(
+                        d.as_str(),
+                        vocab::OWL_TOP_DATA_PROPERTY | vocab::OWL_BOTTOM_DATA_PROPERTY
+                    ) =>
+                {
+                    Some(d)
+                }
+                _ => None,
+            },
+            _ => None,
+        };
+        let direct =
+            scalar_role.and_then(|_| scalar_clauses(ranges, &c, positive_head, scalar_limits));
+        let on_scalar = direct.is_some();
+        let outcome = direct.unwrap_or_else(|| {
+            positive_head
+                .and_then(|positive| ground_clauses(ranges, &c, positive, &limits))
+                .unwrap_or_else(|| clauses(ranges, &c, &limits))
+        });
         match outcome {
-            Outcome::Clauses(cs) => found.push(cs),
+            Outcome::Clauses(cs) => {
+                if on_scalar {
+                    scalar += 1;
+                    if super::tierd_data_diag() {
+                        let property = scalar_role.expect("a scalar component's role");
+                        eprintln!(
+                            "tierd-data: scalar component <{}> wired {} clauses from {} heads and {} body atoms",
+                            property.as_str(),
+                            cs.len(),
+                            heads.len(),
+                            body.len(),
+                        );
+                    }
+                }
+                found.push(cs);
+            }
             Outcome::Declined(d) => {
                 return Wired::Declined(format!(
-                    "{d:?} in a component of {} properties, {} heads and {} body atoms",
+                    "{d:?} in a component of {} properties, {} heads and {} body atoms{}",
                     j.roles.len(),
                     heads.len(),
-                    body.len()
+                    body.len(),
+                    if on_scalar {
+                        " on the scalar route"
+                    } else {
+                        ""
+                    },
                 ));
             }
             Outcome::Stopped => return latch(&mut it.dt_run, &m),
         }
     }
     drop(prepared);
+    if scalar > 0 && m.stopped() {
+        return latch(&mut it.dt_run, &m);
+    }
     // The clauses enter the axioms while the enumeration's output is live, so their
     // rows and the conjunctions of their heads are admitted first, with the growth of the
     // interner's node table they may cause, and the bytes they keep then pass to the
@@ -2582,6 +2931,7 @@ pub fn wire(
     }
     Wired::Added {
         comps: jobs.len(),
+        scalar,
         heads: max_heads,
         body: max_body,
         clauses: n_clauses,
@@ -2640,7 +2990,7 @@ mod tests {
     }
 
     /// A test value: its literal and the test ranges that hold it.
-    #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+    #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
     enum V {
         Bool(bool),
         Int(i64),
@@ -2663,16 +3013,26 @@ mod tests {
         Full,
         Boolean,
         Integer,
+        Str,
         One(Vec<V>),
         Not(Box<R>),
     }
 
     impl R {
+        fn named_values(&self) -> &[V] {
+            match self {
+                R::One(values) => values,
+                R::Not(range) => range.named_values(),
+                _ => &[],
+            }
+        }
+
         fn holds(&self, v: V) -> bool {
             match self {
                 R::Full => true,
                 R::Boolean => matches!(v, V::Bool(_)),
                 R::Integer => matches!(v, V::Int(_)),
+                R::Str => matches!(v, V::Str(_)),
                 R::One(vs) => vs.contains(&v),
                 R::Not(r) => !r.holds(v),
             }
@@ -2682,6 +3042,7 @@ mod tests {
                 R::Full => DataRange::Datatype(Datatype::new(vocab::RDFS_LITERAL)),
                 R::Boolean => DataRange::Datatype(Datatype::new(xsd("boolean"))),
                 R::Integer => DataRange::Datatype(Datatype::new(xsd("integer"))),
+                R::Str => DataRange::Datatype(Datatype::new(xsd("string"))),
                 R::One(vs) => DataRange::OneOf(vs.iter().map(|v| v.lit()).collect()),
                 R::Not(r) => DataRange::ComplementOf(Box::new(r.data())),
             }
@@ -2763,23 +3124,40 @@ mod tests {
         clauses(&mut r, &comp, l)
     }
 
-    /// The universe of the oracle: the named values and `k` fresh integers and strings
-    /// that no enumeration holds. Every range of the tests holds all fresh values of one
-    /// kind or none, so `k` values of each kind stand for the infinite rest as long as no
-    /// element needs more than `k` of one kind, which the cases keep to.
-    fn universe(k: u8) -> Vec<V> {
-        let mut u = vec![V::Bool(true), V::Bool(false), V::Int(1), V::Int(2)];
-        for i in 0..k {
-            u.push(V::Int(100 + i64::from(i)));
-            u.push(V::Str(i));
-        }
-        u
+    /// Include every value named by a range and both Booleans. The fresh integers and
+    /// strings represent the other members of those types for the bounded test cases.
+    fn universe(c: &Case, fresh_per_type: usize) -> Vec<V> {
+        let named: BTreeSet<_> = c
+            .ranges
+            .iter()
+            .flatten()
+            .chain(c.heads.iter().chain(&c.body).map(|a| &a.range))
+            .flat_map(R::named_values)
+            .copied()
+            .chain([V::Bool(true), V::Bool(false)])
+            .collect();
+        named
+            .iter()
+            .copied()
+            .chain(
+                (100..)
+                    .map(V::Int)
+                    .filter(|v| !named.contains(v))
+                    .take(fresh_per_type),
+            )
+            .chain(
+                (0..=u8::MAX)
+                    .map(V::Str)
+                    .filter(|v| !named.contains(v))
+                    .take(fresh_per_type),
+            )
+            .collect()
     }
 
     /// Every truth vector over heads and then body atoms that some element realizes,
     /// by brute force over the value sets of each role in the universe.
-    fn realized(c: &Case, k: u8) -> BTreeSet<u64> {
-        let u = universe(k);
+    fn realized(c: &Case, fresh_per_type: usize) -> BTreeSet<u64> {
+        let u = universe(c, fresh_per_type);
         let nr = c.roles.len();
         let bits = u.len() * nr;
         assert!(bits <= 20, "oracle universe too large");
@@ -3474,6 +3852,579 @@ mod tests {
             Some(Outcome::Stopped)
         );
         assert_eq!(polls.get(), 3);
+    }
+
+    fn scalar_case(k: u8, maximum: bool) -> Case {
+        let mut heads: Vec<_> = (0..k).map(|i| value(0, V::Str(i))).collect();
+        heads.push(some(0, R::Full));
+        if maximum {
+            heads.push(max(0, 1, R::Full));
+        }
+        Case {
+            roles: plain(1),
+            ranges: vec![vec![R::Str]],
+            disjoint: vec![],
+            heads,
+            body: vec![some(0, R::Full)],
+        }
+    }
+
+    fn scope<'a>(
+        c: &'a Case,
+        roles: &'a [Role],
+        heads: &'a [Atom],
+        body: &'a [Atom],
+    ) -> Component<'a> {
+        Component {
+            roles,
+            disjoint: &c.disjoint,
+            heads,
+            body,
+        }
+    }
+
+    #[test]
+    fn scalar_ground_dispatch_crosses_the_stock_cap_at_180_points() {
+        let wide = Limits {
+            cap: usize::MAX,
+            ..free()
+        };
+        for (k, old_work) in [
+            (4, 58),
+            (179, 65_158),
+            (180, 65_882),
+            (207, 86_942),
+            (216, 94_610),
+        ] {
+            let n = usize::from(k);
+            let c = scalar_case(k, false);
+            let (mut r, roles, heads, body) = build(&c);
+            let component = scope(&c, &roles, &heads, &body);
+            let positive = |i| i < n;
+            let want = Outcome::Clauses(
+                (0..u32::from(k))
+                    .map(|i| Clause {
+                        s: vec![i],
+                        q: vec![0],
+                    })
+                    .collect(),
+            );
+            probe::reset();
+            assert_eq!(ground_work(n, n, n + 1, true, 1), Some(old_work));
+            assert_eq!(
+                ground_clauses(&mut r, &component, positive, &wide).as_ref(),
+                Some(&want)
+            );
+            assert_eq!(probe::REPORT.with(Cell::get).ground_work, old_work);
+            let direct = scalar_clauses(&r, &component, Some(positive), &free());
+            let eager = ground_clauses(&mut r, &component, positive, &free());
+            if old_work <= CAP {
+                assert_eq!(direct, None);
+                assert_eq!(eager, Some(want));
+                assert_eq!(probe::REPORT.with(Cell::get).scalar, 0);
+            } else {
+                assert_eq!(eager, Some(Outcome::Declined(Declined::Cap)));
+                assert_eq!(probe::REPORT.with(Cell::get).ground_work, CAP);
+                assert_eq!(direct, Some(want));
+                let report = probe::REPORT.with(Cell::get);
+                assert_eq!((report.scalar, report.scalar_work), (1, 3 * (n + 1)));
+            }
+        }
+    }
+
+    #[test]
+    fn scalar_connected_dispatch_crosses_the_stock_cap_with_an_explicit_maximum() {
+        assert_eq!(connected_work(160, true, true, true), Some(65_364));
+        assert_eq!(connected_work(161, true, true, true), Some(66_175));
+        assert_eq!(connected_work(214, true, true, true), Some(116_313));
+        for k in [160, 161, 214] {
+            let n = usize::from(k);
+            let c = scalar_case(k, true);
+            let (mut r, roles, heads, body) = build(&c);
+            let component = scope(&c, &roles, &heads, &body);
+            let positive = |_| true;
+            probe::reset();
+            assert!(fits_entry(&component, &free()));
+            let direct = scalar_clauses(&r, &component, Some(positive), &free());
+            if k == 160 {
+                assert_eq!(direct, None);
+                continue;
+            }
+            let Some(Outcome::Clauses(rows)) = direct else {
+                panic!("expected scalar clauses for {k} points: {direct:?}");
+            };
+            assert_eq!(rows.len(), n + n * (n - 1) / 2);
+            assert_eq!(
+                rows[0],
+                Clause {
+                    s: vec![0],
+                    q: vec![0]
+                }
+            );
+            assert_eq!(
+                rows[n],
+                Clause {
+                    s: vec![0, 1, u32::from(k) + 1],
+                    q: vec![]
+                }
+            );
+            let report = probe::REPORT.with(Cell::get);
+            assert_eq!(report.scalar, 1);
+            assert_eq!(report.scalar_work, 3 * (n + 2) + n + n * (n - 1) / 2);
+            if k == 214 {
+                assert_eq!(ground_clauses(&mut r, &component, positive, &free()), None);
+                assert_eq!(
+                    clauses(&mut r, &component, &free()),
+                    Outcome::Declined(Declined::Cap)
+                );
+                let report = probe::REPORT.with(Cell::get);
+                assert_eq!(
+                    (report.connected_work, report.connected_width),
+                    (CAP + 1, 3)
+                );
+                assert!(
+                    report.connected_solves > 1_288 && report.connected_solves < CAP,
+                    "{report:?}"
+                );
+            }
+        }
+    }
+
+    fn permute<T>(items: &mut [T], at: usize, f: &mut impl FnMut(&[T])) {
+        if at == items.len() {
+            f(items);
+        }
+        for i in at..items.len() {
+            items.swap(at, i);
+            permute(items, at + 1, f);
+            items.swap(at, i);
+        }
+    }
+
+    #[test]
+    fn scalar_grammar_matches_the_ordered_eager_rows_and_value_sets() {
+        probe::reset();
+        probe::SCALAR.with(|s| s.set(Some(true)));
+        let values = [V::Str(0), V::Str(1), V::Int(1)];
+        let (mut implications, mut denials, mut triples) = (0, 0, 0);
+        for range in [R::Full, R::Str] {
+            for mask in 0..1 << values.len() {
+                let points = || {
+                    values
+                        .iter()
+                        .enumerate()
+                        .filter(|(i, _)| mask & (1 << i) != 0)
+                        .map(|(_, &v)| value(0, v))
+                        .collect::<Vec<_>>()
+                };
+                for (query, exists) in [(false, false), (false, true), (true, true)] {
+                    for maximum in [false, true] {
+                        let mut source = points();
+                        if exists {
+                            source.push(some(0, R::Full));
+                        }
+                        if maximum {
+                            source.push(max(0, 1, R::Full));
+                        }
+                        permute(&mut source, 0, &mut |order| {
+                            let c = Case {
+                                roles: plain(1),
+                                ranges: vec![vec![range.clone()]],
+                                disjoint: vec![],
+                                heads: order.to_vec(),
+                                body: if query {
+                                    vec![some(0, R::Full)]
+                                } else {
+                                    vec![]
+                                },
+                            };
+                            let (mut r, roles, heads, body) = build(&c);
+                            let component = scope(&c, &roles, &heads, &body);
+                            let no_ground = None::<fn(usize) -> bool>;
+                            let Some(Outcome::Clauses(rows)) =
+                                scalar_clauses(&r, &component, no_ground, &free())
+                            else {
+                                panic!("failed to qualify {:?}", c.heads);
+                            };
+                            let Outcome::Clauses(eager) = clauses(&mut r, &component, &free())
+                            else {
+                                panic!("eager declined {:?}", c.heads);
+                            };
+                            assert_eq!(rows, eager, "ordered rows for {:?}", c.heads);
+                            let Outcome::Clauses(exhaustive) =
+                                clauses_exhaustive(&mut r, &component, &free())
+                            else {
+                                panic!("exhaustive declined {:?}", c.heads);
+                            };
+                            let keys = |rows: Vec<Clause>| {
+                                rows.into_iter()
+                                    .map(|c| (c.s, c.q))
+                                    .collect::<BTreeSet<_>>()
+                            };
+                            assert_eq!(keys(rows.clone()), keys(exhaustive));
+                            agrees(&c, &rows).unwrap();
+                            for row in rows {
+                                match (row.s.len(), row.q.len()) {
+                                    (1, 1) => implications += 1,
+                                    (1, 0) => denials += 1,
+                                    (3, 0) => triples += 1,
+                                    _ => panic!("unexpected row {row:?}"),
+                                }
+                            }
+                        });
+                    }
+                }
+            }
+        }
+        assert!(implications > 0 && denials > 0 && triples > 0);
+        probe::reset();
+    }
+
+    #[test]
+    fn scalar_qualification_keeps_other_component_shapes_eager() {
+        probe::reset();
+        probe::SCALAR.with(|s| s.set(Some(true)));
+        for case in 0..9 {
+            let mut c = scalar_case(3, true);
+            match case {
+                0 => c.roles[0].functional = true,
+                1 => c.disjoint.push((0, 0)),
+                2 => c.ranges[0] = vec![R::Str, R::Full],
+                3 => c.ranges[0] = vec![R::Boolean],
+                4 => c.body.push(some(0, R::Str)),
+                5 => c.heads.push(max(0, 0, R::Full)),
+                6 => c.heads.push(some(0, R::Str)),
+                7 => c.heads.push(value(0, V::Bool(true))),
+                8 => {
+                    c.roles.push(Role::default());
+                    c.ranges.push(vec![]);
+                    c.roles[0].supers.push(1);
+                }
+                _ => unreachable!(),
+            }
+            let (mut r, roles, heads, body) = build(&c);
+            let component = scope(&c, &roles, &heads, &body);
+            assert_eq!(
+                scalar_clauses(&r, &component, None::<fn(usize) -> bool>, &free()),
+                None,
+                "case {case}"
+            );
+            let Outcome::Clauses(eager) = clauses(&mut r, &component, &free()) else {
+                panic!("case {case}: eager declined");
+            };
+            agrees(&c, &eager).unwrap_or_else(|e| panic!("case {case}: {e}"));
+        }
+        assert_eq!(probe::REPORT.with(Cell::get).scalar, 0);
+        probe::reset();
+    }
+
+    #[test]
+    fn scalar_publication_reuses_the_selected_eager_prefix() {
+        let mut c = scalar_case(2, true);
+        c.heads.remove(2); // no broad existential or body query
+        c.body.clear();
+        let (mut r, roles, heads, body) = build(&c);
+        let component = scope(&c, &roles, &heads, &body);
+        let Outcome::Clauses(eager) = clauses(&mut r, &component, &free()) else {
+            panic!("eager component declined");
+        };
+        probe::reset();
+        probe::SCALAR.with(|s| s.set(Some(true)));
+        let Some(Outcome::Clauses(direct)) =
+            scalar_clauses(&r, &component, None::<fn(usize) -> bool>, &free())
+        else {
+            panic!("scalar component declined");
+        };
+        probe::reset();
+        assert_eq!(direct, eager);
+        for rows in [&eager, &direct] {
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0].s, [0, 1, 2]);
+            assert!(rows[0].q.is_empty());
+            super::super::dl_root::tests::scalar_prefix_delivers_residual(&rows[0].s);
+        }
+    }
+
+    #[test]
+    fn scalar_point_identity_uses_checker_values() {
+        let mut r = Ranges::new();
+        let literal = |r: &mut Ranges, l| r.literal_bounded(&l, &|_| true).unwrap();
+        let string = literal(&mut r, Literal::simple("same"));
+        let typed_string = literal(&mut r, Literal::typed("same", &xsd("string")));
+        let one = literal(&mut r, Literal::typed("1", &xsd("integer")));
+        let zero_one = literal(&mut r, Literal::typed("01", &xsd("integer")));
+        let empty = literal(&mut r, Literal::simple(""));
+        assert_eq!(string, typed_string);
+        assert_eq!(one, zero_one);
+        assert_eq!(r.nf(string).scalar_point_is_string(), Some(true));
+        assert_eq!(r.nf(empty).scalar_point_is_string(), Some(true));
+        assert_eq!(r.nf(one).scalar_point_is_string(), Some(false));
+
+        let roles = plain(1);
+        let a = |range| Atom::AtLeast(0, 1, range);
+        let mut heads = vec![a(one), a(zero_one), SCALAR_MAX];
+        heads.dedup();
+        let component = Component {
+            roles: &roles,
+            disjoint: &[],
+            heads: &heads,
+            body: &[],
+        };
+        probe::reset();
+        probe::SCALAR.with(|s| s.set(Some(true)));
+        assert_eq!(
+            scalar_clauses(&r, &component, None::<fn(usize) -> bool>, &free()),
+            Some(Outcome::Clauses(vec![]))
+        );
+        probe::reset();
+    }
+
+    #[test]
+    fn scalar_dispatch_polls_before_admission_and_deep_in_row_generation() {
+        let c = scalar_case(216, true);
+        let (r, roles, heads, body) = build(&c);
+        let component = scope(&c, &roles, &heads, &body);
+        let no_ground = None::<fn(usize) -> bool>;
+        for (poll, work, routed) in [(1, 0, 0), (3, 128, 0), (5, 218, 1), (80, 4_992, 1)] {
+            probe::reset();
+            let seen = Cell::new(0);
+            let stop = || {
+                seen.set(seen.get() + 1);
+                seen.get() == poll
+            };
+            let l = Limits {
+                stop: &stop,
+                ..free()
+            };
+            assert_eq!(
+                scalar_clauses(&r, &component, no_ground, &l),
+                Some(Outcome::Stopped)
+            );
+            let report = probe::REPORT.with(Cell::get);
+            assert_eq!((report.scalar_work, report.scalar), (work, routed));
+            assert!(seen.get() == poll || seen.get() == poll + 1);
+        }
+        let own = 3 * heads.len() + 216 + 216 * 215 / 2;
+        for cap in [own - 1, own] {
+            let l = Limits { cap, ..free() };
+            let out = scalar_clauses(&r, &component, no_ground, &l);
+            if cap == own {
+                assert!(matches!(out, Some(Outcome::Clauses(_))), "{out:?}");
+            } else {
+                assert_eq!(out, Some(Outcome::Declined(Declined::Cap)));
+            }
+            assert_eq!(probe::REPORT.with(Cell::get).scalar_work, cap);
+        }
+        assert!(ground_work(usize::MAX, usize::MAX, usize::MAX, true, 1).is_none());
+        assert!(connected_work(usize::MAX, true, true, true).is_none());
+        probe::reset();
+    }
+
+    #[test]
+    fn scalar_admits_scratch_and_output_growth_before_allocating() {
+        use super::super::numeric::tests::{admit_add, admit_begin, admit_end, measure, sample};
+
+        let c = scalar_case(18, true);
+        let (r, roles, heads, body) = build(&c);
+        let component = scope(&c, &roles, &heads, &body);
+        let no_ground = None::<fn(usize) -> bool>;
+        probe::reset();
+        probe::SCALAR.with(|s| s.set(Some(true)));
+        // Requests are scratch, the first output, and a replacement with four rows live.
+        let mut peak = 0;
+        for (refuse, below_peak) in [
+            (Some(1), None),
+            (Some(2), None),
+            (Some(6), None),
+            (None, None),
+            (None, Some(0)),
+            (None, Some(1)),
+        ] {
+            let cap = below_peak.map_or(usize::MAX, |delta| peak - delta);
+            let requests = Cell::new(0);
+            let held = Cell::new(0usize);
+            let scratch = Cell::new(0);
+            let refused_at = Cell::new(None);
+            let old_live = Cell::new(0);
+            let reserve = |bytes: isize| {
+                assert!(bytes > 0);
+                requests.set(requests.get() + 1);
+                let next = held.get().checked_add(bytes.unsigned_abs()).unwrap();
+                if refuse == Some(requests.get()) || next > cap {
+                    let s = sample();
+                    refused_at.set(Some(s.alloc_events + s.realloc_events));
+                    old_live.set(s.live);
+                    return false;
+                }
+                held.set(next);
+                admit_add(bytes);
+                true
+            };
+            let mem = |bytes: isize| {
+                if bytes < 0 {
+                    assert_eq!(scratch.replace(0), -bytes);
+                    held.set(held.get() - bytes.unsigned_abs());
+                    admit_add(bytes);
+                    true
+                } else if reserve(bytes) {
+                    scratch.set(bytes);
+                    true
+                } else {
+                    false
+                }
+            };
+            let keep = |bytes| reserve(isize::try_from(bytes).unwrap());
+            let l = Limits {
+                mem: &mem,
+                keep: &keep,
+                ..free()
+            };
+            admit_begin();
+            let (out, sample) = measure(|| scalar_clauses(&r, &component, no_ground, &l));
+            let (measured_peak, over) = admit_end();
+            assert_eq!((over, scratch.get()), (0, 0));
+            assert_eq!(
+                refused_at.get().is_some(),
+                refuse.is_some() || below_peak == Some(1)
+            );
+            if let Some(events) = refused_at.get() {
+                assert_eq!(out, Some(Outcome::Stopped));
+                assert_eq!(sample.live, 0);
+                if let Some(n) = refuse {
+                    assert_eq!(requests.get(), n);
+                } else {
+                    assert!(measured_peak <= cap && requests.get() > 6);
+                }
+                assert_eq!(events, sample.alloc_events + sample.realloc_events);
+                if refuse == Some(6) {
+                    assert!(old_live.get() > 18 * std::mem::size_of::<(u32, Rid)>());
+                }
+            } else {
+                assert!(matches!(out, Some(Outcome::Clauses(_))), "{out:?}");
+                assert!(requests.get() > 6);
+                assert!(refuse.is_none());
+                if below_peak.is_some() {
+                    assert_eq!(measured_peak, cap);
+                } else {
+                    peak = measured_peak;
+                }
+            }
+        }
+        probe::reset();
+    }
+
+    #[test]
+    fn scalar_admission_respects_the_numeric_cap_and_caller_charge() {
+        use super::super::dtcheck::atoms::Stop;
+        use super::super::{Limits as RunLimits, numeric::Budget};
+        use std::cell::RefCell;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let case = scalar_case(18, true);
+        let (r, roles, heads, body) = build(&case);
+        let component = scope(&case, &roles, &heads, &body);
+        let no_ground = None::<fn(usize) -> bool>;
+        let run = |cap: Option<usize>, pool_cap: Option<usize>| {
+            probe::reset();
+            probe::SCALAR.with(|s| s.set(Some(true)));
+            let paid = Arc::new(AtomicUsize::new(0));
+            let caller = paid.clone();
+            let charge = pool_cap.map(|cap| -> Arc<dyn Fn(usize) -> bool + Send + Sync> {
+                Arc::new(move |more| {
+                    caller
+                        .try_update(Ordering::Relaxed, Ordering::Relaxed, |old| {
+                            old.checked_add(more).filter(|&total| total <= cap)
+                        })
+                        .is_ok()
+                })
+            });
+            let limits = RunLimits {
+                max_memory: cap,
+                charge,
+                ..RunLimits::default()
+            };
+            let budget = Budget::new(&limits, 1024, None);
+            budget.baseline(4096).unwrap();
+            let stop = Stop::default();
+            let meter = Meter {
+                guard: RefCell::new(Some(budget.scratch_guard())),
+                stop: &stop,
+                latched: Cell::new(None),
+                ticks: Cell::new(0),
+            };
+            // Preparation storage is still live when enumeration starts.
+            assert!(meter.grow(128));
+            let requests = RefCell::new(Vec::new());
+            let grow = |bytes| {
+                let (base, scratch) = budget.retained_storage();
+                requests.borrow_mut().push((base + scratch + bytes, bytes));
+                meter.grow(bytes)
+            };
+            let mem = |bytes: isize| {
+                if bytes < 0 {
+                    meter.release(bytes.unsigned_abs());
+                    true
+                } else {
+                    grow(bytes.unsigned_abs())
+                }
+            };
+            let limits = Limits {
+                mem: &mem,
+                keep: &grow,
+                stop: &|| meter.stopped(),
+                ..free()
+            };
+            let rows = match scalar_clauses(&r, &component, no_ground, &limits) {
+                Some(Outcome::Clauses(rows)) => Some(rows.len()),
+                Some(Outcome::Stopped) => None,
+                other => panic!("unexpected scalar outcome: {other:?}"),
+            };
+            let halted = meter.latched.get();
+            drop(meter);
+            assert_eq!(budget.retained_storage(), (1024 + 4096, 0));
+            (
+                rows,
+                halted,
+                requests.into_inner(),
+                paid.load(Ordering::Relaxed),
+            )
+        };
+
+        let (rows, halted, requests, _) = run(None, None);
+        assert_eq!(rows, Some(18 + 18 * 17 / 2));
+        assert_eq!(halted, None);
+        assert_eq!(requests[0].1, 18 * std::mem::size_of::<(u32, Rid)>());
+        // Request six replaces the output buffer after four previously admitted rows.
+        assert!(requests[5].1 > requests[4].1);
+        for denied in [0, 5] {
+            let used = requests[denied].0;
+            for (cap, pool_cap) in [(Some(used - 1), None), (None, Some(used - 1))] {
+                let (rows, halted, seen, paid) = run(cap, pool_cap);
+                assert_eq!(rows, None);
+                assert_eq!(halted, Some(Halted::Memory(used)));
+                assert_eq!(seen, requests[..=denied]);
+                if pool_cap.is_some() {
+                    let previous = if denied == 0 {
+                        used - requests[0].1
+                    } else {
+                        requests[denied - 1].0
+                    };
+                    assert_eq!(paid, previous);
+                }
+            }
+        }
+        let exact = requests.last().unwrap().0;
+        for (cap, pool_cap) in [(Some(exact), None), (None, Some(exact))] {
+            let (result, halted, seen, paid) = run(cap, pool_cap);
+            assert_eq!(result, rows);
+            assert_eq!(halted, None);
+            assert_eq!(seen, requests);
+            if pool_cap.is_some() {
+                assert_eq!(paid, exact);
+            }
+        }
+        probe::reset();
     }
 
     /// Random small components against the brute-force oracle.
