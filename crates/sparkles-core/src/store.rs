@@ -6113,23 +6113,30 @@ impl Store {
     /// Full-text status (`None`: not enabled).
     #[cfg(feature = "text")]
     pub fn text_status(&self) -> Option<crate::text::TextStatus> {
-        let snap = self.snapshot();
         let recovery = self.text_recovery.load_full();
-        if let Some(ti) = self.text.load_full() {
+        // Recovery publishes the index and its view before marking itself ready.
+        // Sample pending first so a poll that misses the index still sees recovery.
+        let pending = recovery.as_ref().filter(|job| job.pending());
+        let snap = self.snapshot();
+        let index = self.text.load_full();
+        #[cfg(test)]
+        if index.is_none()
+            && recovery.is_some()
+            && let Some(root) = &self.root
+        {
+            text_recovery::hook(root, "status-before-recovery-fallback");
+        }
+        if let Some(ti) = index {
             let mut status = ti.status(snap.text.as_deref(), snap.commit);
-            if let Some(job) = recovery {
-                if job.pending() {
-                    status.pending_config = Some(job.config().clone());
-                }
-                if status.message.is_none() {
-                    status.message = job.message();
-                }
+            if let Some(job) = pending {
+                status.pending_config = Some(job.config().clone());
+            }
+            if status.message.is_none() {
+                status.message = recovery.and_then(|job| job.message());
             }
             return Some(status);
         }
-        recovery
-            .filter(|job| job.pending())
-            .map(|job| job.status(snap.commit))
+        pending.map(|job| job.status(snap.commit))
     }
 
     /// Whether full-text search is enabled.
