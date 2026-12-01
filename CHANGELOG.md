@@ -2,6 +2,18 @@
 
 ## Unreleased
 
+### Explicit inference materialization
+
+`sparkles infer run` materializes inferences with the existing profiles, graph inputs
+and incremental updates. Add `--check` to check for inconsistencies after materializing.
+The original `sparkles infer` flags remain available, including the check-only form.
+
+### Backup repository commands
+
+`sparkles backup repo` groups repository management with the backup commands.
+`sparkles repo` also accepts the same subcommands and options. Both spellings use the
+same configuration, reports, and exit statuses.
+
 ### CLI help and explicit mapping commands
 
 `sparkles --help` groups commands by task, and `sparkles serve --help` groups options by
@@ -15,6 +27,12 @@ a write. It refuses a missing, partial or second target and the file output opti
 status `2` before it opens a store or sends a request. Both commands share the code of `map run`,
 which keeps its options, its choice of action by the presence of a target, its output and
 its statuses. No `map` command reads `SPARKLES_SERVER` to choose a target.
+
+### Explicit SHACL validation
+
+`sparkles shacl validate` checks a database or data files against a shapes graph. It
+accepts the same options and returns the same report and status as the original
+`sparkles shacl --shapes` form. Use `sparkles shacl parse` to convert shapes files.
 
 ### One default OWL 2 DL classifier
 

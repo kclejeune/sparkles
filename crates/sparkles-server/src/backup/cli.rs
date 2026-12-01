@@ -1,5 +1,6 @@
-//! `sparkles repo …` and `sparkles backup <subcommand>`: backup repositories without a
-//! server. `--repo` takes a repository name from the backup config file
+//! `sparkles backup <subcommand>` and the top-level `sparkles repo` spelling for
+//! `sparkles backup repo` work on backup repositories without a server.
+//! `--repo` takes a repository name from the backup config file
 //! (`--backup-config FILE`, `$SPARKLES_BACKUP_CONFIG`, default
 //! `$XDG_CONFIG_HOME/sparkles/backup.toml`) or a URL (`file:///abs/dir`,
 //! `s3://bucket/prefix?region=…&endpoint=…&path_style=true&allow_http=true`,
@@ -467,6 +468,11 @@ pub enum BackupCmd {
         #[command(flatten)]
         out: OutputArg,
     },
+    /// Manage backup repositories
+    Repo {
+        #[command(subcommand)]
+        cmd: RepoCmd,
+    },
 }
 
 #[derive(Subcommand, Debug)]
@@ -921,7 +927,7 @@ fn status_str(s: VerifyStatus) -> &'static str {
 
 // ---------------------------------------------------------------- sparkles repo ------
 
-/// Run `sparkles repo <cmd>`.
+/// Run a repository management command from either CLI spelling.
 pub fn run_repo(cmd: RepoCmd) -> Result<()> {
     match cmd {
         RepoCmd::Add {
@@ -1742,6 +1748,7 @@ pub fn run_backup(cmd: BackupCmd, opts: StoreOptions) -> Result<()> {
             Ok(())
         }
         BackupCmd::Policy { cmd, config, out } => run_policy(cmd, &config, &out),
+        BackupCmd::Repo { cmd } => run_repo(cmd),
     }
 }
 
@@ -2489,6 +2496,78 @@ fn policy_json(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use clap::{Parser, error::ErrorKind};
+
+    #[test]
+    fn backup_repo_parser_parity() {
+        std::thread::Builder::new()
+            .stack_size(crate::THREAD_STACK)
+            .spawn(|| {
+                for prefix in [&["sparkles", "repo"][..], &["sparkles", "backup", "repo"]] {
+                    let parse = |args: &[&str]| {
+                        crate::Cli::try_parse_from(prefix.iter().chain(args).copied())
+                    };
+                    let cli = parse(&[
+                        "key",
+                        "--backup-config",
+                        "backup.toml",
+                        "list",
+                        "--repo",
+                        "local",
+                        "--repository-key-env",
+                        "BACKUP_KEY",
+                        "--json",
+                    ])
+                    .unwrap();
+                    let cmd = match cli.cmd {
+                        crate::Cmd::Repo { cmd }
+                        | crate::Cmd::Backup {
+                            cmd: Some(BackupCmd::Repo { cmd }),
+                            ..
+                        } => cmd,
+                        _ => panic!("expected a repository command for {prefix:?}"),
+                    };
+                    let RepoCmd::Key {
+                        command: RepoKeyCmd::List { repo },
+                        config,
+                        out,
+                    } = cmd
+                    else {
+                        panic!("expected a key list command for {prefix:?}");
+                    };
+                    assert_eq!(repo, "local");
+                    assert_eq!(
+                        config.backup_config.as_deref(),
+                        Some(Path::new("backup.toml"))
+                    );
+                    assert_eq!(config.repository_key_env, ["BACKUP_KEY"]);
+                    assert!(out.json);
+
+                    for (args, kind) in [
+                        (&["add", "local"][..], ErrorKind::MissingRequiredArgument),
+                        (
+                            &["add", "local", "--path", "repo", "--s3", "bucket"],
+                            ErrorKind::ArgumentConflict,
+                        ),
+                    ] {
+                        assert_eq!(
+                            parse(args).err().unwrap().kind(),
+                            kind,
+                            "{prefix:?} {args:?}"
+                        );
+                    }
+                }
+                assert!(
+                    crate::Cli::try_parse_from([
+                        "sparkles", "backup", "--loc", "db", "repo", "list"
+                    ])
+                    .is_err()
+                );
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
 
     #[test]
     fn named_credential_sources_are_defined_once_and_then_named() {

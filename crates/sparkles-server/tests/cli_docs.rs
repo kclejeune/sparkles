@@ -51,11 +51,13 @@ fn man_pages() {
     let o = run(&["man", "--dir", man.to_str().unwrap()]);
     assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
     let mut pages = vec![
+        "sparkles-infer-run.1",
         "sparkles.1",
         "sparkles-serve.1",
         "sparkles-completions.1",
         "sparkles-settings-edit.1",
         "sparkles-settings-apply.1",
+        "sparkles-shacl-validate.1",
     ];
     // these commands exist only with their features
     if cfg!(feature = "auth") {
@@ -66,6 +68,13 @@ fn man_pages() {
             "sparkles-memory-consolidate.1",
             "sparkles-memory-maintenance.1",
         ]);
+    }
+    for repo_page in ["sparkles-repo-list.1", "sparkles-backup-repo-list.1"] {
+        if cfg!(feature = "backup") {
+            pages.push(repo_page);
+        } else {
+            assert!(!man.join(repo_page).exists());
+        }
     }
     for page in pages {
         let text = std::fs::read_to_string(man.join(page)).unwrap_or_else(|_| panic!("{page}"));
@@ -83,6 +92,25 @@ fn man_pages() {
     );
     let stdout = run(&["man"]);
     assert!(out(&stdout).contains(".SH SUBCOMMANDS"));
+}
+
+#[cfg(not(feature = "reasoning"))]
+#[test]
+fn infer_run_refuses_a_build_without_reasoning() {
+    let legacy = run(&["infer", "--loc", "unused"]);
+    let explicit = run(&["infer", "run", "--loc", "unused"]);
+    assert_eq!(legacy.status.code(), Some(1));
+    assert_eq!(explicit.status.code(), legacy.status.code());
+    assert!(legacy.stdout.is_empty() && explicit.stdout.is_empty());
+    for output in [legacy, explicit] {
+        assert!(
+            output
+                .stderr
+                .starts_with(b"Error: built without the `reasoning` feature\n"),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
 }
 
 #[test]
@@ -152,6 +180,40 @@ fn help_and_unknown_option_exit_codes() {
 }
 
 #[test]
+fn backup_repo_discovery() {
+    let backup = run(&["backup", "--help"]);
+    assert!(backup.status.success());
+    let has_subcommand = |help: &str, name| {
+        help.lines()
+            .any(|line| line.split_whitespace().next() == Some(name))
+    };
+    let enabled = cfg!(feature = "backup");
+    assert_eq!(has_subcommand(&out(&backup), "repo"), enabled);
+
+    let (arg, code) = if enabled { ("--help", 0) } else { ("list", 2) };
+    for prefix in [&["repo"][..], &["backup", "repo"]] {
+        let output = run(&[prefix, &[arg]].concat());
+        assert_eq!(output.status.code(), Some(code), "{prefix:?}");
+        if enabled {
+            let help = out(&output);
+            for subcommand in ["list", "key", "verify"] {
+                assert!(has_subcommand(&help, subcommand), "{prefix:?}");
+            }
+        } else {
+            assert!(output.stdout.is_empty(), "{prefix:?}");
+            assert!(String::from_utf8_lossy(&output.stderr).contains("repo"));
+        }
+    }
+
+    let bash = run(&["completions", "bash"]);
+    assert!(bash.status.success());
+    assert_eq!(
+        out(&bash).contains("sparkles__subcmd__backup,repo)"),
+        enabled
+    );
+}
+
+#[test]
 fn serve_and_map_help() {
     let serve = run(&["serve", "--help"]);
     assert!(serve.status.success());
@@ -189,5 +251,24 @@ fn serve_and_map_help() {
             "{help}"
         );
         assert!(!help.contains("SPARKLES_SERVER"), "{help}");
+    }
+}
+
+#[cfg(not(feature = "shacl"))]
+#[test]
+fn shacl_validate_refuses_a_build_without_shacl() {
+    let legacy = run(&["shacl", "--shapes", "unused"]);
+    let explicit = run(&["shacl", "validate", "--shapes", "unused"]);
+    assert_eq!(legacy.status.code(), Some(1));
+    assert_eq!(explicit.status.code(), legacy.status.code());
+    assert!(legacy.stdout.is_empty() && explicit.stdout.is_empty());
+    for output in [legacy, explicit] {
+        assert!(
+            output
+                .stderr
+                .starts_with(b"Error: built without the `shacl` feature\n"),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
     }
 }

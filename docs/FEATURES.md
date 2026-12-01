@@ -71,11 +71,13 @@ read, check, edit and classify [OWL 2 ontologies](reasoning/README.md#owl-2-onto
 (including the OWL form of [OML models](reasoning/README.md#oml-and-opencaesar-models)).
 Classification reads assertions by default and selects rooted and counting attempts
 from the input. Explicit EL-only mode preserves ELK taxonomy compatibility.
+`sparkles infer run` materializes rule inferences and can check for inconsistencies afterward.
 Validate data with [SHACL](reasoning/README.md#shacl),
 [ShEx](reasoning/README.md#shex) and write guards, or
 [discover schema and draft shapes](reasoning/README.md#schema-discovery-and-drafted-shapes)
 from existing data. ShEx write guards verify copied schemas before installation or reuse,
 and legacy configurations without a copy digest validate the head in full at install.
+`sparkles shacl validate` checks a database or data files against a shapes file.
 
 ### Server and security
 

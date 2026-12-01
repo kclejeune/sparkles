@@ -36,6 +36,9 @@ The recorded dates and measurements below describe their original delivery stage
 * a Backups page with Backups, Repositories, Policies and Activity tabs, plus a panel on
   the dataset page.
 
+The repository management commands are also available under `sparkles backup repo`.
+Both CLI paths use the same parser and operations.
+
 Offline `backup policy run P --data DIR --backup-config FILE` also uses the shared
 catalog policy engine. It requires an existing stopped catalog, holds its directory
 lock and retains the TOML repository configuration. It resolves credentials and

@@ -37,6 +37,7 @@ const COMMAND_GROUPS: &[(&str, &[&str])] = &[
     (
         "Search, reasoning, and validation",
         &[
+            "index",
             "text-index",
             "text-dict",
             "geo-index",

@@ -44,6 +44,7 @@ mod governance;
 mod graphql;
 mod graphrag;
 mod http;
+mod index_cmd;
 #[cfg(feature = "mcp")]
 mod ingest;
 mod jobs;
@@ -268,6 +269,9 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum ShaclCmd {
+    /// Validate a database or data files against a SHACL shapes graph. Exits with
+    /// status 1 when the data does not conform
+    Validate(ShaclValidateArgs),
     /// Read shapes files, check that they are well-formed SHACL, and print them in
     /// another syntax (Jena's `shacl parse`); several files are printed one after
     /// another, each after a `# FILE` header
@@ -287,6 +291,124 @@ enum ShaclCmd {
         #[arg(long, value_name = "IRI")]
         base: Option<String>,
     },
+}
+
+#[derive(clap::Args)]
+struct ShaclValidateArgs {
+    /// Database directory
+    #[arg(long)]
+    loc: Option<PathBuf>,
+    /// Data files to validate (loaded into memory)
+    #[arg(long)]
+    data: Vec<PathBuf>,
+    /// Shapes graph file (Turtle, N-Triples, RDF/XML, JSON-LD, ..., or SHACLC as
+    /// `.shaclc` or `.shc`; `.gz` allowed)
+    #[arg(long, required = true)]
+    shapes: Option<PathBuf>,
+    /// Data graph: `default`, `union` (all graphs) or a graph IRI
+    #[arg(long, default_value = "default")]
+    graph: String,
+    /// Report format: ttl, json, text (also nt, jsonld, rdfxml)
+    #[arg(long, default_value = "ttl")]
+    format: String,
+    /// Leave materialized inferences (`urn:x-sparkles:inferred`) out of the data graph
+    #[arg(long)]
+    no_inferences: bool,
+    /// Timeout in seconds
+    #[arg(long)]
+    timeout: Option<f64>,
+}
+
+#[cfg(test)]
+mod shacl_cli_tests {
+    use super::*;
+    use clap::error::ErrorKind;
+
+    #[test]
+    fn legacy_and_explicit_shacl_parsing() {
+        std::thread::Builder::new()
+            .stack_size(THREAD_STACK)
+            .spawn(|| {
+                let legacy = Cli::try_parse_from([
+                    "sparkles",
+                    "shacl",
+                    "--log-format",
+                    "json",
+                    "--shapes",
+                    "validate",
+                    "--loc",
+                    "validate",
+                    "--data",
+                    "parse",
+                ])
+                .unwrap();
+                assert!(matches!(legacy.log_format, LogFormat::Json));
+                let Cmd::Shacl { cmd: None, args } = legacy.cmd else {
+                    panic!("expected legacy validation");
+                };
+                assert_eq!(args.shapes, Some(PathBuf::from("validate")));
+                assert_eq!(args.loc, Some(PathBuf::from("validate")));
+                assert_eq!(args.data, [PathBuf::from("parse")]);
+                assert_eq!(args.format, "ttl");
+                assert_eq!(args.graph, "default");
+
+                let explicit = Cli::try_parse_from([
+                    "sparkles",
+                    "--no-validate",
+                    "shacl",
+                    "validate",
+                    "--shapes",
+                    "validate",
+                    "--data",
+                    "parse",
+                    "--data",
+                    "validate",
+                    "--log-format",
+                    "json",
+                ])
+                .unwrap();
+                assert!(explicit.no_validate);
+                assert!(matches!(explicit.log_format, LogFormat::Json));
+                let Cmd::Shacl {
+                    cmd: Some(ShaclCmd::Validate(args)),
+                    ..
+                } = explicit.cmd
+                else {
+                    panic!("expected explicit validation");
+                };
+                assert_eq!(args.shapes, Some(PathBuf::from("validate")));
+                assert_eq!(
+                    args.data,
+                    [PathBuf::from("parse"), PathBuf::from("validate")]
+                );
+                assert_eq!(args.format, "ttl");
+
+                for command in ["parse", "p", "print"] {
+                    let cli =
+                        Cli::try_parse_from(["sparkles", "shacl", command, "validate"]).unwrap();
+                    let Cmd::Shacl {
+                        cmd: Some(ShaclCmd::Parse { files, .. }),
+                        ..
+                    } = cli.cmd
+                    else {
+                        panic!("expected shapes conversion");
+                    };
+                    assert_eq!(files, [PathBuf::from("validate")]);
+                }
+
+                for args in [&["shacl"][..], &["shacl", "validate"][..]] {
+                    match Cli::try_parse_from(
+                        std::iter::once("sparkles").chain(args.iter().copied()),
+                    ) {
+                        Err(error) => assert_eq!(error.kind(), ErrorKind::MissingRequiredArgument),
+                        Ok(_) => panic!("unexpectedly accepted {args:?}"),
+                    }
+                }
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
 }
 
 #[derive(Subcommand)]
@@ -1019,6 +1141,140 @@ fn open_spill(
     Ok(spill)
 }
 
+#[derive(Subcommand)]
+enum InferCmd {
+    /// Materialize inferences, optionally checking for inconsistencies afterward
+    Run(InferRunArgs),
+}
+
+#[derive(clap::Args)]
+struct InferArgs {
+    #[command(flatten)]
+    run: InferRunArgs,
+    /// Remove materialized inferences instead
+    #[arg(long, conflicts_with_all = ["full", "check"])]
+    clear: bool,
+    /// Print the reasoning status (are the inferences up to date?)
+    #[arg(long, conflicts_with_all = ["clear", "check", "profile", "rules"])]
+    status: bool,
+    /// Compare entailments of two states, such as main..feature, without writing
+    #[arg(long, value_name = "FROM..TO", conflicts_with_all = ["clear", "full", "status", "check", "why", "why_not"])]
+    diff: Option<String>,
+    /// Set the dataset's query-time reasoning default (spec F17 §2.2): auto, demand,
+    /// materialized or false. Alone, it materializes nothing
+    #[arg(long, value_name = "MODE", conflicts_with_all = ["clear", "status", "diff"])]
+    query_default: Option<String>,
+    /// With --query-default: record --profile or --rules and the input graph options
+    /// as the dataset's query-time reasoning and materialize nothing, as a Jena rule
+    /// set in backward mode answers every query on demand (spec F17 §5.3)
+    #[arg(long, requires = "query_default", conflicts_with = "check")]
+    query_only: bool,
+    /// Explain why the database entails a triple, given in Turtle with the
+    /// database's prefixes, such as '<http://ex.org/tom> a ex:Animal'
+    #[arg(long, value_name = "TRIPLE", conflicts_with_all = ["clear", "check", "status", "rules", "full", "why_not"])]
+    why: Option<String>,
+    /// Explain which missing facts would entail a triple
+    #[arg(long, value_name = "TRIPLE", conflicts_with_all = ["clear", "check", "status", "rules", "full", "why"])]
+    why_not: Option<String>,
+    /// Missing facts per hypothesis, at most four
+    #[arg(long, default_value_t = 2)]
+    max_missing: usize,
+    /// Hypotheses returned by a why-not search
+    #[arg(long, default_value_t = 10)]
+    max_hypotheses: usize,
+    /// Read materialized inferences or derive on demand
+    #[arg(long, value_parser = ["materialized", "demand"])]
+    source: Option<String>,
+    /// Derivations whose top rules differ, with --why (at most 10)
+    #[arg(long, value_name = "N", default_value_t = 1)]
+    max_trees: usize,
+    /// The depth of the trees, with --why (at most 64); deeper nodes are cut
+    #[arg(long, value_name = "N", default_value_t = 32)]
+    max_depth: u32,
+}
+
+#[derive(clap::Args)]
+struct InferRunArgs {
+    #[arg(long, required = true)]
+    loc: Option<PathBuf>,
+    /// rdfs (the default), rdfs-simple or owl-rl
+    #[arg(long)]
+    profile: Option<String>,
+    #[arg(long)]
+    rules: Option<PathBuf>,
+    /// Add a built-in vocabulary's axioms to the rules: geosparql (repeatable)
+    #[arg(long = "vocab", value_name = "NAME")]
+    vocab: Vec<String>,
+    /// Also materialize geo:hasDefaultGeometry for features with exactly one
+    /// geo:hasGeometry
+    #[arg(long)]
+    geo_default_geometry: bool,
+    /// Materialize in full instead of updating the previous materialization
+    /// incrementally
+    #[arg(long)]
+    full: bool,
+    /// Run the inconsistency checks. With infer run, check after materializing.
+    /// Exits with 1 when violations are found, 2 when incomplete
+    #[arg(long)]
+    check: bool,
+    /// Include the first minimal asserted support of each diagnostics finding
+    #[arg(long, requires = "check")]
+    justify: bool,
+    /// Oracle checks shared by all justification searches
+    #[arg(long, default_value_t = 500)]
+    max_checks: usize,
+    /// Comma-separated check ids (default: all)
+    #[arg(long, value_delimiter = ',', requires = "check")]
+    checks: Vec<String>,
+    /// Findings per check
+    #[arg(long, default_value_t = 100, requires = "check")]
+    limit: usize,
+    /// Check the asserted data only, without the materialized inferences
+    #[arg(long, requires = "check")]
+    no_inferences: bool,
+    /// Check the merge of these graphs instead of the default graph: `default` or a
+    /// graph IRI (repeatable). The inferences are included only with `default`
+    #[arg(long = "graph", value_name = "GRAPH", requires = "check")]
+    graphs: Vec<String>,
+    /// `subclass` (type tests follow rdfs:subClassOf*) or `none`
+    #[arg(long, default_value = "subclass", requires = "check")]
+    closure: String,
+    /// text or json (with --check also turtle)
+    #[arg(long, default_value = "text")]
+    format: String,
+    /// Timeout in seconds for diagnostics or explanations
+    #[arg(long)]
+    timeout: Option<f64>,
+    /// A graph whose triples the rules read: `default` or a graph IRI (repeatable;
+    /// default: the default graph). Without input options, a run reads the graphs
+    /// the recorded status names
+    #[arg(long = "data-graph", value_name = "GRAPH")]
+    data_graphs: Vec<String>,
+    /// A graph that holds the ontology, read like the data graphs (repeatable)
+    #[arg(long = "ontology-graph", value_name = "GRAPH")]
+    ontology_graphs: Vec<String>,
+    /// What to do with owl:imports: `none`, `dataset` (follow them to graphs of the
+    /// database, the default) or `fetch` (also load the missing ones, as LOAD does)
+    #[arg(long, value_name = "MODE")]
+    imports: Option<String>,
+    /// A Jena location-mapping file (lm:name/lm:altName, lm:prefix/lm:altPrefix) for
+    /// the imports
+    #[arg(long, value_name = "FILE")]
+    location_mapping: Option<PathBuf>,
+    /// Load again the imports that earlier runs fetched
+    #[arg(long)]
+    refresh_imports: bool,
+    /// Threads that the run evaluates rules on (default: all cores)
+    #[arg(long, value_name = "N")]
+    threads: Option<usize>,
+    /// The derived triples the run may produce before it fails (0: no limit)
+    #[arg(long, value_name = "N", default_value_t = state::DEFAULT_REASON_MAX_INFERRED)]
+    max_inferred: usize,
+    // where fetched imports may come from
+    #[command(flatten)]
+    outbound: outbound::OutboundArgs,
+}
+
 #[allow(clippy::large_enum_variant)]
 #[derive(Subcommand)]
 enum Cmd {
@@ -1716,34 +1972,13 @@ enum Cmd {
     /// and their quick fixes for the languages `sparkles fmt` formats
     #[cfg(feature = "fmt")]
     Lsp(lsp::LspArgs),
-    /// Build, rebuild or inspect a database's full-text index
-    TextIndex {
-        #[arg(long)]
-        loc: PathBuf,
-        /// index only these predicates (default: every predicate)
-        #[arg(long)]
-        predicate: Vec<String>,
-        /// do not index these graphs (IRIs; urn:x-arq:DefaultGraph for the default graph)
-        #[arg(long)]
-        exclude_graph: Vec<String>,
-        /// also index the literals of this language stemmed, for lang: searches (a
-        /// primary tag such as en, all, or a tag with an analyzer, as in fr=french-light)
-        #[arg(long)]
-        language: Vec<String>,
-        /// rebuild even if the index is current
-        #[arg(long)]
-        rebuild: bool,
-        /// print the status as JSON and change nothing
-        #[arg(long)]
-        status: bool,
-        /// turn full-text search off and delete the index
-        #[arg(long)]
-        disable: bool,
-        /// the directory of the dictionaries of ja-dict, zh-dict and ko-dict (default
-        /// $SPARKLES_TEXT_DICTS, else ./data/text-dicts)
-        #[arg(long, value_name = "DIR")]
-        text_dicts: Option<PathBuf>,
+    /// Manage full-text, spatial, and vector indexes
+    Index {
+        #[command(subcommand)]
+        cmd: index_cmd::IndexCmd,
     },
+    /// Build, rebuild or inspect a database's full-text index
+    TextIndex(index_cmd::TextIndexArgs),
     /// The dictionaries of the ja-dict, zh-dict and ko-dict full-text analyzers: fetch
     /// a pinned source with a verified hash, install a local one, or list them
     #[cfg(feature = "text-cjk-dict")]
@@ -1752,36 +1987,7 @@ enum Cmd {
     /// with --loc, or with --server)
     Vector(vector_cmd::VectorArgs),
     /// Build, rebuild or inspect a database's spatial index (GeoSPARQL)
-    GeoIndex {
-        #[arg(long)]
-        loc: PathBuf,
-        /// index the geometry literals of these predicates (default: geo:asWKT,
-        /// geo:asGeoJSON, geo:asGML, geo:asKML, geo:hasSerialization)
-        #[arg(long)]
-        predicate: Vec<String>,
-        /// feature → geometry links of the spatial: functions (default:
-        /// geo:hasDefaultGeometry, geo:hasGeometry)
-        #[arg(long)]
-        feature_link: Vec<String>,
-        /// do not index these graphs (IRIs; urn:x-arq:DefaultGraph for the default graph)
-        #[arg(long)]
-        exclude_graph: Vec<String>,
-        /// distances on geographic coordinates: geodesic (default) or haversine
-        #[arg(long)]
-        distance: Option<String>,
-        /// also index W3C Basic Geo (wgs84_pos:lat / wgs84_pos:long) pairs as points
-        #[arg(long)]
-        wgs84: bool,
-        /// rebuild even if the index is current
-        #[arg(long, conflicts_with_all = ["status", "disable"])]
-        rebuild: bool,
-        /// print the status as JSON and change nothing
-        #[arg(long, conflicts_with = "disable")]
-        status: bool,
-        /// turn the spatial index off
-        #[arg(long)]
-        disable: bool,
-    },
+    GeoIndex(geo_index_cmd::IndexArgs),
     /// Bulk load RDF files, and CSV and TSV tables, into a database (creates it if
     /// needed)
     Load {
@@ -2044,9 +2250,8 @@ enum Cmd {
         #[arg(long)]
         loc: PathBuf,
     },
-    /// Back up to a backup repository (create, list, show, delete, restore, verify,
-    /// policy); without a subcommand, write a compressed N-Quads dump of --loc to --out
-    /// (zstd unless --compress says otherwise)
+    /// Manage backups. Without a subcommand, write a compressed
+    /// N-Quads dump of --loc to --out (zstd unless --compress says otherwise)
     #[command(args_conflicts_with_subcommands = true, subcommand_negates_reqs = true)]
     Backup {
         #[arg(long, required = true)]
@@ -2223,125 +2428,12 @@ enum Cmd {
     },
     /// Materialize inferences (rdfs, rdfs-simple, owl-rl or a Jena rules file), show
     /// their status, or check the data for OWL 2 RL inconsistencies
+    #[command(args_conflicts_with_subcommands = true, subcommand_negates_reqs = true)]
     Infer {
-        #[arg(long)]
-        loc: PathBuf,
-        /// rdfs (the default), rdfs-simple or owl-rl
-        #[arg(long)]
-        profile: Option<String>,
-        #[arg(long)]
-        rules: Option<PathBuf>,
-        /// Add a built-in vocabulary's axioms to the rules: geosparql (repeatable)
-        #[arg(long = "vocab", value_name = "NAME")]
-        vocab: Vec<String>,
-        /// Also materialize geo:hasDefaultGeometry for features with exactly one
-        /// geo:hasGeometry
-        #[arg(long)]
-        geo_default_geometry: bool,
-        /// Remove materialized inferences instead
-        #[arg(long)]
-        clear: bool,
-        /// Materialize in full instead of updating the previous materialization
-        /// incrementally
-        #[arg(long, conflicts_with = "clear")]
-        full: bool,
-        /// Print the reasoning status (are the inferences up to date?)
-        #[arg(long, conflicts_with_all = ["clear", "check", "profile", "rules"])]
-        status: bool,
-        /// Run the inconsistency checks (after materializing, when --profile or --rules
-        /// is given); exits with 1 when violations are found, 2 when incomplete
-        #[arg(long, conflicts_with = "clear")]
-        check: bool,
-        /// Compare entailments of two states, such as main..feature, without writing
-        #[arg(long, value_name = "FROM..TO", conflicts_with_all = ["clear", "full", "status", "check", "why", "why_not"])]
-        diff: Option<String>,
-        /// Include the first minimal asserted support of each diagnostics finding
-        #[arg(long, requires = "check")]
-        justify: bool,
-        /// Oracle checks shared by all justification searches
-        #[arg(long, default_value_t = 500)]
-        max_checks: usize,
-        /// Comma-separated check ids (default: all)
-        #[arg(long, value_delimiter = ',', requires = "check")]
-        checks: Vec<String>,
-        /// Findings per check
-        #[arg(long, default_value_t = 100, requires = "check")]
-        limit: usize,
-        /// Check the asserted data only, without the materialized inferences
-        #[arg(long, requires = "check")]
-        no_inferences: bool,
-        /// Check the merge of these graphs instead of the default graph: `default` or a
-        /// graph IRI (repeatable). The inferences are included only with `default`
-        #[arg(long = "graph", value_name = "GRAPH", requires = "check")]
-        graphs: Vec<String>,
-        /// `subclass` (type tests follow rdfs:subClassOf*) or `none`
-        #[arg(long, default_value = "subclass", requires = "check")]
-        closure: String,
-        /// text or json (with --check also turtle)
-        #[arg(long, default_value = "text")]
-        format: String,
-        /// Set the dataset's query-time reasoning default (spec F17 §2.2): auto, demand,
-        /// materialized or false. Alone, it materializes nothing
-        #[arg(long, value_name = "MODE", conflicts_with_all = ["clear", "status", "diff"])]
-        query_default: Option<String>,
-        /// With --query-default: record --profile or --rules and the input graph options
-        /// as the dataset's query-time reasoning and materialize nothing, as a Jena rule
-        /// set in backward mode answers every query on demand (spec F17 §5.3)
-        #[arg(long, requires = "query_default", conflicts_with = "check")]
-        query_only: bool,
-        /// Timeout of the checks, or of --why, in seconds
-        #[arg(long)]
-        timeout: Option<f64>,
-        /// A graph whose triples the rules read: `default` or a graph IRI (repeatable;
-        /// default: the default graph). Without input options, a run reads the graphs
-        /// the recorded status names
-        #[arg(long = "data-graph", value_name = "GRAPH")]
-        data_graphs: Vec<String>,
-        /// A graph that holds the ontology, read like the data graphs (repeatable)
-        #[arg(long = "ontology-graph", value_name = "GRAPH")]
-        ontology_graphs: Vec<String>,
-        /// What to do with owl:imports: `none`, `dataset` (follow them to graphs of the
-        /// database, the default) or `fetch` (also load the missing ones, as LOAD does)
-        #[arg(long, value_name = "MODE")]
-        imports: Option<String>,
-        /// A Jena location-mapping file (lm:name/lm:altName, lm:prefix/lm:altPrefix) for
-        /// the imports
-        #[arg(long, value_name = "FILE")]
-        location_mapping: Option<PathBuf>,
-        /// Load again the imports that earlier runs fetched
-        #[arg(long)]
-        refresh_imports: bool,
-        /// Threads that the run evaluates rules on (default: all cores)
-        #[arg(long, value_name = "N")]
-        threads: Option<usize>,
-        /// The derived triples the run may produce before it fails (0: no limit)
-        #[arg(long, value_name = "N", default_value_t = state::DEFAULT_REASON_MAX_INFERRED)]
-        max_inferred: usize,
-        /// Explain why the database entails a triple, given in Turtle with the
-        /// database's prefixes, such as '<http://ex.org/tom> a ex:Animal'
-        #[arg(long, value_name = "TRIPLE", conflicts_with_all = ["clear", "check", "status", "rules", "full", "why_not"])]
-        why: Option<String>,
-        /// Explain which missing facts would entail a triple
-        #[arg(long, value_name = "TRIPLE", conflicts_with_all = ["clear", "check", "status", "rules", "full", "why"])]
-        why_not: Option<String>,
-        /// Missing facts per hypothesis, at most four
-        #[arg(long, default_value_t = 2)]
-        max_missing: usize,
-        /// Hypotheses returned by a why-not search
-        #[arg(long, default_value_t = 10)]
-        max_hypotheses: usize,
-        /// Read materialized inferences or derive on demand
-        #[arg(long, value_parser = ["materialized", "demand"])]
-        source: Option<String>,
-        /// Derivations whose top rules differ, with --why (at most 10)
-        #[arg(long, value_name = "N", default_value_t = 1)]
-        max_trees: usize,
-        /// The depth of the trees, with --why (at most 64); deeper nodes are cut
-        #[arg(long, value_name = "N", default_value_t = 32)]
-        max_depth: u32,
-        // where fetched imports may come from
+        #[command(subcommand)]
+        cmd: Option<InferCmd>,
         #[command(flatten)]
-        outbound: outbound::OutboundArgs,
+        args: InferArgs,
     },
     /// Print the schema of a database (or data files): classes and predicates with exact
     /// counts and their RDFS/OWL declarations; exits with status 2 when a budget is exceeded
@@ -2427,35 +2519,13 @@ enum Cmd {
         #[arg(long, value_name = "AT", requires = "diff")]
         to: Option<String>,
     },
-    /// Validate a database (or data files) against a SHACL shapes graph; exits with
-    /// status 1 when the data does not conform. `sparkles shacl parse` prints shapes
-    /// files in another syntax
+    /// Validate data against SHACL shapes or convert shapes files between syntaxes
     #[command(args_conflicts_with_subcommands = true, subcommand_negates_reqs = true)]
     Shacl {
         #[command(subcommand)]
         cmd: Option<ShaclCmd>,
-        /// Database directory
-        #[arg(long)]
-        loc: Option<PathBuf>,
-        /// Data files to validate (loaded into memory)
-        #[arg(long)]
-        data: Vec<PathBuf>,
-        /// Shapes graph file (Turtle, N-Triples, RDF/XML, JSON-LD, ..., or SHACLC as
-        /// `.shaclc` or `.shc`; `.gz` allowed)
-        #[arg(long, required = true)]
-        shapes: Option<PathBuf>,
-        /// Data graph: `default`, `union` (all graphs) or a graph IRI
-        #[arg(long, default_value = "default")]
-        graph: String,
-        /// Report format: ttl, json, text (also nt, jsonld, rdfxml)
-        #[arg(long, default_value = "ttl")]
-        format: String,
-        /// Leave materialized inferences (`urn:x-sparkles:inferred`) out of the data graph
-        #[arg(long)]
-        no_inferences: bool,
-        /// Timeout in seconds
-        #[arg(long)]
-        timeout: Option<f64>,
+        #[command(flatten)]
+        args: ShaclValidateArgs,
     },
     /// ShEx: validate a database (or data files) against a schema and a shape map
     /// (exits with status 1 when an association does not conform), or print schemas
@@ -2586,98 +2656,6 @@ fn enable_text_for(st: &state::AppState, spec: &str) -> Result<()> {
 #[cfg(not(feature = "text"))]
 fn enable_text_for(_: &state::AppState, _: &str) -> Result<()> {
     bail!("built without full-text search (cargo feature \"text\")")
-}
-
-/// `sparkles text-index`
-#[cfg(feature = "text")]
-#[allow(clippy::too_many_arguments)]
-fn text_index(
-    text_dicts: Option<PathBuf>,
-    loc: &std::path::Path,
-    opts: StoreOptions,
-    predicates: Vec<String>,
-    exclude_graph: Vec<String>,
-    languages: Vec<String>,
-    rebuild: bool,
-    status: bool,
-    disable: bool,
-) -> Result<()> {
-    use sparkles::text::{Languages, PredicateSet, TextConfig};
-    #[cfg(feature = "text-cjk-dict")]
-    if let Some(d) = text_dicts {
-        sparkles::text::dict::set_dir(d);
-    }
-    #[cfg(not(feature = "text-cjk-dict"))]
-    let _ = text_dicts;
-    let store = Store::open(loc, opts)?;
-    if disable {
-        store.disable_text()?;
-        eprintln!("full-text search disabled");
-        return Ok(());
-    }
-    if status {
-        let s = store.text_status();
-        println!(
-            "{}",
-            match s {
-                Some(s) => serde_json::to_string_pretty(&s)?,
-                None => r#"{ "enabled": false }"#.to_string(),
-            }
-        );
-        return Ok(());
-    }
-    let t = Instant::now();
-    let configured = !predicates.is_empty() || !exclude_graph.is_empty() || !languages.is_empty();
-    let s = match store.text_status() {
-        Some(_) if !configured && rebuild => store.rebuild_text()?,
-        Some(s)
-            if !configured
-                && (s.pending_config.is_some()
-                    || matches!(s.state.as_str(), "rebuilding" | "failed")) =>
-        {
-            // This command completes recovery before dropping the store.
-            store.rebuild_text()?
-        }
-        Some(s) if !configured => s,
-        _ => {
-            let mut cfg = TextConfig::default();
-            if !predicates.is_empty() {
-                cfg.predicates = PredicateSet::Only(predicates);
-            }
-            cfg.graphs.exclude = exclude_graph;
-            cfg.languages = Languages::from_args(&languages).map_err(anyhow::Error::msg)?;
-            store.enable_text(cfg)?
-        }
-    };
-    let preds = match &s.config.predicates {
-        PredicateSet::All => "all predicates".to_string(),
-        PredicateSet::Only(v) => format!("{} predicates", v.len()),
-    };
-    eprintln!(
-        "text index: {} docs ({preds}), seq {}, {} in {:.0} ms",
-        s.docs,
-        s.seq,
-        s.state,
-        t.elapsed().as_secs_f64() * 1000.0
-    );
-    Ok(())
-}
-
-#[cfg(not(feature = "text"))]
-#[allow(clippy::too_many_arguments)]
-fn text_index(
-    _: Option<PathBuf>,
-    _: &std::path::Path,
-    _: StoreOptions,
-    _: Vec<String>,
-    _: Vec<String>,
-    _: Vec<String>,
-    _: bool,
-    _: bool,
-    _: bool,
-) -> Result<()> {
-    eprintln!("built without full-text search (cargo feature \"text\")");
-    std::process::exit(2)
 }
 
 /// `sparkles log`: read `dataset.json` and `commits.bin` without taking the database lock.
@@ -4535,51 +4513,10 @@ fn run() -> Result<()> {
         Cmd::Patch(a) => patch_cmd::run(a, opts, no_validate),
         #[cfg(feature = "auth")]
         Cmd::Auth { cmd } => auth::cli::run(cmd),
+        Cmd::Index { cmd } => index_cmd::run(cmd, opts),
         Cmd::Vector(a) => vector_cmd::cli(a, opts),
-        Cmd::GeoIndex {
-            loc,
-            predicate,
-            feature_link,
-            exclude_graph,
-            distance,
-            wgs84,
-            rebuild,
-            status,
-            disable,
-        } => geo_index_cmd::run(
-            &loc,
-            opts,
-            geo_index_cmd::IndexArgs {
-                predicate,
-                feature_link,
-                exclude_graph,
-                distance,
-                wgs84,
-                rebuild,
-                status,
-                disable,
-            },
-        ),
-        Cmd::TextIndex {
-            loc,
-            predicate,
-            exclude_graph,
-            language,
-            rebuild,
-            status,
-            disable,
-            text_dicts,
-        } => text_index(
-            text_dicts,
-            &loc,
-            opts,
-            predicate,
-            exclude_graph,
-            language,
-            rebuild,
-            status,
-            disable,
-        ),
+        Cmd::GeoIndex(a) => geo_index_cmd::run(a, opts),
+        Cmd::TextIndex(a) => index_cmd::run_text(a, opts),
         Cmd::Log {
             loc,
             limit,
@@ -4895,44 +4832,53 @@ fn run() -> Result<()> {
         #[cfg(not(feature = "reasoning"))]
         Cmd::Infer { .. } => bail!("built without the `reasoning` feature"),
         #[cfg(feature = "reasoning")]
-        Cmd::Infer {
-            loc,
-            profile,
-            rules,
-            vocab,
-            geo_default_geometry,
-            clear,
-            full,
-            status,
-            check,
-            diff,
-            justify,
-            max_checks,
-            checks,
-            limit,
-            no_inferences,
-            graphs,
-            closure,
-            format,
-            query_default,
-            query_only,
-            timeout,
-            data_graphs,
-            ontology_graphs,
-            imports,
-            location_mapping,
-            refresh_imports,
-            threads,
-            max_inferred,
-            why,
-            why_not,
-            max_missing,
-            max_hypotheses,
-            source,
-            max_trees,
-            max_depth,
-            outbound,
-        } => {
+        Cmd::Infer { cmd, args } => {
+            let InferArgs {
+                run,
+                clear,
+                status,
+                diff,
+                query_default,
+                query_only,
+                why,
+                why_not,
+                max_missing,
+                max_hypotheses,
+                source,
+                max_trees,
+                max_depth,
+            } = args;
+            let (explicit_run, run) = match cmd {
+                Some(InferCmd::Run(args)) => (true, args),
+                None => (false, run),
+            };
+            let InferRunArgs {
+                loc,
+                profile,
+                rules,
+                vocab,
+                geo_default_geometry,
+                full,
+                check,
+                justify,
+                max_checks,
+                checks,
+                limit,
+                no_inferences,
+                graphs,
+                closure,
+                format,
+                timeout,
+                data_graphs,
+                ontology_graphs,
+                imports,
+                location_mapping,
+                refresh_imports,
+                threads,
+                max_inferred,
+                outbound,
+            } = run;
+            let loc = loc.context("--loc is required")?;
             use sparkles_reasoner::diagnostics::{self, Closure, DiagnoseOptions};
             if let Some(range) = diff {
                 return entailment_diff_cli(
@@ -4998,6 +4944,11 @@ fn run() -> Result<()> {
                 );
                 std::process::exit(2);
             }
+            let diagnostic_timeout = if check {
+                validation_timeout(timeout)
+            } else {
+                None
+            };
             if !loc.join("CURRENT").exists() {
                 bail!("{} is not a Sparkles database (no CURRENT)", loc.display());
             }
@@ -5066,7 +5017,8 @@ fn run() -> Result<()> {
                 eprintln!("removed {n} inferred triples");
                 return Ok(());
             }
-            if !check || profile.is_some() || rules.is_some() || !extras.is_empty() {
+            if explicit_run || !check || profile.is_some() || rules.is_some() || !extras.is_empty()
+            {
                 let profile = match rules {
                     Some(f) => sparkles_reasoner::Profile::Rules(std::fs::read_to_string(f)?),
                     None => {
@@ -5177,7 +5129,7 @@ fn run() -> Result<()> {
                 inferences: has_inferred && !no_inferences && default_checked,
                 graphs,
                 closure,
-                timeout: timeout.map(Duration::from_secs_f64),
+                timeout: diagnostic_timeout,
                 prefixes: store.prefixes().into_iter().collect(),
                 grant: None,
             };
@@ -5435,15 +5387,20 @@ fn run() -> Result<()> {
         } => shacl_parse(&files, &out, input.as_deref(), base.as_deref()),
         #[cfg(feature = "shacl")]
         Cmd::Shacl {
-            cmd: None,
-            loc,
-            data,
-            shapes,
-            graph,
-            format,
-            no_inferences,
-            timeout,
-        } => {
+            cmd: Some(ShaclCmd::Validate(args)),
+            ..
+        }
+        | Cmd::Shacl { cmd: None, args } => {
+            let ShaclValidateArgs {
+                loc,
+                data,
+                shapes,
+                graph,
+                format,
+                no_inferences,
+                timeout,
+            } = args;
+            let timeout = validation_timeout(timeout);
             let fmt = shacl::ReportFormat::from_name(&format)
                 .with_context(|| format!("unknown report format '{format}'"))?;
             let shapes = read_shapes(&shapes.context("--shapes is required")?)?;
@@ -5458,7 +5415,7 @@ fn run() -> Result<()> {
             let inferred = validation_common::graph_exists(&snap, http::INFERRED_GRAPH)
                 .then_some(http::INFERRED_GRAPH);
             let mut vopts = shacl::validate_options(&snap, &graph, inferred, !no_inferences)?;
-            vopts.timeout = timeout.map(Duration::from_secs_f64);
+            vopts.timeout = timeout;
             let report = sparkles_shacl::validate(&snap, &shapes, &vopts)?;
             let mut out = std::io::stdout().lock();
             out.write_all(&shacl::write_report(&report, fmt)?)?;
@@ -6772,6 +6729,19 @@ fn entailment_diff_cli(
     Ok(())
 }
 
+#[cfg(any(feature = "reasoning", feature = "shacl"))]
+fn validation_timeout(seconds: Option<f64>) -> Option<Duration> {
+    seconds.map(|seconds| {
+        if let Ok(duration) = Duration::try_from_secs_f64(seconds)
+            && Instant::now().checked_add(duration).is_some()
+        {
+            return duration;
+        }
+        eprintln!("error: --timeout must be a finite, representable number of nonnegative seconds");
+        std::process::exit(2)
+    })
+}
+
 /// Reject nonfinite, rounded-to-zero and unrepresentable server timer durations.
 fn parse_stream_timeout(text: &str) -> std::result::Result<Duration, String> {
     let seconds: f64 = text
@@ -6785,6 +6755,98 @@ fn parse_stream_timeout(text: &str) -> std::result::Result<Duration, String> {
         return Err("stream timeout is not representable".into());
     }
     Ok(duration)
+}
+
+#[cfg(test)]
+mod infer_cli_tests {
+    use super::*;
+    use clap::error::ErrorKind;
+
+    #[test]
+    fn legacy_and_explicit_infer_parsing() {
+        std::thread::Builder::new()
+            .stack_size(THREAD_STACK)
+            .spawn(|| {
+                let legacy = Cli::try_parse_from([
+                    "sparkles",
+                    "infer",
+                    "--log-format",
+                    "json",
+                    "--loc",
+                    "run",
+                    "--check",
+                ])
+                .unwrap();
+                assert!(matches!(legacy.log_format, LogFormat::Json));
+                let Cmd::Infer { cmd: None, args } = legacy.cmd else {
+                    panic!("expected legacy inference");
+                };
+                assert_eq!(args.run.loc, Some(PathBuf::from("run")));
+                assert!(args.run.check);
+
+                let explicit = Cli::try_parse_from([
+                    "sparkles",
+                    "--no-validate",
+                    "infer",
+                    "run",
+                    "--loc",
+                    "run",
+                    "--full",
+                    "--check",
+                    "--checks",
+                    "disjoint-classes,same-different",
+                    "--closure",
+                    "none",
+                    "--log-format",
+                    "json",
+                ])
+                .unwrap();
+                assert!(explicit.no_validate);
+                assert!(matches!(explicit.log_format, LogFormat::Json));
+                let Cmd::Infer {
+                    cmd: Some(InferCmd::Run(run)),
+                    ..
+                } = explicit.cmd
+                else {
+                    panic!("expected explicit materialization");
+                };
+                assert_eq!(run.loc, Some(PathBuf::from("run")));
+                assert!(run.full && run.check);
+                assert_eq!(run.checks, ["disjoint-classes", "same-different"]);
+                assert_eq!(run.closure, "none");
+
+                for (args, expected) in [
+                    (&["infer"][..], ErrorKind::MissingRequiredArgument),
+                    (&["infer", "run"][..], ErrorKind::MissingRequiredArgument),
+                    (
+                        &["infer", "run", "--loc", "db", "--justify"][..],
+                        ErrorKind::MissingRequiredArgument,
+                    ),
+                    (
+                        &["infer", "run", "--loc", "db", "--status"][..],
+                        ErrorKind::UnknownArgument,
+                    ),
+                    (
+                        &["infer", "--loc", "db", "--clear", "--check"][..],
+                        ErrorKind::ArgumentConflict,
+                    ),
+                    (
+                        &["infer", "--loc", "db", "--clear", "--full"][..],
+                        ErrorKind::ArgumentConflict,
+                    ),
+                ] {
+                    match Cli::try_parse_from(
+                        std::iter::once("sparkles").chain(args.iter().copied()),
+                    ) {
+                        Err(error) => assert_eq!(error.kind(), expected, "{args:?}: {error}"),
+                        Ok(_) => panic!("unexpectedly accepted {args:?}"),
+                    }
+                }
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
 }
 
 #[cfg(test)]
