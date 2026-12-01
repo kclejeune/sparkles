@@ -4333,7 +4333,7 @@ mod tests {
             let charge = pool_cap.map(|cap| -> Arc<dyn Fn(usize) -> bool + Send + Sync> {
                 Arc::new(move |more| {
                     caller
-                        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |old| {
+                        .try_update(Ordering::Relaxed, Ordering::Relaxed, |old| {
                             old.checked_add(more).filter(|&total| total <= cap)
                         })
                         .is_ok()
