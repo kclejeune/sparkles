@@ -341,6 +341,10 @@ impl Dense {
             gap: vec![false],
         }
     }
+    /// Whether this has the canonical representation of an empty dense stratum.
+    pub fn is_empty(&self) -> bool {
+        self.pts.is_empty() && self.at.is_empty() && self.gap.as_slice() == [false]
+    }
     pub fn full() -> Dense {
         Dense {
             pts: Vec::new(),

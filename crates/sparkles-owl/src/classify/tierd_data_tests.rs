@@ -2347,6 +2347,536 @@ impl Drop for Probe {
     }
 }
 
+fn scalar_answer(body: &str, o: Opts, force: Option<bool>, routes: usize) -> Answer {
+    let p = Probe::on(false);
+    super::dl_data::probe::SCALAR.with(|s| s.set(force));
+    let ax = axioms(body);
+    let all: Vec<_> = ax.iter().collect();
+    let mut sat = fresh(o);
+    let out = sat.classify(&all, None, &limits(o)).unwrap();
+    let stats = out.stats;
+    assert!(
+        sat.dl_data_last && sat.dl_data_why.is_none(),
+        "{:?}",
+        sat.dl_data_why
+    );
+    assert!(out.complete && out.complete_for_taken, "{stats:?}");
+    assert!(
+        !stats.dl_over_budget && !stats.dl_rooted_over && !stats.dl_counting_over,
+        "{stats:?}"
+    );
+    assert_eq!(p.report().scalar, routes, "{:?}", p.report());
+    let answer = answer(&sat, out.consistent, &classes(body));
+    assert!(answer.excluded.is_empty(), "{answer:?}");
+    answer
+}
+
+#[test]
+fn scalar_wiring_at_stock_cap_preserves_the_point_domain_branch() {
+    use std::fmt::Write as _;
+
+    let mut body = String::from(
+        "DataPropertyDomain(:d :Domain)\n\
+         DataPropertyRange(:d xsd:string)\n\
+         SubClassOf(:Source ObjectUnionOf(:B DataHasValue(:d \"v0\")))\n\
+         SubClassOf(:B :Target)\n\
+         SubClassOf(:Domain :Target)\n",
+    );
+    for k in 0..216 {
+        writeln!(body, "DataPropertyAssertion(:d :a{k} \"v{k}\")").unwrap();
+    }
+    let control = body.replace("SubClassOf(:Domain :Target)", "");
+    for threads in [1, 4] {
+        let o = Opts {
+            rooted: true,
+            threads,
+            ..counting()
+        };
+        let got = scalar_answer(&body, o, None, 1);
+        assert!(
+            got.consistent && !got.unsat.contains("Source") && holds(&got, "Source", "Target"),
+            "{got:?}"
+        );
+        let got = scalar_answer(&control, o, None, 1);
+        assert!(
+            got.consistent && !got.unsat.contains("Source") && !holds(&got, "Source", "Target"),
+            "{got:?}"
+        );
+    }
+    let p = Probe::on(false);
+    super::dl_data::probe::SCALAR.with(|s| s.set(Some(false)));
+    let o = Opts {
+        rooted: true,
+        ..counting()
+    };
+    let (sat, old, _) = run(&body, o);
+    assert!(!sat.dl_data_last, "{old:?}");
+    assert!(
+        sat.dl_data_why
+            .as_deref()
+            .is_some_and(|why| why.contains("Cap in a component")),
+        "{:?}",
+        sat.dl_data_why
+    );
+    assert!(
+        !holds(&old, "Source", "Target") && !old.excluded.is_empty(),
+        "{old:?}"
+    );
+    assert_eq!(p.report().ground_work, super::dl_data::CAP);
+}
+
+#[test]
+fn scalar_clashes_preserve_the_eager_conjunction_and_residual_heads() {
+    let common = "DataPropertyRange(:d xsd:string)\n\
+         SubClassOf(:A ObjectUnionOf(:B DataHasValue(:d \"p\")))\n\
+         SubClassOf(:A ObjectUnionOf(:C DataHasValue(:d \"q\")))\n\
+         SubClassOf(:B :Target)\nSubClassOf(:C :Target)\n\
+         SubClassOf(:Clash DataHasValue(:d \"p\"))\n\
+         SubClassOf(:Clash DataHasValue(:d \"q\"))\n\
+         SubClassOf(:Successor ObjectSomeValuesFrom(:r :Clash))";
+    let maximum =
+        "SubClassOf(:A DataMaxCardinality(1 :d))\nSubClassOf(:Clash DataMaxCardinality(1 :d))";
+    for threads in [1, 4] {
+        let o = Opts {
+            threads,
+            ..counting()
+        };
+        for (bound, distinct) in [(true, true), (false, true), (true, false)] {
+            let mut body = common.to_string();
+            if !distinct {
+                body = body.replace("\"q\"", "\"p\"^^xsd:string");
+            }
+            if bound {
+                body.push('\n');
+                body.push_str(maximum);
+            }
+            let eager = scalar_answer(&body, o, Some(false), 0);
+            let got = scalar_answer(&body, o, Some(true), 1);
+            assert_eq!(got, eager);
+            assert!(got.consistent && !got.unsat.contains("A"), "{got:?}");
+            assert_eq!(holds(&got, "A", "Target"), bound && distinct, "{got:?}");
+            assert_eq!(got.unsat.contains("Clash"), bound && distinct, "{got:?}");
+            assert_eq!(
+                got.unsat.contains("Successor"),
+                bound && distinct,
+                "{got:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn scalar_rooted_clashes_are_local_and_replayed_after_equality() {
+    let common = "DataPropertyRange(:d xsd:string)\n\
+         SubClassOf(:Holder DataMaxCardinality(1 :d))\n\
+         ClassAssertion(:Holder :a)\n\
+         SubClassOf(:X ObjectUnionOf(:Y :Z))";
+    for threads in [1, 4] {
+        let o = Opts {
+            threads,
+            rooted: true,
+            ..counting()
+        };
+        for (relation, consistent) in [("DifferentIndividuals", true), ("SameIndividual", false)] {
+            for points in [
+                "DataPropertyAssertion(:d :a \"p\")\nDataPropertyAssertion(:d :b \"q\")",
+                "DataPropertyAssertion(:d :b \"q\")\nDataPropertyAssertion(:d :a \"p\")",
+            ] {
+                let body = format!("{common}\n{points}\n{relation}(:a :b)");
+                let eager = scalar_answer(&body, o, Some(false), 0);
+                let got = scalar_answer(&body, o, Some(true), 1);
+                assert_eq!(got, eager, "{body}");
+                assert_eq!(got.consistent, consistent, "{body}");
+            }
+        }
+        let _p = Probe::on(false);
+        super::dl_data::probe::SCALAR.with(|s| s.set(Some(true)));
+        let max = "SubClassOf(:Holder DataMaxCardinality(1 :d))";
+        let p = "DataPropertyAssertion(:d :b \"q\")";
+        let alias = "SameIndividual(:a :b)";
+        let neutral = "SubClassOf(:Y :Z)";
+        let start = format!("{common}\nDataPropertyAssertion(:d :a \"p\")");
+        let states = edits(
+            &start,
+            o,
+            &[
+                (&[p], &[max]),
+                (&[max], &[]),
+                (&[alias], &[]),
+                (&[neutral], &[]),
+                (&[], &[alias]),
+                (&[], &[p]),
+            ],
+        );
+        assert!(
+            states.iter().all(|(took, why)| *took && why.is_none()),
+            "{states:?}"
+        );
+    }
+}
+
+#[test]
+fn scalar_and_eager_components_share_the_attempt() {
+    use std::fmt::Write as _;
+
+    let body = "DataPropertyRange(:d xsd:string)\n\
+         DataPropertyDomain(:d :Domain)\n\
+         SubClassOf(:Source ObjectUnionOf(:Domain DataHasValue(:d \"p\")))\n\
+         DataPropertyRange(:b xsd:boolean)\n\
+         SubClassOf(:BoolSource DataSomeValuesFrom(:b xsd:boolean))\n\
+         SubClassOf(DataHasValue(:b \"true\"^^xsd:boolean) :BoolTarget)\n\
+         SubClassOf(DataHasValue(:b \"false\"^^xsd:boolean) :BoolTarget)";
+    let o = counting();
+    let got = scalar_answer(body, o, Some(true), 1);
+    assert!(
+        got.consistent
+            && holds(&got, "Source", "Domain")
+            && holds(&got, "BoolSource", "BoolTarget"),
+        "{got:?}"
+    );
+    assert_eq!(got, scalar_answer(body, o, Some(false), 0));
+
+    let mut declined = format!("{body}\nFunctionalDataProperty(:z)\n");
+    for k in 0..16 {
+        writeln!(declined, "SubClassOf(:A{k} DataHasValue(:z \"v{k}\"))").unwrap();
+    }
+    let _p = Probe::on(false);
+    super::dl_data::probe::SCALAR.with(|s| s.set(Some(true)));
+    let o = Opts {
+        cap: Some(128),
+        ..o
+    };
+    let (sat, a, _) = run(&declined, o);
+    assert!(!sat.dl_data_last && !a.excluded.is_empty(), "{a:?}");
+    assert!(
+        sat.dl_data_why
+            .as_deref()
+            .is_some_and(|why| why.contains("Cap in a component")),
+        "{:?}",
+        sat.dl_data_why
+    );
+}
+
+#[test]
+fn scalar_wiring_latches_stops_and_retries_from_fresh_state() {
+    use super::dl_data::probe::{REFUSE, SCALAR, STOP, STOP_AS_TIMEOUT};
+    use super::dtcheck::atoms::Halted;
+    use std::fmt::Write as _;
+
+    let mut body = format!(
+        "{UNION}\nDataPropertyRange(:d xsd:string)\n\
+         SubClassOf(:Holder DataMaxCardinality(1 :d))\n\
+         SubClassOf(:Holder :Holder0)\nSubClassOf(:Holder :Holder1)\n"
+    );
+    for k in 0..24 {
+        writeln!(body, "SubClassOf(:Holder{k} DataHasValue(:d \"v{k}\"))").unwrap();
+    }
+    let o = counting();
+    let expected = scalar_answer(&body, o, Some(false), 0);
+    assert!(
+        expected.consistent && expected.unsat.contains("Holder"),
+        "{expected:?}"
+    );
+    let names = classes(&body);
+    let ax = axioms(&body);
+    let all: Vec<_> = ax.iter().collect();
+
+    for owned in [false, true] {
+        let fresh_input = || {
+            let mut input = Classifier::new();
+            input.sat = fresh(o);
+            if owned {
+                input.add_kinds(all.iter().copied());
+            }
+            input
+        };
+        let classify = |input: &mut Classifier, limits: &Limits| {
+            if owned {
+                input.classify(limits)
+            } else {
+                input.sat.classify(&all, None, limits)
+            }
+        };
+        let saturate = |input: &mut Classifier, limits: &Limits| {
+            if owned {
+                input.saturate(limits)
+            } else {
+                input.sat.saturate(&all, None, limits)
+            }
+        };
+        let baseline = {
+            let p = Probe::on(false);
+            SCALAR.with(|s| s.set(Some(true)));
+            let mut input = fresh_input();
+            let out = saturate(&mut input, &limits(o)).unwrap();
+            assert!(input.sat.dl_data_last && !out.stats.dl_over_budget);
+            assert_eq!(answer(&input.sat, out.consistent, &names), expected);
+            p.report()
+        };
+        assert!(baseline.scalar_work > 4 * super::dl_data::POLL && baseline.scalar_entry_poll > 0);
+
+        for (stop, partial) in [
+            (Halted::Cancelled, false),
+            (Halted::Timeout, false),
+            (Halted::Memory(1), false),
+            (Halted::Memory(1), true),
+        ] {
+            let mut input = fresh_input();
+            let p = Probe::on(false);
+            SCALAR.with(|s| s.set(Some(true)));
+            match stop {
+                Halted::Cancelled => STOP.with(|s| s.set(Some(baseline.scalar_entry_poll + 1))),
+                Halted::Timeout => {
+                    STOP.with(|s| s.set(Some(baseline.scalar_entry_poll + 4)));
+                    STOP_AS_TIMEOUT.with(|s| s.set(true));
+                }
+                Halted::Memory(_) => REFUSE.with(|r| r.set(Some(baseline.scalar_entry_grow + 1))),
+            }
+            let interrupted_limits = Limits {
+                partial,
+                ..limits(o)
+            };
+            let out = if partial {
+                classify(&mut input, &interrupted_limits).map(|out| out.stats)
+            } else {
+                saturate(&mut input, &interrupted_limits).map(|out| out.stats)
+            };
+            match (stop, partial) {
+                (Halted::Cancelled, _) => assert!(matches!(out, Err(Error::Cancelled)), "{out:?}"),
+                (Halted::Timeout, _) => assert!(matches!(out, Err(Error::Timeout)), "{out:?}"),
+                (Halted::Memory(used), true) => {
+                    assert!(
+                        matches!(out, Err(Error::Memory { used: n, .. }) if n == used),
+                        "{out:?}"
+                    );
+                }
+                (Halted::Memory(_), false) => {
+                    // The default run may downgrade after a Tier D scratch refusal.
+                    let stats = out.unwrap();
+                    assert!(
+                        stats.dl_over_budget && !input.sat.excluded().is_empty(),
+                        "{stats:?}"
+                    );
+                }
+            }
+            assert!(!input.sat.dl_data_last && input.sat.interner.dt_run.is_none());
+            let report = p.report();
+            assert_eq!(report.halted, Some(stop), "{report:?}");
+            assert!(
+                report.after_latch <= 4
+                    && report.scalar_work < baseline.scalar_work
+                    && report.publish_ticks == 0,
+                "{report:?}"
+            );
+            match stop {
+                Halted::Cancelled => {
+                    assert_eq!(
+                        (report.stopped_in, report.scalar, report.scalar_work),
+                        (2, 0, 0)
+                    );
+                }
+                Halted::Timeout => {
+                    assert_eq!((report.stopped_in, report.scalar), (2, 1), "{report:?}");
+                    assert!(report.grows > baseline.scalar_entry_grow + 1, "{report:?}");
+                }
+                Halted::Memory(_) => {
+                    assert_eq!(
+                        (report.scalar, report.refused_in, report.grows),
+                        (1, 2, baseline.scalar_entry_grow + 1),
+                        "{report:?}"
+                    );
+                }
+            }
+
+            drop(p);
+            let retry = Probe::on(false);
+            SCALAR.with(|s| s.set(Some(true)));
+            let out = classify(&mut input, &limits(o)).unwrap();
+            assert!(out.complete && out.complete_for_taken && input.sat.dl_data_last);
+            assert!(
+                !out.stats.incremental && !out.stats.dl_over_budget,
+                "{:?}",
+                out.stats
+            );
+            assert_eq!(retry.report().scalar, 1);
+            assert_eq!(retry.report().halted, None);
+            assert_eq!(answer(&input.sat, out.consistent, &names), expected);
+        }
+    }
+}
+
+const SCALAR_STRING_DEFINITION: &str = "DatatypeDefinition(:scalarRange xsd:string)";
+const SCALAR_FULL_DEFINITION: &str = "DatatypeDefinition(:scalarRange rdfs:Literal)";
+
+fn projected_scalar_fixture(points: usize) -> String {
+    use std::fmt::Write as _;
+
+    let pattern = STANDALONE_PATTERN.replace(":d ", ":patternProperty ");
+    let mut body = format!(
+        "{pattern}\n{SCALAR_STRING_DEFINITION}\n\
+         DataPropertyRange(:d :scalarRange)\n\
+         DataPropertyDomain(:d :Domain)\n\
+         SubClassOf(:Source ObjectUnionOf(:Branch DataHasValue(:d \"v0\")))\n\
+         SubClassOf(:Branch :Target)\n\
+         SubClassOf(:Domain :Target)\n\
+         SubClassOf(:IntegerPoint DataHasValue(:d \"1\"^^xsd:integer))\n\
+         SubClassOf(:Holder DataMaxCardinality(1 :d))\n\
+         ClassAssertion(:Source :a)\n"
+    );
+    for i in 0..points {
+        writeln!(body, "SubClassOf(:Value{i} DataHasValue(:d \"v{i}\"))").unwrap();
+    }
+    body
+}
+
+#[test]
+fn projected_scalar_takes_a_defined_range_and_keeps_original_coverage_after_edits() {
+    let body = projected_scalar_fixture(8);
+    let edited = body.replace(SCALAR_STRING_DEFINITION, SCALAR_FULL_DEFINITION);
+    let o = Opts {
+        rooted: true,
+        ..counting()
+    };
+    let pattern = STANDALONE_PATTERN.replace(":d ", ":patternProperty ");
+    let excluded = profile_exclusion(axioms(&pattern).remove(0));
+    for (body, integer_denied) in [(&body, true), (&edited, false)] {
+        let ax = axioms(body);
+        let all: Vec<_> = ax.iter().collect();
+        let original = all.iter().filter(|k| el_break(k).is_some()).count();
+        let mut outcomes = Vec::new();
+        for scalar in [false, true] {
+            let p = Probe::on(false);
+            super::dl_data::probe::SCALAR.with(|s| s.set(Some(scalar)));
+            let mut sat = fresh(o);
+            let out = sat.classify(&all, None, &limits(o)).unwrap();
+            assert!(sat.dl_data_last && sat.dl_data_why.is_none());
+            assert_eq!(p.report().scalar, usize::from(scalar), "{:?}", p.report());
+            assert_eq!(sat.excluded(), std::slice::from_ref(&excluded));
+            assert!(out.complete_for_taken && !out.complete, "{:?}", out.stats);
+            let coverage = out.stats.outside_el;
+            assert_eq!(coverage.horn + coverage.disjunctive, original);
+            assert_eq!(coverage.taken + 1, original);
+            let got = answer(&sat, out.consistent, &classes(body));
+            assert!(got.consistent && !got.unsat.contains("Source"), "{got:?}");
+            assert!(holds(&got, "Source", "Target"), "{got:?}");
+            assert_eq!(
+                got.unsat.contains("IntegerPoint"),
+                integer_denied,
+                "{got:?}"
+            );
+            assert!(holds(&got, "IntegerPoint", "Target"), "{got:?}");
+            outcomes.push(got);
+        }
+        assert_eq!(outcomes[0], outcomes[1]);
+    }
+
+    let _p = Probe::on(false);
+    super::dl_data::probe::SCALAR.with(|s| s.set(Some(true)));
+    let states = edits(
+        &body,
+        o,
+        &[
+            (&[SCALAR_FULL_DEFINITION], &[SCALAR_STRING_DEFINITION]),
+            (&[SCALAR_STRING_DEFINITION], &[SCALAR_FULL_DEFINITION]),
+        ],
+    );
+    assert!(
+        states.iter().all(|(took, why)| *took && why.is_none()),
+        "{states:?}"
+    );
+}
+
+#[test]
+fn projected_scalar_admits_live_profile_storage_and_definition_memo_with_rows() {
+    use admission_test::{Point, with_hook};
+    use std::cell::Cell;
+    use std::rc::Rc;
+
+    let ax = axioms(&projected_scalar_fixture(96));
+    let all: Vec<_> = ax.iter().collect();
+    let o = Opts {
+        rooted: true,
+        ..counting()
+    };
+    let base = Limits {
+        max_memory: Some(usize::MAX),
+        ..limits(o)
+    };
+    let normalized = Rc::new(Cell::new(None));
+    let accepted = Rc::new(Cell::new(None));
+    let p = Probe::on(false);
+    super::dl_data::probe::SCALAR.with(|s| s.set(Some(true)));
+    let mut sat = fresh(o);
+    let (_, _, _, coverage, _) = with_hook(
+        {
+            let normalized = normalized.clone();
+            let accepted = accepted.clone();
+            move |pt| match pt {
+                Point::DataSelectionNormalized {
+                    held,
+                    interner,
+                    axioms,
+                    rules,
+                    original,
+                    chain_ranges,
+                    ..
+                } => normalized.set(Some((
+                    held,
+                    interner,
+                    axioms,
+                    rules,
+                    original,
+                    chain_ranges,
+                ))),
+                Point::DataSelectionPublish { bytes, .. } => accepted.set(Some(bytes)),
+                _ => {}
+            }
+        },
+        || build_data_attempt(&mut sat, &all, &base),
+    )
+    .unwrap();
+    assert_eq!(coverage.taken + 1, coverage.horn + coverage.disjunctive);
+    let report = p.report();
+    assert_eq!(report.scalar, 1, "{report:?}");
+    let row = report
+        .scalar_row_admission
+        .expect("a scalar row reservation");
+    let (held, interner, axioms, rules, original, chain_ranges) =
+        normalized.get().expect("the projected normalization");
+    let accepted = accepted.get().expect("the accepted-key reservation");
+    let (_, table) = accepted_key_table_allocation(coverage.taken);
+    assert_eq!(accepted, table + std::mem::size_of::<dl_norm::DlAx>());
+    assert!(original > 0 && report.definition_memo > 0 && row.scratch > row.bytes);
+    assert_eq!(report.base, interner + axioms + rules);
+    assert_eq!(
+        row.base,
+        held + report.base + chain_ranges + original + accepted
+    );
+    let required = row.required();
+    assert!(required > row.peak, "{row:?}");
+    drop(p);
+
+    let p = Probe::on(false);
+    super::dl_data::probe::SCALAR.with(|s| s.set(Some(true)));
+    let mut sat = fresh(o);
+    let cap = Limits {
+        max_memory: Some(required - 1),
+        ..base
+    };
+    let result = build_data_attempt(&mut sat, &all, &cap);
+    assert_eq!(
+        result.err(),
+        Some(Error::Memory {
+            limit: required - 1,
+            used: required
+        })
+    );
+    let report = p.report();
+    assert_eq!(report.scalar, 1, "{report:?}");
+    assert_eq!(report.scalar_row_admission.unwrap().required(), required);
+    assert!(!sat.report_replaced && sat.excluded().is_empty());
+}
+
 /// Independent checker components, each a functional property with two values, and
 /// `subs` named subclass axioms beside them.
 fn components(n: usize, subs: usize) -> String {

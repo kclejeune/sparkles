@@ -12071,6 +12071,7 @@ impl Saturation {
         match dl_data::wire(&mut self.interner, ax, all_body, cap, base_extra) {
             dl_data::Wired::Added {
                 comps,
+                scalar,
                 heads,
                 body,
                 clauses,
@@ -12078,7 +12079,7 @@ impl Saturation {
             } => {
                 if tierd_data_diag() {
                     eprintln!(
-                        "tierd-data: {clauses} clauses from {comps} components, at most {heads} heads and {body} body atoms in one"
+                        "tierd-data: {clauses} clauses from {comps} components, {scalar} by the scalar route, at most {heads} heads and {body} body atoms in one"
                     );
                 }
                 self.dl_data_atoms = Some(atoms);
