@@ -745,6 +745,9 @@ pub struct Auth {
     pub metrics: AuthMetrics,
     /// seconds added to the clock (tests)
     clock_offset: AtomicI64,
+    /// The fixed wall-clock sample for tests that advance time explicitly.
+    #[cfg(test)]
+    frozen_clock: std::sync::OnceLock<i64>,
     untrusted_warned: Mutex<Option<Instant>>,
     /// interleavings that tests run inside authentication
     #[cfg(test)]
@@ -805,6 +808,8 @@ impl Auth {
             cli: super::grants::CliGrants::open(dir.join("device-grants.json"), now)?,
             metrics: AuthMetrics::default(),
             clock_offset: AtomicI64::new(0),
+            #[cfg(test)]
+            frozen_clock: std::sync::OnceLock::new(),
             untrusted_warned: Mutex::new(None),
             #[cfg(test)]
             hooks: Mutex::new(TestHooks::default()),
@@ -833,6 +838,10 @@ impl Auth {
 
     /// Unix seconds (with the test clock offset).
     pub fn now(&self) -> i64 {
+        #[cfg(test)]
+        if let Some(&now) = self.frozen_clock.get() {
+            return now + self.clock_offset.load(Ordering::Relaxed);
+        }
         store::unix_now() + self.clock_offset.load(Ordering::Relaxed)
     }
 
@@ -883,6 +892,12 @@ impl Auth {
     #[cfg(test)]
     pub fn verifications_per_client(&self) -> usize {
         self.argon.per_client
+    }
+
+    /// Freeze the wall-clock sample so only explicit advances move the clock (tests).
+    #[cfg(test)]
+    pub fn freeze_clock(&self) {
+        self.frozen_clock.get_or_init(store::unix_now);
     }
 
     /// Move the clock forward (tests).

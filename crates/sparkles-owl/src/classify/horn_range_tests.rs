@@ -255,10 +255,11 @@ fn edits_of_the_covering_axioms_answer_as_a_fresh_run() {
     }
 }
 
+const DL603_SHARDS: usize = 8;
+
 /// The cases of the differential fixtures, with the disjunctive attempt bounded so that
 /// the Horn rules answer whatever they take.
-#[test]
-fn the_dl603_fixtures_answer_the_same_with_and_without_the_rule() {
+fn compare_dl603_range_rules(shard: usize, require_range_witness: bool) {
     let d = dir("dl603");
     let mut cases: Vec<PathBuf> = std::fs::read_dir(&d)
         .unwrap()
@@ -276,7 +277,7 @@ fn the_dl603_fixtures_answer_the_same_with_and_without_the_rule() {
         ..Limits::default()
     };
     let (mut skipped, mut files) = (0, 0);
-    for case in &cases {
+    for case in cases.iter().skip(shard).step_by(DL603_SHARDS) {
         let doc = ofn_read::parse(&std::fs::read_to_string(case).unwrap()).unwrap();
         let mut classes: BTreeSet<String> = doc
             .axioms
@@ -296,9 +297,37 @@ fn the_dl603_fixtures_answer_the_same_with_and_without_the_rule() {
         skipped += n;
         files += (n > 0) as usize;
     }
-    assert!(files > 0, "no fixture exercises the rule");
+    // Only some shards contain fixtures that exercise the rule. Keep a witness
+    // requirement on one of those shards in addition to parity on every fixture.
+    if require_range_witness {
+        assert!(files > 0, "no fixture exercises the rule");
+    }
     eprintln!("{files} fixtures left out {skipped} range universals");
 }
+
+macro_rules! dl603_range_shards {
+    ($($part:ident => ($shard:literal, $require_range_witness:literal)),+ $(,)?) => {
+        $(
+            mod $part {
+                #[test]
+                fn the_dl603_fixtures_answer_the_same_with_and_without_the_rule() {
+                    super::compare_dl603_range_rules($shard, $require_range_witness);
+                }
+            }
+        )+
+    };
+}
+
+dl603_range_shards!(
+    part_1 => (0, false),
+    part_2 => (1, true),
+    part_3 => (2, false),
+    part_4 => (3, false),
+    part_5 => (4, false),
+    part_6 => (5, false),
+    part_7 => (6, false),
+    part_8 => (7, false),
+);
 
 /// A domain written as a class axiom, `∃q.⊤ ⊑ D`, is a range of `q⁻` that covers the
 /// range universal, and a run can keep its contexts across class axioms. Removing the

@@ -29,6 +29,17 @@ fn patches() -> usize {
 
 /// Runs `sat` over `now` with the edit from `before`, which holds the last run's axioms.
 fn edit(sat: &mut Saturation, before: &[AxiomKind], now: &[AxiomKind], threads: usize) {
+    edit_with_answer_shard(sat, before, now, threads, 0, 1);
+}
+
+fn edit_with_answer_shard(
+    sat: &mut Saturation,
+    before: &[AxiomKind],
+    now: &[AxiomKind],
+    threads: usize,
+    shard: usize,
+    shards: usize,
+) {
     let then: FxHashSet<&AxiomKind> = before.iter().collect();
     let next: FxHashSet<&AxiomKind> = now.iter().collect();
     assert_eq!(next.len(), now.len(), "a held axiom is held once");
@@ -53,8 +64,12 @@ fn edit(sat: &mut Saturation, before: &[AxiomKind], now: &[AxiomKind], threads: 
     assert_eq!(out.consistent, fresh.consistent);
     // the instances of each class of the signature, which a stale context of an
     // individual would change (roadmap item 1365)
-    let kept = answers(sat, &other);
-    assert_eq!(kept, answers(&other, &other), "instances");
+    let kept = answers_in_shard(sat, &other, shard, shards);
+    assert_eq!(
+        kept,
+        answers_in_shard(&other, &other, shard, shards),
+        "instances"
+    );
     // the comparison reads instances: a consistent run that meets a named individual
     // lists it among the instances of owl:Thing
     let named = other
@@ -65,9 +80,8 @@ fn edit(sat: &mut Saturation, before: &[AxiomKind], now: &[AxiomKind], threads: 
         .any(|(i, &m)| m && !index::is_anonymous(&other.interner.individuals[i]));
     if fresh.consistent && named {
         assert!(
-            kept.iter().any(
-                |(c, d)| *c == Class::thing() && d.as_ref().is_some_and(|(_, i)| !i.is_empty())
-            ),
+            sat.describe(&Class::thing())
+                .is_some_and(|d| !d.instances.is_empty()),
             "owl:Thing has instances"
         );
     }
@@ -79,6 +93,10 @@ type Answer = (Class, Option<(bool, Vec<NamedIndividual>)>);
 /// The satisfiability and the instances of each class in the signature of `of`, and of
 /// `owl:Thing`, as `sat` describes them.
 fn answers(sat: &Saturation, of: &Saturation) -> Vec<Answer> {
+    answers_in_shard(sat, of, 0, 1)
+}
+
+fn answers_in_shard(sat: &Saturation, of: &Saturation, shard: usize, shards: usize) -> Vec<Answer> {
     let mut classes: Vec<Class> = (0..of.interner.classes.len())
         .filter(|&id| of.interner.met.get(id).copied().unwrap_or(false))
         .map(|id| of.interner.classes[id].clone())
@@ -87,6 +105,8 @@ fn answers(sat: &Saturation, of: &Saturation) -> Vec<Answer> {
     classes.sort();
     classes
         .into_iter()
+        .skip(shard)
+        .step_by(shards)
         .map(|c| {
             let d = sat
                 .describe(&c)
@@ -1278,12 +1298,16 @@ fn the_dependency_assembly_counts_the_kept_axioms() {
 /// A saturation over `held` with a kept state, from a warm-up edit that adds `SubClassOf(:H
 /// :A)` to it, whose distinct axioms skip the check for repeats.
 fn kept(held: &str) -> (Saturation, Vec<AxiomKind>) {
+    kept_with_answer_shard(held, 0, 1)
+}
+
+fn kept_with_answer_shard(held: &str, shard: usize, shards: usize) -> (Saturation, Vec<AxiomKind>) {
     let base = kinds(held);
     let warm = kinds(&format!("{held}\nSubClassOf(:H :A)"));
     let mut sat = Saturation::new();
     let refs: Vec<&AxiomKind> = base.iter().collect();
     sat.classify(&refs, None, &lim(1)).unwrap();
-    edit(&mut sat, &base, &warm, 1);
+    edit_with_answer_shard(&mut sat, &base, &warm, 1, shard, shards);
     assert!(
         sat.retained_norm.is_some(),
         "the warm-up edit keeps the state"
@@ -1946,15 +1970,18 @@ fn full_normalization_collects_repeated_classes_near_the_distinct_ones() {
     }
 }
 
+const WIDE_SET_SHARDS: usize = 8;
+
 /// One disjointness set wider than several poll intervals polls inside its copy, and a
 /// cancellation at such a poll stops the copy.
-#[test]
-fn copying_one_wide_set_polls_inside_it() {
+fn check_wide_set_copy(shard: usize) {
     let names: Vec<String> = (0..3 * retained_norm::POLL_STEP + 100)
         .map(|i| format!(":S{i}"))
         .collect();
     let held = format!("{BASE}\nDisjointClasses({})", names.join(" "));
-    let (mut sat, _) = kept(&held);
+    // Each class description visits the whole signature. Split the warm-up
+    // oracle by class while keeping the full-width set in every run.
+    let (mut sat, _) = kept_with_answer_shard(&held, shard, WIDE_SET_SHARDS);
     let r = sat.retained_norm.take().unwrap();
     {
         let _polls = retained_norm::Scoped::set(&retained_norm::COPY_POLLS, 0);
@@ -1975,6 +2002,30 @@ fn copying_one_wide_set_polls_inside_it() {
         "a cancellation inside the set stops its copy"
     );
 }
+
+macro_rules! wide_set_copy_shards {
+    ($($part:ident => $shard:literal),+ $(,)?) => {
+        $(
+            mod $part {
+                #[test]
+                fn copying_one_wide_set_polls_inside_it() {
+                    super::check_wide_set_copy($shard);
+                }
+            }
+        )+
+    };
+}
+
+wide_set_copy_shards!(
+    part_1 => 0,
+    part_2 => 1,
+    part_3 => 2,
+    part_4 => 3,
+    part_5 => 4,
+    part_6 => 5,
+    part_7 => 6,
+    part_8 => 7,
+);
 
 fn index_patches() -> usize {
     retained_norm::INDEX_PATCHES.with(|c| c.get())
@@ -2394,81 +2445,96 @@ fn distinct(body: &str) -> Vec<AxiomKind> {
 
 /// Randomized edits over a base large enough to normalize in chunks on more than one
 /// thread, each compared with a counted build and a fresh run.
-#[test]
-fn randomized_parallel_class_edits_match_a_built_index() {
-    for seed in 0..4u64 {
-        let mut g = Gen(seed.wrapping_add(0x51ed));
-        // the chunks of a parallel normalization take at least `MIN_AXIOMS` axioms, so
-        // simple axioms over other names fill the base past two chunks
-        let mut head =
-            "ObjectPropertyRange(:p1 :C7)\nSubObjectPropertyOf(:p0 :p1)\nDeclaration(Class(:C0))"
-                .to_string();
-        for i in 0..2 * MIN_AXIOMS + 64 {
-            head.push_str(&format!(
-                "\nSubClassOf(:F{i} ObjectSomeValuesFrom(:p{} :C{}))",
-                i % 2,
-                i % 8
-            ));
+fn check_randomized_parallel_class_edits(seed: u64, threads: usize) {
+    let mut g = Gen(seed.wrapping_add(0x51ed));
+    // the chunks of a parallel normalization take at least `MIN_AXIOMS` axioms, so
+    // simple axioms over other names fill the base past two chunks
+    let mut head =
+        "ObjectPropertyRange(:p1 :C7)\nSubObjectPropertyOf(:p0 :p1)\nDeclaration(Class(:C0))"
+            .to_string();
+    for i in 0..2 * MIN_AXIOMS + 64 {
+        head.push_str(&format!(
+            "\nSubClassOf(:F{i} ObjectSomeValuesFrom(:p{} :C{}))",
+            i % 2,
+            i % 8
+        ));
+    }
+    let mut held: Vec<String> = (0..40).map(|_| g.axiom()).collect();
+    let body = |held: &[String]| {
+        let mut v: Vec<&String> = held.iter().collect();
+        v.sort();
+        v.dedup();
+        format!(
+            "{head}\n{}",
+            v.into_iter()
+                .map(String::as_str)
+                .collect::<Vec<_>>()
+                .join("\n")
+        )
+    };
+    let base = body(&held);
+    let mut steps = Vec::new();
+    for _ in 0..6 {
+        for _ in 0..=g.next(4) {
+            if !held.is_empty() && g.next(2) == 0 {
+                let i = g.next(held.len() as u64) as usize;
+                held.remove(i);
+            } else {
+                held.push(g.axiom());
+            }
         }
-        let mut held: Vec<String> = (0..40).map(|_| g.axiom()).collect();
-        let body = |held: &[String]| {
-            let mut v: Vec<&String> = held.iter().collect();
-            v.sort();
-            v.dedup();
-            format!(
-                "{head}\n{}",
-                v.into_iter()
-                    .map(String::as_str)
-                    .collect::<Vec<_>>()
-                    .join("\n")
-            )
-        };
-        let base = body(&held);
-        let mut steps = Vec::new();
-        for _ in 0..6 {
-            for _ in 0..=g.next(4) {
-                if !held.is_empty() && g.next(2) == 0 {
-                    let i = g.next(held.len() as u64) as usize;
-                    held.remove(i);
-                } else {
-                    held.push(g.axiom());
+        steps.push(body(&held));
+    }
+    steps.dedup();
+    let mut sat = Saturation::new();
+    let mut last = distinct(&base);
+    let refs: Vec<&AxiomKind> = last.iter().collect();
+    sat.classify(&refs, None, &lim(threads)).unwrap();
+    let _chunks = retained_norm::Scoped::set(&retained_norm::CHUNKS, 0);
+    let first = distinct(&steps[0]);
+    edit(&mut sat, &last, &first, threads);
+    assert!(
+        retained_norm::CHUNKS.with(|c| c.get()) >= 2,
+        "seed {seed}: the kept state comes from a normalization in chunks"
+    );
+    last = first;
+    let (start, ix_start) = (patches(), index_patches());
+    for step in &steps[1..] {
+        let now = distinct(step);
+        edit(&mut sat, &last, &now, threads);
+        let (after, ix_after) = (patches(), index_patches());
+        oracle(&mut sat, &now);
+        retained_norm::PATCHES.with(|c| c.set(after));
+        retained_norm::INDEX_PATCHES.with(|c| c.set(ix_after));
+        last = now;
+    }
+    let (norm, ix) = (patches() - start, index_patches() - ix_start);
+    assert!(norm > 0, "seed {seed}: the edits patch");
+    assert_eq!(
+        ix, norm,
+        "seed {seed}: every patched state patches the index"
+    );
+}
+
+macro_rules! randomized_parallel_edit_shards {
+    ($($part:ident => $seed:literal),+ $(,)?) => {
+        $(
+            mod $part {
+                #[test]
+                fn randomized_parallel_class_edits_match_a_built_index_two_threads() {
+                    super::check_randomized_parallel_class_edits($seed, 2);
+                }
+
+                #[test]
+                fn randomized_parallel_class_edits_match_a_built_index_four_threads() {
+                    super::check_randomized_parallel_class_edits($seed, 4);
                 }
             }
-            steps.push(body(&held));
-        }
-        steps.dedup();
-        for threads in [2, 4] {
-            let mut sat = Saturation::new();
-            let mut last = distinct(&base);
-            let refs: Vec<&AxiomKind> = last.iter().collect();
-            sat.classify(&refs, None, &lim(threads)).unwrap();
-            let _chunks = retained_norm::Scoped::set(&retained_norm::CHUNKS, 0);
-            let first = distinct(&steps[0]);
-            edit(&mut sat, &last, &first, threads);
-            assert!(
-                retained_norm::CHUNKS.with(|c| c.get()) >= 2,
-                "seed {seed}: the kept state comes from a normalization in chunks"
-            );
-            last = first;
-            let (start, ix_start) = (patches(), index_patches());
-            for step in &steps[1..] {
-                let now = distinct(step);
-                edit(&mut sat, &last, &now, threads);
-                let (after, ix_after) = (patches(), index_patches());
-                oracle(&mut sat, &now);
-                retained_norm::PATCHES.with(|c| c.set(after));
-                retained_norm::INDEX_PATCHES.with(|c| c.set(ix_after));
-                last = now;
-            }
-            let (norm, ix) = (patches() - start, index_patches() - ix_start);
-            assert!(norm > 0, "seed {seed}: the edits patch");
-            assert_eq!(
-                ix, norm,
-                "seed {seed}: every patched state patches the index"
-            );
-        }
-    }
+        )+
+    };
 }
+
+randomized_parallel_edit_shards!(seed_0 => 0, seed_1 => 1, seed_2 => 2, seed_3 => 3);
 
 /// A base of chained inclusions and existential restrictions, large enough that the
 /// index patch of [`wide_patch_edit`]'s lines lays out arrays the size of the index.

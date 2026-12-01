@@ -231,10 +231,24 @@ class ReportStatus(unittest.TestCase):
         from unittest import mock
         def gh(*args):
             if args[:2] == ("workflow", "list"):
-                return json.dumps([{"name": "CI", "state": "active"}])
+                self.assertEqual(args[args.index("--json") + 1], "id,state")
+                return json.dumps([
+                    {"id": 42, "name": "CodeQL", "path": ".github/workflows/codeql.yml",
+                     "state": "active"},
+                    {"id": 43, "name": "codeql.yml", "path": ".github/workflows/scan.yml",
+                     "state": "active"},
+                ])
             if args[:2] == ("run", "list"):
+                self.assertEqual(args[args.index("--branch") + 1], "main")
+                workflow = args[args.index("--workflow") + 1]
+                self.assertIn(workflow, ("42", "43"))
                 limit = int(args[args.index("--limit") + 1])
-                return json.dumps(sorted(runs, key=gr.order, reverse=True)[:limit])
+                if workflow == "43":
+                    return "[]"
+                return json.dumps([
+                    dict(r, workflowDatabaseId=42, workflowName="CodeQL")
+                    for r in sorted(runs, key=gr.order, reverse=True)[:limit]
+                ])
             if args[:2] == ("run", "view"):
                 if view_fails:
                     raise gr.subprocess.CalledProcessError(1, "gh", stderr="boom")
@@ -251,6 +265,12 @@ class ReportStatus(unittest.TestCase):
             self.assertEqual(self.run_main(["--streaks", d], runs, view_fails=True), 0)
             self.assertEqual(len(list((gr.Path(d) / "drafts").glob("*.md"))), 1)
             self.assertEqual(self.run_main(["--streaks", d], runs + history("failure", start=13), view_fails=False), 1)
+
+    def test_the_history_lookup_also_uses_the_workflow_id(self):
+        runs = history("success", "failure", *["cancelled"] * 20, "failure")
+        with tempfile.TemporaryDirectory() as d:
+            self.assertEqual(self.run_main(["--streaks", d], runs, view_fails=False), 1)
+            self.assertEqual(len(list((gr.Path(d) / "drafts").glob("*.md"))), 1)
 
 
 if __name__ == "__main__":

@@ -367,69 +367,95 @@ fn axioms_of(path: &std::path::Path) -> Vec<crate::model::Axiom> {
         .axioms
 }
 
-/// L1 and L2 over every census ontology in every arm, under both strategies and with counting
-/// under the cautious one. Each arm must
-/// meet ground-bodied clauses where its flags allow them and none where they do not, and
-/// the cut arms must meet ground-bodied clauses with a head over `f_e(u)` outside the
-/// query contexts, the holders of item 1250's second obligation, so that the census is not
-/// vacuous.
-#[test]
-fn census_flags_follow_bodies_and_no_body_holds_a_successor_term_of_a_constant() {
+/// L1 and L2 over every census ontology in the selected arm and strategy.
+fn check_census(
+    arm: usize,
+    eager: bool,
+    counting: bool,
+    min_saturations: usize,
+    min_clauses: usize,
+) {
+    let (name, arm) = ARMS[arm];
     let files = census_files();
     assert!(files.len() >= 60, "census ontologies: {}", files.len());
-    for (name, arm) in ARMS {
-        let mut sum = Totals::default();
-        for path in &files {
-            let ax = axioms_of(path);
-            for (eager, counting) in [(false, false), (true, false), (false, true)] {
-                let r = classify(&ax, arm, eager, counting, Some(200_000));
-                let t = r.totals;
-                if let Some(f) = t.flags.first() {
-                    panic!("L1 in arm {name} on {}: {f}", path.display());
-                }
-                if let Some(f) = t.fc_body.first() {
-                    panic!("L2 in arm {name} on {}: {f}", path.display());
-                }
-                if let Some(f) = t.xy_bodies.first() {
-                    panic!("L2 (x or y) in arm {name} on {}: {f}", path.display());
-                }
-                sum.saturations += t.saturations;
-                sum.unfinished += t.unfinished;
-                sum.processed += t.processed;
-                sum.gbody += t.gbody;
-                sum.fc_head_gbody_outside += t.fc_head_gbody_outside;
-                sum.gbody_in_query += t.gbody_in_query;
-                sum.sel_eq_x_in_query += t.sel_eq_x_in_query;
-                sum.xy_body += t.xy_body;
-            }
+    let mut sum = Totals::default();
+    for path in &files {
+        let ax = axioms_of(path);
+        let r = classify(&ax, arm, eager, counting, Some(200_000));
+        let t = r.totals;
+        if let Some(f) = t.flags.first() {
+            panic!("L1 in arm {name} on {}: {f}", path.display());
         }
-        eprintln!("census arm {name}: {sum:?}");
+        if let Some(f) = t.fc_body.first() {
+            panic!("L2 in arm {name} on {}: {f}", path.display());
+        }
+        if let Some(f) = t.xy_bodies.first() {
+            panic!("L2 (x or y) in arm {name} on {}: {f}", path.display());
+        }
+        sum.saturations += t.saturations;
+        sum.unfinished += t.unfinished;
+        sum.processed += t.processed;
+        sum.gbody += t.gbody;
+        sum.fc_head_gbody_outside += t.fc_head_gbody_outside;
+        sum.gbody_in_query += t.gbody_in_query;
+        sum.sel_eq_x_in_query += t.sel_eq_x_in_query;
+        sum.xy_body += t.xy_body;
+    }
+    eprintln!("census arm {name}: {sum:?}");
+    assert!(
+        sum.saturations >= min_saturations,
+        "arm {name} read too few saturations: {sum:?}"
+    );
+    assert!(
+        sum.processed >= min_clauses,
+        "arm {name} read too few clauses: {sum:?}"
+    );
+    if arm.select_ground || arm.ground_body_cut {
         assert!(
-            sum.saturations >= 100,
-            "arm {name} read too few saturations: {sum:?}"
+            sum.gbody > 0,
+            "arm {name} met no ground-bodied clause: {sum:?}"
         );
         assert!(
-            sum.processed > 10_000,
-            "arm {name} read too few clauses: {sum:?}"
+            sum.fc_head_gbody_outside > 0,
+            "arm {name} met no ground-bodied clause over f_e(u) outside a query context: {sum:?}"
         );
-        if arm.select_ground || arm.ground_body_cut {
-            assert!(
-                sum.gbody > 0,
-                "arm {name} met no ground-bodied clause: {sum:?}"
-            );
-            assert!(
-                sum.fc_head_gbody_outside > 0,
-                "arm {name} met no ground-bodied clause over f_e(u) outside a query context: {sum:?}"
-            );
-            assert!(
-                sum.gbody_in_query > 0,
-                "arm {name} met no ground-bodied query clause: {sum:?}"
-            );
-        } else {
-            assert_eq!(sum.gbody, 0, "the uncut arm cut a clause: {sum:?}");
-        }
+        assert!(
+            sum.gbody_in_query > 0,
+            "arm {name} met no ground-bodied query clause: {sum:?}"
+        );
+    } else {
+        assert_eq!(sum.gbody, 0, "the uncut arm cut a clause: {sum:?}");
     }
 }
+
+macro_rules! census_shards {
+    ($($mode:ident => $arm:literal),+ $(,)?) => {
+        $(
+            mod $mode {
+                mod census_flags_follow_bodies_and_no_body_holds_a_successor_term_of_a_constant {
+                    // The three modes together require at least 100 saturations and
+                    // more than 10,000 clauses, as the original per-arm census did.
+                    #[test]
+                    fn cautious() {
+                        super::super::check_census($arm, false, false, 34, 3_334);
+                    }
+
+                    #[test]
+                    fn eager() {
+                        super::super::check_census($arm, true, false, 33, 3_334);
+                    }
+
+                    #[test]
+                    fn cautious_with_counting() {
+                        super::super::check_census($arm, false, true, 33, 3_333);
+                    }
+                }
+            }
+        )+
+    };
+}
+
+census_shards!(default => 0, cut => 1, uncut => 2);
 
 /// The answer of HermiT 1.4.5 that a fixture's `.hermit` file records, in the format of
 /// the lane's `BatchHermit`: `UNSAT iri`, `SUB a b` for every entailed pair of distinct

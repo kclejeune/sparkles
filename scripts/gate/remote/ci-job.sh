@@ -159,6 +159,8 @@ left=$(until_end 60)
   log "only $left s left before the job's end"
   finish 3
 }
+# Match the batch gate's test profile to keep the server test link within its memory cap.
+export CARGO_PROFILE_TEST_DEBUG=${CARGO_PROFILE_TEST_DEBUG:-0}
 case $MODE in
   ci) run=(scripts/ci.sh --fast --changed "$BASE") ;;
   premerge) run=(scripts/premerge.sh) ;;
