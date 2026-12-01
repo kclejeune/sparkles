@@ -93,6 +93,19 @@ const PARTITIONS: usize = 16;
 /// The least set a pass keeps before it stops growing.
 const MIN_PASS_BYTES: u64 = 256 << 10;
 
+/// Whether duplicates are adjacent and whether spill may reorder the rows.
+pub(super) fn order_mode(
+    keys: &[VarId],
+    input_order: &[VarId],
+    value_ordered: bool,
+    numbered: bool,
+) -> (bool, bool) {
+    let adjacent = !keys.is_empty() && keys.iter().all(|v| input_order.contains(v));
+    let can_reorder =
+        !adjacent && !keys.is_empty() && (numbered || (input_order.is_empty() && !value_ordered));
+    (adjacent, can_reorder)
+}
+
 impl Distinct {
     /// `value_ordered` tells that the input is in an order that operator orders do not
     /// record, such as an ORDER BY's, which forbids passing rows to later passes.
@@ -106,7 +119,7 @@ impl Distinct {
         numbered: bool,
     ) -> Result<Self> {
         let keys = &vars[..vars.len() - usize::from(numbered)];
-        let adjacent = !keys.is_empty() && keys.iter().all(|v| input_order.contains(v));
+        let (adjacent, can_reorder) = order_mode(keys, input_order, value_ordered, numbered);
         // The first column of the input's order divides it into runs of one value, and
         // equal rows lie in one run. A numbered DISTINCT's order does not matter.
         let segment = (!adjacent && !numbered)
@@ -123,14 +136,7 @@ impl Distinct {
             emitted_empty: false,
             _charge: ctx.retained_charge(base)?,
             // Rows read back from disk come last, which only unordered input allows.
-            query: if adjacent
-                || keys.is_empty()
-                || (!numbered && (!input_order.is_empty() || value_ordered))
-            {
-                None
-            } else {
-                ctx.spill.clone()
-            },
+            query: ctx.spill.as_ref().filter(|_| can_reorder).cloned(),
             threshold: 0,
             frozen: false,
             writers: Vec::new(),

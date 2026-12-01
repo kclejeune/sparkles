@@ -21,41 +21,36 @@ use std::sync::Arc;
 /// No right row: the OPTIONAL extension of an unmatched left row.
 const NO_ROW: u32 = u32::MAX;
 
-fn key(ctx: &Ctx, node: &Node) -> Option<VarId> {
-    match &node.kind {
+/// Select the merge key using the order promised by each input.
+pub(super) fn eligible_key(
+    ctx: &Ctx,
+    node: &Node,
+    first: impl Fn(usize) -> Option<VarId>,
+) -> Option<VarId> {
+    let [left, right] = node.children.as_slice() else {
+        return None;
+    };
+    let key = match &node.kind {
         Kind::Join {
             algo: JoinAlgo::Merge,
             keys,
-        } => keys.first().copied(),
+        } => keys.first().copied().filter(|&key| first(0) == Some(key)),
         // An OPTIONAL merges on the key both inputs are sorted on when the switch that
         // selects the merge OPTIONAL in eager execution is on, so that EXPLAIN names
         // the same algorithm in both modes.
-        Kind::LeftJoin { .. } if ctx.opt.merge_left_join => {
-            node.children.first()?.sorted.first().copied()
-        }
+        Kind::LeftJoin { .. } if ctx.opt.merge_left_join => first(0),
         // MINUS and semi and anti joins compare the left row with the right input on
         // their shared variables. With one shared variable that both inputs bind on
         // every row, that comparison is equality of the key.
         Kind::Minus | Kind::HalfJoin { .. } => {
-            let [left, right] = &node.children[..] else {
-                return None;
-            };
             let mut shared = left.vars.iter().filter(|v| right.vars.contains(v));
-            let key = shared.next().copied();
-            if shared.next().is_some() { None } else { key }
+            let key = shared.next().copied()?;
+            (shared.next().is_none() && first(0) == Some(key)).then_some(key)
         }
         _ => None,
-    }
-}
-pub(super) fn eligible(ctx: &Ctx, node: &Node) -> bool {
-    let Some(key) = key(ctx, node) else {
-        return false;
-    };
-    node.children.len() == 2
-        && node
-            .children
-            .iter()
-            .all(|child| child.sorted.first() == Some(&key) && child.certain.contains(&key))
+    }?;
+    (left.certain.contains(&key) && right.certain.contains(&key) && first(1) == Some(key))
+        .then_some(key)
 }
 
 #[derive(Default)]
@@ -759,8 +754,8 @@ fn positions(vars: &[VarId], of: &[VarId]) -> Vec<Option<usize>> {
 impl Merge {
     /// The merge takes the condition of an OPTIONAL out of `node`, which the operator
     /// does not keep, so building it copies no expression.
-    pub(super) fn new(ctx: &Ctx, node: &mut Node) -> Result<Self> {
-        let keys = [key(ctx, node).expect("eligible merge key")];
+    pub(super) fn new(ctx: &Ctx, node: &mut Node, key: VarId) -> Result<Self> {
+        let keys = [key];
         let charge =
             ctx.retained_charge(node.vars.len() as u64 * 64 + keys.len() as u64 * 32 + 1024)?;
         let (left, right) = (
@@ -1733,7 +1728,10 @@ impl Merge {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::sparql::{cursor::FallbackPolicy, exec};
+    use crate::sparql::{
+        cursor::{FallbackPolicy, native_merge_key, streams_natively},
+        exec,
+    };
     use crate::store::{Store, StoreOptions};
 
     fn context(limit: u64) -> Arc<Ctx> {
@@ -2189,7 +2187,7 @@ mod tests {
                 if optional {
                     node.kind = Kind::LeftJoin { expr: None };
                 }
-                assert!(eligible(&ctx, &node));
+                assert_eq!(native_merge_key(&ctx, &node), Some(0));
                 let expected = rows(&exec::execute_materialized(&ctx, &node).unwrap().0.table);
                 let mut op =
                     Operator::build(&ctx, node, FallbackPolicy::RejectMaterialization).unwrap();
@@ -2271,7 +2269,7 @@ mod tests {
                 expr: Some(condition.clone()),
             };
             let ctx = context(1 << 20);
-            assert!(eligible(&ctx, &node));
+            assert_eq!(native_merge_key(&ctx, &node), Some(0));
             let expected = rows(&exec::execute_materialized(&ctx, &node).unwrap().0.table);
             let passing = expected.iter().filter(|row| !row[row.len() - 1].is_undef());
             assert!(passing.count() > 0 && expected.len() > lr.len() / 2);
@@ -3364,7 +3362,7 @@ mod tests {
                     let mut node = Node::leaf(kind.clone(), left.vars.clone(), 8.0, String::new());
                     node.sorted = vec![0];
                     node.children = vec![left, values(vec![0, 2], right)];
-                    assert!(eligible(&ctx, &node));
+                    assert_eq!(native_merge_key(&ctx, &node), Some(0));
                     let expected = rows(&exec::execute_materialized(&ctx, &node).unwrap().0.table);
                     let mut op =
                         Operator::build(&ctx, node.clone(), FallbackPolicy::RejectMaterialization)
@@ -3397,7 +3395,7 @@ mod tests {
             values(vec![0, 2], &[vec![0, 2]]),
         );
         node.children[0].certain.clear();
-        assert!(!eligible(&context(1 << 20), &node));
+        assert_eq!(native_merge_key(&context(1 << 20), &node), None);
         let op = Operator::build(
             &context(1 << 20),
             node,
@@ -3434,12 +3432,13 @@ mod tests {
         union.certain = vec![0, 1];
         let node = join(
             union,
-            values(vec![0, 2], &[vec![0, 5], vec![1, 6], vec![3, 7]]),
+            values(vec![0, 2], &[vec![0, 5], vec![1, 1], vec![3, 7]]),
         );
         let ctx = context(1 << 20);
-        assert!(eligible(&ctx, &node));
+        assert_eq!(native_merge_key(&ctx, &node), None);
         let expected = rows(&exec::execute_materialized(&ctx, &node).unwrap().0.table);
-        let mut op = Operator::build(&ctx, node, FallbackPolicy::RejectMaterialization).unwrap();
+        let mut op =
+            Operator::build(&ctx, node.clone(), FallbackPolicy::RejectMaterialization).unwrap();
         assert!(matches!(op.state, super::super::State::Binary(_)));
         let mut result = Vec::new();
         while let Some(batch) = op.next(&ctx, &CursorOptions::default(), 1).unwrap() {
@@ -3448,6 +3447,128 @@ mod tests {
         result.sort();
         assert_eq!(result, expected);
         assert_eq!(result.len(), 3);
+
+        let mut optional = node;
+        optional.kind = Kind::LeftJoin {
+            expr: Some(Expr::Cmp(
+                Box::new(Expr::Var(2)),
+                Box::new(Expr::Var(1)),
+                crate::sparql::expr::CmpOp::Gt,
+            )),
+        };
+        let tmp = tempfile::tempdir().unwrap();
+        let spill = crate::spill::Spill::open(&crate::spill::SpillOptions {
+            dir: tmp.path().to_path_buf(),
+            max_bytes: 1 << 20,
+            query_bytes: 1 << 20,
+            min_free_bytes: 0,
+            encrypted: false,
+        })
+        .unwrap();
+        let expected = [
+            [Some(0), Some(2), Some(5)],
+            [Some(1), Some(2), None],
+            [Some(2), Some(1), None],
+            [Some(3), Some(1), Some(7)],
+        ]
+        .map(|row| {
+            row.into_iter()
+                .map(|x| x.map_or(Id::UNDEF, |n| Id::from_i64(n).unwrap()))
+                .collect::<Vec<_>>()
+        });
+        for spill in [None, Some(&spill)] {
+            let ctx = context_with_spill(1 << 20, spill);
+            assert!(streams_natively(&ctx, &optional).unwrap());
+            let mut op = Operator::build(
+                &ctx,
+                optional.clone(),
+                FallbackPolicy::RejectMaterialization,
+            )
+            .unwrap();
+            assert!(matches!(op.state, super::super::State::Binary(_)));
+            let mut result = Vec::new();
+            while let Some(batch) = op.next(&ctx, &CursorOptions::default(), 1).unwrap() {
+                result.extend(rows(&batch.table));
+            }
+            result.sort();
+            assert_eq!(result, expected);
+            assert_eq!(native_merge_key(&ctx, &optional), None);
+        }
+    }
+
+    #[test]
+    fn optional_merge_key_follows_the_order_that_survives_its_inputs() {
+        use super::super::State;
+        use crate::index::Perm;
+        use crate::sparql::plan::{GraphFilter, ScanSpec, project};
+
+        let mut scan = Node::leaf(
+            Kind::Scan(ScanSpec {
+                perm: Perm::Spo,
+                prefix: Vec::new(),
+                cols: vec![(0, 0), (2, 1)],
+                eqs: Vec::new(),
+                graph: GraphFilter::Default,
+                graph_col: 3,
+                dedup: false,
+                src: None,
+            }),
+            vec![0, 1],
+            10.0,
+            String::new(),
+        );
+        scan.certain = scan.vars.clone();
+        // The scan's index order is available even when the plan carries no hint.
+        let mut filtered = Node::leaf(
+            Kind::Filter(vec![Expr::Var(1)]),
+            vec![0, 1],
+            5.0,
+            String::new(),
+        );
+        filtered.certain = scan.certain.clone();
+        filtered.children.push(scan);
+        for (projected, certain, enabled, expected) in [
+            (vec![0], true, true, Some(0)),
+            (vec![1], true, true, None),
+            (vec![0], false, true, None),
+            (vec![0], true, false, None),
+        ] {
+            let ctx = context_set(1 << 20, None, true, |ctx| ctx.opt.merge_left_join = enabled);
+            let mut left = project(filtered.clone(), projected, &ctx);
+            if !certain {
+                left.certain.clear();
+            }
+            let mut optional = join(left, values(vec![0, 1], &[vec![0, 5]]));
+            optional.kind = Kind::LeftJoin {
+                expr: Some(Expr::Var(1)),
+            };
+            assert_eq!(native_merge_key(&ctx, &optional), expected);
+            let op =
+                Operator::build(&ctx, optional, FallbackPolicy::RejectMaterialization).unwrap();
+            let selected = match op.state {
+                State::Merge(merge) => Some(merge.key()),
+                State::Binary(_) => None,
+                _ => panic!("unexpected OPTIONAL operator"),
+            };
+            assert_eq!(selected, expected);
+        }
+
+        let ctx = context(1 << 20);
+        let mut ripple = join(values(vec![0], &[vec![0]]), values(vec![1], &[vec![0]]));
+        ripple.certain = vec![0, 1];
+        ripple.kind = Kind::KeyedJoin {
+            expr: Expr::Eq(Box::new(Expr::Var(0)), Box::new(Expr::Var(1))),
+            left: 0,
+            right: 1,
+            ripple: true,
+        };
+        let mut optional = join(ripple, values(vec![0, 2], &[vec![0, 5]]));
+        optional.kind = Kind::LeftJoin {
+            expr: Some(Expr::Var(2)),
+        };
+        assert_eq!(native_merge_key(&ctx, &optional), None);
+        let op = Operator::build(&ctx, optional, FallbackPolicy::RejectMaterialization).unwrap();
+        assert!(matches!(op.state, State::Binary(_)));
     }
 
     /// Debug builds check that output batches keep the order their operator claims.

@@ -3962,16 +3962,6 @@ pub(super) fn drain(
     Ok(())
 }
 
-/// What runs an operator, which decides the order its output keeps.
-enum Role {
-    Merge,
-    Binary,
-    Group,
-    Blocking,
-    Fallback,
-    Streamed,
-}
-
 /// Plan kinds whose eager output order a caller may observe without ORDER BY, such as
 /// a ranking. A fallback keeps their order rather than re-sorting them.
 fn ranked(kind: &Kind) -> bool {
@@ -4030,82 +4020,102 @@ fn value_ordered(node: &Node) -> bool {
     }
 }
 
-/// The order an operator's output keeps, from its plan node (whose children are
-/// shells carrying the order of their operators) and its child operators.
-fn output_order(node: &Node, children: &[Operator], role: Role) -> Vec<VarId> {
-    let child = |i: usize| children.get(i).map_or(&[][..], |c| c.order.as_slice());
-    // A join fills an unbound input value from the other input, which moves the row
-    // out of the input's order on that variable.
-    let kept = |order: &[VarId], side: &Node, other: &Node| -> Vec<VarId> {
-        order
-            .iter()
-            .take_while(|v| side.certain.contains(v) || !other.vars.contains(v))
-            .copied()
-            .collect()
-    };
-    let order = match role {
-        // Output is left-major: each left row with its matches in turn.
-        Role::Merge => kept(child(0), &node.children[0], &node.children[1]),
-        // Output is probe-major. Semi, anti and MINUS joins pass probe rows unchanged.
-        Role::Binary => {
+/// The order an operator's output keeps when its parent needs it.
+fn output_order(
+    node: &Node,
+    fallback: bool,
+    child: impl FnOnce(usize) -> Vec<VarId>,
+) -> Vec<VarId> {
+    let mut order = match &node.kind {
+        // The eager output is re-sorted on load, except for rankings.
+        _ if fallback && ranked(&node.kind) => Vec::new(),
+        _ if fallback => node.sorted.clone(),
+        // Ripple reads both inputs alternately and emits matches as they arrive.
+        _ if ripple::eligible(node) => Vec::new(),
+        // Merge joins are left-major and binary joins are probe-major. Merge
+        // candidates always probe on the left.
+        _ if binary::eligible(node) => {
             let probe = binary::probe_side(node);
-            match node.kind {
-                Kind::HalfJoin { .. } | Kind::Minus => child(probe).to_vec(),
-                _ => kept(
-                    child(probe),
-                    &node.children[probe],
-                    &node.children[1 - probe],
-                ),
-            }
-        }
-        Role::Group => Vec::new(),
-        Role::Blocking => match &node.kind {
-            Kind::Sort(vars) => vars.clone(),
-            _ => Vec::new(),
-        },
-        // The eager subtree's output is re-sorted on load when it does not hold the
-        // planner's order.
-        Role::Fallback if ranked(&node.kind) => Vec::new(),
-        Role::Fallback => node.sorted.clone(),
-        Role::Streamed => match &node.kind {
-            Kind::Scan(spec) | Kind::RangeScan(spec, _) => {
-                spec.cols.iter().map(|&(_, v)| v).collect()
-            }
-            Kind::Values(table) => table.sorted.clone(),
-            // pairs come in subject order and each subject's predicates in order
-            Kind::PatternScan(_) => node.sorted.clone(),
-            Kind::Path {
-                bound_from_left: false,
-                ..
-            } => walk::order(node),
-            // A path over its input joins each batch with the paths of its start nodes.
-            Kind::Path { .. } => Vec::new(),
-            // Keys come in index order, one row each.
-            Kind::GroupCountScan { key, .. } => vec![*key],
-            Kind::Project(_)
-            | Kind::Distinct
-            | Kind::Filter(_)
-            | Kind::Extend(..)
-            | Kind::Slice { .. } => child(0).to_vec(),
-            Kind::Union if children.len() == 1 => child(0).to_vec(),
-            // Each input row expands in place, but an unbound input value may be
-            // filled.
-            Kind::IndexJoin(_) | Kind::Assign(..) | Kind::Unfold { .. } | Kind::Unpack { .. } => {
-                let fills = expand::fills(node);
-                child(0)
+            let mut order = child(probe);
+            if !matches!(node.kind, Kind::HalfJoin { .. } | Kind::Minus) {
+                // Filling an unbound input value can move the row out of order.
+                let side = &node.children[probe];
+                let other = &node.children[1 - probe];
+                let len = order
                     .iter()
-                    .take_while(|v| node.children[0].certain.contains(v) || !fills.contains(v))
-                    .copied()
-                    .collect()
+                    .take_while(|v| side.certain.contains(v) || !other.vars.contains(v))
+                    .count();
+                order.truncate(len);
             }
-            // Concatenated UNION arms are not ordered, and counts are a single row.
-            _ => Vec::new(),
-        },
+            order
+        }
+        Kind::Sort(vars) if node.children.len() == 1 => vars.clone(),
+        Kind::Scan(spec) | Kind::RangeScan(spec, _) => spec.cols.iter().map(|&(_, v)| v).collect(),
+        Kind::Values(table) => table.sorted.clone(),
+        // Pairs come in subject order and each subject's predicates in order.
+        Kind::PatternScan(_) => node.sorted.clone(),
+        Kind::Path { .. } if walk::eligible(node) => walk::order(node),
+        // Keys come in index order, one row each.
+        Kind::GroupCountScan { key, .. } => vec![*key],
+        Kind::Project(_)
+        | Kind::Distinct
+        | Kind::Filter(_)
+        | Kind::Extend(..)
+        | Kind::Slice { .. } => child(0),
+        Kind::Union if node.children.len() == 1 => child(0),
+        // Each input row expands in place, but an unbound value may be filled.
+        Kind::IndexJoin(_) | Kind::Assign(..) | Kind::Unfold { .. } | Kind::Unpack { .. } => {
+            let fills = expand::fills(node);
+            let mut order = child(0);
+            let len = order
+                .iter()
+                .take_while(|v| node.children[0].certain.contains(v) || !fills.contains(v))
+                .count();
+            order.truncate(len);
+            order
+        }
+        // Concatenated UNION arms are unordered, and counts are a single row.
+        _ => Vec::new(),
     };
+    let len = order.iter().take_while(|v| node.vars.contains(v)).count();
+    order.truncate(len);
     order
-        .into_iter()
-        .take_while(|v| node.vars.contains(v))
-        .collect()
+}
+
+/// The order of a native input whose parent requests it. Admission checks native
+/// execution separately. This follows only the child whose order the operator keeps.
+fn native_order(ctx: &Ctx, node: &Node) -> Vec<VarId> {
+    if let Kind::GraphBranches(plans) = &node.kind
+        && let [branch] = plans.inputs.as_slice()
+    {
+        return native_order(ctx, branch);
+    }
+    output_order(node, false, |i| {
+        let Some(input) = node.children.get(i) else {
+            return Vec::new();
+        };
+        let order = native_order(ctx, input);
+        // With an order to preserve, only a numbered DISTINCT can reorder its
+        // input on spill. Its last variable belongs to the output alone.
+        if ctx.spill.is_some()
+            && !order.is_empty()
+            && super::demand::numbered_distinct(node)
+            && distinct::order_mode(&node.vars[..node.vars.len() - 1], &order, false, true).1
+        {
+            Vec::new()
+        } else {
+            order
+        }
+    })
+}
+
+/// Merge eligibility for native inputs, shared by admission and the builder's
+/// order request. The build uses the same selector with the orders it constructed,
+/// including those restored by an eager fallback.
+fn native_merge_key(ctx: &Ctx, node: &Node) -> Option<VarId> {
+    merge::eligible_key(ctx, node, |i| {
+        native_order(ctx, &node.children[i]).first().copied()
+    })
 }
 
 impl Operator {
@@ -4290,7 +4300,14 @@ impl Operator {
         // it relies on none (item 93). A LIMIT or OFFSET chooses its rows by their
         // order, so it relies on it whatever its parent needs. Other operators may use
         // their inputs' order.
-        let hashes = joins && ctx.spill.is_some() && !merge::eligible(ctx, &node);
+        // A permissive build may restore a fallback's advertised order. Preserve
+        // demand for that case, then select the key from the built inputs below.
+        let hashes = joins
+            && ctx.spill.is_some()
+            && native_merge_key(ctx, &node).is_none()
+            && (fallback == FallbackPolicy::RejectMaterialization
+                || merge::eligible_key(ctx, &node, |i| node.children[i].sorted.first().copied())
+                    .is_none());
         let order_free_group = incremental_group
             && match &node.kind {
                 Kind::Group { aggs, .. } => aggs.iter().all(|(_, agg)| group::order_free(ctx, agg)),
@@ -4386,7 +4403,12 @@ impl Operator {
         }
         // A merge join needs both inputs ordered on its key. When an input cannot
         // promise that order, the hash join takes its place.
-        let incremental_merge = !materializes && merge::eligible(ctx, &node);
+        let merge_key = if joins {
+            merge::eligible_key(ctx, &node, |i| children[i].order.first().copied())
+        } else {
+            None
+        };
+        let incremental_merge = merge_key.is_some();
         let incremental_binary = !incremental_merge && joins;
         let growing = matches!(
             node.kind,
@@ -4417,25 +4439,11 @@ impl Operator {
             || spatial_join
             || spatial_knn
             || view_reader;
-        let mut order = output_order(
-            &node,
-            &children,
-            if incremental_merge {
-                Role::Merge
-            } else if incremental_binary {
-                Role::Binary
-            } else if incremental_group || run_group {
-                Role::Group
-            } else if native_blocking {
-                Role::Blocking
-            } else if materializes {
-                Role::Fallback
-            } else {
-                Role::Streamed
-            },
-        );
-        let merge = incremental_merge
-            .then(|| merge::Merge::new(ctx, &mut node))
+        let mut order = output_order(&node, materializes && !native_blocking, |i| {
+            children.get(i).map_or_else(Vec::new, |c| c.order.clone())
+        });
+        let merge = merge_key
+            .map(|key| merge::Merge::new(ctx, &mut node, key))
             .transpose()?;
         let group = incremental_group
             .then(|| group::Group::new(ctx, &node))
@@ -4790,7 +4798,7 @@ impl Operator {
             info.redact();
         }
         info.actual_rows = 0;
-        let order = output_order(&node, std::slice::from_ref(&child), Role::Blocking);
+        let order = output_order(&node, false, |_| Vec::new());
         Ok(Self {
             vars: node.vars.clone(),
             reason: Some(format!(

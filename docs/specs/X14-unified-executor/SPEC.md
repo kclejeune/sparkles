@@ -1294,9 +1294,15 @@ merge, and the
 records it. A follow-up in the
 [pair-condition X05 outcome](../X05-streaming-query-execution.md#pair-conditions-in-the-streamed-merge-2026-11-23)
 enables `merge_pair_conditions` by default to test eligible single-key pairs before
-copying output rows; measuring the streamed-to-eager ratio on `knows-*` and admitting
-eligible EXISTS conditions once item 1105 unifies merge-order derivation remain under
-item 570.
+copying output rows. Item 570 still measures the streamed-to-eager ratio on `knows-*`
+and admits eligible EXISTS conditions.
+
+Item 1105 shares the cursor's input-order rules and merge-key selection with admission.
+A cursor can merge an OPTIONAL when both input operators keep the same leading key
+and bind it on every row, with `merge_left_join` enabled. Projection and filtering
+preserve an input order when the key survives. A concatenated UNION supplies no order
+and the conditional OPTIONAL streams through the hash join. The regression checks the
+selected operator and the rows it emits with spill enabled and disabled.
 
 ### One grouping operator
 
