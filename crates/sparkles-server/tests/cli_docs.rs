@@ -1,5 +1,8 @@
 //! `sparkles completions`, `sparkles man` and `sparkles openapi` as the real binary
-//! (spec X03).
+//! (spec X03), and the CLI output and status scenarios from X12.
+
+#[path = "cli_docs/scenarios.rs"]
+mod scenarios;
 
 use std::process::{Command, Output};
 

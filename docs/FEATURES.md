@@ -249,6 +249,9 @@ instruction counts, and the limits of attributing them to layout.
 These are documented scope and compatibility choices. They do not mark a completed
 roadmap item as unfinished or promise another implementation.
 
+* The CLI compatibility suite covers selected machine output, output channels and
+  exit statuses for query, update, check and map. The
+  [development guide](DEVELOPMENT.md#implemented-compatibility-checks) lists the scenarios.
 * Predicate patterns answer counts of distinct subjects, rather than `COUNT(*)` per
   predicate. Queries that count triples use the ordinary permutations. Encoded IRIs and
   alternative block codecs are not available because their measured savings did not
