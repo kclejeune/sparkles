@@ -92,12 +92,15 @@ pub struct RootSt {
     edged: FxHashSet<u32>,
     /// the context's maximal ground atoms and equalities of constants, in the order found,
     /// which its successors take as markers
-    ground: Vec<Lit>,
-    ground_set: FxHashSet<Lit>,
-    /// the ground markers sent, by successor
-    gsent: FxHashSet<(Ex, Lit)>,
+    ground: Vec<u32>,
+    /// The position of each XL id in `ground`.
+    ground_positions: FxHashMap<u32, u32>,
+    /// The last position of the contiguous prefix sent to each destination.
+    ground_sent_through: FxHashMap<Ex, u32>,
+    /// Sends outside that prefix, including repair sends for literals absent from `ground`.
+    ground_sent_early: FxHashSet<(Ex, u32)>,
     /// in another context, the ground markers it holds
-    gmarks: FxHashSet<Lit>,
+    gmarks: FxHashSet<u32>,
     /// the context's edges over `f_e(u)`, by existential restriction and constant
     succ_set: FxHashSet<(Ex, u32)>,
     /// the existential restrictions and constants of the context's edges over `f_e(u)` to
@@ -489,14 +492,76 @@ impl RootSt {
             + map_vec_bytes_poll(&self.ready, tick)?
             + hash_table_bytes(self.seen.capacity(), std::mem::size_of::<u32>())
             + hash_table_bytes(self.edged.capacity(), std::mem::size_of::<u32>())
-            + self.ground.capacity() * std::mem::size_of::<Lit>()
-            + hash_table_bytes(self.ground_set.capacity(), std::mem::size_of::<Lit>())
-            + hash_table_bytes(self.gsent.capacity(), std::mem::size_of::<(Ex, Lit)>())
-            + hash_table_bytes(self.gmarks.capacity(), std::mem::size_of::<Lit>())
+            + self.ground.capacity() * std::mem::size_of::<u32>()
+            + hash_table_bytes(
+                self.ground_positions.capacity(),
+                std::mem::size_of::<(u32, u32)>(),
+            )
+            + hash_table_bytes(
+                self.ground_sent_through.capacity(),
+                std::mem::size_of::<(Ex, u32)>(),
+            )
+            + hash_table_bytes(
+                self.ground_sent_early.capacity(),
+                std::mem::size_of::<(Ex, u32)>(),
+            )
+            + hash_table_bytes(self.gmarks.capacity(), std::mem::size_of::<u32>())
             + hash_table_bytes(self.succ_set.capacity(), std::mem::size_of::<(Ex, u32)>())
             + map_vec_bytes_poll(&self.by_succ, tick)?
             + map_vec_bytes_poll(&self.pred_pending, tick)?
             + hash_table_bytes(self.seeded_aux.capacity(), std::mem::size_of::<u32>()))
+    }
+
+    /// The next position after the contiguous prefix already sent to `w`.
+    fn next_ground_send(&self, w: Ex) -> usize {
+        self.ground_sent_through
+            .get(&w)
+            .map_or(0, |&p| p as usize + 1)
+    }
+
+    /// Records a delivery before sending it. Ordinary successor replay moves through `ground`
+    /// in order. Repair and a send across a gap use an exact key until replay reaches it.
+    fn record_ground_send<S: Sink>(
+        &mut self,
+        w: Ex,
+        xid: u32,
+        position: Option<u32>,
+        out: &mut S,
+    ) -> Option<bool> {
+        let Some(position) = position else {
+            return Self::ins_admit(&mut self.ground_sent_early, (w, xid), out);
+        };
+        let next = self.next_ground_send(w);
+        if (position as usize) < next {
+            return Some(false);
+        }
+        if position as usize > next {
+            return Self::ins_admit(&mut self.ground_sent_early, (w, xid), out);
+        }
+        let sent = &mut self.ground_sent_through;
+        if let Some(last) = sent.get_mut(&w) {
+            *last = position;
+        } else {
+            let entry = std::mem::size_of::<(Ex, u32)>();
+            let before = sent.capacity();
+            let Some(bound) = hash_table_grow_bound(sent.len(), before, 1, entry) else {
+                out.speculative_overflow();
+                return None;
+            };
+            if bound > 0 && !out.admit_dl(bound) {
+                return None;
+            }
+            sent.insert(w, position);
+            if bound > 0 {
+                out.commit_dl(
+                    bound,
+                    hash_table_bytes(sent.capacity(), entry) - hash_table_bytes(before, entry),
+                );
+            }
+        }
+        // Keep the sparse keys append-only so capacity accounting stays exact when a replay
+        // crosses one. Later sends in the prefix no longer need to look up the key.
+        Some(!self.ground_sent_early.contains(&(w, xid)))
     }
 
     /// Pre-admits and inserts `v` into `set`. Returns `Some(true)` when inserted,
@@ -2687,7 +2752,11 @@ fn defer_ground_holder<S: Sink>(
     if out.dl().mrepair & MREPAIR_ON == 0
         || condition == pivot
         || condition.kind() != XL
-        || !d.root.as_ref().is_some_and(|r| r.gmarks.contains(&pivot))
+        || pivot.kind() != XL
+        || !d
+            .root
+            .as_ref()
+            .is_some_and(|r| r.gmarks.contains(&pivot.xid()))
         || !ground_trigger(out.dl().lits.view(condition, inv_of(ix, dix(ix))))
     {
         return Some(false);
@@ -4458,12 +4527,18 @@ fn ground_out<S: Sink>(ix: &Index, st: &mut State, l: Lit, out: &mut S) {
         x.store.interrupted = true;
         return;
     };
-    if r.ground_set.contains(&l) {
+    let xid = l.xid();
+    if r.ground_positions.contains_key(&xid) {
         return;
     }
-    let Some(bound) = set_insert_bound(&r.ground_set, &l)
-        .and_then(|a| vec_grow_bound(&r.ground).and_then(|b| a.checked_add(b)))
-    else {
+    let positions = &mut r.ground_positions;
+    let before = positions.capacity();
+    let entry = std::mem::size_of::<(u32, u32)>();
+    let Some((position, bound)) = (|| {
+        let position = u32::try_from(r.ground.len()).ok()?;
+        let map = hash_table_grow_bound(positions.len(), before, 1, entry)?;
+        Some((position, map.checked_add(vec_grow_bound(&r.ground)?)?))
+    })() else {
         out.speculative_overflow();
         x.store.interrupted = true;
         return;
@@ -4472,27 +4547,24 @@ fn ground_out<S: Sink>(ix: &Index, st: &mut State, l: Lit, out: &mut S) {
         x.store.interrupted = true;
         return;
     }
-    let delta =
-        set_insert_delta(&mut r.ground_set, l).unwrap_or(0) + vec_push_delta(&mut r.ground, l);
+    positions.insert(xid, position);
+    let delta = hash_table_bytes(positions.capacity(), entry) - hash_table_bytes(before, entry)
+        + vec_push_delta(&mut r.ground, xid);
     if bound > 0 {
         out.commit_dl(bound, delta);
     }
-    for w in successors(ix, st) {
-        send_ground(st, w, l, out);
-    }
-}
-
-/// Sends the successor w the marker of the ground literal l, once.
-fn send_ground<S: Sink>(st: &mut State, w: Ex, l: Lit, out: &mut S) {
-    let Some(x) = ds_admit(st, out) else { return };
-    let Some(r) = root_admit(x, out) else {
-        x.store.interrupted = true;
-        return;
-    };
-    match RootSt::ins_admit(&mut r.gsent, (w, l), out) {
-        Some(true) => out.send(w, Concl::HypL(l.xid())),
-        Some(false) => {}
-        None => x.store.interrupted = true,
+    let to = successors(ix, st);
+    let x = ds(st);
+    let r = x.root.as_deref_mut().expect("root initialized above");
+    for w in to {
+        match r.record_ground_send(w, xid, Some(position), out) {
+            Some(true) => out.send(w, Concl::HypL(xid)),
+            Some(false) => {}
+            None => {
+                x.store.interrupted = true;
+                return;
+            }
+        }
     }
 }
 
@@ -4506,14 +4578,22 @@ pub(super) fn new_succ<S: Sink>(st: &mut State, w: Ex, out: &mut S) {
     {
         m_tell(st, w, out);
     }
-    let Some(ls) = dl(st)
-        .and_then(|x| x.root.as_deref())
-        .map(|r| r.ground.clone())
-    else {
+    let Some(x) = st.extra.as_mut().and_then(|x| x.dl.as_deref_mut()) else {
         return;
     };
-    for l in ls {
-        send_ground(st, w, l, out);
+    let Some(r) = x.root.as_deref_mut() else {
+        return;
+    };
+    for position in r.next_ground_send(w)..r.ground.len() {
+        let xid = r.ground[position];
+        match r.record_ground_send(w, xid, Some(position as u32), out) {
+            Some(true) => out.send(w, Concl::HypL(xid)),
+            Some(false) => {}
+            None => {
+                x.store.interrupted = true;
+                return;
+            }
+        }
     }
 }
 
@@ -4530,7 +4610,7 @@ pub fn hyp_l<S: Sink>(st: &mut State, xid: u32, out: &mut S) -> bool {
         x.store.interrupted = true;
         return false;
     };
-    match RootSt::ins_admit(&mut r.gmarks, l, out) {
+    match RootSt::ins_admit(&mut r.gmarks, xid, out) {
         Some(true) => {}
         Some(false) => return false,
         None => {
@@ -5575,9 +5655,11 @@ fn root_unit(x: &DlSt, m: &MRep, l: Lit) -> bool {
 /// The root sends the marker of `l` to the context `d`, once. Returns `false` if pre-admission
 /// refused the marker-tracking table growth.
 fn m_fwd<S: Sink>(r: &mut RootSt, d: Ex, l: Lit, out: &mut S) -> bool {
-    match RootSt::ins_admit(&mut r.gsent, (d, l), out) {
+    let xid = l.xid();
+    let position = r.ground_positions.get(&xid).copied();
+    match r.record_ground_send(d, xid, position, out) {
         Some(true) => {
-            out.send(d, Concl::HypL(l.xid()));
+            out.send(d, Concl::HypL(xid));
             out.dl().count_mrepair(1);
             out.worked(1);
             out.dl().mcount[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -6632,10 +6714,10 @@ pub(super) fn marker_ctx(
     let dx = dix(ix);
     let inv = inv_of(ix, dx);
     let is_root = dx.root == Some(me);
-    // bounds on what the copy holds and on its two scratch sets of ground literals, with
+    // bounds on what the copy holds and on its scratch set of ground literals, with
     // the slack of a vector's or a table's capacity
     let ground = x.root.as_deref().map_or(0, |r| r.ground.len());
-    let scratch = (SLACK * ground * 2 * (std::mem::size_of::<Lit>() + 1)) as isize;
+    let scratch = (SLACK * ground * (std::mem::size_of::<Lit>() + 1)) as isize;
     let mut kept = ground * std::mem::size_of::<Lit>()
         + (x.edges().len() + x.root.as_deref().map_or(0, |r| r.by_succ.len()) + st.subs.len())
             * std::mem::size_of::<Ex>();
@@ -6666,16 +6748,6 @@ pub(super) fn marker_ctx(
     {
         // every maximal literal of a processed clause other than a marker, dead or not,
         // since a clause can have several and Stored::max holds the first
-        let mut ground: FxHashSet<Lit> =
-            FxHashSet::with_capacity_and_hasher(r.ground.len(), Default::default());
-        for &l in &r.ground {
-            if !rd.read(1) {
-                return Err(());
-            }
-            #[cfg(test)]
-            super::dl_rules::meter_probe::visit(1);
-            ground.insert(l);
-        }
         let mut own: FxHashSet<Lit> = FxHashSet::default();
         for i in 0..x.store.clauses.len() as u32 {
             // a read for the clause and one for each of its maximal literals
@@ -6689,15 +6761,16 @@ pub(super) fn marker_ctx(
                 if !rd.read(1) {
                     return Err(());
                 }
-                if ground.contains(&m) {
+                if m.kind() == XL && r.ground_positions.contains_key(&m.xid()) {
                     own.insert(m);
                 }
             }
         }
-        for &l in &r.ground {
+        for &xid in &r.ground {
             if !rd.read(1) {
                 return Err(());
             }
+            let l = Lit::xl(xid);
             if own.contains(&l) && ground_trigger(lits.view(l, inv)) {
                 held.push(l);
             }
@@ -6823,11 +6896,11 @@ pub(super) fn marker_def(
     let is_root = is_root(ix, m.me);
     let mut rd = Reads::new(poll);
     let mut marks = Vec::new();
-    for &l in x.root.as_deref().into_iter().flat_map(|r| &r.gmarks) {
+    for &xid in x.root.as_deref().into_iter().flat_map(|r| &r.gmarks) {
         if !rd.read(1) {
             return Err(());
         }
-        marks.push(l);
+        marks.push(Lit::xl(xid));
     }
     for s in &x.store.clauses {
         if !rd.read(1) {
@@ -7798,6 +7871,117 @@ pub(super) mod tests {
         match run.lits.lit(XLit::Atom(a, c(u, ix)), inv_of(ix, dix(ix))) {
             Made::Lit(l) => l,
             _ => panic!("a literal"),
+        }
+    }
+
+    #[test]
+    fn ground_send_prefix_preserves_early_repair_and_successor_order() {
+        let mut sig = Sig::new();
+        let [a, b, d] = ["A", "B", "D"].map(|name| sig.class(name));
+        let u = sig.ind("u");
+        let (ix, _) = probe_ix(sig);
+        let run = DlRun::new(false, Default::default());
+        let [a, b, d] = [a, b, d].map(|class| glit(&run, &ix, class, u));
+        let mut st = State::default();
+        let mut out = Stops::new(&run);
+        let (first, second) = (500, Ex::MAX);
+
+        ground_out(&ix, &mut st, a, &mut out);
+        assert!(m_fwd(rst(&mut st, &out), first, b, &mut out));
+        ground_out(&ix, &mut st, b, &mut out);
+        ground_out(&ix, &mut st, d, &mut out);
+        assert!(m_fwd(rst(&mut st, &out), first, d, &mut out));
+        new_succ(&mut st, first, &mut out);
+        new_succ(&mut st, second, &mut out);
+        assert!(m_fwd(rst(&mut st, &out), first, d, &mut out));
+        new_succ(&mut st, first, &mut out);
+        ground_out(&ix, &mut st, a, &mut out);
+
+        let r = rst(&mut st, &out);
+        assert_eq!(r.next_ground_send(first), 3);
+        assert_eq!(r.next_ground_send(second), 3);
+        assert_eq!(r.ground_sent_early.len(), 2);
+        assert_eq!(
+            out.sent,
+            [
+                (first, b),
+                (first, d),
+                (first, a),
+                (second, a),
+                (second, b),
+                (second, d)
+            ]
+            .map(|(to, l)| (to, Concl::HypL(l.xid())))
+        );
+        let mut copied = st.clone();
+        out.sent.clear();
+        new_succ(&mut copied, second, &mut out);
+        assert!(out.sent.is_empty());
+    }
+
+    #[test]
+    fn ground_send_growth_is_admitted_before_replay() {
+        struct Ledger {
+            remaining: usize,
+            asked: usize,
+            kept: usize,
+        }
+
+        impl Sink for Ledger {
+            fn send(&mut self, _: Ex, _: Concl) {}
+            fn me(&mut self, _: Concl) {}
+            fn admit_dl(&mut self, bytes: usize) -> bool {
+                self.asked = bytes;
+                bytes <= self.remaining
+            }
+            fn commit_dl(&mut self, admitted: usize, kept: usize) {
+                assert!(kept <= admitted);
+                self.kept += kept;
+            }
+        }
+
+        for position in [Some(0), Some(1), None] {
+            let mut r = RootSt::default();
+            let mut out = Ledger {
+                remaining: usize::MAX,
+                asked: 0,
+                kept: 0,
+            };
+            let before = r.bytes();
+            assert_eq!(
+                r.record_ground_send(0, u32::MAX, position, &mut out),
+                Some(true)
+            );
+            let cap = r.ground_sent_through.capacity() + r.ground_sent_early.capacity();
+            for to in 1..cap as Ex {
+                assert_eq!(
+                    r.record_ground_send(to, u32::MAX, position, &mut out),
+                    Some(true)
+                );
+            }
+            assert_eq!(out.kept, r.bytes() - before);
+            let entry = std::mem::size_of::<(Ex, u32)>();
+            let growth = super::super::dl_clause::next_hash_table_bytes(cap, entry).unwrap();
+            let before = r.bytes();
+            out.remaining = growth - 1;
+            assert_eq!(
+                r.record_ground_send(100, u32::MAX, position, &mut out),
+                None
+            );
+            assert_eq!(out.asked, growth);
+            assert_eq!(r.bytes(), before);
+            out.remaining = growth;
+            let kept = out.kept;
+            assert_eq!(
+                r.record_ground_send(100, u32::MAX, position, &mut out),
+                Some(true)
+            );
+            assert_eq!(out.kept - kept, growth - hash_table_bytes(cap, entry));
+            assert_eq!(out.kept - kept, r.bytes() - before);
+            assert_eq!(
+                r.record_ground_send(100, u32::MAX, position, &mut out),
+                Some(false)
+            );
         }
     }
 
@@ -10445,7 +10629,7 @@ pub(super) mod tests {
             r.edges.insert(cu, many.clone());
             for &d in &many {
                 mh.reach_set.insert(d);
-                r.gsent.insert((d, ga));
+                r.ground_sent_early.insert((d, ga.xid()));
             }
             drop(mh);
             let before = run.bytes();
@@ -19553,7 +19737,11 @@ Ontology(<http://example.org/g6>
                         "{cfg} {label}: destination must send DEdge(dest, E) to successor w"
                     );
                     assert!(
-                        r_st.gsent.contains(&(w, lg))
+                        (r_st.ground_sent_early.contains(&(w, lg.xid()))
+                            || r_st
+                                .ground_positions
+                                .get(&lg.xid())
+                                .is_some_and(|&p| { (p as usize) < r_st.next_ground_send(w) }))
                             && out.sent.iter().any(|&(to, c)| {
                                 to == w && matches!(c, Concl::HypL(xid) if xid == lg.xid())
                             }),
