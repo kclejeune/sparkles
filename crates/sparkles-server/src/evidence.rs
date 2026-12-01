@@ -690,25 +690,103 @@ fn policy(
     ds: &sparkles::Dataset,
     branch: &str,
 ) -> Option<Arc<sparkles::access::GraphAccess>> {
-    use crate::auth::{Endpoint, Level, on_branch};
+    use crate::auth::{Endpoint, Level};
     let name = ds.name()?;
     let server = st.get(name)?;
     if server.dataset.dataset_id() != ds.dataset_id() {
         return None;
     }
-    let qualified = on_branch(name, branch);
-    if !p.can_at(&qualified, Endpoint::Query, Level::Read) {
-        return None;
-    }
-    let opts = crate::http::caller::CallerContext::for_caller(st, &server, p).options_on(
+    p.active_grants(name, branch, Endpoint::Query, Level::Read, None)
+        .map(|grants| grants.access)
+}
+
+/// Build an authorized, commit-pinned [`sparkles::evidence::ReadContractRequest`] for
+/// `p` on `name` / `execution.branch`.
+#[allow(dead_code, clippy::too_many_arguments)]
+pub(crate) fn read_contract_for(
+    st: &AppState,
+    logical: &crate::state::Dataset,
+    main_name: &str,
+    p: &Principal,
+    execution: &Execution,
+    at: sparkles::history::At,
+    policies: sparkles::evidence::PolicySelection,
+    bitemporal: sparkles::evidence::BitemporalSelection,
+) -> ApiResult<sparkles::evidence::ReadContractRequest> {
+    use crate::auth::{Endpoint, Level, on_branch};
+    let Some(grants) = p.active_grants(
+        main_name,
+        &execution.branch,
+        Endpoint::Query,
+        Level::Read,
+        Some(sparkles::evidence::resolve::MEMORY_BYTES),
+    ) else {
+        return Err(err(
+            StatusCode::FORBIDDEN,
+            format!("read access to /{main_name} required"),
+        ));
+    };
+    let here = on_branch(main_name, &execution.branch);
+    let opts = crate::http::caller::CallerContext::for_caller(st, logical, p).options_on(
         &crate::http::Params::empty(),
-        &qualified,
+        &here,
         Endpoint::Query,
     );
-    Some(
-        opts.graphs
-            .unwrap_or_else(|| Arc::new(sparkles::access::GraphAccess::all())),
-    )
+    let mut req = sparkles::evidence::ReadContractRequest::new(
+        sparkles::evidence::StatePin::on_branch(
+            sparkles::evidence::BranchPin::named(execution.branch.clone()),
+            at,
+        ),
+        grants,
+    );
+    req.policies = policies;
+    req.bitemporal = bitemporal;
+    req.control = execution.control(&opts);
+    Ok(req)
+}
+
+/// Build an authorized, commit-preconditioned [`sparkles::evidence::WriteContractRequest`]
+/// for `p` on `name` / `execution.branch`, attaching [`caller_fence`] and update grants.
+#[allow(dead_code, clippy::too_many_arguments)]
+pub(crate) fn write_contract_for(
+    st: &Arc<AppState>,
+    logical: &crate::state::Dataset,
+    main_name: &str,
+    p: &Principal,
+    execution: &Execution,
+    precondition: sparkles::evidence::WritePrecondition,
+    message: Option<String>,
+) -> ApiResult<sparkles::evidence::WriteContractRequest> {
+    use crate::auth::{Endpoint, Level, on_branch};
+    let Some(grants) = p.active_grants(
+        main_name,
+        &execution.branch,
+        Endpoint::Update,
+        Level::Write,
+        None,
+    ) else {
+        return Err(err(
+            StatusCode::FORBIDDEN,
+            format!("write access to /{main_name} required"),
+        ));
+    };
+    let here = on_branch(main_name, &execution.branch);
+    let opts = crate::http::caller::CallerContext::for_caller(st, logical, p).options_on(
+        &crate::http::Params::empty(),
+        &here,
+        Endpoint::Update,
+    );
+    let mut req = sparkles::evidence::WriteContractRequest::new(
+        principal_iri(p),
+        sparkles::evidence::BranchPin::named(execution.branch.clone()),
+        grants,
+    );
+    req.authority = Some(caller_fence(st.clone(), p.clone()));
+    req.precondition = precondition;
+    req.message = message.map(Arc::from);
+    req.author = crate::http::author(p);
+    req.control = execution.control(&opts);
+    Ok(req)
 }
 
 /// Transport context captured before entering a blocking worker. Evidence keeps its

@@ -2302,6 +2302,17 @@ also covers a withdrawal behind a cited claim and a state left behind the report
 at the next server start, each of which starts one refresh. A hidden superseding decision
 under a triple protection has no test of the check.
 
+A unified authorized, commit-pinned read and write contract now shares request and
+response primitives across `sparkles::access::contract`, `sparkles::guard::precondition`,
+`sparkles::evidence::contract`, and `sparkles_server::auth::contract`. Read contracts pin
+a dataset, branch, commit, and historical configuration under one C29 `Preparation`, apply
+current active grants without falling back to unbounded preparation, resolve named review
+and matching policies against the pinned view's recorded settings, track retained evidence
+and explicit partial or fallback status, and expose bitemporal dual selection. Write
+contracts enforce dataset and branch identity, expected head commits, policy versions,
+idempotency keys, dry runs, and shared publication authority fencing through
+`Auth::verify_principal_authority` while keeping existing evidence routes unchanged.
+
 ### Scope changes
 
 **Probabilistic reasoning through external engines.** The scope statement in §1 excluded probabilistic reasoning. Probabilistic reasoning through external engines, as integration only, is now planned under [ROADMAP](../ROADMAP.md) item 463 and [F28](F28-ml-and-probabilistic-integration/README.md). Sparkles still defines no probabilistic reasoner of its own.

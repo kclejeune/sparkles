@@ -12,8 +12,14 @@
 //! only the visible triples.
 
 pub mod authority;
+pub mod contract;
 mod preparation;
 pub mod triples;
+pub use contract::{
+    ActiveGrants, BitemporalSelection, BranchPin, CompletenessStatus, FallbackKind, PartialReason,
+    PinnedCoordinates, StatePin, TemporalVerdict, ValidTimeSelection, VerdictPolicy,
+    evaluate_validity, intersect_graphs, parse_rfc3339_ms,
+};
 pub(crate) use preparation::Buffer as PreparationBuffer;
 pub(crate) use preparation::sort_by as sort_by_prepared;
 pub use preparation::{Exemptions, Preparation, PreparedView, Reservation};

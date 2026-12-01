@@ -861,17 +861,11 @@ pub(super) struct CallerFence {
 impl sparkles::evidence::AuthorityFence for CallerFence {
     fn enter(&self) -> sparkles::Result<Box<dyn std::any::Any>> {
         #[cfg(feature = "auth")]
-        if let (Some(auth), Some(epoch)) = (&self.st.auth, self.p.access_epoch()) {
-            let hold = auth.authority_registry().begin_hold();
-            if hold.generation() != epoch
-                || auth.credential_expired(&self.p)
-                || !auth.credential_live(&self.p)
-            {
-                return Err(sparkles::managed::ManagedError::error(
-                    sparkles::managed::ManagedErrorKind::AuthorityChanged,
-                    "authorization changed before the proposal published; nothing was written",
-                ));
-            }
+        if let Some(auth) = &self.st.auth
+            && let Some(hold) = auth
+                .verify_principal_authority(&self.p)
+                .map_err(crate::auth::AuthorityFailure::into_managed_error)?
+        {
             return Ok(Box::new(hold));
         }
         let _ = (&self.st, &self.p);

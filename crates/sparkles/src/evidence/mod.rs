@@ -89,9 +89,20 @@ pub fn profile(version: u32) -> Option<&'static Profile> {
     (version == V1.version).then_some(&V1)
 }
 
+pub mod contract;
 pub mod propose;
 pub mod resolve;
 pub mod review;
+
+pub use contract::{
+    ActiveGrants, BitemporalSelection, BranchPin, CompletenessStatus, FallbackKind,
+    HeadPrecondition, PartialReason, PinnedCoordinates, PolicyKind, PolicySelection, PolicyTarget,
+    PreparedReadContract, ReadContractEnvelope, ReadContractMetadata, ReadContractRequest,
+    ResolvedPolicyRef, RetainedEvidenceSummary, StatePin, TemporalVerdict, ValidTimeSelection,
+    VerdictPolicy, WriteContractRequest, WriteContractResponse, WriteGuardContract,
+    WritePrecondition, evaluate_validity, execute_propose, execute_review, execute_withdraw,
+    prepare_read_contract,
+};
 
 pub use propose::{
     AuthorityFence, Options as ProposeOptions, OrdinaryChanges, Proposed, ProposedRecord,

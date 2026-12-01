@@ -237,3 +237,9 @@ to 0.18 ms, against 0.67 ms and 4.5 ms for the legacy index. Cached calls fell f
 pair repeats and a cold controlled index still takes 25 ms against 5.4 ms for the
 legacy index. Item 409 tracks that per-row cost. These loaded-host diagnostics are not
 published benchmark results.
+
+The shared authorized, commit-pinned read contract in `sparkles::access::contract` and
+`sparkles::evidence::contract` now prepares bounded views through
+`ActiveGrants::prepare_controlled` under one shared `Preparation`, refusing unsupported
+guard providers and budget exhaustion without falling back to unbounded preparation and
+retaining the `PreparedView` reservation alongside the pinned snapshot.
