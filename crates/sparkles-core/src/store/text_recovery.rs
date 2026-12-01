@@ -1504,6 +1504,35 @@ mod tests {
     }
 
     #[test]
+    fn text_status_stays_enabled_as_startup_recovery_finishes() {
+        let _serial = serial();
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        populate(root);
+        // A crash can leave Tantivy metadata unreadable while the settings survive.
+        std::fs::write(root.join("text/meta.json"), b"").unwrap();
+        let mut admitted = Pause::new(root, "admitted");
+        let mut fallback = Pause::new(root, "status-before-recovery-fallback");
+        let store = Store::open(root, Default::default()).unwrap();
+        admitted.reached();
+
+        let status = std::thread::scope(|scope| {
+            let poll = scope.spawn(|| store.text_status());
+            fallback.reached();
+            // The status poll has observed an empty index slot. Publish the rebuilt
+            // index and mark recovery ready before it can return a status.
+            admitted.resume();
+            wait(&store);
+            fallback.resume();
+            poll.join().unwrap()
+        });
+        let status = status.expect("full-text search is configured");
+        assert_eq!(status.state, "rebuilding");
+        assert_eq!(status.config, TextConfig::default());
+        assert_eq!(count(&store), 1);
+    }
+
+    #[test]
     fn missing_and_damaged_open_publish_unavailable_then_catch_concurrent_writes() {
         let _serial = serial();
         for damaged in [false, true] {

@@ -91,11 +91,7 @@ fn edit_with_answer_shard(
 type Answer = (Class, Option<(bool, Vec<NamedIndividual>)>);
 
 /// The satisfiability and the instances of each class in the signature of `of`, and of
-/// `owl:Thing`, as `sat` describes them.
-fn answers(sat: &Saturation, of: &Saturation) -> Vec<Answer> {
-    answers_in_shard(sat, of, 0, 1)
-}
-
+/// `owl:Thing`, as `sat` describes them, restricted to one shard.
 fn answers_in_shard(sat: &Saturation, of: &Saturation, shard: usize, shards: usize) -> Vec<Answer> {
     let mut classes: Vec<Class> = (0..of.interner.classes.len())
         .filter(|&id| of.interner.met.get(id).copied().unwrap_or(false))
