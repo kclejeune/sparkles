@@ -4184,6 +4184,17 @@ struct Morsel {
     piece: usize,
 }
 
+/// Read and retain one wave at a time. A worker waiting on a morsel's own
+/// parallel work could otherwise steal and start every other morsel.
+fn topk_morsel_waves<T: Send>(
+    morsels: &[Morsel],
+    read: impl Fn(&Morsel) -> Result<T> + Sync,
+) -> impl Iterator<Item = (&[Morsel], Result<Vec<T>>)> {
+    morsels
+        .chunks(rayon::current_num_threads().max(1))
+        .map(move |wave| (wave, wave.par_iter().map(&read).collect()))
+}
+
 /// [`topk_rest`] with a heap. The pieces are split into morsels of whole index blocks,
 /// which are read in parallel. Each morsel keeps its rows that have fewer than k rows of
 /// the morsel ahead of them, ties broken by arrival, in arrival order, and those rows are
@@ -4281,14 +4292,8 @@ fn topk_rest_morsels<'ctx>(
     // adjacent in key order, and the scan of one morsel drops them within the morsel,
     // so a morsel can only repeat the previous one's last row, as its first row.
     let mut carried: Option<(usize, [Id; 4])> = None;
-    // A wave of one morsel per worker at a time: a worker that waits inside a morsel's
-    // own parallel work could otherwise steal and start every other morsel.
-    for wave in morsels.chunks(rayon::current_num_threads().max(1)) {
-        let parts = wave
-            .par_iter()
-            .map(|m| morsel_best(ctx, spec, vars, &keys, m))
-            .collect::<Result<Vec<_>>>()?;
-        let Some(parts) = parts.into_iter().collect::<Option<Vec<_>>>() else {
+    for (wave, parts) in topk_morsel_waves(&morsels, |m| morsel_best(ctx, spec, vars, &keys, m)) {
+        let Some(parts) = parts?.into_iter().collect::<Option<Vec<_>>>() else {
             return Ok(None);
         };
         for (m, (mut t, mut n, last)) in wave.iter().zip(parts) {
@@ -4347,6 +4352,60 @@ fn topk_rest_morsels<'ctx>(
     }
     rest.table.len = entries.len();
     Ok(Some(rest))
+}
+
+#[cfg(test)]
+#[test]
+fn ordered_top_k_retains_at_most_one_morsel_per_worker() {
+    struct RetainedMorsel<'a> {
+        piece: usize,
+        live: &'a AtomicUsize,
+    }
+
+    impl Drop for RetainedMorsel<'_> {
+        fn drop(&mut self) {
+            self.live.fetch_sub(1, AtomicOrdering::SeqCst);
+        }
+    }
+
+    let morsels: Vec<_> = (0..5)
+        .map(|piece| Morsel {
+            first: [0; 4],
+            last: [0; 4],
+            exact: false,
+            piece,
+        })
+        .collect();
+    for threads in [1, 2] {
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(threads)
+            .build()
+            .unwrap();
+        pool.install(|| {
+            let live = AtomicUsize::new(0);
+            let peak = AtomicUsize::new(0);
+            let mut consumed = 0;
+            for (wave, parts) in topk_morsel_waves(&morsels, |m| {
+                let count = live.fetch_add(1, AtomicOrdering::SeqCst) + 1;
+                peak.fetch_max(count, AtomicOrdering::SeqCst);
+                Ok(RetainedMorsel {
+                    piece: m.piece,
+                    live: &live,
+                })
+            }) {
+                let parts = parts.unwrap();
+                assert_eq!(live.load(AtomicOrdering::SeqCst), parts.len());
+                assert_eq!(parts.len(), wave.len());
+                for part in parts {
+                    assert_eq!(part.piece, consumed);
+                    consumed += 1;
+                }
+                assert_eq!(live.load(AtomicOrdering::SeqCst), 0);
+            }
+            assert_eq!(consumed, morsels.len());
+            assert_eq!(peak.load(AtomicOrdering::SeqCst), threads);
+        });
+    }
 }
 
 /// The rows of one morsel of [`topk_rest_morsels`] that have fewer than k rows of the
