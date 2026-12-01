@@ -1,0 +1,187 @@
+{
+  "schema": 1,
+  "kind": "paid Ask evaluation",
+  "measurement": "Gemini 4 Hydrogen and Neon on the DBpedia Ask question sets",
+  "host": "stanley",
+  "date": "2026-11-30",
+  "source": {
+    "binaryCommit": "d51f1c0d1aa64e8023dea2f28443f0cf4da7371c",
+    "binarySha256": "b93038745746d50f3b60f11813bcccc15f8ecfbb28898115f503a9b451943a49",
+    "harnessCommit": "ec3d8560e8bd157f3951acba7bc3e8de5db7d30e",
+    "evaluatorSha256": "e7e6ba7a0803eca4b6663933b679cc4d5a71c727a9a16c3563536f848971f55e",
+    "evaluatorSupportSha256": "259c8b340f09bfe0efd865e8c3b0ff71846d35600829c709f69e7f82b1a2e37f",
+    "dataset": "English DBpedia 2022.12.01",
+    "sourceFiles": 38,
+    "quads": 1014683275,
+    "vocabularyTerms": 205941262,
+    "textDocs": 23372583,
+    "datasetFormat": 2,
+    "datasetMetadataSha256": "a8f91c63df774f5707e95f4369dc4f4f8819f49590dd6141bc3d64554768c8bc",
+    "questionSets": {
+      "unseen-150.json": "e7aad6335530b1243626cfba382072607a1a3da5df93b3d1bd54f631bc426231",
+      "qald9plus-dbpedia-2022.12.01.json": "330687b410db3cbe4fdb1f7b69a7a7b832ab7b4212a5b9db2a952b8a63f78a45",
+      "db25-dbpedia-2022.12.01.json": "4bfd65b30e0dfa74ee05e7f7f0e0031c829a40789ca938a1e5f607bb74c991fa"
+    }
+  },
+  "provider": {
+    "name": "Google AI Studio",
+    "endpoint": "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions",
+    "tier": "standard"
+  },
+  "settings": {
+    "effort": "medium",
+    "contextTokens": 200000,
+    "clarifications": "answer",
+    "maxOutputTokens": 16384,
+    "askOptions": [
+      "--explore",
+      "--no-shape-check",
+      "--no-type-hints",
+      "--drafts=1"
+    ],
+    "requestTimeoutSecs": 120,
+    "askDeadlineSecs": 300,
+    "queryTimeoutSecs": 60,
+    "askTokenBudget": 100000,
+    "projectionMargin": 1.25,
+    "jobs": 6,
+    "batch": true
+  },
+  "scoring": {
+    "strict": "rdf-term-set-projected-columns-v2",
+    "guarded": "rdf-term-set-projected-guarded-lenient-v3",
+    "goldErrata": "gold-errata-v1"
+  },
+  "ledger": {
+    "capNanodollars": 40000000000,
+    "settledNanodollars": 28519195500,
+    "preflightNanodollars": 13405500,
+    "unattributedCaseNanodollars": 0,
+    "heldNanodollars": 2226132000,
+    "peakReservedLiabilityNanodollars": 28721676000,
+    "requestStatuses": {
+      "ok": 984,
+      "failure:timeout": 5
+    },
+    "usagePricedNanodollars": 26293063500,
+    "remainingNanodollars": 11480804500,
+    "sha256": "cd4ad6990e8f914788dc38dbbe8865c403f1e3caff84680a89b56a6121b19ffb"
+  },
+  "elapsedSeconds": 10143.787199595943,
+  "rawReportSha256": {
+    "matrix-reloaded/unseen/report.json": "b00705e5d805d76583672696953db3cb2e25eb3a997744076400a7d5953d9cb5",
+    "matrix-reloaded/qald/report.json": "454bc66a5ff439f55f8a1541965847c25cc7235c9143dc7c7d49251ecc5e3fb7",
+    "matrix-reloaded/db25/report.json": "2c31b4ae15f71a2741829d621c75774f691a5c7703a7232b4b3e988c3886dcc2"
+  },
+  "runs": [
+    {
+      "set": "unseen",
+      "model": "gemini-4-hydrogen",
+      "questions": 150,
+      "strict": {
+        "numerator": 102,
+        "denominator": 150,
+        "value": 0.68
+      },
+      "guarded": {
+        "numerator": 103,
+        "denominator": 150,
+        "value": 0.6866666666666666
+      },
+      "correctAfterClarification": 84,
+      "macroF1": 0.7238391080582844,
+      "costNanodollars": 6346300500,
+      "costPerQuestionUSD": 0.04230867,
+      "costPerCorrectUSD": 0.06221863235294118,
+      "failureStatuses": {},
+      "complete": true
+    },
+    {
+      "set": "unseen",
+      "model": "gemini-4-neon",
+      "questions": 150,
+      "strict": {
+        "numerator": 105,
+        "denominator": 150,
+        "value": 0.7
+      },
+      "guarded": {
+        "numerator": 106,
+        "denominator": 150,
+        "value": 0.7066666666666667
+      },
+      "correctAfterClarification": 85,
+      "macroF1": 0.7345461787653552,
+      "costNanodollars": 14188341000,
+      "costPerQuestionUSD": 0.09458894,
+      "costPerCorrectUSD": 0.13512705714285714,
+      "failureStatuses": {
+        "provider_error": 13,
+        "timeout": 1
+      },
+      "complete": true
+    },
+    {
+      "set": "qald",
+      "model": "gemini-4-hydrogen",
+      "questions": 107,
+      "strict": {
+        "numerator": 50,
+        "denominator": 107,
+        "value": 0.4672897196261682
+      },
+      "guarded": {
+        "numerator": 52,
+        "denominator": 102,
+        "value": 0.5098039215686274
+      },
+      "correctAfterClarification": 40,
+      "macroF1": 0.5379566526799482,
+      "costNanodollars": 5060635500,
+      "costPerQuestionUSD": 0.047295658878504676,
+      "costPerCorrectUSD": 0.10121271,
+      "failureStatuses": {},
+      "complete": true
+    },
+    {
+      "set": "db25",
+      "model": "gemini-4-hydrogen",
+      "questions": 74,
+      "strict": {
+        "numerator": 43,
+        "denominator": 74,
+        "value": 0.581081081081081
+      },
+      "guarded": {
+        "numerator": 45,
+        "denominator": 73,
+        "value": 0.6164383561643836
+      },
+      "correctAfterClarification": 31,
+      "macroF1": 0.656257638963347,
+      "costNanodollars": 2910513000,
+      "costPerQuestionUSD": 0.039331256756756756,
+      "costPerCorrectUSD": 0.06768634883720931,
+      "failureStatuses": {},
+      "complete": true
+    }
+  ],
+  "deferred": [
+    {
+      "set": "qald",
+      "model": "gemini-4-neon",
+      "reason": "budget",
+      "questions": 107,
+      "projectedNanodollars": 18396911250,
+      "availableNanodollars": 14391317500
+    },
+    {
+      "set": "db25",
+      "model": "gemini-4-neon",
+      "reason": "budget",
+      "questions": 74,
+      "projectedNanodollars": 12723097500,
+      "availableNanodollars": 11480804500
+    }
+  ]
+}
