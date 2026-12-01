@@ -132,6 +132,17 @@ impl Budget {
         self.pair_base.store(usize::MAX, AtomicOrdering::Relaxed);
     }
 
+    /// Replaces the pair estimate with the measured live output, including any
+    /// returned flags still in use. Other scratch reservations remain live.
+    pub(super) fn finish_pairs(&self, base: usize) -> Result<(), Error> {
+        let mut h = self.held.lock();
+        let base = add(self.floor, base)?;
+        h.scratch -= self.pair_held.swap(0, AtomicOrdering::Relaxed);
+        h.base = base;
+        self.pair_base.store(usize::MAX, AtomicOrdering::Relaxed);
+        self.account(&mut h, 0)
+    }
+
     #[cfg(test)]
     pub fn set_hook(&self, hook: Arc<TestHook>) {
         *self.hook.lock() = Some(hook);

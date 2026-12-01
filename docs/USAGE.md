@@ -790,15 +790,16 @@ sparkles stats   --loc db                     # --patterns adds the predicate pa
 sparkles log     --loc db                     # commit history (works next to a running server)
 sparkles diff    --loc db 41 42               # what commit 42 changed, as + and - N-Quads lines
 sparkles check   --loc db                     # verify the files, read-only (--quick, --format json)
-sparkles infer   --loc db --profile owl-rl    # materialize inferences, updating the last run when it can
-sparkles infer   --loc db --profile owl-rl --full   # materialize in full
+sparkles infer run --loc db --profile owl-rl    # materialize inferences, updating the last run when it can
+sparkles infer run --loc db --profile owl-rl --full   # materialize in full
+sparkles infer run --loc db --profile owl-rl --check  # materialize, then check
 sparkles infer   --loc db --status            # are the inferences up to date?
-sparkles infer   --loc db --check             # OWL 2 RL inconsistency checks (exit 1 on violations)
+sparkles infer   --loc db --check             # check the current data (exit 1 on violations)
 sparkles infer   --loc db --why 'ex:tom a ex:Animal'   # derivation trees of an inferred triple (exit 1 on none)
-sparkles infer   --loc db --profile owl-rl --threads 8   # evaluate the rules on 8 threads
-sparkles infer   --loc db --profile rdfs --max-inferred 200000000   # allow 200 million derived triples
-sparkles infer   --loc db --vocab geosparql --geo-default-geometry   # + GeoSPARQL axioms, default geometries
-sparkles infer   --loc db --ontology-graph http://ex.org/onto --imports fetch   # input graphs and owl:imports
+sparkles infer run --loc db --profile owl-rl --threads 8   # evaluate the rules on 8 threads
+sparkles infer run --loc db --profile rdfs --max-inferred 200000000   # allow 200 million derived triples
+sparkles infer run --loc db --vocab geosparql --geo-default-geometry   # + GeoSPARQL axioms, default geometries
+sparkles infer run --loc db --ontology-graph http://ex.org/onto --imports fetch   # input graphs and owl:imports
 sparkles ontology summary  --loc db --inferences   # OWL 2 header, axiom and entity counts, unmapped triples, inference freshness
 sparkles ontology axioms   --loc db --type SubClassOf --about http://ex.org/Person   # functional-style syntax (--format json|owx|omn|obo|obographs, --inferences)
 sparkles ontology entities --loc db --kind Class --inferences   # list declared or inferred entities (--format text|json)
@@ -821,24 +822,21 @@ sparkles ontology relax  --input x.owl --output y.owx    # robot relax: subclass
 sparkles ontology reason --input x.owl relax reduce --output y.omn   # a chain in one process, writing Manchester OWL syntax
 sparkles ontology materialize --input go.owl --term BFO:0000050 --output y.ofn   # robot materialize: direct part-of superclasses
 sparkles ontology materialize --input x.owl --term-file terms.txt reduce --output y.ofn   # properties from a file, then reduce
-sparkles text-index --loc db                  # full-text index: --predicate, --exclude-graph, --language en|all,
-                                              #   --language fr=french-light (a tag with an analyzer),
-                                              #   --rebuild, --status, --disable, --text-dicts DIR
-sparkles text-dict fetch ja-dict              # dictionary of ja-dict, zh-dict or ko-dict: download, verify,
-                                              #   compile and install (--dir DIR or --data DATA)
-sparkles text-dict install zh-dict --from dict.txt --license LICENSE   # from a local source
-sparkles text-dict list                       # the installed dictionaries, checked (--json)
-sparkles geo-index  --loc db                  # spatial index: --predicate, --feature-link, --exclude-graph, --wgs84,
-                                              #   --distance geodesic|haversine, --rebuild, --status (JSON), --disable
-sparkles vector create --loc db --name emb --predicate http://example.org/emb --dim 384
-                                              # vector index with an HNSW graph: --metric, --m, --ef-construction,
-                                              #   --ef-search, --exact-threshold, --no-hnsw
-sparkles vector list|status|rebuild|drop --loc db [--name emb]   # or --server URL --dataset NAME
-sparkles vector create --loc db --name docs --predicate http://example.org/emb --dim 768 \
+sparkles index text build --loc db --predicate http://www.w3.org/2000/01/rdf-schema#label --language en
+sparkles index text status --loc db
+sparkles index geo build --loc db --wgs84
+sparkles index geo rebuild --loc db
+sparkles index dict fetch ja-dict
+sparkles index dict install zh-dict --from dict.txt --license LICENSE
+sparkles index dict list --json
+sparkles index vector create --loc db --name emb --predicate http://example.org/emb --dim 384
+sparkles index vector list --loc db
+sparkles index vector status --server URL --dataset NAME --name emb
+sparkles index vector create --loc db --name docs --predicate http://example.org/emb --dim 768 \
     --embed-url http://127.0.0.1:11434/v1/embeddings --embed-model nomic-embed-text \
-    --embed-from http://www.w3.org/2000/01/rdf-schema#label   # an index that computes its vectors
-sparkles vector embed   --loc db              # embed the text that waits, then exit
-sparkles vector reembed --loc db --name docs  # embed every text again (a new model behind the name)
+    --embed-from http://www.w3.org/2000/01/rdf-schema#label
+sparkles index vector embed --loc db
+sparkles index vector reembed --loc db --name docs
 sparkles quota   --loc db --max-mb 10240      # storage quota; --default removes it, no flag prints it
 sparkles quota   --server URL --dataset db --max-mb 0   # on a server, as server-admin; 0 is unlimited
 sparkles compaction --loc db --set deltaRatio=0.02     # automatic compaction settings; --default removes them
@@ -847,6 +845,13 @@ sparkles algo run --loc db pageRank --predicate http://ex.org/knows   # graph al
 sparkles algo projections put --loc db people --predicate http://ex.org/knows   # a named projection
 sparkles ping    127.0.0.1:3030               # GET /$/ready over HTTP, then HTTPS; exit 0 on 200 (health checks)
 ```
+
+`sparkles infer run --check` materializes before running the inconsistency checks.
+For `infer run` and `shacl validate`, put global flags before the command family
+or after the subcommand.
+It uses the RDFS profile if no profile or rules file is given. The original
+`sparkles infer --loc DB` form and its mode flags remain available. With no profile,
+rules or vocabulary extras, `sparkles infer --loc DB --check` checks the current data.
 
 Every RDF syntax can be parsed incrementally from a reader. Loading reads `.xz` and
 `.bz2` files as well as gzip, zstd, brotli and LZ4. The default `--parse-mode auto`
@@ -889,29 +894,47 @@ way, and leaves the inferred graph out. `--max-derived` caps the facts it derive
 `--reasoning demand`. `--reasoning false` reads the
 asserted data alone.
 
+`sparkles index --help` lists the available index families. For text and spatial
+indexes, `build --loc DB` enables a missing index with default settings and saves
+the configuration. Configuration flags enable or reconfigure the index and build
+it before the command returns. Without configuration flags, `rebuild --loc DB`
+forces a rebuild using the saved configuration, or enables the index with defaults
+if it is missing. With configuration flags, `rebuild` follows the same configuration
+path as `build`. The build and rebuild summaries go to stderr. The `status` operation
+opens the database and prints JSON to stdout. Opening can create a missing database
+and recover pending index state, including promoting pending text settings to
+`text.json`. Spatial status waits for the spatial index before reporting. The
+`disable` operation removes the saved settings and the derived index files.
+
 When a persistent dataset opens and its configured text index is missing or damaged,
 Sparkles rebuilds the index in the background. RDF queries and writes keep working,
 and text queries return `503` until the rebuilt index is ready. The index reports the
 state `rebuilding` or `failed` meanwhile. A disabled index still answers `400`.
-`sparkles text-index --loc DB` with no other flags waits for a pending rebuild, or
-retries a failed one, before it exits. `--rebuild` asks for a rebuild even when the
-index is ready. Enabling the index or changing its configuration builds it before the
-command returns. Closing the dataset, disabling text search or changing its
-configuration cancels the background rebuild and waits for its cleanup. If the rebuild
-has already started publishing the new index files, that step finishes before the
-cancellation returns. Cancelling the HTTP rebuild task behaves as it did before, and
-the native rebuild stops synchronously ([API](API.md#full-text-search)).
+`sparkles index text build --loc DB` without configuration flags completes a pending
+rebuild or retries a failed one. Closing the dataset, disabling text search or changing
+its configuration cancels the background rebuild and waits for its cleanup. If the
+rebuild has already started publishing the new index files, that step finishes before
+the cancellation returns. The native rebuild stops synchronously when cancelled. See
+[Full-text search](API.md#full-text-search).
+
+The legacy `text-index` and `geo-index` commands still accept their flags in the same
+places. A call without a mode flag corresponds to `build`, and `--status`, `--rebuild`
+and `--disable` correspond to the named operations. When combined on `text-index`,
+`--disable` takes precedence over `--status`, which takes precedence over `--rebuild`.
+The `geo-index` command rejects combined mode flags.
 
 The `ja-dict`, `zh-dict` and `ko-dict` analyzers read dictionaries that
-`sparkles text-dict` installs. `fetch` downloads a pinned source, checks its SHA-256,
-compiles it and installs it with its license. `ja-dict` uses IPADIC 2.7.0 with the entry
+`sparkles index dict` installs. It requires the `text-cjk-dict` build feature.
+`fetch` downloads a pinned source, checks its SHA-256, compiles it and installs it with
+its license. `ja-dict` uses IPADIC 2.7.0 with the entry
 for `令和` that Lucene adds, `ko-dict` uses mecab-ko-dic 2.0.3, the version that Lucene's
 Nori is built from, and `zh-dict` uses jieba's word list. `install` compiles a local
 source instead, a MeCab dictionary directory for `ja-dict` and `ko-dict` or a word list
 of `word frequency` lines for `zh-dict`. Both write `NAME.sdict`, `NAME.license.txt` and
 `NAME.json` to `--dir`, to `--data DATA` as `DATA/text-dicts`, or to
 `$SPARKLES_TEXT_DICTS`. `serve` reads them from `--text-dicts`, `DATA/text-dicts` by
-default, and `text-index` from `--text-dicts` or `$SPARKLES_TEXT_DICTS`. Other commands
+default, and `index text` from `--text-dicts` or `$SPARKLES_TEXT_DICTS`. The
+`text-dict` spelling still accepts the same operations and flags. Other commands
 that open a dataset whose index uses a dictionary read `$SPARKLES_TEXT_DICTS`. The
 compiled dictionaries take 12 MiB for `zh-dict`, 18 MiB for `ja-dict` and 58 MiB for
 `ko-dict`, and a server keeps each one it uses in memory. A store whose installed
@@ -960,10 +983,14 @@ FILE` reads a Jena location-mapping file, and `--refresh-imports` loads the fetc
 imports again. A run without these options reads the graphs the recorded status names
 ([API.md](API.md#input-graphs-and-imports)).
 
-`sparkles vector create` writes the index to `vector.json`, builds it, and waits for the
-build. Later openings of the database map the built index from its file. Every
-`sparkles vector` command also works against a server with `--server URL --dataset NAME`
-in place of `--loc` ([API](API.md#vector-indexes)).
+`sparkles index vector create` saves a named index in `vector.json`, builds it, and waits
+for the build. A later store open maps the built index from its file. The `rebuild`
+operation rebuilds a named index from RDF, and `drop` removes the named configuration
+and its index files. The `list` operation prints a table, and `status` prints JSON.
+With the `auth` build feature, `create`, `rebuild`, `drop`, `list`, `status` and `reembed`
+accept `--server URL --dataset NAME` in place of `--loc`. The `embed` operation runs
+only on a local database. The `vector` spelling still accepts the same operations and
+flags. See [Vector indexes](API.md#vector-indexes).
 
 The web UI manages the same indexes. The dataset page has a card for each index, and an
 admin of the dataset can create, edit, rebuild and drop indexes there. Anyone who can
@@ -1052,17 +1079,17 @@ The global flag `--commit-digests` makes a command record a change digest with e
 commit of the databases it opens. A database keeps the setting once it is on, so later
 commands and servers record digests too. See [API: Commits](API.md#commits).
 
-`sparkles geo-index` enables the spatial index if it is off, with the defaults or the
-given options. It then builds the index and prints its status to stderr. When the index
-is already enabled, opening the database starts the build, and the command reports the
-status after it. The command exits 2 when the binary was built without the `geo`
-feature. Give it the same `--geo-crs` file as the server, or literals in those CRSs are
-left out of the index and the server rebuilds it when it opens the database.
+`sparkles index geo build` reports the existing spatial index after opening the database
+when it is already enabled and no configuration flags are given. Give it the same
+`--geo-crs` file as the server, or literals in those CRSs are left out of the index and
+the server rebuilds it when it opens the database. The `index geo` and `geo-index` operations
+exit 2 in builds without `geo`. The `index text` and `text-index` operations likewise exit 2
+in builds without `text`.
 
 The other commands are:
 
 * `schema` ([below](#constraints-next-to-the-counts));
-* `shacl`, `shacl parse`, `shex validate|parse` and `validation`, for validation on request and
+* `shacl validate`, `shacl parse`, `shex validate|parse` and `validation`, for validation on request and
   write-time validation ([below](#validating-with-shacl-and-shex));
 * `queries`, for stored queries ([below](#stored-queries));
 * `describe-settings`, for a dataset's DESCRIBE mode ([below](#describe-modes));
@@ -1078,7 +1105,7 @@ The other commands are:
 * `quota`, for the storage quota of a dataset, locally or on a `--server`;
 * `compaction`, for a dataset's automatic compaction settings, locally or on a `--server`
   ([below](#automatic-compaction));
-* `repo` and `backup create|list|show|restore|verify|delete|policy`
+* `backup repo` and `backup create|list|show|restore|verify|delete|policy`
   ([below](#backup-repositories));
 * `auth`, for password hashes, tokens, and `auth login` for remote `query`, `update` and
   `load --server`;
@@ -1195,7 +1222,7 @@ of a nonzero status depends on the command.
 | --- | --- | --- |
 | Commands parsed by the CLI | `2` | The invocation has an unknown option or another usage error. |
 | `check` | `1`, `2` | Errors or a failed check use `1`. A check that found only warnings uses `2`. |
-| `shacl`, `shex`, `infer --check` | `1` | The reported data do not conform or have a finding. `infer --check` uses `2` for an incomplete check. |
+| `shacl validate`, `shex validate`, `infer run --check` | `1` | The reported data do not conform or have a finding. Inference checks use `2` for an incomplete check. These statuses also apply to the legacy spellings. |
 | `compare` | `1`, `2` | Different RDF graphs use `1`. A comparison error uses `2`. |
 | `fmt --check`, `lint` | `1`, `2` | A formatting change or lint finding uses `1`. A tool error uses `2`. |
 | `merge`, `revert`, `cherry-pick` | `2` | Conflicts prevent the operation from completing. |
@@ -1332,14 +1359,15 @@ error exits with status 1 and names the line and column, or the row of a binary 
 
 ### Validating with SHACL and ShEx
 
-`sparkles shacl` and `sparkles shex validate` validate a database or data files on
-request, and exit with status 1 when the data does not conform. `sparkles validation`
-installs a guard that validates every later write to a database before it commits
-([API](API.md#write-time-validation)):
+`sparkles shacl validate` and `sparkles shex validate` validate a database or data files
+on request and exit with status 1 when the data does not conform. The original
+`sparkles shacl --shapes FILE` spelling also validates. Use `sparkles validation`
+to install a guard that validates every later write before it commits.
+See the [write-time validation API](API.md#write-time-validation).
 
 ```sh
-sparkles shacl --loc db --shapes shapes.ttl                  # a Turtle report; --format json|text
-sparkles shacl --data data.ttl --shapes shapes.shaclc --graph union
+sparkles shacl validate --loc db --shapes shapes.ttl                  # a Turtle report; --format json|text
+sparkles shacl validate --data data.ttl --shapes shapes.shaclc --graph union
 sparkles shex validate --loc db --schema people.shex --shape-map '{FOCUS a ex:Person}@ex:PersonShape'
 sparkles shacl parse shapes.ttl > shapes.shaclc              # Turtle to SHACLC; --out turtle|nt|jsonld|rdfxml
 sparkles shex parse people.shex --out shexr > people.ttl     # ShExC to ShExR, ShExJ or ShExC
@@ -2091,6 +2119,10 @@ Backup repositories (see [API.md](API.md#backup-repositories)) also work offline
 stopped database. A server's own datasets are backed up through its HTTP API or UI, or by
 its policies.
 
+Use `sparkles backup repo` to manage repositories. The top-level `sparkles repo` spelling
+supports the same subcommands, options, and output. Both require the `backup` build
+feature, which is enabled by default.
+
 In-memory datasets (`--mem`, or `dbType=mem`) are backed up by the server too. They have
 no files on disk, so each backup first writes the dataset's current state to a temporary
 index generation in `<data>/tmp`. That needs about as much free disk space as the
@@ -2107,26 +2139,28 @@ such datasets should therefore set `expire_after` with `min_count = 0` (see
 `s3://bucket/prefix?region=…&endpoint=…&path_style=true&allow_http=true` or `memory://`.
 Credentials never go in URLs. They come from the environment or a credentials file.
 
-Only `repo add` and `backup create` initialize an empty location. The other commands
+Only `backup repo add` and `backup create` initialize an empty location. The other commands
 attach to an existing repository. Manifests are cached in
 `$XDG_CACHE_HOME/sparkles/backup/`, and progress goes to stderr. Ctrl-C cancels, and a
 second Ctrl-C quits. The commands that print a result take `--format json` (or
 `--json`). The exit code is 0 on success, 1 on errors, and 2 on warnings only, such as
-orphaned blobs in `repo verify`.
+orphaned blobs in `backup repo verify`.
 
 ```sh
-sparkles repo add local --path /srv/backups/r    # edits the config file (mode 0600), initializes, tests
-sparkles repo add s3 --s3 kg-backups --prefix prod --region eu-central-1 --credentials env
+sparkles backup repo add local --path /srv/backups/r    # edits the config file (mode 0600), initializes, tests
+sparkles backup repo add s3 --s3 kg-backups --prefix prod --region eu-central-1 --credentials env
 #   --endpoint URL --path-style --allow-http (MinIO, R2, …); --credentials default | env |
 #   env:KEY_VAR,SECRET_VAR[,TOKEN_VAR] | file:PATH; --readonly; --no-init (attach only)
-sparkles repo add lab --s3 lab --endpoint http://127.0.0.1:9000 --path-style --allow-http \
+sparkles backup repo add lab --s3 lab --endpoint http://127.0.0.1:9000 --path-style --allow-http \
   --credentials-name minio --credentials env:MINIO_ACCESS_KEY,MINIO_SECRET_KEY
 #   keeps the source as [credentials.minio], which the repository names (without
 #   --credentials: uses the one defined); a server reading the file can then name it too
-sparkles repo list | show local | test local | remove local   # remove leaves the contents alone
-sparkles repo verify local --level data          # every backup, plus orphaned blobs
-sparkles repo gc local --dry-run --grace 24h     # delete blobs no backup references
-sparkles repo locks local [--break ID]
+sparkles backup repo list
+sparkles backup repo show local
+sparkles backup repo test local
+sparkles backup repo verify local --level data    # every backup, plus orphaned blobs
+sparkles backup repo gc local --dry-run --grace 24h # report unreferenced blobs
+sparkles backup repo locks local [--break ID]
 sparkles backup create  --loc db --repo local [--name N] [--note T] [--dataset NAME]  # refused while a server has db open
 sparkles backup create  --loc db --branch dev --repo local  # standalone capture of dev
 sparkles backup list    --repo file:///srv/backups/r [--dataset ds | --dataset-id UUID] [--policy P]
@@ -2139,6 +2173,9 @@ sparkles backup policy list | show P | history P # policies of the config file
 sparkles backup policy run P --data /srv/sparkles --backup-config backup.toml [--json]
 sparkles backup policy preview '30 2 * * *' --tz Europe/Berlin [--count 5]
 ```
+
+`sparkles backup repo remove local` removes the entry from the backup config file and
+leaves the repository contents alone.
 
 `restore --identity auto|new|keep` picks the dataset id. `auto` keeps the id unless a
 dataset in the target data directory already has it. `--check quick|full|none` picks the
@@ -2189,8 +2226,8 @@ fs_roots = ["/srv/backups"]
 
 To register an S3 repository through the API, first define its credential source in the
 file. Write it by hand, or run
-`sparkles repo add … --credentials-name minio --credentials …` on the same file. Start the
-server with the file, or send it SIGHUP. Then `POST /$/repositories` with
+`sparkles backup repo add … --credentials-name minio --credentials …` on the same file.
+Start the server with the file, or send it SIGHUP. Then `POST /$/repositories` with
 `"credentials": {"source": "named", "name": "minio"}`.
 
 ### Encrypted repositories
@@ -2219,28 +2256,28 @@ written, so a final newline is part of the passphrase. Provider output is limite
 4096 bytes. Configuration and flags hold references to keys, never the keys themselves.
 
 ```sh
-sparkles repo add secure --path /srv/backups/secure --encrypt \
+sparkles backup repo add secure --path /srv/backups/secure --encrypt \
   --key-file /run/keys/backup-online --key-file /run/keys/backup-recovery
 sparkles backup create --loc db --repo secure --name b1
-sparkles repo key list --repo secure --json
-sparkles repo key add --repo secure --passphrase-file /run/keys/recovery-phrase --key-label offline
-sparkles repo key rotate-master --repo secure
-sparkles repo key remove --repo secure --slot UUID
-sparkles repo key retire --repo secure --epoch 1
+sparkles backup repo key list --repo secure --json
+sparkles backup repo key add --repo secure --passphrase-file /run/keys/recovery-phrase --key-label offline
+sparkles backup repo key rotate-master --repo secure
+sparkles backup repo key remove --repo secure --slot UUID
+sparkles backup repo key retire --repo secure --epoch 1
 ```
 
 Creating an encrypted repository requires two independent keys unless
-`--single-key-ok` accepts one. Keep a recovery key offline. `repo key add` wraps a key
-into every readable epoch without adding its reference to the online configuration,
+`--single-key-ok` accepts one. Keep a recovery key offline. `backup repo key add` wraps
+a key into every readable epoch without adding its reference to the online configuration,
 and it requires `--key-label`. Running the same addition again with the same label and
-key finishes an interrupted addition without creating a duplicate. `repo key remove`
+key finishes an interrupted addition without creating a duplicate. `backup repo key remove`
 refuses to remove the last available wrap of an epoch. Rotation starts a new
 master-key epoch for new backups, and older backups stay readable. An epoch can be
 retired only when no remaining manifest or blob refers to it, so delete obsolete
 backups and run garbage collection first. Once that check succeeds, retirement goes
 ahead even when offline recovery keys are not available.
 
-Creation and `repo key add` also accept `--key-env VARIABLE`, `--key-credential NAME`
+Creation and `backup repo key add` also accept `--key-env VARIABLE`, `--key-credential NAME`
 (from `$CREDENTIALS_DIRECTORY`), or
 `--key-command-argv '["/absolute/provider","argument"]'`. Sparkles runs the command's
 argv as given, without a shell. The timeout is 10 seconds by default and
@@ -2262,11 +2299,11 @@ the newest epoch it has seen for each repository, in memory and in
 writer who holds the old key cannot make Sparkles seal new backups with it again. If a
 whole repository is deliberately restored from an older copy of its bucket, delete that
 file and restart before opening it. Repositories created by earlier builds keep
-opening, and their marker gains the authentication tag on the next `repo key
-rotate-master` or `repo key retire`. Earlier builds cannot open a repository after that
-step or after `repo key add`, because new key slots use a newer format. Rollback of
-individual backups is not detected: a bucket writer can put back an older backup under
-its name.
+opening, and their marker gains the authentication tag on the next
+`backup repo key rotate-master` or `backup repo key retire`. Earlier builds cannot open a
+repository after that step or after `backup repo key add`, because new key slots use a
+newer format. A bucket writer can put back an older backup under its name without Sparkles
+detecting the rollback.
 
 A local key can move between file, environment, credential and command providers
 without changing its bytes or adding a slot. The slot still records the original
@@ -2296,9 +2333,9 @@ The Rust TOML API keeps key references in `ConfiguredRepository`, which
 `RepoToml::configured` and `ConfigFile::configured_repositories` return.
 `RepoToml::to_config` and `ConfigFile::repository_configs` return `Result` and
 refuse encrypted tables, so an encrypted repository cannot be turned into a plaintext
-one by accident. `repo list` and `repo show` print key references and the public
-metadata of key slots, never resolved keys or passphrases. Sparkles has no support for
-cloud KMS, Vault or encrypting the database directory.
+one by accident. `backup repo list` and `backup repo show` print key references and the
+public metadata of key slots, never resolved keys or passphrases. Sparkles has no support
+for cloud KMS, Vault or encrypting the database directory.
 
 ### Encrypted repositories in the server
 
@@ -3219,7 +3256,7 @@ is made, so a rotated key takes effect without a restart.
 After that, writes are embedded in the background. A write commits at once and its
 vectors follow in a commit of kind `embed`. The index's card on the dataset page shows
 the worker's state, the backlog and the last error, and has a "Re-embed" action.
-`sparkles vector status` prints the same as JSON. A search can pass text instead of a
+`sparkles index vector status` prints the same as JSON. A search can pass text instead of a
 vector:
 
 ```sparql
@@ -3234,8 +3271,8 @@ object. `--no-embedding` stops all of it on a server. Search texts are sent by a
 caller who may read the dataset, which a `queryText: false` index refuses.
 
 **Local commands.** `sparkles update --loc` and the other local commands do not embed.
-The next server start, or `sparkles vector embed --loc db`, catches their writes up, and
-sends nothing for text that was already embedded. The local commands use the local
+The next server start, or `sparkles index vector embed --loc db`, catches up on those
+writes and sends nothing for text that was already embedded. The local commands use the local
 outbound policy, which allows private addresses, and take `--embedding-secret` for keys
 named by a secret. The Python package does the same with
 `Dataset.indexes.vector.embed_until_idle()`.
@@ -8373,7 +8410,7 @@ these files:
 | Option | File | Read by |
 | --- | --- | --- |
 | `memory.server`, `memory.dataset`, `memory.settings` | `$XDG_CONFIG_HOME/sparkles/memory.toml` | `sparkles memory` |
-| `backup.settings` | `$XDG_CONFIG_HOME/sparkles/backup.toml` | `sparkles repo`, `sparkles backup` |
+| `backup.settings` | `$XDG_CONFIG_HOME/sparkles/backup.toml` | `sparkles backup`, including `backup repo` |
 | `fmt.settings` | `~/.sparklesfmt.toml` | `sparkles fmt`, `lint` and `lsp` |
 
 `memory.toml` is written only when `memory.dataset` or `memory.settings` is set.
@@ -8394,8 +8431,8 @@ programs.sparkles.memory.settings = {
 `backup.settings` has the format of the [backup config file](API.md#backup-repositories).
 The generated file lands in the world-readable Nix store, so it may name environment
 variables and files that hold credentials but never the credentials themselves. The file
-is read-only, so `sparkles repo add` and `repo remove` cannot edit it. The CLI warns that
-the file is readable by others, which is expected for a file in the store.
+is read-only, so `sparkles backup repo add` and `sparkles backup repo remove` cannot edit it.
+The CLI warns that the file is readable by others, which is expected for a file in the store.
 
 `fmt.settings` writes the formatter options and the `[lint]` table to
 `~/.sparklesfmt.toml`. The CLI uses the nearest config file above each input, so this

@@ -394,7 +394,7 @@ at the commit that introduces this test, labelled with that commit.
 |---|---|---|
 | HTTP | Paths, methods, parameters, request and response members, status codes and error `code`s in `docs/openapi.json` | The text of error messages, members marked `x-sparkles-experimental`, the UI's private routes |
 | SPARQL and Fuseki | Behaviour that matches Jena and Fuseki | Deliberate differences listed in COMPARISON.md, which change only with a CHANGELOG entry |
-| CLI | Subcommand names, flags, exit codes, `--format json` output | Human-readable output, hidden flags such as `--no-group-commit-idle-direct` |
+| CLI | Subcommand names, flags, exit codes, explicit machine output such as `--format json` and `--results` | Human-readable output, hidden flags such as `--no-group-commit-idle-direct` |
 | Rust | Public items of `sparkles` and `sparkles-client` | `sparkles-core` and the other internal crates, which are published only as dependencies |
 | Python, JVM, Node | Public API of the packages | Modules and classes whose names start with `_` or are under `internal` |
 | MCP | Tool names, input schemas and output members | Tool descriptions |
@@ -428,8 +428,9 @@ warning on standard error, and the bindings emit their language's deprecation wa
 * **JVM.** The compatibility job (`jvm-bindings.yml`, Java 17 with Jena 5.6.0 and Java 21
   with Jena 6.2.0) stays, and a binary compatibility check of `sparkles-jena` against
   the last release's jar is added.
-* **CLI.** `tests/cli_docs.rs` stores the clap command tree of the last release as JSON
-  and fails on a removed subcommand or flag.
+* **CLI.** A test serializes the standard build's clap command tree for comparison
+  with the last release's tree. Source-build process scenarios in `tests/cli_docs.rs`
+  check machine payloads, stdout and stderr separation, and exit status.
 
 ### 5.4 Wire formats inside the bindings
 
@@ -888,6 +889,14 @@ Phase 4c retains deprecation signals, broader CLI JSON and exit-code coverage, M
 metric release guards and release/install integration. Phase 4 is incomplete, and
 Phases 1 and 2 remain separate release and platform work.
 
+The first item 60 process scenarios record the behavior of
+`295c4455ef6f1c834fe0bc75ea4f70b6de73aa1e`. They cover explicit query formats and
+stream failures, local and remote update receipts and refusals, integrity report
+statuses, and file and stored map runs through the current and legacy spellings.
+Builds without `auth` exercise local operations and check that remote calls refuse
+before sending a request. The [development guide](../DEVELOPMENT.md#implemented-compatibility-checks)
+lists the commands and captured outcomes. The HTTP and CLI tree inventories continue
+to use the separate Phase 4a bootstrap.
 
 The baseline exposed a pre-existing rename-response description error. The successful
 rename body's schema had been placed directly under OpenAPI `content`, where a media

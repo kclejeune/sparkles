@@ -109,6 +109,10 @@ impl<E> Copier<'_, E> {
             let owned = copy(self, value)?;
             insert_checked(&mut out, owned, &mut self.comparison_steps, || {
                 #[cfg(test)]
+                super::admission_test::hit(super::admission_test::Point::AxiomCopySetComparePoll {
+                    operands: values.len(),
+                });
+                #[cfg(test)]
                 COPY_SET_COMPARE_POLL.with(|hook| {
                     if hook.borrow_mut().as_mut().is_some_and(|poll| poll()) {
                         COPY_SET_COMPARE_STOP.set(true);

@@ -230,10 +230,10 @@ pub fn may_accept(ax: &AxiomKind) -> bool {
 /// item 768): data restrictions over one property are atoms too, and so are the domains,
 /// ranges and functionality of data properties. A universal, maximum or exact data
 /// restriction in a negative position is accepted too, since [`Norm::neg`] takes it
-/// through its dual in an unrooted run, and so are a disjointness of data properties and
-/// a datatype definition, which an unrooted attempt takes as the Horn rules do when its
-/// components hold them (roadmap item 1388). The answer only selects the axioms whose
-/// tier the run reports.
+/// through its dual in an unrooted run, which also takes disjointness of checker
+/// properties (roadmap item 1388). Both kinds of data attempt take the definitions
+/// their components read, as the Horn rules do (roadmap item 1599). The answer only
+/// selects the axioms whose tier the run reports.
 pub fn may_accept_data(ax: &AxiomKind, rooted: bool) -> bool {
     use AxiomKind as K;
     use ClassExpression as C;
@@ -2886,7 +2886,7 @@ impl Norm<'_, '_> {
         Ok(())
     }
 
-    fn axiom(&mut self, ax: &AxiomKind) -> Result<(), Why> {
+    fn axiom(&mut self, ax: &AxiomKind, comparison_steps: &mut usize) -> Result<(), Why> {
         use super::dl_reduce::{btree_set_bytes, ce_retained_bytes, ind_retained_bytes};
         use AxiomKind as K;
         use ClassExpression as C;
@@ -3076,17 +3076,31 @@ impl Norm<'_, '_> {
                     &mut self.halt,
                 )
             }
-            // a definition outside OWL 2 EL, which the checker's atoms read in place of its
-            // datatype, as the Horn rules take it; another definition of the same
-            // datatype and one of a reserved name stay out
-            K::DatatypeDefinition(d, r)
-                if self.data
-                    && !self.rooted
-                    && !vocab::is_reserved(d.as_str())
-                    && self.it.dt_run.as_ref().is_some_and(|run| {
-                        run.defs.map().get(d).map(std::sync::Arc::as_ref) == Some(r)
-                    }) =>
-            {
+            // A definition gives the same converted value set to every atom that
+            // names it, including atoms applied at a root. The conversion emits no
+            // clause or fact. Competing definitions and reserved names stay out.
+            K::DatatypeDefinition(d, r) if self.data && !vocab::is_reserved(d.as_str()) => {
+                let Some(run) = &self.it.dt_run else {
+                    return Err("an axiom Tier D does not take");
+                };
+                match super::dt_definition_matches(&run.defs, d, r, comparison_steps, &|| {
+                    #[cfg(test)]
+                    super::admission_test::hit(
+                        super::admission_test::Point::TierDDefinitionComparePoll,
+                    );
+                    if (self.stop)() {
+                        Err(super::Error::Cancelled)
+                    } else {
+                        Ok(())
+                    }
+                }) {
+                    Ok(true) => {}
+                    Ok(false) => return Err("an axiom Tier D does not take"),
+                    Err(_) => {
+                        self.halt = Some(Halt::Stopped);
+                        return Err("cancelled");
+                    }
+                }
                 self.it.dt_range(&DataRange::Datatype(d.clone()))?;
                 Ok(())
             }
@@ -3366,6 +3380,7 @@ fn normalize_within(
     }
     #[cfg(test)]
     let mut pass2_class_axioms = 0usize;
+    let mut comparison_steps = 0;
     for (i, k) in axioms.iter().enumerate() {
         poll_step(&mut work, stop)?;
         if taken[i] || Norm::is_role_axiom(k) {
@@ -3396,7 +3411,7 @@ fn normalize_within(
             work: &mut work,
             halt: None,
         };
-        let ok = n.axiom(k).is_ok();
+        let ok = n.axiom(k, &mut comparison_steps).is_ok();
         let halted = n.halt;
         n.it.end_scope();
         if let Some(h) = halted {

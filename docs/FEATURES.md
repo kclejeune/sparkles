@@ -71,11 +71,13 @@ read, check, edit and classify [OWL 2 ontologies](reasoning/README.md#owl-2-onto
 (including the OWL form of [OML models](reasoning/README.md#oml-and-opencaesar-models)).
 Classification reads assertions by default and selects rooted and counting attempts
 from the input. Explicit EL-only mode preserves ELK taxonomy compatibility.
+`sparkles infer run` materializes rule inferences and can check for inconsistencies afterward.
 Validate data with [SHACL](reasoning/README.md#shacl),
 [ShEx](reasoning/README.md#shex) and write guards, or
 [discover schema and draft shapes](reasoning/README.md#schema-discovery-and-drafted-shapes)
 from existing data. ShEx write guards verify copied schemas before installation or reuse,
 and legacy configurations without a copy digest validate the head in full at install.
+`sparkles shacl validate` checks a database or data files against a shapes file.
 
 ### Server and security
 
@@ -198,7 +200,7 @@ instruction counts, and the limits of attributing them to layout.
 | [Validation and forms](reasoning/README.md#reasoning-validation-and-schema) | Core complete | SHACL and ShEx write guards can run together. ShEx schemas can combine named graphs with a file, and nested shape-driven forms commit edits in one previewed transaction. Some node-level alternatives, complex nested paths and target producers remain. |
 | [Schema discovery](reasoning/README.md#reasoning-validation-and-schema) | Complete | Class and predicate profiles, VoID exports, schema diffs and constrained SHACL and ShEx shape drafts are available. Drafts retain the limits in the compatibility boundaries. |
 | [OWL 2 ontology API](reasoning/README.md#owl-2-ontologies) | Core complete | Axiom reads and edits, entity listings, entity reports and materialized inferred reads span libraries, HTTP, MCP and CLI. Syntax mappings and profile checks span libraries, HTTP and CLI, and commit axiom diffs span libraries, bindings and HTTP. Fetched imports, read budgets and XML literal semantics remain in items 539, 559 and 663. |
-| [OWL 2 classification](reasoning/README.md#owl-2-classification) | EL complete, native DL partial | Classification includes assertions by default and selects bounded native tiers. EL-only mode matches ELK. Eligible Horn and counting DL edits reuse state, as the [Atlas comparison](benchmarks/el-classification/RESULTS.md#atlas-confirmation) measures. |
+| [OWL 2 classification](reasoning/README.md#owl-2-classification) | EL complete, native DL partial | Classification includes assertions by default and selects bounded native tiers that take supported datatype definitions in rooted data attempts. EL-only mode matches ELK. Eligible Horn and counting DL edits reuse state, as the [Atlas comparison](benchmarks/el-classification/RESULTS.md#atlas-confirmation) measures. |
 | [Durable and automatic classification](API.md#automatic-classification) | Complete | Long classifications run as durable `classify` jobs on the server's worker, and `/$/ontology/{ds}/auto` reclassifies after commits. Kept results survive restarts in all four classification slots. |
 | [Ontology editor](visualization/README.md#ontology-editor) | Core complete | Ontology editing includes paged entity trees, DL Query and Manchester parsing across the library, HTTP, CLI, bindings and MCP, history revert, discussions, watches, bulk edits, pattern-based axiom generation, import resolution, real-time co-editing with presence and concurrent axiom merge, and session branches. Editable schema diagrams and general classifier-backed inferred frames remain in the visualization guide. |
 | [Thesaurus editor](visualization/README.md#thesaurus-editor) | Complete | The Thesaurus editor manages SKOS schemes, concepts, collections, SKOS-XL labels, hierarchies and mappings as previewed commits with integrity checks. Larger trees, foreign mapping labels, label relations and graph-scoped forms remain in items 638 to 642. |
@@ -249,6 +251,9 @@ instruction counts, and the limits of attributing them to layout.
 These are documented scope and compatibility choices. They do not mark a completed
 roadmap item as unfinished or promise another implementation.
 
+* The CLI compatibility suite covers selected machine output, output channels and
+  exit statuses for query, update, check and map. The
+  [development guide](DEVELOPMENT.md#implemented-compatibility-checks) lists the scenarios.
 * Predicate patterns answer counts of distinct subjects, rather than `COUNT(*)` per
   predicate. Queries that count triples use the ordinary permutations. Encoded IRIs and
   alternative block codecs are not available because their measured savings did not

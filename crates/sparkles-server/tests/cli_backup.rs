@@ -1,6 +1,6 @@
 //! `sparkles backup`: the legacy N-Quads dump (`--loc DB --out DIR`, no subcommand)
-//! next to the backup-repository subcommands, and `sparkles repo`, run as the real
-//! binary against `fs` and `memory://` repositories in temporary directories.
+//! next to the backup-repository subcommands, including both repository management
+//! spellings, run as the real binary against repositories in temporary directories.
 
 #![cfg(feature = "backup")]
 
@@ -31,7 +31,7 @@ fn private_key(path: &Path, bytes: &[u8]) {
 
 #[test]
 #[cfg(not(feature = "backup-encryption"))]
-fn encrypted_commands_refuse_before_provider_access_in_default_builds() {
+fn backup_repo_refuses_encryption_before_provider_access() {
     let home = tempfile::tempdir().unwrap();
     let h = home.path();
     let repo = h.join("encrypted");
@@ -53,8 +53,11 @@ fn encrypted_commands_refuse_before_provider_access_in_default_builds() {
     );
     assert!(stderr(&o).contains("backup-encryption"));
     assert!(!repo.exists());
-    let o = expect(h, &["repo", "key", "list", "--repo", "enc"], 1);
-    assert!(stderr(&o).contains("backup-encryption"));
+    let legacy = expect(h, &["repo", "key", "list", "--repo", "enc"], 1);
+    let nested = expect(h, &["backup", "repo", "key", "list", "--repo", "enc"], 1);
+    assert!(stderr(&legacy).contains("backup-encryption"));
+    assert_eq!(legacy.stdout, nested.stdout);
+    assert_eq!(legacy.stderr, nested.stderr);
 }
 
 #[test]
@@ -548,7 +551,9 @@ fn sparkles(home: &Path) -> Command {
     c.env("HOME", home)
         .env("XDG_CONFIG_HOME", home.join("config"))
         .env("XDG_CACHE_HOME", home.join("cache"))
-        .env_remove("SPARKLES_BACKUP_CONFIG");
+        .env_remove("SPARKLES_BACKUP_CONFIG")
+        .env_remove("SPARKLES_GROUP_COMMIT")
+        .env_remove("SPARKLES_GEO_CRS");
     c
 }
 
@@ -591,6 +596,46 @@ fn json_of(o: &Output) -> J {
 
 fn s(p: &Path) -> &str {
     p.to_str().unwrap()
+}
+
+#[test]
+fn backup_repo_report_parity() {
+    let home = tempfile::tempdir().unwrap();
+    let h = home.path();
+    let config = tempfile::NamedTempFile::new_in(h).unwrap();
+    let config_text = b"version = 1\n";
+    std::fs::write(config.path(), config_text).unwrap();
+    let config_path = s(config.path());
+    let ambient = h.join("ambient.toml");
+    std::fs::write(&ambient, "invalid backup config").unwrap();
+    let run_repo = |prefix: &[&str], args: &[&str]| {
+        sparkles(h)
+            .env("SPARKLES_BACKUP_CONFIG", &ambient)
+            .args(prefix)
+            .args(args)
+            .args(["--backup-config", config_path])
+            .output()
+            .unwrap()
+    };
+    for (args, code) in [
+        (&["list"][..], 0),
+        (&["list", "--json"][..], 0),
+        (&["show", "missing"][..], 1),
+    ] {
+        let legacy = run_repo(&["repo"], args);
+        let nested = run_repo(&["backup", "repo"], args);
+        assert_eq!(legacy.status.code(), Some(code), "{}", stderr(&legacy));
+        assert_eq!(legacy.status, nested.status, "{}", stderr(&nested));
+        assert_eq!(legacy.stdout, nested.stdout, "{args:?}");
+        assert_eq!(legacy.stderr, nested.stderr, "{args:?}");
+        if args.contains(&"--json") {
+            assert_eq!(
+                json_of(&legacy),
+                serde_json::json!({"config": config_path, "repositories": []})
+            );
+        }
+    }
+    assert_eq!(std::fs::read(config.path()).unwrap(), config_text);
 }
 
 fn file_url(p: &Path) -> String {

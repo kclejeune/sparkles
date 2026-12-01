@@ -41,20 +41,19 @@ impl Drop for SetInsertScope {
     }
 }
 
-pub(crate) struct SetInsertComparison<'a> {
-    poll: &'a dyn Fn() -> Result<(), Error>,
+struct SetInsertComparison<'a> {
+    budget: ComparisonPoll<'a>,
     steps: Cell<usize>,
     stopped: Cell<bool>,
 }
 
-impl ScratchBudget for SetInsertComparison<'_> {
+pub(crate) struct ComparisonPoll<'a>(&'a dyn Fn() -> Result<(), Error>);
+
+impl ScratchBudget for ComparisonPoll<'_> {
     const POLL_EVERY: usize = 64 * 1024 / STR_CHUNK_BYTES;
 
     fn poll(&self) -> Result<(), Error> {
-        // User code can run other OWL comparisons during the poll. Those
-        // comparisons use their usual ordering and cannot reenter this callback.
-        let _suspended = SetInsertScope::replace(std::ptr::null());
-        (self.poll)()
+        (self.0)()
     }
 
     fn grow(&mut self, _: usize) -> Result<(), Error> {
@@ -75,7 +74,7 @@ pub(crate) trait CopySetKey: Ord {
         &self,
         other: &Self,
         steps: &mut usize,
-        control: &SetInsertComparison<'_>,
+        budget: &ComparisonPoll<'_>,
     ) -> Result<Ordering, Error>;
 }
 
@@ -86,9 +85,9 @@ macro_rules! copy_set_keys {
                 &self,
                 other: &Self,
                 steps: &mut usize,
-                control: &SetInsertComparison<'_>,
+                budget: &ComparisonPoll<'_>,
             ) -> Result<Ordering, Error> {
-                $compare(self, other, steps, control)
+                $compare(self, other, steps, budget)
             }
         })+
     };
@@ -124,7 +123,7 @@ fn compare_set_key<T: CopySetKey>(pointer: *const (), a: &T, b: &T) -> Ordering 
         return Ordering::Equal;
     }
     let mut steps = control.steps.get();
-    let order = a.cmp_for_insert(b, &mut steps, control);
+    let order = a.cmp_for_insert(b, &mut steps, &control.budget);
     control.steps.set(steps);
     match order {
         Ok(order) => order,
@@ -146,12 +145,15 @@ pub(super) fn insert_checked<T: CopySetKey, E>(
     let poll = RefCell::new(poll);
     let error = RefCell::new(None);
     let compare = SetInsertComparison {
-        poll: &|| {
+        budget: ComparisonPoll(&|| {
+            // User code may order OWL values during a poll. Suspend this
+            // insertion's controller so that ordering uses the normal comparator.
+            let _suspended = SetInsertScope::replace(std::ptr::null());
             (poll.borrow_mut())().map_err(|err| {
                 error.replace(Some(err));
                 Error::Cancelled
             })
-        },
+        }),
         steps: Cell::new(*steps),
         stopped: Cell::new(false),
     };
@@ -514,6 +516,17 @@ fn hash_dr_polled(
             Ok(())
         }
     }
+}
+
+/// Compares datatype definition ranges exactly, carrying the polling cadence across
+/// candidates and comparing long strings in chunks.
+pub(super) fn data_range_eq_checked(
+    a: &DataRange,
+    b: &DataRange,
+    steps: &mut usize,
+    poll: &dyn Fn() -> Result<(), Error>,
+) -> Result<bool, Error> {
+    eq_dr_polled(a, b, steps, &ComparisonPoll(poll))
 }
 
 fn eq_dr_polled(

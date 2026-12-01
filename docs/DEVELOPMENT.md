@@ -1901,7 +1901,8 @@ excluded. Adding that marker to a covered member does not erase protection.
 Supported SPARQL and Fuseki behavior follows the existing Jena conformance scope.
 Deliberate differences stay in COMPARISON and require a changelog entry when changed.
 CLI coverage includes visible command names, aliases, flags, exit codes and explicit
-`--format json` output. Human-readable prose and hidden flags are excluded.
+machine output such as `--format json` and `--results`. Human-readable prose and hidden
+flags are excluded.
 
 The public Rust roots are `sparkles` and `sparkles-client`. Core items reexported
 through `sparkles` are covered even though the core crate is internal. Public Python
@@ -1926,6 +1927,27 @@ Rust unit test compares the generated description against the selected baseline.
 Another unit test compares the real built clap tree for the complete standard feature
 profile. Stripped builds run serializer fixtures without comparing their optional
 command omissions to that standard profile.
+
+`cli_docs` also runs Cargo's built binary against small local stores, file sinks
+and loopback HTTP fixtures. The first scenarios cover `query`, `update`,
+`check` and `map`. They compare deterministic machine bytes, inspect JSON fields
+whose values depend on the run, and assert stderr and process status separately.
+Builds without the remote client check the local commands and verify that remote
+invocations refuse without contacting the server.
+
+```sh
+mbx test -p sparkles-server --test cli_docs scenarios::
+mbx test -p sparkles-server --no-default-features --test cli_docs scenarios::
+```
+
+| Command | Captured outcomes |
+|---|---|
+| `query` | Results go to stdout and optional timing goes to stderr. Empty SELECT and false ASK succeed with status 0. A remote response can leave partial data on stdout and return 1 with a stderr diagnostic. |
+| `update` | Local commits and no-change receipts go to stderr with status 0. A local validation refusal returns 3. Successful remote response bodies go to stdout, and a remote write refusal returns 1 with a stderr diagnostic. |
+| `check --format json` | A completed report goes to stdout with status 0 for clean, 2 for warnings only or 1 for errors. A failure to open the target returns 1 and prints a diagnostic on stderr. |
+| `map` | File rendering writes RDF to stdout or the selected file, with counts on stderr. Successful stored runs write their receipt to stdout, including JSON for remote runs. Both forms of `map run` are exercised alongside `map render` and `map apply`. |
+
+The scenarios also exercise usage errors, which return 2 with diagnostics on stderr.
 
 The manifest `docs/api-compatibility.toml` names the explicit baseline source, feature
 profile, package version, files and SHA-256 digests. The current bootstrap names an
@@ -1982,9 +2004,8 @@ profile). Review the source diff and captured file before installing it into the
 inventory, and hold the managed-target lease if a capture launches compiled binaries
 outside `mbx test`.
 
-Current enforcement covers HTTP and standard CLI development baselines only. Rust and
-binding release comparisons (including unused generated component declarations and public
-`.d.ts` types), CLI JSON/exit-code coverage, MCP and metrics guards, deprecation headers
-and installed-artifact checks remain open in [ROADMAP.md](ROADMAP.md) (item 60; items 58
-and 59 own publication and additional platforms). Passing source-tree compatibility checks
-does not by itself guarantee released artifacts or platform coverage.
+Current enforcement covers the HTTP and standard CLI development baselines and the
+CLI scenarios above. Rust and binding release comparisons, wider CLI output and status
+coverage, MCP and metrics guards, deprecation headers and installed-artifact checks
+remain open in [ROADMAP.md](ROADMAP.md) under item 60. Items 58 and 59 cover publication
+and additional platforms.

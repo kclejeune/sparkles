@@ -617,9 +617,9 @@ impl Cx {
         Ok(Ok(out))
     }
 
-    fn dr_clone_polled<E, F: FnMut() -> Result<(), E>>(
+    fn dr_clone_polled<E, F: FnMut() -> Result<(), E>, const REDUCTION: bool>(
         r: &DataRange,
-        poller: &mut Poller<'_, E, F>,
+        poller: &mut Poller<'_, E, F, REDUCTION>,
     ) -> Result<DataRange, E> {
         poller.tick()?;
         Ok(match r {
@@ -892,7 +892,7 @@ pub(super) fn dr_retained_bytes(r: &DataRange) -> usize {
         .unwrap_or_else(|e| match e {})
 }
 
-fn dr_retained_bytes_poll<E>(
+pub(super) fn dr_retained_bytes_poll<E>(
     r: &DataRange,
     tick: &mut impl FnMut(usize) -> Result<(), E>,
 ) -> Result<usize, E> {

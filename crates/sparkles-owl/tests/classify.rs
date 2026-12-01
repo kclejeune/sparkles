@@ -3,7 +3,9 @@
 //! and the limits of a run.
 
 use proptest::prelude::*;
-use sparkles_owl::classify::{Changes, Classifier, Error, Gap, Limits, Saturation};
+use sparkles_owl::classify::{
+    Changes, Classification, Classifier, Consistency, Error, Gap, Limits, Saturation,
+};
 use sparkles_owl::model::*;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
@@ -2863,5 +2865,225 @@ fn a_kept_el_run_over_a_limit_that_a_fresh_run_passes_too_fails() {
             out.taxonomy,
             Classifier::of(&changed).classify(&limits).unwrap().taxonomy
         );
+    }
+}
+
+const UNSUPPORTED_STRING_PATTERN: &str = r#"SubClassOf(:Pattern DataSomeValuesFrom(:d DatatypeRestriction(xsd:string xsd:pattern "a*")))"#;
+
+fn assert_same_projection_answer(got: &Classification, want: &Classification) {
+    assert_eq!(got.taxonomy, want.taxonomy);
+    assert_eq!(got.consistent, want.consistent);
+    assert_eq!(got.consistency, want.consistency);
+    assert_eq!(got.complete, want.complete);
+    assert_eq!(got.complete_for_taken, want.complete_for_taken);
+    assert_eq!(got.incomplete, want.incomplete);
+}
+
+#[test]
+fn standalone_pattern_projection_matches_fresh_classification_after_edits() {
+    let base = ofn(r#"
+        SubClassOf(:Source ObjectUnionOf(
+            DataSomeValuesFrom(:d DatatypeRestriction(xsd:float xsd:minInclusive "0.0"^^xsd:float))
+            DataSomeValuesFrom(:d DatatypeRestriction(xsd:double xsd:minInclusive "0.0"^^xsd:double))))
+        SubClassOf(DataSomeValuesFrom(:d DataUnionOf(xsd:float xsd:double)) :Target)
+        SubClassOf(:ObjectSource ObjectUnionOf(:Left :Right))
+        SubClassOf(:Left :ObjectTarget)
+        SubClassOf(:Right :ObjectTarget)
+        "#);
+    let pattern = &ofn(UNSUPPORTED_STRING_PATTERN)[0];
+    let neutral = &ofn("SubClassOf(:Before ObjectUnionOf(:Left :Right))")[0];
+    let supported = &ofn(r#"SubClassOf(:Pattern DataSomeValuesFrom(:d
+            DatatypeRestriction(xsd:integer xsd:minInclusive "1"^^xsd:integer)))"#)[0];
+    let nested = &ofn(r#"SubClassOf(:Pattern ObjectUnionOf(:UnusedDisjunct
+            DataSomeValuesFrom(:d DatatypeRestriction(xsd:string xsd:pattern "a*"))))"#)[0];
+    let witnesses: Vec<_> = base
+        .iter()
+        .filter(|ax| {
+            matches!(
+                &ax.kind,
+                AxiomKind::SubClassOf(_, ClassExpression::ObjectUnionOf(_))
+            )
+        })
+        .collect();
+    assert_eq!(witnesses.len(), 2);
+    assert!(neutral.kind < pattern.kind);
+    let mut owned = Classifier::of(&base);
+    let mut borrowed = Saturation::new();
+    let limits = Limits::default();
+    let base_refs: Vec<_> = base.iter().map(|a| &a.kind).collect();
+    borrowed.classify(&base_refs, None, &limits).unwrap();
+    owned.classify(&limits).unwrap();
+
+    let edits: &[(&[&Axiom], &[&Axiom])] = &[
+        (&[pattern], &[]),
+        (&[neutral], &[]),
+        (&[], &[neutral]),
+        (&[supported], &[pattern]),
+        (&[nested], &[supported]),
+        (&[pattern], &[nested]),
+        (&[], &witnesses),
+        (&witnesses, &[pattern]),
+    ];
+    let mut full: Vec<_> = base.iter().collect();
+    for &(added, removed) in edits {
+        full.retain(|a| !removed.contains(a));
+        full.splice(..0, added.iter().copied());
+        owned.remove(removed.iter().copied());
+        owned.add(added.iter().copied());
+        let added_keys: Vec<_> = added.iter().map(|a| &a.kind).collect();
+        let removed_keys: Vec<_> = removed.iter().map(|a| &a.kind).collect();
+        let held: Vec<_> = full.iter().map(|a| &a.kind).collect();
+        let mut fresh = Classifier::of(full.iter().copied());
+        let want = fresh.classify(&limits).unwrap();
+        let got = borrowed
+            .classify(
+                &held,
+                Some(Changes {
+                    added: &added_keys,
+                    removed: &removed_keys,
+                }),
+                &limits,
+            )
+            .unwrap();
+        assert_same_projection_answer(&got, &want);
+        assert_same_projection_answer(&owned.classify(&limits).unwrap(), &want);
+        assert_eq!(borrowed.excluded(), fresh.excluded());
+        assert_eq!(owned.excluded(), fresh.excluded());
+        assert!(got.complete_for_taken);
+        let has_witness = witnesses.iter().all(|axiom| full.contains(axiom));
+        if has_witness && !full.contains(&nested) {
+            assert!(got.taxonomy.is_subclass(&c("Source"), &c("Target")));
+            assert!(
+                got.taxonomy
+                    .is_subclass(&c("ObjectSource"), &c("ObjectTarget"))
+            );
+            assert!(!got.taxonomy.is_unsatisfiable(&c("Source")));
+
+            let has_pattern = full.contains(&pattern);
+            assert_eq!(got.complete, !has_pattern);
+            if has_pattern {
+                assert!(got.taxonomy.classes().any(|class| class == &c("Pattern")));
+                let [excluded] = borrowed.excluded() else {
+                    panic!(
+                        "expected only the standalone pattern: {:?}",
+                        borrowed.excluded()
+                    );
+                };
+                assert_eq!(excluded.axiom, pattern.kind);
+                assert!(matches!(excluded.gap, Gap::Outside { .. }));
+            }
+        }
+        if full.contains(&nested) {
+            assert!(
+                !got.taxonomy
+                    .is_subclass(&c("Pattern"), &c("UnusedDisjunct"))
+            );
+        }
+        if added.contains(&pattern) {
+            owned.add([pattern]);
+            assert_same_projection_answer(&owned.classify(&limits).unwrap(), &want);
+            owned.remove([pattern]);
+            assert_same_projection_answer(&owned.classify(&limits).unwrap(), &want);
+            assert_eq!(owned.excluded(), fresh.excluded());
+        }
+    }
+}
+
+#[test]
+fn standalone_pattern_projection_keeps_the_full_ontology_consistency_contract() {
+    let base = format!(
+        r#"{UNSUPPORTED_STRING_PATTERN}
+        SubClassOf(:X ObjectUnionOf(:Y :Z))
+        SubClassOf(:Y :U)
+        SubClassOf(:Z :U)
+        SubClassOf(:A DataSomeValuesFrom(:e xsd:boolean))"#
+    );
+    let cases = [
+        ("", Consistency::Consistent),
+        (
+            "SubClassOf(owl:Thing :Pattern) DataPropertyRange(:d xsd:integer)",
+            Consistency::Unknown,
+        ),
+        (
+            r#"FunctionalDataProperty(:v)
+            SubClassOf(owl:Thing DataHasValue(:v "1"^^xsd:integer))
+            SubClassOf(owl:Thing DataHasValue(:v "2"^^xsd:integer))"#,
+            Consistency::Inconsistent,
+        ),
+        (
+            r#"FunctionalDataProperty(:v)
+            SubClassOf(owl:Thing DataHasValue(:v "1"^^xsd:integer))"#,
+            Consistency::Consistent,
+        ),
+    ];
+    let limits = Limits::default();
+    let pattern = &ofn(UNSUPPORTED_STRING_PATTERN)[0].kind;
+    for (tail, consistency) in cases {
+        let full = ofn(&format!("{base}\n{tail}"));
+        let held: Vec<_> = full.iter().map(|a| &a.kind).collect();
+        let mut cold = Classifier::of(&full);
+        let want = cold.classify(&limits).unwrap();
+        assert_eq!(want.consistency, consistency, "{tail}");
+        assert_eq!(want.consistent, consistency != Consistency::Inconsistent);
+        assert!(!want.complete);
+        assert!(want.complete_for_taken);
+        let excluded = cold.excluded();
+        assert_eq!(excluded.len(), 1, "{excluded:?}");
+        assert_eq!(&excluded[0].axiom, pattern);
+        assert!(matches!(excluded[0].gap, Gap::Outside { .. }));
+        if consistency == Consistency::Unknown {
+            assert!(want.taxonomy.classes().any(|class| class == &c("Pattern")));
+            assert_eq!(
+                want.incomplete.iter().collect::<BTreeSet<_>>(),
+                want.taxonomy.classes().collect::<BTreeSet<_>>()
+            );
+        }
+        if consistency == Consistency::Inconsistent {
+            assert!(want.incomplete.is_empty());
+        }
+
+        let mut borrowed = Saturation::new();
+        let mut admitted = borrowed
+            .classify_admitted(
+                &held,
+                None,
+                &Limits {
+                    cover_later: true,
+                    ..limits.clone()
+                },
+            )
+            .unwrap();
+        admitted.cover(&held, borrowed.excluded(), None).unwrap();
+        assert_same_projection_answer(admitted.classification(), &want);
+        assert_eq!(borrowed.excluded(), excluded);
+
+        // Classify the selected theory explicitly with the original visible signature,
+        // then apply exactly the original source's exclusions and coverage.
+        let declaration = &ofn("Declaration(Class(:Pattern))")[0].kind;
+        let selected: Vec<_> = held
+            .iter()
+            .copied()
+            .filter(|&k| k != pattern)
+            .chain([declaration])
+            .collect();
+        let mut control = Saturation::new()
+            .classify_admitted(
+                &selected,
+                None,
+                &Limits {
+                    cover_later: true,
+                    ..limits.clone()
+                },
+            )
+            .unwrap();
+        assert!(control.classification().complete);
+        control.cover(&held, &excluded, None).unwrap();
+        assert_same_projection_answer(control.classification(), &want);
+
+        let strict = Limits {
+            strict: true,
+            ..limits.clone()
+        };
+        assert!(matches!(cold.classify(&strict), Err(Error::Incomplete(gaps)) if gaps == excluded));
     }
 }

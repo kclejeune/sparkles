@@ -7450,8 +7450,8 @@ repositories and policies replace the ones it defined before, and those created 
 the API stay. If the file does not load on SIGHUP, everything stays as it was and the
 error is logged. Entries from the file have `source: "config"` and return
 `409 read-only-config` to `PUT` and `DELETE`. The file holds no secrets, only references
-to them, and the server warns when it is readable by group or others. `sparkles repo add`
-and `repo remove` edit the same file for the CLI.
+to them, and the server warns when it is readable by group or others.
+`sparkles backup repo add` and `sparkles backup repo remove` edit the same file for the CLI.
 
 ```toml
 version = 1
@@ -7513,7 +7513,7 @@ they like.
   config file, an `s3` repository cannot be registered through the API.
 
   To set one up, first define the source in the config file. Write it by hand, or run
-  `sparkles repo add NAME --s3 BUCKET … --credentials-name lab
+  `sparkles backup repo add NAME --s3 BUCKET … --credentials-name lab
   --credentials env:LAB_ACCESS_KEY,LAB_SECRET_KEY`. That command writes
   `[credentials.lab]` next to its own repository. Without `--credentials` it names an
   existing source instead. Then start the server with `--backup-config` on that file, or
@@ -9497,7 +9497,7 @@ rewrite or an index. `?f spatial:equals ex:A` derives `sfEquals` between feature
 geometries and geometry literals in the same way, and never matches asserted triples.
 
 **RDFS entailment** of the GeoSPARQL vocabulary comes from
-`sparkles infer --loc DB --profile rdfs --vocab geosparql`, or from `POST /$/reason/{ds}`
+`sparkles infer run --loc DB --profile rdfs --vocab geosparql`, or from `POST /$/reason/{ds}`
 with `"vocabularies": ["geosparql"]`. It adds the GeoSPARQL 1.1 and Simple Features class
 and property axioms to the profile's rules. These include
 `sf:Polygon ⊑ sf:Surface ⊑ sf:Geometry ⊑ geo:Geometry`,
@@ -9528,7 +9528,7 @@ SELECT ?g WHERE { ?g a sf:Surface }            # every geometry with a polygon s
 ```
 
 **Default geometries.** Query rewrite follows `geo:hasDefaultGeometry` only.
-`sparkles infer --geo-default-geometry` (`"geoDefaultGeometry": true`) materializes
+`sparkles infer run --geo-default-geometry` (`"geoDefaultGeometry": true`) materializes
 `F geo:hasDefaultGeometry G` for every feature `F` that has exactly one `geo:hasGeometry`
 (`G`) and no `geo:hasDefaultGeometry`, like Jena's `applyDefaultGeometry`. It runs with
 the profile, which is `rdfs` unless another is given, and the profile's rules see these
@@ -9822,9 +9822,10 @@ are `spk:` properties, and evidence with several terms is an RDF list. The repor
 
 In the CLI, `sparkles infer --loc DB --status` prints the status.
 `sparkles infer --loc DB --check [--checks a,b] [--limit N] [--no-inferences] [--graph G]… [--closure subclass|none] [--format text|json|turtle]`
-runs the checks, after materializing when `--profile` or `--rules` is given. `--graph`
-works as the `graph` parameter. It exits
-with 0 (`none-found`), 1 (`violations-found`) or 2 (`incomplete` or an error).
+runs the checks. Use `sparkles infer run --loc DB --check` to materialize before checking.
+The original form also materializes when given a profile, rules or vocabulary extras.
+`--graph` works as the `graph` parameter. The checks exit with 0 (`none-found`),
+1 (`violations-found`) or 2 (`incomplete` or a diagnostics error).
 `sparkles stats` shows a `reasoning` line.
 
 ### Input graphs and imports
@@ -10797,13 +10798,14 @@ type ShaclResult = {
 };
 ```
 
-The CLI equivalent is `sparkles shacl --loc DB --shapes shapes.ttl [--graph default|union|IRI]
-[--format ttl|json|text|nt|jsonld|rdfxml] [--no-inferences]`, or `--data FILE…` in place
-of `--loc` to validate files in memory. The shapes file's syntax comes from its name, and
-`.shaclc` and `.shc` files are SHACLC. Like Jena's `shacl validate`, it exits with status
-1 when the data does not conform. `sparkles shacl parse FILE… [--in SYNTAX] [--out
-shaclc|turtle|nt|jsonld|rdfxml] [--base IRI]` checks shapes files and prints them in
-another syntax, like Jena's `shacl parse`.
+The CLI equivalent is `sparkles shacl validate --loc DB --shapes shapes.ttl
+[--graph default|union|IRI] [--format ttl|json|text|nt|jsonld|rdfxml] [--no-inferences]`.
+Use `--data FILE` for each input file to validate in memory. The shapes file's syntax
+comes from its name, and `.shaclc` and `.shc` files are SHACLC. Both the explicit and
+original `sparkles shacl --shapes` spellings exit with status 1 when the data does not
+conform. `sparkles shacl parse FILE… [--in SYNTAX] [--out shaclc|turtle|nt|jsonld|rdfxml]
+[--base IRI]` checks shapes files and prints them in another syntax, like Jena's
+`shacl parse`.
 
 ### SHACL Compact Syntax (SHACLC)
 
