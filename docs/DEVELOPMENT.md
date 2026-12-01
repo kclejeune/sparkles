@@ -1432,11 +1432,11 @@ paths, the shard links the build's path to its own checkout, which needs `sudo` 
 assumes one job at a time on a machine, as on ephemeral runners. A job on a runner with
 at least 24 GiB of memory adds no swap, and a job that adds swap removes it at the end. On a runner that
 refuses a swap file or a zram device, the job warns and continues. The server candidate
-uses a 32 GiB large runner for ThinLTO. Its container allows 30 GiB of RAM and up to
-4 GiB of swap when the host has swap. Cargo runs one compiler job for each CPU on the
-large runner. The GitHub-hosted fallback uses four CPUs, 14 GiB of RAM and two compiler
-jobs. The candidate build logs the cgroup memory limit, peak and event counters before
-and after the build step.
+uses a 32 GiB large runner for parallel builds. Its container allows 30 GiB of RAM and
+up to 4 GiB of swap when the host has swap. Cargo runs one compiler job for each CPU on
+the large runner. The GitHub-hosted fallback uses four CPUs and 14 GiB of RAM. It runs
+one Cargo job to keep the ThinLTO build within that memory limit. The candidate build
+logs the cgroup memory limit, peak and event counters before and after the build step.
 
 No workflow uses a remote build cache, so a build job needs no OIDC token. Every job keeps
 its caches in GitHub Actions, which serves self-hosted runners as it serves its own. Boat
