@@ -343,6 +343,32 @@ def gemini_output_tokens(usage):
     return output if output >= 0 else None
 
 
+def gemini_max_reported_output_tokens(usage):
+    """Largest independently valid output token count reported in Gemini usage."""
+    if not isinstance(usage, dict):
+        return 0
+    candidates = []
+    residual = gemini_output_tokens(usage)
+    if residual is not None:
+        candidates.append(residual)
+    completion = None
+    try:
+        completion = count(usage.get("completion_tokens"))
+        candidates.append(completion)
+    except ValueError:
+        pass
+    details = usage.get("completion_tokens_details")
+    if isinstance(details, dict) and "reasoning_tokens" in details:
+        try:
+            reasoning = count(details["reasoning_tokens"])
+            candidates.append(reasoning)
+            if completion is not None:
+                candidates.append(completion + reasoning)
+        except ValueError:
+            pass
+    return max(candidates, default=0)
+
+
 def gemini_cost(model, usage):
     """Price the Gemini total, which includes hidden thinking tokens."""
     if not isinstance(usage, dict) or model not in GEMINI_RATES:
@@ -1390,7 +1416,7 @@ class Proxy:
                 charged, status_text = limit, "usage-unknown"
             else:
                 charged, status_text = amount, "ok"
-            if output_limit is not None and (gemini_output_tokens(usage) or 0) > output_limit:
+            if output_limit is not None and gemini_max_reported_output_tokens(usage) > output_limit:
                 charged, status_text = max(limit, charged), "failure:output-limit"
         except Exception as error:  # noqa: BLE001 -- a reply the tables cannot price
             # A reply that breaks the pricing is charged its bound like a lost one,
@@ -1482,7 +1508,17 @@ class Proxy:
             pass
 
     def clean_bytes(self, data):
-        if self.key and self.key.encode() in data:
+        if not self.key:
+            return data
+        try:
+            parsed = json.loads(data)
+        except Exception:  # noqa: BLE001 -- non-JSON bodies use raw byte redaction
+            parsed = None
+        if parsed is not None:
+            clean, changed = redact(parsed, self.key)
+            if changed:
+                data = json.dumps(clean, ensure_ascii=False).encode()
+        if self.key.encode() in data:
             data = data.replace(self.key.encode(), b"[REDACTED]")
         return data
 
