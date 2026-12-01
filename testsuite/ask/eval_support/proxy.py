@@ -1517,7 +1517,7 @@ class Proxy:
         if parsed is not None:
             clean, changed = redact(parsed, self.key)
             if changed:
-                data = json.dumps(clean, ensure_ascii=False).encode()
+                data = json.dumps(clean, ensure_ascii=True).encode()
         if self.key.encode() in data:
             data = data.replace(self.key.encode(), b"[REDACTED]")
         return data

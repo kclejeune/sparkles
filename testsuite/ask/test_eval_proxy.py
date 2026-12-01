@@ -1542,3 +1542,16 @@ class Gemini(Base):
         self.assertNotIn(KEY, decoded["error"]["message"])
         self.assertIn("[REDACTED]", decoded["error"]["message"])
         self.assertNotIn(KEY.encode(), body)
+
+    def test_json_escaped_credential_with_unpaired_surrogate_preserves_http_status(self):
+        model = px.GEMINI_MODELS[0]
+        escaped_key = f"\\u{ord(KEY[0]):04x}{KEY[1:]}"
+        raw_error = ('{"error":{"message":"bad key ' + escaped_key + ' \\ud800"}}').encode()
+        upstream = Upstream((503, [], raw_error))
+        proxy = px.Proxy(self.ledger(), upstream, KEY, api=px.GEMINI)
+        status, _, body = proxy.handle(chat(model=model))
+        self.assertEqual(status, 503)
+        decoded = json.loads(body)
+        self.assertNotIn(KEY, decoded["error"]["message"])
+        self.assertIn("[REDACTED]", decoded["error"]["message"])
+        self.assertNotIn(KEY.encode(), body)
