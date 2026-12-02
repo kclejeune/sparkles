@@ -1,0 +1,8 @@
+{
+  "timestamp_utc": "2026-12-02T19:18:39Z",
+  "sample_seconds": 15.001,
+  "idle_pct": 99.6901,
+  "steal_pct": 0.0,
+  "loadavg": "0.06 0.08 0.09 1/669 633052",
+  "uname": "Linux forge 7.3.3 #1-NixOS SMP PREEMPT_DYNAMIC @1793989110 x86_64 GNU/Linux"
+}
