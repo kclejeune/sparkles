@@ -156,6 +156,7 @@ pub(crate) fn record_peak_live(f: impl FnOnce()) -> usize {
 pub(crate) struct AllocStats {
     pub(crate) total_alloc: usize,
     pub(crate) peak_live: usize,
+    pub(crate) net_live: isize,
 }
 
 thread_local! {
@@ -179,12 +180,13 @@ pub(crate) fn record_alloc_stats<R>(f: impl FnOnce() -> R) -> (R, AllocStats) {
         cell.set((true, 0, 0, 0));
     });
     let out = f();
-    let (_, _, peak_live, total_alloc) = STATS.with(Cell::get);
+    let (_, net_live, peak_live, total_alloc) = STATS.with(Cell::get);
     (
         out,
         AllocStats {
             total_alloc,
             peak_live,
+            net_live,
         },
     )
 }

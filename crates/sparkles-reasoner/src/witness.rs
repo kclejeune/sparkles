@@ -837,6 +837,37 @@ impl Witnesses {
         Ok(())
     }
 
+    /// Clone these witnesses while charging the copy's estimated heap to `budget` before
+    /// allocation, so an aborted maintenance pass can restore prior witnesses without
+    /// losing them or bypassing memory limits.
+    pub(crate) fn try_clone_with_budget(
+        &self,
+        budget: &Arc<Budget>,
+    ) -> Result<Witnesses, BudgetFailure> {
+        let mut held = Held::try_new(budget, self.heap_bytes_now())?;
+        let nodes = self.nodes.clone();
+        let node_bytes = nodes.iter().map(Node::bytes).sum();
+        let rev = self.rev.clone();
+        let rev_cap = rev.values().map(Vec::capacity).sum();
+        let mut copy = Witnesses {
+            max: self.max,
+            nodes,
+            index: self.index.clone(),
+            free: self.free.clone(),
+            rev,
+            rev_entries: self.rev_entries,
+            rev_cap,
+            node_bytes,
+            opaque: self.opaque,
+            held: Held::new(&Budget::unlimited()),
+            report: self.report.clone(),
+        };
+        let actual = copy.heap_bytes_now();
+        held.set(actual)?;
+        copy.held = held;
+        Ok(copy)
+    }
+
     /// Validate domain rules and compute the exact witness bytes to move onto `budget`.
     pub(crate) fn plan_budget_transfer(
         &self,

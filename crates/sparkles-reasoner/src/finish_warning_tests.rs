@@ -57,7 +57,7 @@ fn invoke_finish(
     resolved_warnings: Vec<String>,
     opts: &ReasonOptions,
 ) -> anyhow::Result<ReasonReport> {
-    run_materialization(opts, |_| {
+    run_materialization(opts, |exec| {
         let mut txn = store.write();
         let snap = txn.base().clone();
         let mut resolved = inputs::resolve(&snap, &Inputs::default());
@@ -95,24 +95,30 @@ fn invoke_finish(
             rules: 1,
             iterations: 1,
             warnings,
+            final_warnings: None,
             method: Method::Full,
             fallback: None,
             changes: None,
         };
         finish(
+            exec,
             store,
             txn,
             &snap,
             &Profile::RdfsSimple,
+            &Extras::default(),
             0,
             &resolved,
             Incremental { since: None, cache },
             opts,
+            &contract::ContractControls::default(),
             Instant::now(),
             done,
             Laps::new(Instant::now()),
+            None,
             |_, _, _| Ok(()),
         )
+        .map(|o| o.report)
     })
 }
 

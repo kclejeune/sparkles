@@ -50,11 +50,12 @@ use std::sync::{Arc, Mutex};
 /// A run that cannot be maintained incrementally and must materialize in full.
 #[derive(Debug, Clone, thiserror::Error)]
 #[error("{0}")]
-pub(crate) struct Fallback(pub String);
+pub(crate) struct Fallback(pub crate::contract::FallbackReason);
 
 /// The rule instances that the deletion of an update may visit for each fact of the
 /// closure before the run gives up the update and materializes in full (see [`Bound`]).
-const VISITS_PER_FACT: u64 = 4;
+pub(crate) const DEFAULT_VISITS_PER_FACT: u64 = 4;
+const VISITS_PER_FACT: u64 = DEFAULT_VISITS_PER_FACT;
 
 /// The fewest rule instances that the deletion of an update may visit, so that a small
 /// closure is not materialized in full for a deletion of ordinary cost.
@@ -122,6 +123,7 @@ impl Bound {
     }
 
     /// The bound for the deletion of an update of `c`, charged to `budget`, as it starts.
+    #[allow(dead_code)]
     pub(crate) fn for_closure(c: &Closure, budget: &Arc<Budget>) -> Bound {
         Self::for_closure_carrying(c, budget, 0, 0)
     }
@@ -129,17 +131,30 @@ impl Bound {
     /// The bound for the deletion of an update of `c`, carrying forward `prior_visits`
     /// and `prior_peak_held` from metered preparation while anchoring the memory baseline
     /// at the current `budget.used()`.
+    #[allow(dead_code)]
     pub(crate) fn for_closure_carrying(
         c: &Closure,
         budget: &Arc<Budget>,
         prior_visits: u64,
         prior_peak_held: usize,
     ) -> Bound {
-        let mut b = Bound::new(
-            budget,
-            Bound::max_visits_for(c),
-            held_bound(c.heap_bytes().max(MIN_HELD)),
-        );
+        Self::for_closure_carrying_with(c, budget, prior_visits, prior_peak_held, None, None)
+    }
+
+    /// [`for_closure_carrying`](Self::for_closure_carrying) with optional overrides from
+    /// [`crate::contract::DerivationLimits`].
+    pub(crate) fn for_closure_carrying_with(
+        c: &Closure,
+        budget: &Arc<Budget>,
+        prior_visits: u64,
+        prior_peak_held: usize,
+        max_visits_override: Option<u64>,
+        max_held_override: Option<usize>,
+    ) -> Bound {
+        let max_visits = max_visits_override.unwrap_or_else(|| Bound::max_visits_for(c));
+        let max_held =
+            max_held_override.unwrap_or_else(|| held_bound(c.heap_bytes().max(MIN_HELD)));
+        let mut b = Bound::new(budget, max_visits, max_held);
         b.visits = AtomicU64::new(prior_visits);
         b.peak_held = AtomicUsize::new(prior_peak_held);
         b
@@ -161,9 +176,19 @@ impl Bound {
         self.visits.load(Ordering::Relaxed)
     }
 
+    /// The effective visit limit of this bound.
+    pub(crate) fn max_visits(&self) -> u64 {
+        self.max_visits
+    }
+
     /// The most the deletion was seen to hold beyond what the run held at its start.
     pub(crate) fn peak_held(&self) -> usize {
         self.peak_held.load(Ordering::Relaxed)
+    }
+
+    /// The effective scratch memory limit of this bound.
+    pub(crate) fn max_held(&self) -> usize {
+        self.max_held
     }
 
     /// Count `n` more visits, and give way to a full run when the visits or the memory
@@ -174,20 +199,23 @@ impl Bound {
             .fetch_add(n, Ordering::Relaxed)
             .saturating_add(n);
         if done > self.max_visits {
-            return Err(Fallback(format!(
-                "the deletion visited more than {} rule instances, {VISITS_PER_FACT} for each \
-                 fact of the closure, which costs more than a full run",
-                self.max_visits
-            )));
+            return Err(Fallback(
+                crate::contract::FallbackReason::VisitBoundExceeded {
+                    visited: done,
+                    limit: self.max_visits,
+                    estimated: false,
+                },
+            ));
         }
         let held = self.budget.used().saturating_sub(self.base);
         self.peak_held.fetch_max(held, Ordering::Relaxed);
         if held > self.max_held {
-            return Err(Fallback(format!(
-                "the deletion held more than {} bytes beside the closure, more than a full \
-                 run holds",
-                self.max_held
-            )));
+            return Err(Fallback(
+                crate::contract::FallbackReason::MemoryBoundExceeded {
+                    held_bytes: held,
+                    limit_bytes: self.max_held,
+                },
+            ));
         }
         Ok(())
     }
@@ -637,8 +665,12 @@ pub(crate) struct Update {
     pub checked: u64,
     /// rule instances the deletion visited (see [`Bound`])
     pub visited: u64,
+    /// effective visit bound used when deletion ran
+    pub max_visits: Option<u64>,
     /// the most the deletion was seen to hold beside what the run held when it started
     pub held_beside: usize,
+    /// effective scratch memory bound used when deletion ran
+    pub max_held: Option<usize>,
     /// semi-naive iterations of the insertion
     pub iterations: usize,
     /// the wall time of the deletion and of the insertion, in microseconds
@@ -707,6 +739,7 @@ pub(crate) fn update<'a>(
 /// rule instance with a relation premise is evaluated and the triples that relation facts
 /// support through inserted facts are derived. A part whose rules make terms falls back,
 /// since a rebuild would make other blank nodes than the stored ones.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn update_with<'a>(
     c: &mut Closure,
     rules: &'a [CRule],
@@ -729,9 +762,23 @@ pub(crate) fn update_with<'a>(
     )
 }
 
+/// Telemetry from an attempted incremental pass that fell back or failed mid-way.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct AttemptedWork {
+    pub checked: u64,
+    pub visited: u64,
+    pub max_visits: Option<u64>,
+    pub held_beside: usize,
+    pub max_held: Option<usize>,
+    pub delete_micros: u64,
+    pub insert_micros: u64,
+    pub peak_bytes: u64,
+}
+
 /// [`update_with`], also carrying `moved` (triples whose graph membership changed across
 /// multiple input graphs without changing the triple union) and `multi_graph` (whether
 /// the run reads more than one configured input graph, even if some are now empty).
+#[cfg_attr(not(test), allow(dead_code))]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn update_with_moved<'a>(
     c: &mut Closure,
@@ -744,6 +791,39 @@ pub(crate) fn update_with_moved<'a>(
     before_delete: Option<BeforeDelete<'a>>,
     rebuild: Option<&'a crate::ir::Program>,
 ) -> anyhow::Result<Update> {
+    update_with_bounds(
+        c,
+        rules,
+        limits,
+        inserted,
+        removed,
+        moved,
+        multi_graph,
+        before_delete,
+        rebuild,
+        None,
+        None,
+        None,
+    )
+}
+
+/// [`update_with_moved`] with optional overrides of the deletion visit and scratch memory
+/// bounds from [`crate::contract::DerivationLimits`].
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn update_with_bounds<'a>(
+    c: &mut Closure,
+    rules: &'a [CRule],
+    limits: &'a Limits,
+    inserted: &'a [Triple],
+    removed: &'a [Triple],
+    moved: &'a [Triple],
+    multi_graph: bool,
+    before_delete: Option<BeforeDelete<'a>>,
+    rebuild: Option<&'a crate::ir::Program>,
+    max_deletion_visits: Option<u64>,
+    max_deletion_held_bytes: Option<usize>,
+    attempted_out: Option<&mut AttemptedWork>,
+) -> anyhow::Result<Update> {
     let budget = &limits.budget;
     let mut cx = TierCx {
         rules,
@@ -754,37 +834,86 @@ pub(crate) fn update_with_moved<'a>(
         multi_graph,
         before_delete,
         rebuild,
+        max_deletion_visits,
+        max_deletion_held_bytes,
         out: Update::default(),
         started: std::time::Instant::now(),
     };
+    let mut attempted_out = attempted_out;
     let changes = {
         let store = TierStore::new(c, budget);
         let mut fp = FixedPoint::with_store(TierProgram::default(), store);
-        fp.advance(&mut cx, None)?
+        match fp.advance(&mut cx, None) {
+            Ok(ch) => {
+                if let Some(work) = attempted_out.as_deref_mut() {
+                    work.checked = cx.out.checked;
+                    work.visited = cx.out.visited;
+                    work.max_visits = cx.out.max_visits;
+                    work.held_beside = cx.out.held_beside;
+                    work.max_held = cx.out.max_held;
+                    work.delete_micros = cx.out.delete_micros;
+                    work.insert_micros = cx.out.insert_micros;
+                    work.peak_bytes = work.peak_bytes.max(budget.peak() as u64);
+                }
+                ch
+            }
+            Err(e) => {
+                if let Some(work) = attempted_out.as_deref_mut() {
+                    work.checked = cx.out.checked;
+                    work.visited = cx.out.visited;
+                    work.max_visits = cx.out.max_visits;
+                    work.held_beside = cx.out.held_beside;
+                    work.max_held = cx.out.max_held;
+                    work.delete_micros = if cx.out.delete_micros > 0 {
+                        cx.out.delete_micros
+                    } else {
+                        cx.started.elapsed().as_micros() as u64
+                    };
+                    work.insert_micros = cx.out.insert_micros;
+                    if let Some(d) = &fp.program.del {
+                        work.checked = work.checked.max(d.search.checked);
+                        if let Some(b) = &d.bound {
+                            work.visited = work.visited.max(b.visits());
+                            work.max_visits = Some(b.max_visits());
+                            work.held_beside = work.held_beside.max(b.peak_held());
+                            work.max_held = Some(b.max_held());
+                        }
+                    }
+                    work.peak_bytes = work.peak_bytes.max(budget.peak() as u64);
+                }
+                return Err(e);
+            }
+        }
     };
     let mut out = cx.out;
     // the operator released its charge of the changes with the pass, and they stay
     // allocated until the removed facts are copied out of them
-    let change_bytes = changes.capacity() * size_of::<Change<Triple>>();
-    let mut held = Held::try_new(budget, change_bytes)?;
-    // the removed facts stay with the update, charged before their buffer is allocated;
-    // a fact over-deleted during operator maintenance and re-derived in saturation stays
-    // alive in `c` and is not reported as deleted
-    let n = changes
-        .iter()
-        .filter(|ch| ch.weight < 0 && c.graph.position(&ch.fact).is_none())
-        .count();
-    held.try_grow(n * size_of::<Triple>())?;
-    out.deleted.reserve_exact(n);
-    out.deleted.extend(
-        changes
+    let copy_deleted = (|| -> anyhow::Result<Held> {
+        let change_bytes = changes.capacity() * size_of::<Change<Triple>>();
+        let mut held = Held::try_new(budget, change_bytes)?;
+        // the removed facts stay with the update, charged before their buffer is allocated;
+        // a fact over-deleted during operator maintenance and re-derived in saturation stays
+        // alive in `c` and is not reported as deleted
+        let n = changes
             .iter()
             .filter(|ch| ch.weight < 0 && c.graph.position(&ch.fact).is_none())
-            .map(|ch| ch.fact),
-    );
-    drop(changes);
-    held.shrink(change_bytes);
-    out.held = Some(held);
+            .count();
+        held.try_grow(n * size_of::<Triple>())?;
+        out.deleted.reserve_exact(n);
+        out.deleted.extend(
+            changes
+                .iter()
+                .filter(|ch| ch.weight < 0 && c.graph.position(&ch.fact).is_none())
+                .map(|ch| ch.fact),
+        );
+        drop(changes);
+        held.shrink(change_bytes);
+        Ok(held)
+    })();
+    if let Some(work) = attempted_out {
+        work.peak_bytes = work.peak_bytes.max(budget.peak() as u64);
+    }
+    out.held = Some(copy_deleted?);
     Ok(out)
 }
 
@@ -803,6 +932,8 @@ pub(crate) struct TierCx<'a> {
     /// the relation part of a program whose closure lacks its relation facts (item 839),
     /// which the update rebuilds first
     rebuild: Option<&'a crate::ir::Program>,
+    max_deletion_visits: Option<u64>,
+    max_deletion_held_bytes: Option<usize>,
     /// what the update reports, filled as its stages end
     out: Update,
     /// when the current stage started
@@ -1154,7 +1285,14 @@ impl<'a> Program for TierProgram<'a> {
             .get_or_insert_with(|| Held::new(budget));
         // after the plans and the first frontier, as the deletion starts
         let bound = &*bound.get_or_insert_with(|| {
-            Bound::for_closure_carrying(c, budget, *prep_visits, *prep_peak_held)
+            Bound::for_closure_carrying_with(
+                c,
+                budget,
+                *prep_visits,
+                *prep_peak_held,
+                cx.max_deletion_visits,
+                cx.max_deletion_held_bytes,
+            )
         });
         // Materialize confirmed explicit-edge reachability graphs for any operator
         // predicates in this round before parallel search starts.
@@ -1227,7 +1365,10 @@ impl<'a> Program for TierProgram<'a> {
                 bound.add(0)?;
             }
             if explicit_lists && v.is_some() && is_list(&t) && !c.explicit_held(&t) {
-                return Err(Fallback("the rules read RDF lists that are derived".into()).into());
+                return Err(Fallback(crate::contract::FallbackReason::ListMutation {
+                    detail: "the rules read RDF lists that are derived".into(),
+                })
+                .into());
             }
         }
         Ok(())
@@ -1267,7 +1408,10 @@ impl<'a> Program for TierProgram<'a> {
                     .iter()
                     .any(|r| g.alive(r) && g.triple(r)[1] == p && !c.flagged(r))
                 {
-                    return Err(Fallback("the rules read RDF lists that are derived".into()).into());
+                    return Err(Fallback(crate::contract::FallbackReason::ListMutation {
+                        detail: "the rules read RDF lists that are derived".into(),
+                    })
+                    .into());
                 }
             }
         }
@@ -1306,7 +1450,10 @@ impl<'a> Program for TierProgram<'a> {
                 .any(|r| crate::ir::rebuild::makes_terms(r, &c.terms))
             {
                 return Err(
-                    Fallback("the relation facts make new terms and are not kept".into()).into(),
+                    Fallback(crate::contract::FallbackReason::RelationRebuildBlocked {
+                        detail: "the relation facts make new terms and are not kept".into(),
+                    })
+                    .into(),
                 );
             }
             drop(lowered);
@@ -1322,7 +1469,10 @@ impl<'a> Program for TierProgram<'a> {
         // with the live derived heads that list-reading rules produced over the old lists.
         let mut prep_bound: Option<Bound> = None;
         if self.lists && any_checked(cx.moved, cx.limits, is_list)? {
-            return Err(Fallback("an RDF list moved across input graphs".into()).into());
+            return Err(Fallback(crate::contract::FallbackReason::ListMutation {
+                detail: "an RDF list moved across input graphs".into(),
+            })
+            .into());
         }
         if self.lists
             && (any_checked(cx.inserted, cx.limits, is_list)?
@@ -1333,7 +1483,16 @@ impl<'a> Program for TierProgram<'a> {
                 .graph
                 .list_probe
                 .enter_phase(crate::graph::ListProbePhase::Prepare);
-            let b = prep_bound.get_or_insert_with(|| Bound::for_closure(c, budget));
+            let b = prep_bound.get_or_insert_with(|| {
+                Bound::for_closure_carrying_with(
+                    c,
+                    budget,
+                    0,
+                    0,
+                    cx.max_deletion_visits,
+                    cx.max_deletion_held_bytes,
+                )
+            });
             let mut changed =
                 changed_lists(c, cx.inserted, cx.removed, cx.multi_graph, cx.limits, b)?;
             if !changed.removed_lists.is_empty() {
@@ -1355,7 +1514,16 @@ impl<'a> Program for TierProgram<'a> {
         }
         if !cx.removed.is_empty() || !self.list_frontier.is_empty() {
             let ops = if cx.limits.closures {
-                let b = prep_bound.get_or_insert_with(|| Bound::for_closure(c, budget));
+                let b = prep_bound.get_or_insert_with(|| {
+                    Bound::for_closure_carrying_with(
+                        c,
+                        budget,
+                        0,
+                        0,
+                        cx.max_deletion_visits,
+                        cx.max_deletion_held_bytes,
+                    )
+                });
                 let mut visit = |n: u64| b.add(n).map_err(anyhow::Error::from);
                 DeletionOps::detect(
                     rules,
@@ -1377,14 +1545,19 @@ impl<'a> Program for TierProgram<'a> {
             // and closure fan-out before running backward searches, while `plans_held`
             // remains charged for the live `Plans` allocation.
             if !cx.removed.is_empty() {
-                let max_visits = Bound::max_visits_for(c);
+                let max_visits = cx
+                    .max_deletion_visits
+                    .unwrap_or_else(|| Bound::max_visits_for(c));
                 let est = estimate_deletion_visits(c, rules, &plans, cx.removed, cx.limits)?;
                 if est > max_visits {
-                    return Err(Fallback(format!(
-                        "the deletion is estimated to visit {est} rule instances, past the \
-                         bound of {max_visits} for the closure, which costs more than a full run"
-                    ))
-                    .into());
+                    return Err(
+                        Fallback(crate::contract::FallbackReason::VisitBoundExceeded {
+                            visited: est,
+                            limit: max_visits,
+                            estimated: true,
+                        })
+                        .into(),
+                    );
                 }
             }
             let (prep_visits, prep_peak_held) = prep_bound
@@ -1429,7 +1602,9 @@ impl<'a> Program for TierProgram<'a> {
             cx.out.checked = d.search.checked;
             if let Some(b) = &d.bound {
                 cx.out.visited = b.visits();
+                cx.out.max_visits = Some(b.max_visits());
                 cx.out.held_beside = b.peak_held();
+                cx.out.max_held = Some(b.max_held());
             } else {
                 cx.out.visited = d.prep_visits;
                 cx.out.held_beside = d.prep_peak_held;
@@ -1455,7 +1630,10 @@ impl<'a> Program for TierProgram<'a> {
                 anyhow::bail!("reasoning cancelled");
             }
             if self.list_deleted {
-                return Err(Fallback("a derived RDF list fact was removed".into()).into());
+                return Err(Fallback(crate::contract::FallbackReason::ListMutation {
+                    detail: "a derived RDF list fact was removed".into(),
+                })
+                .into());
             }
         }
         self.removed_lists = FxHashSet::default();
@@ -1540,7 +1718,10 @@ impl<'a> Program for TierProgram<'a> {
             let o = match run_res {
                 Ok(o) => o,
                 Err(e) if e.is::<crate::closure::Restart>() => {
-                    return Err(Fallback("an RDF list fact was derived".into()).into());
+                    return Err(Fallback(crate::contract::FallbackReason::ListMutation {
+                        detail: "an RDF list fact was derived".into(),
+                    })
+                    .into());
                 }
                 Err(e) => return Err(e),
             };
@@ -1562,7 +1743,10 @@ impl<'a> Program for TierProgram<'a> {
                 self.overdeleted_held = None;
             }
             if self.lists && cx.out.added(c).any(|t| is_list(&t) && !c.explicit_held(&t)) {
-                return Err(Fallback("an RDF list fact was derived".into()).into());
+                return Err(Fallback(crate::contract::FallbackReason::ListMutation {
+                    detail: "an RDF list fact was derived".into(),
+                })
+                .into());
             }
         } else if let Some((plans, _plans_held)) = saved_plans.take() {
             if let Some((dirty, dirty_held)) = dirty_preds.take() {
@@ -1579,7 +1763,10 @@ impl<'a> Program for TierProgram<'a> {
                 &mut cx.out.iterations,
             )?;
             if self.lists && cx.out.added(c).any(|t| is_list(&t) && !c.explicit_held(&t)) {
-                return Err(Fallback("an RDF list fact was derived".into()).into());
+                return Err(Fallback(crate::contract::FallbackReason::ListMutation {
+                    detail: "an RDF list fact was derived".into(),
+                })
+                .into());
             }
         } else if let Some((dirty, dirty_held)) = dirty_preds.take() {
             drop(dirty);
@@ -1622,8 +1809,19 @@ impl<'a> Program for TierProgram<'a> {
         Ok(())
     }
 
-    fn pass_end(&mut self, _cx: &mut TierCx<'_>) -> anyhow::Result<()> {
-        self.del = None;
+    fn pass_end(&mut self, cx: &mut TierCx<'_>) -> anyhow::Result<()> {
+        if let Some(d) = self.del.take() {
+            cx.out.checked = cx.out.checked.max(d.search.checked);
+            if let Some(b) = &d.bound {
+                cx.out.visited = cx.out.visited.max(b.visits());
+                cx.out.max_visits = Some(b.max_visits());
+                cx.out.held_beside = cx.out.held_beside.max(b.peak_held());
+                cx.out.max_held = Some(b.max_held());
+            } else {
+                cx.out.visited = cx.out.visited.max(d.prep_visits);
+                cx.out.held_beside = cx.out.held_beside.max(d.prep_peak_held);
+            }
+        }
         self.removed_lists = FxHashSet::default();
         self.removed_lists_held = None;
         self.changed_lists = None;
@@ -3065,9 +3263,9 @@ fn old_explicit_list(
         if let Some(b) = g.base() {
             let is_multi = multi_graph || b.passes() > 1;
             if is_multi && rem_entry.is_some_and(|r| r.multi) {
-                return Err(Fallback(
-                    "a branching RDF list changed across multiple input graphs".into(),
-                )
+                return Err(Fallback(crate::contract::FallbackReason::ListMutation {
+                    detail: "a branching RDF list changed across multiple input graphs".into(),
+                })
                 .into());
             }
             let mut base_o = None;
@@ -3088,9 +3286,10 @@ fn old_explicit_list(
             let resolved = match (base_o, rem_o) {
                 (Some(bo), Some(ro)) => {
                     if is_multi {
-                        return Err(Fallback(
-                            "a branching RDF list changed across multiple input graphs".into(),
-                        )
+                        return Err(Fallback(crate::contract::FallbackReason::ListMutation {
+                            detail: "a branching RDF list changed across multiple input graphs"
+                                .into(),
+                        })
                         .into());
                     }
                     // For a single input graph, `Base::for_each_with(Some(s), Some(p), None)`
@@ -4071,7 +4270,10 @@ fn revive_overdeleted(
         ) {
             Ok(o) => o,
             Err(e) if e.is::<crate::closure::Restart>() => {
-                return Err(Fallback("an RDF list fact was derived".into()).into());
+                return Err(Fallback(crate::contract::FallbackReason::ListMutation {
+                    detail: "an RDF list fact was derived".into(),
+                })
+                .into());
             }
             Err(e) => return Err(e),
         };
@@ -4165,7 +4367,7 @@ pub(crate) mod tests {
                 Err(e) => {
                     assert!(fails, "{e:#}");
                     let f = e.downcast_ref::<Fallback>().expect("a fallback");
-                    assert!(f.0.contains("held more than 0 bytes"), "{}", f.0);
+                    assert!(f.to_string().contains("held more than 0 bytes"), "{f}");
                     // the pass's reservations are back, beside what the closure grew by
                     drop(c);
                     assert!(lim.budget.used() <= used, "{} > {used}", lim.budget.used());
@@ -4397,7 +4599,7 @@ pub(crate) mod tests {
             };
             assert!(
                 err.downcast_ref::<Fallback>()
-                    .is_some_and(|f| f.0.contains("visited more than 1500")),
+                    .is_some_and(|f| f.0.to_string().contains("visited more than 1500")),
                 "{label}: unexpected error: {err:#}"
             );
             assert!(bound.visits() > 1_500, "{label}: {}", bound.visits());
@@ -4462,7 +4664,7 @@ pub(crate) mod tests {
             };
             assert!(
                 err.downcast_ref::<Fallback>()
-                    .is_some_and(|f| f.0.contains("visited more than 1500")),
+                    .is_some_and(|f| f.0.to_string().contains("visited more than 1500")),
                 "guard scan loop: unexpected error: {err:#}"
             );
             assert!(bound.visits() > 1_500 && bound.visits() < 2_500);
@@ -4522,7 +4724,7 @@ pub(crate) mod tests {
                 ));
             assert!(
                 err.downcast_ref::<Fallback>()
-                    .is_some_and(|f| f.0.contains("visited more than 1500")),
+                    .is_some_and(|f| f.0.to_string().contains("visited more than 1500")),
                 "{label}: unexpected error: {err:#}"
             );
             assert!(
@@ -4644,7 +4846,7 @@ pub(crate) mod tests {
         };
         assert!(
             err.downcast_ref::<Fallback>()
-                .is_some_and(|f| f.0.contains("visited more than 1500")),
+                .is_some_and(|f| f.0.to_string().contains("visited more than 1500")),
             "{err:#}"
         );
         assert!(b_det.visits() > 1_500);
@@ -4698,7 +4900,7 @@ pub(crate) mod tests {
             .expect_err("ensure_pred over rejected base range must hit visit bound");
         assert!(
             err.downcast_ref::<Fallback>()
-                .is_some_and(|f| f.0.contains("visited more than 1500")),
+                .is_some_and(|f| f.0.to_string().contains("visited more than 1500")),
             "{err:#}"
         );
         assert!(b_reach.visits() > 1_500);
@@ -4747,7 +4949,7 @@ pub(crate) mod tests {
         };
         assert!(
             err.downcast_ref::<Fallback>()
-                .is_some_and(|f| f.0.contains("visited more than 1500")),
+                .is_some_and(|f| f.0.to_string().contains("visited more than 1500")),
             "{err:#}"
         );
         assert!(b_list.visits() > 1_500);
@@ -4883,7 +5085,7 @@ pub(crate) mod tests {
         };
         assert!(
             err.downcast_ref::<Fallback>()
-                .is_some_and(|f| f.0.contains("visited more than 1500")),
+                .is_some_and(|f| f.0.to_string().contains("visited more than 1500")),
             "{err:#}"
         );
         assert!(b_det.visits() > 1_500);
@@ -4933,7 +5135,7 @@ pub(crate) mod tests {
             .expect_err("ensure_pred over delta-deleted range must hit visit bound");
         assert!(
             err.downcast_ref::<Fallback>()
-                .is_some_and(|f| f.0.contains("visited more than 1500")),
+                .is_some_and(|f| f.0.to_string().contains("visited more than 1500")),
             "{err:#}"
         );
         assert!(b_reach.visits() > 1_500);
@@ -4977,7 +5179,7 @@ pub(crate) mod tests {
         };
         assert!(
             err.downcast_ref::<Fallback>()
-                .is_some_and(|f| f.0.contains("visited more than 1500")),
+                .is_some_and(|f| f.0.to_string().contains("visited more than 1500")),
             "{err:#}"
         );
         assert!(b_list.visits() > 1_500);
@@ -5564,7 +5766,7 @@ pub(crate) mod tests {
         };
         assert!(
             err.downcast_ref::<Fallback>()
-                .is_some_and(|f| f.0.contains("visited more than 1200")),
+                .is_some_and(|f| f.0.to_string().contains("visited more than 1200")),
             "unexpected error: {err:#}"
         );
         assert!(b_tight.visits() > 1_200 && b_tight.visits() < 2_500);
@@ -5737,7 +5939,7 @@ pub(crate) mod tests {
         HELD_BOUND.with(|b| b.set(None));
         assert!(
             err.downcast_ref::<Fallback>()
-                .is_some_and(|f| f.0.contains("held more than 0 bytes")),
+                .is_some_and(|f| f.0.to_string().contains("held more than 0 bytes")),
             "{err:#}"
         );
         drop(c_zero);
@@ -5830,6 +6032,8 @@ pub(crate) mod tests {
             multi_graph: false,
             before_delete: None,
             rebuild: None,
+            max_deletion_visits: None,
+            max_deletion_held_bytes: None,
             out: Update::default(),
             started: std::time::Instant::now(),
         };
@@ -5887,6 +6091,8 @@ pub(crate) mod tests {
             multi_graph: false,
             before_delete: None,
             rebuild: None,
+            max_deletion_visits: None,
+            max_deletion_held_bytes: None,
             out: Update::default(),
             started: std::time::Instant::now(),
         };
@@ -5906,9 +6112,9 @@ pub(crate) mod tests {
         assert_eq!(b.visits(), 10);
         let f = b.add(1).unwrap_err();
         assert!(
-            f.0.contains("visited more than 10 rule instances"),
-            "{}",
-            f.0
+            f.to_string()
+                .contains("visited more than 10 rule instances"),
+            "{f}"
         );
     }
 
@@ -5971,7 +6177,7 @@ pub(crate) mod tests {
         b.add(1).unwrap();
         h.try_grow(200).unwrap();
         let f = b.add(1).unwrap_err();
-        assert!(f.0.contains("held more than 500 bytes"), "{}", f.0);
+        assert!(f.to_string().contains("held more than 500 bytes"), "{f}");
         assert!(b.peak_held() > 500, "{}", b.peak_held());
         h.shrink(600);
         b.add(1).unwrap();

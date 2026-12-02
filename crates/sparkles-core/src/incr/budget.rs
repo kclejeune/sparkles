@@ -697,6 +697,16 @@ impl ViewBudget {
             .map_or(0, LiveCredit::live)
     }
 
+    #[cfg(test)]
+    pub(super) fn pass_bytes(&self) -> u64 {
+        self.inner.lock().pass_bytes
+    }
+
+    #[cfg(test)]
+    pub(super) fn peak_bytes(&self) -> u64 {
+        self.inner.lock().peak
+    }
+
     pub(crate) fn backs_publication(&self) -> bool {
         self.inner.lock().credit.is_some()
     }
