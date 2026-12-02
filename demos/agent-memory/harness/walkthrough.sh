@@ -67,6 +67,10 @@ while [ $# -gt 0 ]; do
   shift
 done
 
+shell_quote() {
+  printf '%q' "$1"
+}
+
 if [ "${SPARKLES_WALKTHROUGH_SKIP_VERIFY:-0}" != "1" ]; then
   echo "==> Step 0: Verify deterministic Demo 2.1 fixture pack"
   python3 -B "${DEMO_DIR}/harness/verify_fixtures.py" --check
@@ -75,11 +79,11 @@ fi
 if [ "${MODE}" = "dry-run" ]; then
   echo ""
   echo "==> Step 1 [CLI, runnable today]: Check OWL 2 EL/RL profiles, load v1 assets, and validate entities graph"
-  echo "    sparkles ontology check ${DEMO_DIR}/ontology/v1/ops-memory.ttl --profile el,rl"
-  echo "    sparkles load --loc /tmp/ops-memory-demo --graph urn:x-sparkles:demo:agent-memory:graph:ontology ${DEMO_DIR}/ontology/v1/ops-memory.ttl"
-  echo "    sparkles load --loc /tmp/ops-memory-demo --graph urn:x-sparkles:demo:agent-memory:graph:shapes ${DEMO_DIR}/ontology/v1/shapes.ttl"
-  echo "    sparkles load --loc /tmp/ops-memory-demo --graph urn:x-sparkles:demo:agent-memory:graph:entities ${DEMO_DIR}/data/entities.ttl"
-  echo "    sparkles shacl --loc /tmp/ops-memory-demo --graph urn:x-sparkles:demo:agent-memory:graph:entities --shapes ${DEMO_DIR}/ontology/v1/shapes.ttl"
+  echo "    sparkles ontology check $(shell_quote "${DEMO_DIR}/ontology/v1/ops-memory.ttl") --profile el,rl"
+  echo "    sparkles load --loc /tmp/ops-memory-demo --graph urn:x-sparkles:demo:agent-memory:graph:ontology $(shell_quote "${DEMO_DIR}/ontology/v1/ops-memory.ttl")"
+  echo "    sparkles load --loc /tmp/ops-memory-demo --graph urn:x-sparkles:demo:agent-memory:graph:shapes $(shell_quote "${DEMO_DIR}/ontology/v1/shapes.ttl")"
+  echo "    sparkles load --loc /tmp/ops-memory-demo --graph urn:x-sparkles:demo:agent-memory:graph:entities $(shell_quote "${DEMO_DIR}/data/entities.ttl")"
+  echo "    sparkles shacl --loc /tmp/ops-memory-demo --graph urn:x-sparkles:demo:agent-memory:graph:entities --shapes $(shell_quote "${DEMO_DIR}/ontology/v1/shapes.ttl")"
 
   echo ""
   echo "==> Step 2 [HTTP / MCP, runnable today]: Configure C25 evidence settings and propose/review/withdraw claims"
@@ -104,23 +108,25 @@ if [ "${MODE}" = "dry-run" ]; then
   echo ""
   echo "==> Step 4 [CLI / Branch, runnable today + Wave C item 459 / Wave B item 462]: Protected ontology v2 migration & rollback"
   echo "    sparkles branch create --loc /tmp/ops-memory-demo ontology-v2-migration --note \"Ontology v2.0.0 migration\""
-  echo "    sparkles ontology check ${DEMO_DIR}/ontology/v2/ops-memory.ttl --profile el,rl"
+  echo "    sparkles ontology check $(shell_quote "${DEMO_DIR}/ontology/v2/ops-memory.ttl") --profile el,rl"
   echo "    sparkles update --loc /tmp/ops-memory-demo --branch ontology-v2-migration \"CLEAR SILENT GRAPH <urn:x-sparkles:demo:agent-memory:graph:ontology> ; CLEAR SILENT GRAPH <urn:x-sparkles:demo:agent-memory:graph:shapes>\""
-  echo "    sparkles load --loc /tmp/ops-memory-demo --branch ontology-v2-migration --graph urn:x-sparkles:demo:agent-memory:graph:ontology ${DEMO_DIR}/ontology/v2/ops-memory.ttl"
-  echo "    sparkles load --loc /tmp/ops-memory-demo --branch ontology-v2-migration --graph urn:x-sparkles:demo:agent-memory:graph:shapes ${DEMO_DIR}/ontology/v2/shapes.ttl"
-  echo "    sparkles load --loc /tmp/ops-memory-demo --branch ontology-v2-migration --graph urn:x-sparkles:demo:agent-memory:graph:entities ${DEMO_DIR}/migration/remediation-patch.ttl"
+  echo "    sparkles load --loc /tmp/ops-memory-demo --branch ontology-v2-migration --graph urn:x-sparkles:demo:agent-memory:graph:ontology $(shell_quote "${DEMO_DIR}/ontology/v2/ops-memory.ttl")"
+  echo "    sparkles load --loc /tmp/ops-memory-demo --branch ontology-v2-migration --graph urn:x-sparkles:demo:agent-memory:graph:shapes $(shell_quote "${DEMO_DIR}/ontology/v2/shapes.ttl")"
+  echo "    sparkles load --loc /tmp/ops-memory-demo --branch ontology-v2-migration --graph urn:x-sparkles:demo:agent-memory:graph:entities $(shell_quote "${DEMO_DIR}/migration/remediation-patch.ttl")"
   echo "    sparkles dump --loc /tmp/ops-memory-demo --branch ontology-v2-migration --graph urn:x-sparkles:demo:agent-memory:graph:entities --format nt > /tmp/entities-v2.nt"
-  echo "    sparkles shacl --data /tmp/entities-v2.nt --shapes ${DEMO_DIR}/ontology/v2/shapes.ttl"
+  echo "    sparkles shacl --data /tmp/entities-v2.nt --shapes $(shell_quote "${DEMO_DIR}/ontology/v2/shapes.ttl")"
   echo "    sparkles diff --loc /tmp/ops-memory-demo --branch ontology-v2-migration commit:3 head --format patch"
   echo "    (Static receipt/rollback fixtures illustrate post-evidence commits 12 and 15; on this fresh DB main head is commit:3.)"
 
-  echo ""
-  echo "==> Step 5 [Python & TypeScript offline metadata and error-mapping checks]"
-  python3 -B "${DEMO_DIR}/harness/clients/python_walkthrough.py" --dry-run
-  if command -v node > /dev/null 2>&1; then
-    node "${DEMO_DIR}/harness/clients/ts_walkthrough.mjs" --dry-run
-  else
-    echo "    [SKIP] node not in PATH; skipped ts_walkthrough.mjs metadata check"
+  if [ "${SPARKLES_WALKTHROUGH_SKIP_CLIENTS:-0}" != "1" ]; then
+    echo ""
+    echo "==> Step 5 [Python & TypeScript offline metadata and error-mapping checks]"
+    python3 -B "${DEMO_DIR}/harness/clients/python_walkthrough.py" --dry-run
+    if command -v node > /dev/null 2>&1; then
+      node "${DEMO_DIR}/harness/clients/ts_walkthrough.mjs" --dry-run
+    else
+      echo "    [SKIP] node not in PATH; skipped ts_walkthrough.mjs metadata check"
+    fi
   fi
   exit 0
 fi

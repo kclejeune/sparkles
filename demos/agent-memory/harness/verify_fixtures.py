@@ -40,6 +40,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -125,25 +126,43 @@ TOKEN_RE = re.compile("|".join(f"(?P<{name}>{pat})" for name, pat in TOKEN_SPEC)
 
 def unescape_turtle_str(raw: str) -> str:
     body = raw[3:-3] if raw.startswith('"""') else raw[1:-1]
+    mapping = {
+        "t": "\t",
+        "b": "\b",
+        "n": "\n",
+        "r": "\r",
+        "f": "\f",
+        '"': '"',
+        "'": "'",
+        "\\": "\\",
+    }
     out: list[str] = []
     i = 0
     while i < len(body):
         ch = body[i]
-        if ch == "\\" and i + 1 < len(body):
+        if ch == "\\":
+            if i + 1 >= len(body):
+                raise ValueError(f"Trailing backslash in RDF string literal: {raw!r}")
             nxt = body[i + 1]
-            mapping = {"n": "\n", "r": "\r", "t": "\t", '"': '"', "\\": "\\"}
             if nxt in mapping:
                 out.append(mapping[nxt])
                 i += 2
                 continue
-            if nxt == "u" and i + 6 <= len(body):
-                out.append(chr(int(body[i + 2 : i + 6], 16)))
+            if nxt == "u":
+                hex_part = body[i + 2 : i + 6]
+                if len(hex_part) != 4 or not all(c in "0123456789abcdefABCDEF" for c in hex_part):
+                    raise ValueError(f"Invalid \\u escape in RDF string literal: {raw!r}")
+                out.append(chr(int(hex_part, 16)))
                 i += 6
                 continue
-            if nxt == "U" and i + 10 <= len(body):
-                out.append(chr(int(body[i + 2 : i + 10], 16)))
+            if nxt == "U":
+                hex_part = body[i + 2 : i + 10]
+                if len(hex_part) != 8 or not all(c in "0123456789abcdefABCDEF" for c in hex_part):
+                    raise ValueError(f"Invalid \\U escape in RDF string literal: {raw!r}")
+                out.append(chr(int(hex_part, 16)))
                 i += 10
                 continue
+            raise ValueError(f"Unsupported escape \\{nxt} in RDF string literal: {raw!r}")
         out.append(ch)
         i += 1
     return "".join(out)
@@ -1045,6 +1064,7 @@ def run_cli_checks(
     wt_env = dict(os.environ)
     wt_env.pop("DEMO_DIR", None)
     wt_env["SPARKLES_WALKTHROUGH_SKIP_VERIFY"] = "1"
+    wt_env["SPARKLES_WALKTHROUGH_SKIP_CLIENTS"] = "1"
     wt_stdout = _run_cmd(["bash", str(ROOT / "harness/walkthrough.sh"), "--dry-run"], env=wt_env).stdout
 
     emitted_cmds: list[str] = []
@@ -1064,17 +1084,28 @@ def run_cli_checks(
     )
 
     exec_env = dict(os.environ)
-    for var in ("DEMO_DIR", "SCRIPT_DIR", "SERVER_URL", "DATASET", "SPARKLES_WALKTHROUGH_SKIP_VERIFY"):
+    for var in (
+        "DEMO_DIR",
+        "SCRIPT_DIR",
+        "SERVER_URL",
+        "DATASET",
+        "SPARKLES_WALKTHROUGH_SKIP_VERIFY",
+        "SPARKLES_WALKTHROUGH_SKIP_CLIENTS",
+    ):
         exec_env.pop(var, None)
     bin_dir = str(Path(sparkles_bin).resolve().parent)
     exec_env["PATH"] = f"{bin_dir}:{exec_env.get('PATH', '')}"
 
     with tempfile.TemporaryDirectory(prefix="sparkles-demo21-mig-") as tmpdir:
-        db = Path(tmpdir) / "db"
-        dumped_v2 = Path(tmpdir) / "entities-v2.nt"
+        db_q = shlex.quote(str(Path(tmpdir) / "db"))
+        dumped_v2_q = shlex.quote(str(Path(tmpdir) / "entities-v2.nt"))
         last_diff_stdout = ""
         for raw_cmd in emitted_cmds:
-            sub_cmd = raw_cmd.replace("/tmp/ops-memory-demo", str(db)).replace("/tmp/entities-v2.nt", str(dumped_v2))
+            sub_cmd = (
+                raw_cmd.replace("--loc /tmp/ops-memory-demo", f"--loc {db_q}")
+                .replace("> /tmp/entities-v2.nt", f"> {dumped_v2_q}")
+                .replace("--data /tmp/entities-v2.nt", f"--data {dumped_v2_q}")
+            )
             proc = _run_cmd(["bash", "-euo", "pipefail", "-c", sub_cmd], env=exec_env)
             if sub_cmd.startswith("sparkles diff "):
                 last_diff_stdout = proc.stdout

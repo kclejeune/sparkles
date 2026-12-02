@@ -345,13 +345,13 @@
     },
     {
       "path": "harness/verify_fixtures.py",
-      "bytes": 85815,
-      "sha256": "sha256:c30886e401a7a1cbc7dde3ed3a7f454364b5aec5f4b8bbaba22d29ac2d033f49"
+      "bytes": 86854,
+      "sha256": "sha256:43d2d46a31246eeafe0c8ae59b6944513af0b07b65be7594c93d45a8bd23f2a3"
     },
     {
       "path": "harness/walkthrough.sh",
-      "bytes": 15098,
-      "sha256": "sha256:6c0b4862a724450f0e814132b2ca0cd8b7b267b6a1b382233dfa0cb6cf1bc716"
+      "bytes": 15391,
+      "sha256": "sha256:27203c9919ae3b2b294000263ea6c332ab947aaa0616002812a8205c268d510c"
     },
     {
       "path": "migration/failing-candidate.ttl",
