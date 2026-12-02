@@ -1,0 +1,12 @@
+?c	?w
+1417294	999954
+
+
+parse 0.23 ms · plan 0.29 ms · exec 140.83 ms · total 141.34 ms
+Project ?c ?w  [1 rows (est 1), 140.82 ms]
+  Bind ?w := ?9e0d851ee9e4953055a8b03b56ea3ed5  [1 rows (est 1), 140.81 ms]
+    Bind ?c := ?96bf8e3278c4427feefec8ced8235d2f  [1 rows (est 1), 140.81 ms]
+      GroupBy by  aggs ?96bf8e3278c4427feefec8ced8235d2f=Count ?9e0d851ee9e4953055a8b03b56ea3ed5=Count [incremental]  [1 rows (est 1), 140.81 ms]
+        OptionalJoin filter EXISTS{…} [merge on ?p] [EXISTS decorrelated on ?f: 400110 keys from 400110 solutions, 2497620 rows probed, 0 per row]  [1417294 rows (est 1748334), 136.75 ms]
+          IndexScan PSO ?p <http://xmlns.com/foaf/0.1/name> ?n [decodes SOG]  [1020000 rows (est 1020000), 12.20 ms]
+          IndexScan PSO ?p <http://xmlns.com/foaf/0.1/knows> ?f [decodes SOG]  [2497620 rows (est 2497620), 22.20 ms]

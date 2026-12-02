@@ -1962,13 +1962,18 @@ queries on both the `92db6953` baseline (`knows-fail` 0.9807 with rounds 0.9802�
 1.0546–1.0658) and the automatic-admission candidate (`knows-fail` 0.9957 with rounds
 0.9949–0.9985, `knows-exists` 1.0859 with rounds 1.0783–1.0886, `knows-mixed` 1.0632 with
 rounds 1.0613–1.0643). Automatic execution now admits an `OPTIONAL` condition holding an
-`EXISTS` when `merge_left_join` is disabled so both modes hash, or when the cursor merges
-the `OPTIONAL` on its guaranteed single shared key with `merge_pair_conditions` enabled
-and no observable effects or volatility. On the candidate, automatic execution routed
-`knows-exists` (1.0850 against eager, rounds 1.0836–1.0871), `knows-mixed` (1.0668, rounds
-1.0621–1.0691) and `knows-fail` (0.9975, rounds 0.9931–1.0015) through the native streaming
-conditional merge (`OptionalJoin ... [merge on ?p]`, `materializes: false`) while keeping
-non-mergeable `class-exists` eager (0.9983 against forced eager). All 360 answer checks
+`EXISTS` only when `merge_left_join` is enabled, the cursor merges the `OPTIONAL` on its
+guaranteed single shared key, and pair-condition testing is eligible
+(`merge_pair_conditions` enabled and no observable effects or volatility), keeping hash
+`OPTIONAL`s (including when `merge_left_join` is disabled), multi-key merges, and
+observable conditions eager. On the candidate, automatic execution routed
+`knows-exists` (1.0850 against eager, `104.25` to `113.11 ms`, rounds 1.0836–1.0871,
+95% CI 1.0840–1.0870), `knows-mixed` (1.0668, `545.16` to `581.56 ms`, rounds
+1.0621–1.0691, 95% CI 1.0627–1.0684) and `knows-fail` (0.9975, rounds 0.9931–1.0015)
+through the native streaming conditional merge (`OptionalJoin ... [merge on ?p]`,
+`materializes: false`) while keeping non-mergeable `class-exists` eager (0.9983 against
+forced eager). Item 854 records the two accepted default-route costs on `knows-exists` and
+`knows-mixed` for recovery before item 453 merges. All 360 answer checks
 matched the checked sorted-TSV digests, as recorded in the
 [forge run record](../benchmarks/memory/records/conditional-merge-forge-2026-12-01/README.md).
 Unit tests in `cursor.rs` and `cursor/merge.rs` and integration tests in

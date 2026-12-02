@@ -1302,13 +1302,20 @@ enables `merge_pair_conditions` by default to test eligible single-key pairs bef
 copying output rows. Item 570 qualified forced streaming against eager execution below
 `1.10` in every round on `forge` across `knows-fail`, `knows-exists` and `knows-mixed`
 (0.9807, 1.0700 and 1.0584 on `92db6953`; 0.9957, 1.0859 and 1.0632 on the admission
-candidate), enabled automatic streaming admission for eligible single-key conditional
-merge OPTIONALs holding `EXISTS` (and hash OPTIONALs when `merge_left_join` is disabled),
-and verified native `[merge on ?p]` cursor routing, checked answers and under-`1.10`
-automatic-mode timing on `knows-exists` (1.0850) and `knows-mixed` (1.0668) while keeping
-non-mergeable `class-exists` eager (0.9983). See the
+candidate `b9e603b6`), enabled automatic streaming admission for eligible single-key
+conditional merge OPTIONALs holding `EXISTS` when `merge_left_join` and
+`merge_pair_conditions` are enabled, and verified native `[merge on ?p]` cursor routing,
+checked answers and under-`1.10` automatic-mode timing on `knows-exists` (1.0850) and
+`knows-mixed` (1.0668) while keeping non-mergeable `class-exists` (0.9983), observable
+conditions, and `merge_left_join = false` plans eager. See the
 [memory results](../../benchmarks/memory/RESULTS.md#automatic-exists) and
 [forge run record](../../benchmarks/memory/records/conditional-merge-forge-2026-12-01/README.md).
+Item 854 holds the two accepted default-route costs on `forge` (`cand-eager-vs-auto` on
+`92db6953` + `b9e603b6`, 10.5M quads, one Rayon thread), alongside item 1197 for the
+EXISTS key-set warm-up, with recovery required before the item 453 executor merge lands:
+
+* `knows-exists` (`forge`, `cand-eager-vs-auto` on `b9e603b6`): `1.0850` (`104.25` to `113.11 ms`, 95% round CI `1.0840–1.0870`, all 6 rounds slower); recovery in item 854 and item 1197 before item 453 merges.
+* `knows-mixed` (`forge`, `cand-eager-vs-auto` on `b9e603b6`): `1.0668` (`545.16` to `581.56 ms`, 95% round CI `1.0627–1.0684`, all 6 rounds slower); recovery in item 854 and item 1197 before item 453 merges.
 
 Item 1105 shares the cursor's input-order rules and merge-key selection with admission.
 A cursor can merge an OPTIONAL when both input operators keep the same leading key

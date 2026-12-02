@@ -327,17 +327,17 @@ plans.
 
 *Measured on `atlas` on 2026-11-19.*
 
-Where a left row has about one pair, B streams in 0.71 to 1.04 times its eager time. A
-person knows about 2.5 others, and over those pairs B streams in 1.18 to 1.36 times its
-eager time. Eager execution tests the condition over all of the matched pairs at once,
-while the cursor emits every pair and a candidate extension for each left row and then
-tests the batch. Automatic execution therefore keeps an
-OPTIONAL whose condition holds an EXISTS eager, which item 570 covers. The eager
-differences between the builds are within the spread of their server processes, from
+Where a left row had about one pair, B streamed in 0.71 to 1.04 times its eager time. A
+person knew about 2.5 others, and over those pairs B streamed in 1.18 to 1.36 times its
+eager time. Eager execution tested the condition over all of the matched pairs at once,
+while the cursor emitted every pair and a candidate extension for each left row and then
+tested the batch. Automatic execution therefore kept an OPTIONAL whose condition held an
+EXISTS eager until item 570 qualified pair-condition testing below. The eager
+differences between the builds were within the spread of their server processes, from
 18.9 to 24.0 ms for `exists-optional` and from 31.5 to 45.2 ms for `class-exists`,
 except eager `optional-cond`, which was faster on B in every round. With
-`merge_left_join` off both builds hash. Over two rounds, resampling the medians of
-their server processes gave a 95% interval that reaches 1.0 on every query except
+`merge_left_join` off both builds hashed. Over two rounds, resampling the medians of
+their server processes gave a 95% interval that reached 1.0 on every query except
 streamed `knows-fail`, 305.3 ms on B against 302.5 ms on A, which item 1143 holds.
 
 With `merge_pair_conditions` on by default, an eligible single-key conditional merge
@@ -379,23 +379,34 @@ the candidate enabling automatic admission for eligible single-key merge `OPTION
 conditions holding `EXISTS` stayed below the `1.10` threshold in every round across all
 three `knows-*` queries, with identical checked answer digests across all 360 answer checks.
 The [run record](records/conditional-merge-forge-2026-12-01/README.md) holds the raw
-samples, answer digests, host logs and scripts.
+samples, answer digests, executed `--time` plans, host logs and scripts. Each arm timed
+its own interleaved eager denominator, so the forced-streaming and automatic-mode arms are
+reported separately below.
 
-| `forge`, 10.5M quads, one Rayon thread | Base stream / eager (round range) | Cand eager (ms) | Cand stream (ms) | Cand stream / eager (round range) | Cand auto (ms) | Cand auto / eager (round range) |
+| Forced streaming vs. eager (`forge`, 10.5M quads, 1 thread) | Base eager (ms) | Base stream (ms) | Base stream / eager (round range) | Cand eager (ms) | Cand stream (ms) | Cand stream / eager (round range) |
 |---|---:|---:|---:|---:|---:|---:|
-| `knows-fail` | **0.9807** (0.9802–0.9851) | 154.28 | 153.62 | **0.9957** (0.9949–0.9985) | 153.53 | **0.9975** (0.9931–1.0015) |
-| `knows-exists` | **1.0700** (1.0663–1.0731) | 104.15 | 113.10 | **1.0859** (1.0783–1.0886) | 113.11 | **1.0850** (1.0836–1.0871) |
-| `knows-mixed` | **1.0584** (1.0546–1.0658) | 544.89 | 579.35 | **1.0632** (1.0613–1.0643) | 581.56 | **1.0668** (1.0621–1.0691) |
-| `class-exists` (hash control) | 1.0978 (1.0944–1.1131) | 26.59 | 29.35 | 1.1037 (1.0999–1.1056) | 26.55 | **0.9983** (0.9953–1.0000) |
-| `class-fail` (hash control) | 0.9963 (0.9920–0.9991) | 79.80 | 84.99 | 1.0650 (1.0221–1.0877) | 81.72 | 1.0246 (1.0228–1.0258) |
+| `knows-fail` | 148.27 | 145.42 | **0.9807** (0.9802–0.9851) | 154.28 | 153.62 | **0.9957** (0.9949–0.9985) |
+| `knows-exists` | 105.19 | 112.55 | **1.0700** (1.0663–1.0731) | 104.15 | 113.10 | **1.0859** (1.0783–1.0886) |
+| `knows-mixed` | 538.50 | 569.97 | **1.0584** (1.0546–1.0658) | 544.89 | 579.35 | **1.0632** (1.0613–1.0643) |
+| `class-exists` (hash control) | 26.75 | 29.37 | 1.0978 (1.0944–1.1131) | 26.59 | 29.35 | 1.1037 (1.0999–1.1056) |
+| `class-fail` (hash control) | 76.37 | 76.09 | 0.9963 (0.9920–0.9991) | 79.80 | 84.99 | 1.0650 (1.0221–1.0877) |
+
+| Automatic vs. eager on candidate (`forge`, 10.5M quads, 1 thread) | Cand eager (ms) | Cand auto (ms) | Cand auto / eager (round range) | Round 95% CI | `auto` route |
+|---|---:|---:|---:|---:|---|
+| `knows-fail` | 153.91 | 153.53 | **0.9975** (0.9931–1.0015) | 0.9947–1.0001 | cursor `[merge on ?p]` |
+| `knows-exists` | 104.25 | 113.11 | **1.0850** (1.0836–1.0871) | 1.0840–1.0870 | cursor `[merge on ?p]` |
+| `knows-mixed` | 545.16 | 581.56 | **1.0668** (1.0621–1.0691) | 1.0627–1.0684 | cursor `[merge on ?p]` |
+| `class-exists` (hash control) | 26.60 | 26.55 | **0.9983** (0.9953–1.0000) | 0.9965–0.9995 | eager `[flat hash table]` |
+| `class-fail` (hash control) | 79.76 | 81.72 | 1.0246 (1.0228–1.0258) | 1.0234–1.0256 | cursor `[hash join]` |
 
 *Measured on `forge` on 2026-12-01.*
 
-Executed plans on the candidate confirm that automatic execution routes `knows-exists`,
-`knows-mixed` and `knows-fail` through the native streaming conditional merge
-(`OptionalJoin ... [merge on ?p]`, `materializes: false`) and keeps non-mergeable
+Executed plans archived under `cand-plans/` confirm that automatic execution routes
+`knows-exists`, `knows-mixed` and `knows-fail` through the native streaming conditional
+merge (`OptionalJoin ... [merge on ?p]`, `materializes: false`) and keeps non-mergeable
 `class-exists` eager (`0.9983` against forced eager, avoiding its `1.1037` streamed hash
-cost). This closes item 570.
+cost). This closes item 570; item 854 tracks recovering the two accepted default-route
+costs on `knows-exists` (`1.0850`) and `knows-mixed` (`1.0668`).
 
 Spill was measured with the cursor under a 64 MiB budget and the eager run unlimited, at
 10.5M, with the spill directory on the instance's local disk.

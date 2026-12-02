@@ -1933,13 +1933,13 @@ fn largest_output_bytes(node: &Node) -> f64 {
 /// pattern is answered from a key set filled by a child cursor under the query's charges
 /// where the key set can answer it, and otherwise evaluated once per distinct outer key
 /// with a charged memo, as eager execution evaluates it. An OPTIONAL condition holding
-/// an EXISTS also counts when `merge_left_join` is off so both modes hash, or when the
-/// cursor merges the OPTIONAL on its guaranteed single shared key with pair-condition
-/// testing enabled (`merge_pair_conditions` on and no observable effects or volatility).
-/// A pattern that calls a SERVICE, or any other conditional OPTIONAL holding an EXISTS,
-/// keeps the plan eager. Each EXISTS pattern is planned at most once and cached on its
-/// [`super::expr::ExistsSpec`] for reuse by strict operator construction and key-set
-/// building.
+/// an EXISTS also counts only when `merge_left_join` is enabled, the cursor merges the
+/// OPTIONAL on its guaranteed single shared key, and pair-condition testing is eligible
+/// (`merge_pair_conditions` on and no observable effects or volatility). A pattern that
+/// calls a SERVICE, or any other conditional OPTIONAL holding an EXISTS (including when
+/// `merge_left_join` is disabled so the cursor hashes), keeps the plan eager. Each EXISTS
+/// pattern is planned at most once and cached on its [`super::expr::ExistsSpec`] for
+/// reuse by strict operator construction and key-set building.
 #[allow(dead_code)]
 pub(super) fn streams_natively(ctx: &Ctx, node: &Node) -> Result<bool> {
     streams_natively_with_admission(ctx, node, None)
@@ -2020,14 +2020,14 @@ fn streams_natively_with_admission(
                 verdict
             }
             // The cursor's conditional merge tests eligible single-key pairs before
-            // copying output when `merge_pair_conditions` is on, which qualified within
-            // 1.10x of eager execution at higher fan-out. With `merge_left_join` off
-            // both modes hash. Any other conditional OPTIONAL holding an EXISTS stays
-            // eager.
+            // copying output when `merge_left_join` and `merge_pair_conditions` are on,
+            // which qualified within 1.10x of eager execution at higher fan-out. Any
+            // other conditional OPTIONAL holding an EXISTS, including when
+            // `merge_left_join` is disabled so the cursor hashes, stays eager.
             Kind::LeftJoin { expr: Some(e) } if e.has_exists() => {
-                if !ctx.opt.merge_left_join
-                    || (native_merge_key(ctx, node).is_some()
-                        && merge::pair_condition_eligible(ctx, node, e))
+                if ctx.opt.merge_left_join
+                    && native_merge_key(ctx, node).is_some()
+                    && merge::pair_condition_eligible(ctx, node, e)
                 {
                     pattern(ctx, e, admission)?
                 } else {
@@ -9073,6 +9073,22 @@ mod retained_variable_tests {
                 &no_pair_cond
             ),
             "merge_pair_conditions=false must keep conditional OPTIONAL holding depth-8 EXISTS eager"
+        );
+        let no_merge_left = QueryOptions {
+            optimizations: Some(super::super::Optimizations {
+                merge_left_join: false,
+                ..super::super::Optimizations::ALL
+            }),
+            ..Default::default()
+        };
+        assert!(
+            !decide(
+                &format!(
+                    "SELECT (COUNT(*) AS ?n) {{ ?s <urn:e0> ?v0 OPTIONAL {{ ?s <urn:e1> ?v1{opt8} }} }}"
+                ),
+                &no_merge_left
+            ),
+            "merge_left_join=false must keep conditional OPTIONAL holding depth-8 EXISTS eager"
         );
         let no_decor = QueryOptions {
             optimizations: Some(super::super::Optimizations {

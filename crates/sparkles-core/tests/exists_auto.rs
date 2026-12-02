@@ -182,9 +182,9 @@ fn large_groupings_with_exists_stream_and_match_eager() {
 }
 
 /// Eligible single-key OPTIONALs whose condition holds an EXISTS stream automatically
-/// when `merge_pair_conditions` is on (and when `merge_left_join` is off so both modes
-/// hash), stay eager when `merge_left_join` is on and `merge_pair_conditions` is off, and
-/// match eager execution at several batch sizes including strict cursors.
+/// when `merge_left_join` and `merge_pair_conditions` are on, stay eager when either
+/// switch is off, and match eager execution at several batch sizes including strict
+/// cursors.
 #[test]
 fn optional_exists_streams_and_matches_eager() {
     use sparkles_core::sparql::{FallbackPolicy, select_cursor};
@@ -192,7 +192,7 @@ fn optional_exists_streams_and_matches_eager() {
     for q in OPTIONAL_CONDITION {
         for (merge, pair_cond, expect_streamed) in [
             (true, true, true),
-            (false, true, true),
+            (false, true, false),
             (true, false, false),
         ] {
             let opts = QueryOptions {
@@ -1039,6 +1039,13 @@ fn knows_exists_and_knows_mixed_auto_route_and_semantics() {
         }),
         ..Default::default()
     };
+    let no_merge_left = QueryOptions {
+        optimizations: Some(sparkles_core::sparql::Optimizations {
+            merge_left_join: false,
+            ..sparkles_core::sparql::Optimizations::ALL
+        }),
+        ..Default::default()
+    };
 
     for (label, q) in [
         ("knows-exists", knows_exists),
@@ -1084,8 +1091,13 @@ fn knows_exists_and_knows_mixed_auto_route_and_semantics() {
             opt.operator.description
         );
 
-        // Disabling pair-condition testing or EXISTS decorrelation keeps Auto eager.
-        for (tag, opts) in [("no-pair-cond", &no_pair_cond), ("per-key", &per_key)] {
+        // Disabling merge_left_join, pair-condition testing, or EXISTS decorrelation
+        // keeps Auto eager.
+        for (tag, opts) in [
+            ("no-merge-left", &no_merge_left),
+            ("no-pair-cond", &no_pair_cond),
+            ("per-key", &per_key),
+        ] {
             let (rows, streamed) = automatic(&s, q, opts, &CursorOptions::default()).unwrap();
             assert!(!streamed, "{label} ({tag}): must stay eager");
             assert_eq!(ordered(rows), ordered(expected.clone()), "{label} ({tag})");
@@ -1202,18 +1214,29 @@ fn knows_exists_and_knows_mixed_auto_route_and_semantics() {
         );
     }
 
-    // Non-mergeable hash OPTIONAL (`class-exists`) stays eager under Auto.
-    let class_expected = query(s.snapshot(), class_exists, &Default::default())
-        .unwrap()
-        .rows()
-        .unwrap();
-    let (class_got, class_streamed) = automatic(
-        &s,
-        class_exists,
-        &Default::default(),
-        &CursorOptions::default(),
-    )
-    .unwrap();
-    assert!(!class_streamed, "class-exists must stay eager under Auto");
-    assert_eq!(ordered(class_got), ordered(class_expected));
+    // Non-mergeable hash OPTIONAL (`class-exists`) and an observable OPTIONAL EXISTS
+    // condition stay eager under Auto with `merge_left_join` both enabled and disabled.
+    let knows_observable = "PREFIX ex: <http://example.org/> \
+        PREFIX foaf: <http://xmlns.com/foaf/0.1/> \
+        SELECT (COUNT(*) AS ?c) (COUNT(?f) AS ?w) WHERE { \
+            ?p foaf:name ?n \
+            OPTIONAL { ?p foaf:knows ?f FILTER(RAND() < 2.0 && EXISTS { ?f ex:authorOf ?d }) } \
+        }";
+    for (label, q) in [
+        ("class-exists", class_exists),
+        ("knows-observable", knows_observable),
+    ] {
+        let expected = query(s.snapshot(), q, &Default::default())
+            .unwrap()
+            .rows()
+            .unwrap();
+        for (tag, opts) in [
+            ("default", QueryOptions::default()),
+            ("no-merge-left", no_merge_left.clone()),
+        ] {
+            let (got, streamed) = automatic(&s, q, &opts, &CursorOptions::default()).unwrap();
+            assert!(!streamed, "{label} ({tag}) must stay eager under Auto");
+            assert_eq!(ordered(got), ordered(expected.clone()), "{label} ({tag})");
+        }
+    }
 }
