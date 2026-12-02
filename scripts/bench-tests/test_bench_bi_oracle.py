@@ -196,6 +196,46 @@ class OracleTests(unittest.TestCase):
         self.assertEqual(rep["bi-q4-1"]["nan"]["status"], "disagrees")
         self.assertEqual(rep["bi-q5-1"]["bad"]["status"], "disagrees")
 
+    def test_scalar_cells_blank_node_counts_slash_fractions_and_wrong_order_fail_safely(self):
+        good = mean([PRICES["o1"], PRICES["o2"]], f32)
+        scalar_q4 = {"head": {"vars": ["feature", "priceRatio"]}, "results": {"bindings": [
+            {"feature": "not-a-dict", "priceRatio": {"type": "literal", "datatype": FLOAT, "value": "1.0"}}]}}
+        slash_q5 = q5_answer(good)
+        slash_q5["results"]["bindings"][0]["nrOfReviews"] = {"type": "bnode", "value": "1"}
+        slash_q5["results"]["bindings"][0]["avgPrice"]["value"] = "1/2"
+        huge_q5 = q5_answer(good)
+        huge_q5["results"]["bindings"][0]["avgPrice"]["value"] = "1e1000000"
+        malformed_root = {"results": {"bindings": ["not-a-dict"]}}
+        p, rep = self.run_oracle([
+            ("bi-q4-1", "scalar", scalar_q4),
+            ("bi-q4-1", "root", malformed_root),
+            ("bi-q5-1", "slash", slash_q5),
+            ("bi-q5-1", "huge", huge_q5),
+            ("bi-q5-1", "ok", q5_answer(good)),
+        ])
+        self.assertEqual(p.returncode, 1)
+        self.assertEqual(rep["bi-q4-1"]["scalar"]["status"], "disagrees")
+        self.assertEqual(rep["bi-q4-1"]["root"]["status"], "disagrees")
+        self.assertEqual(rep["bi-q5-1"]["slash"]["status"], "disagrees")
+        self.assertEqual(rep["bi-q5-1"]["huge"]["status"], "disagrees")
+        self.assertEqual(rep["bi-q5-1"]["ok"]["status"], "ok")
+
+        # q4 tie-break order and q5 descending review order must be enforced
+        rows, order = self.ranked(["1.0", "1.0"])
+        rev_q4 = self.answer_of(rows, [order[1], order[0]])
+        self.assertTrue(oracle.check_q4(rows, order, rev_q4))
+        q5_rows = {("<urn:c1>", "<urn:p1>"): (5, oracle.Fraction(1, 2), oracle.Fraction(1, 1000)),
+                   ("<urn:c2>", "<urn:p2>"): (2, oracle.Fraction(1, 2), oracle.Fraction(1, 1000))}
+        rev_q5 = {"results": {"bindings": [
+            {"country": {"type": "uri", "value": "urn:c2"}, "product": {"type": "uri", "value": "urn:p2"},
+             "nrOfReviews": {"type": "literal", "value": "2"},
+             "avgPrice": {"type": "literal", "datatype": FLOAT, "value": "0.5"}},
+            {"country": {"type": "uri", "value": "urn:c1"}, "product": {"type": "uri", "value": "urn:p1"},
+             "nrOfReviews": {"type": "literal", "value": "5"},
+             "avgPrice": {"type": "literal", "datatype": FLOAT, "value": "0.5"}},
+        ]}}
+        self.assertTrue(oracle.check_q5(q5_rows, rev_q5))
+
 
 if __name__ == "__main__":
     unittest.main()

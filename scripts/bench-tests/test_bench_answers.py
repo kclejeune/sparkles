@@ -420,6 +420,29 @@ class Handler(http.server.BaseHTTPRequestHandler):
         n = int(self.headers.get("Content-Length") or 0)
         sent = self.rfile.read(n).decode()
         Handler.bodies.append((self.path, sent))
+        if self.path == "/http507-stall":
+            self.send_response(507)
+            self.send_header("Content-Type", "text/plain")
+            self.send_header("Content-Length", "1000")
+            self.end_headers()
+            try:
+                self.wfile.write(b"budget ")
+                self.wfile.flush()
+                for _ in range(100):
+                    time.sleep(0.05)
+                    self.wfile.write(b"x")
+                    self.wfile.flush()
+            except OSError:
+                pass
+            return
+        if self.path == "/ask-string-false":
+            body = b'{"head": {}, "boolean": "false"}'
+            self.send_response(200)
+            self.send_header("Content-Type", "application/sparql-results+json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
         if self.path == "/http507":
             body = b"query exceeded intermediate row budget (200000000 rows)"
             self.send_response(507)
@@ -608,6 +631,21 @@ class RequestTests(unittest.TestCase):
         timed_out, _ = self.answer("/slow", "SELECT ?x { ?s ?p ?x }", max_time="1")
         self.assertEqual(timed_out["rows"], "error")
         self.assertEqual(timed_out["failure_class"], "timeout")
+
+        stalled_err, took = self.answer("/http507-stall", "SELECT ?x {}", max_time="1")
+        self.assertLess(took, 4)
+        self.assertEqual(stalled_err["rows"], "error")
+        self.assertEqual(stalled_err["http_status"], 507)
+        self.assertEqual(stalled_err["failure_class"], "http-507-budget")
+
+        bad_ask, _ = self.answer("/ask-string-false", "ASK { ?s ?p ?o }")
+        self.assertEqual(bad_ask["rows"], "error")
+        self.assertEqual(bad_ask["failure_class"], "invalid-response")
+
+    def test_order_keys_resolves_projected_select_alias_for_bi_q4(self):
+        q = ("Select ?feature (?withFeaturePrice/?withoutFeaturePrice As ?priceRatio) { } "
+             "Order By desc(?withFeaturePrice/?withoutFeaturePrice) ?feature Limit 10")
+        self.assertEqual(ba.order_keys(q, ["feature", "priceRatio"]), ["priceRatio", "feature"])
 
 
 if __name__ == "__main__":

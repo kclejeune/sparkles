@@ -69,20 +69,27 @@ answers = json.load(open(f"{d}/answers.json")) if os.path.exists(f"{d}/answers.j
 spec = importlib.util.spec_from_file_location("record", Path(__file__).with_name("bench-record.py"))
 record = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(record)
-record.compatible_fingerprints(answers)
 verified = {}
+validation = None
+hashes = []
 if os.path.exists(f"{d}/answer-validation.json"):
     manifest = json.load(open(f"{d}/manifest.json"))
     validation = json.load(open(f"{d}/answer-validation.json"))
     hashes = [v.get("sha256") for v in manifest.get("data", {}).values()]
     verified = record.fingerprints(answers, validation, hashes)
+else:
+    record.compatible_fingerprints(answers)
 rows = json.load(open(f"{d}/rows.json")) if os.path.exists(f"{d}/rows.json") else {}
 notes = []
 for n in names:
     rs = load(f"{d}/{n}.json")
     if n in answers:
         an = answers[n]
-        bad = {c for c, v in an.items() if v["rows"] == "error"}
+        alg_mismatch = {
+            c for c, v in an.items()
+            if v.get("rows") != "error" and record.is_bound_algorithm_mismatch(n, c, v, validation, hashes)
+        }
+        bad = {c for c, v in an.items() if v["rows"] == "error"} | alg_mismatch
         ok = {c: v for c, v in an.items() if c not in bad}
         # value-level disagreement with the majority: shown, footnoted, not ranked
         by_value = {c: f"{v.get('value', v['rows'])}/{v.get('order', '')}" for c, v in ok.items()}
@@ -107,6 +114,10 @@ for n in names:
         mark = {c: " †" for c in wrong | split} | {c: " ‡" for c in lexical}
         row(n, rs, bad, err="error", mark=mark, unranked=wrong | split)
         for c in sorted(bad):
+            if c in alg_mismatch:
+                probs = ((validation or {}).get("queries", {}).get(n) or {}).get(c, {}).get("problems") or ["fingerprint algorithm mismatch"]
+                notes.append(f"`{n}`: {c} excluded ({'; '.join(probs[:3])})")
+                continue
             fc = an[c].get("failure_class")
             err_msg = an[c].get("error")
             if fc or err_msg:

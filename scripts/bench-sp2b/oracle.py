@@ -35,6 +35,13 @@ CREATOR = "<http://purl.org/dc/elements/1.1/creator>"
 ISSUED = "<http://purl.org/dc/terms/issued>"
 JOURNAL = "<http://swrc.ontoware.org/ontology#journal>"
 SUPPORTED_QUERIES = ("q4", "q5a", "q6", "q8", "q12b")
+QUERY_SHA256 = {
+    "q4": "ba7af5ada891455f72ba06917c031e25c9c1ffdf0f87c4f6e475623950ade60d",
+    "q5a": "a78215b8611dcf9ccd19e7c8dcf1e5e77fbb64f39b98cbc7b7dbb33ac3097136",
+    "q6": "e635ca91c381cfa5def7a93737e283a4ff9fc697385ac595e3b76338550ede65",
+    "q8": "29e2736f82bfc0ee91bdd597700eea247f5cf352e87ecf0dc872da0cb22eaac7",
+    "q12b": "8af476514e16d98c20da3f83a5c6d2e6704e80bc33ea304bc3af505e035aefbf",
+}
 POLICY = "sp2bench-source-triple-reconstruction-v1"
 
 
@@ -251,11 +258,22 @@ def build_validation(source_sha256, expected_queries, answers, engines=None):
                 continue
             exp_val = str(expected.get("value") or "")
             act_val = str(actual.get("value") or "")
-            if exp_val.startswith("row-sha256-v1:") != act_val.startswith("row-sha256-v1:"):
+            fingerprint_payload = {
+                "rows": actual.get("rows"),
+                "exact": actual.get("exact"),
+                "value": actual.get("value"),
+            }
+            if "order" in actual:
+                fingerprint_payload["order"] = actual["order"]
+            exp_alg = "row-sha256-v1" if exp_val.startswith("row-sha256-v1:") else "canonical-sha256-v1"
+            act_alg = "row-sha256-v1" if act_val.startswith("row-sha256-v1:") else "canonical-sha256-v1"
+            if exp_alg != act_alg:
                 per_engine[engine] = {
-                    "status": "capture-error",
-                    "problems": ["fingerprint algorithm differs from source oracle"],
+                    "status": "algorithm-mismatch",
+                    "problems": [f"fingerprint algorithm {act_alg} differs from source oracle {exp_alg}"],
+                    "policy": POLICY,
                     "query_sha256": expected["query_sha256"],
+                    "fingerprint": fingerprint_payload,
                 }
                 continue
             problems = []
@@ -267,13 +285,6 @@ def build_validation(source_sha256, expected_queries, answers, engines=None):
                 problems.append(f"value digest {actual.get('value')} differs from source oracle {expected['value']}")
             if actual.get("order") is not None:
                 problems.append("unexpected ORDER BY digest for unordered SP2Bench oracle query")
-            fingerprint_payload = {
-                "rows": actual.get("rows"),
-                "exact": actual.get("exact"),
-                "value": actual.get("value"),
-            }
-            if "order" in actual:
-                fingerprint_payload["order"] = actual["order"]
             per_engine[engine] = {
                 "status": "ok" if not problems else "disagrees",
                 "problems": problems,
@@ -302,6 +313,12 @@ def main():
         if args.validation_out is not None:
             args.validation_out.write_text(json.dumps({"version": 1, "queries": {}}) + "\n")
         return
+    query_hashes = {}
+    for query in selected:
+        qsha = digest_file(args.queries / (query + ".rq"))
+        if qsha != QUERY_SHA256[query]:
+            raise ValueError(f"unsupported SP2Bench {query} query bytes (sha256 {qsha})")
+        query_hashes[query] = qsha
     tables, names, years = source_tables(args.source)
     source_sha = digest_file(args.source)
     record = {"version": 1, "method": "source-triple-reconstruction", "source_sha256": source_sha, "queries": {}}
@@ -328,7 +345,7 @@ def main():
                 d = TERMS.digest([(has_match,)])
                 rec = {"rows": 1, "exact": d, "value": d, "boolean": has_match,
                        "first_row": {"boolean": has_match}, "last_row": {"boolean": has_match}}
-            rec["query_sha256"] = digest_file(args.queries / (query + ".rq"))
+            rec["query_sha256"] = query_hashes[query]
             record["queries"][query] = rec
             print(query, rec, flush=True)
     args.out.write_text(json.dumps(record, indent=2) + "\n")

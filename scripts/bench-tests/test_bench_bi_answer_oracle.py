@@ -216,11 +216,35 @@ class CaptureTests(unittest.TestCase):
         bad_q5 = copy.deepcopy(good_q5)
         bad_q5["results"]["bindings"][0]["avgPrice"]["value"] = "NaN"
 
-        q4_rq = (f"SELECT ?feature ?priceRatio WHERE {{ ?p a <{I}ProductType1> ; <{V}productFeature> ?feature . "
-                 f"?o <{V}price> ?price . BIND(AVG(xsd:float(xsd:string(?price))) AS ?priceRatio) }} LIMIT 10")
-        q5_rq = (f"SELECT ?country ?product ?nrOfReviews ?avgPrice WHERE {{ ?p a <{I}ProductType1> . "
-                 f"?r <{V}reviewFor> ?p ; <http://purl.org/stuff/rev#reviewer> ?u . ?u <{V}country> ?country . "
-                 f"?o <{V}price> ?price . BIND(AVG(xsd:float(xsd:string(?price))) AS ?avgPrice) }}")
+        q4_rq = (Path(__file__).resolve().parents[2]
+                 / "docs/benchmarks/bsbm/runs/2026-10-25-error-recovery-forge/diagnostics"
+                 / "bi-diagnostic-20261025T190001Z/query.rq").read_text().replace("ProductType3", "ProductType1")
+        q5_rq = (
+            "prefix bsbm: <http://www4.wiwiss.fu-berlin.de/bizer/bsbm/v01/vocabulary/>\n"
+            "prefix bsbm-inst: <http://www4.wiwiss.fu-berlin.de/bizer/bsbm/v01/instances/>\n"
+            "prefix rev: <http://purl.org/stuff/rev#>\n"
+            "prefix xsd: <http://www.w3.org/2001/XMLSchema#>\n"
+            "Select ?country ?product ?nrOfReviews ?avgPrice {\n"
+            "  { Select ?country (max(?nrOfReviews) As ?maxReviews) {\n"
+            "      { Select ?country ?product (count(?review) As ?nrOfReviews) {\n"
+            f"          ?product a <{I}ProductType1> .\n"
+            "          ?review bsbm:reviewFor ?product ; rev:reviewer ?reviewer .\n"
+            "          ?reviewer bsbm:country ?country .\n"
+            "      } Group By ?country ?product }\n"
+            "  } Group By ?country }\n"
+            "  { Select ?product (avg(xsd:float(xsd:string(?price))) As ?avgPrice) {\n"
+            f"      ?product a <{I}ProductType1> .\n"
+            "      ?offer bsbm:product ?product ; bsbm:price ?price .\n"
+            "  } Group By ?product }\n"
+            "  { Select ?country ?product (count(?review) As ?nrOfReviews) {\n"
+            f"      ?product a <{I}ProductType1> .\n"
+            "      ?review bsbm:reviewFor ?product ; rev:reviewer ?reviewer .\n"
+            "      ?reviewer bsbm:country ?country .\n"
+            "  } Group By ?country ?product }\n"
+            "  FILTER(?nrOfReviews = ?maxReviews)\n"
+            "}\n"
+            "Order By desc(?nrOfReviews) ?country ?product\n"
+        )
         from unittest.mock import patch
         with tempfile.TemporaryDirectory() as d:
             root = Path(d)
@@ -261,3 +285,70 @@ class CaptureTests(unittest.TestCase):
         self.assertTrue(checked["bi-q5-1", "sparkles"]["agrees"])
         self.assertFalse(checked["bi-q5-1", "bad"]["agrees"])
         self.assertEqual(record.status_of([0], [.01], checked["bi-q5-1", "bad"]), "wrong-answer")
+        self.assertIn("order", receipt["queries"]["bi-q4-1"]["sparkles"]["fingerprint"])
+        self.assertIn("order", receipt["queries"]["bi-q5-1"]["sparkles"]["fingerprint"])
+
+    def test_bi_q4_and_q5_enforce_exact_order_and_reject_malformed_terms_and_altered_shapes(self):
+        I = "http://www4.wiwiss.fu-berlin.de/bizer/bsbm/v01/instances/"
+        # q4 tied ratio 1.0 must sort ascending by ?feature IRI
+        expected_q4 = ({b"<urn:a>": (Fraction(1), Fraction(1, 1000)),
+                        b"<urn:b>": (Fraction(1), Fraction(1, 1000))}, [b"<urn:a>", b"<urn:b>"], 10)
+        good_q4 = {"head": {"vars": ["feature", "priceRatio"]}, "results": {"bindings": [
+            {"feature": {"type": "uri", "value": "urn:a"},
+             "priceRatio": {"type": "literal", "datatype": XSD + "float", "value": "1.0"}},
+            {"feature": {"type": "uri", "value": "urn:b"},
+             "priceRatio": {"type": "literal", "datatype": XSD + "float", "value": "1.0"}},
+        ]}}
+        reversed_tie_q4 = copy.deepcopy(good_q4)
+        reversed_tie_q4["results"]["bindings"].reverse()
+        self.assertEqual(oracle.check_q4(expected_q4, good_q4), [])
+        self.assertTrue(oracle.check_q4(expected_q4, reversed_tie_q4))
+
+        # q4 returned ratios out of descending order even when source intervals overlap
+        overlapping = ({b"<urn:a>": (Fraction(1001, 1000), Fraction(1, 100)),
+                        b"<urn:b>": (Fraction(1000, 1000), Fraction(1, 100))}, [b"<urn:a>", b"<urn:b>"], 10)
+        asc_values_q4 = {"head": {"vars": ["feature", "priceRatio"]}, "results": {"bindings": [
+            {"feature": {"type": "uri", "value": "urn:b"},
+             "priceRatio": {"type": "literal", "datatype": XSD + "float", "value": "1.000"}},
+            {"feature": {"type": "uri", "value": "urn:a"},
+             "priceRatio": {"type": "literal", "datatype": XSD + "float", "value": "1.001"}},
+        ]}}
+        self.assertTrue(oracle.check_q4(overlapping, asc_values_q4))
+
+        # q5 must enforce DESC(?nrOfReviews) ASC(?country) ASC(?product)
+        expected_q5 = {
+            (b"<urn:c1>", b"<urn:p1>"): (5, Fraction(1, 2), Fraction(1, 1000)),
+            (b"<urn:c2>", b"<urn:p2>"): (2, Fraction(1, 2), Fraction(1, 1000)),
+        }
+        good_q5 = {"head": {"vars": ["country", "product", "nrOfReviews", "avgPrice"]}, "results": {"bindings": [
+            {"country": {"type": "uri", "value": "urn:c1"}, "product": {"type": "uri", "value": "urn:p1"},
+             "nrOfReviews": {"type": "literal", "datatype": XSD + "integer", "value": "5"},
+             "avgPrice": {"type": "literal", "datatype": XSD + "float", "value": "0.5"}},
+            {"country": {"type": "uri", "value": "urn:c2"}, "product": {"type": "uri", "value": "urn:p2"},
+             "nrOfReviews": {"type": "literal", "datatype": XSD + "integer", "value": "2"},
+             "avgPrice": {"type": "literal", "datatype": XSD + "float", "value": "0.5"}},
+        ]}}
+        reversed_q5 = copy.deepcopy(good_q5)
+        reversed_q5["results"]["bindings"].reverse()
+        self.assertEqual(oracle.check_q5(expected_q5, good_q5), [])
+        self.assertTrue(oracle.check_q5(expected_q5, reversed_q5))
+
+        # Malformed bindings: blank node nrOfReviews, rational slash "1/2", huge finite exponent
+        bnode_q5 = copy.deepcopy(good_q5)
+        bnode_q5["results"]["bindings"][0]["nrOfReviews"] = {"type": "bnode", "value": "5"}
+        self.assertTrue(oracle.check_q5(expected_q5, bnode_q5))
+        slash_q5 = copy.deepcopy(good_q5)
+        slash_q5["results"]["bindings"][0]["avgPrice"]["value"] = "1/2"
+        self.assertTrue(oracle.check_q5(expected_q5, slash_q5))
+        huge_q5 = copy.deepcopy(good_q5)
+        huge_q5["results"]["bindings"][0]["avgPrice"]["value"] = "1e1000000"
+        self.assertTrue(oracle.check_q5(expected_q5, huge_q5))
+
+        # Altered q4 and q5 query shapes must be rejected
+        q4_real = (Path(__file__).resolve().parents[2]
+                   / "docs/benchmarks/bsbm/runs/2026-10-25-error-recovery-forge/diagnostics"
+                   / "bi-diagnostic-20261025T190001Z/query.rq").read_text()
+        with self.assertRaisesRegex(ValueError, "unsupported"):
+            oracle.parameters(q4_real.replace("FILTER NOT EXISTS", "FILTER EXISTS"), "q4")
+        with self.assertRaisesRegex(ValueError, "unsupported"):
+            oracle.parameters(f"SELECT ?country ?product ?nrOfReviews ?avgPrice {{ ?p a <{I}ProductType1> ; <{V}reviewFor> ?r ; <{V}price> ?price }}", "q5")

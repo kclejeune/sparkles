@@ -23,7 +23,15 @@ FEATURE, PRICE = V + b"productFeature>", V + b"price>"
 REVIEWER = b"<http://purl.org/stuff/rev#reviewer>"
 RATINGS = {V + f"rating{i}>".encode() for i in range(1, 5)}
 EPS = Fraction(1, 2**24)
-NUMERIC = {"http://www.w3.org/2001/XMLSchema#" + x for x in ["float", "double", "decimal"]}
+XSD = "http://www.w3.org/2001/XMLSchema#"
+NUMERIC = {XSD + x for x in ["float", "double", "decimal"]}
+INTEGER_TYPES = {XSD + x for x in [
+    "integer", "int", "long", "short", "byte",
+    "nonNegativeInteger", "positiveInteger", "negativeInteger", "nonPositiveInteger",
+    "unsignedLong", "unsignedInt", "unsignedShort", "unsignedByte",
+]}
+XSD_FLOAT_RE = re.compile(r"^[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE]([+-]?[0-9]+))?$")
+XSD_INT_RE = re.compile(r"^[+-]?[0-9]+$")
 POLICIES = {
     "q4": "binary32-price-ratio-equivalence",
     "q5": "binary32-avg-price-equivalence",
@@ -36,7 +44,47 @@ def binary32(value):
     return Fraction(struct.unpack("<f", struct.pack("<f", float(value)))[0])
 
 
+def parse_xsd_number(node, allowed_types=NUMERIC):
+    """Parse a finite XSD numeric literal strictly, refusing rationals, non-finite values and huge exponents."""
+    if not isinstance(node, dict):
+        return None
+    if node.get("type") not in ("literal", "typed-literal") or node.get("datatype") not in allowed_types:
+        return None
+    raw = node.get("value")
+    if not isinstance(raw, str):
+        return None
+    m = XSD_FLOAT_RE.fullmatch(raw)
+    if not m:
+        return None
+    if m.group(1) is not None and abs(int(m.group(1))) > 308:
+        return None
+    try:
+        return Fraction(raw)
+    except (ValueError, OverflowError, ZeroDivisionError):
+        return None
+
+
+def parse_xsd_int(node):
+    """Parse an XSD integer literal strictly, refusing blank nodes, URIs and non-integer datatypes."""
+    if not isinstance(node, dict):
+        return None
+    if node.get("type") not in ("literal", "typed-literal") or node.get("datatype") not in INTEGER_TYPES:
+        return None
+    raw = node.get("value")
+    if not isinstance(raw, str) or not XSD_INT_RE.fullmatch(raw):
+        return None
+    return int(raw)
+
+
+def _fmt_num(frac):
+    try:
+        return repr(float(frac))
+    except OverflowError:
+        return f"{frac.numerator}/{frac.denominator}"
+
+
 QUERY_SHAPES = {
+    "q4": "ea44abb11db3aa29cc65198b34aca4a4e3afe24dd0784b3e232604354421fb75",
     "q6": "d709419bd15976bda998a0a786ef5f1c90228d5f3e512349740670b7b9f89412",
     "q7": "8578fb1988308f75b996404145687b68cbfd85d7f14c83d87543c1b671e78dbd",
 }
@@ -51,6 +99,50 @@ def query_shape(text):
     return hashlib.sha256(" ".join(text.split()).encode()).hexdigest()
 
 
+def verify_q5_shape(text):
+    """Verify the full normalized structure of BSBM BI q5 (allowing xsd:string/str and ;/. punctuation)."""
+    norm = re.sub(r"<http://www4.wiwiss.fu-berlin.de/bizer/bsbm/v01/instances/ProductType\d+>", "<PARAM>", text)
+    norm = " ".join(norm.split())
+    pattern = re.compile(
+        r"(?i)^"
+        r"(?:prefix\s+\S+:\s*<[^>]+>\s*)+"
+        r"select\s+\?country\s+\?product\s+\?nrOfReviews\s+\?avgPrice\s*"
+        r"(?:where\s*)?\{\s*"
+        r"\{\s*select\s+\?country\s*\(\s*max\(\s*\?nrOfReviews\s*\)\s+as\s+\?maxReviews\s*\)\s*(?:where\s*)?\{\s*"
+        r"\{\s*select\s+\?country\s+\?product\s*\(\s*count\(\s*\?review\s*\)\s+as\s+\?nrOfReviews\s*\)\s*(?:where\s*)?\{\s*"
+        r"\?product\s+a\s+<PARAM>\s*\.\s*"
+        r"\?review\s+bsbm:reviewFor\s+\?product\s*(?:;|(?:\.\s*\?review))\s+rev:reviewer\s+\?reviewer\s*\.\s*"
+        r"\?reviewer\s+bsbm:country\s+\?country\s*\.?\s*"
+        r"\}\s*group\s+by\s+\?country\s+\?product\s*\}\s*"
+        r"\}\s*group\s+by\s+\?country\s*\}\s*"
+        r"(?:"
+        r"\{\s*select\s+\?product\s*\(\s*avg\(\s*xsd:float\(\s*(?:xsd:string|str)\(\s*\?price\s*\)\s*\)\s*\)\s+as\s+\?avgPrice\s*\)\s*(?:where\s*)?\{\s*"
+        r"\?product\s+a\s+<PARAM>\s*\.\s*"
+        r"\?offer\s+bsbm:product\s+\?product\s*(?:;|(?:\.\s*\?offer))\s+bsbm:price\s+\?price\s*\.?\s*"
+        r"\}\s*group\s+by\s+\?product\s*\}\s*"
+        r"\{\s*select\s+\?country\s+\?product\s*\(\s*count\(\s*\?review\s*\)\s+as\s+\?nrOfReviews\s*\)\s*(?:where\s*)?\{\s*"
+        r"\?product\s+a\s+<PARAM>\s*\.\s*"
+        r"\?review\s+bsbm:reviewFor\s+\?product\s*(?:;|(?:\.\s*\?review))\s+rev:reviewer\s+\?reviewer\s*\.\s*"
+        r"\?reviewer\s+bsbm:country\s+\?country\s*\.?\s*"
+        r"\}\s*group\s+by\s+\?country\s+\?product\s*\}\s*"
+        r"|"
+        r"\{\s*select\s+\?country\s+\?product\s*\(\s*count\(\s*\?review\s*\)\s+as\s+\?nrOfReviews\s*\)\s*(?:where\s*)?\{\s*"
+        r"\?product\s+a\s+<PARAM>\s*\.\s*"
+        r"\?review\s+bsbm:reviewFor\s+\?product\s*(?:;|(?:\.\s*\?review))\s+rev:reviewer\s+\?reviewer\s*\.\s*"
+        r"\?reviewer\s+bsbm:country\s+\?country\s*\.?\s*"
+        r"\}\s*group\s+by\s+\?country\s+\?product\s*\}\s*"
+        r"\{\s*select\s+\?product\s*\(\s*avg\(\s*xsd:float\(\s*(?:xsd:string|str)\(\s*\?price\s*\)\s*\)\s*\)\s+as\s+\?avgPrice\s*\)\s*(?:where\s*)?\{\s*"
+        r"\?product\s+a\s+<PARAM>\s*\.\s*"
+        r"\?offer\s+bsbm:product\s+\?product\s*(?:;|(?:\.\s*\?offer))\s+bsbm:price\s+\?price\s*\.?\s*"
+        r"\}\s*group\s+by\s+\?product\s*\}\s*"
+        r")"
+        r"filter\s*\(\s*(?:\?nrOfReviews\s*=\s*\?maxReviews|\?maxReviews\s*=\s*\?nrOfReviews)\s*\)\s*\.?\s*"
+        r"\}\s*order\s+by\s+desc\(\s*\?nrOfReviews\s*\)\s+\?country\s+\?product$"
+    )
+    if not pattern.fullmatch(norm):
+        raise ValueError("unsupported BI q5 query shape")
+
+
 def parameters(text, kind, *, check_shape=True):
     if check_shape and kind in QUERY_SHAPES and query_shape(text) != QUERY_SHAPES[kind]:
         raise ValueError(f"unsupported BI {kind} query shape")
@@ -60,14 +152,12 @@ def parameters(text, kind, *, check_shape=True):
             raise ValueError(f"expected one {pattern!r}, found {len(values)}")
         return values.pop()
     if kind == "q4":
-        if check_shape and any(tok not in text for tok in ("?feature", "?priceRatio", "productFeature", "price")):
-            raise ValueError("unsupported BI q4 query shape")
         lim = re.findall(r"(?i)\bLIMIT\s+(\d+)", text)
         return {"type": one(r"<http://www4.wiwiss.fu-berlin.de/bizer/bsbm/v01/instances/ProductType\d+>").encode(),
                 "limit": int(lim[-1]) if lim else 10}
     if kind == "q5":
-        if check_shape and any(tok not in text for tok in ("?country", "?product", "?nrOfReviews", "?avgPrice", "reviewFor", "price")):
-            raise ValueError("unsupported BI q5 query shape")
+        if check_shape:
+            verify_q5_shape(text)
         return {"type": one(r"<http://www4.wiwiss.fu-berlin.de/bizer/bsbm/v01/instances/ProductType\d+>").encode()}
     if kind == "q6":
         return {"producer": one(r"<http://www4.wiwiss.fu-berlin.de/bizer/bsbm/v01/instances/dataFromProducer\d+/Producer\d+>").encode()}
@@ -234,32 +324,36 @@ def check_q4(expected, answer):
     got = []
     for b in bindings:
         feat_node, ratio_node = b.get("feature", {}), b.get("priceRatio", {})
-        feat = ("<" + feat_node.get("value", "") + ">").encode() if feat_node.get("type") == "uri" else None
-        if feat is None:
+        if not isinstance(feat_node, dict) or feat_node.get("type") != "uri" or not isinstance(feat_node.get("value"), str):
             problems.append("feature is not an IRI")
             continue
-        if ratio_node.get("type") not in ("literal", "typed-literal") or ratio_node.get("datatype") not in NUMERIC:
-            problems.append("priceRatio is not a numeric float, double or decimal")
+        feat_uri = feat_node["value"]
+        feat = ("<" + feat_uri + ">").encode()
+        val = parse_xsd_number(ratio_node)
+        if val is None:
+            problems.append("priceRatio is not a valid finite numeric float, double or decimal literal")
             continue
-        try:
-            val = Fraction(ratio_node["value"])
-        except (ValueError, KeyError, TypeError, ZeroDivisionError):
-            problems.append("priceRatio is not a finite number")
-            continue
-        got.append((feat, val))
+        got.append((feat, feat_uri, val))
     want = min(limit, len(order))
     if len(bindings) != want:
         problems.append(f"{len(bindings)} rows, expected {want}")
-    feats = [f for f, _ in got]
+    feats = [f for f, _, _ in got]
     for f in sorted({f for f in feats if feats.count(f) > 1}):
         problems.append(f"{f.decode()} appears {feats.count(f)} times")
-    for feat, val in got:
+    for feat, _, val in got:
         if feat not in rows:
             problems.append(f"{feat.decode()} is not a feature with both averages")
             continue
         exact, bound = rows[feat]
         if abs(val - exact) > bound:
-            problems.append(f"{feat.decode()}: {float(val)!r} is outside binary32 summation bounds around {float(exact)!r}")
+            problems.append(f"{feat.decode()}: {_fmt_num(val)} is outside binary32 summation bounds around {_fmt_num(exact)}")
+    # Enforce exact returned order: DESC(?priceRatio), ASC(?feature) on returned values.
+    for (_, uri_a, val_a), (_, uri_b, val_b) in zip(got, got[1:]):
+        if val_a < val_b:
+            problems.append(f"<{uri_a}> ({_fmt_num(val_a)}) precedes <{uri_b}> ({_fmt_num(val_b)}) out of DESC(?priceRatio) order")
+        elif val_a == val_b and uri_a > uri_b:
+            problems.append(f"tied priceRatio {_fmt_num(val_a)}: <{uri_a}> precedes <{uri_b}> out of ASC(?feature) order")
+    # Retain interval comparisons for top-limit candidate eligibility at the LIMIT boundary.
     kept = [f for f in dict.fromkeys(feats) if f in rows]
     if kept:
         lowest = min(kept, key=lambda f: rows[f][0] + rows[f][1])
@@ -299,39 +393,38 @@ def q5_rows(data, ptype):
 
 
 def check_q5(expected, answer):
-    problems, seen = [], {}
+    problems, seen, seq = [], {}, []
     if sorted(answer.get("head", {}).get("vars", [])) != ["avgPrice", "country", "nrOfReviews", "product"]:
         problems.append("unexpected projected variables")
     for b in answer["results"]["bindings"]:
         c_node, p_node = b.get("country", {}), b.get("product", {})
-        if c_node.get("type") != "uri" or p_node.get("type") != "uri":
+        if (not isinstance(c_node, dict) or c_node.get("type") != "uri" or not isinstance(c_node.get("value"), str)
+                or not isinstance(p_node, dict) or p_node.get("type") != "uri" or not isinstance(p_node.get("value"), str)):
             problems.append("country or product is not an IRI")
             continue
-        key = (("<" + c_node.get("value", "") + ">").encode(), ("<" + p_node.get("value", "") + ">").encode())
+        c_uri, p_uri = c_node["value"], p_node["value"]
+        key = (("<" + c_uri + ">").encode(), ("<" + p_uri + ">").encode())
         seen[key] = seen.get(key, 0) + 1
+        got_n = parse_xsd_int(b.get("nrOfReviews"))
+        if got_n is None:
+            problems.append("nrOfReviews is not a valid XSD integer literal")
+        else:
+            seq.append((-got_n, c_uri, p_uri, got_n))
         if key not in expected:
             problems.append(f"{key[0].decode()}/{key[1].decode()} is not a country's most reviewed product")
             continue
         n, exact, bound = expected[key]
-        nr_node = b.get("nrOfReviews", {})
-        try:
-            got_n = int(nr_node.get("value", ""))
-        except (ValueError, TypeError):
-            problems.append("nrOfReviews is not an integer")
-            got_n = None
         if got_n is not None and got_n != n:
             problems.append(f"{key[0].decode()}/{key[1].decode()}: {got_n} reviews, expected {n}")
-        avg_node = b.get("avgPrice", {})
-        if avg_node.get("type") not in ("literal", "typed-literal") or avg_node.get("datatype") not in NUMERIC:
-            problems.append("avgPrice is not a numeric float, double or decimal")
-            continue
-        try:
-            val = Fraction(avg_node["value"])
-        except (ValueError, KeyError, TypeError, ZeroDivisionError):
-            problems.append("avgPrice is not a finite number")
+        val = parse_xsd_number(b.get("avgPrice"))
+        if val is None:
+            problems.append("avgPrice is not a valid finite numeric float, double or decimal literal")
             continue
         if abs(val - exact) > bound:
-            problems.append(f"{key[0].decode()}/{key[1].decode()}: {float(val)!r} is outside binary32 summation bounds around {float(exact)!r}")
+            problems.append(f"{key[0].decode()}/{key[1].decode()}: {_fmt_num(val)} is outside binary32 summation bounds around {_fmt_num(exact)}")
+    for a, b in zip(seq, seq[1:]):
+        if a[:3] > b[:3]:
+            problems.append(f"(<{a[1]}>, <{a[2]}>, {a[3]}) precedes (<{b[1]}>, <{b[2]}>, {b[3]}) out of ORDER BY DESC(?nrOfReviews) ?country ?product order")
     for key, k in seen.items():
         if k > 1:
             problems.append(f"{key[0].decode()}/{key[1].decode()} appears {k} times")
@@ -396,9 +489,8 @@ def check_q6(expected, answer):
         if score.get("type") not in ("literal", "typed-literal") or score.get("datatype") not in NUMERIC:
             problems.append("score is not a numeric float, double or decimal")
             continue
-        try:
-            value = Fraction(score["value"])
-        except (ValueError, KeyError, ZeroDivisionError):
+        value = parse_xsd_number(score)
+        if value is None:
             problems.append("score is not a finite number")
             continue
         low, high = rows[key]

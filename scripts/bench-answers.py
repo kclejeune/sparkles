@@ -447,15 +447,23 @@ def graph_record(text, count_only, no_check):
         rec["first_row"] = None
         rec["last_row"] = None
     else:
-        previews = []
+        first_key = last_key = first_row = last_row = None
         for r in triples:
             if len(r) == 3:
-                previews.append({"s": format_term_preview(r[0]), "p": format_term_preview(r[1]), "o": format_term_preview(r[2])})
+                preview = {"s": format_term_preview(r[0]), "p": format_term_preview(r[1]), "o": format_term_preview(r[2])}
+                key_t = ("" if preview["o"] is None else preview["o"],
+                         "" if preview["p"] is None else preview["p"],
+                         "" if preview["s"] is None else preview["s"])
             else:
-                previews.append({"raw": _clip(r[0].get("value", ""), 240)})
-        previews.sort(key=lambda row: tuple("" if v is None else v for _, v in sorted(row.items())))
-        rec["first_row"] = previews[0]
-        rec["last_row"] = previews[-1]
+                raw_val = _clip(r[0].get("value", ""), 240)
+                preview = {"raw": raw_val}
+                key_t = ("" if raw_val is None else raw_val,)
+            if first_key is None or key_t < first_key:
+                first_key, first_row = key_t, preview
+            if last_key is None or key_t > last_key:
+                last_key, last_row = key_t, preview
+        rec["first_row"] = first_row
+        rec["last_row"] = last_row
     return rec
 
 
@@ -535,16 +543,86 @@ def _after_order_by(query):
     return None if t is None else t[1]
 
 
+def _select_aliases(query):
+    """Map normalized outer SELECT projection expressions `(expr AS ?var)` to `var`."""
+    q = blank_tokens(query)
+    m = re.search(r"\bselect\b", q, re.I)
+    if not m:
+        return {}
+    end = q.find("{", m.end())
+    if end < 0:
+        return {}
+    header = q[m.end():end]
+    aliases = {}
+    i, n = 0, len(header)
+    while i < n:
+        if header[i] != "(":
+            i += 1
+            continue
+        depth, start = 1, i + 1
+        i += 1
+        while i < n and depth > 0:
+            if header[i] == "(":
+                depth += 1
+            elif header[i] == ")":
+                depth -= 1
+            i += 1
+        if depth == 0:
+            inner = header[start:i - 1].strip()
+            am = re.match(r"^(.*?)\s+\bas\s+\?(\w+)$", inner, re.I)
+            if am:
+                expr = re.sub(r"\s+", "", am.group(1)).lower()
+                if expr:
+                    aliases[expr] = am.group(2)
+    return aliases
+
+
 def order_keys(query, head_vars):
-    """The variables of the query's own ORDER BY when it uses only plain variables, `ASC(?v)` or
-    `DESC(?v)` that are in the result, else None."""
+    """The variables of the query's own ORDER BY when every key is a plain variable,
+    `ASC(?v)`, `DESC(?v)`, or a projected `(expr AS ?v)` alias from the outer SELECT, else None."""
     tail = _after_order_by(query)
     if tail is None:
         return None
     clause = re.split(r"\b(?:limit|offset)\b", tail, flags=re.I)[0].strip()
-    keys = re.findall(r"(?:(?:asc|desc)\s*\(\s*)?\?(\w+)\s*\)?", clause, re.I)
-    rest = re.sub(r"(?:(?:asc|desc)\s*\(\s*)?\?\w+\s*\)?", "", clause, flags=re.I).strip()
-    if not keys or rest or any(k not in head_vars for k in keys):
+    if not clause:
+        return None
+    aliases = _select_aliases(query)
+    keys = []
+    i, n = 0, len(clause)
+    while i < n:
+        while i < n and clause[i].isspace():
+            i += 1
+        if i >= n:
+            break
+        m = re.match(r"\?(\w+)", clause[i:])
+        if m:
+            keys.append(m.group(1))
+            i += m.end()
+            continue
+        m = re.match(r"(?:asc|desc)\s*\(", clause[i:], re.I)
+        if m or clause[i] == "(":
+            i += m.end() if m else 1
+            depth, start = 1, i
+            while i < n and depth > 0:
+                if clause[i] == "(":
+                    depth += 1
+                elif clause[i] == ")":
+                    depth -= 1
+                i += 1
+            if depth != 0:
+                return None
+            inner = clause[start:i - 1].strip()
+            vm = re.fullmatch(r"\?(\w+)", inner)
+            if vm:
+                keys.append(vm.group(1))
+                continue
+            norm_expr = re.sub(r"\s+", "", inner).lower()
+            if norm_expr in aliases:
+                keys.append(aliases[norm_expr])
+                continue
+            return None
+        return None
+    if not keys or any(k not in head_vars for k in keys):
         return None
     return keys
 
@@ -727,11 +805,24 @@ class Deadline(Exception):
     pass
 
 
+class HTTPFailure(Exception):
+    """An HTTP error whose bounded diagnostic excerpt was read while the request deadline was active."""
+
+    def __init__(self, code, message, content_type=None, snippet="", body_timed_out=False):
+        super().__init__(message)
+        self.code = code
+        self.content_type = content_type
+        self.snippet = snippet
+        self.body_timed_out = body_timed_out
+
+
 def fetch(req, seconds, consume=None):
     """The whole response body, or Deadline when it takes longer than `seconds` altogether.
 
     A streaming consumer receives a callback to end the request deadline once it has
     validated the complete HTTP body. Its later disk sorting is outside that deadline.
+    HTTP error excerpts are read while the deadline is still armed, and the error
+    response is always closed before returning.
     """
     def expire(*_):
         raise Deadline(f"no complete answer in {seconds:g} s")
@@ -739,8 +830,27 @@ def fetch(req, seconds, consume=None):
     old = signal.signal(signal.SIGALRM, expire)
     signal.setitimer(signal.ITIMER_REAL, seconds)
     try:
-        with urllib.request.urlopen(req, timeout=seconds) as r:
-            return consume(r, lambda: signal.setitimer(signal.ITIMER_REAL, 0)) if consume else r.read()
+        try:
+            with urllib.request.urlopen(req, timeout=seconds) as r:
+                return consume(r, lambda: signal.setitimer(signal.ITIMER_REAL, 0)) if consume else r.read()
+        except urllib.error.HTTPError as err:
+            code = err.code
+            ctype = err.headers.get("Content-Type") if err.headers else None
+            msg = str(err)
+            snippet = ""
+            body_timed_out = False
+            try:
+                snippet = err.read(512).decode("utf-8", errors="replace").strip()
+            except Deadline:
+                body_timed_out = True
+            except Exception:  # noqa: BLE001
+                snippet = ""
+            finally:
+                try:
+                    err.close()
+                except Exception:  # noqa: BLE001
+                    pass
+            raise HTTPFailure(code, msg, ctype, snippet, body_timed_out) from None
     finally:
         signal.setitimer(signal.ITIMER_REAL, 0)
         signal.signal(signal.SIGALRM, old)
@@ -902,17 +1012,21 @@ def classify_answer_error(exc):
     if isinstance(exc, (Deadline, TimeoutError)):
         rec["failure_class"] = "timeout"
         return rec
-    if isinstance(exc, urllib.error.HTTPError):
+    if isinstance(exc, (HTTPFailure, urllib.error.HTTPError)):
         code = exc.code
         rec["http_status"] = code
-        ctype = exc.headers.get("Content-Type") if exc.headers else None
+        if isinstance(exc, HTTPFailure):
+            ctype = exc.content_type
+            snippet = exc.snippet
+        else:
+            ctype = exc.headers.get("Content-Type") if exc.headers else None
+            snippet = ""
+            try:
+                exc.close()
+            except Exception:  # noqa: BLE001
+                pass
         if ctype:
             rec["content_type"] = ctype
-        snippet = ""
-        try:
-            snippet = exc.read(512).decode("utf-8", errors="replace").strip()
-        except Exception:  # noqa: BLE001
-            snippet = ""
         if snippet:
             rec["response_snippet"] = " ".join(snippet.split())[:240]
         low = snippet.lower()
@@ -945,7 +1059,7 @@ def classify_answer_error(exc):
             rec["failure_class"] = "unsupported-stream-tsv"
         elif "incomplete HTTP" in msg or "incomplete SPARQL TSV" in msg:
             rec["failure_class"] = "incomplete-body"
-        elif isinstance(exc, json.JSONDecodeError):
+        elif isinstance(exc, json.JSONDecodeError) or "invalid SPARQL JSON" in msg:
             rec["failure_class"] = "invalid-response"
         else:
             rec["failure_class"] = "parse-error"
@@ -999,9 +1113,11 @@ def main():
         else:
             res = json.loads(body)
             if kind == "ask":
-                val = bool(res["boolean"])
-                rec = {"rows": 1, "first_row": {"boolean": val}, "last_row": {"boolean": val}}
-                rec["exact"] = rec["value"] = digest([(val,)])
+                raw_bool = res.get("boolean") if isinstance(res, dict) else None
+                if not isinstance(raw_bool, bool):
+                    raise ValueError("invalid SPARQL JSON ASK boolean")
+                rec = {"rows": 1, "first_row": {"boolean": raw_bool}, "last_row": {"boolean": raw_bool}}
+                rec["exact"] = rec["value"] = digest([(raw_bool,)])
             else:
                 rec = select_record(query, res, count_only,
                                     lambda text: json.loads(fetch(request(text), max_time)))

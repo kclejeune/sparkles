@@ -289,7 +289,7 @@ class RecordTests(unittest.TestCase):
             "settings": {
                 "maxTimeSeconds": 600,
                 "serverTimeoutSeconds": 615,
-                "sparklesArgs": "--max-result-mb 4096 --max-rows 500000000",
+                "sparklesArgs": "--max-result-mb 4096 --max-rows 500000000 --query-memory-mb 0 --total-query-memory-mb 4096 --max-rows-produced 0 --query-admission-wait 2.5 --spill on --spill-max-mb 1024 --query-spill-mb 512",
                 "jenaHeap": "8G",
                 "qleverMemory": "8G",
                 "bsbmMaxTimeSeconds": 1800,
@@ -319,9 +319,28 @@ class RecordTests(unittest.TestCase):
         self.assertEqual(limits["driverWallBudgetSeconds"], 1800)
         self.assertEqual(limits["sparklesMaxResultMb"], 4096)
         self.assertEqual(limits["sparklesMaxRows"], 500000000)
+        self.assertEqual(limits["sparklesQueryMemoryMb"], 0)
+        self.assertEqual(limits["sparklesTotalQueryMemoryMb"], 4096)
+        self.assertEqual(limits["sparklesMaxRowsProduced"], 0)
+        self.assertEqual(limits["sparklesQueryAdmissionWaitSeconds"], 2.5)
+        self.assertEqual(limits["sparklesSpill"], "on")
+        self.assertEqual(limits["sparklesSpillMaxMb"], 1024)
+        self.assertEqual(limits["sparklesQuerySpillMb"], 512)
         self.assertEqual(limits["jenaHeap"], "8G")
         self.assertEqual(limits["qleverMemory"], "8G")
         self.assertEqual(subprocess.run([sys.executable, RECORD, "validate", out], capture_output=True).returncode, 0)
+
+    def test_non_finite_latency_samples_and_stats_are_rejected(self):
+        spec = importlib.util.spec_from_file_location("bench_record_check", RECORD)
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        for bad in ([float("nan")], [1.0, float("inf")], [float("-inf")]):
+            with self.subTest(samples=bad), self.assertRaises(ValueError):
+                mod.latency_stats(bad)
+        rec, _ = self.record()
+        bad_rec = copy.deepcopy(rec)
+        bad_rec["results"][0]["median_ms"] = float("nan")
+        self.assertTrue(mod.check(bad_rec))
 
     def test_validate_rejects_a_broken_record(self):
         rec, out = self.record()

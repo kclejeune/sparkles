@@ -146,10 +146,101 @@ class QmphTests(unittest.TestCase):
                 self.assertEqual(run["completed_warmup_mixes"], 2)
                 self.assertEqual(run["completed_measured_mixes"], 3)
                 self.assertEqual(run["last_completed_measured_mix_index"], 2)
-                self.assertAlmostEqual(run["mix_latency_ms"]["median_ms"], 1510.0, places=1)
-                self.assertAlmostEqual(run["mix_latency_ms"]["max_ms"], 2520.0, places=1)
+                self.assertAlmostEqual(run["mix_latency_ms"]["median_ms"], 1500.0, places=1)
+                self.assertAlmostEqual(run["mix_latency_ms"]["max_ms"], 2500.0, places=1)
                 if tail:
                     self.assertIn("error_excerpt", run)
+
+    def test_zero_exit_valid_xml_with_logged_request_failures_invalidates_qmph(self):
+        cases = [
+            ("http507", "Query execution error:\nServer returned HTTP response code: 507 for URL: http://127.0.0.1/sparql\n",
+             "http-507-budget"),
+            ("http503", "Query execution error:\nCould not execute query (HTTP response code: 503)\n",
+             "http-503-pool"),
+            ("connrefused", "Query execution error:\njava.net.ConnectException: Connection refused\n",
+             "connection-refused"),
+        ]
+        for name, tail, expected_class in cases:
+            with self.subTest(case=name):
+                xml = os.path.join(self.dir.name, f"{name}-ok.xml")
+                with open(xml, "w") as f:
+                    f.write(driver_xml({"1": 5.0}, qmph=12345.0, timeouts=0, runs=10))
+                log = os.path.join(self.dir.name, f"{name}-ok.log")
+                with open(log, "w") as f:
+                    f.write("Thread 1: query mix 0: 100.00ms, total: 105.00ms\n" + tail)
+                qm.add(xml, self.out, name, "1", "bi-mix", 0, None, log_path=log)
+                run = self.result()[name]["1"]
+                self.assertEqual(run["status"], "error")
+                self.assertEqual(run["driver_status"], "error")
+                self.assertIsNone(run["qmph"])
+                self.assertEqual(run["failure_class"], expected_class)
+                self.assertTrue(run.get("status_reasons"))
+                # Health check afterwards must preserve the parsed cause rather than overwriting it.
+                qm.unanswered(self.out, name, "1", "the server stopped answering during the driver run")
+                after = self.result()[name]["1"]
+                self.assertEqual(after["failure_class"], expected_class)
+                self.assertIsNone(after["qmph"])
+
+    def test_non_finite_xml_values_and_bad_optional_metrics_are_handled_safely(self):
+        bad_xml = os.path.join(self.dir.name, "nan.xml")
+        with open(bad_xml, "w") as f:
+            f.write(
+                "<?xml version='1.0'?><bsbm><querymix>"
+                "<qmph>NaN</qmph><querymixruns>0</querymixruns>"
+                "<actualtotalruntime>Infinity</actualtotalruntime></querymix></bsbm>"
+            )
+        qm.add(bad_xml, self.out, "naneng", "1", "bi-mix", 0)
+        run = self.result()["naneng"]["1"]
+        self.assertEqual(run["status"], "error")
+        self.assertIsNone(run["qmph"])
+        self.assertEqual(run["failure_class"], "invalid-xml")
+        with open(self.out) as f:
+            raw_text = f.read()
+        self.assertNotIn("NaN", raw_text)
+        self.assertNotIn("Infinity", raw_text)
+
+        # Bad optional metric must not erase known timeout evidence.
+        timeout_xml = os.path.join(self.dir.name, "badopt.xml")
+        with open(timeout_xml, "w") as f:
+            f.write(
+                "<?xml version='1.0'?><bsbm><querymix>"
+                "<qmph>100.0</qmph><querymixruns>10</querymixruns>"
+                "<actualtotalruntime>3.0</actualtotalruntime></querymix>"
+                "<queries><query nr='1'><executecount>10</executecount>"
+                "<aqet>not-a-float</aqet><avgresults>5.0</avgresults>"
+                "<timeoutcount>2</timeoutcount></query></queries></bsbm>"
+            )
+        qm.add(timeout_xml, self.out, "badopt", "1", "bi-mix", 0)
+        to_run = self.result()["badopt"]["1"]
+        self.assertEqual(to_run["status"], "timeout")
+        self.assertEqual(to_run["timeouts"], 2)
+        self.assertEqual(to_run["timed_out_queries"], ["1"])
+        self.assertIsNone(to_run["qmph"])
+
+    def test_mix_latency_percentiles_match_xml_mix_execution_population(self):
+        xml = os.path.join(self.dir.name, "pop.xml")
+        with open(xml, "w") as f:
+            f.write(
+                "<?xml version='1.0'?><bsbm><querymix>"
+                "<qmph>18000</qmph><querymixruns>3</querymixruns>"
+                "<minquerymixruntime>0.100</minquerymixruntime>"
+                "<maxquerymixruntime>0.300</maxquerymixruntime>"
+                "<cqet>0.200</cqet><actualtotalruntime>0.650</actualtotalruntime>"
+                "</querymix><queries></queries></bsbm>"
+            )
+        log = os.path.join(self.dir.name, "pop.log")
+        with open(log, "w") as f:
+            f.write(
+                "Thread 1: query mix 0: 100.00ms, total: 150.00ms\n"
+                "Thread 1: query mix 1: 200.00ms, total: 250.00ms\n"
+                "Thread 1: query mix 2: 300.00ms, total: 350.00ms\n"
+            )
+        qm.add(xml, self.out, "pop", "1", "explore-mix-select", 0, log_path=log)
+        lat = self.result()["pop"]["1"]["mix_latency_ms"]
+        self.assertAlmostEqual(lat["min_ms"], 100.0, places=2)
+        self.assertAlmostEqual(lat["median_ms"], 200.0, places=2)
+        self.assertAlmostEqual(lat["max_ms"], 300.0, places=2)
+        self.assertAlmostEqual(lat["mean_ms"], 200.0, places=2)
 
     def test_a_reason_survives_valid_xml_and_check(self):
         xml = os.path.join(self.dir.name, "driver.xml")

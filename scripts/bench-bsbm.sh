@@ -197,20 +197,25 @@ rdfxml_refused() {
     rc=0
     code=$(curl -s -G -o /dev/null -w '%{http_code}' --max-time "$MAX_TIME" -H 'Accept: application/rdf+xml' \
       --data-urlencode "query@queries/$n.rq" "$url") || rc=$?
+    if [ "$rc" = 28 ]; then
+      echo "timeout|timed out probing $n for Accept: application/rdf+xml (HTTP $code, curl exit 28)"
+      return 0
+    elif [ "$rc" != 0 ]; then
+      echo "connection-error|transfer failed probing $n for Accept: application/rdf+xml (HTTP $code, curl exit $rc)"
+      return 0
+    fi
     case $code in
       2??) ;;
       406 | 415)
         echo "unsupported-response-format|the engine answers with HTTP $code to $n for Accept: application/rdf+xml, the only format the BSBM driver asks for in DESCRIBE and CONSTRUCT queries ($RDFXML_NRS)"
         return 0
         ;;
+      000)
+        echo "connection-error|connection failed probing $n for Accept: application/rdf+xml (HTTP $code, curl exit $rc)"
+        return 0
+        ;;
       *)
-        if [ "$rc" = 28 ]; then
-          echo "timeout|timed out probing $n for Accept: application/rdf+xml (curl exit 28)"
-        elif [ "$code" = "000" ] || [ "$rc" != 0 ]; then
-          echo "connection-error|connection failed probing $n for Accept: application/rdf+xml (HTTP $code, curl exit $rc)"
-        else
-          echo "http-$code|the engine answers with HTTP $code to $n for Accept: application/rdf+xml"
-        fi
+        echo "http-$code|the engine answers with HTTP $code to $n for Accept: application/rdf+xml"
         return 0
         ;;
     esac

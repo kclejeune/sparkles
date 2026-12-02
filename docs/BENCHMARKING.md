@@ -605,9 +605,12 @@ a stopped server before later work. Every answer capture records bounded first a
 row previews, and failed requests classify timeouts, HTTP budget and format rejections,
 transport errors and non-conformant TSV dialects such as Fluree's unquoted strings. After
 all answer-check servers stop, `scripts/bench-sp2b.sh` invokes the
-[source oracle](../scripts/bench-sp2b/oracle.py) to reconstruct `q4`, `q5a`, `q6`, `q8`
-and `q12b` directly from the generated N-Triples and write a bound version 1
-`answer-validation.json` receipt alongside `sp2b-oracle.json`. Result records carry the
+[source oracle](../scripts/bench-sp2b/oracle.py) to verify the pinned `q4`, `q5a`, `q6`,
+`q8` and `q12b` query bytes, reconstruct their answers directly from the generated
+N-Triples and write a bound version 1 `answer-validation.json` receipt alongside
+`sp2b-oracle.json`. Captures whose fingerprint algorithm differs from the oracle's
+receive a bound `algorithm-mismatch` verdict so the recorder and summary exclude that
+cell cleanly without aborting peers. Result records carry the
 full latency distribution (`min_ms`, `median_ms`, `p95_ms`, `p99_ms`, `max_ms`, `mean_ms`
 and `stddev_ms`) together with structured resource limits in `settings.resourceLimits`. The
 [qualification helper](../scripts/bench-sp2b/qualify.py) checks pinned Sparkles records,
@@ -716,9 +719,11 @@ its reason without a throughput value, then the harness checks the server and co
 with the next client count. Runs with per-query timeouts inside the driver XML also record
 `timeout` with a null throughput value and list the timed-out query numbers. The wrapper
 captures each driver log and extracts completed warm-up and measured mix counts, the last
-completed measured mix index, observed mix and per-query latency distributions, a
-structured `failure_class` and a bounded error excerpt. The result record keeps both
-limits, the mix counts, the client counts and structured `resourceLimits` in its settings.
+completed measured mix index, query-mix execution latency percentiles from the same timing
+population as the driver XML, a structured `failure_class` and a bounded error excerpt.
+Logged request errors also invalidate throughput even when the driver exits with status
+zero, and non-finite XML metrics are refused. The result record keeps both limits, the mix
+counts, the client counts and structured `resourceLimits` in its settings.
 
 Afterwards the average result count of each query is compared across the runs in which the
 driver succeeded without a timeout. Each engine counts once, and runs with different mix
