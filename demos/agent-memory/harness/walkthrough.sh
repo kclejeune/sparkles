@@ -67,8 +67,10 @@ while [ $# -gt 0 ]; do
   shift
 done
 
-echo "==> Step 0: Verify deterministic Demo 2.1 fixture pack"
-python3 -B "${DEMO_DIR}/harness/verify_fixtures.py" --check
+if [ "${SPARKLES_WALKTHROUGH_SKIP_VERIFY:-0}" != "1" ]; then
+  echo "==> Step 0: Verify deterministic Demo 2.1 fixture pack"
+  python3 -B "${DEMO_DIR}/harness/verify_fixtures.py" --check
+fi
 
 if [ "${MODE}" = "dry-run" ]; then
   echo ""

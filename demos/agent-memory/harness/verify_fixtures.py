@@ -37,6 +37,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 import hashlib
 import json
+import os
 from pathlib import Path
 import re
 import shutil
@@ -114,6 +115,7 @@ TOKEN_SPEC = [
     ("AT_BASE", r"@base\b"),
     ("LANG", r"@[A-Za-z]+(?:-[A-Za-z0-9]+)*(?:--(?:ltr|rtl))?"),
     ("PUNCT", r"[{}\[\]();,.]"),
+    ("BNODE", r"_:[A-Za-z0-9_](?:[A-Za-z0-9_.\-]*[A-Za-z0-9_\-])?"),
     ("PNAME", r"[A-Za-z_][A-Za-z0-9_\-]*:[A-Za-z0-9_\-./~]*|:[A-Za-z0-9_\-./~]*"),
     ("NUMBER", r"[+-]?(?:[0-9]+\.[0-9]+|[0-9]+)"),
     ("WORD", r"[A-Za-z_][A-Za-z0-9_\-]*"),
@@ -133,6 +135,14 @@ def unescape_turtle_str(raw: str) -> str:
             if nxt in mapping:
                 out.append(mapping[nxt])
                 i += 2
+                continue
+            if nxt == "u" and i + 6 <= len(body):
+                out.append(chr(int(body[i + 2 : i + 6], 16)))
+                i += 6
+                continue
+            if nxt == "U" and i + 10 <= len(body):
+                out.append(chr(int(body[i + 2 : i + 10], 16)))
+                i += 10
                 continue
         out.append(ch)
         i += 1
@@ -232,6 +242,9 @@ class RdfParser:
         if kind == "IRI":
             self.pop("IRI")
             return IRI(val[1:-1])
+        if kind == "BNODE":
+            self.pop("BNODE")
+            return BNode(val)
         if kind == "PNAME":
             self.pop("PNAME")
             return self.expand_pname(val)
@@ -323,6 +336,157 @@ class RdfParser:
 def parse_rdf_file(path: Path) -> list[tuple[str, Term, IRI, Term]]:
     text = path.read_text(encoding="utf-8")
     return RdfParser(text, str(path.relative_to(ROOT))).parse()
+
+
+def parse_nt_triples(nt_text: str, source_name: str) -> set[tuple[Term, IRI, Term]]:
+    return {(s, p, o) for _, s, p, o in RdfParser(nt_text, source_name).parse()}
+
+
+def _collect_bnodes(term: Term, out: set[BNode]) -> None:
+    if isinstance(term, BNode):
+        out.add(term)
+    elif isinstance(term, TripleTerm):
+        _collect_bnodes(term.s, out)
+        _collect_bnodes(term.o, out)
+
+
+def _map_term(term: Term, mapping: dict[BNode, BNode]) -> Term:
+    if isinstance(term, BNode):
+        return mapping[term]
+    if isinstance(term, TripleTerm):
+        return TripleTerm(_map_term(term.s, mapping), term.p, _map_term(term.o, mapping))
+    return term
+
+
+def _term_sig_self(term: Term, self_bn: BNode, colors: dict[BNode, int]) -> Any:
+    if isinstance(term, BNode):
+        return ("SELF",) if term == self_bn else ("B", colors[term])
+    if isinstance(term, IRI):
+        return ("I", term.value)
+    if isinstance(term, Literal):
+        return ("L", term.value, term.datatype or "", term.lang or "")
+    if isinstance(term, TripleTerm):
+        return ("T", _term_sig_self(term.s, self_bn, colors), term.p.value, _term_sig_self(term.o, self_bn, colors))
+    raise TypeError(f"Unsupported RDF term: {term!r}")
+
+
+def rdf_graphs_isomorphic(
+    triples_a: set[tuple[Term, IRI, Term]],
+    triples_b: set[tuple[Term, IRI, Term]],
+) -> bool:
+    """Exact RDF graph isomorphism via 1-WL color refinement and backtracking bijection search."""
+    if len(triples_a) != len(triples_b):
+        return False
+
+    def split_graph(
+        triples: set[tuple[Term, IRI, Term]],
+    ) -> tuple[
+        set[tuple[Term, IRI, Term]],
+        list[tuple[tuple[Term, IRI, Term], frozenset[BNode]]],
+        set[BNode],
+    ]:
+        ground: set[tuple[Term, IRI, Term]] = set()
+        with_bn: list[tuple[tuple[Term, IRI, Term], frozenset[BNode]]] = []
+        all_bn: set[BNode] = set()
+        for t in triples:
+            bns: set[BNode] = set()
+            _collect_bnodes(t[0], bns)
+            _collect_bnodes(t[2], bns)
+            if not bns:
+                ground.add(t)
+            else:
+                with_bn.append((t, frozenset(bns)))
+                all_bn.update(bns)
+        return ground, with_bn, all_bn
+
+    ground_a, bn_triples_a, bn_a = split_graph(triples_a)
+    ground_b, bn_triples_b, bn_b = split_graph(triples_b)
+    if ground_a != ground_b or len(bn_triples_a) != len(bn_triples_b) or len(bn_a) != len(bn_b):
+        return False
+    if not bn_a:
+        return True
+
+    inc_a: dict[BNode, list[tuple[tuple[Term, IRI, Term], frozenset[BNode]]]] = {b: [] for b in bn_a}
+    for t, bns in bn_triples_a:
+        for b in bns:
+            inc_a[b].append((t, bns))
+    inc_b: dict[BNode, list[tuple[tuple[Term, IRI, Term], frozenset[BNode]]]] = {b: [] for b in bn_b}
+    for t, bns in bn_triples_b:
+        for b in bns:
+            inc_b[b].append((t, bns))
+
+    colors_a: dict[BNode, int] = {b: 0 for b in bn_a}
+    colors_b: dict[BNode, int] = {b: 0 for b in bn_b}
+    prev_classes = 0
+    while True:
+        sigs_a = {
+            b: (
+                colors_a[b],
+                tuple(
+                    sorted(
+                        (_term_sig_self(t[0], b, colors_a), t[1].value, _term_sig_self(t[2], b, colors_a))
+                        for t, _ in inc_a[b]
+                    )
+                ),
+            )
+            for b in bn_a
+        }
+        sigs_b = {
+            b: (
+                colors_b[b],
+                tuple(
+                    sorted(
+                        (_term_sig_self(t[0], b, colors_b), t[1].value, _term_sig_self(t[2], b, colors_b))
+                        for t, _ in inc_b[b]
+                    )
+                ),
+            )
+            for b in bn_b
+        }
+        if sorted(sigs_a.values()) != sorted(sigs_b.values()):
+            return False
+        unique_sigs = sorted(set(sigs_a.values()))
+        sig_to_id = {sig: idx for idx, sig in enumerate(unique_sigs)}
+        colors_a = {b: sig_to_id[sig] for b, sig in sigs_a.items()}
+        colors_b = {b: sig_to_id[sig] for b, sig in sigs_b.items()}
+        if len(unique_sigs) == prev_classes:
+            break
+        prev_classes = len(unique_sigs)
+
+    by_color_b: dict[int, list[BNode]] = {}
+    for b, c in colors_b.items():
+        by_color_b.setdefault(c, []).append(b)
+    for bucket in by_color_b.values():
+        bucket.sort(key=lambda b: b.label)
+
+    order = sorted(bn_a, key=lambda b: (len(by_color_b[colors_a[b]]), -len(inc_a[b]), b.label))
+    target_set = {t for t, _ in bn_triples_b}
+    mapping: dict[BNode, BNode] = {}
+    used_b: set[BNode] = set()
+
+    def backtrack(idx: int) -> bool:
+        if idx == len(order):
+            return all((_map_term(t[0], mapping), t[1], _map_term(t[2], mapping)) in target_set for t, _ in bn_triples_a)
+        u = order[idx]
+        for v in by_color_b[colors_a[u]]:
+            if v in used_b:
+                continue
+            mapping[u] = v
+            ok = True
+            for t, bns in inc_a[u]:
+                if bns.issubset(mapping.keys()):
+                    if (_map_term(t[0], mapping), t[1], _map_term(t[2], mapping)) not in target_set:
+                        ok = False
+                        break
+            if ok:
+                used_b.add(v)
+                if backtrack(idx + 1):
+                    return True
+                used_b.remove(v)
+            del mapping[u]
+        return False
+
+    return backtrack(0)
 
 
 # ---------------------------------------------------------------------------
@@ -658,8 +822,12 @@ def validate_replay_fixture(replay: dict[str, Any], manifest: dict[str, Any], q0
 # Real prebuilt `sparkles` CLI execution checks (eliminates mutation blindness)
 # ---------------------------------------------------------------------------
 
-def _run_cmd(args: list[str], allow_fail: bool = False) -> subprocess.CompletedProcess[str]:
-    proc = subprocess.run(args, capture_output=True, text=True, check=False)
+def _run_cmd(
+    args: list[str],
+    allow_fail: bool = False,
+    env: dict[str, str] | None = None,
+) -> subprocess.CompletedProcess[str]:
+    proc = subprocess.run(args, capture_output=True, text=True, check=False, env=env)
     if not allow_fail and proc.returncode != 0:
         raise AssertionError(
             f"Command failed (exit {proc.returncode}): {' '.join(args)}\n"
@@ -872,30 +1040,34 @@ def run_cli_checks(
         )
     results.append(("cli-ontology-axiom-diff", f"sparkles ontology axioms verified exact v1->v2 diff ({len(actual_added)} added, {len(actual_removed)} removed)."))
 
-    # 5. Execute the exact printed Step 1 + Step 4 CLI migration commands parsed from walkthrough.sh
-    import shlex
-
-    wt_text = (ROOT / "harness/walkthrough.sh").read_text(encoding="utf-8")
+    # 5. Execute the actual printed Step 1 + Step 4 CLI migration commands from walkthrough.sh --dry-run stdout
     readme_text = (ROOT / "README.md").read_text(encoding="utf-8")
+    wt_env = dict(os.environ)
+    wt_env.pop("DEMO_DIR", None)
+    wt_env["SPARKLES_WALKTHROUGH_SKIP_VERIFY"] = "1"
+    wt_stdout = _run_cmd(["bash", str(ROOT / "harness/walkthrough.sh"), "--dry-run"], env=wt_env).stdout
+
     emitted_cmds: list[str] = []
     in_step = False
-    for raw_ln in wt_text.splitlines():
-        s_ln = raw_ln.strip()
-        if s_ln.startswith('echo "==> Step 1 ') or s_ln.startswith('echo "==> Step 4 '):
+    for raw_ln in wt_stdout.splitlines():
+        if raw_ln.startswith("==> Step 1 ") or raw_ln.startswith("==> Step 4 "):
             in_step = True
             continue
-        if s_ln.startswith('echo "==> Step ') or s_ln == "exit 0":
+        if raw_ln.startswith("==> Step "):
             in_step = False
             continue
-        if in_step:
-            m = re.match(r'^echo\s+"    (sparkles .*)"$', s_ln)
-            if m:
-                cmd_str = m.group(1).replace('\\"', '"').replace("${DEMO_DIR}", str(ROOT))
-                emitted_cmds.append(cmd_str)
-    assert len(emitted_cmds) == 14, f"Expected 14 printed Step 1 + Step 4 sparkles commands in walkthrough.sh, found {len(emitted_cmds)}"
+        if in_step and raw_ln.startswith("    sparkles "):
+            emitted_cmds.append(raw_ln.strip())
+    assert len(emitted_cmds) == 14, f"Expected 14 printed Step 1 + Step 4 sparkles commands in walkthrough.sh --dry-run output, found {len(emitted_cmds)}"
     assert "sparkles diff --branch ontology-v2-migration commit:3 head --format patch" in readme_text, (
         "README.md Step 7 must match the fresh-DB branch diff coordinates printed by walkthrough.sh"
     )
+
+    exec_env = dict(os.environ)
+    for var in ("DEMO_DIR", "SCRIPT_DIR", "SERVER_URL", "DATASET", "SPARKLES_WALKTHROUGH_SKIP_VERIFY"):
+        exec_env.pop(var, None)
+    bin_dir = str(Path(sparkles_bin).resolve().parent)
+    exec_env["PATH"] = f"{bin_dir}:{exec_env.get('PATH', '')}"
 
     with tempfile.TemporaryDirectory(prefix="sparkles-demo21-mig-") as tmpdir:
         db = Path(tmpdir) / "db"
@@ -903,23 +1075,13 @@ def run_cli_checks(
         last_diff_stdout = ""
         for raw_cmd in emitted_cmds:
             sub_cmd = raw_cmd.replace("/tmp/ops-memory-demo", str(db)).replace("/tmp/entities-v2.nt", str(dumped_v2))
-            redir_path: Path | None = None
-            if " > " in sub_cmd:
-                left, right = sub_cmd.split(" > ", 1)
-                sub_cmd = left.strip()
-                redir_path = Path(right.strip())
-            argv = shlex.split(sub_cmd)
-            assert argv[0] == "sparkles"
-            argv[0] = sparkles_bin
-            proc = _run_cmd(argv)
-            if redir_path is not None:
-                redir_path.write_text(proc.stdout, encoding="utf-8")
-            if len(argv) > 1 and argv[1] == "diff":
+            proc = _run_cmd(["bash", "-euo", "pipefail", "-c", sub_cmd], env=exec_env)
+            if sub_cmd.startswith("sparkles diff "):
                 last_diff_stdout = proc.stdout
         assert "TX ." in last_diff_stdout and "TC ." in last_diff_stdout, f"Expected RDF Patch output from printed diff, got: {last_diff_stdout}"
         for expected_g in (G_NS + "ontology", G_NS + "shapes", G_NS + "entities"):
             assert f"<{expected_g}>" in last_diff_stdout, f"Printed migration diff missing expected graph <{expected_g}>"
-    results.append(("cli-branch-diff-smoke", f"Executed all {len(emitted_cmds)} printed Step 1 + Step 4 commands from walkthrough.sh; diff covers ontology, shapes, and entities."))
+    results.append(("cli-branch-diff-smoke", f"Executed all {len(emitted_cmds)} printed Step 1 + Step 4 commands from walkthrough.sh --dry-run stdout; diff covers ontology, shapes, and entities."))
 
     # 6. Execute forward migration + atomic inverse RDF Patch rollback in a scratch DB with all 10 managed evidence graphs
     with tempfile.TemporaryDirectory(prefix="sparkles-demo21-rollback-") as tmpdir:
@@ -932,11 +1094,6 @@ def run_cli_checks(
         def dump_graph_lines(graph_iri: str) -> set[str]:
             out = _run_cmd([sparkles_bin, "dump", "--loc", str(db), "--graph", graph_iri, "--format", "nt"]).stdout
             return {ln.strip() for ln in out.splitlines() if ln.strip()}
-
-        def normalize_bnode_multiset(lines: set[str]) -> list[str]:
-            # Replace concrete blank-node labels with a canonical placeholder so structural multiset
-            # comparisons stay exact across commits while detecting any added, removed, or altered triple.
-            return sorted(re.sub(r"_:[A-Za-z0-9_.\-]+", "_:BN", ln) for ln in lines)
 
         all_10_ev_graphs = sorted(
             set(
@@ -952,7 +1109,7 @@ def run_cli_checks(
         baseline_entities = dump_graph_lines(G_NS + "entities")
         baseline_ont = dump_graph_lines(G_NS + "ontology")
         baseline_shapes = dump_graph_lines(G_NS + "shapes")
-        baseline_shapes_norm = normalize_bnode_multiset(baseline_shapes)
+        baseline_shapes_triples = parse_nt_triples("\n".join(sorted(baseline_shapes)), "baseline-shapes.nt")
 
         # Forward v2 migration (commits 5..8)
         _run_cmd([sparkles_bin, "update", "--loc", str(db), f"CLEAR SILENT GRAPH <{G_NS}ontology> ; CLEAR SILENT GRAPH <{G_NS}shapes>"])
@@ -988,14 +1145,17 @@ def run_cli_checks(
         for g in all_10_ev_graphs:
             assert dump_graph_lines(g) == baseline_ev[g], f"Rollback mutated managed evidence graph <{g}>"
 
-        # Assert v1 ontology, shapes, and entities are all restored to baseline
+        # Assert v1 ontology, shapes, and entities are all restored to baseline (shapes via exact RDF graph isomorphism)
         assert dump_graph_lines(G_NS + "entities") == baseline_entities, "Rollback did not restore v1 entities"
         assert dump_graph_lines(G_NS + "ontology") == baseline_ont, "Rollback did not restore v1 ontology"
         restored_shapes = dump_graph_lines(G_NS + "shapes")
-        assert len(restored_shapes) == len(baseline_shapes), (
-            f"Rollback shapes triple count mismatch: head={len(restored_shapes)} vs baseline={len(baseline_shapes)}"
+        restored_shapes_triples = parse_nt_triples("\n".join(sorted(restored_shapes)), "restored-shapes.nt")
+        assert len(restored_shapes_triples) == len(baseline_shapes_triples), (
+            f"Rollback shapes triple count mismatch: head={len(restored_shapes_triples)} vs baseline={len(baseline_shapes_triples)}"
         )
-        assert normalize_bnode_multiset(restored_shapes) == baseline_shapes_norm, "Rollback did not restore v1 shapes graph"
+        assert rdf_graphs_isomorphic(baseline_shapes_triples, restored_shapes_triples), (
+            "Rollback did not restore an RDF-isomorphic v1 shapes graph"
+        )
 
         # Validate entities AND v1-only failing-candidate against the STORED restored shapes graph (fails if v2 shapes remain!)
         restored_shapes_path = Path(tmpdir) / "restored-shapes.nt"
