@@ -47,20 +47,15 @@ pub mod datatypes;
 pub mod entities;
 pub mod json;
 pub mod manchester;
-pub mod model;
 pub mod obo;
 pub mod obographs;
-pub mod ofn;
-pub mod ofn_read;
 pub mod owx;
 pub mod patterns;
 pub mod profiles;
 pub mod read;
 pub mod transform;
-pub mod validate;
-pub mod vocab;
-pub mod write;
-pub mod write_common;
+
+pub use sparkles_ontology::{model, ofn, ofn_read, validate, vocab, write, write_common};
 
 pub use model::*;
 pub use read::{Mode, Ontology, ReadOptions, is_terminological};
@@ -70,3 +65,50 @@ pub use write_common::{MAX_REPORTED_SKIPPED, SkippedAxiom, WriteError, WriteOpti
 // in the integration suite alongside these sources.
 #[cfg(test)]
 extern crate self as sparkles_owl;
+
+#[cfg(test)]
+mod ofn_read_classify_tests {
+    use crate::classify::{Classifier, Limits};
+    use crate::model::Class;
+    use crate::ofn_read::parse;
+
+    #[test]
+    fn repeated_object_operands_simplify_after_checking_written_arity() {
+        let read = |expr: &str| {
+            parse(&format!(
+                "Prefix(:=<http://ex.org/>) Ontology(SubClassOf(:A {expr}) SubClassOf(:C :B))"
+            ))
+        };
+        let simplified = read(":C").unwrap();
+        let expected = Classifier::of(&simplified.axioms)
+            .classify(&Limits::default())
+            .unwrap();
+        assert!(expected.taxonomy.is_subclass(
+            &Class::new("http://ex.org/A"),
+            &Class::new("http://ex.org/B")
+        ));
+        for constructor in ["ObjectUnionOf", "ObjectIntersectionOf"] {
+            for operands in ["", ":C"] {
+                let expr = format!("{constructor}({operands})");
+                assert!(
+                    read(&expr)
+                        .unwrap_err()
+                        .to_string()
+                        .contains("at least 2 operands"),
+                    "{expr}"
+                );
+            }
+            let expr = format!("{constructor}(:C :C)");
+            let repeated = read(&expr).unwrap();
+            assert_eq!(repeated, simplified);
+            let actual = Classifier::of(&repeated.axioms)
+                .classify(&Limits::default())
+                .unwrap();
+            assert_eq!(actual.taxonomy, expected.taxonomy, "{expr}");
+            assert_eq!(
+                read(&format!("{constructor}(:C :D :C)")).unwrap(),
+                read(&format!("{constructor}(:C :D)")).unwrap(),
+            );
+        }
+    }
+}

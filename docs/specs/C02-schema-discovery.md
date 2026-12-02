@@ -186,7 +186,7 @@ kinds and `max/subject`. It exits with status 2 on a budget error.
 ### 2.3 Rust API
 
 ```rust
-// crates/sparkles-core/src/schema.rs
+// crates/sparkles-schema/src/lib.rs
 pub struct SchemaOptions {
     pub graph: GraphSelection, pub declared_graph: Option<GraphSelection>,
     pub include_inferred: bool, pub declared_from_inferred: bool,
@@ -351,7 +351,7 @@ classes list, with self-loops removed.
 
 ## 5. Design sketch
 
-The work lives in a new module, `crates/sparkles-core/src/schema.rs` (`pub mod schema` in
+The work lives in a new module, `crates/sparkles-schema/src/lib.rs` (`pub mod schema` in
 `lib.rs`). It uses only these `Snapshot` APIs: `scan`, `distinct_first`, `count`, `key`,
 `term`, `lookup_iri` and `graph_ids`.
 
@@ -1154,7 +1154,7 @@ triples.
 [ROADMAP](../ROADMAP.md)). The schema diagram with observed cardinalities and the
 data-quality timeline built on these reports are U07.
 
-* **What the draft covers today.** `crates/sparkles-core/src/schema/draft.rs` drafts
+* **What the draft covers today.** `crates/sparkles-schema/src/draft.rs` drafts
   `sh:minCount`, `sh:maxCount`, `sh:nodeKind`, `sh:datatype`, `sh:class`, `sh:in`,
   `sh:languageIn`, `sh:uniqueLang` and `sh:closed`, for direct predicates only. A
   datatype is drafted when one datatype reaches the support; otherwise the constraint
@@ -1194,7 +1194,7 @@ data-quality timeline built on these reports are U07.
   its class when that shape is selected by one class. Constraints outside that mapping
   are listed under `other`, as SHACL components are.
 * **Restart-stable cursors.** Cursors bind to `snapshot_identity`, which is
-  `snapshot.version` (`crates/sparkles-core/src/schema.rs`): it changes on every commit
+  `snapshot.version` (`crates/sparkles-schema/src/lib.rs`): it changes on every commit
   and compaction and restarts at 0 on reopen. Since reports carry `snapshot.commit`,
   the identity becomes the dataset id with the commit and the selection's hash. A
   cursor then survives a restart and a compaction that keeps the commit, and the

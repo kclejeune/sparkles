@@ -23,23 +23,7 @@ fn tick<B: ScratchBudget>(steps: &mut usize, budget: &B) -> Result<(), Error> {
     Ok(())
 }
 
-thread_local! {
-    static SET_INSERT_COMPARISON: Cell<*const ()> = const { Cell::new(std::ptr::null()) };
-}
-
-struct SetInsertScope(*const ());
-
-impl SetInsertScope {
-    fn replace(next: *const ()) -> Self {
-        Self(SET_INSERT_COMPARISON.replace(next))
-    }
-}
-
-impl Drop for SetInsertScope {
-    fn drop(&mut self) {
-        SET_INSERT_COMPARISON.set(self.0);
-    }
-}
+use crate::model::set_insert_hook;
 
 struct SetInsertComparison<'a> {
     budget: ComparisonPoll<'a>,
@@ -103,14 +87,15 @@ copy_set_keys! {
     ObjectPropertyExpression => cmp_ope_polled,
 }
 
-#[inline]
-pub(crate) fn compare_during_set_insert<T: CopySetKey>(a: &T, b: &T) -> Option<Ordering> {
-    let pointer = SET_INSERT_COMPARISON.get();
-    if pointer.is_null() {
-        return None;
-    }
-    Some(compare_set_key(pointer, a, b))
-}
+static SET_INSERT_VTABLE: set_insert_hook::Vtable = set_insert_hook::Vtable {
+    cmp_ce: compare_set_key::<ClassExpression>,
+    cmp_dr: compare_set_key::<DataRange>,
+    cmp_dp: compare_set_key::<DataProperty>,
+    cmp_facet: compare_set_key::<FacetRestriction>,
+    cmp_ind: compare_set_key::<Individual>,
+    cmp_lit: compare_set_key::<Literal>,
+    cmp_ope: compare_set_key::<ObjectPropertyExpression>,
+};
 
 #[cold]
 fn compare_set_key<T: CopySetKey>(pointer: *const (), a: &T, b: &T) -> Ordering {
@@ -148,7 +133,8 @@ pub(super) fn insert_checked<T: CopySetKey, E>(
         budget: ComparisonPoll(&|| {
             // User code may order OWL values during a poll. Suspend this
             // insertion's controller so that ordering uses the normal comparator.
-            let _suspended = SetInsertScope::replace(std::ptr::null());
+            // SAFETY: null suspends the hook for the duration of this guard.
+            let _suspended = unsafe { set_insert_hook::Scope::replace(std::ptr::null()) };
             (poll.borrow_mut())().map_err(|err| {
                 error.replace(Some(err));
                 Error::Cancelled
@@ -157,8 +143,13 @@ pub(super) fn insert_checked<T: CopySetKey, E>(
         steps: Cell::new(*steps),
         stopped: Cell::new(false),
     };
+    let entry = set_insert_hook::Entry {
+        ctx: std::ptr::from_ref(&compare).cast(),
+        vtable: &SET_INSERT_VTABLE,
+    };
     {
-        let _scope = SetInsertScope::replace(std::ptr::from_ref(&compare).cast());
+        // SAFETY: `entry` and `compare` outlive `_scope` on this stack frame.
+        let _scope = unsafe { set_insert_hook::Scope::replace(&entry) };
         set.insert(value);
     }
     *steps = compare.steps.get();
@@ -184,7 +175,7 @@ fn checked_set_insert_suspends_polling_for_reentrant_ordering_and_restores_scope
 
     assert!(result.is_err());
     assert!(reentered);
-    assert!(SET_INSERT_COMPARISON.get().is_null());
+    assert!(!set_insert_hook::is_active());
     assert!(set.insert(second));
     assert_eq!(set.len(), 2);
 }

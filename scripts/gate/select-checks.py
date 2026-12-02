@@ -195,7 +195,9 @@ WORKFLOWS = [
     (".github/workflows/python-wheels.yml", "py", [
         "crates/sparkles/**", "crates/sparkles-alloc/**", "crates/sparkles-budget/**",
         "crates/sparkles-backup/**", "crates/sparkles-core/**", "crates/sparkles-graphql/**",
-        "crates/sparkles-py/**", "crates/sparkles-reasoner/**", "crates/sparkles-shacl/**",
+        "crates/sparkles-mapping/**", "crates/sparkles-ontology/**",
+        "crates/sparkles-py/**", "crates/sparkles-reasoner/**", "crates/sparkles-schema/**",
+        "crates/sparkles-shacl/**",
         "crates/sparkles-shex/**", "!crates/sparkles*/tests/**", "crates/sparkles-py/tests/**",
         "crates/sparkles-core/tests/patch/**", "!crates/sparkles*/benches/**", "!crates/sparkles*/examples/**",
         "vendor/**", "Cargo.toml", "Cargo.lock", "rust-toolchain.toml", "scripts/install-mbx-container.sh",
@@ -204,7 +206,8 @@ WORKFLOWS = [
     (".github/workflows/jvm-bindings.yml", "jvm", [
         "crates/sparkles/**", "crates/sparkles-alloc/**", "crates/sparkles-budget/**",
         "crates/sparkles-backup/**", "crates/sparkles-core/**", "crates/sparkles-ffi/**",
-        "crates/sparkles-fmt/**", "crates/sparkles-graphql/**", "crates/sparkles-reasoner/**",
+        "crates/sparkles-fmt/**", "crates/sparkles-graphql/**", "crates/sparkles-mapping/**",
+        "crates/sparkles-ontology/**", "crates/sparkles-reasoner/**", "crates/sparkles-schema/**",
         "crates/sparkles-shacl/**", "crates/sparkles-shex/**", "!crates/sparkles*/tests/**",
         "!crates/sparkles*/benches/**", "!crates/sparkles*/examples/**", "crates/sparkles-ffi/examples/**",
         "vendor/**", "jvm/**", "Cargo.toml", "Cargo.lock", "rust-toolchain.toml", "scripts/jvm-native.sh",
@@ -213,9 +216,11 @@ WORKFLOWS = [
     (".github/workflows/node-packages.yml", "node", [
         "crates/sparkles/**", "crates/sparkles-alloc/**", "crates/sparkles-budget/**",
         "crates/sparkles-backup/**", "crates/sparkles-client/**", "crates/sparkles-core/**",
-        "crates/sparkles-fmt/**", "crates/sparkles-graphql/**", "crates/sparkles-memory-import/**",
+        "crates/sparkles-fmt/**", "crates/sparkles-graphql/**", "crates/sparkles-mapping/**",
+        "crates/sparkles-memory-import/**",
         "crates/sparkles-modelstore/**", "crates/sparkles-node/**", "crates/sparkles-office/**",
-        "crates/sparkles-reasoner/**", "crates/sparkles-server/**", "crates/sparkles-shacl/**",
+        "crates/sparkles-ontology/**", "crates/sparkles-reasoner/**", "crates/sparkles-schema/**",
+        "crates/sparkles-server/**", "crates/sparkles-shacl/**",
         "crates/sparkles-shex/**", "!crates/sparkles*/tests/**", "!crates/sparkles*/benches/**",
         "!crates/sparkles*/examples/**", "vendor/**", "js/**",
         "ui/scripts/ask-stub.mjs", "ui/scripts/seed-design.mjs", "ui/scripts/server-process.mjs",
@@ -315,7 +320,8 @@ SCREEN_SKIP = [
     # Crates the screen never runs: OWL classification, SHACL, SHACLC and ShEx validation,
     # the HTTP client library, office and memory imports, the browser formatter and the
     # bindings, which are not part of the server.
-    "crates/sparkles-owl/*", "crates/sparkles-shacl/*", "crates/sparkles-shaclc/*", "crates/sparkles-shex/*",
+    "crates/sparkles-owl/*", "crates/sparkles-ontology/*", "crates/sparkles-mapping/*",
+    "crates/sparkles-schema/*", "crates/sparkles-shacl/*", "crates/sparkles-shaclc/*", "crates/sparkles-shex/*",
     "crates/sparkles-client/*", "crates/sparkles-office/*", "crates/sparkles-memory-import/*",
     "crates/sparkles-fmt-wasm/*", "crates/sparkles-py/*", "crates/sparkles-node/*", "crates/sparkles-ffi/*",
 ]

@@ -300,7 +300,7 @@ enum Grammar {
 }
 
 /// The deepest nesting of class expressions and data ranges a read follows.
-pub const MAX_NESTING: usize = 128;
+pub use sparkles_ontology::MAX_NESTING;
 
 /// The entity kinds an IRI is declared with or was typed with.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

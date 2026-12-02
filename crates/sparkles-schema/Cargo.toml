@@ -1,0 +1,23 @@
+[package]
+name = "sparkles-schema"
+description = "Schema discovery, profiling, statistics, comparison, VoID export, and shape drafting for Sparkles"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+sparkles-core.workspace = true
+oxrdf.workspace = true
+oxrdfio.workspace = true
+oxsdatatypes.workspace = true
+rayon.workspace = true
+rustc-hash.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+regex.workspace = true
+chrono.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

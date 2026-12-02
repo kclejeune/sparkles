@@ -177,7 +177,8 @@ impl OutputBudget {
 
     /// The template loader's separately owned graph scratch. Its sink borrows
     /// the complete Triple while this immutable owner retains actual admission.
-    pub(crate) fn relabel_graph_triple(
+    #[doc(hidden)]
+    pub fn relabel_graph_triple(
         &self,
         triple: &oxrdf::Triple,
         part: usize,

@@ -1,4 +1,4 @@
-//! The constraints layer of a schema report ([`sparkles_core::schema::constraints`]) from
+//! The constraints layer of a schema report ([`sparkles_schema::constraints`]) from
 //! parsed shapes: for each class that shapes target, the property shapes with a
 //! predicate path and their `sh:minCount`, `sh:maxCount`, `sh:datatype`, `sh:class` and
 //! `sh:nodeKind`.
@@ -15,10 +15,10 @@ use anyhow::Result;
 use oxrdf::Term;
 use rustc_hash::FxHashSet;
 use sparkles_core::guard::{GuardMode, Severity};
-use sparkles_core::schema::constraints::{
+use sparkles_core::store::Snapshot;
+use sparkles_schema::constraints::{
     ClassConstraints, ConstraintSource, Enforcement, PropertyConstraint, SourceKind,
 };
-use sparkles_core::store::Snapshot;
 use std::collections::{BTreeMap, BTreeSet};
 
 /// What checks a set of shapes.

@@ -21,13 +21,14 @@ checksum = "320119579fcad9c21884f5c4861d16174d0e06250625266f50fe6898340abefa"
 
 [[package]]
 name = "ahash"
-version = "0.8.12"
+version = "0.8.15"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5a15f179cd60c4584b8a8c596927aadc462e27f2ca70c04e0071964a73ba7a75"
+checksum = "3019c0b8d883a8a17df3129e417ef463c087807d245e8881a31d583dee1c0519"
 dependencies = [
  "cfg-if",
- "getrandom 0.3.4",
+ "getrandom 0.4.3",
  "once_cell",
+ "serde",
  "version_check",
  "zerocopy",
 ]
@@ -2996,8 +2997,10 @@ dependencies = [
  "sparkles-budget",
  "sparkles-core",
  "sparkles-graphql",
+ "sparkles-mapping",
  "sparkles-owl",
  "sparkles-reasoner",
+ "sparkles-schema",
  "sparkles-shacl",
  "sparkles-shex",
  "tempfile",
@@ -3056,7 +3059,6 @@ dependencies = [
  "base64 0.23.1",
  "brotli",
  "bzip2",
- "csv",
  "flate2",
  "fsst-rs",
  "geo",
@@ -3097,7 +3099,7 @@ dependencies = [
  "sparesults",
  "spargebra",
  "sparkles-budget",
- "sparkles-owl",
+ "sparkles-ontology",
  "stacker",
  "tantivy",
  "tantivy-fst",
@@ -3106,7 +3108,6 @@ dependencies = [
  "tokio",
  "tracing",
  "uuid",
- "yaml-rust2",
  "zstd 0.14.3",
 ]
 
@@ -3124,6 +3125,41 @@ dependencies = [
  "sha2",
  "spargebra",
  "sparkles-core",
+ "sparkles-schema",
+]
+
+[[package]]
+name = "sparkles-mapping"
+version = "0.1.0"
+dependencies = [
+ "base64 0.23.1",
+ "csv",
+ "flate2",
+ "md-5",
+ "oxiri",
+ "oxrdf",
+ "oxrdfio",
+ "oxsdatatypes",
+ "oxttl",
+ "parking_lot",
+ "percent-encoding",
+ "regex",
+ "rustc-hash 2.1.3",
+ "serde",
+ "serde_json",
+ "sha1",
+ "sha2",
+ "spargebra",
+ "sparkles-core",
+ "tempfile",
+ "yaml-rust2",
+]
+
+[[package]]
+name = "sparkles-ontology"
+version = "0.1.0"
+dependencies = [
+ "oxrdf",
 ]
 
 [[package]]
@@ -3141,6 +3177,7 @@ dependencies = [
  "rustc-hash 2.1.3",
  "serde_json",
  "sparkles-budget",
+ "sparkles-ontology",
 ]
 
 [[package]]
@@ -3188,6 +3225,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "sparkles-schema"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "oxrdf",
+ "oxrdfio",
+ "oxsdatatypes",
+ "rayon",
+ "regex",
+ "rustc-hash 2.1.3",
+ "serde",
+ "serde_json",
+ "sparkles-core",
+ "thiserror 2.0.21",
+ "tracing",
+]
+
+[[package]]
 name = "sparkles-shacl"
 version = "0.1.0"
 dependencies = [
@@ -3207,6 +3262,7 @@ dependencies = [
  "spargebra",
  "sparkles-budget",
  "sparkles-core",
+ "sparkles-schema",
  "sparkles-shaclc",
  "stacker",
  "tempfile",
@@ -3242,6 +3298,7 @@ dependencies = [
  "smallvec",
  "spargebra",
  "sparkles-core",
+ "sparkles-schema",
  "thiserror 2.0.21",
  "tracing",
 ]
@@ -3496,9 +3553,9 @@ dependencies = [
 
 [[package]]
 name = "target-lexicon"
-version = "0.13.5"
+version = "0.13.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "adb6935a6f5c20170eeceb1a3835a49e12e19d792f6dd344ccc76a985ca5a6ca"
+checksum = "8c447be3a2abfa84b2d91680c56600bd6b2873866de27b36ec911be705e291da"
 
 [[package]]
 name = "tempfile"
