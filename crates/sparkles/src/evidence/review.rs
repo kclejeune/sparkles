@@ -2281,41 +2281,108 @@ fn verify_replayed_matching_decisions(
         }
     }
     if map_revision.is_none() {
-        match expected_maps {
-            Some(mg) if mg.1.is_none() => {
-                if visibility.is_some_and(|v| !v.graph_visible(mg.0.as_str())) {
-                    return Err(hidden_or_missing_policy(policy_name));
+        // A matching review publishes a `ResolutionMap` revision if and only if it adds
+        // an accepted decision or supersedes a prior accepted decision (see
+        // `identity::review_with_stamp`). When no authenticated revision was found in any
+        // protected candidate graph, verify whether the replayed operation published one:
+        // - If proven required (e.g. an acceptance or a superseded acceptance), fail
+        //   closed even when the original maps graph was detached and removed from
+        //   `settings.identity`.
+        // - If proven unnecessary (e.g. a rejection superseding no acceptance), preserve
+        //   `map_revision: None` even when an unrelated identity graph is detached.
+        // - If a superseded decision's disposition cannot be verified, fail closed unless
+        //   an exact protected `expected_maps` graph was already verified empty.
+        enum ExpectedMap {
+            None,
+            Required,
+            Unknown,
+        }
+        let mut expected = if decisions
+            .iter()
+            .any(|d| d.disposition == Disposition::Accepted)
+        {
+            ExpectedMap::Required
+        } else {
+            ExpectedMap::None
+        };
+        if matches!(expected, ExpectedMap::None) {
+            for d in decisions {
+                let Some(prior) = &d.supersedes else {
+                    continue;
+                };
+                match state.reads.record(prior, records)? {
+                    sparkles_core::evidence::write::ExistingRecord::Present { graph, .. }
+                        if expected_decisions.is_none()
+                            && settings.decisions.iter().any(|g| g == graph.as_str())
+                            && visibility.is_some_and(|v| !v.graph_visible(graph.as_str())) =>
+                    {
+                        return Err(hidden_or_missing_policy(policy_name));
+                    }
+                    sparkles_core::evidence::write::ExistingRecord::Present {
+                        graph,
+                        authenticated: true,
+                        ..
+                    } if expected_decisions.map_or_else(
+                        || settings.decisions.iter().any(|g| g == graph.as_str()),
+                        |exp| graph == exp.0,
+                    ) =>
+                    {
+                        let prior_g = (graph.clone(), capability.protection(graph.as_str()));
+                        let disp_iri = state.iri(prior, &ev("disposition"), &prior_g)?;
+                        if let Some(disp_iri) = disp_iri {
+                            if visibility.is_some()
+                                && !triple_visible_in_views(
+                                    &mut read_seen,
+                                    &mut write_seen,
+                                    prior.as_str(),
+                                    &ev("disposition"),
+                                    &Term::NamedNode(disp_iri.clone()),
+                                    prior_g.0.as_str(),
+                                )?
+                            {
+                                return Err(hidden_or_missing_policy(policy_name));
+                            }
+                            match Disposition::from_iri(disp_iri.as_str()) {
+                                Some(Disposition::Accepted) => {
+                                    expected = ExpectedMap::Required;
+                                    break;
+                                }
+                                Some(_) => {}
+                                None => expected = ExpectedMap::Unknown,
+                            }
+                        } else {
+                            expected = ExpectedMap::Unknown;
+                        }
+                    }
+                    _ => {
+                        expected = ExpectedMap::Unknown;
+                    }
                 }
+            }
+        }
+        match expected {
+            ExpectedMap::None => {}
+            ExpectedMap::Required => {
                 return Err(managed(
                     ManagedErrorKind::ImmutableRecordConflict,
                     format!(
-                        "map revision from replayed operation <{}> cannot be verified because maps graph <{}> is detached",
-                        probe_operation_iri.as_str(),
-                        mg.0.as_str()
+                        "map revision from replayed operation <{}> is missing or not authenticated",
+                        probe_operation_iri.as_str()
                     ),
                 ));
             }
-            None => {
-                let mut saw_detached = false;
-                for g in &settings.identity {
-                    if capability.protection(g).is_none() {
-                        saw_detached = true;
-                        if visibility.is_some_and(|v| !v.graph_visible(g)) {
-                            return Err(hidden_or_missing_policy(policy_name));
-                        }
-                    }
-                }
-                if saw_detached {
+            ExpectedMap::Unknown => {
+                let exact_protected_maps = expected_maps.is_some_and(|mg| mg.1.is_some());
+                if !exact_protected_maps {
                     return Err(managed(
                         ManagedErrorKind::ImmutableRecordConflict,
                         format!(
-                            "map revision from replayed operation <{}> cannot be verified because a candidate identity graph is detached",
+                            "map revision from replayed operation <{}> cannot be verified",
                             probe_operation_iri.as_str()
                         ),
                     ));
                 }
             }
-            _ => {}
         }
     }
     Ok((out, map_revision))

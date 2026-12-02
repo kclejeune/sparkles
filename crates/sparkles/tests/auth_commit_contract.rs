@@ -4898,8 +4898,10 @@ fn fallback_matching_replay_handles_detached_graphs_truncation_and_masked_candid
         "conflicting map candidate behind 1005 decoys must fail closed with ImmutableRecordConflict, got {err:?}"
     );
 
-    // 3. Remove MAPS_C from settings and detach the ORIGINAL MAPS graph itself: fallback
-    // search must fail closed rather than silently dropping map_revision to None.
+    // 3. Remove MAPS_C from settings, detach the ORIGINAL MAPS graph, AND remove MAPS
+    // from `settings.identity` (leaving every remaining identity graph protected). The
+    // retry reaches the map verifier via the authenticated DECISIONS operation copy and
+    // must still fail closed rather than silently dropping `map_revision` to None.
     evidence::detach(&ds, MAPS_C).expect("detach MAPS_C");
     evidence::configure(
         &ds,
@@ -4908,6 +4910,9 @@ fn fallback_matching_replay_handles_detached_graphs_truncation_and_masked_candid
     )
     .unwrap();
     evidence::detach(&ds, MAPS).expect("detach original MAPS");
+    let mut without_orig_maps = make_settings(DECISIONS_B, MAPS_B, MAP_B, MAP, &[]);
+    without_orig_maps.identity.retain(|g| g != MAPS);
+    evidence::configure(&ds, &without_orig_maps, &Control::none()).unwrap();
 
     let err = execute_review(
         None,
@@ -4921,10 +4926,115 @@ fn fallback_matching_replay_handles_detached_graphs_truncation_and_masked_candid
     assert!(
         matches!(
             err,
-            Error::Managed(ref m) if m.kind == ManagedErrorKind::ImmutableRecordConflict
+            Error::Managed(ref m)
+                if m.kind == ManagedErrorKind::ImmutableRecordConflict
+                    && m.message.contains("map revision")
         ),
-        "detaching original MAPS must fail closed rather than dropping map_revision, got {err:?}"
+        "removing detached original MAPS from settings.identity must fail closed in map verifier, got {err:?}"
     );
+}
+
+#[test]
+fn fallback_matching_rejection_replay_preserves_none_map_with_unrelated_detached_graph() {
+    const UNUSED_ID: &str = "urn:ev:unused-identity";
+
+    let mut s = settings(1);
+    s.identity = vec![IDENTITIES.into(), MAPS.into(), UNUSED_ID.into()];
+
+    let dir = tempfile::tempdir().unwrap();
+    let ds = Dataset::open(dir.path()).unwrap();
+    evidence::configure(&ds, &s, &Control::none()).unwrap();
+
+    let principal = iri("urn:x-sparkles:principal:alice");
+    let mut read_all = |_: &Dataset, _: &str| Some(Arc::new(GraphAccess::all()));
+    let write_all = WriteContractRequest::new(
+        principal.clone(),
+        BranchPin::main(),
+        ActiveGrants::unrestricted(),
+    );
+
+    let prop = execute_propose(
+        None,
+        &ds,
+        &ds,
+        &EvidenceInput {
+            identities: vec![IdentityInput {
+                version: RecordVersion::V1,
+                key: key("id-reject-none"),
+                occurrence_key: key("id-reject-none-occ"),
+                entities: vec![iri("urn:person:r1"), iri("urn:person:r2")],
+                relation: IdentityRelation::PossibleMatch,
+                preferred: Some(iri("urn:person:r1")),
+                attributed_author: iri("urn:matcher"),
+                method: Some(MethodRef {
+                    method: iri("urn:method:names"),
+                    version: key("1"),
+                }),
+            }],
+            ..Default::default()
+        },
+        &write_all,
+        None,
+        None,
+        Some(iri(IDENTITIES)),
+        None,
+        &mut read_all,
+    )
+    .expect("identity proposal");
+    let id_rec = prop
+        .payload
+        .records
+        .iter()
+        .find(|r| r.key == "id-reject-none")
+        .unwrap()
+        .clone();
+    let rejection = DecisionInput {
+        key: "d-match-reject".into(),
+        target: id_rec.iri.clone(),
+        target_digest: id_rec.digest,
+        disposition: Disposition::Rejected,
+        supersedes: None,
+    };
+
+    let mut first_req = write_all.clone();
+    first_req.precondition.head = HeadPrecondition::at(ds.store().head_commit().seq);
+    first_req.precondition.expected_policy = Some(PolicyTarget::versioned("people", 1));
+    first_req.precondition.idempotency_key = Some("match-reject-none-key".into());
+    let first = execute_review(
+        None,
+        &ds,
+        &ds,
+        std::slice::from_ref(&rejection),
+        &first_req,
+        &mut read_all,
+    )
+    .expect("initial rejecting matching review");
+    assert!(
+        first.payload.map_revision.is_none(),
+        "a non-superseding rejection publishes no map revision"
+    );
+
+    // Detach the unused identity graph while leaving it listed in `settings.identity`.
+    // On inactive-history fallback, retrying the rejection must preserve `map_revision: None`.
+    evidence::detach(&ds, UNUSED_ID).expect("detach unused identity graph");
+
+    let mut retry_req = write_all;
+    retry_req.precondition.head = HeadPrecondition::at(ds.store().head_commit().seq);
+    retry_req.precondition.expected_policy = Some(PolicyTarget::versioned("people", 1));
+    retry_req.precondition.idempotency_key = Some("match-reject-none-key".into());
+    let replayed = execute_review(
+        None,
+        &ds,
+        &ds,
+        std::slice::from_ref(&rejection),
+        &retry_req,
+        &mut read_all,
+    )
+    .expect("unrelated detached identity graph must not block rejection replay with no map");
+    assert!(replayed.replayed);
+    assert_eq!(replayed.coordinates.commit, first.coordinates.commit);
+    assert!(replayed.payload.map_revision.is_none());
+    assert!(replayed.policy.is_none());
 }
 
 #[test]
