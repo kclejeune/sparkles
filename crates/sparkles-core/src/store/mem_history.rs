@@ -68,20 +68,29 @@ impl Store {
         })))
     }
 
-    /// Keep the live state as a past one, if the window wants it, before commit `head`
-    /// replaces it. Call with the writer lock held.
+    /// Keep the live state as a past one, if the window or an active replay fence wants
+    /// it, before commit `head` replaces it. Call with the writer lock held.
     pub(super) fn remember_past(&self, head: u64) {
         let Some(mem) = &self.mem_history else { return };
+        let now = self.now_ms();
         let mut m = mem.lock();
         let r = m.retention;
-        if r.keep_commits.is_none_or(|n| n == 0) && r.keep_age_ms.is_none() {
+        let fenced = m
+            .replay_fences
+            .as_ref()
+            .and_then(|view| view.floor_at(now))
+            .is_some();
+        if r.keep_commits.is_none_or(|n| n == 0) && r.keep_age_ms.is_none() && !fenced {
+            if !m.window.is_empty() {
+                m.window.clear();
+                m.trim_configurations(head);
+            }
             return;
         }
         let prev = self.current.load_full();
         if prev.commit < head && m.window.back().is_none_or(|s| s.commit < prev.commit) {
             m.window.push_back(Arc::new(past(&prev)));
         }
-        let now = self.now_ms();
         let cat = self.catalog.lock();
         let ts = |s: u64| match s == head {
             // the new commit is not in the catalog yet: it happens now

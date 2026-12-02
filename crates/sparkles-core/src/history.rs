@@ -21,10 +21,18 @@ use std::sync::Arc;
 
 pub(crate) mod capture;
 mod configuration;
+pub mod replay;
 pub(crate) use configuration::{
     BranchConfigurationOrigin, ConfigurationSelector, PinnedConfiguration,
 };
 pub use configuration::{ConfigurationBinding, ConfigurationIdentity};
+pub use replay::{
+    GapKind, IdempotentOutcome, MAX_FENCE_LABEL_BYTES, MAX_REPLAY_FENCES, MAX_REPLAY_TOKEN_BYTES,
+    PositionEpoch, REPLAY_CURSOR_FORMAT, REPLAY_TOKEN_PREFIX, ReplayCursor, ReplayDomain,
+    ReplayFenceSummary, ReplayGap, ReplayPolicy, ReplayRefusal, ReplaySource, ReplayToken,
+    ResumeConflict, ResumeDecision, RetainedPosition, RetainedWindow, classify_resume,
+    valid_fence_label,
+};
 
 /// Which state of a dataset to read.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -270,6 +278,8 @@ pub enum Hold {
     /// durable source holds on its commits (see [`crate::holds`]), or every past state
     /// while the holds cannot be read
     Source,
+    /// active replay retention fence pinning commits for history, CDC/outbox or replication
+    Replay(String),
 }
 
 impl std::fmt::Display for Hold {
@@ -283,6 +293,7 @@ impl std::fmt::Display for Hold {
             Hold::Branch(n) => write!(f, "branch:{n}"),
             Hold::BranchBase(n) => write!(f, "branch-base:{n}"),
             Hold::Source => write!(f, "source-holds"),
+            Hold::Replay(n) => write!(f, "replay:{n}"),
         }
     }
 }
@@ -921,6 +932,8 @@ pub(crate) struct HistoryState {
     pub branch_pins: Vec<(u64, Hold)>,
     /// the durable source holds on this store's commits, read when collecting
     pub(crate) held: Option<crate::holds::HeldView>,
+    /// live replay retention fences on this store, read lock-free when collecting
+    pub(crate) replay_fences: Option<crate::store::replay_contract::ReplayFenceView>,
     /// the byte budget the cached states are charged to, shared with other stores when
     /// the server shares its caches
     pub budget: Arc<crate::store::caches::ByteBudget>,
@@ -974,6 +987,7 @@ impl HistoryState {
             branch_gens: Vec::new(),
             branch_pins: Vec::new(),
             held: None,
+            replay_fences: None,
             budget: Arc::new(crate::store::caches::ByteBudget::new(u64::MAX)),
             charged: 0,
         }
@@ -989,6 +1003,7 @@ impl HistoryState {
         h.branch_gens = self.branch_gens.clone();
         h.branch_pins = self.branch_pins.clone();
         h.held = self.held.clone();
+        h.replay_fences = self.replay_fences.clone();
         h
     }
 
@@ -1067,6 +1082,11 @@ impl HistoryState {
         }
         for (seq, hold) in &self.branch_pins {
             p.push((*seq, *seq, hold.clone()));
+        }
+        if let Some(view) = &self.replay_fences {
+            for (seq, label) in view.active_at(now_ms) {
+                p.push((seq.min(head), head, Hold::Replay(label)));
+            }
         }
         if let Some(n) = self.retention.keep_commits
             && n > 0
@@ -1232,6 +1252,10 @@ pub(crate) struct MemHistory {
     /// the states durable source holds keep (see [`crate::holds`]) with their commit
     /// metadata, which the commit ring may have dropped, by commit
     pub held: BTreeMap<u64, (CommitInfo, Arc<Snapshot>)>,
+    /// states pinned by active replay retention fences on an in-memory store
+    pub replay_held: BTreeMap<u64, (CommitInfo, Arc<Snapshot>)>,
+    /// lock-free view of active replay retention fences on this store
+    pub(crate) replay_fences: Option<crate::store::replay_contract::ReplayFenceView>,
     pub retention: Retention,
     /// past states kept by the window, oldest first (never the head)
     pub window: std::collections::VecDeque<Arc<Snapshot>>,
@@ -1250,6 +1274,7 @@ impl MemHistory {
             branch_bases,
             pins,
             held,
+            replay_held,
             window,
             ..
         } = self;
@@ -1257,6 +1282,7 @@ impl MemHistory {
             *seq == head
                 || branch_bases.contains_key(seq)
                 || held.contains_key(seq)
+                || replay_held.contains_key(seq)
                 || window.binary_search_by_key(seq, |s| s.commit).is_ok()
                 || pins.values().any(|(pin, _)| pin.seq == *seq)
         });
@@ -1284,6 +1310,9 @@ impl MemHistory {
         if let Some((_, snapshot)) = self.held.get(&seq) {
             return Ok(Some(snapshot.clone()));
         }
+        if let Some((_, snapshot)) = self.replay_held.get(&seq) {
+            return Ok(Some(snapshot.clone()));
+        }
         for snapshot in self.window.iter().chain(self.pins.values().map(|(_, s)| s)) {
             if C::ACCOUNTS {
                 limit.check(0)?;
@@ -1295,13 +1324,14 @@ impl MemHistory {
         Ok(None)
     }
 
-    /// The metadata of commit `seq` that a branch base or a source hold keeps beside its
-    /// state.
+    /// The metadata of commit `seq` that a branch base, source hold or replay fence keeps
+    /// beside its state.
     pub(crate) fn kept_commit(&self, seq: u64) -> Option<CommitInfo> {
         self.branch_bases
             .get(&seq)
             .map(|(c, _)| *c)
             .or_else(|| self.held.get(&seq).map(|(c, _)| *c))
+            .or_else(|| self.replay_held.get(&seq).map(|(c, _)| *c))
     }
 
     /// The readable commits, the head included, as ascending disjoint ranges.
@@ -1323,6 +1353,7 @@ impl MemHistory {
                 .chain(self.pins.values().map(|p| p.1.commit))
                 .chain(self.branch_bases.keys().copied())
                 .chain(self.held.keys().copied())
+                .chain(self.replay_held.keys().copied())
                 .chain(std::iter::once(head))
                 .map(|seq| (seq, seq)),
             limit,
@@ -1333,13 +1364,18 @@ impl MemHistory {
     /// timestamp).
     pub fn trim(&mut self, head: u64, now_ms: i64, ts: &dyn Fn(u64) -> Option<i64>) {
         let r = self.retention;
+        let fence_floor = self
+            .replay_fences
+            .as_ref()
+            .and_then(|view| view.floor_at(now_ms));
         let keep = |s: u64| {
             let by_count = r.keep_commits.is_some_and(|n| n > 0 && s + n > head);
             // s was the head until ts(s + 1)
             let by_age = r.keep_age_ms.is_some_and(|age| {
                 ts(s + 1).is_some_and(|t| t > now_ms.saturating_sub(age as i64))
             });
-            by_count || by_age
+            let by_fence = fence_floor.is_some_and(|floor| s >= floor);
+            by_count || by_age || by_fence
         };
         self.window.retain(|s| s.commit < head && keep(s.commit));
         self.trim_configurations(head);

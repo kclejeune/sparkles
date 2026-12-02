@@ -65,6 +65,7 @@ impl Store {
     /// the generations nothing needs any more, the retention window's time edge included.
     pub fn history_tick(&self) -> Result<TickReport> {
         let now = self.now_ms();
+        let _ = self.expire_replay_fences_at(now);
         let mut report = TickReport {
             expired: self.expire_pins(now)?,
             ..Default::default()

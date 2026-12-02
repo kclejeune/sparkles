@@ -190,6 +190,89 @@ impl CommitInfo {
     pub fn reference(&self) -> String {
         format!("commit:{}", self.seq)
     }
+
+    /// Whether `self` immediately follows `previous` in the gap-free commit sequence
+    /// with a non-decreasing timestamp.
+    pub fn is_contiguous_after(&self, previous: &CommitInfo) -> bool {
+        previous.seq.checked_add(1) == Some(self.seq) && self.timestamp_ms >= previous.timestamp_ms
+    }
+
+    /// Construct a [`RetainedPosition`](crate::history::RetainedPosition) at this commit
+    /// under `epoch`, attaching its generation number when persistent (`generation > 0`)
+    /// and an optional control keyspace sequence number.
+    pub fn retained_position(
+        &self,
+        epoch: crate::history::PositionEpoch,
+        control_seq: Option<u64>,
+    ) -> crate::history::RetainedPosition {
+        let mut pos = crate::history::RetainedPosition::at_commit(epoch, self.seq);
+        if let Some(ctrl) = control_seq {
+            pos = pos.with_control_seq(ctrl);
+        }
+        if self.generation > 0 {
+            pos = pos.with_generation(self.generation);
+        }
+        pos
+    }
+}
+
+/// Which durability and publication fence path a store write takes.
+///
+/// Used by the write/publication baseline (`X06`, `600`, `1490`, `996`), durable job
+/// control frames (`339`) and commit-time table view maintenance (`421`) to describe
+/// exact group-commit drain and sequence advancement invariants.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, serde::Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum WritePathMode {
+    /// Caller-led durable prefix fence (`store/group.rs`): shares one synchronization
+    /// across writers and publishes through `Store::publish_committed` in commit order.
+    GroupCommit,
+    /// Single-writer serial commit: drains any grouped prefix first, synchronizes its
+    /// WAL record (including any WAL v3 control frame), then publishes snapshot before
+    /// control state. Commit-time table views (`421`) and C26 quad+control commits use
+    /// this boundary.
+    Serial,
+    /// Control-only frame (`control.log`, C26 §7.1): drains any grouped prefix first,
+    /// appends to `control.log` with `follows == head`, advances `control_seq`, and
+    /// leaves `commit_seq` unchanged (`committed: false`).
+    ControlOnly,
+    /// Full generation rebuild (`commit.json` + `CURRENT` switch): drains any grouped
+    /// prefix and checkpoints control state before switching generations.
+    BulkRebuild,
+    /// Compaction generation switch (`Publication::Switch`): drains any grouped prefix,
+    /// checkpoints control state, switches `CURRENT`, and rekeys the guard without
+    /// advancing `commit_seq`.
+    CompactionSwitch,
+}
+
+impl WritePathMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            WritePathMode::GroupCommit => "group-commit",
+            WritePathMode::Serial => "serial",
+            WritePathMode::ControlOnly => "control-only",
+            WritePathMode::BulkRebuild => "bulk-rebuild",
+            WritePathMode::CompactionSwitch => "compaction-switch",
+        }
+    }
+
+    /// Whether this path drains any in-flight group-commit prefix before taking its fence.
+    pub fn drains_group_commit(self) -> bool {
+        !matches!(self, WritePathMode::GroupCommit)
+    }
+
+    /// Whether this path allocates and publishes the next business commit sequence.
+    pub fn advances_commit_seq(self) -> bool {
+        matches!(
+            self,
+            WritePathMode::GroupCommit | WritePathMode::Serial | WritePathMode::BulkRebuild
+        )
+    }
+
+    /// Whether this path may advance the control keyspace sequence (`ControlState::seq`).
+    pub fn may_advance_control_seq(self) -> bool {
+        matches!(self, WritePathMode::Serial | WritePathMode::ControlOnly)
+    }
 }
 
 pub(crate) fn generation_name(n: u32) -> String {
@@ -2787,5 +2870,62 @@ mod tests {
             Err(Error::BudgetExceeded(_))
         ));
         assert_eq!(small.room(), room);
+    }
+
+    #[test]
+    fn write_path_modes_and_commit_contiguity_invariants_hold() {
+        assert!(!WritePathMode::GroupCommit.drains_group_commit());
+        assert!(WritePathMode::GroupCommit.advances_commit_seq());
+        assert!(!WritePathMode::GroupCommit.may_advance_control_seq());
+
+        assert!(WritePathMode::Serial.drains_group_commit());
+        assert!(WritePathMode::Serial.advances_commit_seq());
+        assert!(WritePathMode::Serial.may_advance_control_seq());
+
+        assert!(WritePathMode::ControlOnly.drains_group_commit());
+        assert!(!WritePathMode::ControlOnly.advances_commit_seq());
+        assert!(WritePathMode::ControlOnly.may_advance_control_seq());
+
+        assert!(WritePathMode::BulkRebuild.drains_group_commit());
+        assert!(WritePathMode::BulkRebuild.advances_commit_seq());
+        assert!(!WritePathMode::BulkRebuild.may_advance_control_seq());
+
+        assert!(WritePathMode::CompactionSwitch.drains_group_commit());
+        assert!(!WritePathMode::CompactionSwitch.advances_commit_seq());
+        assert!(!WritePathMode::CompactionSwitch.may_advance_control_seq());
+
+        let c1 = CommitInfo {
+            seq: 1,
+            timestamp_ms: 1000,
+            kind: CommitKind::Update,
+            inserted: 1,
+            deleted: 0,
+            quads: 1,
+            generation: 2,
+            bulk: false,
+            exact: true,
+            reconstructed: false,
+            default_graph: true,
+            unvalidated: false,
+        };
+        let c2 = CommitInfo {
+            seq: 2,
+            timestamp_ms: 1000,
+            ..c1
+        };
+        let gap = CommitInfo { seq: 3, ..c2 };
+        let backwards_ts = CommitInfo {
+            timestamp_ms: 999,
+            ..c2
+        };
+        assert!(c2.is_contiguous_after(&c1));
+        assert!(!gap.is_contiguous_after(&c1));
+        assert!(!backwards_ts.is_contiguous_after(&c1));
+
+        let epoch = crate::history::PositionEpoch::new(uuid::Uuid::new_v4(), uuid::Uuid::new_v4());
+        let pos = c2.retained_position(epoch, Some(5));
+        assert_eq!(pos.commit_seq, 2);
+        assert_eq!(pos.control_seq, Some(5));
+        assert_eq!(pos.generation, Some(2));
     }
 }

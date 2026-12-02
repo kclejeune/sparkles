@@ -760,6 +760,8 @@ pub struct ChangeLog {
     scheduled: AtomicBool,
     /// hand queued commits to the background writer (tests turn it off)
     background: AtomicBool,
+    /// lowest commit pinned by an active replay retention fence (`u64::MAX` when none)
+    replay_floor: arc_swap::ArcSwapOption<AtomicU64>,
     me: Weak<ChangeLog>,
 }
 
@@ -821,8 +823,15 @@ impl ChangeLog {
             pending: Mutex::new(VecDeque::new()),
             scheduled: AtomicBool::new(false),
             background: AtomicBool::new(true),
+            replay_floor: arc_swap::ArcSwapOption::empty(),
             me: me.clone(),
         })
+    }
+
+    /// Bind the store's shared atomic replay retention floor so segment pruning protects
+    /// pinned replay positions lock-free.
+    pub(crate) fn bind_replay_floor(&self, floor: Arc<AtomicU64>) {
+        self.replay_floor.store(Some(floor));
     }
 
     /// Open a persistent store's log: sealed segments are listed (their indexes are
@@ -1301,9 +1310,19 @@ impl ChangeLog {
         let max = s.max_bytes.unwrap_or(self.limits.default_max_bytes);
         let head = inner.last.unwrap_or(0);
         let mut total: u64 = inner.segs.iter().map(|s| s.bytes).sum();
+        let replay_floor = self
+            .replay_floor
+            .load()
+            .as_deref()
+            .map_or(u64::MAX, |a| a.load(Ordering::Acquire));
         let mut dropped = 0;
         while inner.segs.len() > 1 && inner.segs[0].sealed {
             let seg = &inner.segs[0];
+            // A live replay fence protects every segment from its floor upward until
+            // the fence advances, is released, or expires.
+            if replay_floor != u64::MAX && seg.last >= replay_floor {
+                break;
+            }
             // a segment some limit keeps stays, unless the size limit needs the room
             let kept_by_count = s
                 .keep_commits
@@ -1603,6 +1622,94 @@ impl ChangeLog {
         }
         holes.sort_by_key(|h| h.from);
         // a hole reported twice (a gap past the end and a gap record) is merged
+        holes.dedup_by(|b, a| {
+            if a.reason == b.reason && b.from <= a.to + 1 {
+                a.to = a.to.max(b.to);
+                true
+            } else {
+                false
+            }
+        });
+        Ok(holes)
+    }
+
+    /// Return all unrecorded commit ranges (`BeforeLog`, `Gap`, `Bulk` summaries) inside
+    /// `from..=to`, inspecting only segment headers and indexes without decoding quad
+    /// bodies.
+    pub(crate) fn unrecorded_in(&self, from: u64, to: u64) -> Result<Vec<Unrecorded>> {
+        if let Some(reader) = &self.readonly {
+            return reader.scan(
+                from,
+                to,
+                &LogFilter::default(),
+                false,
+                &mut || Ok(()),
+                &mut |_, _, _| Ok(false),
+            );
+        }
+        let mut inner = self.inner.lock();
+        let mut holes: Vec<Unrecorded> = Vec::new();
+        if from > to {
+            return Ok(holes);
+        }
+        let Some(newest) = inner.last else {
+            holes.push(Unrecorded {
+                from,
+                to,
+                reason: UnrecordedReason::BeforeLog,
+            });
+            return Ok(holes);
+        };
+        let oldest = inner.segs.first().map_or(newest + 1, |s| s.first);
+        if from < oldest {
+            holes.push(Unrecorded {
+                from,
+                to: to.min(oldest - 1),
+                reason: UnrecordedReason::BeforeLog,
+            });
+        }
+        if to > newest {
+            holes.push(Unrecorded {
+                from: from.max(newest + 1),
+                to,
+                reason: UnrecordedReason::Gap,
+            });
+        }
+        for i in 0..inner.segs.len() {
+            let (sf, sl) = (inner.segs[i].first, inner.segs[i].last);
+            if sl < from || sf > to {
+                continue;
+            }
+            if i > 0 && inner.segs[i - 1].last + 1 < sf {
+                let (a, b) = (inner.segs[i - 1].last + 1, sf - 1);
+                if a <= to && b >= from {
+                    holes.push(Unrecorded {
+                        from: a.max(from),
+                        to: b.min(to),
+                        reason: UnrecordedReason::Gap,
+                    });
+                }
+            }
+            let ix = self.index(&mut inner, i)?;
+            let lo = ix.recs.partition_point(|r| r.seq < from);
+            let hi = ix.recs.partition_point(|r| r.seq <= to);
+            let hole_hi = hi
+                + usize::from(
+                    ix.recs
+                        .get(hi)
+                        .is_some_and(|record| record.hole.is_some_and(|(first, _)| first <= to)),
+                );
+            for r in &ix.recs[lo..hole_hi] {
+                if let Some((f, reason)) = r.hole {
+                    holes.push(Unrecorded {
+                        from: f.max(from),
+                        to: r.seq.min(to),
+                        reason,
+                    });
+                }
+            }
+        }
+        holes.sort_by_key(|h| h.from);
         holes.dedup_by(|b, a| {
             if a.reason == b.reason && b.from <= a.to + 1 {
                 a.to = a.to.max(b.to);

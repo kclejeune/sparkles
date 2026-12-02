@@ -90,6 +90,8 @@ mod publish;
 mod publish_tests;
 mod quota;
 mod replay;
+pub(crate) mod replay_contract;
+pub use replay_contract::{PublicationBaseline, ReplayFence, ReplayPage};
 mod schedule;
 mod simulation;
 mod snapshot;
@@ -1769,6 +1771,8 @@ pub struct Store {
     mem_history: Option<Mutex<crate::history::MemHistory>>,
     /// the net changes of every commit, kept across generations
     changelog: Option<Arc<ChangeLog>>,
+    /// active replay retention fences pinning history and change-log retention
+    replay_fences: replay_contract::ReplayFences,
     /// write guard checked before every commit (write-time validation)
     guard: parking_lot::RwLock<Option<Arc<dyn crate::guard::CommitGuard>>>,
     /// told the outcome of every guard decision (metrics)
@@ -2141,6 +2145,7 @@ impl Store {
             history: None,
             mem_history: Some(Mutex::new(Default::default())),
             changelog,
+            replay_fences: Default::default(),
             guard: parking_lot::RwLock::new(None),
             guard_observer: parking_lot::RwLock::new(None),
             guard_required: AtomicBool::new(false),
@@ -2170,6 +2175,12 @@ impl Store {
         );
         set.set_main(&store.current);
         let mut store = store;
+        if let Some(mem) = &store.mem_history {
+            mem.lock().replay_fences = Some(store.replay_fences.view());
+        }
+        if let Some(log) = &store.changelog {
+            log.bind_replay_floor(store.replay_fences.floor_atomic());
+        }
         store.branching.set = branching::SetRef::Owner(set);
         store.open_geo();
         store.digest_root(&root);
@@ -2700,6 +2711,7 @@ impl Store {
             }))),
             mem_history: None,
             changelog,
+            replay_fences: Default::default(),
             guard: parking_lot::RwLock::new(None),
             guard_observer: parking_lot::RwLock::new(None),
             guard_required: AtomicBool::new(guard_required_by(root)),
@@ -2725,6 +2737,12 @@ impl Store {
             opts,
         };
         *store.compaction.settings.lock() = compaction::read_settings(root)?;
+        if let Some(hist) = &store.history {
+            hist.lock().replay_fences = Some(store.replay_fences.view());
+        }
+        if let Some(log) = &store.changelog {
+            log.bind_replay_floor(store.replay_fences.floor_atomic());
+        }
         // the merges this store made, and the holds branches place on it, before anything
         // is collected
         if let Some(set) = store.branching.set() {
