@@ -659,8 +659,8 @@ class RequestTests(unittest.TestCase):
         self.assertIn("order", up)
         self.assertNotEqual(up["order"], down["order"])
 
-        # Full SPARQL VARNAME support (non-ASCII letters, leading digits, $ prefix), with and without comments.
-        for var in ("é", "1"):
+        # Full SPARQL VARNAME support (exact W3C PN_CHARS_U/VARNAME ranges, $ prefix), with and without comments.
+        for var in ("é", "1", "a\u200c", "a\u200d", "\u3001a", "\U0001f600"):
             for query in (
                 f"SELECT ?{var} WHERE {{ VALUES ?{var} {{ 1 2 }} }} ORDER BY DESC(?{var})",
                 f"SELECT ?{var} WHERE {{ VALUES ?{var} {{ 1 2 }} }} ORDER BY DESC(?{var} # comment\n)",
@@ -673,6 +673,8 @@ class RequestTests(unittest.TestCase):
                     r_down = ba.select_record(query, result([var], [lit("2", "integer")], [lit("1", "integer")]), False)
                     self.assertIn("order", r_up)
                     self.assertNotEqual(r_up["order"], r_down["order"])
+        # U+00B2 (superscript 2) is excluded from PN_CHARS_U / VARNAME.
+        self.assertIsNone(ba.order_keys("SELECT ?\u00b2 WHERE { VALUES ?\u00b2 { 1 2 } } ORDER BY ?\u00b2", ["\u00b2"]))
         alias_unicode = "SELECT (?x + 1 AS ?é) WHERE { VALUES ?x { 1 2 } } ORDER BY DESC(?x + 1)"
         self.assertEqual(ba.order_keys(alias_unicode, ["é"]), ["é"])
         alias_digit = "SELECT (?x + 1 AS $1) WHERE { VALUES ?x { 1 2 } } ORDER BY DESC(?x + 1)"

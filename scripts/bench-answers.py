@@ -543,7 +543,16 @@ def _after_order_by(query):
     return None if t is None else t[1]
 
 
-_SPARQL_VARNAME = r"\w[\w\u00B7\u0300-\u036F\u203F-\u2040]*"
+_PN_CHARS_U_OR_DIGIT = (
+    r"A-Za-z0-9_"
+    r"\u00C0-\u00D6\u00D8-\u00F6\u00F8-\u02FF"
+    r"\u0370-\u037D\u037F-\u1FFF"
+    r"\u200C-\u200D\u2070-\u218F"
+    r"\u2C00-\u2FEF\u3001-\uD7FF"
+    r"\uF900-\uFDCF\uFDF0-\uFFFD"
+    r"\U00010000-\U000EFFFF"
+)
+_SPARQL_VARNAME = rf"[{_PN_CHARS_U_OR_DIGIT}][{_PN_CHARS_U_OR_DIGIT}\u00B7\u0300-\u036F\u203F-\u2040]*"
 _EXPR_TOKEN_RE = re.compile(
     r'\s*(?:'
     r'(<(?:[^<>"{}|^`\\\s]|\\u[0-9A-Fa-f]{4}|\\U[0-9A-Fa-f]{8})*>)'
