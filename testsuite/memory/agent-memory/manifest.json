@@ -335,13 +335,13 @@
     },
     {
       "path": "harness/clients/python_walkthrough.py",
-      "bytes": 5420,
-      "sha256": "sha256:4cc75fe9ffa9fa66ab9bae47b2bffef4e516775af8cb604d1f18a85414953c3d"
+      "bytes": 9677,
+      "sha256": "sha256:8a5937fc01724eea77683b7d8b399e4a2bb2bff22cf864247296c62a5e34f7a3"
     },
     {
       "path": "harness/clients/ts_walkthrough.mjs",
-      "bytes": 3477,
-      "sha256": "sha256:6067232b6ddd8a45483f8b604290cdfcbc05ccfafc6a38a2c80480302ba732d6"
+      "bytes": 7015,
+      "sha256": "sha256:f9f11137da9320ea6cbe36bc178a69639267367f89707c1fc8b9f0e7971c55b4"
     },
     {
       "path": "harness/verify_fixtures.py",
@@ -350,8 +350,8 @@
     },
     {
       "path": "harness/walkthrough.sh",
-      "bytes": 15413,
-      "sha256": "sha256:002f5a6ef522f40f62fe895c4a0fc9bc43a02e4cf5b9a681c98785f71a5b7329"
+      "bytes": 21244,
+      "sha256": "sha256:864660728ec5850747cdc6cb1cacfe42e05cc2b20bbf1ea85a5d979934407b69"
     },
     {
       "path": "migration/failing-candidate.ttl",

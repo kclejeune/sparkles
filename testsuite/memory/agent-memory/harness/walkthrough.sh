@@ -228,6 +228,135 @@ assert head_before == head_after == commit, (
 print(f"    [PASS] Proposal commit, exact replay, and 409 idempotency-conflict verified (operation={op}, commit={commit}).")
 ' "${FIRST_RESP}" "${REPLAY_RESP}" "${DIV_STATUS}" "${DIV_BODY}" "${HEAD_BEFORE}" "${HEAD_AFTER}"
 
+echo "    Verifying direct-write refusal (409 profile-managed-graph) on POST /${DATASET}/update"
+DIRECT_TMP="$(mktemp)"
+DIRECT_STATUS="$(curl -sS -o "${DIRECT_TMP}" -w '%{http_code}' "${AUTH_ARGS[@]}" \
+  -X POST -H "Content-Type: application/sparql-update" \
+  --data-binary 'INSERT DATA { GRAPH <urn:x-sparkles:demo:agent-memory:graph:accepted> { <urn:x-sparkles:demo:agent-memory:data:svc-ledger> <urn:x-sparkles:demo:agent-memory:vocab#ownedBy> <urn:x-sparkles:demo:agent-memory:data:team-platform> } }' \
+  "${SERVER_URL}/${DATASET}/update")"
+python3 -B -c '
+import json, pathlib, sys
+st = int(sys.argv[1])
+body = json.loads(pathlib.Path(sys.argv[2]).read_text(encoding="utf-8"))
+assert st == 409 and body.get("code") == "profile-managed-graph", f"Expected 409 profile-managed-graph, got {st} {body}"
+print("    [PASS] Direct write to protected C25 graph refused with 409 profile-managed-graph.")
+' "${DIRECT_STATUS}" "${DIRECT_TMP}"
+rm -f "${DIRECT_TMP}"
+
+echo "    Executing live review, withdrawal, replay, and 409 target-withdrawn checks"
+REVIEW_BODY="$(python3 -B -c '
+import json, sys
+first = json.loads(sys.argv[1])
+head = json.loads(sys.argv[2]).get("head")
+rec = next(r for r in first["records"] if r["key"] == "c-billing-oncall")
+print(json.dumps({
+    "policy": "ops-memory",
+    "policyVersion": 1,
+    "ifHead": head,
+    "idempotencyKey": "demo-2.1-live-accept-billing",
+    "decisions": [{
+        "key": "d-billing",
+        "target": rec["iri"],
+        "targetDigest": rec["recordDigest"],
+        "disposition": "accepted",
+    }],
+}))
+' "${FIRST_RESP}" "${HEAD_AFTER}")"
+
+REVIEW_RESP="$(printf '%s' "${REVIEW_BODY}" | curl -fsS "${AUTH_ARGS[@]}" \
+  -X POST -H "Content-Type: application/json" --data-binary @- \
+  "${SERVER_URL}/${DATASET}/claims/review")"
+
+HEAD_AFTER_REVIEW="$(curl -fsS "${AUTH_ARGS[@]}" "${SERVER_URL}/\$/commits/${DATASET}?limit=1")"
+WITHDRAW_BODY="$(python3 -B -c '
+import json, sys
+first = json.loads(sys.argv[1])
+head = json.loads(sys.argv[2]).get("head")
+rec = next(r for r in first["records"] if r["key"] == "c-billing-oncall")
+print(json.dumps({
+    "ifHead": head,
+    "idempotencyKey": "demo-2.1-live-withdraw-billing",
+    "withdrawals": [{
+        "key": "w-billing",
+        "target": rec["iri"],
+        "targetDigest": rec["recordDigest"],
+    }],
+}))
+' "${FIRST_RESP}" "${HEAD_AFTER_REVIEW}")"
+
+WITHDRAW_RESP="$(printf '%s' "${WITHDRAW_BODY}" | curl -fsS "${AUTH_ARGS[@]}" \
+  -X POST -H "Content-Type: application/json" --data-binary @- \
+  "${SERVER_URL}/${DATASET}/claims/withdraw")"
+WITHDRAW_REPLAY="$(printf '%s' "${WITHDRAW_BODY}" | curl -fsS "${AUTH_ARGS[@]}" \
+  -X POST -H "Content-Type: application/json" --data-binary @- \
+  "${SERVER_URL}/${DATASET}/claims/withdraw")"
+
+HEAD_AFTER_WITHDRAW="$(curl -fsS "${AUTH_ARGS[@]}" "${SERVER_URL}/\$/commits/${DATASET}?limit=1")"
+REACCEPT_BODY="$(python3 -B -c '
+import json, sys
+first = json.loads(sys.argv[1])
+review = json.loads(sys.argv[2])
+head = json.loads(sys.argv[3]).get("head")
+rec = next(r for r in first["records"] if r["key"] == "c-billing-oncall")
+dec = review["decisions"][0]["iri"]
+print(json.dumps({
+    "policy": "ops-memory",
+    "policyVersion": 1,
+    "ifHead": head,
+    "decisions": [{
+        "key": "d-reaccept",
+        "target": rec["iri"],
+        "targetDigest": rec["recordDigest"],
+        "supersedes": dec,
+        "disposition": "accepted",
+    }],
+}))
+' "${FIRST_RESP}" "${REVIEW_RESP}" "${HEAD_AFTER_WITHDRAW}")"
+
+REACC_TMP="$(mktemp)"
+REACC_STATUS="$(printf '%s' "${REACCEPT_BODY}" | curl -sS -o "${REACC_TMP}" -w '%{http_code}' "${AUTH_ARGS[@]}" \
+  -X POST -H "Content-Type: application/json" --data-binary @- \
+  "${SERVER_URL}/${DATASET}/claims/review")"
+python3 -B -c '
+import json, pathlib, sys
+review = json.loads(sys.argv[1])
+w1 = json.loads(sys.argv[2])
+w2 = json.loads(sys.argv[3])
+ra_st = int(sys.argv[4])
+ra_body = json.loads(pathlib.Path(sys.argv[5]).read_text(encoding="utf-8"))
+assert review.get("committed") is True and len(review.get("changed", {}).get("inserted", [])) == 1, f"Unexpected review: {review}"
+assert w1.get("committed") is True and len(w1.get("changed", {}).get("removed", [])) == 1, f"Unexpected withdraw: {w1}"
+assert w2.get("committed") is False and w2.get("replayed") is True and not w2.get("changed", {}).get("removed"), f"Unexpected withdraw replay: {w2}"
+assert ra_st == 409 and ra_body.get("code") == "target-withdrawn", f"Expected 409 target-withdrawn, got {ra_st} {ra_body}"
+print("    [PASS] Review acceptance, withdrawal, empty-changed replay, and 409 target-withdrawn verified.")
+' "${REVIEW_RESP}" "${WITHDRAW_RESP}" "${WITHDRAW_REPLAY}" "${REACC_STATUS}" "${REACC_TMP}"
+rm -f "${REACC_TMP}"
+
+echo "    Checking live MCP /$/mcp resource templates (when MCP is enabled)"
+MCP_TMP="$(mktemp)"
+MCP_STATUS="$(curl -sS -o "${MCP_TMP}" -w '%{http_code}' "${AUTH_ARGS[@]}" \
+  -X POST -H "Content-Type: application/json" -H "Accept: application/json" \
+  -H "MCP-Protocol-Version: 2025-11-25" \
+  --data-binary '{"jsonrpc":"2.0","id":1,"method":"resources/templates/list","params":{}}' \
+  "${SERVER_URL}/\$/mcp")"
+if [ "${MCP_STATUS}" = "200" ]; then
+  python3 -B -c '
+import json, pathlib, sys
+body = json.loads(pathlib.Path(sys.argv[1]).read_text(encoding="utf-8"))
+templates = {t["uriTemplate"] for t in body.get("result", {}).get("resourceTemplates", [])}
+for req in (
+    "sparkles://{dataset}/graphs/{graph}",
+    "sparkles://{dataset}/entities/{iri}",
+    "sparkles://{dataset}/queries/{query}/results",
+):
+    assert req in templates, f"Missing C33 MCP template {req} in {sorted(templates)}"
+print("    [PASS] MCP /$/mcp advertises C33 data-change resource templates.")
+' "${MCP_TMP}"
+else
+  echo "    [INFO] /$/mcp returned HTTP ${MCP_STATUS}; start server with --mcp --mcp-allow-update to run live MCP checks."
+fi
+rm -f "${MCP_TMP}"
+
 if [ -n "${SECURITY_TOKEN}" ] && [ -n "${PUBLIC_TOKEN}" ]; then
   echo "    Executing authenticated live hidden-vs-missing resolve equivalence scenario"
   SEC_SETUP_JSON="$(python3 -B -c '

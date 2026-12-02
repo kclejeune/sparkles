@@ -10,6 +10,8 @@ use axum::http::HeaderMap;
 use clap::Parser;
 use serde_json::json;
 
+#[cfg(all(feature = "auth", feature = "shacl", feature = "ontology"))]
+mod demo21;
 #[cfg(feature = "auth")]
 mod evidence;
 mod ingest;
