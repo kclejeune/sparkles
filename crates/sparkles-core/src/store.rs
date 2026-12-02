@@ -109,6 +109,8 @@ mod publish;
 mod publish_tests;
 mod quota;
 mod replay;
+pub(crate) mod replay_contract;
+pub use replay_contract::{ControlReplayPage, PublicationBaseline, ReplayFence, ReplayPage};
 mod schedule;
 mod simulation;
 mod snapshot;
@@ -2733,6 +2735,8 @@ pub struct Store {
     history_origin: Arc<evidence_view::HistoryOrigin>,
     /// the net changes of every commit, kept across generations
     changelog: Option<Arc<ChangeLog>>,
+    /// active replay retention fences pinning history and change-log retention
+    replay_fences: replay_contract::ReplayFences,
     /// write guard checked before every commit (write-time validation)
     guard: parking_lot::RwLock<Option<Arc<dyn crate::guard::CommitGuard>>>,
     /// told the outcome of every guard decision (metrics)
@@ -3414,6 +3418,7 @@ impl Store {
             mem_history,
             history_origin,
             changelog,
+            replay_fences: Default::default(),
             guard: parking_lot::RwLock::new(None),
             guard_observer: parking_lot::RwLock::new(None),
             guard_required: AtomicBool::new(false),
@@ -3446,6 +3451,12 @@ impl Store {
         );
         set.set_main(&store.current);
         let mut store = store;
+        if let Some(mem) = &store.mem_history {
+            mem.lock().replay_fences = Some(store.replay_fences.view());
+        }
+        if let Some(log) = &store.changelog {
+            log.bind_replay_floor(store.replay_fences.floor_atomic());
+        }
         store.branching.set = branching::SetRef::Owner(set);
         store.open_geo();
         store.digest_root(&root);
@@ -4082,6 +4093,7 @@ impl Store {
             mem_history: None,
             history_origin,
             changelog,
+            replay_fences: Default::default(),
             guard: parking_lot::RwLock::new(None),
             guard_observer: parking_lot::RwLock::new(None),
             guard_required: AtomicBool::new(guard_required_by(root)),
@@ -4110,6 +4122,12 @@ impl Store {
             opts,
         };
         *store.compaction.settings.lock() = compaction::read_settings(root)?;
+        if let Some(hist) = &store.history {
+            hist.lock().replay_fences = Some(store.replay_fences.view());
+        }
+        if let Some(log) = &store.changelog {
+            log.bind_replay_floor(store.replay_fences.floor_atomic());
+        }
         store.apply_service_cache_settings(&service_cache::read_settings(root)?)?;
         // the merges this store made, and the holds branches place on it, before anything
         // is collected
@@ -4977,11 +4995,30 @@ impl Store {
         through: u64,
         limit: &C,
     ) -> Result<Arc<Generation>> {
+        Ok(self
+            .history_generation_with_proven(h, owner, current, live, entry, through, limit)?
+            .0)
+    }
+
+    /// Like [`Self::history_generation_with`], also returning the highest commit
+    /// sequence actually proven in the retained generation's WAL (`through` for the live
+    /// generation; `entry.base.seq` if a sealed generation's WAL is missing or empty).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn history_generation_with_proven<C: crate::budgeted::Control>(
+        &self,
+        h: &mut crate::history::HistoryState,
+        owner: u32,
+        current: u32,
+        live: &Snapshot,
+        entry: &crate::history::GenEntry,
+        through: u64,
+        limit: &C,
+    ) -> Result<(Arc<Generation>, u64)> {
         limit.check(0)?;
         if owner == current {
-            return Ok(live.generation.clone());
+            return Ok((live.generation.clone(), through));
         }
-        branching::readonly::authenticate_retained_generation(
+        let proven_through = branching::readonly::authenticate_retained_generation(
             self,
             entry,
             &limit.read_limit(),
@@ -4995,7 +5032,7 @@ impl Store {
             let g = e.1.clone();
             h.open.insert(0, e);
             limit.check(0)?;
-            return Ok(g);
+            return Ok((g, proven_through));
         }
         let (generation, charge) = if C::ACCOUNTS {
             let mut budget = cold::ColdBudget::new(limit.read_limit())?;
@@ -5041,7 +5078,7 @@ impl Store {
                 };
                 if !fits || h.open.try_reserve_exact(2 - h.open.len()).is_err() {
                     limit.check(charge)?;
-                    return Ok(generation);
+                    return Ok((generation, proven_through));
                 }
             }
             while h.open.len() >= 2 {
@@ -5053,7 +5090,7 @@ impl Store {
             h.open.insert(0, (owner, generation.clone()));
             h.open.truncate(2);
         }
-        Ok(generation)
+        Ok((generation, proven_through))
     }
 
     /// The delta of commit `seq` in generation `owner`, and where the commit ends in
@@ -5868,7 +5905,10 @@ impl Store {
 
     /// Metadata of one commit, if it exists and is retained.
     pub fn commit(&self, seq: u64) -> Option<CommitInfo> {
-        self.catalog.lock().get(seq)
+        if let Some(c) = self.catalog.lock().get(seq) {
+            return Some(c);
+        }
+        self.mem_history.as_ref()?.lock().kept_commit(seq)
     }
 
     /// Whether a commit after `after`, up to and including `at`, may have changed the

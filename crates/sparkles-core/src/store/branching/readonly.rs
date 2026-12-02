@@ -262,13 +262,15 @@ fn prove_file_with(
 
 /// A resident Store lends the same bounded physical proof to a retained
 /// generation before exposing its raw log through history/diff/change readers.
+/// Returns the highest commit sequence actually proven in the generation's WAL
+/// (`entry.base.seq` when no WAL is present or no transactions are proven).
 /// The caller holds history exclusion; no parent Store is opened or recovered.
 pub(in crate::store) fn authenticate_retained_generation(
     store: &Store,
     entry: &crate::history::GenEntry,
     limit: &crate::history::ReadLimit<'_>,
     through: u64,
-) -> Result<()> {
+) -> Result<u64> {
     let mut budget = ColdBudget::new(*limit)?;
     budget.charge(
         (entry.dir.as_os_str().len() as u64)
@@ -333,7 +335,7 @@ pub(in crate::store) fn authenticate_retained_generation(
                         "imported WAL is missing its declared source intervals",
                     ));
                 }
-                return Ok(());
+                return Ok(entry.base.seq);
             }
             Err(error) => {
                 drop(closure);
@@ -363,8 +365,9 @@ pub(in crate::store) fn authenticate_retained_generation(
             );
             drop(closure);
             budget.release(closure_bytes);
-            result?;
-            return budget.check();
+            let proven_through = result?;
+            budget.check()?;
+            return Ok(proven_through);
         }
         drop(closure);
         budget.release(closure_bytes);
@@ -390,7 +393,7 @@ pub(in crate::store) fn authenticate_retained_generation(
             }
             Ok(())
         };
-        if through == u64::MAX {
+        let proven = if through == u64::MAX {
             wal::probe::prove_prefix_with(
                 &mut reader,
                 extent,
@@ -401,7 +404,7 @@ pub(in crate::store) fn authenticate_retained_generation(
                 &path,
                 &budget,
                 &mut observe,
-            )?;
+            )?
         } else {
             wal::probe::prove_prefix_through(
                 &mut reader,
@@ -413,12 +416,13 @@ pub(in crate::store) fn authenticate_retained_generation(
                 &path,
                 &budget,
                 &mut observe,
-            )?;
-        }
+            )?
+        };
         if let Some(error) = configuration_error {
             return Err(error);
         }
-        return budget.check();
+        budget.check()?;
+        return Ok(proven.head.seq);
     }
     let generation = Current {
         name: entry.name.clone(),
@@ -451,7 +455,7 @@ pub(in crate::store) fn authenticate_retained_generation(
     let loaded = match budget.buffered(&path) {
         Ok(loaded) => loaded,
         Err(Error::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => {
-            return Ok(());
+            return Ok(entry.base.seq);
         }
         Err(error) => return Err(error),
     };
@@ -468,7 +472,7 @@ pub(in crate::store) fn authenticate_retained_generation(
     };
     // A read of one commit needs that commit's prefix, as its replay reads it.
     // Readers of the whole log pass `u64::MAX` and prove all of it.
-    if through == u64::MAX {
+    let proven = if through == u64::MAX {
         wal::probe::prove_prefix_with(
             &mut reader,
             extent,
@@ -479,7 +483,7 @@ pub(in crate::store) fn authenticate_retained_generation(
             &path,
             &budget,
             &mut observe,
-        )?;
+        )?
     } else {
         wal::probe::prove_prefix_through(
             &mut reader,
@@ -491,12 +495,13 @@ pub(in crate::store) fn authenticate_retained_generation(
             &path,
             &budget,
             &mut observe,
-        )?;
-    }
+        )?
+    };
     if let Some(error) = configuration_error {
         return Err(error);
     }
-    budget.check()
+    budget.check()?;
+    Ok(proven.head.seq)
 }
 
 fn head_controlled(

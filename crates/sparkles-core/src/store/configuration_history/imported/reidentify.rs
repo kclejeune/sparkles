@@ -534,9 +534,9 @@ impl DiskClosure {
         wal_path: &Path,
         native: &mut primary::Header,
         budget: &mut ColdBudget<'_>,
-    ) -> Result<()> {
+    ) -> Result<u64> {
         let start = budget.used();
-        let result = (|| -> Result<()> {
+        let result = (|| -> Result<u64> {
             prove_wal_stage_hook("entered", budget.used(), budget.available(), None, None);
             let local = Location {
                 branch: None,
@@ -757,8 +757,8 @@ impl DiskClosure {
                 }
                 Ok(())
             };
-            if through == u64::MAX {
-                let _ = physical::prove_prefix(
+            let (proven, _) = if through == u64::MAX {
+                physical::prove_prefix(
                     input,
                     &spans,
                     extent,
@@ -769,10 +769,10 @@ impl DiskClosure {
                     wal_path,
                     budget,
                     &mut visit,
-                )?;
+                )?
             } else {
                 let proof_target = spans.last().map_or(through, |s| through.max(s.last_seq));
-                let _ = physical::prove_prefix_through(
+                physical::prove_prefix_through(
                     input,
                     &spans,
                     extent,
@@ -783,12 +783,12 @@ impl DiskClosure {
                     wal_path,
                     budget,
                     &mut visit,
-                )?;
-            }
+                )?
+            };
             if let Some(error) = config_error {
                 return Err(error);
             }
-            Ok(())
+            Ok(proven.head.seq)
         })();
         budget.release(budget.used() - start);
         result

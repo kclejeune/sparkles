@@ -437,6 +437,20 @@ pub(super) enum Step {
     Compare { a: u64, b: u64 },
 }
 
+/// An atomic, pre-opened step of a change-feed or replay plan whose generation handles
+/// and WAL descriptors were acquired under the same `HistoryState` lock as the plan.
+pub(super) enum OpenedStep {
+    Log {
+        generation_no: u32,
+        generation: Arc<Generation>,
+        cursor: super::wal::WalCursor,
+        after: u64,
+        through: u64,
+    },
+    /// Single bulk commit (`b == a + 1`): compare adjacent states `a` and `b`.
+    Compare { a: u64, b: u64 },
+}
+
 /// The stretches that lead from commit `lo` to commit `hi` (`lo < hi`, both readable):
 /// the logs of the retained generations where they cover the range, state comparisons
 /// across bulk commits and gaps. `gens` holds `(number, base, end)` of every retained
@@ -1610,6 +1624,658 @@ impl Store {
         Ok(plan(&retained_logs(&h, current, head), lo, hi))
     }
 
+    /// Atomically verify that `after` and at least `after + 1` lie inside one contiguous
+    /// reconstructable generation range, plan the commits through `max_last` (clamped to
+    /// that range and the sampled head), verify that no `Compare` step bridges multiple
+    /// commits, and open every planned generation log under the same history lock.
+    ///
+    /// Returns `Ok(None)` with the first unreadable commit (`after` or `after + 1`) when
+    /// retained generations do not cover `after + 1`.
+    pub(super) fn plan_and_open_changes(
+        &self,
+        after: u64,
+        max_last: u64,
+    ) -> Result<std::result::Result<(u64, Vec<OpenedStep>), u64>> {
+        let hist = self.history.as_ref().expect("a persistent store");
+        enum PendingStep {
+            Log {
+                generation_no: u32,
+                opened: RetainedLog,
+                after: u64,
+                through: u64,
+            },
+            Compare {
+                a: u64,
+                b: u64,
+            },
+        }
+        let (last, pending) = {
+            let live = self.snapshot();
+            let current = commit::generation_number(&live.generation.name);
+            let head = live.commit;
+            let mut h = hist.lock();
+            let ranges = h.reconstructable(current, head);
+            let Some(range) = ranges.iter().find(|r| r.0 <= after && after <= r.1) else {
+                return Ok(Err(after));
+            };
+            if range.1 <= after {
+                return Ok(Err(after + 1));
+            }
+            let last = max_last.min(range.1).min(head);
+            if last <= after {
+                return Ok(Err(after + 1));
+            }
+            let steps = plan(&retained_logs(&h, current, head), after, last);
+            let mut pending = Vec::with_capacity(steps.len());
+            for step in steps {
+                match step {
+                    Step::Log {
+                        generation,
+                        after: a,
+                        through,
+                    } => {
+                        let Some(opened) = self.retained_log(&mut h, generation, current, &live)?
+                        else {
+                            return Ok(Err(a + 1));
+                        };
+                        pending.push(PendingStep::Log {
+                            generation_no: generation,
+                            opened,
+                            after: a,
+                            through,
+                        });
+                    }
+                    Step::Compare { a, b } => {
+                        // Only a single bulk commit (b == a + 1) may be served by state
+                        // comparison in a commit-by-commit change feed or replay page; a
+                        // wider span means intermediate commits are missing.
+                        if b != a + 1 {
+                            return Ok(Err(a + 1));
+                        }
+                        pending.push(PendingStep::Compare { a, b });
+                    }
+                }
+            }
+            (last, pending)
+        };
+        let mut opened_steps = Vec::with_capacity(pending.len());
+        for step in pending {
+            match step {
+                PendingStep::Log {
+                    generation_no,
+                    opened,
+                    after: a,
+                    through,
+                } => {
+                    let (generation, cursor) = self.log_cursor(opened, a)?;
+                    opened_steps.push(OpenedStep::Log {
+                        generation_no,
+                        generation,
+                        cursor,
+                        after: a,
+                        through,
+                    });
+                }
+                PendingStep::Compare { a, b } => {
+                    opened_steps.push(OpenedStep::Compare { a, b });
+                }
+            }
+        }
+        Ok(Ok((last, opened_steps)))
+    }
+
+    /// Stream retained WAL-embedded control frames (`WAL_CONTROL` records) whose sequence
+    /// lies in `min_seq..=max_seq` across retained generations up to `head_commit`,
+    /// polling `check` before each generation and on every WAL transaction and stopping
+    /// as soon as `frame_seq > max_seq` or `visit` returns `Ok(false)`.
+    ///
+    /// When `need_payload` is `false`, inspects only the 33-byte frame header `(seq, follows)`
+    /// without decoding or allocating frame operations.
+    /// Stream control frames embedded in retained generation WALs whose `frame.seq` lies
+    /// in `min_seq..=max_seq` in ascending sequence order.
+    ///
+    /// Caps eligible generations by `head_follows` (skipping newer business-only WALs with
+    /// zero I/O), narrows the candidate list using trusted cached generation bounds, probes
+    /// from the closer end (ascending for early pages, descending for late pages),
+    /// authenticates sealed generations via a bounded WAL proof and serves sealed entries
+    /// only up to the proven prefix `capped_end.min(proven_through)`, and appends newly
+    /// scanned entries in place without cloning the cached `Vec<WalControlEntry>`.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn visit_retained_wal_control_frames(
+        &self,
+        head_commit: u64,
+        head_ctrl: u64,
+        head_follows: u64,
+        min_seq: u64,
+        max_seq: u64,
+        need_payload: bool,
+        options: &super::changes::ChangesOptions,
+        visit: &mut dyn FnMut(u64, u64, Option<crate::control::Frame>) -> Result<bool>,
+    ) -> Result<()> {
+        use super::replay_contract::{GenControlIndex, WalControlEntry};
+        use std::collections::BTreeMap;
+
+        options.check()?;
+        if min_seq > max_seq || head_ctrl == 0 || head_follows == 0 {
+            return Ok(());
+        }
+        let Some(hist) = &self.history else {
+            return Ok(());
+        };
+
+        self.failpoint("replay-wal-control-before-sample");
+
+        struct EligibleGen {
+            no: u32,
+            base_seq: u64,
+            capped_end: u64,
+            dir: std::path::PathBuf,
+        }
+        struct MatchedGen {
+            no: u32,
+            base_seq: u64,
+            dir: std::path::PathBuf,
+            entries: Vec<WalControlEntry>,
+            predecoded: BTreeMap<u64, crate::control::Frame>,
+        }
+
+        // Every WAL-embedded control frame with `seq <= head_ctrl` rides on a commit
+        // `c == frame.follows <= head_follows` (C26 §7.1), so commits above `head_follows`
+        // (and any generations whose `base_seq >= head_follows`) cannot carry one.
+        let effective_head = head_commit.min(head_follows);
+        let live = self.snapshot();
+        let current = commit::generation_number(&live.generation.name);
+        let (mut gens, live_gen_nos): (Vec<EligibleGen>, Vec<u32>) = {
+            let h = hist.lock();
+            let all_nos: Vec<u32> = h.gens.keys().copied().collect();
+            let eligible = h
+                .gens
+                .iter()
+                .filter_map(|(&no, g)| {
+                    let end = if no == current { head_commit } else { g.end };
+                    let capped_end = end.min(effective_head);
+                    (capped_end > g.base.seq).then(|| EligibleGen {
+                        no,
+                        base_seq: g.base.seq,
+                        capped_end,
+                        dir: g.dir.clone(),
+                    })
+                })
+                .collect();
+            (eligible, all_nos)
+        };
+
+        // Prune collected generations and narrow candidate generations using already-trusted
+        // cached bounds (never trusting an unauthenticated sealed cache entry).
+        {
+            let mut cache = self.replay_fences.control_wal_index().lock();
+            cache.retain(|no, _| live_gen_nos.binary_search(no).is_ok());
+
+            let mut skip_before = 0usize;
+            let mut keep_until = gens.len();
+            let mut known_empty: Vec<bool> = vec![false; gens.len()];
+            for (i, g) in gens.iter().enumerate() {
+                let Some(c) = cache
+                    .get(&g.no)
+                    .filter(|c| c.base_seq == g.base_seq && c.dir == g.dir)
+                else {
+                    continue;
+                };
+                let trusted = g.no == current
+                    || c.sealed_authenticated_through
+                        .is_some_and(|t| t >= g.capped_end);
+                if !trusted {
+                    continue;
+                }
+                if c.entries
+                    .first()
+                    .is_some_and(|first| first.frame_seq > max_seq)
+                {
+                    keep_until = keep_until.min(i);
+                    break;
+                }
+                if c.indexed_point.seq >= g.capped_end {
+                    if c.entries.is_empty() {
+                        known_empty[i] = true;
+                    } else if c
+                        .entries
+                        .last()
+                        .is_some_and(|last| last.frame_seq < min_seq)
+                    {
+                        skip_before = i + 1;
+                    }
+                }
+            }
+            if skip_before >= keep_until {
+                return Ok(());
+            }
+            gens = gens
+                .into_iter()
+                .enumerate()
+                .filter_map(|(i, g)| {
+                    (i >= skip_before && i < keep_until && !known_empty[i]).then_some(g)
+                })
+                .collect();
+        }
+
+        if gens.is_empty() {
+            return Ok(());
+        }
+
+        let history_options = crate::history::HistoryOptions {
+            cancel: options.cancel.clone(),
+            deadline: options.deadline,
+        };
+        let read_limit = crate::history::ReadLimit {
+            options: &history_options,
+            memory: None,
+            held: 0,
+        };
+
+        // Probe from the closer end of the control sequence space so both cold early pages
+        // and cold late pages stop as soon as the target range is bounded.
+        let ascending = min_seq.saturating_sub(1) <= head_ctrl.saturating_sub(max_seq);
+        if !ascending {
+            gens.reverse();
+        }
+
+        // Phase 1: Probe candidate generations without cloning cached entry vectors.
+        let mut matched_gens: Vec<MatchedGen> = Vec::new();
+
+        for EligibleGen {
+            no,
+            base_seq,
+            capped_end,
+            dir,
+        } in gens
+        {
+            options.check()?;
+
+            // Read only scan cursor, bounds, sealed-proof watermark, and the matching slice
+            // under a short cache lock (never cloning the full `Vec<WalControlEntry>`).
+            let (
+                sealed_authenticated_through,
+                mut indexed_point,
+                mut first_seq,
+                mut last_seq,
+                mut matched,
+            ) = {
+                let cache = self.replay_fences.control_wal_index().lock();
+                if let Some(c) = cache
+                    .get(&no)
+                    .filter(|c| c.base_seq == base_seq && c.dir == dir)
+                {
+                    let start_i = c.entries.partition_point(|e| e.frame_seq < min_seq);
+                    let end_i = c.entries.partition_point(|e| e.frame_seq <= max_seq);
+                    let slice = c.entries[start_i..end_i].to_vec();
+                    self.replay_fences
+                        .record_control_index_entries_copied(slice.len() as u64);
+                    (
+                        c.sealed_authenticated_through,
+                        c.indexed_point,
+                        c.entries.first().map(|e| e.frame_seq),
+                        c.entries.last().map(|e| e.frame_seq),
+                        slice,
+                    )
+                } else {
+                    (
+                        None,
+                        super::wal::WalPoint {
+                            seq: base_seq,
+                            offset: 0,
+                        },
+                        None,
+                        None,
+                        Vec::new(),
+                    )
+                }
+            };
+
+            let need_sealed_auth = no != current
+                && sealed_authenticated_through.is_none_or(|through| through < capped_end);
+            let mut effective_end = capped_end;
+            let mut need_more_scan =
+                indexed_point.seq < effective_end && last_seq.is_none_or(|last| last < max_seq);
+
+            let mut predecoded: BTreeMap<u64, crate::control::Frame> = BTreeMap::new();
+            if need_sealed_auth || need_more_scan {
+                let mut sealed_proof_commit: Option<u64> = None;
+                let mut observed_short_wal = false;
+                let mut invalidated_stale_cache = false;
+                let opened_file: Option<File> = {
+                    let mut h = hist.lock();
+                    let Some(entry) = h
+                        .gens
+                        .get(&no)
+                        .filter(|e| e.base.seq == base_seq && e.dir == dir)
+                        .cloned()
+                    else {
+                        continue;
+                    };
+                    if need_sealed_auth {
+                        self.replay_fences.record_control_gen_prepared();
+                        let (_, proven_through) = self.history_generation_with_proven(
+                            &mut h,
+                            no,
+                            current,
+                            &live,
+                            &entry,
+                            capped_end,
+                            &read_limit,
+                        )?;
+                        // Record ONLY the commit actually proven by the bounded WAL proof.
+                        // When `proven_through == capped_end`, the proof reached its cap and
+                        // is a lower bound only; only `proven_through < capped_end` proves a
+                        // short or missing WAL upper bound.
+                        sealed_proof_commit = Some(proven_through);
+                        observed_short_wal = proven_through < capped_end;
+                        effective_end = capped_end.min(proven_through);
+                        if indexed_point.seq > effective_end {
+                            // Previously cached live entries outran the actual proven WAL
+                            // prefix (e.g. a truncated sealed WAL); discard stale offsets
+                            // and rescan only the proven prefix `base_seq..=effective_end`.
+                            invalidated_stale_cache = true;
+                            indexed_point = super::wal::WalPoint {
+                                seq: base_seq,
+                                offset: 0,
+                            };
+                            last_seq = None;
+                            matched.clear();
+                        }
+                        need_more_scan = indexed_point.seq < effective_end
+                            && last_seq.is_none_or(|last| last < max_seq);
+                    }
+                    if need_more_scan {
+                        match File::open(entry.dir.join("wal.log")) {
+                            Ok(f) => Some(f),
+                            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+                            Err(e) => return Err(e.into()),
+                        }
+                    } else {
+                        None
+                    }
+                };
+
+                let scan_start_seq = indexed_point.seq;
+                let mut new_entries: Vec<WalControlEntry> = Vec::new();
+                if need_more_scan {
+                    if let Some(file) = opened_file {
+                        let path = dir.join("wal.log");
+                        let mut cursor = super::wal::WalCursor::new(file, &path, indexed_point)?;
+                        cursor.capture_control(true);
+                        while indexed_point.seq < effective_end {
+                            let prev_point = cursor.position();
+                            let Some((seq, _txn)) = cursor.next()? else {
+                                break;
+                            };
+                            self.replay_fences.record_wal_control_txn();
+                            self.failpoint("replay-wal-control-scan");
+                            options.check()?;
+                            if seq > effective_end {
+                                break;
+                            }
+                            let payload = cursor.control_payload();
+                            let mut stop_at_max = false;
+                            if !payload.is_empty() {
+                                if payload.len() < crate::control::FRAME_HEADER
+                                    || payload[0] != crate::control::FRAME_VERSION
+                                {
+                                    let _ = crate::control::Frame::from_chunks(payload)?;
+                                }
+                                let frame_seq =
+                                    u64::from_le_bytes(payload[5..13].try_into().unwrap());
+                                let frame_follows =
+                                    u64::from_le_bytes(payload[13..21].try_into().unwrap());
+                                new_entries.push(WalControlEntry {
+                                    frame_seq,
+                                    follows: frame_follows,
+                                    commit_seq: seq,
+                                    prev_point,
+                                });
+                                if need_payload && frame_seq >= min_seq && frame_seq <= max_seq {
+                                    let frame = crate::control::Frame::from_chunks(payload)?;
+                                    self.replay_fences.record_control_frame_materialized();
+                                    predecoded.insert(frame_seq, frame);
+                                }
+                                if frame_seq >= max_seq {
+                                    stop_at_max = true;
+                                }
+                            }
+                            indexed_point = cursor.position();
+                            if stop_at_max || seq >= effective_end {
+                                break;
+                            }
+                        }
+                    } else {
+                        indexed_point.seq = effective_end;
+                    }
+                }
+
+                self.failpoint("replay-wal-control-before-publish");
+
+                // Append newly scanned entries and update the sealed-proof watermark IN PLACE,
+                // preserving a concurrently published longer proof/index whenever our bounded
+                // proof reached its cap and never creating a gap before `scan_start_seq`.
+                {
+                    let mut cache = self.replay_fences.control_wal_index().lock();
+                    let entry = cache
+                        .entry(no)
+                        .and_modify(|cur| {
+                            if cur.base_seq != base_seq || cur.dir != dir {
+                                *cur = GenControlIndex {
+                                    base_seq,
+                                    dir: dir.clone(),
+                                    sealed_authenticated_through: None,
+                                    indexed_point: super::wal::WalPoint {
+                                        seq: base_seq,
+                                        offset: 0,
+                                    },
+                                    entries: Vec::new(),
+                                };
+                            }
+                        })
+                        .or_insert_with(|| GenControlIndex {
+                            base_seq,
+                            dir: dir.clone(),
+                            sealed_authenticated_through: None,
+                            indexed_point: super::wal::WalPoint {
+                                seq: base_seq,
+                                offset: 0,
+                            },
+                            entries: Vec::new(),
+                        });
+
+                    if let Some(proven_through) = sealed_proof_commit {
+                        if observed_short_wal {
+                            entry.sealed_authenticated_through = Some(proven_through);
+                            if entry.indexed_point.seq > proven_through || invalidated_stale_cache {
+                                entry.entries.clear();
+                                entry.indexed_point = super::wal::WalPoint {
+                                    seq: base_seq,
+                                    offset: 0,
+                                };
+                            }
+                        } else {
+                            entry.sealed_authenticated_through = Some(
+                                entry
+                                    .sealed_authenticated_through
+                                    .map_or(proven_through, |cur| cur.max(proven_through)),
+                            );
+                        }
+                    }
+                    if need_more_scan {
+                        // Only merge `new_entries` when `scan_start_seq <= entry.indexed_point.seq`
+                        // so `entry.entries` always remains a contiguous prefix from `base_seq`.
+                        if scan_start_seq <= entry.indexed_point.seq {
+                            let skip = new_entries
+                                .partition_point(|e| e.commit_seq <= entry.indexed_point.seq);
+                            if skip < new_entries.len() {
+                                let added = new_entries.len() - skip;
+                                entry.entries.extend_from_slice(&new_entries[skip..]);
+                                self.replay_fences
+                                    .record_control_index_entries_copied(added as u64);
+                            }
+                            if indexed_point.seq > entry.indexed_point.seq {
+                                entry.indexed_point = indexed_point;
+                            }
+                            let start_i = entry.entries.partition_point(|e| e.frame_seq < min_seq);
+                            let end_i = entry.entries.partition_point(|e| e.frame_seq <= max_seq);
+                            matched = entry.entries[start_i..end_i]
+                                .iter()
+                                .copied()
+                                .filter(|e| e.commit_seq <= effective_end)
+                                .collect();
+                            self.replay_fences
+                                .record_control_index_entries_copied(matched.len() as u64);
+                        } else {
+                            // A concurrent short-WAL reset moved `entry.indexed_point` below
+                            // our `scan_start_seq`; keep `entry` contiguous and assemble this
+                            // reader's proven matches locally without leaving a hole in `entry`.
+                            matched.retain(|e| e.commit_seq <= effective_end);
+                            for e in &new_entries {
+                                if e.frame_seq >= min_seq
+                                    && e.frame_seq <= max_seq
+                                    && e.commit_seq <= effective_end
+                                    && matched
+                                        .last()
+                                        .is_none_or(|last| last.frame_seq < e.frame_seq)
+                                {
+                                    matched.push(*e);
+                                }
+                            }
+                        }
+                    } else if let Some(proven_through) = sealed_proof_commit {
+                        matched.retain(|e| e.commit_seq <= proven_through);
+                    }
+                    first_seq = entry.entries.first().map(|e| e.frame_seq);
+                    last_seq = entry.entries.last().map(|e| e.frame_seq);
+                }
+            }
+
+            if !matched.is_empty() {
+                matched_gens.push(MatchedGen {
+                    no,
+                    base_seq,
+                    dir,
+                    entries: matched,
+                    predecoded,
+                });
+            }
+
+            // Monotonicity across generations:
+            // - Ascending probe: once `last_seq >= max_seq`, every newer generation has
+            //   strictly larger `frame_seq > max_seq`.
+            // - Descending probe: once `first_seq <= min_seq`, every older generation has
+            //   strictly smaller `frame_seq < min_seq`.
+            if ascending {
+                if last_seq.is_some_and(|last| last >= max_seq) {
+                    break;
+                }
+            } else if first_seq.is_some_and(|first| first <= min_seq) {
+                break;
+            }
+        }
+
+        // Phase 2: Deliver matching entries in ascending sequence order.
+        if !ascending {
+            matched_gens.reverse();
+        }
+        for MatchedGen {
+            no,
+            base_seq,
+            dir,
+            entries,
+            mut predecoded,
+        } in matched_gens
+        {
+            options.check()?;
+            if !need_payload {
+                for e in entries {
+                    options.check()?;
+                    if !visit(e.frame_seq, e.follows, None)? {
+                        return Ok(());
+                    }
+                }
+                continue;
+            }
+
+            let need_seek = entries
+                .iter()
+                .any(|e| !predecoded.contains_key(&e.frame_seq));
+            let mut file_opt = if need_seek {
+                let h = hist.lock();
+                let Some(entry) = h
+                    .gens
+                    .get(&no)
+                    .filter(|e| e.base.seq == base_seq && e.dir == dir)
+                    .cloned()
+                else {
+                    continue;
+                };
+                match File::open(entry.dir.join("wal.log")) {
+                    Ok(f) => Some(f),
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+                    Err(e) => return Err(e.into()),
+                }
+            } else {
+                None
+            };
+
+            let path = dir.join("wal.log");
+            let mut cursor_opt: Option<super::wal::WalCursor> = None;
+            for e in entries {
+                options.check()?;
+                if let Some(frame) = predecoded.remove(&e.frame_seq) {
+                    if !visit(frame.seq, frame.follows, Some(frame))? {
+                        return Ok(());
+                    }
+                    continue;
+                }
+                let need_reposition = cursor_opt
+                    .as_ref()
+                    .is_none_or(|c| c.position() != e.prev_point);
+                if need_reposition {
+                    let file = if let Some(f) = file_opt.take() {
+                        f
+                    } else {
+                        let h = hist.lock();
+                        let Some(entry) = h
+                            .gens
+                            .get(&no)
+                            .filter(|en| en.base.seq == base_seq && en.dir == dir)
+                            .cloned()
+                        else {
+                            break;
+                        };
+                        File::open(entry.dir.join("wal.log"))?
+                    };
+                    let mut c = super::wal::WalCursor::new(file, &path, e.prev_point)?;
+                    c.capture_control(true);
+                    cursor_opt = Some(c);
+                }
+                let cursor = cursor_opt.as_mut().expect("cursor initialized");
+                let Some((seq, _txn)) = cursor.next()? else {
+                    break;
+                };
+                self.replay_fences.record_wal_control_txn();
+                self.failpoint("replay-wal-control-scan");
+                options.check()?;
+                if seq != e.commit_seq {
+                    return Err(Error::Corrupt(format!(
+                        "retained WAL control seek expected commit {} but read {seq}",
+                        e.commit_seq
+                    )));
+                }
+                let frame = crate::control::Frame::from_chunks(cursor.control_payload())?;
+                self.replay_fences.record_control_frame_materialized();
+                if !visit(frame.seq, frame.follows, Some(frame))? {
+                    return Ok(());
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Open generation `no`'s log to read the commits after `after`: the generation, and
     /// a cursor at the nearest indexed position at or before the end of `after`. The
     /// generation and its log are opened under the history lock: collection takes the
@@ -1662,9 +2328,19 @@ impl Store {
         let from = {
             let mut ix = generation.wal_index.lock();
             if ix.is_none() {
-                *ix = Some(super::wal::WalIndex::scan(&path, entry.base.seq)?);
+                match super::wal::WalIndex::scan(&path, entry.base.seq) {
+                    Ok(scanned) => *ix = Some(scanned),
+                    Err(Error::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(e) => return Err(e),
+                }
             }
-            ix.as_ref().map(|ix| ix.floor(after)).expect("built above")
+            ix.as_ref().map_or(
+                super::wal::WalPoint {
+                    seq: entry.base.seq,
+                    offset: 0,
+                },
+                |ix| ix.floor(after),
+            )
         };
         let cursor = super::wal::WalCursor::new(file, &path, from)?;
         Ok((generation, cursor))

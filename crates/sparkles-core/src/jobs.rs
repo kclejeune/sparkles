@@ -571,6 +571,107 @@ pub fn canonical_json(value: &serde_json::Value) -> Vec<u8> {
     serde_json::to_vec(&sorted(value.clone())).expect("JSON serializes")
 }
 
+/// Parse UTF-8 JSON bytes into a [`serde_json::Value`], rejecting duplicate object
+/// member names at every nesting level and any trailing tokens after the root value.
+pub(crate) fn parse_strict_json(bytes: &[u8]) -> std::result::Result<serde_json::Value, String> {
+    use serde::de::{DeserializeSeed, MapAccess, SeqAccess, Visitor};
+
+    struct StrictValue;
+
+    struct StrictVisitor;
+
+    impl<'de> DeserializeSeed<'de> for StrictValue {
+        type Value = serde_json::Value;
+
+        fn deserialize<D>(self, deserializer: D) -> std::result::Result<Self::Value, D::Error>
+        where
+            D: serde::Deserializer<'de>,
+        {
+            deserializer.deserialize_any(StrictVisitor)
+        }
+    }
+
+    impl<'de> Visitor<'de> for StrictVisitor {
+        type Value = serde_json::Value;
+
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("any valid JSON value with unique object keys")
+        }
+
+        fn visit_bool<E>(self, v: bool) -> std::result::Result<Self::Value, E> {
+            Ok(serde_json::Value::Bool(v))
+        }
+
+        fn visit_i64<E>(self, v: i64) -> std::result::Result<Self::Value, E> {
+            Ok(serde_json::Value::Number(v.into()))
+        }
+
+        fn visit_u64<E>(self, v: u64) -> std::result::Result<Self::Value, E> {
+            Ok(serde_json::Value::Number(v.into()))
+        }
+
+        fn visit_f64<E>(self, v: f64) -> std::result::Result<Self::Value, E>
+        where
+            E: serde::de::Error,
+        {
+            serde_json::Number::from_f64(v)
+                .map(serde_json::Value::Number)
+                .ok_or_else(|| E::custom("non-finite JSON number"))
+        }
+
+        fn visit_str<E>(self, v: &str) -> std::result::Result<Self::Value, E> {
+            Ok(serde_json::Value::String(v.to_owned()))
+        }
+
+        fn visit_string<E>(self, v: String) -> std::result::Result<Self::Value, E> {
+            Ok(serde_json::Value::String(v))
+        }
+
+        fn visit_none<E>(self) -> std::result::Result<Self::Value, E> {
+            Ok(serde_json::Value::Null)
+        }
+
+        fn visit_unit<E>(self) -> std::result::Result<Self::Value, E> {
+            Ok(serde_json::Value::Null)
+        }
+
+        fn visit_seq<A>(self, mut seq: A) -> std::result::Result<Self::Value, A::Error>
+        where
+            A: SeqAccess<'de>,
+        {
+            let mut out = Vec::new();
+            while let Some(elem) = seq.next_element_seed(StrictValue)? {
+                out.push(elem);
+            }
+            Ok(serde_json::Value::Array(out))
+        }
+
+        fn visit_map<A>(self, mut map: A) -> std::result::Result<Self::Value, A::Error>
+        where
+            A: MapAccess<'de>,
+        {
+            let mut out = serde_json::Map::new();
+            while let Some(key) = map.next_key::<String>()? {
+                if out.contains_key(&key) {
+                    return Err(serde::de::Error::custom(format!(
+                        "duplicate JSON object key {key:?}"
+                    )));
+                }
+                let val = map.next_value_seed(StrictValue)?;
+                out.insert(key, val);
+            }
+            Ok(serde_json::Value::Object(out))
+        }
+    }
+
+    let mut de = serde_json::Deserializer::from_slice(bytes);
+    let value = StrictValue
+        .deserialize(&mut de)
+        .map_err(|e| e.to_string())?;
+    de.end().map_err(|e| e.to_string())?;
+    Ok(value)
+}
+
 /// `sha256:` and the lowercase hex SHA-256 of `bytes`.
 pub fn digest_hex(bytes: &[u8]) -> String {
     crate::managed::settings_digest(bytes)
@@ -682,6 +783,175 @@ pub fn operation_id(
     let mut bytes = [0; 16];
     bytes.copy_from_slice(&hash[..16]);
     uuid::Builder::from_sha1_bytes(bytes).into_uuid()
+}
+
+/// Deterministic UUID v5 for a durable outbox / change-delivery event (spec C26 §5).
+///
+/// Derived from dataset, branch, ordered stream key, business commit sequence, control
+/// sequence and intra-frame event ordinal so at-least-once retries always carry the same
+/// deduplication identity across restarts.
+pub fn outbox_event_id(
+    dataset: uuid::Uuid,
+    branch: uuid::Uuid,
+    stream_key: &str,
+    commit_seq: u64,
+    control_seq: u64,
+    event_ordinal: u64,
+) -> uuid::Uuid {
+    use sha1::Digest as _;
+    let mut hash = sha1::Sha1::new();
+    hash.update(dataset.as_bytes());
+    hash.update(branch.as_bytes());
+    hash.update(b"sparkles-outbox-event-v1\0");
+    hash.update((stream_key.len() as u64).to_be_bytes());
+    hash.update(stream_key.as_bytes());
+    hash.update(commit_seq.to_be_bytes());
+    hash.update(control_seq.to_be_bytes());
+    hash.update(event_ordinal.to_be_bytes());
+    let hash = hash.finalize();
+    let mut bytes = [0; 16];
+    bytes.copy_from_slice(&hash[..16]);
+    uuid::Builder::from_sha1_bytes(bytes).into_uuid()
+}
+
+/// Current format version of [`PublicationCheckpoint`].
+pub const PUBLICATION_CHECKPOINT_FORMAT: u32 = 1;
+
+/// Atomic publication checkpoint binding a C26 publication operation UUID to the unified
+/// [`RetainedPosition`](crate::history::RetainedPosition) contract for idempotent retry
+/// resolution (spec C26 §4.3).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct PublicationCheckpoint {
+    pub format: u32,
+    /// Stable publication operation UUID presented by the worker.
+    pub operation_id: uuid::Uuid,
+    /// Exact retained position written or followed by the publication.
+    pub position: crate::history::RetainedPosition,
+    /// Whether the publication created a new business commit (`false` for control-only
+    /// no-net-change publications, C26 §4.3 / §7.1).
+    pub committed: bool,
+    /// `sha256:` digest of the canonical staged publication payload for conflict detection.
+    pub payload_digest: String,
+}
+
+/// How an incoming retry of a [`PublicationCheckpoint`] compares against a stored one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PublicationRetryCheck {
+    /// Same operation UUID and identical payload digest: return the original receipt.
+    IdempotentReplay,
+    /// Same operation UUID with a different payload digest (`409 publication-conflict`).
+    DigestConflict,
+    /// Different operation UUID.
+    DistinctOperation,
+}
+
+impl PublicationCheckpoint {
+    pub fn new(
+        operation_id: uuid::Uuid,
+        position: crate::history::RetainedPosition,
+        committed: bool,
+        payload_digest: impl Into<String>,
+    ) -> Self {
+        Self {
+            format: PUBLICATION_CHECKPOINT_FORMAT,
+            operation_id,
+            position,
+            committed,
+            payload_digest: payload_digest.into(),
+        }
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        if self.format != PUBLICATION_CHECKPOINT_FORMAT {
+            return Err(Error::Unsupported(format!(
+                "publication checkpoint format {}; Sparkles {} reads format {PUBLICATION_CHECKPOINT_FORMAT}",
+                self.format,
+                crate::formats::SPARKLES_VERSION
+            )));
+        }
+        if self.operation_id.is_nil() {
+            return Err(Error::invalid(
+                "publication checkpoint operationId must not be nil",
+            ));
+        }
+        self.position.validate()?;
+        let valid_digest = self
+            .payload_digest
+            .strip_prefix("sha256:")
+            .is_some_and(|hex| {
+                hex.len() == 64 && hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+            });
+        if !valid_digest {
+            return Err(Error::invalid(format!(
+                "invalid publication checkpoint payloadDigest {:?}",
+                self.payload_digest
+            )));
+        }
+        Ok(())
+    }
+
+    /// Compare an incoming retry (`operation_id`, `payload_digest`) against this durable
+    /// checkpoint per C26 §4.3.
+    pub fn check_retry(
+        &self,
+        operation_id: uuid::Uuid,
+        payload_digest: &str,
+    ) -> PublicationRetryCheck {
+        if self.operation_id != operation_id {
+            PublicationRetryCheck::DistinctOperation
+        } else if self.payload_digest == payload_digest {
+            PublicationRetryCheck::IdempotentReplay
+        } else {
+            PublicationRetryCheck::DigestConflict
+        }
+    }
+
+    /// Encode canonically for storage inside the control keyspace.
+    pub fn encode(&self) -> Result<Vec<u8>> {
+        self.validate()?;
+        let value = serde_json::to_value(self).map_err(|e| {
+            Error::invalid(format!("publication checkpoint does not serialize: {e}"))
+        })?;
+        Ok(canonical_json(&value))
+    }
+
+    /// Decode a stored checkpoint, refusing unknown format versions cleanly with
+    /// [`Error::Unsupported`] and malformed, unknown-field, or duplicate-key JSON with
+    /// [`Error::Corrupt`]. Output is always emitted as canonical JSON, while decoding
+    /// accepts any valid UTF-8 JSON object with unique keys at every nesting level.
+    pub fn decode(bytes: &[u8]) -> Result<Self> {
+        let value = parse_strict_json(bytes)
+            .map_err(|e| Error::Corrupt(format!("publication checkpoint JSON: {e}")))?;
+        let Some(obj) = value.as_object() else {
+            return Err(Error::Corrupt(
+                "publication checkpoint must be a JSON object".into(),
+            ));
+        };
+        match obj.get("format").and_then(serde_json::Value::as_u64) {
+            Some(fmt) if fmt == u64::from(PUBLICATION_CHECKPOINT_FORMAT) => {}
+            Some(fmt) if fmt <= u64::from(u32::MAX) => {
+                return Err(Error::Unsupported(format!(
+                    "publication checkpoint format {fmt}; Sparkles {} reads format {PUBLICATION_CHECKPOINT_FORMAT}",
+                    crate::formats::SPARKLES_VERSION
+                )));
+            }
+            Some(fmt) => {
+                return Err(Error::Corrupt(format!(
+                    "publication checkpoint format {fmt} is out of range"
+                )));
+            }
+            None => {
+                return Err(Error::Corrupt(
+                    "publication checkpoint missing integer format version".into(),
+                ));
+            }
+        }
+        let cp: Self = serde_json::from_value(value)
+            .map_err(|e| Error::Corrupt(format!("publication checkpoint: {e}")))?;
+        cp.validate()?;
+        Ok(cp)
+    }
 }
 
 #[cfg(test)]
@@ -811,6 +1081,82 @@ mod tests {
         let v: serde_json::Value = serde_json::from_str(r#"{"b":[{"y":1,"x":2}],"a":1}"#).unwrap();
         assert_eq!(canonical_json(&v), br#"{"a":1,"b":[{"x":2,"y":1}]}"#);
     }
+    #[test]
+    fn outbox_event_id_is_deterministic_and_scoped() {
+        let d = uuid::Uuid::new_v4();
+        let b = uuid::Uuid::new_v4();
+        let e1 = outbox_event_id(d, b, "orders", 10, 4, 0);
+        assert_eq!(e1, outbox_event_id(d, b, "orders", 10, 4, 0));
+        assert_ne!(e1, outbox_event_id(d, b, "orders", 10, 4, 1));
+        assert_ne!(e1, outbox_event_id(d, b, "orders", 10, 5, 0));
+        assert_ne!(e1, outbox_event_id(d, b, "orders", 11, 4, 0));
+        assert_ne!(e1, outbox_event_id(d, b, "inventory", 10, 4, 0));
+    }
+
+    #[test]
+    fn publication_checkpoint_round_trips_and_enforces_version_and_retry_rules() {
+        let epoch = crate::history::PositionEpoch::new(uuid::Uuid::new_v4(), uuid::Uuid::new_v4())
+            .with_control_epoch(2);
+        let pos = crate::history::RetainedPosition::at_commit(epoch, 12).with_control_seq(7);
+        let op = uuid::Uuid::new_v4();
+        let digest = digest_hex(b"payload-a");
+        let cp = PublicationCheckpoint::new(op, pos, true, digest.clone());
+
+        let encoded = cp.encode().unwrap();
+        let decoded = PublicationCheckpoint::decode(&encoded).unwrap();
+        assert_eq!(decoded, cp);
+        assert_eq!(
+            decoded.check_retry(op, &digest),
+            PublicationRetryCheck::IdempotentReplay
+        );
+        assert_eq!(
+            decoded.check_retry(op, &digest_hex(b"payload-b")),
+            PublicationRetryCheck::DigestConflict
+        );
+        assert_eq!(
+            decoded.check_retry(uuid::Uuid::new_v4(), &digest),
+            PublicationRetryCheck::DistinctOperation
+        );
+
+        let future = br#"{"format":99,"extra":true}"#;
+        assert!(matches!(
+            PublicationCheckpoint::decode(future),
+            Err(Error::Unsupported(_))
+        ));
+
+        // Duplicate top-level format fields in both orders and duplicate payloadDigest /
+        // nested epoch/position fields must all fail as Corrupt (never last-value-wins).
+        let encoded_str = std::str::from_utf8(&encoded).unwrap();
+        let dup_fmt_9_1 = encoded_str.replacen(r#""format":1"#, r#""format":9,"format":1"#, 1);
+        assert!(matches!(
+            PublicationCheckpoint::decode(dup_fmt_9_1.as_bytes()),
+            Err(Error::Corrupt(_))
+        ));
+        let dup_fmt_1_9 = encoded_str.replacen(r#""format":1"#, r#""format":1,"format":9"#, 1);
+        assert!(matches!(
+            PublicationCheckpoint::decode(dup_fmt_1_9.as_bytes()),
+            Err(Error::Corrupt(_))
+        ));
+        let dup_digest = encoded_str.replacen(
+            &format!(r#""payloadDigest":"{digest}""#),
+            &format!(
+                r#""payloadDigest":"{}","payloadDigest":"{digest}""#,
+                digest_hex(b"other")
+            ),
+            1,
+        );
+        assert!(matches!(
+            PublicationCheckpoint::decode(dup_digest.as_bytes()),
+            Err(Error::Corrupt(_))
+        ));
+        let dup_nested =
+            encoded_str.replacen(r#""commitSeq":12"#, r#""commitSeq":99,"commitSeq":12"#, 1);
+        assert!(matches!(
+            PublicationCheckpoint::decode(dup_nested.as_bytes()),
+            Err(Error::Corrupt(_))
+        ));
+    }
+
     #[test]
     fn jobs_delivery_settings_keep_phase_one_revisions_and_fence_old_readers() {
         let original = enabled();

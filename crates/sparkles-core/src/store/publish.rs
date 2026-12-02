@@ -118,7 +118,16 @@ impl Store {
         // Persistent WAL commits share their quota across branches. Count catalog
         // growth before the next commit can check that quota.
         let measures = c.log_end.map(|_| self.quota.measures());
-        let catalog_growth = self.catalog.lock().append(c.info);
+        let (prev_commit, catalog_growth) = {
+            let mut cat = self.catalog.lock();
+            let prev = if self.root.is_none() {
+                seq.checked_sub(1).and_then(|s| cat.get(s))
+            } else {
+                None
+            };
+            let growth = cat.append(c.info);
+            (prev, growth)
+        };
         if let Some(measures) = measures {
             match catalog_growth {
                 Some(bytes) => self.quota.account_append(self.dataset_id, bytes, measures),
@@ -136,7 +145,7 @@ impl Store {
             self.guard_committed(seq);
         }
         if self.root.is_none() {
-            self.remember_past(seq);
+            self.remember_past(seq, prev_commit);
         }
         // before the publication: a view runtime woken by it finds the changes
         if let Some(changes) = c.changes {

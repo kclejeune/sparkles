@@ -65,6 +65,7 @@ impl Store {
     /// the generations nothing needs any more, the retention window's time edge included.
     pub fn history_tick(&self) -> Result<TickReport> {
         let now = self.now_ms();
+        let _ = self.expire_replay_fences_at(now);
         let mut report = TickReport {
             expired: self.expire_pins(now)?,
             ..Default::default()
@@ -124,7 +125,8 @@ impl Store {
             report.pruned = self.prune_commits_with(false)?;
             report.warmed = self.warm_snapshots();
         } else if let Some(m) = &self.mem_history {
-            let head = self.guarded_writer().head.seq;
+            let w = self.guarded_writer();
+            let head = w.head.seq;
             let mut m = m.lock();
             let cat = self.catalog.lock();
             let ts = |s: u64| cat.get(s).map(|c| c.timestamp_ms);

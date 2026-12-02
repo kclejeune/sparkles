@@ -1951,6 +1951,12 @@ pub struct ChangeLog {
     scheduled: AtomicBool,
     /// hand queued commits to the background writer (tests turn it off)
     background: AtomicBool,
+    /// lowest commit pinned by an active replay retention fence (`u64::MAX` when none)
+    replay_floor: arc_swap::ArcSwapOption<AtomicU64>,
+    /// number of segments whose index was opened by `unrecorded_in*` (telemetry / tests)
+    unrecorded_segments_inspected: AtomicU64,
+    /// number of segment headers visited by `unrecorded_in*` and `commits` (telemetry / tests)
+    segment_headers_visited: AtomicU64,
     me: Weak<ChangeLog>,
 }
 
@@ -2019,8 +2025,39 @@ impl ChangeLog {
             pending: Mutex::new(VecDeque::new()),
             scheduled: AtomicBool::new(false),
             background: AtomicBool::new(true),
+            replay_floor: arc_swap::ArcSwapOption::empty(),
+            unrecorded_segments_inspected: AtomicU64::new(0),
+            segment_headers_visited: AtomicU64::new(0),
             me: me.clone(),
         })
+    }
+
+    /// Bind the store's shared atomic replay retention floor so segment pruning protects
+    /// pinned replay positions lock-free.
+    pub(crate) fn bind_replay_floor(&self, floor: Arc<AtomicU64>) {
+        self.replay_floor.store(Some(floor));
+    }
+
+    /// Cumulative number of overlapping segment indexes opened by `unrecorded_in*`.
+    #[doc(hidden)]
+    pub fn unrecorded_segments_inspected(&self) -> u64 {
+        self.unrecorded_segments_inspected.load(Ordering::Relaxed)
+    }
+
+    /// Cumulative number of segment headers visited by `unrecorded_in*` and `commits`.
+    #[doc(hidden)]
+    pub fn segment_headers_visited(&self) -> u64 {
+        self.segment_headers_visited.load(Ordering::Relaxed)
+    }
+
+    /// Constant-time `(first, last)` commit bounds held by the change log, avoiding the
+    /// full-segment byte sum in [`Self::status`].
+    pub(crate) fn commit_bounds(&self) -> Option<(u64, u64)> {
+        if let Some(reader) = &self.readonly {
+            return reader.coverage().ok().and_then(|(f, l)| Some((f?, l?)));
+        }
+        let inner = self.inner.lock();
+        Some((inner.segs.first()?.first, inner.last?))
     }
 
     /// Open a persistent store's log: sealed segments are listed (their indexes are
@@ -2719,12 +2756,21 @@ impl ChangeLog {
         let max = s.max_bytes.unwrap_or(self.limits.default_max_bytes);
         let head = inner.last.unwrap_or(0);
         let mut total: u64 = inner.segs.iter().map(|s| s.bytes).sum();
+        let replay_floor = self
+            .replay_floor
+            .load()
+            .as_deref()
+            .map_or(u64::MAX, |a| a.load(Ordering::Acquire));
         let mut dropped = 0;
         // a history reader's pin keeps its commits, past the size limit too
         let pinned = self.pins.lock().first_key_value().map(|(c, _)| *c);
         while inner.segs.len() > 1 && inner.segs[0].sealed {
             let seg = &inner.segs[0];
-            if pinned.is_some_and(|c| seg.last >= c) {
+            // A live replay fence or active history reader pin protects every segment
+            // from its floor upward until released, advanced, or expired.
+            if pinned.is_some_and(|c| seg.last >= c)
+                || (replay_floor != u64::MAX && seg.last >= replay_floor)
+            {
                 break;
             }
             // a segment some limit keeps stays, unless the size limit needs the room
@@ -2994,10 +3040,8 @@ impl ChangeLog {
                 check()?;
             }
             let (sf, sl) = (inner.segs[i].first, inner.segs[i].last);
-            if sl < from || sf > to {
-                continue;
-            }
-            // holes between segments (damage) are reported as gaps
+            // holes between segments (damage) are reported as gaps even when the queried
+            // range lies entirely inside the intersegment gap
             if !descending && i > 0 && inner.segs[i - 1].last + 1 < sf {
                 let (a, b) = (inner.segs[i - 1].last + 1, sf - 1);
                 if a <= to && b >= from {
@@ -3007,6 +3051,19 @@ impl ChangeLog {
                         reason: UnrecordedReason::Gap,
                     })?;
                 }
+            }
+            if sl < from || sf > to {
+                if descending && i > 0 && inner.segs[i - 1].last + 1 < sf {
+                    let (a, b) = (inner.segs[i - 1].last + 1, sf - 1);
+                    if a <= to && b >= from {
+                        holes.push(Unrecorded {
+                            from: a.max(from),
+                            to: b.min(to),
+                            reason: UnrecordedReason::Gap,
+                        })?;
+                    }
+                }
+                continue;
             }
             // a full page stops before it loads the next segment's index; a commit is
             // one record, so the segment holds no part of the commit read last
@@ -3332,6 +3389,119 @@ impl ChangeLog {
         holes.finish(checked, check)
     }
 
+    /// Return all unrecorded commit ranges (`BeforeLog`, `Gap`, `Bulk` summaries) inside
+    /// `from..=to`, inspecting only segment headers and indexes without decoding quad
+    /// bodies.
+    pub(crate) fn unrecorded_in(&self, from: u64, to: u64) -> Result<Vec<Unrecorded>> {
+        self.unrecorded_in_checked(from, to, &mut || Ok(()))
+    }
+
+    /// Like [`Self::unrecorded_in`], polling `check` before acquiring the log lock,
+    /// before loading each overlapping segment index, and periodically within the scan.
+    pub(crate) fn unrecorded_in_checked(
+        &self,
+        from: u64,
+        to: u64,
+        check: &mut dyn FnMut() -> Result<()>,
+    ) -> Result<Vec<Unrecorded>> {
+        check()?;
+        if let Some(reader) = &self.readonly {
+            return reader.scan(
+                from,
+                to,
+                &LogFilter::default(),
+                false,
+                check,
+                &mut |_, _, _| Ok(false),
+            );
+        }
+        if from > to {
+            return Ok(Vec::new());
+        }
+        let mut inner = self.inner.lock();
+        let mut holes: Vec<Unrecorded> = Vec::new();
+        let Some(newest) = inner.last else {
+            holes.push(Unrecorded {
+                from,
+                to,
+                reason: UnrecordedReason::BeforeLog,
+            });
+            return Ok(holes);
+        };
+        let oldest = inner.segs.first().map_or(newest + 1, |s| s.first);
+        if from < oldest {
+            holes.push(Unrecorded {
+                from,
+                to: to.min(oldest - 1),
+                reason: UnrecordedReason::BeforeLog,
+            });
+        }
+        if to > newest {
+            holes.push(Unrecorded {
+                from: from.max(newest + 1),
+                to,
+                reason: UnrecordedReason::Gap,
+            });
+        }
+        let start = inner.segs.partition_point(|s| s.last < from);
+        for i in start..inner.segs.len() {
+            check()?;
+            self.segment_headers_visited.fetch_add(1, Ordering::Relaxed);
+            let (sf, sl) = (inner.segs[i].first, inner.segs[i].last);
+            // Check intersegment gaps before skipping a following segment so a query
+            // entirely enclosed between two segments still reports the gap.
+            if i > 0 && inner.segs[i - 1].last + 1 < sf {
+                let (a, b) = (inner.segs[i - 1].last + 1, sf - 1);
+                if a <= to && b >= from {
+                    holes.push(Unrecorded {
+                        from: a.max(from),
+                        to: b.min(to),
+                        reason: UnrecordedReason::Gap,
+                    });
+                }
+            }
+            if sf > to {
+                break;
+            }
+            self.unrecorded_segments_inspected
+                .fetch_add(1, Ordering::Relaxed);
+            let ix = self.index(&mut inner, i)?;
+            let lo = ix.recs.partition_point(|r| r.seq < from);
+            let hi = ix.recs.partition_point(|r| r.seq <= to);
+            let hole_hi = hi
+                + usize::from(
+                    ix.recs
+                        .get(hi)
+                        .is_some_and(|record| record.hole.is_some_and(|(first, _)| first <= to)),
+                );
+            for (idx, r) in ix.recs[lo..hole_hi].iter().enumerate() {
+                if idx & 0x3FF == 0 {
+                    check()?;
+                }
+                if let Some((f, reason)) = r.hole {
+                    holes.push(Unrecorded {
+                        from: f.max(from),
+                        to: r.seq.min(to),
+                        reason,
+                    });
+                }
+            }
+            if sl >= to {
+                break;
+            }
+        }
+        holes.sort_by_key(|h| h.from);
+        holes.dedup_by(|b, a| {
+            if a.reason == b.reason && b.from <= a.to + 1 {
+                a.to = a.to.max(b.to);
+                true
+            } else {
+                false
+            }
+        });
+        Ok(holes)
+    }
+
     /// Read the records of commits `from` through `to` in commit order, calling `visit`
     /// for each until it returns `false`. The first commit the log has no record of is
     /// visited as [`LogCommit::Missing`], and ends the read. The caller must not touch
@@ -3343,6 +3513,7 @@ impl ChangeLog {
         check: &mut dyn FnMut() -> Result<()>,
         visit: &mut dyn FnMut(LogCommit) -> Result<bool>,
     ) -> Result<()> {
+        check()?;
         if let Some(reader) = &self.readonly {
             return reader.commits(from, to, check, visit);
         }
@@ -3351,7 +3522,10 @@ impl ChangeLog {
         }
         let mut inner = self.inner.lock();
         let mut next = from;
-        for i in 0..inner.segs.len() {
+        let start = inner.segs.partition_point(|s| s.last < next);
+        for i in start..inner.segs.len() {
+            check()?;
+            self.segment_headers_visited.fetch_add(1, Ordering::Relaxed);
             let (sf, sl) = (inner.segs[i].first, inner.segs[i].last);
             if sl < next {
                 continue;
@@ -3983,8 +4157,18 @@ impl Store {
         }
         // the writer lock keeps commits out while the log starts or stops
         let w = self.guarded_writer();
-        log.flush(false)?;
-        log.set_settings(s, w.head.seq)?;
+        let turning_off = log.is_enabled() && !s.enabled.unwrap_or(log.limits.default_on);
+        if turning_off {
+            // Synchronize with replay fence admission so disabling the log cannot
+            // erase a log-only suffix protected by an active fence.
+            let _fences = self.lock_fences_for_changelog_disable(w.head.seq)?;
+            log.flush(false)?;
+            log.set_settings(s, w.head.seq)?;
+            drop(_fences);
+        } else {
+            log.flush(false)?;
+            log.set_settings(s, w.head.seq)?;
+        }
         drop(w);
         self.quota.invalidate();
         Ok(log.status())
@@ -4203,6 +4387,86 @@ mod settings_format_tests {
         ));
         std::fs::write(dir.path().join(CHANGE_LOG_FILE), r#"{"keepCommits": 5}"#).unwrap();
         assert_eq!(read_settings(dir.path()).unwrap().keep_commits, Some(5));
+    }
+
+    #[test]
+    fn unrecorded_in_reports_intersegment_gap_across_enclosed_overlapping_and_adjacent_ranges() {
+        let log = ChangeLog::memory(
+            uuid::Uuid::new_v4(),
+            LogLimits {
+                segment_bytes: 4096,
+                default_max_bytes: 0,
+                default_on: true,
+                bulk_max_quads: 100,
+            },
+        );
+        let mk_seg = |first: u64, last: u64| {
+            let mut ix = SegIndex::default();
+            for seq in first..=last {
+                ix.recs.push(RecEntry {
+                    seq,
+                    offset: 0,
+                    ts: seq as i64 * 1000,
+                    hole: None,
+                });
+            }
+            Segment {
+                first,
+                last,
+                last_ts: last as i64 * 1000,
+                bytes: 64,
+                path: None,
+                mem: Vec::new(),
+                sealed: true,
+                index: Some(Arc::new(ix)),
+            }
+        };
+        {
+            let mut inner = log.inner.lock();
+            inner.segs.push(mk_seg(1, 2));
+            inner.segs.push(mk_seg(5, 6));
+            inner.last = Some(6);
+        }
+
+        // Fully enclosed inside the intersegment gap (3..=4)
+        assert_eq!(
+            log.unrecorded_in(3, 4).unwrap(),
+            vec![Unrecorded {
+                from: 3,
+                to: 4,
+                reason: UnrecordedReason::Gap,
+            }]
+        );
+        // Overlapping left into the gap
+        assert_eq!(
+            log.unrecorded_in(2, 4).unwrap(),
+            vec![Unrecorded {
+                from: 3,
+                to: 4,
+                reason: UnrecordedReason::Gap,
+            }]
+        );
+        // Overlapping right out of the gap
+        assert_eq!(
+            log.unrecorded_in(4, 5).unwrap(),
+            vec![Unrecorded {
+                from: 4,
+                to: 4,
+                reason: UnrecordedReason::Gap,
+            }]
+        );
+        // Spanning both segments and the gap
+        assert_eq!(
+            log.unrecorded_in(1, 6).unwrap(),
+            vec![Unrecorded {
+                from: 3,
+                to: 4,
+                reason: UnrecordedReason::Gap,
+            }]
+        );
+        // Adjacent ranges outside the gap report no holes
+        assert!(log.unrecorded_in(1, 2).unwrap().is_empty());
+        assert!(log.unrecorded_in(5, 6).unwrap().is_empty());
     }
 
     fn test_commit(seq: u64, author: Option<String>, message: Option<String>) -> Arc<ChangeCommit> {

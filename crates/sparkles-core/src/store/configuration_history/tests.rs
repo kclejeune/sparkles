@@ -1534,6 +1534,7 @@ fn retained_cold_read_charges_closure_and_scopes_wal_proof() {
             &full_limit,
             imported_seq,
         )
+        .map(|_| ())
     });
     res.unwrap();
     let (retained_cap, retained_before_physical, retained_setup_peak) =
@@ -1549,6 +1550,7 @@ fn retained_cold_read_charges_closure_and_scopes_wal_proof() {
             &full_limit,
             own_1_seq,
         )
+        .map(|_| ())
     });
     res.unwrap();
     let (retained_native_cap, _, _) = assert_full_disjoint_stages(
@@ -1620,6 +1622,7 @@ fn retained_cold_read_charges_closure_and_scopes_wal_proof() {
             &tight_limit,
             imported_seq,
         )
+        .map(|_| ())
     });
     let err = res.unwrap_err();
     let cb = tight_retained_stages
