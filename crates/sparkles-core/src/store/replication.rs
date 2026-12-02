@@ -6,17 +6,20 @@
 //! `adopt_lineage`, follower hold tracking, and startup recovery.
 
 use super::*;
-use crate::annotations::{Annotation, change_digest};
+use crate::annotations::{Annotation, Annotations, change_digest};
 use crate::commit::{CommitInfo, ForkedFrom};
 use crate::error::{Error, Result};
 use crate::history::{ConfigurationBinding, LeaseKind, ReplicaHold};
 use crate::replication::{
-    EnvelopeVariant, FollowerRecord, LineageCheck, LineageEntry, PendingPromotion, PrimaryRef,
+    EnvelopeVariant, FollowerRecord, LineageCheck, LineageEntry, PendingBatch, PendingBatchEntry,
+    PendingGenerationAdoption, PendingLineageAdoption, PendingPromotion, PrimaryRef,
     REPLICATION_RECORD_FORMAT, ReplicatedCommit, ReplicationEnvelope, ReplicationFile, Role,
-    SEED_DIR_PREFIX, check_lineage, hex_encode, read_replication_file, write_replication_file,
+    SEED_DIR_PREFIX, check_lineage, hex_decode_32, hex_encode, read_replication_file,
+    write_replication_file,
 };
 use crate::sparql::cdt;
 use oxrdf::{BlankNode, GraphName, NamedOrBlankNode, Quad, Term};
+use std::collections::BTreeSet;
 use std::path::Path;
 
 /// Maximum commits applied per WAL fsync in a single replicated batch (spec F10 §2.8, §4.2).
@@ -25,12 +28,20 @@ pub const DEFAULT_APPLY_BATCH: usize = 256;
 /// Maximum approximate delta bytes applied per WAL fsync in a single replicated batch (64 MiB).
 pub const MAX_APPLY_BATCH_BYTES: usize = 64 * 1024 * 1024;
 
+/// Maximum number of follower records persisted per dataset in `replication.json`.
+pub const MAX_FOLLOWER_RECORDS: usize = 128;
+
+/// Idle expiry window (in ms) for follower registry records when holds are disabled (`hold_ttl == 0`).
+const FOLLOWER_IDLE_EXPIRE_MS: i64 = 3_600_000;
+
 /// In-memory replication state synchronized with `<root>/replication.json`.
 #[derive(Default)]
 pub(super) struct ReplicationRuntime {
     pub file: ReplicationFile,
     /// Active hold TTL per follower (in milliseconds; 0 disables holds).
     pub hold_ttls: BTreeMap<String, i64>,
+    /// Per-commit `next_bnode` history for in-memory stores (persistent stores read WAL / gen meta).
+    pub mem_commit_bnodes: BTreeMap<u64, u64>,
 }
 
 /// Remove incomplete `.seed-*` staging directories left behind by a crash during download
@@ -56,8 +67,8 @@ pub(super) fn cleanup_seed_dirs(root: &Path) {
 }
 
 /// Validate `<root>/replication.json` (refusing unknown versions before any disk mutation)
-/// and complete any interrupted promotion idempotently before opening the store
-/// (spec F10 §6).
+/// and complete any interrupted promotion or lineage adoption idempotently before opening
+/// the store (spec F10 §6).
 pub(super) fn load_and_recover_replication(root: &Path) -> Result<ReplicationFile> {
     let Some(mut rep) = read_replication_file(root)? else {
         return Ok(ReplicationFile::primary());
@@ -79,11 +90,140 @@ pub(super) fn load_and_recover_replication(root: &Path) -> Result<ReplicationFil
             Some(entry),
         )?;
         rep.set_role(&Role::Primary);
+        rep.last_transition = Some("promote".into());
         rep.promoting = None;
         write_replication_file(root, &rep)?;
         sync_dir(root)?;
     }
+    if let Some(pending) = rep.adopting_lineage.clone() {
+        commit::reidentify_with_lineage(
+            root,
+            pending.new_id,
+            ForkedFrom {
+                id: pending.old_id,
+                seq: pending.head_seq,
+            },
+            "promote",
+            &pending.lineage,
+            true,
+        )?;
+        rep.adopting_lineage = None;
+        write_replication_file(root, &rep)?;
+        sync_dir(root)?;
+    }
     Ok(rep)
+}
+
+/// Reconcile any in-flight replicated batch or generation adoption recorded in
+/// `replication.json` against the actual replayed WAL head and active generation so WAL,
+/// annotations, and the replication cursor always recover to the exact same applied prefix.
+pub(super) fn reconcile_open_replication(
+    root: &Path,
+    rep: &mut ReplicationFile,
+    current_gen_name: &str,
+    head_seq: u64,
+    dataset_id: uuid::Uuid,
+    annotations: &mut Annotations,
+) -> Result<()> {
+    let mut dirty = false;
+
+    if let Some(pb) = rep.pending_batch.take() {
+        for entry in pb.entries {
+            if entry.seq > head_seq {
+                continue;
+            }
+            let hash = hex_decode_32(&entry.record_hash)?;
+            if entry.message.is_some() || entry.digest.is_some() {
+                let existing = annotations.get(entry.seq);
+                if existing.is_none() {
+                    let digest = entry.digest.as_deref().map(hex_decode_32).transpose()?;
+                    let ann = Annotation {
+                        message: entry.message.map(Arc::<str>::from),
+                        digest,
+                    };
+                    if !ann.is_empty() {
+                        annotations.append(entry.seq, ann, dataset_id, || 0)?;
+                    }
+                }
+            }
+            rep.note_record_hash(entry.stream_pos, hash);
+        }
+        dirty = true;
+    }
+
+    if let Some(pa) = rep.pending_adoption.take() {
+        if current_gen_name == pa.target_generation || head_seq >= pa.head_seq {
+            if let Some(h) = pa.cut_record_hash {
+                let hash = hex_decode_32(&h)?;
+                rep.note_record_hash(pa.cut_stream_pos, hash);
+            } else if pa.cut_stream_pos > rep.applied_stream_pos {
+                rep.applied_stream_pos = pa.cut_stream_pos;
+                rep.last_record_hash = None;
+            }
+        }
+        dirty = true;
+    }
+
+    if dirty {
+        write_replication_file(root, rep)?;
+        sync_dir(root)?;
+    }
+    Ok(())
+}
+
+/// Recursively fsync every regular file and directory in `dir` before switching `CURRENT`.
+fn sync_tree_files(dir: &Path) -> Result<()> {
+    for entry in std::fs::read_dir(dir)? {
+        let entry = entry?;
+        let path = entry.path();
+        let ty = entry.file_type()?;
+        if ty.is_dir() {
+            sync_tree_files(&path)?;
+        } else if ty.is_file() {
+            let f = std::fs::File::open(&path)?;
+            f.sync_all()?;
+        }
+    }
+    sync_dir(dir)?;
+    Ok(())
+}
+
+/// Scan a generation's `wal.log` for the committed `next_bnode` recorded at `target_seq`.
+fn scan_wal_next_bnode(wal_path: &Path, target_seq: u64) -> Result<Option<u64>> {
+    let bytes = match std::fs::read(wal_path) {
+        Ok(b) => b,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e.into()),
+    };
+    if (bytes.len() as u64) < wal::HEADER_BYTES {
+        return Ok(None);
+    }
+    let mut pos = wal::HEADER_BYTES as usize;
+    let mut txn_start = pos;
+    while pos + WAL_REC <= bytes.len() {
+        let rec: &[u8; WAL_REC] = bytes[pos..pos + WAL_REC].try_into().unwrap();
+        let rec_start = pos;
+        pos += WAL_REC;
+        match rec[0] {
+            WAL_INSERT | WAL_DELETE | WAL_CONFIGURATION | WAL_CONTROL => {}
+            WAL_COMMIT => {
+                let data_slice = &bytes[txn_start..rec_start];
+                let Some(Ok((seq, _, _, _))) = commit::open_wal_commit(rec, data_slice) else {
+                    break;
+                };
+                if seq == target_seq {
+                    let nb = u64::from_le_bytes(rec[1..9].try_into().unwrap());
+                    return Ok(Some(nb));
+                }
+                if seq > target_seq {
+                    return Ok(None);
+                }
+                txn_start = pos;
+            }
+            _ => break,
+        }
+    }
+    Ok(None)
 }
 
 /// Relabel blank nodes inside a replicated term by parsing stored `b<hex>` labels directly
@@ -337,9 +477,18 @@ impl Store {
 
     /// Set the dataset's replication role durably in `replication.json`.
     pub fn set_role(&self, role: Role) -> Result<()> {
+        self.set_role_with_transition(role, None)
+    }
+
+    /// Set the dataset's replication role durably in `replication.json`, optionally recording
+    /// the administrative transition kind (`"promote"`, `"demote"`, `"follow"`).
+    pub fn set_role_with_transition(&self, role: Role, transition: Option<&str>) -> Result<()> {
         let _w = self.writer.lock();
         let mut rep = self.replication.lock();
         rep.file.set_role(&role);
+        if let Some(t) = transition {
+            rep.file.last_transition = Some(t.to_string());
+        }
         if let Some(root) = &self.root {
             write_replication_file(root, &rep.file)?;
             sync_dir(root)?;
@@ -363,6 +512,19 @@ impl Store {
         self.lineage.read().clone()
     }
 
+    /// Originating dataset UUID for commit `seq` under this dataset's lineage chain.
+    /// Commits at or before an ancestor's fork `end` belong to that ancestor UUID so
+    /// canonical record hashes remain identical before and after failover.
+    pub fn origin_dataset_id(&self, seq: u64) -> uuid::Uuid {
+        let lin = self.lineage.read();
+        for entry in lin.iter() {
+            if seq <= entry.end {
+                return entry.id;
+            }
+        }
+        self.dataset_id()
+    }
+
     /// Check `(query_id, seq)` against this dataset's current id and lineage chain.
     pub fn check_lineage(&self, query_id: uuid::Uuid, seq: u64) -> LineageCheck {
         let cur = self.dataset_id();
@@ -375,12 +537,43 @@ impl Store {
         self.replication.lock().file.clone()
     }
 
+    /// Look up the canonical `recordHash` stored for `seq` (`0` returns `[0u8; 32]`).
+    pub fn canonical_record_hash(&self, seq: u64) -> Result<Option<[u8; 32]>> {
+        if seq == 0 {
+            return Ok(Some([0u8; 32]));
+        }
+        self.replication.lock().file.hash_at(seq)
+    }
+
+    /// Cache (and optionally persist to `replication.json`) the canonical `recordHash` for
+    /// commit `seq` on a primary without altering `applied_stream_pos` or `followers`.
+    pub fn note_canonical_record_hash(
+        &self,
+        seq: u64,
+        hash: [u8; 32],
+        persist: bool,
+    ) -> Result<()> {
+        let mut rep = self.replication.lock();
+        rep.file.record_hashes.insert(seq, hex_encode(&hash));
+        while rep.file.record_hashes.len() > crate::replication::MAX_RETAINED_RECORD_HASHES {
+            if let Some(&oldest) = rep.file.record_hashes.keys().next() {
+                rep.file.record_hashes.remove(&oldest);
+            }
+        }
+        if persist && let Some(root) = &self.root {
+            write_replication_file(root, &rep.file)?;
+            sync_dir(root)?;
+        }
+        Ok(())
+    }
+
     /// Record the last applied followed settings tag in `replication.json`.
     pub fn set_replication_settings_tag(&self, tag: Option<String>) -> Result<()> {
         let mut rep = self.replication.lock();
         rep.file.settings_tag = tag;
         if let Some(root) = &self.root {
             write_replication_file(root, &rep.file)?;
+            sync_dir(root)?;
         }
         Ok(())
     }
@@ -388,22 +581,51 @@ impl Store {
     /// Replace the prefix map on a replica from the primary's followed settings without
     /// hitting the ordinary user write fence (spec F10 §4.6).
     pub fn apply_replicated_prefixes(&self, prefixes: BTreeMap<String, String>) -> Result<()> {
+        self.apply_replicated_prefixes_with_removed(prefixes, BTreeSet::new())
+    }
+
+    /// Replace both the prefix map and the removed-prefixes layer on a replica durably
+    /// without hitting the ordinary user write fence (spec F10 §4.6, C20 §3.2).
+    pub fn apply_replicated_prefixes_with_removed(
+        &self,
+        prefixes: BTreeMap<String, String>,
+        removed: BTreeSet<String>,
+    ) -> Result<()> {
         if !self.role().is_replica() {
             return Err(Error::Conflict(
                 "apply_replicated_prefixes requires a replica dataset".into(),
             ));
         }
-        let mut p = self.prefixes.lock();
+        // Acquire `removed_prefixes` before `prefixes` (matching `set_prefix` lock order).
+        let mut cur_removed = self.removed_prefixes.lock();
+        let mut cur_prefixes = self.prefixes.lock();
         if let Some(root) = &self.root {
-            let bytes = serde_json::to_vec_pretty(&prefixes)
+            let p_bytes = serde_json::to_vec_pretty(&prefixes)
                 .map_err(|e| Error::Invalid(format!("serializing prefixes: {e}")))?;
-            write_atomic(&root.join("prefixes.json"), &bytes)?;
+            write_atomic(&root.join("prefixes.json"), &p_bytes)?;
+            let r_path = root.join(REMOVED_PREFIXES_FILE);
+            if removed.is_empty() {
+                match std::fs::remove_file(&r_path) {
+                    Ok(()) => {}
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(e) => return Err(e.into()),
+                }
+            } else {
+                let r_bytes = serde_json::to_vec_pretty(&removed)
+                    .map_err(|e| Error::Invalid(format!("serializing removed prefixes: {e}")))?;
+                write_atomic(&r_path, &r_bytes)?;
+            }
+            sync_dir(root)?;
         }
-        *p = prefixes;
+        *cur_removed = removed;
+        *cur_prefixes = prefixes;
         Ok(())
     }
 
     /// Update the primary's follower registry and history hold for `name` (spec F10 §2.3.3).
+    ///
+    /// Evicts expired followers from both the registry and hold TTL table and enforces
+    /// [`MAX_FOLLOWER_RECORDS`] to bound persistent metadata growth.
     pub fn record_follower(
         &self,
         name: &str,
@@ -414,6 +636,11 @@ impl Store {
         hold_ttl_ms: u64,
     ) -> Result<()> {
         let now = self.now_ms();
+        let expire_window = if hold_ttl_ms > 0 {
+            hold_ttl_ms.min(i64::MAX as u64) as i64
+        } else {
+            FOLLOWER_IDLE_EXPIRE_MS
+        };
         let mut rep = self.replication.lock();
         rep.file.followers.insert(
             name.to_string(),
@@ -427,11 +654,40 @@ impl Store {
             },
         );
         if hold_ttl_ms > 0 {
-            rep.hold_ttls
-                .insert(name.to_string(), now.saturating_add(hold_ttl_ms as i64));
+            rep.hold_ttls.insert(
+                name.to_string(),
+                now.saturating_add(hold_ttl_ms.min(i64::MAX as u64) as i64),
+            );
         } else {
             rep.hold_ttls.remove(name);
         }
+
+        // Expire stale followers from both maps.
+        {
+            let rt = &mut *rep;
+            rt.file
+                .followers
+                .retain(|_, f| f.last_seen_ms.saturating_add(expire_window) > now);
+            rt.hold_ttls
+                .retain(|k, &mut exp| exp > now && rt.file.followers.contains_key(k));
+        }
+
+        // Bound total follower records by evicting oldest last_seen_ms first.
+        while rep.file.followers.len() > MAX_FOLLOWER_RECORDS {
+            if let Some(oldest_name) = rep
+                .file
+                .followers
+                .values()
+                .min_by_key(|f| (f.last_seen_ms, f.name.clone()))
+                .map(|f| f.name.clone())
+            {
+                rep.file.followers.remove(&oldest_name);
+                rep.hold_ttls.remove(&oldest_name);
+            } else {
+                break;
+            }
+        }
+
         let active_holds: Vec<ReplicaHold> = rep
             .file
             .followers
@@ -451,35 +707,66 @@ impl Store {
             .collect();
         self.replica_holds.store(Arc::new(active_holds));
         if let Some(root) = &self.root {
-            // Persist follower registry best-effort atomically so it survives restarts.
             write_replication_file(root, &rep.file)?;
         }
         Ok(())
     }
 
-    /// Initialize persisted follower holds on open with a configured hold TTL.
+    /// Initialize persisted follower holds on open with a configured hold TTL, evicting
+    /// expired followers and enforcing [`MAX_FOLLOWER_RECORDS`] before history GC runs.
     pub fn refresh_follower_holds(&self, hold_ttl_ms: u64) {
         let now = self.now_ms();
+        let expire_window = if hold_ttl_ms > 0 {
+            hold_ttl_ms.min(i64::MAX as u64) as i64
+        } else {
+            FOLLOWER_IDLE_EXPIRE_MS
+        };
         let mut rep = self.replication.lock();
-        let mut active = Vec::new();
-        let mut updates = Vec::new();
-        for f in rep.file.followers.values() {
-            if hold_ttl_ms > 0 {
-                let exp = f.last_seen_ms.saturating_add(hold_ttl_ms as i64);
-                if exp > now {
-                    updates.push((f.name.clone(), exp));
-                    active.push(ReplicaHold {
-                        name: f.name.clone(),
-                        applied: f.applied,
-                        expires_ms: exp,
-                    });
-                }
+        let before = rep.file.followers.len();
+        rep.file
+            .followers
+            .retain(|_, f| f.last_seen_ms.saturating_add(expire_window) > now);
+        while rep.file.followers.len() > MAX_FOLLOWER_RECORDS {
+            if let Some(oldest_name) = rep
+                .file
+                .followers
+                .values()
+                .min_by_key(|f| (f.last_seen_ms, f.name.clone()))
+                .map(|f| f.name.clone())
+            {
+                rep.file.followers.remove(&oldest_name);
+            } else {
+                break;
             }
         }
-        for (name, exp) in updates {
-            rep.hold_ttls.insert(name, exp);
+        rep.hold_ttls.clear();
+        let mut active = Vec::new();
+        if hold_ttl_ms > 0 {
+            let ttl_i64 = hold_ttl_ms.min(i64::MAX as u64) as i64;
+            let entries: Vec<(String, u64, i64)> = rep
+                .file
+                .followers
+                .values()
+                .filter_map(|f| {
+                    let exp = f.last_seen_ms.saturating_add(ttl_i64);
+                    (exp > now).then(|| (f.name.clone(), f.applied, exp))
+                })
+                .collect();
+            for (name, applied, exp) in entries {
+                rep.hold_ttls.insert(name.clone(), exp);
+                active.push(ReplicaHold {
+                    name,
+                    applied,
+                    expires_ms: exp,
+                });
+            }
         }
         self.replica_holds.store(Arc::new(active));
+        if rep.file.followers.len() != before
+            && let Some(root) = &self.root
+        {
+            let _ = write_replication_file(root, &rep.file);
+        }
     }
 
     /// Create a consistent replication capture whose generation lease is recorded as
@@ -488,9 +775,147 @@ impl Store {
         self.backup_capture_with_kind(capture_id, &Default::default(), LeaseKind::Capture)
     }
 
-    /// Current durable `next_bnode` counter for replication commit headers (spec F10 §2.3.1).
+    /// Current durable `next_bnode` counter for the live store head.
     pub fn next_bnode_counter(&self) -> u64 {
         self.writer.lock().next_bnode
+    }
+
+    fn history_gone_err(&self, seq: u64) -> Error {
+        Error::HistoryGone(Box::new(crate::history::HistoryGone {
+            message: format!("commit {seq} is no longer reconstructable"),
+            seq: Some(seq),
+            at: None,
+            head: self.head_commit().seq,
+            snapshot: None,
+            reconstructable: Vec::new(),
+            metadata: self.commit(seq),
+        }))
+    }
+
+    /// Historical `next_bnode` counter committed at position `seq` (independent of later
+    /// blank-node allocations; returns `Error::HistoryGone` if the covering generation was
+    /// pruned).
+    pub fn commit_next_bnode(&self, seq: u64) -> Result<u64> {
+        if seq == 0 {
+            return Ok(0);
+        }
+        if self.root.is_none() {
+            if let Some(&nb) = self.replication.lock().mem_commit_bnodes.get(&seq) {
+                return Ok(nb);
+            }
+            let w = self.writer.lock();
+            if w.head.seq == seq {
+                return Ok(w.next_bnode);
+            }
+            return Err(self.history_gone_err(seq));
+        }
+
+        let root = self.root.as_deref().expect("persistent root");
+        // Check current generation first.
+        let snap = self.current.load_full();
+        let cur_dir = root.join(&snap.generation.name);
+        if let Some((_, base, _)) = commit::read_gen_commit(&cur_dir)? {
+            if seq == base.seq {
+                return Ok(snap.generation.meta.next_bnode);
+            }
+            if seq > base.seq
+                && seq <= snap.commit
+                && let Some(nb) = scan_wal_next_bnode(&cur_dir.join("wal.log"), seq)?
+            {
+                return Ok(nb);
+            }
+        }
+
+        // Check retained history generations (newest first).
+        if let Some(hist) = &self.history {
+            let gens: Vec<(u64, u64, PathBuf)> = hist
+                .lock()
+                .gens
+                .values()
+                .rev()
+                .map(|g| (g.base.seq, g.end, g.dir.clone()))
+                .collect();
+            for (base_seq, end_seq, dir) in gens {
+                if seq < base_seq || seq > end_seq {
+                    continue;
+                }
+                if seq == base_seq {
+                    let meta_bytes = std::fs::read(dir.join("meta.json"))?;
+                    let meta: crate::builder::IndexMeta = serde_json::from_slice(&meta_bytes)
+                        .map_err(|e| Error::Corrupt(format!("reading meta.json: {e}")))?;
+                    return Ok(meta.next_bnode);
+                }
+                if let Some(nb) = scan_wal_next_bnode(&dir.join("wal.log"), seq)? {
+                    return Ok(nb);
+                }
+            }
+        }
+        Err(self.history_gone_err(seq))
+    }
+
+    /// Validate a `BulkCopy` envelope against this replica's live engine state (lineage,
+    /// commit sequence, stream position, and `recordHash` chain) before initiating a capture.
+    pub fn validate_bulk_copy_envelope(&self, env: &ReplicationEnvelope) -> Result<()> {
+        env.verify()?;
+        if !self.role().is_replica() {
+            return Err(Error::Conflict(
+                "validate_bulk_copy_envelope requires a dataset with role 'replica'".into(),
+            ));
+        }
+        let EnvelopeVariant::BulkCopy { commit, .. } = &env.variant else {
+            return Err(Error::Invalid("expected BulkCopy envelope".into()));
+        };
+        let head = self.head_commit();
+        let expected_origin = self.origin_dataset_id(commit.seq);
+        if env.dataset_id != expected_origin {
+            return Err(Error::Diverged(format!(
+                "BulkCopy envelope dataset {} does not match expected origin {expected_origin} for commit {}",
+                env.dataset_id, commit.seq
+            )));
+        }
+        if commit.seq <= head.seq {
+            let rep = self.replication.lock();
+            if let Some(stored) = rep.file.hash_at(env.stream_pos)? {
+                if stored != env.record_hash {
+                    return Err(Error::Diverged(format!(
+                        "duplicate BulkCopy commit {} recordHash mismatch",
+                        commit.seq
+                    )));
+                }
+                return Ok(());
+            }
+            return Err(Error::Conflict(format!(
+                "duplicate BulkCopy commit {} lacks retained recordHash evidence; verified reset required",
+                commit.seq
+            )));
+        }
+        if commit.seq != head.seq + 1 {
+            return Err(Error::Conflict(format!(
+                "BulkCopy gap: expected commit {}, got {}",
+                head.seq + 1,
+                commit.seq
+            )));
+        }
+        let rep = self.replication.lock();
+        let expected_parent = match rep.file.last_hash_bytes()? {
+            Some(h) => h,
+            None if head.seq == 0 => [0u8; 32],
+            None => {
+                return Err(Error::Conflict(format!(
+                    "replica at commit {} lacks a recordHash anchor; verified capture reset required",
+                    head.seq
+                )));
+            }
+        };
+        if env.parent_record_hash != expected_parent {
+            return Err(Error::Diverged(format!(
+                "BulkCopy parentRecordHash mismatch at commit {}: expected {}, got {}",
+                commit.seq,
+                hex_encode(&expected_parent),
+                hex_encode(&env.parent_record_hash)
+            )));
+        }
+        Ok(())
     }
 
     /// Apply replicated commits that follow the head, in order, with one batched WAL fsync
@@ -503,7 +928,6 @@ impl Store {
         if commits.is_empty() {
             return Ok(self.head_commit().seq);
         }
-        let ds_id = self.dataset_id();
         let mut prev_hash = self
             .replication
             .lock()
@@ -512,7 +936,9 @@ impl Store {
             .unwrap_or([0u8; 32]);
         let mut envelopes = Vec::with_capacity(commits.len());
         for rc in commits {
-            let env = ReplicationEnvelope::data_commit(ds_id, rc.commit.seq, prev_hash, rc.clone());
+            let origin_id = self.origin_dataset_id(rc.commit.seq);
+            let env =
+                ReplicationEnvelope::data_commit(origin_id, rc.commit.seq, prev_hash, rc.clone());
             prev_hash = env.record_hash;
             envelopes.push(env);
         }
@@ -552,6 +978,7 @@ impl Store {
         }
 
         let dataset_id = self.dataset_id();
+        let lineage = self.lineage.read().clone();
         let base_snap = self.current.load_full();
         let gen_ = base_snap.generation.clone();
         let local_gen_no = commit::generation_number(&gen_.name);
@@ -560,8 +987,30 @@ impl Store {
         let mut working_next_bnode = w.next_bnode;
         let mut working_quads = working_head.quads;
 
-        // Track replication metadata state before persisting.
-        let mut rep_snapshot = self.replication.lock().file.clone();
+        // Read current replica cursor fields without clobbering concurrent `followers` later.
+        let (mut working_stream_pos, mut working_last_hash, mut working_hashes) = {
+            let rep = self.replication.lock();
+            (
+                rep.file.applied_stream_pos,
+                rep.file.last_hash_bytes()?,
+                rep.file.record_hashes.clone(),
+            )
+        };
+
+        let lookup_working_hash = |pos: u64,
+                                   cur_pos: u64,
+                                   cur_hash: Option<[u8; 32]>,
+                                   map: &BTreeMap<u64, String>|
+         -> Result<Option<[u8; 32]>> {
+            if let Some(h) = map.get(&pos) {
+                return Ok(Some(hex_decode_32(h)?));
+            }
+            if pos == cur_pos && cur_hash.is_some() {
+                return Ok(cur_hash);
+            }
+            Ok(None)
+        };
+
         let digests_on = self.annotations.lock().digests();
         let mut parent_digest = if digests_on {
             self.annotations
@@ -579,6 +1028,9 @@ impl Store {
 
         struct PreparedCommit {
             info: CommitInfo,
+            stream_pos: u64,
+            record_hash: [u8; 32],
+            next_bnode: u64,
             snapshot: Arc<Snapshot>,
             ops: Vec<(u8, [Id; 4])>,
             wal_bytes: Vec<u8>,
@@ -586,6 +1038,7 @@ impl Store {
         }
 
         let mut prepared: Vec<PreparedCommit> = Vec::with_capacity(envelopes.len());
+        let mut settings_updates: Vec<(u64, [u8; 32])> = Vec::new();
         let mut total_wal_bytes: usize = 0;
 
         for env in envelopes {
@@ -596,15 +1049,8 @@ impl Store {
                     env.format
                 )));
             }
-            if env.dataset_id != dataset_id {
-                return Err(Error::Diverged(format!(
-                    "envelope dataset {} does not match replica dataset {dataset_id}",
-                    env.dataset_id
-                )));
-            }
 
-            let rc = match &env.variant {
-                EnvelopeVariant::DataCommit(rc) => rc,
+            match &env.variant {
                 EnvelopeVariant::BulkCopy { commit, .. } => {
                     return Err(Error::Conflict(format!(
                         "bulk copy required at commit {}",
@@ -612,206 +1058,348 @@ impl Store {
                     )));
                 }
                 EnvelopeVariant::SettingsUpdate { .. } => {
-                    // Record stream position progression for non-data envelope.
-                    rep_snapshot.note_record_hash(env.stream_pos, env.record_hash);
+                    if env.dataset_id != dataset_id {
+                        return Err(Error::Diverged(format!(
+                            "settings-update envelope dataset {} does not match replica dataset {dataset_id}",
+                            env.dataset_id
+                        )));
+                    }
+                    // Duplicate check for SettingsUpdate.
+                    if env.stream_pos <= working_stream_pos && working_stream_pos > 0 {
+                        match lookup_working_hash(
+                            env.stream_pos,
+                            working_stream_pos,
+                            working_last_hash,
+                            &working_hashes,
+                        )? {
+                            Some(stored_hash) if stored_hash == env.record_hash => continue,
+                            Some(stored_hash) => {
+                                return Err(Error::Diverged(format!(
+                                    "duplicate settings-update at streamPos {} recordHash mismatch: expected {}, got {}",
+                                    env.stream_pos,
+                                    hex_encode(&stored_hash),
+                                    hex_encode(&env.record_hash)
+                                )));
+                            }
+                            None => {
+                                return Err(Error::Conflict(format!(
+                                    "duplicate settings-update at streamPos {} lacks retained recordHash evidence; verified reset required",
+                                    env.stream_pos
+                                )));
+                            }
+                        }
+                    }
+                    if env.stream_pos != working_stream_pos + 1 {
+                        return Err(Error::Conflict(format!(
+                            "settings-update streamPos gap: expected {}, got {}",
+                            working_stream_pos + 1,
+                            env.stream_pos
+                        )));
+                    }
+                    let expected_parent = match working_last_hash {
+                        Some(h) => h,
+                        None if working_head.seq == 0 && working_stream_pos == 0 => [0u8; 32],
+                        None => {
+                            return Err(Error::Conflict(
+                                "replica lacks recordHash anchor before settings-update; verified capture reset required".into(),
+                            ));
+                        }
+                    };
+                    if env.parent_record_hash != expected_parent {
+                        return Err(Error::Diverged(format!(
+                            "settings-update recordHash chain break at streamPos {}: expected parent {}, got {}",
+                            env.stream_pos,
+                            hex_encode(&expected_parent),
+                            hex_encode(&env.parent_record_hash)
+                        )));
+                    }
+                    working_stream_pos = env.stream_pos;
+                    working_last_hash = Some(env.record_hash);
+                    working_hashes.insert(env.stream_pos, hex_encode(&env.record_hash));
+                    settings_updates.push((env.stream_pos, env.record_hash));
                     continue;
                 }
-            };
+                EnvelopeVariant::DataCommit(rc) => {
+                    // Verify dataset_id matches the originating lineage for rc.commit.seq.
+                    let expected_origin = lineage
+                        .iter()
+                        .find(|e| rc.commit.seq <= e.end)
+                        .map_or(dataset_id, |e| e.id);
+                    if env.dataset_id != expected_origin {
+                        return Err(Error::Diverged(format!(
+                            "envelope dataset {} does not match expected origin {expected_origin} for commit {}",
+                            env.dataset_id, rc.commit.seq
+                        )));
+                    }
 
-            // Idempotent duplicate check (spec F10 §4.2, §13.2).
-            if rc.commit.seq <= working_head.seq {
-                if let Some(stored_hash) = rep_snapshot.hash_at(env.stream_pos)?
-                    && stored_hash != env.record_hash
-                {
-                    return Err(Error::Diverged(format!(
-                        "duplicate commit {} (streamPos {}) recordHash mismatch: expected {}, got {}",
-                        rc.commit.seq,
-                        env.stream_pos,
-                        hex_encode(&stored_hash),
-                        hex_encode(&env.record_hash)
-                    )));
-                }
-                continue;
-            }
-
-            // Gap check.
-            if rc.commit.seq != working_head.seq + 1 {
-                return Err(Error::Conflict(format!(
-                    "replicated commit gap: expected commit {}, got {}",
-                    working_head.seq + 1,
-                    rc.commit.seq
-                )));
-            }
-
-            // Verify recordHash chain against last applied hash when initialized.
-            if let Some(last_hash) = rep_snapshot.last_hash_bytes()?
-                && env.parent_record_hash != [0u8; 32]
-                && env.parent_record_hash != last_hash
-            {
-                return Err(Error::Diverged(format!(
-                    "recordHash chain break at commit {} (streamPos {}): expected parent {}, got {}",
-                    rc.commit.seq,
-                    env.stream_pos,
-                    hex_encode(&last_hash),
-                    hex_encode(&env.parent_record_hash)
-                )));
-            }
-
-            // Apply net changes strictly against current state (§4.2 steps 3-5).
-            let mut commit_ops: Vec<(u8, [Id; 4])> = Vec::with_capacity(rc.changes.len());
-            let mut actual_ins: u64 = 0;
-            let mut actual_del: u64 = 0;
-            let mut deleted_nquads = Vec::new();
-            let mut inserted_nquads = Vec::new();
-            let mut touches_default_graph = false;
-
-            for (op, q) in &rc.changes {
-                if matches!(q.graph_name, GraphName::DefaultGraph) {
-                    touches_default_graph = true;
-                }
-                match op {
-                    DiffOp::Remove => {
-                        let Some(ids) = lookup_replicated_quad(&gen_, q)? else {
-                            return Err(Error::Diverged(format!(
-                                "commit {}: D row references quad absent from replica vocabulary: {q}",
-                                rc.commit.seq
-                            )));
-                        };
-                        let (present, in_base) = quad_present_in(&base_snap, &working_delta, &ids)?;
-                        if !present {
-                            return Err(Error::Diverged(format!(
-                                "commit {}: D row quad is not present in replica: {q}",
-                                rc.commit.seq
-                            )));
-                        }
-                        apply(&gen_, &mut working_delta, &ids, false, in_base);
-                        commit_ops.push((WAL_DELETE, ids));
-                        actual_del += 1;
-                        if digests_on {
-                            deleted_nquads.push(quad_to_nquads_line(q));
+                    // Strict idempotent duplicate check (spec F10 §4.2, §13.2):
+                    // never skip without retained hash evidence.
+                    if rc.commit.seq <= working_head.seq {
+                        match lookup_working_hash(
+                            env.stream_pos,
+                            working_stream_pos,
+                            working_last_hash,
+                            &working_hashes,
+                        )? {
+                            Some(stored_hash) if stored_hash == env.record_hash => continue,
+                            Some(stored_hash) => {
+                                return Err(Error::Diverged(format!(
+                                    "duplicate commit {} (streamPos {}) recordHash mismatch: expected {}, got {}",
+                                    rc.commit.seq,
+                                    env.stream_pos,
+                                    hex_encode(&stored_hash),
+                                    hex_encode(&env.record_hash)
+                                )));
+                            }
+                            None => {
+                                return Err(Error::Conflict(format!(
+                                    "duplicate commit {} (streamPos {}) lacks retained recordHash evidence; verified reset required",
+                                    rc.commit.seq, env.stream_pos
+                                )));
+                            }
                         }
                     }
-                    DiffOp::Add => {
-                        let ids = intern_replicated_quad(&gen_, q)?;
-                        let (present, in_base) = quad_present_in(&base_snap, &working_delta, &ids)?;
-                        if present {
-                            return Err(Error::Diverged(format!(
-                                "commit {}: A row quad is already present in replica: {q}",
-                                rc.commit.seq
+
+                    // Gap check on commit seq and stream_pos.
+                    if rc.commit.seq != working_head.seq + 1 {
+                        return Err(Error::Conflict(format!(
+                            "replicated commit gap: expected commit {}, got {}",
+                            working_head.seq + 1,
+                            rc.commit.seq
+                        )));
+                    }
+                    if env.stream_pos <= working_stream_pos {
+                        return Err(Error::Conflict(format!(
+                            "replicated streamPos regression at commit {}: streamPos {} <= {}",
+                            rc.commit.seq, env.stream_pos, working_stream_pos
+                        )));
+                    }
+
+                    // Strict recordHash chain verification (no zero-parent bypass!).
+                    let expected_parent = match working_last_hash {
+                        Some(h) => h,
+                        None if working_head.seq == 0 => [0u8; 32],
+                        None => {
+                            return Err(Error::Conflict(format!(
+                                "replica at commit {} lacks a recordHash anchor; verified capture reset required",
+                                working_head.seq
                             )));
                         }
-                        apply(&gen_, &mut working_delta, &ids, true, in_base);
-                        commit_ops.push((WAL_INSERT, ids));
-                        actual_ins += 1;
-                        if digests_on {
-                            inserted_nquads.push(quad_to_nquads_line(q));
+                    };
+                    if env.parent_record_hash != expected_parent {
+                        return Err(Error::Diverged(format!(
+                            "recordHash chain break at commit {} (streamPos {}): expected parent {}, got {}",
+                            rc.commit.seq,
+                            env.stream_pos,
+                            hex_encode(&expected_parent),
+                            hex_encode(&env.parent_record_hash)
+                        )));
+                    }
+
+                    // Apply net changes strictly against current state (§4.2 steps 3-5).
+                    let mut commit_ops: Vec<(u8, [Id; 4])> = Vec::with_capacity(rc.changes.len());
+                    let mut actual_ins: u64 = 0;
+                    let mut actual_del: u64 = 0;
+                    let mut deleted_nquads = Vec::new();
+                    let mut inserted_nquads = Vec::new();
+                    let mut touches_default_graph = false;
+
+                    for (op, q) in &rc.changes {
+                        if matches!(q.graph_name, GraphName::DefaultGraph) {
+                            touches_default_graph = true;
+                        }
+                        match op {
+                            DiffOp::Remove => {
+                                let Some(ids) = lookup_replicated_quad(&gen_, q)? else {
+                                    return Err(Error::Diverged(format!(
+                                        "commit {}: D row references quad absent from replica vocabulary: {q}",
+                                        rc.commit.seq
+                                    )));
+                                };
+                                let (present, in_base) =
+                                    quad_present_in(&base_snap, &working_delta, &ids)?;
+                                if !present {
+                                    return Err(Error::Diverged(format!(
+                                        "commit {}: D row quad is not present in replica: {q}",
+                                        rc.commit.seq
+                                    )));
+                                }
+                                apply(&gen_, &mut working_delta, &ids, false, in_base);
+                                commit_ops.push((WAL_DELETE, ids));
+                                actual_del += 1;
+                                if digests_on {
+                                    deleted_nquads.push(quad_to_nquads_line(q));
+                                }
+                            }
+                            DiffOp::Add => {
+                                let ids = intern_replicated_quad(&gen_, q)?;
+                                let (present, in_base) =
+                                    quad_present_in(&base_snap, &working_delta, &ids)?;
+                                if present {
+                                    return Err(Error::Diverged(format!(
+                                        "commit {}: A row quad is already present in replica: {q}",
+                                        rc.commit.seq
+                                    )));
+                                }
+                                apply(&gen_, &mut working_delta, &ids, true, in_base);
+                                commit_ops.push((WAL_INSERT, ids));
+                                actual_ins += 1;
+                                if digests_on {
+                                    inserted_nquads.push(quad_to_nquads_line(q));
+                                }
+                            }
                         }
                     }
+
+                    // Count verification (§4.2 step 4).
+                    if rc.commit.exact
+                        && (actual_ins != rc.commit.inserted || actual_del != rc.commit.deleted)
+                    {
+                        return Err(Error::Diverged(format!(
+                            "commit {}: exact count mismatch (expected +{} -{}, applied +{actual_ins} -{actual_del})",
+                            rc.commit.seq, rc.commit.inserted, rc.commit.deleted
+                        )));
+                    }
+                    let new_quads = working_quads
+                        .checked_add(actual_ins)
+                        .and_then(|v| v.checked_sub(actual_del))
+                        .ok_or_else(|| {
+                            Error::Diverged(format!(
+                                "commit {}: quad count underflow",
+                                rc.commit.seq
+                            ))
+                        })?;
+                    if new_quads != rc.commit.quads {
+                        return Err(Error::Diverged(format!(
+                            "commit {}: quad count mismatch (expected {}, got {new_quads})",
+                            rc.commit.seq, rc.commit.quads
+                        )));
+                    }
+
+                    working_next_bnode = working_next_bnode.max(rc.next_bnode);
+                    let mut commit_info = rc.commit;
+                    commit_info.generation = local_gen_no;
+                    commit_info.default_graph = touches_default_graph || rc.commit.default_graph;
+
+                    // Optional F06 chained digest verification (§4.2 step 7).
+                    let computed_digest = if digests_on {
+                        let d = change_digest(
+                            dataset_id,
+                            &commit_info,
+                            parent_digest.as_ref(),
+                            deleted_nquads,
+                            inserted_nquads,
+                        );
+                        if let Some(expected) = rc.digest
+                            && expected != d
+                        {
+                            return Err(Error::Diverged(format!(
+                                "commit {}: F06 change digest mismatch (expected {}, got {})",
+                                rc.commit.seq,
+                                hex_encode(&expected),
+                                hex_encode(&d)
+                            )));
+                        }
+                        parent_digest = Some(d);
+                        Some(d)
+                    } else {
+                        rc.digest
+                    };
+
+                    let annotation = Annotation {
+                        message: rc.message.clone(),
+                        digest: computed_digest,
+                    };
+                    let ann_flag = if !annotation.is_empty() {
+                        commit::WAL_FLAG_ANNOTATED
+                    } else {
+                        0
+                    };
+
+                    let wal_bytes = wal::encode_txn(
+                        &commit_ops,
+                        ConfigurationBinding::LegacyUnbound,
+                        working_next_bnode,
+                        wal::Seal::of(&commit_info, ann_flag, 0),
+                    )?;
+                    total_wal_bytes = total_wal_bytes.saturating_add(wal_bytes.len());
+
+                    let prev_snap_ref = prepared.last().map_or(&base_snap, |p| &p.snapshot);
+                    let mut new_snap = SnapshotBuilder::after(prev_snap_ref, commit_info.seq)
+                        .delta(working_delta.clone())
+                        .build();
+                    self.maintain_geo(&mut new_snap, prev_snap_ref, &commit_ops);
+
+                    working_head = commit_info;
+                    working_quads = new_quads;
+                    working_stream_pos = env.stream_pos;
+                    working_last_hash = Some(env.record_hash);
+                    working_hashes.insert(env.stream_pos, hex_encode(&env.record_hash));
+
+                    prepared.push(PreparedCommit {
+                        info: commit_info,
+                        stream_pos: env.stream_pos,
+                        record_hash: env.record_hash,
+                        next_bnode: working_next_bnode,
+                        snapshot: Arc::new(new_snap),
+                        ops: commit_ops,
+                        wal_bytes,
+                        annotation,
+                    });
                 }
             }
-
-            // Count verification (§4.2 step 4).
-            if rc.commit.exact
-                && (actual_ins != rc.commit.inserted || actual_del != rc.commit.deleted)
-            {
-                return Err(Error::Diverged(format!(
-                    "commit {}: exact count mismatch (expected +{} -{}, applied +{actual_ins} -{actual_del})",
-                    rc.commit.seq, rc.commit.inserted, rc.commit.deleted
-                )));
-            }
-            let new_quads = working_quads
-                .checked_add(actual_ins)
-                .and_then(|v| v.checked_sub(actual_del))
-                .ok_or_else(|| {
-                    Error::Diverged(format!("commit {}: quad count underflow", rc.commit.seq))
-                })?;
-            if new_quads != rc.commit.quads {
-                return Err(Error::Diverged(format!(
-                    "commit {}: quad count mismatch (expected {}, got {new_quads})",
-                    rc.commit.seq, rc.commit.quads
-                )));
-            }
-
-            working_next_bnode = working_next_bnode.max(rc.next_bnode);
-            let mut commit_info = rc.commit;
-            commit_info.generation = local_gen_no;
-            commit_info.default_graph = touches_default_graph || rc.commit.default_graph;
-
-            // Optional F06 chained digest verification (§4.2 step 7).
-            let computed_digest = if digests_on {
-                let d = change_digest(
-                    dataset_id,
-                    &commit_info,
-                    parent_digest.as_ref(),
-                    deleted_nquads,
-                    inserted_nquads,
-                );
-                if let Some(expected) = rc.digest
-                    && expected != d
-                {
-                    return Err(Error::Diverged(format!(
-                        "commit {}: F06 change digest mismatch (expected {}, got {})",
-                        rc.commit.seq,
-                        hex_encode(&expected),
-                        hex_encode(&d)
-                    )));
-                }
-                parent_digest = Some(d);
-                Some(d)
-            } else {
-                rc.digest
-            };
-
-            let annotation = Annotation {
-                message: rc.message.clone(),
-                digest: computed_digest,
-            };
-            let ann_flag = if !annotation.is_empty() {
-                commit::WAL_FLAG_ANNOTATED
-            } else {
-                0
-            };
-
-            let wal_bytes = wal::encode_txn(
-                &commit_ops,
-                ConfigurationBinding::LegacyUnbound,
-                working_next_bnode,
-                wal::Seal::of(&commit_info, ann_flag, 0),
-            )?;
-            total_wal_bytes = total_wal_bytes.saturating_add(wal_bytes.len());
-
-            let prev_snap_ref = prepared.last().map_or(&base_snap, |p| &p.snapshot);
-            let mut new_snap = SnapshotBuilder::after(prev_snap_ref, commit_info.seq)
-                .delta(working_delta.clone())
-                .build();
-            self.maintain_geo(&mut new_snap, prev_snap_ref, &commit_ops);
-
-            working_head = commit_info;
-            working_quads = new_quads;
-            rep_snapshot.note_record_hash(env.stream_pos, env.record_hash);
-
-            prepared.push(PreparedCommit {
-                info: commit_info,
-                snapshot: Arc::new(new_snap),
-                ops: commit_ops,
-                wal_bytes,
-                annotation,
-            });
         }
 
         if prepared.is_empty() {
-            // Only duplicates or settings markers were seen.
-            if let Some(root) = &self.root {
-                write_replication_file(root, &rep_snapshot)?;
+            if !settings_updates.is_empty() {
+                let mut rep = self.replication.lock();
+                for &(pos, hash) in &settings_updates {
+                    rep.file.note_record_hash(pos, hash);
+                }
+                if let Some(root) = &self.root {
+                    write_replication_file(root, &rep.file)?;
+                    sync_dir(root)?;
+                }
             }
-            self.replication.lock().file = rep_snapshot;
             return Ok(w.head.seq);
         }
 
-        // Batched durability: 1) delta vocab sync, 2) single WAL write + ONE fsync,
-        // 3) annotations sync, 4) atomic replication.json, 5) publish in order.
-        if self.root.is_some() {
-            // 1. Flush & sync delta vocabulary once for the batch.
+        // Batched crash-safe durability (P1-3):
+        // 1) Persist `pending_batch` intent (seq, streamPos, recordHash, annotation) in
+        //    `replication.json` BEFORE mutating annotations or WAL.
+        // 2) Flush & sync delta vocabulary once for the batch.
+        // 3) Append batch annotations BEFORE WAL (so `WAL_FLAG_ANNOTATED` records always
+        //    have durable annotations; if we crash before WAL fsync, `Annotations::open`
+        //    truncates any `seq > head.seq` cleanly).
+        // 4) Write all WAL bytes in one contiguous buffer and fsync ONCE (the atomic commit
+        //    point). Any I/O error at or after step 3 poisons `w.poisoned = true`.
+        // 5) Commit cursor & hashes and clear `pending_batch` in `replication.json` while
+        //    preserving concurrent `followers` under `self.replication.lock()`.
+        // 6) Publish commits in order.
+        if let Some(root) = &self.root {
+            let pending_entries: Vec<PendingBatchEntry> = prepared
+                .iter()
+                .map(|p| PendingBatchEntry {
+                    seq: p.info.seq,
+                    stream_pos: p.stream_pos,
+                    record_hash: hex_encode(&p.record_hash),
+                    message: p.annotation.message.as_deref().map(str::to_string),
+                    digest: p.annotation.digest.as_ref().map(|d| hex_encode(d)),
+                })
+                .collect();
+
+            // 1. Write durable pending_batch intent before touching annotations or WAL.
+            {
+                let mut rep = self.replication.lock();
+                rep.file.pending_batch = Some(PendingBatch {
+                    base_seq: w.head.seq,
+                    entries: pending_entries,
+                });
+                write_replication_file(root, &rep.file)?;
+                sync_dir(root)?;
+            }
+
+            // 2. Flush & sync delta vocabulary once for the batch.
             let vocab_len = gen_.dvocab.len();
             if gen_.dvocab.needs_sync_to(vocab_len) {
                 gen_.dvocab.flush_to(vocab_len).inspect_err(|_| {
@@ -819,7 +1407,20 @@ impl Store {
                 })?;
             }
 
-            // 2. Write all WAL bytes in one contiguous buffer and fsync ONCE.
+            // 3. Persist annotations for the batch BEFORE WAL fsync.
+            {
+                let mut anns = self.annotations.lock();
+                for p in &prepared {
+                    if !p.annotation.is_empty() {
+                        anns.append(p.info.seq, p.annotation.clone(), dataset_id, || 0)
+                            .inspect_err(|_| {
+                                w.poisoned = true;
+                            })?;
+                    }
+                }
+            }
+
+            // 4. Write all WAL bytes in one contiguous buffer and fsync ONCE.
             let mut combined_wal = Vec::with_capacity(total_wal_bytes);
             let mut log_ends = Vec::with_capacity(prepared.len());
             let mut cursor = w.wal_len;
@@ -845,26 +1446,25 @@ impl Store {
                 w.wal_len = cursor;
             }
 
-            // 3. Persist annotations for the batch.
+            // 5. Commit cursor & clear pending_batch atomically without clobbering `followers`.
             {
-                let mut anns = self.annotations.lock();
+                let mut rep = self.replication.lock();
+                for &(pos, hash) in &settings_updates {
+                    rep.file.note_record_hash(pos, hash);
+                }
                 for p in &prepared {
-                    if !p.annotation.is_empty() {
-                        anns.append(p.info.seq, p.annotation.clone(), dataset_id, || 0)
-                            .inspect_err(|_| {
-                                w.poisoned = true;
-                            })?;
-                    }
+                    rep.file.note_record_hash(p.stream_pos, p.record_hash);
+                }
+                rep.file.pending_batch = None;
+                let write_res =
+                    write_replication_file(root, &rep.file).and_then(|()| sync_dir(root));
+                if let Err(e) = write_res {
+                    w.poisoned = true;
+                    return Err(e);
                 }
             }
 
-            // 4. Persist replication.json atomically.
-            if let Some(root) = &self.root {
-                write_replication_file(root, &rep_snapshot)?;
-            }
-            self.replication.lock().file = rep_snapshot;
-
-            // 5. Publish each commit in order.
+            // 6. Publish each commit in order.
             w.head = working_head;
             w.next_bnode = working_next_bnode;
             for (p, end) in prepared.into_iter().zip(log_ends) {
@@ -890,7 +1490,16 @@ impl Store {
                     }
                 }
             }
-            self.replication.lock().file = rep_snapshot;
+            {
+                let mut rep = self.replication.lock();
+                for &(pos, hash) in &settings_updates {
+                    rep.file.note_record_hash(pos, hash);
+                }
+                for p in &prepared {
+                    rep.file.note_record_hash(p.stream_pos, p.record_hash);
+                    rep.mem_commit_bnodes.insert(p.info.seq, p.next_bnode);
+                }
+            }
             w.head = working_head;
             w.next_bnode = working_next_bnode;
             for p in prepared {
@@ -1026,9 +1635,24 @@ impl Store {
             )));
         }
         if staged_head.seq == old_head.seq {
-            // Already at this commit; nothing to adopt.
+            // Already at this commit; still repair/persist the replication cut if supplied.
+            if cut_stream_pos.is_some() || cut_record_hash.is_some() {
+                let mut rep = self.replication.lock();
+                let pos = cut_stream_pos.unwrap_or(old_head.seq);
+                if let Some(hash) = cut_record_hash {
+                    rep.file.note_record_hash(pos, hash);
+                } else if pos > rep.file.applied_stream_pos {
+                    rep.file.applied_stream_pos = pos;
+                    rep.file.last_record_hash = None;
+                }
+                write_replication_file(root, &rep.file)?;
+                sync_dir(root)?;
+            }
             return Ok(old_head);
         }
+
+        let staged_catalog_map: BTreeMap<u64, CommitInfo> =
+            staged_catalog.1.iter().map(|c| (c.seq, *c)).collect();
 
         // Sync current catalog before switching away from the old generation's WAL.
         self.catalog.lock().sync()?;
@@ -1053,13 +1677,18 @@ impl Store {
         // Move staged generation directory into `<root>/gen-NNNN` and remap `commit.json`
         // to the local generation name (spec F10 §4.1, §4.3).
         move_dir_into(&staged_gen_dir, &local_gen_dir)?;
-        let mut remapped_base = staged_gen_commit.commit;
+        let mut remapped_base = staged_catalog_map
+            .get(&staged_gen_commit.commit.seq)
+            .copied()
+            .unwrap_or(staged_gen_commit.commit);
         remapped_base.generation = local_gen_no;
         let commit_json_bytes =
             commit::gen_commit_bytes(local_id, &staged_gen_commit.origin, &remapped_base);
         write_atomic(&local_gen_dir.join("commit.json"), &commit_json_bytes)?;
 
-        // Open the moved generation and replay its WAL (if any commits sit atop its base).
+        // Open the moved generation and replay its WAL (if any commits sit atop its base),
+        // preserving staged catalog metadata (flags, bulk, exact, default_graph) rather
+        // than synthesizing defaults.
         let gen_ = Arc::new(Generation::open(&local_gen_dir, &local_gen_name, true)?);
         let wal_path = local_gen_dir.join("wal.log");
         let (delta, wal_file, wal_len, wal_index, replayed_next_bnode, replayed_commits) =
@@ -1115,19 +1744,25 @@ impl Store {
                                 }
                                 txn_quads = txn_quads.saturating_add(ins).saturating_sub(del);
                                 replayed_next = replayed_next.max(next_bnode);
-                                let info = CommitInfo {
-                                    seq,
-                                    timestamp_ms,
-                                    kind,
-                                    inserted: ins,
-                                    deleted: del,
-                                    quads: txn_quads,
-                                    generation: local_gen_no,
-                                    bulk: false,
-                                    exact: true,
-                                    reconstructed: false,
-                                    default_graph: true,
-                                    unvalidated: flags & commit::WAL_FLAG_UNVALIDATED != 0,
+                                let info = if let Some(&cat_info) = staged_catalog_map.get(&seq) {
+                                    let mut preserved = cat_info;
+                                    preserved.generation = local_gen_no;
+                                    preserved
+                                } else {
+                                    CommitInfo {
+                                        seq,
+                                        timestamp_ms,
+                                        kind,
+                                        inserted: ins,
+                                        deleted: del,
+                                        quads: txn_quads,
+                                        generation: local_gen_no,
+                                        bulk: false,
+                                        exact: true,
+                                        reconstructed: false,
+                                        default_graph: true,
+                                        unvalidated: flags & commit::WAL_FLAG_UNVALIDATED != 0,
+                                    }
                                 };
                                 good_end = pos as u64;
                                 idx.note(wal::WalPoint {
@@ -1159,7 +1794,11 @@ impl Store {
                 )
             };
 
-        let adopted_head = replayed_commits.last().copied().unwrap_or(remapped_base);
+        let mut adopted_head = replayed_commits.last().copied().unwrap_or(remapped_base);
+        if let Some(&cat_head) = staged_catalog_map.get(&adopted_head.seq) {
+            adopted_head = cat_head;
+            adopted_head.generation = local_gen_no;
+        }
         if adopted_head.seq != staged_head.seq {
             let _ = std::fs::remove_dir_all(&local_gen_dir);
             return Err(Error::Corrupt(format!(
@@ -1197,17 +1836,34 @@ impl Store {
             }
         }
 
-        // Sync generation directory and root before switching CURRENT atomically.
-        sync_dir(&local_gen_dir)?;
-        sync_dir(root)?;
+        // Fsync every file and subdirectory in the adopted generation tree BEFORE switching
+        // `CURRENT`, and persist `pending_adoption` in `replication.json` so a crash right
+        // after switching `CURRENT` reconciles the generation and cut atomically (P1-5).
+        sync_tree_files(&local_gen_dir)?;
+        let cut_pos = cut_stream_pos.unwrap_or(adopted_head.seq);
+        {
+            let mut rep = self.replication.lock();
+            rep.file.pending_adoption = Some(PendingGenerationAdoption {
+                target_generation: local_gen_name.clone(),
+                head_seq: adopted_head.seq,
+                cut_stream_pos: cut_pos,
+                cut_record_hash: cut_record_hash.as_ref().map(|h| hex_encode(h)),
+            });
+            write_replication_file(root, &rep.file)?;
+            sync_dir(root)?;
+        }
+
+        let wal_size = wal_file.metadata()?.len();
         if let Err(f) = self.switch_generation(&mut w, root, &local_gen_name) {
             if !f.maybe_switched {
                 let _ = std::fs::remove_dir_all(&local_gen_dir);
+                let mut rep = self.replication.lock();
+                rep.file.pending_adoption = None;
+                let _ = write_replication_file(root, &rep.file);
             }
             return Err(f.error);
         }
 
-        let wal_size = wal_file.metadata()?.len();
         self.adopt_generation_log(
             &mut w,
             &gen_,
@@ -1246,20 +1902,8 @@ impl Store {
             );
         }
 
-        // Persist updated replication.json position.
-        {
-            let mut rep = self.replication.lock();
-            let pos = cut_stream_pos.unwrap_or(adopted_head.seq);
-            if let Some(hash) = cut_record_hash {
-                rep.file.note_record_hash(pos, hash);
-            } else if pos > rep.file.applied_stream_pos {
-                rep.file.applied_stream_pos = pos;
-                rep.file.last_record_hash = None;
-            }
-            write_replication_file(root, &rep.file)?;
-        }
-
-        // Build and publish new snapshot (monotonic: `adopted_head.seq > old_head.seq`).
+        // Build and publish new snapshot BEFORE clearing `pending_adoption` so live
+        // readers and writer always see the same generation even if clearing fails.
         let mut new_snap = self
             .snapshot_of(gen_, adopted_head.seq)
             .version(old_snap.version + 1)
@@ -1269,6 +1913,22 @@ impl Store {
         self.rebuild_geo_locked(&mut new_snap, &old_snap);
         self.current.store(Arc::new(new_snap));
         self.commits.send_replace(adopted_head.seq);
+
+        // Finalize replication.json cut and clear `pending_adoption`; poison writer on error.
+        {
+            let mut rep = self.replication.lock();
+            if let Some(hash) = cut_record_hash {
+                rep.file.note_record_hash(cut_pos, hash);
+            } else if cut_pos > rep.file.applied_stream_pos {
+                rep.file.applied_stream_pos = cut_pos;
+                rep.file.last_record_hash = None;
+            }
+            rep.file.pending_adoption = None;
+            if let Err(e) = write_replication_file(root, &rep.file).and_then(|()| sync_dir(root)) {
+                w.poisoned = true;
+                return Err(e);
+            }
+        }
 
         // Run history GC so unneeded old generations are cleaned up cleanly.
         self.collect_history(local_gen_no, adopted_head.seq);
@@ -1281,7 +1941,9 @@ impl Store {
     ///
     /// Writes a crash-safe `promoting` marker to `replication.json` before reidentifying
     /// files, mints a fresh dataset UUID, appends the old identity and fork commit to
-    /// `dataset.json`'s `lineage`, and flips the role to `Primary`.
+    /// `dataset.json`'s `lineage`, finishes all fallible writes (including clearing
+    /// `promoting` and persisting `role = primary`) BEFORE exposing `Role::Primary` in
+    /// memory, and poisons the writer on any post-mutation I/O error.
     pub fn promote(&self) -> Result<(uuid::Uuid, LineageEntry)> {
         let family = Arc::new(
             self.family
@@ -1328,10 +1990,16 @@ impl Store {
             }
 
             // 2. Sync catalog, changelog, and WAL so on-disk files are complete.
-            self.catalog.lock().sync()?;
-            self.sync_change_log()?;
+            self.catalog.lock().sync().inspect_err(|_| {
+                w.poisoned = true;
+            })?;
+            self.sync_change_log().inspect_err(|_| {
+                w.poisoned = true;
+            })?;
             if let Some(wal) = &w.wal {
-                wal.sync_data()?;
+                wal.sync_data().inspect_err(|_| {
+                    w.poisoned = true;
+                })?;
             }
 
             // 3. Reidentify all on-disk metadata files atomically (`dataset.json` last).
@@ -1344,39 +2012,65 @@ impl Store {
                 },
                 "promote",
                 Some(entry),
-            )?;
+            )
+            .inspect_err(|_| {
+                w.poisoned = true;
+            })?;
 
             // 4. Reopen live file handles against the reidentified files.
-            self.catalog.lock().reopen_after_reidentify()?;
+            self.catalog
+                .lock()
+                .reopen_after_reidentify()
+                .inspect_err(|_| {
+                    w.poisoned = true;
+                })?;
             self.annotations
                 .lock()
-                .reopen_after_reidentify(new_id, fork_seq)?;
+                .reopen_after_reidentify(new_id, fork_seq)
+                .inspect_err(|_| {
+                    w.poisoned = true;
+                })?;
             if let Some(log) = &self.changelog {
-                log.reopen_after_reidentify(new_id)?;
+                log.reopen_after_reidentify(new_id).inspect_err(|_| {
+                    w.poisoned = true;
+                })?;
             }
+
+            // 5. Persist final `role = primary` + `last_transition = promote` and clear
+            //    `promoting` BEFORE exposing the writable `Primary` role in memory (P1-4).
+            {
+                let mut rep = self.replication.lock();
+                rep.file.set_role(&Role::Primary);
+                rep.file.last_transition = Some("promote".into());
+                rep.file.promoting = None;
+                let res = write_replication_file(root, &rep.file).and_then(|()| sync_dir(root));
+                if let Err(e) = res {
+                    w.poisoned = true;
+                    return Err(e);
+                }
+            }
+        } else {
+            let mut rep = self.replication.lock();
+            rep.file.set_role(&Role::Primary);
+            rep.file.last_transition = Some("promote".into());
+            rep.file.promoting = None;
         }
 
-        // 5. Update live store identity, lineage, and role, then clear `promoting`.
+        // 6. All fallible disk writes succeeded; expose new identity, lineage, and Primary role.
         self.dataset_id.store(Arc::new(new_id));
         self.lineage.write().push(entry);
         self.quota.invalidate();
         *self.role.write() = Role::Primary;
-
-        {
-            let mut rep = self.replication.lock();
-            rep.file.set_role(&Role::Primary);
-            rep.file.promoting = None;
-            if let Some(root) = &self.root {
-                write_replication_file(root, &rep.file)?;
-                sync_dir(root)?;
-            }
-        }
 
         Ok((new_id, entry))
     }
 
     /// Adopt a promoted primary's new dataset identity and lineage when this replica's
     /// head is at or before the fork commit (spec F10 §2.7, §4.7).
+    ///
+    /// Persists a crash-safe `adopting_lineage` intent marker in `replication.json` BEFORE
+    /// changing any identity file, completes it idempotently on reopen after a crash, and
+    /// poisons the writer on any post-mutation I/O error (P1-4).
     pub fn adopt_lineage(&self, new_id: uuid::Uuid, new_lineage: &[LineageEntry]) -> Result<()> {
         let family = Arc::new(
             self.family
@@ -1416,10 +2110,30 @@ impl Store {
         }
 
         if let Some(root) = &self.root {
-            self.catalog.lock().sync()?;
-            self.sync_change_log()?;
+            // 1. Persist crash-recovery adoption intent BEFORE mutating any identity file.
+            {
+                let mut rep = self.replication.lock();
+                rep.file.adopting_lineage = Some(PendingLineageAdoption {
+                    new_id,
+                    old_id,
+                    head_seq,
+                    lineage: new_lineage.to_vec(),
+                });
+                write_replication_file(root, &rep.file)?;
+                sync_dir(root)?;
+            }
+
+            // 2. Sync metadata files and reidentify atomically (`dataset.json` last).
+            self.catalog.lock().sync().inspect_err(|_| {
+                w.poisoned = true;
+            })?;
+            self.sync_change_log().inspect_err(|_| {
+                w.poisoned = true;
+            })?;
             if let Some(wal) = &w.wal {
-                wal.sync_data()?;
+                wal.sync_data().inspect_err(|_| {
+                    w.poisoned = true;
+                })?;
             }
             commit::reidentify_with_lineage(
                 root,
@@ -1431,13 +2145,37 @@ impl Store {
                 "promote",
                 new_lineage,
                 true,
-            )?;
-            self.catalog.lock().reopen_after_reidentify()?;
+            )
+            .inspect_err(|_| {
+                w.poisoned = true;
+            })?;
+            self.catalog
+                .lock()
+                .reopen_after_reidentify()
+                .inspect_err(|_| {
+                    w.poisoned = true;
+                })?;
             self.annotations
                 .lock()
-                .reopen_after_reidentify(new_id, head_seq)?;
+                .reopen_after_reidentify(new_id, head_seq)
+                .inspect_err(|_| {
+                    w.poisoned = true;
+                })?;
             if let Some(log) = &self.changelog {
-                log.reopen_after_reidentify(new_id)?;
+                log.reopen_after_reidentify(new_id).inspect_err(|_| {
+                    w.poisoned = true;
+                })?;
+            }
+
+            // 3. Clear `adopting_lineage` intent durably BEFORE exposing new identity.
+            {
+                let mut rep = self.replication.lock();
+                rep.file.adopting_lineage = None;
+                let res = write_replication_file(root, &rep.file).and_then(|()| sync_dir(root));
+                if let Err(e) = res {
+                    w.poisoned = true;
+                    return Err(e);
+                }
             }
         }
 
@@ -1449,7 +2187,7 @@ impl Store {
 
     /// Update the replica's upstream primary reference durably in `replication.json`.
     pub fn set_primary_ref(&self, primary: PrimaryRef) -> Result<()> {
-        self.set_role(Role::Replica { primary })
+        self.set_role_with_transition(Role::Replica { primary }, Some("follow"))
     }
 }
 

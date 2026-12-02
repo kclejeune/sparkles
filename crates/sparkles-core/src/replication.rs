@@ -181,6 +181,52 @@ pub struct PendingPromotion {
     pub promoted_ms: i64,
 }
 
+/// Durable marker written to `replication.json` before `reidentify_with_lineage` runs during
+/// follower lineage adoption, so a crash mid-adoption completes idempotently on reopen.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PendingLineageAdoption {
+    pub new_id: uuid::Uuid,
+    pub old_id: uuid::Uuid,
+    pub head_seq: u64,
+    pub lineage: Vec<LineageEntry>,
+}
+
+/// Durable metadata for one commit in an in-flight replicated batch, persisted before WAL
+/// fsync so crash recovery reconciles WAL, annotations, and replication cursor to the exact
+/// same replayed prefix.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PendingBatchEntry {
+    pub seq: u64,
+    pub stream_pos: u64,
+    pub record_hash: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub digest: Option<String>,
+}
+
+/// Durable in-flight batch intent written before annotations and WAL fsync.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PendingBatch {
+    pub base_seq: u64,
+    pub entries: Vec<PendingBatchEntry>,
+}
+
+/// Durable generation-adoption intent written before switching `CURRENT`, so a crash
+/// immediately after switching `CURRENT` reconciles the replication cut atomically on open.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PendingGenerationAdoption {
+    pub target_generation: String,
+    pub head_seq: u64,
+    pub cut_stream_pos: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cut_record_hash: Option<String>,
+}
+
 /// Follower record persisted on a primary in `replication.json` (spec F10 §2.3.3).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -209,7 +255,7 @@ pub struct ReplicationFile {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_record_hash: Option<String>,
     /// Recent `(streamPos -> hex recordHash)` entries retained for idempotent duplicate
-    /// checks on retried stream pages (spec F10 §13.2).
+    /// checks on retried stream pages and primary hash-chain continuity (spec F10 §13.2).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub record_hashes: BTreeMap<u64, String>,
     /// Followers known to this primary, keyed by follower name.
@@ -218,6 +264,19 @@ pub struct ReplicationFile {
     /// Set while a promotion is in flight; completed idempotently on reopen after crash.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub promoting: Option<PendingPromotion>,
+    /// Set while follower lineage adoption is in flight; completed idempotently on reopen.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub adopting_lineage: Option<PendingLineageAdoption>,
+    /// Set while a replicated batch apply is in flight; reconciled against WAL head on open.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_batch: Option<PendingBatch>,
+    /// Set while an online generation adoption is switching `CURRENT`; reconciled on open.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_adoption: Option<PendingGenerationAdoption>,
+    /// Last administrative role transition (`"promote"`, `"demote"`, `"follow"`), respected
+    /// across restart and SIGHUP so promoted/demoted datasets are not silently reverted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_transition: Option<String>,
     /// Canonical SHA-256 tag of the last applied followed settings bundle.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub settings_tag: Option<String>,
@@ -240,6 +299,10 @@ impl ReplicationFile {
             record_hashes: BTreeMap::new(),
             followers: BTreeMap::new(),
             promoting: None,
+            adopting_lineage: None,
+            pending_batch: None,
+            pending_adoption: None,
+            last_transition: None,
             settings_tag: None,
         }
     }
@@ -339,6 +402,19 @@ pub fn parse_replication_file(bytes: &[u8]) -> Result<ReplicationFile> {
     for h in parsed.record_hashes.values() {
         let _ = hex_decode_32(h)?;
     }
+    if let Some(pb) = &parsed.pending_batch {
+        for e in &pb.entries {
+            let _ = hex_decode_32(&e.record_hash)?;
+            if let Some(d) = &e.digest {
+                let _ = hex_decode_32(d)?;
+            }
+        }
+    }
+    if let Some(pa) = &parsed.pending_adoption
+        && let Some(h) = &pa.cut_record_hash
+    {
+        let _ = hex_decode_32(h)?;
+    }
     Ok(parsed)
 }
 
@@ -401,6 +477,9 @@ pub struct ReplicationEnvelope {
     pub stream_pos: u64,
     pub parent_record_hash: [u8; 32],
     pub record_hash: [u8; 32],
+    /// Canonical SHA-256 of streamed net quad changes on a streamed bulk `DataCommit`,
+    /// verifying streamed quads without making `record_hash` depend on transfer mode.
+    pub payload_hash: Option<[u8; 32]>,
     pub variant: EnvelopeVariant,
 }
 
@@ -412,6 +491,11 @@ impl ReplicationEnvelope {
         parent_record_hash: [u8; 32],
         commit: ReplicatedCommit,
     ) -> Self {
+        let payload_hash = if commit.commit.bulk {
+            Some(compute_changes_hash(&commit.changes))
+        } else {
+            None
+        };
         let variant = EnvelopeVariant::DataCommit(commit);
         let record_hash = compute_envelope_hash(
             REPLICATION_RECORD_FORMAT,
@@ -428,6 +512,7 @@ impl ReplicationEnvelope {
             stream_pos,
             parent_record_hash,
             record_hash,
+            payload_hash,
             variant,
         }
     }
@@ -463,11 +548,44 @@ impl ReplicationEnvelope {
             stream_pos,
             parent_record_hash,
             record_hash,
+            payload_hash: None,
             variant,
         }
     }
 
-    /// Verify format version and recompute `record_hash`.
+    /// Build a format-1 `SettingsUpdate` envelope and compute its canonical `record_hash`.
+    pub fn settings_update(
+        dataset_id: uuid::Uuid,
+        stream_pos: u64,
+        parent_record_hash: [u8; 32],
+        settings_tag: String,
+        changed_files: Vec<String>,
+    ) -> Self {
+        let variant = EnvelopeVariant::SettingsUpdate {
+            settings_tag,
+            changed_files,
+        };
+        let record_hash = compute_envelope_hash(
+            REPLICATION_RECORD_FORMAT,
+            dataset_id,
+            dataset_id,
+            stream_pos,
+            parent_record_hash,
+            &variant,
+        );
+        Self {
+            format: REPLICATION_RECORD_FORMAT,
+            dataset_id,
+            branch_id: dataset_id,
+            stream_pos,
+            parent_record_hash,
+            record_hash,
+            payload_hash: None,
+            variant,
+        }
+    }
+
+    /// Verify format version, canonical `record_hash`, and bulk `payload_hash` if applicable.
     pub fn verify(&self) -> Result<()> {
         if self.format != REPLICATION_RECORD_FORMAT {
             return Err(Error::Unsupported(format!(
@@ -492,6 +610,20 @@ impl ReplicationEnvelope {
                 hex_encode(&self.record_hash)
             )));
         }
+        if let EnvelopeVariant::DataCommit(rc) = &self.variant
+            && rc.commit.bulk
+            && let Some(ph) = self.payload_hash
+        {
+            let actual = compute_changes_hash(&rc.changes);
+            if actual != ph {
+                return Err(Error::Diverged(format!(
+                    "payloadHash mismatch on streamed bulk commit {} (expected {}, got {})",
+                    rc.commit.seq,
+                    hex_encode(&ph),
+                    hex_encode(&actual)
+                )));
+            }
+        }
         Ok(())
     }
 
@@ -505,9 +637,52 @@ impl ReplicationEnvelope {
     }
 }
 
+/// Compute the canonical domain-separated SHA-256 hash of a commit's net quad changes.
+pub fn compute_changes_hash(changes: &[(DiffOp, Quad)]) -> [u8; 32] {
+    let mut h = Sha256::new();
+    h.update(b"sparkles-replication-changes-v1\0");
+    let mut canonical: Vec<(u8, String)> = changes
+        .iter()
+        .map(|(op, q)| {
+            let tag = match op {
+                DiffOp::Remove => 0u8,
+                DiffOp::Add => 1u8,
+            };
+            (tag, canonical_quad_string(q))
+        })
+        .collect();
+    canonical.sort_unstable();
+    h.update((canonical.len() as u64).to_le_bytes());
+    for (tag, line) in canonical {
+        h.update([tag]);
+        h.update((line.len() as u64).to_le_bytes());
+        h.update(line.as_bytes());
+    }
+    h.finalize().into()
+}
+
+/// Compute a deterministic cut anchor `recordHash` for a capture taken at commit `seq` when
+/// earlier history was compacted before any replication hash chain was anchored.
+pub fn compute_cut_anchor_hash(
+    dataset_id: uuid::Uuid,
+    commit: &CommitInfo,
+    next_bnode: u64,
+    message: Option<&str>,
+    digest: Option<[u8; 32]>,
+) -> [u8; 32] {
+    let mut h = Sha256::new();
+    h.update(b"sparkles-replication-cut-anchor-v1\0");
+    h.update(REPLICATION_RECORD_FORMAT.to_le_bytes());
+    h.update(dataset_id.as_bytes());
+    hash_commit_meta(&mut h, commit, next_bnode, message, digest);
+    h.finalize().into()
+}
+
 /// Compute the canonical domain-separated SHA-256 `recordHash` for an envelope.
 ///
 /// Computed unconditionally even when optional F06 commit digest chaining is disabled.
+/// Bulk commits hash identically under both `BulkCopy` and streamed `DataCommit` modes so
+/// followers using different bulk modes share one canonical chain.
 pub fn compute_envelope_hash(
     format: u32,
     dataset_id: uuid::Uuid,
@@ -525,6 +700,17 @@ pub fn compute_envelope_hash(
     h.update(parent_record_hash);
 
     match variant {
+        EnvelopeVariant::DataCommit(rc) if rc.commit.bulk => {
+            // Transfer-mode-independent canonical identity for bulk commits (matches BulkCopy).
+            h.update([2u8]);
+            hash_commit_meta(
+                &mut h,
+                &rc.commit,
+                rc.next_bnode,
+                rc.message.as_deref(),
+                rc.digest,
+            );
+        }
         EnvelopeVariant::DataCommit(rc) => {
             h.update([1u8]);
             hash_commit_meta(
@@ -753,6 +939,7 @@ pub fn write_envelope<W: Write>(
             changed_files,
         } => {
             w.header_term("replicationFormat", &xsd_integer(u64::from(env.format)))?;
+            w.header_term("datasetId", &xsd_string(&env.dataset_id.to_string()))?;
             w.header_term("streamPos", &xsd_integer(env.stream_pos))?;
             w.header_term("recordHash", &xsd_string(&hex_encode(&env.record_hash)))?;
             w.header_term(
@@ -790,6 +977,9 @@ fn write_commit_headers<W: Write>(
         "parentRecordHash",
         &xsd_string(&hex_encode(&env.parent_record_hash)),
     )?;
+    if let Some(ph) = env.payload_hash {
+        w.header_term("payloadHash", &xsd_string(&hex_encode(&ph)))?;
+    }
     w.header_term("timestamp", &xsd_datetime(c.timestamp_ms))?;
     w.header_term("kind", &xsd_string(c.kind.name()))?;
     w.header_term("inserted", &xsd_integer(c.inserted))?;
@@ -812,8 +1002,19 @@ fn write_commit_headers<W: Write>(
     Ok(())
 }
 
+/// How an envelope terminated in the strict replication patch grammar.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum EnvelopeBoundary {
+    /// Terminated by `TX ... TC` (valid only for `DataCommit`).
+    Transaction,
+    /// Terminated by `Z` segment marker without a transaction (valid only for `BulkCopy` / `SettingsUpdate`).
+    Segment,
+}
+
 /// Decode a multi-patch replication stream (text or binary RDF Patch) into validated
-/// [`ReplicationEnvelope`]s, refusing unknown `replicationFormat` versions immediately.
+/// [`ReplicationEnvelope`]s, enforcing the strict versioned replication grammar and
+/// refusing unknown `replicationFormat` versions, duplicate headers, missing anchors,
+/// incomplete transactions, or disallowed row kinds immediately.
 pub fn read_envelopes<R: Read>(
     reader: R,
     binary: bool,
@@ -824,57 +1025,84 @@ pub fn read_envelopes<R: Read>(
     let mut headers: BTreeMap<String, Term> = BTreeMap::new();
     let mut changes: Vec<(DiffOp, Quad)> = Vec::new();
     let mut in_txn = false;
-    let mut saw_rows = false;
 
     for row_res in patch_reader {
         let row = row_res?;
         match row {
             PatchRow::Header(k, v) => {
-                // If we already finished a previous header-only patch (without explicit Z)
-                // and see a new `id` header, flush the previous one.
-                if k == "id" && !in_txn && saw_rows && !headers.is_empty() {
-                    let env = build_envelope_from_patch(
-                        std::mem::take(&mut headers),
-                        std::mem::take(&mut changes),
-                        fallback_dataset_id,
-                    )?;
-                    out.push(env);
+                if in_txn {
+                    return Err(Error::Corrupt(format!(
+                        "replication stream: header '{k}' is not permitted inside TX..TC"
+                    )));
                 }
-                headers.insert(k, v);
-                saw_rows = true;
+                if headers.insert(k.clone(), v).is_some() {
+                    return Err(Error::Corrupt(format!(
+                        "replication stream: duplicate header '{k}'"
+                    )));
+                }
             }
             PatchRow::Begin => {
+                if in_txn {
+                    return Err(Error::Corrupt(
+                        "replication stream: nested TX is not permitted".into(),
+                    ));
+                }
+                if headers.is_empty() {
+                    return Err(Error::Corrupt(
+                        "replication stream: TX without preceding envelope headers".into(),
+                    ));
+                }
                 in_txn = true;
-                saw_rows = true;
             }
             PatchRow::Add(q) => {
+                if !in_txn {
+                    return Err(Error::Corrupt(
+                        "replication stream: A row outside TX..TC".into(),
+                    ));
+                }
                 changes.push((DiffOp::Add, q));
-                saw_rows = true;
             }
             PatchRow::Delete(q) => {
+                if !in_txn {
+                    return Err(Error::Corrupt(
+                        "replication stream: D row outside TX..TC".into(),
+                    ));
+                }
                 changes.push((DiffOp::Remove, q));
-                saw_rows = true;
             }
             PatchRow::Commit => {
+                if !in_txn {
+                    return Err(Error::Corrupt(
+                        "replication stream: TC without matching TX".into(),
+                    ));
+                }
                 in_txn = false;
                 let env = build_envelope_from_patch(
                     std::mem::take(&mut headers),
                     std::mem::take(&mut changes),
+                    EnvelopeBoundary::Transaction,
                     fallback_dataset_id,
                 )?;
                 out.push(env);
-                saw_rows = false;
             }
             PatchRow::Segment => {
-                if !headers.is_empty() {
-                    let env = build_envelope_from_patch(
-                        std::mem::take(&mut headers),
-                        std::mem::take(&mut changes),
-                        fallback_dataset_id,
-                    )?;
-                    out.push(env);
-                    saw_rows = false;
+                if in_txn {
+                    return Err(Error::Corrupt(
+                        "replication stream: segment marker Z inside TX..TC".into(),
+                    ));
                 }
+                if headers.is_empty() {
+                    return Err(Error::Corrupt(
+                        "replication stream: unexpected empty segment marker Z".into(),
+                    ));
+                }
+                let env = build_envelope_from_patch(
+                    std::mem::take(&mut headers),
+                    std::mem::take(&mut changes),
+                    EnvelopeBoundary::Segment,
+                    fallback_dataset_id,
+                )?;
+                out.push(env);
             }
             PatchRow::Abort => {
                 return Err(Error::Corrupt(
@@ -882,7 +1110,9 @@ pub fn read_envelopes<R: Read>(
                 ));
             }
             PatchRow::PrefixSet(_, _) | PatchRow::PrefixRemove(_) => {
-                // Prefixes replicate through `/$/replication/{ds}/settings` in Phase 2a.
+                return Err(Error::Corrupt(
+                    "replication stream: prefix rows (PA/PD) are not permitted in versioned replication envelopes".into(),
+                ));
             }
         }
     }
@@ -891,9 +1121,10 @@ pub fn read_envelopes<R: Read>(
             "replication stream ended mid-transaction (missing TC)".into(),
         ));
     }
-    if !headers.is_empty() {
-        let env = build_envelope_from_patch(headers, changes, fallback_dataset_id)?;
-        out.push(env);
+    if !headers.is_empty() || !changes.is_empty() {
+        return Err(Error::Corrupt(
+            "replication stream ended with an incomplete envelope (missing TC or Z)".into(),
+        ));
     }
     Ok(out)
 }
@@ -914,6 +1145,7 @@ fn term_u64(t: &Term) -> Option<u64> {
 fn build_envelope_from_patch(
     headers: BTreeMap<String, Term>,
     changes: Vec<(DiffOp, Quad)>,
+    boundary: EnvelopeBoundary,
     fallback_dataset_id: uuid::Uuid,
 ) -> Result<ReplicationEnvelope> {
     let format = match headers.get("replicationFormat") {
@@ -929,30 +1161,46 @@ fn build_envelope_from_patch(
             }
             v as u32
         }
-        None => REPLICATION_RECORD_FORMAT,
+        None => {
+            return Err(Error::Corrupt(
+                "replication stream: missing required replicationFormat header".into(),
+            ));
+        }
     };
 
-    if headers
-        .get("variant")
-        .and_then(term_str)
-        .is_some_and(|v| v == "settings-update")
-    {
-        let stream_pos = headers
-            .get("streamPos")
-            .and_then(term_u64)
-            .ok_or_else(|| Error::Corrupt("settings-update missing streamPos".into()))?;
-        let record_hash = hex_decode_32(
-            headers
-                .get("recordHash")
-                .and_then(term_str)
-                .ok_or_else(|| Error::Corrupt("settings-update missing recordHash".into()))?,
-        )?;
-        let parent_record_hash = headers
+    let stream_pos = headers
+        .get("streamPos")
+        .and_then(term_u64)
+        .ok_or_else(|| Error::Corrupt("replication envelope missing required streamPos".into()))?;
+    let record_hash = hex_decode_32(headers.get("recordHash").and_then(term_str).ok_or_else(
+        || Error::Corrupt("replication envelope missing required recordHash".into()),
+    )?)?;
+    let parent_record_hash = hex_decode_32(
+        headers
             .get("parentRecordHash")
             .and_then(term_str)
-            .map(hex_decode_32)
-            .transpose()?
-            .unwrap_or([0u8; 32]);
+            .ok_or_else(|| {
+                Error::Corrupt("replication envelope missing required parentRecordHash".into())
+            })?,
+    )?;
+
+    if let Some(variant_name) = headers.get("variant").and_then(term_str) {
+        if variant_name != "settings-update" {
+            return Err(Error::Unsupported(format!(
+                "replication stream: unsupported envelope variant '{variant_name}'"
+            )));
+        }
+        if boundary != EnvelopeBoundary::Segment || !changes.is_empty() {
+            return Err(Error::Corrupt(
+                "settings-update envelope must be terminated by Z and carry no transaction rows"
+                    .into(),
+            ));
+        }
+        let dataset_id = match headers.get("datasetId").and_then(term_str) {
+            Some(s) => uuid::Uuid::parse_str(s)
+                .map_err(|_| Error::Corrupt(format!("settings-update invalid datasetId '{s}'")))?,
+            None => fallback_dataset_id,
+        };
         let settings_tag = headers
             .get("settingsTag")
             .and_then(term_str)
@@ -970,11 +1218,12 @@ fn build_envelope_from_patch(
             .unwrap_or_default();
         let env = ReplicationEnvelope {
             format,
-            dataset_id: fallback_dataset_id,
-            branch_id: fallback_dataset_id,
+            dataset_id,
+            branch_id: dataset_id,
             stream_pos,
             parent_record_hash,
             record_hash,
+            payload_hash: None,
             variant: EnvelopeVariant::SettingsUpdate {
                 settings_tag,
                 changed_files,
@@ -990,16 +1239,35 @@ fn build_envelope_from_patch(
         .ok_or_else(|| Error::Corrupt("replication patch missing H id header".into()))?;
     let (dataset_id, seq) = parse_commit_iri(id_iri)
         .ok_or_else(|| Error::Corrupt(format!("invalid replication commit IRI '{id_iri}'")))?;
+    if seq == 0 {
+        return Err(Error::Corrupt(
+            "replication stream: commit seq 0 cannot be transmitted as a delta envelope".into(),
+        ));
+    }
+    let prev_iri = headers
+        .get("prev")
+        .and_then(term_str)
+        .ok_or_else(|| Error::Corrupt(format!("commit {seq}: missing required H prev header")))?;
+    let (_prev_ds, prev_seq) = parse_commit_iri(prev_iri)
+        .ok_or_else(|| Error::Corrupt(format!("commit {seq}: invalid H prev IRI '{prev_iri}'")))?;
+    if prev_seq != seq - 1 {
+        return Err(Error::Corrupt(format!(
+            "commit {seq}: H prev commit {prev_seq} does not equal expected parent {}",
+            seq - 1
+        )));
+    }
+
     let timestamp_ms = headers
         .get("timestamp")
         .and_then(term_str)
         .and_then(commit::parse_rfc3339_offset)
         .ok_or_else(|| Error::Corrupt(format!("commit {seq}: missing or invalid timestamp")))?;
-    let kind = headers
+    let kind_str = headers
         .get("kind")
         .and_then(term_str)
-        .and_then(CommitKind::from_name)
-        .unwrap_or(CommitKind::Unknown);
+        .ok_or_else(|| Error::Corrupt(format!("commit {seq}: missing required kind header")))?;
+    let kind = CommitKind::from_name(kind_str)
+        .ok_or_else(|| Error::Corrupt(format!("commit {seq}: unknown kind '{kind_str}'")))?;
     let inserted = headers
         .get("inserted")
         .and_then(term_u64)
@@ -1025,7 +1293,11 @@ fn build_envelope_from_patch(
             "exact" => exact = true,
             "bulk" => bulk = true,
             "unvalidated" => unvalidated = true,
-            _ => {}
+            other => {
+                return Err(Error::Corrupt(format!(
+                    "commit {seq}: unknown flag token '{other}'"
+                )));
+            }
         }
     }
     let message = headers
@@ -1037,10 +1309,20 @@ fn build_envelope_from_patch(
         .and_then(term_str)
         .map(hex_decode_32)
         .transpose()?;
-    let transfer_copy = headers
-        .get("transfer")
+    let payload_hash = headers
+        .get("payloadHash")
         .and_then(term_str)
-        .is_some_and(|t| t == "copy");
+        .map(hex_decode_32)
+        .transpose()?;
+    let transfer_copy = match headers.get("transfer").and_then(term_str) {
+        None => false,
+        Some("copy") => true,
+        Some(other) => {
+            return Err(Error::Corrupt(format!(
+                "commit {seq}: unknown transfer mode '{other}'"
+            )));
+        }
+    };
 
     let commit = CommitInfo {
         seq,
@@ -1057,15 +1339,17 @@ fn build_envelope_from_patch(
         unvalidated,
     };
 
-    let stream_pos = headers.get("streamPos").and_then(term_u64).unwrap_or(seq);
-    let parent_record_hash = headers
-        .get("parentRecordHash")
-        .and_then(term_str)
-        .map(hex_decode_32)
-        .transpose()?
-        .unwrap_or([0u8; 32]);
-
     let variant = if transfer_copy {
+        if boundary != EnvelopeBoundary::Segment || !changes.is_empty() {
+            return Err(Error::Corrupt(format!(
+                "commit {seq}: transfer=copy envelope must terminate with Z and carry no transaction rows"
+            )));
+        }
+        if !bulk {
+            return Err(Error::Corrupt(format!(
+                "commit {seq}: transfer=copy requires the bulk flag"
+            )));
+        }
         EnvelopeVariant::BulkCopy {
             commit,
             next_bnode,
@@ -1073,6 +1357,16 @@ fn build_envelope_from_patch(
             digest,
         }
     } else {
+        if boundary != EnvelopeBoundary::Transaction {
+            return Err(Error::Corrupt(format!(
+                "commit {seq}: data commit envelope must be framed by TX..TC"
+            )));
+        }
+        if bulk && payload_hash.is_none() {
+            return Err(Error::Corrupt(format!(
+                "commit {seq}: streamed bulk commit missing required payloadHash header"
+            )));
+        }
         EnvelopeVariant::DataCommit(ReplicatedCommit {
             commit,
             next_bnode,
@@ -1082,18 +1376,6 @@ fn build_envelope_from_patch(
         })
     };
 
-    let record_hash = match headers.get("recordHash").and_then(term_str) {
-        Some(h) => hex_decode_32(h)?,
-        None => compute_envelope_hash(
-            format,
-            dataset_id,
-            dataset_id,
-            stream_pos,
-            parent_record_hash,
-            &variant,
-        ),
-    };
-
     let env = ReplicationEnvelope {
         format,
         dataset_id,
@@ -1101,6 +1383,7 @@ fn build_envelope_from_patch(
         stream_pos,
         parent_record_hash,
         record_hash,
+        payload_hash,
         variant,
     };
     env.verify()?;
@@ -1168,11 +1451,23 @@ pub struct CaptureFileEntry {
 }
 
 impl CaptureManifest {
+    /// Total declared bytes across all files in this capture manifest, refusing overflow.
+    pub fn total_bytes(&self) -> Result<u64> {
+        let mut total = 0u64;
+        for f in &self.files {
+            total = total.checked_add(f.size).ok_or_else(|| {
+                Error::Invalid("capture manifest total file size overflow".into())
+            })?;
+        }
+        Ok(total)
+    }
+
     /// Validate a capture manifest before writing any staged bytes (spec F10 §7, §13.2).
     ///
     /// Rejects unknown format versions, unknown `captureKind`, unknown `requires`,
     /// unsupported `indexFormat` or `indexFeatures`, newer `minimumReader`, invalid
-    /// piece size, and unsafe relative file paths.
+    /// capture ID or generation name, invalid piece size, duplicate or unsafe relative
+    /// file paths, unknown file kinds, total size overflow, and missing core files.
     pub fn validate(&self) -> Result<()> {
         if self.format != CAPTURE_MANIFEST_FORMAT {
             return Err(Error::Unsupported(format!(
@@ -1213,20 +1508,89 @@ impl CaptureManifest {
                 commit::DATASET_READER
             )));
         }
+        validate_capture_id(&self.id)?;
+        let gen_digits = self.generation.strip_prefix("gen-").unwrap_or("");
+        if gen_digits.is_empty() || !gen_digits.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(Error::Invalid(format!(
+                "invalid capture generation name '{}'",
+                self.generation
+            )));
+        }
         if self.piece_bytes == 0 || self.piece_bytes > 128 * 1024 * 1024 {
             return Err(Error::Invalid(format!(
                 "capture pieceBytes {} is out of allowed range",
                 self.piece_bytes
             )));
         }
+        if self.cut_stream_pos != self.commit.seq {
+            return Err(Error::Invalid(format!(
+                "capture cutStreamPos {} does not match commit seq {}",
+                self.cut_stream_pos, self.commit.seq
+            )));
+        }
         if let Some(h) = &self.cut_record_hash {
             let _ = hex_decode_32(h)?;
         }
+        if self.files.is_empty() {
+            return Err(Error::Invalid(
+                "capture manifest file inventory must not be empty".into(),
+            ));
+        }
+        let mut seen = std::collections::BTreeSet::new();
+        let mut has_current = false;
+        let mut has_dataset = false;
+        let mut has_catalog = false;
+        let mut has_gen_file = false;
+        let gen_prefix = format!("{}/", self.generation);
+        let mut total = 0u64;
         for f in &self.files {
             validate_capture_rel_path(&f.path)?;
+            if !seen.insert(f.path.as_str()) {
+                return Err(Error::Invalid(format!(
+                    "capture manifest contains duplicate file path '{}'",
+                    f.path
+                )));
+            }
+            if !matches!(f.kind.as_str(), "immutable" | "append" | "meta") {
+                return Err(Error::Invalid(format!(
+                    "capture manifest file '{}' has unknown kind '{}'",
+                    f.path, f.kind
+                )));
+            }
+            total = total.checked_add(f.size).ok_or_else(|| {
+                Error::Invalid("capture manifest total file size overflow".into())
+            })?;
+            if f.path == "CURRENT" {
+                has_current = true;
+            } else if f.path == "dataset.json" {
+                has_dataset = true;
+            } else if f.path == "commits.bin" {
+                has_catalog = true;
+            } else if f.path.starts_with(&gen_prefix) {
+                has_gen_file = true;
+            }
+        }
+        let _ = total;
+        if !has_current || !has_dataset || !has_catalog || !has_gen_file {
+            return Err(Error::Invalid(
+                "capture manifest is missing required dataset files (CURRENT, dataset.json, commits.bin, generation files)".into(),
+            ));
         }
         Ok(())
     }
+}
+
+/// Validate a capture identifier as a safe single URL path segment.
+pub fn validate_capture_id(id: &str) -> Result<()> {
+    if id.is_empty()
+        || id.len() > 128
+        || !id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
+        return Err(Error::Invalid(format!("invalid capture id '{id}'")));
+    }
+    Ok(())
 }
 
 /// Ensure a manifest file path is strictly relative, contains no `..` or `\` or leading `/`,

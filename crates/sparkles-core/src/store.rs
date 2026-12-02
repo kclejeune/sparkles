@@ -2335,6 +2335,9 @@ pub struct StoreOptions {
     /// The most upstream log segments a branch's linked generation chains. A branch
     /// created from a commit whose chain would be longer is built as its own generation.
     pub max_branch_depth: usize,
+    /// Milliseconds a primary retains history generations for persisted replication
+    /// followers on reopen (`0` disables holds; default 1 hour, spec F10 §2.3.3).
+    pub replication_hold_ttl_ms: u64,
 }
 
 /// Default of [`StoreOptions::change_log_max_bytes`]: 1 GiB.
@@ -2484,6 +2487,7 @@ impl Default for StoreOptions {
             change_log_bulk_max_quads: 1_000_000,
             max_branches: crate::branch::DEFAULT_MAX_BRANCHES,
             max_branch_depth: crate::branch::DEFAULT_MAX_BRANCH_DEPTH,
+            replication_hold_ttl_ms: 3_600_000,
         }
     }
 }
@@ -3173,9 +3177,15 @@ fn check_existing_root(
     if let Some(expected) = expected
         && id != Some(expected)
     {
-        return Err(Error::Corrupt(format!(
-            "existing dataset identity is missing or differs from expected {expected}"
-        )));
+        let lineage_matches = id.is_some()
+            && commit::read_dataset_lineage(root)?
+                .iter()
+                .any(|e| e.id == expected);
+        if !lineage_matches {
+            return Err(Error::Corrupt(format!(
+                "existing dataset identity is missing or differs from expected {expected}"
+            )));
+        }
     }
     if let Some(meta) = reject_symlink_if_exists(&root.join("sparkles.lock"), "database lock file")?
         && !meta.file_type().is_file()
@@ -3597,7 +3607,7 @@ impl Store {
         // Validate `replication.json` version BEFORE modifying any file on disk, clean up
         // incomplete `.seed-*` staging directories, and finish any interrupted promotion
         // idempotently (spec F10 §5.3, §6).
-        let rep_file = if ctx.is_none() {
+        let mut rep_file = if ctx.is_none() {
             let rep = replication::load_and_recover_replication(root)?;
             replication::cleanup_seed_dirs(root);
             rep
@@ -3967,13 +3977,23 @@ impl Store {
             index: family.holds.index.clone(),
             store: dataset_id,
         });
-        let annotations = crate::annotations::Annotations::open(
+        let mut annotations = crate::annotations::Annotations::open(
             root,
             dataset_id,
             head.seq,
             opts.commit_digests,
             opts.wal_direct_writes,
         )?;
+        if ctx.is_none() {
+            replication::reconcile_open_replication(
+                root,
+                &mut rep_file,
+                &name,
+                head.seq,
+                dataset_id,
+                &mut annotations,
+            )?;
+        }
         #[cfg(test)]
         open_step("annotations-open");
         let quota = match &ctx {
@@ -4107,6 +4127,7 @@ impl Store {
             replication: Mutex::new(replication::ReplicationRuntime {
                 file: rep_file,
                 hold_ttls: BTreeMap::new(),
+                mem_commit_bnodes: BTreeMap::new(),
             }),
             replica_holds: Arc::new(ArcSwap::from_pointee(Vec::new())),
             forked_mem: None,
@@ -4175,6 +4196,9 @@ impl Store {
             }
         }
         store.recover_text_pins();
+        if store.branching.ident.is_none() {
+            store.refresh_follower_holds(store.opts.replication_hold_ttl_ms);
+        }
         store.collect_history(gen_no, head.seq);
         if store.branching.ident.is_none()
             && let Err(e) = source_manifests::sweep(&store, root, head.seq)
@@ -10314,6 +10338,11 @@ impl WriteTxn<'_> {
             &self.log,
         );
         self.guard.head = c;
+        self.store
+            .replication
+            .lock()
+            .mem_commit_bnodes
+            .insert(c.seq, next_bnode);
         self.store.compaction.committed(c.timestamp_ms);
         if let Some(m) = self.merge
             && let Some(set) = self.store.branching.set()

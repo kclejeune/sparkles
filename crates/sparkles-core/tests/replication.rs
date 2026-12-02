@@ -9,10 +9,11 @@ use sparkles_core::io::{RdfFormat, Source};
 use sparkles_core::patch::PatchWriter;
 use sparkles_core::replication::{
     CAPTURE_MANIFEST_FORMAT, CaptureCommitInfo, CaptureDatasetInfo, CaptureFileEntry,
-    CaptureManifest, LineageCheck, LineageEntry, PendingPromotion, PrimaryRef, REPLICATION_FORMAT,
-    REPLICATION_RECORD_FORMAT, ReplicatedCommit, ReplicationEnvelope, Role, check_lineage,
-    compute_envelope_hash, read_envelopes, read_replication_file, write_envelope,
-    write_replication_file,
+    CaptureManifest, LineageCheck, LineageEntry, PendingBatch, PendingBatchEntry,
+    PendingGenerationAdoption, PendingLineageAdoption, PendingPromotion, PrimaryRef,
+    REPLICATION_FORMAT, REPLICATION_RECORD_FORMAT, ReplicatedCommit, ReplicationEnvelope, Role,
+    check_lineage, compute_envelope_hash, hex_encode, read_envelopes, read_replication_file,
+    write_envelope, write_replication_file,
 };
 use sparkles_core::store::{DiffOp, DiffOptions, PatchOptions, Store, StoreOptions};
 use std::collections::BTreeSet;
@@ -125,12 +126,12 @@ fn build_envelope_from_primary(
     let changes: Vec<(DiffOp, Quad)> = diff.iter().collect();
     let rc = ReplicatedCommit {
         commit: info,
-        next_bnode: primary.next_bnode_counter(),
+        next_bnode: primary.commit_next_bnode(seq).unwrap(),
         message: ann.as_ref().and_then(|a| a.message.clone()),
         digest: ann.as_ref().and_then(|a| a.digest),
         changes,
     };
-    ReplicationEnvelope::data_commit(primary.dataset_id(), seq, parent_hash, rc)
+    ReplicationEnvelope::data_commit(primary.origin_dataset_id(seq), seq, parent_hash, rc)
 }
 
 #[test]
@@ -240,13 +241,31 @@ fn capture_manifest_validation_refuses_unknown_fields_and_unsafe_paths() {
         piece_bytes: 1024 * 1024,
         cut_stream_pos: 3,
         cut_record_hash: None,
-        files: vec![CaptureFileEntry {
-            path: "dataset.json".into(),
-            kind: "meta".into(),
-            size: 128,
-        }],
+        files: vec![
+            CaptureFileEntry {
+                path: "CURRENT".into(),
+                kind: "meta".into(),
+                size: 16,
+            },
+            CaptureFileEntry {
+                path: "dataset.json".into(),
+                kind: "meta".into(),
+                size: 128,
+            },
+            CaptureFileEntry {
+                path: "commits.bin".into(),
+                kind: "append".into(),
+                size: 256,
+            },
+            CaptureFileEntry {
+                path: "gen-0001/meta.json".into(),
+                kind: "immutable".into(),
+                size: 64,
+            },
+        ],
     };
     valid.validate().unwrap();
+    assert_eq!(valid.total_bytes().unwrap(), 16 + 128 + 256 + 64);
 
     // Unknown format version.
     let mut bad_fmt = valid.clone();
@@ -272,6 +291,43 @@ fn capture_manifest_validation_refuses_unknown_fields_and_unsafe_paths() {
     let mut abs_path = valid.clone();
     abs_path.files[0].path = "/etc/passwd".into();
     assert!(abs_path.validate().is_err());
+
+    // Invalid capture ID (path traversal / slash).
+    let mut bad_id = valid.clone();
+    bad_id.id = "../bad".into();
+    assert!(bad_id.validate().is_err());
+
+    // Invalid generation name.
+    let mut bad_gen = valid.clone();
+    bad_gen.generation = "../evil".into();
+    assert!(bad_gen.validate().is_err());
+
+    // cutStreamPos != commit.seq.
+    let mut bad_cut = valid.clone();
+    bad_cut.cut_stream_pos = 99;
+    assert!(bad_cut.validate().is_err());
+
+    // Duplicate file entries.
+    let mut dup = valid.clone();
+    dup.files.push(valid.files[0].clone());
+    assert!(dup.validate().is_err());
+
+    // Unknown file kind.
+    let mut bad_file_kind = valid.clone();
+    bad_file_kind.files[0].kind = "symlink".into();
+    assert!(bad_file_kind.validate().is_err());
+
+    // Missing required core file (`CURRENT`).
+    let mut missing_current = valid.clone();
+    missing_current.files.remove(0);
+    assert!(missing_current.validate().is_err());
+
+    // Total bytes overflow.
+    let mut overflow = valid.clone();
+    overflow.files[0].size = u64::MAX;
+    overflow.files[1].size = 1;
+    assert!(overflow.validate().is_err());
+    assert!(overflow.total_bytes().is_err());
 }
 
 #[test]
@@ -505,12 +561,46 @@ fn apply_replicated_strict_net_change_and_count_checks_detect_divergence() {
 
     let primary = Store::open(&p_dir, StoreOptions::default()).unwrap();
     insert_quad(&primary, &quad("s1", "p", "v1"), None);
+    let env1 = build_envelope_from_primary(&primary, 1, [0u8; 32]);
     let replica = clone_via_capture(&primary, &r_dir);
     replica
         .set_role(Role::Replica {
             primary: primary_ref(),
         })
         .unwrap();
+
+    // Missing anchor at head > 0 must be refused (no zero-parent bypass; P1-7).
+    let mut no_anchor_info = primary.head_commit();
+    no_anchor_info.seq = 2;
+    no_anchor_info.quads = 2;
+    no_anchor_info.inserted = 1;
+    no_anchor_info.deleted = 0;
+    let no_anchor_env = ReplicationEnvelope::data_commit(
+        primary.dataset_id(),
+        2,
+        [0u8; 32],
+        ReplicatedCommit {
+            commit: no_anchor_info,
+            next_bnode: primary.next_bnode_counter(),
+            message: None,
+            digest: None,
+            changes: vec![(DiffOp::Add, quad("s_unanchored", "p", "v"))],
+        },
+    );
+    assert!(matches!(
+        replica.apply_replicated_envelopes(&[no_anchor_env]),
+        Err(Error::Conflict(_))
+    ));
+
+    // Anchor commit 1's canonical recordHash just as a real capture cut does.
+    drop(replica);
+    {
+        let mut rep = read_replication_file(&r_dir).unwrap().unwrap();
+        rep.applied_stream_pos = 1;
+        rep.note_record_hash(1, env1.record_hash);
+        write_replication_file(&r_dir, &rep).unwrap();
+    }
+    let replica = Store::open(&r_dir, StoreOptions::default()).unwrap();
 
     // 1. Adding a quad that is already present must fail with Diverged.
     let mut bad_add_info = primary.head_commit();
@@ -525,7 +615,8 @@ fn apply_replicated_strict_net_change_and_count_checks_detect_divergence() {
         digest: None,
         changes: vec![(DiffOp::Add, quad("s1", "p", "v1"))],
     };
-    let env_bad_add = ReplicationEnvelope::data_commit(primary.dataset_id(), 2, [0u8; 32], bad_add);
+    let env_bad_add =
+        ReplicationEnvelope::data_commit(primary.dataset_id(), 2, env1.record_hash, bad_add);
     assert!(matches!(
         replica.apply_replicated_envelopes(&[env_bad_add]),
         Err(Error::Diverged(_))
@@ -545,7 +636,8 @@ fn apply_replicated_strict_net_change_and_count_checks_detect_divergence() {
         digest: None,
         changes: vec![(DiffOp::Remove, quad("missing", "p", "v"))],
     };
-    let env_bad_del = ReplicationEnvelope::data_commit(primary.dataset_id(), 2, [0u8; 32], bad_del);
+    let env_bad_del =
+        ReplicationEnvelope::data_commit(primary.dataset_id(), 2, env1.record_hash, bad_del);
     assert!(matches!(
         replica.apply_replicated_envelopes(&[env_bad_del]),
         Err(Error::Diverged(_))
@@ -566,16 +658,24 @@ fn apply_replicated_strict_net_change_and_count_checks_detect_divergence() {
         changes: vec![(DiffOp::Add, quad("s2", "p", "v2"))],
     };
     let env_bad_count =
-        ReplicationEnvelope::data_commit(primary.dataset_id(), 2, [0u8; 32], bad_count);
+        ReplicationEnvelope::data_commit(primary.dataset_id(), 2, env1.record_hash, bad_count);
     assert!(matches!(
         replica.apply_replicated_envelopes(&[env_bad_count]),
         Err(Error::Diverged(_))
     ));
     assert_eq!(replica.head_commit().seq, 1);
 
-    // 4. Broken recordHash chain after applying a valid commit must fail with Diverged.
+    // 4. Zero parentRecordHash when head > 0 must be rejected as Diverged (P1-7).
     insert_quad(&primary, &quad("s2", "p", "v2"), None);
-    let env2 = build_envelope_from_primary(&primary, 2, [0u8; 32]);
+    let env2_zero_parent = build_envelope_from_primary(&primary, 2, [0u8; 32]);
+    assert!(matches!(
+        replica.apply_replicated_envelopes(&[env2_zero_parent]),
+        Err(Error::Diverged(_))
+    ));
+    assert_eq!(replica.head_commit().seq, 1);
+
+    // 5. Properly chained commit 2 succeeds; broken chain on commit 3 fails with Diverged.
+    let env2 = build_envelope_from_primary(&primary, 2, env1.record_hash);
     replica.apply_replicated_envelopes(&[env2]).unwrap();
     assert_eq!(replica.head_commit().seq, 2);
 
@@ -658,17 +758,35 @@ fn promote_crash_recovery_and_lineage_adoption() {
     let primary = Store::open(&p_dir, StoreOptions::default()).unwrap();
     let orig_id = primary.dataset_id();
     insert_quad(&primary, &quad("s1", "p", "v1"), None);
+    let env1 = build_envelope_from_primary(&primary, 1, [0u8; 32]);
 
     let r1 = clone_via_capture(&primary, &r1_dir);
     r1.set_role(Role::Replica {
         primary: primary_ref(),
     })
     .unwrap();
+    drop(r1);
+    {
+        let mut rep = read_replication_file(&r1_dir).unwrap().unwrap();
+        rep.applied_stream_pos = 1;
+        rep.note_record_hash(1, env1.record_hash);
+        write_replication_file(&r1_dir, &rep).unwrap();
+    }
+    let r1 = Store::open(&r1_dir, StoreOptions::default()).unwrap();
+
     let r2 = clone_via_capture(&primary, &r2_dir);
     r2.set_role(Role::Replica {
         primary: primary_ref(),
     })
     .unwrap();
+    drop(r2);
+    {
+        let mut rep = read_replication_file(&r2_dir).unwrap().unwrap();
+        rep.applied_stream_pos = 1;
+        rep.note_record_hash(1, env1.record_hash);
+        write_replication_file(&r2_dir, &rep).unwrap();
+    }
+    let r2 = Store::open(&r2_dir, StoreOptions::default()).unwrap();
 
     // Simulate a crash mid-promotion on r1: `promoting` marker written to replication.json,
     // no identity files rewritten yet.
@@ -722,8 +840,8 @@ fn promote_crash_recovery_and_lineage_adoption() {
         LineageCheck::AncestorCovered(r1.lineage()[0])
     );
 
-    // Now r2 can apply r1's post-promotion commit 2!
-    let env2 = build_envelope_from_primary(&r1, 2, [0u8; 32]);
+    // Now r2 can apply r1's post-promotion commit 2 chained from env1's canonical hash!
+    let env2 = build_envelope_from_primary(&r1, 2, env1.record_hash);
     assert_eq!(r2.apply_replicated_envelopes(&[env2]).unwrap(), 2);
     assert_eq!(r2.head_commit().seq, 2);
     assert_eq!(dump_quads(&r1), dump_quads(&r2));
@@ -797,5 +915,516 @@ fn replica_holds_and_capture_leases_respect_pins_and_bounds() {
     assert!(
         !holds_final.iter().any(|h| h == "replica:replica-a"),
         "replica hold should clear when ttl is 0"
+    );
+}
+
+#[test]
+fn strict_wire_grammar_rejects_malformed_envelopes() {
+    let dir = TempDir::new().unwrap();
+    let primary = Store::open(&dir.path().join("primary"), StoreOptions::default()).unwrap();
+    insert_quad(&primary, &quad("s1", "p", "v1"), None);
+    let env = build_envelope_from_primary(&primary, 1, [0u8; 32]);
+
+    let mut text_wire = Vec::new();
+    {
+        let mut pw = PatchWriter::new(&mut text_wire, false);
+        write_envelope(&mut pw, &env).unwrap();
+    }
+    let valid_text = String::from_utf8(text_wire).unwrap();
+
+    // 1. Duplicate header rejected.
+    let dup_hdr = format!("H streamPos \"1\" .\n{valid_text}");
+    assert!(read_envelopes(dup_hdr.as_bytes(), false, primary.dataset_id()).is_err());
+
+    // 2. Missing required header (`recordHash`) rejected.
+    let missing_hash: String = valid_text
+        .lines()
+        .filter(|l| !l.starts_with("H recordHash "))
+        .collect::<Vec<_>>()
+        .join("\n")
+        + "\n";
+    assert!(read_envelopes(missing_hash.as_bytes(), false, primary.dataset_id()).is_err());
+
+    // 3. Missing required header (`replicationFormat`) rejected.
+    let missing_fmt: String = valid_text
+        .lines()
+        .filter(|l| !l.starts_with("H replicationFormat "))
+        .collect::<Vec<_>>()
+        .join("\n")
+        + "\n";
+    assert!(read_envelopes(missing_fmt.as_bytes(), false, primary.dataset_id()).is_err());
+
+    // 4. `A` outside `TX` rejected.
+    let a_outside_tx = valid_text.replace("TX .\n", "");
+    assert!(read_envelopes(a_outside_tx.as_bytes(), false, primary.dataset_id()).is_err());
+
+    // 5. `PA` prefix row rejected inside replication stream.
+    let with_prefix = valid_text.replace("TX .\n", "PA \"ex\" <http://example.org/> .\nTX .\n");
+    assert!(read_envelopes(with_prefix.as_bytes(), false, primary.dataset_id()).is_err());
+
+    // 6. Trailing unclosed header block at EOF rejected.
+    let trailing_hdr = format!("{valid_text}H replicationFormat \"1\" .\n");
+    assert!(read_envelopes(trailing_hdr.as_bytes(), false, primary.dataset_id()).is_err());
+
+    // 7. `transfer=copy` without `bulk=true` is rejected, and `TX`/`A`/`TC` on a valid
+    // BulkCopy envelope is rejected.
+    let non_bulk_copy = ReplicationEnvelope::bulk_copy(
+        primary.dataset_id(),
+        1,
+        [0u8; 32],
+        primary.commit(1).unwrap(),
+        primary.commit_next_bnode(1).unwrap(),
+        None,
+        None,
+    );
+    let mut non_bulk_wire = Vec::new();
+    {
+        let mut pw = PatchWriter::new(&mut non_bulk_wire, false);
+        write_envelope(&mut pw, &non_bulk_copy).unwrap();
+    }
+    assert!(read_envelopes(&non_bulk_wire[..], false, primary.dataset_id()).is_err());
+
+    let mut bulk_info = primary.commit(1).unwrap();
+    bulk_info.bulk = true;
+    let bulk_env = ReplicationEnvelope::bulk_copy(
+        primary.dataset_id(),
+        1,
+        [0u8; 32],
+        bulk_info,
+        primary.commit_next_bnode(1).unwrap(),
+        None,
+        None,
+    );
+    let mut bulk_wire = Vec::new();
+    {
+        let mut pw = PatchWriter::new(&mut bulk_wire, false);
+        write_envelope(&mut pw, &bulk_env).unwrap();
+    }
+    let bulk_text = String::from_utf8(bulk_wire).unwrap();
+    assert_eq!(
+        read_envelopes(bulk_text.as_bytes(), false, primary.dataset_id())
+            .unwrap()
+            .len(),
+        1
+    );
+    let bad_bulk = bulk_text.replace(
+        "Z .\n",
+        "TX .\nA <http://example.org/x> <http://example.org/p> \"v\" .\nTC .\n",
+    );
+    assert!(read_envelopes(bad_bulk.as_bytes(), false, primary.dataset_id()).is_err());
+
+    // 8. Mismatched `H prev` sequence rejected.
+    let bad_prev = valid_text.replace(":0>", ":99>");
+    assert_ne!(bad_prev, valid_text);
+    assert!(read_envelopes(bad_prev.as_bytes(), false, primary.dataset_id()).is_err());
+}
+
+#[test]
+fn pending_batch_crash_recovery_reconciles_cursor_annotations_and_digests() {
+    let dir = TempDir::new().unwrap();
+    let p_dir = dir.path().join("primary");
+    let r_dir = dir.path().join("replica");
+    let opts = StoreOptions {
+        commit_digests: true,
+        ..StoreOptions::default()
+    };
+
+    let primary = Store::open(&p_dir, opts.clone()).unwrap();
+    materialize_capture(&primary, &r_dir);
+    let replica = Store::open(&r_dir, opts.clone()).unwrap();
+    replica
+        .set_role(Role::Replica {
+            primary: primary_ref(),
+        })
+        .unwrap();
+
+    insert_quad(&primary, &quad("s1", "p", "v1"), Some("c1"));
+    insert_quad(&primary, &quad("s2", "p", "v2"), Some("c2"));
+    insert_quad(&primary, &quad("s3", "p", "v3"), Some("c3"));
+
+    let env1 = build_envelope_from_primary(&primary, 1, [0u8; 32]);
+    let env2 = build_envelope_from_primary(&primary, 2, env1.record_hash);
+    let env3 = build_envelope_from_primary(&primary, 3, env2.record_hash);
+
+    // Apply commits 1 and 2 normally.
+    assert_eq!(
+        replica
+            .apply_replicated_envelopes(&[env1.clone(), env2.clone()])
+            .unwrap(),
+        2
+    );
+    drop(replica);
+
+    // Simulate crash AFTER WAL committed commit 2, BEFORE replication.json cursor updated:
+    // rewind replication.json cursor back to 1 while leaving pending_batch for commit 2 (and
+    // an uncommitted commit 3 entry that never reached WAL).
+    let mut rep = read_replication_file(&r_dir).unwrap().unwrap();
+    rep.applied_stream_pos = 1;
+    rep.last_record_hash = Some(hex_encode(&env1.record_hash));
+    rep.record_hashes.remove(&2);
+    rep.pending_batch = Some(PendingBatch {
+        base_seq: 1,
+        entries: vec![
+            PendingBatchEntry {
+                seq: 2,
+                stream_pos: 2,
+                record_hash: hex_encode(&env2.record_hash),
+                message: Some("c2".into()),
+                digest: primary
+                    .annotation(2)
+                    .and_then(|a| a.digest)
+                    .map(|d| hex_encode(&d)),
+            },
+            PendingBatchEntry {
+                seq: 3,
+                stream_pos: 3,
+                record_hash: hex_encode(&env3.record_hash),
+                message: Some("c3".into()),
+                digest: primary
+                    .annotation(3)
+                    .and_then(|a| a.digest)
+                    .map(|d| hex_encode(&d)),
+            },
+        ],
+    });
+    write_replication_file(&r_dir, &rep).unwrap();
+
+    // Reopen: recovery reconciles replication.json to committed head 2, ignores uncommitted 3,
+    // and clears pending_batch.
+    let recovered = Store::open(&r_dir, opts).unwrap();
+    assert_eq!(recovered.head_commit().seq, 2);
+    let rec_rep = recovered.replication_file();
+    assert!(rec_rep.pending_batch.is_none());
+    assert_eq!(rec_rep.applied_stream_pos, 2);
+    assert_eq!(rec_rep.last_hash_bytes().unwrap(), Some(env2.record_hash));
+    assert_eq!(recovered.annotation(2), primary.annotation(2));
+    assert!(recovered.annotation(3).is_none());
+
+    // Subsequent commit 3 applies cleanly with unbroken digest and recordHash chain.
+    assert_eq!(recovered.apply_replicated_envelopes(&[env3]).unwrap(), 3);
+    assert_eq!(recovered.annotation(3), primary.annotation(3));
+    assert_eq!(dump_quads(&recovered), dump_quads(&primary));
+}
+
+#[test]
+fn duplicate_without_retained_hash_evidence_is_refused() {
+    let dir = TempDir::new().unwrap();
+    let p_dir = dir.path().join("primary");
+    let r_dir = dir.path().join("replica");
+
+    let primary = Store::open(&p_dir, StoreOptions::default()).unwrap();
+    materialize_capture(&primary, &r_dir);
+    let replica = Store::open(&r_dir, StoreOptions::default()).unwrap();
+    replica
+        .set_role(Role::Replica {
+            primary: primary_ref(),
+        })
+        .unwrap();
+
+    insert_quad(&primary, &quad("s1", "p", "v1"), None);
+    insert_quad(&primary, &quad("s2", "p", "v2"), None);
+    let env1 = build_envelope_from_primary(&primary, 1, [0u8; 32]);
+    let env2 = build_envelope_from_primary(&primary, 2, env1.record_hash);
+    replica
+        .apply_replicated_envelopes(&[env1.clone(), env2])
+        .unwrap();
+    drop(replica);
+
+    // Evict hash for commit 1 from replication.json (simulating expired window).
+    let mut rep = read_replication_file(&r_dir).unwrap().unwrap();
+    rep.record_hashes.remove(&1);
+    write_replication_file(&r_dir, &rep).unwrap();
+
+    let reopened = Store::open(&r_dir, StoreOptions::default()).unwrap();
+    assert!(matches!(
+        reopened.apply_replicated_envelopes(&[env1]),
+        Err(Error::Conflict(_))
+    ));
+}
+
+#[test]
+fn lineage_adoption_crash_recovery_completes_idempotently() {
+    let dir = TempDir::new().unwrap();
+    let p_dir = dir.path().join("primary");
+    let r_dir = dir.path().join("replica");
+
+    let primary = Store::open(&p_dir, StoreOptions::default()).unwrap();
+    let orig_id = primary.dataset_id();
+    insert_quad(&primary, &quad("s1", "p", "v1"), None);
+    let env1 = build_envelope_from_primary(&primary, 1, [0u8; 32]);
+
+    let replica = clone_via_capture(&primary, &r_dir);
+    replica
+        .set_role(Role::Replica {
+            primary: primary_ref(),
+        })
+        .unwrap();
+    replica
+        .note_canonical_record_hash(1, env1.record_hash, true)
+        .unwrap();
+    drop(replica);
+
+    // Simulate crash after writing adopting_lineage intent before reidentifying files.
+    let new_id = uuid::Uuid::new_v4();
+    let new_lineage = vec![LineageEntry {
+        id: orig_id,
+        end: 1,
+        promoted_ms: 1_700_000_000_000,
+    }];
+    let mut rep = read_replication_file(&r_dir).unwrap().unwrap();
+    rep.adopting_lineage = Some(PendingLineageAdoption {
+        new_id,
+        old_id: orig_id,
+        head_seq: 1,
+        lineage: new_lineage.clone(),
+    });
+    write_replication_file(&r_dir, &rep).unwrap();
+
+    let recovered = Store::open(&r_dir, StoreOptions::default()).unwrap();
+    assert_eq!(recovered.dataset_id(), new_id);
+    assert_eq!(recovered.lineage(), new_lineage);
+    assert_eq!(recovered.origin_dataset_id(1), orig_id);
+    assert_eq!(recovered.origin_dataset_id(2), new_id);
+    assert!(recovered.replication_file().adopting_lineage.is_none());
+}
+
+#[test]
+fn adopt_generation_preserves_flags_repairs_same_head_and_recovers_pending_cut() {
+    let dir = TempDir::new().unwrap();
+    let p_dir = dir.path().join("primary");
+    let r_dir = dir.path().join("replica");
+    let stage_dir = dir.path().join("stage");
+
+    let primary = Store::open(&p_dir, StoreOptions::default()).unwrap();
+    // Commit 1: bulk load (bulk = true).
+    primary
+        .load(&[Source::from_bytes(
+            b"<http://example.org/b1> <http://example.org/p> \"bulk\" .\n".to_vec(),
+            RdfFormat::NTriples,
+            None,
+        )])
+        .unwrap();
+    assert!(primary.commit(1).unwrap().bulk);
+
+    let replica = clone_via_capture(&primary, &r_dir);
+    replica
+        .set_role(Role::Replica {
+            primary: primary_ref(),
+        })
+        .unwrap();
+
+    // Same-head adoption repairs missing cut_record_hash cleanly (P1-5).
+    let cut1 = [0x11u8; 32];
+    materialize_capture(&primary, &stage_dir);
+    let same = replica
+        .adopt_generation_with_cut(&stage_dir, Some(1), Some(cut1))
+        .unwrap();
+    assert_eq!(same.seq, 1);
+    assert_eq!(
+        replica.replication_file().last_hash_bytes().unwrap(),
+        Some(cut1)
+    );
+    std::fs::remove_dir_all(&stage_dir).unwrap();
+
+    // Commit 2: named-graph-only write (default_graph = false).
+    insert_quad(&primary, &quad_in("g1", "s2", "p", "v2"), None);
+    let c2_primary = primary.commit(2).unwrap();
+    assert!(!c2_primary.default_graph);
+    materialize_capture(&primary, &stage_dir);
+
+    let cut2 = [0x22u8; 32];
+    let adopted = replica
+        .adopt_generation_with_cut(&stage_dir, Some(2), Some(cut2))
+        .unwrap();
+    assert_eq!(adopted.seq, 2);
+    // Catalog flags from staged capture must be preserved.
+    assert!(replica.commit(1).unwrap().bulk);
+    assert!(!replica.commit(2).unwrap().default_graph);
+    assert_eq!(
+        replica.replication_file().last_hash_bytes().unwrap(),
+        Some(cut2)
+    );
+    drop(replica);
+
+    // Simulate crash after CURRENT switched, with pending_adoption still set and stale cursor.
+    let current_gen = std::fs::read_to_string(r_dir.join("CURRENT"))
+        .unwrap()
+        .trim()
+        .to_string();
+    let mut rep = read_replication_file(&r_dir).unwrap().unwrap();
+    rep.applied_stream_pos = 1;
+    rep.last_record_hash = Some(hex_encode(&cut1));
+    rep.pending_adoption = Some(PendingGenerationAdoption {
+        target_generation: current_gen,
+        head_seq: 2,
+        cut_stream_pos: 2,
+        cut_record_hash: Some(hex_encode(&cut2)),
+    });
+    write_replication_file(&r_dir, &rep).unwrap();
+
+    let recovered = Store::open(&r_dir, StoreOptions::default()).unwrap();
+    let rec_rep = recovered.replication_file();
+    assert!(rec_rep.pending_adoption.is_none());
+    assert_eq!(rec_rep.applied_stream_pos, 2);
+    assert_eq!(rec_rep.last_hash_bytes().unwrap(), Some(cut2));
+}
+
+#[test]
+fn canonical_record_hash_and_commit_next_bnode_stable_across_writes_and_bulk_modes() {
+    let dir = TempDir::new().unwrap();
+    let db = dir.path().join("primary");
+    let opts = StoreOptions {
+        bulk_threshold: 1,
+        history_max_generations: 4,
+        ..StoreOptions::default()
+    };
+    let primary = Store::open(&db, opts.clone()).unwrap();
+
+    // Commit 1 allocates one blank node.
+    {
+        let mut w = primary
+            .try_write_with(CommitKind::Update, WriteOptions::default())
+            .unwrap();
+        let bn = w.new_bnode();
+        let p = w.intern(&ex("p").into()).unwrap();
+        let o = w
+            .intern(&Term::Literal(Literal::new_simple_literal("1")))
+            .unwrap();
+        w.insert([bn, p, o, sparkles_core::id::Id::DEFAULT_GRAPH])
+            .unwrap();
+        w.commit().unwrap();
+    }
+    let nb1_before = primary.commit_next_bnode(1).unwrap();
+    let env1_before = build_envelope_from_primary(&primary, 1, [0u8; 32]);
+
+    // Commit 2 allocates 10 more blank nodes.
+    {
+        let mut w = primary
+            .try_write_with(CommitKind::Update, WriteOptions::default())
+            .unwrap();
+        let p = w.intern(&ex("p").into()).unwrap();
+        for i in 0..10 {
+            let bn = w.new_bnode();
+            let o = w
+                .intern(&Term::Literal(Literal::new_simple_literal(format!("b{i}"))))
+                .unwrap();
+            w.insert([bn, p, o, sparkles_core::id::Id::DEFAULT_GRAPH])
+                .unwrap();
+        }
+        w.commit().unwrap();
+    }
+
+    // Historical commit 1's next_bnode and record_hash MUST NOT drift!
+    assert_eq!(primary.commit_next_bnode(1).unwrap(), nb1_before);
+    let env1_after = build_envelope_from_primary(&primary, 1, [0u8; 32]);
+    assert_eq!(env1_after.record_hash, env1_before.record_hash);
+    assert!(primary.commit_next_bnode(2).unwrap() > nb1_before);
+
+    // Pin commit 1 with a follower hold so generation 1 survives the bulk rebuild in commit 3.
+    primary
+        .record_follower("keep-history", 1, 1, None, None, 3_600_000)
+        .unwrap();
+
+    // Commit 3 is a bulk load: BulkCopy and bulk=stream DataCommit MUST share record_hash!
+    let env2 = build_envelope_from_primary(&primary, 2, env1_before.record_hash);
+    primary
+        .load(&[Source::from_bytes(
+            b"<http://example.org/bk1> <http://example.org/p> \"bulk-val-1\" .\n\
+              <http://example.org/bk2> <http://example.org/p> \"bulk-val-2\" .\n\
+              <http://example.org/bk3> <http://example.org/p> \"bulk-val-3\" .\n\
+              <http://example.org/bk4> <http://example.org/p> \"bulk-val-4\" .\n"
+                .to_vec(),
+            RdfFormat::NTriples,
+            None,
+        )])
+        .unwrap();
+    let info3 = primary.commit(3).unwrap();
+    assert!(info3.bulk);
+    let nb3 = primary.commit_next_bnode(3).unwrap();
+    let env3_copy = ReplicationEnvelope::bulk_copy(
+        primary.origin_dataset_id(3),
+        3,
+        env2.record_hash,
+        info3,
+        nb3,
+        None,
+        None,
+    );
+    let env3_stream = build_envelope_from_primary(&primary, 3, env2.record_hash);
+    assert_eq!(env3_copy.record_hash, env3_stream.record_hash);
+    assert!(env3_stream.payload_hash.is_some());
+
+    // Roundtrip streamed bulk commit through wire and verify tampering changes fails payloadHash.
+    let mut wire = Vec::new();
+    {
+        let mut pw = PatchWriter::new(&mut wire, false);
+        write_envelope(&mut pw, &env3_stream).unwrap();
+    }
+    let decoded = read_envelopes(&wire[..], false, primary.dataset_id()).unwrap();
+    assert_eq!(decoded[0].record_hash, env3_copy.record_hash);
+    assert_eq!(decoded[0].payload_hash, env3_stream.payload_hash);
+
+    // Reopen preserves historical commit_next_bnode values.
+    drop(primary);
+    let reopened = Store::open(&db, opts).unwrap();
+    assert_eq!(reopened.commit_next_bnode(1).unwrap(), nb1_before);
+    assert_eq!(reopened.commit_next_bnode(3).unwrap(), nb3);
+}
+
+#[test]
+fn follower_holds_restored_on_reopen_before_gc_and_bounded() {
+    let dir = TempDir::new().unwrap();
+    let db = dir.path().join("db");
+
+    let opts = StoreOptions {
+        history_max_generations: 1,
+        replication_hold_ttl_ms: 3_600_000,
+        ..StoreOptions::default()
+    };
+    {
+        let s = Store::open(&db, opts.clone()).unwrap();
+        insert_quad(&s, &quad("s1", "p", "v1"), None);
+        s.compact().unwrap();
+        s.record_follower("replica-pin", 1, 1, None, None, 3_600_000)
+            .unwrap();
+        for i in 2..=4 {
+            insert_quad(&s, &quad(&format!("s{i}"), "p", "v"), None);
+            s.compact().unwrap();
+        }
+        assert!(
+            s.diff(&At::Commit(0), &At::Commit(1), &DiffOptions::default())
+                .is_ok(),
+            "pinned commit 1 must survive compaction while follower hold is live"
+        );
+    }
+
+    // Reopen: follower hold must be restored BEFORE collect_history runs in Store::open (P2-1).
+    let reopened = Store::open(&db, opts).unwrap();
+    assert!(
+        reopened
+            .diff(&At::Commit(0), &At::Commit(1), &DiffOptions::default())
+            .is_ok(),
+        "pinned commit 1 must NOT be GC'd on reopen before follower holds are restored"
+    );
+
+    // Follower table is bounded at MAX_FOLLOWER_RECORDS (128).
+    for i in 0..150 {
+        reopened
+            .record_follower(&format!("f-{i}"), 4, 4, None, None, 3_600_000)
+            .unwrap();
+    }
+    assert!(reopened.replication_file().followers.len() <= 128);
+
+    // Expired follower holds are evicted from both replication.json and history holds.
+    reopened
+        .record_follower("ephemeral", 4, 4, None, None, 1)
+        .unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(15));
+    reopened.refresh_follower_holds(1);
+    assert!(
+        !reopened
+            .replication_file()
+            .followers
+            .contains_key("ephemeral")
     );
 }

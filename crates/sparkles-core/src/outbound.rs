@@ -695,6 +695,14 @@ impl OutboundPolicy {
         Ok(addrs)
     }
 
+    /// Build a reusable `reqwest` DNS resolver that checks every resolved address against
+    /// this outbound policy before handing addresses to the HTTP connector.
+    pub fn dns_resolver(&self) -> Arc<dyn reqwest::dns::Resolve> {
+        Arc::new(PolicyDnsResolver {
+            policy: self.clone(),
+        })
+    }
+
     /// Whether an allowlist name entry matches the host.
     fn names_allow(&self, host: &str) -> bool {
         let h = host.trim_end_matches('.').to_ascii_lowercase();
@@ -1145,6 +1153,25 @@ impl OutboundPolicy {
 }
 
 type BoxError = Box<dyn std::error::Error + Send + Sync>;
+
+struct PolicyDnsResolver {
+    policy: OutboundPolicy,
+}
+
+impl reqwest::dns::Resolve for PolicyDnsResolver {
+    fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
+        let policy = self.policy.clone();
+        let host = name.as_str().to_string();
+        Box::pin(async move {
+            let checked = tokio::task::spawn_blocking(move || policy.check_host(&host)).await?;
+            let r: Result<reqwest::dns::Addrs, BoxError> = match checked {
+                Ok(addrs) => Ok(Box::new(addrs.into_iter().map(|ip| SocketAddr::new(ip, 0)))),
+                Err(f) => Err(f.to_string().into()),
+            };
+            r
+        })
+    }
+}
 
 /// The resolver of a request's client: resolves through the policy and hands the
 /// checked addresses, and only those, to the connector.

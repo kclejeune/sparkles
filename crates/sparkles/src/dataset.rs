@@ -1174,6 +1174,39 @@ impl Dataset {
         self.inner.store.promote()
     }
 
+    /// Reload live in-memory dataset settings (`queries.json`, `rdfs.json`,
+    /// `query-reasoning.json`, `reasoning.json`, `validation.json`) from disk after a
+    /// read replica installs followed settings from its primary (spec F10 §4.6, R14a).
+    pub fn reload_followed_settings(&self) -> Result<()> {
+        self.inner.queries.reload_from_disk()?;
+        let rdfs = crate::reasoning::rdfs::load(&self.inner.store);
+        *self.inner.rdfs.write() = rdfs;
+        let query_reasoning = crate::reasoning::setting::load(&self.inner.store);
+        *self.inner.query_reasoning.write() = query_reasoning;
+        let record = RecordedReasoning::admit(
+            self.inner
+                .store
+                .root()
+                .and_then(crate::reasoning::read_record),
+            self.inner.pool.as_ref(),
+        )?;
+        *self.inner.reasoning.write() = Arc::new(record);
+        match crate::write_guard::install(&self.inner.store) {
+            Ok(g) => {
+                *self.inner.validation.write() = g;
+                *self.inner.guard_error.write() = None;
+                self.inner.store.set_guard_missing_reason(None);
+            }
+            Err(e) => {
+                let why = e.to_string();
+                *self.inner.validation.write() = None;
+                *self.inner.guard_error.write() = Some(why.clone());
+                self.inner.store.set_guard_missing_reason(Some(why));
+            }
+        }
+        Ok(())
+    }
+
     /// The latest commit.
     pub fn head_commit(&self) -> CommitInfo {
         self.inner.store.head_commit()

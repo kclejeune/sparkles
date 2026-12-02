@@ -1122,6 +1122,32 @@ impl Catalog {
         self.broken.as_deref()
     }
 
+    /// Reload stored queries from `<root>/queries.json` into the live in-memory catalog
+    /// (used when a read replica installs updated followed settings from its primary).
+    pub fn reload_from_disk(&self) -> Result<()> {
+        let Some(root) = &self.root else {
+            return Ok(());
+        };
+        let doc = match std::fs::read(root.join(FILE)) {
+            Ok(b) => {
+                let v: serde_json::Value =
+                    serde_json::from_slice(&b).map_err(|e| invalid(format!("{FILE}: {e}")))?;
+                crate::formats::check_settings(FILE, &v)?;
+                let mut doc: FileDoc =
+                    serde_json::from_value(v).map_err(|e| invalid(format!("{FILE}: {e}")))?;
+                doc.place_private();
+                doc
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => FileDoc {
+                format: FORMAT,
+                ..Default::default()
+            },
+            Err(e) => return Err(e.into()),
+        };
+        *self.doc.write() = doc;
+        Ok(())
+    }
+
     fn writable(&self) -> Result<()> {
         match &self.broken {
             Some(e) => Err(Error::Conflict(format!(
