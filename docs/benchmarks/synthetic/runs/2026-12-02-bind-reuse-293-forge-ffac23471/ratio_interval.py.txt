@@ -1,0 +1,10 @@
+import random
+import statistics
+
+
+def interval(ratios, n=10000):
+    if len(ratios) < 2:
+        return float("nan"), float("nan")
+    rng = random.Random(42)
+    boots = sorted(statistics.median(rng.choices(ratios, k=len(ratios))) for _ in range(n))
+    return boots[int(0.025 * n)], boots[int(0.975 * n) - 1]

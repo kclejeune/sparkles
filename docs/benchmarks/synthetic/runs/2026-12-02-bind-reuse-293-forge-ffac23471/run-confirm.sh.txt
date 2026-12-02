@@ -1,0 +1,245 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+cd /home/kclejeune/lanes/wd-x14-293-forge
+repo=$PWD
+BASE_BIN="$repo/bin/sparkles-944f62c4f"
+TIP_BIN="$repo/bin/sparkles-ffac23471"
+export BASE_BIN TIP_BIN
+
+runs="$repo/runs/$(date -u +%Y%m%dT%H%M%SZ)"
+mkdir -p "$runs"
+ln -sfn "$runs" "$repo/runs/latest"
+
+log() {
+    printf "%s %s\n" "$(date -u +%FT%TZ)" "$*"
+}
+
+log "START item-293 forge confirmation runs=$runs"
+log "BASE_BIN=$BASE_BIN TIP_BIN=$TIP_BIN"
+
+# Quiet-host preflight (15s /proc/stat sample + host inventory)
+python3 - "$runs/preflight.json" <<'PY'
+import json, subprocess, sys, time
+from pathlib import Path
+
+def read_cpu():
+    for line in Path("/proc/stat").read_text().splitlines():
+        if line.startswith("cpu "):
+            return [int(x) for x in line.split()[1:]]
+    raise RuntimeError("no cpu line in /proc/stat")
+
+t0 = time.time()
+c0 = read_cpu()
+time.sleep(15.0)
+c1 = read_cpu()
+t1 = time.time()
+d = [b - a for a, b in zip(c0, c1)]
+total = sum(d)
+idle = (d[3] + d[4]) / total * 100.0 if total else 0.0
+steal = (d[7] / total * 100.0) if len(d) > 7 and total else 0.0
+loadavg = Path("/proc/loadavg").read_text().strip()
+info = {
+    "timestamp_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(t1)),
+    "sample_seconds": round(t1 - t0, 3),
+    "idle_pct": round(idle, 4),
+    "steal_pct": round(steal, 4),
+    "loadavg": loadavg,
+    "uname": subprocess.check_output(["uname", "-a"], text=True).strip(),
+}
+Path(sys.argv[1]).write_text(json.dumps(info, indent=2) + "\n")
+print(f"PREFLIGHT idle={info['idle_pct']:.2f}% steal={info['steal_pct']:.2f}% loadavg={loadavg}")
+PY
+
+{
+    echo "date_utc: $(date -u +%FT%TZ)"
+    uname -a
+    lscpu -e=CPU,CORE,MAXMHZ,ONLINE
+    uptime
+    free -h
+    df -h /
+    cp "$repo/bin/sparkles-944f62c4f.build-config.json" "$runs/"
+    cp "$repo/bin/sparkles-ffac23471.build-config.json" "$runs/"
+    cp "$repo/bin/build-manifest.txt" "$runs/"
+} > "$runs/host.txt"
+
+log "Generating 13.32M triple dataset and 166 queries"
+python3 scripts/gen-bind-reuse.py data | zstd -q -o "$runs/data.nt.zst"
+python3 scripts/gen-bind-reuse.py queries "$runs/queries"
+sha256sum "$runs/data.nt.zst" | tee "$runs/data.sha256"
+
+# The 95% bootstrap interval of the median of per-round ratios, which both the rerun
+# selection and the verdict use, so that the selection covers every cost the verdict books.
+cat >"$runs/ratio_interval.py" <<'PY'
+import random
+import statistics
+
+
+def interval(ratios, n=10000):
+    if len(ratios) < 2:
+        return float("nan"), float("nan")
+    rng = random.Random(42)
+    boots = sorted(statistics.median(rng.choices(ratios, k=len(ratios))) for _ in range(n))
+    return boots[int(0.025 * n)], boots[int(0.975 * n) - 1]
+PY
+
+# Times the queries staged in $1 with $2 rounds of $3 requests a query and server, for
+# the binaries and settings of the current arm.
+run_pass() {
+    local out=$1 rounds=$2 reps=$3
+    log "run_pass start out=$out rounds=$rounds reps=$reps threads=$threads execution=$execution spin=$spin loadavg=$(cat /proc/loadavg)"
+    install -m 755 "$a" "$out/bin-A"
+    install -m 755 "$b" "$out/bin-B"
+    {
+        printf 'host: %s\nA: %s\nB: %s\n' "$(hostname)" "$a" "$b"
+        sha256sum "$a" "$b" "$runs/data.nt.zst"
+        readelf -p .comment "$a" "$b"
+    } >"$out/manifest.txt"
+    cp "$runs/data.nt.zst" "$out/"
+    cp scripts/nsc-bench-remote.sh "$out/"
+    cat >"$out/run.env" <<ENV
+DYNAMIC_A=0
+DYNAMIC_B=0
+ROUNDS=$rounds
+REPS=$reps
+WARMUP=3
+ORDERS="A B B A;B A A B"
+BINARY_OF_A=A
+BINARY_OF_B=B
+RAYON_THREADS=$threads
+SERVER_CPU=$server_cpu
+CLIENT_CPU=$client_cpu
+SPIN=$spin
+EXECUTION=$execution
+PORT=31943
+ENV
+    env -u BINARY_OF_A -u BINARY_OF_B -u EXPECTED_ANSWER_CHANGE -u EXPECTED_ANSWER_CHANGE_REASON \
+        bash "$out/nsc-bench-remote.sh"
+    python3 scripts/nsc-bench-summary.py "$out" >"$out/summary.md"
+    # Reclaim large scratch artifacts while keeping all raw results, manifests, env and summaries.
+    rm -rf "$out/stores" "$out/srv" "$out/A" "$out/B" "$out/bin-A" "$out/bin-B" "$out/data.nt" "$out/data.nt.zst"
+    log "run_pass done out=$out loadavg=$(cat /proc/loadavg)"
+}
+
+status=0
+for arm in all-control all-candidate one-control one-candidate eager-control eager-candidate; do
+    a=$BASE_BIN b=$TIP_BIN threads=default server_cpu=0-10,12-19 client_cpu=11 spin=0
+    execution=streaming
+    case "$arm" in
+        *-control) b=$BASE_BIN ;;
+    esac
+    out="$runs/$arm"
+    mkdir -p "$out/queries"
+    case "$arm" in
+        all-*) cp "$runs"/queries/*.rq "$out/queries/" ;;
+        one-*)
+            threads=1 server_cpu=2 client_cpu=4 spin=1
+            cp "$runs"/queries/*-2048.rq "$runs"/queries/*-low-repeat-*.rq \
+                "$runs"/queries/*-stride-16-*.rq "$runs"/queries/*-unique-*.rq "$out/queries/"
+            ;;
+        eager-*)
+            execution=eager
+            cp "$runs"/queries/*-2048.rq "$runs"/queries/str-*.rq "$runs"/queries/join-str-*.rq \
+                "$out/queries/"
+            ;;
+    esac
+    run_pass "$out" 6 8
+    if ! python3 scripts/nsc-bench-summary.py --check "$out/summary.json" first; then
+        log "ARM-CHECK-FAILED first arm=$arm"
+        status=1
+        continue
+    fi
+    flagged=$(python3 -c '
+import json, sys
+sys.path.insert(0, sys.argv[3])
+from ratio_interval import interval
+queries = json.load(open(sys.argv[1]))["queries"]
+candidate = sys.argv[2].endswith("-candidate")
+
+
+def flag(stats):
+    if stats is None:
+        return False
+    if stats["ratio"] >= 1.10:
+        return True
+    added_us = (stats["b"] - stats["a"]) * 1000
+    if not candidate or added_us <= 0.5:
+        return False
+    return all(r > 1 for r in stats["rounds"]) or interval(stats["rounds"])[0] > 1.0
+
+
+print(" ".join(q for q, m in queries.items() if flag(m.get("exec_ms"))))
+' "$out/summary.json" "$arm" "$runs")
+    log "arm=$arm flagged_count=$(wc -w <<<"$flagged") flagged=[$flagged]"
+    if [ -n "$flagged" ]; then
+        mkdir -p "$out/rerun/queries"
+        for query in $flagged; do
+            cp "$out/queries/$query.rq" "$out/rerun/queries/"
+        done
+        run_pass "$out/rerun" 12 16
+        if ! python3 scripts/nsc-bench-summary.py --check "$out/rerun/summary.json" rerun "$flagged"; then
+            log "ARM-CHECK-FAILED rerun arm=$arm"
+            status=1
+        fi
+    fi
+done
+
+log "Running final SPEC.md verdict analysis"
+if ! python3 - "$runs" <<'PY' | tee "$runs/verdict.txt"; then
+import json
+import sys
+from pathlib import Path
+
+runs = Path(sys.argv[1])
+sys.path.insert(0, str(runs))
+from ratio_interval import interval  # noqa: E402
+
+
+def measured(name):
+    """Each query's execution times in arm `name`, from its rerun when it has one."""
+    path = runs / name / "summary.json"
+    if not path.exists():
+        return None
+    queries = json.loads(path.read_text())["queries"]
+    rerun_path = runs / name / "rerun" / "summary.json"
+    rerun = json.loads(rerun_path.read_text())["queries"] if rerun_path.exists() else {}
+    return {query: rerun.get(query, m).get("exec_ms") for query, m in queries.items()}
+
+
+failures, costs = [], []
+for pair in ("all", "one", "eager"):
+    control, candidate = measured(f"{pair}-control"), measured(f"{pair}-candidate")
+    if control is None or candidate is None:
+        failures.append(f"{pair}: no summary")
+        continue
+    for query in sorted(candidate):
+        same, stats = control.get(query), candidate[query]
+        if same is None or stats is None:
+            failures.append(f"{pair} {query}: no execution times")
+            continue
+        low, high = interval(stats["rounds"])
+        added_us = (stats["b"] - stats["a"]) * 1000
+        line = (
+            f"{pair} {query}: {stats['ratio']:.4f}x, 95% interval {low:.4f} to {high:.4f}, "
+            f"{added_us:+.1f} us, control {same['ratio']:.4f}x"
+        )
+        print(line)
+        if same["ratio"] >= 1.10:
+            failures.append(f"{line}, the control is 10% or more slower after the rerun")
+        elif stats["ratio"] >= 1.10:
+            failures.append(f"{line}, 10% or more slower after the rerun")
+        elif low > 1.0 and added_us > 0.5:
+            costs.append(line)
+(runs / "costs.txt").write_text("".join(f"{line}\n" for line in costs))
+for line in costs:
+    print(f"real cost: {line}")
+if failures:
+    sys.exit("\n".join(failures))
+PY
+    status=1
+fi
+
+echo "$status" > "$runs/exit_code.txt"
+log "CONFIRM-ALL-DONE status=$status runs=$runs"
+echo "CONFIRM-ALL-DONE status=$status runs=$runs"
+exit "$status"

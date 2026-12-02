@@ -2,6 +2,32 @@
 
 ## Unreleased
 
+### Isolated forge confirmation of cursor BIND reuse admission (item 293)
+
+An isolated quiet forge run timed landed merge commit `ffac23471` against its first parent
+`944f62c4f` across the 13.32M-triple BIND reuse matrix (`scripts/gen-bind-reuse.py`) with
+matched release binaries built on wally, keeping roadmap item 293 open. Every arm and rerun
+returned identical sorted TSV answers with zero errors after a 99.69%-idle preflight check. All
+three one-thread cells (`one-control`, `one-candidate` and `one-candidate/rerun`, covering 84
+cheap and 2,048-row streaming queries on server CPU 2 with user-space spinners) passed
+`scripts/nsc-bench-summary.py` validity with same-binary spreads of 2.46%, 2.64% and 2.01% and
+server-process speeds of 0.9967 to 1.0103. After the valid 12-round × 16-request rerun of all 59
+flagged queries, 15 dense inline integer (`int-*`) queries failed the 1.10× gate at `1.1144×` to
+`1.1595×` (`+19.8` to `+4,619.6 µs`, control `0.9926×` to `1.0051×`), and 44 additional queries
+recorded confirmed real costs below 1.10× (14 `date-*` at `1.0364×` to `1.0585×`, 14 `iri-*` at
+`1.0227×` to `1.0392×`, 13 `str-*` at `1.0187×` to `1.0329×`, two `join-str-unique-*` at
+`1.0195×` and `1.0238×`, and `sha-sustained-skew-2048` at `1.0290×`), each added to item 1319's
+ledger in the X14 Outcome. Nine one-thread queries ran faster (`0.9293×` to `0.9939×`), 16 read
+as noise, and 14 sub-0.3 ms queries missed X14's numerical threshold. All four multi-thread
+`SPIN=0` arms (`all-control`, `all-candidate`, `eager-control` and `eager-candidate`) failed the
+3% same-binary spread diagnostic (`13.57%`, `13.03%`, `18.59%` and `18.09%`, with
+`eager-candidate` process speeds also outside 5% at `0.9574` to `1.0874`), skipped their reruns
+under `--check`, and remain inconclusive diagnostic observations (`all-candidate` 0.8660
+execution geomean across 166 queries; `eager-candidate` 1.0075 across 78 queries). See the
+[synthetic results](docs/benchmarks/synthetic/RESULTS.md#isolated-cursor-bind-reuse-confirmation-of-ffac23471-against-944f62c4f)
+and the
+[isolated run record](docs/benchmarks/synthetic/runs/2026-12-02-bind-reuse-293-forge-ffac23471/README.md).
+
 ### Isolated atlas evidence for the streamed response hand-off (item 534)
 
 An isolated quiet `atlas` comparison of `fbe62c12` against its first parent `5369883f` at

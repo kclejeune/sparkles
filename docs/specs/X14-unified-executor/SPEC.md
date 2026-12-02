@@ -2559,6 +2559,103 @@ names a hypothesis to test first.
   The query never admits its map, and the hypothesis is the cost of the probe. The
   recovery is item 1083's bound on the probe, before the expression memo phase starts.
 
+An isolated quiet forge confirmation of landed merge commit `ffac23471` against its first
+parent `944f62c4f` (which isolates the exact 18-file item 293 diff, identical in `crates/`
+to `17674a34..775d3d670`, without the Wave A merges between `17674a34` and `944f62c4f`) ran
+the confirmation block below with `DYNAMIC_A=0` and `DYNAMIC_B=0` for NixOS loader
+compatibility after a 99.69%-idle preflight check; the
+[isolated run record](../../benchmarks/synthetic/runs/2026-12-02-bind-reuse-293-forge-ffac23471/README.md)
+and
+[synthetic results](../../benchmarks/synthetic/RESULTS.md#isolated-cursor-bind-reuse-confirmation-of-ffac23471-against-944f62c4f)
+preserve every sample and receipt. Every arm and rerun returned identical sorted TSV
+answers with zero errors.
+
+All three one-thread cells (`one-control` 2.46% spread, `one-candidate` 2.64% spread and
+`one-candidate/rerun` 2.01% spread; server-process speeds 0.9967 to 1.0103) passed
+validity. `one-control` flagged zero queries (1.0001 execution geomean). `one-candidate`
+flagged 59 of 84 queries for its valid 12-round × 16-request rerun, and all 59 stayed
+confirmed slower. Fifteen dense inline integer (`int-*`) queries failed the 1.10×
+confirmation gate (`1.1144×` to `1.1595×`), keeping item 293 open, and 14 sub-0.3 ms
+queries missed X14's numerical threshold (upper 95% bound above 1.02 and more than 0.5 µs
+added). Nine one-thread queries ran faster (`0.9293×` to `0.9939×`) and 16 read as noise.
+The 15 blocking valid one-thread gate failures on forge (`944f62c4f..ffac23471`) are:
+
+- `one int-global-repeat-2048`: 1.1324× (95% interval 1.1304 to 1.1347, +35.9 µs, control 0.9954×).
+- `one int-late-skew-2048`: 1.1507× (95% interval 1.1435 to 1.1553, +36.7 µs, control 1.0051×).
+- `one int-low-repeat-2048`: 1.1537× (95% interval 1.1494 to 1.1560, +37.4 µs, control 0.9969×).
+- `one int-low-repeat-262144`: 1.1594× (95% interval 1.1592 to 1.1597, +4619.6 µs, control 1.0000×).
+- `one int-low-repeat-65536`: 1.1590× (95% interval 1.1580 to 1.1595, +1154.5 µs, control 1.0002×).
+- `one int-moderate-repeat-2048`: 1.1533× (95% interval 1.1461 to 1.1573, +37.3 µs, control 1.0019×).
+- `one int-one-early-duplicate-2048`: 1.1577× (95% interval 1.1519 to 1.1607, +38.2 µs, control 1.0001×).
+- `one int-random-60-2048`: 1.1144× (95% interval 1.1087 to 1.1193, +19.8 µs, control 1.0039×).
+- `one int-stride-16-2048`: 1.1512× (95% interval 1.1469 to 1.1552, +37.0 µs, control 0.9976×).
+- `one int-stride-16-262144`: 1.1555× (95% interval 1.1548 to 1.1562, +4519.1 µs, control 0.9995×).
+- `one int-stride-16-65536`: 1.1554× (95% interval 1.1543 to 1.1562, +1131.6 µs, control 0.9997×).
+- `one int-stride-8-2048`: 1.1535× (95% interval 1.1496 to 1.1549, +37.5 µs, control 0.9926×).
+- `one int-unique-2048`: 1.1532× (95% interval 1.1473 to 1.1590, +37.3 µs, control 0.9944×).
+- `one int-unique-262144`: 1.1593× (95% interval 1.1591 to 1.1595, +4611.4 µs, control 1.0002×).
+- `one int-unique-65536`: 1.1595× (95% interval 1.1585 to 1.1602, +1156.3 µs, control 1.0007×).
+
+All four multi-thread `SPIN=0` arms (`all-control` 13.57% spread, `all-candidate` 13.03%
+spread, `eager-control` 18.59% spread and `eager-candidate` 18.09% spread with process
+speeds 0.9574 to 1.0874) failed `scripts/nsc-bench-summary.py`'s 3% spread check, skipped
+reruns under `--check`, and remain inconclusive diagnostic observations (`all-candidate`
+0.8660 execution geomean across 166 queries with 63 faster observations down to `0.3690×`,
+two observations at or above 1.10× on `int-global-repeat-2048` and `int-stride-16-2048`,
+and 35 slower observations; `eager-candidate` 1.0075 execution geomean across 78 queries
+with one observation above 1.10× on `str-low-repeat-2048` and four slower observations).
+Item 293 stays open to recover the 15 valid one-thread dense-integer regressions and
+complete valid multi-thread and eager confirmation on forge.
+
+The 44 valid one-thread real costs below 1.10× from `944f62c4f..ffac23471` on forge are
+added to item 1319 below (one line per query, each with a recovery path and deadline
+before the expression memo phase starts):
+
+- On forge at 13.32M triples with one query thread (`one`), `ffac23471` against `944f62c4f` takes 1.0585× on `date-global-repeat-2048`, adding 83.4 µs (95% interval 1.0575 to 1.0612, control 1.0010×). Profile the single-batch observation and distinct-count pass on 2,048-row inputs (item 1083) and recover it before the expression memo phase starts.
+- On forge at 13.32M triples with one query thread (`one`), `ffac23471` against `944f62c4f` takes 1.0583× on `date-late-skew-2048`, adding 72.6 µs (95% interval 1.0570 to 1.0596, control 1.0016×). Profile the single-batch observation and distinct-count pass on 2,048-row inputs (item 1083) and recover it before the expression memo phase starts.
+- On forge at 13.32M triples with one query thread (`one`), `ffac23471` against `944f62c4f` takes 1.0572× on `date-low-repeat-2048`, adding 71.1 µs (95% interval 1.0555 to 1.0599, control 1.0023×). Profile the single-batch observation and distinct-count pass on 2,048-row inputs (item 1083) and recover it before the expression memo phase starts.
+- On forge at 13.32M triples with one query thread (`one`), `ffac23471` against `944f62c4f` takes 1.0538× on `date-low-repeat-262144`, adding 8492.9 µs (95% interval 1.0517 to 1.0543, control 1.0005×). Bound the observation sketch and per-batch probe on non-repeating inputs (item 1083) before the expression memo phase starts.
+- On forge at 13.32M triples with one query thread (`one`), `ffac23471` against `944f62c4f` takes 1.0558× on `date-low-repeat-65536`, adding 2161.3 µs (95% interval 1.0544 to 1.0582, control 1.0007×). Bound the observation sketch and per-batch probe on non-repeating inputs (item 1083) before the expression memo phase starts.
+- On forge at 13.32M triples with one query thread (`one`), `ffac23471` against `944f62c4f` takes 1.0573× on `date-one-early-duplicate-2048`, adding 71.5 µs (95% interval 1.0567 to 1.0584, control 0.9990×). Profile the single-batch observation and distinct-count pass on 2,048-row inputs (item 1083) and recover it before the expression memo phase starts.
+- On forge at 13.32M triples with one query thread (`one`), `ffac23471` against `944f62c4f` takes 1.0556× on `date-stride-16-2048`, adding 68.4 µs (95% interval 1.0541 to 1.0571, control 1.0008×). Profile the single-batch observation and distinct-count pass on 2,048-row inputs (item 1083) and recover it before the expression memo phase starts.
+- On forge at 13.32M triples with one query thread (`one`), `ffac23471` against `944f62c4f` takes 1.0525× on `date-stride-16-262144`, adding 8182.9 µs (95% interval 1.0502 to 1.0546, control 1.0045×). Bound the observation sketch and per-batch probe on non-repeating inputs (item 1083) before the expression memo phase starts.
+- On forge at 13.32M triples with one query thread (`one`), `ffac23471` against `944f62c4f` takes 1.0576× on `date-stride-16-65536`, adding 2201.1 µs (95% interval 1.0561 to 1.0595, control 0.9987×). Bound the observation sketch and per-batch probe on non-repeating inputs (item 1083) before the expression memo phase starts.
+- On forge at 13.32M triples with one query thread (`one`), `ffac23471` against `944f62c4f` takes 1.0565× on `date-stride-8-2048`, adding 67.8 µs (95% interval 1.0555 to 1.0578, control 1.0006×). Profile the single-batch observation and distinct-count pass on 2,048-row inputs (item 1083) and recover it before the expression memo phase starts.
+- On forge at 13.32M triples with one query thread (`one`), `ffac23471` against `944f62c4f` takes 1.0364× on `date-sustained-skew-2048`, adding 5.3 µs (95% interval 1.0262 to 1.0411, control 0.9962×). Profile the admitted-map scratch charging and per-batch probe overhead on small skewed inputs and recover it before the expression memo phase starts.
+- On forge at 13.32M triples with one query thread (`one`), `ffac23471` against `944f62c4f` takes 1.0574× on `date-unique-2048`, adding 71.7 µs (95% interval 1.0549 to 1.0597, control 1.0002×). Profile the single-batch observation and distinct-count pass on 2,048-row inputs (item 1083) and recover it before the expression memo phase starts.
+- On forge at 13.32M triples with one query thread (`one`), `ffac23471` against `944f62c4f` takes 1.0523× on `date-unique-262144`, adding 8317.8 µs (95% interval 1.0495 to 1.0535, control 0.9986×). Bound the observation sketch and per-batch probe on non-repeating inputs (item 1083) before the expression memo phase starts.
+- On forge at 13.32M triples with one query thread (`one`), `ffac23471` against `944f62c4f` takes 1.0583× on `date-unique-65536`, adding 2265.3 µs (95% interval 1.0575 to 1.0595, control 0.9999×). Bound the observation sketch and per-batch probe on non-repeating inputs (item 1083) before the expression memo phase starts.
+- On forge at 13.32M triples with one query thread (`one`), `ffac23471` against `944f62c4f` takes 1.0392× on `iri-global-repeat-2048`, adding 60.7 µs (95% interval 1.0387 to 1.0425, control 1.0010×). Profile the single-batch observation and distinct-count pass on 2,048-row inputs (item 1083) and recover it before the expression memo phase starts.
+- On forge at 13.32M triples with one query thread (`one`), `ffac23471` against `944f62c4f` takes 1.0363× on `iri-late-skew-2048`, adding 54.3 µs (95% interval 1.0331 to 1.0396, control 0.9988×). Profile the single-batch observation and distinct-count pass on 2,048-row inputs (item 1083) and recover it before the expression memo phase starts.
+- On forge at 13.32M triples with one query thread (`one`), `ffac23471` against `944f62c4f` takes 1.0364× on `iri-low-repeat-2048`, adding 54.2 µs (95% interval 1.0337 to 1.0415, control 1.0008×). Profile the single-batch observation and distinct-count pass on 2,048-row inputs (item 1083) and recover it before the expression memo phase starts.
+- On forge at 13.32M triples with one query thread (`one`), `ffac23471` against `944f62c4f` takes 1.0227× on `iri-low-repeat-262144`, adding 5011.2 µs (95% interval 1.0201 to 1.0268, control 1.0011×). Bound the observation sketch and per-batch probe on non-repeating inputs (item 1083) before the expression memo phase starts.
+- On forge at 13.32M triples with one query thread (`one`), `ffac23471` against `944f62c4f` takes 1.0278× on `iri-low-repeat-65536`, adding 1355.7 µs (95% interval 1.0226 to 1.0322, control 1.0009×). Bound the observation sketch and per-batch probe on non-repeating inputs (item 1083) before the expression memo phase starts.
+- On forge at 13.32M triples with one query thread (`one`), `ffac23471` against `944f62c4f` takes 1.0340× on `iri-one-early-duplicate-2048`, adding 51.2 µs (95% interval 1.0312 to 1.0362, control 1.0027×). Profile the single-batch observation and distinct-count pass on 2,048-row inputs (item 1083) and recover it before the expression memo phase starts.
+- On forge at 13.32M triples with one query thread (`one`), `ffac23471` against `944f62c4f` takes 1.0314× on `iri-stride-16-2048`, adding 46.8 µs (95% interval 1.0286 to 1.0345, control 1.0042×). Profile the single-batch observation and distinct-count pass on 2,048-row inputs (item 1083) and recover it before the expression memo phase starts.
+- On forge at 13.32M triples with one query thread (`one`), `ffac23471` against `944f62c4f` takes 1.0249× on `iri-stride-16-262144`, adding 5117.0 µs (95% interval 1.0199 to 1.0310, control 1.0015×). Bound the observation sketch and per-batch probe on non-repeating inputs (item 1083) before the expression memo phase starts.
+- On forge at 13.32M triples with one query thread (`one`), `ffac23471` against `944f62c4f` takes 1.0277× on `iri-stride-16-65536`, adding 1337.0 µs (95% interval 1.0221 to 1.0341, control 1.0031×). Bound the observation sketch and per-batch probe on non-repeating inputs (item 1083) before the expression memo phase starts.
+- On forge at 13.32M triples with one query thread (`one`), `ffac23471` against `944f62c4f` takes 1.0340× on `iri-stride-8-2048`, adding 49.1 µs (95% interval 1.0302 to 1.0381, control 1.0025×). Profile the single-batch observation and distinct-count pass on 2,048-row inputs (item 1083) and recover it before the expression memo phase starts.
+- On forge at 13.32M triples with one query thread (`one`), `ffac23471` against `944f62c4f` takes 1.0270× on `iri-sustained-skew-2048`, adding 2.4 µs (95% interval 1.0164 to 1.0428, control 1.0188×). Profile the admitted-map scratch charging and per-batch probe overhead on small skewed inputs and recover it before the expression memo phase starts.
+- On forge at 13.32M triples with one query thread (`one`), `ffac23471` against `944f62c4f` takes 1.0357× on `iri-unique-2048`, adding 53.8 µs (95% interval 1.0313 to 1.0412, control 1.0013×). Profile the single-batch observation and distinct-count pass on 2,048-row inputs (item 1083) and recover it before the expression memo phase starts.
+- On forge at 13.32M triples with one query thread (`one`), `ffac23471` against `944f62c4f` takes 1.0249× on `iri-unique-262144`, adding 5510.8 µs (95% interval 1.0224 to 1.0268, control 1.0017×). Bound the observation sketch and per-batch probe on non-repeating inputs (item 1083) before the expression memo phase starts.
+- On forge at 13.32M triples with one query thread (`one`), `ffac23471` against `944f62c4f` takes 1.0318× on `iri-unique-65536`, adding 1554.8 µs (95% interval 1.0255 to 1.0388, control 1.0007×). Bound the observation sketch and per-batch probe on non-repeating inputs (item 1083) before the expression memo phase starts.
+- On forge at 13.32M triples with one query thread (`one`), `ffac23471` against `944f62c4f` takes 1.0195× on `join-str-unique-262144`, adding 1451.1 µs (95% interval 1.0151 to 1.0240, control 1.0026×). Bound the observation sketch and per-batch probe on non-repeating inputs (item 1083) before the expression memo phase starts.
+- On forge at 13.32M triples with one query thread (`one`), `ffac23471` against `944f62c4f` takes 1.0238× on `join-str-unique-65536`, adding 445.8 µs (95% interval 1.0207 to 1.0270, control 0.9989×). Bound the observation sketch and per-batch probe on non-repeating inputs (item 1083) before the expression memo phase starts.
+- On forge at 13.32M triples with one query thread (`one`), `ffac23471` against `944f62c4f` takes 1.0290× on `sha-sustained-skew-2048`, adding 6.7 µs (95% interval 1.0246 to 1.0350, control 0.9994×). Profile the admitted-map scratch charging and per-batch probe overhead on small skewed inputs and recover it before the expression memo phase starts.
+- On forge at 13.32M triples with one query thread (`one`), `ffac23471` against `944f62c4f` takes 1.0221× on `str-global-repeat-2048`, adding 30.3 µs (95% interval 1.0187 to 1.0257, control 1.0007×). Profile the single-batch observation and distinct-count pass on 2,048-row inputs (item 1083) and recover it before the expression memo phase starts.
+- On forge at 13.32M triples with one query thread (`one`), `ffac23471` against `944f62c4f` takes 1.0235× on `str-late-skew-2048`, adding 27.8 µs (95% interval 1.0216 to 1.0266, control 1.0003×). Profile the single-batch observation and distinct-count pass on 2,048-row inputs (item 1083) and recover it before the expression memo phase starts.
+- On forge at 13.32M triples with one query thread (`one`), `ffac23471` against `944f62c4f` takes 1.0198× on `str-low-repeat-2048`, adding 23.4 µs (95% interval 1.0156 to 1.0213, control 1.0005×). Profile the single-batch observation and distinct-count pass on 2,048-row inputs (item 1083) and recover it before the expression memo phase starts.
+- On forge at 13.32M triples with one query thread (`one`), `ffac23471` against `944f62c4f` takes 1.0187× on `str-low-repeat-262144`, adding 2714.2 µs (95% interval 1.0186 to 1.0208, control 1.0002×). Bound the observation sketch and per-batch probe on non-repeating inputs (item 1083) before the expression memo phase starts.
+- On forge at 13.32M triples with one query thread (`one`), `ffac23471` against `944f62c4f` takes 1.0245× on `str-one-early-duplicate-2048`, adding 28.9 µs (95% interval 1.0209 to 1.0291, control 1.0051×). Profile the single-batch observation and distinct-count pass on 2,048-row inputs (item 1083) and recover it before the expression memo phase starts.
+- On forge at 13.32M triples with one query thread (`one`), `ffac23471` against `944f62c4f` takes 1.0235× on `str-stride-16-2048`, adding 27.4 µs (95% interval 1.0204 to 1.0260, control 1.0004×). Profile the single-batch observation and distinct-count pass on 2,048-row inputs (item 1083) and recover it before the expression memo phase starts.
+- On forge at 13.32M triples with one query thread (`one`), `ffac23471` against `944f62c4f` takes 1.0211× on `str-stride-16-262144`, adding 3044.0 µs (95% interval 1.0186 to 1.0229, control 0.9968×). Bound the observation sketch and per-batch probe on non-repeating inputs (item 1083) before the expression memo phase starts.
+- On forge at 13.32M triples with one query thread (`one`), `ffac23471` against `944f62c4f` takes 1.0273× on `str-stride-16-65536`, adding 979.7 µs (95% interval 1.0246 to 1.0300, control 0.9995×). Bound the observation sketch and per-batch probe on non-repeating inputs (item 1083) before the expression memo phase starts.
+- On forge at 13.32M triples with one query thread (`one`), `ffac23471` against `944f62c4f` takes 1.0237× on `str-stride-8-2048`, adding 26.9 µs (95% interval 1.0204 to 1.0261, control 0.9996×). Profile the single-batch observation and distinct-count pass on 2,048-row inputs (item 1083) and recover it before the expression memo phase starts.
+- On forge at 13.32M triples with one query thread (`one`), `ffac23471` against `944f62c4f` takes 1.0329× on `str-sustained-skew-2048`, adding 2.8 µs (95% interval 1.0160 to 1.0426, control 0.9949×). Profile the admitted-map scratch charging and per-batch probe overhead on small skewed inputs and recover it before the expression memo phase starts.
+- On forge at 13.32M triples with one query thread (`one`), `ffac23471` against `944f62c4f` takes 1.0217× on `str-unique-2048`, adding 25.7 µs (95% interval 1.0189 to 1.0242, control 1.0000×). Profile the single-batch observation and distinct-count pass on 2,048-row inputs (item 1083) and recover it before the expression memo phase starts.
+- On forge at 13.32M triples with one query thread (`one`), `ffac23471` against `944f62c4f` takes 1.0195× on `str-unique-262144`, adding 2846.1 µs (95% interval 1.0142 to 1.0240, control 0.9999×). Bound the observation sketch and per-batch probe on non-repeating inputs (item 1083) before the expression memo phase starts.
+- On forge at 13.32M triples with one query thread (`one`), `ffac23471` against `944f62c4f` takes 1.0232× on `str-unique-65536`, adding 840.6 µs (95% interval 1.0215 to 1.0256, control 0.9979×). Bound the observation sketch and per-batch probe on non-repeating inputs (item 1083) before the expression memo phase starts.
+
 The rejected arms are recorded in PERFORMANCE-EXPERIMENTS. A diagnostic arm in `cd5561af`
 gave the map misses of `SHA256(STR(input))` a separate first-unpaid cooldown, to test
 whether split scheduling alone causes the stride-8 SHA256 cost. It was never measured and
@@ -2627,6 +2724,8 @@ run_pass() {
     cp "$runs/data.nt.zst" "$out/"
     cp scripts/nsc-bench-remote.sh "$out/"
     cat >"$out/run.env" <<ENV
+DYNAMIC_A=0
+DYNAMIC_B=0
 ROUNDS=$rounds
 REPS=$reps
 WARMUP=3
