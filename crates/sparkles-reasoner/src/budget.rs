@@ -145,19 +145,29 @@ impl std::fmt::Display for BudgetFailure {
 }
 impl From<BudgetFailure> for anyhow::Error {
     fn from(error: BudgetFailure) -> Self {
-        let core = error.core_error();
-        match error {
-            BudgetFailure::Local(local) => anyhow::Error::new(local),
-            BudgetFailure::Parent { refusal, context } => {
-                let mut error = anyhow::Error::new(refusal);
-                if let Some(core) = core {
-                    error = error.context(core);
+        let build = move || {
+            let core = error.core_error();
+            match error {
+                BudgetFailure::Local(local) => anyhow::Error::new(local),
+                BudgetFailure::Parent { refusal, context } => {
+                    let mut error = anyhow::Error::new(refusal);
+                    if let Some(core) = core {
+                        error = error.context(core);
+                    }
+                    if !context.is_empty() {
+                        error = error.context(ParentFailureContext(context));
+                    }
+                    error
                 }
-                if !context.is_empty() {
-                    error = error.context(ParentFailureContext(context));
-                }
-                error
             }
+        };
+        #[cfg(test)]
+        {
+            crate::alloc_probe::without_counting(build)
+        }
+        #[cfg(not(test))]
+        {
+            build()
         }
     }
 }

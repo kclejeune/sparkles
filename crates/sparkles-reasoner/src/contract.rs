@@ -5166,15 +5166,6 @@ mod tests {
 
         // 1. Snapshot decoder under a tight 512-byte cap refuses BEFORE allocating the
         //    528-byte formatting buffer, and succeeds under the proven 1024-byte peak bound.
-        //    Under `RUST_BACKTRACE=1`, constructing `anyhow::Error::new(MemoryExceeded)` captures
-        //    a backtrace (~896 B) after the budget has already refused; measure that error
-        //    construction baseline so the allocation assertion stays strict in both modes.
-        let (_, bt_peak, bt_largest) = crate::alloc_probe::peak_and_largest_of(|| {
-            anyhow::Error::new(crate::budget::MemoryExceeded {
-                limit: 512,
-                context: String::new(),
-            })
-        });
         let tight = Budget::new(Some(512));
         let (r_snap_tight, p_snap_tight, l_snap_tight) =
             crate::alloc_probe::peak_and_largest_of(|| {
@@ -5187,8 +5178,8 @@ mod tests {
                 .is_some()
         );
         assert!(
-            p_snap_tight < bt_peak.saturating_add(256) && l_snap_tight <= bt_largest.max(255),
-            "snapshot decoder must refuse subnormal double before 528-byte formatting allocation (peak={p_snap_tight}, largest={l_snap_tight}, bt_peak={bt_peak}, bt_largest={bt_largest})"
+            p_snap_tight < 256 && l_snap_tight < 256,
+            "snapshot decoder must refuse subnormal double before 528-byte formatting allocation (peak={p_snap_tight}, largest={l_snap_tight})"
         );
 
         let bound = Budget::new(Some(sparkles_core::id::INLINE_DOUBLE_DECODE_PEAK_BYTES));
@@ -5409,12 +5400,6 @@ mod tests {
         // formatting scratch.
         let (mut dbl_prog, _dbl_held) =
             RuleProgram::new_budgeted(&dbl_rules, &Budget::unlimited()).unwrap();
-        let (_, bt_peak, bt_largest) = crate::alloc_probe::peak_and_largest_of(|| {
-            anyhow::Error::new(crate::budget::MemoryExceeded {
-                limit: 512,
-                context: String::new(),
-            })
-        });
         let tight_dbl = Budget::new(Some(resolve_peak.saturating_sub(512)));
         let mut tight_dbl_held = Held::try_new(&tight_dbl, dbl_prog.heap_bytes()).unwrap();
         let (res_dbl, peak_dbl, largest_dbl) = crate::alloc_probe::peak_and_largest_of(|| {
@@ -5427,8 +5412,8 @@ mod tests {
                 .is_some()
         );
         assert!(
-            peak_dbl < bt_peak.saturating_add(512) && largest_dbl <= bt_largest.max(511),
-            "inline double constant must refuse before allocating the 528-byte formatting buffer (peak={peak_dbl}, largest={largest_dbl}, bt_peak={bt_peak}, bt_largest={bt_largest})"
+            peak_dbl < 512 && largest_dbl < 512,
+            "inline double constant must refuse before allocating the 528-byte formatting buffer (peak={peak_dbl}, largest={largest_dbl})"
         );
         // With the full `resolve_peak` budget, resolution succeeds cleanly.
         let exact_dbl = Budget::new(Some(resolve_peak));
