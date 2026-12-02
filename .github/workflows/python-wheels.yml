@@ -28,10 +28,12 @@ on:
     tags: ["py-v*"]
     paths: &paths
       - "crates/sparkles/**"
+      - "crates/sparkles-graph/**"
       - "crates/sparkles-alloc/**"
       - "crates/sparkles-budget/**"
       - "crates/sparkles-backup/**"
       - "crates/sparkles-core/**"
+      - "crates/sparkles-geometry/**"
       - "crates/sparkles-graphql/**"
       - "crates/sparkles-mapping/**"
       - "crates/sparkles-ontology/**"
@@ -40,6 +42,7 @@ on:
       - "crates/sparkles-schema/**"
       - "crates/sparkles-shacl/**"
       - "crates/sparkles-shex/**"
+      - "crates/sparkles-text/**"
       - "!crates/sparkles*/tests/**"
       - "crates/sparkles-py/tests/**"
       - "crates/sparkles-core/tests/patch/**"

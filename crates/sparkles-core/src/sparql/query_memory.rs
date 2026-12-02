@@ -2490,7 +2490,7 @@ impl Drop for QueryMemoryLease {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::algo::{Control, memory::Buffer};
+    use crate::algo::{Control, QueryControlExt, memory::Buffer};
     use crate::sparql::Ctx;
     use crate::sparql::pool::QueryPool;
     use crate::store::{Store, StoreOptions};
@@ -3139,7 +3139,7 @@ mod tests {
         drop(frame);
         let next = root.query_frame().unwrap();
         assert!(
-            matches!(Buffer::<u8>::new("service-aggregate",21,&next),Err(Error::BudgetExceeded(b)) if b.kind==BudgetKind::Memory && b.limit==100 && b.requested==101)
+            matches!(Buffer::<u8>::new("service-aggregate",21,&next).map_err(Error::from),Err(Error::BudgetExceeded(b)) if b.kind==BudgetKind::Memory && b.limit==100 && b.requested==101)
         );
         assert_eq!((root.remaining(), root.peak()), (20, 80));
         drop(next);
@@ -3197,7 +3197,7 @@ mod tests {
         assert_eq!(root.peak(), 80);
         let frame = root.query_frame().unwrap();
         assert!(
-            matches!(Buffer::<u8>::new("service-one-over",81,&frame),Err(Error::BudgetExceeded(b)) if b.kind==BudgetKind::Memory && b.requested==81)
+            matches!(Buffer::<u8>::new("service-one-over",81,&frame).map_err(Error::from),Err(Error::BudgetExceeded(b)) if b.kind==BudgetKind::Memory && b.requested==81)
         );
         assert_eq!((root.remaining(), root.peak()), (80, 80));
         drop(frame);
@@ -3253,7 +3253,7 @@ mod tests {
             let barrier = barrier.clone();
             threads.push(std::thread::spawn(move|| {
                 barrier.wait();let allocation=Buffer::<u8>::new("query-ledger-concurrent",3*MB as usize,&ctl);
-                send.send((i,allocation.as_ref().map(|b|b.capacity()).map_err(|e|matches!(e,Error::BudgetExceeded(x) if x.kind==BudgetKind::ServerMemory)))).unwrap();
+                send.send((i,allocation.as_ref().map(|b|b.capacity()).map_err(|e|matches!(e,crate::algo::AlgoError::BudgetExceeded(x) if x.server_memory)))).unwrap();
                 wait.recv_timeout(Duration::from_secs(5)).unwrap();drop(allocation);
             }));
         }

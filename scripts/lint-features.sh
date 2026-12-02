@@ -57,6 +57,8 @@ for f in "${server[@]}"; do
   run "sparkles-server [${f:-no features}]" -p sparkles-server --all-targets --features "$f"
 done
 run "sparkles-core [no features]" -p sparkles-core --all-targets
+run "sparkles-geometry [no features]" -p sparkles-geometry --all-targets
+run "sparkles-text [no features]" -p sparkles-text --all-targets
 run "sparkles-mapping [no features]" -p sparkles-mapping --all-targets
 run "sparkles-mapping [mapping-sqlite]" -p sparkles-mapping --all-targets --features mapping-sqlite
 run "sparkles-mapping [mapping-parquet]" -p sparkles-mapping --all-targets --features mapping-parquet

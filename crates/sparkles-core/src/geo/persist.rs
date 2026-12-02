@@ -264,6 +264,12 @@ impl std::fmt::Debug for Mapped {
     }
 }
 
+impl AsRef<[u8]> for Mapped {
+    fn as_ref(&self) -> &[u8] {
+        self.data()
+    }
+}
+
 impl Mapped {
     /// Map and check `path`. With `ident`, the file must belong to that generation and
     /// configuration (and to this build); with `verify_data`, the data checksum is
@@ -567,14 +573,14 @@ pub(crate) fn encode(g: &Geom, out: &mut Vec<u8>) {
 
 /// The length of the record [`encode`] writes for `g`.
 pub(crate) fn encoded_len(g: &Geom) -> usize {
-    fn line(l: &georust::LineString<f64>) -> usize {
+    fn line(l: &sparkles_geometry::georust::LineString<f64>) -> usize {
         4 + 16 * l.0.len()
     }
-    fn polygon(p: &georust::Polygon<f64>) -> usize {
+    fn polygon(p: &sparkles_geometry::georust::Polygon<f64>) -> usize {
         4 + line(p.exterior()) + p.interiors().iter().map(line).sum::<usize>()
     }
-    fn geometry(g: &georust::Geometry<f64>) -> usize {
-        use georust::Geometry as G;
+    fn geometry(g: &sparkles_geometry::georust::Geometry<f64>) -> usize {
+        use sparkles_geometry::georust::Geometry as G;
         1 + match g {
             G::Point(_) => 16,
             G::Line(_) | G::Rect(_) => 32,
@@ -590,7 +596,7 @@ pub(crate) fn encoded_len(g: &Geom) -> usize {
     8 + if g.z.is_some() { 16 } else { 0 } + geometry(&g.g)
 }
 
-fn coord(c: georust::Coord<f64>, out: &mut Vec<u8>) {
+fn coord(c: sparkles_geometry::georust::Coord<f64>, out: &mut Vec<u8>) {
     out.extend_from_slice(&c.x.to_le_bytes());
     out.extend_from_slice(&c.y.to_le_bytes());
 }
@@ -599,14 +605,14 @@ fn count(n: usize, out: &mut Vec<u8>) {
     out.extend_from_slice(&u32::try_from(n).unwrap_or(u32::MAX).to_le_bytes());
 }
 
-fn line(l: &georust::LineString<f64>, out: &mut Vec<u8>) {
+fn line(l: &sparkles_geometry::georust::LineString<f64>, out: &mut Vec<u8>) {
     count(l.0.len(), out);
     for &c in &l.0 {
         coord(c, out);
     }
 }
 
-fn polygon(p: &georust::Polygon<f64>, out: &mut Vec<u8>) {
+fn polygon(p: &sparkles_geometry::georust::Polygon<f64>, out: &mut Vec<u8>) {
     count(1 + p.interiors().len(), out);
     line(p.exterior(), out);
     for r in p.interiors() {
@@ -614,8 +620,8 @@ fn polygon(p: &georust::Polygon<f64>, out: &mut Vec<u8>) {
     }
 }
 
-fn encode_geometry(g: &georust::Geometry<f64>, out: &mut Vec<u8>) {
-    use georust::Geometry as G;
+fn encode_geometry(g: &sparkles_geometry::georust::Geometry<f64>, out: &mut Vec<u8>) {
+    use sparkles_geometry::georust::Geometry as G;
     match g {
         G::Point(p) => {
             out.push(0);
@@ -698,8 +704,8 @@ impl Reader<'_> {
     fn f64(&mut self) -> Option<f64> {
         Some(f64::from_le_bytes(self.bytes(8)?.try_into().ok()?))
     }
-    fn coord(&mut self) -> Option<georust::Coord<f64>> {
-        Some(georust::Coord {
+    fn coord(&mut self) -> Option<sparkles_geometry::georust::Coord<f64>> {
+        Some(sparkles_geometry::georust::Coord {
             x: self.f64()?,
             y: self.f64()?,
         })
@@ -709,15 +715,15 @@ impl Reader<'_> {
         let n = self.u32()? as usize;
         (n.checked_mul(min)? <= self.b.len() - self.at).then_some(n)
     }
-    fn line(&mut self) -> Option<georust::LineString<f64>> {
+    fn line(&mut self) -> Option<sparkles_geometry::georust::LineString<f64>> {
         let n = self.count(16)?;
         let mut v = Vec::with_capacity(n);
         for _ in 0..n {
             v.push(self.coord()?);
         }
-        Some(georust::LineString(v))
+        Some(sparkles_geometry::georust::LineString(v))
     }
-    fn polygon(&mut self) -> Option<georust::Polygon<f64>> {
+    fn polygon(&mut self) -> Option<sparkles_geometry::georust::Polygon<f64>> {
         let n = self.count(4)?;
         if n == 0 {
             return None;
@@ -727,25 +733,28 @@ impl Reader<'_> {
         for _ in 1..n {
             holes.push(self.line()?);
         }
-        Some(georust::Polygon::new(ext, holes))
+        Some(sparkles_geometry::georust::Polygon::new(ext, holes))
     }
-    fn geometry(&mut self, depth: usize) -> Option<georust::Geometry<f64>> {
-        use georust::Geometry as G;
+    fn geometry(&mut self, depth: usize) -> Option<sparkles_geometry::georust::Geometry<f64>> {
+        use sparkles_geometry::georust::Geometry as G;
         if depth > MAX_DEPTH {
             return None;
         }
         Some(match self.u8()? {
-            0 => G::Point(georust::Point(self.coord()?)),
-            1 => G::Line(georust::Line::new(self.coord()?, self.coord()?)),
+            0 => G::Point(sparkles_geometry::georust::Point(self.coord()?)),
+            1 => G::Line(sparkles_geometry::georust::Line::new(
+                self.coord()?,
+                self.coord()?,
+            )),
             2 => G::LineString(self.line()?),
             3 => G::Polygon(self.polygon()?),
             4 => {
                 let n = self.count(16)?;
                 let mut v = Vec::with_capacity(n);
                 for _ in 0..n {
-                    v.push(georust::Point(self.coord()?));
+                    v.push(sparkles_geometry::georust::Point(self.coord()?));
                 }
-                G::MultiPoint(georust::MultiPoint(v))
+                G::MultiPoint(sparkles_geometry::georust::MultiPoint(v))
             }
             5 => {
                 let n = self.count(4)?;
@@ -753,7 +762,7 @@ impl Reader<'_> {
                 for _ in 0..n {
                     v.push(self.line()?);
                 }
-                G::MultiLineString(georust::MultiLineString(v))
+                G::MultiLineString(sparkles_geometry::georust::MultiLineString(v))
             }
             6 => {
                 let n = self.count(8)?;
@@ -761,7 +770,7 @@ impl Reader<'_> {
                 for _ in 0..n {
                     v.push(self.polygon()?);
                 }
-                G::MultiPolygon(georust::MultiPolygon(v))
+                G::MultiPolygon(sparkles_geometry::georust::MultiPolygon(v))
             }
             7 => {
                 let n = self.count(1)?;
@@ -769,10 +778,13 @@ impl Reader<'_> {
                 for _ in 0..n {
                     v.push(self.geometry(depth + 1)?);
                 }
-                G::GeometryCollection(georust::GeometryCollection(v))
+                G::GeometryCollection(sparkles_geometry::georust::GeometryCollection(v))
             }
-            8 => G::Rect(georust::Rect::new(self.coord()?, self.coord()?)),
-            9 => G::Triangle(georust::Triangle::new(
+            8 => G::Rect(sparkles_geometry::georust::Rect::new(
+                self.coord()?,
+                self.coord()?,
+            )),
+            9 => G::Triangle(sparkles_geometry::georust::Triangle::new(
                 self.coord()?,
                 self.coord()?,
                 self.coord()?,

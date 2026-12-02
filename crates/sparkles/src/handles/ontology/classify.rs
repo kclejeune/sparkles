@@ -2438,7 +2438,7 @@ pub(super) fn admit(threads: usize, opts: &QueryOptions) -> Result<Par> {
     }
     let flag = opts.cancel.clone().unwrap_or_default();
     let ctl = Control::with_cancellation(flag, opts.cancellation.clone(), opts.deadline, u64::MAX);
-    Par::acquire(threads, &ctl)
+    Ok(Par::acquire(threads, &ctl)?)
 }
 
 /// A classification of `axioms` by a saturation of its own, on the threads `c` asks the

@@ -99,6 +99,8 @@ binding-deps = [
   "crates/sparkles/resources/**",
   "crates/sparkles-alloc/*.toml",
   "crates/sparkles-alloc/src/**",
+  "crates/sparkles-graph/*.toml",
+  "crates/sparkles-graph/src/**",
   "crates/sparkles-budget/*.toml",
   "crates/sparkles-budget/src/**",
   "crates/sparkles-backup/*.toml",
@@ -107,6 +109,8 @@ binding-deps = [
   "crates/sparkles-core/src/**",
   "crates/sparkles-fmt/*.toml",
   "crates/sparkles-fmt/src/**",
+  "crates/sparkles-geometry/*.toml",
+  "crates/sparkles-geometry/src/**",
   "crates/sparkles-graphql/*.toml",
   "crates/sparkles-graphql/src/**",
   "crates/sparkles-mapping/*.toml",
@@ -128,6 +132,8 @@ binding-deps = [
   "crates/sparkles-shaclc/src/**",
   "crates/sparkles-shex/*.toml",
   "crates/sparkles-shex/src/**",
+  "crates/sparkles-text/*.toml",
+  "crates/sparkles-text/src/**",
 ]
 # Each binding's own Cargo workspace.
 py = [

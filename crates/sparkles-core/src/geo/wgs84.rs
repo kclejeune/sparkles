@@ -143,7 +143,9 @@ pub fn point(lat: f64, lon: f64) -> Option<Arc<ColumnEntry>> {
     }
     let g = Geom::from_geometry(
         CrsRef::Known(CRS84),
-        georust::Geometry::Point(georust::Point::new(lon, lat)),
+        sparkles_geometry::georust::Geometry::Point(sparkles_geometry::georust::Point::new(
+            lon, lat,
+        )),
     );
     Some(Arc::new(ColumnEntry::new(
         Arc::new(g),

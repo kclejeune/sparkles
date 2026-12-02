@@ -3803,11 +3803,11 @@ impl Ctx {
     ) -> Result<Id> {
         let mut scratch = crate::algo::memory::Reservation::new(ctl, 0)?;
         if let Ok(i) = self.snap.generation.vocab.find_with_checked(key, |need| {
-            scratch.grow_to(
+            Ok(scratch.grow_to(
                 crate::algo::memory::bytes::<u8>(need)?
                     .checked_mul(2)
                     .ok_or_else(|| self.memory_exceeded(u64::MAX))?,
-            )
+            )?)
         })? {
             return Ok(Id::vocab(i));
         }
@@ -4597,7 +4597,7 @@ impl Ctx {
                             let bound = bytes::<u8>(need)?
                                 .checked_mul(2)
                                 .ok_or_else(|| Error::invalid("algorithm key scratch overflows"))?;
-                            scratch.grow_to(bound)
+                            Ok(scratch.grow_to(bound)?)
                         },
                         &mut f,
                     )?

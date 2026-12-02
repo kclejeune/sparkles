@@ -11,24 +11,7 @@ use std::collections::BTreeMap;
 pub const FORMAT_VERSION: u32 = 1;
 
 /// How distances (and lengths, areas) are measured on geographic coordinates.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum DistanceModel {
-    /// on the WGS 84 ellipsoid (Karney's algorithms)
-    #[default]
-    Geodesic,
-    /// on a sphere of the mean Earth radius (faster, up to about 0.5 % off)
-    Haversine,
-}
-
-impl DistanceModel {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            DistanceModel::Geodesic => "geodesic",
-            DistanceModel::Haversine => "haversine",
-        }
-    }
-}
+pub use sparkles_geometry::DistanceModel;
 
 /// Spatial index configuration of a dataset (`geo.json`; the body of `PUT /$/geo/{ds}`,
 /// where an empty body or `{}` means the defaults).

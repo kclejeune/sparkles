@@ -22,6 +22,9 @@ sparkles-owl = { path = "crates/sparkles-owl" }
 sparkles-ontology = { path = "crates/sparkles-ontology" }
 sparkles-mapping = { path = "crates/sparkles-mapping" }
 sparkles-schema = { path = "crates/sparkles-schema" }
+sparkles-geometry = { path = "crates/sparkles-geometry" }
+sparkles-text = { path = "crates/sparkles-text" }
+sparkles-graph = { path = "crates/sparkles-graph" }
 sparkles-backup = { path = "crates/sparkles-backup" }
 sparkles-fmt = { path = "crates/sparkles-fmt" }
 sparkles-client = { path = "crates/sparkles-client", default-features = false }

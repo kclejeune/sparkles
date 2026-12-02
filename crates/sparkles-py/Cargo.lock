@@ -3061,14 +3061,10 @@ dependencies = [
  "bzip2",
  "flate2",
  "fsst-rs",
- "geo",
- "geo-index",
- "geographiclib-rs",
  "hashbrown 0.16.1",
  "icu_normalizer",
  "ipnet",
  "json-event-parser",
- "levenshtein_automata",
  "libc",
  "liblzma",
  "lz4_flex 0.14.0",
@@ -3089,7 +3085,6 @@ dependencies = [
  "regex",
  "regex-automata",
  "reqwest",
- "rust-stemmers",
  "rustc-hash 2.1.3",
  "same-file",
  "serde",
@@ -3099,16 +3094,46 @@ dependencies = [
  "sparesults",
  "spargebra",
  "sparkles-budget",
+ "sparkles-geometry",
+ "sparkles-graph",
  "sparkles-ontology",
+ "sparkles-text",
  "stacker",
  "tantivy",
- "tantivy-fst",
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
  "tracing",
  "uuid",
  "zstd 0.14.3",
+]
+
+[[package]]
+name = "sparkles-geometry"
+version = "0.1.0"
+dependencies = [
+ "geo",
+ "geo-index",
+ "geographiclib-rs",
+ "oxiri",
+ "oxrdf",
+ "parking_lot",
+ "quick-xml 0.37.5",
+ "rustc-hash 2.1.3",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "sparkles-graph"
+version = "0.1.0"
+dependencies = [
+ "parking_lot",
+ "rayon",
+ "rustc-hash 2.1.3",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
 ]
 
 [[package]]
@@ -3301,6 +3326,20 @@ dependencies = [
  "sparkles-schema",
  "thiserror 2.0.21",
  "tracing",
+]
+
+[[package]]
+name = "sparkles-text"
+version = "0.1.0"
+dependencies = [
+ "levenshtein_automata",
+ "regex",
+ "rust-stemmers",
+ "rustc-hash 2.1.3",
+ "serde",
+ "tantivy",
+ "tantivy-fst",
+ "thiserror 2.0.21",
 ]
 
 [[package]]

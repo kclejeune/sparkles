@@ -21,12 +21,14 @@ on:
     tags: ['node-v*']
     paths: &paths
       - 'crates/sparkles/**'
+      - 'crates/sparkles-graph/**'
       - 'crates/sparkles-alloc/**'
       - 'crates/sparkles-budget/**'
       - 'crates/sparkles-backup/**'
       - 'crates/sparkles-client/**'
       - 'crates/sparkles-core/**'
       - 'crates/sparkles-fmt/**'
+      - 'crates/sparkles-geometry/**'
       - 'crates/sparkles-graphql/**'
       - 'crates/sparkles-mapping/**'
       - 'crates/sparkles-memory-import/**'
@@ -40,6 +42,7 @@ on:
       - 'crates/sparkles-server/**'
       - 'crates/sparkles-shacl/**'
       - 'crates/sparkles-shex/**'
+      - 'crates/sparkles-text/**'
       - '!crates/sparkles*/tests/**'
       - '!crates/sparkles*/benches/**'
       - '!crates/sparkles*/examples/**'
