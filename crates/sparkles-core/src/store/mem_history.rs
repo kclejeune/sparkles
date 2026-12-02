@@ -70,26 +70,53 @@ impl Store {
 
     /// Keep the live state as a past one, if the window or an active replay fence wants
     /// it, before commit `head` replaces it. Call with the writer lock held.
-    pub(super) fn remember_past(&self, head: u64) {
+    ///
+    /// When retention windows are disabled and no replay fence is registered, returns
+    /// without loading the ArcSwap fence view or acquiring the clock mutex.
+    pub(super) fn remember_past(&self, head: u64, prev_commit: Option<CommitInfo>) {
         let Some(mem) = &self.mem_history else { return };
-        let now = self.now_ms();
         let mut m = mem.lock();
         let r = m.retention;
-        let fenced = m
-            .replay_fences
-            .as_ref()
-            .and_then(|view| view.floor_at(now))
-            .is_some();
-        if r.keep_commits.is_none_or(|n| n == 0) && r.keep_age_ms.is_none() && !fenced {
-            if !m.window.is_empty() {
+        let windowed = r.keep_commits.is_some_and(|n| n > 0) || r.keep_age_ms.is_some();
+        let has_fences = self.replay_fences.has_any();
+        if !windowed && !has_fences {
+            if !m.window.is_empty() || !m.replay_held.is_empty() {
                 m.window.clear();
+                m.replay_held.clear();
+                m.trim_configurations(head);
+            }
+            return;
+        }
+        let now = self.now_ms();
+        let fence_floor = if has_fences {
+            m.replay_fences.as_ref().and_then(|view| view.floor_at(now))
+        } else {
+            None
+        };
+        if !windowed && fence_floor.is_none() {
+            if !m.window.is_empty() || !m.replay_held.is_empty() {
+                m.window.clear();
+                m.replay_held.clear();
                 m.trim_configurations(head);
             }
             return;
         }
         let prev = self.current.load_full();
-        if prev.commit < head && m.window.back().is_none_or(|s| s.commit < prev.commit) {
-            m.window.push_back(Arc::new(past(&prev)));
+        let prev_past = (prev.commit < head).then(|| Arc::new(past(&prev)));
+        if let Some(ref snap) = prev_past {
+            if windowed && m.window.back().is_none_or(|s| s.commit < prev.commit) {
+                m.window.push_back(snap.clone());
+            }
+            if let Some(floor) = fence_floor
+                && prev.commit >= floor
+            {
+                let info = prev_commit
+                    .or_else(|| m.kept_commit(prev.commit))
+                    .or_else(|| self.catalog.lock().get(prev.commit));
+                if let Some(info) = info {
+                    m.replay_held.insert(prev.commit, (info, snap.clone()));
+                }
+            }
         }
         let cat = self.catalog.lock();
         let ts = |s: u64| match s == head {
@@ -203,7 +230,8 @@ impl Store {
 
     pub(super) fn mem_set_retention(&self, r: Retention) {
         let Some(mem) = &self.mem_history else { return };
-        let head = self.guarded_writer().head.seq;
+        let w = self.guarded_writer();
+        let head = w.head.seq;
         let now = self.now_ms();
         let mut m = mem.lock();
         m.retention = r;

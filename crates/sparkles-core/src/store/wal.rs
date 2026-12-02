@@ -914,6 +914,8 @@ pub(crate) struct WalCursor {
     txn: Vec<u8>,
     version: u32,
     configuration: Option<crate::evidence::Sha256Digest>,
+    capture_control: bool,
+    control: Vec<u8>,
 }
 
 impl WalCursor {
@@ -956,11 +958,24 @@ impl WalCursor {
             txn: Vec::new(),
             version,
             configuration: None,
+            capture_control: false,
+            control: Vec::new(),
         })
     }
 
     pub(crate) fn buffer_bytes(&self) -> u64 {
-        (self.r.capacity() + self.txn.capacity()) as u64
+        (self.r.capacity() + self.txn.capacity() + self.control.capacity()) as u64
+    }
+
+    pub(crate) fn capture_control(&mut self, enable: bool) {
+        self.capture_control = enable;
+        if !enable {
+            self.control.clear();
+        }
+    }
+
+    pub(crate) fn control_payload(&self) -> &[u8] {
+        &self.control
     }
 
     pub fn new(file: File, path: &Path, from: WalPoint) -> Result<WalCursor> {
@@ -1076,6 +1091,7 @@ impl WalCursor {
         let seq = match metadata {
             Some(Ok((seq, _, _, flags))) => {
                 self.configuration = configuration_records(&self.txn, self.version, flags)?;
+                self.control.clear();
                 if flags & commit::WAL_FLAG_CONTROL != 0 {
                     // The control frame was sealed with the quads and checked above. The
                     // cursor's readers decode quads, so it hands them the transaction
@@ -1083,7 +1099,13 @@ impl WalCursor {
                     let n = self.txn.len() / WAL_REC;
                     let mut kept = 0;
                     for r in 0..n {
-                        if self.txn[r * WAL_REC] != WAL_CONTROL {
+                        if self.txn[r * WAL_REC] == WAL_CONTROL {
+                            if self.capture_control {
+                                self.control.extend_from_slice(
+                                    &self.txn[r * WAL_REC + 1..(r + 1) * WAL_REC],
+                                );
+                            }
+                        } else {
                             self.txn
                                 .copy_within(r * WAL_REC..(r + 1) * WAL_REC, kept * WAL_REC);
                             kept += 1;

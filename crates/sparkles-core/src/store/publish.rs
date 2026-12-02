@@ -114,7 +114,16 @@ impl Store {
         {
             log.push(change);
         }
-        self.catalog.lock().append(c.info);
+        let prev_commit = {
+            let mut cat = self.catalog.lock();
+            let prev = if self.root.is_none() {
+                seq.checked_sub(1).and_then(|s| cat.get(s))
+            } else {
+                None
+            };
+            cat.append(c.info);
+            prev
+        };
         // An in-memory store keeps annotations and past states only for the window its
         // catalog keeps. A store with a log keeps them on disk, so it has neither step.
         if self.root.is_none() {
@@ -126,7 +135,7 @@ impl Store {
             self.guard_committed(seq);
         }
         if self.root.is_none() {
-            self.remember_past(seq);
+            self.remember_past(seq, prev_commit);
         }
         // before the publication: a view runtime woken by it finds the changes
         if let Some(changes) = c.changes {

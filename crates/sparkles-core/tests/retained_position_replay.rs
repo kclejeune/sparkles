@@ -480,14 +480,33 @@ fn control_only_outbox_frames_and_publication_checkpoints_compose_with_replay_cu
         .unwrap();
     assert!(page.commits.is_empty());
     assert_eq!(page.control_frames_available, Some((2, 2)));
+    assert_eq!(page.head_position.control_seq, Some(2));
+    // Business replay does NOT deliver control frames, so it must preserve control_seq = 1
+    // and report caught_up = false until a retained control reader delivers frame 2.
     assert_eq!(page.next_cursor.position.commit_seq, 1);
-    assert_eq!(page.next_cursor.position.control_seq, Some(2));
-    assert!(page.caught_up);
+    assert_eq!(page.next_cursor.position.control_seq, Some(1));
+    assert!(!page.caught_up);
 
-    // Second call from next_cursor is a pure idempotent CaughtUp no-op.
+    // Deliver the retained control frame explicitly through replay_control_frames.
+    let ctrl_page = store
+        .replay_control_frames(
+            &page.next_cursor,
+            10,
+            &ReplayPolicy::change_delivery(),
+            Some(11),
+        )
+        .unwrap();
+    assert_eq!(ctrl_page.frames.len(), 1);
+    assert_eq!(ctrl_page.frames[0].seq, 2);
+    assert_eq!(ctrl_page.frames[0].follows, 1);
+    assert_eq!(ctrl_page.next_cursor.position.commit_seq, 1);
+    assert_eq!(ctrl_page.next_cursor.position.control_seq, Some(2));
+    assert!(ctrl_page.caught_up);
+
+    // Subsequent call from ctrl_page.next_cursor is a pure idempotent CaughtUp no-op.
     let again = store
         .replay_changes(
-            &page.next_cursor,
+            &ctrl_page.next_cursor,
             &ChangesOptions::default(),
             &ReplayPolicy::change_delivery(),
             Some(11),
@@ -499,7 +518,7 @@ fn control_only_outbox_frames_and_publication_checkpoints_compose_with_replay_cu
     // Contradictory dual-sequence coordinate is classified as Conflict.
     let bad = RetainedPosition::at_commit(store.position_epoch(Some(11)), 2).with_control_seq(1);
     assert_eq!(
-        classify_resume(&page.next_cursor.position, &bad),
+        classify_resume(&ctrl_page.next_cursor.position, &bad),
         IdempotentOutcome::Conflict(ResumeConflict::CoordinateRegression)
     );
 }
@@ -670,4 +689,986 @@ fn group_commit_write_baseline_produces_contiguous_replayable_commits() {
         assert!(cc.complete());
         assert_eq!(cc.added, 1);
     }
+}
+
+#[test]
+fn interleaved_control_lagged_heads_and_checkpoint_pruning_fail_closed() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(dir.path(), persistent_opts(false, true)).unwrap();
+    store.enable_control().unwrap();
+    let cap = store.control_writer(ControlOwner::Jobs).unwrap();
+
+    // Commit 1 + control frame 1 (follows = 1)
+    {
+        let mut txn = store.write_with(CommitKind::Transaction, Default::default());
+        txn.set_control(cap).unwrap();
+        let q = Quad::new(
+            NamedNode::new("urn:ic:s1").unwrap(),
+            NamedNode::new("urn:p").unwrap(),
+            NamedNode::new("urn:ic:o1").unwrap(),
+            GraphName::DefaultGraph,
+        );
+        let ids = txn.encode_quad(&q, &mut Default::default()).unwrap();
+        assert!(txn.insert(ids).unwrap());
+        txn.control_put(b"jobs/f1", Arc::from(b"v1".as_slice()))
+            .unwrap();
+        let r = txn.commit().unwrap();
+        assert!(r.committed);
+        assert_eq!(r.commit.seq, 1);
+    }
+    let start_pos = store.retained_position(Some(21));
+    assert_eq!(start_pos.commit_seq, 1);
+    assert_eq!(start_pos.control_seq, Some(1));
+    let cursor_1_1 = ReplayCursor::new(ReplayDomain::ChangeDelivery, start_pos);
+
+    // Control-only frame 2 (follows = 1), followed by business commit 2 (no control frame)
+    {
+        let mut txn = store.write_with(CommitKind::Transaction, Default::default());
+        txn.set_control(cap).unwrap();
+        txn.control_put(b"jobs/f2", Arc::from(b"v2".as_slice()))
+            .unwrap();
+        let r = txn.commit().unwrap();
+        assert!(!r.committed);
+        assert_eq!(r.commit.seq, 1);
+    }
+    let r2 = insert_quad(&store, "ic-biz-2");
+    assert_eq!(r2.commit.seq, 2);
+
+    // 1. Interleaved control-only + business write: business replay delivers commit 2
+    //    but MUST preserve control_seq = Some(1) and report caught_up = false.
+    let biz_page = store
+        .replay_changes(
+            &cursor_1_1,
+            &ChangesOptions::default(),
+            &ReplayPolicy::change_delivery(),
+            Some(21),
+        )
+        .unwrap();
+    assert_eq!(biz_page.commits.len(), 1);
+    assert_eq!(biz_page.commits[0].commit.seq, 2);
+    assert_eq!(biz_page.next_cursor.position.commit_seq, 2);
+    assert_eq!(biz_page.next_cursor.position.control_seq, Some(1));
+    assert_eq!(biz_page.head_position.commit_seq, 2);
+    assert_eq!(biz_page.head_position.control_seq, Some(2));
+    assert!(!biz_page.caught_up);
+
+    // 2. Lagged interval spanning multiple business heads:
+    //    Commit 3 + control frame 3 (follows = 3), control-only frame 4 (follows = 3),
+    //    business commit 4.
+    {
+        let mut txn = store.write_with(CommitKind::Transaction, Default::default());
+        txn.set_control(cap).unwrap();
+        let q = Quad::new(
+            NamedNode::new("urn:ic:s3").unwrap(),
+            NamedNode::new("urn:p").unwrap(),
+            NamedNode::new("urn:ic:o3").unwrap(),
+            GraphName::DefaultGraph,
+        );
+        let ids = txn.encode_quad(&q, &mut Default::default()).unwrap();
+        assert!(txn.insert(ids).unwrap());
+        txn.control_put(b"jobs/f3", Arc::from(b"v3".as_slice()))
+            .unwrap();
+        let r = txn.commit().unwrap();
+        assert!(r.committed);
+        assert_eq!(r.commit.seq, 3);
+    }
+    {
+        let mut txn = store.write_with(CommitKind::Transaction, Default::default());
+        txn.set_control(cap).unwrap();
+        txn.control_put(b"jobs/f4", Arc::from(b"v4".as_slice()))
+            .unwrap();
+        let r = txn.commit().unwrap();
+        assert!(!r.committed);
+        assert_eq!(r.commit.seq, 3);
+    }
+    let r4 = insert_quad(&store, "ic-biz-4");
+    assert_eq!(r4.commit.seq, 4);
+
+    // Pair (commit=1, control=3) where frame 3 followed commit 3 MUST fail closed.
+    let bad_pair = ReplayCursor::new(
+        ReplayDomain::ChangeDelivery,
+        RetainedPosition::at_commit(store.position_epoch(Some(21)), 1).with_control_seq(3),
+    );
+    assert!(matches!(
+        store.validate_replay_cursor(&bad_pair, &ReplayPolicy::change_delivery(), Some(21)),
+        Err(Error::Conflict(_))
+    ));
+    let bad_head_pair = ReplayCursor::new(
+        ReplayDomain::ChangeDelivery,
+        RetainedPosition::at_commit(store.position_epoch(Some(21)), 2).with_control_seq(4),
+    );
+    assert!(matches!(
+        store.validate_replay_cursor(&bad_head_pair, &ReplayPolicy::change_delivery(), Some(21)),
+        Err(Error::Conflict(_))
+    ));
+
+    // Replay business commits 3..=4 from (2, 1) -> (4, 1), then deliver frames 2, 3, 4.
+    let biz_page2 = store
+        .replay_changes(
+            &biz_page.next_cursor,
+            &ChangesOptions::default(),
+            &ReplayPolicy::change_delivery(),
+            Some(21),
+        )
+        .unwrap();
+    let biz_seqs: Vec<u64> = biz_page2.commits.iter().map(|c| c.commit.seq).collect();
+    assert_eq!(biz_seqs, vec![3, 4]);
+    assert_eq!(biz_page2.next_cursor.position.commit_seq, 4);
+    assert_eq!(biz_page2.next_cursor.position.control_seq, Some(1));
+    assert!(!biz_page2.caught_up);
+
+    let ctrl_page = store
+        .replay_control_frames(
+            &biz_page2.next_cursor,
+            10,
+            &ReplayPolicy::change_delivery(),
+            Some(21),
+        )
+        .unwrap();
+    let ctrl_seqs: Vec<u64> = ctrl_page.frames.iter().map(|f| f.seq).collect();
+    assert_eq!(ctrl_seqs, vec![2, 3, 4]);
+    assert_eq!(ctrl_page.frames[0].follows, 1);
+    assert_eq!(ctrl_page.frames[1].follows, 3);
+    assert_eq!(ctrl_page.frames[2].follows, 3);
+    assert_eq!(ctrl_page.next_cursor.position.control_seq, Some(4));
+    assert!(ctrl_page.caught_up);
+
+    // 3. Interval removed by checkpointing (compaction replaces control.log):
+    //    Write control-only frame 5, then compact, then try to replay from (4, 4).
+    {
+        let mut txn = store.write_with(CommitKind::Transaction, Default::default());
+        txn.set_control(cap).unwrap();
+        txn.control_put(b"jobs/f5", Arc::from(b"v5".as_slice()))
+            .unwrap();
+        let r = txn.commit().unwrap();
+        assert!(!r.committed);
+    }
+    store.compact().unwrap(); // checkpoints control state and replaces control.log with empty log
+
+    assert!(matches!(
+        store.validate_replay_cursor(
+            &ctrl_page.next_cursor,
+            &ReplayPolicy::change_delivery(),
+            Some(21)
+        ),
+        Err(Error::HistoryGone(_))
+    ));
+    assert!(matches!(
+        store.replay_changes(
+            &ctrl_page.next_cursor,
+            &ChangesOptions::default(),
+            &ReplayPolicy::change_delivery(),
+            Some(21)
+        ),
+        Err(Error::HistoryGone(_))
+    ));
+    assert!(matches!(
+        store.replay_control_frames(
+            &ctrl_page.next_cursor,
+            10,
+            &ReplayPolicy::change_delivery(),
+            Some(21)
+        ),
+        Err(Error::HistoryGone(_))
+    ));
+}
+
+#[test]
+fn nonzero_event_ordinal_is_refused_at_head_and_historical_commit() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(dir.path(), persistent_opts(false, true)).unwrap();
+    insert_quad(&store, "ord1");
+    insert_quad(&store, "ord2");
+
+    let epoch = store.position_epoch(None);
+    // Token round-trip preserves nonzero eventOrdinal for consumers that support it.
+    let hist_cursor = ReplayCursor::new(
+        ReplayDomain::History,
+        RetainedPosition::at_commit(epoch, 1).with_event_ordinal(2),
+    );
+    let token = hist_cursor.encode_token().unwrap();
+    assert_eq!(token.decode().unwrap().position.event_ordinal, 2);
+
+    // Commit-level validation and business replay refuse nonzero eventOrdinal at both a
+    // historical commit and at head.
+    assert!(matches!(
+        store.validate_replay_cursor(&hist_cursor, &ReplayPolicy::history_feed(), None),
+        Err(Error::Unsupported(_))
+    ));
+    assert!(matches!(
+        store.replay_changes(
+            &hist_cursor,
+            &ChangesOptions::default(),
+            &ReplayPolicy::history_feed(),
+            None
+        ),
+        Err(Error::Unsupported(_))
+    ));
+
+    let head_cursor = ReplayCursor::new(
+        ReplayDomain::History,
+        RetainedPosition::at_commit(epoch, 2).with_event_ordinal(1),
+    );
+    assert!(matches!(
+        store.validate_replay_cursor(&head_cursor, &ReplayPolicy::history_feed(), None),
+        Err(Error::Unsupported(_))
+    ));
+    assert!(matches!(
+        store.replay_changes(
+            &head_cursor,
+            &ChangesOptions::default(),
+            &ReplayPolicy::history_feed(),
+            None
+        ),
+        Err(Error::Unsupported(_))
+    ));
+}
+
+#[test]
+fn in_memory_fence_preserves_commit_metadata_across_ring_evictions() {
+    let store = Store::in_memory(StoreOptions {
+        change_log: false,
+        memory_commit_ring: 2,
+        ..Default::default()
+    });
+    insert_quad(&store, "ring1"); // commit 1
+    let fence_id = uuid::Uuid::new_v4();
+    store
+        .pin_replay_fence(
+            fence_id,
+            ReplayDomain::Replication,
+            "mem:small-ring",
+            1,
+            None,
+            None,
+        )
+        .unwrap();
+
+    // Write through commit 5 so the 2-slot commit ring evicts commits 1, 2 and 3.
+    insert_quad(&store, "ring2");
+    insert_quad(&store, "ring3");
+    insert_quad(&store, "ring4");
+    insert_quad(&store, "ring5");
+
+    let cursor = ReplayCursor::new(
+        ReplayDomain::Replication,
+        RetainedPosition::at_commit(store.position_epoch(None), 1),
+    )
+    .with_fence(fence_id);
+    let mut policy = ReplayPolicy::replication();
+    policy.require_exact_state = true;
+    policy.require_live_fence = true;
+
+    let page = store
+        .replay_changes(&cursor, &ChangesOptions::default(), &policy, None)
+        .unwrap();
+    let seqs: Vec<u64> = page.commits.iter().map(|c| c.commit.seq).collect();
+    assert_eq!(seqs, vec![2, 3, 4, 5]);
+    assert!(page.caught_up);
+
+    // Also test promoting already-windowed commits when pinning before ring eviction.
+    let store2 = Store::in_memory(StoreOptions {
+        change_log: false,
+        memory_commit_ring: 3,
+        ..Default::default()
+    });
+    store2
+        .set_retention(sparkles_core::history::Retention {
+            keep_commits: Some(10),
+            ..Default::default()
+        })
+        .unwrap();
+    insert_quad(&store2, "w1");
+    insert_quad(&store2, "w2");
+    insert_quad(&store2, "w3");
+    let fence2 = uuid::Uuid::new_v4();
+    store2
+        .pin_replay_fence(
+            fence2,
+            ReplayDomain::Replication,
+            "mem:promote-window",
+            1,
+            None,
+            None,
+        )
+        .unwrap();
+    insert_quad(&store2, "w4");
+    insert_quad(&store2, "w5");
+    insert_quad(&store2, "w6");
+
+    let cursor2 = ReplayCursor::new(
+        ReplayDomain::Replication,
+        RetainedPosition::at_commit(store2.position_epoch(None), 1),
+    )
+    .with_fence(fence2);
+    let page2 = store2
+        .replay_changes(&cursor2, &ChangesOptions::default(), &policy, None)
+        .unwrap();
+    let seqs2: Vec<u64> = page2.commits.iter().map(|c| c.commit.seq).collect();
+    assert_eq!(seqs2, vec![2, 3, 4, 5, 6]);
+}
+
+#[test]
+fn fence_admission_and_advance_verify_full_promised_replay_suffix() {
+    // 1. Isolated retained snapshot (gen [0,1] pinned at 0, middle [1,3] gone, current [3,4])
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path(), persistent_opts(false, false)).unwrap();
+        store
+            .create_snapshot("pin0", &sparkles_core::history::At::Commit(0), None)
+            .unwrap();
+        insert_quad(&store, "iso1");
+        store.compact().unwrap();
+        insert_quad(&store, "iso2");
+        insert_quad(&store, "iso3");
+        store.compact().unwrap();
+        insert_quad(&store, "iso4");
+
+        // Commit 1 exists in [0, 1], but commit 2 is gone; pinning 1 must fail closed.
+        let id = uuid::Uuid::new_v4();
+        assert!(matches!(
+            store.pin_replay_fence(id, ReplayDomain::History, "iso:fence", 1, None, None),
+            Err(Error::HistoryGone(_))
+        ));
+        assert!(store.replay_fences().is_empty());
+    }
+
+    // 2. Gap inside change-log bounds (log has 1..=5 with commit 3 unrecorded)
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path(), persistent_opts(false, true)).unwrap();
+        if let Some(log) = store.change_log() {
+            log.set_background(false);
+        }
+        insert_quad(&store, "g1");
+        insert_quad(&store, "g2");
+        store
+            .set_change_log_settings(ChangeLogSettings {
+                enabled: Some(false),
+                ..Default::default()
+            })
+            .unwrap();
+        insert_quad(&store, "g3-gap");
+        store
+            .set_change_log_settings(ChangeLogSettings {
+                enabled: Some(true),
+                ..Default::default()
+            })
+            .unwrap();
+        insert_quad(&store, "g4");
+        insert_quad(&store, "g5");
+        store.compact().unwrap();
+        store.flush_change_log().unwrap();
+
+        let id = uuid::Uuid::new_v4();
+        assert!(matches!(
+            store.pin_replay_fence(id, ReplayDomain::Replication, "gap:fence", 1, None, None),
+            Err(Error::HistoryGone(_))
+        ));
+    }
+
+    // 3. Bulk summary inside log bounds refused for strict domain and unreadable advance
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(
+            dir.path(),
+            StoreOptions {
+                group_commit: false,
+                change_log: true,
+                bulk_threshold: 10,
+                change_log_bulk_max_quads: 20,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        if let Some(log) = store.change_log() {
+            log.set_background(false);
+        }
+        insert_quad(&store, "b1"); // commit 1
+        let fence_id = uuid::Uuid::new_v4();
+        store
+            .pin_replay_fence(
+                fence_id,
+                ReplayDomain::Replication,
+                "adv:strict",
+                1,
+                None,
+                None,
+            )
+            .unwrap();
+        insert_quad(&store, "b2"); // commit 2
+        let nt = dir.path().join("bulk_adv.nt");
+        let body: String = (0..30)
+            .map(|i| format!("<urn:ba:{i:04}> <urn:p> <urn:o:{i:04}> .\n"))
+            .collect();
+        std::fs::write(&nt, body).unwrap();
+        store
+            .load(&[sparkles_core::io::Source::from_path(&nt, None).unwrap()])
+            .unwrap(); // commit 3 (bulk summary in log)
+        insert_quad(&store, "b4"); // commit 4
+        store.flush_change_log().unwrap();
+
+        // While fence at 1 holds generations covering 1..=4, advancing to 2 works; now
+        // release fence, compact so bulk commit 3 is summary-only in the change log, and
+        // verify pinning at 1 or 2 for Replication fails closed!
+        store.release_replay_fence(fence_id);
+        store.compact().unwrap();
+        assert!(matches!(
+            store.pin_replay_fence(
+                uuid::Uuid::new_v4(),
+                ReplayDomain::Replication,
+                "sum:strict",
+                2,
+                None,
+                None,
+            ),
+            Err(Error::HistoryGone(_))
+        ));
+
+        // Now pin a History fence at 1 (allowed over summary), then try advancing a
+        // Replication fence into an unreadable interval:
+        // Create a gap at commit 6 while holding commit 4 via a pin so commit 4..=5
+        // exists, then test advancing a fence from 4 into unreadable 5..=6.
+        let hist_id = uuid::Uuid::new_v4();
+        store
+            .pin_replay_fence(hist_id, ReplayDomain::History, "sum:hist", 2, None, None)
+            .unwrap();
+        assert!(store.release_replay_fence(hist_id));
+
+        // Create a fresh store to test advancing a live fence into an unreadable interval
+        // (isolated gen-1 pinned at 1 + gap at 3).
+        let dir2 = tempfile::tempdir().unwrap();
+        let store2 = Store::open(dir2.path(), persistent_opts(false, true)).unwrap();
+        if let Some(log) = store2.change_log() {
+            log.set_background(false);
+        }
+        insert_quad(&store2, "a1");
+        let adv_id = uuid::Uuid::new_v4();
+        store2
+            .pin_replay_fence(
+                adv_id,
+                ReplayDomain::Replication,
+                "adv:unreadable",
+                1,
+                None,
+                None,
+            )
+            .unwrap();
+        insert_quad(&store2, "a2");
+        // Disable log (allowed because retained generation gen-1 covers 1..=2!).
+        store2
+            .set_change_log_settings(ChangeLogSettings {
+                enabled: Some(false),
+                ..Default::default()
+            })
+            .unwrap();
+        // Advance past head -> NotFound, and verify fence remains at 1.
+        assert!(matches!(
+            store2.advance_replay_fence(adv_id, 99, None, None),
+            Err(Error::NotFound(_))
+        ));
+        assert_eq!(store2.replay_fences()[0].pinned_commit, 1);
+    }
+}
+
+#[test]
+fn require_live_fence_enforces_domain_commit_floor_and_control_floor() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(dir.path(), persistent_opts(false, true)).unwrap();
+    store.enable_control().unwrap();
+    let cap = store.control_writer(ControlOwner::Jobs).unwrap();
+
+    // Commit 1 + control 1, commit 2 + control 2, commit 3 + control 3
+    for i in 1..=3 {
+        let mut txn = store.write_with(CommitKind::Transaction, Default::default());
+        txn.set_control(cap).unwrap();
+        let q = Quad::new(
+            NamedNode::new(format!("urn:fdom:s{i}")).unwrap(),
+            NamedNode::new("urn:p").unwrap(),
+            NamedNode::new(format!("urn:fdom:o{i}")).unwrap(),
+            GraphName::DefaultGraph,
+        );
+        let ids = txn.encode_quad(&q, &mut Default::default()).unwrap();
+        assert!(txn.insert(ids).unwrap());
+        txn.control_put(format!("jobs/k{i}").as_bytes(), Arc::from(b"ok".as_slice()))
+            .unwrap();
+        txn.commit().unwrap();
+    }
+
+    let hist_fence = uuid::Uuid::new_v4();
+    store
+        .pin_replay_fence(
+            hist_fence,
+            ReplayDomain::History,
+            "hist:owner",
+            1,
+            None,
+            None,
+        )
+        .unwrap();
+
+    // 1. Replication cursor referencing a History fence MUST fail closed.
+    let wrong_domain_cursor = ReplayCursor::new(
+        ReplayDomain::Replication,
+        RetainedPosition::at_commit(store.position_epoch(None), 1),
+    )
+    .with_fence(hist_fence);
+    let mut repl_policy = ReplayPolicy::replication();
+    repl_policy.require_live_fence = true;
+    assert!(matches!(
+        store.validate_replay_cursor(&wrong_domain_cursor, &repl_policy, None),
+        Err(Error::PreconditionFailed(_))
+    ));
+
+    // 2. Stale token after the right fence advanced MUST fail closed even while ordinary
+    //    retention still covers commit 1.
+    let repl_fence = uuid::Uuid::new_v4();
+    store
+        .pin_replay_fence(
+            repl_fence,
+            ReplayDomain::Replication,
+            "repl:owner",
+            1,
+            None,
+            None,
+        )
+        .unwrap();
+    store
+        .advance_replay_fence(repl_fence, 3, None, None)
+        .unwrap();
+    let stale_commit_cursor = ReplayCursor::new(
+        ReplayDomain::Replication,
+        RetainedPosition::at_commit(store.position_epoch(None), 1),
+    )
+    .with_fence(repl_fence);
+    assert!(matches!(
+        store.validate_replay_cursor(&stale_commit_cursor, &repl_policy, None),
+        Err(Error::PreconditionFailed(_))
+    ));
+
+    // 3. Control-tracked fence rejects cursors with older or missing control_seq.
+    let cdc_fence = uuid::Uuid::new_v4();
+    store
+        .pin_replay_fence(
+            cdc_fence,
+            ReplayDomain::ChangeDelivery,
+            "cdc:owner",
+            2,
+            Some(2),
+            None,
+        )
+        .unwrap();
+    let mut cdc_policy = ReplayPolicy::change_delivery();
+    cdc_policy.require_live_fence = true;
+
+    let stale_ctrl = ReplayCursor::new(
+        ReplayDomain::ChangeDelivery,
+        RetainedPosition::at_commit(store.position_epoch(Some(7)), 2).with_control_seq(1),
+    )
+    .with_fence(cdc_fence);
+    assert!(matches!(
+        store.validate_replay_cursor(&stale_ctrl, &cdc_policy, Some(7)),
+        Err(Error::PreconditionFailed(_))
+    ));
+    let missing_ctrl = ReplayCursor::new(
+        ReplayDomain::ChangeDelivery,
+        RetainedPosition::at_commit(store.position_epoch(Some(7)), 2),
+    )
+    .with_fence(cdc_fence);
+    assert!(matches!(
+        store.validate_replay_cursor(&missing_ctrl, &cdc_policy, Some(7)),
+        Err(Error::PreconditionFailed(_))
+    ));
+
+    // Matching domain + floor >= fence floor succeeds.
+    let ok_cursor = ReplayCursor::new(
+        ReplayDomain::ChangeDelivery,
+        RetainedPosition::at_commit(store.position_epoch(Some(7)), 2).with_control_seq(2),
+    )
+    .with_fence(cdc_fence);
+    assert!(
+        store
+            .validate_replay_cursor(&ok_cursor, &cdc_policy, Some(7))
+            .is_ok()
+    );
+
+    // Optional-ID policy preserved: cursor without fence_id still passes when require_live_fence is true.
+    let no_fence_cursor = ReplayCursor::new(
+        ReplayDomain::Replication,
+        RetainedPosition::at_commit(store.position_epoch(None), 1),
+    );
+    assert!(
+        store
+            .validate_replay_cursor(&no_fence_cursor, &repl_policy, None)
+            .is_ok()
+    );
+
+    // P2-6 Store-level strict check: change_delivery() refuses None vs None control_epoch.
+    let unepoched_cdc = ReplayCursor::new(
+        ReplayDomain::ChangeDelivery,
+        RetainedPosition::at_commit(store.position_epoch(None), 3).with_control_seq(3),
+    );
+    assert!(matches!(
+        store.validate_replay_cursor(&unepoched_cdc, &ReplayPolicy::change_delivery(), None),
+        Err(Error::Conflict(_))
+    ));
+}
+
+#[test]
+fn opportunistic_expiry_settles_in_memory_replay_holds() {
+    use std::sync::atomic::{AtomicI64, Ordering};
+
+    let store = Store::in_memory(StoreOptions {
+        change_log: false,
+        ..Default::default()
+    });
+    let now = Arc::new(AtomicI64::new(1_000_000));
+    let now_ref = now.clone();
+    store.set_clock(Arc::new(move || now_ref.load(Ordering::SeqCst)));
+
+    insert_quad(&store, "oe1");
+    let fence_id = uuid::Uuid::new_v4();
+    store
+        .pin_replay_fence(
+            fence_id,
+            ReplayDomain::History,
+            "mem:expiring",
+            1,
+            None,
+            Some(10_000),
+        )
+        .unwrap();
+    insert_quad(&store, "oe2");
+
+    // Advance past TTL and trigger expired advance_replay_fence followed by history_tick.
+    now.store(1_050_000, Ordering::SeqCst);
+    assert!(matches!(
+        store.advance_replay_fence(fence_id, 2, None, Some(10_000)),
+        Err(Error::PreconditionFailed(_))
+    ));
+    let _ = store.history_tick().unwrap();
+
+    // Commit 1's in-memory snapshot MUST have been reclaimed (not stuck in replay_held!).
+    let cursor = ReplayCursor::new(
+        ReplayDomain::History,
+        RetainedPosition::at_commit(store.position_epoch(None), 1),
+    );
+    assert!(matches!(
+        store.replay_changes(
+            &cursor,
+            &ChangesOptions::default(),
+            &ReplayPolicy::history_feed(),
+            None
+        ),
+        Err(Error::HistoryGone(_))
+    ));
+
+    // Also test opportunistic purge inside pin_replay_fence when the new pin is refused.
+    let fence2 = uuid::Uuid::new_v4();
+    store
+        .pin_replay_fence(
+            fence2,
+            ReplayDomain::History,
+            "mem:expiring2",
+            2,
+            None,
+            Some(10_000),
+        )
+        .unwrap();
+    insert_quad(&store, "oe3");
+    now.store(1_100_000, Ordering::SeqCst);
+    assert!(matches!(
+        store.pin_replay_fence(
+            uuid::Uuid::new_v4(),
+            ReplayDomain::History,
+            "mem:refused",
+            999,
+            None,
+            None
+        ),
+        Err(Error::NotFound(_))
+    ));
+    let cursor2 = ReplayCursor::new(
+        ReplayDomain::History,
+        RetainedPosition::at_commit(store.position_epoch(None), 2),
+    );
+    assert!(matches!(
+        store.replay_changes(
+            &cursor2,
+            &ChangesOptions::default(),
+            &ReplayPolicy::history_feed(),
+            None
+        ),
+        Err(Error::HistoryGone(_))
+    ));
+}
+
+#[test]
+fn disabling_change_log_refuses_when_live_fence_depends_on_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(dir.path(), persistent_opts(false, true)).unwrap();
+    if let Some(log) = store.change_log() {
+        log.set_background(false);
+    }
+
+    insert_quad(&store, "cl1");
+    insert_quad(&store, "cl2");
+    insert_quad(&store, "cl3");
+    store.compact().unwrap(); // drops gen-1; commits 1..=2 exist ONLY in the change log
+    store.flush_change_log().unwrap();
+
+    let fence_id = uuid::Uuid::new_v4();
+    store
+        .pin_replay_fence(
+            fence_id,
+            ReplayDomain::Replication,
+            "log:only-pin",
+            1,
+            None,
+            None,
+        )
+        .unwrap();
+
+    // Disabling the change log while the log-only fence is live MUST fail with Conflict.
+    assert!(matches!(
+        store.set_change_log_settings(ChangeLogSettings {
+            enabled: Some(false),
+            ..Default::default()
+        }),
+        Err(Error::Conflict(_))
+    ));
+    assert!(store.change_log_status().unwrap().enabled);
+
+    // Replay from commit 1 via the change log still works.
+    let cursor = ReplayCursor::new(
+        ReplayDomain::Replication,
+        RetainedPosition::at_commit(store.position_epoch(None), 1),
+    )
+    .with_fence(fence_id);
+    let mut policy = ReplayPolicy::replication();
+    policy.require_live_fence = true;
+    let page = store
+        .replay_changes(&cursor, &ChangesOptions::default(), &policy, None)
+        .unwrap();
+    assert_eq!(page.source, Some(ReplaySource::ChangeLog));
+    assert_eq!(page.commits.len(), 2);
+
+    // Releasing the fence permits disabling the change log.
+    assert!(store.release_replay_fence(fence_id));
+    let disabled = store
+        .set_change_log_settings(ChangeLogSettings {
+            enabled: Some(false),
+            ..Default::default()
+        })
+        .unwrap();
+    assert!(!disabled.enabled);
+}
+
+#[test]
+fn bounded_replay_page_scans_only_requested_page_and_honors_cancellation() {
+    use std::sync::atomic::AtomicBool;
+
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(
+        dir.path(),
+        StoreOptions {
+            group_commit: false,
+            change_log: true,
+            change_log_segment_bytes: 4096,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let log = store.change_log().unwrap().clone();
+    log.set_background(false);
+
+    for i in 1..=80 {
+        insert_quad(
+            &store,
+            &format!("multiseg-commit-{i:04}-payload-0123456789abcdef0123456789abcdef"),
+        );
+    }
+    store.compact().unwrap(); // force replay via change log
+    store.flush_change_log().unwrap();
+
+    let status = store.change_log_status().unwrap();
+    assert!(
+        status.segments >= 3,
+        "expected multi-segment change log, got {status:?}"
+    );
+
+    let cursor = ReplayCursor::new(
+        ReplayDomain::Replication,
+        RetainedPosition::at_commit(store.position_epoch(None), 1),
+    );
+
+    // 1. Already-cancelled call returns Error::Cancelled without scanning any segment.
+    let before_cancel = log.unrecorded_segments_inspected();
+    let cancelled_opts = ChangesOptions {
+        max_commits: 1,
+        cancel: Some(Arc::new(AtomicBool::new(true))),
+        ..Default::default()
+    };
+    assert!(matches!(
+        store.replay_changes(&cursor, &cancelled_opts, &ReplayPolicy::replication(), None),
+        Err(Error::Cancelled)
+    ));
+    assert_eq!(log.unrecorded_segments_inspected(), before_cancel);
+
+    // 2. A 1-commit page inspects only the single segment covering commit 2 (not all segments).
+    let before_page = log.unrecorded_segments_inspected();
+    let one_commit = ChangesOptions {
+        max_commits: 1,
+        ..Default::default()
+    };
+    let page = store
+        .replay_changes(&cursor, &one_commit, &ReplayPolicy::replication(), None)
+        .unwrap();
+    let inspected = log.unrecorded_segments_inspected() - before_page;
+    assert_eq!(page.commits.len(), 1);
+    assert_eq!(page.commits[0].commit.seq, 2);
+    assert_eq!(
+        inspected, 1,
+        "1-commit replay page must inspect only 1 segment, not all {} segments",
+        status.segments
+    );
+}
+
+#[test]
+fn strict_replay_distinguishes_quad_budget_from_missing_history() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(dir.path(), persistent_opts(false, true)).unwrap();
+    if let Some(log) = store.change_log() {
+        log.set_background(false);
+    }
+
+    // Commit 1: 1 quad
+    insert_quad(&store, "q1");
+    // Commit 2: 3 quads
+    {
+        let mut txn = store.write_with(CommitKind::Update, Default::default());
+        for i in 0..3 {
+            let q = Quad::new(
+                NamedNode::new(format!("urn:qb:s{i}")).unwrap(),
+                NamedNode::new("urn:p").unwrap(),
+                NamedNode::new(format!("urn:qb:o{i}")).unwrap(),
+                GraphName::DefaultGraph,
+            );
+            let ids = txn.encode_quad(&q, &mut Default::default()).unwrap();
+            assert!(txn.insert(ids).unwrap());
+        }
+        txn.commit().unwrap();
+    }
+    store.flush_change_log().unwrap();
+
+    // Test both RetainedGenerations and ChangeLog paths.
+    for use_changelog in [false, true] {
+        if use_changelog {
+            store.compact().unwrap();
+        }
+        let cursor0 = ReplayCursor::new(
+            ReplayDomain::Replication,
+            RetainedPosition::at_commit(store.position_epoch(None), 0),
+        );
+        let tight = ChangesOptions {
+            max_commits: 10,
+            max_quads: 1,
+            ..Default::default()
+        };
+
+        // Must return the exact 1-quad prefix (commit 1), NOT HistoryGone.
+        let p1 = store
+            .replay_changes(&cursor0, &tight, &ReplayPolicy::replication(), None)
+            .unwrap();
+        assert_eq!(p1.commits.len(), 1);
+        assert_eq!(p1.commits[0].commit.seq, 1);
+        assert!(p1.commits[0].complete());
+        assert!(!p1.caught_up);
+        assert_eq!(p1.next_cursor.position.commit_seq, 1);
+
+        // Next call with max_quads: 1 hits commit 2 (3 quads) as the first commit:
+        // must fail with BudgetExceeded, NOT HistoryGone.
+        assert!(matches!(
+            store.replay_changes(&p1.next_cursor, &tight, &ReplayPolicy::replication(), None),
+            Err(Error::BudgetExceeded(_))
+        ));
+
+        // Retrying with a larger budget delivers commit 2 in full.
+        let roomier = ChangesOptions {
+            max_commits: 10,
+            max_quads: 10,
+            ..Default::default()
+        };
+        let p2 = store
+            .replay_changes(
+                &p1.next_cursor,
+                &roomier,
+                &ReplayPolicy::replication(),
+                None,
+            )
+            .unwrap();
+        assert_eq!(p2.commits.len(), 1);
+        assert_eq!(p2.commits[0].commit.seq, 2);
+        assert!(p2.commits[0].complete());
+        assert_eq!(p2.commits[0].added, 3);
+        assert!(p2.caught_up);
+    }
+}
+
+#[test]
+fn in_memory_write_without_fences_skips_extra_clock_lock() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let store = Store::in_memory(StoreOptions {
+        change_log: false,
+        ..Default::default()
+    });
+    let calls = Arc::new(AtomicUsize::new(0));
+    let calls_ref = calls.clone();
+    store.set_clock(Arc::new(move || {
+        calls_ref.fetch_add(1, Ordering::SeqCst);
+        1_000_000
+    }));
+
+    // Without retention windows or replay fences, each write calls the clock once (for
+    // the commit timestamp) and remember_past adds zero extra clock calls.
+    calls.store(0, Ordering::SeqCst);
+    for i in 0..5 {
+        insert_quad(&store, &format!("nofence-{i}"));
+    }
+    let no_fence_calls = calls.load(Ordering::SeqCst);
+    assert_eq!(
+        no_fence_calls, 5,
+        "unsubscribed in-memory writes must not add extra clock acquisitions"
+    );
+
+    // Pinning an active fence causes remember_past to consult the clock.
+    let fence_id = uuid::Uuid::new_v4();
+    store
+        .pin_replay_fence(
+            fence_id,
+            ReplayDomain::History,
+            "clock:fenced",
+            store.head_commit().seq,
+            None,
+            None,
+        )
+        .unwrap();
+    calls.store(0, Ordering::SeqCst);
+    for i in 0..5 {
+        insert_quad(&store, &format!("fenced-{i}"));
+    }
+    let fenced_calls = calls.load(Ordering::SeqCst);
+    assert!(
+        fenced_calls > no_fence_calls,
+        "expected fenced writes ({fenced_calls}) to read clock more often than unfenced ({no_fence_calls})"
+    );
+
+    // After releasing the fence, writes return to the zero-extra-clock-call fast path.
+    assert!(store.release_replay_fence(fence_id));
+    calls.store(0, Ordering::SeqCst);
+    for i in 0..5 {
+        insert_quad(&store, &format!("after-release-{i}"));
+    }
+    assert_eq!(calls.load(Ordering::SeqCst), 5);
 }

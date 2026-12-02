@@ -762,6 +762,8 @@ pub struct ChangeLog {
     background: AtomicBool,
     /// lowest commit pinned by an active replay retention fence (`u64::MAX` when none)
     replay_floor: arc_swap::ArcSwapOption<AtomicU64>,
+    /// number of segments inspected by `unrecorded_in*` (telemetry / regression tests)
+    unrecorded_segments_inspected: AtomicU64,
     me: Weak<ChangeLog>,
 }
 
@@ -824,6 +826,7 @@ impl ChangeLog {
             scheduled: AtomicBool::new(false),
             background: AtomicBool::new(true),
             replay_floor: arc_swap::ArcSwapOption::empty(),
+            unrecorded_segments_inspected: AtomicU64::new(0),
             me: me.clone(),
         })
     }
@@ -832,6 +835,12 @@ impl ChangeLog {
     /// pinned replay positions lock-free.
     pub(crate) fn bind_replay_floor(&self, floor: Arc<AtomicU64>) {
         self.replay_floor.store(Some(floor));
+    }
+
+    /// Cumulative number of overlapping segments inspected by `unrecorded_in*`.
+    #[doc(hidden)]
+    pub fn unrecorded_segments_inspected(&self) -> u64 {
+        self.unrecorded_segments_inspected.load(Ordering::Relaxed)
     }
 
     /// Open a persistent store's log: sealed segments are listed (their indexes are
@@ -1530,10 +1539,8 @@ impl ChangeLog {
         let mut stop = false;
         'segs: for i in order {
             let (sf, sl) = (inner.segs[i].first, inner.segs[i].last);
-            if sl < from || sf > to {
-                continue;
-            }
-            // holes between segments (damage) are reported as gaps
+            // holes between segments (damage) are reported as gaps even when the queried
+            // range lies entirely inside the intersegment gap
             if i > 0 && inner.segs[i - 1].last + 1 < sf {
                 let (a, b) = (inner.segs[i - 1].last + 1, sf - 1);
                 if a <= to && b >= from {
@@ -1543,6 +1550,9 @@ impl ChangeLog {
                         reason: UnrecordedReason::Gap,
                     });
                 }
+            }
+            if sl < from || sf > to {
+                continue;
             }
             let ix = self.index(&mut inner, i)?;
             let lo = ix.recs.partition_point(|r| r.seq < from);
@@ -1637,21 +1647,33 @@ impl ChangeLog {
     /// `from..=to`, inspecting only segment headers and indexes without decoding quad
     /// bodies.
     pub(crate) fn unrecorded_in(&self, from: u64, to: u64) -> Result<Vec<Unrecorded>> {
+        self.unrecorded_in_checked(from, to, &mut || Ok(()))
+    }
+
+    /// Like [`Self::unrecorded_in`], polling `check` before acquiring the log lock,
+    /// before loading each overlapping segment index, and periodically within the scan.
+    pub(crate) fn unrecorded_in_checked(
+        &self,
+        from: u64,
+        to: u64,
+        check: &mut dyn FnMut() -> Result<()>,
+    ) -> Result<Vec<Unrecorded>> {
+        check()?;
         if let Some(reader) = &self.readonly {
             return reader.scan(
                 from,
                 to,
                 &LogFilter::default(),
                 false,
-                &mut || Ok(()),
+                check,
                 &mut |_, _, _| Ok(false),
             );
         }
+        if from > to {
+            return Ok(Vec::new());
+        }
         let mut inner = self.inner.lock();
         let mut holes: Vec<Unrecorded> = Vec::new();
-        if from > to {
-            return Ok(holes);
-        }
         let Some(newest) = inner.last else {
             holes.push(Unrecorded {
                 from,
@@ -1677,9 +1699,8 @@ impl ChangeLog {
         }
         for i in 0..inner.segs.len() {
             let (sf, sl) = (inner.segs[i].first, inner.segs[i].last);
-            if sl < from || sf > to {
-                continue;
-            }
+            // Check intersegment gaps before skipping a following segment so a query
+            // entirely enclosed between two segments still reports the gap.
             if i > 0 && inner.segs[i - 1].last + 1 < sf {
                 let (a, b) = (inner.segs[i - 1].last + 1, sf - 1);
                 if a <= to && b >= from {
@@ -1690,6 +1711,15 @@ impl ChangeLog {
                     });
                 }
             }
+            if sf > to {
+                break;
+            }
+            if sl < from {
+                continue;
+            }
+            check()?;
+            self.unrecorded_segments_inspected
+                .fetch_add(1, Ordering::Relaxed);
             let ix = self.index(&mut inner, i)?;
             let lo = ix.recs.partition_point(|r| r.seq < from);
             let hi = ix.recs.partition_point(|r| r.seq <= to);
@@ -1699,7 +1729,10 @@ impl ChangeLog {
                         .get(hi)
                         .is_some_and(|record| record.hole.is_some_and(|(first, _)| first <= to)),
                 );
-            for r in &ix.recs[lo..hole_hi] {
+            for (idx, r) in ix.recs[lo..hole_hi].iter().enumerate() {
+                if idx & 0x3FF == 0 {
+                    check()?;
+                }
                 if let Some((f, reason)) = r.hole {
                     holes.push(Unrecorded {
                         from: f.max(from),
@@ -2136,8 +2169,18 @@ impl Store {
         }
         // the writer lock keeps commits out while the log starts or stops
         let w = self.guarded_writer();
-        log.flush(false)?;
-        log.set_settings(s, w.head.seq)?;
+        let turning_off = log.is_enabled() && !s.enabled.unwrap_or(log.limits.default_on);
+        if turning_off {
+            // Synchronize with replay fence admission so disabling the log cannot
+            // erase a log-only suffix protected by an active fence.
+            let _fences = self.lock_fences_for_changelog_disable(w.head.seq)?;
+            log.flush(false)?;
+            log.set_settings(s, w.head.seq)?;
+            drop(_fences);
+        } else {
+            log.flush(false)?;
+            log.set_settings(s, w.head.seq)?;
+        }
         drop(w);
         self.quota.invalidate();
         Ok(log.status())
@@ -2282,5 +2325,85 @@ mod settings_format_tests {
         ));
         std::fs::write(dir.path().join(CHANGE_LOG_FILE), r#"{"keepCommits": 5}"#).unwrap();
         assert_eq!(read_settings(dir.path()).unwrap().keep_commits, Some(5));
+    }
+
+    #[test]
+    fn unrecorded_in_reports_intersegment_gap_across_enclosed_overlapping_and_adjacent_ranges() {
+        let log = ChangeLog::memory(
+            uuid::Uuid::new_v4(),
+            LogLimits {
+                segment_bytes: 4096,
+                default_max_bytes: 0,
+                default_on: true,
+                bulk_max_quads: 100,
+            },
+        );
+        let mk_seg = |first: u64, last: u64| {
+            let mut ix = SegIndex::default();
+            for seq in first..=last {
+                ix.recs.push(RecEntry {
+                    seq,
+                    offset: 0,
+                    ts: seq as i64 * 1000,
+                    hole: None,
+                });
+            }
+            Segment {
+                first,
+                last,
+                last_ts: last as i64 * 1000,
+                bytes: 64,
+                path: None,
+                mem: Vec::new(),
+                sealed: true,
+                index: Some(Arc::new(ix)),
+            }
+        };
+        {
+            let mut inner = log.inner.lock();
+            inner.segs.push(mk_seg(1, 2));
+            inner.segs.push(mk_seg(5, 6));
+            inner.last = Some(6);
+        }
+
+        // Fully enclosed inside the intersegment gap (3..=4)
+        assert_eq!(
+            log.unrecorded_in(3, 4).unwrap(),
+            vec![Unrecorded {
+                from: 3,
+                to: 4,
+                reason: UnrecordedReason::Gap,
+            }]
+        );
+        // Overlapping left into the gap
+        assert_eq!(
+            log.unrecorded_in(2, 4).unwrap(),
+            vec![Unrecorded {
+                from: 3,
+                to: 4,
+                reason: UnrecordedReason::Gap,
+            }]
+        );
+        // Overlapping right out of the gap
+        assert_eq!(
+            log.unrecorded_in(4, 5).unwrap(),
+            vec![Unrecorded {
+                from: 4,
+                to: 4,
+                reason: UnrecordedReason::Gap,
+            }]
+        );
+        // Spanning both segments and the gap
+        assert_eq!(
+            log.unrecorded_in(1, 6).unwrap(),
+            vec![Unrecorded {
+                from: 3,
+                to: 4,
+                reason: UnrecordedReason::Gap,
+            }]
+        );
+        // Adjacent ranges outside the gap report no holes
+        assert!(log.unrecorded_in(1, 2).unwrap().is_empty());
+        assert!(log.unrecorded_in(5, 6).unwrap().is_empty());
     }
 }

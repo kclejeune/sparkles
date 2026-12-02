@@ -10,7 +10,7 @@
 //! feed resumes from any commit either source holds.
 
 use super::changelog::{ChangeCommit, LogCommit};
-use super::diff::{Keys, QuadKey, Step, key_quad};
+use super::diff::{Keys, OpenedStep, QuadKey, key_quad};
 use super::*;
 use crate::history::At;
 use rustc_hash::FxHashMap;
@@ -149,12 +149,46 @@ impl Page<'_> {
         true
     }
 
+    /// Add a commit under replay budget rules: when `allow_summary` is `false`, an exact
+    /// commit whose quad count exceeds `max_quads` is never downgraded to counts-only; it
+    /// stops the page to preserve any non-empty exact prefix, or returns
+    /// [`Error::BudgetExceeded`] when it is the first commit on the page.
+    fn push_replay(&mut self, c: CommitChanges, allow_summary: bool) -> Result<bool> {
+        if allow_summary {
+            return Ok(self.push(c));
+        }
+        if self.commits.len() >= self.o.max_commits.max(1) {
+            return Ok(false);
+        }
+        let max = self.o.max_quads;
+        if max > 0 && c.len() > max {
+            if !self.commits.is_empty() {
+                return Ok(false);
+            }
+            return Err(Error::BudgetExceeded(crate::Budget {
+                kind: crate::BudgetKind::Rows,
+                limit: max,
+                requested: c.len(),
+            }));
+        }
+        if max > 0 && !self.commits.is_empty() && self.listed + c.len() > max {
+            return Ok(false);
+        }
+        self.listed += c.len();
+        self.commits.push(c);
+        Ok(true)
+    }
+
     fn full(&self) -> bool {
         self.commits.len() >= self.o.max_commits.max(1)
     }
 }
 
 impl ChangesOptions {
+    pub(super) fn check(&self) -> Result<()> {
+        self.diff_options(0).check()
+    }
+
     fn diff_options(&self, max_quads: u64) -> DiffOptions {
         DiffOptions {
             graph: None,
@@ -200,7 +234,7 @@ impl Store {
             commits: Vec::new(),
             listed: 0,
         };
-        let mut last = head
+        let last = head
             .seq
             .min(after.saturating_add(o.max_commits.max(1) as u64));
         if after == head.seq {
@@ -243,35 +277,27 @@ impl Store {
                 commits: page.commits,
             });
         };
-        // the page stays within one readable range
-        let unreadable = {
-            let current = commit::generation_number(&self.snapshot().generation.name);
-            let h = hist.lock();
-            let ranges = h.reconstructable(current, head.seq);
-            match ranges.iter().find(|r| r.0 <= after && after <= r.1) {
-                Some(r) if r.1 > after => {
-                    last = last.min(r.1);
-                    None
+        // the page stays within one atomically planned and opened readable range
+        let steps = match self.plan_and_open_changes(after, last)? {
+            Ok((_planned_last, steps)) => steps,
+            Err(seq) => {
+                // the write-ahead logs no longer hold the next commit: the change log may
+                if let Some(p) = self.changes_from_log(after, last, head, o)? {
+                    return Ok(p);
                 }
-                found => Some(if found.is_some() { after + 1 } else { after }),
+                let h = hist.lock();
+                return Err(self.history_gone(&h, seq, head.seq, None, self.commit(seq)));
             }
         };
-        if let Some(seq) = unreadable {
-            // the write-ahead logs no longer hold the next commit: the change log may
-            if let Some(p) = self.changes_from_log(after, last, head, o)? {
-                return Ok(p);
-            }
-            let h = hist.lock();
-            return Err(self.history_gone(&h, seq, head.seq, None, self.commit(seq)));
-        }
-        for step in self.diff_plan(after, last)? {
+        for step in steps {
             match step {
-                Step::Log {
-                    generation,
+                OpenedStep::Log {
+                    generation_no,
+                    generation: gen_,
+                    mut cursor,
                     after: a,
                     through,
                 } => {
-                    let (gen_, mut cursor) = self.open_log(generation, a)?;
                     let mut keys = Keys::new(&gen_);
                     let mut local: FxHashMap<[Id; 4], bool> = FxHashMap::default();
                     let view = o.graphs.as_ref().filter(|a| !a.reads_everything());
@@ -279,7 +305,7 @@ impl Store {
                     loop {
                         let Some((seq, txn)) = cursor.next()? else {
                             return Err(Error::Corrupt(format!(
-                                "the log of generation {generation} ends before commit {through}"
+                                "the log of generation {generation_no} ends before commit {through}"
                             )));
                         };
                         if seq > a && seq <= through {
@@ -323,8 +349,8 @@ impl Store {
                         }
                     }
                 }
-                Step::Compare { a, b } => {
-                    // a bulk commit (the page has no gaps): compare its two states
+                OpenedStep::Compare { a, b } => {
+                    // a single bulk commit (b == a + 1): compare its two states
                     let max = o.max_quads;
                     let c = match self.diff(&At::Commit(a), &At::Commit(b), &o.diff_options(max)) {
                         Ok(d) => CommitChanges {
@@ -350,6 +376,261 @@ impl Store {
             head,
             commits: page.commits,
         })
+    }
+
+    /// Read a replay page strictly from retained generations (or in-memory history),
+    /// never silently falling back to the change log and keeping request `max_quads`
+    /// budgets distinct from missing history.
+    pub(super) fn replay_page_from_generations(
+        &self,
+        after: u64,
+        last: u64,
+        o: &ChangesOptions,
+        allow_summary: bool,
+    ) -> Result<Vec<CommitChanges>> {
+        if o.graphs
+            .as_ref()
+            .and_then(|a| a.triples.as_ref())
+            .is_some_and(|t| t.hides() && !t.state_independent())
+        {
+            return Err(Error::NotPermitted(
+                "the change feed is not available to a caller whose protections depend on \
+                 the data (classes or patterns); the diff between two commits is"
+                    .into(),
+            ));
+        }
+        o.check()?;
+        let mut page = Page {
+            o,
+            commits: Vec::new(),
+            listed: 0,
+        };
+        let meta = |seq: u64| {
+            self.commit(seq)
+                .ok_or_else(|| Error::NotFound(format!("commit {seq} is not in the catalog")))
+        };
+        let Some(hist) = &self.history else {
+            for s in after + 1..=last {
+                o.check()?;
+                let d = match self.diff(&At::Commit(s - 1), &At::Commit(s), &o.diff_options(0)) {
+                    Ok(d) => d,
+                    Err(e) if page.commits.is_empty() => return Err(e),
+                    Err(e @ (Error::Cancelled | Error::Timeout)) => return Err(e),
+                    Err(_) => break,
+                };
+                let c = CommitChanges {
+                    commit: d.to.commit,
+                    added: d.added,
+                    removed: d.removed,
+                    changes: Some(d.changes),
+                };
+                if !page.push_replay(c, allow_summary)? {
+                    break;
+                }
+            }
+            return Ok(page.commits);
+        };
+        let steps = match self.plan_and_open_changes(after, last)? {
+            Ok((_planned_last, steps)) => steps,
+            Err(seq) => {
+                let head = self.snapshot().commit;
+                let h = hist.lock();
+                return Err(self.history_gone(&h, seq, head, None, self.commit(seq)));
+            }
+        };
+        for step in steps {
+            match step {
+                OpenedStep::Log {
+                    generation_no,
+                    generation: gen_,
+                    mut cursor,
+                    after: a,
+                    through,
+                } => {
+                    let mut keys = Keys::new(&gen_);
+                    let mut local: FxHashMap<[Id; 4], bool> = FxHashMap::default();
+                    let view = o.graphs.as_ref().filter(|a| !a.reads_everything());
+                    let mut readable: FxHashMap<Arc<[u8]>, bool> = FxHashMap::default();
+                    loop {
+                        let Some((seq, txn)) = cursor.next()? else {
+                            return Err(Error::Corrupt(format!(
+                                "the log of generation {generation_no} ends before commit {through}"
+                            )));
+                        };
+                        if seq > a && seq <= through {
+                            o.check()?;
+                            local.clear();
+                            for d in txn.as_chunks::<WAL_REC>().0 {
+                                if !wal_is_quad(d[0]) {
+                                    continue;
+                                }
+                                match local.entry(wal::record_quad(d)) {
+                                    Entry::Occupied(e) => {
+                                        e.remove();
+                                    }
+                                    Entry::Vacant(e) => {
+                                        e.insert(d[0] == WAL_INSERT);
+                                    }
+                                }
+                            }
+                            let mut net: FxHashMap<QuadKey, bool> = FxHashMap::default();
+                            for (q, added) in local.drain() {
+                                let k = keys.quad(&q)?;
+                                if view.is_some_and(|a| {
+                                    !super::diff::visible_key(a, &mut readable, &k)
+                                }) {
+                                    continue;
+                                }
+                                net.insert(k, added);
+                            }
+                            if !page.push_replay(
+                                CommitChanges::from_net(meta(seq)?, net),
+                                allow_summary,
+                            )? {
+                                return Ok(page.commits);
+                            }
+                        }
+                        if seq >= through {
+                            break;
+                        }
+                    }
+                }
+                OpenedStep::Compare { a, b } => {
+                    o.check()?;
+                    let max = o.max_quads;
+                    let c = match self.diff(&At::Commit(a), &At::Commit(b), &o.diff_options(max)) {
+                        Ok(d) => CommitChanges {
+                            commit: d.to.commit,
+                            added: d.added,
+                            removed: d.removed,
+                            changes: Some(d.changes),
+                        },
+                        Err(Error::BudgetExceeded(budget)) => {
+                            if !allow_summary {
+                                if !page.commits.is_empty() {
+                                    break;
+                                }
+                                return Err(Error::BudgetExceeded(budget));
+                            }
+                            CommitChanges::counts_only(meta(b)?)
+                        }
+                        Err(e) => return Err(e),
+                    };
+                    if !page.push_replay(c, allow_summary)? {
+                        break;
+                    }
+                }
+            }
+            if page.full() {
+                break;
+            }
+        }
+        Ok(page.commits)
+    }
+
+    /// Read a replay page strictly from the change log, keeping storage summaries
+    /// distinct from request `max_quads` budgets.
+    pub(super) fn replay_page_from_changelog(
+        &self,
+        after: u64,
+        last: u64,
+        o: &ChangesOptions,
+        allow_summary: bool,
+    ) -> Result<Option<Vec<CommitChanges>>> {
+        if o.graphs
+            .as_ref()
+            .and_then(|a| a.triples.as_ref())
+            .is_some_and(|t| t.hides() && !t.state_independent())
+        {
+            return Err(Error::NotPermitted(
+                "the change feed is not available to a caller whose protections depend on \
+                 the data (classes or patterns); the diff between two commits is"
+                    .into(),
+            ));
+        }
+        o.check()?;
+        let Some(log) = self.changelog.as_ref().filter(|l| l.is_enabled()) else {
+            return Ok(None);
+        };
+        log.flush(false)?;
+        let mut page = Page {
+            o,
+            commits: Vec::new(),
+            listed: 0,
+        };
+        let view = o.graphs.as_ref().filter(|a| !a.reads_everything());
+        let mut readable: FxHashMap<Arc<[u8]>, bool> = FxHashMap::default();
+        let ddo = o.diff_options(0);
+        let meta = |c: &ChangeCommit| self.commit(c.seq).unwrap_or_else(|| c.info());
+        let mut next = after + 1;
+        while next <= last && !page.full() {
+            let mut summary: Option<Arc<ChangeCommit>> = None;
+            log.commits(next, last, &mut || ddo.check(), &mut |e| match e {
+                LogCommit::Changes(c, changes) => {
+                    let mut net: FxHashMap<QuadKey, bool> = FxHashMap::default();
+                    for (add, k) in changes {
+                        if view.is_some_and(|a| !super::diff::visible_key(a, &mut readable, &k)) {
+                            continue;
+                        }
+                        net.insert(k, add);
+                    }
+                    if !page.push_replay(CommitChanges::from_net(meta(&c), net), allow_summary)? {
+                        return Ok(false);
+                    }
+                    next = c.seq + 1;
+                    Ok(!page.full())
+                }
+                LogCommit::Summary(c) => {
+                    summary = Some(c);
+                    Ok(false)
+                }
+                LogCommit::Missing => Ok(false),
+            })?;
+            let Some(c) = summary else {
+                break;
+            };
+            let max = o.max_quads;
+            let d = self.diff(
+                &At::Commit(c.seq - 1),
+                &At::Commit(c.seq),
+                &o.diff_options(max),
+            );
+            let cc = match d {
+                Ok(d) => CommitChanges {
+                    commit: d.to.commit,
+                    added: d.added,
+                    removed: d.removed,
+                    changes: Some(d.changes),
+                },
+                Err(e @ (Error::Cancelled | Error::Timeout)) => return Err(e),
+                Err(Error::BudgetExceeded(budget)) => {
+                    if !allow_summary {
+                        if !page.commits.is_empty() {
+                            break;
+                        }
+                        return Err(Error::BudgetExceeded(budget));
+                    }
+                    CommitChanges::counts_only(meta(&c))
+                }
+                Err(_) => {
+                    if !allow_summary {
+                        if !page.commits.is_empty() {
+                            break;
+                        }
+                        return Ok(None);
+                    }
+                    CommitChanges::counts_only(meta(&c))
+                }
+            };
+            if !page.push_replay(cc, allow_summary)? {
+                break;
+            }
+            next = c.seq + 1;
+        }
+        if page.commits.is_empty() {
+            return Ok(None);
+        }
+        Ok(Some(page.commits))
     }
 
     /// A page read from the change log, for commits whose generations are gone. It

@@ -99,6 +99,13 @@ impl PositionEpoch {
         self
     }
 
+    /// Explicitly rebase this epoch onto a new (or cleared) `control_epoch`, such as
+    /// after an authorized operator restart or checkpoint re-fencing.
+    pub fn with_rebased_control_epoch(mut self, control_epoch: Option<u64>) -> Self {
+        self.control_epoch = control_epoch;
+        self
+    }
+
     /// Verify that all identity UUIDs are non-nil.
     pub fn validate(&self) -> Result<()> {
         if self.dataset_id.is_nil() || self.branch_id.is_nil() || self.lineage_id.is_nil() {
@@ -167,6 +174,12 @@ impl RetainedPosition {
         self
     }
 
+    /// Explicitly rebase this position onto a new (or cleared) `control_epoch`.
+    pub fn rebase_control_epoch(mut self, control_epoch: Option<u64>) -> Self {
+        self.epoch = self.epoch.with_rebased_control_epoch(control_epoch);
+        self
+    }
+
     /// Verify structural validity of the position's epoch.
     pub fn validate(&self) -> Result<()> {
         self.epoch.validate()
@@ -177,17 +190,18 @@ impl RetainedPosition {
         self.epoch.same_stream(&other.epoch)
     }
 
-    /// Whether `self` and `other` identify the exact same logical coordinate, ignoring
-    /// advisory `generation` differences across compactions.
+    /// Whether `self` and `other` identify the exact same logical coordinate and control
+    /// epoch fence, ignoring advisory `generation` differences across compactions.
     pub fn same_coordinate(&self, other: &Self) -> bool {
-        self.same_stream(other)
+        self.epoch == other.epoch
             && self.commit_seq == other.commit_seq
             && self.control_seq == other.control_seq
             && self.event_ordinal == other.event_ordinal
     }
 
     /// Verify that `next` is a valid non-regressing advance from `self` on the same
-    /// stream and compatible control epoch.
+    /// stream and identical control epoch fence. Changing or stripping `control_epoch`
+    /// requires an explicit rebase via [`Self::rebase_control_epoch`].
     pub fn check_monotonic_advance(&self, next: &Self) -> Result<()> {
         if !self.same_stream(next) {
             return Err(Error::Conflict(
@@ -195,11 +209,10 @@ impl RetainedPosition {
                     .into(),
             ));
         }
-        if let (Some(a), Some(b)) = (self.epoch.control_epoch, next.epoch.control_epoch)
-            && b < a
-        {
+        if self.epoch.control_epoch != next.epoch.control_epoch {
             return Err(Error::Conflict(format!(
-                "epoch-mismatch: control epoch regressed from {a} to {b}"
+                "epoch-mismatch: control epoch {:?} cannot silently transition to {:?}",
+                self.epoch.control_epoch, next.epoch.control_epoch
             )));
         }
         if next.commit_seq < self.commit_seq {
@@ -316,6 +329,20 @@ impl ReplayCursor {
         Ok(next)
     }
 
+    /// Explicitly rebase this cursor onto a new (or cleared) `control_epoch`, preserving
+    /// coordinate, domain, scope digest and fence binding.
+    pub fn rebase_control_epoch(&self, control_epoch: Option<u64>) -> Result<Self> {
+        let next = Self {
+            format: self.format,
+            domain: self.domain,
+            position: self.position.rebase_control_epoch(control_epoch),
+            resume_digest: self.resume_digest.clone(),
+            fence_id: self.fence_id,
+        };
+        next.validate()?;
+        Ok(next)
+    }
+
     /// Encode this cursor as a deterministic, version-prefixed [`ReplayToken`].
     pub fn encode_token(&self) -> Result<ReplayToken> {
         use base64::Engine as _;
@@ -333,8 +360,13 @@ impl ReplayCursor {
         Ok(ReplayToken(token))
     }
 
-    /// Decode a [`ReplayToken`] string, refusing unknown versions with
-    /// [`Error::Unsupported`] and malformed/unknown-field payloads with [`Error::Invalid`].
+    /// Decode a [`ReplayToken`] string, refusing unknown canonical versions with
+    /// [`Error::Unsupported`] and malformed, non-canonical-prefix, duplicate-key, or
+    /// unknown-field payloads with [`Error::Invalid`].
+    ///
+    /// Encoding always emits canonical sorted compact JSON, while decoding accepts any
+    /// valid UTF-8 JSON object with unique keys at every nesting level and a canonical
+    /// `v<digits>.` prefix (no leading zeros or sign characters).
     pub fn decode_token(token: &str) -> Result<Self> {
         use base64::Engine as _;
         if token.is_empty() || token.len() > MAX_REPLAY_TOKEN_BYTES {
@@ -352,6 +384,14 @@ impl ReplayCursor {
                 "invalid replay token prefix {prefix:?}: expected v<version>"
             )));
         };
+        if ver_str.is_empty()
+            || !ver_str.bytes().all(|b| b.is_ascii_digit())
+            || (ver_str.len() > 1 && ver_str.starts_with('0'))
+        {
+            return Err(Error::invalid(format!(
+                "invalid replay token version {prefix:?}"
+            )));
+        }
         let prefix_version: u32 = ver_str
             .parse()
             .map_err(|_| Error::invalid(format!("invalid replay token version {prefix:?}")))?;
@@ -367,17 +407,22 @@ impl ReplayCursor {
         let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
             .decode(payload)
             .map_err(|e| Error::invalid(format!("invalid replay token base64: {e}")))?;
-        let value: serde_json::Value = serde_json::from_slice(&bytes)
+        let value = crate::jobs::parse_strict_json(&bytes)
             .map_err(|e| Error::invalid(format!("invalid replay token JSON: {e}")))?;
         let Some(obj) = value.as_object() else {
             return Err(Error::invalid("invalid replay token: expected JSON object"));
         };
         match obj.get("format").and_then(serde_json::Value::as_u64) {
             Some(fmt) if fmt == u64::from(REPLAY_CURSOR_FORMAT) => {}
-            Some(fmt) => {
+            Some(fmt) if fmt <= u64::from(u32::MAX) => {
                 return Err(Error::Unsupported(format!(
                     "replay cursor format {fmt}; Sparkles {} reads format {REPLAY_CURSOR_FORMAT}",
                     crate::formats::SPARKLES_VERSION
+                )));
+            }
+            Some(fmt) => {
+                return Err(Error::invalid(format!(
+                    "invalid replay token format version {fmt}"
                 )));
             }
             None => {
@@ -478,6 +523,11 @@ pub struct RetainedWindow {
     pub head_control_seq: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub control_follows: Option<u64>,
+    /// Inclusive `(first, last)` contiguous suffix of retained control frame sequences
+    /// currently readable from `control.log` and retained generation WALs (`None` when no
+    /// historical control frames are retained, e.g. after checkpointing or in memory).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub control_retained_range: Option<(u64, u64)>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub generation: Option<u32>,
     /// Ascending, disjoint inclusive commit ranges reconstructable from retained
@@ -517,7 +567,8 @@ impl RetainedWindow {
     }
 
     /// Evaluate whether `cursor` can safely resume against this retained window under
-    /// `policy`. Never skips a pruned position or unrecorded gap.
+    /// `policy`. Never skips a pruned position, unrecorded gap, unread control interval,
+    /// or nonzero intra-commit ordinal.
     pub fn evaluate(
         &self,
         cursor: &ReplayCursor,
@@ -550,26 +601,29 @@ impl RetainedWindow {
             });
         }
         if policy.require_control_epoch {
-            if cursor.position.epoch.control_epoch != self.epoch.control_epoch {
+            if self.epoch.control_epoch.is_none()
+                || cursor.position.epoch.control_epoch != self.epoch.control_epoch
+            {
                 return Err(ReplayRefusal::ControlEpochMismatch {
                     expected: self.epoch.control_epoch,
                     got: cursor.position.epoch.control_epoch,
                 });
             }
-        } else if let (Some(expected), Some(got)) = (
-            self.epoch.control_epoch,
-            cursor.position.epoch.control_epoch,
-        ) && expected != got
-        {
+        } else if cursor.position.epoch.control_epoch != self.epoch.control_epoch {
             return Err(ReplayRefusal::ControlEpochMismatch {
-                expected: Some(expected),
-                got: Some(got),
+                expected: self.epoch.control_epoch,
+                got: cursor.position.epoch.control_epoch,
             });
         }
         if let Some(expected_digest) = &policy.expected_resume_digest
             && cursor.resume_digest.as_deref() != Some(expected_digest.as_str())
         {
             return Err(ReplayRefusal::ScopeDigestMismatch);
+        }
+        if cursor.position.event_ordinal != 0 {
+            return Err(ReplayRefusal::UnsupportedEventOrdinal {
+                event_ordinal: cursor.position.event_ordinal,
+            });
         }
         let after = cursor.position.commit_seq;
         if after > self.head_commit {
@@ -588,6 +642,16 @@ impl RetainedWindow {
                     head_control_seq: Some(head_ctrl),
                 });
             }
+            if req_ctrl == head_ctrl
+                && let Some(follows) = self.control_follows
+                && after < follows
+            {
+                return Err(ReplayRefusal::ControlCoordinateMismatch {
+                    commit_seq: after,
+                    control_seq: req_ctrl,
+                    required_commit_seq: follows,
+                });
+            }
         }
 
         if after == self.head_commit {
@@ -595,8 +659,21 @@ impl RetainedWindow {
                 (cursor.position.control_seq, self.head_control_seq)
                 && req_ctrl < head_ctrl
             {
+                let next_ctrl = req_ctrl + 1;
+                let covered = self
+                    .control_retained_range
+                    .is_some_and(|(first, last)| first <= next_ctrl && head_ctrl <= last);
+                if !covered {
+                    return Err(ReplayRefusal::ControlPruned {
+                        requested_control_seq: next_ctrl,
+                        oldest_retained_control_seq: self.control_retained_range.map(|(a, _)| a),
+                        head_control_seq: head_ctrl,
+                        head_commit: self.head_commit,
+                        reconstructable: self.reconstructable.clone(),
+                    });
+                }
                 return Ok(ResumeDecision::ReplayControl {
-                    from_control_seq: req_ctrl + 1,
+                    from_control_seq: next_ctrl,
                     through_control_seq: head_ctrl,
                     business_head: self.head_commit,
                 });
@@ -690,7 +767,8 @@ pub struct ReplayPolicy {
     pub expected_domain: Option<ReplayDomain>,
     /// Require the cursor's `resume_digest` to match this exact digest.
     pub expected_resume_digest: Option<String>,
-    /// Require exact `control_epoch` equality (including `Some` vs `None`).
+    /// Require an authoritative `Some(control_epoch)` on both store window and cursor
+    /// (failing closed when either is `None` or they differ).
     pub require_control_epoch: bool,
     /// Permit counts-only bulk summary commits (`GapKind::Summary`). Set `false` for
     /// lossless replication or strict footprint verification.
@@ -699,7 +777,7 @@ pub struct ReplayPolicy {
     /// than change-log deltas alone.
     pub require_exact_state: bool,
     /// Require that `cursor.fence_id`, if present, still refers to an active unexpired
-    /// fence on the store.
+    /// fence on the store owned by `cursor.domain` whose floor covers `cursor.position`.
     pub require_live_fence: bool,
 }
 
@@ -715,7 +793,7 @@ impl ReplayPolicy {
     }
 
     /// Strict policy for CDC / transactional outbox delivery (items 339 and 467):
-    /// refuses gaps, summaries and mismatched control epochs.
+    /// refuses gaps, summaries and mismatched or missing control epochs.
     pub fn change_delivery() -> Self {
         Self {
             expected_domain: Some(ReplayDomain::ChangeDelivery),
@@ -749,8 +827,9 @@ pub enum ReplaySource {
 pub enum ResumeDecision {
     /// Business commits and tracked control frames are already at head (idempotent no-op).
     CaughtUp { position: RetainedPosition },
-    /// Business commits are caught up, but control-only frames (`follows == business_head`)
-    /// arrived after `cursor.control_seq`.
+    /// Business commits are caught up, and a verified retained interval of unread control
+    /// frames (which may span control-only and/or lagged business-embedded frames) is
+    /// available after `cursor.control_seq`.
     ReplayControl {
         from_control_seq: u64,
         through_control_seq: u64,
@@ -788,6 +867,9 @@ pub enum ReplayRefusal {
         got: ReplayDomain,
     },
     ScopeDigestMismatch,
+    UnsupportedEventOrdinal {
+        event_ordinal: u64,
+    },
     AheadOfHead {
         requested_commit: u64,
         head_commit: u64,
@@ -796,9 +878,36 @@ pub enum ReplayRefusal {
         requested_control_seq: u64,
         head_control_seq: Option<u64>,
     },
+    ControlCoordinateMismatch {
+        commit_seq: u64,
+        control_seq: u64,
+        required_commit_seq: u64,
+    },
+    ControlPruned {
+        requested_control_seq: u64,
+        oldest_retained_control_seq: Option<u64>,
+        head_control_seq: u64,
+        head_commit: u64,
+        reconstructable: Vec<(u64, u64)>,
+    },
     ControlUnavailable,
     FenceMissing {
         fence_id: uuid::Uuid,
+    },
+    FenceDomainMismatch {
+        fence_id: uuid::Uuid,
+        fence_domain: ReplayDomain,
+        cursor_domain: ReplayDomain,
+    },
+    FenceFloorAdvanced {
+        fence_id: uuid::Uuid,
+        fence_commit: u64,
+        cursor_commit: u64,
+    },
+    FenceControlAdvanced {
+        fence_id: uuid::Uuid,
+        fence_control_seq: u64,
+        cursor_control_seq: Option<u64>,
     },
     PositionPruned {
         requested_commit: u64,
@@ -837,6 +946,9 @@ impl ReplayRefusal {
             ReplayRefusal::ScopeDigestMismatch => Error::PreconditionFailed(
                 "scope-mismatch: replay cursor scope digest does not match consumer scope".into(),
             ),
+            ReplayRefusal::UnsupportedEventOrdinal { event_ordinal } => Error::Unsupported(format!(
+                "commit-level replay does not support nonzero eventOrdinal {event_ordinal}; resume at a commit or frame boundary (eventOrdinal 0)"
+            )),
             ReplayRefusal::AheadOfHead {
                 requested_commit,
                 head_commit,
@@ -849,11 +961,61 @@ impl ReplayRefusal {
             } => Error::NotFound(format!(
                 "no control frame {requested_control_seq} (head is {head_control_seq:?})"
             )),
+            ReplayRefusal::ControlCoordinateMismatch {
+                commit_seq,
+                control_seq,
+                required_commit_seq,
+            } => Error::Conflict(format!(
+                "control-coordinate-mismatch: control frame {control_seq} follows commit {required_commit_seq}, ahead of cursor commit {commit_seq}"
+            )),
+            ReplayRefusal::ControlPruned {
+                requested_control_seq,
+                oldest_retained_control_seq,
+                head_control_seq,
+                head_commit,
+                reconstructable,
+            } => {
+                let oldest = oldest_retained_control_seq.map_or(String::new(), |o| {
+                    format!("; the oldest retained control frame is {o}")
+                });
+                Error::HistoryGone(Box::new(HistoryGone {
+                    message: format!(
+                        "control frame {requested_control_seq} (head control {head_control_seq}) is no longer retained{oldest}"
+                    ),
+                    seq: None,
+                    at: None,
+                    head: head_commit,
+                    snapshot: None,
+                    reconstructable,
+                    metadata: None,
+                }))
+            }
             ReplayRefusal::ControlUnavailable => Error::PreconditionFailed(
                 "replay cursor requires control keyspace frames, which are not enabled on this dataset".into(),
             ),
             ReplayRefusal::FenceMissing { fence_id } => Error::PreconditionFailed(format!(
                 "replay retention fence {fence_id} is not active or has expired"
+            )),
+            ReplayRefusal::FenceDomainMismatch {
+                fence_id,
+                fence_domain,
+                cursor_domain,
+            } => Error::PreconditionFailed(format!(
+                "replay retention fence {fence_id} belongs to domain {fence_domain}, not {cursor_domain}"
+            )),
+            ReplayRefusal::FenceFloorAdvanced {
+                fence_id,
+                fence_commit,
+                cursor_commit,
+            } => Error::PreconditionFailed(format!(
+                "replay retention fence {fence_id} floor at commit {fence_commit} does not cover cursor commit {cursor_commit}"
+            )),
+            ReplayRefusal::FenceControlAdvanced {
+                fence_id,
+                fence_control_seq,
+                cursor_control_seq,
+            } => Error::PreconditionFailed(format!(
+                "replay retention fence {fence_id} control floor {fence_control_seq} does not cover cursor controlSeq {cursor_control_seq:?}"
             )),
             ReplayRefusal::PositionPruned {
                 requested_commit,
@@ -926,11 +1088,7 @@ pub fn classify_resume(
     if !last_committed.same_stream(incoming) {
         return IdempotentOutcome::Conflict(ResumeConflict::StreamMismatch);
     }
-    if let (Some(a), Some(b)) = (
-        last_committed.epoch.control_epoch,
-        incoming.epoch.control_epoch,
-    ) && a != b
-    {
+    if last_committed.epoch.control_epoch != incoming.epoch.control_epoch {
         return IdempotentOutcome::Conflict(ResumeConflict::ControlEpochMismatch);
     }
     if last_committed.control_seq.is_some() != incoming.control_seq.is_some() {
@@ -1040,6 +1198,66 @@ mod tests {
             ReplayCursor::decode_token(&bad_fields),
             Err(Error::Invalid(_))
         ));
+
+        // Non-canonical prefixes (leading zero / plus sign) -> Error::Invalid
+        let raw_payload = &token.as_str()[REPLAY_TOKEN_PREFIX.len()..];
+        for bad_prefix in ["v01", "v+1", "v-1", "v00", "v"] {
+            let malformed = format!("{bad_prefix}.{raw_payload}");
+            assert!(
+                matches!(
+                    ReplayCursor::decode_token(&malformed),
+                    Err(Error::Invalid(_))
+                ),
+                "expected Invalid for prefix {bad_prefix}"
+            );
+        }
+
+        // Duplicate JSON object keys (both version orders and nested fields) -> Error::Invalid
+        let canonical_json = std::str::from_utf8(
+            &base64::engine::general_purpose::URL_SAFE_NO_PAD
+                .decode(raw_payload)
+                .unwrap(),
+        )
+        .unwrap()
+        .to_owned();
+        let wrap = |json: String| {
+            format!(
+                "{REPLAY_TOKEN_PREFIX}{}",
+                base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(json.as_bytes())
+            )
+        };
+        assert!(matches!(
+            ReplayCursor::decode_token(&wrap(canonical_json.replacen(
+                r#""format":1"#,
+                r#""format":9,"format":1"#,
+                1
+            ))),
+            Err(Error::Invalid(_))
+        ));
+        assert!(matches!(
+            ReplayCursor::decode_token(&wrap(canonical_json.replacen(
+                r#""format":1"#,
+                r#""format":1,"format":9"#,
+                1
+            ))),
+            Err(Error::Invalid(_))
+        ));
+        assert!(matches!(
+            ReplayCursor::decode_token(&wrap(canonical_json.replacen(
+                r#""commitSeq":42"#,
+                r#""commitSeq":1,"commitSeq":42"#,
+                1
+            ))),
+            Err(Error::Invalid(_))
+        ));
+        assert!(matches!(
+            ReplayCursor::decode_token(&wrap(canonical_json.replacen(
+                r#""datasetId":"11111111-1111-4111-8111-111111111111""#,
+                r#""datasetId":"44444444-4444-4444-8444-444444444444","datasetId":"11111111-1111-4111-8111-111111111111""#,
+                1
+            ))),
+            Err(Error::Invalid(_))
+        ));
     }
 
     #[test]
@@ -1050,6 +1268,7 @@ mod tests {
             head_commit: 20,
             head_control_seq: Some(15),
             control_follows: Some(20),
+            control_retained_range: Some((13, 15)),
             generation: Some(4),
             reconstructable: vec![(15, 20)],
             changelog_range: Some((5, 20)),
@@ -1071,7 +1290,7 @@ mod tests {
             Ok(ResumeDecision::CaughtUp { .. })
         ));
 
-        // Business head caught up, control-only frames arrived
+        // Business head caught up, retained control frames available
         let ctrl_behind = ReplayCursor::new(
             ReplayDomain::ChangeDelivery,
             RetainedPosition::at_commit(epoch, 20).with_control_seq(12),
@@ -1084,6 +1303,57 @@ mod tests {
                 business_head: 20,
             })
         );
+
+        // Control frame before control_retained_range fails closed with ControlPruned
+        let ctrl_pruned = ReplayCursor::new(
+            ReplayDomain::ChangeDelivery,
+            RetainedPosition::at_commit(epoch, 20).with_control_seq(11),
+        );
+        assert!(matches!(
+            window.evaluate(&ctrl_pruned, &ReplayPolicy::change_delivery()),
+            Err(ReplayRefusal::ControlPruned {
+                requested_control_seq: 12,
+                oldest_retained_control_seq: Some(13),
+                head_control_seq: 15,
+                ..
+            })
+        ));
+
+        // Cursor claiming head control_seq while commit_seq < control_follows fails closed
+        let bad_ctrl_pair = ReplayCursor::new(
+            ReplayDomain::ChangeDelivery,
+            RetainedPosition::at_commit(epoch, 18).with_control_seq(15),
+        );
+        assert!(matches!(
+            window.evaluate(&bad_ctrl_pair, &ReplayPolicy::change_delivery()),
+            Err(ReplayRefusal::ControlCoordinateMismatch {
+                commit_seq: 18,
+                control_seq: 15,
+                required_commit_seq: 20,
+            })
+        ));
+
+        // Nonzero eventOrdinal fails closed at both head and historical commit
+        let head_ord = ReplayCursor::new(
+            ReplayDomain::ChangeDelivery,
+            RetainedPosition::at_commit(epoch, 20)
+                .with_control_seq(15)
+                .with_event_ordinal(1),
+        );
+        assert!(matches!(
+            window.evaluate(&head_ord, &ReplayPolicy::change_delivery()),
+            Err(ReplayRefusal::UnsupportedEventOrdinal { event_ordinal: 1 })
+        ));
+        let hist_ord = ReplayCursor::new(
+            ReplayDomain::ChangeDelivery,
+            RetainedPosition::at_commit(epoch, 16)
+                .with_control_seq(10)
+                .with_event_ordinal(2),
+        );
+        assert!(matches!(
+            window.evaluate(&hist_ord, &ReplayPolicy::change_delivery()),
+            Err(ReplayRefusal::UnsupportedEventOrdinal { event_ordinal: 2 })
+        ));
 
         // Contiguous change-log prefix stops right before gap 10..=11
         let before_gap = ReplayCursor::new(
@@ -1141,6 +1411,43 @@ mod tests {
                 got: Some(2),
             })
         ));
+
+        // Strict require_control_epoch rejects None vs None as well as stripping/adding epoch
+        let unepoched_window = RetainedWindow {
+            epoch: sample_epoch(),
+            ..window.clone()
+        };
+        let unepoched_cursor = ReplayCursor::new(
+            ReplayDomain::ChangeDelivery,
+            RetainedPosition::at_commit(sample_epoch(), 20).with_control_seq(15),
+        );
+        assert!(matches!(
+            unepoched_window.evaluate(&unepoched_cursor, &ReplayPolicy::change_delivery()),
+            Err(ReplayRefusal::ControlEpochMismatch {
+                expected: None,
+                got: None,
+            })
+        ));
+        assert!(matches!(
+            unepoched_window.evaluate(&at_head, &ReplayPolicy::history_feed()),
+            Err(ReplayRefusal::DomainMismatch { .. })
+        ));
+        let mut lenient_delivery = ReplayPolicy::change_delivery();
+        lenient_delivery.require_control_epoch = false;
+        assert!(matches!(
+            unepoched_window.evaluate(&at_head, &lenient_delivery),
+            Err(ReplayRefusal::ControlEpochMismatch {
+                expected: None,
+                got: Some(3),
+            })
+        ));
+        assert!(matches!(
+            window.evaluate(&unepoched_cursor, &lenient_delivery),
+            Err(ReplayRefusal::ControlEpochMismatch {
+                expected: Some(3),
+                got: None,
+            })
+        ));
     }
 
     #[test]
@@ -1194,6 +1501,53 @@ mod tests {
                 &RetainedPosition::at_commit(epoch, 11).with_control_seq(4)
             ),
             IdempotentOutcome::Conflict(ResumeConflict::CoordinateRegression)
+        );
+
+        // Epoch presence changes in both directions and epoch rotation are consistently
+        // refused across classify_resume, check_monotonic_advance, and same_coordinate.
+        let stripped = RetainedPosition::at_commit(sample_epoch(), 10)
+            .with_control_seq(5)
+            .with_event_ordinal(2);
+        let stripped_next = RetainedPosition::at_commit(sample_epoch(), 11).with_control_seq(6);
+        let rotated = RetainedPosition::at_commit(sample_epoch().with_control_epoch(2), 11)
+            .with_control_seq(6);
+        assert!(!committed.same_coordinate(&stripped));
+        assert!(!stripped.same_coordinate(&committed));
+        assert_eq!(
+            classify_resume(&committed, &stripped),
+            IdempotentOutcome::Conflict(ResumeConflict::ControlEpochMismatch)
+        );
+        assert_eq!(
+            classify_resume(&committed, &stripped_next),
+            IdempotentOutcome::Conflict(ResumeConflict::ControlEpochMismatch)
+        );
+        assert_eq!(
+            classify_resume(&stripped, &committed),
+            IdempotentOutcome::Conflict(ResumeConflict::ControlEpochMismatch)
+        );
+        assert_eq!(
+            classify_resume(&committed, &rotated),
+            IdempotentOutcome::Conflict(ResumeConflict::ControlEpochMismatch)
+        );
+        assert!(matches!(
+            committed.check_monotonic_advance(&stripped_next),
+            Err(Error::Conflict(_))
+        ));
+        assert!(matches!(
+            stripped.check_monotonic_advance(&committed),
+            Err(Error::Conflict(_))
+        ));
+        assert!(matches!(
+            committed.check_monotonic_advance(&rotated),
+            Err(Error::Conflict(_))
+        ));
+
+        // Explicit rebase enables continuing on the new epoch.
+        let rebased = committed.rebase_control_epoch(Some(2));
+        assert!(rebased.check_monotonic_advance(&rotated).is_ok());
+        assert_eq!(
+            classify_resume(&rebased, &rotated),
+            IdempotentOutcome::Advance
         );
 
         // Different lineage -> Conflict

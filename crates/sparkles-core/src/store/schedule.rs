@@ -125,7 +125,8 @@ impl Store {
             report.pruned = self.prune_commits_with(false)?;
             report.warmed = self.warm_snapshots();
         } else if let Some(m) = &self.mem_history {
-            let head = self.guarded_writer().head.seq;
+            let w = self.guarded_writer();
+            let head = w.head.seq;
             let mut m = m.lock();
             let cat = self.catalog.lock();
             let ts = |s: u64| cat.get(s).map(|c| c.timestamp_ms);

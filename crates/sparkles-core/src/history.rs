@@ -1360,22 +1360,25 @@ impl MemHistory {
         )
     }
 
-    /// Drop the window's states that it no longer covers (`ts(s)` gives a commit's
-    /// timestamp).
+    /// Drop the window's and replay-held states that retention and active replay fences
+    /// no longer cover (`ts(s)` gives a commit's timestamp).
     pub fn trim(&mut self, head: u64, now_ms: i64, ts: &dyn Fn(u64) -> Option<i64>) {
         let r = self.retention;
         let fence_floor = self
             .replay_fences
             .as_ref()
             .and_then(|view| view.floor_at(now_ms));
+        match fence_floor {
+            Some(floor) => self.replay_held.retain(|seq, _| *seq >= floor),
+            None => self.replay_held.clear(),
+        }
         let keep = |s: u64| {
             let by_count = r.keep_commits.is_some_and(|n| n > 0 && s + n > head);
             // s was the head until ts(s + 1)
             let by_age = r.keep_age_ms.is_some_and(|age| {
                 ts(s + 1).is_some_and(|t| t > now_ms.saturating_sub(age as i64))
             });
-            let by_fence = fence_floor.is_some_and(|floor| s >= floor);
-            by_count || by_age || by_fence
+            by_count || by_age
         };
         self.window.retain(|s| s.commit < head && keep(s.commit));
         self.trim_configurations(head);

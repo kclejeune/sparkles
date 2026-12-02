@@ -91,7 +91,7 @@ mod publish_tests;
 mod quota;
 mod replay;
 pub(crate) mod replay_contract;
-pub use replay_contract::{PublicationBaseline, ReplayFence, ReplayPage};
+pub use replay_contract::{ControlReplayPage, PublicationBaseline, ReplayFence, ReplayPage};
 mod schedule;
 mod simulation;
 mod snapshot;
@@ -4063,7 +4063,10 @@ impl Store {
 
     /// Metadata of one commit, if it exists and is retained.
     pub fn commit(&self, seq: u64) -> Option<CommitInfo> {
-        self.catalog.lock().get(seq)
+        if let Some(c) = self.catalog.lock().get(seq) {
+            return Some(c);
+        }
+        self.mem_history.as_ref()?.lock().kept_commit(seq)
     }
 
     /// Whether a commit after `after`, up to and including `at`, may have changed the

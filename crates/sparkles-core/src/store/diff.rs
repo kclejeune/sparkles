@@ -397,6 +397,20 @@ pub(super) enum Step {
     Compare { a: u64, b: u64 },
 }
 
+/// An atomic, pre-opened step of a change-feed or replay plan whose generation handles
+/// and WAL descriptors were acquired under the same `HistoryState` lock as the plan.
+pub(super) enum OpenedStep {
+    Log {
+        generation_no: u32,
+        generation: Arc<Generation>,
+        cursor: super::wal::WalCursor,
+        after: u64,
+        through: u64,
+    },
+    /// Single bulk commit (`b == a + 1`): compare adjacent states `a` and `b`.
+    Compare { a: u64, b: u64 },
+}
+
 /// The stretches that lead from commit `lo` to commit `hi` (`lo < hi`, both readable):
 /// the logs of the retained generations where they cover the range, state comparisons
 /// across bulk commits and gaps. `gens` holds `(number, base, end)` of every retained
@@ -1056,6 +1070,172 @@ impl Store {
         Ok(plan(&retained_logs(&h, current, head), lo, hi))
     }
 
+    /// Atomically verify that `after` and at least `after + 1` lie inside one contiguous
+    /// reconstructable generation range, plan the commits through `max_last` (clamped to
+    /// that range and the sampled head), verify that no `Compare` step bridges multiple
+    /// commits, and open every planned generation log under the same history lock.
+    ///
+    /// Returns `Ok(None)` with the first unreadable commit (`after` or `after + 1`) when
+    /// retained generations do not cover `after + 1`.
+    pub(super) fn plan_and_open_changes(
+        &self,
+        after: u64,
+        max_last: u64,
+    ) -> Result<std::result::Result<(u64, Vec<OpenedStep>), u64>> {
+        let hist = self.history.as_ref().expect("a persistent store");
+        enum PendingStep {
+            Log {
+                generation_no: u32,
+                opened: RetainedLog,
+                after: u64,
+                through: u64,
+            },
+            Compare {
+                a: u64,
+                b: u64,
+            },
+        }
+        let (last, pending) = {
+            let live = self.snapshot();
+            let current = commit::generation_number(&live.generation.name);
+            let head = live.commit;
+            let mut h = hist.lock();
+            let ranges = h.reconstructable(current, head);
+            let Some(range) = ranges.iter().find(|r| r.0 <= after && after <= r.1) else {
+                return Ok(Err(after));
+            };
+            if range.1 <= after {
+                return Ok(Err(after + 1));
+            }
+            let last = max_last.min(range.1).min(head);
+            if last <= after {
+                return Ok(Err(after + 1));
+            }
+            let steps = plan(&retained_logs(&h, current, head), after, last);
+            let mut pending = Vec::with_capacity(steps.len());
+            for step in steps {
+                match step {
+                    Step::Log {
+                        generation,
+                        after: a,
+                        through,
+                    } => {
+                        let Some(opened) = self.retained_log(&mut h, generation, current, &live)?
+                        else {
+                            return Ok(Err(a + 1));
+                        };
+                        pending.push(PendingStep::Log {
+                            generation_no: generation,
+                            opened,
+                            after: a,
+                            through,
+                        });
+                    }
+                    Step::Compare { a, b } => {
+                        // Only a single bulk commit (b == a + 1) may be served by state
+                        // comparison in a commit-by-commit change feed or replay page; a
+                        // wider span means intermediate commits are missing.
+                        if b != a + 1 {
+                            return Ok(Err(a + 1));
+                        }
+                        pending.push(PendingStep::Compare { a, b });
+                    }
+                }
+            }
+            (last, pending)
+        };
+        let mut opened_steps = Vec::with_capacity(pending.len());
+        for step in pending {
+            match step {
+                PendingStep::Log {
+                    generation_no,
+                    opened,
+                    after: a,
+                    through,
+                } => {
+                    let (generation, cursor) = self.log_cursor(opened, a)?;
+                    opened_steps.push(OpenedStep::Log {
+                        generation_no,
+                        generation,
+                        cursor,
+                        after: a,
+                        through,
+                    });
+                }
+                PendingStep::Compare { a, b } => {
+                    opened_steps.push(OpenedStep::Compare { a, b });
+                }
+            }
+        }
+        Ok(Ok((last, opened_steps)))
+    }
+
+    /// Collect all retained WAL-embedded control frames (`WAL_CONTROL` records) across
+    /// every currently retained generation up to `head_commit`, opening all WAL file
+    /// descriptors under the history lock so a concurrent collection cannot race.
+    pub(super) fn read_retained_wal_control_frames(
+        &self,
+        head_commit: u64,
+    ) -> Result<Vec<crate::control::Frame>> {
+        let Some(hist) = &self.history else {
+            return Ok(Vec::new());
+        };
+        let opened_logs: Vec<(RetainedLog, u64)> = {
+            let live = self.snapshot();
+            let current = commit::generation_number(&live.generation.name);
+            let mut h = hist.lock();
+            let gen_nos: Vec<(u32, u64, u64)> = h
+                .gens
+                .iter()
+                .map(|(&no, g)| {
+                    (
+                        no,
+                        g.base.seq,
+                        if no == current { head_commit } else { g.end },
+                    )
+                })
+                .collect();
+            let mut logs = Vec::new();
+            for (no, base, end) in gen_nos {
+                let capped_end = end.min(head_commit);
+                if capped_end <= base {
+                    continue;
+                }
+                if let Some(opened) = self.retained_log(&mut h, no, current, &live)? {
+                    logs.push((opened, capped_end));
+                }
+            }
+            logs
+        };
+        let mut frames = Vec::new();
+        for ((_gen, entry, file), capped_end) in opened_logs {
+            let path = entry.dir.join("wal.log");
+            let mut cursor = super::wal::WalCursor::new(
+                file,
+                &path,
+                super::wal::WalPoint {
+                    seq: entry.base.seq,
+                    offset: 0,
+                },
+            )?;
+            cursor.capture_control(true);
+            while let Some((seq, _txn)) = cursor.next()? {
+                if seq > capped_end {
+                    break;
+                }
+                let payload = cursor.control_payload();
+                if !payload.is_empty() {
+                    let frame = crate::control::Frame::from_chunks(payload)?;
+                    frames.push(frame);
+                }
+                if seq >= capped_end {
+                    break;
+                }
+            }
+        }
+        Ok(frames)
+    }
+
     /// Open generation `no`'s log to read the commits after `after`: the generation, and
     /// a cursor at the nearest indexed position at or before the end of `after`. The
     /// generation and its log are opened under the history lock: collection takes the
@@ -1108,9 +1288,19 @@ impl Store {
         let from = {
             let mut ix = generation.wal_index.lock();
             if ix.is_none() {
-                *ix = Some(super::wal::WalIndex::scan(&path, entry.base.seq)?);
+                match super::wal::WalIndex::scan(&path, entry.base.seq) {
+                    Ok(scanned) => *ix = Some(scanned),
+                    Err(Error::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(e) => return Err(e),
+                }
             }
-            ix.as_ref().map(|ix| ix.floor(after)).expect("built above")
+            ix.as_ref().map_or(
+                super::wal::WalPoint {
+                    seq: entry.base.seq,
+                    offset: 0,
+                },
+                |ix| ix.floor(after),
+            )
         };
         let cursor = super::wal::WalCursor::new(file, &path, from)?;
         Ok((generation, cursor))

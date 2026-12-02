@@ -378,6 +378,107 @@ pub fn canonical_json(value: &serde_json::Value) -> Vec<u8> {
     serde_json::to_vec(&sorted(value.clone())).expect("JSON serializes")
 }
 
+/// Parse UTF-8 JSON bytes into a [`serde_json::Value`], rejecting duplicate object
+/// member names at every nesting level and any trailing tokens after the root value.
+pub(crate) fn parse_strict_json(bytes: &[u8]) -> std::result::Result<serde_json::Value, String> {
+    use serde::de::{DeserializeSeed, MapAccess, SeqAccess, Visitor};
+
+    struct StrictValue;
+
+    struct StrictVisitor;
+
+    impl<'de> DeserializeSeed<'de> for StrictValue {
+        type Value = serde_json::Value;
+
+        fn deserialize<D>(self, deserializer: D) -> std::result::Result<Self::Value, D::Error>
+        where
+            D: serde::Deserializer<'de>,
+        {
+            deserializer.deserialize_any(StrictVisitor)
+        }
+    }
+
+    impl<'de> Visitor<'de> for StrictVisitor {
+        type Value = serde_json::Value;
+
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("any valid JSON value with unique object keys")
+        }
+
+        fn visit_bool<E>(self, v: bool) -> std::result::Result<Self::Value, E> {
+            Ok(serde_json::Value::Bool(v))
+        }
+
+        fn visit_i64<E>(self, v: i64) -> std::result::Result<Self::Value, E> {
+            Ok(serde_json::Value::Number(v.into()))
+        }
+
+        fn visit_u64<E>(self, v: u64) -> std::result::Result<Self::Value, E> {
+            Ok(serde_json::Value::Number(v.into()))
+        }
+
+        fn visit_f64<E>(self, v: f64) -> std::result::Result<Self::Value, E>
+        where
+            E: serde::de::Error,
+        {
+            serde_json::Number::from_f64(v)
+                .map(serde_json::Value::Number)
+                .ok_or_else(|| E::custom("non-finite JSON number"))
+        }
+
+        fn visit_str<E>(self, v: &str) -> std::result::Result<Self::Value, E> {
+            Ok(serde_json::Value::String(v.to_owned()))
+        }
+
+        fn visit_string<E>(self, v: String) -> std::result::Result<Self::Value, E> {
+            Ok(serde_json::Value::String(v))
+        }
+
+        fn visit_none<E>(self) -> std::result::Result<Self::Value, E> {
+            Ok(serde_json::Value::Null)
+        }
+
+        fn visit_unit<E>(self) -> std::result::Result<Self::Value, E> {
+            Ok(serde_json::Value::Null)
+        }
+
+        fn visit_seq<A>(self, mut seq: A) -> std::result::Result<Self::Value, A::Error>
+        where
+            A: SeqAccess<'de>,
+        {
+            let mut out = Vec::new();
+            while let Some(elem) = seq.next_element_seed(StrictValue)? {
+                out.push(elem);
+            }
+            Ok(serde_json::Value::Array(out))
+        }
+
+        fn visit_map<A>(self, mut map: A) -> std::result::Result<Self::Value, A::Error>
+        where
+            A: MapAccess<'de>,
+        {
+            let mut out = serde_json::Map::new();
+            while let Some(key) = map.next_key::<String>()? {
+                if out.contains_key(&key) {
+                    return Err(serde::de::Error::custom(format!(
+                        "duplicate JSON object key {key:?}"
+                    )));
+                }
+                let val = map.next_value_seed(StrictValue)?;
+                out.insert(key, val);
+            }
+            Ok(serde_json::Value::Object(out))
+        }
+    }
+
+    let mut de = serde_json::Deserializer::from_slice(bytes);
+    let value = StrictValue
+        .deserialize(&mut de)
+        .map_err(|e| e.to_string())?;
+    de.end().map_err(|e| e.to_string())?;
+    Ok(value)
+}
+
 /// `sha256:` and the lowercase hex SHA-256 of `bytes`.
 pub fn digest_hex(bytes: &[u8]) -> String {
     crate::managed::settings_digest(bytes)
@@ -590,9 +691,11 @@ impl PublicationCheckpoint {
     }
 
     /// Decode a stored checkpoint, refusing unknown format versions cleanly with
-    /// [`Error::Unsupported`].
+    /// [`Error::Unsupported`] and malformed, unknown-field, or duplicate-key JSON with
+    /// [`Error::Corrupt`]. Output is always emitted as canonical JSON, while decoding
+    /// accepts any valid UTF-8 JSON object with unique keys at every nesting level.
     pub fn decode(bytes: &[u8]) -> Result<Self> {
-        let value: serde_json::Value = serde_json::from_slice(bytes)
+        let value = parse_strict_json(bytes)
             .map_err(|e| Error::Corrupt(format!("publication checkpoint JSON: {e}")))?;
         let Some(obj) = value.as_object() else {
             return Err(Error::Corrupt(
@@ -601,10 +704,15 @@ impl PublicationCheckpoint {
         };
         match obj.get("format").and_then(serde_json::Value::as_u64) {
             Some(fmt) if fmt == u64::from(PUBLICATION_CHECKPOINT_FORMAT) => {}
-            Some(fmt) => {
+            Some(fmt) if fmt <= u64::from(u32::MAX) => {
                 return Err(Error::Unsupported(format!(
                     "publication checkpoint format {fmt}; Sparkles {} reads format {PUBLICATION_CHECKPOINT_FORMAT}",
                     crate::formats::SPARKLES_VERSION
+                )));
+            }
+            Some(fmt) => {
+                return Err(Error::Corrupt(format!(
+                    "publication checkpoint format {fmt} is out of range"
                 )));
             }
             None => {
@@ -789,6 +897,38 @@ mod tests {
         assert!(matches!(
             PublicationCheckpoint::decode(future),
             Err(Error::Unsupported(_))
+        ));
+
+        // Duplicate top-level format fields in both orders and duplicate payloadDigest /
+        // nested epoch/position fields must all fail as Corrupt (never last-value-wins).
+        let encoded_str = std::str::from_utf8(&encoded).unwrap();
+        let dup_fmt_9_1 = encoded_str.replacen(r#""format":1"#, r#""format":9,"format":1"#, 1);
+        assert!(matches!(
+            PublicationCheckpoint::decode(dup_fmt_9_1.as_bytes()),
+            Err(Error::Corrupt(_))
+        ));
+        let dup_fmt_1_9 = encoded_str.replacen(r#""format":1"#, r#""format":1,"format":9"#, 1);
+        assert!(matches!(
+            PublicationCheckpoint::decode(dup_fmt_1_9.as_bytes()),
+            Err(Error::Corrupt(_))
+        ));
+        let dup_digest = encoded_str.replacen(
+            &format!(r#""payloadDigest":"{digest}""#),
+            &format!(
+                r#""payloadDigest":"{}","payloadDigest":"{digest}""#,
+                digest_hex(b"other")
+            ),
+            1,
+        );
+        assert!(matches!(
+            PublicationCheckpoint::decode(dup_digest.as_bytes()),
+            Err(Error::Corrupt(_))
+        ));
+        let dup_nested =
+            encoded_str.replacen(r#""commitSeq":12"#, r#""commitSeq":99,"commitSeq":12"#, 1);
+        assert!(matches!(
+            PublicationCheckpoint::decode(dup_nested.as_bytes()),
+            Err(Error::Corrupt(_))
         ));
     }
 }
