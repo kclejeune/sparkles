@@ -252,6 +252,64 @@ pub fn with_policy_claims<R>(
     f(&mut claims)
 }
 
+/// Read the claims of the review policy `policy` at `view` using an already-prepared
+/// bounded [`crate::access::PreparedView`] and its shared [`crate::access::Preparation`],
+/// without allocating a second preparation or rebuilding the permission mask (spec C29).
+pub(crate) fn with_policy_claims_prepared<R>(
+    view: &BoundEvidenceView,
+    prepared_view: &crate::access::PreparedView,
+    preparation: &crate::access::Preparation,
+    policy: &str,
+    control: &Control,
+    f: impl FnOnce(&mut PolicyClaims<'_>) -> Result<R>,
+) -> Result<R> {
+    control.check()?;
+    preparation.check()?;
+    let settings = view_settings(view)?;
+    let Some(p) = settings.policies.get(policy).filter(|_| settings.enabled) else {
+        return Err(unknown_policy(policy));
+    };
+    let access = Some(Arc::new(prepared_view.access().clone()));
+    for g in [&p.decisions, &p.supports, &p.output] {
+        if !can_read(access.as_ref(), g) {
+            return Err(unknown_policy(policy));
+        }
+    }
+    let owner = view.owner(OwnerKind::Evidence);
+    let nonce = |g: &str| -> Option<Uuid> {
+        owner
+            .filter(|e| e.graphs.iter().any(|x| x == g))
+            .and_then(|e| e.protections.get(g).copied())
+    };
+    let graphs = PolicyGraphs::with_nonces(policy, p, &nonce)?;
+    let claim_graphs: Vec<G> = settings
+        .proposals
+        .iter()
+        .map(|g| (NamedNode::new_unchecked(g), nonce(g)))
+        .collect();
+    let seen = prepared_view
+        .access()
+        .hides_triples()
+        .then(|| Reads::new(preparation, prepared_view.snapshot()));
+    let state = State {
+        reads: Reads::new(preparation, view.snapshot()),
+        seen,
+        claim_graphs,
+        superseded: BTreeSet::new(),
+        withdrawn: BTreeSet::new(),
+    };
+    let mut claims = PolicyClaims {
+        state,
+        access,
+        graphs,
+        version: p.version,
+        settings: settings.clone(),
+        control: control.clone(),
+    };
+    claims.state.check_projection(&claims.graphs, None)?;
+    f(&mut claims)
+}
+
 /// The states of `claims` under the review policy `policy` at `view`, as the caller
 /// with `access` may see them: one entry per claim, `None` for a claim that is not an
 /// authenticated claim occurrence or that the caller may not see.

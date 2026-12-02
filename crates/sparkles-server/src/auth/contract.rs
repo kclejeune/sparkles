@@ -1,14 +1,16 @@
 //! Server authorization bridge for the unified authorized, commit-pinned read/write
 //! contract (Wave D item 1; specs C25 §7, C27 §6, C29).
 //!
-//! Converts an authenticated [`Principal`] into [`sparkles::access::ActiveGrants`] for a
-//! dataset, branch, and endpoint, and centralizes the shared publication authority fence
-//! check ([`Auth::verify_principal_authority`]) used before commits publish.
+//! Converts an authenticated [`Principal`] into [`sparkles::access::ActiveGrants`] bound
+//! to an explicit operation kind (`ReadOnly` vs `ReadWrite`) and resolved
+//! `(dataset_id, branch_id)` target identity, and centralizes the shared publication and
+//! read authority fence check ([`Auth::verify_principal_authority`]).
 
 use super::{Endpoint, Level, Principal, on_branch};
-use sparkles::access::{ActiveGrants, GraphAccess};
+use sparkles::access::{ActiveGrants, GraphAccess, Graphs};
 use sparkles::managed::{ManagedError, ManagedErrorKind};
 use std::sync::Arc;
+use uuid::Uuid;
 
 /// Why a principal's authority failed verification at read or publication time.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -39,8 +41,9 @@ impl Principal {
     /// `min_level`.
     ///
     /// Returns `None` when this principal does not hold `min_level` on the qualified
-    /// `ds@branch` target. Captures the principal's current graph and triple view and its
-    /// observed [`access_epoch`](Self::access_epoch).
+    /// `ds@branch` target. Read-level calls (`min_level < Level::Write`) always produce
+    /// [`sparkles::access::GrantOperation::ReadOnly`] with an empty write graph set, even
+    /// when `Principal::view` returns `None` for an all-graphs reader.
     pub fn active_grants(
         &self,
         ds: &str,
@@ -53,15 +56,45 @@ impl Principal {
         if !self.can_at(&qualified, endpoint, min_level) {
             return None;
         }
-        let access = self
-            .view(&qualified, endpoint)
-            .unwrap_or_else(|| Arc::new(GraphAccess::all()));
-        Some(ActiveGrants::new(
-            self.log_name(),
-            access,
-            self.access_epoch(),
-            preparation_memory_bytes,
-        ))
+        let raw = self.view(&qualified, endpoint);
+        if min_level >= Level::Write {
+            let access = raw.unwrap_or_else(|| Arc::new(GraphAccess::all()));
+            Some(ActiveGrants::read_write(
+                self.log_name(),
+                access,
+                self.access_epoch(),
+                preparation_memory_bytes,
+            ))
+        } else {
+            let access = match raw {
+                Some(v) => v,
+                None => Arc::new(GraphAccess::graphs(Graphs::All, Graphs::none())),
+            };
+            Some(ActiveGrants::read_only(
+                self.log_name(),
+                access,
+                self.access_epoch(),
+                preparation_memory_bytes,
+            ))
+        }
+    }
+
+    /// [`active_grants`](Self::active_grants) bound to the exact resolved
+    /// `(dataset_id, branch_id)` identity so the resulting grants cannot be replayed
+    /// against another dataset or branch sharing the same name.
+    #[allow(clippy::too_many_arguments)]
+    pub fn active_grants_for_target(
+        &self,
+        ds: &str,
+        branch: &str,
+        dataset_id: Uuid,
+        branch_id: Uuid,
+        endpoint: Endpoint,
+        min_level: Level,
+        preparation_memory_bytes: Option<u64>,
+    ) -> Option<ActiveGrants> {
+        self.active_grants(ds, branch, endpoint, min_level, preparation_memory_bytes)
+            .map(|grants| grants.bound_to(dataset_id, branch_id))
     }
 }
 
@@ -73,7 +106,8 @@ impl super::Auth {
     ///
     /// Returns `Ok(None)` when `principal` has no recorded `access_epoch` (for example a
     /// local principal without auth fencing). Call under the dataset writer lock right
-    /// before publication and hold the returned guard until publication finishes.
+    /// before publication, or around authenticated read preparation and result
+    /// publication.
     pub fn verify_principal_authority(
         &self,
         principal: &Principal,
@@ -106,9 +140,38 @@ impl super::Auth {
 mod tests {
     use super::*;
     use crate::auth::{Access, Grants, Kind, Restricted, Scheme, Scope};
+    use sparkles::access::GrantOperation;
 
     #[test]
-    fn principal_active_grants_respects_branch_endpoint_and_graph_restrictions() {
+    fn read_only_all_graphs_caller_never_receives_writable_grants() {
+        let grants = Grants {
+            datasets: vec![("wiki".into(), Level::Read)],
+            ..Default::default()
+        };
+        let reader = Principal::new(Kind::User, "reader", Scheme::Basic, Access::of(grants));
+        // Existing Principal::view returns None for an all-graphs reader.
+        assert!(reader.view("wiki@main", Endpoint::Query).is_none());
+
+        let active = reader
+            .active_grants("wiki", "main", Endpoint::Query, Level::Read, Some(4 << 20))
+            .expect("read grants");
+        assert_eq!(active.operation, GrantOperation::ReadOnly);
+        assert!(active.access.reads_all());
+        assert_eq!(active.access.write, Graphs::none());
+        assert!(!active.access.writable_iri("http://ex/any"));
+        assert!(matches!(
+            active.check_write_operation(),
+            Err(sparkles::Error::NotPermitted(_))
+        ));
+        assert!(
+            reader
+                .active_grants("wiki", "main", Endpoint::Update, Level::Write, None)
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn principal_active_grants_respects_branch_endpoint_graph_and_target_identity() {
         let grants = Grants {
             restricted: vec![Restricted {
                 dataset: "wiki".into(),
@@ -135,20 +198,33 @@ mod tests {
                 .active_grants("wiki", "review", Endpoint::GspR, Level::Read, None)
                 .is_none()
         );
-        // Allowed on review branch with graph scope intact.
+        // Allowed on review branch with graph scope and resolved target UUIDs bound.
+        let ds_a = Uuid::new_v4();
+        let br_a = Uuid::new_v4();
+        let ds_b = Uuid::new_v4();
+        let br_b = Uuid::new_v4();
         let active = principal
-            .active_grants(
+            .active_grants_for_target(
                 "wiki",
                 "review",
+                ds_a,
+                br_a,
                 Endpoint::Update,
                 Level::Write,
                 Some(8 << 20),
             )
             .expect("review branch write grants");
         assert_eq!(active.principal.as_deref(), Some("user:alice"));
+        assert_eq!(active.operation, GrantOperation::ReadWrite);
         assert_eq!(active.preparation_memory_bytes, Some(8 << 20));
         assert!(active.access.writable_iri("http://ex/public/a"));
         assert!(!active.access.writable_iri("http://ex/private/a"));
+        assert!(active.check_target(ds_a, br_a).is_ok());
+        // Cannot reuse grants on a second dataset with an identically named "review" branch.
+        assert!(matches!(
+            active.check_target(ds_b, br_b),
+            Err(sparkles::Error::NotPermitted(_))
+        ));
 
         // Scoped token narrows level to read-only.
         let narrowed = Principal::new(
@@ -168,16 +244,16 @@ mod tests {
                 .active_grants("wiki", "review", Endpoint::Update, Level::Write, None)
                 .is_none()
         );
-        assert!(
-            narrowed
-                .active_grants("wiki", "review", Endpoint::Query, Level::Read, None)
-                .is_some()
-        );
+        let ro = narrowed
+            .active_grants("wiki", "review", Endpoint::Query, Level::Read, None)
+            .expect("read grants");
+        assert_eq!(ro.operation, GrantOperation::ReadOnly);
+        assert_eq!(ro.access.write, Graphs::none());
     }
 
     #[cfg(feature = "auth")]
     #[test]
-    fn verify_principal_authority_enforces_epoch_expiry_and_revocation() {
+    fn verify_principal_authority_enforces_epoch_expiry_and_revocation_without_epoch_bump() {
         use crate::auth::PrincipalInfo;
         use crate::auth::config::FileConfig;
 
@@ -193,7 +269,7 @@ mod tests {
             Scheme::Basic,
             Access::of(Grants::default()),
         )
-        .with_guard(guard.clone(), epoch);
+        .with_guard(guard, epoch);
         let hold = auth
             .verify_principal_authority(&ok_principal)
             .expect("stable epoch")
@@ -201,21 +277,23 @@ mod tests {
         assert_eq!(hold.generation(), epoch);
         drop(hold);
 
-        // Expired credential is refused.
+        // Expired credential is refused even with unchanged epoch.
         let expired = ok_principal.clone().with_info(PrincipalInfo {
             expires: Some(1),
             ..Default::default()
         });
+        assert_eq!(auth.epoch(), epoch);
         assert_eq!(
             auth.verify_principal_authority(&expired).err(),
             Some(AuthorityFailure::CredentialExpired)
         );
 
-        // Missing/revoked session is refused.
+        // Missing/revoked session is refused WITHOUT advancing the authority epoch.
         let revoked = ok_principal.clone().with_info(PrincipalInfo {
             session: Some([7u8; 32]),
             ..Default::default()
         });
+        assert_eq!(auth.epoch(), epoch);
         assert_eq!(
             auth.verify_principal_authority(&revoked).err(),
             Some(AuthorityFailure::CredentialRevoked)

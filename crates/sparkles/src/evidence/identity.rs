@@ -28,9 +28,9 @@
 //! rewritten through a map.
 
 use super::{
-    Changed, Decided, Evidence, G, MapChange, Options, ProjectionChange, Reviewed, State,
-    branch_name, caller_view, capability, check_identities, check_store, claim_graphs, hidden,
-    incomplete, operation, projection_unavailable, publish, readable, record_graph_nonces,
+    Changed, Decided, Evidence, G, MapChange, Options, ProjectionChange, ReplayedOp, Reviewed,
+    State, branch_name, caller_view, capability, check_identities, check_store, claim_graphs,
+    hidden, incomplete, operation, projection_unavailable, publish, readable, record_graph_nonces,
     replayed, writable,
 };
 use crate::access::GraphAccess;
@@ -637,6 +637,7 @@ struct Pending {
 /// to every effective proposal of the clusters the operation reads, and an operation
 /// whose final decisions would join two entities that an effective separation keeps
 /// apart answers `identity-conflict`.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(super) fn review(
     catalog: Option<&Catalog>,
@@ -648,6 +649,21 @@ pub(super) fn review(
     read: &mut dyn FnMut(&Dataset, &str) -> Option<Arc<GraphAccess>>,
     control: &Control,
 ) -> Result<Reviewed> {
+    review_with_stamp(catalog, main, logical, r, decisions, options, read, control)
+        .map(|(reviewed, _)| reviewed)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn review_with_stamp(
+    catalog: Option<&Catalog>,
+    main: &Dataset,
+    logical: &Dataset,
+    r: Request<'_>,
+    decisions: &[DecisionInput],
+    options: &Options,
+    read: &mut dyn FnMut(&Dataset, &str) -> Option<Arc<GraphAccess>>,
+    control: &Control,
+) -> Result<(Reviewed, Option<i64>)> {
     debug_assert!(!decisions.is_empty() && decisions.len() <= MAX_DECISIONS);
     if r.policy.version != r.version {
         return Err(managed(
@@ -717,7 +733,12 @@ pub(super) fn review(
             records: Vec::new(),
         };
         let found = state.reads.operation(&probe.operation_iri, &records)?;
-        if let Some((commit, recorded_branch)) = replayed(found, &probe)? {
+        if let Some(ReplayedOp {
+            commit,
+            branch: recorded_branch,
+            ended_at_ms,
+        }) = replayed(found, &probe)?
+        {
             let mut out = Vec::with_capacity(decisions.len());
             for d in decisions {
                 out.push(Decided {
@@ -744,17 +765,20 @@ pub(super) fn review(
                     map_revision = Some(s);
                 }
             }
-            return Ok(Reviewed {
-                operation: probe.operation_iri,
-                committed: false,
-                replayed: true,
-                commit,
-                branch: recorded_branch.unwrap_or(branch),
-                decisions: out,
-                changed: Changed::default(),
-                map_revision,
-                preview: None,
-            });
+            return Ok((
+                Reviewed {
+                    operation: probe.operation_iri,
+                    committed: false,
+                    replayed: true,
+                    commit,
+                    branch: recorded_branch.unwrap_or(branch),
+                    decisions: out,
+                    changed: Changed::default(),
+                    map_revision,
+                    preview: None,
+                },
+                ended_at_ms,
+            ));
         }
     }
     if head.commit != r.if_head {
@@ -1020,17 +1044,20 @@ pub(super) fn review(
     let committed = publish(
         main, logical, capability, r.if_head, &batch, &skip, &changes, options, control,
     )?;
-    Ok(Reviewed {
-        operation: batch.operation_iri.clone(),
-        committed: committed.committed,
-        replayed: false,
-        commit: committed.commit,
-        branch,
-        decisions: decided,
-        changed,
-        map_revision,
-        preview: committed.preview,
-    })
+    Ok((
+        Reviewed {
+            operation: batch.operation_iri.clone(),
+            committed: committed.committed,
+            replayed: false,
+            commit: committed.commit,
+            branch,
+            decisions: decided,
+            changed,
+            map_revision,
+            preview: committed.preview,
+        },
+        committed.timestamp_ms,
+    ))
 }
 
 /// Refuse as `identity-conflict` when an effective separation names two entities of

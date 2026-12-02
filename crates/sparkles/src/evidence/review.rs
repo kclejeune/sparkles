@@ -878,6 +878,7 @@ fn output_quad(triple: &Triple, output: &NamedNode) -> Quad {
 struct Commit {
     commit: u64,
     committed: bool,
+    timestamp_ms: Option<i64>,
     preview: Option<Box<crate::preview::Preview>>,
 }
 
@@ -953,12 +954,14 @@ fn publish(
         Err(Error::DryRun(preview)) => Ok(Commit {
             commit: head,
             committed: false,
+            timestamp_ms: store.commit(head).map(|c| c.timestamp_ms),
             preview: Some(preview),
         }),
         Err(e) => Err(e),
         Ok(receipt) => Ok(Commit {
             commit: receipt.commit.seq,
             committed: receipt.committed,
+            timestamp_ms: Some(receipt.commit.timestamp_ms),
             preview: None,
         }),
     }
@@ -975,11 +978,17 @@ fn operation(main: &Dataset, options: &Options) -> Result<Uuid> {
     }
 }
 
+struct ReplayedOp {
+    commit: u64,
+    branch: Option<Uuid>,
+    ended_at_ms: Option<i64>,
+}
+
 /// What a repeated key means: the first receipt, or a conflict.
 fn replayed(
     found: Option<sparkles_core::evidence::write::RecordedOperation>,
     batch: &Batch,
-) -> Result<Option<(u64, Option<Uuid>)>> {
+) -> Result<Option<ReplayedOp>> {
     let Some(found) = found else {
         return Ok(None);
     };
@@ -998,7 +1007,15 @@ fn replayed(
             "this idempotency key was used with a different payload",
         ));
     }
-    Ok(Some((found.commit.unwrap_or_default(), found.branch)))
+    let ended_at_ms = found
+        .ended_at
+        .as_ref()
+        .and_then(|l| crate::access::parse_rfc3339_ms(l.value()));
+    Ok(Some(ReplayedOp {
+        commit: found.commit.unwrap_or_default(),
+        branch: found.branch,
+        ended_at_ms,
+    }))
 }
 
 fn check_store(main: &Dataset, logical: &Dataset) -> Result<()> {
@@ -1078,6 +1095,31 @@ struct Pending {
 /// acceptance a `refuse` policy meets with contrary evidence, `projection-unavailable`
 /// when a protection of the policy's projection changed, `idempotency-conflict` and
 /// `authority-changed`.
+/// Review result paired with the exact commit timestamp and policy definition bound by
+/// the operation's settings capability (for the unified write contract).
+pub(super) struct ReviewReceipt {
+    pub(super) reviewed: Reviewed,
+    pub(super) commit_time_ms: Option<i64>,
+    pub(super) policy: super::contract::ResolvedPolicyRef,
+}
+
+/// Withdrawal result paired with its authoritative commit or replay timestamp.
+pub(super) struct WithdrawReceipt {
+    pub(super) withdrawn: Withdrawn,
+    pub(super) commit_time_ms: Option<i64>,
+}
+
+fn can_read_iri(access: Option<&Arc<GraphAccess>>, g: &str) -> bool {
+    let term = Term::NamedNode(NamedNode::new_unchecked(g));
+    access.is_none_or(|a| a.readable(Some(&term)))
+}
+
+fn hidden_or_missing_policy(name: &str) -> Error {
+    Error::invalid(format!(
+        "policy: no policy {name} is available to the caller"
+    ))
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn review(
     catalog: Option<&Catalog>,
@@ -1090,6 +1132,60 @@ pub fn review(
     read: &mut dyn FnMut(&Dataset, &str) -> Option<Arc<GraphAccess>>,
     control: &Control,
 ) -> Result<Reviewed> {
+    review_inner(
+        catalog,
+        main,
+        logical,
+        policy_name,
+        policy_version,
+        decisions,
+        options,
+        read,
+        control,
+        false,
+    )
+    .map(|r| r.reviewed)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn review_for_contract(
+    catalog: Option<&Catalog>,
+    main: &Dataset,
+    logical: &Dataset,
+    policy_name: &str,
+    policy_version: u32,
+    decisions: &[DecisionInput],
+    options: &Options,
+    read: &mut dyn FnMut(&Dataset, &str) -> Option<Arc<GraphAccess>>,
+    control: &Control,
+) -> Result<ReviewReceipt> {
+    review_inner(
+        catalog,
+        main,
+        logical,
+        policy_name,
+        policy_version,
+        decisions,
+        options,
+        read,
+        control,
+        true,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn review_inner(
+    catalog: Option<&Catalog>,
+    main: &Dataset,
+    logical: &Dataset,
+    policy_name: &str,
+    policy_version: u32,
+    decisions: &[DecisionInput],
+    options: &Options,
+    read: &mut dyn FnMut(&Dataset, &str) -> Option<Arc<GraphAccess>>,
+    control: &Control,
+    uniform_policy_refusal: bool,
+) -> Result<ReviewReceipt> {
     control.check()?;
     check_store(main, logical)?;
     let Some(if_head) = options.if_head else {
@@ -1113,8 +1209,28 @@ pub fn review(
             "the evidence profile is not enabled in this dataset",
         ));
     }
+    let access = match branch_name(main, logical)? {
+        Some(b) => read(main, &b),
+        None => None,
+    };
     if let Some(matching) = settings.matching_policies.get(policy_name) {
-        return identity::review(
+        if uniform_policy_refusal {
+            for g in identity::required_graphs(&settings, matching) {
+                if !can_read_iri(access.as_ref(), &g) || !can_read_iri(options.write.as_ref(), &g) {
+                    return Err(hidden_or_missing_policy(policy_name));
+                }
+            }
+        }
+        let output = NamedNode::new(matching.output.as_str())
+            .map_err(|e| Error::invalid(format!("matching policy output graph: {e}")))?;
+        let resolved_policy = super::contract::ResolvedPolicyRef {
+            name: policy_name.to_string(),
+            iri: policy_iri(policy_name),
+            version: matching.version,
+            output,
+            kind: super::contract::PolicyKind::Matching,
+        };
+        let (reviewed, commit_time_ms) = identity::review_with_stamp(
             catalog,
             main,
             logical,
@@ -1131,13 +1247,29 @@ pub fn review(
             options,
             read,
             control,
-        );
+        )?;
+        return Ok(ReviewReceipt {
+            reviewed,
+            commit_time_ms,
+            policy: resolved_policy,
+        });
     }
     let Some(policy) = settings.policies.get(policy_name) else {
-        return Err(Error::invalid(format!(
-            "policy: the evidence settings name no review policy {policy_name}"
-        )));
+        return Err(if uniform_policy_refusal {
+            hidden_or_missing_policy(policy_name)
+        } else {
+            Error::invalid(format!(
+                "policy: the evidence settings name no review policy {policy_name}"
+            ))
+        });
     };
+    if uniform_policy_refusal {
+        for g in [&policy.decisions, &policy.supports, &policy.output] {
+            if !can_read_iri(access.as_ref(), g) || !can_read_iri(options.write.as_ref(), g) {
+                return Err(hidden_or_missing_policy(policy_name));
+            }
+        }
+    }
     if policy.version != policy_version {
         return Err(managed(
             ManagedErrorKind::PolicyChanged,
@@ -1147,12 +1279,17 @@ pub fn review(
             ),
         ));
     }
+    let output = NamedNode::new(policy.output.as_str())
+        .map_err(|e| Error::invalid(format!("policy output graph: {e}")))?;
+    let resolved_policy = super::contract::ResolvedPolicyRef {
+        name: policy_name.to_string(),
+        iri: policy_iri(policy_name),
+        version: policy.version,
+        output,
+        kind: super::contract::PolicyKind::Review,
+    };
     let operation = operation(main, options)?;
     let payload = rv::review_payload_digest(policy_name, policy_version, decisions, control)?;
-    let access = match branch_name(main, logical)? {
-        Some(b) => read(main, &b),
-        None => None,
-    };
     for g in [&policy.decisions, &policy.supports, &policy.output] {
         let g = NamedNode::new(g.as_str()).map_err(|e| Error::invalid(e.to_string()))?;
         writable(options.write.as_ref(), &g)?;
@@ -1205,7 +1342,12 @@ pub fn review(
             records: Vec::new(),
         };
         let found = state.reads.operation(&probe.operation_iri, &records)?;
-        if let Some((commit, recorded_branch)) = replayed(found, &probe)? {
+        if let Some(ReplayedOp {
+            commit,
+            branch: recorded_branch,
+            ended_at_ms,
+        }) = replayed(found, &probe)?
+        {
             let mut out = Vec::new();
             for d in decisions {
                 let iri = decided_iri(d)?;
@@ -1250,16 +1392,20 @@ pub fn review(
                     conflicts,
                 });
             }
-            return Ok(Reviewed {
-                operation: probe.operation_iri,
-                committed: false,
-                replayed: true,
-                commit,
-                branch: recorded_branch.unwrap_or(branch),
-                decisions: out,
-                changed: Changed::default(),
-                map_revision: None,
-                preview: None,
+            return Ok(ReviewReceipt {
+                reviewed: Reviewed {
+                    operation: probe.operation_iri,
+                    committed: false,
+                    replayed: true,
+                    commit,
+                    branch: recorded_branch.unwrap_or(branch),
+                    decisions: out,
+                    changed: Changed::default(),
+                    map_revision: None,
+                    preview: None,
+                },
+                commit_time_ms: ended_at_ms,
+                policy: resolved_policy,
             });
         }
     }
@@ -1577,16 +1723,20 @@ pub fn review(
         main, logical, capability, if_head, &batch, &skip, &changes, options, control,
     )?;
     drop(held);
-    Ok(Reviewed {
-        operation: batch.operation_iri.clone(),
-        committed: committed.committed,
-        replayed: false,
-        commit: committed.commit,
-        branch,
-        decisions: decided,
-        changed,
-        map_revision: None,
-        preview: committed.preview,
+    Ok(ReviewReceipt {
+        reviewed: Reviewed {
+            operation: batch.operation_iri.clone(),
+            committed: committed.committed,
+            replayed: false,
+            commit: committed.commit,
+            branch,
+            decisions: decided,
+            changed,
+            map_revision: None,
+            preview: committed.preview,
+        },
+        commit_time_ms: committed.timestamp_ms,
+        policy: resolved_policy,
     })
 }
 
@@ -1746,6 +1896,17 @@ pub fn withdraw(
     read: &mut dyn FnMut(&Dataset, &str) -> Option<Arc<GraphAccess>>,
     control: &Control,
 ) -> Result<Withdrawn> {
+    withdraw_for_contract(main, logical, withdrawals, options, read, control).map(|r| r.withdrawn)
+}
+
+pub(super) fn withdraw_for_contract(
+    main: &Dataset,
+    logical: &Dataset,
+    withdrawals: &[WithdrawalInput],
+    options: &Options,
+    read: &mut dyn FnMut(&Dataset, &str) -> Option<Arc<GraphAccess>>,
+    control: &Control,
+) -> Result<WithdrawReceipt> {
     control.check()?;
     check_store(main, logical)?;
     if withdrawals.is_empty() || withdrawals.len() > MAX_DECISIONS {
@@ -1835,7 +1996,12 @@ pub fn withdraw(
     };
     if options.idempotency_key.is_some() {
         let found = state.reads.operation(&batch.operation_iri, &records)?;
-        if let Some((commit, recorded_branch)) = replayed(found, &batch)? {
+        if let Some(ReplayedOp {
+            commit,
+            branch: recorded_branch,
+            ended_at_ms,
+        }) = replayed(found, &batch)?
+        {
             let mut out = Vec::new();
             for (w, g) in withdrawals.iter().zip(&targets) {
                 let r = rv::withdrawal_record(
@@ -1859,15 +2025,18 @@ pub fn withdraw(
                     existing: !ours,
                 });
             }
-            return Ok(Withdrawn {
-                operation: batch.operation_iri,
-                committed: false,
-                replayed: true,
-                commit,
-                branch: recorded_branch.unwrap_or(branch),
-                withdrawals: out,
-                changed: Changed::default(),
-                preview: None,
+            return Ok(WithdrawReceipt {
+                withdrawn: Withdrawn {
+                    operation: batch.operation_iri,
+                    committed: false,
+                    replayed: true,
+                    commit,
+                    branch: recorded_branch.unwrap_or(branch),
+                    withdrawals: out,
+                    changed: Changed::default(),
+                    preview: None,
+                },
+                commit_time_ms: ended_at_ms,
             });
         }
     }
@@ -1970,14 +2139,17 @@ pub fn withdraw(
         options,
         control,
     )?;
-    Ok(Withdrawn {
-        operation: batch.operation_iri.clone(),
-        committed: committed.committed,
-        replayed: false,
-        commit: committed.commit,
-        branch,
-        withdrawals: out,
-        changed,
-        preview: committed.preview,
+    Ok(WithdrawReceipt {
+        withdrawn: Withdrawn {
+            operation: batch.operation_iri.clone(),
+            committed: committed.committed,
+            replayed: false,
+            commit: committed.commit,
+            branch,
+            withdrawals: out,
+            changed,
+            preview: committed.preview,
+        },
+        commit_time_ms: committed.timestamp_ms,
     })
 }

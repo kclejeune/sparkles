@@ -701,12 +701,14 @@ fn policy(
 }
 
 /// Build an authorized, commit-pinned [`sparkles::evidence::ReadContractRequest`] for
-/// `p` on `name` / `execution.branch`.
+/// `p` on `(main, logical)` / `execution.branch`, binding grants to the resolved
+/// dataset and branch UUIDs and attaching [`caller_fence`] for preparation and result
+/// publication authority checks.
 #[allow(dead_code, clippy::too_many_arguments)]
 pub(crate) fn read_contract_for(
-    st: &AppState,
+    st: &Arc<AppState>,
+    main: &crate::state::Dataset,
     logical: &crate::state::Dataset,
-    main_name: &str,
     p: &Principal,
     execution: &Execution,
     at: sparkles::history::At,
@@ -714,31 +716,39 @@ pub(crate) fn read_contract_for(
     bitemporal: sparkles::evidence::BitemporalSelection,
 ) -> ApiResult<sparkles::evidence::ReadContractRequest> {
     use crate::auth::{Endpoint, Level, on_branch};
-    let Some(grants) = p.active_grants(
-        main_name,
+    let dataset_id = main.dataset.dataset_id();
+    let branch_id = logical.dataset.store().branch_id();
+    if logical.dataset.store().owner_dataset_id() != dataset_id {
+        return Err(err(
+            StatusCode::BAD_REQUEST,
+            "logical branch handle belongs to a different dataset",
+        ));
+    }
+    let Some(grants) = p.active_grants_for_target(
+        &main.name,
         &execution.branch,
+        dataset_id,
+        branch_id,
         Endpoint::Query,
         Level::Read,
         Some(sparkles::evidence::resolve::MEMORY_BYTES),
     ) else {
         return Err(err(
             StatusCode::FORBIDDEN,
-            format!("read access to /{main_name} required"),
+            format!("read access to /{} required", main.name),
         ));
     };
-    let here = on_branch(main_name, &execution.branch);
+    let here = on_branch(&main.name, &execution.branch);
     let opts = crate::http::caller::CallerContext::for_caller(st, logical, p).options_on(
         &crate::http::Params::empty(),
         &here,
         Endpoint::Query,
     );
     let mut req = sparkles::evidence::ReadContractRequest::new(
-        sparkles::evidence::StatePin::on_branch(
-            sparkles::evidence::BranchPin::named(execution.branch.clone()),
-            at,
-        ),
+        sparkles::evidence::StatePin::on_branch(sparkles::evidence::BranchPin::id(branch_id), at),
         grants,
     );
+    req.authority = Some(caller_fence(st.clone(), p.clone()));
     req.policies = policies;
     req.bitemporal = bitemporal;
     req.control = execution.control(&opts);
@@ -746,31 +756,60 @@ pub(crate) fn read_contract_for(
 }
 
 /// Build an authorized, commit-preconditioned [`sparkles::evidence::WriteContractRequest`]
-/// for `p` on `name` / `execution.branch`, attaching [`caller_fence`] and update grants.
+/// for `p` on `(main, logical)` / `execution.branch`, binding grants and preconditions to
+/// the resolved dataset and branch UUIDs and attaching [`caller_fence`].
 #[allow(dead_code, clippy::too_many_arguments)]
 pub(crate) fn write_contract_for(
     st: &Arc<AppState>,
+    main: &crate::state::Dataset,
     logical: &crate::state::Dataset,
-    main_name: &str,
     p: &Principal,
     execution: &Execution,
-    precondition: sparkles::evidence::WritePrecondition,
+    mut precondition: sparkles::evidence::WritePrecondition,
     message: Option<String>,
 ) -> ApiResult<sparkles::evidence::WriteContractRequest> {
     use crate::auth::{Endpoint, Level, on_branch};
-    let Some(grants) = p.active_grants(
-        main_name,
+    let dataset_id = main.dataset.dataset_id();
+    let branch_id = logical.dataset.store().branch_id();
+    if logical.dataset.store().owner_dataset_id() != dataset_id {
+        return Err(err(
+            StatusCode::BAD_REQUEST,
+            "logical branch handle belongs to a different dataset",
+        ));
+    }
+    if let Some(expected_ds) = precondition.expected_dataset
+        && expected_ds != dataset_id
+    {
+        return Err(err(
+            StatusCode::PRECONDITION_FAILED,
+            format!("expected dataset {expected_ds}, found {dataset_id}"),
+        ));
+    }
+    if let Some(expected_branch) = precondition.expected_branch
+        && expected_branch != branch_id
+    {
+        return Err(err(
+            StatusCode::PRECONDITION_FAILED,
+            format!("expected branch {expected_branch}, found {branch_id}"),
+        ));
+    }
+    precondition.expected_dataset = Some(dataset_id);
+    precondition.expected_branch = Some(branch_id);
+    let Some(grants) = p.active_grants_for_target(
+        &main.name,
         &execution.branch,
+        dataset_id,
+        branch_id,
         Endpoint::Update,
         Level::Write,
         None,
     ) else {
         return Err(err(
             StatusCode::FORBIDDEN,
-            format!("write access to /{main_name} required"),
+            format!("write access to /{} required", main.name),
         ));
     };
-    let here = on_branch(main_name, &execution.branch);
+    let here = on_branch(&main.name, &execution.branch);
     let opts = crate::http::caller::CallerContext::for_caller(st, logical, p).options_on(
         &crate::http::Params::empty(),
         &here,
@@ -778,7 +817,7 @@ pub(crate) fn write_contract_for(
     );
     let mut req = sparkles::evidence::WriteContractRequest::new(
         principal_iri(p),
-        sparkles::evidence::BranchPin::named(execution.branch.clone()),
+        sparkles::evidence::BranchPin::id(branch_id),
         grants,
     );
     req.authority = Some(caller_fence(st.clone(), p.clone()));

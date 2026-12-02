@@ -3,23 +3,26 @@
 
 use oxrdf::{Literal, NamedNode, Triple, vocab::xsd};
 use sparkles::access::authority::AuthorityRegistry;
+use sparkles::access::triples::{Caller, Limits, Protection, Rule, TripleRules};
 use sparkles::access::{Decider, GraphAccess, GraphRule, Graphs, GuardDecision, Preparation};
 use sparkles::evidence::{
     self, ActiveGrants, AuthorityFence, BitemporalSelection, BoundaryInput, BranchPin, ClaimInput,
-    ClaimKind, ClaimState, CompletenessStatus, ConflictMode, DecisionInput, Disposition,
-    EvidenceInput, FallbackKind, HeadPrecondition, MatchingPolicy, NormalizationInput,
-    NormalizationStatus, Polarity, Policy, PolicyKind, PolicySelection, PolicyTarget,
-    ReadContractRequest, RecordKey, RecordRef, RecordVersion, Settings, Sha256Digest,
-    SourceContent, SourceRevisionInput, StatePin, TemporalVerdict, ValidTimeSelection,
-    ValidityInput, VerdictPolicy, WithdrawalInput, WriteContractRequest, WritePrecondition,
-    evaluate_validity, execute_propose, execute_review, execute_withdraw, prepare_read_contract,
+    ClaimKind, ClaimState, ConflictMode, DecisionInput, Disposition, EvidenceInput, FallbackKind,
+    HeadPrecondition, MatchingPolicy, NormalizationInput, NormalizationStatus, PartialReason,
+    Polarity, Policy, PolicyKind, PolicySelection, PolicyTarget, ReadContractRequest, RecordKey,
+    RecordRef, RecordVersion, Settings, Sha256Digest, SourceContent, SourceRevisionInput, StatePin,
+    TemporalVerdict, ValidTimeSelection, ValidityInput, VerdictPolicy, WithdrawalInput,
+    WriteContractRequest, WritePrecondition, evaluate_validity, execute_propose, execute_review,
+    execute_withdraw, parse_rfc3339_ms, prepare_read_contract,
 };
 use sparkles::history::At;
-use sparkles::managed::ManagedErrorKind;
+use sparkles::managed::{ManagedError, ManagedErrorKind};
 use sparkles::store::Snapshot;
 use sparkles::task::Control;
 use sparkles::{Dataset, Error};
+use std::collections::BTreeMap;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use uuid::Uuid;
 
 const SOURCES: &str = "urn:ev:sources";
@@ -108,19 +111,19 @@ fn configured_persistent_dataset() -> (tempfile::TempDir, Dataset) {
     (dir, ds)
 }
 
-fn jan_validity() -> ValidityInput {
+fn validity_range(start: &str, end: &str) -> ValidityInput {
     ValidityInput {
         start: BoundaryInput::Known {
-            earliest: Literal::new_typed_literal("2026-01-01T00:00:00Z", xsd::DATE_TIME),
-            latest: Literal::new_typed_literal("2026-01-01T00:00:00Z", xsd::DATE_TIME),
+            earliest: Literal::new_typed_literal(start, xsd::DATE_TIME),
+            latest: Literal::new_typed_literal(start, xsd::DATE_TIME),
             precision: iri("urn:x-sparkles:valid-time:Second"),
-            source_value: "2026-01-01T00:00:00Z".into(),
+            source_value: start.into(),
         },
         end: BoundaryInput::Known {
-            earliest: Literal::new_typed_literal("2026-02-01T00:00:00Z", xsd::DATE_TIME),
-            latest: Literal::new_typed_literal("2026-02-01T00:00:00Z", xsd::DATE_TIME),
+            earliest: Literal::new_typed_literal(end, xsd::DATE_TIME),
+            latest: Literal::new_typed_literal(end, xsd::DATE_TIME),
             precision: iri("urn:x-sparkles:valid-time:Second"),
-            source_value: "2026-02-01T00:00:00Z".into(),
+            source_value: end.into(),
         },
         normalization: NormalizationInput {
             status: NormalizationStatus::Normalized,
@@ -132,6 +135,10 @@ fn jan_validity() -> ValidityInput {
             fold_choice: None,
         },
     }
+}
+
+fn jan_validity() -> ValidityInput {
+    validity_range("2026-01-01T00:00:00Z", "2026-02-01T00:00:00Z")
 }
 
 fn claim_batch(source: &str, occ: &str, validity: Option<ValidityInput>) -> EvidenceInput {
@@ -166,14 +173,21 @@ fn claim_batch(source: &str, occ: &str, validity: Option<ValidityInput>) -> Evid
     }
 }
 
-struct RegistryFence {
+struct LiveAuthorityFence {
     registry: Arc<AuthorityRegistry>,
     grants: ActiveGrants,
+    revoked: Arc<AtomicBool>,
 }
 
-impl AuthorityFence for RegistryFence {
+impl AuthorityFence for LiveAuthorityFence {
     fn enter(&self) -> sparkles::Result<Box<dyn std::any::Any>> {
         let hold = self.grants.begin_authorized_hold(&self.registry)?;
+        if self.revoked.load(Ordering::SeqCst) {
+            return Err(ManagedError::error(
+                ManagedErrorKind::AuthorityChanged,
+                "credential revoked without epoch advance",
+            ));
+        }
         Ok(Box::new(hold))
     }
 }
@@ -182,23 +196,27 @@ impl AuthorityFence for RegistryFence {
 fn commit_pinned_read_and_write_lifecycle_with_historical_policies_and_authority_fence() {
     let (_dir, ds) = configured_persistent_dataset();
     let registry = Arc::new(AuthorityRegistry::default());
+    let revoked = Arc::new(AtomicBool::new(false));
     let principal = iri("urn:x-sparkles:principal:alice");
-    let grants = ActiveGrants::new(
+    let grants = ActiveGrants::read_write(
         Some("user:alice".into()),
         Arc::new(GraphAccess::all()),
         Some(registry.generation()),
         Some(64 << 20),
-    );
+    )
+    .bound_to(ds.dataset_id(), ds.store().branch_id());
+    let fence: Arc<dyn AuthorityFence> = Arc::new(LiveAuthorityFence {
+        registry: registry.clone(),
+        grants: grants.clone(),
+        revoked: revoked.clone(),
+    });
     let mut read_all = |_: &Dataset, _: &str| Some(Arc::new(GraphAccess::all()));
 
     // 1. Propose a claim with C27 validity through the unified write contract.
     let head_before = ds.store().head_commit().seq;
     let mut propose_req =
         WriteContractRequest::new(principal.clone(), BranchPin::main(), grants.clone());
-    propose_req.authority = Some(Arc::new(RegistryFence {
-        registry: registry.clone(),
-        grants: grants.clone(),
-    }));
+    propose_req.authority = Some(fence.clone());
     propose_req.precondition = WritePrecondition {
         expected_dataset: Some(ds.dataset_id()),
         expected_branch: Some(ds.store().branch_id()),
@@ -284,10 +302,7 @@ fn commit_pinned_read_and_write_lifecycle_with_historical_policies_and_authority
     let head_after_propose = ds.store().head_commit().seq;
     let mut review_req =
         WriteContractRequest::new(principal.clone(), BranchPin::main(), grants.clone());
-    review_req.authority = Some(Arc::new(RegistryFence {
-        registry: registry.clone(),
-        grants: grants.clone(),
-    }));
+    review_req.authority = Some(fence.clone());
     review_req.precondition = WritePrecondition {
         expected_dataset: Some(ds.dataset_id()),
         expected_branch: Some(ds.store().branch_id()),
@@ -312,11 +327,12 @@ fn commit_pinned_read_and_write_lifecycle_with_historical_policies_and_authority
     assert_eq!(resolved_pol.kind, PolicyKind::Review);
     let accepted_commit = reviewed.coordinates.commit;
 
-    // 5. Bump policy version to 2 and withdraw the claim.
+    // 5. Bump policy version to 2 and withdraw the claim with live authority fence.
     evidence::configure(&ds, &settings(2), &Control::none()).unwrap();
     let head_before_withdraw = ds.store().head_commit().seq;
     let mut withdraw_req =
         WriteContractRequest::new(principal.clone(), BranchPin::main(), grants.clone());
+    withdraw_req.authority = Some(fence.clone());
     withdraw_req.precondition.head = HeadPrecondition::at(head_before_withdraw);
     let withdrawal = WithdrawalInput {
         key: "w1".into(),
@@ -328,12 +344,12 @@ fn commit_pinned_read_and_write_lifecycle_with_historical_policies_and_authority
     assert!(withdrawn.committed);
 
     // 6. Commit-pinned read at `accepted_commit` binds to historical settings (v1) and
-    // sees the claim as Accepted, while requesting v2 on that historical pin refuses with
-    // `policy-changed`.
+    // enforces bitemporal selection in `claim_states`.
     let mut read_v1 = ReadContractRequest::new(
         StatePin::at_commit(BranchPin::main(), accepted_commit),
         grants.clone(),
     );
+    read_v1.authority = Some(fence.clone());
     read_v1.policies = PolicySelection {
         review_policy: Some(PolicyTarget::versioned("main", 1)),
         matching_policy: Some(PolicyTarget::versioned("people", 1)),
@@ -341,15 +357,23 @@ fn commit_pinned_read_and_write_lifecycle_with_historical_policies_and_authority
     };
     read_v1.bitemporal = BitemporalSelection {
         valid_time: ValidTimeSelection::At {
-            instant_ms: sparkles::access::parse_rfc3339_ms("2026-01-15T00:00:00Z").unwrap(),
+            instant_ms: parse_rfc3339_ms("2026-01-15T00:00:00Z").unwrap(),
         },
         verdict_policy: VerdictPolicy::DefiniteOnly,
         clock_ms: Some(1_770_000_000_000),
         max_first_available_ms: None,
     };
-    let prepared_v1 = prepare_read_contract(&ds, &ds, &read_v1).expect("historical v1 read");
+    let mut prepared_v1 = prepare_read_contract(&ds, &ds, &read_v1).expect("historical v1 read");
     assert_eq!(prepared_v1.coordinates().commit, accepted_commit);
     assert_eq!(prepared_v1.metadata().clock_ms, 1_770_000_000_000);
+    assert_eq!(
+        prepared_v1.metadata().bitemporal.valid_time,
+        read_v1.bitemporal.valid_time
+    );
+    assert_eq!(
+        prepared_v1.metadata().bitemporal.verdict_policy,
+        VerdictPolicy::DefiniteOnly
+    );
     assert_eq!(
         prepared_v1
             .metadata()
@@ -371,13 +395,13 @@ fn commit_pinned_read_and_write_lifecycle_with_historical_policies_and_authority
     assert!(prepared_v1.metadata().retained_evidence.authenticated);
     assert!(prepared_v1.metadata().completeness.is_complete());
     let states_v1 = prepared_v1
-        .with_review_claims(|claims| claims.states(std::slice::from_ref(&claim_rec.iri)))
+        .claim_states(std::slice::from_ref(&claim_rec.iri))
         .expect("claim state at historical pin");
     assert_eq!(states_v1.len(), 1);
-    assert_eq!(
-        states_v1[0].as_ref().expect("claim visible").state,
-        ClaimState::Accepted
-    );
+    let occ_v1 = states_v1[0].as_ref().expect("claim visible");
+    assert_eq!(occ_v1.occurrence.state, ClaimState::Accepted);
+    assert_eq!(occ_v1.temporal_verdict, Some(TemporalVerdict::Definite));
+    let _env_v1 = prepared_v1.into_envelope(states_v1).expect("envelope ok");
 
     // Stale/mismatched version at the historical pin fails closed with PolicyChanged.
     let mut wrong_ver = read_v1.clone();
@@ -393,6 +417,7 @@ fn commit_pinned_read_and_write_lifecycle_with_historical_policies_and_authority
 
     // Reading at Head with policy v2 sees the claim as Withdrawn.
     let mut read_head = ReadContractRequest::new(StatePin::head(), grants.clone());
+    read_head.authority = Some(fence.clone());
     read_head.policies.review_policy = Some(PolicyTarget::versioned("main", 2));
     let prepared_head = prepare_read_contract(&ds, &ds, &read_head).expect("head v2 read");
     let states_head = prepared_head
@@ -404,15 +429,60 @@ fn commit_pinned_read_and_write_lifecycle_with_historical_policies_and_authority
         ClaimState::Withdrawn
     );
 
-    // 7. Advancing the authority registry causes a subsequent write under the stale epoch
-    // to refuse with AuthorityChanged without changing head.
+    // 7. Credential revocation WITHOUT a generation update invalidates reads (both
+    // between preparation and publication, and on fresh preparation) and writes.
+    let prepared_before_revoke = prepare_read_contract(&ds, &ds, &read_head).expect("open read");
+    revoked.store(true, Ordering::SeqCst);
+    assert_eq!(registry.generation(), 0, "generation did not advance");
+    let pub_err = prepared_before_revoke.into_envelope(()).unwrap_err();
+    assert!(matches!(
+        pub_err,
+        Error::Managed(m) if m.kind == ManagedErrorKind::AuthorityChanged
+    ));
+    let prep_err = match prepare_read_contract(&ds, &ds, &read_head) {
+        Ok(_) => panic!("revoked credential must refuse fresh read"),
+        Err(e) => e,
+    };
+    assert!(matches!(
+        prep_err,
+        Error::Managed(m) if m.kind == ManagedErrorKind::AuthorityChanged
+    ));
+    let head_before_revoked_write = ds.store().head_commit().seq;
+    let mut revoked_write =
+        WriteContractRequest::new(principal.clone(), BranchPin::main(), grants.clone());
+    revoked_write.authority = Some(fence.clone());
+    revoked_write.precondition.head = HeadPrecondition::at(head_before_revoked_write);
+    let err = execute_propose(
+        None,
+        &ds,
+        &ds,
+        &claim_batch("src-revoked", "occ-revoked", None),
+        &revoked_write,
+        None,
+        None,
+        None,
+        None,
+        &mut read_all,
+    )
+    .unwrap_err();
+    assert!(matches!(
+        err,
+        Error::Managed(m) if m.kind == ManagedErrorKind::AuthorityChanged
+    ));
+    assert_eq!(ds.store().head_commit().seq, head_before_revoked_write);
+
+    // 8. Clearing revocation and advancing the authority registry also invalidates reads
+    // (at publication and preparation) and writes.
+    revoked.store(false, Ordering::SeqCst);
+    let prepared_before_epoch = prepare_read_contract(&ds, &ds, &read_head).expect("open read");
     let head_before_drift = ds.store().head_commit().seq;
     drop(registry.begin_update());
-    let mut drifted_req = WriteContractRequest::new(principal, BranchPin::main(), grants.clone());
-    drifted_req.authority = Some(Arc::new(RegistryFence {
-        registry: registry.clone(),
-        grants,
-    }));
+    assert!(matches!(
+        prepared_before_epoch.into_envelope(()),
+        Err(Error::Managed(m)) if m.kind == ManagedErrorKind::AuthorityChanged
+    ));
+    let mut drifted_req = WriteContractRequest::new(principal, BranchPin::main(), grants);
+    drifted_req.authority = Some(fence);
     drifted_req.precondition.head = HeadPrecondition::at(head_before_drift);
     let err = execute_propose(
         None,
@@ -435,7 +505,102 @@ fn commit_pinned_read_and_write_lifecycle_with_historical_policies_and_authority
 }
 
 #[test]
-fn active_grants_uniform_policy_hiding_bounded_refusal_and_reviewed_only_fallback() {
+fn authenticated_contracts_require_fence_and_reject_readonly_or_cross_dataset_grants() {
+    let (_dir_a, ds_a) = configured_persistent_dataset();
+    let (_dir_b, ds_b) = configured_persistent_dataset();
+    ds_a.create_branch("review", &sparkles::branch::BranchOptions::default())
+        .unwrap();
+    ds_b.create_branch("review", &sparkles::branch::BranchOptions::default())
+        .unwrap();
+    let rev_a = ds_a.branch("review").unwrap();
+    let rev_b = ds_b.branch("review").unwrap();
+    let principal = iri("urn:x-sparkles:principal:alice");
+    let mut read_all = |_: &Dataset, _: &str| Some(Arc::new(GraphAccess::all()));
+
+    // 1. Authenticated/epoch-bound read with authority: None refuses with AuthorityChanged.
+    let epoch_grants = ActiveGrants::read_only(
+        Some("user:alice".into()),
+        Arc::new(GraphAccess::all()),
+        Some(0),
+        Some(16 << 20),
+    )
+    .bound_to(ds_a.dataset_id(), rev_a.store().branch_id());
+    let unfenced_read = ReadContractRequest::new(
+        StatePin::on_branch(BranchPin::named("review"), At::Head),
+        epoch_grants,
+    );
+    let err = match prepare_read_contract(&ds_a, &rev_a, &unfenced_read) {
+        Ok(_) => panic!("unfenced authenticated read must refuse"),
+        Err(e) => e,
+    };
+    assert!(matches!(
+        err,
+        Error::Managed(m) if m.kind == ManagedErrorKind::AuthorityChanged
+    ));
+
+    // 2. Read-only all-graphs caller cannot write.
+    let ro_all = ActiveGrants::read_only(
+        Some("user:reader".into()),
+        Arc::new(GraphAccess::all()),
+        None,
+        None,
+    )
+    .bound_to(ds_a.dataset_id(), rev_a.store().branch_id());
+    let ro_write = WriteContractRequest::new(principal.clone(), BranchPin::named("review"), ro_all);
+    let err = execute_propose(
+        None,
+        &ds_a,
+        &rev_a,
+        &claim_batch("src-ro", "occ-ro", None),
+        &ro_write,
+        None,
+        None,
+        None,
+        None,
+        &mut read_all,
+    )
+    .unwrap_err();
+    assert!(matches!(err, Error::NotPermitted(_)));
+
+    // 3. Grants bound to dataset A's "review" branch are refused on dataset B's identically
+    // named "review" branch for both reads and writes.
+    let bound_to_a = ActiveGrants::read_write(None, Arc::new(GraphAccess::all()), None, None)
+        .bound_to(ds_a.dataset_id(), rev_a.store().branch_id());
+    let ok_a = ReadContractRequest::new(
+        StatePin::on_branch(BranchPin::named("review"), At::Head),
+        bound_to_a.clone(),
+    );
+    assert!(prepare_read_contract(&ds_a, &rev_a, &ok_a).is_ok());
+
+    let cross_read = ReadContractRequest::new(
+        StatePin::on_branch(BranchPin::named("review"), At::Head),
+        bound_to_a.clone(),
+    );
+    let err = match prepare_read_contract(&ds_b, &rev_b, &cross_read) {
+        Ok(_) => panic!("cross-dataset branch grants must refuse"),
+        Err(e) => e,
+    };
+    assert!(matches!(err, Error::NotPermitted(_)));
+
+    let cross_write = WriteContractRequest::new(principal, BranchPin::named("review"), bound_to_a);
+    let err = execute_propose(
+        None,
+        &ds_b,
+        &rev_b,
+        &claim_batch("src-cross", "occ-cross", None),
+        &cross_write,
+        None,
+        None,
+        None,
+        None,
+        &mut read_all,
+    )
+    .unwrap_err();
+    assert!(matches!(err, Error::NotPermitted(_)));
+}
+
+#[test]
+fn active_grants_uniform_policy_hiding_bounded_refusal_and_combined_fallback_partial_status() {
     let ds = configured_memory_dataset();
 
     // Caller that cannot read DECISIONS gets the same uniform error for "main" as for
@@ -444,7 +609,7 @@ fn active_grants_uniform_policy_hiding_bounded_refusal_and_reviewed_only_fallbac
         Graphs::Only(GraphRule::new([SOURCES, CLAIMS, OUTPUT], &[])),
         Graphs::none(),
     ));
-    let restricted_grants = ActiveGrants::new(
+    let restricted_grants = ActiveGrants::read_only(
         Some("user:bob".into()),
         restricted_access,
         None,
@@ -475,7 +640,7 @@ fn active_grants_uniform_policy_hiding_bounded_refusal_and_reviewed_only_fallbac
             vec!["urn:x-guarded:ok".into()]
         }
     }
-    let guarded_grants = ActiveGrants::new(
+    let guarded_grants = ActiveGrants::read_only(
         None,
         Arc::new(GraphAccess::graphs(
             Graphs::All.guarded_by("urn:x-guarded:*", Decider(Arc::new(LegacyOnlyGuard))),
@@ -492,7 +657,7 @@ fn active_grants_uniform_policy_hiding_bounded_refusal_and_reviewed_only_fallbac
     assert!(matches!(guard_err, Error::Unsupported(_)));
 
     // Tight C29 preparation cap fails closed with BudgetExceeded.
-    let tiny_grants = ActiveGrants::new(None, Arc::new(GraphAccess::all()), None, Some(64));
+    let tiny_grants = ActiveGrants::read_only(None, Arc::new(GraphAccess::all()), None, Some(64));
     let tiny_req = ReadContractRequest::new(StatePin::head(), tiny_grants);
     let tiny_err = match prepare_read_contract(&ds, &ds, &tiny_req) {
         Ok(_) => panic!("64-byte preparation cap must refuse"),
@@ -500,30 +665,581 @@ fn active_grants_uniform_policy_hiding_bounded_refusal_and_reviewed_only_fallbac
     };
     assert!(matches!(tiny_err, Error::BudgetExceeded(_)));
 
-    // reviewedOnly hides INFERRED_GRAPH conservatively and discloses the fallback.
-    let mut rev_only = ReadContractRequest::new(StatePin::head(), ActiveGrants::unrestricted());
-    rev_only.policies.reviewed_only = true;
-    let prepared = prepare_read_contract(&ds, &ds, &rev_only).expect("reviewedOnly read");
+    // reviewedOnly + unactivated fallback + mark_partial retains ALL three notices.
+    let unact = Dataset::memory();
+    let mut both_req = ReadContractRequest {
+        allow_unactivated_fallback: true,
+        ..Default::default()
+    };
+    both_req.policies.reviewed_only = true;
+    let mut prepared = prepare_read_contract(&unact, &unact, &both_req).expect("combined fallback");
     assert!(
         !prepared
             .access()
             .read
             .allows_iri(sparkles::access::triples::INFERRED_GRAPH)
     );
-    assert!(matches!(
-        prepared.metadata().completeness,
-        CompletenessStatus::Fallback {
-            kind: FallbackKind::LegacyReviewedOnlyHideInferred,
-            ..
-        }
+    prepared.mark_partial(
+        PartialReason::MembersTruncated,
+        Some("cluster cap reached".into()),
+    );
+    let env = prepared.into_envelope(()).expect("envelope");
+    assert!(
+        env.metadata
+            .completeness
+            .has_fallback(FallbackKind::UnactivatedEvidenceProfile)
+    );
+    assert!(
+        env.metadata
+            .completeness
+            .has_fallback(FallbackKind::LegacyReviewedOnlyHideInferred)
+    );
+    assert!(
+        env.metadata
+            .completeness
+            .has_partial(PartialReason::MembersTruncated)
+    );
+    assert_eq!(env.metadata.completeness.fallbacks.len(), 2);
+    assert_eq!(env.metadata.completeness.partials.len(), 1);
+}
+
+#[test]
+fn shared_preparation_allowance_bounds_combined_fallback_snapshot_and_triple_mask() {
+    let dir = tempfile::tempdir().unwrap();
+    let ds = Dataset::open(dir.path()).unwrap();
+    // Insert enough triples so the retained delta snapshot and triple mask each use
+    // measurable preparation memory.
+    let mut insert = String::from("INSERT DATA { GRAPH <urn:g:data> {\n");
+    for i in 0..400 {
+        insert.push_str(&format!(
+            "  <urn:s:{i}> <urn:p:secret> \"val-{i}\" ; <urn:p:public> \"pub-{i}\" .\n"
+        ));
+    }
+    insert.push_str("} }");
+    ds.update(&insert).unwrap();
+    let snap = ds.store().snapshot();
+
+    let secret_prot = Arc::new(Protection {
+        name: "secret".into(),
+        predicates: Some(vec!["urn:p:secret".into()]),
+        classes: None,
+        subclasses: false,
+        graphs: None,
+        pattern: None,
+        prefixes: BTreeMap::new(),
+        hide_inferences: false,
+    });
+    let masked_access = Arc::new(GraphAccess::with_triples(
+        Graphs::All,
+        Graphs::none(),
+        TripleRules {
+            rules: vec![Rule {
+                protection: secret_prot,
+                read: Graphs::none(),
+                write: Graphs::none(),
+            }],
+            caller: Caller::default(),
+            limits: Limits::default(),
+        },
     ));
+
+    // Binary search for the smallest cap that admits the physical snapshot alone (no mask).
+    let snapshot_fits = |cap: u64| -> bool {
+        let mut req = ReadContractRequest::new(
+            StatePin::head(),
+            ActiveGrants::read_only(None, Arc::new(GraphAccess::all()), None, Some(cap)),
+        );
+        req.allow_unactivated_fallback = true;
+        prepare_read_contract(&ds, &ds, &req).is_ok()
+    };
+    // Binary search for the smallest cap that admits the triple mask alone (against `snap`).
+    let mask_fits = |cap: u64| -> bool {
+        Preparation::new(Control::none(), cap)
+            .and_then(|prep| masked_access.masked_controlled(&snap, &prep))
+            .is_ok()
+    };
+    let find_min = |pred: &dyn Fn(u64) -> bool| -> u64 {
+        let mut lo = 1024u64;
+        let mut hi = 64u64 << 20;
+        assert!(pred(hi), "64 MiB must fit");
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            if pred(mid) {
+                hi = mid;
+            } else {
+                lo = mid + 1;
+            }
+        }
+        lo
+    };
+    let min_snap = find_min(&snapshot_fits);
+    let min_mask = find_min(&mask_fits);
+    // Pick a cap that admits EACH stage individually, yet is smaller than both combined.
+    let combined_cap = min_snap.max(min_mask) + 256;
+    assert!(snapshot_fits(combined_cap), "snapshot alone fits");
+    assert!(mask_fits(combined_cap), "mask alone fits");
+
+    let mut combined_req = ReadContractRequest::new(
+        StatePin::head(),
+        ActiveGrants::read_only(None, masked_access, None, Some(combined_cap)),
+    );
+    combined_req.allow_unactivated_fallback = true;
+    let err = match prepare_read_contract(&ds, &ds, &combined_req) {
+        Ok(_) => panic!(
+            "combined snapshot ({min_snap}) + mask ({min_mask}) must exceed shared cap ({combined_cap})"
+        ),
+        Err(e) => e,
+    };
+    assert!(matches!(err, Error::BudgetExceeded(_)));
+}
+
+#[test]
+fn review_writes_hide_policy_existence_and_version_uniformly_for_review_and_matching_policies() {
+    let ds = configured_memory_dataset();
+    let principal = iri("urn:x-sparkles:principal:alice");
+    let mut read_all = |_: &Dataset, _: &str| Some(Arc::new(GraphAccess::all()));
+
+    // Propose a claim so the dataset has a real target.
+    let write_all = WriteContractRequest::new(
+        principal.clone(),
+        BranchPin::main(),
+        ActiveGrants::unrestricted(),
+    );
+    let proposed = execute_propose(
+        None,
+        &ds,
+        &ds,
+        &claim_batch("src-h", "occ-h", None),
+        &write_all,
+        None,
+        None,
+        None,
+        None,
+        &mut read_all,
+    )
+    .expect("proposal");
+    let claim_rec = proposed
+        .payload
+        .records
+        .iter()
+        .find(|r| r.key == "claim")
+        .unwrap();
+    let decision = DecisionInput {
+        key: "d1".into(),
+        target: claim_rec.iri.clone(),
+        target_digest: claim_rec.digest,
+        disposition: Disposition::Accepted,
+        supersedes: None,
+    };
+    let head = ds.store().head_commit().seq;
+
+    // Caller cannot read DECISIONS (hides review policy "main") or MAPS (hides matching
+    // policy "people").
+    let restricted = Arc::new(GraphAccess::graphs(
+        Graphs::Only(GraphRule::new([SOURCES, CLAIMS, OUTPUT, IDENTITIES], &[])),
+        Graphs::Only(GraphRule::new([SOURCES, CLAIMS, OUTPUT, IDENTITIES], &[])),
+    ));
+    let mut read_restricted = |_: &Dataset, _: &str| Some(restricted.clone());
+    let restricted_grants =
+        ActiveGrants::read_write(Some("user:bob".into()), restricted.clone(), None, None);
+
+    let mut run = |policy_name: &str, version: u32| -> String {
+        let mut req = WriteContractRequest::new(
+            principal.clone(),
+            BranchPin::main(),
+            restricted_grants.clone(),
+        );
+        req.precondition.head = HeadPrecondition::at(head);
+        req.precondition.expected_policy = Some(PolicyTarget::versioned(policy_name, version));
+        let err = execute_review(
+            None,
+            &ds,
+            &ds,
+            std::slice::from_ref(&decision),
+            &req,
+            &mut read_restricted,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err, Error::Invalid(_)),
+            "expected uniform Invalid refusal for {policy_name} v{version}, got {err:?}"
+        );
+        err.to_string().replace(policy_name, "POLICY")
+    };
+
+    let missing_v1 = run("no-such-policy", 1);
+    let missing_v99 = run("no-such-policy", 99);
+    let hidden_review_match = run("main", 1);
+    let hidden_review_mismatch = run("main", 99);
+    let hidden_matching_match = run("people", 1);
+    let hidden_matching_mismatch = run("people", 99);
+
+    assert_eq!(hidden_review_match, missing_v1);
+    assert_eq!(hidden_review_mismatch, missing_v99);
+    assert_eq!(hidden_matching_match, missing_v1);
+    assert_eq!(hidden_matching_mismatch, missing_v99);
+    assert_eq!(missing_v1, missing_v99);
+}
+
+#[test]
+fn write_envelope_captures_bound_policy_across_concurrent_settings_edit_and_exact_inherited_replay()
+{
+    let (_dir, main) = configured_persistent_dataset();
+    let base_ts = main.store().head_commit().timestamp_ms + 60_000;
+    let clock = Arc::new(AtomicI64::new(base_ts));
+    let c = clock.clone();
+    main.store()
+        .set_clock(Arc::new(move || c.load(Ordering::SeqCst)));
+
+    let principal = iri("urn:x-sparkles:principal:alice");
+    let mut read_all = |_: &Dataset, _: &str| Some(Arc::new(GraphAccess::all()));
+    let base_write = WriteContractRequest::new(
+        principal.clone(),
+        BranchPin::main(),
+        ActiveGrants::unrestricted(),
+    );
+
+    let proposed = execute_propose(
+        None,
+        &main,
+        &main,
+        &claim_batch("src-env", "occ-env", Some(jan_validity())),
+        &base_write,
+        None,
+        None,
+        None,
+        None,
+        &mut read_all,
+    )
+    .expect("propose");
+    let claim_rec = proposed
+        .payload
+        .records
+        .iter()
+        .find(|r| r.key == "claim")
+        .unwrap()
+        .clone();
+
+    // 1. Concurrent settings edit between commit publication (when authority guard drops)
+    // and execute_review response assembly: the response MUST report v1 (bound by the
+    // operation's capability), NOT v2 from current settings.
+    struct EditSettingsOnDrop {
+        ds: Dataset,
+    }
+    impl Drop for EditSettingsOnDrop {
+        fn drop(&mut self) {
+            // Runs after the commit has published and released the writer lock,
+            // before execute_review finishes building WriteContractResponse.
+            let _ = evidence::configure(&self.ds, &settings(2), &Control::none());
+        }
+    }
+    struct PostPublishSettingsEditFence {
+        ds: Dataset,
+    }
+    impl AuthorityFence for PostPublishSettingsEditFence {
+        fn enter(&self) -> sparkles::Result<Box<dyn std::any::Any>> {
+            Ok(Box::new(EditSettingsOnDrop {
+                ds: self.ds.clone(),
+            }))
+        }
+    }
+
+    let review_t1 = base_ts + 120_000;
+    clock.store(review_t1, Ordering::SeqCst);
+    let head_before_review = main.store().head_commit().seq;
+    let mut review_req = WriteContractRequest::new(
+        principal.clone(),
+        BranchPin::main(),
+        ActiveGrants::unrestricted(),
+    );
+    review_req.authority = Some(Arc::new(PostPublishSettingsEditFence { ds: main.clone() }));
+    review_req.precondition = WritePrecondition {
+        expected_dataset: Some(main.dataset_id()),
+        expected_branch: Some(main.store().branch_id()),
+        head: HeadPrecondition::at(head_before_review),
+        expected_policy: Some(PolicyTarget::versioned("main", 1)),
+        idempotency_key: Some("review-concurrent-edit".into()),
+        dry_run: false,
+    };
+    let decision = DecisionInput {
+        key: "d1".into(),
+        target: claim_rec.iri.clone(),
+        target_digest: claim_rec.digest,
+        disposition: Disposition::Accepted,
+        supersedes: None,
+    };
+    let reviewed = execute_review(
+        None,
+        &main,
+        &main,
+        std::slice::from_ref(&decision),
+        &review_req,
+        &mut read_all,
+    )
+    .expect("review v1 commits");
+    // Current settings are now v2, yet the write envelope reports the bound v1 policy and
+    // exact commit stamp `review_t1`.
+    assert_eq!(
+        evidence::settings(&main).unwrap().settings.policies["main"].version,
+        2
+    );
+    let reported = reviewed.policy.as_ref().expect("bound policy");
+    assert_eq!(reported.version, 1);
+    assert_eq!(reviewed.coordinates.commit_time_ms, Some(review_t1));
+
+    // 2. Inherited replay on a branch: propose on `main` at T1, fork branch `review`,
+    // advance branch clock to T2 and commit on `review`, then replay the original
+    // idempotency key on `review`. Replay coordinates MUST report `main`'s commit stamp T1
+    // and serving_branch == main, NOT the branch head's timestamp T2.
+    let prop_t1 = base_ts + 240_000;
+    clock.store(prop_t1, Ordering::SeqCst);
+    let mut main_idem = WriteContractRequest::new(
+        principal.clone(),
+        BranchPin::main(),
+        ActiveGrants::unrestricted(),
+    );
+    main_idem.precondition.idempotency_key = Some("inherited-prop-key".into());
+    let batch = claim_batch("src-inh", "occ-inh", None);
+    let first = execute_propose(
+        None,
+        &main,
+        &main,
+        &batch,
+        &main_idem,
+        None,
+        None,
+        None,
+        None,
+        &mut read_all,
+    )
+    .expect("main proposal");
+    assert_eq!(first.coordinates.commit_time_ms, Some(prop_t1));
+
+    main.create_branch("review", &sparkles::branch::BranchOptions::default())
+        .unwrap();
+    let review_branch = main.branch("review").unwrap();
+    let branch_t2 = base_ts + 480_000;
+    let c_branch = Arc::new(AtomicI64::new(branch_t2));
+    let cb = c_branch.clone();
+    review_branch
+        .store()
+        .set_clock(Arc::new(move || cb.load(Ordering::SeqCst)));
+
+    let branch_write = WriteContractRequest::new(
+        principal.clone(),
+        BranchPin::named("review"),
+        ActiveGrants::unrestricted(),
+    );
+    let later = execute_propose(
+        None,
+        &main,
+        &review_branch,
+        &claim_batch("src-br-later", "occ-br-later", None),
+        &branch_write,
+        None,
+        None,
+        None,
+        None,
+        &mut read_all,
+    )
+    .expect("later branch proposal");
+    assert_eq!(later.coordinates.commit_time_ms, Some(branch_t2));
+
+    let mut replay_on_branch = branch_write;
+    replay_on_branch.precondition.idempotency_key = Some("inherited-prop-key".into());
+    let replayed = execute_propose(
+        None,
+        &main,
+        &review_branch,
+        &batch,
+        &replay_on_branch,
+        None,
+        None,
+        None,
+        None,
+        &mut read_all,
+    )
+    .expect("inherited replay");
+    assert!(replayed.replayed);
+    assert!(!replayed.committed);
+    assert_eq!(replayed.coordinates.commit, first.coordinates.commit);
+    assert_eq!(replayed.coordinates.serving_branch_id, main.dataset_id());
+    assert_eq!(
+        replayed.coordinates.logical_branch_id,
+        review_branch.store().branch_id()
+    );
+    assert_eq!(replayed.coordinates.commit_time_ms, Some(prop_t1));
+    assert_ne!(replayed.coordinates.commit_time_ms, Some(branch_t2));
+}
+
+#[test]
+fn bitemporal_claim_states_enforces_valid_time_and_tightened_first_availability_cutoff() {
+    let (_dir, ds) = configured_persistent_dataset();
+    let jan_mid = parse_rfc3339_ms("2026-01-15T00:00:00Z").unwrap();
+    let t1 = ds.store().head_commit().timestamp_ms + 60_000;
+    let t2 = t1 + 3_600_000;
+    let clock = Arc::new(AtomicI64::new(t1));
+    let c = clock.clone();
+    ds.store()
+        .set_clock(Arc::new(move || c.load(Ordering::SeqCst)));
+
+    let principal = iri("urn:x-sparkles:principal:ingester");
+    let mut read_all = |_: &Dataset, _: &str| Some(Arc::new(GraphAccess::all()));
+    let write_req =
+        WriteContractRequest::new(principal, BranchPin::main(), ActiveGrants::unrestricted());
+
+    // Claim 1: published at T1 (Jan 15), valid in Jan [Jan 1, Feb 1).
+    let jan = jan_validity();
+    let p1 = execute_propose(
+        None,
+        &ds,
+        &ds,
+        &claim_batch("src-early", "occ-early", Some(jan.clone())),
+        &write_req,
+        None,
+        None,
+        None,
+        None,
+        &mut read_all,
+    )
+    .expect("first proposal");
+    let c1_iri = p1
+        .payload
+        .records
+        .iter()
+        .find(|r| r.key == "claim")
+        .unwrap()
+        .iri
+        .clone();
+
+    // Advance deterministic store clock to T2 (Mar 1).
+    clock.store(t2, Ordering::SeqCst);
+
+    // Claim 2: published at T2 (Mar 1), valid in Mar [Mar 1, Apr 1).
+    let mar = validity_range("2026-03-01T00:00:00Z", "2026-04-01T00:00:00Z");
+    let p2 = execute_propose(
+        None,
+        &ds,
+        &ds,
+        &claim_batch("src-mar", "occ-mar", Some(mar)),
+        &write_req,
+        None,
+        None,
+        None,
+        None,
+        &mut read_all,
+    )
+    .expect("second proposal");
+    let c2_iri = p2
+        .payload
+        .records
+        .iter()
+        .find(|r| r.key == "claim")
+        .unwrap()
+        .iri
+        .clone();
+
+    // Claim 3: published at T2 (Mar 1), back-reporting Jan validity [Jan 1, Feb 1).
+    let p3 = execute_propose(
+        None,
+        &ds,
+        &ds,
+        &claim_batch("src-late-jan", "occ-late-jan", Some(jan.clone())),
+        &write_req,
+        None,
+        None,
+        None,
+        None,
+        &mut read_all,
+    )
+    .expect("third proposal");
+    let c3_iri = p3
+        .payload
+        .records
+        .iter()
+        .find(|r| r.key == "claim")
+        .unwrap()
+        .iri
+        .clone();
+
+    assert_eq!(p1.coordinates.commit_time_ms, Some(t1));
+    assert_eq!(p2.coordinates.commit_time_ms, Some(t2));
+    assert_eq!(p3.coordinates.commit_time_ms, Some(t2));
+
+    // 1. At Head with valid_time=Jan 15 AND tightened max_first_available_ms=T1:
+    // - with_review_claims refuses (temporal filter active, explicit boundary).
+    // - claim_states keeps c1 (Jan + T1), excludes c2 (Mar + T2) and c3 (Jan + T2 > T1).
+    let mut tight_req = ReadContractRequest::new(StatePin::head(), ActiveGrants::unrestricted());
+    tight_req.policies.review_policy = Some(PolicyTarget::named("main"));
+    tight_req.bitemporal = BitemporalSelection {
+        valid_time: ValidTimeSelection::At {
+            instant_ms: jan_mid,
+        },
+        verdict_policy: VerdictPolicy::DefiniteOnly,
+        clock_ms: Some(t2),
+        max_first_available_ms: Some(t1),
+    };
+    let mut prepared = prepare_read_contract(&ds, &ds, &tight_req).expect("tight bitemporal read");
+    assert!(prepared.has_temporal_filter());
+    assert!(matches!(
+        prepared.with_review_claims(|_| Ok(())),
+        Err(Error::Invalid(_))
+    ));
+    let filtered = prepared
+        .claim_states(&[c1_iri.clone(), c2_iri.clone(), c3_iri.clone()])
+        .expect("filtered claim states");
+    assert!(filtered[0].is_some(), "c1 matches valid-time and cutoff");
+    assert!(
+        filtered[1].is_none(),
+        "c2 has nonmatching validity interval and later availability"
+    );
+    assert!(
+        filtered[2].is_none(),
+        "c3 matches valid-time but exceeds tightened max_first_available_ms"
+    );
+    assert_eq!(
+        filtered[0].as_ref().unwrap().temporal_verdict,
+        Some(TemporalVerdict::Definite)
+    );
+    assert_eq!(filtered[0].as_ref().unwrap().first_available_ms, Some(t1));
+
+    // 2. Without a tightened cutoff, valid_time=Jan 15 admits c1 and c3, and still
+    // excludes c2 (nonmatching March validity interval).
+    tight_req.bitemporal.max_first_available_ms = None;
+    let mut prepared_jan =
+        prepare_read_contract(&ds, &ds, &tight_req).expect("jan valid-time read");
+    let jan_only = prepared_jan
+        .claim_states(&[c1_iri.clone(), c2_iri.clone(), c3_iri.clone()])
+        .expect("jan filtered");
+    assert!(jan_only[0].is_some());
+    assert!(
+        jan_only[1].is_none(),
+        "March claim excluded by Jan valid_time"
+    );
+    assert!(jan_only[2].is_some());
+
+    // 3. Pinning at p1's commit also excludes p2/p3 via commit-pinned cutoff without needing
+    // an explicit max_first_available_ms.
+    let mut pin_req = ReadContractRequest::new(
+        StatePin::at_commit(BranchPin::main(), p1.coordinates.commit),
+        ActiveGrants::unrestricted(),
+    );
+    pin_req.bitemporal.valid_time = ValidTimeSelection::At {
+        instant_ms: jan_mid,
+    };
+    let prepared_pin = prepare_read_contract(&ds, &ds, &pin_req).expect("pinned at p1");
+    assert!(prepared_pin.admits_first_available(t1));
+    assert!(!prepared_pin.admits_first_available(t2));
+    assert_eq!(
+        evaluate_validity(Some(&jan), &pin_req.bitemporal.valid_time).unwrap(),
+        Some(TemporalVerdict::Definite)
+    );
 }
 
 #[test]
 fn unactivated_store_fails_closed_by_default_and_discloses_explicit_fallback() {
     let ds = Dataset::memory();
 
-    // Default refuses when configuration history is inactive.
     let default_req = ReadContractRequest::default();
     let err = match prepare_read_contract(&ds, &ds, &default_req) {
         Ok(_) => panic!("inactive config history must refuse by default"),
@@ -534,22 +1250,19 @@ fn unactivated_store_fails_closed_by_default_and_discloses_explicit_fallback() {
         Error::Managed(m) if m.kind == ManagedErrorKind::ConfigurationHistoryInactive
     ));
 
-    // Opt-in fallback works only when no review/matching policy is requested.
     let mut fallback_req = ReadContractRequest {
         allow_unactivated_fallback: true,
         ..Default::default()
     };
     let prepared = prepare_read_contract(&ds, &ds, &fallback_req).expect("opt-in fallback");
     assert!(!prepared.metadata().retained_evidence.authenticated);
-    assert!(matches!(
-        prepared.metadata().completeness,
-        CompletenessStatus::Fallback {
-            kind: FallbackKind::UnactivatedEvidenceProfile,
-            ..
-        }
-    ));
+    assert!(
+        prepared
+            .metadata()
+            .completeness
+            .has_fallback(FallbackKind::UnactivatedEvidenceProfile)
+    );
 
-    // Requesting a review policy still fails closed even with allow_unactivated_fallback.
     fallback_req.policies.review_policy = Some(PolicyTarget::named("main"));
     let err = match prepare_read_contract(&ds, &ds, &fallback_req) {
         Ok(_) => panic!("policy request cannot use unactivated fallback"),
@@ -562,75 +1275,11 @@ fn unactivated_store_fails_closed_by_default_and_discloses_explicit_fallback() {
 }
 
 #[test]
-fn bitemporal_dual_selection_separates_valid_time_from_first_availability() {
-    let (_dir, ds) = configured_persistent_dataset();
-    let principal = iri("urn:x-sparkles:principal:ingester");
-    let mut read_all = |_: &Dataset, _: &str| Some(Arc::new(GraphAccess::all()));
-
-    let write_req =
-        WriteContractRequest::new(principal, BranchPin::main(), ActiveGrants::unrestricted());
-    let jan_claim = jan_validity();
-    let first = execute_propose(
-        None,
-        &ds,
-        &ds,
-        &claim_batch("src-early", "occ-early", Some(jan_claim.clone())),
-        &write_req,
-        None,
-        None,
-        None,
-        None,
-        &mut read_all,
-    )
-    .expect("first proposal");
-    // Ensure server clock advances by at least 2 ms for a distinct second commit timestamp.
-    std::thread::sleep(std::time::Duration::from_millis(5));
-    let second = execute_propose(
-        None,
-        &ds,
-        &ds,
-        &claim_batch("src-late", "occ-late", Some(jan_claim.clone())),
-        &write_req,
-        None,
-        None,
-        None,
-        None,
-        &mut read_all,
-    )
-    .expect("second proposal");
-
-    let t1 = first.coordinates.commit_time_ms;
-    let t2 = second.coordinates.commit_time_ms;
-    assert!(
-        t2 > t1,
-        "second proposal commit time must strictly follow first"
-    );
-
-    // Pinning at the first commit excludes the later import via first_available_cutoff_ms,
-    // even though both claims report January validity.
-    let mut req = ReadContractRequest::new(
-        StatePin::at_commit(BranchPin::main(), first.coordinates.commit),
-        ActiveGrants::unrestricted(),
-    );
-    req.bitemporal.valid_time = ValidTimeSelection::At {
-        instant_ms: sparkles::access::parse_rfc3339_ms("2026-01-15T00:00:00Z").unwrap(),
-    };
-    let prepared = prepare_read_contract(&ds, &ds, &req).expect("pinned at first commit");
-    assert!(prepared.admits_first_available(t1));
-    assert!(!prepared.admits_first_available(t2));
-    assert_eq!(
-        evaluate_validity(Some(&jan_claim), &req.bitemporal.valid_time).unwrap(),
-        Some(TemporalVerdict::Definite)
-    );
-}
-
-#[test]
 fn write_contract_enforces_head_and_policy_preconditions_and_branch_pin_identity() {
     let ds = configured_memory_dataset();
     let principal = iri("urn:x-sparkles:principal:alice");
     let mut read_all = |_: &Dataset, _: &str| Some(Arc::new(GraphAccess::all()));
 
-    // Wrong if_head refuses proposal with HeadChanged.
     let mut stale = WriteContractRequest::new(
         principal.clone(),
         BranchPin::main(),
@@ -655,7 +1304,6 @@ fn write_contract_enforces_head_and_policy_preconditions_and_branch_pin_identity
         Error::Managed(m) if m.kind == ManagedErrorKind::HeadChanged
     ));
 
-    // Review without expected_policy or without expected_head is refused cleanly.
     let no_policy = WriteContractRequest::new(
         principal.clone(),
         BranchPin::main(),
@@ -673,7 +1321,6 @@ fn write_contract_enforces_head_and_policy_preconditions_and_branch_pin_identity
         Err(Error::Invalid(_))
     ));
 
-    // Branch UUID mismatch on read or write fails closed (prevents branch aliasing).
     let wrong_branch_read = ReadContractRequest::new(
         StatePin::on_branch(BranchPin::id(Uuid::new_v4()), At::Head),
         ActiveGrants::unrestricted(),
@@ -686,8 +1333,6 @@ fn write_contract_enforces_head_and_policy_preconditions_and_branch_pin_identity
 
 #[test]
 fn unretained_commit_refuses_without_falling_back_to_head_and_branch_pins_stay_isolated() {
-    // 1. An unretained commit on an in-memory store refuses with HistoryGone rather than
-    // silently reading head (C27 A7, C29).
     let mem = configured_memory_dataset();
     let principal = iri("urn:x-sparkles:principal:alice");
     let mut read_all = |_: &Dataset, _: &str| Some(Arc::new(GraphAccess::all()));
@@ -729,13 +1374,11 @@ fn unretained_commit_refuses_without_falling_back_to_head_and_branch_pins_stay_i
     };
     assert!(matches!(err, Error::HistoryGone(_)));
 
-    // 2. On a persistent dataset with a branch, branch pins stay strictly isolated from main.
     let (_dir, main) = configured_persistent_dataset();
     main.create_branch("review", &sparkles::branch::BranchOptions::default())
         .unwrap();
     let review = main.branch("review").unwrap();
 
-    // Naming "main" against the review branch dataset fails closed.
     let wrong_name = ReadContractRequest::new(
         StatePin::on_branch(BranchPin::main(), At::Head),
         ActiveGrants::unrestricted(),
@@ -745,7 +1388,6 @@ fn unretained_commit_refuses_without_falling_back_to_head_and_branch_pins_stay_i
         Err(Error::Invalid(_))
     ));
 
-    // Naming "review" against the review branch succeeds with distinct branch UUID.
     let branch_req = ReadContractRequest::new(
         StatePin::on_branch(BranchPin::named("review"), At::Head),
         ActiveGrants::unrestricted(),

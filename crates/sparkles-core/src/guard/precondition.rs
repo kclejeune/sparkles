@@ -4,14 +4,15 @@
 //! turns it into a [`Precondition`] evaluated under the store writer lock, so no other
 //! commit can land between the check and publication. [`WriteGuardContract`] applies the
 //! precondition, graph access view, cancellation/deadline controls and publish hook onto
-//! [`WriteOptions`] without overwriting an existing precondition or hook.
+//! [`WriteOptions`] conservatively without weakening an existing graph/triple policy or
+//! dropping an existing cancellation flag, precondition, or hook.
 
 use super::{Precondition, PublishHook, WriteOptions};
-use crate::access::GraphAccess;
+use crate::access::{GraphAccess, compose_graph_access};
 use crate::error::{Error, Result};
 use crate::managed::{ManagedError, ManagedErrorKind};
 use crate::preview::DryRun;
-use crate::task::Control;
+use crate::task::{Cancellation, Control};
 use std::sync::Arc;
 
 /// An expected head commit checked under the store writer lock before a write publishes.
@@ -149,10 +150,16 @@ pub struct WriteGuardContract {
 impl WriteGuardContract {
     /// Apply this contract and `control` to `opts`.
     ///
-    /// Existing preconditions and `before_publish` hooks on `opts` are composed rather
-    /// than overwritten, so earlier checks keep running first. When `managed_errors` is
-    /// true, head mismatches produce [`ManagedErrorKind::HeadChanged`] instead of
-    /// [`Error::PreconditionFailed`].
+    /// Existing preconditions, `before_publish` hooks, graph/triple access policies, and
+    /// cancellation sources on `opts` are composed conservatively rather than replaced:
+    /// - Existing `opts.graphs` and `self.graphs` are intersected through
+    ///   [`compose_graph_access`], failing closed if the combination cannot be
+    ///   represented.
+    /// - Existing `opts.cancel` and `opts.cancellation` are combined with
+    ///   `control.cancel` through [`Cancellation`], so triggering either source cancels
+    ///   the write.
+    /// - When `managed_errors` is true, head mismatches produce
+    ///   [`ManagedErrorKind::HeadChanged`] instead of [`Error::PreconditionFailed`].
     pub fn apply_to(
         &self,
         opts: &mut WriteOptions,
@@ -160,10 +167,17 @@ impl WriteGuardContract {
         managed_errors: bool,
     ) -> Result<()> {
         control.check()?;
+        opts.check()?;
         let next_pre = if managed_errors {
             self.head.into_managed_precondition()?
         } else {
             self.head.into_guard_precondition()?
+        };
+        let composed_graphs = match (&opts.graphs, &self.graphs) {
+            (Some(existing), Some(next)) => Some(Arc::new(compose_graph_access(existing, next)?)),
+            (Some(existing), None) => Some(existing.clone()),
+            (None, Some(next)) => Some(next.clone()),
+            (None, None) => None,
         };
         if let Some(next) = next_pre {
             opts.precondition = Some(match opts.precondition.take() {
@@ -174,9 +188,7 @@ impl WriteGuardContract {
                 None => next,
             });
         }
-        if let Some(graphs) = &self.graphs {
-            opts.graphs = Some(graphs.clone());
-        }
+        opts.graphs = composed_graphs;
         if let Some(author) = &self.author {
             opts.author = Some(author.clone());
         }
@@ -187,7 +199,20 @@ impl WriteGuardContract {
             opts.dry_run = Some(dry_run.clone());
         }
         opts.no_wait |= self.no_wait;
-        opts.cancel = Some(control.cancel.flag());
+        let new_flag = control.cancel.flag();
+        let combined = Cancellation::from_flags(
+            opts.cancel
+                .iter()
+                .cloned()
+                .chain(std::iter::once(new_flag.clone())),
+        );
+        opts.cancellation = Some(match opts.cancellation.take() {
+            Some(existing) => existing.combine(&combined),
+            None => combined,
+        });
+        if opts.cancel.is_none() {
+            opts.cancel = Some(new_flag);
+        }
         opts.deadline = match (opts.deadline, control.deadline) {
             (Some(a), Some(b)) => Some(a.min(b)),
             (a, b) => a.or(b),
@@ -208,8 +233,12 @@ impl WriteGuardContract {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::access::triples::{Caller, Limits, Protection, Rule, TripleRules};
+    use crate::access::{GraphRule, Graphs};
     use crate::store::{Store, StoreOptions};
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use crate::task::Cancel;
+    use std::collections::BTreeMap;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
     #[test]
     fn head_precondition_validates_required_and_checks_commits() {
@@ -292,5 +321,82 @@ mod tests {
             err,
             Error::Managed(m) if m.kind == ManagedErrorKind::HeadChanged
         ));
+    }
+
+    #[test]
+    fn apply_to_composes_graph_and_triple_policies_conservatively_and_preserves_both_cancel_flags()
+    {
+        let protection = Arc::new(Protection {
+            name: "pii".into(),
+            predicates: Some(vec!["http://ex/ssn".into()]),
+            classes: None,
+            subclasses: false,
+            graphs: None,
+            pattern: None,
+            prefixes: BTreeMap::new(),
+            hide_inferences: true,
+        });
+        let narrower = Arc::new(GraphAccess::with_triples(
+            Graphs::Only(GraphRule::new(["http://ex/public/*"], &[])),
+            Graphs::Only(GraphRule::new(["http://ex/public/1"], &[])),
+            TripleRules {
+                rules: vec![Rule {
+                    protection,
+                    read: Graphs::none(),
+                    write: Graphs::none(),
+                }],
+                caller: Caller {
+                    user: Some("alice".into()),
+                    roles: vec![],
+                    groups: vec![],
+                },
+                limits: Limits::default(),
+            },
+        ));
+
+        // 1. Triggering the original cancellation flag cancels after composition.
+        let orig_flag = Arc::new(AtomicBool::new(false));
+        let ctrl_cancel = Cancel::new();
+        let mut opts = WriteOptions {
+            graphs: Some(narrower.clone()),
+            cancel: Some(orig_flag.clone()),
+            ..Default::default()
+        };
+        let broader = WriteGuardContract {
+            graphs: Some(Arc::new(GraphAccess::all())),
+            ..Default::default()
+        };
+        broader
+            .apply_to(&mut opts, &Control::with_cancel(ctrl_cancel.flag()), false)
+            .expect("conservative composition");
+
+        // Narrower graph and triple restrictions survive composition with GraphAccess::all().
+        let composed = opts.graphs.as_ref().expect("composed graphs");
+        assert!(composed.writable_iri("http://ex/public/1"));
+        assert!(!composed.writable_iri("http://ex/public/2"));
+        assert!(!composed.writable_iri("http://ex/private/1"));
+        assert!(composed.triples.is_some());
+        assert!(opts.check().is_ok());
+        orig_flag.store(true, Ordering::SeqCst);
+        assert!(matches!(opts.check(), Err(Error::Cancelled)));
+
+        // 2. Triggering the newly composed control cancellation flag also cancels.
+        let orig_flag_2 = Arc::new(AtomicBool::new(false));
+        let ctrl_cancel_2 = Cancel::new();
+        let mut opts_2 = WriteOptions {
+            graphs: Some(narrower),
+            cancel: Some(orig_flag_2),
+            ..Default::default()
+        };
+        broader
+            .apply_to(
+                &mut opts_2,
+                &Control::with_cancel(ctrl_cancel_2.flag()),
+                false,
+            )
+            .unwrap();
+        assert!(opts_2.check().is_ok());
+        ctrl_cancel_2.cancel();
+        assert!(matches!(opts_2.check(), Err(Error::Cancelled)));
     }
 }

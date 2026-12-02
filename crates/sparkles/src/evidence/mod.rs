@@ -95,13 +95,14 @@ pub mod resolve;
 pub mod review;
 
 pub use contract::{
-    ActiveGrants, BitemporalSelection, BranchPin, CompletenessStatus, FallbackKind,
-    HeadPrecondition, PartialReason, PinnedCoordinates, PolicyKind, PolicySelection, PolicyTarget,
+    ActiveGrants, AuthorizedTarget, BitemporalSelection, BranchPin, CompletenessStatus,
+    ContractClaimOccurrence, FallbackKind, FallbackNotice, GrantOperation, HeadPrecondition,
+    PartialNotice, PartialReason, PinnedCoordinates, PolicyKind, PolicySelection, PolicyTarget,
     PreparedReadContract, ReadContractEnvelope, ReadContractMetadata, ReadContractRequest,
     ResolvedPolicyRef, RetainedEvidenceSummary, StatePin, TemporalVerdict, ValidTimeSelection,
     VerdictPolicy, WriteContractRequest, WriteContractResponse, WriteGuardContract,
-    WritePrecondition, evaluate_validity, execute_propose, execute_review, execute_withdraw,
-    prepare_read_contract,
+    WritePrecondition, compose_graph_access, evaluate_validity, execute_propose, execute_review,
+    execute_withdraw, parse_rfc3339_ms, prepare_read_contract,
 };
 
 pub use propose::{

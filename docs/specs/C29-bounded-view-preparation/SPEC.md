@@ -239,7 +239,9 @@ legacy index. Item 409 tracks that per-row cost. These loaded-host diagnostics a
 published benchmark results.
 
 The shared authorized, commit-pinned read contract in `sparkles::access::contract` and
-`sparkles::evidence::contract` now prepares bounded views through
-`ActiveGrants::prepare_controlled` under one shared `Preparation`, refusing unsupported
-guard providers and budget exhaustion without falling back to unbounded preparation and
-retaining the `PreparedView` reservation alongside the pinned snapshot.
+`sparkles::evidence::contract` prepares bounded views through one shared `Preparation`,
+admitting both historical evidence views and opt-in physical fallback snapshots alongside
+`ActiveGrants::prepare_controlled` and reusing the prepared view and ledger in review
+claim reads. Unsupported guard providers and combined budget exhaustion fail closed
+without falling back to unbounded preparation, while the `PreparedView` and snapshot
+reservations stay alive for the lifetime of the read.

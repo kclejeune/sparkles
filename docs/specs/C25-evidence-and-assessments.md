@@ -2305,13 +2305,18 @@ under a triple protection has no test of the check.
 A unified authorized, commit-pinned read and write contract now shares request and
 response primitives across `sparkles::access::contract`, `sparkles::guard::precondition`,
 `sparkles::evidence::contract`, and `sparkles_server::auth::contract`. Read contracts pin
-a dataset, branch, commit, and historical configuration under one C29 `Preparation`, apply
-current active grants without falling back to unbounded preparation, resolve named review
-and matching policies against the pinned view's recorded settings, track retained evidence
-and explicit partial or fallback status, and expose bitemporal dual selection. Write
-contracts enforce dataset and branch identity, expected head commits, policy versions,
-idempotency keys, dry runs, and shared publication authority fencing through
-`Auth::verify_principal_authority` while keeping existing evidence routes unchanged.
+a dataset, branch, commit, and historical configuration (or an opt-in bounded physical
+fallback snapshot) under one shared C29 `Preparation`, bind active grants to an explicit
+operation kind and resolved dataset and branch identity, enforce live authority fences
+during preparation, claim reads, and envelope publication, resolve named review and
+matching policies against the pinned view's recorded settings, apply bitemporal filtering
+in `PreparedReadContract::claim_states`, and retain both fallback and partial notices in
+`CompletenessStatus`. Write contracts refuse read-only or unfenced epoch-bound grants,
+enforce dataset and branch identity, expected head commits, uniform hidden-or-missing
+policy refusal before version disclosure, idempotency keys, dry runs, and shared
+publication authority fencing through `Auth::verify_principal_authority`, returning bound
+policy metadata and authoritative commit or replay timestamps while existing HTTP and MCP
+routes continue to dispatch through their established typed handlers.
 
 ### Scope changes
 

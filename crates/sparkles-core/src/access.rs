@@ -16,9 +16,10 @@ pub mod contract;
 mod preparation;
 pub mod triples;
 pub use contract::{
-    ActiveGrants, BitemporalSelection, BranchPin, CompletenessStatus, FallbackKind, PartialReason,
-    PinnedCoordinates, StatePin, TemporalVerdict, ValidTimeSelection, VerdictPolicy,
-    evaluate_validity, intersect_graphs, parse_rfc3339_ms,
+    ActiveGrants, AuthorizedTarget, BitemporalSelection, BranchPin, CompletenessStatus,
+    FallbackKind, FallbackNotice, GrantOperation, PartialNotice, PartialReason, PinnedCoordinates,
+    StatePin, TemporalVerdict, ValidTimeSelection, VerdictPolicy, compose_graph_access,
+    evaluate_validity, intersect_graphs, parse_rfc3339_ms, prepare_bounded_snapshot,
 };
 pub(crate) use preparation::Buffer as PreparationBuffer;
 pub(crate) use preparation::sort_by as sort_by_prepared;
