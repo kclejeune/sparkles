@@ -1642,6 +1642,67 @@ fn resolve_replay_policy(
     }
 }
 
+struct ReplayVisibility<'a> {
+    access: Option<&'a Arc<GraphAccess>>,
+    write_access: Option<&'a Arc<GraphAccess>>,
+    head: &'a Arc<crate::store::Snapshot>,
+    mask_preparation: &'a crate::access::Preparation,
+}
+
+impl ReplayVisibility<'_> {
+    fn graph_visible(&self, graph: &str) -> bool {
+        can_read_branch_iri(self.access, graph) && can_read_write_view_iri(self.write_access, graph)
+    }
+
+    fn masks_triples(&self) -> bool {
+        self.access.is_some_and(|a| a.hides_triples())
+            || self.write_access.is_some_and(|w| w.hides_triples())
+    }
+
+    fn prepare_masked(
+        &self,
+    ) -> Result<(
+        Option<crate::access::PreparedView>,
+        Option<crate::access::PreparedView>,
+    )> {
+        if !self.masks_triples() {
+            return Ok((None, None));
+        }
+        let read_view = self
+            .access
+            .filter(|a| a.hides_triples())
+            .map(|a| a.masked_controlled(self.head, self.mask_preparation))
+            .transpose()?;
+        let write_view = self
+            .write_access
+            .filter(|w| w.hides_triples())
+            .map(|w| w.masked_controlled(self.head, self.mask_preparation))
+            .transpose()?;
+        Ok((read_view, write_view))
+    }
+}
+
+fn triple_visible_in_views(
+    read_seen: &mut Option<Reads<'_>>,
+    write_seen: &mut Option<Reads<'_>>,
+    subject: &str,
+    predicate: &str,
+    object: &Term,
+    graph: &str,
+) -> Result<bool> {
+    if let Some(reads) = read_seen.as_mut()
+        && !reads.contains(subject, predicate, object, graph)?
+    {
+        return Ok(false);
+    }
+    if let Some(reads) = write_seen.as_mut()
+        && !reads.contains(subject, predicate, object, graph)?
+    {
+        return Ok(false);
+    }
+    Ok(true)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn verify_replayed_review_decisions(
     main: &Dataset,
@@ -1658,7 +1719,20 @@ fn verify_replayed_review_decisions(
     decisions: &[DecisionInput],
     expected_decisions: Option<&G>,
     expected_supports: Option<&G>,
+    visibility: &ReplayVisibility<'_>,
 ) -> Result<Vec<Decided>> {
+    let fallback_mode = expected_decisions.is_none() || expected_supports.is_none();
+    let (read_mask, write_mask) = if fallback_mode {
+        visibility.prepare_masked()?
+    } else {
+        (None, None)
+    };
+    let mut read_seen = read_mask
+        .as_ref()
+        .map(|v| Reads::from_prepared(visibility.mask_preparation, v));
+    let mut write_seen = write_mask
+        .as_ref()
+        .map(|v| Reads::from_prepared(visibility.mask_preparation, v));
     let support_graphs: Vec<G> = match expected_supports {
         Some(sup) => vec![sup.clone()],
         None => settings
@@ -1667,6 +1741,12 @@ fn verify_replayed_review_decisions(
             .map(|g| (NamedNode::new_unchecked(g), capability.protection(g)))
             .collect(),
     };
+    let decision_class = Term::NamedNode(NamedNode::new_unchecked(
+        sparkles_core::evidence::resolve::kind_iri(RecordKind::ReviewDecision),
+    ));
+    let support_class = Term::NamedNode(NamedNode::new_unchecked(
+        sparkles_core::evidence::resolve::kind_iri(RecordKind::AcceptanceSupport),
+    ));
     let mut out = Vec::with_capacity(decisions.len());
     for d in decisions {
         let placeholder_graph = expected_decisions.map(|g| &g.0).unwrap_or(&records[0].0);
@@ -1683,6 +1763,13 @@ fn verify_replayed_review_decisions(
         )?
         .iri;
         let (decision_graph, recorded_digest) = match state.reads.record(&iri, records)? {
+            sparkles_core::evidence::write::ExistingRecord::Present { graph, .. }
+                if expected_decisions.is_none()
+                    && settings.decisions.iter().any(|g| g == graph.as_str())
+                    && !visibility.graph_visible(graph.as_str()) =>
+            {
+                return Err(hidden_or_missing_policy(policy_name));
+            }
             sparkles_core::evidence::write::ExistingRecord::Present {
                 graph,
                 digest,
@@ -1707,6 +1794,18 @@ fn verify_replayed_review_decisions(
                 ));
             }
         };
+        if expected_decisions.is_none()
+            && !triple_visible_in_views(
+                &mut read_seen,
+                &mut write_seen,
+                iri.as_str(),
+                "http://www.w3.org/1999/02/22-rdf-syntax-ns#type",
+                &decision_class,
+                decision_graph.0.as_str(),
+            )?
+        {
+            return Err(hidden_or_missing_policy(policy_name));
+        }
         // Read the authenticated decision's projectionNote (if any) and verify
         // the stored decision digest and receipt match this exact operation.
         let (note_objs, note_more) = state.reads.objects_up_to(
@@ -1742,6 +1841,18 @@ fn verify_replayed_review_decisions(
                             ),
                         ));
                     };
+                    if expected_decisions.is_none()
+                        && !triple_visible_in_views(
+                            &mut read_seen,
+                            &mut write_seen,
+                            iri.as_str(),
+                            &ev("projectionNote"),
+                            &Term::Literal(l.clone()),
+                            decision_graph.0.as_str(),
+                        )?
+                    {
+                        return Err(hidden_or_missing_policy(policy_name));
+                    }
                     Some(note)
                 }
                 _ => {
@@ -1789,6 +1900,11 @@ fn verify_replayed_review_decisions(
         let expected_support = d.disposition == Disposition::Accepted && not_projected.is_none();
         let support = rv::support_iri(main.dataset_id(), &options.principal, &iri, control)?;
         let (present, support_graph) = match state.reads.record(&support, &support_graphs)? {
+            sparkles_core::evidence::write::ExistingRecord::Present { graph, .. }
+                if expected_supports.is_none() && !visibility.graph_visible(graph.as_str()) =>
+            {
+                return Err(hidden_or_missing_policy(policy_name));
+            }
             sparkles_core::evidence::write::ExistingRecord::Present {
                 graph,
                 authenticated: true,
@@ -1808,6 +1924,18 @@ fn verify_replayed_review_decisions(
                             probe_operation_iri.as_str()
                         ),
                     ));
+                }
+                if expected_supports.is_none()
+                    && !triple_visible_in_views(
+                        &mut read_seen,
+                        &mut write_seen,
+                        support.as_str(),
+                        "http://www.w3.org/1999/02/22-rdf-syntax-ns#type",
+                        &support_class,
+                        sup_g.0.as_str(),
+                    )?
+                {
+                    return Err(hidden_or_missing_policy(policy_name));
                 }
                 (true, Some(sup_g))
             }
@@ -1833,14 +1961,29 @@ fn verify_replayed_review_decisions(
                 sup_g.0.as_str(),
                 MAX_EVIDENCE,
             )?;
-            canonical(
+            let nodes = canonical(
                 v.into_iter()
                     .filter_map(|t| match t {
                         Term::NamedNode(n) => Some(n),
                         _ => None,
                     })
                     .collect(),
-            )
+            );
+            if expected_supports.is_none() {
+                for conflict in &nodes {
+                    if !triple_visible_in_views(
+                        &mut read_seen,
+                        &mut write_seen,
+                        support.as_str(),
+                        &ev("conflictsWith"),
+                        &Term::NamedNode(conflict.clone()),
+                        sup_g.0.as_str(),
+                    )? {
+                        return Err(hidden_or_missing_policy(policy_name));
+                    }
+                }
+            }
+            nodes
         } else {
             Vec::new()
         };
@@ -1874,7 +2017,23 @@ fn verify_replayed_matching_decisions(
     decisions: &[DecisionInput],
     expected_decisions: Option<&G>,
     maps_graph: &G,
+    visibility: &ReplayVisibility<'_>,
 ) -> Result<(Vec<Decided>, Option<NamedNode>)> {
+    let fallback_mode = expected_decisions.is_none();
+    let (read_mask, write_mask) = if fallback_mode {
+        visibility.prepare_masked()?
+    } else {
+        (None, None)
+    };
+    let mut read_seen = read_mask
+        .as_ref()
+        .map(|v| Reads::from_prepared(visibility.mask_preparation, v));
+    let mut write_seen = write_mask
+        .as_ref()
+        .map(|v| Reads::from_prepared(visibility.mask_preparation, v));
+    let decision_class = Term::NamedNode(NamedNode::new_unchecked(
+        sparkles_core::evidence::resolve::kind_iri(RecordKind::ReviewDecision),
+    ));
     let mut out = Vec::with_capacity(decisions.len());
     for d in decisions {
         let placeholder_graph = expected_decisions.map(|g| &g.0).unwrap_or(&records[0].0);
@@ -1891,6 +2050,13 @@ fn verify_replayed_matching_decisions(
         )?
         .iri;
         match state.reads.record(&iri, records)? {
+            sparkles_core::evidence::write::ExistingRecord::Present { graph, .. }
+                if expected_decisions.is_none()
+                    && settings.decisions.iter().any(|g| g == graph.as_str())
+                    && !visibility.graph_visible(graph.as_str()) =>
+            {
+                return Err(hidden_or_missing_policy(policy_name));
+            }
             sparkles_core::evidence::write::ExistingRecord::Present {
                 graph,
                 authenticated: true,
@@ -1911,6 +2077,18 @@ fn verify_replayed_matching_decisions(
                             probe_operation_iri.as_str()
                         ),
                     ));
+                }
+                if expected_decisions.is_none()
+                    && !triple_visible_in_views(
+                        &mut read_seen,
+                        &mut write_seen,
+                        iri.as_str(),
+                        "http://www.w3.org/1999/02/22-rdf-syntax-ns#type",
+                        &decision_class,
+                        dec_g.0.as_str(),
+                    )?
+                {
+                    return Err(hidden_or_missing_policy(policy_name));
                 }
             }
             _ => {
@@ -1966,6 +2144,18 @@ fn verify_replayed_matching_decisions(
                         probe_operation_iri.as_str()
                     ),
                 ));
+            }
+            if expected_decisions.is_none()
+                && !triple_visible_in_views(
+                    &mut read_seen,
+                    &mut write_seen,
+                    s.as_str(),
+                    "http://www.w3.org/1999/02/22-rdf-syntax-ns#type",
+                    &map_class,
+                    maps_graph.0.as_str(),
+                )?
+            {
+                return Err(hidden_or_missing_policy(policy_name));
             }
             map_revision = Some(s);
         }
@@ -2197,6 +2387,12 @@ fn review_inner(
             } else {
                 None
             };
+            let visibility = ReplayVisibility {
+                access: access.as_ref(),
+                write_access: options.write.as_ref(),
+                head: &head,
+                mask_preparation: &mask_preparation,
+            };
             let (out, map_revision) = match &replay_info {
                 Some(info) if info.policy.kind == super::contract::PolicyKind::Matching => {
                     let dec_g = (
@@ -2220,6 +2416,7 @@ fn review_inner(
                         decisions,
                         Some(&dec_g),
                         &maps_g,
+                        &visibility,
                     )?
                 }
                 Some(info) => {
@@ -2246,6 +2443,7 @@ fn review_inner(
                         decisions,
                         Some(&dec_g),
                         sup_g.as_ref().or(Some(&p.supports)),
+                        &visibility,
                     )?;
                     (out, None)
                 }
@@ -2267,6 +2465,7 @@ fn review_inner(
                         decisions,
                         expected_dec,
                         expected_sup,
+                        &visibility,
                     )?;
                     (out, None)
                 }

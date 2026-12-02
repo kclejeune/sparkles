@@ -3346,16 +3346,32 @@ fn replay_policy_metadata_enforces_original_graph_visibility_and_omits_when_unpr
     let new_only_grants =
         ActiveGrants::read_write(Some("user:bob".into()), new_only_access.clone(), None, None);
 
-    // Part A: Unactivated configuration history — policy moves decisions graph from
-    // DECISIONS to DECISIONS_B (keeping SUPPORTS and version = 1). Replay cannot prove
-    // original policy visibility from records alone, so `policy` MUST be omitted (`None`)
-    // rather than leaking OUTPUT from unmasked SUPPORTS records.
+    // Part A: Unactivated configuration history — policy moves decisions (DECISIONS ->
+    // DECISIONS_B), supports (SUPPORTS -> SUPPORTS_B), and output (OUTPUT -> OUTPUT_B)
+    // at version = 1. Replay fallback must enforce caller visibility on the graphs holding
+    // authenticated decision (`projection_note`) and support (`support`, `conflictsWith`)
+    // metadata, refusing uniformly with `Invalid` whenever either graph is hidden, while
+    // succeeding with omitted unprovable `policy` metadata (`None`) for callers authorized
+    // on both original graphs.
     {
+        const SUPPORTS_B: &str = "urn:ev:supports-b";
+        let settings_a = |main_decisions: &str,
+                          main_supports: &str,
+                          main_output: &str,
+                          alt_output: &str|
+         -> Settings {
+            let mut s = settings_with(main_decisions, main_output, alt_output);
+            s.supports = vec![SUPPORTS.into(), SUPPORTS_B.into()];
+            s.policies.get_mut("main").unwrap().supports = main_supports.into();
+            s.policies.get_mut("alt").unwrap().supports = SUPPORTS_B.into();
+            s
+        };
+
         let dir = tempfile::tempdir().unwrap();
         let ds = Dataset::open(dir.path()).unwrap();
         evidence::configure(
             &ds,
-            &settings_with(DECISIONS, OUTPUT, OUTPUT_B),
+            &settings_a(DECISIONS, SUPPORTS, OUTPUT, OUTPUT_B),
             &Control::none(),
         )
         .unwrap();
@@ -3364,11 +3380,11 @@ fn replay_policy_metadata_enforces_original_graph_visibility_and_omits_when_unpr
             BranchPin::main(),
             ActiveGrants::unrestricted(),
         );
-        let prop = execute_propose(
+        let prop_pos = execute_propose(
             None,
             &ds,
             &ds,
-            &claim_batch("src-vis-a", "occ-vis-a", None),
+            &claim_batch("src-vis-pos", "occ-vis-pos", None),
             &write_all,
             None,
             None,
@@ -3376,63 +3392,204 @@ fn replay_policy_metadata_enforces_original_graph_visibility_and_omits_when_unpr
             None,
             &mut read_all,
         )
-        .expect("prop");
-        let claim_rec = prop
+        .expect("positive claim proposal");
+        let pos_rec = prop_pos
             .payload
             .records
             .iter()
             .find(|r| r.key == "claim")
             .unwrap()
             .clone();
-        let decision = DecisionInput {
-            key: "d-vis-a".into(),
-            target: claim_rec.iri.clone(),
-            target_digest: claim_rec.digest,
-            disposition: Disposition::Accepted,
-            supersedes: None,
-        };
-        let mut first_req = write_all;
-        first_req.precondition.head = HeadPrecondition::at(ds.store().head_commit().seq);
-        first_req.precondition.expected_policy = Some(PolicyTarget::versioned("main", 1));
-        first_req.precondition.idempotency_key = Some("vis-unact-key".into());
-        let first = execute_review(
+
+        let mut neg_batch = claim_batch("src-vis-neg", "occ-vis-neg", None);
+        neg_batch.claims[0].polarity = Polarity::Negative;
+        let prop_neg = execute_propose(
             None,
             &ds,
             &ds,
-            std::slice::from_ref(&decision),
-            &first_req,
+            &neg_batch,
+            &write_all,
+            None,
+            None,
+            None,
+            None,
             &mut read_all,
         )
-        .expect("first review");
-        assert_eq!(first.policy.as_ref().unwrap().output, iri(OUTPUT));
+        .expect("negative claim proposal");
+        let neg_rec = prop_neg
+            .payload
+            .records
+            .iter()
+            .find(|r| r.key == "claim")
+            .unwrap()
+            .clone();
 
-        // Same-version reconfiguration moving decisions to DECISIONS_B and output to OUTPUT_B.
+        let decisions = vec![
+            DecisionInput {
+                key: "d-vis-pos".into(),
+                target: pos_rec.iri.clone(),
+                target_digest: pos_rec.digest,
+                disposition: Disposition::Accepted,
+                supersedes: None,
+            },
+            DecisionInput {
+                key: "d-vis-neg".into(),
+                target: neg_rec.iri.clone(),
+                target_digest: neg_rec.digest,
+                disposition: Disposition::Accepted,
+                supersedes: None,
+            },
+        ];
+        let mut first_req = write_all.clone();
+        first_req.precondition.head = HeadPrecondition::at(ds.store().head_commit().seq);
+        first_req.precondition.expected_policy = Some(PolicyTarget::versioned("main", 1));
+        first_req.precondition.idempotency_key = Some("vis-unact-key".into());
+        let first = execute_review(None, &ds, &ds, &decisions, &first_req, &mut read_all)
+            .expect("first review");
+        assert_eq!(first.policy.as_ref().unwrap().output, iri(OUTPUT));
+        assert!(first.payload.decisions[0].support.is_some());
+        assert_eq!(first.payload.decisions[0].conflicts, vec![neg_rec.iri]);
+        assert!(first.payload.decisions[1].support.is_none());
+        assert_eq!(
+            first.payload.decisions[1].not_projected,
+            Some("the claim is not positive")
+        );
+
+        // Same-version reconfiguration moving decisions, supports, and output while
+        // keeping the old DECISIONS and SUPPORTS graphs registered and protected.
         evidence::configure(
             &ds,
-            &settings_with(DECISIONS_B, OUTPUT_B, OUTPUT),
+            &settings_a(DECISIONS_B, SUPPORTS_B, OUTPUT_B, OUTPUT),
             &Control::none(),
         )
         .unwrap();
 
-        let mut replay_req = WriteContractRequest::new(
+        // A1: Caller authorized for new policy graphs + original SUPPORTS, but NOT
+        // original DECISIONS, must receive uniform Invalid refusal (no projectionNote leak).
+        let no_orig_decisions_access = Arc::new(GraphAccess::graphs(
+            Graphs::Only(GraphRule::new(
+                [
+                    SOURCES,
+                    CLAIMS,
+                    DECISIONS_B,
+                    SUPPORTS,
+                    SUPPORTS_B,
+                    OUTPUT,
+                    OUTPUT_B,
+                ],
+                &[],
+            )),
+            Graphs::Only(GraphRule::new(
+                [
+                    SOURCES,
+                    CLAIMS,
+                    DECISIONS_B,
+                    SUPPORTS,
+                    SUPPORTS_B,
+                    OUTPUT,
+                    OUTPUT_B,
+                ],
+                &[],
+            )),
+        ));
+        let mut read_no_orig_decisions =
+            |_: &Dataset, _: &str| Some(no_orig_decisions_access.clone());
+        let mut replay_no_dec = WriteContractRequest::new(
             principal.clone(),
             BranchPin::main(),
-            new_only_grants.clone(),
+            ActiveGrants::read_write(
+                Some("user:bob".into()),
+                no_orig_decisions_access.clone(),
+                None,
+                None,
+            ),
         );
-        replay_req.precondition.head = HeadPrecondition::at(ds.store().head_commit().seq);
-        replay_req.precondition.expected_policy = Some(PolicyTarget::versioned("main", 1));
-        replay_req.precondition.idempotency_key = Some("vis-unact-key".into());
-        let replayed = execute_review(
+        replay_no_dec.precondition.head = HeadPrecondition::at(ds.store().head_commit().seq);
+        replay_no_dec.precondition.expected_policy = Some(PolicyTarget::versioned("main", 1));
+        replay_no_dec.precondition.idempotency_key = Some("vis-unact-key".into());
+        let err_no_dec = execute_review(
             None,
             &ds,
             &ds,
-            std::slice::from_ref(&decision),
-            &replay_req,
-            &mut read_new_only,
+            &decisions,
+            &replay_no_dec,
+            &mut read_no_orig_decisions,
         )
-        .expect("unactivated replay succeeds with omitted unprovable policy ref");
+        .unwrap_err();
+        assert!(
+            matches!(err_no_dec, Error::Invalid(_)),
+            "unactivated replay lacking original DECISIONS must return uniform Invalid refusal, got {err_no_dec:?}"
+        );
+
+        // A2: Caller authorized for original DECISIONS + new policy graphs, but NOT
+        // original SUPPORTS, must receive uniform Invalid refusal (no support/conflictsWith leak).
+        let no_orig_supports_access = Arc::new(GraphAccess::graphs(
+            Graphs::Only(GraphRule::new(
+                [
+                    SOURCES,
+                    CLAIMS,
+                    DECISIONS,
+                    DECISIONS_B,
+                    SUPPORTS_B,
+                    OUTPUT,
+                    OUTPUT_B,
+                ],
+                &[],
+            )),
+            Graphs::Only(GraphRule::new(
+                [
+                    SOURCES,
+                    CLAIMS,
+                    DECISIONS,
+                    DECISIONS_B,
+                    SUPPORTS_B,
+                    OUTPUT,
+                    OUTPUT_B,
+                ],
+                &[],
+            )),
+        ));
+        let mut read_no_orig_supports =
+            |_: &Dataset, _: &str| Some(no_orig_supports_access.clone());
+        let mut replay_no_sup = WriteContractRequest::new(
+            principal.clone(),
+            BranchPin::main(),
+            ActiveGrants::read_write(
+                Some("user:bob".into()),
+                no_orig_supports_access.clone(),
+                None,
+                None,
+            ),
+        );
+        replay_no_sup.precondition.head = HeadPrecondition::at(ds.store().head_commit().seq);
+        replay_no_sup.precondition.expected_policy = Some(PolicyTarget::versioned("main", 1));
+        replay_no_sup.precondition.idempotency_key = Some("vis-unact-key".into());
+        let err_no_sup = execute_review(
+            None,
+            &ds,
+            &ds,
+            &decisions,
+            &replay_no_sup,
+            &mut read_no_orig_supports,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err_no_sup, Error::Invalid(_)),
+            "unactivated replay lacking original SUPPORTS must return uniform Invalid refusal, got {err_no_sup:?}"
+        );
+
+        // A3: Caller authorized on BOTH original DECISIONS and SUPPORTS (plus current
+        // policy graphs) receives the authenticated replay payload with projectionNote,
+        // support, and conflictsWith intact, while still omitting unprovable policy metadata.
+        let mut replay_full = write_all;
+        replay_full.precondition.head = HeadPrecondition::at(ds.store().head_commit().seq);
+        replay_full.precondition.expected_policy = Some(PolicyTarget::versioned("main", 1));
+        replay_full.precondition.idempotency_key = Some("vis-unact-key".into());
+        let replayed = execute_review(None, &ds, &ds, &decisions, &replay_full, &mut read_all)
+            .expect("authorized unactivated replay succeeds with omitted unprovable policy ref");
         assert!(replayed.replayed);
         assert_eq!(replayed.coordinates.commit, first.coordinates.commit);
+        assert_eq!(replayed.payload.decisions, first.payload.decisions);
         assert!(
             replayed.policy.is_none(),
             "replay without bound historical config must omit policy metadata instead of leaking unverified output"
@@ -3911,4 +4068,251 @@ fn same_version_policy_kind_change_enforces_original_visibility_and_kind_on_repl
     assert_eq!(policy.kind, PolicyKind::Review);
     assert_eq!(policy.version, 1);
     assert_eq!(policy.output, iri(OUTPUT));
+}
+
+#[test]
+fn unactivated_matching_replay_enforces_decision_graph_visibility() {
+    const DECISIONS_B: &str = "urn:ev:decisions-b";
+    const MAP_B: &str = "urn:ev:map-b";
+
+    let matching_settings =
+        |decisions_graph: &str, map_output: &str, alt_output: &str| -> Settings {
+            let mut s = settings(1);
+            s.decisions = vec![DECISIONS.into(), DECISIONS_B.into()];
+            s.projections = vec![OUTPUT.into(), MAP.into(), MAP_B.into()];
+            let mut alt = s.matching_policies.get("people").unwrap().clone();
+            let mp = s.matching_policies.get_mut("people").unwrap();
+            mp.decisions = decisions_graph.into();
+            mp.output = map_output.into();
+            alt.decisions = DECISIONS_B.into();
+            alt.output = alt_output.into();
+            s.matching_policies.insert("alt-people".to_string(), alt);
+            s
+        };
+
+    let dir = tempfile::tempdir().unwrap();
+    let ds = Dataset::open(dir.path()).unwrap();
+    evidence::configure(
+        &ds,
+        &matching_settings(DECISIONS, MAP, MAP_B),
+        &Control::none(),
+    )
+    .unwrap();
+
+    let principal = iri("urn:x-sparkles:principal:alice");
+    let mut read_all = |_: &Dataset, _: &str| Some(Arc::new(GraphAccess::all()));
+    let write_all = WriteContractRequest::new(
+        principal.clone(),
+        BranchPin::main(),
+        ActiveGrants::unrestricted(),
+    );
+
+    let prop = execute_propose(
+        None,
+        &ds,
+        &ds,
+        &EvidenceInput {
+            identities: vec![IdentityInput {
+                version: RecordVersion::V1,
+                key: key("id-unact"),
+                occurrence_key: key("id-unact-occ"),
+                entities: vec![iri("urn:person:x"), iri("urn:person:y")],
+                relation: IdentityRelation::PossibleMatch,
+                preferred: Some(iri("urn:person:x")),
+                attributed_author: iri("urn:matcher"),
+                method: Some(MethodRef {
+                    method: iri("urn:method:names"),
+                    version: key("1"),
+                }),
+            }],
+            ..Default::default()
+        },
+        &write_all,
+        None,
+        None,
+        Some(iri(IDENTITIES)),
+        None,
+        &mut read_all,
+    )
+    .expect("identity proposal");
+    let id_rec = prop
+        .payload
+        .records
+        .iter()
+        .find(|r| r.key == "id-unact")
+        .unwrap()
+        .clone();
+    let decision = DecisionInput {
+        key: "d-match-unact".into(),
+        target: id_rec.iri.clone(),
+        target_digest: id_rec.digest,
+        disposition: Disposition::Accepted,
+        supersedes: None,
+    };
+
+    let mut first_req = write_all.clone();
+    first_req.precondition.head = HeadPrecondition::at(ds.store().head_commit().seq);
+    first_req.precondition.expected_policy = Some(PolicyTarget::versioned("people", 1));
+    first_req.precondition.idempotency_key = Some("match-unact-vis-key".into());
+    let first = execute_review(
+        None,
+        &ds,
+        &ds,
+        std::slice::from_ref(&decision),
+        &first_req,
+        &mut read_all,
+    )
+    .expect("initial matching review");
+    assert_eq!(first.policy.as_ref().unwrap().kind, PolicyKind::Matching);
+    assert!(first.payload.map_revision.is_some());
+
+    // Reconfigure matching policy at same version = 1 moving decisions to DECISIONS_B
+    // and output to MAP_B while keeping DECISIONS registered and protected.
+    evidence::configure(
+        &ds,
+        &matching_settings(DECISIONS_B, MAP_B, MAP),
+        &Control::none(),
+    )
+    .unwrap();
+
+    // Caller authorized on current matching policy graphs (DECISIONS_B, MAPS, MAP_B,
+    // IDENTITIES) but lacking original DECISIONS must receive uniform Invalid refusal.
+    let no_orig_decisions = Arc::new(GraphAccess::graphs(
+        Graphs::Only(GraphRule::new(
+            [
+                SOURCES,
+                CLAIMS,
+                IDENTITIES,
+                DECISIONS_B,
+                MAPS,
+                MAP,
+                MAP_B,
+                OUTPUT,
+            ],
+            &[],
+        )),
+        Graphs::Only(GraphRule::new(
+            [
+                SOURCES,
+                CLAIMS,
+                IDENTITIES,
+                DECISIONS_B,
+                MAPS,
+                MAP,
+                MAP_B,
+                OUTPUT,
+            ],
+            &[],
+        )),
+    ));
+    let mut read_restricted = |_: &Dataset, _: &str| Some(no_orig_decisions.clone());
+    let mut restricted_req = WriteContractRequest::new(
+        principal,
+        BranchPin::main(),
+        ActiveGrants::read_write(
+            Some("user:bob".into()),
+            no_orig_decisions.clone(),
+            None,
+            None,
+        ),
+    );
+    restricted_req.precondition.head = HeadPrecondition::at(ds.store().head_commit().seq);
+    restricted_req.precondition.expected_policy = Some(PolicyTarget::versioned("people", 1));
+    restricted_req.precondition.idempotency_key = Some("match-unact-vis-key".into());
+    let err = execute_review(
+        None,
+        &ds,
+        &ds,
+        std::slice::from_ref(&decision),
+        &restricted_req,
+        &mut read_restricted,
+    )
+    .unwrap_err();
+    assert!(
+        matches!(err, Error::Invalid(_)),
+        "unactivated matching replay lacking original DECISIONS must return uniform Invalid refusal, got {err:?}"
+    );
+
+    // Caller authorized on both original DECISIONS and current matching policy graphs
+    // receives the authenticated replay with omitted unprovable policy metadata.
+    let mut replay_full = write_all;
+    replay_full.precondition.head = HeadPrecondition::at(ds.store().head_commit().seq);
+    replay_full.precondition.expected_policy = Some(PolicyTarget::versioned("people", 1));
+    replay_full.precondition.idempotency_key = Some("match-unact-vis-key".into());
+    let replayed = execute_review(
+        None,
+        &ds,
+        &ds,
+        std::slice::from_ref(&decision),
+        &replay_full,
+        &mut read_all,
+    )
+    .expect("authorized unactivated matching replay succeeds");
+    assert!(replayed.replayed);
+    assert_eq!(replayed.coordinates.commit, first.coordinates.commit);
+    assert_eq!(replayed.payload.map_revision, first.payload.map_revision);
+    assert!(replayed.policy.is_none());
+}
+
+#[test]
+fn cloned_physical_fallback_view_retains_historical_snapshot_credit_after_contract_drop() {
+    let dir = tempfile::tempdir().unwrap();
+    let ds = Dataset::open(dir.path()).unwrap();
+
+    // Commit 1: write enough quads that a privately materialized historical WAL replay
+    // carries a clearly measurable retained delta charge on the ledger.
+    let mut insert = String::from("INSERT DATA { ");
+    for i in 0..80 {
+        insert.push_str(&format!("<urn:s:{i}> <urn:p> \"val-{i}\" . "));
+    }
+    insert.push('}');
+    ds.update(&insert).unwrap();
+    let hist_commit = ds.store().head_commit().seq;
+
+    // Commit 2: advance head so `At::Commit(hist_commit)` privately materializes the
+    // historical state rather than reusing the shared live head snapshot.
+    ds.update("INSERT DATA { <urn:later> <urn:p> \"after\" . }")
+        .unwrap();
+
+    let head_req = ReadContractRequest {
+        allow_unactivated_fallback: true,
+        ..Default::default()
+    };
+    let head_prepared = prepare_read_contract(&ds, &ds, &head_req).expect("head fallback");
+    let head_used = head_prepared.preparation().used();
+    drop(head_prepared);
+
+    let mut hist_req = ReadContractRequest::new(
+        StatePin::at_commit(BranchPin::main(), hist_commit),
+        ActiveGrants::read_only(None, Arc::new(GraphAccess::all()), None, Some(16 << 20)),
+    );
+    hist_req.allow_unactivated_fallback = true;
+    hist_req.preparation_bytes = 16 << 20;
+
+    let prepared = prepare_read_contract(&ds, &ds, &hist_req).expect("historical fallback");
+    let prep = prepared.preparation().clone();
+    let used_while_contract_alive = prep.used();
+    assert!(
+        used_while_contract_alive > head_used + 32 * 1024,
+        "privately materialized historical fallback snapshot ({used_while_contract_alive} B) must charge substantially more than live head ({head_used} B)"
+    );
+
+    // Clone the public PreparedView, then drop the PreparedReadContract. The core
+    // PreparedView owner must keep the full snapshot selection + view charge alive
+    // until the final cloned handle drops.
+    let cloned_view = prepared.prepared_view().clone();
+    drop(prepared);
+    assert_eq!(
+        prep.used(),
+        used_while_contract_alive,
+        "dropping PreparedReadContract while a cloned PreparedView survives must retain the full historical snapshot charge"
+    );
+
+    let empty_prep_used = Preparation::new(Control::none(), 16 << 20).unwrap().used();
+    drop(cloned_view);
+    assert_eq!(
+        prep.used(),
+        empty_prep_used,
+        "dropping the final cloned PreparedView must release all snapshot and view credits back to the bare Preparation header"
+    );
 }

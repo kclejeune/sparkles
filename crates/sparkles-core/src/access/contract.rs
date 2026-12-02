@@ -18,10 +18,10 @@
 
 use super::authority::{AuthorityHold, AuthorityRegistry};
 use super::triples::{Limits, Rule, TripleRules};
-use super::{GraphAccess, GraphRule, Graphs, Preparation, PreparedView, Reservation, glob};
+use super::{GraphAccess, GraphRule, Graphs, Preparation, PreparedView, glob};
 use crate::error::{Error, Result};
 use crate::evidence::{BoundaryInput, NormalizationStatus, ValidityInput};
-use crate::history::{At, HistoryOptions, ReadLimit, Resolved};
+use crate::history::{At, Resolved};
 use crate::managed::{ManagedError, ManagedErrorKind};
 use crate::store::{BoundEvidenceView, Snapshot, Store};
 use oxrdf::{Literal, vocab::xsd};
@@ -399,42 +399,23 @@ impl ActiveGrants {
     }
 }
 
-/// Prepare a bounded physical snapshot on `main` / `logical` and reserve its retained
-/// state on the caller's shared [`Preparation`] (spec C29).
+/// Prepare a bounded, read-only physical [`PreparedView`] on `main` / `logical` whose
+/// snapshot reservation is owned inside the returned [`PreparedView`] (spec C29).
 ///
-/// The returned [`Reservation`] keeps the snapshot's retained memory charged to
-/// `preparation` for the lifetime of the snapshot, so subsequent controlled permission
-/// preparation and reads consume only the remaining shared allowance.
-pub fn prepare_bounded_snapshot(
+/// Cloning the returned [`PreparedView`] keeps both the snapshot selection credit and the
+/// permission mask credit attached to `preparation` until the final handle drops.
+pub fn prepare_bounded_view(
     main: &Store,
     logical: &Store,
     at: &At,
+    policy: Arc<GraphAccess>,
     preparation: &Preparation,
-) -> Result<(Arc<Snapshot>, Resolved, Uuid, Reservation)> {
+) -> Result<(PreparedView, Resolved, Uuid)> {
     preparation.check()?;
-    let (allowance, mut held) = preparation.reserve_available()?;
-    let options = HistoryOptions {
-        cancel: Some(preparation.control().cancel.flag()),
-        deadline: preparation.control().deadline,
-    };
-    let (snapshot, resolved, serving_branch, charge) =
-        main.snapshot_at_with_branch_limited_charged(logical, at, &options, allowance)?;
-    let limit = ReadLimit {
-        options: &options,
-        memory: Some(allowance),
-        held: 0,
-    };
-    let retained = charge
-        .delta_bytes
-        .checked_add(snapshot.generation.retained_bytes_with(&limit)?)
-        .and_then(|bytes| bytes.checked_add(1024))
-        .ok_or_else(|| preparation.exhausted())?;
-    if retained > allowance {
-        return Err(preparation.exhausted());
-    }
-    held.release_to(retained);
+    let out =
+        main.prepare_physical_read_with_metadata(logical, at, policy, preparation, true, false)?;
     preparation.check()?;
-    Ok((snapshot, resolved, serving_branch, held))
+    Ok(out)
 }
 
 /// Conservatively compose two [`GraphAccess`] policies so the result admits only graphs

@@ -34,9 +34,7 @@ use super::review::claims::{
     with_policy_claims_prepared,
 };
 use super::review::{self, Options as ReviewOptions, Reviewed, Withdrawn, policy_iri};
-use crate::access::{
-    GraphAccess, Preparation, PreparedView, Reservation, prepare_bounded_snapshot,
-};
+use crate::access::{GraphAccess, Preparation, PreparedView, Reservation, prepare_bounded_view};
 use crate::history::{At, ConfigurationIdentity};
 use crate::managed::{ManagedError, ManagedErrorKind, OwnerKind};
 use crate::store::BoundEvidenceView;
@@ -228,10 +226,11 @@ pub struct ReadContractEnvelope<T> {
 
 /// An active, commit-pinned, C29-bounded authorized read view.
 ///
-/// Holds the single shared [`Preparation`], any physical fallback snapshot reservation,
-/// the charged parsed [`Settings`] reservation, the store-minted [`BoundEvidenceView`]
-/// (when configuration history is active), and the bounded [`PreparedView`] so all
-/// stages share one allowance without reparsing or cloning settings outside the cap.
+/// Holds the single shared [`Preparation`], the charged parsed [`Settings`] reservation,
+/// the store-minted [`BoundEvidenceView`] (when configuration history is active), and the
+/// bounded [`PreparedView`] (which owns its snapshot selection reservation for both
+/// activated evidence views and physical fallback views) so all stages share one
+/// allowance without reparsing or releasing snapshot credit while cloned views survive.
 pub struct PreparedReadContract {
     // Payloads are declared ahead of their reservations and the shared Preparation so
     // Rust drops retained allocations before releasing their budget credits.
@@ -239,7 +238,6 @@ pub struct PreparedReadContract {
     recorded_settings: Option<Arc<Settings>>,
     evidence_view: Option<BoundEvidenceView>,
     _settings_reservation: Option<Reservation>,
-    _snapshot_reservation: Option<Reservation>,
     preparation: Preparation,
     authority: Option<Arc<dyn AuthorityFence>>,
     metadata: ReadContractMetadata,
@@ -1000,90 +998,78 @@ pub fn prepare_read_contract(
         .map_or(req.preparation_bytes, |g| g.min(req.preparation_bytes));
     let preparation = Preparation::new(req.control.clone(), effective_bytes)?;
 
-    let mut completeness = CompletenessStatus::complete();
-    let (
-        evidence_view,
-        snapshot_reservation,
-        fallback_snapshot,
-        coordinates,
-        commit_time_ms,
-        configuration,
-        authenticated,
-    ) = match main
-        .store()
-        .evidence_view_with_branch(logical.store(), &req.pin.at, &preparation)
-    {
-        Ok(view) => {
-            let coords = PinnedCoordinates::from_bound_view(&view);
-            let commit_ts = view.commit().timestamp_ms;
-            let config = view.configuration();
-            (
-                Some(view),
-                None,
-                None,
-                coords,
-                commit_ts,
-                Some(config),
-                true,
-            )
-        }
-        Err(Error::Managed(m))
-            if m.kind == ManagedErrorKind::ConfigurationHistoryInactive
-                && req.allow_unactivated_fallback
-                && req.policies.review_policy.is_none()
-                && req.policies.matching_policy.is_none() =>
-        {
-            let (snap, resolved, serving_branch, held) =
-                prepare_bounded_snapshot(main.store(), logical.store(), &req.pin.at, &preparation)?;
-            let commit_ts = resolved.commit.timestamp_ms;
-            let coords = PinnedCoordinates {
-                dataset_id: main.dataset_id(),
-                logical_branch_id: logical.store().branch_id(),
-                serving_branch_id: serving_branch,
-                commit: resolved.commit.seq,
-                commit_time_ms: Some(commit_ts),
-                requested_at: req.pin.at.clone(),
-                selected_by: resolved.at,
-            };
-            completeness.add_fallback(
-                FallbackKind::UnactivatedEvidenceProfile,
-                "configuration history is inactive; read bound to physical snapshot without evidence configuration binding",
-            );
-            (None, Some(held), Some(snap), coords, commit_ts, None, false)
-        }
-        Err(e) => return Err(e),
-    };
-
     // Apply conservative F18 §7.2 reviewedOnly hiding of materialized inferences when
-    // requested, and explicitly disclose it alongside any other fallback notices.
-    let effective_grants = if req.policies.reviewed_only {
+    // requested; its fallback notice is recorded after any unactivated-profile notice so
+    // notice ordering stays deterministic.
+    let effective_access = if req.policies.reviewed_only {
         let mut access = (*req.grants.access).clone();
         access.read = access
             .read
             .without_iri(crate::access::triples::INFERRED_GRAPH);
+        Arc::new(access)
+    } else {
+        Arc::clone(&req.grants.access)
+    };
+
+    let mut completeness = CompletenessStatus::complete();
+    let (evidence_view, prepared_view, coordinates, commit_time_ms, configuration, authenticated) =
+        match main
+            .store()
+            .evidence_view_with_branch(logical.store(), &req.pin.at, &preparation)
+        {
+            Ok(view) => {
+                let coords = PinnedCoordinates::from_bound_view(&view);
+                let commit_ts = view.commit().timestamp_ms;
+                let config = view.configuration();
+                let prepared_view =
+                    view.prepare_read_only_view(Arc::clone(&effective_access), &preparation)?;
+                (
+                    Some(view),
+                    prepared_view,
+                    coords,
+                    commit_ts,
+                    Some(config),
+                    true,
+                )
+            }
+            Err(Error::Managed(m))
+                if m.kind == ManagedErrorKind::ConfigurationHistoryInactive
+                    && req.allow_unactivated_fallback
+                    && req.policies.review_policy.is_none()
+                    && req.policies.matching_policy.is_none() =>
+            {
+                let (prepared_view, resolved, serving_branch) = prepare_bounded_view(
+                    main.store(),
+                    logical.store(),
+                    &req.pin.at,
+                    Arc::clone(&effective_access),
+                    &preparation,
+                )?;
+                let commit_ts = resolved.commit.timestamp_ms;
+                let coords = PinnedCoordinates {
+                    dataset_id: main.dataset_id(),
+                    logical_branch_id: logical.store().branch_id(),
+                    serving_branch_id: serving_branch,
+                    commit: resolved.commit.seq,
+                    commit_time_ms: Some(commit_ts),
+                    requested_at: req.pin.at.clone(),
+                    selected_by: resolved.at,
+                };
+                completeness.add_fallback(
+                    FallbackKind::UnactivatedEvidenceProfile,
+                    "configuration history is inactive; read bound to physical snapshot without evidence configuration binding",
+                );
+                (None, prepared_view, coords, commit_ts, None, false)
+            }
+            Err(e) => return Err(e),
+        };
+
+    if req.policies.reviewed_only {
         completeness.add_fallback(
             FallbackKind::LegacyReviewedOnlyHideInferred,
             "reviewedOnly hid materialized inferences conservatively without F13 witness filtering",
         );
-        let mut g = ActiveGrants::read_only(
-            req.grants.principal.clone(),
-            Arc::new(access),
-            req.grants.access_epoch,
-            req.grants.preparation_memory_bytes,
-        );
-        g.target = req.grants.target;
-        g
-    } else {
-        req.grants.clone()
-    };
-
-    let prepared_view = match (&evidence_view, &fallback_snapshot) {
-        (Some(ev_view), _) => {
-            ev_view.prepare_read_only_view(Arc::clone(&effective_grants.access), &preparation)?
-        }
-        (None, Some(snap)) => effective_grants.prepare_controlled(snap, &preparation)?,
-        (None, None) => unreachable!("either evidence_view or fallback_snapshot is present"),
-    };
+    }
 
     let (recorded_settings, settings_reservation, review_policy, matching_policy) =
         if let Some(ev_view) = &evidence_view {
@@ -1128,7 +1114,6 @@ pub fn prepare_read_contract(
     check_authority(req.authority.as_ref())?;
     Ok(PreparedReadContract {
         preparation,
-        _snapshot_reservation: snapshot_reservation,
         _settings_reservation: settings_reservation,
         evidence_view,
         recorded_settings,

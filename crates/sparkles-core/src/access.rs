@@ -21,7 +21,7 @@ pub use contract::{
     ActiveGrants, AuthorizedTarget, BitemporalSelection, BranchPin, CompletenessStatus,
     FallbackKind, FallbackNotice, GrantOperation, PartialNotice, PartialReason, PinnedCoordinates,
     StatePin, TemporalVerdict, ValidTimeSelection, VerdictPolicy, compose_graph_access,
-    evaluate_validity, intersect_graphs, parse_rfc3339_ms, prepare_bounded_snapshot,
+    evaluate_validity, intersect_graphs, parse_rfc3339_ms, prepare_bounded_view,
 };
 pub(crate) use preparation::sort_by as sort_by_prepared;
 pub(crate) use preparation::{

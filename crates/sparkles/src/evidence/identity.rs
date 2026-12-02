@@ -28,11 +28,11 @@
 //! rewritten through a map.
 
 use super::{
-    Changed, Decided, Evidence, G, MapChange, Options, ProjectionChange, ReplayedOp, ReviewReceipt,
-    Reviewed, State, caller_view, caller_view_evidence, capability, check_identities, check_store,
-    claim_graphs, hidden, incomplete, operation, policy_iri, publish, readable,
-    record_graph_nonces, replayed, resolve_replay_policy, verify_replayed_matching_decisions,
-    verify_replayed_review_decisions, writable,
+    Changed, Decided, Evidence, G, MapChange, Options, ProjectionChange, ReplayVisibility,
+    ReplayedOp, ReviewReceipt, Reviewed, State, caller_view, caller_view_evidence, capability,
+    check_identities, check_store, claim_graphs, hidden, incomplete, operation, policy_iri,
+    publish, readable, record_graph_nonces, replayed, resolve_replay_policy,
+    verify_replayed_matching_decisions, verify_replayed_review_decisions, writable,
 };
 use crate::access::GraphAccess;
 use crate::evidence::propose::{READS_BYTES, check_authority, managed, settings_of};
@@ -843,6 +843,12 @@ pub(super) fn review_with_stamp(
             } else {
                 None
             };
+            let visibility = ReplayVisibility {
+                access: access.as_ref(),
+                write_access: options.write.as_ref(),
+                head: &head,
+                mask_preparation: &mask_preparation,
+            };
             let (out, map_revision) = match &replay_info {
                 Some(info) if info.policy.kind == super::super::contract::PolicyKind::Review => {
                     let dec_g = (
@@ -868,6 +874,7 @@ pub(super) fn review_with_stamp(
                         decisions,
                         Some(&dec_g),
                         sup_g.as_ref(),
+                        &visibility,
                     )?;
                     (out, None)
                 }
@@ -893,6 +900,7 @@ pub(super) fn review_with_stamp(
                         decisions,
                         Some(&dec_g),
                         &maps_g,
+                        &visibility,
                     )?
                 }
                 None => {
@@ -912,6 +920,7 @@ pub(super) fn review_with_stamp(
                         decisions,
                         expected_dec,
                         &m.maps,
+                        &visibility,
                     )?
                 }
             };

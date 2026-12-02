@@ -355,6 +355,19 @@ impl super::Store {
         preparation: &Preparation,
         inherited: bool,
     ) -> Result<PreparedView> {
+        self.prepare_physical_read_with_metadata(logical, at, policy, preparation, inherited, true)
+            .map(|(view, _, _)| view)
+    }
+
+    pub(crate) fn prepare_physical_read_with_metadata(
+        &self,
+        logical: &super::Store,
+        at: &At,
+        policy: Arc<GraphAccess>,
+        preparation: &Preparation,
+        inherited: bool,
+        bind_write: bool,
+    ) -> Result<(PreparedView, crate::history::Resolved, uuid::Uuid)> {
         let selection = preparation.selection_scope();
         selection.check()?;
         // The estimate below is not admission. This atomic reservation must
@@ -362,14 +375,12 @@ impl super::Store {
         // grant can take the free granules first, so a refused estimate retries
         // once with the room the grant already covers.
         let (allowance, mut held) = selection.reserve_available()?;
-        let (snapshot, resolved_seq, charge) = if inherited {
-            let (snapshot, resolved, _, charge) =
-                self.snapshot_at_prepared(logical, at, &selection, allowance)?;
-            (snapshot, resolved.commit.seq, charge)
+        let (snapshot, resolved, serving_branch, charge) = if inherited {
+            self.snapshot_at_prepared(logical, at, &selection, allowance)?
         } else {
             let (snapshot, resolved, charge) =
                 logical.snapshot_at_inner(at, &selection, Some(allowance))?;
-            (snapshot, resolved.commit.seq, charge)
+            (snapshot, resolved, logical.branch_id(), charge)
         };
         if snapshot.mask.is_some() {
             return Err(Error::invalid(
@@ -393,8 +404,13 @@ impl super::Store {
         // remaining credit coupled before any permission-mask construction.
         held.release_to(retained);
         let snapshot = if !matches!(at, At::Head) && self.configuration_activated() {
-            let (pinned_snap, pin_held) =
-                self.pin_historical_evidence(logical, at, resolved_seq, snapshot, &selection)?;
+            let (pinned_snap, pin_held) = self.pin_historical_evidence(
+                logical,
+                at,
+                resolved.commit.seq,
+                snapshot,
+                &selection,
+            )?;
             held.merge(pin_held);
             pinned_snap
         } else {
@@ -409,10 +425,13 @@ impl super::Store {
             logical_branch: logical.branch_id(),
             _held: held,
         };
-        crate::access::triples::controlled::prepare_selected(
-            selected,
-            &preparation.without_selection_scope(),
-        )
+        let prep = preparation.without_selection_scope();
+        let view = if bind_write {
+            crate::access::triples::controlled::prepare_selected(selected, &prep)?
+        } else {
+            crate::access::triples::controlled::prepare_selected_read_only(selected, &prep)?
+        };
+        Ok((view, resolved, serving_branch))
     }
 }
 
