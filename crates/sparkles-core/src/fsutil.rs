@@ -96,8 +96,56 @@ pub fn replace_with(
     tmp: &Path,
     write: impl FnOnce(&mut File) -> io::Result<()>,
 ) -> io::Result<()> {
+    for (candidate, kind) in [(tmp, "temporary"), (path, "target")] {
+        match std::fs::symlink_metadata(candidate) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!(
+                        "{kind} file {} must not be a symbolic link",
+                        candidate.display()
+                    ),
+                ));
+            }
+            Ok(meta) if !meta.file_type().is_file() => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("{kind} file {} is not a regular file", candidate.display()),
+                ));
+            }
+            Ok(_) => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+    }
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW);
+    }
+    let mut file = match opts.open(tmp) {
+        Ok(file) => file,
+        #[cfg(unix)]
+        Err(e) if e.raw_os_error() == Some(libc::ELOOP) => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "temporary file {} must not be a symbolic link",
+                    tmp.display()
+                ),
+            ));
+        }
+        Err(e) => return Err(e),
+    };
     let written = (|| {
-        let mut file = File::create(tmp)?;
+        if !file.metadata()?.is_file() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("temporary file {} is not a regular file", tmp.display()),
+            ));
+        }
         write(&mut file)?;
         file.sync_all()?;
         drop(file);
@@ -141,6 +189,33 @@ mod tests {
         std::fs::create_dir_all(path.join("inner")).unwrap();
         let tmp = dir.path().join("taken.tmp");
         assert!(write_atomic_via(&path, &tmp, b"x").is_err());
+        assert!(!tmp.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_atomic_refuses_symlinked_tmp_and_replaces_stale_regular_tmp() {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let sentinel = outside.path().join("sentinel.txt");
+        let sentinel_bytes = b"keep-external-sentinel\n";
+        std::fs::write(&sentinel, sentinel_bytes).unwrap();
+
+        let path = dir.path().join("branch.json");
+        let tmp = dir.path().join("branch.tmp");
+        std::fs::write(&path, b"original").unwrap();
+        symlink(&sentinel, &tmp).unwrap();
+        assert!(write_atomic(&path, b"updated").is_err());
+        assert_eq!(std::fs::read(&sentinel).unwrap(), sentinel_bytes);
+        assert_eq!(std::fs::read(&path).unwrap(), b"original");
+
+        // An ordinary stale regular `.tmp` file inside the directory still recovers cleanly.
+        std::fs::remove_file(&tmp).unwrap();
+        std::fs::write(&tmp, b"stale-temp").unwrap();
+        write_atomic(&path, b"updated").unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"updated");
         assert!(!tmp.exists());
     }
 }

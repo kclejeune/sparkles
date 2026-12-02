@@ -2877,7 +2877,7 @@ pub(crate) fn open_nofollow_read(path: &Path, what: &str) -> Result<Option<File>
 }
 
 /// Open an existing regular file at `path` for writing without following symbolic links.
-fn open_nofollow_write(path: &Path, what: &str) -> Result<File> {
+pub(crate) fn open_nofollow_write(path: &Path, what: &str) -> Result<File> {
     #[cfg(unix)]
     let file = {
         use std::os::unix::fs::OpenOptionsExt;
@@ -3179,10 +3179,28 @@ fn check_existing_root(
     {
         return Err(Error::Corrupt("wal.log is not a regular file".into()));
     }
+    if let Some(meta) = reject_symlink_if_exists(
+        &root.join(&gen_name).join("delta.vocab"),
+        "delta vocabulary",
+    )? && !meta.file_type().is_file()
+    {
+        return Err(Error::Corrupt(
+            "delta vocabulary is not a regular file".into(),
+        ));
+    }
     if let Some(meta) = reject_symlink_if_exists(&root.join("commits.bin"), "commits.bin")?
         && !meta.file_type().is_file()
     {
         return Err(Error::Corrupt("commits.bin is not a regular file".into()));
+    }
+    if let Some(meta) =
+        reject_symlink_if_exists(&root.join(branching::MERGES_FILE), branching::MERGES_FILE)?
+        && !meta.file_type().is_file()
+    {
+        return Err(Error::Corrupt(format!(
+            "{} is not a regular file",
+            branching::MERGES_FILE
+        )));
     }
     if !reject_root_symlink {
         if let Some(meta) = reject_symlink_if_exists(
@@ -3489,7 +3507,7 @@ impl Store {
     fn open_inner(
         root: &Path,
         opts: StoreOptions,
-        ctx: Option<branching::OpenCtx>,
+        mut ctx: Option<branching::OpenCtx>,
         mode: OpenMode,
         index_settings_source: Option<IndexSettingsSource>,
     ) -> Result<Store> {
@@ -3514,6 +3532,13 @@ impl Store {
         verify_database_lock(root, &lock)?;
         if let OpenMode::Existing(expected) = mode {
             check_existing_root(root, expected, ctx.is_some())?;
+            if let Some(c) = ctx.as_mut() {
+                // Validate the immutable family descriptor under the acquired member
+                // lock and refresh `configuration_origin` before startup recovery uses it.
+                let descriptor =
+                    branching::require_family_branch_file(root, c.ident.dataset_id, &c.entry)?;
+                c.ident.configuration_origin = descriptor.configuration_origin;
+            }
         }
         // Declare both leases before opening resources, so failed construction also
         // destroys those resources before releasing root process exclusion.

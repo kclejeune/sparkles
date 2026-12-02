@@ -437,7 +437,7 @@ fn read_family_branch_file(
     Ok(file)
 }
 
-fn require_family_branch_file(
+pub(super) fn require_family_branch_file(
     root: &Path,
     dataset_id: uuid::Uuid,
     entry: &Entry,
@@ -601,15 +601,11 @@ impl MergeLog {
     /// durable, and is cut off the file.
     pub fn open(root: &Path, head: u64) -> Result<MergeLog> {
         let path = root.join(MERGES_FILE);
-        let buf = match std::fs::read(&path) {
-            Ok(b) => b,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                return Ok(MergeLog {
-                    path: Some(path),
-                    recs: Vec::new(),
-                });
-            }
-            Err(e) => return Err(e.into()),
+        let Some(buf) = super::read_real_file_opt(&path, MERGES_FILE)? else {
+            return Ok(MergeLog {
+                path: Some(path),
+                recs: Vec::new(),
+            });
         };
         let mut recs = Vec::new();
         for r in buf.as_chunks::<MERGE_REC>().0 {
@@ -624,7 +620,7 @@ impl MergeLog {
         }
         let good = (recs.len() * MERGE_REC) as u64;
         if good != buf.len() as u64 {
-            OpenOptions::new().write(true).open(&path)?.set_len(good)?;
+            super::open_nofollow_write(&path, MERGES_FILE)?.set_len(good)?;
         }
         Ok(MergeLog {
             path: Some(path),
@@ -638,8 +634,24 @@ impl MergeLog {
             self.recs.push(m);
             return Ok(());
         };
-        let new = !path.exists();
-        let mut f = OpenOptions::new().create(true).append(true).open(path)?;
+        let new = super::reject_symlink_if_exists(path, MERGES_FILE)?.is_none();
+        let mut opts = OpenOptions::new();
+        opts.create(true).append(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.custom_flags(libc::O_NOFOLLOW);
+        }
+        let mut f = match opts.open(path) {
+            Ok(f) => f,
+            #[cfg(unix)]
+            Err(e) if e.raw_os_error() == Some(libc::ELOOP) => {
+                return Err(Error::Corrupt(format!(
+                    "{MERGES_FILE} must not be a symbolic link"
+                )));
+            }
+            Err(e) => return Err(e.into()),
+        };
         f.write_all(&m.encode())?;
         f.sync_data()?;
         if new {
@@ -764,6 +776,7 @@ impl Branching {
 /// What a branch store is opened with.
 pub(crate) struct OpenCtx {
     pub ident: Ident,
+    pub entry: Entry,
     pub set: Arc<super::lifecycle::WeakLink<BranchSet>>,
     pub cache: Arc<BlockCache>,
     pub quota: Arc<quota::Quota>,
@@ -1269,6 +1282,7 @@ impl BranchSet {
                 from: entry.from.into(),
                 configuration_origin,
             },
+            entry: entry.clone(),
             set: self.me.clone(),
             cache: self.cache.clone(),
             quota: self.quota.clone(),
@@ -1280,8 +1294,6 @@ impl BranchSet {
         };
         let store = Arc::new(Store::open_branch(&root, self.opts.clone(), ctx, mode)?);
         if existing_only {
-            // Re-validate the immutable family descriptor under the acquired member
-            // lock before caching the store in the set.
             super::require_real_dir(&branches_dir, BRANCHES_DIR)?;
             require_family_branch_file(&root, self.dataset_id, &entry)?;
         }
@@ -4692,10 +4704,14 @@ mod source_tests {
 
         // 4. Symlinked `branches` directory must be refused before scratch cleanup.
         let outside_branches = dir.path().join("outside-branches");
-        let outside_scratch = outside_branches.join(".tmp-scratch");
-        std::fs::create_dir_all(&outside_scratch).unwrap();
-        let scratch_file = outside_scratch.join("keep.txt");
-        std::fs::write(&scratch_file, sentinel_bytes).unwrap();
+        let outside_create = outside_branches.join(".create-scratch");
+        let outside_deleting = outside_branches.join("stale.deleting");
+        std::fs::create_dir_all(&outside_create).unwrap();
+        std::fs::create_dir_all(&outside_deleting).unwrap();
+        let create_file = outside_create.join("keep.txt");
+        let deleting_file = outside_deleting.join("keep.txt");
+        std::fs::write(&create_file, sentinel_bytes).unwrap();
+        std::fs::write(&deleting_file, sentinel_bytes).unwrap();
         let saved_branches = dir.path().join("saved-branches");
         std::fs::rename(root.join(BRANCHES_DIR), &saved_branches).unwrap();
         symlink(&outside_branches, root.join(BRANCHES_DIR)).unwrap();
@@ -4703,7 +4719,8 @@ mod source_tests {
             Store::open_existing(&root, StoreOptions::default(), None),
             Err(Error::Corrupt(_))
         ));
-        assert_eq!(std::fs::read(&scratch_file).unwrap(), sentinel_bytes);
+        assert_eq!(std::fs::read(&create_file).unwrap(), sentinel_bytes);
+        assert_eq!(std::fs::read(&deleting_file).unwrap(), sentinel_bytes);
         std::fs::remove_file(root.join(BRANCHES_DIR)).unwrap();
         std::fs::rename(&saved_branches, root.join(BRANCHES_DIR)).unwrap();
 
@@ -4729,6 +4746,167 @@ mod source_tests {
         assert!(!outside_member.join("sparkles.lock").exists());
         std::fs::remove_file(&member).unwrap();
         std::fs::rename(&saved_member, &member).unwrap();
+    }
+
+    #[test]
+    fn branch_existing_validates_descriptor_under_member_lock_before_recovery() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("db");
+        let main = Store::open(&root, StoreOptions::default()).unwrap();
+        let cold = main
+            .create_branch("cold", &BranchOptions::default())
+            .unwrap();
+        {
+            let branch = main.branch("cold").unwrap();
+            crate::sparql::update::update(
+                &branch,
+                "INSERT DATA { <urn:s> <urn:p> \"seeded\" }",
+                &Default::default(),
+            )
+            .unwrap();
+        }
+        drop(main);
+
+        let member = root.join(BRANCHES_DIR).join(cold.id.to_string());
+        let gen_name = std::fs::read_to_string(member.join("CURRENT"))
+            .unwrap()
+            .trim()
+            .to_string();
+        let wal_path = member.join(&gen_name).join("wal.log");
+        let mut torn_wal = std::fs::read(&wal_path).unwrap();
+        torn_wal.extend_from_slice(b"torn-tail-bytes");
+        std::fs::write(&wal_path, &torn_wal).unwrap();
+
+        let main = Store::open_existing(&root, StoreOptions::default(), None).unwrap();
+        let desc_path = member.join(BRANCH_FILE);
+        let saved_desc = std::fs::read(&desc_path).unwrap();
+        let tamper_path = desc_path.clone();
+        // Mutate the descriptor right at the lock-acquisition boundary, after pre-lock
+        // checks passed and before startup recovery reads configuration_origin or WAL.
+        super::lock_tests::set_after_open(move || {
+            let mut wrong: serde_json::Value = serde_json::from_slice(&saved_desc).unwrap();
+            wrong["ordinal"] = serde_json::json!(999);
+            std::fs::write(&tamper_path, serde_json::to_vec(&wrong).unwrap()).unwrap();
+        });
+
+        assert!(matches!(
+            main.branch_existing("cold"),
+            Err(Error::Corrupt(_))
+        ));
+        assert!(
+            !main
+                .owned_set()
+                .unwrap()
+                .stores
+                .lock()
+                .contains_key(&cold.id),
+            "rejected cold member must not be cached"
+        );
+        assert_eq!(
+            std::fs::read(&wal_path).unwrap(),
+            torn_wal,
+            "descriptor check under the member lock must run before WAL tail recovery"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn startup_recovery_confines_tmp_delta_vocab_and_merges_symlinks() {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("db");
+        let outside = tempfile::tempdir().unwrap();
+        let sentinel_bytes = b"external-recovery-sentinel-must-stay-byte-identical\n";
+
+        let main = Store::open(&root, StoreOptions::default()).unwrap();
+        crate::sparql::update::update(
+            &main,
+            "INSERT DATA { <urn:s> <urn:p> \"root\" }",
+            &Default::default(),
+        )
+        .unwrap();
+        let branch = main
+            .create_branch("review", &BranchOptions::default())
+            .unwrap();
+        drop(main);
+
+        let member = root.join(BRANCHES_DIR).join(branch.id.to_string());
+        let stale_desc = std::fs::read(member.join(BRANCH_FILE)).unwrap();
+
+        // 1. Symlinked branch.tmp during stale rename recovery must not overwrite sentinel.
+        let main = Store::open(&root, StoreOptions::default()).unwrap();
+        main.rename_branch("review", "renamed").unwrap();
+        drop(main);
+        std::fs::write(member.join(BRANCH_FILE), &stale_desc).unwrap();
+        let tmp_sentinel = outside.path().join("tmp-sentinel.txt");
+        std::fs::write(&tmp_sentinel, sentinel_bytes).unwrap();
+        let branch_tmp = member.join("branch.tmp");
+        symlink(&tmp_sentinel, &branch_tmp).unwrap();
+        let reopened = Store::open_existing(&root, StoreOptions::default(), None).unwrap();
+        drop(reopened);
+        assert_eq!(std::fs::read(&tmp_sentinel).unwrap(), sentinel_bytes);
+        assert_eq!(std::fs::read(member.join(BRANCH_FILE)).unwrap(), stale_desc);
+        // Replacing the symlink with an ordinary stale regular temp file recovers cleanly.
+        std::fs::remove_file(&branch_tmp).unwrap();
+        std::fs::write(&branch_tmp, b"stale-regular-temp").unwrap();
+        let reopened = Store::open_existing(&root, StoreOptions::default(), None).unwrap();
+        drop(reopened);
+        let recovered: BranchFile =
+            serde_json::from_slice(&std::fs::read(member.join(BRANCH_FILE)).unwrap()).unwrap();
+        assert_eq!(recovered.name, "renamed");
+        assert!(!branch_tmp.exists());
+
+        // 2. Symlinked delta.vocab with trailing bytes must not be truncated by settle().
+        let gen_name = std::fs::read_to_string(root.join("CURRENT"))
+            .unwrap()
+            .trim()
+            .to_string();
+        let dvocab_path = root.join(&gen_name).join("delta.vocab");
+        let saved_dvocab = std::fs::read(&dvocab_path).unwrap();
+        let dvocab_sentinel = outside.path().join("dvocab-sentinel.bin");
+        let mut dvocab_sentinel_bytes = saved_dvocab.clone();
+        dvocab_sentinel_bytes.extend_from_slice(b"trailing-bytes-would-be-truncated");
+        std::fs::write(&dvocab_sentinel, &dvocab_sentinel_bytes).unwrap();
+        std::fs::remove_file(&dvocab_path).unwrap();
+        symlink(&dvocab_sentinel, &dvocab_path).unwrap();
+        assert!(matches!(
+            Store::open_existing(&root, StoreOptions::default(), None),
+            Err(Error::Corrupt(_))
+        ));
+        assert!(matches!(
+            Store::open(&root, StoreOptions::default()),
+            Err(Error::Corrupt(_))
+        ));
+        assert_eq!(
+            std::fs::read(&dvocab_sentinel).unwrap(),
+            dvocab_sentinel_bytes
+        );
+        std::fs::remove_file(&dvocab_path).unwrap();
+        std::fs::write(&dvocab_path, &saved_dvocab).unwrap();
+
+        // 3. Symlinked merges.bin with torn bytes must not be truncated by MergeLog::open.
+        let merges_path = root.join(MERGES_FILE);
+        let merges_sentinel = outside.path().join("merges-sentinel.bin");
+        let torn_merges = b"torn-merge-record-bytes-for-truncation";
+        std::fs::write(&merges_sentinel, torn_merges).unwrap();
+        let _ = std::fs::remove_file(&merges_path);
+        symlink(&merges_sentinel, &merges_path).unwrap();
+        assert!(matches!(
+            Store::open_existing(&root, StoreOptions::default(), None),
+            Err(Error::Corrupt(_))
+        ));
+        assert!(matches!(
+            Store::open(&root, StoreOptions::default()),
+            Err(Error::Corrupt(_))
+        ));
+        assert_eq!(std::fs::read(&merges_sentinel).unwrap(), torn_merges);
+        // Ordinary regular merges.bin with torn bytes inside the family still recovers.
+        std::fs::remove_file(&merges_path).unwrap();
+        std::fs::write(&merges_path, torn_merges).unwrap();
+        let reopened = Store::open_existing(&root, StoreOptions::default(), None).unwrap();
+        drop(reopened);
+        assert_eq!(std::fs::read(&merges_path).unwrap(), b"");
     }
 }
 

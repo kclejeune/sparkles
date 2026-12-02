@@ -463,28 +463,30 @@ fn preview_confines_redirected_storage_locks_and_current() {
     fs::remove_file(root.join("sparkles.lock")).unwrap();
     fs::write(root.join("sparkles.lock"), saved_root_lock).unwrap();
 
-    // 2. Out-of-namespace CURRENT value and symlinked generation dir must not touch outside.
+    // 2. Out-of-namespace CURRENT value (resolved from db's parent) and symlinked
+    // generation dir must not touch external files.
     let saved_current = fs::read(root.join("CURRENT")).unwrap();
-    let outside_gen = outside.path().join("gen-target");
-    fs::create_dir(&outside_gen).unwrap();
-    let outside_gen_file = outside_gen.join("wal.log");
-    fs::write(&outside_gen_file, sentinel_bytes).unwrap();
-    let rel_outside = format!("../{}", outside_gen.file_name().unwrap().to_str().unwrap());
-    fs::write(root.join("CURRENT"), format!("{rel_outside}\n")).unwrap();
+    let real_gen = active_generation(&root);
+    let outside_gen = d.join("outside-gen");
+    copy_tree(&real_gen, &outside_gen);
+    let outside_gen_wal = outside_gen.join("wal.log");
+    let mut outside_wal_bytes = fs::read(&outside_gen_wal).unwrap_or_default();
+    outside_wal_bytes.extend_from_slice(sentinel_bytes);
+    fs::write(&outside_gen_wal, &outside_wal_bytes).unwrap();
+    fs::write(root.join("CURRENT"), b"../outside-gen\n").unwrap();
     let output = invoke(d, &["update", "--loc", "db", "--dry-run", CANDIDATE]);
     expect(&output, 1);
     assert!(output.stdout.is_empty());
-    assert_eq!(fs::read(&outside_gen_file).unwrap(), sentinel_bytes);
+    assert_eq!(fs::read(&outside_gen_wal).unwrap(), outside_wal_bytes);
     fs::write(root.join("CURRENT"), &saved_current).unwrap();
 
-    let real_gen = active_generation(&root);
     let saved_gen = d.join("saved-gen");
     fs::rename(&real_gen, &saved_gen).unwrap();
     symlink(&outside_gen, &real_gen).unwrap();
     let output = invoke(d, &["update", "--loc", "db", "--dry-run", CANDIDATE]);
     expect(&output, 1);
     assert!(output.stdout.is_empty());
-    assert_eq!(fs::read(&outside_gen_file).unwrap(), sentinel_bytes);
+    assert_eq!(fs::read(&outside_gen_wal).unwrap(), outside_wal_bytes);
     fs::remove_file(&real_gen).unwrap();
     fs::rename(&saved_gen, &real_gen).unwrap();
 
@@ -515,10 +517,14 @@ fn preview_confines_redirected_storage_locks_and_current() {
 
     // 4. Redirected `branches` directory must not run scratch cleanup outside the family.
     let outside_branches = outside.path().join("branches-target");
-    let scratch = outside_branches.join(".tmp-scratch");
-    fs::create_dir_all(&scratch).unwrap();
-    let scratch_file = scratch.join("untouched.txt");
-    fs::write(&scratch_file, sentinel_bytes).unwrap();
+    let create_scratch = outside_branches.join(".create-scratch");
+    let deleting_scratch = outside_branches.join("stale.deleting");
+    fs::create_dir_all(&create_scratch).unwrap();
+    fs::create_dir_all(&deleting_scratch).unwrap();
+    let create_file = create_scratch.join("untouched.txt");
+    let deleting_file = deleting_scratch.join("untouched.txt");
+    fs::write(&create_file, sentinel_bytes).unwrap();
+    fs::write(&deleting_file, sentinel_bytes).unwrap();
     let saved_branches = d.join("saved-branches");
     fs::rename(root.join("branches"), &saved_branches).unwrap();
     symlink(&outside_branches, root.join("branches")).unwrap();
@@ -536,16 +542,17 @@ fn preview_confines_redirected_storage_locks_and_current() {
     );
     expect(&output, 1);
     assert!(output.stdout.is_empty());
-    assert_eq!(fs::read(&scratch_file).unwrap(), sentinel_bytes);
+    assert_eq!(fs::read(&create_file).unwrap(), sentinel_bytes);
+    assert_eq!(fs::read(&deleting_file).unwrap(), sentinel_bytes);
     fs::remove_file(root.join("branches")).unwrap();
     fs::rename(&saved_branches, root.join("branches")).unwrap();
 
-    // 5. Redirected member directory with a stale rename must not be modified outside.
-    let stale_desc = fs::read(member.join("branch.json")).unwrap();
-    ok(d, &["branch", "rename", "--loc", "db", "review", "renamed"]);
+    // 5. Redirected member directory with valid storage and a stale rename must not be
+    // modified outside the family.
     let outside_member = outside.path().join("member-target");
-    fs::create_dir(&outside_member).unwrap();
-    fs::write(outside_member.join("branch.json"), &stale_desc).unwrap();
+    copy_tree(&member, &outside_member);
+    let outside_member_before = files(&outside_member);
+    ok(d, &["branch", "rename", "--loc", "db", "review", "renamed"]);
     let saved_member = d.join("saved-member");
     fs::rename(&member, &saved_member).unwrap();
     symlink(&outside_member, &member).unwrap();
@@ -563,13 +570,59 @@ fn preview_confines_redirected_storage_locks_and_current() {
     );
     expect(&output, 1);
     assert!(output.stdout.is_empty());
-    assert_eq!(
-        fs::read(outside_member.join("branch.json")).unwrap(),
-        stale_desc
-    );
-    assert!(!outside_member.join("sparkles.lock").exists());
+    assert_same_files(&outside_member_before, &files(&outside_member));
     fs::remove_file(&member).unwrap();
     fs::rename(&saved_member, &member).unwrap();
+
+    // 6. Symlinked recovery writers (`branch.tmp`, `delta.vocab`, `merges.bin`) inside
+    // real directories must never write or truncate external sentinels.
+    let stale_desc = fs::read(outside_member.join("branch.json")).unwrap();
+    fs::write(member.join("branch.json"), &stale_desc).unwrap();
+    let tmp_sentinel = outside.path().join("branch-tmp-sentinel.txt");
+    fs::write(&tmp_sentinel, sentinel_bytes).unwrap();
+    symlink(&tmp_sentinel, member.join("branch.tmp")).unwrap();
+    let output = invoke(
+        d,
+        &[
+            "update",
+            "--loc",
+            "db",
+            "--branch",
+            "renamed",
+            "--dry-run",
+            CANDIDATE,
+        ],
+    );
+    expect(&output, 0);
+    assert_eq!(fs::read(&tmp_sentinel).unwrap(), sentinel_bytes);
+    assert_eq!(fs::read(member.join("branch.json")).unwrap(), stale_desc);
+    fs::remove_file(member.join("branch.tmp")).unwrap();
+
+    let dvocab_path = active_generation(&root).join("delta.vocab");
+    let saved_dvocab = fs::read(&dvocab_path).unwrap();
+    let dvocab_sentinel = outside.path().join("dvocab-sentinel.bin");
+    let mut dvocab_bytes = saved_dvocab.clone();
+    dvocab_bytes.extend_from_slice(sentinel_bytes);
+    fs::write(&dvocab_sentinel, &dvocab_bytes).unwrap();
+    fs::remove_file(&dvocab_path).unwrap();
+    symlink(&dvocab_sentinel, &dvocab_path).unwrap();
+    let output = invoke(d, &["update", "--loc", "db", "--dry-run", CANDIDATE]);
+    expect(&output, 1);
+    assert!(output.stdout.is_empty());
+    assert_eq!(fs::read(&dvocab_sentinel).unwrap(), dvocab_bytes);
+    fs::remove_file(&dvocab_path).unwrap();
+    fs::write(&dvocab_path, saved_dvocab).unwrap();
+
+    let merges_path = root.join("merges.bin");
+    let merges_sentinel = outside.path().join("merges-sentinel.bin");
+    fs::write(&merges_sentinel, sentinel_bytes).unwrap();
+    let _ = fs::remove_file(&merges_path);
+    symlink(&merges_sentinel, &merges_path).unwrap();
+    let output = invoke(d, &["update", "--loc", "db", "--dry-run", CANDIDATE]);
+    expect(&output, 1);
+    assert!(output.stdout.is_empty());
+    assert_eq!(fs::read(&merges_sentinel).unwrap(), sentinel_bytes);
+    fs::remove_file(&merges_path).unwrap();
 }
 
 #[test]
