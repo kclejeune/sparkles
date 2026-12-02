@@ -1714,26 +1714,42 @@ never rely on an already-formed `authority_cohort` to enroll the initial voters:
   consensus record, returning the cached `issuedCertPem` idempotently on an exact
   `(tokenId, csrSha256)` retry and rejecting any differing `csrSha256` with `409
   token-already-used`. Once all `M_auth` distinct slots are filled, the bootstrap seed
-  deterministically constructs the initial cluster-state bytes at `clusterStatePos = 0`
-  (carrying the frozen genesis roster, initial empty catalog `catalogVersion = 0`, initial
-  key manifest `keyVersion = 0`, and initial authority baseline `authorityEpoch = 0`,
-  `authorityDigest`), replicates and fsyncs those exact identical bytes to at least
-  `N_auth + 1` (by default all `M_auth`) initial voters (each verifying its staged digest
-  against `genesisSlots`), and executes **one atomic genesis finalization CAS** on the
-  consensus record transitioning `promotionPhase` from `"genesis"` to `"genesis-ready"`
-  while committing `committedRoster = { committedRosterVersion: 1,
-  committedRosterDigest }`, matching `cohortBarrier = { cohortVersion: 1, sync_cohort,
-  authority_cohort, barrierPositions: { clusterStatePos: 0 } }`, and `clusterStateRoot = {
-  clusterStatePos: 0, clusterStateDigest, catalogVersion: 0, keyVersion: 0,
-  authorityEpoch: 0, authorityDigest }`. No contender may enter `activating` while
-  `promotionPhase == "genesis"`. If the finalization CAS reply is lost or the bootstrap
-  seed restarts before first acquisition, recovery reads the consensus record: if
-  `promotionPhase == "genesis-ready"`, eligible voters immediately contend for
-  `fencingEpoch = 1` and run `genesis-ready -> activating -> active` against that exact
-  committed `clusterStateRoot` and `cohortBarrier`; if `promotionPhase == "genesis"` still
-  stands, the restarted bootstrap seed idempotently re-stages the identical deterministic
-  `clusterStatePos = 0` bytes from the committed `genesisSlots` and retries the
-  finalization CAS.
+  (`bootstrapSeedNodeId`, `slotIndex = 0`) deterministically constructs the initial
+  cluster-state snapshot at `clusterStatePos = 0` (carrying the frozen genesis roster,
+  initial empty catalog `catalogVersion = 0`, initial key manifest `keyVersion = 0`, and
+  initial authority baseline `authorityEpoch = 0`, `authorityDigest`), fsyncs it locally,
+  and stages it onto the remaining initial voters listed in `genesisSlots` via a dedicated
+  genesis-only mutual-TLS RPC **`StageGenesisClusterState`** (never through ordinary peer
+  streams or the post-acquisition recovery path). Each receiving voter authenticates the
+  caller's peer certificate against `genesisSlots` and verifies directly against a fresh
+  linearizable read of the consensus record that `promotionPhase == "genesis"`,
+  `clusterIncarnation` matches, all `M_auth` slots in `genesisSlots` are filled, the
+  caller is `bootstrapSeedNodeId` (`slotIndex = 0`) with its committed `leafSpkiSha256`,
+  the receiver itself is listed in `genesisSlots`, and the payload matches byte-for-byte
+  the deterministic `clusterStatePos = 0` snapshot and `clusterStateDigest` derived from
+  the committed `genesisSlots` (rejecting any wrong caller, wrong phase or mismatched
+  position-0 payload). On success, the receiver durably writes and `fsync`s
+  `clusterStatePos = 0` and returns a signed durable acknowledgment bound to
+  `(clusterIncarnation, clusterStatePos = 0, clusterStateDigest, committedRosterDigest,
+  voterNodeId)`, while keeping all ordinary peer streams, captures and client traffic
+  strictly closed (`503 genesis-incomplete`). Once the bootstrap seed holds durable
+  `StageGenesisClusterState` acknowledgments from at least `N_auth` distinct peer voters
+  alongside its own fsynced copy (`N_auth + 1` total, by default all `M_auth`), it
+  executes **one atomic genesis finalization CAS** on the consensus record transitioning
+  `promotionPhase` from `"genesis"` to `"genesis-ready"` while committing
+  `committedRoster = { committedRosterVersion: 1, committedRosterDigest }`, matching
+  `cohortBarrier = { cohortVersion: 1, sync_cohort, authority_cohort, barrierPositions: {
+  clusterStatePos: 0 } }`, and `clusterStateRoot = { clusterStatePos: 0,
+  clusterStateDigest, catalogVersion: 0, keyVersion: 0, authorityEpoch: 0,
+  authorityDigest }`. No contender may enter `activating` while `promotionPhase ==
+  "genesis"`. If the finalization CAS reply is lost or the bootstrap seed restarts before
+  first acquisition, recovery reads the consensus record: if `promotionPhase ==
+  "genesis-ready"`, eligible voters immediately contend for `fencingEpoch = 1` and run
+  `genesis-ready -> activating -> active` against that exact committed `clusterStateRoot`
+  and `cohortBarrier`; if `promotionPhase == "genesis"` still stands, the restarted
+  bootstrap seed idempotently re-runs `StageGenesisClusterState` with the identical
+  deterministic `clusterStatePos = 0` snapshot derived from the committed `genesisSlots`
+  and retries the finalization CAS.
 
 In both genesis paths, every subsequent *dynamic* enrollment (`POST /$/cluster/enroll` or
 Kubernetes `TokenReview`) executes as an ordinary authority-quorum-committed transaction
@@ -1818,6 +1834,7 @@ path** so failover succeeds cleanly even after all cached ordinary proofs have e
 
 | Peer RPC class | Authorization and freshness contract |
 |---|---|
+| Genesis-only staging (`StageGenesisClusterState`) | Admitted strictly while consensus-store `promotionPhase == "genesis"` with all `M_auth` `genesisSlots` filled (requiring no active holder or ordinary membership proof). Verifies directly against a linearizable consensus-store read that the mutual-TLS caller is `bootstrapSeedNodeId` (`slotIndex = 0`) with its committed `leafSpkiSha256`, the receiver is listed in `genesisSlots`, and the payload equals the exact deterministic `clusterStatePos = 0` snapshot derived from `genesisSlots`; returns a signed durable `fsync` acknowledgment. Never admits ordinary peer streams, captures, post-genesis positions or client traffic. |
 | Narrow recovery path (`FreezeAndReconcile(E)`, digest-verified pinned `ReconcilePull(E)`, staging `PromotionDecision(E)`) | Verifies the **current** activating `holderNodeId`, `clusterIncarnation`, `fencingEpoch = E`, and `committedRosterDigest` directly against the consensus store. Admits **only eligible voters** in that roster. Never admits ordinary streams, client requests or dynamic enrollment. |
 | Ordinary peer streams (commit stream, captures, settings, cascading downstream streams, own certificate renewal) | Requires exact applied `(committedRosterVersion, committedRosterDigest)`, matching `nodeId`, `leafSpkiSha256` and `role` (`replica` or `promotable`), and an unexpired **`membershipValidUntil`** deadline anchored to the authoritative check's request-start `CLOCK_BOOTTIME` (`checkRequestStart`, using `max_membership_staleness`, default 5 s, which stays positive even when user-read `max_auth_staleness = 0`). |
 | Synchronous acks and lease contention | Requires active `promotable` voter in the exact committed `sync_cohort` or `authority_cohort` matching `(committedRosterVersion, committedRosterDigest)` and `leafSpkiSha256`. |
@@ -2775,18 +2792,23 @@ external-delivery safety across backups, captures and live failover.
   **Phase 2b** (static primary without HA leases), the primary's C26 dispatcher authorizes
   **one single outbound attempt** after persisting the durable local delivery claim and
   passing its final C26 boot-epoch, caller grant and outbound destination checks. In
-  **Phase 3** (HA clusters), that same single-attempt admission additionally verifies that
-  both the event and its claim are covered by a recoverable strict eight-field receipt on
-  `sync_cohort`, that the stream is not currently in `degraded` fallback (unless
-  `delivery_allow_async = true` in async mode), and that `now_boottime < servingValidUntil
-  && !fenced`. In both stages, a worker paused *before* that authorization check sends
-  zero bytes on resumption under a new boot epoch, degraded fallback or term. Once that
-  check admits the single transport attempt, it can reach the external receiver after
-  failover even if the process paused before the socket call. Implicit transport retries
-  are disabled (or every retry runs through fresh authorization checks). The successor
-  treats any claim without a proven completion frame as `awaiting-decision`, and any
-  explicitly permitted retry reuses the exact original stable C26 event UUID; external
-  deduplication is the receiver's responsibility.
+  **Phase 3** (HA clusters), that same single-attempt admission checks two conditions
+  together: (1) the **durability predicate**, satisfied either in synchronous modes
+  (`--sync-replicas >= 1`, configured `sync_mode = "strict"` or `"degraded"`) when both
+  the event and its claim are covered by a recoverable strict eight-field receipt on
+  `sync_cohort` and the stream is not currently in `degraded` fallback, **or** in pure
+  asynchronous mode (`--sync-replicas` unset) when explicit opt-in `delivery_allow_async
+  = true` is enabled (requiring no quorum receipts); and (2) the **common mandatory final
+  checks**—durable local delivery claim committed, `now_boottime < servingValidUntil &&
+  !fenced`, current C26 boot epoch, caller grants and outbound destination checks. In both
+  stages, a worker paused *before* that authorization check sends zero bytes on resumption
+  under a new boot epoch, degraded fallback or term. Once that check admits the single
+  transport attempt, it can reach the external receiver after failover even if the process
+  paused before the socket call. Implicit transport retries are disabled (or every retry
+  runs through fresh authorization checks). The successor treats any claim without a
+  proven completion frame as `awaiting-decision`, and any explicitly permitted retry
+  reuses the exact original stable C26 event UUID; external deduplication is the
+  receiver's responsibility.
 * Any dataset bootstrapped from an F05 backup or continuous archive retains C26's
   restore-origin pause (`awaiting-decision`) on every pending job and external delivery
   until an operator explicitly resumes or cancels it.
@@ -2950,9 +2972,13 @@ replicated cluster without changing single-node defaults.
   returning HTTP `200`**, so an exact-CSR retry returns the cached `issuedCertPem` and a
   different-CSR retry returns `409 token-already-used` even if `<release>-0` restarts
   before any peer quorum exists. Once all `M_auth` distinct slots are filled, the
-  bootstrap seed deterministically stages the identical initial cluster-state bytes at
-  `clusterStatePos = 0` onto at least `N_auth + 1` (by default all `M_auth`) initial
-  voters and executes **one atomic genesis finalization CAS** on `<release>-leader`
+  bootstrap seed (`<release>-0`) stages the deterministic initial cluster-state snapshot
+  at `clusterStatePos = 0` onto the other initial voters listed in `genesisSlots` via the
+  dedicated genesis-only mutual-TLS RPC **`StageGenesisClusterState`** (§13.1, requiring
+  no active holder or ordinary membership proof while keeping ordinary peer streams and
+  client traffic closed). Once at least `N_auth + 1` (by default all `M_auth`) initial
+  voters hold signed durable `fsync` acknowledgments for `clusterStatePos = 0`,
+  `<release>-0` executes **one atomic genesis finalization CAS** on `<release>-leader`
   transitioning `promotionPhase` from `"genesis"` to `"genesis-ready"` while committing
   `committedRoster` (`committedRosterVersion = 1`, `committedRosterDigest`), matching
   `cohortBarrier` (`cohortVersion = 1`, `sync_cohort`, `authority_cohort`,
@@ -2982,24 +3008,38 @@ replicated cluster without changing single-node defaults.
   by the pod to call the Kubernetes Lease API) is strictly separate from the
   **cluster-audience projected enrollment token** (`audience:
   sparkles-cluster:<clusterId>`, accepted only by Sparkles' enrollment verifier via
-  `TokenReview`). In the default single-`StatefulSet` / shared-`ServiceAccount` chart,
-  observing a non-forced Pod's disappearance via Most Recent `GET` (`404 NotFound` or the
-  evicted `metadata.uid` gone, never merely `metadata.deletionTimestamp` set and never a
-  `--force --grace-period=0` deletion that can leave a node process running) is only the
-  **start** of final Kubernetes API Lease-credential fencing: Kubernetes API servers cache
-  successful bearer-token authentications (default 10 seconds TTL in Kubernetes 1.34) and
-  may finish already-authorized in-flight API requests concurrently, so a cached
-  authentication can still be accepted immediately after Pod `404 NotFound`. Removal
-  workflows therefore declare Kubernetes backend Lease-credential fencing complete only
-  after non-forced Pod `404 NotFound` **plus** waiting a conservative API-server
-  token-cache expiry bound (`ceil(k8s_auth_token_cache_ttl * 1.1 / 0.9)`, covering the
-  configured or default 10-second cache TTL) or observing active `401`/`403` rejection of
-  the old credential once the cache expires. Deployments requiring independent Lease-write
-  revocation while a pod may still be running (or under forced deletion) opt into
-  per-member `ServiceAccount`s and revoke that member's `RoleBinding` or `ServiceAccount`
-  before waiting for auth-cache expiry or verifying rejection. Cluster-side removal
-  already revokes the member from `committedRoster` and `cohortBarrier` and enforces
-  `pendingPlaintextDrain` independently of API-server token caching.
+  `TokenReview`). In both the default single-`StatefulSet` / shared-`ServiceAccount` chart
+  (via non-forced Pod deletion) and the per-member `ServiceAccount` option (via
+  `RoleBinding` or `ServiceAccount` revocation), observing the revoking deletion via a
+  Most Recent `GET` (`404 NotFound` or the evicted `metadata.uid` gone—never merely
+  `metadata.deletionTimestamp` set, and never a `--force --grace-period=0` deletion as
+  termination proof because the node process may still run) is only the **start** of final
+  Kubernetes API Lease-credential fencing. Each serving API server validates bound
+  `ServiceAccount` tokens and RBAC through its own **informer lister** and caches
+  successful bearer-token authentications (default 10 seconds TTL in Kubernetes 1.34): a
+  second API server whose informer lags behind the Most Recent `GET` can still accept the
+  old credential and freshly populate its bearer-token cache *after* Pod `404 NotFound`, a
+  `401`/`403` from one load-balanced API server does not verify the remaining servers, and
+  already-authorized Lease `PUT` requests may still be in flight. Removal workflows
+  therefore declare Kubernetes backend Lease-credential fencing complete only when
+  **both**: (1) **every serving API server has converged on control-plane revocation and
+  stopped accepting new Lease writes under the old credential**, established either by
+  waiting a conservative control-plane convergence plus cache-expiry bound after the
+  revoking mutation (`ceil((k8s_max_informer_sync_lag + k8s_auth_token_cache_ttl) * 1.1 /
+  0.9)`, covering informer propagation across all serving API servers plus each server's
+  authenticator and RBAC cache TTL) or by confirming direct `401`/`403` rejection of the
+  old credential on **every** serving API server after its informer has observed the
+  revocation and its token cache has expired; and (2) **every already-authorized in-flight
+  Lease write from the evicted credential has either drained or lost its CAS
+  precondition**, which the cluster's own removal CAS (and any subsequent Lease renewal)
+  invalidates for all prior observations by advancing `<release>-leader`'s opaque
+  `metadata.resourceVersion`. Deployments requiring independent Lease-write revocation
+  while a pod may still be running (or under forced deletion) opt into per-member
+  `ServiceAccount`s, revoking that member's `RoleBinding` or `ServiceAccount` and
+  satisfying the same multi-API-server convergence and in-flight CAS precondition checks.
+  Cluster-side removal already revokes the member from `committedRoster` and
+  `cohortBarrier` and enforces `pendingPlaintextDrain` independently of Kubernetes
+  control-plane caching.
 * Initial `genesis` registration and post-activation dynamic or replacement pod
   enrollment are verified by a dedicated enrollment verifier (never granted to read-only
   replicas). That verifier holds `authentication.k8s.io/v1` `tokenreviews` (`create`),
@@ -3045,7 +3085,7 @@ future design item pending an independent safety proof.
 |---|---|---|
 | Phase 2a | 3 to 4 weeks | Single-dataset asynchronous read replicas on `main`, `Role`, `apply_replicated`, versioned `replication-record` envelope with `recordHash`, verified primary capture and F05 backup bootstrap, `adopt_generation`, `lineage`, `minCommit`, static file mutual TLS with `--peer-roster-file` and TLS bearer auth, manual promotion, demotion and reseed, `CLOCK_BOOTTIME` `lagMs` and `lastContactAgeMs` metrics, and acceptance cases R1 through R13, R14a and R15 through R18. |
 | Phase 2b | 3 to 4 weeks | Persistent branch replication (F09) with authenticated `SkippedRange` filtered continuation and `captureKind = "family"` (item 61), multi-dataset replication, C25 `managed.json` and `evidence-history`, C26 `ControlOnly` frames with typed `afterCommit` references and paused control-keyspace replication, F11 logical-plaintext capture re-encryption (KMS `keys.json` and primary-hosted `dataset-keys.json` HPKE) with zero-plaintext staging, derived index, view and classification follower lifecycle rules with C01/402 degraded readiness (completing R14b), `sparkles cluster init`, single-file `cluster-enrollment-state.json` built-in CA with Ed25519 and RFC 9266 `tls-exporter` single-use join tokens (one auth per TLS connection) and auto-renewal, and acceptance cases R19 through R24 (Phase 2b subsets). |
-| Phase 3 | 4 to 6 weeks | Continuous archiving in the family `streamPos` domain to conditional-CAS F05 repositories with owner-term manifest fencing, fresh-incarnation manifest rebind, durable `pendingArchiveForks` takeover with async background fork checkpoints, pinned bulk and post-gap checkpoints and restore-lease GC protection; replicated cluster state under `authority_cohort` advancing `clusterStateRoot` (including genesis finalization selecting initial `clusterStateRoot`/`cohortBarrier`, durable initial cuts on catalog `create`, recoverable acknowledged pre-delete cuts, non-rollback authority mutations, independent consensus-store roster authentication, membership-proof renewal pause across removal CASes and persisted `pendingPlaintextDrain.durationMs` crash-safe removal drain, narrow recovery path, CA signer rotation and operator- or control-plane-supplied immutable-key DEK removal rotation); primary-only zero-staleness reads, mixed-staleness routing and bounded positive-staleness `AuthorityProof` (`0.9 / 1.1` clock-rate scaling and paused heartbeats during unresolved authority CASes); strict synchronous `sync_cohort` quorum (`--sync-replicas`) with eight-field receipts, serialized peer freeze, single-CAS combined roster-and-cohort updates, catalog-first reconciliation and single-CAS `PromotionDecision`; uniform persistent-CAS external lease fencing (Kubernetes Most Recent linearizable `GET` omitting `resourceVersion=0`, etcd `Txn` and Consul `ModifyIndex` CAS + `CreateIndex` check, with per-term `renewalSeq` activating renewals), planned switchover and explicit rejection of `failsafe_mode = true`; Phase 3 strict-receipt-gated default C26 external dispatch with degraded-backlog prefix requalification; optional write forwarding; single-`StatefulSet` HA Helm chart with Lease-backed `genesisSlots` and `genesis-ready` finalization, persistent literal `cluster.id`, `/$/ready/member` PDB readiness separation, non-forced Pod termination plus API auth-cache expiry credential fencing and Pod owner-UID enrollment verification; acceptance cases R22–R24 (Phase 3 parts) and R25 through R28; and fault-injection gates F1 through F8. |
+| Phase 3 | 4 to 6 weeks | Continuous archiving in the family `streamPos` domain to conditional-CAS F05 repositories with owner-term manifest fencing, fresh-incarnation manifest rebind, durable `pendingArchiveForks` takeover with async background fork checkpoints, pinned bulk and post-gap checkpoints and restore-lease GC protection; replicated cluster state under `authority_cohort` advancing `clusterStateRoot` (including `StageGenesisClusterState` genesis staging and `genesis-ready` finalization selecting initial `clusterStateRoot`/`cohortBarrier`, durable initial cuts on catalog `create`, recoverable acknowledged pre-delete cuts, non-rollback authority mutations, independent consensus-store roster authentication, membership-proof renewal pause across removal CASes and persisted `pendingPlaintextDrain.durationMs` crash-safe removal drain, narrow recovery path, CA signer rotation and operator- or control-plane-supplied immutable-key DEK removal rotation); primary-only zero-staleness reads, mixed-staleness routing and bounded positive-staleness `AuthorityProof` (`0.9 / 1.1` clock-rate scaling and paused heartbeats during unresolved authority CASes); strict synchronous `sync_cohort` quorum (`--sync-replicas`) with eight-field receipts, serialized peer freeze, single-CAS combined roster-and-cohort updates, catalog-first reconciliation and single-CAS `PromotionDecision`; uniform persistent-CAS external lease fencing (Kubernetes Most Recent linearizable `GET` omitting `resourceVersion=0`, etcd `Txn` and Consul `ModifyIndex` CAS + `CreateIndex` check, with per-term `renewalSeq` activating renewals), planned switchover and explicit rejection of `failsafe_mode = true`; Phase 3 strict-receipt-gated default C26 external dispatch with degraded-backlog prefix requalification and `delivery_allow_async = true` opt-in; optional write forwarding; single-`StatefulSet` HA Helm chart with Lease-backed `genesisSlots`, `StageGenesisClusterState` and `genesis-ready` finalization, persistent literal `cluster.id`, `/$/ready/member` PDB readiness separation, multi-API-server control-plane revocation convergence plus in-flight CAS-precondition fencing and Pod owner-UID enrollment verification; acceptance cases R22–R24 (Phase 3 parts) and R25 through R28; and fault-injection gates F1 through F8. |
 
 ### 13.8 Verification and failure-injection gates
 
@@ -3059,7 +3099,7 @@ conformance and performance gates.
 |---|---|---|---|
 | Phase 2a | R1 through R13, R14a, R15 through R18 (§9) | V1 (one dataset on `main`, async writes, manual promotion, lineage and canonical dump/hash comparison), V2 (`main` lag, holds, `adopt_generation`, `minCommit`, 15 s and 60 s disconnected-with-zero-lag cases), V4 (primary capture and F05 backup integrity on `main`), V7 (primary async commit-path benchmark and instruction-count check). | Existing F05, F06 and C01 contracts; roadmap item 63 (C09 client-certificate mTLS) for static file mTLS. |
 | Phase 2b | R1 through R18 (including R14b), R19 through R21, R22–R24 (Phase 2b subsets) | V1 (adds persistent branches, multiple datasets, C25/C26 traffic and filtered branch streams), V2 (adds multi-branch and bulk load lag when prerequisites ship), V4 (adds family captures with `cutStreamPos`, F11 distinct file/session salts, zero-plaintext staging, stale HPKE and missing KMS), V5 (Phase 2b subset covering C25 and C29 commit-pinned historical reads under local grants), V6 (multi-dataset, auxiliary indexes under C01/402, F08 background vs query-time embedding, F13 views, F24 slots, C26 pause and manual promotion boot epoch). | Phase 2a, item 61 (`captureKind = "family"`), item 52 (F10 envelope metadata log), item 402 (degraded readiness), F11 and item 65 (KMS/Vault Transit for KMS tests). |
-| Phase 3 | R1 through R28 (full, including Phase 3 parts of R22, R23 and R24) | V1 (full: automatic promotion, eight-field crash receipts, outside-holder and incumbent-removal refusal, in-flight receiver `fsync` freeze race, catalog `create` durable initial cut and `delete` reconciliation across strict/degraded and async modes, single-CAS combined roster-and-cohort updates), V2 (full), V3 (F1 through F8 full NixOS VM fault-injection suite), V4 (full: adding conditional-CAS backend startup check, post-data envelopes, `pendingArchiveForks` handover across successive promotions or compaction, fresh-incarnation manifest rebind, stale manifest race, `degrade-gap` checkpoint recovery and restore-lease GC protection), V5 (full: adding primary-only `max_auth_staleness = 0`, mixed-staleness `Sparkles-Max-Auth-Staleness: 0`, local-only revocation admission reopening, primary per-chunk linearization, paused heartbeats during unresolved authority CASes, `0.9 / 1.1` clock-rate `AuthorityProof` bounds, equal-epoch leader change proof invalidation, consensus-store disaster recovery quarantine and mid-flight forwarded writes), V6 (full: adding Phase 3 strict-receipt-gated C26 dispatch under both `strict` and `degraded` config with degraded-backlog prefix requalification, `delivery_allow_async = true`, pre/post-admission pauses, operator-supplied immutable KMS key isolation with paused membership renewals and persisted `pendingPlaintextDrain.durationMs`, Kubernetes Lease-backed `genesisSlots` and `genesis-ready` finalization, `/$/ready/member` PDB health under zero staleness, non-forced Pod termination plus API auth-cache expiry credential fencing and Pod owner-UID enrollment), V7 (full RPO and RTO reports across strict, degraded and async modes—including lagging authority voter and second-loss async withholding—plus planned switchover and refusal cases). | Phase 2b, external consensus store (Kubernetes, etcd or Consul), conditional-CAS F05 archive repository. |
+| Phase 3 | R1 through R28 (full, including Phase 3 parts of R22, R23 and R24) | V1 (full: automatic promotion, eight-field crash receipts, outside-holder and incumbent-removal refusal, in-flight receiver `fsync` freeze race, catalog `create` durable initial cut and `delete` reconciliation across strict/degraded and async modes, single-CAS combined roster-and-cohort updates), V2 (full), V3 (F1 through F8 full NixOS VM fault-injection suite), V4 (full: adding conditional-CAS backend startup check, post-data envelopes, `pendingArchiveForks` handover across successive promotions or compaction, fresh-incarnation manifest rebind, stale manifest race, `degrade-gap` checkpoint recovery and restore-lease GC protection), V5 (full: adding primary-only `max_auth_staleness = 0`, mixed-staleness `Sparkles-Max-Auth-Staleness: 0`, local-only revocation admission reopening, primary per-chunk linearization, paused heartbeats during unresolved authority CASes, `0.9 / 1.1` clock-rate `AuthorityProof` bounds, equal-epoch leader change proof invalidation, consensus-store disaster recovery quarantine and mid-flight forwarded writes), V6 (full: adding Phase 3 strict-receipt-gated C26 dispatch under both `strict` and `degraded` config with degraded-backlog prefix requalification, opted-in pure async `delivery_allow_async = true` single-attempt admission without quorum receipts, pre/post-admission pauses, operator-supplied immutable KMS key isolation with paused membership renewals and persisted `pendingPlaintextDrain.durationMs`, Kubernetes Lease-backed `genesisSlots`, `StageGenesisClusterState` and `genesis-ready` finalization, `/$/ready/member` PDB health under zero staleness, multi-API-server revocation convergence plus in-flight Lease CAS-precondition fencing and Pod owner-UID enrollment), V7 (full RPO and RTO reports across strict, degraded and async modes—including lagging authority voter and second-loss async withholding—plus planned switchover and refusal cases). | Phase 2b, external consensus store (Kubernetes, etcd or Consul), conditional-CAS F05 archive repository. |
 
 #### Extended acceptance cases R19 through R28
 
@@ -3071,13 +3111,13 @@ cover the subsystems introduced in Phases 2b and 3.
 | R19 | Phase 2b | Replicate persistent branches under both `branches = "all"` and a named allowlist. Verify authenticated `SkippedRange` markers bound to `(senderNodeId, datasetId, lineage, canonicalFilterDigest, firstPos, lastPos, prevRecordHash, endRecordHash)` (rejecting wrong filter/lineage markers and crashing before and after installing a valid marker), family bootstrap during excluded-branch writes followed by renaming that branch into the allowlist at exact `cutStreamPos` and reconnect, delete/recreate, crash during branch creation, preserved `mergedFrom` for unfollowed merge sources, and fresh branch UUID plus lineage on promotion. |
 | R20 | Phase 2b | Replicate multiple datasets and bootstrap via `captureKind = "family"` (`requires: ["family-branches"]`) persisting `(canonicalFilterDigest, cutStreamPos, cutRecordHash)`. Verify that an included branch linked to an excluded upstream branch materializes an independent base generation and that dataset replacement acquires C25's reversible runtime close proof without disrupting readers. |
 | R21 | Phase 2b / 3 | Replicate C25 `managed.json` and `evidence-history` and run historical `at=` and `claims/resolve` queries on a follower under C29's bounded `Preparation` budget. Verify current caller grants are enforced alongside commit-pinned historical configuration with zero disclosure of hidden graphs or triples, and (Phase 3) direct `503 authority-primary-required` refusal before preparation when `max_auth_staleness = 0` or `Sparkles-Max-Auth-Staleness: 0` is sent. |
-| R22 | Phase 2b / 3 | Stream coupled `DataCommit.controlFrame` and standalone `ControlOnly` envelopes carrying typed `afterCommit?: (datasetId, lineage, branchId, seq)` (rejecting wrong-branch sequence dependencies). Verify zero follower job claims/deliveries, restore-origin `awaiting-decision` pause, fresh C26 boot epoch on promotion, and Phase 2b static-primary single-attempt admission (durable local claim plus boot-epoch, grant and destination checks without HA leases). In Phase 3, verify strict-receipt-gated automatic external dispatch: hold configured `sync_mode = "degraded"` across healthy quorum, quorum loss (dispatch pauses while enqueuing a specific named event UUID locally during fallback) and quorum recovery (verifying that exact outage-enqueued event UUID obtains a strict claim receipt covering its stream prefix and becomes dispatchable automatically without changing config, and confirming that re-entering fallback before final attempt authorization blocks admission); verify default pause in async mode and opt-in `delivery_allow_async = true`; test pause immediately before single-attempt admission (zero bytes sent), pause immediately after admission before socket acceptance (possible late delivery held `awaiting-decision` on successor), crash after receiver acceptance before completion commits, no automatic replay, and identical stable event UUID on explicitly permitted retry. |
+| R22 | Phase 2b / 3 | Stream coupled `DataCommit.controlFrame` and standalone `ControlOnly` envelopes carrying typed `afterCommit?: (datasetId, lineage, branchId, seq)` (rejecting wrong-branch sequence dependencies). Verify zero follower job claims/deliveries, restore-origin `awaiting-decision` pause, fresh C26 boot epoch on promotion, and Phase 2b static-primary single-attempt admission (durable local claim plus boot-epoch, grant and destination checks without HA leases). In Phase 3, verify strict-receipt-gated automatic external dispatch: hold configured `sync_mode = "degraded"` across healthy quorum, quorum loss (dispatch pauses while enqueuing a specific named event UUID locally during fallback) and quorum recovery (verifying that exact outage-enqueued event UUID obtains a strict claim receipt covering its stream prefix and becomes dispatchable automatically without changing config, and confirming that re-entering fallback before final attempt authorization blocks admission); verify default pause in pure async mode (`delivery_allow_async = false`) and assert that opted-in pure async (`--sync-replicas` unset, `delivery_allow_async = true`) admits and dispatches one single attempt without quorum receipts while still enforcing the durable local claim, boot-epoch, grant, destination and lease checks; test pause immediately before single-attempt admission (zero bytes sent), pause immediately after admission before socket acceptance (possible late delivery held `awaiting-decision` on successor), crash after receiver acceptance before completion commits, no automatic replay, and identical stable event UUID on explicitly permitted retry. |
 | R23 | Phase 2b / 3 | In Phase 2b, bootstrap and stream F11 encrypted datasets (including replacement bootstrap) under both KMS (`keys.json`) and built-in X25519 HPKE (`dataset-keys.json`), verifying zero plaintext staged before DEK unwrap, distinct derived 32-byte file salts and 16-byte session salts, and `403 key-unavailable` on stale envelopes or denied KMS access. In Phase 3, serialize peer removal and DEK rotation with `committedRoster`, `cohortBarrier`, `clusterStateRoot` and `pendingPlaintextDrain` in one consensus-store CAS using an operator-supplied or created distinct immutable KMS wrapping key ID that never granted access to the removed workload (keeping old-key access active at a stale endpoint) or HPKE wrapped only to the new roster; attempt leader-issued membership-proof renewal during a lost removal CAS reply (confirming renewals stay paused until resolution and local installation); crash before/after activation and mid-drain with `pendingPlaintextDrain.durationMs` exceeding failover time and a smaller locally configured `max_membership_staleness` on the successor (verifying the activating successor still enforces the full conservative `ceil(pendingPlaintextDrain.durationMs * 1.1 / 0.9)` drain from the persisted record before reopening writes); retry rotation, verify opt-out behavior, and confirm every removed identity lacks unwrap access for new writes. |
-| R24 | Phase 2b / 3 | In Phase 2b, initialize with `sparkles cluster init`, commit enrollment atomically via single-file `cluster-enrollment-state.json` (`fsync` + atomic rename + dir `fsync`), crash before/after replacement and during projection rebuild, enforce one RFC 9266 `tls-exporter` authentication per fresh TLS connection (refusing reuse on the same connection), and verify 5-minute same-CSR retry idempotency, different-CSR `409`, concurrent requests and cache-expiry non-unspend. In Phase 3, verify day-0 `sparkles cluster init` Lease-backed `genesisSlots` registration and `genesis -> genesis-ready` finalization: drop the first genesis issuance reply before any peer quorum exists, restart the bootstrap seed actor, and confirm exact-CSR retry returns cached `issuedCertPem` while different-CSR retry returns `409 token-already-used`; drop the genesis finalization CAS reply (selecting initial `clusterStateRoot`, `committedRoster` and `cohortBarrier`) and restart before first acquisition (confirming refusal to acquire while `promotionPhase == "genesis"` and clean first activation against the committed initial root whether the CAS landed or retried); also crash after post-activation authority-quorum issuance before HTTP response; verify recovery after all ordinary proofs expire using only backend authority and registered keys; verify refusal of ordinary reads through the recovery path, bootstrap from an evicted old-CA seed, and refusing to serve from a lagging roster despite a fresh proof; attempt leader-issued membership-proof renewal during a lost removal CAS reply; and test delayed pre-removal membership proofs (anchored to `checkRequestStart` with `0.9 / 1.1` scaling) plus holder crash mid-drain across a local `max_membership_staleness` config change verifying enforcement of persisted `pendingPlaintextDrain.durationMs`. |
+| R24 | Phase 2b / 3 | In Phase 2b, initialize with `sparkles cluster init`, commit enrollment atomically via single-file `cluster-enrollment-state.json` (`fsync` + atomic rename + dir `fsync`), crash before/after replacement and during projection rebuild, enforce one RFC 9266 `tls-exporter` authentication per fresh TLS connection (refusing reuse on the same connection), and verify 5-minute same-CSR retry idempotency, different-CSR `409`, concurrent requests and cache-expiry non-unspend. In Phase 3, verify day-0 `sparkles cluster init` Lease-backed `genesisSlots` registration, `StageGenesisClusterState` staging, and `genesis -> genesis-ready` finalization: drop the first genesis issuance reply before any peer quorum exists, restart the bootstrap seed actor, and confirm exact-CSR retry returns cached `issuedCertPem` while different-CSR retry returns `409 token-already-used`; verify `StageGenesisClusterState` succeeds without an active holder or ordinary membership proof, rejects a wrong seed or mismatched `clusterStatePos = 0` payload, and keeps ordinary peer streams and client traffic closed until `genesis-ready` and activation; drop the genesis finalization CAS reply (selecting initial `clusterStateRoot`, `committedRoster` and `cohortBarrier`) and restart before first acquisition (confirming refusal to acquire while `promotionPhase == "genesis"` and clean first activation against the committed initial root whether the CAS landed or retried); also crash after post-activation authority-quorum issuance before HTTP response; verify recovery after all ordinary proofs expire using only backend authority and registered keys; verify refusal of ordinary reads through the recovery path, bootstrap from an evicted old-CA seed, and refusing to serve from a lagging roster despite a fresh proof; attempt leader-issued membership-proof renewal during a lost removal CAS reply; and test delayed pre-removal membership proofs (anchored to `checkRequestStart` with `0.9 / 1.1` scaling) plus holder crash mid-drain across a local `max_membership_staleness` config change verifying enforcement of persisted `pendingPlaintextDrain.durationMs`. |
 | R25 | Phase 3 | Verify startup fail-closed refusal if the configured F05 backend lacks atomic conditional manifest updates. Exercise family `streamPos` archiving across post-data `ControlOnly` and `SettingsUpdate` envelopes, crash with one unarchived strict write, race a stale former-holder manifest upload against successor conditional owner-term takeover, verify async background fork checkpoint (using F05 content-addressed chunk deduplication across changed dataset IDs) does not block promotion RTO, inject a second promotion and a compaction before the first fork checkpoint finishes uploading (confirming `pendingArchiveForks` and `Hold::ArchiveFork` handover or explicit unavailable-interval recording), verify explicit fenced manifest rebind or fresh archive namespace after a `clusterIncarnation` reset, restore before and at the fork under both old and new IDs, exhaust `Hold::Archive` under both `pause-writes` and `degrade-gap`, and verify restore of the final old covered position, refusal on a gap interior, restore at the first post-gap checkpoint and its next envelope, bulk checkpoint under `Hold::ArchiveBulk`, and active restore leases held across concurrent F05 rotation and GC honoring Object Lock or WORM boundaries. |
 | R26 | Phase 3 | Verify `max_auth_staleness = 0` primary-only reads and mixed-staleness `Sparkles-Max-Auth-Staleness: 0` refusal on followers (`503`, zero protected output, `503` on zero-mode follower read probes, fresh primary linearization per result/chunk across uncertain authority CASes, paused `AuthorityProof` heartbeats during in-flight or unresolved authority CASes, and clean reopening after a local-only revocation failure before any CAS) plus positive-staleness `AuthorityProof` invalidation on equal-epoch term change and delayed proofs. Inject prepared-but-unselected DDL, a lost catalog CAS reply, a cohort-only replacement with immediate holder loss, and holder crashes after each same-epoch CAS (combined roster-and-cohort barrier, `clusterStateRoot` catalog/key/authority, decision) before peer notification, verifying exact `clusterStateRoot` successor recovery from a healthy store; test wrong-digest refusal, `clusterIncarnation` equality verification plus all six ordered local monotonic high-water floors catching observed rewinds (with `highestHolderNodeId` tracked alongside `highestFencingEpoch`), and all-caller (`Basic`, `mTLS`, anonymous, tokens, sessions) `authority-quarantined` recovery on backup restore and isolated consensus-store disaster recovery. |
 | R27 | Phase 3 | With write forwarding enabled, revoke the caller's token mid-flight and confirm the primary's authority and lease fence rejects the commit; verify direct reads to a fenced former primary require fresh active serving authority. Isolate a caught-up follower past `max_contact_age` (`lagMs = 0`) under both default cases (`max_lag_seconds` unset at 15 s, and `max_lag_seconds = 60 s` at 60 s) and confirm `/$/health/replica` and `/$/ready/{ds}` drain it as `disconnected`. Confirm zero background embedding calls on followers while testing configured query-time text embedding queries separately. |
-| R28 | Phase 3 | Render single-`StatefulSet` HA Helm install with persistent literal `cluster.id` into immutable `<release>-cluster-identity` and projected enrollment token audience (strictly separate from the pod's Kubernetes API `ServiceAccount` credential, refusing mismatching upgrade), boot three empty PVCs with pre-created `<release>-leader` Lease (`promotionPhase = "genesis"`, Most Recent named `GET` omitting `resourceVersion=0`, `PUT` UID + `metadata.resourceVersion`, `fieldSelector=metadata.name=<release>-leader`, zero runtime `leases/create` or pod writes), drop the first built-in CA genesis issuance reply before any peer quorum exists and restart `<release>-0` (verifying `genesisSlots` exact-CSR cached retry and different-CSR `409`), drop the `genesis -> genesis-ready` finalization CAS reply (selecting initial `clusterStateRoot`, `committedRoster` and `cohortBarrier`) and restart before first acquisition (confirming refusal to acquire while `"genesis"` and clean first activation against the committed initial root), stop the would-be holder before first activation and recover with the same genesis roster/CA (refusing insufficient initial voters), then crash after first post-activation dynamic issuance before reply. Exercise wrong audience, rogue controller with matching pod-name pattern (rejected by installed StatefulSet owner UID), recreated Pod with old token (rejected by live Pod UID), valid replacement, `PodDisruptionBudget` (`minAvailable: 2`) voluntary drain under cluster-wide `max_auth_staleness = 0` confirming `/$/ready/member` returns `200` on caught-up standbys while `/$/health/read` and `/$/health/replica` return `503`, evicted voter removal exercising a cached Kubernetes API bearer authentication immediately after non-forced Pod `404 NotFound` (verifying backend credential fencing does not complete until the conservative auth-cache expiry bound elapses—or per-member `ServiceAccount`/RBAC revocation plus cache expiry—and the old credential is rejected with `401`/`403`, while rejecting `--force --grace-period=0` as termination proof), stale `sparkles.io/role=primary` label refusal, and Kubernetes API outage. |
+| R28 | Phase 3 | Render single-`StatefulSet` HA Helm install with persistent literal `cluster.id` into immutable `<release>-cluster-identity` and projected enrollment token audience (strictly separate from the pod's Kubernetes API `ServiceAccount` credential, refusing mismatching upgrade), boot three empty PVCs with pre-created `<release>-leader` Lease (`promotionPhase = "genesis"`, Most Recent named `GET` omitting `resourceVersion=0`, `PUT` UID + `metadata.resourceVersion`, `fieldSelector=metadata.name=<release>-leader`, zero runtime `leases/create` or pod writes), drop the first built-in CA genesis issuance reply before any peer quorum exists and restart `<release>-0` (verifying `genesisSlots` exact-CSR cached retry and different-CSR `409`), verify `StageGenesisClusterState` succeeds without an active holder or ordinary membership proof, rejects a wrong seed or mismatched `clusterStatePos = 0` payload, and keeps ordinary peer streams and client traffic closed until `genesis-ready` and activation, drop the `genesis -> genesis-ready` finalization CAS reply (selecting initial `clusterStateRoot`, `committedRoster` and `cohortBarrier`) and restart before first acquisition (confirming refusal to acquire while `"genesis"` and clean first activation against the committed initial root), stop the would-be holder before first activation and recover with the same genesis roster/CA (refusing insufficient initial voters), then crash after first post-activation dynamic issuance before reply. Exercise wrong audience, rogue controller with matching pod-name pattern (rejected by installed StatefulSet owner UID), recreated Pod with old token (rejected by live Pod UID), valid replacement, `PodDisruptionBudget` (`minAvailable: 2`) voluntary drain under cluster-wide `max_auth_staleness = 0` confirming `/$/ready/member` returns `200` on caught-up standbys while `/$/health/read` and `/$/health/replica` return `503`, evicted voter removal with delayed informer propagation on a second serving API server plus an already-authorized in-flight Lease `PUT` (verifying that Pod `404 NotFound` or `401`/`403` from one API server alone does not complete fencing while the second API server still caches or accepts the old credential, that fencing completes only once every serving API server rejects new Lease writes under the old credential—covering both default non-forced Pod deletion and per-member RBAC revocation—and any already-authorized in-flight Lease `PUT` loses its stale `metadata.resourceVersion` CAS precondition against the removal CAS, while rejecting `--force --grace-period=0` as termination proof), stale `sparkles.io/role=primary` label refusal, and Kubernetes API outage. |
 
 #### Acknowledged-write durability and prefix equivalence
 
@@ -3197,16 +3237,18 @@ keeping restored external deliveries `awaiting-decision`. In Phase 3, V6 additio
 verifies Phase 3 strict-receipt-gated default C26 dispatch (holding configured
 `sync_mode = "degraded"` across healthy quorum, fallback pause enqueuing a named outage
 event UUID, and strict-receipt prefix requalification auto-resuming that exact UUID, plus
-async `delivery_allow_async = true` opt-in and Phase 2b static-primary single-attempt
-admission), pre-admission vs post-admission dispatcher pause outcomes and identical event
-UUID reuse on explicitly permitted retries, immutable-key KMS and HPKE rotation isolation
-with paused membership-proof renewals across removal CASes and persisted
+opted-in pure async `delivery_allow_async = true` admitting one single attempt without
+quorum receipts and Phase 2b static-primary single-attempt admission), pre-admission vs
+post-admission dispatcher pause outcomes and identical event UUID reuse on explicitly
+permitted retries, immutable-key KMS and HPKE rotation isolation with paused
+membership-proof renewals across removal CASes and persisted
 `pendingPlaintextDrain.durationMs` handover across config changes, and Kubernetes
-Lease-backed `genesisSlots` and `genesis-ready` finalization (including pre-quorum
-`<release>-0` restart and dropped finalization CAS reply), literal install UUID upgrades,
-`/$/ready/member` PDB health under zero staleness, non-forced Pod termination plus API
-bearer-token auth-cache expiry credential fencing, live Pod owner-UID enrollment
-verification, stale pod-label fencing and API-server outage behavior.
+Lease-backed `genesisSlots`, `StageGenesisClusterState` staging and `genesis-ready`
+finalization (including pre-quorum `<release>-0` restart and dropped finalization CAS
+reply), literal install UUID upgrades, `/$/ready/member` PDB health under zero staleness,
+multi-API-server control-plane revocation convergence plus in-flight Lease
+CAS-precondition fencing, live Pod owner-UID enrollment verification, stale pod-label
+fencing and API-server outage behavior.
 
 #### Recovery targets and primary write-path reporting
 
