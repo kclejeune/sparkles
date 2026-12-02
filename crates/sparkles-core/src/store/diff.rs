@@ -1182,9 +1182,9 @@ impl Store {
     ///
     /// Caps eligible generations by `head_follows` (skipping newer business-only WALs with
     /// zero I/O), narrows the candidate list using trusted cached generation bounds, probes
-    /// from the closer end (ascending for early pages, descending for late pages), requires
-    /// explicit sealed-generation authentication through `capped_end` before trusting or
-    /// serving any sealed generation's cached or newly scanned entries, and appends newly
+    /// from the closer end (ascending for early pages, descending for late pages),
+    /// authenticates sealed generations via a bounded WAL proof and serves sealed entries
+    /// only up to the proven prefix `capped_end.min(proven_through)`, and appends newly
     /// scanned entries in place without cloning the cached `Vec<WalControlEntry>`.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn visit_retained_wal_control_frames(
@@ -1208,6 +1208,8 @@ impl Store {
         let Some(hist) = &self.history else {
             return Ok(());
         };
+
+        self.failpoint("replay-wal-control-before-sample");
 
         struct EligibleGen {
             no: u32,
@@ -1384,6 +1386,7 @@ impl Store {
             let mut predecoded: BTreeMap<u64, crate::control::Frame> = BTreeMap::new();
             if need_sealed_auth || need_more_scan {
                 let mut sealed_proof_commit: Option<u64> = None;
+                let mut observed_short_wal = false;
                 let mut invalidated_stale_cache = false;
                 let opened_file: Option<File> = {
                     let mut h = hist.lock();
@@ -1405,9 +1408,12 @@ impl Store {
                             &read_limit,
                             capped_end,
                         )?;
-                        // Record ONLY the commit actually proven by the bounded WAL proof
-                        // (never the requested `capped_end` when a WAL is missing or short).
+                        // Record ONLY the commit actually proven by the bounded WAL proof.
+                        // When `proven_through == capped_end`, the proof reached its cap and
+                        // is a lower bound only; only `proven_through < capped_end` proves a
+                        // short or missing WAL upper bound.
                         sealed_proof_commit = Some(proven_through);
+                        observed_short_wal = proven_through < capped_end;
                         effective_end = capped_end.min(proven_through);
                         if indexed_point.seq > effective_end {
                             // Previously cached live entries outran the actual proven WAL
@@ -1435,6 +1441,7 @@ impl Store {
                     }
                 };
 
+                let scan_start_seq = indexed_point.seq;
                 let mut new_entries: Vec<WalControlEntry> = Vec::new();
                 if need_more_scan {
                     if let Some(file) = opened_file {
@@ -1489,7 +1496,11 @@ impl Store {
                     }
                 }
 
-                // Append newly scanned entries and update the sealed-proof watermark IN PLACE.
+                self.failpoint("replay-wal-control-before-publish");
+
+                // Append newly scanned entries and update the sealed-proof watermark IN PLACE,
+                // preserving a concurrently published longer proof/index whenever our bounded
+                // proof reached its cap and never creating a gap before `scan_start_seq`.
                 {
                     let mut cache = self.replay_fences.control_wal_index().lock();
                     let entry = cache
@@ -1520,32 +1531,64 @@ impl Store {
                         });
 
                     if let Some(proven_through) = sealed_proof_commit {
-                        entry.sealed_authenticated_through = Some(proven_through);
-                        if entry.indexed_point.seq > proven_through || invalidated_stale_cache {
-                            entry.entries.clear();
-                            entry.indexed_point = super::wal::WalPoint {
-                                seq: base_seq,
-                                offset: 0,
-                            };
+                        if observed_short_wal {
+                            entry.sealed_authenticated_through = Some(proven_through);
+                            if entry.indexed_point.seq > proven_through || invalidated_stale_cache {
+                                entry.entries.clear();
+                                entry.indexed_point = super::wal::WalPoint {
+                                    seq: base_seq,
+                                    offset: 0,
+                                };
+                            }
+                        } else {
+                            entry.sealed_authenticated_through = Some(
+                                entry
+                                    .sealed_authenticated_through
+                                    .map_or(proven_through, |cur| cur.max(proven_through)),
+                            );
                         }
                     }
                     if need_more_scan {
-                        let skip = new_entries
-                            .partition_point(|e| e.commit_seq <= entry.indexed_point.seq);
-                        if skip < new_entries.len() {
-                            let added = new_entries.len() - skip;
-                            entry.entries.extend_from_slice(&new_entries[skip..]);
+                        // Only merge `new_entries` when `scan_start_seq <= entry.indexed_point.seq`
+                        // so `entry.entries` always remains a contiguous prefix from `base_seq`.
+                        if scan_start_seq <= entry.indexed_point.seq {
+                            let skip = new_entries
+                                .partition_point(|e| e.commit_seq <= entry.indexed_point.seq);
+                            if skip < new_entries.len() {
+                                let added = new_entries.len() - skip;
+                                entry.entries.extend_from_slice(&new_entries[skip..]);
+                                self.replay_fences
+                                    .record_control_index_entries_copied(added as u64);
+                            }
+                            if indexed_point.seq > entry.indexed_point.seq {
+                                entry.indexed_point = indexed_point;
+                            }
+                            let start_i = entry.entries.partition_point(|e| e.frame_seq < min_seq);
+                            let end_i = entry.entries.partition_point(|e| e.frame_seq <= max_seq);
+                            matched = entry.entries[start_i..end_i]
+                                .iter()
+                                .copied()
+                                .filter(|e| e.commit_seq <= effective_end)
+                                .collect();
                             self.replay_fences
-                                .record_control_index_entries_copied(added as u64);
+                                .record_control_index_entries_copied(matched.len() as u64);
+                        } else {
+                            // A concurrent short-WAL reset moved `entry.indexed_point` below
+                            // our `scan_start_seq`; keep `entry` contiguous and assemble this
+                            // reader's proven matches locally without leaving a hole in `entry`.
+                            matched.retain(|e| e.commit_seq <= effective_end);
+                            for e in &new_entries {
+                                if e.frame_seq >= min_seq
+                                    && e.frame_seq <= max_seq
+                                    && e.commit_seq <= effective_end
+                                    && matched
+                                        .last()
+                                        .is_none_or(|last| last.frame_seq < e.frame_seq)
+                                {
+                                    matched.push(*e);
+                                }
+                            }
                         }
-                        if indexed_point.seq > entry.indexed_point.seq {
-                            entry.indexed_point = indexed_point;
-                        }
-                        let start_i = entry.entries.partition_point(|e| e.frame_seq < min_seq);
-                        let end_i = entry.entries.partition_point(|e| e.frame_seq <= max_seq);
-                        matched = entry.entries[start_i..end_i].to_vec();
-                        self.replay_fences
-                            .record_control_index_entries_copied(matched.len() as u64);
                     } else if let Some(proven_through) = sealed_proof_commit {
                         matched.retain(|e| e.commit_seq <= proven_through);
                     }

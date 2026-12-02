@@ -3264,4 +3264,168 @@ mod tests {
             Err(Error::Corrupt(_))
         ));
     }
+
+    /// Round 6 P2: A narrower concurrent bounded reader that proves a sealed generation
+    /// through its own cap (5) and publishes after a wider reader (1..=10) must preserve
+    /// the wider reader's watermark, cursor, and entries without creating a prefix hole.
+    #[test]
+    fn concurrent_narrow_sealed_control_reader_never_erases_wider_index() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(
+            Store::open(
+                dir.path(),
+                StoreOptions {
+                    group_commit: false,
+                    change_log: false,
+                    ..Default::default()
+                },
+            )
+            .unwrap(),
+        );
+        store.enable_control().unwrap();
+        store
+            .set_retention(Retention {
+                keep_commits: Some(50),
+                ..Default::default()
+            })
+            .unwrap();
+        let cap = store
+            .control_writer(crate::store::ControlOwner::Jobs)
+            .unwrap();
+
+        let write_ctrl_commit = |s: &Store, i: u64| {
+            let mut txn = s.write_with(commit::CommitKind::Transaction, Default::default());
+            txn.set_control(cap).unwrap();
+            let q = Quad::new(
+                NamedNode::new(format!("urn:r6race:s{i}")).unwrap(),
+                NamedNode::new("urn:p").unwrap(),
+                NamedNode::new(format!("urn:r6race:o{i}")).unwrap(),
+                GraphName::DefaultGraph,
+            );
+            let ids = txn.encode_quad(&q, &mut Default::default()).unwrap();
+            assert!(txn.insert(ids).unwrap());
+            txn.control_put(format!("jobs/r{i}").as_bytes(), Arc::from(b"ok".as_slice()))
+                .unwrap();
+            txn.commit().unwrap();
+        };
+
+        // 1. Write commits 1..=2 and warm the live index through commit 2.
+        for i in 1..=2 {
+            write_ctrl_commit(&store, i);
+        }
+        let policy = ReplayPolicy::change_delivery();
+        let epoch = store.position_epoch(Some(1));
+        let warm_cursor = ReplayCursor::new(
+            ReplayDomain::ChangeDelivery,
+            RetainedPosition::at_commit(epoch, 2).with_control_seq(0),
+        );
+        let warm = store
+            .replay_control_frames(&warm_cursor, 2, &policy, Some(1))
+            .unwrap();
+        assert_eq!(
+            warm.frames.iter().map(|f| f.seq).collect::<Vec<_>>(),
+            vec![1, 2]
+        );
+
+        // 2. Write commits 3..=5 while still live.
+        for i in 3..=5 {
+            write_ctrl_commit(&store, i);
+        }
+
+        // 3. Synchronize Reader A (cap 5) around generation sampling and cache publication.
+        let sample_entered = Arc::new(Barrier::new(2));
+        let sample_proceed = Arc::new(Barrier::new(2));
+        let publish_entered = Arc::new(Barrier::new(2));
+        let publish_proceed = Arc::new(Barrier::new(2));
+
+        let se = sample_entered.clone();
+        let sp = sample_proceed.clone();
+        let sample_fired = Arc::new(AtomicBool::new(false));
+        let sf = sample_fired.clone();
+        store.set_failpoint(
+            "replay-wal-control-before-sample",
+            Some(Arc::new(move |_| {
+                if !sf.swap(true, Ordering::SeqCst) {
+                    se.wait();
+                    sp.wait();
+                }
+            })),
+        );
+
+        let pe = publish_entered.clone();
+        let pp = publish_proceed.clone();
+        let publish_fired = Arc::new(AtomicBool::new(false));
+        let pf = publish_fired.clone();
+        store.set_failpoint(
+            "replay-wal-control-before-publish",
+            Some(Arc::new(move |_| {
+                if !pf.swap(true, Ordering::SeqCst) {
+                    pe.wait();
+                    pp.wait();
+                }
+            })),
+        );
+
+        let store_a = store.clone();
+        let policy_a = policy.clone();
+        let cursor_a = ReplayCursor::new(
+            ReplayDomain::ChangeDelivery,
+            RetainedPosition::at_commit(epoch, 5).with_control_seq(0),
+        );
+        let reader_a = std::thread::spawn(move || {
+            store_a.replay_control_frames(&cursor_a, 5, &policy_a, Some(1))
+        });
+
+        // Wait until Reader A captured head=5, then write 6..=10 and seal gen-0001.
+        sample_entered.wait();
+        for i in 6..=10 {
+            write_ctrl_commit(&store, i);
+        }
+        store.compact().unwrap();
+        sample_proceed.wait();
+
+        // Wait until Reader A proved through cap 5 and scanned 3..=5, pausing before publish.
+        publish_entered.wait();
+        store.set_failpoint("replay-wal-control-before-sample", None);
+        store.set_failpoint("replay-wal-control-before-publish", None);
+
+        // Reader B proves and publishes full sealed gen-0001 (1..=10) before Reader A publishes.
+        let cursor_b = ReplayCursor::new(
+            ReplayDomain::ChangeDelivery,
+            RetainedPosition::at_commit(epoch, 10).with_control_seq(0),
+        );
+        let page_b = store
+            .replay_control_frames(&cursor_b, 10, &policy, Some(1))
+            .unwrap();
+        assert_eq!(
+            page_b.frames.iter().map(|f| f.seq).collect::<Vec<_>>(),
+            (1..=10).collect::<Vec<_>>()
+        );
+
+        // Let Reader A publish last.
+        publish_proceed.wait();
+        let page_a = reader_a.join().unwrap().unwrap();
+        assert_eq!(
+            page_a.frames.iter().map(|f| f.seq).collect::<Vec<_>>(),
+            vec![1, 2, 3, 4, 5]
+        );
+
+        // Both readers' ranges (1..=2 and 1..=10) and the wider proof watermark (10) must
+        // remain intact without requiring re-authentication or returning HistoryGone.
+        let gens_before = store.control_gens_prepared();
+        let win = store.retained_window(Some(1), None).unwrap();
+        assert_eq!(win.control_retained_range, Some((1, 10)));
+        let page_after = store
+            .replay_control_frames(&cursor_b, 10, &policy, Some(1))
+            .unwrap();
+        assert_eq!(
+            page_after.frames.iter().map(|f| f.seq).collect::<Vec<_>>(),
+            (1..=10).collect::<Vec<_>>()
+        );
+        assert_eq!(
+            store.control_gens_prepared(),
+            gens_before,
+            "narrow reader publishing last must preserve the wider sealed proof watermark"
+        );
+    }
 }
