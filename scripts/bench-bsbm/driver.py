@@ -49,20 +49,31 @@ def terminate(process, grace):
         signal.pthread_sigmask(signal.SIG_SETMASK, previous_mask)
 
 
-def run(command, cwd, timeout, grace):
-    process = subprocess.Popen(command, cwd=cwd, start_new_session=True)
+def run(command, cwd, timeout, grace, log_path=None):
+    log_file = open(log_path, "wb") if log_path else None
     try:
-        return process.wait(timeout=timeout), False
-    except subprocess.TimeoutExpired:
+        process = subprocess.Popen(
+            command,
+            cwd=cwd,
+            start_new_session=True,
+            stdout=log_file if log_file else None,
+            stderr=subprocess.STDOUT if log_file else None,
+        )
         try:
-            code = terminate(process, grace)
+            return process.wait(timeout=timeout), False
         except subprocess.TimeoutExpired:
-            # Even an OS task that cannot be reaped after KILL cannot block the suite.
-            code = -signal.SIGKILL
-        return code, True
-    except BaseException:
-        terminate(process, grace)
-        raise
+            try:
+                code = terminate(process, grace)
+            except subprocess.TimeoutExpired:
+                # Even an OS task that cannot be reaped after KILL cannot block the suite.
+                code = -signal.SIGKILL
+            return code, True
+        except BaseException:
+            terminate(process, grace)
+            raise
+    finally:
+        if log_file is not None:
+            log_file.close()
 
 
 def main():
@@ -72,6 +83,7 @@ def main():
     parser.add_argument("--cwd", required=True)
     parser.add_argument("--xml", required=True)
     parser.add_argument("--out", required=True)
+    parser.add_argument("--log", default=None)
     parser.add_argument("--engine", required=True)
     parser.add_argument("--clients", required=True)
     parser.add_argument("--name", required=True)
@@ -93,7 +105,7 @@ def main():
     spec.loader.exec_module(qmph)
     timed_out = False
     try:
-        code, timed_out = run(command, args.cwd, args.timeout, args.grace)
+        code, timed_out = run(command, args.cwd, args.timeout, args.grace, log_path=args.log)
         if timed_out:
             reason = f"the whole driver exceeded its {args.timeout:g} second wall budget"
         elif code:
@@ -104,7 +116,7 @@ def main():
         code = 1
         reason = f"the driver could not run: {error}"
     qmph.add(args.xml, args.out, args.engine, args.clients, args.name, code,
-             reason, timed_out=timed_out)
+             reason, timed_out=timed_out, log_path=args.log)
 
 
 if __name__ == "__main__":

@@ -87,6 +87,7 @@ import signal
 import subprocess
 import sys
 import tempfile
+import urllib.error
 import urllib.parse
 import urllib.request
 from decimal import Decimal, InvalidOperation, localcontext
@@ -442,6 +443,27 @@ def graph_record(text, count_only, no_check):
         return rec
     rec["exact"] = canon([tuple(term(d, False) for d in r) for r in triples])
     rec["value"] = canon([tuple(term(d, True) for d in r) for r in triples])
+    if not triples:
+        rec["first_row"] = None
+        rec["last_row"] = None
+    else:
+        first_key = last_key = first_row = last_row = None
+        for r in triples:
+            if len(r) == 3:
+                preview = {"s": format_term_preview(r[0]), "p": format_term_preview(r[1]), "o": format_term_preview(r[2])}
+                key_t = ("" if preview["o"] is None else preview["o"],
+                         "" if preview["p"] is None else preview["p"],
+                         "" if preview["s"] is None else preview["s"])
+            else:
+                raw_val = _clip(r[0].get("value", ""), 240)
+                preview = {"raw": raw_val}
+                key_t = ("" if raw_val is None else raw_val,)
+            if first_key is None or key_t < first_key:
+                first_key, first_row = key_t, preview
+            if last_key is None or key_t > last_key:
+                last_key, last_row = key_t, preview
+        rec["first_row"] = first_row
+        rec["last_row"] = last_row
     return rec
 
 
@@ -521,16 +543,141 @@ def _after_order_by(query):
     return None if t is None else t[1]
 
 
+_PN_CHARS_U_OR_DIGIT = (
+    r"A-Za-z0-9_"
+    r"\u00C0-\u00D6\u00D8-\u00F6\u00F8-\u02FF"
+    r"\u0370-\u037D\u037F-\u1FFF"
+    r"\u200C-\u200D\u2070-\u218F"
+    r"\u2C00-\u2FEF\u3001-\uD7FF"
+    r"\uF900-\uFDCF\uFDF0-\uFFFD"
+    r"\U00010000-\U000EFFFF"
+)
+_SPARQL_VARNAME = rf"[{_PN_CHARS_U_OR_DIGIT}][{_PN_CHARS_U_OR_DIGIT}\u00B7\u0300-\u036F\u203F-\u2040]*"
+_EXPR_TOKEN_RE = re.compile(
+    r'\s*(?:'
+    r'(<(?:[^<>"{}|^`\\\s]|\\u[0-9A-Fa-f]{4}|\\U[0-9A-Fa-f]{8})*>)'
+    r'|("(?:[^"\\]|\\.)*"(?:@[A-Za-z0-9-]+|\^\^<[^>]*>)?|\'(?:[^\'\\]|\\.)*\'(?:@[A-Za-z0-9-]+|\^\^<[^>]*>)?)'
+    r'|(#[^\n]*)'
+    rf'|([?$]{_SPARQL_VARNAME})'
+    r'|([A-Za-z_][A-Za-z_0-9-]*:[A-Za-z_0-9.-]*)'
+    r'|([0-9]+(?:\.[0-9]*)?(?:[eE][+-]?[0-9]+)?|\.[0-9]+(?:[eE][+-]?[0-9]+)?)'
+    r'|([A-Za-z_][A-Za-z_0-9]*)'
+    r'|(<=|>=|!=|\|\||&&|[()/*+\-,=<>!])'
+    r')'
+)
+
+
+def _expr_tokens(raw_expr):
+    """Tokenize a SPARQL expression while skipping comments outside IRIs/literals and preserving
+    variable case, IRI contents, prefixed names and literals."""
+    pos, n, out = 0, len(raw_expr), []
+    while pos < n:
+        if raw_expr[pos].isspace():
+            pos += 1
+            continue
+        m = _EXPR_TOKEN_RE.match(raw_expr, pos)
+        if not m or m.end() == pos:
+            return None
+        pos = m.end()
+        iri, lit, comment, var, pfx, num, word, op = m.groups()
+        if comment is not None:
+            continue
+        if word is not None:
+            # Bare SPARQL keywords/built-ins outside IRIs, prefixed names and variables are case-insensitive.
+            out.append(("kw", word.lower()))
+        elif var is not None:
+            out.append(("var", "?" + var[1:]))
+        else:
+            out.append(("tok", iri or lit or pfx or num or op))
+    return tuple(out) if out else None
+
+
+def _select_aliases(query):
+    """Map tokenized outer SELECT projection expressions `(expr AS ?var)` to `var`,
+    slicing the original query text so IRIs, literals and variable case are preserved."""
+    q = blank_tokens(query)
+    m = re.search(r"\bselect\b", q, re.I)
+    if not m:
+        return {}
+    end = q.find("{", m.end())
+    if end < 0:
+        return {}
+    aliases = {}
+    i = m.end()
+    while i < end:
+        if q[i] != "(":
+            i += 1
+            continue
+        depth, start = 1, i + 1
+        i += 1
+        while i < end and depth > 0:
+            if q[i] == "(":
+                depth += 1
+            elif q[i] == ")":
+                depth -= 1
+            i += 1
+        if depth == 0:
+            inner_blanked = q[start:i - 1]
+            am = re.search(rf"\bas\s+[?$]({_SPARQL_VARNAME})\s*$", inner_blanked, re.I)
+            if am:
+                raw_expr = query[start:start + am.start()].strip()
+                toks = _expr_tokens(raw_expr)
+                if toks:
+                    aliases[toks] = am.group(1)
+    return aliases
+
+
 def order_keys(query, head_vars):
-    """The variables of the query's own ORDER BY when it uses only plain variables, `ASC(?v)` or
-    `DESC(?v)` that are in the result, else None."""
-    tail = _after_order_by(query)
-    if tail is None:
+    """The variables of the query's own ORDER BY when every key is a plain variable,
+    `ASC(?v)`, `DESC(?v)`, or a projected `(expr AS ?v)` alias from the outer SELECT, else None."""
+    tail_info = _order_by_tail(query)
+    if tail_info is None:
         return None
-    clause = re.split(r"\b(?:limit|offset)\b", tail, flags=re.I)[0].strip()
-    keys = re.findall(r"(?:(?:asc|desc)\s*\(\s*)?\?(\w+)\s*\)?", clause, re.I)
-    rest = re.sub(r"(?:(?:asc|desc)\s*\(\s*)?\?\w+\s*\)?", "", clause, flags=re.I).strip()
-    if not keys or rest or any(k not in head_vars for k in keys):
+    tail_start, tail = tail_info
+    cut = re.search(r"\b(?:limit|offset)\b", tail, re.I)
+    clause_len = cut.start() if cut else len(tail)
+    clause = tail[:clause_len]
+    raw_clause = query[tail_start:tail_start + clause_len]
+    if not clause.strip():
+        return None
+    aliases = _select_aliases(query)
+    keys = []
+    i, n = 0, len(clause)
+    while i < n:
+        while i < n and clause[i].isspace():
+            i += 1
+        if i >= n:
+            break
+        m = re.match(rf"[?$]({_SPARQL_VARNAME})", clause[i:])
+        if m:
+            keys.append(m.group(1))
+            i += m.end()
+            continue
+        m = re.match(r"(?:asc|desc)\s*\(", clause[i:], re.I)
+        if m or clause[i] == "(":
+            i += m.end() if m else 1
+            depth, start = 1, i
+            while i < n and depth > 0:
+                if clause[i] == "(":
+                    depth += 1
+                elif clause[i] == ")":
+                    depth -= 1
+                i += 1
+            if depth != 0:
+                return None
+            inner_raw = raw_clause[start:i - 1]
+            toks = _expr_tokens(inner_raw)
+            if toks is None:
+                return None
+            if len(toks) == 1 and toks[0][0] == "var":
+                keys.append(toks[0][1][1:])
+                continue
+            if toks in aliases:
+                keys.append(aliases[toks])
+                continue
+            return None
+        return None
+    if not keys or any(k not in head_vars for k in keys):
         return None
     return keys
 
@@ -617,6 +764,44 @@ def boundary_edge(query, bindings, keys, seq, run):
     return edge, None
 
 
+def _clip(text, limit=120):
+    if text is None:
+        return None
+    if len(text) <= limit:
+        return text
+    return text[:limit - 3] + "..."
+
+
+def format_term_preview(b):
+    if b is None:
+        return None
+    t = b.get("type")
+    if t == "uri":
+        return _clip(f"<{b['value']}>")
+    if t == "bnode":
+        return _clip(f"_:{b['value']}")
+    if t == "triple":
+        v = b["value"]
+        return _clip(f"<< {format_term_preview(v.get('subject'))} {format_term_preview(v.get('predicate'))} {format_term_preview(v.get('object'))} >>")
+    val = b.get("value", "")
+    lang = b.get("xml:lang")
+    dt = b.get("datatype")
+    quoted = json.dumps(val, ensure_ascii=False)
+    if lang:
+        return _clip(f"{quoted}@{lang.lower()}")
+    if dt and dt != XSD + "string":
+        return _clip(f"{quoted}^^<{dt}>")
+    return _clip(quoted)
+
+
+def preview_select_row(binding, vars_):
+    return {v: format_term_preview(binding.get(v)) for v in vars_}
+
+
+def preview_row_sort_key(preview, vars_):
+    return tuple("" if preview.get(v) is None else preview[v] for v in vars_)
+
+
 def select_record(query, res, count_only, run=None):
     """The answer record of a SELECT result in SPARQL JSON form. `run` takes a query text and
     returns its parsed SPARQL JSON result or raises, and serves the boundary probe."""
@@ -644,6 +829,23 @@ def select_record(query, res, count_only, run=None):
             rec["boundary_rows"] = len(bindings) - len(kept)
     for key, by_value in (("exact", False), ("value", True)):
         rec[key] = canon(tuple(term(b.get(v), by_value) for v in vars_) for b in kept)
+    if not bindings:
+        rec["first_row"] = None
+        rec["last_row"] = None
+    elif ordered:
+        rec["first_row"] = preview_select_row(bindings[0], vars_)
+        rec["last_row"] = preview_select_row(bindings[-1], vars_)
+    else:
+        first_key = last_key = first_row = last_row = None
+        for b in bindings:
+            preview = preview_select_row(b, vars_)
+            key_t = preview_row_sort_key(preview, vars_)
+            if first_key is None or key_t < first_key:
+                first_key, first_row = key_t, preview
+            if last_key is None or key_t > last_key:
+                last_key, last_row = key_t, preview
+        rec["first_row"] = first_row
+        rec["last_row"] = last_row
     return rec
 
 
@@ -658,11 +860,24 @@ class Deadline(Exception):
     pass
 
 
+class HTTPFailure(Exception):
+    """An HTTP error whose bounded diagnostic excerpt was read while the request deadline was active."""
+
+    def __init__(self, code, message, content_type=None, snippet="", body_timed_out=False):
+        super().__init__(message)
+        self.code = code
+        self.content_type = content_type
+        self.snippet = snippet
+        self.body_timed_out = body_timed_out
+
+
 def fetch(req, seconds, consume=None):
     """The whole response body, or Deadline when it takes longer than `seconds` altogether.
 
     A streaming consumer receives a callback to end the request deadline once it has
     validated the complete HTTP body. Its later disk sorting is outside that deadline.
+    HTTP error excerpts are read while the deadline is still armed, and the error
+    response is always closed before returning.
     """
     def expire(*_):
         raise Deadline(f"no complete answer in {seconds:g} s")
@@ -670,8 +885,27 @@ def fetch(req, seconds, consume=None):
     old = signal.signal(signal.SIGALRM, expire)
     signal.setitimer(signal.ITIMER_REAL, seconds)
     try:
-        with urllib.request.urlopen(req, timeout=seconds) as r:
-            return consume(r, lambda: signal.setitimer(signal.ITIMER_REAL, 0)) if consume else r.read()
+        try:
+            with urllib.request.urlopen(req, timeout=seconds) as r:
+                return consume(r, lambda: signal.setitimer(signal.ITIMER_REAL, 0)) if consume else r.read()
+        except urllib.error.HTTPError as err:
+            code = err.code
+            ctype = err.headers.get("Content-Type") if err.headers else None
+            msg = str(err)
+            snippet = ""
+            body_timed_out = False
+            try:
+                snippet = err.read(512).decode("utf-8", errors="replace").strip()
+            except Deadline:
+                body_timed_out = True
+            except Exception:  # noqa: BLE001
+                snippet = ""
+            finally:
+                try:
+                    err.close()
+                except Exception:  # noqa: BLE001
+                    pass
+            raise HTTPFailure(code, msg, ctype, snippet, body_timed_out) from None
     finally:
         signal.setitimer(signal.ITIMER_REAL, 0)
         signal.signal(signal.SIGALRM, old)
@@ -765,11 +999,13 @@ def streamed_tsv_record(response, query, count_only, raw_path=None, finish_respo
         if not names or any(not re.fullmatch(r"\?[A-Za-z_][A-Za-z_0-9]*", n) for n in names) or len(set(names)) != len(names):
             raise ValueError("invalid SPARQL TSV header")
         order = sorted(range(len(names)), key=lambda i: names[i])
+        var_names = [names[i].lstrip("?") for i in order]
         with tempfile.TemporaryDirectory(prefix="bench-answer-") as directory:
             exact_path = os.path.join(directory, "exact")
             value_path = os.path.join(directory, "value")
             value = None
             rows = 0
+            first_key = last_key = first_row = last_row = None
             try:
                 with open(exact_path, "wb") as exact:
                     while (text := line()) is not None:
@@ -780,6 +1016,14 @@ def streamed_tsv_record(response, query, count_only, raw_path=None, finish_respo
                         rows += 1
                         if count_only:
                             continue
+                        row_vals = tuple(_clip(fields[i]) if fields[i] else None for i in order)
+                        row_key = tuple("" if v is None else v for v in row_vals)
+                        if first_key is None or row_key < first_key:
+                            first_key = row_key
+                            first_row = dict(zip(var_names, row_vals))
+                        if last_key is None or row_key > last_key:
+                            last_key = row_key
+                            last_row = dict(zip(var_names, row_vals))
                         end = ",)" if len(terms) == 1 else ")"
                         ex = ("(" + ", ".join(t[0] for t in terms) + end).encode()
                         va = ("(" + ", ".join(t[1] for t in terms) + end).encode()
@@ -804,6 +1048,8 @@ def streamed_tsv_record(response, query, count_only, raw_path=None, finish_respo
             if not count_only:
                 rec["exact"] = sorted_row_digest(exact_path, directory)
                 rec["value"] = sorted_row_digest(value_path, directory) if value is not None else rec["exact"]
+                rec["first_row"] = first_row
+                rec["last_row"] = last_row
             if raw:
                 raw.close()
                 os.replace(raw_path + ".tmp", raw_path)
@@ -813,6 +1059,68 @@ def streamed_tsv_record(response, query, count_only, raw_path=None, finish_respo
             raw.close()
         if raw_path and os.path.exists(raw_path + ".tmp"):
             os.remove(raw_path + ".tmp")
+
+
+def classify_answer_error(exc):
+    """Build a structured error record distinguishing timeouts, HTTP budgets/unsupported formats and TSV dialects."""
+    rec = {"rows": "error", "error": str(exc)[:200]}
+    if isinstance(exc, (Deadline, TimeoutError)):
+        rec["failure_class"] = "timeout"
+        return rec
+    if isinstance(exc, (HTTPFailure, urllib.error.HTTPError)):
+        code = exc.code
+        rec["http_status"] = code
+        if isinstance(exc, HTTPFailure):
+            ctype = exc.content_type
+            snippet = exc.snippet
+        else:
+            ctype = exc.headers.get("Content-Type") if exc.headers else None
+            snippet = ""
+            try:
+                exc.close()
+            except Exception:  # noqa: BLE001
+                pass
+        if ctype:
+            rec["content_type"] = ctype
+        if snippet:
+            rec["response_snippet"] = " ".join(snippet.split())[:240]
+        low = snippet.lower()
+        if code == 507:
+            rec["failure_class"] = "http-507-budget"
+        elif code == 503:
+            rec["failure_class"] = "http-503-overloaded"
+        elif code in (406, 415):
+            rec["failure_class"] = "http-406-unsupported-format"
+        elif code in (408, 504):
+            rec["failure_class"] = "timeout"
+        elif code == 400:
+            rec["failure_class"] = "unsupported-query" if "unsupported" in low else "http-400-bad-request"
+        elif code == 500:
+            rec["failure_class"] = "http-500-server-error"
+        else:
+            rec["failure_class"] = f"http-{code}"
+        return rec
+    if isinstance(exc, urllib.error.URLError):
+        if isinstance(getattr(exc, "reason", None), TimeoutError):
+            rec["failure_class"] = "timeout"
+        else:
+            rec["failure_class"] = "connection-error"
+        return rec
+    if isinstance(exc, ValueError):
+        msg = str(exc)
+        if "invalid SPARQL TSV field" in msg or "invalid SPARQL TSV header" in msg:
+            rec["failure_class"] = "unsupported-tsv-dialect"
+        elif "streamed TSV fingerprints" in msg:
+            rec["failure_class"] = "unsupported-stream-tsv"
+        elif "incomplete HTTP" in msg or "incomplete SPARQL TSV" in msg:
+            rec["failure_class"] = "incomplete-body"
+        elif isinstance(exc, json.JSONDecodeError) or "invalid SPARQL JSON" in msg:
+            rec["failure_class"] = "invalid-response"
+        else:
+            rec["failure_class"] = "parse-error"
+        return rec
+    rec["failure_class"] = "client-error"
+    return rec
 
 
 def main():
@@ -860,13 +1168,16 @@ def main():
         else:
             res = json.loads(body)
             if kind == "ask":
-                rec = {"rows": 1}
-                rec["exact"] = rec["value"] = digest([(bool(res["boolean"]),)])
+                raw_bool = res.get("boolean") if isinstance(res, dict) else None
+                if not isinstance(raw_bool, bool):
+                    raise ValueError("invalid SPARQL JSON ASK boolean")
+                rec = {"rows": 1, "first_row": {"boolean": raw_bool}, "last_row": {"boolean": raw_bool}}
+                rec["exact"] = rec["value"] = digest([(raw_bool,)])
             else:
                 rec = select_record(query, res, count_only,
                                     lambda text: json.loads(fetch(request(text), max_time)))
     except Exception as e:  # noqa: BLE001 - any failure is recorded, not raised
-        rec = {"rows": "error", "error": str(e)[:200]}
+        rec = classify_answer_error(e)
     rec["query_sha256"] = hashlib.sha256(query.encode()).hexdigest()
     d = {}
     if os.path.exists(out):

@@ -50,3 +50,51 @@ class SummaryOracleTests(unittest.TestCase):
         run, _ = self.run_summary(stale=True)
         self.assertNotEqual(run.returncode, 0)
         self.assertIn("stale or invalid", run.stderr)
+
+    def test_sp2b_oracle_and_failure_class_diagnostics_appear_in_summary(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = Path(d)
+            answers = {
+                "q8": {
+                    "sparkles": {"rows": 2, "exact": "a" * 16, "value": "a" * 16, "query_sha256": "q8sha"},
+                    "qlever": {"rows": 0, "exact": "b" * 16, "value": "b" * 16, "query_sha256": "q8sha"},
+                    "fluree": {"rows": "error", "error": "invalid SPARQL TSV field 'Alice'",
+                               "failure_class": "unsupported-tsv-dialect", "query_sha256": "q8sha"},
+                }
+            }
+            receipt = {
+                "version": 1,
+                "source_sha256": "source",
+                "queries": {
+                    "q8": {
+                        "sparkles": {
+                            "status": "ok",
+                            "policy": "sp2bench-source-triple-reconstruction-v1",
+                            "query_sha256": "q8sha",
+                            "problems": [],
+                            "fingerprint": {"rows": 2, "exact": "a" * 16, "value": "a" * 16},
+                        },
+                        "qlever": {
+                            "status": "disagrees",
+                            "policy": "sp2bench-source-triple-reconstruction-v1",
+                            "query_sha256": "q8sha",
+                            "problems": ["row count 0, expected 2"],
+                            "fingerprint": {"rows": 0, "exact": "b" * 16, "value": "b" * 16},
+                        },
+                    }
+                },
+            }
+            (p / "answers.json").write_text(json.dumps(answers))
+            (p / "manifest.json").write_text(json.dumps({"data": {"sp2b": {"sha256": "source"}}}))
+            (p / "answer-validation.json").write_text(json.dumps(receipt))
+            (p / "q8.json").write_text(json.dumps({"results": [
+                {"command": "sparkles", "mean": 0.02, "stddev": 0, "times": [0.02], "exit_codes": [0]},
+                {"command": "qlever", "mean": 0.005, "stddev": 0, "times": [0.005], "exit_codes": [0]},
+            ]}))
+            run = subprocess.run(["python3", str(SCRIPT), d, "q8"], text=True, capture_output=True)
+            self.assertEqual(run.returncode, 0, run.stderr)
+            summary = (p / "summary.md").read_text()
+            self.assertIn("**20.0 ± 0.0**", summary)
+            self.assertIn("5.0 ± 0.0 †", summary)
+            self.assertIn("row count 0, expected 2", summary)
+            self.assertIn("unsupported-tsv-dialect", summary)

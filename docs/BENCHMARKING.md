@@ -611,8 +611,18 @@ vote together. Use a fresh results directory or recapture every selected peer wh
 existing directory contains another algorithm for the same query.
 
 Correctness checks and timings start one engine at a time. A failed answer check revives
-a stopped server before later work. The [source oracle](../scripts/bench-sp2b/oracle.py)
-can reconstruct `q4` and `q6` directly from the generated N-Triples. The
+a stopped server before later work. Every answer capture records bounded first and last
+row previews, and failed requests classify timeouts, HTTP budget and format rejections,
+transport errors and non-conformant TSV dialects such as Fluree's unquoted strings. After
+all answer-check servers stop, `scripts/bench-sp2b.sh` invokes the
+[source oracle](../scripts/bench-sp2b/oracle.py) to verify the pinned `q4`, `q5a`, `q6`,
+`q8` and `q12b` query bytes, reconstruct their answers directly from the generated
+N-Triples and write a bound version 1 `answer-validation.json` receipt alongside
+`sp2b-oracle.json`. Captures whose fingerprint algorithm differs from the oracle's
+receive a bound `algorithm-mismatch` verdict so the recorder and summary exclude that
+cell cleanly without aborting peers. Result records carry the
+full latency distribution (`min_ms`, `median_ms`, `p95_ms`, `p99_ms`, `max_ms`, `mean_ms`
+and `stddev_ms`) together with structured resource limits in `settings.resourceLimits`. The
 [qualification helper](../scripts/bench-sp2b/qualify.py) checks pinned Sparkles records,
 answer captures, source-oracle output and raw timing summaries before writing a separate
 derived record. Raw records stay unchanged, and independent-oracle qualification does
@@ -716,8 +726,14 @@ the driver can continue after a request timeout. At the wall deadline the harnes
 terminates the driver's process group, allows up to `BSBM_KILL_AFTER` seconds to exit,
 defaulting to 5, and kills surviving processes. The interrupted run records `timeout` and
 its reason without a throughput value, then the harness checks the server and continues
-with the next client count. The result record keeps both limits, the mix counts and the
-client counts in its settings.
+with the next client count. Runs with per-query timeouts inside the driver XML also record
+`timeout` with a null throughput value and list the timed-out query numbers. The wrapper
+captures each driver log and extracts completed warm-up and measured mix counts, the last
+completed measured mix index, query-mix execution latency percentiles from the same timing
+population as the driver XML, a structured `failure_class` and a bounded error excerpt.
+Logged request errors also invalidate throughput even when the driver exits with status
+zero, and non-finite XML metrics are refused. The result record keeps both limits, the mix
+counts, the client counts and structured `resourceLimits` in its settings.
 
 Afterwards the average result count of each query is compared across the runs in which the
 driver succeeded without a timeout. Each engine counts once, and runs with different mix
@@ -742,9 +758,10 @@ writes no RDF/XML. It answers such a request with 406 Not Acceptable and lists t
 formats it supports, which for these queries are Turtle, N-Triples, CSV, TSV and its own
 formats. The Explore mix has a DESCRIBE (query 9) and a CONSTRUCT (query 12), so QLever
 cannot run it. Before the standard mix, the script sends each engine the first DESCRIBE
-and CONSTRUCT instance as the driver would. An engine that refuses one is recorded as
-`error` for the standard mix, with the status code in `status_reasons`, and the mix is
-not run on it. A second mix, `explore-mix-select` in `results/qmph-select.json`, leaves
+and CONSTRUCT instance as the driver would. An engine that refuses with HTTP 406 or 415 is
+recorded as `error` with failure class `unsupported-response-format` for the standard mix,
+while probe timeouts record `timeout` and transport or server errors keep their own
+failure classes; the standard mix is not run on it. A second mix, `explore-mix-select` in `results/qmph-select.json`, leaves
 those queries out through the driver's own `ignoreQueries.txt` and runs on every engine.
 The driver still draws the parameters of the skipped queries, so the other queries are
 the same instances in both mixes. This mix compares all five engines, and the standard
@@ -753,20 +770,16 @@ changed, and no engine's answers pass through a proxy.
 
 `--usecase bi` runs the Business Intelligence use case instead of Explore. It has no
 DESCRIBE or CONSTRUCT query and runs only its standard mix. The Explore and Update mix is
-not run. BI's q4 and q5 average `xsd:float` prices, and engines that add them in different
-orders return different floats. `scripts/bench-bsbm/bi-float-oracle.py DATASET.nt QUERIES RAW`
-checks each engine's raw q4 and q5 answers against exact means computed from the data,
-within the error bound of float summation in any order. The raw answers come from a run
-with `ANSWERS_RAW_DIR` set, which makes `scripts/bench-answers.py` keep each engine's
-response as `<query>.<engine>.json`.
-
-BI runs retain q6 and q7 raw JSON by default and run
+not run. BI runs retain raw JSON answers by default and run
 `scripts/bench-bsbm/bi-answer-oracle.py DATASET.nt QUERIES RAW --json answer-validation.json`
-after the answer-check servers stop. The tool streams the source triples to compute q6
-reviewer means and HAVING bounds, and q7 offer counts, cutoff ties and country exclusions.
-It refuses query shapes outside those templates. Numeric float, double and decimal q6
-scores within the binary32 bounds are equivalent for ranking. This does not establish
-RDF datatype conformance. Every legal q7 tied cutoff selection is accepted.
+after the answer-check servers stop. The tool streams the source triples to compute q4
+feature price-ratio bounds, q5 country review-count and average-price bounds, q6 reviewer
+means and HAVING bounds, and q7 offer counts, cutoff ties and country exclusions. It
+refuses query shapes outside those templates. Numeric float, double and decimal q4, q5 and
+q6 values within the binary32 summation bounds are equivalent for ranking. This does not
+establish RDF datatype conformance. Every legal q7 tied cutoff selection is accepted. The
+standalone `scripts/bench-bsbm/bi-float-oracle.py DATASET.nt QUERIES RAW` tool remains
+available for direct q4 and q5 inspection.
 
 The version 1 validation receipt records the source SHA-256, query SHA-256, raw response
 SHA-256, answer fingerprints and verdict. The recorder checks its source digest against
