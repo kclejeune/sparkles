@@ -2662,9 +2662,13 @@ whether split scheduling alone causes the stride-8 SHA256 cost. It was never mea
 is not part of the policy. The shortcut for the 50M slice and reuse beyond one query
 remain deferred.
 
-The confirmation builds the landed tip and its base `17674a34` as release binaries on one
-build host with the same compiler and profile. The commands below run on forge from the
-candidate checkout in a named terminal with `BASE_BIN` and `TIP_BIN` set. Each pair
+To reproduce the archived landed comparison (`944f62c4f..ffac23471`), the confirmation
+builds `ffac23471` and its first-parent base `944f62c4f` as release binaries on one build
+host with the same compiler and profile. Any new recovery test builds its candidate
+commit against its immediate pre-change parent commit, or against the current `main`
+baseline immediately before the recovery change, so that intervening commits do not enter
+the measurement. The commands below run on forge from the candidate checkout in a named
+terminal with `BASE_BIN` and `TIP_BIN` set. Each pair
 runs beside a same-binary control. The streamed pairs cover the 166 queries at all
 threads and the cheap and 2,048-row queries at one thread. The eager pair runs
 `execution=eager` on the 2,048-row and string queries at all threads, since the eager

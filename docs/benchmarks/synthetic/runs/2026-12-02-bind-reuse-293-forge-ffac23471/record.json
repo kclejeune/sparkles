@@ -327,7 +327,7 @@
       "geomean_exec_pass1": 1.04,
       "geomean_exec_rerun_59": 1.0639
     },
-    "valid_note": "All three one-thread arms (one-control 2.46% spread, one-candidate 2.64% spread, one-candidate/rerun 2.01% spread; process speeds 0.9967 to 1.0103) passed validity and recorded 15 confirmed >= 1.10x regressions (all int-* queries, 1.1144x to 1.1595x) plus 44 confirmed real costs below 1.10x (14 date-*, 14 iri-*, 13 str-*, 2 join-str-unique-*, 1 sha-sustained-skew-2048). All four multi-thread SPIN=0 arms failed the 3% same-binary spread bound (all-control 13.57%, all-candidate 13.03%, eager-control 18.59%, eager-candidate 18.09% with process speed drift 0.9574 to 1.0874), skipped reruns under SPEC.md's --check gate, and remain inconclusive diagnostic observations."
+    "valid_note": "All three one-thread arms (one-control 2.46% spread, one-candidate 2.64% spread, one-candidate/rerun 2.01% spread; process speeds 0.9967 to 1.0103) passed validity and recorded 15 confirmed >= 1.10x regressions, all of them int-* queries (1.1144x to 1.1595x; int-sustained-skew-2048 read as noise), plus 44 confirmed real costs below 1.10x (14 date-*, 14 iri-*, 13 str-*, 2 join-str-unique-*, 1 sha-sustained-skew-2048). All four multi-thread SPIN=0 arms failed the 3% same-binary spread bound (all-control 13.57%, all-candidate 13.03%, eager-control 18.59%, eager-candidate 18.09% with process speed drift 0.9574 to 1.0874), skipped reruns under SPEC.md's --check gate, and remain inconclusive diagnostic observations."
   },
   "assessment_version": 1
 }

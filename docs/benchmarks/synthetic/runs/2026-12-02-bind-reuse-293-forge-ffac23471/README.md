@@ -3,9 +3,9 @@
 This manual record isolates roadmap item 293's cursor BIND reuse admission policy on forge, an
 Intel Core i5-13500 running Linux 7.3.3. The base is `944f62c4f`, the first parent of
 `ffac23471` immediately before Wave A item 293 merged, and the tip is `ffac23471`. The merge's
-second parent `775d3d670` carries the lane branched from `17674a34`, and `944f62c4f..ffac23471`
-has a byte-identical `crates/` diff to `17674a34..775d3d670` while avoiding the unrelated Wave A
-commits between `17674a34` and `944f62c4f`.
+second parent `775d3d670` is the implementation tip branched from `17674a34`, and
+`944f62c4f..ffac23471` has a byte-identical `crates/` diff to `17674a34..775d3d670` while
+avoiding the unrelated Wave A commits between `17674a34` and `944f62c4f`.
 
 Both release binaries were built sequentially on wally with `mbx build --release --locked -p
 sparkles-server --bin sparkles` and debug symbols stripped with `objcopy --strip-debug`. Their

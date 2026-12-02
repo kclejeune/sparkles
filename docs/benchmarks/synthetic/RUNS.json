@@ -4002,9 +4002,9 @@
       }
     },
     {
-      "run_id": "sha256-740001413362f521322d284113bdf5b5bd1fb4e6b210e7dae6cb0b68a33ddc49",
+      "run_id": "sha256-5cbfe23e70ffa7a536c17a98260cf4dd85eb676a72282f3fae03e1088226509b",
       "path": "runs/2026-12-02-bind-reuse-293-forge-ffac23471/record.json",
-      "sha256": "740001413362f521322d284113bdf5b5bd1fb4e6b210e7dae6cb0b68a33ddc49",
+      "sha256": "5cbfe23e70ffa7a536c17a98260cf4dd85eb676a72282f3fae03e1088226509b",
       "format": "legacy-assessment",
       "context": {
         "suite": "synthetic",
@@ -4337,7 +4337,7 @@
               "geomean_exec_pass1": 1.04,
               "geomean_exec_rerun_59": 1.0639
             },
-            "valid_note": "All three one-thread arms (one-control 2.46% spread, one-candidate 2.64% spread, one-candidate/rerun 2.01% spread; process speeds 0.9967 to 1.0103) passed validity and recorded 15 confirmed >= 1.10x regressions (all int-* queries, 1.1144x to 1.1595x) plus 44 confirmed real costs below 1.10x (14 date-*, 14 iri-*, 13 str-*, 2 join-str-unique-*, 1 sha-sustained-skew-2048). All four multi-thread SPIN=0 arms failed the 3% same-binary spread bound (all-control 13.57%, all-candidate 13.03%, eager-control 18.59%, eager-candidate 18.09% with process speed drift 0.9574 to 1.0874), skipped reruns under SPEC.md's --check gate, and remain inconclusive diagnostic observations."
+            "valid_note": "All three one-thread arms (one-control 2.46% spread, one-candidate 2.64% spread, one-candidate/rerun 2.01% spread; process speeds 0.9967 to 1.0103) passed validity and recorded 15 confirmed >= 1.10x regressions, all of them int-* queries (1.1144x to 1.1595x; int-sustained-skew-2048 read as noise), plus 44 confirmed real costs below 1.10x (14 date-*, 14 iri-*, 13 str-*, 2 join-str-unique-*, 1 sha-sustained-skew-2048). All four multi-thread SPIN=0 arms failed the 3% same-binary spread bound (all-control 13.57%, all-candidate 13.03%, eager-control 18.59%, eager-candidate 18.09% with process speed drift 0.9574 to 1.0874), skipped reruns under SPEC.md's --check gate, and remain inconclusive diagnostic observations."
           },
           "kind": "manual isolated A/B confirmation",
           "scope": "roadmap item 293, isolated cursor BIND reuse admission confirmation on forge",

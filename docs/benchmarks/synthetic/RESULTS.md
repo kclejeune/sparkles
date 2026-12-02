@@ -1694,17 +1694,19 @@ spreads of 2.46%, 2.64% and 2.01% against the 3% limit and server-process speeds
 1.0103 against the 5% limit. `one-control` read a 1.0001 execution geometric mean and zero
 flagged queries. `one-candidate` read a 1.0400 pass-1 execution geometric mean and flagged 59 of
 84 queries for the 12-round × 16-request rerun (`one-candidate/rerun`, geometric mean 1.0639).
-All 59 stayed confirmed slower after the valid rerun, failing item 293's acceptance gate.
+All 59 stayed confirmed slower after the valid rerun. Fifteen dense inline integer queries crossed
+the 1.10× limit and failed item 293's acceptance gate, while 44 other queries recorded confirmed
+small real costs below 1.10×.
 
 | One-thread query group | Count | Ratio range | Median added time | Outcome |
 |---|--:|---|---:|---|
-| Dense inline integer (`int-*`, non-skewed) | 15 | 1.1144× to 1.1595× | +19.8 to +4,619.6 µs | Fails 1.10× gate |
+| Dense inline integer (`int-*`, excluding `int-sustained-skew-2048`) | 15 | 1.1144× to 1.1595× | +19.8 to +4,619.6 µs | Fails 1.10× gate |
 | `date-*` (2,048-row and low-repeat/unique/stride-16) | 14 | 1.0364× to 1.0585× | +5.3 to +8,492.9 µs | Real cost (item 1319) |
 | `iri-*` (2,048-row and low-repeat/unique/stride-16) | 14 | 1.0227× to 1.0392× | +2.4 to +5,510.8 µs | Real cost (item 1319) |
 | `str-*` and `join-str-unique-*` | 15 | 1.0187× to 1.0329× | +2.8 to +3,044.0 µs | Real cost (item 1319) |
 | `sha-sustained-skew-2048` | 1 | 1.0290× | +6.7 µs | Real cost (item 1319) |
 | Moderate-repeat and random-60 2,048-row, plus `sha-stride-16-262144` | 9 | 0.9293× to 0.9939× | −1,987.0 to −15.2 µs | Faster |
-| Remaining `sha-*`, `int-sustained-skew-2048`, `str-low-repeat-65536` | 16 | 0.9955× to 1.0752× | −1,456.5 to +823.2 µs | Noise |
+| Remaining `sha-*`, `join-sha-unique-*`, `int-sustained-skew-2048`, `str-low-repeat-65536` | 16 | 0.9955× to 1.0752× | −1,456.5 to +823.2 µs | Noise |
 
 The 15 one-thread `int-*` regressions span every scale tested: 2,048 rows (`1.1144×` to
 `1.1577×`, `+19.8` to `+38.2 µs`), 65,536 rows (`1.1554×` to `1.1595×`, `+1,131.6` to
