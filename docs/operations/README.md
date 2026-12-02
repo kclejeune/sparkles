@@ -77,11 +77,32 @@ restoring them, copying their data out of an archive, or running full data verif
 
 ### Replication
 
-Sparkles supports single-dataset asynchronous read replicas on the `main` branch ([F10](../specs/F10-replication.md), [API.md](../API.md#replication), [USAGE.md](../USAGE.md#replication)). Replicas preserve primary commit numbers, timestamps, blank-node identities, annotations and optional change digests while refusing local data writes and followed-settings mutations with `403`.
+Sparkles supports single-dataset asynchronous read replicas on the `main` branch, documented
+in [F10](../specs/F10-replication.md), [API.md](../API.md#replication), and
+[USAGE.md](../USAGE.md#replication). Replicas preserve primary commit numbers, timestamps,
+blank-node identities, annotations and optional change digests while refusing local data
+writes and followed-settings mutations with `403`.
 
-* **Verified bootstrap and catch-up.** Empty replicas bootstrap from a consistent primary capture with RFC 9530 piece digests or from an F05 backup repository with preserved dataset identity. Online generation adoption handles bulk commits and history gaps without reducing visible commit numbers for active readers.
-* **Authentication and transport.** Replication endpoints require whole-dataset read access on the `replication` endpoint in C12 access policies, or a static mutual TLS peer certificate verified against `--tls-client-ca` whose leaf SPKI SHA-256 appears in `--peer-roster-file` or `[[peers]]`. Bearer token files re-read per request, and peer rosters reload on `SIGHUP` and file changes.
-* **Read-your-writes, failover and readiness.** Read requests accept `minCommit` or `Sparkles-Min-Commit` with lineage verification across promotions. Manual promotion mints a fresh dataset UUID, records the predecessor lineage in `dataset.json`, and allows followers at or before the fork commit to adopt the new lineage automatically, while diverged replicas require an operator reseed that retains the replaced directory. Readiness probes (`/$/ready`, `/$/health/primary`, `/$/health/replica`, `/$/health/read`) and `sparkles_replication_*` Prometheus metrics report lag and monotonic `CLOCK_BOOTTIME` primary contact age.
+Empty replicas bootstrap from a consistent primary capture checked piece by piece with RFC
+9530 digests, or from an identity-verified F05 backup repository with preserved dataset
+identity. Online generation adoption handles bulk commits and history gaps without reducing
+visible commit numbers for active readers, and followed settings reload live without a
+restart.
+
+Replication data routes require whole-dataset read access on the `replication` endpoint in
+C12 access policies, or a static mutual TLS peer certificate verified against
+`--tls-client-ca` whose leaf SPKI SHA-256 appears in `--peer-roster-file` or `[[peers]]`.
+Peer allowlists remain enforced on replication routes even when no general auth policy is
+configured, bearer token files re-read per request, and peer rosters reload on `SIGHUP` and
+file changes.
+
+Dataset read routes accept `minCommit` or `Sparkles-Min-Commit` with lineage verification
+across promotions. Manual promotion mints a fresh dataset UUID, records the predecessor
+lineage in `dataset.json`, returns `forkedFrom`, and lets followers at or before the fork
+commit adopt the new lineage automatically. Diverged replicas require an operator reseed
+that retains the replaced directory. Readiness probes at `/$/ready`, `/$/health/primary`,
+`/$/health/replica`, and `/$/health/read`, together with `sparkles_replication_*`
+Prometheus metrics, report lag and monotonic `CLOCK_BOOTTIME` primary contact age.
 
 ### Upgrades and on-disk formats
 

@@ -3364,51 +3364,59 @@ contract that ignores a foreign body `prev`, while preventing an authoring draft
 writing into a replacement dataset or branch with the same name and commit number.
 
 
-**Phase 2a delivered** single-dataset asynchronous read replicas on `main`. Phases 2b and 3
-remain open under roadmap item 66.
+**Phase 2a implementation** delivers single-dataset asynchronous read replicas on `main`.
+The two-node NixOS VM acceptance test (R17) and the quiet Intel write-path benchmark and
+instruction-count measurement (R18 and V7) remain open before Phase 2a release sign-off,
+and Phases 2b and 3 remain open under roadmap item 66.
 
-* **Core engine and versioned formats (`sparkles-core`, `sparkles`).** Added durable dataset
-  roles (`Primary`, `Replica`, `Demoted`) persisted in versioned `replication.json` (format 1)
-  with fail-closed refusal of unknown format versions before any disk mutation, write fencing
-  across `Store` mutation paths (`Error::ReadReplica`, `Error::Demoted`), versioned
-  `replication-record` envelopes (format 1) with an unconditional canonical SHA-256
-  `recordHash` chain in text and binary RDF Patch wire forms, batched
-  `Store::apply_replicated_envelopes` preserving primary commit numbers, timestamps, kinds,
-  flags, blank-node identities (including triple terms), annotations and optional F06 digests
-  while detecting divergence strictly (`Error::Diverged`), online `Store::adopt_generation`
-  for bulk commits and history gaps without decreasing visible commits, crash-safe
-  `Store::promote` (via a `promoting` marker in `replication.json`) and `Store::adopt_lineage`
-  updating `dataset.json`'s `lineage` and reidentifying metadata files atomically, and bounded
-  `Hold::Replica` and `Hold::Capture` history leases.
+* **Core engine and versioned formats (`sparkles-core`, `sparkles`).** Durable dataset
+  roles (`Primary`, `Replica`, `Demoted`) persist in format-1 `replication.json`, and
+  unknown format versions are refused before any disk mutation. Engine mutation paths fence
+  writes on replicas and demoted datasets with `Error::ReadReplica` and `Error::Demoted`.
+  Versioned format-1 `replication-record` envelopes carry an unconditional canonical SHA-256
+  `recordHash` chain across text and binary RDF Patch streams, with strict wire grammar
+  enforcement and deterministic per-commit `next_bnode` and bulk hashing. Batched
+  `Store::apply_replicated_envelopes` persists a crash-recovery `pending_batch` before
+  annotations and WAL commit, preserves primary commit numbers, timestamps, kinds, flags,
+  blank-node identities, annotations and optional F06 digests, and detects divergence with
+  `Error::Diverged`. Online `Store::adopt_generation_with_cut` fsyncs staged files, persists
+  a `pending_adoption` cut intent, and preserves staged catalog flags across bulk commits
+  and history gaps without reducing visible commit numbers. Crash-safe `Store::promote` and
+  `Store::adopt_lineage` record durable intents in `replication.json` before rewriting
+  identity files and updating `dataset.json` lineage. Bounded `Hold::Replica` and
+  `Hold::Capture` leases restore on open before history garbage collection runs.
 * **Server endpoints, follower runtime, authentication and operations (`sparkles-server`,
-  `nix/module.nix`).** Added primary endpoints `GET /$/replication/{ds}`, long-poll streaming
-  `GET /$/replication/{ds}/commits` (`409 lineage-mismatch`, `410 history-gone`),
-  `POST/GET/DELETE /$/replication/{ds}/captures` with RFC 9530 `Content-Digest` piece
-  downloads, and `GET /$/replication/{ds}/settings` for followed settings on `main`. Added the
-  follower runtime supporting verified primary capture and F05 backup (`identity = keep`)
-  bootstrap, automatic lineage following, settings synchronization, `CLOCK_BOOTTIME` contact
-  age with zero-lag disconnect readiness drain (`max_contact_age`), admin endpoints
-  (`promote`, `demote`, `follow`, `pause`, `resume`, `reseed` preserving replaced copies),
-  `minCommit` / `Sparkles-Min-Commit` and replica `at=commit:N` waits with lineage checks,
-  `Sparkles-Replication` response headers, `/$/health/primary|replica|read`, `/$/ready`
-  integration, Prometheus `sparkles_replication_*` metrics, C12 `replication` endpoint
-  authorization, static mutual TLS peer allowlists (`--tls-client-ca`, `--peer-roster-file`
-  with hot reload), `sparkles replication` CLI subcommands (online and offline `--loc`), and
-  `services.sparkles.replication` / `services.sparkles.tls.clientCaFile` NixOS options.
-* **Remaining in Phases 2b and 3.** Branch and multi-dataset family replication, managed
-  metadata and paused C26 durable job replication, F11 encrypted-capture re-encryption,
-  built-in CA join tokens, continuous archiving to backup repositories, replicated cluster
-  authority state, strict synchronous quorum acknowledgement, dual-fenced lease failover,
-  write forwarding and Kubernetes HA remain deferred to Phases 2b and 3.
+  `nix/module.nix`, `docs/openapi.json`).** Primary endpoints cover `GET /$/replication/{ds}`,
+  long-poll streaming `GET /$/replication/{ds}/commits` with `409 lineage-mismatch` and
+  `410 history-gone`, bounded `POST/GET/DELETE /$/replication/{ds}/captures` with RFC 9530
+  `Content-Digest` piece streaming, and `GET /$/replication/{ds}/settings` for followed
+  settings on `main`. The follower runtime bootstraps from verified primary captures or
+  identity-verified F05 backups, follows promoted lineages, reloads live followed settings
+  (prefixes, stored queries, reasoning and validation), tracks lag and primary contact age
+  on `CLOCK_BOOTTIME` alone, and exposes admin routes for `promote` (returning
+  `forkedFrom: { id, seq }`), `demote`, `follow`, `pause`, `resume` and `reseed`. Dataset
+  read routes accept `minCommit`, `Sparkles-Min-Commit` and replica `at=commit:N` waits with
+  lineage verification and `Sparkles-Head` on `503 commit-not-visible`. Replication data
+  routes enforce whole-dataset C12 `replication` grants or static mutual TLS peer allowlists
+  even when no general auth policy is configured, reject anonymous grants, and reload inline
+  and file peer rosters on `SIGHUP`. All 15 replication and `/$/health/primary|replica|read`
+  routes are published in OpenAPI alongside Prometheus `sparkles_replication_*` metrics,
+  read-only offline `sparkles replication status --loc`, duration-parsed TTL and catch-up
+  flags, and `services.sparkles.replication` NixOS options.
+* **Remaining verification and later phases.** Completing R17 two-node NixOS VM acceptance
+  and R18 / V7 quiet Intel benchmark verification closes Phase 2a release validation. Branch
+  and multi-dataset family replication, managed metadata and paused C26 durable job
+  replication, F11 encrypted-capture re-encryption, built-in CA join tokens, continuous
+  archiving to backup repositories, replicated cluster authority state, strict synchronous
+  quorum acknowledgement, dual-fenced lease failover, write forwarding and Kubernetes HA
+  remain open in Phases 2b and 3.
 
-**Phase 1 delivered on 2026-10-02** as applying RDF Patch, a Jena and Fuseki compatibility
-feature. Phases 2 and 3 are deferred. The maintainer decided during Phase 1 that
-replication waits until all other planned work is done, so the apply path was built for
-patches from clients and was not shaped for replicas that keep a primary's commit ids.
-The work landed in six commits after the spec. `44dc19e` added the reader, `e0366f4` the
-engine's apply path and the commit kind, `8121894` the endpoint, `7d170ba` the commands,
-`d7f135c` the Python method, and `496ca00` the documentation, the UI's commit kind
-and the Jena client checks.
+**Phase 1 (historical record, 2026-10-02)** delivered RDF Patch application for Jena and
+Fuseki compatibility; Phases 2 and 3 were originally deferred at that milestone before
+Phase 2a implementation above began. The Phase 1 work landed in six commits after the spec.
+`44dc19e` added the reader, `e0366f4` the engine's apply path and the commit kind, `8121894`
+the endpoint, `7d170ba` the commands, `d7f135c` the Python method, and `496ca00` the
+documentation, the UI's commit kind and the Jena client checks.
 
 * **Reader.** `sparkles::patch` gained `PatchReader`, `PatchRow`, `PatchError` and
   `binary_for_path`, in `patch/read.rs` and `patch/thrift.rs`. The text reader has its own
@@ -3494,9 +3502,8 @@ and the Jena client checks.
   157/157, 1.2 269/269) and `mise run ci` pass. Two tests unrelated to patches timed out
   once on a machine with a load average above 60 and passed when run again.
 
-**Not built.** Phases 2 and 3 were not built. They cover roles, replicas, the commit
-stream, captures, holds, `minCommit`, promotion and lineages, archiving, synchronous
-replication and failover.
+**Not built in Phase 1.** Phases 2 and 3 were left out of Phase 1; Phase 2a single-dataset
+asynchronous read replicas were later added above while Phases 2b and 3 remain open.
 Open questions 3 (a commit per transaction), 4 (idempotent patches by `H id`), 13 (a
 parameter for the blank-node rule) and 14 (refusing graph terms on prefix rows) keep the
 designed defaults.
@@ -3519,15 +3526,11 @@ and Lease-backed `genesis` registration for Phase 3 genesis, placing cluster aut
 and catalog state in a dedicated replicated system dataset under `authority_cohort`, and
 splitting delivery into Phases 2a, 2b and 3 ([§13.7](#137-revised-phasing-and-effort-estimate)).
 
-* **What is missing today.** Only Phase 1 exists. No `/$/replication` route is in
-  `docs/openapi.json`, and the engine has no role, no `apply_replicated` and no lineage.
-  `Store::apply_patch` (`store/patch_apply.rs`) commits a patch as a new local commit of
-  kind `Patch`, with the local sequence number, so a commit applied from another server
-  does not keep that server's commit id; the Outcome records that the apply path was not
-  shaped for replicas. There is no patch log to rotate: each generation's `wal.log`
-  records the commits since the last compaction, and the change log
-  ([F06](F06-snapshots-and-point-in-time.md)) keeps per-commit changes for the
-  retention window. Neither is shipped anywhere between backups.
+* **What was missing after Phase 1 (historical note).** Before Phase 2a landed above, only
+  Phase 1 existed and `Store::apply_patch` (`store/patch_apply.rs`) committed patches as
+  local `Patch` commits. Continuous archiving to F05 repositories, branch and multi-dataset
+  family replication, synchronous quorum replication and lease-based failover remain open in
+  Phases 2b and 3.
 * **Preserved commit ids.** `apply_replicated` is a separate engine entry point from
   `apply_patch`: it takes the commit's `H id`, `H prev`, timestamp, kind, counts and
   `nextBnode` from the stream (§2.3.1), checks that `prev` is the local head, and writes
