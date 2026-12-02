@@ -94,7 +94,11 @@ and 1,035 bytes under eager expansion. See the
 and the [Atlas confirmation](docs/benchmarks/el-classification/RESULTS.md#atlas-confirmation)
 under item 1725. Atlas matched all 150 removals and 150 returns, including
 same-tier rebuilds, and confirmed latency and memory results on the three
-generated workloads.
+generated workloads. On OWL 2 EL, the [ELK incremental parity gate](docs/benchmarks/el-classification/RESULTS.md#incremental-classification-against-elk-item-793)
+(item 793) passed all 5,400 strict comparisons across 300 cases (298 ORE 2015
+EL files, GO 2026-07-26 and ChEBI lite 256) with 600 of 600 Sparkles edit and
+restore phases incremental, and recorded matched-host Atlas timings against ELK
+0.6.0.
 
 ### Proof extensions and locality and domination repairs for rooted selection
 

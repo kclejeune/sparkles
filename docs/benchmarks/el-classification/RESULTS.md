@@ -11,7 +11,7 @@ attempts from the input.
 - [ELK comparison](#against-elk) and [Phase 8 held-out and final DL parity](#ore-2015-dl-held-out-and-final-set-item-603-phase-8).
 - [Rooted default 823](#rooted-classification-by-default), [counting default 896](#counting-by-default-on-ore-2015-dl-development-files), [data attempts 1386](#data-attempts-in-counting-classification) and [recovered bounds 1220](#recovered-bounds-after-repaired-selection).
 - [Rooted pruning 1435](#pre-derivation-subsumption-pruning-in-rooted-runs), [universal probes 1500](#universal-property-cases-in-rooted-classification), [redundancy reductions 1284](#rooted-redundancy-elision-and-pure-top-universals-on-development-files) and [Horn subsumers 1620](#subsumers-in-the-horn-rules-with-individuals).
-- [Incremental DL 753](#incremental-native-dl-classification), [kept assertions 590](#kept-classification-with-assertions), [restart reload 1495](#kept-classification-reload-after-a-restart) and [incremental EL 1365](#incremental-el-index-and-assertion-edits-item-1365).
+- [Incremental DL 753](#incremental-native-dl-classification), [incremental EL against ELK 793](#incremental-classification-against-elk-item-793), [kept assertions 590](#kept-classification-with-assertions), [restart reload 1495](#kept-classification-reload-after-a-restart) and [incremental EL 1365](#incremental-el-index-and-assertion-edits-item-1365).
 - [Layout and timing 722, 1224 and 1288](#page-aligned-hot-sections-and-four-element-list-checks).
 
 ## ORE 2015 DL held-out and final set (item 603 Phase 8)
@@ -220,6 +220,132 @@ arms. Its kept-removal median was 1,016.49 ms against 918.65 ms fresh, with
 observed round ratios of 1.095–1.121×. The other two four-thread Horn control
 ranges reach parity. The counting ALCHIQ rebuilds cost 10.3–11.4% above fresh
 removal by pooled medians, and the Tier D rebuild medians stay close to fresh.
+
+## Incremental classification against ELK (item 793)
+
+The OWL 2 EL incremental parity gate compares kept and fresh Sparkles
+`--el-only` classification (commit `1c2b1bd0`, tree `39be3230`) against ELK
+0.6.0 (OWL API 5.1.20, Temurin 17.0.20+8, 4 GiB heap) across all 300 cases of
+the pinned edit roster: 298 ORE 2015 EL ontologies, GO 2026-07-26 and ChEBI
+lite 256. The [run record](runs/2026-12-01-incremental-elk-atlas-1c2b1bd0/record.json)
+pins source digests, binaries, the 67 ELK jars, the strict taxonomy oracle and
+the retained parity and timing archives.
+
+Every roster case runs an initial classification, one forward edit and its
+inverse restore across four arms: kept Sparkles, fresh Sparkles, kept ELK and
+fresh ELK. The roster spans 222 named subclass removals, 44 existential
+subclass removals and 34 synthetic subclass additions. Cases `0` through `79`
+ran on `stanley` and cases `80` through `299` ran on `atlas`, all with one
+thread, verified by root and per-case SHA-256 manifests. All 5,400 strict
+comparisons across the 300 cases passed with zero issues. Sparkles kept state
+incrementally on all 600 edit and restore phases with zero rebuilds, clearing a
+median of 1 context (90th percentile 29, maximum 8,768). ELK observed its
+incremental taxonomy-cleaning path with zero context resets on all 600 edit and
+restore phases. Consistency matched across all 900 states, including
+`ore_ont_6720`, which is inconsistent in all three phases across all four arms.
+Both engines agreed on edit detection in all 300 cases: 250 edits changed the
+taxonomy (216 named subclass removals and all 34 synthetic additions) and 50
+preserved it through redundancy (6 named and 44 existential removals). Sparkles
+reported complete results on all 298 ORE EL files and excluded one
+`InverseObjectProperties` axiom on GO (18,605 incomplete classes, complete for
+taken axioms) and one on ChEBI lite (122,226 incomplete classes, complete for
+taken axioms); ELK emitted completeness warnings on 31 ORE files plus GO and
+ChEBI lite.
+
+Matched-host timing ran on `atlas` (Intel Core i5-13500) under both
+`/home/kclejeune/lanes/.heavy.lock` and `/home/kclejeune/lanes/.bench.lock`
+inside 12 GiB memory-capped systemd scopes, pinned to P-core CPU `2` for one
+thread and CPUs `2,4,6,8` for four threads. The run package retains the
+verbatim Atlas systemd scope journal and lock and build invocation summaries;
+endpoint `/proc/loadavg` samples were not captured in the archived sample logs
+(the default runner exited while writing `meta.json` before saving load
+readings, and the supplementary `--no-coverage` runner omitted per-sample host,
+affinity and load fields). File parsing, taxonomy export and ELK stage tracing
+stayed outside the timed boundaries. Each timed boundary covers reasoner
+construction and classification for cold and fresh runs, and mutation
+(including ELK `flush()`) plus maintained classification for kept runs. GO,
+ChEBI lite and the two synthetic ORE cases used three interleaved ABBA rounds
+(six kept and six fresh processes per engine and thread count); the six large
+ORE files used three alternating forward and reverse rounds (three kept and
+three fresh processes per engine and thread count). All 648 Sparkles edits and
+all 648 ELK edits in the default timing run stayed incremental. Sparkles resets
+Linux `VmHWM` after parsing and before each edit, so its peak RSS column gives
+the median of the highest post-parse high-water mark captured across cold, edit
+and restore in each kept process, whereas ELK's column gives the median
+cumulative `VmHWM` from process start through restore, including parsing.
+Medians are in milliseconds and peak resident memory is in MiB.
+
+| Case | Edit kind | Threads | Sparkles cold / fresh | Sparkles first edit / restore | Sparkles warm idx / sat / tax | ELK cold / fresh | ELK first edit / restore | Peak RSS Sp (max captured) / ELK (cumulative) |
+|---|---|---:|---:|---:|---:|---:|---:|---:|
+| GO 2026-07-26 | Named remove | 1 | 1,107.5 / 1,102.9 | 865.8 / 867.1 | 46.8 / 0.3 / 36.2 | 4,978.7 / 5,545.5 | 74.5 / 48.8 | 227 / 483 |
+| GO 2026-07-26 | Named remove | 4 | 907.7 / 908.5 | 832.3 / 831.4 | 37.9 / 0.3 / 17.2 | 1,711.9 / 1,694.6 | 32.5 / 20.3 | 286 / 541 |
+| ChEBI lite 256 | Named remove | 1 | 2,199.4 / 2,195.8 | 1,563.2 / 1,570.2 | 244.5 / 2.2 / 324.4 | 12,934.9 / 12,774.7 | 204.7 / 194.7 | 720 / 1,930 |
+| ChEBI lite 256 | Named remove | 4 | 1,496.4 / 1,493.7 | 1,309.8 / 1,292.1 | 149.5 / 1.4 / 125.2 | 4,515.1 / 4,376.5 | 89.6 / 61.5 | 820 / 2,307 |
+| `ore_ont_13482` | Existential remove | 1 | 2,285.9 / 2,366.4 | 987.8 / 306.8 | 201.3 / 5.0 / 64.8 | 6,593.6 / 6,596.7 | 398.1 / 200.6 | 1,595 / 1,407 |
+| `ore_ont_13482` | Existential remove | 4 | 811.0 / 802.6 | 781.9 / 263.6 | 180.4 / 2.7 / 49.6 | 3,425.1 / 3,525.0 | 186.8 / 146.8 | 1,698 / 2,055 |
+| `ore_ont_868` | Named remove | 1 | 3,061.9 / 3,089.1 | 2,729.8 / 1,486.7 | 152.0 / 9.9 / 1,253.1 | 23,298.5 / 23,148.3 | 484.9 / 419.5 | 1,970 / 3,392 |
+| `ore_ont_868` | Named remove | 4 | 1,374.1 / 1,383.6 | 1,640.5 / 696.7 | 129.3 / 5.9 / 490.3 | 7,882.7 / 7,736.0 | 184.2 / 164.3 | 2,086 / 3,843 |
+| `ore_ont_1559` | Named remove | 1 | 2,962.6 / 3,001.9 | 2,190.4 / 492.3 | 196.1 / 5.9 / 207.0 | 15,657.2 / 15,128.3 | 259.8 / 212.9 | 2,601 / 2,164 |
+| `ore_ont_1559` | Named remove | 4 | 1,499.7 / 1,482.4 | 1,508.5 / 299.2 | 115.0 / 2.2 / 103.8 | 8,426.7 / 8,075.9 | 135.1 / 93.5 | 2,602 / 3,808 |
+| `ore_ont_15059` | Existential remove | 1 | 3,964.0 / 3,824.9 | 2,581.9 / 428.0 | 244.0 / 3.2 / 88.9 | 16,066.8 / 16,552.8 | 179.3 / 108.3 | 3,476 / 3,298 |
+| `ore_ont_15059` | Existential remove | 4 | 2,186.5 / 2,192.1 | 1,658.4 / 249.7 | 115.5 / 1.2 / 46.0 | 9,624.1 / 9,436.2 | 83.1 / 51.4 | 3,495 / 3,579 |
+| `ore_ont_3524` | Named remove | 1 | 1,612.2 / 1,608.8 | 1,293.4 / 286.2 | 79.4 / 19.8 / 125.2 | 12,590.4 / 12,292.3 | 20,129.5 / 52.0 | 2,053 / 3,365 |
+| `ore_ont_3524` | Named remove | 4 | 796.9 / 793.6 | 930.9 / 198.5 | 58.7 / 19.1 / 59.3 | 6,486.9 / 6,346.3 | 1,348.9 / 30.2 | 2,175 / 3,257 |
+| `ore_ont_3836` | Named remove | 1 | 1,718.0 / 1,710.9 | 1,337.9 / 204.2 | 119.4 / 0.4 / 27.0 | 8,384.3 / 8,323.1 | 88.4 / 61.4 | 2,368 / 2,645 |
+| `ore_ont_3836` | Named remove | 4 | 838.0 / 838.5 | 853.4 / 139.0 | 65.5 / 0.4 / 18.1 | 5,271.1 / 5,131.1 | 30.6 / 24.4 | 2,383 / 3,138 |
+| `ore_ont_14499` | Synthetic add | 1 | 10.0 / 10.1 | 5.9 / 3.0 | 0.8 / 0.0 / 1.8 | 771.9 / 772.9 | 31.7 / 20.0 | 55 / 301 |
+| `ore_ont_14499` | Synthetic add | 4 | 9.8 / 9.9 | 7.2 / 3.4 | 0.9 / 0.1 / 2.1 | 344.5 / 358.4 | 14.0 / 9.9 | 66 / 326 |
+| `ore_ont_2129` | Synthetic add | 1 | 12.5 / 12.5 | 5.2 / 2.2 | 0.8 / 0.0 / 1.2 | 1,011.7 / 1,023.8 | 31.7 / 19.4 | 49 / 301 |
+| `ore_ont_2129` | Synthetic add | 4 | 10.8 / 10.9 | 6.6 / 2.8 | 0.8 / 0.1 / 1.7 | 382.0 / 385.1 | 12.7 / 9.1 | 79 / 315 |
+
+Sparkles beats ELK on cold and fresh classification on every ontology and
+thread count by 1.9× to 81×, beats ELK on both synthetic-insertion ORE cases
+(2.2–7.2 ms against 9.1–31.7 ms, 1.9× to 8.6× faster), and avoids ELK's
+incremental removal spike on `ore_ont_3524` (1,293.4 ms against 20,129.5 ms on
+one thread, 15.6× faster; 930.9 ms against 1,348.9 ms on four threads). The
+highest captured post-parse Sparkles watermark stays below ELK's cumulative
+watermark on 17 of 20 cells. Classifier retained memory grows by at most 6.7%
+over cold across all 20 cells (peak growth on four-thread `ore_ont_3524`, from
+1,033.8 to 1,102.7 MiB, or 6.67%; 113.9 to 113.9 MiB on one-thread GO; 588.3 to
+588.3 MiB on one-thread ChEBI lite; 1,617.6 to 1,723.7 MiB on four-thread
+`ore_ont_868`).
+
+Two bottlenecks explain where ELK leads on kept edits of large ontologies.
+First, when `coverage` is enabled on an eligible partial classification
+(consistent and complete for the accepted axioms), Sparkles recomputes the
+STAR-module incomplete-class pass from scratch after each edit, whereas ELK
+performs no coverage pass. GO and ChEBI lite exercise that eligible partial
+path through their single excluded `InverseObjectProperties` axiom. A separate
+three-round ABBA confirmation on `atlas` over ten distinct named-subclass
+removals and ten returns per process with `--no-coverage` (`coverage: false`;
+480 incremental edits per engine) provides the coverage-disabled control for
+estimating that cost. Because the timing driver did not export `Stats::coverage`,
+comparing the median of the three round medians on later removals (`edit_idx > 0`)
+between the separate default (`coverage: true`) and disabled (`coverage: false`)
+ten-edit cohorts gives an estimated end-to-end coverage cost of about 798 ms
+(one thread) and 779 ms (four threads) on GO, and 955 ms (one thread) and
+985 ms (four threads) on ChEBI lite. In the table below, each kept process
+summarizes its nine later removals by median, each ABBA round takes the mean
+(equal to the median) of its two processes per arm, and the round ranges report
+the minimum and maximum ratio across the three rounds.
+
+| Case | Threads | Sparkles `--no-coverage` cold / fresh (ms) | Sparkles later removal / restore (ms) | Sparkles fresh / kept round range | ELK cold / fresh (ms) | ELK later removal / restore (ms) | Sparkles / ELK kept round range |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| GO 2026-07-26 | 1 | 328.0 / 327.7 | 89.9 / 88.8 | 3.64–3.64× | 4,999.7 / 5,417.5 | 48.0 / 46.1 | 1.86–1.93× |
+| GO 2026-07-26 | 4 | 132.5 / 132.8 | 61.3 / 60.0 | 2.15–2.18× | 1,720.6 / 1,766.0 | 18.8 / 17.2 | 3.18–3.56× |
+| ChEBI lite 256 | 1 | 1,222.4 / 1,222.9 | 612.4 / 610.2 | 1.99–2.00× | 13,298.7 / 12,957.0 | 119.1 / 113.5 | 4.63–6.01× |
+| ChEBI lite 256 | 4 | 496.8 / 499.0 | 308.2 / 306.9 | 1.62–1.64× | 4,462.2 / 4,482.2 | 38.7 / 37.9 | 7.61–8.07× |
+
+Second, even with coverage disabled or absent, Sparkles' saturation takes only
+0.2–19.8 ms while first-edit end-to-end latency on the twelve large ORE cells
+is 1.84–6.64× the corresponding restore latency (1.86–9.60× for `index_ms +
+taxonomy_ms` medians). End-to-end restore latency then settles to
+139.0–1,486.7 ms for Sparkles against 24.4–419.5 ms end-to-end restore latency
+for ELK (mutation, `flush()` and maintained classification), leaving Sparkles
+1.53–6.57× behind ELK on large ORE restores and 1.86–8.07× behind on
+`--no-coverage` GO and ChEBI lite later removals. Roadmap items 954, 955 and
+1365 track the kept index, taxonomy, first-edit and non-incremental coverage
+costs.
 
 ## Rooted classification by default
 
@@ -4308,6 +4434,12 @@ of the base's time with one thread, above it in every round, and 0.82 to 1.13 wi
 That one-thread fresh-run reading is recorded in roadmap item 1365 for the `atlas` check.
 
 ## Records
+
+The [item 793 ELK incremental parity and timing record](runs/2026-12-01-incremental-elk-atlas-1c2b1bd0/record.json)
+holds the 300-case parity receipts (`0:80` on `stanley`, `80:300` on `atlas`),
+the 384-process default timing samples and 96-process `--no-coverage` GO and
+ChEBI lite confirmation on `atlas`, the verbatim systemd scope journal and lock
+invocations, the timing driver sources and the binary, jar and workload digests.
 
 The [incremental index record](runs/2026-11-29-el-incr-index-boat/record.json) holds the
 raw logs of the Stage 1 TBox run and of the Stage 2b and 2e TBox and ABox runs, the build
