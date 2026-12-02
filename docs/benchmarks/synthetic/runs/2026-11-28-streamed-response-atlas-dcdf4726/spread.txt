@@ -1,0 +1,54 @@
+== 12t exec_ms
+A: processes 48, queries>=0.3ms 20, median range 13.1%, median p90/p10 6.6%
+B: processes 48, queries>=0.3ms 20, median range 7.3%, median p90/p10 3.9%
+C: processes 48, queries>=0.3ms 20, median range 13.7%, median p90/p10 7.0%
+D: processes 48, queries>=0.3ms 20, median range 15.7%, median p90/p10 7.7%
+E: processes 48, queries>=0.3ms 21, median range 13.0%, median p90/p10 7.4%
+F: processes 48, queries>=0.3ms 21, median range 15.8%, median p90/p10 7.7%
+fastest and slowest processes: [(0.874, ('A', 71)), (0.934, ('A', 119)), (0.95, ('B', 179))] [(1.037, ('A', 158)), (1.041, ('A', 156)), (1.042, ('C', 27))]
+process speed p5..p95: 0.972 1.023
+== 12t wall_ms
+A: processes 48, queries>=0.3ms 31, median range 27.4%, median p90/p10 13.4%
+B: processes 48, queries>=0.3ms 31, median range 18.1%, median p90/p10 11.0%
+C: processes 48, queries>=0.3ms 31, median range 16.2%, median p90/p10 6.2%
+D: processes 48, queries>=0.3ms 31, median range 17.0%, median p90/p10 7.2%
+E: processes 48, queries>=0.3ms 31, median range 12.9%, median p90/p10 5.9%
+F: processes 48, queries>=0.3ms 31, median range 14.8%, median p90/p10 7.0%
+fastest and slowest processes: [(0.934, ('A', 204)), (0.948, ('B', 277)), (0.953, ('A', 84))] [(1.025, ('A', 97)), (1.031, ('A', 230)), (1.046, ('A', 134))]
+process speed p5..p95: 0.977 1.017
+== 1t exec_ms
+A: processes 24, queries>=0.3ms 20, median range 3.2%, median p90/p10 1.3%
+B: processes 24, queries>=0.3ms 20, median range 2.5%, median p90/p10 1.6%
+C: processes 24, queries>=0.3ms 20, median range 2.9%, median p90/p10 1.6%
+D: processes 24, queries>=0.3ms 20, median range 3.1%, median p90/p10 1.7%
+E: processes 24, queries>=0.3ms 21, median range 2.8%, median p90/p10 1.7%
+F: processes 24, queries>=0.3ms 21, median range 3.5%, median p90/p10 1.9%
+fastest and slowest processes: [(0.983, ('E', 43)), (0.983, ('F', 140)), (0.986, ('B', 144))] [(1.013, ('E', 104)), (1.02, ('E', 5)), (1.029, ('B', 133))]
+process speed p5..p95: 0.989 1.011
+== 1t wall_ms
+A: processes 24, queries>=0.3ms 31, median range 12.9%, median p90/p10 2.6%
+B: processes 24, queries>=0.3ms 31, median range 13.4%, median p90/p10 3.1%
+C: processes 24, queries>=0.3ms 31, median range 14.1%, median p90/p10 2.3%
+D: processes 24, queries>=0.3ms 31, median range 14.4%, median p90/p10 3.1%
+E: processes 24, queries>=0.3ms 31, median range 9.3%, median p90/p10 2.2%
+F: processes 24, queries>=0.3ms 31, median range 12.6%, median p90/p10 2.4%
+fastest and slowest processes: [(0.944, ('D', 63)), (0.944, ('F', 68)), (0.952, ('E', 128))] [(1.036, ('A', 132)), (1.041, ('C', 16)), (1.041, ('A', 38))]
+process speed p5..p95: 0.963 1.026
+== 12t-rerun exec_ms
+A: processes 48, queries>=0.3ms 7, median range 11.2%, median p90/p10 5.8%
+B: processes 48, queries>=0.3ms 7, median range 12.3%, median p90/p10 4.5%
+C: processes 48, queries>=0.3ms 7, median range 13.8%, median p90/p10 6.9%
+D: processes 48, queries>=0.3ms 7, median range 14.8%, median p90/p10 9.7%
+E: processes 48, queries>=0.3ms 7, median range 13.1%, median p90/p10 8.2%
+F: processes 48, queries>=0.3ms 7, median range 11.7%, median p90/p10 7.5%
+fastest and slowest processes: [(0.749, ('A', 182)), (0.906, ('B', 253)), (0.933, ('C', 208))] [(1.055, ('D', 63)), (1.055, ('A', 84)), (1.062, ('A', 191))]
+process speed p5..p95: 0.958 1.038
+== 12t-rerun wall_ms
+A: processes 48, queries>=0.3ms 12, median range 27.0%, median p90/p10 12.1%
+B: processes 48, queries>=0.3ms 12, median range 23.7%, median p90/p10 11.4%
+C: processes 48, queries>=0.3ms 12, median range 18.9%, median p90/p10 8.7%
+D: processes 48, queries>=0.3ms 12, median range 15.8%, median p90/p10 8.3%
+E: processes 48, queries>=0.3ms 12, median range 16.1%, median p90/p10 7.8%
+F: processes 48, queries>=0.3ms 12, median range 16.3%, median p90/p10 8.5%
+fastest and slowest processes: [(0.902, ('A', 182)), (0.933, ('A', 84)), (0.937, ('A', 158))] [(1.054, ('A', 169)), (1.064, ('A', 71)), (1.066, ('A', 60))]
+process speed p5..p95: 0.969 1.033

@@ -1,0 +1,517 @@
+{
+  "suite": "synthetic",
+  "scale": "1.05m",
+  "kind": "manual A/B with eager controls",
+  "scope": "roadmap item 534, streamed response cost",
+  "host": {
+    "name": "atlas",
+    "cpu": "Intel Core i5-13500",
+    "role": "quiet Intel benchmark worker",
+    "locks": [
+      "~/lanes/.bench.lock",
+      "~/lanes/.heavy.lock"
+    ],
+    "memory_max": "12G",
+    "unit": "wa-534-stream-atlas-timing.service",
+    "invocation": "f2c4cb18cd5547c28212a9df9c9916b0",
+    "started": "2026-11-28T21:39:03Z",
+    "finished": "2026-11-29T06:05:56Z"
+  },
+  "source": {
+    "base": {
+      "commit": "5369883f3fc54763ee0852932b177e037d59c2d1",
+      "tree": "8bd93d85c64623e47caf374af0d7ad173ccc9206",
+      "note": "first parent of fbe62c12, the merge of item 534's hand-off into batch 59"
+    },
+    "tip": {
+      "commit": "dcdf472673a1f84ff58511972bcc2edde39da459",
+      "tree": "ed0ff95cd0c3a59ede3da11c8439eed791816d95"
+    },
+    "commits_between": 852
+  },
+  "native_sha256": {
+    "sparkles-base": "a8c75cac2ee54729b5778889e97379725b8d7b7752db6d12494aa23164689098",
+    "sparkles-tip": "08e955dcf1f9dd664b50e93ea58d565de387fa55496481b46c1fd9ee9c0c5267"
+  },
+  "native_compiler": [
+    "rustc version 1.99.1 (58cf8f9c3 2026-10-13)",
+    "Linker: LLD 23.1.1",
+    "GCC: (GNU) 16.2.0",
+    "clang version 21.1.8"
+  ],
+  "provenance": {
+    "build_host": "wally",
+    "mbx": "1.29.1",
+    "build_command": "bash scripts/nsc-build.sh OUTPUT --locked (release, default features)",
+    "environment": {
+      "CARGO_BUILD_JOBS": "8",
+      "MBX_LEARNED_INCREMENTAL": "false"
+    },
+    "data": {
+      "file": "people-100000.nt.zst",
+      "triples": 1052807,
+      "sha256": "befe6b2d417c379b1abf871abe95b8e8712637ad02f479c2aeffa735b188f4d3"
+    },
+    "harness": {
+      "scripts_commit": "dcdf472673a1f84ff58511972bcc2edde39da459",
+      "patch": "the staged scripts/nsc-bench-remote.sh passes --loc bench=\"stores/${STORE_OF[$1]}\" in place of --loc bench=\"stores/$1\", because the tip refuses symlinked store directories",
+      "nsc_bench_remote_sha256": "f5ead3f30a309d88fc61cbc948e4d708bc8a798f8815373673d0860ea1c28959"
+    }
+  },
+  "method": {
+    "arms": {
+      "A": "base, execution=streaming",
+      "B": "tip, execution=streaming",
+      "C": "base, default (auto)",
+      "D": "tip, default (auto)",
+      "E": "base, execution=eager",
+      "F": "tip, execution=eager"
+    },
+    "format": "application/x-sparkles+json",
+    "client": "curl",
+    "intel_rule": "slower when the lower end of the 95% bootstrap interval of the median per-round ratio is above 1 and more than 0.5 us is added",
+    "validity_rule": "nsc-bench-summary.py: same-binary spread at most 3% and every server process within 5% of the median process speed",
+    "rerun": "select-rerun.py picks 12-thread queries with tip/base at least 1.05 or a slower class; cell 12t-rerun times them with 24 rounds of 20 requests"
+  },
+  "measurement": {
+    "cells": {
+      "12t": {
+        "rounds": 24,
+        "reps": 10,
+        "warmup": 3,
+        "rayon_threads": 12,
+        "server_cpu": "0-11",
+        "client_cpu": "12",
+        "spinners": false,
+        "orders": [
+          "A B C D E F F E D C B A",
+          "B A D C F E E F C D A B"
+        ],
+        "queries": [
+          "class-predicate-list",
+          "class-predicates",
+          "contains",
+          "count-all",
+          "distinct-join",
+          "distinct-obj",
+          "employee-docs",
+          "exists-join",
+          "export-500k",
+          "expr-agg-arg",
+          "expr-bind-group",
+          "expr-order-key",
+          "group-avg",
+          "knows-reach",
+          "lang-filter",
+          "minus",
+          "not-exists",
+          "optional-chain",
+          "optional-count",
+          "order-by-full",
+          "path-plus",
+          "predicate-counts",
+          "predicate-subjects",
+          "range-topk",
+          "regex-iri",
+          "star-join",
+          "star-lookup",
+          "subquery-agg",
+          "two-hop-count",
+          "types-grouped",
+          "values-star"
+        ],
+        "preflight": {
+          "attempt": 1,
+          "idle_pct": 98.89721805763784,
+          "steal_pct": 0.0,
+          "competing": [],
+          "ok": true
+        },
+        "pairs": {
+          "A-B": {
+            "validity": {
+              "spread": 0.13659422726255588,
+              "queries": 20,
+              "unjudged": 0,
+              "speed_min": 0.8734141630995216,
+              "speed_max": 1.040100309099407,
+              "max_spread": 0.03,
+              "max_drift": 0.05,
+              "valid": false
+            },
+            "answers_not_same": {
+              "group-avg": "differ"
+            },
+            "errors": [],
+            "missing": []
+          },
+          "C-D": {
+            "validity": {
+              "spread": 0.20655336889344,
+              "queries": 21,
+              "unjudged": 0,
+              "speed_min": 0.9674975404951446,
+              "speed_max": 1.0402531769663779,
+              "max_spread": 0.03,
+              "max_drift": 0.05,
+              "valid": false
+            },
+            "answers_not_same": {
+              "group-avg": "differ"
+            },
+            "errors": [],
+            "missing": []
+          },
+          "E-F": {
+            "validity": {
+              "spread": 0.16446866048691522,
+              "queries": 21,
+              "unjudged": 0,
+              "speed_min": 0.9671369959567896,
+              "speed_max": 1.0246520602815135,
+              "max_spread": 0.03,
+              "max_drift": 0.05,
+              "valid": false
+            },
+            "answers_not_same": {
+              "group-avg": "differ"
+            },
+            "errors": [],
+            "missing": []
+          },
+          "E-A": {
+            "validity": {
+              "spread": 0.1556843140680475,
+              "queries": 21,
+              "unjudged": 0,
+              "speed_min": 0.8747620059528544,
+              "speed_max": 1.041705380127101,
+              "max_spread": 0.03,
+              "max_drift": 0.05,
+              "valid": false
+            },
+            "answers_not_same": {},
+            "errors": [],
+            "missing": []
+          },
+          "F-B": {
+            "validity": {
+              "spread": 0.19123114374525896,
+              "queries": 21,
+              "unjudged": 0,
+              "speed_min": 0.949713561819734,
+              "speed_max": 1.0240081935666165,
+              "max_spread": 0.03,
+              "max_drift": 0.05,
+              "valid": false
+            },
+            "answers_not_same": {},
+            "errors": [],
+            "missing": []
+          },
+          "F-D": {
+            "validity": {
+              "spread": 0.24964703737186222,
+              "queries": 21,
+              "unjudged": 0,
+              "speed_min": 0.9718780945568298,
+              "speed_max": 1.0309146812294379,
+              "max_spread": 0.03,
+              "max_drift": 0.05,
+              "valid": false
+            },
+            "answers_not_same": {},
+            "errors": [],
+            "missing": []
+          }
+        }
+      },
+      "1t": {
+        "rounds": 12,
+        "reps": 10,
+        "warmup": 3,
+        "rayon_threads": 1,
+        "server_cpu": "2",
+        "client_cpu": "4",
+        "spinners": true,
+        "orders": [
+          "A B C D E F F E D C B A",
+          "B A D C F E E F C D A B"
+        ],
+        "queries": [
+          "class-predicate-list",
+          "class-predicates",
+          "contains",
+          "count-all",
+          "distinct-join",
+          "distinct-obj",
+          "employee-docs",
+          "exists-join",
+          "export-500k",
+          "expr-agg-arg",
+          "expr-bind-group",
+          "expr-order-key",
+          "group-avg",
+          "knows-reach",
+          "lang-filter",
+          "minus",
+          "not-exists",
+          "optional-chain",
+          "optional-count",
+          "order-by-full",
+          "path-plus",
+          "predicate-counts",
+          "predicate-subjects",
+          "range-topk",
+          "regex-iri",
+          "star-join",
+          "star-lookup",
+          "subquery-agg",
+          "two-hop-count",
+          "types-grouped",
+          "values-star"
+        ],
+        "preflight": {
+          "attempt": 1,
+          "idle_pct": 99.65675819781391,
+          "steal_pct": 0.0,
+          "competing": [],
+          "ok": true
+        },
+        "pairs": {
+          "A-B": {
+            "validity": {
+              "spread": 0.04505713804650713,
+              "queries": 20,
+              "unjudged": 0,
+              "speed_min": 0.9871480695251532,
+              "speed_max": 1.0300453790740565,
+              "max_spread": 0.03,
+              "max_drift": 0.05,
+              "valid": false
+            },
+            "answers_not_same": {
+              "group-avg": "differ"
+            },
+            "errors": [],
+            "missing": []
+          },
+          "C-D": {
+            "validity": {
+              "spread": 0.03690382231545852,
+              "queries": 20,
+              "unjudged": 0,
+              "speed_min": 0.9870735044835943,
+              "speed_max": 1.0119729736346,
+              "max_spread": 0.03,
+              "max_drift": 0.05,
+              "valid": false
+            },
+            "answers_not_same": {
+              "group-avg": "differ"
+            },
+            "errors": [],
+            "missing": []
+          },
+          "E-F": {
+            "validity": {
+              "spread": 0.0374034937749137,
+              "queries": 21,
+              "unjudged": 0,
+              "speed_min": 0.9821376109365875,
+              "speed_max": 1.020546187184235,
+              "max_spread": 0.03,
+              "max_drift": 0.05,
+              "valid": false
+            },
+            "answers_not_same": {
+              "group-avg": "differ"
+            },
+            "errors": [],
+            "missing": []
+          },
+          "E-A": {
+            "validity": {
+              "spread": 0.04563896867208794,
+              "queries": 21,
+              "unjudged": 0,
+              "speed_min": 0.9851113953518498,
+              "speed_max": 1.0220086768243388,
+              "max_spread": 0.03,
+              "max_drift": 0.05,
+              "valid": false
+            },
+            "answers_not_same": {},
+            "errors": [],
+            "missing": []
+          },
+          "F-B": {
+            "validity": {
+              "spread": 0.0374034937749137,
+              "queries": 21,
+              "unjudged": 0,
+              "speed_min": 0.9830429125343312,
+              "speed_max": 1.0293231980218525,
+              "max_spread": 0.03,
+              "max_drift": 0.05,
+              "valid": false
+            },
+            "answers_not_same": {},
+            "errors": [],
+            "missing": []
+          },
+          "F-D": {
+            "validity": {
+              "spread": 0.0374034937749137,
+              "queries": 21,
+              "unjudged": 0,
+              "speed_min": 0.9820487912305694,
+              "speed_max": 1.0100689687816242,
+              "max_spread": 0.03,
+              "max_drift": 0.05,
+              "valid": false
+            },
+            "answers_not_same": {},
+            "errors": [],
+            "missing": []
+          }
+        }
+      },
+      "12t-rerun": {
+        "rounds": 24,
+        "reps": 20,
+        "warmup": 3,
+        "rayon_threads": 12,
+        "server_cpu": "0-11",
+        "client_cpu": "12",
+        "spinners": false,
+        "orders": [
+          "A B C D E F F E D C B A",
+          "B A D C F E E F C D A B"
+        ],
+        "queries": [
+          "contains",
+          "expr-agg-arg",
+          "group-avg",
+          "lang-filter",
+          "order-by-full",
+          "path-plus",
+          "predicate-counts",
+          "predicate-subjects",
+          "range-topk",
+          "regex-iri",
+          "subquery-agg",
+          "types-grouped"
+        ],
+        "preflight": {
+          "attempt": 1,
+          "idle_pct": 99.78336943842693,
+          "steal_pct": 0.0,
+          "competing": [],
+          "ok": true
+        },
+        "pairs": {
+          "A-B": {
+            "validity": {
+              "spread": 0.12345213289580648,
+              "queries": 7,
+              "unjudged": 0,
+              "speed_min": 0.7446392157530528,
+              "speed_max": 1.0559682049276737,
+              "max_spread": 0.03,
+              "max_drift": 0.05,
+              "valid": false
+            },
+            "answers_not_same": {
+              "group-avg": "differ"
+            },
+            "errors": [],
+            "missing": []
+          },
+          "C-D": {
+            "validity": {
+              "spread": 0.14808855004764943,
+              "queries": 7,
+              "unjudged": 0,
+              "speed_min": 0.9338786580395291,
+              "speed_max": 1.0557237000866968,
+              "max_spread": 0.03,
+              "max_drift": 0.05,
+              "valid": false
+            },
+            "answers_not_same": {
+              "group-avg": "differ"
+            },
+            "errors": [],
+            "missing": []
+          },
+          "E-F": {
+            "validity": {
+              "spread": 0.13070268573647992,
+              "queries": 7,
+              "unjudged": 0,
+              "speed_min": 0.9541535376692692,
+              "speed_max": 1.0401359698089685,
+              "max_spread": 0.03,
+              "max_drift": 0.05,
+              "valid": false
+            },
+            "answers_not_same": {
+              "group-avg": "differ"
+            },
+            "errors": [],
+            "missing": []
+          },
+          "E-A": {
+            "validity": {
+              "spread": 0.13070268573647992,
+              "queries": 7,
+              "unjudged": 0,
+              "speed_min": 0.7464733457453038,
+              "speed_max": 1.058569173174508,
+              "max_spread": 0.03,
+              "max_drift": 0.05,
+              "valid": false
+            },
+            "answers_not_same": {},
+            "errors": [],
+            "missing": []
+          },
+          "F-B": {
+            "validity": {
+              "spread": 0.12345213289580648,
+              "queries": 7,
+              "unjudged": 0,
+              "speed_min": 0.9053766395915376,
+              "speed_max": 1.0517799105442087,
+              "max_spread": 0.03,
+              "max_drift": 0.05,
+              "valid": false
+            },
+            "answers_not_same": {},
+            "errors": [],
+            "missing": []
+          },
+          "F-D": {
+            "validity": {
+              "spread": 0.14808855004764943,
+              "queries": 7,
+              "unjudged": 0,
+              "speed_min": 0.9578274262774081,
+              "speed_max": 1.054838646367415,
+              "max_spread": 0.03,
+              "max_drift": 0.05,
+              "valid": false
+            },
+            "answers_not_same": {},
+            "errors": [],
+            "missing": []
+          }
+        }
+      }
+    },
+    "answers": "Every arm returned the same row counts and ORDER BY digests on every query, and the same sorted answers within each build. group-avg differs in value digest between the builds in every mode, from item 1084's AVG precision (191f9563). export-500k returned 500,000 distinct rows in every arm.",
+    "valid": false
+  },
+  "assessment_version": 1
+}

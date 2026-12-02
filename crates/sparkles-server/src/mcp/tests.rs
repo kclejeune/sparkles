@@ -176,6 +176,9 @@ mod lint;
 #[path = "phase3_tests.rs"]
 mod phase3;
 
+#[path = "stored_update_tests.rs"]
+mod stored_update;
+
 #[path = "memory_tests.rs"]
 mod memory_tools;
 
@@ -569,6 +572,8 @@ fn expected_input_schemas() -> Vec<(&'static str, Value)> {
                 "reviewedOnly": {"type":"boolean","default":false,"description":"Only reports a person marked reviewed"},
                 "limit": {"type":"integer","minimum":1,"maximum":100,"default":10},
                 "findings": {"type":"boolean","default":true,"description":"Include each report's findings and citations"},
+                "reviewPolicy": {"type":"string","minLength":1,"description":"A review policy of the dataset's evidence settings: select only reports read under that policy"},
+                "matchingPolicy": {"type":"string","minLength":1,"description":"A matching policy of the dataset's evidence settings: resolve entity identities referenced by the returned reports through its resolution map"},
                 "timeoutSeconds": to}}),
         ),
         (
@@ -731,10 +736,25 @@ async fn a03_tool_list() {
             "find_evidence_dependents",
             #[cfg(feature = "ontology")]
             "ontology_axioms",
+            #[cfg(feature = "ontology")]
+            "ontology_entities",
+            #[cfg(feature = "ontology")]
+            "ontology_entity",
+            #[cfg(feature = "ontology")]
+            "ontology_classify",
+            #[cfg(feature = "ontology")]
+            "ontology_dl_query",
+            #[cfg(feature = "ontology")]
+            "ontology_parse",
             "read_chunks",
             "list_sources",
             "ingest_profile",
             "list_branches",
+            "catalog_sources",
+            "catalog_plan",
+            "catalog_harvest",
+            "catalog_import_lock",
+            "catalog_manifest",
         ]
     );
     let mut expected = expected_input_schemas();
@@ -750,20 +770,19 @@ async fn a03_tool_list() {
     {
         expected.insert(at + offset, (def.name, def.input));
     }
-    // the listing-only ontology tool (its own tests check the schema's content)
+    // the ontology tools (their own tests check each schema's content)
     #[cfg(feature = "ontology")]
     {
         let at = expected
             .iter()
             .position(|(n, _)| *n == "read_chunks")
             .unwrap();
-        expected.insert(
-            at,
-            (
-                "ontology_axioms",
-                super::ontology::tool_def(&McpConfig::default()).input,
-            ),
-        );
+        for (offset, def) in super::ontology::tool_defs(&McpConfig::default())
+            .into_iter()
+            .enumerate()
+        {
+            expected.insert(at + offset, (def.name, def.input));
+        }
     }
     // every tool that reads a dataset also takes `branch` (C17 §5.7)
     let br = json!({"type":"string","pattern":"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$","description":"Work on this branch of the dataset instead of main (see list_branches). Your grants apply on the branch as they do on main."});
@@ -778,6 +797,12 @@ async fn a03_tool_list() {
         "list_branches",
         json!({"type":"object","additionalProperties":false,"properties":{"dataset": expected[1].1["properties"]["dataset"].clone()}}),
     ));
+    expected.extend(
+        super::catalog::tool_defs()
+            .into_iter()
+            .filter(|def| def.read_only)
+            .map(|def| (def.name, def.input)),
+    );
     assert_eq!(expected.len(), tools.len());
     for ((name, schema), tool) in expected.into_iter().zip(tools) {
         assert_eq!(tool["name"], name);
@@ -790,7 +815,7 @@ async fn a03_tool_list() {
         assert!(tool["title"].is_string() && tool["description"].is_string());
         assert_eq!(
             tool.get("outputSchema").is_some(),
-            name != "sparql_query" && name != "recall",
+            name != "sparql_query" && name != "recall" && !super::catalog::READ.contains(&name),
             "{name}"
         );
         // no composition keywords or references anywhere
@@ -938,7 +963,12 @@ async fn stored_queries_are_tools() {
     let put = |name: &str, def: Value| {
         let d: sparkles::stored::Definition = serde_json::from_value(def).unwrap();
         ds.queries
-            .put(name, d, sparkles::stored::Change::default())
+            .put(
+                name,
+                d,
+                sparkles::stored::Change::default(),
+                sparkles::stored::Viewer::TRUSTED,
+            )
             .unwrap();
     };
     put(
@@ -2524,6 +2554,7 @@ fn question_schema_ranking_cannot_reveal_a_hidden_predicate_from_cached_report()
             grant: None,
 
             preparation: None,
+            stored_writes: None,
         };
         let args = json!({"dataset":"t","graph":"union","query":"secret predicate","limit":1});
         match server
@@ -2535,7 +2566,7 @@ fn question_schema_ranking_cannot_reveal_a_hidden_predicate_from_cached_report()
             .unwrap()
         {
             Outcome::Structured(value) => value,
-            Outcome::Text(_) => panic!("expected structured schema"),
+            Outcome::Text(_) | Outcome::Retained(_) => panic!("expected structured schema"),
         }
     };
     // First populate the unrestricted report cache with the hidden predicate.
@@ -2575,6 +2606,7 @@ fn real_request_preparation_survives_branch_continuation_and_aggregate_refusal()
         held: None,
         grant: Some(grant.clone()),
         preparation: None,
+        stored_writes: None,
     };
     server.prepare_call(&mut call).unwrap();
     // The request root charges the layouts it allocates.

@@ -39,6 +39,24 @@ pub(super) struct Request {
     sample_limit: usize,
 }
 
+/// The entailment-preview controls of a write request read as text. A stored update's
+/// run reads them too, so [`sparkles::stored::RESERVED_UPDATE`] holds each one.
+#[cfg_attr(not(feature = "reasoning"), allow(dead_code))]
+pub(crate) const ANALYSIS_TEXT_CONTROLS: &[&str] = &["profile", "rules"];
+
+/// The entailment-preview controls of a write request read as JSON, which
+/// [`sparkles::stored::RESERVED`] or [`sparkles::stored::RESERVED_UPDATE`] holds.
+#[cfg_attr(not(feature = "reasoning"), allow(dead_code))]
+pub(crate) const ANALYSIS_JSON_CONTROLS: &[&str] = &[
+    "inputs",
+    "vocabularies",
+    "geoDefaultGeometry",
+    "timeout",
+    "maxMemory",
+    "maxInferred",
+    "threads",
+];
+
 /// `true`, `false` or empty (true); anything else is refused, so that a misspelt flag
 /// never turns a preview into a write.
 pub(super) fn flag(v: &str, what: &str) -> ApiResult<bool> {
@@ -215,20 +233,12 @@ impl Request {
         {
             let mut request = request;
             let mut value = serde_json::Map::new();
-            for key in ["profile", "rules"] {
+            for &key in ANALYSIS_TEXT_CONTROLS {
                 if let Some(text) = params.get(key) {
                     value.insert(key.into(), text.into());
                 }
             }
-            for key in [
-                "inputs",
-                "vocabularies",
-                "geoDefaultGeometry",
-                "timeout",
-                "maxMemory",
-                "maxInferred",
-                "threads",
-            ] {
+            for &key in ANALYSIS_JSON_CONTROLS {
                 if let Some(text) = params.get(key) {
                     value.insert(
                         key.into(),
@@ -303,7 +313,7 @@ impl Request {
             request.analysis.timeout = self
                 .analysis_deadline
                 .map(|deadline| deadline.saturating_duration_since(std::time::Instant::now()));
-            let document = ds.dataset.reasoning().diff(&request)?.to_json();
+            let document = ds.dataset.reasoning().diff_admitted(&request)?.to_json();
             if let Some(limit) = self.max_result_bytes {
                 let size = serde_json::to_vec(&document).unwrap().len() as u64;
                 if size > limit {
@@ -338,7 +348,7 @@ impl Request {
                     doc["entailments"] = ds
                         .dataset
                         .reasoning()
-                        .diff_preview(preview, &request)?
+                        .diff_preview_admitted(preview, &request)?
                         .to_json();
                 } else {
                     doc["entailments"] = J::Null;

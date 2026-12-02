@@ -2,7 +2,7 @@
 //! reference reasoner and the measurements of `docs/benchmarks/el-classification`.
 //!
 //! ```text
-//! el_classify [--threads N] [--counting] [--no-number-order] [--rooted] [--dl-work N] [--dl-attempt-work N] [--no-dl-steps] [--ofn-out FILE] [--taxonomy FILE] [--repeat N] [--heap] [--owned] INPUT
+//! el_classify [--el-only] [--threads N] [--expansion cautious|eager] [--max-memory BYTES] [--dl-work N] [--no-coverage] [--coverage-work N] [--dl-attempt-work N] [--dl-attempt-width N] [--ofn-out FILE] [--taxonomy FILE] [--repeat N] [--heap] [--owned] INPUT
 //! ```
 //!
 //! INPUT is functional-style syntax (`.ofn`, or any file that starts with `Prefix(` or
@@ -16,13 +16,15 @@
 //! ontology, and `--owned` gives them to a classifier that keeps its own copy instead.
 //! `--heap` also counts the bytes allocated, which slows the run, and reports the most
 //! that the last run's classification held at once beyond the axioms read, for the
-//! comparison with the classifier's estimate.
+//! comparison with the classifier's estimate. `classifyMs` includes the modules' pass of a
+//! run that leaves axioms out (`coverageMs`), and `--no-coverage` turns that pass off for a
+//! comparison with a profile reasoner such as ELK, which reports no such pass.
 
 #![recursion_limit = "256"]
 
 use oxrdf::Triple;
 use oxrdfio::{RdfFormat, RdfParser};
-use sparkles_owl::classify::{Classifier, Gap, Limits, Saturation, logical};
+use sparkles_owl::classify::{Classifier, Expansion, Gap, Limits, Saturation, logical};
 use sparkles_owl::{Axiom, ofn, ofn_read, read};
 use std::alloc::{GlobalAlloc, Layout};
 use std::io::Write;
@@ -83,13 +85,13 @@ fn main() {
     let mut heap = false;
     let mut el_only = false;
     let mut owned = false;
-    let mut eager = false;
+    let mut expansion = Expansion::Cautious;
+    let mut max_memory = None;
     let mut dl_work: Option<usize> = None;
+    let mut coverage_work: Option<usize> = None;
+    let mut coverage = true;
     let mut dl_attempt_work: Option<usize> = None;
-    let mut counting = false;
-    let mut number_order = true;
-    let mut rooted = false;
-    let mut dl_steps = true;
+    let mut dl_attempt_width: Option<usize> = None;
     let mut input = None;
     while let Some(a) = args.next() {
         match a.as_str() {
@@ -100,21 +102,39 @@ fn main() {
             "--heap" => heap = true,
             "--owned" => owned = true,
             "--el-only" => el_only = true,
-            "--eager" => eager = true,
-            "--counting" => counting = true,
-            "--number-order" => number_order = true,
-            "--no-number-order" => number_order = false,
-            "--rooted" => rooted = true,
-            "--dl-steps" => dl_steps = true,
-            "--no-dl-steps" => dl_steps = false,
+            "--eager" => expansion = Expansion::Eager,
+            "--expansion" => {
+                expansion = match args.next().as_deref() {
+                    Some("cautious") => Expansion::Cautious,
+                    Some("eager") => Expansion::Eager,
+                    _ => panic!("--expansion takes cautious or eager"),
+                };
+            }
+            "--max-memory" => {
+                max_memory = Some(
+                    args.next()
+                        .and_then(|v| v.parse().ok())
+                        .expect("--max-memory BYTES"),
+                );
+            }
             "--dl-work" => dl_work = args.next().and_then(|v| v.parse().ok()),
+            "--no-coverage" => coverage = false,
+            "--coverage-work" => coverage_work = args.next().and_then(|v| v.parse().ok()),
             "--dl-attempt-work" => dl_attempt_work = args.next().and_then(|v| v.parse().ok()),
+            "--dl-attempt-width" => dl_attempt_width = args.next().and_then(|v| v.parse().ok()),
+            "--" => {
+                if let Some(path) = args.last() {
+                    input = Some(path);
+                }
+                break;
+            }
+            _ if a.starts_with('-') => panic!("unknown option {a}"),
             _ => input = Some(a),
         }
     }
     let Some(input) = input else {
         eprintln!(
-            "usage: el_classify [--threads N] [--counting] [--no-number-order] [--rooted] [--dl-work N] [--dl-attempt-work N] [--no-dl-steps] [--el-only] [--eager] [--ofn-out FILE] [--taxonomy FILE] INPUT"
+            "usage: el_classify [--threads N] [--expansion cautious|eager] [--max-memory BYTES] [--dl-work N] [--dl-attempt-work N] [--dl-attempt-width N] [--el-only] [--eager] [--ofn-out FILE] [--taxonomy FILE] [--] INPUT"
         );
         std::process::exit(2);
     };
@@ -164,17 +184,13 @@ fn main() {
     let limits = Limits {
         threads,
         el_only,
-        expansion: if eager {
-            sparkles_owl::classify::Expansion::Eager
-        } else {
-            sparkles_owl::classify::Expansion::Cautious
-        },
+        expansion,
+        max_memory,
         dl_work,
+        coverage,
+        coverage_work,
         dl_attempt_work,
-        counting,
-        rooted,
-        number_order,
-        dl_steps,
+        dl_attempt_width,
         ..Limits::default()
     };
     let mut times = Vec::new();
@@ -228,16 +244,6 @@ fn main() {
             eprintln!("excluded {:?}: {:?}", e.gap, e.axiom);
         }
     }
-    let outside = excluded
-        .iter()
-        .filter(|e| matches!(e.gap, Gap::Outside { .. }))
-        .count();
-    let mut partial: std::collections::BTreeMap<&str, usize> = Default::default();
-    for e in &excluded {
-        if let Gap::Partial(why) = e.gap {
-            *partial.entry(why).or_default() += 1;
-        }
-    }
     if let Some(path) = &tax_out {
         let t = &out.taxonomy;
         let mut lines: Vec<String> = Vec::new();
@@ -262,64 +268,226 @@ fn main() {
             writeln!(f, "{l}").expect("write taxonomy");
         }
     }
+    let measured = measures(
+        &out,
+        &input,
+        axioms.len(),
+        read_ms,
+        &times,
+        &add_times,
+        rss_read,
+        heap.then(|| PEAK.load(Ordering::Relaxed)),
+    );
+    println!("{}", report(answer(&out, &excluded, rules), measured));
+}
+
+/// The report's line: the fields of [`answer`] and those of [`measures`].
+fn report(answer: serde_json::Value, measures: serde_json::Value) -> serde_json::Value {
+    let mut report = answer;
+    if let (Some(r), serde_json::Value::Object(m)) = (report.as_object_mut(), measures) {
+        r.extend(m);
+    }
+    report
+}
+
+/// The fields of the report that count and time the run.
+#[allow(clippy::too_many_arguments)]
+fn measures(
+    out: &sparkles_owl::classify::Classification,
+    input: &str,
+    axioms: usize,
+    read_ms: f64,
+    times: &[f64],
+    add_times: &[f64],
+    rss_read: Option<u64>,
+    peak_heap: Option<isize>,
+) -> serde_json::Value {
     let s = &out.stats;
     let median = |times: &[f64]| {
         let mut v = times.to_vec();
         v.sort_by(|a, b| a.total_cmp(b));
-        v[v.len() / 2]
+        v.get(v.len() / 2).copied().unwrap_or(0.0)
     };
-    println!(
-        "{}",
-        serde_json::json!({
-            "input": input,
-            "axioms": axioms.len(),
-            "classes": out.taxonomy.classes().count(),
-            "nodes": out.taxonomy.nodes().len(),
-            "unsatisfiable": out.taxonomy.unsatisfiable().count(),
-            "consistent": out.consistent,
-            "complete": out.complete,
-            "incomplete": out.incomplete.iter().map(|c| c.as_str()).collect::<Vec<_>>(),
-            "consistency": match out.consistency {
-                sparkles_owl::classify::Consistency::Consistent => "consistent",
-                sparkles_owl::classify::Consistency::Inconsistent => "inconsistent",
-                sparkles_owl::classify::Consistency::Unknown => "unknown",
-            },
-            "outside": outside + rules,
-            "rules": rules,
-            "tier": s.tier.as_str(),
-            "outsideHorn": s.outside_el.horn,
-            "outsideDisjunctive": s.outside_el.disjunctive,
-            "outsideGlobal": s.outside_el.global,
-            "outsideTaken": s.outside_el.taken,
-            "conjunctions": s.conjunctions,
-            "hornOverBudget": s.horn_over_budget,
-            "clauses": s.clauses,
-            "dlContexts": s.dl_contexts,
-            "dlOverBudget": s.dl_over_budget,
-            "dlTests": s.dl_tests,
-            "dlStored": s.dl_stored,
-            "dlWork": s.dl_work,
-            "dlCountingOver": s.dl_counting_over,
-            "dlRootedOver": s.dl_rooted_over,
-            "dlAttemptOver": s.dl_attempt_over,
-            "dlTestsHeld": s.dl_tests_held,
-            "dlTestingMs": s.dl_testing.as_secs_f64() * 1000.0,
-            "partial": partial,
-            "threads": s.threads,
-            "readMs": read_ms,
-            "classifyMs": times,
-            "classifyMedianMs": median(&times),
-            "addMs": median(&add_times),
-            "indexMs": s.index.as_secs_f64() * 1000.0,
-            "saturationMs": s.saturation.as_secs_f64() * 1000.0,
-            "taxonomyMs": s.taxonomy.as_secs_f64() * 1000.0,
-            "contexts": s.contexts,
-            "conclusions": s.conclusions,
-            "estimatedBytes": s.memory,
-            "peakEstimatedBytes": s.peak_memory,
-            "peakRssKibAfterRead": rss_read,
-            "peakRssKib": peak_rss_kib(),
-            "peakHeapBytes": heap.then(|| PEAK.load(Ordering::Relaxed)),
-        })
-    );
+    serde_json::json!({
+        "input": input,
+        "axioms": axioms,
+        "classes": out.taxonomy.classes().count(),
+        "nodes": out.taxonomy.nodes().len(),
+        "unsatisfiable": out.taxonomy.unsatisfiable().count(),
+        "consistent": out.consistent,
+        "conjunctions": s.conjunctions,
+        "clauses": s.clauses,
+        "dlContexts": s.dl_contexts,
+        "dlTests": s.dl_tests,
+        "dlStored": s.dl_stored,
+        "dlWork": s.dl_work,
+        "dlRootedSpent": s.dl_rooted_spent,
+        "dlRootedRestarts": s.dl_rooted_restarts,
+        "dlRootedMerged": s.dl_rooted_merged,
+        "dlRootedSplits": s.dl_rooted_splits,
+        "dlRootedLeaves": s.dl_rooted_leaves,
+        "dlTestsHeld": s.dl_tests_held,
+        "dlTestingMs": s.dl_testing.as_secs_f64() * 1000.0,
+        "threads": s.threads,
+        "readMs": read_ms,
+        "classifyMs": times,
+        "classifyMedianMs": median(times),
+        "addMs": median(add_times),
+        "indexMs": s.index.as_secs_f64() * 1000.0,
+        "saturationMs": s.saturation.as_secs_f64() * 1000.0,
+        "taxonomyMs": s.taxonomy.as_secs_f64() * 1000.0,
+        "coverageMs": s.coverage.as_secs_f64() * 1000.0,
+        "coverageOver": s.coverage_over,
+        "coverageStopped": s.coverage_stopped,
+        "contexts": s.contexts,
+        "conclusions": s.conclusions,
+        "estimatedBytes": s.memory,
+        "peakEstimatedBytes": s.peak_memory,
+        "peakRssKibAfterRead": rss_read,
+        "peakRssKib": peak_rss_kib(),
+        "peakHeapBytes": peak_heap,
+    })
+}
+
+/// The fields of the report that say what the answer claims: whether it is complete, the
+/// axioms it left out and the fallbacks it took. An answer claims every subsumption only
+/// when `complete` is true, `incomplete` is empty, `outside` is 0 and no fallback is set.
+fn answer(
+    out: &sparkles_owl::classify::Classification,
+    excluded: &[sparkles_owl::classify::Excluded],
+    rules: usize,
+) -> serde_json::Value {
+    let s = &out.stats;
+    let outside = excluded
+        .iter()
+        .filter(|e| matches!(e.gap, Gap::Outside { .. }))
+        .count();
+    let mut partial: std::collections::BTreeMap<&str, usize> = Default::default();
+    for e in excluded {
+        if let Gap::Partial(why) = e.gap {
+            *partial.entry(why).or_default() += 1;
+        }
+    }
+    // the SWRL rules the reader passed over are outside what the coverage can test, so
+    // they leave the consistency unknown and every class incomplete
+    let incomplete: Vec<&str> = if rules > 0 {
+        out.taxonomy
+            .classes()
+            .map(|c| c.as_str())
+            .filter(|c| {
+                *c != sparkles_owl::vocab::OWL_THING && *c != sparkles_owl::vocab::OWL_NOTHING
+            })
+            .collect()
+    } else {
+        out.incomplete.iter().map(|c| c.as_str()).collect()
+    };
+    serde_json::json!({
+        "complete": out.complete && rules == 0,
+        "completeForTaken": out.complete_for_taken,
+        "incomplete": incomplete,
+        "consistency": match out.consistency {
+            _ if rules > 0 => "unknown",
+            sparkles_owl::classify::Consistency::Consistent => "consistent",
+            sparkles_owl::classify::Consistency::Inconsistent => "inconsistent",
+            sparkles_owl::classify::Consistency::Unknown => "unknown",
+        },
+        "outside": outside + rules,
+        "rules": rules,
+        "tier": s.tier.as_str(),
+        "outsideHorn": s.outside_el.horn,
+        "outsideDisjunctive": s.outside_el.disjunctive,
+        "outsideGlobal": s.outside_el.global,
+        "outsideTaken": s.outside_el.taken,
+        "hornOverBudget": s.horn_over_budget,
+        "hornRangesLeftOut": s.horn_ranges_left_out,
+        "dlOverBudget": s.dl_over_budget,
+        "dlCountingOver": s.dl_counting_over,
+        "dlRootedOver": s.dl_rooted_over,
+        "dlRootedDeclined": s.dl_rooted_declined,
+        "dlAttemptOver": s.dl_attempt_over,
+        "partial": partial,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The report keeps every field it had, and adds `dlRootedDeclined`.
+    #[test]
+    fn the_report_has_every_field() {
+        let doc = ofn_read::parse_with(
+            "Prefix(:=<http://example.org/h#>) Ontology(SubClassOf(:A :B))",
+            ofn_read::Options { skip_rules: true },
+        )
+        .expect("parse");
+        let mut k = Classifier::of(&doc.axioms);
+        let out = k.classify(&Limits::default()).expect("classify");
+        let r = report(
+            answer(&out, &k.excluded(), 0),
+            measures(&out, "in", 1, 0.0, &[1.0], &[1.0], None, None),
+        );
+        let mut have: Vec<&str> = r.as_object().unwrap().keys().map(|k| k.as_str()).collect();
+        have.sort_unstable();
+        let mut want = vec![
+            "addMs",
+            "axioms",
+            "classes",
+            "classifyMedianMs",
+            "classifyMs",
+            "clauses",
+            "complete",
+            "completeForTaken",
+            "conclusions",
+            "conjunctions",
+            "consistency",
+            "consistent",
+            "contexts",
+            "coverageMs",
+            "coverageOver",
+            "coverageStopped",
+            "dlAttemptOver",
+            "dlContexts",
+            "dlCountingOver",
+            "dlOverBudget",
+            "dlRootedDeclined",
+            "dlRootedLeaves",
+            "dlRootedMerged",
+            "dlRootedOver",
+            "dlRootedRestarts",
+            "dlRootedSpent",
+            "dlRootedSplits",
+            "dlStored",
+            "dlTests",
+            "dlTestingMs",
+            "dlTestsHeld",
+            "dlWork",
+            "estimatedBytes",
+            "hornOverBudget",
+            "hornRangesLeftOut",
+            "incomplete",
+            "indexMs",
+            "input",
+            "nodes",
+            "outside",
+            "outsideDisjunctive",
+            "outsideGlobal",
+            "outsideHorn",
+            "outsideTaken",
+            "partial",
+            "peakEstimatedBytes",
+            "peakHeapBytes",
+            "peakRssKib",
+            "peakRssKibAfterRead",
+            "readMs",
+            "rules",
+            "saturationMs",
+            "taxonomyMs",
+            "threads",
+            "tier",
+            "unsatisfiable",
+        ];
+        want.sort_unstable();
+        assert_eq!(have, want);
+    }
 }

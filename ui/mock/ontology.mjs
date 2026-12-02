@@ -1206,11 +1206,15 @@ const keptClassifications = new WeakMap();
 const classificationKey = (graph, imports, mode) =>
   JSON.stringify([graph, imports !== false && imports !== 'false', mode ?? 'lenient']);
 const fingerprint = (value) => createHash('sha256').update(JSON.stringify(value)).digest('hex');
-function mockClassification(ds, graph, commit, body, taxonomy) {
+function mockClassification(ds, graph, commit, body, taxonomy, opts = {}) {
   const input = classificationKey(graph, body.imports, body.mode);
   const boundStoreId = `mock:${ds.name}@${ds.branchName ?? 'main'}`;
-  const inputFingerprint = fingerprint([boundStoreId, commit, input, !!body.assertions]);
-  const contentFingerprint = fingerprint(taxonomy.nodes);
+  const partial = !!opts.partial;
+  const incomplete = opts.incomplete ?? [];
+  const consistency = opts.consistency ?? 'consistent';
+  const tier = opts.tier ?? 'el';
+  const inputFingerprint = fingerprint([boundStoreId, commit, input, !!body.assertions, false]);
+  const contentFingerprint = fingerprint([taxonomy.nodes, tier, partial, consistency, incomplete]);
   const sources = [
     { kind: 'requestedGraph', ordinal: 0, graph },
     { kind: 'resolvedGraph', ordinal: 1, graph, requested: true },
@@ -1252,13 +1256,16 @@ function mockClassification(ds, graph, commit, body, taxonomy) {
     taxonomy,
     sources,
     name,
+    incomplete,
+    incompleteSet: new Set(incomplete),
     outcome: {
-      tier: 'el',
-      partial: false,
-      complete: true,
-      consistency: 'consistent',
+      tier,
+      partial,
+      complete: !partial,
+      consistency,
       excludedCount: 0,
-      incompleteCount: 0,
+      incompleteCount: incomplete.length,
+      unmappedCount: 0,
     },
     identity: {
       boundStoreId,
@@ -1748,33 +1755,27 @@ export async function handleOntology(req, res, url, seg, ctx) {
   });
   const terminology = (o) => o.axioms.filter((a) => !ASSERTION_TYPES.has(a.json.type));
 
-  if (req.method === 'GET' && sub === 'classification') {
-    res.setHeader('Cache-Control', 'no-store');
-    const kept = keptClassifications.get(ds);
-    const selected = /^commit:\d+$/.test(p.get('at') ?? '') ? Number(p.get('at').slice(7)) : head();
+  const kept = keptClassifications.get(ds);
+  const selected = /^commit:\d+$/.test(p.get('at') ?? '') ? Number(p.get('at').slice(7)) : head();
+  function keptStatus(about) {
     const matches = kept?.input === classificationKey(graph, p.get('imports'), p.get('mode'));
-    const available =
-      matches &&
-      kept.result.classifiedCommit === selected &&
-      (!p.has('resultId') || p.get('resultId') === kept.result.resultId);
-    const status = available ? 'available' : matches ? 'mismatch' : 'unavailable';
-    const about = p.get('about');
+    const sameCommit = matches && kept.result.classifiedCommit === selected;
+    const sameResult = !p.has('resultId') || p.get('resultId') === kept?.result.resultId;
+    const available = sameCommit && sameResult;
     const entityNode = available
       ? kept.taxonomy.nodes.find((n) => n.classes.includes(about))
       : null;
     const present = !!entityNode;
-    const part = p.get('part') ?? 'status';
-    const offset = Number(p.get('offset') ?? 0);
-    const limit = Number(p.get('limit') ?? 100);
-    const rows =
-      available && part !== 'status'
-        ? mockClassificationRows(kept, part, about, p.get('lang'))
-        : null;
-    send(res, 200, {
-      dataset: ds.name,
+    return {
       commit: selected,
-      status,
-      reason: available ? null : matches ? 'resultMismatch' : 'notKept',
+      status: available ? 'available' : matches ? 'mismatch' : 'unavailable',
+      reason: available
+        ? null
+        : !matches
+          ? 'notKept'
+          : sameResult
+            ? 'commitMismatch'
+            : 'resultChanged',
       result: available ? kept.result : null,
       outcome: available ? kept.outcome : null,
       entity:
@@ -1783,6 +1784,7 @@ export async function handleOntology(req, res, url, seg, ctx) {
               iri: about,
               present,
               unsatisfiable: present ? false : null,
+              incomplete: present ? (kept.incompleteSet?.has(about) ?? false) : null,
               representative: entityNode?.classes[0] ?? null,
               equivalenceCount: entityNode?.classes.length ?? null,
               children: entityNode?.children ?? null,
@@ -1790,18 +1792,33 @@ export async function handleOntology(req, res, url, seg, ctx) {
             }
           : null,
       activity: null,
-      staleCommit: matches && !available ? kept.result.classifiedCommit : null,
-      page: rows
-        ? {
-            part,
-            about,
-            offset,
-            limit,
-            total: rows.length,
-            items: rows.slice(offset, offset + limit),
-            nextOffset: offset + limit < rows.length ? offset + limit : null,
-          }
-        : null,
+      staleCommit:
+        matches && !sameCommit && !p.has('resultId') ? kept.result.classifiedCommit : null,
+    };
+  }
+  function keptPage(part, about) {
+    const rows = mockClassificationRows(kept, part, about, p.get('lang'));
+    const offset = Number(p.get('offset') ?? 0);
+    const limit = Number(p.get('limit') ?? 100);
+    return {
+      part,
+      about,
+      offset,
+      limit,
+      total: rows.length,
+      items: rows.slice(offset, offset + limit),
+      nextOffset: offset + limit < rows.length ? offset + limit : null,
+    };
+  }
+  if (req.method === 'GET' && sub === 'classification') {
+    res.setHeader('Cache-Control', 'no-store');
+    const about = p.get('about');
+    const status = keptStatus(about);
+    const part = p.get('part') ?? 'status';
+    send(res, 200, {
+      dataset: ds.name,
+      ...status,
+      page: status.result && part !== 'status' ? keptPage(part, about) : null,
     });
     return true;
   }
@@ -1832,6 +1849,15 @@ export async function handleOntology(req, res, url, seg, ctx) {
       closure: p.get('imports') === 'false' ? [] : closureOf(ds, graph).edges,
       cached: false,
     };
+    const view = p.get('view') ?? 'full';
+    if (view !== 'full' && view !== 'head')
+      return (fail(res, 400, `view must be full or head, not '${view}'`), true);
+    if (view === 'head') {
+      // the head (ROADMAP item 735) leaves out what the mapping of the whole graph counts
+      for (const k of ['axioms', 'axiomCount', 'triples', 'unmapped', 'diagnostics', 'cached'])
+        delete body[k];
+      body.view = 'head';
+    }
     send(res, 200, body, 'application/json', { ETag: etag(ds, head()) });
     return true;
   }
@@ -2111,6 +2137,47 @@ export async function handleOntology(req, res, url, seg, ctx) {
     return true;
   }
   if (req.method === 'GET' && sub === 'axioms') {
+    if (p.get('classification') === 'kept') {
+      res.setHeader('Cache-Control', 'no-store');
+      const about = p.get('about');
+      const status = keptStatus(about);
+      const limit = Number(p.get('limit') ?? 100);
+      const offset = Number(p.get('offset') ?? 0);
+      const types = p.get('type')?.split(',');
+      const rows = status.result
+        ? kept.taxonomy.nodes
+            .flatMap((node) => [
+              ...(node.classes.length > 1
+                ? [{ type: 'EquivalentClasses', classes: node.classes }]
+                : []),
+              ...node.parents.map((parent) => ({
+                type: 'SubClassOf',
+                subClass: node.classes[0],
+                superClass: kept.taxonomy.nodes[parent].classes[0],
+              })),
+            ])
+            .filter(
+              (axiom) =>
+                (!about || mentions(axiom, about)) && (!types || types.includes(axiom.type)),
+            )
+        : null;
+      send(res, 200, {
+        dataset: ds.name,
+        ...status,
+        source: 'keptClassification',
+        axioms:
+          rows?.slice(offset, offset + limit).map((axiom) => ({
+            type: axiom.type,
+            ofn: r.axiom(axiom),
+            axiom,
+          })) ?? null,
+        total: rows?.length ?? null,
+        offset,
+        limit,
+        next: rows && offset + limit < rows.length ? offset + limit : null,
+      });
+      return true;
+    }
     const o = readOntology(ds, graph);
     const types = p.get('type')?.split(',');
     const about = p.get('about');
@@ -2181,13 +2248,23 @@ export async function handleOntology(req, res, url, seg, ctx) {
     return true;
   }
   if (req.method === 'GET' && sub === 'entity') {
-    const o = readOntology(ds, graph);
+    const classified = p.get('classification') === 'kept';
+    if (classified) res.setHeader('Cache-Control', 'no-store');
+    const store = classified && selected !== head() ? storeAt(ds, selected) : ds.store;
+    if (!store)
+      return (
+        fail(res, 410, `commit ${selected} is not reconstructable`, { code: 'history-gone' }), true
+      );
+    const o = readOntology(store === ds.store ? ds : pastView(ds, store), graph);
     const iri = p.get('iri');
-    if (!iri || !o.kinds.has(iri))
+    const kinds = o.kinds.get(iri);
+    const kind = p.get('kind');
+    if (!iri || !kinds || (kind && !kinds.has(kind)))
       return (
         fail(res, 404, `the ontology neither declares nor uses <${iri}>`, { code: 'not-found' }),
         true
       );
+    const status = classified ? keptStatus(iri) : null;
     const labels = o.axioms
       .filter(
         (a) =>
@@ -2199,7 +2276,20 @@ export async function handleOntology(req, res, url, seg, ctx) {
     send(res, 200, {
       ...opened(o),
       iri,
-      kinds: [...o.kinds.get(iri)],
+      commit: classified ? selected : head(),
+      kinds: kind ? [kind] : [...kinds],
+      ...(status
+        ? {
+            classification: {
+              ...status,
+              source: 'keptClassification',
+              covers: ['namedClass'],
+              parents: status.entity?.present ? keptPage('parents', iri) : null,
+              children: status.entity?.present ? keptPage('children', iri) : null,
+              equivalents: status.entity?.present ? keptPage('equivalents', iri) : null,
+            },
+          }
+        : {}),
       labels,
       annotations: [],
       assertions: false,
@@ -2283,15 +2373,46 @@ export async function handleOntology(req, res, url, seg, ctx) {
   }
   if (req.method === 'POST' && sub === 'classify') {
     const body = JSON.parse((await readBody(req)) || '{}');
+    if (body.expansion != null && body.expansion !== 'cautious' && body.expansion !== 'eager')
+      return (fail(res, 400, `expansion must be cautious or eager, not '${body.expansion}'`), true);
+    const rawTimeout = p.get('timeout');
+    const timeoutSecs =
+      rawTimeout != null && Number.isFinite(Number(rawTimeout)) && Number(rawTimeout) > 0
+        ? Number(rawTimeout)
+        : null;
     const o = readOntology(ds, body.graph ?? graph);
     const c = classify(o);
+    const partialRequested = !!body.partial || p.get('partial') === 'true';
+    const isPartial = partialRequested && timeoutSecs != null;
+    const allNamed = c.nodes
+      .slice(2)
+      .flatMap((n) => n.classes)
+      .sort();
+    const unknownConsistency = isPartial && timeoutSecs <= 0.5;
+    const incomplete = isPartial
+      ? unknownConsistency
+        ? allNamed
+        : allNamed.length <= 1
+          ? allNamed
+          : allNamed.filter((_, idx) => idx % 2 === 1)
+      : [];
+    const incompleteSet = new Set(incomplete);
+    const partialOpts = isPartial
+      ? {
+          tier: 'disjunctive',
+          partial: true,
+          consistency: unknownConsistency ? 'unknown' : 'consistent',
+          incomplete,
+        }
+      : {};
     const cached = keptClassifications.get(ds);
     const key = classificationKey(body.graph ?? graph, body.imports, body.mode);
+    const canKeep = !body.assertions && !isPartial;
     const kept =
-      !body.assertions && cached?.input === key && cached.result.classifiedCommit === head()
+      canKeep && cached?.input === key && cached.result.classifiedCommit === head()
         ? cached
-        : mockClassification(ds, body.graph ?? graph, head(), body, c);
-    if (!body.assertions) keptClassifications.set(ds, kept);
+        : mockClassification(ds, body.graph ?? graph, head(), body, c, partialOpts);
+    if (canKeep) keptClassifications.set(ds, kept);
     const limit = body.limit ?? 100;
     const offset = body.offset ?? 0;
     const nodes = c.nodes.slice(offset, offset + limit).map((n) => ({
@@ -2309,6 +2430,7 @@ export async function handleOntology(req, res, url, seg, ctx) {
         node: i,
         iri: body.about,
         unsatisfiable: false,
+        incomplete: incompleteSet.has(body.about),
         parentClasses: n.parents.map((x) => c.nodes[x].classes[0]),
       };
     }
@@ -2332,13 +2454,14 @@ export async function handleOntology(req, res, url, seg, ctx) {
           result: kept.result,
           outcome: kept.outcome,
           unsatisfiable: false,
+          incomplete: incompleteSet.has(body.about),
           parents: projected('parents'),
           equivalents: projected('equivalents'),
           excluded: projected('excluded'),
           sources: projected('sources'),
           retention: {
-            kept: !body.assertions,
-            resultId: body.assertions ? null : kept.result.resultId,
+            kept: canKeep,
+            resultId: canKeep ? kept.result.resultId : null,
           },
         },
       });
@@ -2348,9 +2471,14 @@ export async function handleOntology(req, res, url, seg, ctx) {
       ...opened(o),
       classificationSource: kept.identity,
       resultId: kept.result.resultId,
-      tier: 'el',
-      consistent: true,
-      complete: true,
+      tier: kept.outcome.tier,
+      partial: kept.outcome.partial,
+      consistent: kept.outcome.consistency !== 'inconsistent',
+      consistency: kept.outcome.consistency,
+      complete: kept.outcome.complete,
+      completeForTaken: !kept.outcome.partial,
+      incompleteCount: incomplete.length,
+      incomplete: incomplete.slice(0, limit),
       reused: false,
       classes: c.classes,
       nodeCount: c.nodes.length,

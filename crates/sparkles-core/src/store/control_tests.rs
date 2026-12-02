@@ -753,3 +753,142 @@ fn a_dangling_vocabulary_link_creates_nothing() {
             .is_symlink()
     );
 }
+
+/// A transaction that acquires a control capability without staging any control edits
+/// writes no control frame; its WAL byte estimate matches its encoded records and
+/// subsequent annotated commits and reopens stay consistent.
+#[test]
+fn quad_only_commit_with_unused_control_capability_and_message() {
+    let (_dir, root, s) = setup();
+    let cap = s.control_writer(ControlOwner::Jobs).unwrap();
+    let mut txn = s.write_with(
+        CommitKind::Update,
+        crate::guard::WriteOptions {
+            message: Some("m1".into()),
+            ..Default::default()
+        },
+    );
+    txn.set_control(cap).unwrap();
+    let q = quad(&mut txn, "a");
+    txn.insert(q).unwrap();
+    let r1 = txn.commit().unwrap();
+    assert!(r1.committed);
+    assert_eq!(r1.commit.seq, 1);
+    assert_eq!(r1.annotation.message.as_deref(), Some("m1"));
+    assert_eq!(seq(&s), 0);
+
+    let mut txn2 = s.write_with(
+        CommitKind::Update,
+        crate::guard::WriteOptions {
+            message: Some("m2".into()),
+            ..Default::default()
+        },
+    );
+    let q2 = quad(&mut txn2, "b");
+    txn2.insert(q2).unwrap();
+    let r2 = txn2.commit().unwrap();
+    assert_eq!(r2.commit.seq, 2);
+    assert_eq!(r2.annotation.message.as_deref(), Some("m2"));
+
+    let cap3 = s.control_writer(ControlOwner::Jobs).unwrap();
+    let mut txn3 = s.write_with(
+        CommitKind::Update,
+        crate::guard::WriteOptions {
+            message: Some("m3".into()),
+            ..Default::default()
+        },
+    );
+    txn3.set_control(cap3).unwrap();
+    txn3.control_put(b"jobs/a", value("1")).unwrap();
+    let q3 = quad(&mut txn3, "c");
+    txn3.insert(q3).unwrap();
+    let r3 = txn3.commit().unwrap();
+    assert_eq!(r3.commit.seq, 3);
+    assert_eq!(r3.annotation.message.as_deref(), Some("m3"));
+    assert_eq!(seq(&s), 1);
+    assert_eq!(get(&s, "jobs/a"), Some("1".into()));
+
+    drop(s);
+    let reopened = open(&root).unwrap();
+    assert_eq!(reopened.snapshot().commit, 3);
+    assert_eq!(reopened.snapshot().len(), 3);
+    assert_eq!(
+        reopened.annotation(1).and_then(|a| a.message).as_deref(),
+        Some("m1")
+    );
+    assert_eq!(
+        reopened.annotation(2).and_then(|a| a.message).as_deref(),
+        Some("m2")
+    );
+    assert_eq!(
+        reopened.annotation(3).and_then(|a| a.message).as_deref(),
+        Some("m3")
+    );
+    assert_eq!(seq(&reopened), 1);
+    assert_eq!(get(&reopened, "jobs/a"), Some("1".into()));
+}
+
+#[test]
+fn phase_two_jobs_require_reader_twelve_on_open_and_restore() {
+    for source in ["settings", "delivery", "schedule"] {
+        let (_dir, root, store) = setup();
+        store
+            .require_dataset_reader(crate::jobs::DELIVERY_READER)
+            .unwrap();
+        let key = format!("jobs/{source}/record");
+        if source == "settings" {
+            let settings = crate::jobs::Settings {
+                profile: crate::jobs::DELIVERY_PROFILE,
+                ..Default::default()
+            };
+            std::fs::write(root.join(crate::jobs::FILE), settings.canonical()).unwrap();
+        } else {
+            transition(
+                &store,
+                &[(&key, "record format is checked by the jobs owner")],
+                None,
+            )
+            .unwrap();
+        }
+        let dataset = store.dataset_id();
+        let commit = store.head_commit().seq;
+        let origin = control::Origin {
+            kind: "capture".into(),
+            dataset,
+            commit,
+            label: "test".into(),
+            time_ms: 0,
+        };
+        let capture = store.control_state().unwrap().with_entry(
+            control::ORIGIN_KEY,
+            Some(Arc::from(serde_json::to_vec(&origin).unwrap())),
+        );
+        drop(store);
+        drop(open(&root).unwrap());
+
+        let path = root.join("dataset.json");
+        let mut manifest: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        manifest["minimumReader"] = serde_json::json!(crate::jobs::READER);
+        manifest
+            .as_object_mut()
+            .unwrap()
+            .remove("configurationRequirement");
+        std::fs::write(path, manifest.to_string()).unwrap();
+        assert!(
+            matches!(open(&root), Err(Error::Corrupt(message)) if message.contains("require minimumReader 12")),
+            "{source}"
+        );
+
+        std::fs::remove_file(root.join(control::LOG_FILE)).unwrap();
+        std::fs::write(
+            root.join(control::CHECKPOINT_FILE),
+            control::encode_checkpoint(&capture),
+        )
+        .unwrap();
+        assert!(
+            matches!(control::check_restored(&root, true, dataset, commit), Err(Error::Corrupt(message)) if message.contains("require minimumReader 12")),
+            "{source}"
+        );
+    }
+}

@@ -725,6 +725,44 @@ fn a15_crash_between_the_merge_record_and_the_log() {
 }
 
 #[test]
+fn a15_unwind_after_merge_record_poisons_writer_against_seq_reuse() {
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+    let (dir, s) = setup();
+    s.create_branch("dev", &BranchOptions::default()).unwrap();
+    apply(&s.branch("dev").unwrap(), "+<urn:c> <urn:p> <urn:x> .");
+    apply(&s, "+<urn:d> <urn:p> <urn:x> .");
+    let head = s.head_commit().seq;
+    s.set_failpoint(
+        "merge-recorded",
+        Some(Arc::new(|_: &Store| panic!("crash"))),
+    );
+    let r = catch_unwind(AssertUnwindSafe(|| {
+        s.merge("dev", "main", &Default::default())
+    }));
+    assert!(r.is_err());
+    s.set_failpoint("merge-recorded", None);
+    // An ordinary write before reopen must not reuse `head + 1`, which already has a
+    // merge record on disk.
+    assert!(matches!(
+        s.try_write_with(CommitKind::Update, Default::default()),
+        Err(Error::Poisoned)
+    ));
+    assert_eq!(s.head_commit().seq, head);
+    drop(s);
+    let s = Store::open(&dir.path().join("ds"), StoreOptions::default()).unwrap();
+    assert_eq!(s.head_commit().seq, head);
+    assert!(s.merge_record(head + 1).is_none());
+    assert_eq!(
+        std::fs::metadata(dir.path().join("ds/merges.bin"))
+            .unwrap()
+            .len(),
+        0
+    );
+    merged(merge(&s, "dev", "main", &Default::default()));
+    assert!(has(&s, "urn:c"));
+}
+
+#[test]
 fn a15_a_generation_only_a_branch_holds_survives_main_collection() {
     let (dir, s) = setup();
     s.compact().unwrap();
@@ -927,14 +965,151 @@ fn virtual_base_conflicts_fail_closed_and_explicit_base_remains_available() {
     assert_eq!(e.candidates.len(), 2);
     assert_eq!(s.head_commit().seq, head);
     assert_eq!(dump(&s), before);
+    let bases: Vec<CommitRef> = e
+        .candidates
+        .iter()
+        .map(|c| CommitRef {
+            branch_id: c.branch_id,
+            seq: c.seq,
+        })
+        .collect();
     let explicit = MergeOptions {
-        base: Some(CommitRef {
-            branch_id: e.candidates[0].branch_id,
-            seq: e.candidates[0].seq,
-        }),
+        base: Some(bases[0]),
         ..theirs
     };
+    // Astra r4 2: an unchanged-target merge is refused before a virtual base is built,
+    // and a named base still lets it judge the target against that base
+    let unchanged = || MergeOptions {
+        require_unchanged_target: true,
+        ..Default::default()
+    };
+    let e = s.merge("dev", "main", &unchanged()).unwrap_err();
+    assert_eq!(code(&e), "not-fast-forward", "{e}");
+    assert!(e.to_string().contains("2 merge bases"), "{e}");
+    for base in &bases {
+        let named = MergeOptions {
+            base: Some(*base),
+            ..unchanged()
+        };
+        if let Err(e) = s.preview_merge("dev", "main", &named) {
+            assert_eq!(code(&e), "not-fast-forward", "{e}");
+            assert!(!e.to_string().contains("merge bases"), "{e}");
+        }
+    }
+    assert_eq!(dump(&s), before);
     merged(merge(&s, "dev", "main", &explicit));
+}
+
+/// Astra r4 1: with nothing new on the source, an unchanged-target merge answers up to
+/// date only when the target holds the base's quads, and a later commit with no net
+/// change keeps it up to date.
+#[test]
+fn unchanged_target_gates_an_up_to_date_merge() {
+    let (_dir, s) = setup();
+    s.create_branch("dev", &BranchOptions::default()).unwrap();
+    let dev = s.branch("dev").unwrap();
+    apply(&dev, "+_:x <urn:p> <urn:o> .");
+    merged(merge(&s, "dev", "main", &Default::default()));
+    let unchanged = MergeOptions {
+        require_unchanged_target: true,
+        ..Default::default()
+    };
+    assert!(matches!(
+        merge(&s, "dev", "main", &unchanged),
+        MergeOutcome::UpToDate(_)
+    ));
+    // a commit that adds and a commit that removes the same quad leave no net change
+    apply(&s, "+<urn:t> <urn:p> <urn:x> .");
+    apply(&s, "-<urn:t> <urn:p> <urn:x> .");
+    assert!(matches!(
+        merge(&s, "dev", "main", &unchanged),
+        MergeOutcome::UpToDate(_)
+    ));
+    // without the option an edited target is up to date, with it the target changed
+    apply(&s, "+<urn:own> <urn:p> <urn:x> .");
+    assert!(matches!(
+        merge(&s, "dev", "main", &Default::default()),
+        MergeOutcome::UpToDate(_)
+    ));
+    let e = s.merge("dev", "main", &unchanged).unwrap_err();
+    assert_eq!(code(&e), "not-fast-forward", "{e}");
+    apply(&s, "-<urn:own> <urn:p> <urn:x> .");
+    // a relabelled blank node at the same count is a change too
+    let line = dump(&s)
+        .into_iter()
+        .find(|l| l.contains("<urn:p> <urn:o>"))
+        .unwrap();
+    let label = line.split_whitespace().next().unwrap().to_string();
+    apply(
+        &s,
+        &format!("-{label} <urn:p> <urn:o> .\n+_:fresh <urn:p> <urn:o> ."),
+    );
+    let e = s.preview_merge("dev", "main", &unchanged).unwrap_err();
+    assert!(e.to_string().contains("differ by identity"), "{e}");
+}
+
+/// Astra r5 6: combining `ff_only` with `require_unchanged_target` refuses a diverged
+/// pair from topology (`not-fast-forward`) before reading historical base records, even
+/// after retention has trimmed the base commit, while keeping the unchanged-target proof
+/// on the up-to-date path.
+#[test]
+fn ff_only_with_unchanged_target_refuses_diverged_pair_without_base_history() {
+    let (_dir, s) = setup();
+    s.create_branch("dev", &BranchOptions::default()).unwrap();
+    let dev = s.branch("dev").unwrap();
+    apply(&dev, "+<urn:base> <urn:p> <urn:o> .");
+    let base_seq = dev.head_commit().seq;
+    merged(merge(&s, "dev", "main", &Default::default()));
+    let both = MergeOptions {
+        ff_only: true,
+        require_unchanged_target: true,
+        ..Default::default()
+    };
+
+    // On the up-to-date path (base == sc), the unchanged-target proof still catches an
+    // edited target even when ff_only is also set.
+    apply(&s, "+<urn:target-edit> <urn:p> <urn:o> .");
+    let e = s.preview_merge("dev", "main", &both).unwrap_err();
+    assert_eq!(code(&e), "not-fast-forward", "{e}");
+    assert!(e.to_string().contains("quads and the merge base"), "{e}");
+
+    // Advance dev and prune both retention history and the commit catalog so the merge
+    // base's commit metadata record is unavailable.
+    dev.set_retention(crate::history::Retention {
+        keep_commits: Some(1),
+        keep_age_ms: None,
+        max_bytes: Some(1),
+    })
+    .unwrap();
+    for i in 0..4 {
+        apply(&dev, &format!("+<urn:d{i}> <urn:p> <urn:o> ."));
+        dev.compact().unwrap();
+    }
+    dev.history_tick().unwrap();
+    dev.set_catalog_horizon(crate::history::CatalogHorizon {
+        keep_commits: Some(1),
+        keep_age_ms: None,
+    })
+    .unwrap();
+    assert!(
+        dev.resolve(&At::Commit(base_seq)).is_err(),
+        "the base commit metadata must be unavailable after catalog pruning"
+    );
+
+    // dev and main have now diverged from the unavailable single merge base on dev.
+    for e in [
+        s.preview_merge("dev", "main", &both).unwrap_err(),
+        s.merge("dev", "main", &both).unwrap_err(),
+    ] {
+        assert_eq!(code(&e), "not-fast-forward", "{e}");
+    }
+    // Without ff_only, require_unchanged_target still needs the base commit record.
+    let unchanged_only = MergeOptions {
+        require_unchanged_target: true,
+        ..Default::default()
+    };
+    let e = s.preview_merge("dev", "main", &unchanged_only).unwrap_err();
+    assert_eq!(code(&e), "merge-base-gone", "{e}");
 }
 
 #[test]
@@ -1984,7 +2159,8 @@ fn a18_the_first_rebuild_of_a_linked_branch_keeps_the_quota() {
     dev.flush_change_log().unwrap();
     s.quota.invalidate();
     let used = s.disk_usage();
-    s.set_quota(Some(used + (64 << 10))).unwrap();
+    // Leave room for a small write while the staged index itself exceeds the quota.
+    s.set_quota(Some(used + (16 << 10))).unwrap();
     let b = dev.compaction_blocker(false).expect("the quota blocks it");
     assert_eq!(b.reason, "quota", "{}", b.detail);
     let e = dev.compact().unwrap_err();
@@ -2033,6 +2209,53 @@ fn scratch_marks_persist() {
     assert!(s.branch_info("try").unwrap().scratch.is_none());
 }
 
+/// A `git/` name stamps the table as format 5 while it is live, retired or deleted, so a
+/// release that cannot read the name refuses the table instead of misreading it.
+#[test]
+fn git_tracking_names_keep_table_format_five_after_deletion_and_retirement() {
+    for retire in [false, true] {
+        let (dir, s) = setup();
+        let format = || -> serde_json::Value {
+            let t: serde_json::Value = serde_json::from_slice(
+                &std::fs::read(dir.path().join("ds").join(BRANCHES_FILE)).unwrap(),
+            )
+            .unwrap();
+            t["format"].clone()
+        };
+        let name = "git/origin/main";
+        s.create_git_tracking_branch_with_memory_init(name, &BranchOptions::default(), |_, _| {
+            Ok(|| ())
+        })
+        .unwrap();
+        assert_eq!(format(), 5);
+        if retire {
+            s.create_branch(
+                "child",
+                &BranchOptions {
+                    from: name.into(),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        }
+        s.delete_branch_with(
+            name,
+            &crate::branch::DeleteOptions {
+                force: true,
+                reparent: retire,
+                release_holds: false,
+            },
+        )
+        .unwrap();
+        assert!(s.branch_info(name).is_err());
+        assert_eq!(format(), 5, "retire={retire}");
+        drop(s);
+        let s = Store::open(&dir.path().join("ds"), StoreOptions::default()).unwrap();
+        assert_eq!(format(), 5, "retire={retire} after reopen");
+        drop(s);
+    }
+}
+
 #[test]
 fn kept_scratch_marks_need_table_format_three() {
     let (dir, s) = setup();
@@ -2053,10 +2276,11 @@ fn kept_scratch_marks_need_table_format_three() {
     let t = table();
     assert_eq!(t["format"], 3, "{t}");
     assert_eq!(t["branches"][0]["scratch"]["keep"], true, "{t}");
-    // a release that reads format 2 refuses the table instead of expiring the branch
+    // a release that reads format 2 refuses the table instead of expiring the branch,
+    // and this one refuses a format past its own (6, for change requests)
     crate::formats::check_settings(BRANCHES_FILE, &t).unwrap();
     let mut newer = t.clone();
-    newer["format"] = 4.into();
+    newer["format"] = 7.into();
     assert!(matches!(
         crate::formats::check_settings(BRANCHES_FILE, &newer),
         Err(Error::Unsupported(_))
@@ -2702,4 +2926,106 @@ fn main_branch_info_releases_the_table_before_it_waits_for_the_writer() {
     assert_eq!(dev.head_commit().seq, dev_receipt.commit.seq);
     let dev_info = s.branch_info("dev").unwrap();
     assert_eq!(dev_info.head.unwrap().seq, dev_receipt.commit.seq);
+}
+
+#[test]
+fn a_state_belongs_to_its_own_branch_of_its_open_family_only() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = Store::open(&dir.path().join("ds"), Default::default()).unwrap();
+    s.create_branch("dev", &Default::default()).unwrap();
+    let dev = s.branch("dev").unwrap();
+    let mine = s.snapshot();
+    assert!(s.holds_state(&mine));
+    assert!(!dev.holds_state(&mine));
+    assert!(dev.holds_state(&dev.snapshot()));
+    assert!(!s.holds_state(&dev.snapshot()));
+    // a separately opened copy has the same persisted ids and commit, not the same family
+    super::compaction_tests::copy_dir(&dir.path().join("ds"), &dir.path().join("copy"));
+    let copy = Store::open(&dir.path().join("copy"), Default::default()).unwrap();
+    let theirs = copy.snapshot();
+    assert_eq!(
+        (theirs.dataset_id, theirs.branch_id, theirs.commit),
+        (mine.dataset_id, mine.branch_id, mine.commit)
+    );
+    assert!(!s.holds_state(&theirs));
+    assert!(!copy.holds_state(&mine));
+    assert!(copy.holds_state(&theirs));
+}
+
+/// Astra r3 1, 2 and 7: a merge that requires an unchanged target runs over a target
+/// whose head is a later commit with no net change, and refuses a target whose quads
+/// changed by count or by stored identity, a relabelled blank node included.
+#[test]
+fn unchanged_target_merges_only_over_the_base_quads() {
+    let (_dir, s) = setup();
+    s.create_branch("dev", &BranchOptions::default()).unwrap();
+    let dev = s.branch("dev").unwrap();
+    apply(&dev, "+_:x <urn:p> <urn:o> .");
+    assert!(merged(merge(&s, "dev", "main", &Default::default())).fast_forward);
+    apply(&dev, "+<urn:c> <urn:p> <urn:x> .");
+    let ff_only = MergeOptions {
+        ff_only: true,
+        ..Default::default()
+    };
+    assert_eq!(
+        code(&s.merge("dev", "main", &ff_only).unwrap_err()),
+        "not-fast-forward"
+    );
+    let unchanged = MergeOptions {
+        require_unchanged_target: true,
+        ..Default::default()
+    };
+    merged(merge(&s, "dev", "main", &unchanged));
+    assert_eq!(dump(&s), dump(&dev));
+
+    // main replaces the blank node with a fresh one, and dev deletes the quad
+    let line = dump(&s)
+        .into_iter()
+        .find(|l| l.contains("<urn:p> <urn:o>"))
+        .unwrap();
+    let label = line.split_whitespace().next().unwrap().to_string();
+    assert!(label.starts_with("_:"), "{line}");
+    apply(
+        &s,
+        &format!("-{label} <urn:p> <urn:o> .\n+_:fresh <urn:p> <urn:o> ."),
+    );
+    let relabelled = dump(&s);
+    assert_ne!(
+        relabelled,
+        dump(&dev),
+        "the relabel is a change by identity"
+    );
+    assert_eq!(relabelled.len(), dump(&dev).len());
+    apply(&dev, &format!("-{label} <urn:p> <urn:o> ."));
+    // the target holds as many quads as the base, yet differs from it by identity
+    let base = dump(&dev).len() + 1;
+    assert_eq!(relabelled.len(), base);
+    let e = s.merge("dev", "main", &unchanged).unwrap_err();
+    assert_eq!(code(&e), "not-fast-forward", "{e}");
+    assert!(e.to_string().contains("differ by identity"), "{e}");
+    let bounded = MergeOptions {
+        max_quads: 1,
+        ..unchanged.clone()
+    };
+    let e = s.merge("dev", "main", &bounded).unwrap_err();
+    assert!(matches!(e, Error::BudgetExceeded(_)), "{e}");
+    assert_eq!(dump(&s), relabelled);
+
+    // a target of another size is refused by the counts of the commit records
+    apply(&s, "+<urn:extra> <urn:p> <urn:x> .");
+    let e = s.preview_merge("dev", "main", &unchanged).unwrap_err();
+    assert_eq!(code(&e), "not-fast-forward", "{e}");
+    assert!(e.to_string().contains("quads and the merge base"), "{e}");
+    for o in [
+        MergeOptions {
+            squash: true,
+            ..unchanged.clone()
+        },
+        MergeOptions {
+            replay: true,
+            ..unchanged.clone()
+        },
+    ] {
+        assert!(s.merge("dev", "main", &o).is_err());
+    }
 }

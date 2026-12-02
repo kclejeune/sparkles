@@ -1,0 +1,536 @@
+#!/usr/bin/env python3
+"""Deterministic analyzer for Wave C item 1725 Atlas qualification runs.
+
+Reads parity receipts (`parity/<cell>.json`), raw interleaved ABBA timing runs
+(`raw/<cell>/r*_p*_*.json`), and host metadata (`meta.json`), then writes
+`summary.json` and `summary.md` with distinct classifier vs process RSS memory,
+first-edit metrics, cold/fresh baselines, execution tier/fallback receipts,
+and deterministic seeded 95% bootstrap confidence intervals.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import math
+import os
+import random
+import statistics
+import sys
+from pathlib import Path
+from typing import Any
+
+MIB = 1048576.0
+
+
+def mib(b: int | float) -> float:
+    return float(b) / MIB
+
+
+def median_exact(vals: list[float]) -> float:
+    if not vals:
+        return 0.0
+    return float(statistics.median(vals))
+
+
+def quantile(vals: list[float], q: float) -> float:
+    if not vals:
+        return 0.0
+    s = sorted(vals)
+    idx = min(len(s) - 1, max(0, int(math.floor((len(s) - 1) * q))))
+    return float(s[idx])
+
+
+def bootstrap_ratio_ci(
+    num_samples: list[float],
+    den_samples: list[float],
+    iters: int = 4000,
+    seed: int = 17252026,
+) -> dict[str, Any]:
+    """Deterministic paired/unpaired bootstrap 95% CI for ratio `median(num) / median(den)`.
+
+    When `len(num_samples) == len(den_samples)` (ABBA paired rounds or paired processes),
+    resamples paired indices together to preserve round pairing.
+    """
+    if not num_samples or not den_samples:
+        return {"ratio": 0.0, "ci95": [0.0, 0.0], "speedup": 0.0, "speedup_ci95": [0.0, 0.0]}
+
+    med_num = median_exact(num_samples)
+    med_den = median_exact(den_samples)
+    ratio = med_num / med_den if med_den > 0 else 0.0
+    speedup = med_den / med_num if med_num > 0 else 0.0
+
+    rng = random.Random(seed)
+    paired = len(num_samples) == len(den_samples)
+    n_num = len(num_samples)
+    n_den = len(den_samples)
+    ratios: list[float] = []
+    speedups: list[float] = []
+    for _ in range(iters):
+        if paired:
+            idxs = [rng.randrange(n_num) for _ in range(n_num)]
+            a = median_exact([num_samples[i] for i in idxs])
+            b = median_exact([den_samples[i] for i in idxs])
+        else:
+            a = median_exact([num_samples[rng.randrange(n_num)] for _ in range(n_num)])
+            b = median_exact([den_samples[rng.randrange(n_den)] for _ in range(n_den)])
+        if b > 0:
+            ratios.append(a / b)
+        if a > 0:
+            speedups.append(b / a)
+
+    ratios.sort()
+    speedups.sort()
+    lo_r = ratios[int(0.025 * len(ratios))] if ratios else 0.0
+    hi_r = ratios[min(len(ratios) - 1, int(0.975 * len(ratios)))] if ratios else 0.0
+    lo_s = speedups[int(0.025 * len(speedups))] if speedups else 0.0
+    hi_s = speedups[min(len(speedups) - 1, int(0.975 * len(speedups)))] if speedups else 0.0
+    return {
+        "ratio": ratio,
+        "ci95": [lo_r, hi_r],
+        "speedup": speedup,
+        "speedup_ci95": [lo_s, hi_s],
+    }
+
+
+def summarize_steps(step_rows: list[list[float]]) -> list[float]:
+    if not step_rows:
+        return [0.0, 0.0, 0.0, 0.0]
+    return [median_exact([r[i] for r in step_rows]) for i in range(4)]
+
+
+def analyze_cell(cell_id: str, cell_meta: dict[str, Any], out_dir: Path) -> dict[str, Any]:
+    parity_path = out_dir / "parity" / f"{cell_id}.json"
+    parity = json.loads(parity_path.read_text()) if parity_path.exists() else None
+
+    raw_dir = out_dir / "raw" / cell_id
+    kept_runs: list[dict[str, Any]] = []
+    fresh_runs: list[dict[str, Any]] = []
+    round_buckets: dict[int, dict[str, list[dict[str, Any]]]] = {}
+
+    if raw_dir.exists():
+        for p in sorted(raw_dir.glob("r*_p*_*.json")):
+            data = json.loads(p.read_text())
+            parts = p.stem.split("_")
+            rnd = int(parts[0][1:])
+            arm = parts[2]
+            round_buckets.setdefault(rnd, {"kept": [], "fresh": []})[arm].append(data)
+            if arm == "kept":
+                kept_runs.append(data)
+            elif arm == "fresh":
+                fresh_runs.append(data)
+
+    # Aggregate raw per-edit samples across all timed processes.
+    cold_ms_list = [r["cold"]["classify_ms"] for r in kept_runs]
+    cold_fresh_ms_list = [r["cold_fresh"]["classify_ms"] for r in fresh_runs]
+
+    first_rem_ms = [r["first_edit"]["removal"]["ms"] for r in kept_runs if r.get("first_edit")]
+    first_ret_ms = [r["first_edit"]["return"]["ms"] for r in kept_runs if r.get("first_edit")]
+    first_fresh_ms = [
+        r["first_edit_fresh"]["classify_ms"] for r in fresh_runs if r.get("first_edit_fresh")
+    ]
+
+    all_rem_ms: list[float] = []
+    incr_rem_ms: list[float] = []
+    fb_rem_ms: list[float] = []
+    all_ret_ms: list[float] = []
+    incr_ret_ms: list[float] = []
+    fb_ret_ms: list[float] = []
+    all_fresh_ms: list[float] = []
+
+    kept_steps_rows: list[list[float]] = []
+    restart_steps_rows: list[list[float]] = []
+    fresh_steps_rows: list[list[float]] = []
+    cold_steps_rows: list[list[float]] = [r["cold"]["steps_ms"] for r in kept_runs]
+    cleared_all: list[float] = []
+
+    for r in kept_runs:
+        for e in r["edits"]:
+            rem = e["removal"]
+            ret = e["return"]
+            all_rem_ms.append(rem["ms"])
+            all_ret_ms.append(ret["ms"])
+            if rem["receipt"]["incremental"]:
+                incr_rem_ms.append(rem["ms"])
+                kept_steps_rows.append(rem["steps_ms"])
+                cleared_all.append(float(rem["receipt"]["cleared"]))
+            else:
+                fb_rem_ms.append(rem["ms"])
+                restart_steps_rows.append(rem["steps_ms"])
+            if ret["receipt"]["incremental"]:
+                incr_ret_ms.append(ret["ms"])
+                kept_steps_rows.append(ret["steps_ms"])
+                cleared_all.append(float(ret["receipt"]["cleared"]))
+            else:
+                fb_ret_ms.append(ret["ms"])
+                restart_steps_rows.append(ret["steps_ms"])
+
+    for r in fresh_runs:
+        for e in r["edits"]:
+            all_fresh_ms.append(e["classify_ms"])
+            fresh_steps_rows.append(e["steps_ms"])
+
+    # Per-process medians for paired ABBA bootstrap CIs.
+    kept_proc_rem_meds = [
+        median_exact([e["removal"]["ms"] for e in r["edits"]]) for r in kept_runs
+    ]
+    kept_proc_ret_meds = [
+        median_exact([e["return"]["ms"] for e in r["edits"]]) for r in kept_runs
+    ]
+    fresh_proc_rem_meds = [
+        median_exact([e["classify_ms"] for e in r["edits"]]) for r in fresh_runs
+    ]
+
+    # Per-round paired means (2 processes per round per arm in ABBA).
+    round_kept_rem_means: list[float] = []
+    round_kept_ret_means: list[float] = []
+    round_fresh_rem_means: list[float] = []
+    for rnd in sorted(round_buckets):
+        kr = round_buckets[rnd]["kept"]
+        fr = round_buckets[rnd]["fresh"]
+        if kr and fr:
+            round_kept_rem_means.append(
+                statistics.mean([median_exact([e["removal"]["ms"] for e in r["edits"]]) for r in kr])
+            )
+            round_kept_ret_means.append(
+                statistics.mean([median_exact([e["return"]["ms"] for e in r["edits"]]) for r in kr])
+            )
+            round_fresh_rem_means.append(
+                statistics.mean([median_exact([e["classify_ms"] for e in r["edits"]]) for r in fr])
+            )
+
+    rem_vs_fresh_ci = bootstrap_ratio_ci(kept_proc_rem_meds, fresh_proc_rem_meds, seed=17251)
+    ret_vs_fresh_ci = bootstrap_ratio_ci(kept_proc_ret_meds, fresh_proc_rem_meds, seed=17252)
+    first_rem_vs_fresh_ci = bootstrap_ratio_ci(first_rem_ms, first_fresh_ms, seed=17253)
+
+    # Distinct Classifier Memory (from Stats::memory / Stats::peak_memory).
+    def med_int(vals: list[int]) -> int:
+        return int(round(statistics.median(vals))) if vals else 0
+
+    classifier_memory = {
+        "cold_retained_bytes": med_int(
+            [r["classifier_memory_bytes"]["cold_retained"] for r in kept_runs]
+        ),
+        "cold_peak_bytes": med_int(
+            [r["classifier_memory_bytes"]["cold_peak"] for r in kept_runs]
+        ),
+        "first_edit_removal_retained_bytes": med_int(
+            [r["classifier_memory_bytes"]["first_edit_removal_retained"] for r in kept_runs]
+        ),
+        "first_edit_removal_peak_bytes": med_int(
+            [r["classifier_memory_bytes"]["first_edit_removal_peak"] for r in kept_runs]
+        ),
+        "kept_max_retained_bytes": med_int(
+            [r["classifier_memory_bytes"]["kept_max_retained"] for r in kept_runs]
+        ),
+        "kept_max_peak_bytes": med_int(
+            [r["classifier_memory_bytes"]["kept_max_peak"] for r in kept_runs]
+        ),
+        "fresh_cold_retained_bytes": med_int(
+            [r["classifier_memory_bytes"]["cold_fresh_retained"] for r in fresh_runs]
+        ),
+        "fresh_cold_peak_bytes": med_int(
+            [r["classifier_memory_bytes"]["cold_fresh_peak"] for r in fresh_runs]
+        ),
+        "fresh_removals_max_peak_bytes": med_int(
+            [r["classifier_memory_bytes"]["fresh_removals_max_peak"] for r in fresh_runs]
+        ),
+    }
+
+    # Distinct Process RSS Memory (from /proc/self/status VmRSS / VmHWM).
+    process_rss = {
+        "clear_refs_all_ok": all(
+            r["process_rss_bytes"]["clear_refs_ok"] for r in kept_runs + fresh_runs
+        ),
+        "kept_after_parse_hwm_bytes": med_int(
+            [r["process_rss_bytes"]["after_parse_hwm"] for r in kept_runs]
+        ),
+        "kept_cold_peak_hwm_bytes": med_int(
+            [r["process_rss_bytes"]["cold_peak_hwm"] for r in kept_runs]
+        ),
+        "first_edit_removal_before_rss_bytes": med_int(
+            [r["process_rss_bytes"]["first_edit_removal_before_rss"] for r in kept_runs]
+        ),
+        "first_edit_removal_peak_hwm_bytes": med_int(
+            [r["process_rss_bytes"]["first_edit_removal_peak_hwm"] for r in kept_runs]
+        ),
+        "first_edit_return_peak_hwm_bytes": med_int(
+            [r["process_rss_bytes"]["first_edit_return_peak_hwm"] for r in kept_runs]
+        ),
+        "kept_edits_max_peak_hwm_bytes": med_int(
+            [r["process_rss_bytes"]["edits_max_peak_hwm"] for r in kept_runs]
+        ),
+        "fresh_cold_peak_hwm_bytes": med_int(
+            [r["process_rss_bytes"]["cold_fresh_peak_hwm"] for r in fresh_runs]
+        ),
+        "fresh_removals_max_peak_hwm_bytes": med_int(
+            [r["process_rss_bytes"]["fresh_removals_max_peak_hwm"] for r in fresh_runs]
+        ),
+    }
+
+    # Receipt summary from parity check (authoritative) + consistency across timed runs.
+    sample_kept = kept_runs[0] if kept_runs else None
+    cold_rcpt = (
+        parity["cold_receipt"]
+        if parity
+        else (sample_kept["cold"]["receipt"] if sample_kept else {})
+    )
+    all_actual_tiers = sorted(
+        {
+            e["removal"]["receipt"]["actual_tier"]
+            for r in kept_runs
+            for e in r["edits"]
+        }
+        | {
+            e["return"]["receipt"]["actual_tier"]
+            for r in kept_runs
+            for e in r["edits"]
+        }
+        | ({cold_rcpt["actual_tier"]} if cold_rcpt else set())
+    )
+    all_tier_fallbacks = sorted(
+        {
+            fb
+            for r in kept_runs
+            for e in r["edits"]
+            for fb in (
+                e["removal"]["receipt"]["tier_fallbacks"]
+                + e["return"]["receipt"]["tier_fallbacks"]
+            )
+        }
+    )
+
+    incr_per_proc = sample_kept["incremental_runs"] if sample_kept else (
+        parity["incremental_runs"] if parity else 0
+    )
+    total_per_proc = sample_kept["total_edit_runs"] if sample_kept else (
+        parity["total_edit_runs"] if parity else 0
+    )
+    rem_fb_per_proc = sample_kept["removal_fallbacks"] if sample_kept else (
+        parity["removal_fallbacks"] if parity else 0
+    )
+    ret_fb_per_proc = sample_kept["return_fallbacks"] if sample_kept else (
+        parity["return_fallbacks"] if parity else 0
+    )
+
+    return {
+        "cell_id": cell_id,
+        "group": cell_meta["group"],
+        "label": cell_meta["label"],
+        "file": cell_meta["file"],
+        "threads": cell_meta["threads"],
+        "abox": cell_meta["abox"],
+        "eager": cell_meta["eager"],
+        "selection_mode": cell_meta["selection_mode"],
+        "rounds": len(round_buckets),
+        "kept_processes": len(kept_runs),
+        "fresh_processes": len(fresh_runs),
+        "parity": {
+            "checked": parity is not None,
+            "parity_all_ok": bool(parity["parity_all_ok"]) if parity else False,
+            "fallback_expectation_ok": (
+                bool(parity["fallback_expectation_ok"]) if parity else False
+            ),
+            "production_defaults_preserved": (
+                bool(parity["limits"]["production_defaults_preserved"]) if parity else False
+            ),
+        },
+        "receipt": {
+            "required_tier": cold_rcpt.get("required_tier"),
+            "actual_tiers_observed": all_actual_tiers,
+            "tier_fallbacks_observed": all_tier_fallbacks,
+            "complete": cold_rcpt.get("complete"),
+            "consistency": cold_rcpt.get("consistency"),
+            "excluded_total": cold_rcpt.get("excluded", {}).get("total"),
+            "classes": cold_rcpt.get("classes"),
+            "contexts": cold_rcpt.get("contexts"),
+            "incremental_per_process": incr_per_proc,
+            "total_edit_runs_per_process": total_per_proc,
+            "removal_fallbacks_per_process": rem_fb_per_proc,
+            "return_fallbacks_per_process": ret_fb_per_proc,
+            "cleared_median": median_exact(cleared_all),
+            "cleared_min": min(cleared_all) if cleared_all else 0.0,
+            "cleared_max": max(cleared_all) if cleared_all else 0.0,
+        },
+        "timings_ms": {
+            "cold_kept_median": median_exact(cold_ms_list),
+            "cold_fresh_median": median_exact(cold_fresh_ms_list),
+            "first_edit_removal_median": median_exact(first_rem_ms),
+            "first_edit_return_median": median_exact(first_ret_ms),
+            "first_edit_fresh_median": median_exact(first_fresh_ms),
+            "first_edit_removal_vs_fresh": first_rem_vs_fresh_ci,
+            "fresh_removal_median": median_exact(all_fresh_ms),
+            "fresh_removal_min": min(all_fresh_ms) if all_fresh_ms else 0.0,
+            "fresh_removal_max": max(all_fresh_ms) if all_fresh_ms else 0.0,
+            "kept_removal_median": median_exact(all_rem_ms),
+            "kept_removal_min": min(all_rem_ms) if all_rem_ms else 0.0,
+            "kept_removal_max": max(all_rem_ms) if all_rem_ms else 0.0,
+            "kept_removal_p95": quantile(all_rem_ms, 0.95),
+            "kept_removal_incremental_median": median_exact(incr_rem_ms),
+            "kept_removal_fallback_median": median_exact(fb_rem_ms),
+            "kept_return_median": median_exact(all_ret_ms),
+            "kept_return_min": min(all_ret_ms) if all_ret_ms else 0.0,
+            "kept_return_max": max(all_ret_ms) if all_ret_ms else 0.0,
+            "kept_return_p95": quantile(all_ret_ms, 0.95),
+            "kept_return_incremental_median": median_exact(incr_ret_ms),
+            "kept_return_fallback_median": median_exact(fb_ret_ms),
+            "removal_vs_fresh": rem_vs_fresh_ci,
+            "return_vs_fresh": ret_vs_fresh_ci,
+            "round_paired_kept_rem_means": round_kept_rem_means,
+            "round_paired_kept_ret_means": round_kept_ret_means,
+            "round_paired_fresh_rem_means": round_fresh_rem_means,
+            "steps_median_ms": {
+                "cold": summarize_steps(cold_steps_rows),
+                "kept_incremental": summarize_steps(kept_steps_rows),
+                "kept_restart_fallback": summarize_steps(restart_steps_rows),
+                "fresh_removal": summarize_steps(fresh_steps_rows),
+            },
+        },
+        "classifier_memory_bytes": classifier_memory,
+        "process_rss_bytes": process_rss,
+    }
+
+
+def render_markdown(meta: dict[str, Any], cells: list[dict[str, Any]]) -> str:
+    lines: list[str] = []
+    lines.append("# Wave C Item 1725 Qualification Summary")
+    lines.append("")
+    lines.append(f"- Host: `{meta.get('hostname', 'unknown')}` (`{meta.get('uname', '')}`)")
+    lines.append(f"- Started: `{meta.get('started_utc', '')}` | Ended: `{meta.get('ended_utc', '')}`")
+    lines.append(f"- Load before: `{meta.get('load_before', '')}` | Load after: `{meta.get('load_after', '')}`")
+    lines.append(f"- Binary SHA-256: `{meta.get('binary_sha256', '')}`")
+    lines.append(f"- Pinning: 1T `{meta.get('pin_1t')}`, 4T `{meta.get('pin_4t')}`")
+    all_parity = all(c["parity"]["parity_all_ok"] for c in cells)
+    all_defaults = all(c["parity"]["production_defaults_preserved"] for c in cells)
+    all_clear_refs = all(c["process_rss_bytes"]["clear_refs_all_ok"] for c in cells)
+    lines.append(
+        f"- Parity all OK: `{all_parity}` | Production defaults preserved: `{all_defaults}` | `clear_refs` OK: `{all_clear_refs}`"
+    )
+    lines.append("")
+
+    primary = [c for c in cells if c["group"] == "primary"]
+    fallback = [c for c in cells if c["group"] == "fallback_control"]
+
+    if primary:
+        lines.append("## Primary Qualification Matrix (Seeded `--edits 10 --seed 7`, Interleaved ABBA)")
+        lines.append("")
+        lines.append(
+            "| Workload and mode | Threads | Actual tier | Incremental | Cold (ms) | Fresh rem median (ms) | Kept rem median (ms) | Kept ret median (ms) | Kept / fresh sat (ms) | Classifier retained cold / kept (MiB) | Classifier peak cold / kept (MiB) | First-edit RSS peak (MiB) |"
+        )
+        lines.append("|---|---:|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|")
+        for c in primary:
+            t = c["timings_ms"]
+            r = c["receipt"]
+            cm = c["classifier_memory_bytes"]
+            rss = c["process_rss_bytes"]
+            rem_sp = (
+                t["fresh_removal_median"] / t["kept_removal_median"]
+                if t["kept_removal_median"] > 0
+                else 0.0
+            )
+            ret_sp = (
+                t["fresh_removal_median"] / t["kept_return_median"]
+                if t["kept_return_median"] > 0
+                else 0.0
+            )
+            ksat = t["steps_median_ms"]["kept_incremental"][1]
+            fsat = t["steps_median_ms"]["fresh_removal"][1]
+            tiers = ",".join(r["actual_tiers_observed"])
+            lines.append(
+                f"| {c['label']} | {c['threads']} | `{tiers}` | {r['incremental_per_process']} / {r['total_edit_runs_per_process']} "
+                f"| {t['cold_kept_median']:.2f} | {t['fresh_removal_median']:.2f} "
+                f"| {t['kept_removal_median']:.2f} ({rem_sp:.2f}x) | {t['kept_return_median']:.2f} ({ret_sp:.2f}x) "
+                f"| {ksat:.2f} / {fsat:.2f} "
+                f"| {mib(cm['cold_retained_bytes']):.2f} / {mib(cm['kept_max_retained_bytes']):.2f} "
+                f"| {mib(cm['cold_peak_bytes']):.2f} / {mib(cm['kept_max_peak_bytes']):.2f} "
+                f"| {mib(rss['first_edit_removal_peak_hwm_bytes']):.2f} |"
+            )
+        lines.append("")
+
+        lines.append("## First-Edit, Cold/Fresh Baseline, and Distinct Memory Detail (Primary)")
+        lines.append("")
+        lines.append(
+            "| Workload and mode | Threads | Cold kept / fresh (ms) | First-edit rem / fresh (ms) | First-edit ret (ms) | Paired ABBA rem speedup (95% CI) | Classifier first-edit peak (MiB) | Process RSS cold / first-edit / max-edit / fresh-max (MiB) |"
+        )
+        lines.append("|---|---:|---:|---:|---:|---|---:|---:|")
+        for c in primary:
+            t = c["timings_ms"]
+            cm = c["classifier_memory_bytes"]
+            rss = c["process_rss_bytes"]
+            sp = t["removal_vs_fresh"]["speedup"]
+            ci = t["removal_vs_fresh"]["speedup_ci95"]
+            lines.append(
+                f"| {c['label']} | {c['threads']} "
+                f"| {t['cold_kept_median']:.2f} / {t['cold_fresh_median']:.2f} "
+                f"| {t['first_edit_removal_median']:.2f} / {t['first_edit_fresh_median']:.2f} "
+                f"| {t['first_edit_return_median']:.2f} "
+                f"| {sp:.2f}x [{ci[0]:.2f}x, {ci[1]:.2f}x] "
+                f"| {mib(cm['first_edit_removal_peak_bytes']):.2f} "
+                f"| {mib(rss['kept_cold_peak_hwm_bytes']):.2f} / {mib(rss['first_edit_removal_peak_hwm_bytes']):.2f} / {mib(rss['kept_edits_max_peak_hwm_bytes']):.2f} / {mib(rss['fresh_removals_max_peak_hwm_bytes']):.2f} |"
+            )
+        lines.append("")
+
+    if fallback:
+        lines.append("## Genuine Fallback Control Matrix (Production Defaults, Explicit Fallback Axioms)")
+        lines.append("")
+        lines.append(
+            "| Control | Threads | Actual tier | Rem fallbacks | Ret fallbacks | Fresh rem median (ms) | Kept fallback rem median (ms) | Ratio kept/fresh | Kept ret median (ms) | Classifier peak cold / kept (MiB) | Process RSS first-edit / max-edit (MiB) | Parity |"
+        )
+        lines.append("|---|---:|---|---:|---:|---:|---:|---:|---:|---:|---:|---|")
+        for c in fallback:
+            t = c["timings_ms"]
+            r = c["receipt"]
+            cm = c["classifier_memory_bytes"]
+            rss = c["process_rss_bytes"]
+            tiers = ",".join(r["actual_tiers_observed"])
+            n_edits = r["total_edit_runs_per_process"] // 2
+            ratio = (
+                t["kept_removal_median"] / t["fresh_removal_median"]
+                if t["fresh_removal_median"] > 0
+                else 0.0
+            )
+            lines.append(
+                f"| {c['label']} | {c['threads']} | `{tiers}` "
+                f"| {r['removal_fallbacks_per_process']} / {n_edits} "
+                f"| {r['return_fallbacks_per_process']} / {n_edits} "
+                f"| {t['fresh_removal_median']:.2f} | {t['kept_removal_median']:.2f} | {ratio:.3f}x "
+                f"| {t['kept_return_median']:.2f} "
+                f"| {mib(cm['cold_peak_bytes']):.2f} / {mib(cm['kept_max_peak_bytes']):.2f} "
+                f"| {mib(rss['first_edit_removal_peak_hwm_bytes']):.2f} / {mib(rss['kept_edits_max_peak_hwm_bytes']):.2f} "
+                f"| `{c['parity']['parity_all_ok']}` |"
+            )
+        lines.append("")
+
+    return "\n".join(lines) + "\n"
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser(description="Analyze Wave C item 1725 benchmark run directory.")
+    ap.add_argument("out_dir", type=Path, help="Run output directory containing meta.json, parity/, raw/")
+    args = ap.parse_args()
+
+    meta_path = args.out_dir / "meta.json"
+    if not meta_path.exists():
+        print(f"error: missing {meta_path}", file=sys.stderr)
+        sys.exit(2)
+    meta = json.loads(meta_path.read_text())
+    cell_defs = meta.get("cells", [])
+
+    analyzed = [analyze_cell(c["cell_id"], c, args.out_dir) for c in cell_defs]
+    summary = {
+        "schema": "wc1725.summary.v1",
+        "meta": meta,
+        "parity_all_ok": all(c["parity"]["parity_all_ok"] for c in analyzed),
+        "production_defaults_all_preserved": all(
+            c["parity"]["production_defaults_preserved"] for c in analyzed
+        ),
+        "clear_refs_all_ok": all(c["process_rss_bytes"]["clear_refs_all_ok"] for c in analyzed),
+        "cells": analyzed,
+    }
+    (args.out_dir / "summary.json").write_text(json.dumps(summary, indent=2) + "\n")
+    (args.out_dir / "summary.md").write_text(render_markdown(meta, analyzed))
+    print(f"Wrote {args.out_dir / 'summary.json'} and {args.out_dir / 'summary.md'}")
+
+
+if __name__ == "__main__":
+    main()

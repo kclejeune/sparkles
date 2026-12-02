@@ -1440,7 +1440,7 @@ correction and the schema change above fixed those. Two limits remain. An ingest
 profile without a predicate list gives every predicate any object on such a report,
 which [API.md](../../API.md#schema-reports-from-statistics) states, and the VALUES rewrite
 misses a table under `GRAPH` and a branch filter that reads the table, which
-[Roadmap](../../ROADMAP.md) item 90 tracks. Item 90 below removed the second limit.
+item 90 originally tracked. Item 90 below records the delivered rewrite and its bounds.
 
 <a id="item-90-values-pushdown-in-more-shapes"></a>
 **Item 90: VALUES pushdown in more shapes.** The rewrite in `sparql/valuespush.rs` now
@@ -1571,8 +1571,11 @@ in `recall` and the brief.
   in `mem:redactions`.
 - **Known values.** The strongest detector needs no pattern: the exact values that must
   never leave. The server knows its runtime secrets and provider keys (C19 §11.2), and
-  ingestion on the server replaces any occurrence of one of those values, matched with
-  Aho-Corasick over the text, with `[redacted:server-secret]`. The CLI does the same for
+  ingestion by a server-wide administrator or the local operator replaces occurrences
+  of those values, matched with Aho-Corasick over the text, with
+  `[redacted:server-secret]`. Dataset principals use the generic detectors so the
+  results of an ingestion or direct registration do not depend on the server secret
+  inventory. The CLI does the same for
   the values of its own environment variables whose names contain `KEY`, `SECRET`,
   `TOKEN` or `PASSWORD`, and for the values of a `knownValues` file the person names.
   Values shorter than 8 characters are skipped. Values are compared, never logged or
@@ -1584,15 +1587,38 @@ in `recall` and the brief.
   before chunking, so the rendition the facts cite is the redacted text, as it is for
   imports, and the task reports `redactions` by detector. `redaction.serverIngest:
   "redact" | "refuse" | "off"` chooses whether a match is replaced, fails the task with
-  `secret-detected` and the detector's name and offset, or is ignored; the default is
-  `redact`. In `register_source`, a match in a source sent with `original` is refused
-  rather than redacted, as today, because the kept bytes would still hold the value.
+  `secret-detected` and the detector's name and offset, or is ignored. The default is
+  `redact`. For extraction from an existing source, any required redaction stops
+  the task before model calls or writes. The source needs a new redacted rendition
+  so every citation uses the stored text's offsets. Direct `register_source` refuses
+  a match in text, title, source or graph IRI, or retained original bytes under the
+  direct registration policy.
 - **Tests.** Detector unit tests with positive and negative examples per category,
   including hashes and UUIDs that the entropy detector must leave alone; a server
   ingestion of a Markdown file holding a provider key from the server's own secrets,
   checked against a mock provider that records what it received; an import with an
   allow-listed test key left in place; `secretPatterns` from an existing `memory.json`
   read as `redaction.patterns`.
+- **Outcome (delivered for item 77).** `sparkles-memory-import::redact::Policy` now
+  combines built-in and dataset regular expressions, optional high-entropy detection
+  (excluding 40- and 64-character hex hashes and canonical UUIDs), opt-in personal data
+  detectors (`email`, `phone`, `payment-card` with Luhn verification, `iban` with
+  ISO 13616 mod-97 verification, and `ip`), exact known-value Aho-Corasick matching
+  (values of at least 8 characters, never logged or returned), and regex allow-lists.
+  `MemorySettings.redaction` (`memory.json` format 4 when present, keeping format 1 to 3
+  otherwise) configures `patterns`, `entropy`, `personal`, `allow`, `knownValues`,
+  `everywhere`, and `serverIngest` (`redact`, `refuse`, or `off`, defaulting to `redact`),
+  while `imports.secretPatterns` remains accepted and merged with `redaction.patterns`.
+  The CLI (`sparkles memory import` and `sync`, including `--redact-known-values` and
+  `known-values` in `memory.toml`), `register_source` (for `imports.base` or every graph
+  when `redaction.everywhere` is true), and server-side document, claims, and table
+  mapping ingestion all apply this policy before storage or model calls and report
+  `redactions` counts by detector when the ingestion replaces text. Task metadata
+  omits raw names and locators. Ingestion records ordinary fetch URLs as locators and
+  uses generated identities for URLs with credentials, query strings, fragments or
+  policy matches. Unit and HTTP tests verify detector behavior, server
+  secret redaction against a mock provider, `refuse` and `off` modes, allow-lists,
+  `everywhere`, CSV sample redaction, legacy `secretPatterns`, and `memory.json` format 4.
 
 ### Shared memory workflows
 
@@ -1942,7 +1968,7 @@ record](../../benchmarks/2026-11-03-ask-effort-paid.json) holds the runs.
 
 These phases belong to [ROADMAP](../../ROADMAP.md) item 462, the agent platform workstream, whose primary spec is [C33](../C33-agent-platform-controls/README.md). Each phase gets its own numbered item when it is ready to start.
 
-**An `ask` MCP tool.** Expose the server's checked, self-repairing NL-to-SPARQL pipeline as an MCP tool. MCP reaches Ask only through the `ask_graph` prompt, so thin hosts and small models must reimplement it. It depends on items 263 and 318. Roadmap item 488 holds this phase.
+**An `ask` MCP tool.** The server now exposes its checked, self-repairing question-to-SPARQL pipeline as the `ask` MCP tool, as recorded in [An `ask` MCP tool (item 488)](#an-ask-mcp-tool-item-488).
 
 **End-to-end MCP agent evaluation harness.** Score agent tasks on trajectory and answer across tool descriptions and models. Ask-only evals miss tool-description regressions. It depends on item 6.
 
@@ -2169,3 +2195,53 @@ Playwright suites cover the turn, its folds and actions, follow-ups, history and
 format 1 record, Stop, clarification, the drawer on Browse with the keyboard alone, and
 the phone sheet. Server tests cover threads, format 1 round trips, refusal of a newer or
 damaged history, and readers with fewer grants than the asker and with masking.
+
+## An `ask` MCP tool (item 488)
+
+Delivered on 2026-11-26. The MCP server now exposes the checked, self-repairing Ask
+pipeline through the `ask` tool in `crates/sparkles-server/src/mcp/ask.rs`.
+
+- **Discovery, profiles and schema.** The tool belongs to the `explore` profile alongside
+  `why_empty` and `share_query`, carries `readOnlyHint: true` and `openWorldHint: true`,
+  and appears in `tools/list` only while the server has model providers configured and at
+  least one visible dataset enables asking with an allowed draft pair. `list_datasets`
+  marks those datasets with `ask: true`. `sparkles mcp` also accepts `--model-config` and
+  `--model-secret` for local `--loc` databases whose `assistant.json` enables asking
+  (an in-memory `--data` dataset starts with its assistant disabled) and refuses them
+  when bridging through `--url`.
+- **Execution and controls.** Every call executes over an internal read-only `McpServer`
+  sharing the outer snapshot pin table so `--tools ask` and narrowed profiles still run
+  grounding, entity linking, query checking and execution internally while preserving
+  `atCommit` snapshot continuity, dataset patterns, query memory budgets, caller grants,
+  branch views, graph visibility and `reviewedOnly` filtering. The tool accepts the
+  standard Ask parameters including `dataset`, `branch`, `at`, `atCommit`, `reasoning`,
+  `mode`, `run`, `summary`, `maxRows`, `context`, `clarification`, `query`, `tryHarder`,
+  repair switches, `about`, `reviewPolicy` and `matchingPolicy`, and returns structured
+  output with `outcome`, `mode`, `result`, `summary`, `clarify`, `claims`, `resolution`,
+  `attempts`, `notes` and `usage`. Preview calls (`run: false`) stay in local check mode
+  under `auto` and are refused in `global` mode before calling a summary provider.
+- **Overrides, deadlines and budgets.** Optional `provider` and `model` overrides require
+  the `serverModels` grant or dataset admin access, must name a configured provider and
+  allowed model, and preserve `send` and `sendByProvider` row-egress rules without
+  falling back to another provider when the overridden provider is `schema`-only. Chat
+  dispatch also enforces active model allowlists on persisted role pairs. Each call
+  carries one absolute deadline bounded by the tighter of the MCP call timeout (default
+  30 seconds) and the dataset's `deadlineSecs` through grounding, slot/RPM admission,
+  retries and HTTP calls, honors MCP cancellation across waits and I/O, enforces
+  `maxTokens` within the dataset's per-request cap, charges provider-reported usage on
+  refusals and unparseable responses, enforces daily dataset and principal token budgets
+  before calling a model, records Query and grounding (Info) access footprints for
+  history visibility, and keeps usage and retry state in memory without writing
+  `asks.json` in read-only mode.
+- **Tests.** Offline tests in `crates/sparkles-server/src/mcp/ask_tests.rs` and
+  `crates/sparkles-server/tests/mcp_stdio.rs` drive mock providers to verify dynamic
+  discovery, JSON schemas, `list_datasets` flags, profile and `--tools ask` gating,
+  persisted allowlist enforcement, self-repair, citation filtering, local and global
+  preview behavior, `send: "schema"` and schema-only override non-fallback, `tryHarder`,
+  clarification and `unanswerable` outcomes, caller grants, graph visibility, split
+  `Info`/`Query` history visibility, branch isolation, `atCommit` pin continuity,
+  read-only `asks.json` preservation, `reviewedOnly`, `provider`/`model` override
+  permissions, mid-wait/in-flight cancellation, slot/RPM deadline enforcement, refusal
+  usage charging, runtime `maxTokens`, `perDatasetPerDay` / `perPrincipalPerDay` daily
+  budgets, `/$/mcp` HTTP execution, and standalone `--model-config` / `--model-secret`
+  CLI startup and `--url` refusal.

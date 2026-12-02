@@ -45,9 +45,45 @@ pub fn bnode_ordinal(payload: u64) -> u64 {
     payload >> BNODE_COUNTER_BITS
 }
 
-/// Whether `name` is a valid branch name: `[A-Za-z0-9][A-Za-z0-9._-]{0,63}`, with at
-/// least one letter, and not `head`.
+/// Maximum byte length of a hierarchical `git/<remote>/<ref>` tracking branch name. It
+/// matches the limit `branch.json` enforces on every branch name.
+pub const MAX_GIT_TRACKING_BRANCH_BYTES: usize = 64;
+
+/// The prefix of the branch names that only the Git importer creates (F25 Phase 3).
+pub const GIT_TRACKING_PREFIX: &str = "git/";
+
+/// Whether `name` is a `git/<remote>/<ref>` tracking branch name.
+pub fn is_git_tracking_name(name: &str) -> bool {
+    name.starts_with(GIT_TRACKING_PREFIX)
+}
+
+/// Whether `name` is a valid branch name:
+/// - a single segment matching `[A-Za-z0-9][A-Za-z0-9._-]{0,63}`, with at least one letter
+///   and not `head`, or
+/// - a hierarchical git-tracking branch `git/<remote>/<ref>` (with one or more `/`-separated
+///   ref segments) up to [`MAX_GIT_TRACKING_BRANCH_BYTES`] bytes where every segment after
+///   `git` matches `[A-Za-z0-9][A-Za-z0-9._-]{0,63}`.
 pub fn valid_name(name: &str) -> bool {
+    if let Some(rest) = name.strip_prefix("git/") {
+        if name.len() > MAX_GIT_TRACKING_BRANCH_BYTES || rest.is_empty() {
+            return false;
+        }
+        let mut parts = rest.split('/');
+        let Some(remote) = parts.next() else {
+            return false;
+        };
+        if !crate::history::valid_name(remote) {
+            return false;
+        }
+        let mut ref_segments = 0usize;
+        for seg in parts {
+            if !crate::history::valid_name(seg) {
+                return false;
+            }
+            ref_segments += 1;
+        }
+        return ref_segments >= 1;
+    }
     crate::history::valid_name(name)
         && name.bytes().any(|b| b.is_ascii_alphabetic())
         && name != "head"
@@ -107,6 +143,8 @@ pub struct BranchInfo {
     pub ahead: u64,
     pub behind: u64,
     pub protected: bool,
+    /// merges into the branch need an approved change request (spec U12, item 627)
+    pub change_requests: bool,
     pub note: Option<String>,
     pub created_ms: i64,
     pub storage: BranchStorage,
@@ -249,6 +287,23 @@ pub struct Resolution {
 pub struct MergeOptions {
     /// refuse anything but a fast-forward
     pub ff_only: bool,
+    /// Refuse with `not-fast-forward` unless the target holds exactly the merge base's
+    /// quads, judged by stored quad identity, so that a relabelled blank node counts as
+    /// a change. Unlike `ff_only` it accepts a target whose head is a later commit with
+    /// no net change, such as the merge commit an earlier fast-forward recorded, and it
+    /// applies to a merge with nothing new to take too, which then answers up to date
+    /// only when the target is unchanged. It needs one real merge base, so several are
+    /// refused unless `base` names one. The proof is computed against the two heads the
+    /// merge read, and the commit then checks under the target's writer that its head
+    /// is still that one, retrying a moved head. The quad counts of the two commits are
+    /// compared first, so a target of another size is refused before any change is
+    /// read. Otherwise the changes of both chains since the commit they share are read
+    /// as stored keys, even for a merge with nothing new, which holds about the keys of
+    /// the two chains' largest states, added together. Where the change log supplies an
+    /// interval that the generations no longer hold, the read buffers one entry per
+    /// logged change of that interval, so a history with much churn costs memory in
+    /// proportion to it. It cannot be combined with `squash` or `replay`.
+    pub require_unchanged_target: bool,
     /// apply the source's changes as one commit that records no second parent, so the
     /// target does not descend from the source afterwards
     pub squash: bool,
@@ -269,6 +324,8 @@ pub struct MergeOptions {
     pub expect_target: Option<u64>,
     /// The target store UUID the caller saw, including the branch incarnation.
     pub expect_target_id: Option<uuid::Uuid>,
+    /// The source store UUID the caller saw, including the branch incarnation.
+    pub expect_source_id: Option<uuid::Uuid>,
     /// the merge base to use when there are several
     pub base: Option<CommitRef>,
     /// merge the inferred graph like any other graph
@@ -283,6 +340,34 @@ pub struct MergeOptions {
     pub deadline: Option<Instant>,
     /// where the merge reports how far it got
     pub progress: crate::task::Progress,
+    /// an administrator's override of a failing merge gate (spec C31). The caller
+    /// authorizes it. The merge requires `expect_source`, `expect_target`,
+    /// `expect_source_id` and `expect_target_id` with it, so the override applies to
+    /// one incarnation of each branch at one head.
+    pub gate_override: Option<crate::guard::GateOverride>,
+    /// The caller's resource limits on the target's merge gate (spec C31).
+    pub gate_limits: crate::guard::GateLimits,
+    /// Refuse with `forbidden` when the target requires gate suites, read under the
+    /// target's writer before the candidate is built. A caller whose access is limited
+    /// to some graphs sets it, since a gate judges the whole candidate and writes a
+    /// record that caller cannot see.
+    pub whole_access_required: bool,
+    /// The approved change request a merge into a branch that requires one carries
+    /// (spec U12, roadmap item 627). The caller authorizes it. The merge requires
+    /// `expect_source`, `expect_source_id` and `expect_target_id` with it, so the
+    /// approval applies to the reviewed source head of one incarnation of each branch,
+    /// and refuses resolutions, a conflict rule, squashing and replaying, so nothing that
+    /// was not reviewed on the source reaches the target.
+    pub approval: Option<MergeApproval>,
+}
+
+/// The approval of a change request that lets a merge into a branch that requires one
+/// through (see [`MergeOptions::approval`]).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MergeApproval {
+    /// the change request's id
+    pub request: String,
 }
 
 impl MergeOptions {
@@ -363,6 +448,9 @@ pub struct MergeReport {
     /// a replayed fast-forward: the source commits replayed, in order
     #[serde(skip)]
     pub replayed: Vec<ReplayedCommit>,
+    /// the gate verdict, when the target has required suites (C31)
+    #[serde(skip)]
+    pub gate: Option<crate::guard::GateVerdict>,
 }
 
 /// One commit of a replayed fast-forward.
@@ -397,6 +485,7 @@ impl MergeReport {
             inferences_excluded: None,
             conflicts: None,
             replayed: Vec::new(),
+            gate: None,
         }
     }
 }
@@ -435,7 +524,8 @@ pub struct BranchError {
     /// `no-such-branch`, `branch-exists`, `branch-limit`, `unmerged`, `has-children`,
     /// `branch-protected`, `merge-conflict`, `not-fast-forward`, `head-moved`,
     /// `ambiguous-merge-base`, `merge-base-gone`, `invalid-branch`, `invalid-merge`,
-    /// `branches-unsupported` or `inherited-commit`
+    /// `branches-unsupported`, `inherited-commit`, `change-request-required` or
+    /// `change-requests-required`
     pub code: &'static str,
     pub message: String,
     /// the conflicts of a `merge-conflict`
@@ -498,6 +588,16 @@ pub(crate) fn conflict(code: &'static str, msg: impl Into<String>) -> Error {
     BranchError::error(BranchErrorKind::Conflict, code, msg)
 }
 
+/// The refusal of a merge into a branch that takes merges only through approved change
+/// requests, when the merge carries no approval.
+pub(crate) fn change_request_required(name: &str) -> Error {
+    BranchError::error(
+        BranchErrorKind::Forbidden,
+        "change-request-required",
+        format!("branch {name} takes merges only through approved change requests"),
+    )
+}
+
 pub(crate) fn protected(name: &str) -> Error {
     BranchError::error(
         BranchErrorKind::Forbidden,
@@ -506,8 +606,18 @@ pub(crate) fn protected(name: &str) -> Error {
     )
 }
 
-/// Check a branch name for creation.
-pub(crate) fn check_name(name: &str) -> Result<()> {
+/// Check a branch name for creation or as the new name of a rename. Names under
+/// [`GIT_TRACKING_PREFIX`] are reserved for the Git importer, which passes
+/// `tracking = true`.
+pub(crate) fn check_name(name: &str, tracking: bool) -> Result<()> {
+    if is_git_tracking_name(name) != tracking {
+        return Err(invalid_branch(if tracking {
+            format!("{name:?} is not a git/<remote>/<ref> tracking branch name")
+        } else {
+            "branch names under git/ are reserved for Git tracking branches, which imports create"
+                .to_string()
+        }));
+    }
     if name == MAIN {
         return Err(conflict(
             "branch-exists",
@@ -516,7 +626,7 @@ pub(crate) fn check_name(name: &str) -> Result<()> {
     }
     if !valid_name(name) {
         return Err(invalid_branch(format!(
-            "invalid branch name {name:?}: letters, digits, '.', '_' and '-', 1 to 64, starting with a letter or digit, with at least one letter, and not 'head'"
+            "invalid branch name {name:?}: letters, digits, '.', '_' and '-', 1 to 64, starting with a letter or digit, with at least one letter, and not 'head' (or a git/<remote>/<ref> tracking branch up to {MAX_GIT_TRACKING_BRANCH_BYTES} bytes)"
         )));
     }
     Ok(())

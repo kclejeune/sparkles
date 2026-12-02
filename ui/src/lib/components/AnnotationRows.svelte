@@ -18,6 +18,7 @@
     type AnnValue,
   } from '$lib/ontology';
   import type { PrefixMap } from '$lib/rdf';
+  import { commitAnnotationSave } from '$lib/coedit';
   import Icon from './Icon.svelte';
   import { onDestroy } from 'svelte';
 
@@ -27,6 +28,7 @@
     prefixes,
     properties = [],
     readonly = false,
+    draftOnly = false,
     label,
     onchange,
     ondraft,
@@ -38,11 +40,14 @@
     /** The annotation properties the ontology declares, offered after the common ones. */
     properties?: string[];
     readonly?: boolean;
+    /** Lock fresh add/edit/remove actions while allowing an already-open draft to preview. */
+    draftOnly?: boolean;
     /** What the annotations describe, for the accessible names. */
     label: string;
-    onchange: (next: Annotation[], what: string) => void;
+    /** Return `false` to reject the edit and keep the open draft intact. */
+    onchange: (next: Annotation[], what: string) => boolean | void;
     /** Preserve the owning frame's source while an annotation draft is open. */
-    ondraft?: (active: boolean) => void;
+    ondraft?: (active: boolean, targetKey?: string | null) => void;
   } = $props();
 
   /** The key of the row being edited, `'new'` for a new row, or null. */
@@ -82,7 +87,7 @@
   }
 
   function begin(i: number | null) {
-    if (readonly) return;
+    if (readonly || draftOnly) return;
     problem = null;
     const a = i == null ? undefined : annotations[i];
     editing = a ? annotationKey(a) : 'new';
@@ -102,13 +107,13 @@
       isIriValue = false;
     }
     started = fields();
-    ondraft?.(true);
+    ondraft?.(true, a ? annotationKey(a) : null);
   }
 
-  onDestroy(() => ondraft?.(false));
+  onDestroy(() => ondraft?.(false, null));
 
   function save() {
-    if (readonly)
+    if (readonly || (draftOnly && editing === null))
       return void (problem =
         'This frame is read-only. Wait for the current source or cancel this draft.');
     const p = expand(property, true);
@@ -137,14 +142,22 @@
       next = [...annotations, row];
       what = `Annotate ${label} with ${name(p)}`;
     }
-    editing = null;
-    original = null;
-    ondraft?.(false);
-    onchange(next, what);
+    const accepted = commitAnnotationSave(
+      () => onchange(next, what),
+      () => {
+        editing = null;
+        original = null;
+        ondraft?.(false, null);
+      },
+    );
+    if (!accepted) {
+      problem = 'The edit could not be previewed right now. Your draft was preserved.';
+      return;
+    }
   }
 
   function remove(i: number) {
-    if (readonly) return;
+    if (readonly || draftOnly) return;
     const a = annotations[i];
     onchange(
       annotations.filter((_, j) => j !== i),
@@ -171,7 +184,7 @@
             {#if isLit(a.value) && a.value['@type']}<span class="lang" title="Datatype"
                 >{name(a.value['@type'])}</span
               >{/if}
-            {#if !readonly}
+            {#if !readonly && !draftOnly}
               <span class="acts">
                 <button
                   class="btn ghost icon sm"
@@ -194,7 +207,7 @@
   {/if}
   {#if editing === 'new' || (editing && editIndex < 0)}
     {@render form()}
-  {:else if !readonly && editing === null}
+  {:else if !readonly && !draftOnly && editing === null}
     <button class="btn sm ghost add" onclick={() => begin(null)}
       ><Icon name="plus" size={13} /> Add annotation</button
     >
@@ -262,7 +275,7 @@
         onclick={() => {
           editing = null;
           original = null;
-          ondraft?.(false);
+          ondraft?.(false, null);
         }}>Cancel</button
       >
       <button class="btn sm primary" type="submit" data-preview disabled={readonly}>Preview</button>

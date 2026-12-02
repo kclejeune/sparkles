@@ -1,0 +1,158 @@
+#!/usr/bin/env python3
+"""Generate deterministic OFN benchmark workloads for Wave C Item 753."""
+import os
+import sys
+
+out_dir = sys.argv[1] if len(sys.argv) > 1 else "."
+os.makedirs(out_dir, exist_ok=True)
+
+
+def write_horn_indiv(path: str) -> None:
+    """Horn-SHIQ ontology with individuals, keys, owl:topObjectProperty, and data restrictions."""
+    lines = [
+        "Prefix(:=<http://example.org/>)",
+        "Prefix(owl:=<http://www.w3.org/2002/07/owl#>)",
+        "Prefix(xsd:=<http://www.w3.org/2001/XMLSchema#>)",
+        "Ontology(",
+        "Declaration(ObjectProperty(:r))",
+        "Declaration(ObjectProperty(:rinv))",
+        "Declaration(ObjectProperty(:s))",
+        "Declaration(ObjectProperty(:hasId))",
+        "Declaration(DataProperty(:code))",
+        "Declaration(DataProperty(:age))",
+        "InverseObjectProperties(:r :rinv)",
+        "FunctionalDataProperty(:code)",
+        "HasKey(:Person (:hasId) (:code))",
+        "Declaration(Class(:Person))",
+        "Declaration(Class(:Tag))",
+        "Declaration(Class(:Glob))",
+        "Declaration(Class(:Broadcast))",
+        "Declaration(Class(:Trigger))",
+        "Declaration(Class(:Adult))",
+        "Declaration(Class(:Root))",
+        "SubClassOf(:Person ObjectAllValuesFrom(:r :Tag))",
+        "SubClassOf(:Trigger ObjectAllValuesFrom(owl:topObjectProperty :Broadcast))",
+        "SubClassOf(:Adult DataSomeValuesFrom(:age DatatypeRestriction(xsd:integer xsd:minInclusive \"18\"^^xsd:integer xsd:maxInclusive \"65\"^^xsd:integer)))",
+        "SubClassOf(:C0 ObjectMaxCardinality(1 :rinv owl:Thing))",
+        "ClassAssertion(:Trigger :t_global)",
+        "ClassAssertion(:Person :alice)",
+        "ClassAssertion(:Person :bob)",
+        "ObjectPropertyAssertion(:hasId :alice :id0)",
+        "ObjectPropertyAssertion(:hasId :bob :id0)",
+        "DataPropertyAssertion(:code :alice \"1\"^^xsd:integer)",
+        "DataPropertyAssertion(:code :bob \"1\"^^xsd:integer)",
+    ]
+    n_classes = 3000
+    for i in range(n_classes):
+        lines.append(f"Declaration(Class(:C{i}))")
+    for i in range(1, n_classes):
+        parent = (i - 1) // 2
+        lines.append(f"SubClassOf(:C{i} :C{parent})")
+        if i % 5 == 0:
+            lines.append(f"SubClassOf(:C{i} ObjectSomeValuesFrom(:r :C{i % 64}))")
+            lines.append(f"SubClassOf(:C{i} ObjectAllValuesFrom(:r :C{(i + 3) % 64}))")
+        if i % 11 == 0:
+            lines.append(
+                f"SubClassOf(ObjectSomeValuesFrom(:r ObjectIntersectionOf(:C{i % 64} :C{(i + 3) % 64})) :C{(i + 7) % 128})"
+            )
+        if i % 17 == 0:
+            lines.append(
+                f"SubClassOf(:C{i} ObjectAllValuesFrom(ObjectInverseOf(:r) :C{(i + 5) % 64}))"
+            )
+        if i % 23 == 0:
+            lines.append(f"SubClassOf(:C{i} :Adult)")
+    n_inds = 1500
+    for i in range(n_inds):
+        lines.append(f"Declaration(NamedIndividual(:i{i}))")
+        lines.append(f"ClassAssertion(:C{10 + (i % (n_classes - 10))} :i{i})")
+        if i % 3 == 0:
+            lines.append(f"ObjectPropertyAssertion(:r :i{i} :i{(i + 1) % n_inds})")
+        if i % 7 == 0:
+            lines.append(f"DataPropertyAssertion(:code :i{i} \"{i + 10}\"^^xsd:integer)")
+    lines.append(")")
+    with open(path, "w") as f:
+        f.write("\n".join(lines) + "\n")
+
+
+def write_counting_dl(path: str) -> None:
+    """Unrooted ALCHIQ ontology with disjunctions and qualified number restrictions."""
+    lines = [
+        "Prefix(:=<http://example.org/>)",
+        "Prefix(owl:=<http://www.w3.org/2002/07/owl#>)",
+        "Prefix(xsd:=<http://www.w3.org/2001/XMLSchema#>)",
+        "Ontology(",
+        "Declaration(ObjectProperty(:r))",
+        "Declaration(ObjectProperty(:s))",
+    ]
+    n_groups = 120
+    for g in range(n_groups):
+        for k in ["A", "B", "C", "D", "F1", "F2", "Q", "M", "L"]:
+            lines.append(f"Declaration(Class(:{k}_{g}))")
+        lines.append(f"SubClassOf(:A_{g} ObjectUnionOf(:B_{g} :C_{g}))")
+        lines.append(f"SubClassOf(:B_{g} ObjectSomeValuesFrom(:r :F1_{g}))")
+        lines.append(f"SubClassOf(:B_{g} ObjectSomeValuesFrom(:r :F2_{g}))")
+        lines.append(f"SubClassOf(:C_{g} ObjectSomeValuesFrom(:r :F1_{g}))")
+        lines.append(f"SubClassOf(:C_{g} ObjectSomeValuesFrom(:r :F2_{g}))")
+        lines.append(f"SubClassOf(:F1_{g} :Q_{g})")
+        lines.append(f"SubClassOf(:F2_{g} :Q_{g})")
+        if g % 4 == 0:
+            lines.append(f"DisjointClasses(:F1_{g} :F2_{g})")
+        if g < 20:
+            lines.append(f"SubClassOf(:A_{g} ObjectMaxCardinality(1 :r :Q_{g}))")
+            lines.append(f"SubClassOf(ObjectMinCardinality(2 :r :Q_{g}) :M_{g})")
+        lines.append(f"SubClassOf(:B_{g} :D_{g})")
+        lines.append(f"SubClassOf(:C_{g} :D_{g})")
+        lines.append(f"SubClassOf(:D_{g} :L_{g})")
+        if g > 0:
+            lines.append(f"SubClassOf(:L_{g} :L_{(g - 1) // 2})")
+    # Additional hierarchy classes for localized edits
+    for i in range(600):
+        lines.append(f"Declaration(Class(:H{i}))")
+        if i > 0:
+            lines.append(f"SubClassOf(:H{i} :H{(i - 1) // 2})")
+    lines.append(")")
+    with open(path, "w") as f:
+        f.write("\n".join(lines) + "\n")
+
+
+def write_tierd_data(path: str) -> None:
+    """Unrooted disjunctive ontology with datatype restrictions exercised via tierd_data."""
+    lines = [
+        "Prefix(:=<http://example.org/>)",
+        "Prefix(owl:=<http://www.w3.org/2002/07/owl#>)",
+        "Prefix(xsd:=<http://www.w3.org/2001/XMLSchema#>)",
+        "Ontology(",
+        "Declaration(ObjectProperty(:r))",
+        "Declaration(DataProperty(:age))",
+        "Declaration(Class(:InRange))",
+        "SubClassOf(DataSomeValuesFrom(:age DatatypeRestriction(xsd:integer xsd:minInclusive \"10\"^^xsd:integer xsd:maxInclusive \"25\"^^xsd:integer)) :InRange)",
+    ]
+    n_groups = 120
+    for g in range(n_groups):
+        for k in ["A", "B", "C", "D", "L"]:
+            lines.append(f"Declaration(Class(:{k}_{g}))")
+        lines.append(f"SubClassOf(:A_{g} ObjectUnionOf(:B_{g} :C_{g}))")
+        lines.append(
+            f"SubClassOf(:B_{g} DataSomeValuesFrom(:age DatatypeRestriction(xsd:integer xsd:minInclusive \"10\"^^xsd:integer xsd:maxInclusive \"20\"^^xsd:integer)))"
+        )
+        lines.append(
+            f"SubClassOf(:C_{g} DataSomeValuesFrom(:age DatatypeRestriction(xsd:integer xsd:minInclusive \"15\"^^xsd:integer xsd:maxInclusive \"25\"^^xsd:integer)))"
+        )
+        lines.append(f"SubClassOf(:B_{g} :D_{g})")
+        lines.append(f"SubClassOf(:C_{g} :D_{g})")
+        lines.append(f"SubClassOf(:D_{g} :L_{g})")
+        if g > 0:
+            lines.append(f"SubClassOf(:L_{g} :L_{(g - 1) // 2})")
+    for i in range(600):
+        lines.append(f"Declaration(Class(:H{i}))")
+        if i > 0:
+            lines.append(f"SubClassOf(:H{i} :H{(i - 1) // 2})")
+    lines.append(")")
+    with open(path, "w") as f:
+        f.write("\n".join(lines) + "\n")
+
+
+write_horn_indiv(os.path.join(out_dir, "horn_indiv_keys_univ_data.ofn"))
+write_counting_dl(os.path.join(out_dir, "counting_alchiq.ofn"))
+write_tierd_data(os.path.join(out_dir, "tierd_data_disj.ofn"))
+print("Generated workloads in", out_dir)

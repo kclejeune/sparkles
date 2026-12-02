@@ -211,9 +211,10 @@ fn self_equivalence_has_one_operand() {
     let o = strict(&decl(":A owl:equivalentClass :A . :a owl:sameAs :a ."));
     assert!(o.unmapped.is_empty());
     assert!(o.contains(&Axiom::equivalent_classes([class("A")])));
-    // a disjointness of one operand cannot be expressed as a set
+    // a self-disjointness preserves both operands rather than collapsing to a singleton
     let o = strict(&decl(":A owl:disjointWith :A ."));
-    assert_eq!(o.unmapped.len(), 1);
+    assert!(o.unmapped.is_empty());
+    assert!(o.contains(&Axiom::disjoint_classes([class("A"), class("A")])));
 }
 
 // ---- strict and lenient reads --------------------------------------------------
@@ -1193,9 +1194,8 @@ mod random {
             (class_expression(), class_expression())
                 .prop_filter("distinct", |(a, b)| a != b)
                 .prop_map(|(a, b)| AxiomKind::EquivalentClasses([a, b].into())),
-            prop::collection::btree_set(class_expression(), 2..4)
-                .prop_filter("two operands", |s| s.len() >= 2)
-                .prop_map(AxiomKind::DisjointClasses),
+            prop::collection::vec(class_expression(), 2..4)
+                .prop_map(|v| AxiomKind::DisjointClasses(v.into())),
             (ope(), class_expression()).prop_map(|(p, c)| AxiomKind::ObjectPropertyDomain(p, c)),
             (prop::collection::vec(ope(), 2..4), ope()).prop_map(|(c, p)| {
                 AxiomKind::SubObjectPropertyOf(SubObjectPropertyExpression::Chain(c), p)
@@ -1276,6 +1276,41 @@ fn deep_nesting_stays_unmapped() {
     assert!(o.diagnostics.iter().any(|d| d.code == "nesting"));
     assert!(!o.unmapped.is_empty());
     assert!(!report(&o, Profile::Dl).conforms);
+}
+
+#[test]
+fn an_error_past_the_diagnostics_limit_is_still_counted() {
+    // undeclared entities give warnings first, which fill a limit of one, and the
+    // expression nested too deeply then gives an error that the limit drops
+    let mut body = String::from(":X rdfs:subClassOf :Y .\n:A rdfs:subClassOf _:c0 .\n");
+    for i in 0..200 {
+        body.push_str(&format!(
+            "_:c{i} a owl:Class ; owl:complementOf _:c{} .\n",
+            i + 1
+        ));
+    }
+    body.push_str("_:c200 a owl:Class ; owl:complementOf :B .\n");
+    let o = read::read_graph(
+        ttl(&body),
+        ReadOptions {
+            mode: Mode::Lenient,
+            max_diagnostics: 1,
+            ..Default::default()
+        },
+    );
+    assert_eq!(o.diagnostics.len(), 1, "{:?}", o.diagnostics);
+    assert!(
+        o.diagnostics
+            .iter()
+            .all(|d| d.severity == Severity::Warning)
+    );
+    assert!(o.diagnostics_dropped > 0);
+    assert_eq!(o.error_count, 1, "the nesting error is counted");
+    // a read within the limit counts the same error
+    let full = lenient(&body);
+    assert_eq!(full.error_count, 1);
+    assert!(full.diagnostics.iter().any(|d| d.code == "nesting"));
+    assert_eq!(lenient(":X rdfs:subClassOf :Y .").error_count, 0);
 }
 
 #[test]
@@ -1552,7 +1587,7 @@ fn ofn_reports_errors_with_positions() {
             .contains("entity kind")
     );
     assert!(
-        err("Ontology(DisjointClasses(owl:Thing owl:Thing))")
+        err("Ontology(DisjointClasses(owl:Thing))")
             .message
             .contains("operands")
     );

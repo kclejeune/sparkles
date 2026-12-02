@@ -1,0 +1,41 @@
+#!/usr/bin/env python3
+"""dsum.py DIR [--all]: per file of a diag sweep, the outcome and the DLDIAG trajectory of
+its last attempt (the lines after the last `DLDIAG begin` that has checkpoints)."""
+import json, os, re, sys
+d = sys.argv[1]; full = "--all" in sys.argv
+st = {}
+for l in open(os.path.join(d, "log.txt")):
+    m = re.match(r"(\S+) status=(\d+) wall=(\S+)", l)
+    if m: st[m.group(1)] = (int(m.group(2)), float(m.group(3)))
+for n in sorted(st):
+    try:
+        j = json.loads(open(os.path.join(d, n + ".json")).read().strip().splitlines()[-1])
+    except Exception:
+        j = {}
+    runs, cur = [], None
+    for l in open(os.path.join(d, n + ".err"), errors="replace"):
+        if not l.startswith("DLDIAG"): continue
+        p = l.split()
+        if p[1] == "begin":
+            cur = []; runs.append(cur); continue
+        if p[1] == "endstats": continue
+        if cur is None: cur = []; runs.append(cur)
+        kv = {k: int(v) for k, v in (x.split("=") for x in p[2:])}
+        kv["tag"] = p[1]; cur.append(kv)
+    runs = [r for r in runs if r]
+    if j.get("dlAttemptOver"): out = "BOUND"
+    elif j.get("dlOverBudget"): out = "MEMBUDGET"
+    elif j: out = "FINISH"
+    else: out = f"UNKNOWN(status={st[n][0]})"
+    c = j.get("classes", 0)
+    print(f"== {n} {out} classes={c} wall={st[n][1]:.1f} runs={len(runs)} dlWork={j.get('dlWork')} ctx={j.get('dlContexts')}")
+    if not runs: continue
+    r = runs[-1]
+    rows = r if full else [x for x in r if x["tag"] != "at" or x is r[-1]] + ([] if full else [])
+    sel = r if full else r[-6:]
+    for x in sel:
+        w = max(x["work"], 1); ok = max(x["addOk"], 1)
+        live = x["addOk"] - x["killed"]
+        print(f"  {x['tag']:4} work={x['work']:>11} ms={x['ms']:>7} stores={x['stores']:>6} w/store={w/max(x['stores'],1):>8.0f} "
+              f"live={live:>9} maxStore={x['maxStore']:>7} sub/add={x['addSub']/max(x['addOk']+x['addSub'],1):.2f} "
+              f"kill/ok={x['killed']/ok:.2f} unproc={(x['addOk']-x['processed'])/ok:.2f} fold/w={x['foldChoice']/w:.2f} maxProd={x['maxProd']}")

@@ -243,6 +243,7 @@ fn why_empty_past_the_pool_is_unknown() {
         grant: Some(Arc::new(pool.empty_grant())),
 
         preparation: None,
+        stored_writes: None,
     };
     let q = format!(
         "{PREFIXES}SELECT ?p {{ ?p ex:memberOf res:payments . ?p (ex:memberOf|foaf:knows)* ?t . ?p foaf:name \"Nobody\" }}"

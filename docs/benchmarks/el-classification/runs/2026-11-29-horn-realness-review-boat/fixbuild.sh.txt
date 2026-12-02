@@ -1,0 +1,8 @@
+#!/usr/bin/env bash
+D=$HOME/lanes/wc-1025
+cd $D/wt
+export PATH=$HOME/.local/share/mise/installs/mr-boxington/1.29.1:$HOME/.cargo/bin:$PATH
+{ bash $D/build.sh fix
+  bash $D/failfirst.sh failfirst-fix
+  systemd-run --user --scope -q -p MemoryMax=10G -p MemorySwapMax=1G -p OOMPolicy=continue mbx test -j 6 -p sparkles-owl --lib uncounted_roles_tests a_chain_whose_result > /tmp/fu.log 2>&1; echo "unit exit $?"; grep -E "^test |^test result" /tmp/fu.log
+  echo FIXBUILD-DONE; } > $D/out/fixbuild.log 2>&1

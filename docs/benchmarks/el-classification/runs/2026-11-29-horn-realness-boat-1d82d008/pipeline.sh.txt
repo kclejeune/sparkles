@@ -1,0 +1,14 @@
+#!/usr/bin/env bash
+# pipeline.sh: final measurements of item 1025 on the worker, in order: the timing rounds on a
+# quiet worker, the parity sweeps of the final binary against the base, and the runs of the build
+# with debug assertions against the final binary.
+D=$HOME/lanes/wc-1025
+REPEAT=11 bash $D/timing.sh timeE 8 "ore_ont_4510 ore_ont_12901 ore_ont_14375 ore_ont_10951" "base=base:- fin=fin:- l2=fin:2 el=fin:el"
+REPEAT=5 bash $D/timing.sh timeF 6 "ore_ont_3914 ore_ont_4572 ore_ont_9654 ore_ont_9151 ore_ont_11378" "base=base:- fin=fin:-"
+bash $D/sweep.sh sweep2 base X=1 fin X=1
+bash $D/gsweep.sh gen692b base X=1 fin X=1 gen692
+bash $D/gsweep.sh gen1025b base X=1 fin X=1 gen1025
+bash $D/gsweep.sh gen692da fin X=1 fin-da X=1 gen692
+bash $D/gsweep.sh gen1025da fin X=1 fin-da X=1 gen1025
+bash $D/csweep.sh changedda fin X=1 fin-da X=1
+echo PIPELINE-DONE > $D/out/pipeline.done

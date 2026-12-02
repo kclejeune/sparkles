@@ -552,6 +552,10 @@ capabilities and remaining work are described by the spec status and Outcome.
 
 ## Outcome
 
+Item 1732 tracks commit-pinned offline certificate export and independent
+verification. This Outcome records the existing online explanation and witness
+contracts that the proposed work can build on.
+
 Phase 1 extends the `why` mode of `POST /$/reason/{ds}/explain` shipped first with
 [U10 Phase 3](U10-canvas-lenses.md#phase-3-2026-10-24), and Phase 3 remains
 [ROADMAP](../ROADMAP.md) item 18.

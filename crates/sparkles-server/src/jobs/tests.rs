@@ -349,3 +349,339 @@ async fn the_recovery_route_resumes_only_paused_restored_work() {
     .await;
     assert_eq!(s, StatusCode::BAD_REQUEST);
 }
+
+#[tokio::test]
+async fn manages_recurring_jobs_and_redacts_outbox_over_http() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = Arc::new(
+        AppState::new(dir.path(), StoreOptions::default(), Duration::from_secs(30)).unwrap(),
+    );
+    state.attach("d", DbType::Persistent, None).unwrap();
+    let app = router(state.clone());
+    let mut config = settings();
+    config["profile"] = json!(2);
+    config["destinations"] = json!({
+        "sink": {"channel": "signed", "recipient": "urn:x-sparkles:principal:local", "definitions": ["collect"]}
+    });
+    assert_eq!(
+        call(&app, "PUT", "/$/jobs/d/settings", None, Some(config))
+            .await
+            .0,
+        StatusCode::OK
+    );
+
+    let uri = "/$/jobs/d/recurring/collector";
+    let def = json!({"definition": {
+        "definition": "collect",
+        "principal": "urn:x-sparkles:principal:local",
+        "schedule": {"kind": "interval", "everyMs": 1000}
+    }});
+    let (status, created, _) = call(&app, "PUT", uri, None, Some(def.clone())).await;
+    assert_eq!(status, StatusCode::OK, "{created}");
+    assert_eq!(created["updatedBy"], "urn:x-sparkles:principal:local");
+    let (_, repeated, _) = call(&app, "PUT", uri, None, Some(def)).await;
+    assert_eq!(created, repeated);
+    let (_, paused, _) = call(&app, "POST", uri, None, Some(json!({"paused": true}))).await;
+    assert_eq!(paused["paused"], true);
+    let (_, list, _) = call(&app, "GET", "/$/jobs/d/recurring", None, None).await;
+    assert_eq!(list[0]["name"], "collector");
+    assert_eq!(
+        call(&app, "DELETE", uri, None, None).await.0,
+        StatusCode::NO_CONTENT
+    );
+
+    let (status, job, _) = call(
+        &app,
+        "POST",
+        "/$/jobs/d",
+        None,
+        Some(json!({"definition": "collect", "idempotencyKey": "delivery"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{job}");
+    let (_, claim, _) = call(&app, "POST", "/$/jobs/d/claim", None, None).await;
+    let publish = format!("/$/jobs/d/{}/publish", job["run"].as_str().unwrap());
+    let (status, receipt, _) = call(&app, "POST", &publish, claim["token"].as_str(), Some(json!({
+        "operation": uuid::Uuid::new_v4(),
+        "deliveries": [{"destination": "sink", "eventType": "collector.done", "schemaVersion": 1, "payload": {"message": "private value"}}]
+    }))).await;
+    assert_eq!(status, StatusCode::OK, "{receipt}");
+    let (status, entries, _) = call(&app, "GET", "/$/jobs/d/deliveries", None, None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(entries[0]["state"], "pending");
+    assert!(entries[0].get("payload").is_none());
+    assert!(!entries.to_string().contains("private value"));
+    let (status, invalid, _) = call(
+        &app,
+        "POST",
+        "/$/jobs/d/deliveries/not-a-uuid",
+        None,
+        Some(json!({"discard": true})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(invalid["code"], "invalid-request");
+    assert!(invalid["requestId"].is_string());
+    let (_, minimum, _) = call(&app, "GET", "/$/jobs/d/deliveries?limit=0", None, None).await;
+    assert_eq!(minimum, entries);
+    let ds = state.get("d").unwrap();
+    super::dispatch_delivery(&state, "d", &ds.dataset.jobs()).unwrap();
+    let (_, entries, _) = call(&app, "GET", "/$/jobs/d/deliveries", None, None).await;
+    assert_eq!(entries[0]["state"], "paused");
+}
+
+#[cfg(feature = "auth")]
+#[tokio::test]
+async fn durable_work_routes_require_dataset_admin() {
+    use base64::Engine as _;
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = dir.path().join("auth.toml");
+    let hash = crate::auth::hash_password_with("reader-pw", 8, 1, 1).unwrap();
+    std::fs::write(&cfg, format!(
+        "version = 1\n[[users]]\nname = \"reader\"\npassword = \"{hash}\"\ndatasets = {{ d = \"write\" }}\n"
+    )).unwrap();
+    let mut state =
+        AppState::new(dir.path(), StoreOptions::default(), Duration::from_secs(30)).unwrap();
+    state.auth = Some(Arc::new(
+        crate::auth::Auth::open(&cfg, dir.path()).unwrap().0,
+    ));
+    state.attach("d", DbType::Persistent, None).unwrap();
+    let app = router(Arc::new(state));
+    let credential = base64::engine::general_purpose::STANDARD.encode("reader:reader-pw");
+    for (method, path) in [
+        ("GET", "/$/jobs/d/deliveries"),
+        ("GET", "/$/jobs/d/recurring"),
+        ("PUT", "/$/jobs/d/recurring/name"),
+    ] {
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(method)
+                    .uri(path)
+                    .header("authorization", format!("Basic {credential}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::FORBIDDEN, "{path}");
+    }
+}
+
+#[cfg(feature = "auth")]
+#[tokio::test]
+async fn scoped_token_and_token_session_cannot_upgrade_to_durable_authority() {
+    use crate::auth::Scheme;
+    use axum::http::{HeaderMap, header};
+    use base64::Engine as _;
+    use sparkles::jobs::{DeliveryInput, Publication, Settings, Submission};
+
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = dir.path().join("auth.toml");
+    let hash = crate::auth::hash_password_with("worker-pw", 8, 1, 1).unwrap();
+    std::fs::write(&cfg, format!(
+        "version = 1\n[session]\ntoken_login = true\n[[users]]\nname = \"worker\"\npassword = \"{hash}\"\ndatasets = {{ d = \"write\" }}\n"
+    )).unwrap();
+    let mut state =
+        AppState::new(dir.path(), StoreOptions::default(), Duration::from_secs(30)).unwrap();
+    let auth = Arc::new(crate::auth::Auth::open(&cfg, dir.path()).unwrap().0);
+    state.auth = Some(auth.clone());
+    state.attach("d", DbType::Persistent, None).unwrap();
+    let state = Arc::new(state);
+    let app = router(state.clone());
+    let basic = base64::engine::general_purpose::STANDARD.encode("worker:worker-pw");
+    let mint = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/$/auth/tokens")
+                .header(header::AUTHORIZATION, format!("Basic {basic}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({"name": "scoped", "datasets": {"d": "write"}}).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(mint.status(), StatusCode::CREATED);
+    let body: J = serde_json::from_slice(
+        &axum::body::to_bytes(mint.into_body(), usize::MAX)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    let id = body["id"].as_str().unwrap();
+    let token = body["token"].as_str().unwrap();
+    let p = auth
+        .token_principal(&auth.policy(), token, Scheme::Bearer)
+        .unwrap()
+        .with_guard(state.graphrag_guard.clone(), state.access_epoch());
+    let login = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/$/auth/login")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(json!({"token": token}).to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(login.status(), StatusCode::NO_CONTENT);
+    let mut headers = HeaderMap::new();
+    let cookie = login.headers()[header::SET_COOKIE]
+        .to_str()
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap();
+    headers.insert(header::COOKIE, cookie.parse().unwrap());
+    let session = auth
+        .authenticate(&headers, None, None, None, None, None)
+        .await
+        .unwrap()
+        .principal;
+    assert_eq!(session.scheme, Scheme::Session);
+
+    let jobs = state.get("d").unwrap().dataset.jobs();
+    let mut config = settings();
+    config["profile"] = json!(2);
+    config["definitions"]["collect"]["concurrency"] = json!(2);
+    let owner_iri = "urn:x-sparkles:principal:user:worker";
+    config["definitions"]["collect"]["submitters"] = json!([owner_iri]);
+    config["definitions"]["collect"]["workers"] = json!([owner_iri]);
+    config["destinations"] = json!({
+        "sink": {"channel": "hook", "recipient": "urn:x-sparkles:principal:user:worker", "definitions": ["collect"]}
+    });
+    jobs.configure(&serde_json::from_value::<Settings>(config).unwrap())
+        .unwrap();
+    let c = super::caller(&state, "d", &p);
+    assert_eq!(c.principal.as_str(), owner_iri);
+    assert_eq!(super::caller(&state, "d", &session).principal, c.principal);
+    assert!(!super::has_durable_identity(&p));
+    assert!(!super::has_durable_identity(&session));
+
+    let run = jobs
+        .submit(&Submission::new("collect", J::Null, "owner-run"), &c)
+        .unwrap();
+    let lease = jobs.claim(&[], &c).unwrap().unwrap();
+    let mut publication = Publication::new(uuid::Uuid::new_v4());
+    publication.deliveries.push(DeliveryInput {
+        destination: "sink".into(),
+        event_type: "collection.changed".into(),
+        schema_version: 1,
+        payload: json!({"scope": "token"}),
+        stream: None,
+    });
+    for credential in [&p, &session] {
+        assert!(matches!(
+            jobs.publish_with_delivery_fence(
+                run.run,
+                &lease.token,
+                &publication,
+                &c,
+                &super::delivery_read_access(credential, "d"),
+                |submitter| super::publication_authority(&state, "d", credential, true, submitter),
+            ),
+            Err(sparkles::Error::NotPermitted(_))
+        ));
+    }
+
+    let request = || {
+        Request::builder()
+            .method("POST")
+            .uri("/$/jobs/d")
+            .header(header::CONTENT_TYPE, "application/json")
+    };
+    let submission =
+        || Body::from(json!({"definition": "collect", "idempotencyKey": "token-run"}).to_string());
+    let submitted = app
+        .clone()
+        .oneshot(
+            request()
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .body(submission())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(submitted.status(), StatusCode::ACCEPTED);
+    let location = submitted.headers()[header::LOCATION].clone();
+    let replay = app
+        .oneshot(
+            request()
+                .header(header::AUTHORIZATION, format!("Basic {basic}"))
+                .body(submission())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(replay.status(), StatusCode::OK);
+    assert_eq!(replay.headers()[header::LOCATION], location);
+
+    let owner = auth.user_principal("worker").unwrap();
+    let owner_caller = super::caller(&state, "d", &owner);
+    let owner_lease = jobs.claim(&[], &owner_caller).unwrap().unwrap();
+    assert_eq!(location, format!("/$/jobs/d/{}", owner_lease.run).as_str());
+    assert!(jobs.get(owner_lease.run, &owner_caller).unwrap().is_some());
+    assert_eq!(auth.tokens.remove(&[id.to_owned()]).unwrap(), 1);
+    assert!(
+        auth.user_principal("worker")
+            .unwrap()
+            .can("d", crate::auth::Level::Write)
+    );
+    assert!(matches!(
+        jobs.publish_with_delivery_fence(
+            owner_lease.run,
+            &owner_lease.token,
+            &publication,
+            &owner_caller,
+            &super::delivery_read_access(&owner, "d"),
+            |submitter| super::publication_authority(&state, "d", &owner, true, submitter),
+        ),
+        Err(sparkles::Error::NotPermitted(_))
+    ));
+    publication.deliveries.clear();
+    let error = jobs
+        .publish_with_delivery_fence(
+            run.run,
+            &lease.token,
+            &publication,
+            &c,
+            &super::delivery_read_access(&p, "d"),
+            |submitter| super::publication_authority(&state, "d", &p, false, submitter),
+        )
+        .unwrap_err();
+    assert_eq!(error.code(), "authority-changed");
+    assert_eq!(
+        jobs.get(run.run, &c).unwrap().unwrap().state,
+        sparkles::jobs::State::Leased
+    );
+    assert!(
+        jobs.deliveries(None, 1, &sparkles::jobs::Caller::admin(c.principal))
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[test]
+fn external_principals_cannot_authorize_durable_publication() {
+    use crate::auth::{Kind, Principal};
+
+    let dir = tempfile::tempdir().unwrap();
+    let state =
+        AppState::new(dir.path(), StoreOptions::default(), Duration::from_secs(30)).unwrap();
+    let mut principal = Principal::local();
+    for kind in [Kind::Oidc, Kind::Proxy] {
+        principal.kind = kind;
+        assert!(matches!(
+            super::publication_authority(&state, "d", &principal, true, None),
+            Err(sparkles::Error::NotPermitted(_))
+        ));
+        assert!(super::publication_authority(&state, "d", &principal, false, None).is_ok());
+    }
+}

@@ -129,6 +129,9 @@ pub struct Preview {
     pub storage: StorageCheck,
     /// Complete immutable views, independent of the bounded listed changes.
     pub states: Option<PreviewStates>,
+    /// The verdict of the target's merge gate that a merge's dry run would merge under
+    /// (spec C31). `None` for every other write.
+    pub gate: Option<crate::guard::GateVerdict>,
 }
 
 /// Retained preview views keep their dictionaries and generation mappings alive after

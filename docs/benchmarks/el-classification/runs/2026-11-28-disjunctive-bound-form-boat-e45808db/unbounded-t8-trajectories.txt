@@ -1,0 +1,277 @@
+== ore_ont_10140 FINISH classes=83036 wall=3.0 runs=1 dlWork=19425 ctx=166
+  end  work=      19425 ms=      0 stores=   140 w/store=     139 live=     5254 maxStore=    926 sub/add=0.60 kill/ok=0.25 unproc=0.14 fold/w=1.15 maxProd=144
+== ore_ont_11291 FINISH classes=54 wall=0.0 runs=1 dlWork=497 ctx=20
+  end  work=        497 ms=      0 stores=    16 w/store=      31 live=      236 maxStore=     60 sub/add=0.35 kill/ok=0.11 unproc=0.03 fold/w=0.32 maxProd=4
+== ore_ont_11401 FINISH classes=145 wall=0.0 runs=1 dlWork=934 ctx=29
+  end  work=        934 ms=      0 stores=    25 w/store=      37 live=      158 maxStore=     87 sub/add=0.63 kill/ok=0.36 unproc=0.08 fold/w=0.26 maxProd=1
+== ore_ont_11460 FINISH classes=83482 wall=0.5 runs=1 dlWork=14289 ctx=175
+  end  work=      14289 ms=      0 stores=   147 w/store=      97 live=     4981 maxStore=    611 sub/add=0.54 kill/ok=0.19 unproc=0.12 fold/w=0.96 maxProd=121
+== ore_ont_11554 UNKNOWN(status=124) classes=0 wall=900.0 runs=1 dlWork=None ctx=None
+  at   work=      65536 ms=      0 stores=   187 w/store=     350 live=    47167 maxStore=   2239 sub/add=0.20 kill/ok=0.06 unproc=0.14 fold/w=0.11 maxProd=14
+  at   work=      98304 ms=     54 stores=   225 w/store=     437 live=    71590 maxStore=   3587 sub/add=0.20 kill/ok=0.05 unproc=0.18 fold/w=0.09 maxProd=14
+  at   work=     131072 ms=    118 stores=   238 w/store=     551 live=    94644 maxStore=   5217 sub/add=0.21 kill/ok=0.05 unproc=0.19 fold/w=0.10 maxProd=64
+  at   work=     196608 ms=    242 stores=   267 w/store=     736 live=   133964 maxStore=   7097 sub/add=0.25 kill/ok=0.06 unproc=0.20 fold/w=0.22 maxProd=256
+  at   work=     262144 ms=    350 stores=   290 w/store=     904 live=   171888 maxStore=   9863 sub/add=0.27 kill/ok=0.07 unproc=0.20 fold/w=0.26 maxProd=256
+  at   work=     393216 ms=    506 stores=   320 w/store=    1229 live=   233995 maxStore=  10601 sub/add=0.32 kill/ok=0.08 unproc=0.22 fold/w=0.34 maxProd=256
+  at   work=     524288 ms=    640 stores=   343 w/store=    1529 live=   276364 maxStore=  13817 sub/add=0.39 kill/ok=0.10 unproc=0.24 fold/w=0.39 maxProd=504
+  at   work=     786432 ms=   1078 stores=   364 w/store=    2161 live=   379966 maxStore=  20822 sub/add=0.43 kill/ok=0.11 unproc=0.21 fold/w=0.48 maxProd=504
+  at   work=    1048576 ms=   1399 stores=   364 w/store=    2881 live=   445739 maxStore=  21808 sub/add=0.50 kill/ok=0.11 unproc=0.20 fold/w=0.50 maxProd=504
+  at   work=    1572864 ms=   1976 stores=   370 w/store=    4251 live=   527607 maxStore=  29701 sub/add=0.60 kill/ok=0.14 unproc=0.21 fold/w=0.68 maxProd=1225
+  at   work=    2097152 ms=   2557 stores=   370 w/store=    5668 live=   626219 maxStore=  38446 sub/add=0.64 kill/ok=0.14 unproc=0.24 fold/w=0.80 maxProd=2500
+  at   work=    3145728 ms=   4047 stores=   370 w/store=    8502 live=   797932 maxStore=  66014 sub/add=0.68 kill/ok=0.18 unproc=0.26 fold/w=0.84 maxProd=2500
+  at   work=    4194304 ms=   5328 stores=   370 w/store=   11336 live=   905752 maxStore=  78886 sub/add=0.72 kill/ok=0.21 unproc=0.27 fold/w=0.87 maxProd=2500
+  at   work=    6291456 ms=   7072 stores=   370 w/store=   17004 live=  1062252 maxStore=  86819 sub/add=0.77 kill/ok=0.24 unproc=0.30 fold/w=0.85 maxProd=15376
+  at   work=    8388608 ms=   8977 stores=   370 w/store=   22672 live=  1177266 maxStore=  92532 sub/add=0.81 kill/ok=0.26 unproc=0.30 fold/w=0.86 maxProd=15376
+  at   work=   12582912 ms=  11790 stores=   370 w/store=   34008 live=  1343523 maxStore=  99961 sub/add=0.86 kill/ok=0.24 unproc=0.28 fold/w=0.84 maxProd=15376
+  at   work=   16777216 ms=  14212 stores=   370 w/store=   45344 live=  1385680 maxStore= 104061 sub/add=0.89 kill/ok=0.25 unproc=0.29 fold/w=0.73 maxProd=15376
+  at   work=   25165824 ms=  18603 stores=   370 w/store=   68016 live=  1522336 maxStore= 111713 sub/add=0.92 kill/ok=0.25 unproc=0.27 fold/w=0.67 maxProd=15376
+  at   work=   33554432 ms=  27484 stores=   370 w/store=   90688 live=  1907459 maxStore= 168602 sub/add=0.92 kill/ok=0.24 unproc=0.29 fold/w=1.64 maxProd=15376
+  at   work=   50331648 ms=  54584 stores=   370 w/store=  136031 live=  3569341 maxStore= 440030 sub/add=0.92 kill/ok=0.15 unproc=0.17 fold/w=3.88 maxProd=15376
+  at   work=   67108864 ms=  76464 stores=   370 w/store=  181375 live=  4196080 maxStore= 570512 sub/add=0.93 kill/ok=0.14 unproc=0.10 fold/w=4.37 maxProd=15376
+  at   work=  100663296 ms= 172950 stores=   370 w/store=  272063 live=  5028742 maxStore= 826656 sub/add=0.94 kill/ok=0.15 unproc=0.10 fold/w=4.17 maxProd=156384
+  at   work=  134217728 ms= 324530 stores=   370 w/store=  362751 live=  5096825 maxStore= 958459 sub/add=0.95 kill/ok=0.16 unproc=0.11 fold/w=4.11 maxProd=156384
+  at   work=  201326592 ms= 644326 stores=   370 w/store=  544126 live=  5045626 maxStore= 997820 sub/add=0.97 kill/ok=0.17 unproc=0.11 fold/w=3.76 maxProd=277344
+== ore_ont_11695 MEMBUDGET classes=11786 wall=16.8 runs=1 dlWork=0 ctx=0
+  at   work=      65536 ms=      0 stores=  3468 w/store=      19 live=    62307 maxStore=    527 sub/add=0.02 kill/ok=0.00 unproc=0.03 fold/w=0.01 maxProd=1
+  at   work=      98304 ms=     45 stores=  5298 w/store=      19 live=    91786 maxStore=    527 sub/add=0.03 kill/ok=0.00 unproc=0.03 fold/w=0.01 maxProd=1
+  at   work=     131072 ms=     78 stores=  6759 w/store=      19 live=   118697 maxStore=    643 sub/add=0.05 kill/ok=0.01 unproc=0.05 fold/w=0.02 maxProd=1
+  at   work=     196608 ms=    123 stores=  7480 w/store=      26 live=   171418 maxStore=    817 sub/add=0.08 kill/ok=0.01 unproc=0.08 fold/w=0.01 maxProd=1
+  at   work=     262144 ms=    163 stores=  7887 w/store=      33 live=   221501 maxStore=    913 sub/add=0.10 kill/ok=0.02 unproc=0.10 fold/w=0.01 maxProd=9
+  at   work=     393216 ms=    241 stores=  8709 w/store=      45 live=   324935 maxStore=   1276 sub/add=0.12 kill/ok=0.02 unproc=0.12 fold/w=0.02 maxProd=49
+  at   work=     524288 ms=    351 stores=  9096 w/store=      58 live=   433807 maxStore=   1901 sub/add=0.11 kill/ok=0.02 unproc=0.12 fold/w=0.07 maxProd=49
+  at   work=     786432 ms=    564 stores=  9571 w/store=      82 live=   633110 maxStore=   5898 sub/add=0.14 kill/ok=0.02 unproc=0.14 fold/w=0.12 maxProd=441
+  at   work=    1048576 ms=    812 stores= 11022 w/store=      95 live=   834441 maxStore=   7265 sub/add=0.14 kill/ok=0.03 unproc=0.14 fold/w=0.15 maxProd=441
+  at   work=    1572864 ms=   1611 stores= 12570 w/store=     125 live=  1170499 maxStore=   8442 sub/add=0.18 kill/ok=0.03 unproc=0.15 fold/w=0.25 maxProd=441
+  at   work=    2097152 ms=   2644 stores= 12993 w/store=     161 live=  1479750 maxStore=   8442 sub/add=0.22 kill/ok=0.04 unproc=0.16 fold/w=0.35 maxProd=441
+  at   work=    3145728 ms=   4695 stores= 13437 w/store=     234 live=  1954779 maxStore=  12591 sub/add=0.29 kill/ok=0.05 unproc=0.18 fold/w=0.54 maxProd=2916
+  at   work=    4194304 ms=   7024 stores= 13710 w/store=     306 live=  2314932 maxStore=  16314 sub/add=0.35 kill/ok=0.06 unproc=0.20 fold/w=0.74 maxProd=6561
+  at   work=    6291456 ms=  11427 stores= 13865 w/store=     454 live=  3001326 maxStore=  19438 sub/add=0.42 kill/ok=0.07 unproc=0.24 fold/w=1.11 maxProd=31329
+== ore_ont_12141 FINISH classes=279 wall=0.2 runs=1 dlWork=68641 ctx=322
+  at   work=      65536 ms=      0 stores=   287 w/store=     228 live=    37093 maxStore=   2499 sub/add=0.23 kill/ok=0.13 unproc=0.07 fold/w=0.34 maxProd=256
+  end  work=      68641 ms=      4 stores=   303 w/store=     227 live=    37889 maxStore=   3186 sub/add=0.25 kill/ok=0.14 unproc=0.07 fold/w=0.35 maxProd=256
+== ore_ont_13071 FINISH classes=25648 wall=0.1 runs=1 dlWork=60 ctx=5
+  end  work=         60 ms=      0 stores=     4 w/store=      15 live=       46 maxStore=     17 sub/add=0.08 kill/ok=0.00 unproc=0.02 fold/w=0.37 maxProd=2
+== ore_ont_13103 FINISH classes=15122 wall=3.3 runs=1 dlWork=2707650 ctx=3400
+  at   work=      65536 ms=      0 stores=  1028 w/store=      64 live=    30089 maxStore=   1008 sub/add=0.39 kill/ok=0.11 unproc=0.19 fold/w=0.04 maxProd=36
+  at   work=      98304 ms=     40 stores=  1275 w/store=      77 live=    43529 maxStore=   1488 sub/add=0.41 kill/ok=0.13 unproc=0.15 fold/w=0.05 maxProd=144
+  at   work=     131072 ms=     82 stores=  1439 w/store=      91 live=    58345 maxStore=   2160 sub/add=0.42 kill/ok=0.11 unproc=0.14 fold/w=0.14 maxProd=841
+  at   work=     196608 ms=    155 stores=  1594 w/store=     123 live=    84615 maxStore=   3092 sub/add=0.46 kill/ok=0.10 unproc=0.13 fold/w=0.14 maxProd=841
+  at   work=     262144 ms=    238 stores=  1825 w/store=     144 live=   113835 maxStore=   3254 sub/add=0.47 kill/ok=0.09 unproc=0.12 fold/w=0.13 maxProd=841
+  at   work=     393216 ms=    448 stores=  2101 w/store=     187 live=   173541 maxStore=   3271 sub/add=0.48 kill/ok=0.08 unproc=0.10 fold/w=0.19 maxProd=841
+  at   work=     524288 ms=    709 stores=  2392 w/store=     219 live=   222267 maxStore=   3301 sub/add=0.50 kill/ok=0.09 unproc=0.07 fold/w=0.36 maxProd=841
+  at   work=     786432 ms=   1082 stores=  2453 w/store=     321 live=   268686 maxStore=   7919 sub/add=0.59 kill/ok=0.11 unproc=0.09 fold/w=0.49 maxProd=841
+  at   work=    1048576 ms=   1399 stores=  2453 w/store=     427 live=   287364 maxStore=  11106 sub/add=0.67 kill/ok=0.12 unproc=0.09 fold/w=0.70 maxProd=841
+  at   work=    1572864 ms=   2015 stores=  2796 w/store=     563 live=   396250 maxStore=  13131 sub/add=0.69 kill/ok=0.13 unproc=0.12 fold/w=0.97 maxProd=961
+  at   work=    2097152 ms=   2444 stores=  2940 w/store=     713 live=   543121 maxStore=  13131 sub/add=0.67 kill/ok=0.14 unproc=0.14 fold/w=0.84 maxProd=12100
+  end  work=    2707650 ms=   3011 stores=  2940 w/store=     921 live=   653771 maxStore=  13131 sub/add=0.70 kill/ok=0.14 unproc=0.12 fold/w=1.02 maxProd=12100
+== ore_ont_14817 MEMBUDGET classes=58364 wall=27.8 runs=1 dlWork=0 ctx=0
+  at   work=      65536 ms=      0 stores=  3084 w/store=      21 live=    61767 maxStore=    667 sub/add=0.02 kill/ok=0.00 unproc=0.04 fold/w=0.01 maxProd=4
+  at   work=      98304 ms=     87 stores=  4282 w/store=      23 live=    91377 maxStore=    667 sub/add=0.03 kill/ok=0.01 unproc=0.04 fold/w=0.01 maxProd=9
+  at   work=     131072 ms=    168 stores=  5023 w/store=      26 live=   121442 maxStore=    936 sub/add=0.04 kill/ok=0.01 unproc=0.05 fold/w=0.03 maxProd=12
+  at   work=     196608 ms=    337 stores=  5564 w/store=      35 live=   180863 maxStore=   1564 sub/add=0.04 kill/ok=0.01 unproc=0.08 fold/w=0.03 maxProd=25
+  at   work=     262144 ms=    516 stores=  5868 w/store=      45 live=   240244 maxStore=   1564 sub/add=0.05 kill/ok=0.01 unproc=0.09 fold/w=0.03 maxProd=25
+  at   work=     393216 ms=    871 stores=  6311 w/store=      62 live=   359014 maxStore=   2635 sub/add=0.06 kill/ok=0.01 unproc=0.10 fold/w=0.06 maxProd=36
+  at   work=     524288 ms=   1221 stores=  6628 w/store=      79 live=   465776 maxStore=   5502 sub/add=0.08 kill/ok=0.02 unproc=0.11 fold/w=0.11 maxProd=36
+  at   work=     786432 ms=   1915 stores=  7131 w/store=     110 live=   666815 maxStore=  10518 sub/add=0.11 kill/ok=0.02 unproc=0.13 fold/w=0.22 maxProd=62
+  at   work=    1048576 ms=   2659 stores=  7524 w/store=     139 live=   851709 maxStore=  19678 sub/add=0.15 kill/ok=0.02 unproc=0.16 fold/w=0.31 maxProd=225
+  at   work=    1572864 ms=   3912 stores=  8025 w/store=     196 live=  1184624 maxStore=  34907 sub/add=0.20 kill/ok=0.03 unproc=0.20 fold/w=0.47 maxProd=529
+  at   work=    2097152 ms=   5177 stores=  8218 w/store=     255 live=  1485701 maxStore=  89811 sub/add=0.24 kill/ok=0.04 unproc=0.23 fold/w=0.61 maxProd=784
+  at   work=    3145728 ms=   7456 stores=  8449 w/store=     372 live=  2013410 maxStore= 206881 sub/add=0.30 kill/ok=0.05 unproc=0.28 fold/w=0.82 maxProd=11250
+  at   work=    4194304 ms=   9426 stores=  9566 w/store=     438 live=  2490852 maxStore= 306319 sub/add=0.34 kill/ok=0.06 unproc=0.32 fold/w=0.91 maxProd=11250
+  at   work=    6291456 ms=  13058 stores=  9700 w/store=     649 live=  3434276 maxStore= 405733 sub/add=0.39 kill/ok=0.07 unproc=0.39 fold/w=1.12 maxProd=11250
+  at   work=    8388608 ms=  16647 stores=  9774 w/store=     858 live=  4195960 maxStore= 462115 sub/add=0.42 kill/ok=0.07 unproc=0.42 fold/w=1.35 maxProd=194481
+  at   work=   12582912 ms=  23572 stores=  9820 w/store=    1281 live=  5670946 maxStore= 532046 sub/add=0.47 kill/ok=0.08 unproc=0.45 fold/w=1.69 maxProd=32569375
+== ore_ont_1508 FINISH classes=11659 wall=0.1 runs=1 dlWork=17383 ctx=668
+  end  work=      17383 ms=      0 stores=   441 w/store=      39 live=     7965 maxStore=    105 sub/add=0.37 kill/ok=0.00 unproc=0.03 fold/w=0.62 maxProd=9
+== ore_ont_15491 FINISH classes=5440 wall=0.1 runs=1 dlWork=10557 ctx=760
+  end  work=      10557 ms=      0 stores=   561 w/store=      19 live=     6312 maxStore=    240 sub/add=0.34 kill/ok=0.01 unproc=0.04 fold/w=0.27 maxProd=49
+== ore_ont_1603 FINISH classes=349 wall=42.5 runs=1 dlWork=9003225 ctx=777
+  at   work=      65536 ms=      0 stores=   462 w/store=     142 live=    53449 maxStore=   1540 sub/add=0.09 kill/ok=0.01 unproc=0.11 fold/w=0.02 maxProd=2
+  at   work=      98304 ms=     46 stores=   521 w/store=     189 live=    76916 maxStore=   1836 sub/add=0.13 kill/ok=0.02 unproc=0.10 fold/w=0.05 maxProd=12
+  at   work=     131072 ms=     95 stores=   546 w/store=     240 live=    99001 maxStore=   2280 sub/add=0.16 kill/ok=0.02 unproc=0.10 fold/w=0.08 maxProd=25
+  at   work=     196608 ms=    228 stores=   612 w/store=     321 live=   145055 maxStore=   2393 sub/add=0.17 kill/ok=0.04 unproc=0.15 fold/w=0.11 maxProd=81
+  at   work=     262144 ms=    360 stores=   649 w/store=     404 live=   181583 maxStore=   7227 sub/add=0.21 kill/ok=0.06 unproc=0.17 fold/w=0.13 maxProd=196
+  at   work=     393216 ms=    625 stores=   700 w/store=     562 live=   247129 maxStore=   7227 sub/add=0.27 kill/ok=0.07 unproc=0.20 fold/w=0.17 maxProd=196
+  at   work=     524288 ms=    846 stores=   720 w/store=     728 live=   303905 maxStore=   8285 sub/add=0.32 kill/ok=0.08 unproc=0.20 fold/w=0.24 maxProd=2209
+  at   work=     786432 ms=   1232 stores=   765 w/store=    1028 live=   397036 maxStore=   8289 sub/add=0.41 kill/ok=0.09 unproc=0.20 fold/w=0.38 maxProd=3721
+  at   work=    1048576 ms=   1758 stores=   766 w/store=    1369 live=   477031 maxStore=   8289 sub/add=0.46 kill/ok=0.10 unproc=0.18 fold/w=0.43 maxProd=3721
+  at   work=    1572864 ms=   2770 stores=   766 w/store=    2053 live=   594014 maxStore=  16811 sub/add=0.52 kill/ok=0.17 unproc=0.21 fold/w=0.52 maxProd=3721
+  at   work=    2097152 ms=   3741 stores=   768 w/store=    2731 live=   684481 maxStore=  27135 sub/add=0.56 kill/ok=0.22 unproc=0.22 fold/w=0.61 maxProd=3721
+  at   work=    3145728 ms=   5537 stores=   768 w/store=    4096 live=   834391 maxStore=  39770 sub/add=0.61 kill/ok=0.27 unproc=0.24 fold/w=0.91 maxProd=6400
+  at   work=    4194304 ms=   6702 stores=   768 w/store=    5461 live=   903378 maxStore=  46673 sub/add=0.68 kill/ok=0.30 unproc=0.24 fold/w=0.90 maxProd=6400
+  at   work=    6291456 ms=  14751 stores=   768 w/store=    8192 live=   990836 maxStore= 174240 sub/add=0.75 kill/ok=0.36 unproc=0.26 fold/w=0.98 maxProd=6400
+  at   work=    8388608 ms=  34574 stores=   771 w/store=   10880 live=  1032913 maxStore= 325000 sub/add=0.79 kill/ok=0.40 unproc=0.28 fold/w=1.03 maxProd=6400
+  end  work=    9003225 ms=  42149 stores=   775 w/store=   11617 live=  1043389 maxStore= 346700 sub/add=0.80 kill/ok=0.40 unproc=0.29 fold/w=1.07 maxProd=6400
+== ore_ont_16680 FINISH classes=32726 wall=10.8 runs=1 dlWork=6807774 ctx=6068
+  at   work=      65536 ms=      0 stores=  1828 w/store=      36 live=    32028 maxStore=    749 sub/add=0.27 kill/ok=0.08 unproc=0.23 fold/w=0.06 maxProd=25
+  at   work=      98304 ms=     71 stores=  1986 w/store=      49 live=    49143 maxStore=    749 sub/add=0.29 kill/ok=0.08 unproc=0.22 fold/w=0.05 maxProd=25
+  at   work=     131072 ms=    139 stores=  2151 w/store=      61 live=    67595 maxStore=    992 sub/add=0.30 kill/ok=0.08 unproc=0.21 fold/w=0.04 maxProd=25
+  at   work=     196608 ms=    269 stores=  2372 w/store=      83 live=    98660 maxStore=   1858 sub/add=0.33 kill/ok=0.08 unproc=0.20 fold/w=0.10 maxProd=324
+  at   work=     262144 ms=    408 stores=  2641 w/store=      99 live=   134492 maxStore=   1958 sub/add=0.34 kill/ok=0.07 unproc=0.20 fold/w=0.11 maxProd=324
+  at   work=     393216 ms=    725 stores=  3163 w/store=     124 live=   198951 maxStore=   1970 sub/add=0.37 kill/ok=0.08 unproc=0.16 fold/w=0.15 maxProd=324
+  at   work=     524288 ms=    997 stores=  3639 w/store=     144 live=   260571 maxStore=   2966 sub/add=0.39 kill/ok=0.08 unproc=0.13 fold/w=0.15 maxProd=324
+  at   work=     786432 ms=   1415 stores=  4092 w/store=     192 live=   359763 maxStore=   7867 sub/add=0.45 kill/ok=0.08 unproc=0.11 fold/w=0.17 maxProd=324
+  at   work=    1048576 ms=   1853 stores=  4214 w/store=     249 live=   454553 maxStore=   7867 sub/add=0.48 kill/ok=0.09 unproc=0.09 fold/w=0.25 maxProd=484
+  at   work=    1572864 ms=   2306 stores=  4269 w/store=     368 live=   545514 maxStore=  17688 sub/add=0.58 kill/ok=0.11 unproc=0.10 fold/w=0.41 maxProd=484
+  at   work=    2097152 ms=   2785 stores=  4373 w/store=     480 live=   595742 maxStore=  24934 sub/add=0.65 kill/ok=0.13 unproc=0.10 fold/w=0.65 maxProd=8464
+  at   work=    3145728 ms=   4318 stores=  4443 w/store=     708 live=   685832 maxStore=  31981 sub/add=0.73 kill/ok=0.14 unproc=0.09 fold/w=1.16 maxProd=8464
+  at   work=    4194304 ms=   5797 stores=  5035 w/store=     833 live=   963441 maxStore=  33248 sub/add=0.71 kill/ok=0.15 unproc=0.15 fold/w=1.17 maxProd=8464
+  at   work=    6291456 ms=   9241 stores=  5056 w/store=    1244 live=  1437092 maxStore=  33248 sub/add=0.70 kill/ok=0.16 unproc=0.13 fold/w=1.05 maxProd=18225
+  end  work=    6807774 ms=  10125 stores=  5056 w/store=    1346 live=  1506300 maxStore=  33248 sub/add=0.72 kill/ok=0.16 unproc=0.12 fold/w=1.11 maxProd=18225
+== ore_ont_16847 FINISH classes=282 wall=0.2 runs=1 dlWork=73837 ctx=330
+  at   work=      65536 ms=      0 stores=   294 w/store=     223 live=    37291 maxStore=   2387 sub/add=0.22 kill/ok=0.16 unproc=0.08 fold/w=0.30 maxProd=64
+  end  work=      73837 ms=     13 stores=   311 w/store=     237 live=    39729 maxStore=   3728 sub/add=0.25 kill/ok=0.17 unproc=0.08 fold/w=0.35 maxProd=64
+== ore_ont_2738 FINISH classes=45619 wall=30.1 runs=1 dlWork=39437397 ctx=31593
+  at   work=      65536 ms=      0 stores=  1680 w/store=      39 live=    61307 maxStore=   1011 sub/add=0.08 kill/ok=0.01 unproc=0.07 fold/w=0.01 maxProd=1
+  at   work=      98304 ms=    105 stores=  1958 w/store=      50 live=    92911 maxStore=   1078 sub/add=0.07 kill/ok=0.01 unproc=0.08 fold/w=0.03 maxProd=4
+  at   work=     131072 ms=    206 stores=  2187 w/store=      60 live=   121808 maxStore=   1235 sub/add=0.08 kill/ok=0.01 unproc=0.09 fold/w=0.06 maxProd=16
+  at   work=     196608 ms=    424 stores=  2769 w/store=      71 live=   171702 maxStore=   1686 sub/add=0.10 kill/ok=0.01 unproc=0.10 fold/w=0.19 maxProd=121
+  at   work=     262144 ms=    646 stores=  3361 w/store=      78 live=   219787 maxStore=   2258 sub/add=0.11 kill/ok=0.01 unproc=0.10 fold/w=0.28 maxProd=225
+  at   work=     393216 ms=   1093 stores=  4082 w/store=      96 live=   313755 maxStore=   3955 sub/add=0.14 kill/ok=0.00 unproc=0.10 fold/w=0.45 maxProd=256
+  at   work=     524288 ms=   1529 stores=  4469 w/store=     117 live=   388958 maxStore=   7111 sub/add=0.19 kill/ok=0.00 unproc=0.09 fold/w=0.68 maxProd=256
+  at   work=     786432 ms=   2197 stores=  4838 w/store=     163 live=   460413 maxStore=   8847 sub/add=0.30 kill/ok=0.01 unproc=0.09 fold/w=1.29 maxProd=256
+  at   work=    1048576 ms=   2730 stores=  5199 w/store=     202 live=   513438 maxStore=  11526 sub/add=0.39 kill/ok=0.01 unproc=0.09 fold/w=1.58 maxProd=256
+  at   work=    1572864 ms=   3601 stores=  6060 w/store=     260 live=   631779 maxStore=  17594 sub/add=0.48 kill/ok=0.01 unproc=0.09 fold/w=1.82 maxProd=11449
+  at   work=    2097152 ms=   4398 stores=  7427 w/store=     282 live=   726635 maxStore=  21365 sub/add=0.56 kill/ok=0.01 unproc=0.10 fold/w=1.97 maxProd=11449
+  at   work=    3145728 ms=   5762 stores=  9681 w/store=     325 live=   891009 maxStore=  27325 sub/add=0.66 kill/ok=0.01 unproc=0.09 fold/w=2.15 maxProd=11449
+  at   work=    4194304 ms=   7072 stores= 11263 w/store=     372 live=  1017627 maxStore=  30513 sub/add=0.71 kill/ok=0.01 unproc=0.09 fold/w=2.26 maxProd=11449
+  at   work=    6291456 ms=   9059 stores= 12427 w/store=     506 live=  1193576 maxStore=  35896 sub/add=0.78 kill/ok=0.01 unproc=0.08 fold/w=2.40 maxProd=11449
+  at   work=    8388608 ms=  10553 stores= 12661 w/store=     663 live=  1289526 maxStore=  43365 sub/add=0.82 kill/ok=0.01 unproc=0.08 fold/w=2.48 maxProd=41209
+  at   work=   12582912 ms=  13987 stores= 13463 w/store=     935 live=  1469302 maxStore=  50230 sub/add=0.87 kill/ok=0.02 unproc=0.05 fold/w=2.61 maxProd=41209
+  at   work=   16777216 ms=  16826 stores= 14295 w/store=    1174 live=  1671757 maxStore=  56510 sub/add=0.89 kill/ok=0.02 unproc=0.04 fold/w=2.68 maxProd=41209
+  at   work=   25165824 ms=  23667 stores= 15148 w/store=    1661 live=  2280057 maxStore=  64533 sub/add=0.90 kill/ok=0.03 unproc=0.04 fold/w=2.77 maxProd=41209
+  at   work=   33554432 ms=  25859 stores= 15291 w/store=    2194 live=  2471164 maxStore=  67356 sub/add=0.91 kill/ok=0.03 unproc=0.03 fold/w=2.81 maxProd=41209
+  end  work=   39437397 ms=  28991 stores= 15311 w/store=    2576 live=  2499326 maxStore=  67464 sub/add=0.93 kill/ok=0.03 unproc=0.02 fold/w=2.83 maxProd=41209
+== ore_ont_3215 MEMBUDGET classes=54973 wall=113.8 runs=1 dlWork=0 ctx=0
+  at   work=      65536 ms=      0 stores=  2348 w/store=      28 live=    21106 maxStore=      9 sub/add=0.18 kill/ok=0.00 unproc=0.33 fold/w=0.57 maxProd=1
+  at   work=      98305 ms=     52 stores=  3605 w/store=      27 live=    32425 maxStore=      9 sub/add=0.18 kill/ok=0.00 unproc=0.33 fold/w=0.56 maxProd=1
+  at   work=     131072 ms=    108 stores=  4603 w/store=      28 live=    44948 maxStore=    208 sub/add=0.19 kill/ok=0.00 unproc=0.30 fold/w=0.54 maxProd=1
+  at   work=     196608 ms=    230 stores=  6372 w/store=      31 live=    72997 maxStore=    279 sub/add=0.21 kill/ok=0.00 unproc=0.26 fold/w=0.50 maxProd=1
+  at   work=     262144 ms=    365 stores=  7075 w/store=      37 live=   100971 maxStore=    315 sub/add=0.23 kill/ok=0.00 unproc=0.20 fold/w=0.48 maxProd=1
+  at   work=     393216 ms=    633 stores=  7783 w/store=      51 live=   190467 maxStore=    318 sub/add=0.27 kill/ok=0.00 unproc=0.11 fold/w=0.34 maxProd=1
+  at   work=     524288 ms=    905 stores=  8479 w/store=      62 live=   281739 maxStore=    318 sub/add=0.28 kill/ok=0.00 unproc=0.08 fold/w=0.27 maxProd=1
+  at   work=     786432 ms=   1490 stores=  9708 w/store=      81 live=   463502 maxStore=    696 sub/add=0.28 kill/ok=0.00 unproc=0.06 fold/w=0.21 maxProd=5
+  at   work=    1048576 ms=   1954 stores= 10825 w/store=      97 live=   636607 maxStore=    696 sub/add=0.29 kill/ok=0.00 unproc=0.05 fold/w=0.19 maxProd=8
+  at   work=    1572864 ms=   2972 stores= 12770 w/store=     123 live=  1000462 maxStore=    770 sub/add=0.29 kill/ok=0.00 unproc=0.06 fold/w=0.16 maxProd=10
+  at   work=    2097152 ms=   3583 stores= 13754 w/store=     152 live=  1305377 maxStore=    770 sub/add=0.28 kill/ok=0.00 unproc=0.09 fold/w=0.22 maxProd=10
+  at   work=    3145728 ms=   5536 stores= 14332 w/store=     219 live=  1989635 maxStore=    798 sub/add=0.27 kill/ok=0.01 unproc=0.14 fold/w=0.29 maxProd=14
+  at   work=    4194304 ms=   7793 stores= 14959 w/store=     280 live=  2705103 maxStore=   1469 sub/add=0.26 kill/ok=0.01 unproc=0.17 fold/w=0.34 maxProd=361
+  at   work=    6291456 ms=  13445 stores= 15593 w/store=     403 live=  4085109 maxStore=   1785 sub/add=0.27 kill/ok=0.01 unproc=0.20 fold/w=0.40 maxProd=361
+  at   work=    8388608 ms=  18180 stores= 15980 w/store=     525 live=  5066598 maxStore=   1799 sub/add=0.30 kill/ok=0.01 unproc=0.22 fold/w=0.67 maxProd=484
+  at   work=   12582912 ms=  24838 stores= 16514 w/store=     762 live=  6633252 maxStore=   2194 sub/add=0.36 kill/ok=0.01 unproc=0.24 fold/w=1.13 maxProd=484
+  at   work=   16777216 ms=  35579 stores= 16911 w/store=     992 live=  8121357 maxStore=   2404 sub/add=0.40 kill/ok=0.01 unproc=0.28 fold/w=1.48 maxProd=529
+  at   work=   25165824 ms=  52504 stores= 17506 w/store=    1438 live= 10591430 maxStore=   2776 sub/add=0.45 kill/ok=0.01 unproc=0.31 fold/w=1.84 maxProd=1600
+  at   work=   33554432 ms=  68396 stores= 17747 w/store=    1891 live= 12397507 maxStore=   3083 sub/add=0.49 kill/ok=0.01 unproc=0.32 fold/w=2.05 maxProd=1600
+  at   work=   50331648 ms=  98517 stores= 17826 w/store=    2823 live= 15318452 maxStore=   4347 sub/add=0.55 kill/ok=0.01 unproc=0.32 fold/w=2.28 maxProd=4556
+== ore_ont_3258 FINISH classes=324 wall=0.0 runs=1 dlWork=685 ctx=60
+  end  work=        685 ms=      0 stores=    58 w/store=      12 live=      131 maxStore=     10 sub/add=0.02 kill/ok=0.00 unproc=0.00 fold/w=0.80 maxProd=1
+== ore_ont_4604 FINISH classes=83200 wall=0.7 runs=1 dlWork=14557 ctx=161
+  end  work=      14557 ms=      0 stores=   136 w/store=     107 live=     4634 maxStore=    688 sub/add=0.56 kill/ok=0.21 unproc=0.13 fold/w=1.06 maxProd=121
+== ore_ont_4669 MEMBUDGET classes=72989 wall=51.8 runs=1 dlWork=0 ctx=0
+  at   work=      65536 ms=      0 stores=     8 w/store=    8192 live=    65551 maxStore=  11637 sub/add=0.00 kill/ok=0.00 unproc=1.00 fold/w=1.00 maxProd=1
+  at   work=      98304 ms=     69 stores=     8 w/store=   12288 live=    98306 maxStore=  16790 sub/add=0.00 kill/ok=0.00 unproc=1.00 fold/w=1.00 maxProd=1
+  at   work=     131072 ms=    141 stores=     8 w/store=   16384 live=   131079 maxStore=  21332 sub/add=0.00 kill/ok=0.00 unproc=1.00 fold/w=1.00 maxProd=1
+  at   work=     196608 ms=    260 stores=     8 w/store=   24576 live=   196623 maxStore=  30588 sub/add=0.00 kill/ok=0.00 unproc=1.00 fold/w=1.00 maxProd=1
+  at   work=     262144 ms=    377 stores=     8 w/store=   32768 live=   262154 maxStore=  39636 sub/add=0.00 kill/ok=0.00 unproc=0.99 fold/w=0.98 maxProd=1
+  at   work=     393216 ms=    543 stores=     8 w/store=   49152 live=   393238 maxStore=  57101 sub/add=0.00 kill/ok=0.00 unproc=0.87 fold/w=0.74 maxProd=1
+  at   work=     524288 ms=    695 stores=     8 w/store=   65536 live=   524297 maxStore=  75763 sub/add=0.00 kill/ok=0.00 unproc=0.78 fold/w=0.56 maxProd=1
+  at   work=     786432 ms=   1058 stores=     8 w/store=   98304 live=   786464 maxStore= 108800 sub/add=0.00 kill/ok=0.00 unproc=0.69 fold/w=0.37 maxProd=1
+  at   work=    1048576 ms=   1827 stores=    16 w/store=   65536 live=  1048571 maxStore= 109484 sub/add=0.00 kill/ok=0.00 unproc=0.72 fold/w=0.44 maxProd=1
+  at   work=    1572864 ms=   3617 stores=    32 w/store=   49152 live=  1572858 maxStore= 109484 sub/add=0.00 kill/ok=0.00 unproc=0.81 fold/w=0.62 maxProd=1
+  at   work=    2097152 ms=   5551 stores=    44 w/store=   47663 live=  2097150 maxStore= 109484 sub/add=0.00 kill/ok=0.00 unproc=0.85 fold/w=0.71 maxProd=1
+  at   work=    3145728 ms=   8364 stores=    72 w/store=   43691 live=  3145740 maxStore= 109484 sub/add=0.00 kill/ok=0.00 unproc=0.90 fold/w=0.81 maxProd=1
+  at   work=    4194304 ms=  12054 stores=   100 w/store=   41943 live=  4194297 maxStore= 109484 sub/add=0.00 kill/ok=0.00 unproc=0.92 fold/w=0.85 maxProd=1
+  at   work=    6291456 ms=  19607 stores=   159 w/store=   39569 live=  6291453 maxStore= 109484 sub/add=0.00 kill/ok=0.00 unproc=0.95 fold/w=0.90 maxProd=1
+  at   work=    8388608 ms=  26888 stores=   215 w/store=   39017 live=  8388608 maxStore= 109484 sub/add=0.00 kill/ok=0.00 unproc=0.96 fold/w=0.92 maxProd=1
+  at   work=   12582912 ms=  41591 stores=   329 w/store=   38246 live= 12582908 maxStore= 109484 sub/add=0.00 kill/ok=0.00 unproc=0.97 fold/w=0.94 maxProd=1
+== ore_ont_4897 FINISH classes=143 wall=0.0 runs=1 dlWork=895 ctx=32
+  end  work=        895 ms=      0 stores=    29 w/store=      31 live=      124 maxStore=     38 sub/add=0.54 kill/ok=0.36 unproc=0.12 fold/w=0.44 maxProd=1
+== ore_ont_5162 MEMBUDGET classes=58389 wall=27.2 runs=1 dlWork=0 ctx=0
+  at   work=      65536 ms=      0 stores=  2997 w/store=      22 live=    61768 maxStore=    526 sub/add=0.03 kill/ok=0.01 unproc=0.03 fold/w=0.01 maxProd=2
+  at   work=      98304 ms=     73 stores=  4054 w/store=      24 live=    91649 maxStore=    825 sub/add=0.03 kill/ok=0.01 unproc=0.04 fold/w=0.01 maxProd=9
+  at   work=     131072 ms=    161 stores=  5369 w/store=      24 live=   121845 maxStore=    839 sub/add=0.04 kill/ok=0.01 unproc=0.04 fold/w=0.02 maxProd=9
+  at   work=     196608 ms=    312 stores=  6182 w/store=      32 live=   175053 maxStore=   1511 sub/add=0.07 kill/ok=0.01 unproc=0.07 fold/w=0.03 maxProd=81
+  at   work=     262144 ms=    478 stores=  6829 w/store=      38 live=   234662 maxStore=   1511 sub/add=0.07 kill/ok=0.01 unproc=0.08 fold/w=0.03 maxProd=81
+  at   work=     393216 ms=    807 stores=  7290 w/store=      54 live=   348339 maxStore=   1699 sub/add=0.09 kill/ok=0.02 unproc=0.10 fold/w=0.05 maxProd=196
+  at   work=     524288 ms=   1095 stores=  7590 w/store=      69 live=   458920 maxStore=   2209 sub/add=0.09 kill/ok=0.02 unproc=0.11 fold/w=0.08 maxProd=196
+  at   work=     786432 ms=   1636 stores=  7944 w/store=      99 live=   656910 maxStore=  11160 sub/add=0.13 kill/ok=0.02 unproc=0.12 fold/w=0.18 maxProd=400
+  at   work=    1048576 ms=   1948 stores=  8300 w/store=     126 live=   859773 maxStore=  22961 sub/add=0.13 kill/ok=0.02 unproc=0.13 fold/w=0.22 maxProd=400
+  at   work=    1572864 ms=   2699 stores=  9693 w/store=     162 live=  1200338 maxStore=  23640 sub/add=0.18 kill/ok=0.03 unproc=0.16 fold/w=0.37 maxProd=1764
+  at   work=    2097152 ms=   3316 stores= 10043 w/store=     209 live=  1493806 maxStore=  23640 sub/add=0.22 kill/ok=0.04 unproc=0.18 fold/w=0.47 maxProd=1764
+  at   work=    3145728 ms=   4988 stores= 10383 w/store=     303 live=  1937740 maxStore=  25573 sub/add=0.31 kill/ok=0.05 unproc=0.21 fold/w=0.72 maxProd=2116
+  at   work=    4194304 ms=   6923 stores= 10505 w/store=     399 live=  2341575 maxStore=  36765 sub/add=0.36 kill/ok=0.07 unproc=0.24 fold/w=0.87 maxProd=2800
+  at   work=    6291456 ms=   9992 stores= 10679 w/store=     589 live=  3053157 maxStore=  97763 sub/add=0.44 kill/ok=0.08 unproc=0.28 fold/w=1.14 maxProd=12348
+  at   work=    8388608 ms=  13059 stores= 10752 w/store=     780 live=  3702798 maxStore= 152129 sub/add=0.48 kill/ok=0.08 unproc=0.32 fold/w=1.36 maxProd=31752
+  at   work=   12582912 ms=  18317 stores= 10831 w/store=    1162 live=  4933455 maxStore= 260589 sub/add=0.53 kill/ok=0.09 unproc=0.39 fold/w=1.68 maxProd=31752
+== ore_ont_541 MEMBUDGET classes=59 wall=597.6 runs=1 dlWork=0 ctx=0
+  at   work=      65536 ms=      0 stores=    61 w/store=    1074 live=    20137 maxStore=   3039 sub/add=0.59 kill/ok=0.24 unproc=0.46 fold/w=0.10 maxProd=196
+  at   work=      98304 ms=     20 stores=    62 w/store=    1586 live=    26588 maxStore=   4142 sub/add=0.64 kill/ok=0.25 unproc=0.44 fold/w=0.08 maxProd=196
+  at   work=     131072 ms=     36 stores=    62 w/store=    2114 live=    32163 maxStore=   5112 sub/add=0.67 kill/ok=0.25 unproc=0.45 fold/w=0.09 maxProd=196
+  at   work=     196608 ms=     67 stores=    62 w/store=    3171 live=    41916 maxStore=   7119 sub/add=0.71 kill/ok=0.26 unproc=0.44 fold/w=0.12 maxProd=196
+  at   work=     262144 ms=     97 stores=    62 w/store=    4228 live=    50180 maxStore=   8565 sub/add=0.74 kill/ok=0.26 unproc=0.44 fold/w=0.16 maxProd=196
+  at   work=     393216 ms=    149 stores=    62 w/store=    6342 live=    63128 maxStore=  10580 sub/add=0.78 kill/ok=0.26 unproc=0.43 fold/w=0.24 maxProd=4096
+  at   work=     524288 ms=    227 stores=    62 w/store=    8456 live=    76614 maxStore=  13843 sub/add=0.80 kill/ok=0.25 unproc=0.43 fold/w=0.41 maxProd=4096
+  at   work=     786432 ms=    340 stores=    62 w/store=   12684 live=   103772 maxStore=  19427 sub/add=0.83 kill/ok=0.23 unproc=0.43 fold/w=0.50 maxProd=4096
+  at   work=    1048576 ms=    442 stores=    62 w/store=   16913 live=   122934 maxStore=  25190 sub/add=0.85 kill/ok=0.23 unproc=0.42 fold/w=0.59 maxProd=4096
+  at   work=    1572864 ms=    672 stores=    62 w/store=   25369 live=   157809 maxStore=  33956 sub/add=0.87 kill/ok=0.22 unproc=0.44 fold/w=0.61 maxProd=4096
+  at   work=    2097152 ms=    922 stores=    62 w/store=   33825 live=   184933 maxStore=  44512 sub/add=0.88 kill/ok=0.23 unproc=0.44 fold/w=0.54 maxProd=4096
+  at   work=    3145728 ms=   1325 stores=    62 w/store=   50738 live=   217044 maxStore=  53936 sub/add=0.90 kill/ok=0.27 unproc=0.47 fold/w=0.45 maxProd=49152
+  at   work=    4194304 ms=   1680 stores=    62 w/store=   67650 live=   244330 maxStore=  61782 sub/add=0.92 kill/ok=0.30 unproc=0.48 fold/w=0.35 maxProd=49152
+  at   work=    6291456 ms=   2504 stores=    63 w/store=   99864 live=   307757 maxStore=  78574 sub/add=0.93 kill/ok=0.31 unproc=0.50 fold/w=0.37 maxProd=620928
+  at   work=    8388608 ms=   3408 stores=    63 w/store=  133153 live=   359314 maxStore=  94208 sub/add=0.94 kill/ok=0.31 unproc=0.50 fold/w=0.44 maxProd=620928
+  at   work=   12582912 ms=   5449 stores=    63 w/store=  199729 live=   449637 maxStore= 115208 sub/add=0.95 kill/ok=0.32 unproc=0.52 fold/w=0.40 maxProd=620928
+  at   work=   16777216 ms=   7850 stores=    63 w/store=  266305 live=   505179 maxStore= 131466 sub/add=0.95 kill/ok=0.34 unproc=0.53 fold/w=0.39 maxProd=620928
+  at   work=   25165824 ms=  11998 stores=    63 w/store=  399458 live=   618374 maxStore= 157319 sub/add=0.96 kill/ok=0.36 unproc=0.53 fold/w=0.47 maxProd=620928
+  at   work=   33554432 ms=  17547 stores=    64 w/store=  524288 live=   783170 maxStore= 173151 sub/add=0.96 kill/ok=0.34 unproc=0.55 fold/w=0.49 maxProd=620928
+  at   work=   50331648 ms=  35229 stores=    64 w/store=  786432 live=   977428 maxStore= 200834 sub/add=0.97 kill/ok=0.39 unproc=0.57 fold/w=0.69 maxProd=620928
+  at   work=   67108864 ms=  56293 stores=    64 w/store= 1048576 live=  1150421 maxStore= 232467 sub/add=0.97 kill/ok=0.40 unproc=0.59 fold/w=0.57 maxProd=620928
+  at   work=  100663296 ms= 114071 stores=    64 w/store= 1572864 live=  1376623 maxStore= 288010 sub/add=0.98 kill/ok=0.44 unproc=0.60 fold/w=0.55 maxProd=3373216
+  at   work=  134217728 ms= 161571 stores=    64 w/store= 2097152 live=  1631294 maxStore= 302411 sub/add=0.98 kill/ok=0.43 unproc=0.62 fold/w=0.57 maxProd=3373216
+  at   work=  201326592 ms= 305146 stores=    64 w/store= 3145728 live=  2035824 maxStore= 375896 sub/add=0.98 kill/ok=0.43 unproc=0.64 fold/w=0.70 maxProd=3373216
+  at   work=  268435456 ms= 416454 stores=    64 w/store= 4194304 live=  2236360 maxStore= 421145 sub/add=0.98 kill/ok=0.44 unproc=0.65 fold/w=0.87 maxProd=3373216
+== ore_ont_5438 FINISH classes=9733 wall=1.2 runs=1 dlWork=821133 ctx=2610
+  at   work=      65536 ms=      0 stores=  1196 w/store=      55 live=    35680 maxStore=   1675 sub/add=0.34 kill/ok=0.09 unproc=0.10 fold/w=0.08 maxProd=169
+  at   work=      98304 ms=     37 stores=  1431 w/store=      69 live=    50041 maxStore=   2417 sub/add=0.41 kill/ok=0.08 unproc=0.08 fold/w=0.09 maxProd=169
+  at   work=     131073 ms=     77 stores=  1663 w/store=      79 live=    64233 maxStore=   2935 sub/add=0.44 kill/ok=0.07 unproc=0.06 fold/w=0.30 maxProd=1936
+  at   work=     196608 ms=    139 stores=  1824 w/store=     108 live=    84555 maxStore=   3765 sub/add=0.51 kill/ok=0.09 unproc=0.06 fold/w=0.34 maxProd=1936
+  at   work=     262144 ms=    216 stores=  1932 w/store=     136 live=   100738 maxStore=   5837 sub/add=0.54 kill/ok=0.13 unproc=0.07 fold/w=0.70 maxProd=5625
+  at   work=     393216 ms=    399 stores=  1984 w/store=     198 live=   123345 maxStore=   7491 sub/add=0.62 kill/ok=0.15 unproc=0.08 fold/w=1.00 maxProd=5625
+  at   work=     524288 ms=    567 stores=  2128 w/store=     246 live=   146100 maxStore=   7491 sub/add=0.65 kill/ok=0.17 unproc=0.09 fold/w=1.25 maxProd=5625
+  at   work=     786432 ms=    928 stores=  2208 w/store=     356 live=   217935 maxStore=   7491 sub/add=0.64 kill/ok=0.20 unproc=0.10 fold/w=1.13 maxProd=5625
+  end  work=     821133 ms=    969 stores=  2208 w/store=     372 live=   223287 maxStore=   7491 sub/add=0.65 kill/ok=0.20 unproc=0.10 fold/w=1.19 maxProd=5625
+== ore_ont_5940 FINISH classes=695 wall=0.0 runs=1 dlWork=12 ctx=4
+  end  work=         12 ms=      0 stores=     2 w/store=       6 live=        4 maxStore=      2 sub/add=0.00 kill/ok=0.00 unproc=0.00 fold/w=0.67 maxProd=1
+== ore_ont_6246 FINISH classes=76 wall=0.9 runs=1 dlWork=387688 ctx=126
+  at   work=      65536 ms=      0 stores=   119 w/store=     551 live=    24989 maxStore=   2010 sub/add=0.50 kill/ok=0.17 unproc=0.19 fold/w=1.28 maxProd=5832
+  at   work=      98304 ms=     48 stores=   121 w/store=     812 live=    33069 maxStore=   2675 sub/add=0.57 kill/ok=0.16 unproc=0.22 fold/w=1.46 maxProd=5832
+  at   work=     131072 ms=    110 stores=   122 w/store=    1074 live=    38615 maxStore=   3018 sub/add=0.62 kill/ok=0.16 unproc=0.24 fold/w=1.60 maxProd=5832
+  at   work=     196608 ms=    296 stores=   122 w/store=    1612 live=    45631 maxStore=   3503 sub/add=0.70 kill/ok=0.17 unproc=0.22 fold/w=2.60 maxProd=5832
+  at   work=     262144 ms=    426 stores=   122 w/store=    2149 live=    50876 maxStore=   3866 sub/add=0.74 kill/ok=0.19 unproc=0.19 fold/w=3.10 maxProd=7200
+  end  work=     387688 ms=    745 stores=   122 w/store=    3178 live=    64176 maxStore=   4693 sub/add=0.79 kill/ok=0.16 unproc=0.13 fold/w=3.66 maxProd=7200
+== ore_ont_6423 FINISH classes=2792 wall=0.0 runs=1 dlWork=361 ctx=27
+  end  work=        361 ms=      0 stores=    26 w/store=      14 live=      157 maxStore=     38 sub/add=0.04 kill/ok=0.26 unproc=0.09 fold/w=0.19 maxProd=1
+== ore_ont_6485 FINISH classes=119 wall=0.1 runs=1 dlWork=18959 ctx=146
+  end  work=      18959 ms=      0 stores=   142 w/store=     134 live=     9226 maxStore=   1066 sub/add=0.38 kill/ok=0.12 unproc=0.05 fold/w=0.35 maxProd=26
+== ore_ont_6952 FINISH classes=83036 wall=2.2 runs=1 dlWork=14389 ctx=166
+  end  work=      14389 ms=      0 stores=   141 w/store=     102 live=     4742 maxStore=    691 sub/add=0.55 kill/ok=0.19 unproc=0.09 fold/w=1.09 maxProd=121
+== ore_ont_7525 FINISH classes=98 wall=0.0 runs=1 dlWork=942 ctx=24
+  end  work=        942 ms=      0 stores=    22 w/store=      43 live=      150 maxStore=     87 sub/add=0.64 kill/ok=0.36 unproc=0.08 fold/w=0.28 maxProd=1
+== ore_ont_9024 FINISH classes=279 wall=0.2 runs=1 dlWork=67661 ctx=322
+  at   work=      65536 ms=      0 stores=   287 w/store=     228 live=    37353 maxStore=   3098 sub/add=0.24 kill/ok=0.13 unproc=0.08 fold/w=0.35 maxProd=256
+  end  work=      67661 ms=      4 stores=   303 w/store=     223 live=    38071 maxStore=   3427 sub/add=0.24 kill/ok=0.14 unproc=0.08 fold/w=0.36 maxProd=256
+== ore_ont_9663 MEMBUDGET classes=58192 wall=25.6 runs=1 dlWork=0 ctx=0
+  at   work=      65536 ms=      0 stores=  3531 w/store=      19 live=    60286 maxStore=    118 sub/add=0.00 kill/ok=0.00 unproc=0.00 fold/w=0.00 maxProd=1
+  at   work=      98304 ms=     94 stores=  5199 w/store=      19 live=    91189 maxStore=    118 sub/add=0.00 kill/ok=0.00 unproc=0.00 fold/w=0.00 maxProd=1
+  at   work=     131072 ms=    192 stores=  7027 w/store=      19 live=   123217 maxStore=    180 sub/add=0.00 kill/ok=0.00 unproc=0.00 fold/w=0.00 maxProd=1
+  at   work=     196608 ms=    392 stores=  8632 w/store=      23 live=   182691 maxStore=    365 sub/add=0.00 kill/ok=0.00 unproc=0.01 fold/w=0.00 maxProd=1
+  at   work=     262144 ms=    573 stores=  9418 w/store=      28 live=   240500 maxStore=    576 sub/add=0.01 kill/ok=0.00 unproc=0.01 fold/w=0.00 maxProd=1
+  at   work=     393216 ms=    952 stores= 10180 w/store=      39 live=   359415 maxStore=   1469 sub/add=0.01 kill/ok=0.00 unproc=0.02 fold/w=0.01 maxProd=7
+  at   work=     524288 ms=   1290 stores= 10579 w/store=      50 live=   472939 maxStore=   2329 sub/add=0.01 kill/ok=0.00 unproc=0.03 fold/w=0.02 maxProd=9
+  at   work=     786432 ms=   1928 stores= 11091 w/store=      71 live=   700057 maxStore=   4215 sub/add=0.02 kill/ok=0.00 unproc=0.05 fold/w=0.04 maxProd=16
+  at   work=    1048576 ms=   2638 stores= 11547 w/store=      91 live=   911566 maxStore=   7313 sub/add=0.04 kill/ok=0.01 unproc=0.06 fold/w=0.07 maxProd=324
+  at   work=    1572864 ms=   3973 stores= 12109 w/store=     130 live=  1308064 maxStore=  14060 sub/add=0.07 kill/ok=0.01 unproc=0.09 fold/w=0.13 maxProd=484
+  at   work=    2097152 ms=   5292 stores= 13470 w/store=     156 live=  1668687 maxStore=  27159 sub/add=0.10 kill/ok=0.02 unproc=0.12 fold/w=0.19 maxProd=729
+  at   work=    3145728 ms=   7699 stores= 19535 w/store=     161 live=  2338102 maxStore=  38756 sub/add=0.16 kill/ok=0.03 unproc=0.14 fold/w=0.32 maxProd=65536
+  at   work=    4194304 ms=   9869 stores= 25251 w/store=     166 live=  2946988 maxStore=  98858 sub/add=0.21 kill/ok=0.03 unproc=0.17 fold/w=0.41 maxProd=131072
+  at   work=    6291456 ms=  14486 stores= 39210 w/store=     160 live=  4140578 maxStore= 165624 sub/add=0.26 kill/ok=0.03 unproc=0.21 fold/w=0.62 maxProd=131072
+  at   work=    8388608 ms=  19484 stores= 43056 w/store=     195 live=  5390349 maxStore= 184823 sub/add=0.28 kill/ok=0.04 unproc=0.23 fold/w=0.87 maxProd=983040

@@ -355,6 +355,7 @@ fn a27_small_context_trims_the_grounding() {
                 &format!("class_{i}"),
                 d,
                 sparkles::stored::Change::default(),
+                sparkles::stored::Viewer::TRUSTED,
             )
             .unwrap();
     }
@@ -628,13 +629,17 @@ fn demo_set_gold_queries() {
             grant: None,
 
             preparation: None,
+            stored_writes: None,
         };
         let mut a = Map::new();
         a.insert("query".into(), gold.into());
         a.insert("format".into(), "json".into());
         a.insert("maxRows".into(), 1000.into());
         let doc = match s.run_now("sparql_query", a, &mut call) {
-            Ok(Outcome::Text(t)) => serde_json::from_str::<Value>(&t).unwrap(),
+            Ok(crate::mcp::Outcome::Text(t)) => serde_json::from_str::<Value>(&t).unwrap(),
+            Ok(crate::mcp::Outcome::Retained(p)) => {
+                serde_json::from_str::<Value>(p.as_str()).unwrap()
+            }
             Ok(_) => panic!("{id}"),
             Err(e) => panic!("{id}: {}", e.message),
         };

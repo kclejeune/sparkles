@@ -19,7 +19,8 @@ class OntologyTest {
                 :i a owl:NamedIndividual, :A .
             }""", ds)
             val onto = ds.ontology()
-            onto.classify(query = ClassifyQuery(threads = 1))
+            // the dataset keeps the classification of the terminology alone
+            onto.classify(query = ClassifyQuery(threads = 1, assertions = false))
             val classified = ds.headCommit().seq
             val roots = onto.keptClassification(OntologyRead(at = "commit:$classified"), KeptClassificationQuery(part = "roots"))
             val children = onto.keptClassification(OntologyRead(at = "commit:$classified"), KeptClassificationQuery(part = "children", about = "http://ex.org/C", resultId = roots.get("result").asObject.getString("resultId")))
@@ -383,19 +384,21 @@ class OntologyTest {
                     onto.keptClassification(OntologyRead(), KeptClassificationQuery(), operation)
                 }
             }
-            // ClassifyQuery emits default false/zero values. They must retain their
-            // legacy meaning with the optional frame projection too.
+            // ClassifyQuery emits its defaults, assertions true and false/zero values
+            // otherwise. They must keep their meaning with the optional frame projection
+            // too, and assertions without logical content leave the run kept.
             val projected = onto.classify(query = ClassifyQuery(about = "http://ex.org/A", projection = "frame", limit = 1))
             assertFalse(projected.hasKey("class"))
             assertFalse(projected.hasKey("nodes"))
             val frame = projected.get("frame").asObject
             assertTrue(frame.get("equivalents").asObject.getBoolean("truncated"))
             assertTrue(frame.get("retention").asObject.getBoolean("kept"))
-            val status = onto.keptClassification(query = KeptClassificationQuery(about = "http://ex.org/A"))
+            assertEquals("unavailable", onto.keptClassification().getString("status"))
+            val status = onto.keptClassification(query = KeptClassificationQuery(about = "http://ex.org/A", assertions = true))
             assertEquals("available", status.getString("status"))
             val id = status.get("result").asObject.getString("resultId")
             val read = OntologyRead(at = "commit:${status.getNumber("commit").toLong()}")
-            val query = KeptClassificationQuery(part = "equivalents", about = "http://ex.org/A", limit = 1, resultId = id)
+            val query = KeptClassificationQuery(part = "equivalents", about = "http://ex.org/A", limit = 1, resultId = id, assertions = true)
             val first = onto.keptClassification(read, query)
             SparklesOperation().use { operation ->
                 val next = first.get("page").asObject.getNumber("nextOffset").toLong()
@@ -407,55 +410,100 @@ class OntologyTest {
         }
     }
 
-    @Test fun kept_conveniences_refuse_a_pinned_dataset_without_warming_head() {
+    @Test fun kept_conveniences_on_a_pinned_dataset_answer_at_its_own_commit() {
         SparklesDatasets.memory().use { ds ->
             a1(ds)
+            val read = OntologyRead(graph = "http://ex.org/onto")
+            val projected = ds.ontology().classify(read, ClassifyQuery(about = "http://ex.org/Professor", projection = "frame", assertions = false))
+            val id = projected.get("frame").asObject.get("result").asObject.getString("resultId")
             val old = ds.headCommit().seq
             ds.at(old).use { pinned ->
-                UpdateAction.parseExecute("$prefixes INSERT DATA { :OnlyAtHead a owl:Class }", ds)
-                assertAll(
-                    { assertThrows(org.apache.jena.sparql.JenaTransactionException::class.java) { pinned.ontology().keptClassification() } },
-                    { assertThrows(org.apache.jena.sparql.JenaTransactionException::class.java) { pinned.ontology().hierarchy(read = OntologyRead(inferences = true, at = "commit:$old")) } },
-                    { assertThrows(org.apache.jena.sparql.JenaTransactionException::class.java) { pinned.ontology().individuals(OntologyRead(inferences = true, at = "commit:$old")) } },
-                    { assertThrows(org.apache.jena.sparql.JenaTransactionException::class.java) { pinned.ontology().term("http://ex.org/A", OntologyRead(inferences = true, at = "commit:$old")) } },
-                    { assertThrows(org.apache.jena.sparql.JenaTransactionException::class.java) { pinned.ontology().classify(OntologyRead(graph = "http://ex.org/onto"), ClassifyQuery(about = "http://ex.org/Professor", projection = "frame")) } },
-                    { assertEquals("unavailable", ds.ontology().keptClassification(OntologyRead(graph = "http://ex.org/onto")).getString("status")) },
-                )
+                UpdateAction.parseExecute("$prefixes INSERT DATA { GRAPH <http://ex.org/onto> { :OnlyAtHead a owl:Class } }", ds)
+                assertTrue(ds.headCommit().seq > old)
+                // the live head has moved on, and a memory dataset keeps no older commit
+                assertEquals("mismatch", ds.ontology().keptClassification(read).getString("status"))
+                val status = pinned.ontology().keptClassification(read, KeptClassificationQuery(about = "http://ex.org/Professor"))
+                assertEquals("available", status.getString("status"))
+                assertEquals(old, status.getNumber("commit").toLong())
+                assertEquals(id, status.get("result").asObject.getString("resultId"))
+                // a continuation needs only the result, and the pin's own commit is accepted
+                val pinnedPage = pinned.ontology().keptClassification(read.copy(at = "commit:$old"), KeptClassificationQuery(part = "roots", offset = 1, resultId = id))
+                assertEquals("available", pinnedPage.getString("status"))
+                assertEquals("available", pinned.ontology().keptClassification(read, KeptClassificationQuery(part = "roots", offset = 1, resultId = id)).getString("status"))
+                assertThrows(SparklesInvalidException::class.java) { pinned.ontology().keptClassification(read.copy(at = "commit:${old + 1}")) }
+                val axioms = pinned.ontology().keptAxioms(read)
+                assertEquals("available", axioms.getString("status"))
+                assertTrue(axioms.getNumber("total").toInt() >= 1)
+                assertFalse(axioms.toString().contains("OnlyAtHead"))
+                val entity = pinned.ontology().keptEntity("http://ex.org/Professor", read)
+                assertEquals("available", entity.get("classification").asObject.getString("status"))
+                assertEquals(old, entity.get("classification").asObject.getNumber("commit").toLong())
+                val frame = pinned.ontology().classify(read, ClassifyQuery(about = "http://ex.org/Professor", projection = "frame", assertions = false))
+                assertEquals(old, frame.get("frame").asObject.get("result").asObject.getNumber("classifiedCommit").toLong())
+                // materialized reads reach the native read at the pin, which reports that the
+                // dataset has no materialization instead of the binding refusing the wrapper
+                for (call in listOf<() -> Unit>(
+                    { pinned.ontology().hierarchy(read = read.copy(inferences = true)) },
+                    { pinned.ontology().individuals(read.copy(inferences = true)) },
+                    { pinned.ontology().term("http://ex.org/Professor", read.copy(inferences = true)) },
+                )) {
+                    // not the refusal of a read without an exact commit, which the pin names
+                    val e = assertThrows(SparklesNotFoundException::class.java) { call() }
+                    assertTrue(e.engineMessage.contains("materialization"), "the native read answers: $e")
+                }
+                // the head's live reads are unchanged
+                assertEquals("unavailable", ds.ontology().keptAxioms(read.copy(graphs = listOf("http://ex.org/other"))).getString("status"))
             }
         }
     }
 
-    @Test fun kept_conveniences_refuse_active_read_and_write_transactions_without_flushing() {
+    @Test fun kept_conveniences_answer_a_read_transaction_at_its_commit_and_refuse_writes_without_flushing() {
         SparklesDatasets.memory().use { ds ->
             a1(ds)
             val read = OntologyRead(graph = "http://ex.org/onto")
-            for (mode in listOf(ReadWrite.READ, ReadWrite.WRITE)) {
-                val head = ds.headCommit().seq
-                ds.begin(mode)
-                try {
-                    if (mode == ReadWrite.WRITE) {
-                        ds.defaultGraph.add(org.apache.jena.graph.Triple.create(
-                            org.apache.jena.graph.NodeFactory.createURI("urn:uncommitted"),
-                            org.apache.jena.vocabulary.RDF.type.asNode(), org.apache.jena.vocabulary.OWL.Class.asNode(),
-                        ))
-                    }
-                    val before = ds.txn()!!.ops
-                    assertAll(
-                        { assertThrows(org.apache.jena.sparql.JenaTransactionException::class.java) { ds.ontology().keptClassification(read) } },
-                        { assertThrows(org.apache.jena.sparql.JenaTransactionException::class.java) { ds.ontology().hierarchy(read = read.copy(inferences = true, at = "commit:$head")) } },
-                        { assertThrows(org.apache.jena.sparql.JenaTransactionException::class.java) { ds.ontology().individuals(read.copy(inferences = true, at = "commit:$head")) } },
-                        { assertThrows(org.apache.jena.sparql.JenaTransactionException::class.java) { ds.ontology().term("http://ex.org/A", read.copy(inferences = true, at = "commit:$head")) } },
-                        { assertThrows(org.apache.jena.sparql.JenaTransactionException::class.java) { ds.ontology().classify(read, ClassifyQuery(about = "http://ex.org/Professor", projection = "frame")) } },
-                        { assertEquals(before, ds.txn()!!.ops, "the guard must not flush pending writes") },
-                        { assertTrue(ds.isInTransaction()) },
-                    )
-                } finally {
-                    ds.abort()
-                    ds.end()
-                }
-                assertEquals(head, ds.headCommit().seq)
-                assertEquals("unavailable", ds.ontology().keptClassification(read).getString("status"))
+            ds.ontology().classify(read, ClassifyQuery(about = "http://ex.org/Professor", projection = "frame", assertions = false))
+            val classified = ds.headCommit().seq
+            ds.begin(ReadWrite.READ)
+            try {
+                // a commit through another thread after the transaction began
+                val writer = Thread { UpdateAction.parseExecute("$prefixes INSERT DATA { GRAPH <http://ex.org/onto> { :Later a owl:Class } }", ds) }
+                writer.start()
+                writer.join()
+                assertTrue(ds.headCommit().seq > classified)
+                val status = ds.ontology().keptClassification(read)
+                assertEquals("available", status.getString("status"))
+                assertEquals(classified, status.getNumber("commit").toLong())
+                assertEquals("available", ds.ontology().keptAxioms(read).getString("status"))
+                assertEquals("available", ds.ontology().keptEntity("http://ex.org/Professor", read).get("classification").asObject.getString("status"))
+                assertTrue(ds.isInTransaction())
+            } finally {
+                ds.end()
             }
+            assertEquals("mismatch", ds.ontology().keptClassification(read).getString("status"))
+            val head = ds.headCommit().seq
+            ds.begin(ReadWrite.WRITE)
+            try {
+                ds.defaultGraph.add(org.apache.jena.graph.Triple.create(
+                    org.apache.jena.graph.NodeFactory.createURI("urn:uncommitted"),
+                    org.apache.jena.vocabulary.RDF.type.asNode(), org.apache.jena.vocabulary.OWL.Class.asNode(),
+                ))
+                val before = ds.txn()!!.ops
+                assertAll(
+                    { assertThrows(org.apache.jena.sparql.JenaTransactionException::class.java) { ds.ontology().keptClassification(read) } },
+                    { assertThrows(org.apache.jena.sparql.JenaTransactionException::class.java) { ds.ontology().keptAxioms(read) } },
+                    { assertThrows(org.apache.jena.sparql.JenaTransactionException::class.java) { ds.ontology().keptEntity("http://ex.org/Professor", read) } },
+                    { assertThrows(org.apache.jena.sparql.JenaTransactionException::class.java) { ds.ontology().hierarchy(read = read.copy(inferences = true, at = "commit:$head")) } },
+                    { assertThrows(org.apache.jena.sparql.JenaTransactionException::class.java) { ds.ontology().individuals(read.copy(inferences = true, at = "commit:$head")) } },
+                    { assertThrows(org.apache.jena.sparql.JenaTransactionException::class.java) { ds.ontology().term("http://ex.org/A", read.copy(inferences = true, at = "commit:$head")) } },
+                    { assertThrows(org.apache.jena.sparql.JenaTransactionException::class.java) { ds.ontology().classify(read, ClassifyQuery(about = "http://ex.org/Professor", projection = "frame", assertions = false)) } },
+                    { assertEquals(before, ds.txn()!!.ops, "the guard must not flush pending writes") },
+                    { assertTrue(ds.isInTransaction()) },
+                )
+            } finally {
+                ds.abort()
+                ds.end()
+            }
+            assertEquals(head, ds.headCommit().seq)
         }
     }
 
@@ -466,19 +514,23 @@ class OntologyTest {
             main.branch("kept-dev").use { branch ->
                 val old = branch.headCommit().seq
                 branch.snapshots().create("kept-before")
+                val read = OntologyRead(graphs = listOf("http://ex.org/onto"), imports = false, mode = "strict")
+                val query = ClassifyQuery(about = "http://ex.org/Professor", projection = "frame", assertions = true)
+                val kept = branch.ontology().classify(read, query).get("frame").asObject.get("result").asObject
                 UpdateAction.parseExecute("$prefixes INSERT DATA { GRAPH <http://ex.org/onto> { :OnlyAtHead a owl:Class } }", branch)
-                val read = OntologyRead(graphs = listOf("http://ex.org/onto"), imports = false, mode = "strict", at = "commit:$old")
-                val projected = branch.ontology().classify(read, ClassifyQuery(about = "http://ex.org/Professor", projection = "frame"))
+                val pinned = read.copy(at = "commit:$old")
+                val projected = branch.ontology().classify(pinned, query)
                 val result = projected.get("frame").asObject.get("result").asObject
+                assertEquals(kept.getString("resultId"), result.getString("resultId"))
                 assertEquals(old, result.getNumber("classifiedCommit").toLong())
                 assertEquals(info.id, result.getString("boundStoreId"))
-                val status = branch.ontology().keptClassification(read, KeptClassificationQuery(about = "http://ex.org/OnlyAtHead", resultId = result.getString("resultId")))
+                val status = branch.ontology().keptClassification(pinned, KeptClassificationQuery(about = "http://ex.org/OnlyAtHead", resultId = result.getString("resultId"), assertions = true))
                 assertEquals("available", status.getString("status"))
                 assertFalse(status.get("entity").asObject.getBoolean("present"))
                 assertEquals("strict", status.get("result").asObject.getString("mode"))
                 assertEquals("none", status.get("result").asObject.getString("imports"))
-                assertEquals("mismatch", branch.ontology().keptClassification(read.copy(at = null)).getString("status"))
-                assertEquals("unavailable", main.ontology().keptClassification(read).getString("status"))
+                assertEquals("mismatch", branch.ontology().keptClassification(read, KeptClassificationQuery(assertions = true)).getString("status"))
+                assertEquals("unavailable", main.ontology().keptClassification(pinned, KeptClassificationQuery(assertions = true)).getString("status"))
             }
         }
     }
@@ -546,6 +598,11 @@ class OntologyTest {
                 answered++
                 assertEquals(full.getNumber("classes"), r.getNumber("classes"))
                 if (!r.getBoolean("partial")) {
+                    if (r.get("stats").asObject.getBoolean("coverageStopped")) {
+                        assertFalse(r.getBoolean("complete"))
+                        assertEquals("unknown", r.getString("consistency"))
+                        return@use true
+                    }
                     assertTrue(r.getBoolean("complete"))
                     assertEquals(want, r.getString("consistency"))
                     return@use true
@@ -599,6 +656,83 @@ class OntologyTest {
         }
     }
 
+    /** Item 603 phase 7: cancelling a classification mid-run with `partial = true` returns a sound partial answer. */
+    @Test fun the_native_handle_answers_a_classification_in_part_when_cancelled() {
+        val body = cases(300, false)
+        val query = ClassifyQuery(partial = true, threads = 1, limit = 10000)
+        val (full, took) = SparklesDatasets.memory().use { ds ->
+            UpdateAction.parseExecute(body, ds)
+            val start = System.nanoTime()
+            val r = ds.ontology().classify(OntologyRead(), query)
+            r to (System.nanoTime() - start) / 1_000_000.0
+        }
+        assertTrue(full.getBoolean("complete"))
+        var partialCount = 0
+        var answered = 0
+        fun answers(ms: Long): Boolean {
+            return SparklesDatasets.memory().use { ds ->
+                UpdateAction.parseExecute(body, ds)
+                SparklesOperation().use { op ->
+                    val canceller = Thread {
+                        try {
+                            Thread.sleep(ms)
+                            op.cancel()
+                        } catch (_: InterruptedException) {
+                        }
+                    }
+                    canceller.isDaemon = true
+                    canceller.start()
+                    val r = try {
+                        ds.ontology().classify(OntologyRead(), query, op)
+                    } catch (_: org.apache.jena.query.QueryCancelledException) {
+                        return@use false
+                    } finally {
+                        canceller.interrupt()
+                        canceller.join()
+                    }
+                    answered++
+                    assertEquals(full.getNumber("classes"), r.getNumber("classes"))
+                    if (!r.getBoolean("partial")) {
+                        if (r.get("stats").asObject.getBoolean("coverageStopped")) {
+                            assertFalse(r.getBoolean("complete"))
+                            assertEquals("unknown", r.getString("consistency"))
+                            return@use true
+                        }
+                        assertTrue(r.getBoolean("complete"))
+                        assertEquals("consistent", r.getString("consistency"))
+                        return@use true
+                    }
+                    assertFalse(r.getBoolean("complete"), "a partial answer is presented as complete")
+                    val open = r.get("incomplete").asArray
+                    assertEquals(open.size, r.getNumber("incompleteCount").toInt())
+                    val c = r.getString("consistency")
+                    assertTrue(c == "consistent" || c == "unknown", c)
+                    if (c == "unknown") assertTrue(open.size + 2 >= r.getNumber("classes").toInt())
+                    partialCount++
+                    return@use true
+                }
+            }
+        }
+        fun after(ms: Long) = ms + maxOf(1L, Math.round(0.08 * ms))
+        val limit = maxOf(2000L, (20 * took).toLong())
+        var lo = 0L
+        var ms = 2L
+        while (ms < limit && !answers(ms)) {
+            lo = ms
+            ms = after(ms)
+        }
+        var hi = ms
+        while (hi - lo > 1) {
+            val mid = (lo + hi) / 2
+            if (answers(mid)) hi = mid else lo = mid
+        }
+        while (answered < 20 && ms < limit) {
+            ms = after(ms)
+            answers(ms)
+        }
+        assertTrue(partialCount > 0, "no cancellation gave a partial answer")
+    }
+
     /** Items 608 and 457: Manchester text read against the graph, and a DL query of it. */
     @Test fun the_native_handle_reads_manchester_and_answers_dl_queries() {
         SparklesDatasets.memory().use { ds ->
@@ -623,5 +757,343 @@ class OntologyTest {
             assertEquals(listOf("http://ex.org/Professor"), r.get("subclasses").asArray.map { it.asString.value() })
             assertEquals(listOf("http://ex.org/ann"), r.get("instances").asArray.map { it.asString.value() })
         }
+    }
+
+    @Test fun el_only_classifies_queries_and_caches_separately_from_default() {
+        SparklesDatasets.memory().use { ds ->
+            UpdateAction.parseExecute(
+                """PREFIX : <http://ex.org/>
+                   PREFIX owl: <http://www.w3.org/2002/07/owl#>
+                   PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>
+                   INSERT DATA {
+                     :o a owl:Ontology .
+                     :A a owl:Class . :B a owl:Class . :C a owl:Class . :D a owl:Class . :BC a owl:Class .
+                     :r a owl:ObjectProperty .
+                     :A rdfs:subClassOf [ a owl:Restriction ; owl:onProperty :r ; owl:someValuesFrom :B ] ,
+                                        [ a owl:Restriction ; owl:onProperty :r ; owl:allValuesFrom :C ] .
+                     :BC owl:equivalentClass [ a owl:Class ; owl:intersectionOf ( :B :C ) ] .
+                     [ a owl:Restriction ; owl:onProperty :r ; owl:someValuesFrom :BC ] rdfs:subClassOf :D .
+                   }""",
+                ds,
+            )
+            val onto = ds.ontology()
+
+            val full = onto.classify(query = ClassifyQuery(about = "http://ex.org/A"))
+            assertFalse(full.getBoolean("reused"))
+            assertEquals("horn", full.getString("tier"))
+            assertTrue(full.getBoolean("complete"))
+            assertFalse(full.get("classificationSource").asObject.get("producer").asObject.getBoolean("elOnly"))
+            assertTrue(full.get("class").asObject.get("superClasses").asArray.map { it.asString.value() }.contains("http://ex.org/D"))
+
+            val elk = onto.classify(query = ClassifyQuery(about = "http://ex.org/A", elOnly = true))
+            assertFalse(elk.getBoolean("reused"))
+            assertEquals("horn", elk.getString("tier"))
+            assertFalse(elk.getBoolean("complete"))
+            assertTrue(elk.getBoolean("completeForTaken"))
+            assertEquals(1L, elk.get("excludedCount").asNumber.value().toLong())
+            assertTrue(elk.get("classificationSource").asObject.get("producer").asObject.getBoolean("elOnly"))
+            assertFalse(elk.get("class").asObject.get("superClasses").asArray.map { it.asString.value() }.contains("http://ex.org/D"))
+
+            val full2 = onto.classify(query = ClassifyQuery(about = "http://ex.org/A"))
+            assertTrue(full2.getBoolean("reused"))
+            assertEquals(full.getString("resultId"), full2.getString("resultId"))
+
+            val elk2 = onto.classify(query = ClassifyQuery(about = "http://ex.org/A", elOnly = true))
+            assertTrue(elk2.getBoolean("reused"))
+            assertEquals(elk.getString("resultId"), elk2.getString("resultId"))
+
+            val keptFull = onto.keptClassification(query = KeptClassificationQuery(assertions = true))
+            assertEquals("available", keptFull.getString("status"))
+            assertFalse(keptFull.get("result").asObject.getBoolean("elOnly"))
+            assertEquals(full.getString("resultId"), keptFull.get("result").asObject.getString("resultId"))
+
+            val keptElk = onto.keptClassification(query = KeptClassificationQuery(elOnly = true, assertions = true))
+            assertEquals("available", keptElk.getString("status"))
+            assertTrue(keptElk.get("result").asObject.getBoolean("elOnly"))
+            assertEquals(elk.getString("resultId"), keptElk.get("result").asObject.getString("resultId"))
+
+            val qHorn = onto.dlQuery(DlQuery("r some (B and C)", reasoning = "el", answers = listOf("subclasses")))
+            assertEquals("el", qHorn.get("reasoning").asObject.getString("engine"))
+            assertFalse(qHorn.get("reasoning").asObject.getBoolean("elOnly"))
+            assertEquals(listOf("http://ex.org/A"), qHorn.get("subclasses").asArray.map { it.asString.value() })
+
+            val qElk = onto.dlQuery(DlQuery("r some (B and C)", answers = listOf("subclasses"), elOnly = true))
+            assertEquals("el", qElk.get("reasoning").asObject.getString("engine"))
+            assertTrue(qElk.get("reasoning").asObject.getBoolean("elOnly"))
+            assertFalse(qElk.get("reasoning").asObject.getBoolean("complete"))
+            assertTrue(qElk.get("subclasses").asArray.isEmpty())
+
+            assertThrows(SparklesInvalidException::class.java) {
+                onto.dlQuery(DlQuery("r some (B and C)", reasoning = "rl", elOnly = true))
+            }
+
+            // Copy preserves elOnly across the legacy copy overload and allows toggling it.
+            val qBase = DlQuery("r some (B and C)", elOnly = true)
+            assertTrue(qBase.copy(limit = 20).elOnly)
+            assertFalse(qBase.copy(limit = 20, elOnly = false).elOnly)
+            val cBase = ClassifyQuery(about = "http://ex.org/A", elOnly = true)
+            assertTrue(cBase.copy(limit = 20).elOnly)
+            assertFalse(cBase.copy(limit = 20, elOnly = false).elOnly)
+            val kBase = KeptClassificationQuery(part = "roots", elOnly = true)
+            assertTrue(kBase.copy(limit = 20).elOnly)
+            assertFalse(kBase.copy(limit = 20, elOnly = false).elOnly)
+        }
+    }
+
+    /**
+     * Regression guard for M1: previously compiled Kotlin callers link against the pre-694
+     * synthetic default-argument constructors and `copy` / `copy$default` descriptors.
+     */
+    @Test fun query_classes_preserve_legacy_kotlin_binary_descriptors() {
+        val marker = Class.forName("kotlin.jvm.internal.DefaultConstructorMarker")
+
+        // DlQuery: 6-arg primary, synthetic default constructor, copy, and copy$default
+        assertNotNull(
+            DlQuery::class.java.getDeclaredConstructor(
+                String::class.java,
+                String::class.java,
+                String::class.java,
+                List::class.java,
+                Int::class.javaPrimitiveType,
+                Int::class.javaPrimitiveType,
+                Int::class.javaPrimitiveType,
+                marker,
+            ),
+        )
+        assertNotNull(
+            DlQuery::class.java.getDeclaredMethod(
+                "copy",
+                String::class.java,
+                String::class.java,
+                String::class.java,
+                List::class.java,
+                Int::class.javaPrimitiveType,
+                Int::class.javaPrimitiveType,
+            ),
+        )
+        assertNotNull(
+            DlQuery::class.java.getDeclaredMethod(
+                "copy\$default",
+                DlQuery::class.java,
+                String::class.java,
+                String::class.java,
+                String::class.java,
+                List::class.java,
+                Int::class.javaPrimitiveType,
+                Int::class.javaPrimitiveType,
+                Int::class.javaPrimitiveType,
+                Any::class.java,
+            ),
+        )
+
+        // ClassifyQuery: 13-arg synthetic default constructor, copy, and copy$default
+        val legacyClassify =
+            ClassifyQuery::class.java.getDeclaredConstructor(
+                Boolean::class.javaPrimitiveType,
+                String::class.java,
+                Boolean::class.javaPrimitiveType,
+                Int::class.javaPrimitiveType,
+                Long::class.javaPrimitiveType,
+                Int::class.javaPrimitiveType,
+                String::class.java,
+                String::class.java,
+                Boolean::class.javaPrimitiveType,
+                String::class.java,
+                String::class.java,
+                List::class.java,
+                Boolean::class.javaPrimitiveType,
+                Int::class.javaPrimitiveType,
+                marker,
+            )
+        // a pre-elOnly caller that omitted every argument reads the assertions, as the
+        // primary constructor's default does, and one that passed false keeps it
+        val omitted =
+            legacyClassify.newInstance(false, null, false, 0, 0L, 0, null, null, false, null, null, null, false, 0x1FFF, null)
+        assertEquals(ClassifyQuery(), omitted)
+        assertTrue(omitted.assertions)
+        val terminology =
+            legacyClassify.newInstance(false, null, false, 100, 0L, 0, null, null, false, null, null, emptyList<String>(), false, 0, null)
+        assertEquals(ClassifyQuery(assertions = false), terminology)
+        val provided =
+            legacyClassify.newInstance(true, null, false, 0, 0L, 0, null, null, false, null, null, null, false, 0x1FFE, null)
+        assertTrue(provided.assertions)
+        assertNotNull(
+            ClassifyQuery::class.java.getDeclaredConstructor(
+                Boolean::class.javaPrimitiveType,
+                String::class.java,
+                Boolean::class.javaPrimitiveType,
+                Int::class.javaPrimitiveType,
+                Long::class.javaPrimitiveType,
+                Int::class.javaPrimitiveType,
+                String::class.java,
+                String::class.java,
+                Boolean::class.javaPrimitiveType,
+                String::class.java,
+                String::class.java,
+                List::class.java,
+                Boolean::class.javaPrimitiveType,
+                Int::class.javaPrimitiveType,
+                marker,
+            ),
+        )
+        assertNotNull(
+            ClassifyQuery::class.java.getDeclaredMethod(
+                "copy",
+                Boolean::class.javaPrimitiveType,
+                String::class.java,
+                Boolean::class.javaPrimitiveType,
+                Int::class.javaPrimitiveType,
+                Long::class.javaPrimitiveType,
+                Int::class.javaPrimitiveType,
+                String::class.java,
+                String::class.java,
+                Boolean::class.javaPrimitiveType,
+                String::class.java,
+                String::class.java,
+                List::class.java,
+                Boolean::class.javaPrimitiveType,
+            ),
+        )
+        assertNotNull(
+            ClassifyQuery::class.java.getDeclaredMethod(
+                "copy\$default",
+                ClassifyQuery::class.java,
+                Boolean::class.javaPrimitiveType,
+                String::class.java,
+                Boolean::class.javaPrimitiveType,
+                Int::class.javaPrimitiveType,
+                Long::class.javaPrimitiveType,
+                Int::class.javaPrimitiveType,
+                String::class.java,
+                String::class.java,
+                Boolean::class.javaPrimitiveType,
+                String::class.java,
+                String::class.java,
+                List::class.java,
+                Boolean::class.javaPrimitiveType,
+                Int::class.javaPrimitiveType,
+                Any::class.java,
+            ),
+        )
+
+        // KeptClassificationQuery: 6-arg synthetic default constructor, copy, and copy$default
+        assertNotNull(
+            KeptClassificationQuery::class.java.getDeclaredConstructor(
+                String::class.java,
+                String::class.java,
+                Long::class.javaPrimitiveType,
+                Int::class.javaPrimitiveType,
+                String::class.java,
+                List::class.java,
+                Int::class.javaPrimitiveType,
+                marker,
+            ),
+        )
+        assertNotNull(
+            KeptClassificationQuery::class.java.getDeclaredMethod(
+                "copy",
+                String::class.java,
+                String::class.java,
+                Long::class.javaPrimitiveType,
+                Int::class.javaPrimitiveType,
+                String::class.java,
+                List::class.java,
+            ),
+        )
+        assertNotNull(
+            KeptClassificationQuery::class.java.getDeclaredMethod(
+                "copy\$default",
+                KeptClassificationQuery::class.java,
+                String::class.java,
+                String::class.java,
+                Long::class.javaPrimitiveType,
+                Int::class.javaPrimitiveType,
+                String::class.java,
+                List::class.java,
+                Int::class.javaPrimitiveType,
+                Any::class.java,
+            ),
+        )
+
+        val keptParameters = arrayOf(
+            String::class.java,
+            String::class.java,
+            Long::class.javaPrimitiveType,
+            Int::class.javaPrimitiveType,
+            String::class.java,
+            List::class.java,
+            Boolean::class.javaPrimitiveType,
+        )
+        val keptClass = KeptClassificationQuery::class.java
+        assertFalse(keptClass.getDeclaredConstructor(*keptParameters).isSynthetic)
+        val legacyKept = keptClass.getDeclaredConstructor(*keptParameters, Int::class.javaPrimitiveType, marker)
+        assertEquals(KeptClassificationQuery(), legacyKept.newInstance(null, null, 0L, 0, null, null, true, 0x7F, null))
+        val legacyCopy = keptClass.getDeclaredMethod("copy", *keptParameters)
+        val kept = KeptClassificationQuery(assertions = true)
+        val copied = legacyCopy.invoke(kept, "roots", null, 0L, 100, null, emptyList<String>(), true)
+        assertEquals(kept.copy(part = "roots", elOnly = true), copied)
+        assertNotNull(
+            keptClass.getDeclaredMethod(
+                "copy\$default", keptClass, *keptParameters, Int::class.javaPrimitiveType, Any::class.java,
+            ),
+        )
+
+        // Pre-694 Java constructor overloads remain public and non-synthetic.
+        assertFalse(DlQuery::class.java.getDeclaredConstructor(String::class.java).isSynthetic)
+        assertFalse(
+            DlQuery::class.java.getDeclaredConstructor(
+                String::class.java,
+                String::class.java,
+                String::class.java,
+                List::class.java,
+                Int::class.javaPrimitiveType,
+                Int::class.javaPrimitiveType,
+            ).isSynthetic,
+        )
+        assertFalse(ClassifyQuery::class.java.getDeclaredConstructor().isSynthetic)
+        assertFalse(KeptClassificationQuery::class.java.getDeclaredConstructor().isSynthetic)
+    }
+
+    /**
+     * Regression guard for round-2 P2: untyped and adapted Kotlin callable references to
+     * constructors and `copy` resolve unambiguously with no overload conflict.
+     */
+    @Test fun query_classes_preserve_unambiguous_kotlin_callable_references() {
+        val makeDl = ::DlQuery
+        val copyDl = DlQuery("http://ex.org/A")::copy
+        val makeDl1: (String) -> DlQuery = ::DlQuery
+        val makeDl6: (String, String, String, List<String>, Int, Int) -> DlQuery = ::DlQuery
+        val makeDl7: (String, String, String, List<String>, Int, Int, Boolean) -> DlQuery = ::DlQuery
+        val copyDl1: (String) -> DlQuery = DlQuery("http://ex.org/A", elOnly = true)::copy
+        val copyDl6: (String, String, String, List<String>, Int, Int) -> DlQuery =
+            DlQuery("http://ex.org/A", elOnly = true)::copy
+        val copyDl7: (String, String, String, List<String>, Int, Int, Boolean) -> DlQuery =
+            DlQuery("http://ex.org/A", elOnly = true)::copy
+        assertNotNull(makeDl)
+        assertNotNull(copyDl)
+        assertFalse(makeDl1("http://ex.org/A").elOnly)
+        assertFalse(makeDl6("http://ex.org/A", "manchester", "auto", emptyList(), 1000, 0).elOnly)
+        assertTrue(makeDl7("http://ex.org/A", "manchester", "auto", emptyList(), 1000, 0, true).elOnly)
+        assertTrue(copyDl1("http://ex.org/B").elOnly)
+        assertTrue(copyDl6("http://ex.org/B", "manchester", "auto", emptyList(), 1000, 0).elOnly)
+        assertFalse(copyDl7("http://ex.org/B", "manchester", "auto", emptyList(), 1000, 0, false).elOnly)
+
+        val makeClassify = ::ClassifyQuery
+        val copyClassify = ClassifyQuery()::copy
+        val makeClassify0: () -> ClassifyQuery = ::ClassifyQuery
+        val copyClassify0: () -> ClassifyQuery = ClassifyQuery(elOnly = true)::copy
+        assertNotNull(makeClassify)
+        assertNotNull(copyClassify)
+        assertFalse(makeClassify0().elOnly)
+        assertTrue(copyClassify0().elOnly)
+
+        val makeKept = ::KeptClassificationQuery
+        val copyKept = KeptClassificationQuery()::copy
+        val makeKept0: () -> KeptClassificationQuery = ::KeptClassificationQuery
+        val copyKept0: () -> KeptClassificationQuery = KeptClassificationQuery(elOnly = true)::copy
+        assertNotNull(makeKept)
+        assertNotNull(copyKept)
+        assertFalse(makeKept0().elOnly)
+        assertTrue(copyKept0().elOnly)
     }
 }

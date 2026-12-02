@@ -1,0 +1,132 @@
+#!/usr/bin/env bash
+# Item 534 atlas timing. Runs on atlas as the systemd user unit wa-534-stream-atlas-timing.
+# One interleaved six-arm run per cell of the base (5369883f) and the tip (dcdf4726) in
+# execution=streaming, the default (auto) and execution=eager, through
+# scripts/nsc-bench-remote.sh with the arms, orders and pinning of
+# scripts/bench-executors.sh --base. The per-process native warm digests of
+# bench-executors are left out because they cost about two minutes per server process;
+# each arm's sorted TSV answer and ORDER BY digest are still checked before timing.
+set -euo pipefail
+lane="$HOME/lanes/wa-534-stream-atlas"
+exec >"$lane/timing.log" 2>&1
+finish() {
+    code=$?
+    printf '%s\n' "$code" > "$lane/timing.exit.tmp"
+    mv "$lane/timing.exit.tmp" "$lane/timing.exit"
+}
+trap finish EXIT
+cd "$lane"
+exec 9>"$HOME/lanes/.bench.lock"
+flock 9
+exec 8>"$HOME/lanes/.heavy.lock"
+flock 8
+printf 'Holding bench and heavy locks at %s\n' "$(date -u +%FT%TZ)"
+export PATH="/run/current-system/sw/bin:/etc/profiles/per-user/kclejeune/bin:$HOME/.nix-profile/bin:/run/wrappers/bin:$PATH"
+sha256sum -c binaries.sha256
+sha256sum -c data.sha256
+PORT=31534
+
+preflight() { # <name>
+    python3 - "$1" "$PORT" <<'PY'
+import json, os, subprocess, sys, time
+from pathlib import Path
+name, port = sys.argv[1], sys.argv[2]
+def cpu():
+    return list(map(int, Path("/proc/stat").read_text().splitlines()[0].split()[1:9]))
+def cmd(*a):
+    return subprocess.run(a, text=True, capture_output=True).stdout.strip()
+for attempt in range(1, 31):
+    first = cpu(); time.sleep(15); d = [r - l for l, r in zip(first, cpu())]
+    busy = [p for p in ("rustc", "cargo", "mbx", "java", "qlever-server", "oxigraph", "sparkles")
+            if cmd("pgrep", "-x", p)]
+    report = {"attempt": attempt, "host": os.uname().nodename, "uptime": cmd("uptime"),
+              "idle_pct": 100 * d[3] / sum(d), "steal_pct": 100 * d[7] / sum(d),
+              "listening": cmd("ss", "-Hltn", f"sport = :{port}"), "competing": busy,
+              "memory": cmd("free", "-h"), "space": cmd("df", "-h", "."),
+              "units": cmd("systemctl", "--user", "list-units", "--state=running", "--no-legend"),
+              "top": cmd("ps", "-eo", "pid,user,comm,%cpu,%mem", "--sort=-%cpu").splitlines()[:15]}
+    ok = (report["host"] == "atlas" and not report["listening"] and not busy
+          and report["idle_pct"] >= 97 and report["steal_pct"] == 0)
+    report["ok"] = ok
+    Path(f"preflight-{name}.json").write_text(json.dumps(report, indent=2) + "\n")
+    print(f"preflight {name} attempt {attempt}: idle {report['idle_pct']:.2f}% steal {report['steal_pct']:.2f}% "
+          f"competing {busy} ok {ok}", flush=True)
+    if ok:
+        sys.exit(0)
+    time.sleep(45)
+sys.exit(f"atlas failed the idle, steal, port or competing-work preflight for {name}")
+PY
+}
+
+# Arms: A base-streaming, B tip-streaming, C base-default, D tip-default, E base-eager,
+# F tip-eager. Each round runs the palindrome, and alternate rounds swap each base arm
+# with the tip arm beside it, so each binary leads equally often.
+run_cell() { # <cell> <threads> <rounds> <reps> <query names or "all">
+    local cell=$1 t=$2 rounds=$3 reps=$4 only=$5 d server_cpu client_cpu spin
+    d="$lane/cells/$cell"
+    if [ -f "$d/results/done" ] && grep -q '^ok' "$d/results/done"; then
+        echo "$cell already done"
+        return 0
+    fi
+    rm -rf "$d"
+    mkdir -p "$d/queries"
+    if [ "$only" = all ]; then
+        cp queries/*.rq "$d/queries/"
+    else
+        for q in $only; do cp "queries/$q.rq" "$d/queries/"; done
+    fi
+    cp scripts/nsc-bench-remote.sh "$d/"
+    ln -s "$lane/data.nt.zst" "$d/data.nt.zst"
+    zstd -q -1 -f sparkles-base -o "$d/bin-A.zst"
+    zstd -q -1 -f sparkles-tip -o "$d/bin-B.zst"
+    if [ "$t" = 1 ]; then
+        server_cpu=2 client_cpu=4 spin=1
+    else
+        server_cpu=0-$((t - 1)) client_cpu=$t spin=0
+    fi
+    cat > "$d/run.env" <<ENV
+DYNAMIC_A=0
+DYNAMIC_B=0
+ROUNDS=$rounds
+REPS=$reps
+WARMUP=3
+RAYON_THREADS=$t
+SERVER_CPU=$server_cpu
+CLIENT_CPU=$client_cpu
+SPIN=$spin
+PORT=$PORT
+VARIANTS="A B C D E F"
+ORDERS="A B C D E F F E D C B A;B A D C F E E F C D A B"
+EXECUTION=streaming,streaming,,,eager,eager
+BINARY_OF_C=A
+BINARY_OF_E=A
+BINARY_OF_D=B
+BINARY_OF_F=B
+ORDER_DIGEST="python3 $lane/scripts/bench-gate.py order-digest --data data.nt"
+ENV
+    {
+        printf 'cell: %s\nhost: %s\nstarted: %s\nload: %s\n' "$cell" "$(hostname)" "$(date -u +%FT%TZ)" "$(cat /proc/loadavg)"
+        printf 'A base-streaming, B tip-streaming, C base-default, D tip-default, E base-eager, F tip-eager\n'
+        cat binaries.sha256 data.sha256
+        readelf -p .comment sparkles-base sparkles-tip
+    } > "$d/manifest.txt"
+    preflight "$cell"
+    printf '%s start %s rounds=%s reps=%s threads=%s\n' "$cell" "$(date -u +%FT%TZ)" "$rounds" "$reps" "$t"
+    env -i PATH="$PATH" HOME="$HOME" TMPDIR="${TMPDIR:-/tmp}" LANG="${LANG:-C.UTF-8}" \
+        bash "$d/nsc-bench-remote.sh" > "$d/remote.log" 2>&1 || { echo "$cell failed"; return 1; }
+    grep -q '^ok' "$d/results/done" || { echo "$cell did not finish: $(cat "$d/results/done")"; return 1; }
+    rm -rf "$d/stores" "$d/srv" "$d/data.nt" "$d"/bin-*.zst "$d/A" "$d/B" "$d/resp.json" "$d/ans.tsv"
+    for pair in A,B C,D E,F E,A F,B F,D; do
+        python3 scripts/nsc-bench-summary.py --pair "$pair" "$d" > "$d/summary-${pair/,/-}.md"
+    done
+    printf '%s done %s load %s\n' "$cell" "$(date -u +%FT%TZ)" "$(cat /proc/loadavg)"
+}
+
+run_cell 12t 12 24 10 all
+run_cell 1t 1 12 10 all
+flagged=$(python3 select-rerun.py cells/12t)
+printf 'flagged for the 12-thread rerun: %s\n' "${flagged:-none}"
+if [ -n "$flagged" ]; then
+    run_cell 12t-rerun 12 24 20 "$flagged"
+fi
+printf 'Finished at %s\n' "$(date -u +%FT%TZ)"

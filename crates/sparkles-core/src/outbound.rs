@@ -36,7 +36,7 @@ use std::fmt;
 use std::io::{self, Read};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, ToSocketAddrs};
 use std::str::FromStr;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -58,6 +58,9 @@ pub const DEFAULT_MAX_REQUEST_BYTES: u64 = 4 * DEFAULT_MAX_RESPONSE_BYTES;
 pub const DEFAULT_SERVICE_BULK_SIZE: usize = 10;
 /// The most inputs per request of a bulk SERVICE, as in Jena.
 pub const DEFAULT_SERVICE_BULK_MAX: usize = 100;
+/// The most requests of one `SERVICE <loop:parallel+n:…>` in flight at once; `parallel+n`
+/// is capped to it, and `parallel` alone takes it.
+pub const DEFAULT_SERVICE_PARALLEL_MAX: usize = 4;
 /// Default time all the outbound requests of one SPARQL request may take, summed.
 pub const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(4 * 60);
 
@@ -263,6 +266,9 @@ pub struct OutboundPolicy {
     /// The most inputs per request of any bulk SERVICE; `bulk+n` is capped to it (Jena's
     /// `serviceBulkMaxBindingCount`).
     pub service_bulk_max: usize,
+    /// The most requests a `SERVICE <loop:parallel+n:…>` keeps in flight at once;
+    /// `parallel+n` is capped to it and `parallel` alone takes it.
+    pub service_parallel_max: usize,
     pub resolver: Arc<dyn Resolver>,
     /// How the requests check the certificates of `https` servers. The default trusts
     /// the system's roots and verifies every certificate.
@@ -321,6 +327,7 @@ impl Default for OutboundPolicy {
             request_timeout: DEFAULT_REQUEST_TIMEOUT,
             service_bulk_size: DEFAULT_SERVICE_BULK_SIZE,
             service_bulk_max: DEFAULT_SERVICE_BULK_MAX,
+            service_parallel_max: DEFAULT_SERVICE_PARALLEL_MAX,
             resolver: Arc::new(SystemResolver),
             tls: TlsOptions::default(),
         }
@@ -340,6 +347,7 @@ impl fmt::Debug for OutboundPolicy {
             .field("request_timeout", &self.request_timeout)
             .field("service_bulk_size", &self.service_bulk_size)
             .field("service_bulk_max", &self.service_bulk_max)
+            .field("service_parallel_max", &self.service_parallel_max)
             .field("tls", &self.tls)
             .finish_non_exhaustive()
     }
@@ -361,6 +369,91 @@ impl fmt::Display for Failure {
         match self {
             Failure::Refused(m) | Failure::Failed(m) => f.write_str(m),
             Failure::Budget(b) => write!(f, "{b}"),
+        }
+    }
+}
+
+/// An outbound timeout or raw response-size ceiling hit while fetching a response.
+/// Carried as a distinct internal error so `LOAD SILENT` does not suppress it while
+/// non-silent callers keep the same `Error::Invalid` message.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum LimitError {
+    Timeout(String),
+    ResponseTooLarge(String),
+}
+
+impl fmt::Display for LimitError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            LimitError::Timeout(m) | LimitError::ResponseTooLarge(m) => f.write_str(m),
+        }
+    }
+}
+
+impl std::error::Error for LimitError {}
+
+/// Predicate polled before an outbound request is dispatched: `Some(true)` reports
+/// cancellation, `Some(false)` reports abandonment or expiry, and `None` means active.
+pub type AbortCheck = Arc<dyn Fn() -> Option<bool> + Send + Sync>;
+
+/// Why [`post_json_until_cancellable`] did not receive an HTTP response.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PostAbort {
+    /// Aborted before dispatching the HTTP request because cancellation was observed.
+    Cancelled,
+    /// Aborted before dispatching the HTTP request because the caller abandoned it or the
+    /// absolute deadline expired during setup.
+    TimedOutBeforeSend,
+    /// Failed during setup or while sending or reading the response.
+    Failed(Failure),
+}
+
+/// Internal classification of [`OutboundPolicy::send_classified`], distinguishing
+/// outbound policy limits (timeouts and over-limit `Content-Length`) from other fetch
+/// failures without changing the public [`Failure`] enum.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum SendFailure {
+    Refused(String),
+    Budget(crate::error::Budget),
+    Limit(LimitError),
+    Failed(String),
+}
+
+enum InnerSendFailure {
+    Send(SendFailure),
+    CancelledBeforeSend,
+    TimedOutBeforeSend(String),
+}
+
+impl From<Failure> for SendFailure {
+    fn from(f: Failure) -> Self {
+        match f {
+            Failure::Refused(m) => SendFailure::Refused(m),
+            Failure::Failed(m) => SendFailure::Failed(m),
+            Failure::Budget(b) => SendFailure::Budget(b),
+        }
+    }
+}
+
+impl From<Failure> for InnerSendFailure {
+    fn from(f: Failure) -> Self {
+        InnerSendFailure::Send(f.into())
+    }
+}
+
+impl From<SendFailure> for InnerSendFailure {
+    fn from(f: SendFailure) -> Self {
+        InnerSendFailure::Send(f)
+    }
+}
+
+impl SendFailure {
+    fn into_failure(self) -> Failure {
+        match self {
+            SendFailure::Refused(m) => Failure::Refused(m),
+            SendFailure::Budget(b) => Failure::Budget(b),
+            SendFailure::Limit(l) => Failure::Failed(l.to_string()),
+            SendFailure::Failed(m) => Failure::Failed(m),
         }
     }
 }
@@ -393,12 +486,41 @@ impl Failure {
 ///
 /// [`max_request_bytes`]: OutboundPolicy::max_request_bytes
 /// [`request_timeout`]: OutboundPolicy::request_timeout
+///
+/// A request that runs beside others of the same SPARQL request can take a
+/// [`share`](Self::share) of the time left: a budget of its own whose time is reserved
+/// in this one until the share ends, so that the requests in flight together cannot take
+/// more time than this budget has, and whose bytes this budget counts. The time spent
+/// and the time reserved change together under one lock, so a reader never sees a
+/// share's reservation released before its time is spent, and two shares taken at once
+/// never reserve the same time. A single-request dispatch (one without a share) draws
+/// on the parent directly and snapshots the remaining time at dispatch: concurrent
+/// direct dispatches on the same parent can each see the full time left and together
+/// exceed it. Use shares for concurrent requests that must stay within a cumulative
+/// limit.
 #[derive(Debug)]
 pub struct RequestBudget {
     max_bytes: u64,
     max_time: Duration,
     bytes: AtomicU64,
-    nanos: AtomicU64,
+    time: Mutex<Ledger>,
+    /// for a share, the budget it was taken from, with the nanoseconds it reserved there
+    parent: Option<(Arc<RequestBudget>, u64)>,
+}
+
+/// The time of a [`RequestBudget`], in nanoseconds.
+#[derive(Debug, Default)]
+struct Ledger {
+    /// taken by requests that ended, and by shares that ended
+    spent: u64,
+    /// reserved by shares in flight
+    reserved: u64,
+}
+
+impl Ledger {
+    fn used(&self) -> u64 {
+        self.spent.saturating_add(self.reserved)
+    }
 }
 
 impl RequestBudget {
@@ -408,42 +530,80 @@ impl RequestBudget {
             max_bytes: policy.max_request_bytes,
             max_time: policy.request_timeout,
             bytes: AtomicU64::new(0),
-            nanos: AtomicU64::new(0),
+            time: Mutex::new(Ledger::default()),
+            parent: None,
         })
+    }
+
+    /// A share of at most `want` of the time this budget has left, reserved here until
+    /// the share is dropped, when the time it took is spent here instead. `None` when no
+    /// time is left. The share's bytes are this budget's.
+    pub(crate) fn share(self: &Arc<Self>, want: Duration) -> Option<Arc<RequestBudget>> {
+        let want = u64::try_from(want.as_nanos()).unwrap_or(u64::MAX);
+        let max = u64::try_from(self.max_time.as_nanos()).unwrap_or(u64::MAX);
+        let take = {
+            let mut time = self.time.lock();
+            let take = want.min(max.saturating_sub(time.used()));
+            time.reserved = time.reserved.saturating_add(take);
+            take
+        };
+        (take > 0).then(|| {
+            Arc::new(RequestBudget {
+                max_bytes: self.max_bytes,
+                max_time: Duration::from_nanos(take),
+                bytes: AtomicU64::new(0),
+                time: Mutex::new(Ledger::default()),
+                parent: Some((self.clone(), take)),
+            })
+        })
+    }
+
+    /// The budget that counts the bytes: this one, or the one a share was taken from.
+    fn root(&self) -> &RequestBudget {
+        match &self.parent {
+            Some((p, _)) => p.root(),
+            None => self,
+        }
+    }
+
+    /// The total time of the SPARQL request's outbound requests.
+    fn total_time(&self) -> Duration {
+        self.root().max_time
     }
 
     /// Bytes received so far.
     pub fn bytes(&self) -> u64 {
-        self.bytes.load(Ordering::Relaxed)
+        self.root().bytes.load(Ordering::Relaxed)
     }
 
     /// Time the requests took so far, summed.
     pub fn time(&self) -> Duration {
-        Duration::from_nanos(self.nanos.load(Ordering::Relaxed))
+        Duration::from_nanos(self.time.lock().spent)
     }
 
-    fn remaining_time(&self) -> Duration {
-        self.max_time.saturating_sub(self.time())
+    /// The time the budget has left, without what its shares in flight reserve.
+    pub fn remaining_time(&self) -> Duration {
+        let used = self.time.lock().used();
+        self.max_time.saturating_sub(Duration::from_nanos(used))
     }
 
     fn remaining_bytes(&self) -> u64 {
-        self.max_bytes.saturating_sub(self.bytes())
+        let root = self.root();
+        root.max_bytes.saturating_sub(root.bytes())
     }
 
     fn spend_time(&self, d: Duration) {
         let n = u64::try_from(d.as_nanos()).unwrap_or(u64::MAX);
-        let _ = self
-            .nanos
-            .try_update(Ordering::Relaxed, Ordering::Relaxed, |t| {
-                Some(t.saturating_add(n))
-            });
+        let mut time = self.time.lock();
+        time.spent = time.spent.saturating_add(n);
     }
 
     /// Count `n` more bytes; the exceeded budget once past the total.
     fn spend_bytes(&self, n: u64) -> Result<(), crate::error::Budget> {
-        let used = self.bytes.fetch_add(n, Ordering::Relaxed).saturating_add(n);
-        if used > self.max_bytes {
-            return Err(self.exceeded(used));
+        let root = self.root();
+        let used = root.bytes.fetch_add(n, Ordering::Relaxed).saturating_add(n);
+        if used > root.max_bytes {
+            return Err(root.exceeded(used));
         }
         Ok(())
     }
@@ -453,6 +613,39 @@ impl RequestBudget {
             kind: crate::error::BudgetKind::OutboundBytes,
             limit: self.max_bytes,
             requested,
+        }
+    }
+}
+
+impl Drop for RequestBudget {
+    /// A share gives its reservation back and spends the time it took, in one step.
+    fn drop(&mut self) {
+        if let Some((p, take)) = &self.parent {
+            let took = self.time.get_mut().spent;
+            let mut time = p.time.lock();
+            time.spent = time.spent.saturating_add(took);
+            time.reserved = time.reserved.saturating_sub(*take);
+        }
+    }
+}
+
+/// A streaming download whose I/O failures are scrubbed before they reach callers.
+pub struct Download(reqwest::Response);
+
+impl Download {
+    pub fn status(&self) -> reqwest::StatusCode {
+        self.0.status()
+    }
+
+    pub async fn chunk(&mut self) -> crate::Result<Option<impl AsRef<[u8]>>> {
+        match self.0.chunk().await {
+            Ok(chunk) => Ok(chunk),
+            Err(e) if e.is_timeout() => Err(crate::Error::Timeout),
+            Err(e) => Err(crate::Error::Invalid(hidden(
+                self.0.url().as_str(),
+                "the download body could not be read",
+                &e,
+            ))),
         }
     }
 }
@@ -569,51 +762,178 @@ impl OutboundPolicy {
         timeout: Duration,
         build: impl FnOnce(&reqwest::blocking::Client, Url) -> reqwest::blocking::RequestBuilder,
     ) -> Result<Response, Failure> {
+        self.send_classified(budget, url, timeout, build)
+            .map_err(SendFailure::into_failure)
+    }
+
+    /// Like [`send`](Self::send), bounded by an absolute `deadline` rather than a
+    /// relative duration.
+    pub(crate) fn send_until(
+        &self,
+        budget: &Arc<RequestBudget>,
+        url: &str,
+        deadline: Instant,
+        build: impl FnOnce(&reqwest::blocking::Client, Url) -> reqwest::blocking::RequestBuilder,
+    ) -> Result<Response, Failure> {
+        self.send_classified_until(budget, url, deadline, build)
+            .map_err(SendFailure::into_failure)
+    }
+
+    /// [`send`](Self::send) preserving whether a failure was an outbound timeout or
+    /// over-limit `Content-Length` rather than a general fetch error.
+    pub(crate) fn send_classified(
+        &self,
+        budget: &Arc<RequestBudget>,
+        url: &str,
+        timeout: Duration,
+        build: impl FnOnce(&reqwest::blocking::Client, Url) -> reqwest::blocking::RequestBuilder,
+    ) -> Result<Response, SendFailure> {
+        let own = timeout.min(self.timeout);
+        self.send_classified_until(budget, url, Instant::now() + own, build)
+    }
+
+    /// [`send_classified`](Self::send_classified) bounded by an absolute `deadline` that
+    /// is checked before URL validation, immediately before sending, and during response
+    /// reads so setup or scheduling delays never extend it.
+    pub(crate) fn send_classified_until(
+        &self,
+        budget: &Arc<RequestBudget>,
+        url: &str,
+        deadline: Instant,
+        build: impl FnOnce(&reqwest::blocking::Client, Url) -> reqwest::blocking::RequestBuilder,
+    ) -> Result<Response, SendFailure> {
+        self.send_classified_until_with_abort(budget, url, deadline, None, build)
+            .map_err(|e| match e {
+                InnerSendFailure::Send(sf) => sf,
+                InnerSendFailure::CancelledBeforeSend => {
+                    SendFailure::Failed("the request was cancelled".into())
+                }
+                InnerSendFailure::TimedOutBeforeSend(m) => {
+                    SendFailure::Limit(LimitError::Timeout(m))
+                }
+            })
+    }
+
+    fn send_classified_until_with_abort(
+        &self,
+        budget: &Arc<RequestBudget>,
+        url: &str,
+        deadline: Instant,
+        abort: Option<AbortCheck>,
+        build: impl FnOnce(&reqwest::blocking::Client, Url) -> reqwest::blocking::RequestBuilder,
+    ) -> Result<Response, InnerSendFailure> {
         #[cfg(any(test, feature = "failpoints"))]
         if probe::intercept(url) {
-            return Err(Failure::Failed("owned test refused outbound send".into()));
+            return Err(SendFailure::Failed("owned test refused outbound send".into()).into());
+        }
+        let check_abort = |abort: &Option<AbortCheck>| -> Result<(), InnerSendFailure> {
+            if let Some(cancelled) = abort.as_deref().and_then(|f| f()) {
+                return Err(if cancelled {
+                    InnerSendFailure::CancelledBeforeSend
+                } else {
+                    InnerSendFailure::TimedOutBeforeSend(timed_out(Duration::ZERO))
+                });
+            }
+            Ok(())
+        };
+        check_abort(&abort)?;
+        let own = deadline
+            .saturating_duration_since(Instant::now())
+            .min(self.timeout);
+        if own.is_zero() {
+            return Err(InnerSendFailure::TimedOutBeforeSend(timed_out(
+                Duration::ZERO,
+            )));
         }
         let u = self.check_url(url)?;
-        let own = timeout.min(self.timeout);
+        check_abort(&abort)?;
         let left = budget.remaining_time();
         if left.is_zero() {
-            return Err(Failure::Failed(out_of_time(budget.max_time)));
+            return Err(InnerSendFailure::TimedOutBeforeSend(out_of_time(
+                budget.total_time(),
+            )));
         }
-        let timeout = own.min(left);
-        // the message of a timeout: this request's, or the whole SPARQL request's
-        let late = if left < own {
-            out_of_time(budget.max_time)
-        } else {
-            timed_out(timeout)
-        };
         let failed = Arc::new(Mutex::new(None));
+        let aborted_before_connect = Arc::new(Mutex::new(None));
+        let initial_dns_in_flight = Arc::new(AtomicBool::new(false));
+        let redirected = Arc::new(AtomicBool::new(false));
         let client = self
-            .client(&failed)
+            .client(
+                &failed,
+                aborted_before_connect.clone(),
+                initial_dns_in_flight.clone(),
+                redirected.clone(),
+                abort.clone(),
+                deadline,
+            )
             // a client that cannot be built is a local configuration error (such as an
             // `SSL_CERT_FILE` that names no file), so its cause is safe to show
             .map_err(|e| {
-                Failure::Failed(format!(
+                SendFailure::Failed(format!(
                     "{}: {}",
                     hidden(url, "the HTTP client could not be built", &e),
                     chain(&e)
                 ))
             })?;
+        // Build the request and run the outbound headers hook BEFORE the final dispatch
+        // checks and remaining-timeout calculation so pauses in setup or the hook cannot
+        // slip past cancellation or the absolute deadline.
+        let mut req = apply(build(&client, u))
+            .build()
+            .map_err(|e| SendFailure::Failed(hidden(url, "the request could not be built", &e)))?;
+        #[cfg(any(test, feature = "failpoints"))]
+        probe::pause_before_send(url);
+        check_abort(&abort)?;
         let start = Instant::now();
-        let resp = apply(build(&client, u)).timeout(timeout).send();
+        let own_now = deadline.saturating_duration_since(start).min(self.timeout);
+        let left_now = budget.remaining_time();
+        let remaining_now = own_now.min(left_now);
+        // the message of a timeout: this request's, or the whole SPARQL request's
+        let late = if left_now < own_now {
+            out_of_time(budget.total_time())
+        } else {
+            timed_out(remaining_now)
+        };
+        if remaining_now.is_zero() {
+            return Err(InnerSendFailure::TimedOutBeforeSend(late));
+        }
+        *req.timeout_mut() = Some(remaining_now);
+        let resp = client.execute(req);
         let resp = match resp {
             Ok(r) => r,
             Err(e) => {
                 budget.spend_time(start.elapsed());
+                if !redirected.load(Ordering::SeqCst) {
+                    if let Some(cancelled) = aborted_before_connect.lock().take() {
+                        return Err(if cancelled {
+                            InnerSendFailure::CancelledBeforeSend
+                        } else {
+                            InnerSendFailure::TimedOutBeforeSend(late)
+                        });
+                    }
+                    if initial_dns_in_flight.load(Ordering::SeqCst)
+                        && (e.is_timeout()
+                            || start.elapsed() >= remaining_now
+                            || Instant::now() >= deadline)
+                    {
+                        return Err(if abort.as_deref().and_then(|f| f()) == Some(true) {
+                            InnerSendFailure::CancelledBeforeSend
+                        } else {
+                            InnerSendFailure::TimedOutBeforeSend(late)
+                        });
+                    }
+                }
                 // a refused or unresolvable name, in words fit for the caller
                 if let Some(f) = failed.lock().take() {
-                    return Err(f);
+                    return Err(f.into());
                 }
-                if e.is_timeout() || start.elapsed() >= timeout {
-                    return Err(Failure::Failed(late));
+                if e.is_timeout() || start.elapsed() >= remaining_now || Instant::now() >= deadline
+                {
+                    return Err(SendFailure::Limit(LimitError::Timeout(late)).into());
                 }
                 // redirect errors are the policy's own words (hops, schemes)
                 if e.is_redirect() {
-                    return Err(Failure::Failed(chain(&e)));
+                    return Err(SendFailure::Failed(chain(&e)).into());
                 }
                 let what = if e.is_connect() && chain(&e).contains("invalid peer certificate") {
                     "cannot connect: the server's TLS certificate is not trusted"
@@ -622,7 +942,7 @@ impl OutboundPolicy {
                 } else {
                     "the request failed"
                 };
-                return Err(Failure::Failed(hidden(url, what, &e)));
+                return Err(SendFailure::Failed(hidden(url, what, &e)).into());
             }
         };
         let limit = self.max_response_bytes;
@@ -633,15 +953,17 @@ impl OutboundPolicy {
             budget: Some(budget.clone()),
             spent: budget.clone(),
             start,
-            deadline: start + timeout,
+            deadline: (start + remaining_now).min(deadline),
             late,
         };
         if let Some(n) = body.resp.content_length() {
             if n > limit {
-                return Err(Failure::Failed(too_large(limit)));
+                return Err(
+                    SendFailure::Limit(LimitError::ResponseTooLarge(too_large(limit))).into(),
+                );
             }
             if n > budget.remaining_bytes() {
-                return Err(Failure::Budget(budget.exceeded(budget.bytes() + n)));
+                return Err(SendFailure::Budget(budget.exceeded(budget.bytes() + n)).into());
             }
         }
         let content_type = body
@@ -671,12 +993,52 @@ impl OutboundPolicy {
     fn client(
         &self,
         failed: &Arc<Mutex<Option<Failure>>>,
+        aborted: Arc<Mutex<Option<bool>>>,
+        initial_dns_in_flight: Arc<AtomicBool>,
+        redirected: Arc<AtomicBool>,
+        abort: Option<AbortCheck>,
+        deadline: Instant,
     ) -> reqwest::Result<reqwest::blocking::Client> {
+        let redirect = self.redirect_policy(failed, redirected.clone());
+        let mut b = reqwest::blocking::Client::builder()
+            .connect_timeout(self.connect_timeout)
+            .timeout(self.timeout)
+            .redirect(redirect)
+            // a proxy would resolve and connect on its own, past the checks
+            .no_proxy()
+            .dns_resolver(Arc::new(Pinned {
+                policy: self.clone(),
+                failed: failed.clone(),
+                aborted,
+                initial_dns_in_flight,
+                redirected,
+                abort,
+                deadline,
+            }))
+            .user_agent(concat!("sparkles/", env!("CARGO_PKG_VERSION")));
+        if let Some(pem) = &self.tls.extra_roots_pem {
+            b = b.tls_certs_merge(reqwest::Certificate::from_pem_bundle(pem)?);
+        }
+        if self.tls.insecure_skip_verify {
+            b = b.tls_danger_accept_invalid_certs(true);
+        }
+        b.build()
+    }
+    fn redirect_policy(
+        &self,
+        failed: &Arc<Mutex<Option<Failure>>>,
+        redirected: Arc<AtomicBool>,
+    ) -> reqwest::redirect::Policy {
         let (p, slot, max) = (self.clone(), failed.clone(), self.max_redirects);
         let custom = self.tls.is_custom();
-        let redirect = reqwest::redirect::Policy::custom(move |a| {
+        reqwest::redirect::Policy::custom(move |a| {
+            // Receiving any redirect proves an earlier hop already reached a server,
+            // so later DNS/connect aborts must never be classified as before-send.
+            redirected.store(true, Ordering::SeqCst);
             if a.previous().len() > max {
-                return a.error(format!("more than {max} redirects"));
+                let message = format!("more than {max} redirects");
+                *slot.lock() = Some(Failure::Failed(message.clone()));
+                return a.error(message);
             }
             // the TLS options were given for the first server only
             if custom
@@ -696,31 +1058,89 @@ impl OutboundPolicy {
                 Ok(()) => a.follow(),
                 Err(f) => {
                     let m = format!("redirect to {}: {f}", a.url());
-                    if matches!(f, Failure::Refused(_)) {
-                        *slot.lock() = Some(Failure::Refused(m.clone()));
-                    }
+                    let failure = match f {
+                        Failure::Refused(_) => Failure::Refused(m.clone()),
+                        other => other,
+                    };
+                    *slot.lock() = Some(failure);
                     a.error(m)
                 }
             }
-        });
-        let mut b = reqwest::blocking::Client::builder()
+        })
+    }
+
+    /// Open a download through the same checks as the blocking outbound client. The
+    /// caller owns the response budget and may drop either a pending send or a body
+    /// read to abort it, including while the connection is idle.
+    pub async fn open_download(&self, url: &str, deadline: Instant) -> crate::Result<Download> {
+        #[cfg(any(test, feature = "failpoints"))]
+        if probe::intercept(url) {
+            return Err(crate::Error::invalid("owned test refused outbound send"));
+        }
+        let failure = |f: Failure| crate::Error::Invalid(f.to_string());
+        let u = self.check_url(url).map_err(failure)?;
+        let failed = Arc::new(Mutex::new(None));
+        let redirected = Arc::new(AtomicBool::new(false));
+        let mut builder = reqwest::Client::builder()
             .connect_timeout(self.connect_timeout)
-            .timeout(self.timeout)
-            .redirect(redirect)
-            // a proxy would resolve and connect on its own, past the checks
+            .redirect(self.redirect_policy(&failed, redirected.clone()))
             .no_proxy()
+            .no_gzip()
+            .no_brotli()
+            .no_zstd()
+            .no_deflate()
             .dns_resolver(Arc::new(Pinned {
                 policy: self.clone(),
                 failed: failed.clone(),
+                aborted: Arc::default(),
+                initial_dns_in_flight: Arc::default(),
+                redirected,
+                abort: None,
+                deadline,
             }))
             .user_agent(concat!("sparkles/", env!("CARGO_PKG_VERSION")));
+        let build_error = |e: reqwest::Error| {
+            crate::Error::Invalid(hidden(url, "the HTTP client could not be built", &e))
+        };
         if let Some(pem) = &self.tls.extra_roots_pem {
-            b = b.tls_certs_merge(reqwest::Certificate::from_pem_bundle(pem)?);
+            builder = builder
+                .tls_certs_merge(reqwest::Certificate::from_pem_bundle(pem).map_err(build_error)?);
         }
         if self.tls.insecure_skip_verify {
-            b = b.tls_danger_accept_invalid_certs(true);
+            builder = builder.tls_danger_accept_invalid_certs(true);
         }
-        b.build()
+        let client = builder.build().map_err(build_error)?;
+        let mut request = client.get(u).header("Accept", "*/*");
+        if let Some(hook) = HOOK.get() {
+            let mut headers = Vec::new();
+            hook(&mut |k, v| headers.push((k.to_string(), v.to_string())));
+            for (name, value) in headers {
+                request = request.header(name, value);
+            }
+        }
+        let remaining = deadline
+            .saturating_duration_since(Instant::now())
+            .min(self.timeout);
+        if remaining.is_zero() {
+            return Err(crate::Error::Timeout);
+        }
+        match request.timeout(remaining).send().await {
+            Ok(response) => Ok(Download(response)),
+            Err(e) => {
+                if let Some(f) = failed.lock().take() {
+                    return Err(failure(f));
+                }
+                if e.is_timeout() || Instant::now() >= deadline {
+                    return Err(crate::Error::Timeout);
+                }
+                let what = if e.is_redirect() {
+                    "the download redirect failed"
+                } else {
+                    "the download request failed"
+                };
+                Err(crate::Error::Invalid(hidden(url, what, &e)))
+            }
+        }
     }
 }
 
@@ -731,14 +1151,53 @@ type BoxError = Box<dyn std::error::Error + Send + Sync>;
 struct Pinned {
     policy: OutboundPolicy,
     failed: Arc<Mutex<Option<Failure>>>,
+    aborted: Arc<Mutex<Option<bool>>>,
+    initial_dns_in_flight: Arc<AtomicBool>,
+    redirected: Arc<AtomicBool>,
+    abort: Option<AbortCheck>,
+    deadline: Instant,
 }
 
 impl reqwest::dns::Resolve for Pinned {
     fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
-        let (policy, failed) = (self.policy.clone(), self.failed.clone());
+        let (policy, failed, aborted, initial_dns_in_flight, redirected, abort, deadline) = (
+            self.policy.clone(),
+            self.failed.clone(),
+            self.aborted.clone(),
+            self.initial_dns_in_flight.clone(),
+            self.redirected.clone(),
+            self.abort.clone(),
+            self.deadline,
+        );
         let host = name.as_str().to_string();
         Box::pin(async move {
+            let is_initial = !redirected.load(Ordering::SeqCst);
+            if is_initial {
+                initial_dns_in_flight.store(true, Ordering::SeqCst);
+            }
+            let check = || -> Result<(), BoxError> {
+                if let Some(cancelled) = abort.as_deref().and_then(|f| f()) {
+                    if is_initial && !redirected.load(Ordering::SeqCst) {
+                        *aborted.lock() = Some(cancelled);
+                    }
+                    return Err("outbound request aborted before connect".into());
+                }
+                if Instant::now() >= deadline {
+                    if is_initial && !redirected.load(Ordering::SeqCst) {
+                        *aborted.lock() = Some(false);
+                    }
+                    return Err("outbound deadline expired before connect".into());
+                }
+                Ok(())
+            };
+            check()?;
             let checked = tokio::task::spawn_blocking(move || policy.check_host(&host)).await?;
+            check()?;
+            // Initial DNS completed before any deadline/abort: clear before handing
+            // addresses to the connector (or reporting a DNS/policy failure).
+            if is_initial {
+                initial_dns_in_flight.store(false, Ordering::SeqCst);
+            }
             let r: Result<reqwest::dns::Addrs, BoxError> = match checked {
                 Ok(addrs) => Ok(Box::new(addrs.into_iter().map(|ip| SocketAddr::new(ip, 0)))),
                 Err(f) => {
@@ -938,8 +1397,20 @@ pub fn post_json(
     body: Vec<u8>,
     timeout: Duration,
 ) -> Result<Posted, Failure> {
+    let deadline = Instant::now() + timeout.min(policy.timeout);
+    post_json_until(policy, url, headers, body, deadline)
+}
+
+/// Like [`post_json`], bounded by an absolute `deadline` rather than a relative duration.
+pub fn post_json_until(
+    policy: &OutboundPolicy,
+    url: &str,
+    headers: &[(&str, &str)],
+    body: Vec<u8>,
+    deadline: Instant,
+) -> Result<Posted, Failure> {
     let budget = RequestBudget::new(policy);
-    let resp = policy.send(&budget, url, timeout, |client, u| {
+    let resp = policy.send_until(&budget, url, deadline, |client, u| {
         let mut rb = client
             .post(u)
             .header("Content-Type", "application/json")
@@ -949,6 +1420,42 @@ pub fn post_json(
         }
         rb.body(body)
     })?;
+    read_posted(resp).map_err(Failure::Failed)
+}
+
+/// Like [`post_json_until`], polling `abort` across setup and immediately before
+/// dispatching the HTTP request so cancellation, abandonment, or deadline expiry during
+/// URL validation, TLS client construction, request construction, header hooks, or DNS
+/// resolution aborts cleanly without sending the POST.
+pub fn post_json_until_cancellable(
+    policy: &OutboundPolicy,
+    url: &str,
+    headers: &[(&str, &str)],
+    body: Vec<u8>,
+    deadline: Instant,
+    abort: Option<AbortCheck>,
+) -> Result<Posted, PostAbort> {
+    let budget = RequestBudget::new(policy);
+    let resp = policy
+        .send_classified_until_with_abort(&budget, url, deadline, abort, |client, u| {
+            let mut rb = client
+                .post(u)
+                .header("Content-Type", "application/json")
+                .header("Accept", "application/json");
+            for (k, v) in headers {
+                rb = rb.header(*k, *v);
+            }
+            rb.body(body)
+        })
+        .map_err(|e| match e {
+            InnerSendFailure::CancelledBeforeSend => PostAbort::Cancelled,
+            InnerSendFailure::TimedOutBeforeSend(_) => PostAbort::TimedOutBeforeSend,
+            InnerSendFailure::Send(other) => PostAbort::Failed(other.into_failure()),
+        })?;
+    read_posted(resp).map_err(|e| PostAbort::Failed(Failure::Failed(e)))
+}
+
+fn read_posted(resp: Response) -> Result<Posted, String> {
     let retry_after = resp
         .body
         .resp
@@ -959,8 +1466,7 @@ pub fn post_json(
     let status = resp.status;
     let mut bytes = Vec::new();
     let mut b = resp.body;
-    b.read_to_end(&mut bytes)
-        .map_err(|e| Failure::Failed(e.to_string()))?;
+    b.read_to_end(&mut bytes).map_err(|e| e.to_string())?;
     Ok(Posted {
         status,
         retry_after,
@@ -1015,12 +1521,18 @@ impl Read for Body {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         let late = |d: Instant| Instant::now() >= d;
         if late(self.deadline) {
-            return Err(io::Error::new(io::ErrorKind::TimedOut, self.late.clone()));
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                LimitError::Timeout(self.late.clone()),
+            ));
         }
         let n = match self.resp.read(buf) {
             Ok(n) => n,
             Err(e) if e.kind() == io::ErrorKind::TimedOut || late(self.deadline) => {
-                return Err(io::Error::new(io::ErrorKind::TimedOut, self.late.clone()));
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    LimitError::Timeout(self.late.clone()),
+                ));
             }
             Err(e) => {
                 let url = self.resp.url().to_string();
@@ -1032,7 +1544,9 @@ impl Read for Body {
         };
         self.read += n as u64;
         if self.read > self.limit {
-            return Err(io::Error::other(too_large(self.limit)));
+            return Err(io::Error::other(LimitError::ResponseTooLarge(too_large(
+                self.limit,
+            ))));
         }
         if let Some(b) = &self.budget {
             b.spend_bytes(n as u64)
@@ -1087,7 +1601,10 @@ pub mod probe {
     use super::*;
     use std::collections::BTreeMap;
 
+    type PauseFn = Arc<dyn Fn() + Send + Sync>;
+
     static SENDS: OnceLock<Mutex<BTreeMap<String, Arc<AtomicU64>>>> = OnceLock::new();
+    static BEFORE_SEND: OnceLock<Mutex<BTreeMap<String, PauseFn>>> = OnceLock::new();
 
     pub struct SendProbe {
         url: String,
@@ -1116,6 +1633,29 @@ pub mod probe {
         }
     }
 
+    /// URL-scoped hook invoked after request construction and the outbound headers hook,
+    /// immediately before the final abort/deadline dispatch check and `client.execute`.
+    pub struct BeforeSendHook {
+        url: String,
+    }
+
+    impl BeforeSendHook {
+        pub fn install(url: String, hook: impl Fn() + Send + Sync + 'static) -> Self {
+            let mut map = BEFORE_SEND.get_or_init(Default::default).lock();
+            assert!(!map.contains_key(&url), "duplicate before-send hook URL");
+            map.insert(url.clone(), Arc::new(hook));
+            Self { url }
+        }
+    }
+
+    impl Drop for BeforeSendHook {
+        fn drop(&mut self) {
+            if let Some(map) = BEFORE_SEND.get() {
+                map.lock().remove(&self.url);
+            }
+        }
+    }
+
     pub(super) fn intercept(url: &str) -> bool {
         let Some(sends) = SENDS.get() else {
             return false;
@@ -1127,11 +1667,104 @@ pub mod probe {
         entries.fetch_add(1, Ordering::SeqCst);
         true
     }
+
+    pub(super) fn pause_before_send(url: &str) {
+        let hook = BEFORE_SEND
+            .get()
+            .and_then(|map| map.lock().get(url).cloned());
+        if let Some(hook) = hook {
+            hook();
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A share reserves its time in the budget it was taken from until it ends, so a
+    /// second user of the budget sees only what is left, and the time a share took is
+    /// spent there once it ends. Its bytes are the budget's.
+    #[test]
+    fn shares_reserve_their_time_and_count_their_bytes_in_the_budget() {
+        let b = RequestBudget::new(&OutboundPolicy {
+            request_timeout: Duration::from_secs(10),
+            max_request_bytes: 100,
+            ..Default::default()
+        });
+        let a = b.share(Duration::from_secs(4)).unwrap();
+        assert_eq!(a.remaining_time(), Duration::from_secs(4));
+        assert_eq!(b.remaining_time(), Duration::from_secs(6));
+        // a second user takes what is left, and no more
+        let c = b.share(Duration::from_secs(8)).unwrap();
+        assert_eq!(c.remaining_time(), Duration::from_secs(6));
+        assert!(b.remaining_time().is_zero());
+        assert!(b.share(Duration::from_secs(1)).is_none(), "nothing is left");
+        // bytes are the budget's, for every share
+        a.spend_bytes(60).unwrap();
+        assert_eq!((b.bytes(), c.bytes()), (60, 60));
+        assert!(c.spend_bytes(50).is_err(), "past the budget's bytes");
+        // a share that ends gives back what it did not take
+        a.spend_time(Duration::from_secs(1));
+        drop(a);
+        assert_eq!(b.remaining_time(), Duration::from_secs(3));
+        assert_eq!(b.time(), Duration::from_secs(1));
+        drop(c);
+        assert_eq!(b.remaining_time(), Duration::from_secs(9));
+        assert_eq!(b.total_time(), Duration::from_secs(10));
+    }
+
+    /// Shares that spend all the time they reserve leave the time used unchanged when
+    /// they end, so the time a budget has left never rises while they are taken and
+    /// ended by many threads at once. A reader that saw what a share spent and what it
+    /// reserved at different moments would see the time left rise for that moment.
+    #[test]
+    fn concurrent_shares_keep_one_ledger() {
+        use std::sync::atomic::AtomicBool;
+        let total = Duration::from_secs(1_000_000);
+        let b = RequestBudget::new(&OutboundPolicy {
+            request_timeout: total,
+            ..Default::default()
+        });
+        let each = Duration::from_millis(3);
+        let (writers, rounds) = (4u32, 20_000u32);
+        let done = AtomicBool::new(false);
+        let ended = std::sync::atomic::AtomicU32::new(0);
+        std::thread::scope(|scope| {
+            for _ in 0..4 {
+                let (b, done) = (b.clone(), &done);
+                scope.spawn(move || {
+                    let mut last = b.remaining_time();
+                    while !done.load(Ordering::Acquire) {
+                        let left = b.remaining_time();
+                        assert!(left <= last, "the time left rose from {last:?} to {left:?}");
+                        last = left;
+                    }
+                });
+            }
+            let mut ws = Vec::new();
+            for _ in 0..writers {
+                let (b, ended) = (b.clone(), &ended);
+                ws.push(scope.spawn(move || {
+                    for _ in 0..rounds {
+                        let s = b.share(each).expect("time is left");
+                        assert!(s.remaining_time() <= each);
+                        s.spend_time(each);
+                        drop(s);
+                        ended.fetch_add(1, Ordering::Relaxed);
+                    }
+                }));
+            }
+            for w in ws {
+                w.join().unwrap();
+            }
+            done.store(true, Ordering::Release);
+        });
+        let n = ended.load(Ordering::Relaxed);
+        assert_eq!(n, writers * rounds);
+        assert_eq!(b.time(), each * n);
+        assert_eq!(b.remaining_time(), total - each * n);
+    }
     use std::collections::HashMap;
 
     #[test]
@@ -1513,5 +2146,168 @@ mod tests {
             ..base
         };
         assert!(p.check_host("partner.test").is_ok());
+    }
+
+    #[test]
+    fn dns_deadline_classification_distinguishes_initial_and_redirect_hops() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::net::{TcpListener, TcpStream};
+        use std::sync::atomic::AtomicUsize;
+
+        struct RedirectServer {
+            port: u16,
+            hop1_hits: Arc<AtomicUsize>,
+            hop2_hits: Arc<AtomicUsize>,
+            stop: Arc<AtomicBool>,
+        }
+        impl Drop for RedirectServer {
+            fn drop(&mut self) {
+                self.stop.store(true, Ordering::SeqCst);
+                let _ = TcpStream::connect(("127.0.0.1", self.port));
+            }
+        }
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind redirect server");
+        let port = listener.local_addr().unwrap().port();
+        let hop1_hits = Arc::new(AtomicUsize::new(0));
+        let hop2_hits = Arc::new(AtomicUsize::new(0));
+        let stop = Arc::new(AtomicBool::new(false));
+        {
+            let hop1_hits = hop1_hits.clone();
+            let hop2_hits = hop2_hits.clone();
+            let stop = stop.clone();
+            std::thread::spawn(move || {
+                for conn in listener.incoming() {
+                    if stop.load(Ordering::SeqCst) {
+                        return;
+                    }
+                    let Ok(mut stream) = conn else {
+                        continue;
+                    };
+                    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+                    let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+                    let mut reader = BufReader::new(stream.try_clone().unwrap());
+                    let mut req_line = String::new();
+                    if reader.read_line(&mut req_line).is_err() || req_line.is_empty() {
+                        continue;
+                    }
+                    let mut content_len = 0usize;
+                    loop {
+                        let mut line = String::new();
+                        if reader.read_line(&mut line).is_err()
+                            || line == "\r\n"
+                            || line == "\n"
+                            || line.is_empty()
+                        {
+                            break;
+                        }
+                        if let Some((k, v)) = line.split_once(':')
+                            && k.trim().eq_ignore_ascii_case("content-length")
+                        {
+                            content_len = v.trim().parse().unwrap_or(0);
+                        }
+                    }
+                    if content_len > 0 {
+                        let mut body = vec![0u8; content_len];
+                        let _ = reader.read_exact(&mut body);
+                    }
+                    if req_line.contains("/hop2") {
+                        hop2_hits.fetch_add(1, Ordering::SeqCst);
+                        let _ = stream.write_all(
+                            b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
+                        );
+                    } else {
+                        hop1_hits.fetch_add(1, Ordering::SeqCst);
+                        let resp = format!(
+                            "HTTP/1.1 307 Temporary Redirect\r\nLocation: http://redirect.test:{port}/hop2\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        );
+                        let _ = stream.write_all(resp.as_bytes());
+                    }
+                    let _ = stream.flush();
+                }
+            });
+        }
+        let server = RedirectServer {
+            port,
+            hop1_hits,
+            hop2_hits,
+            stop,
+        };
+
+        struct ControlledResolver {
+            pause_host: &'static str,
+            deadline: Instant,
+            paused: Arc<AtomicBool>,
+        }
+        impl Resolver for ControlledResolver {
+            fn resolve(&self, host: &str) -> io::Result<Vec<IpAddr>> {
+                if host.eq_ignore_ascii_case(self.pause_host) {
+                    self.paused.store(true, Ordering::SeqCst);
+                    while Instant::now() < self.deadline {
+                        let rem = self.deadline.saturating_duration_since(Instant::now());
+                        std::thread::sleep(rem + Duration::from_millis(15));
+                    }
+                }
+                Ok(vec![IpAddr::V4(Ipv4Addr::LOCALHOST)])
+            }
+        }
+
+        // 1. Expiry during initial DNS must report TimedOutBeforeSend with zero hits.
+        let dl1 = Instant::now() + Duration::from_millis(400);
+        let paused1 = Arc::new(AtomicBool::new(false));
+        let p1 = OutboundPolicy {
+            allow_private: true,
+            resolver: Arc::new(ControlledResolver {
+                pause_host: "initial.test",
+                deadline: dl1,
+                paused: paused1.clone(),
+            }),
+            ..Default::default()
+        };
+        let r1 = post_json_until_cancellable(
+            &p1,
+            &format!("http://initial.test:{}/hop1", server.port),
+            &[],
+            b"{}".to_vec(),
+            dl1,
+            None,
+        );
+        assert!(paused1.load(Ordering::SeqCst), "initial resolver must run");
+        assert!(
+            matches!(r1, Err(PostAbort::TimedOutBeforeSend)),
+            "initial DNS expiry must classify as TimedOutBeforeSend, got: {:?}",
+            r1.err()
+        );
+        assert_eq!(server.hop1_hits.load(Ordering::SeqCst), 0);
+        assert_eq!(server.hop2_hits.load(Ordering::SeqCst), 0);
+
+        // 2. Expiry during redirect DNS must NOT report TimedOutBeforeSend because hop 1
+        // already received the POST.
+        let dl2 = Instant::now() + Duration::from_millis(400);
+        let paused2 = Arc::new(AtomicBool::new(false));
+        let p2 = OutboundPolicy {
+            allow_private: true,
+            resolver: Arc::new(ControlledResolver {
+                pause_host: "redirect.test",
+                deadline: dl2,
+                paused: paused2.clone(),
+            }),
+            ..Default::default()
+        };
+        let r2 = post_json_until_cancellable(
+            &p2,
+            &format!("http://hop1.test:{}/hop1", server.port),
+            &[],
+            b"{}".to_vec(),
+            dl2,
+            None,
+        );
+        assert!(paused2.load(Ordering::SeqCst), "redirect resolver must run");
+        assert!(
+            matches!(r2, Err(PostAbort::Failed(_))),
+            "redirect DNS expiry after sent hop must classify as Failed (unknown), got: {:?}",
+            r2.err()
+        );
+        assert_eq!(server.hop1_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(server.hop2_hits.load(Ordering::SeqCst), 0);
     }
 }

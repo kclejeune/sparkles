@@ -1,6 +1,6 @@
 # U12: Ontology workbench
 
-> **Status:** partially complete. The ontology editor, DL Query, thesaurus editor and visual SHACL editor
+> **Status:** implemented in part. The ontology editor, DL Query, thesaurus editor and visual SHACL editor
 > phases are built, and the editable schema diagram is planned.
 >
 > **Roadmap:** [item 457](../../ROADMAP.md) holds this work. Each candidate phase below gets
@@ -28,7 +28,7 @@ The workbench edits entities, axioms and annotations through the axiom model of
 
 **SKOS and SKOS-XL thesaurus editor.** Edit concept schemes, top concepts, collections, broader, narrower and related links, multilingual labels, SKOS-XL labels and mapping relations in a tree. SKOS is more common than OWL in enterprise taxonomies. No support exists. It depends on item 21.
 
-**Ontology editor UI.** Add editable class, object, data and annotation property and individual trees, an entity frame with axioms, an annotation editor with language tags and annotated axioms, a header editor, an axiom-level usage view, side-by-side asserted and inferred trees, IRI policy hookup, create, rename and delete, a session undo stack, and live refresh of open views from the change feed, all writing previewed commits on a branch. Real-time co-editing stays with the U05 §1 open question. Protégé and WebProtégé users expect these views. Property hierarchies are missing entirely. It depends on items 21 and 71.
+**Ontology editor UI.** Add editable class, object, data and annotation property and individual trees, an entity frame with axioms, an annotation editor with language tags and annotated axioms, a header editor, an axiom-level usage view, side-by-side asserted and inferred trees, IRI policy hookup, create, rename and delete, a session undo stack, and live refresh of open views from the change feed, all writing previewed commits on a branch. Real-time co-editing for the Ontology Workbench is covered below under [Real-time co-editing](#real-time-co-editing), while notebook co-editing stays out of scope in [U05 §1](../U05-notebooks.md#1-summary-goals-non-goals). Protégé and WebProtégé users expect these views. Property hierarchies are missing entirely. It depends on items 21 and 71.
 
 **DL Query tab.** Evaluate a Manchester class expression for sub- and superclasses, equivalents and instances, first under an RL approximation through demand reasoning, then under the EL or DL classifier. Protégé users expect it. It depends on item 71.
 
@@ -44,7 +44,7 @@ The workbench edits entities, axioms and annotations through the axiom model of
 
 **Patterns, imports, rendering and bulk edits.** Generate axioms from spreadsheet rows through templates and design patterns, as Cellfie, ROBOT template and DOSDP do. Resolve `owl:imports` through local copies, the resource catalog and XML catalogs. Let users choose rendering by label, prefixed name or IRI with a language order, and apply find-and-replace and annotation changes to many entities in one commit.
 
-**Governance, tagging and co-editing.** Add vocabulary roles and change requests that gather edits on a branch for review and approval, suggest a thesaurus's concepts for ingested documents, and show other editors' presence with live merging of concurrent edits, which the U05 §1 open question leaves undecided.
+**Governance, tagging and co-editing.** Add vocabulary roles and change requests that gather edits on a branch for review and approval, suggest a thesaurus's concepts for ingested documents, and show other editors' presence with live merging of concurrent edits in the Ontology Workbench (covered in [Real-time co-editing](#real-time-co-editing), while notebooks stay out of scope in [U05 §1](../U05-notebooks.md#1-summary-goals-non-goals)).
 
 ## Dependencies
 
@@ -213,6 +213,10 @@ parameters follow Sparkles' supported SHACL 1.2 draft contract in
 validation reuse Sparkles' own F09, F10, C15 and SHACL implementations.
 
 ## Outcome
+
+Items 1655–1659 track governance extensions. Items 1630 and 1631 cover broader
+co-editing broadcasts and pool admission. The editable schema diagram remains
+in [U07](../U07-data-quality-and-schema-diagram.md) and U12.
 
 ### Visual SHACL shape editor
 
@@ -422,6 +426,99 @@ passed, a dataset that drains after a rename, a graph and a first hierarchy edge
 appear after the follower bound a generation, the follower's names of hierarchy nodes
 that came and went, and the mail cases that C21's Outcome lists. `ui/src/lib/watches.test.ts`,
 `ui/tests/mock/watches.spec.ts` and `ui/tests/e2e/watches.spec.ts` cover the UI.
+
+### Vocabulary governance
+
+Item 627 adds governed vocabularies and change requests. A governed vocabulary names one
+protected release branch of a dataset, the graphs that hold the vocabulary there and the
+members of its editor, reviewer and approver roles. Editors open change requests from
+source branches, reviewers comment and ask for changes, and approvers approve, reject and
+merge. The routes are `/$/vocabularies/{ds}` and `/$/change-requests/{ds}`, which
+[API: Change requests](../../API.md#change-requests) describes, and the workbench's
+Change requests page lists the dataset's vocabularies and requests, shows a request's
+history and approvals, and offers the reviews and merges the caller's roles allow.
+
+These points settle what the candidate phase left open.
+
+- Core enforces the requirement. Governing a branch sets its `changeRequests` flag in
+  `branches.json`, which a build with such a branch stamps format 6. Under the target's
+  writer lock a merge without a change-request approval answers
+  `403 change-request-required`, so the CLI, MCP, the bindings and plain HTTP merges are
+  refused with no code of their own, and older builds refuse the dataset. Governing sets
+  the flag before the vocabulary is written, and removing a vocabulary writes the file
+  before the flag is cleared, serialized across overlapping registrations and deletions.
+  In-place restores that keep dataset identity and server startup reapply protection and
+  the requirement to every governed branch before requests see the dataset.
+- The vocabularies and requests live in `<dataDir>/governance.json`, outside every
+  dataset, so they are neither committed nor exported. Plain files use format 1, and
+  files carrying `pendingForgets` cleanup journal entries or slot-bound (`targetBound`)
+  merge intents use format 2. A file that does not parse or has a newer format is refused
+  and never rewritten. Concurrent reads share one cached parsed body while the file is
+  unchanged, and writes invalidate the cache. Records carry the dataset's id, so they
+  follow a rename, and a dataset made again under a deleted one's name or replaced in
+  place with a new identity starts without them, with `pendingForgets` journaling
+  identity-replacing restores across crashes and indeterminate registry commits.
+  In-memory datasets are refused on a persistent server. Non-terminal events stop at 499
+  of 500, and ordinary writes keep a 4 KiB system reserve plus 2 KiB per open request
+  free below the 16 MiB file ceiling while preserving the full return-to-review reserve
+  during in-flight merge intents, so terminal merges, refusals and rejections never wedge
+  and upgraded format-1 files can reduce an inherited deficit through terminal transitions
+  within the 16 MiB ceiling.
+- Roles narrow grants and never widen them. Every change needs write access, so a
+  read-only grant or token only reads. Callers with grants limited to non-main branches
+  use the governance routes for those branches, and deleted branches check grants against
+  core's final recorded branch name at deletion rather than stale stored names, hiding
+  records whose final branch name cannot be established from branch-scoped callers. The
+  author's actions need write on the whole source branch through the branch routes, and
+  approvals, requests for changes, an approver's rejection and merges need write on the
+  whole release branch through the merge route. Without authentication every caller is
+  the server's operator, who cannot approve its own request, so such a server governs no
+  branch.
+- An approval counts when it is the approver's latest verdict, at the source's current
+  head and the vocabulary's current revision, from an approver other than the author.
+  Each approval records the entry it rested on. An approval through a `group:` or
+  `role:` entry counts only while the approver still holds that recorded entry and that
+  membership can be read again, for the caller from its live credentials and for a
+  configured user from the auth configuration. The groups of other OIDC and proxy
+  accounts are known only from their own sign-in, so their group approvals do not count,
+  which fails closed. Item 1658 re-checks them where the provider can be asked again.
+- The merge checks the approvals and the caller's role again while it records its
+  intent, under the file's lock, which reviews and role changes also take, so none of
+  them comes between the decision and the merge. Merges are serialized per dataset and
+  release branch, bound to the approved source head, both branch incarnations and the
+  observed release head via `expect.target`, and meet the branch's gate suites. Each
+  admitted merge runs in a task of its own that the request awaits, so a client that goes
+  away stops waiting but not the merge, and the task records the outcome. Reconciliation
+  matches direct merge records on the pinned release branch incarnation for commit
+  `target + 1` on slot-bound (`targetBound`) intents and never claims a commit already
+  recorded on another request. Earlier format-1 intents without slot binding search
+  unclaimed direct merge records strictly after `target` (`seq > target`) and leave
+  outcomes pending when multiple candidates, another pending intent, or a completed peer
+  without a recorded merge commit makes ownership ambiguous. Request pruning retains
+  closed merged requests whose ownership evidence an outstanding pending intent may still
+  need. Refused or up-to-date merges return to review, while ambiguous legacy outcomes
+  and transient branch lookup failures keep the intent in place, answering `503
+  branch-unreadable` on mutations that require settlement and logging the failure while
+  still returning `200` with the pending request on a detail `GET`.
+- A page of requests bounds branch reads to its 2-second deadline, stops after 2 seconds
+  or 2000 scanned requests and says so, and marks a request whose source or release
+  branch cannot be read by its stored status with a null `sourceHead` and never as
+  approved.
+
+Graph-precise governance of several vocabularies on one branch (1655), a link to C30's
+catalog vocabularies (1656), notifications of reviews through C21 (1657), management
+through the CLI, MCP and the bindings (1658) and an inline diff in the review page (1659)
+remain.
+
+### Pattern-based axiom generation
+
+Item 623 adds a **Patterns** tab to the ontology editor and a spreadsheet-to-axiom engine in `sparkles_owl::patterns` for the pattern-generation part of the "Patterns, imports, rendering and bulk edits" phase. The engine reads RFC 4180 CSV or TSV inputs with automatic or explicit delimiter detection and evaluates two declarative specification modes against the open ontology's vocabulary and prefixes.
+
+In `robot` mode, column directives follow ROBOT template conventions (`ID`, `LABEL` and `LABEL@lang`, `TYPE`, `SC`, `EC`, `DC`, `SP`, `C`, `I`, `TI`, `A`, `AL`, `AT`, `AI`, `SPLIT=<sep>`, and axiom annotations `>A`, `>AL`, `>AT`, `>AI`), read from row 2 of the table, from explicit column directive mappings, or merged with explicit overrides on top of row 2. Multiple `EC` expressions on a row combine into one `EquivalentClasses` intersection axiom, and `TI` emits class assertions for the row's named individual. In `pattern` mode, DOSDP- and Cellfie-style parameterized rules expand `${col}` and typed or escaped placeholder filters (`iri`, `slug`, `str`, `lang(...)`, `type(...)`) into OWL 2 Manchester syntax or functional-style syntax axioms, with optional entity declarations, per-column cell splitting, and axiom annotations. Evaluation runs in two passes so entities and labels declared on earlier or later rows of the same table resolve inside Manchester expressions across the batch. Each row is staged and validated through `sparkles_owl::validate::axiom` before merging into deduplicated results with 1-based source line provenance, so any error on a row discards all axioms and declarations from that row. Inputs and work are bounded to 2 MiB, 5,000 data rows, 128 columns, 50,000 unique generated axioms, 100,000 evaluation attempts, 250,000 projected triples, 1,000 recorded diagnostics, and 256 split values or rule combinations per row.
+
+Two server routes expose preview and atomic commit over HTTP. `POST /$/ontology/{ds}/patterns/preview` requires dataset read access and returns deduplicated generated axioms (capped at 2,000 per response, 200 by default) with Manchester and functional-style renderings, new versus existing status matching both terminology and stored assertions, auto-declarations matching `POST /$/ontology/{ds}/axioms`, estimated RDF triple count, per-row diagnostics, and the pattern preview entity tag encoding the head commit, import-target digest, and dataset prefix binding digest. `POST /$/ontology/{ds}/patterns/apply` requires dataset write access on the `update` endpoint, evaluates against the head snapshot under the writer lock after checking read-only mode, protected branches, target graph write grants, and `If-Match` preconditions (including import-target and dataset prefix binding digest parity), supports `receipt=true` and `dryRun=true` preview parity, and commits all generated axioms as one atomic ontology edit. By default (`onError: "abort"`), any diagnostic error refuses the commit with `422` (`pattern-errors`) without writing; `onError: "skip"` discards erroneous rows atomically and commits the axioms from valid rows. Request-wide budget and structural specification errors refuse the commit under either error policy.
+
+The workbench **Patterns** tab offers CSV/TSV file upload or paste, starter presets for ROBOT hierarchies, existential restrictions with `SPLIT`, DOSDP/Cellfie Manchester rules, and TSV individuals, column placeholder chips, live preview with status and text filtering, diagnostics display, dry-run triple diff inspection, and single-commit apply. Readers and protected branches can preview tables and templates without committing.
 
 ### Bulk edits
 
@@ -647,8 +744,8 @@ levels beside the asserted tree without computing. Equivalent classes share a no
 and unsatisfiable classes sit under `owl:Nothing`. A deliberate **Classify tree** action
 retains the full-taxonomy POST flow with the actual EL, Horn or disjunctive result of
 [F24](../F24-owl-classification/README.md). Matching fresh RDFS or OWL RL materializations
-also supply bounded property hierarchies and named individual types. General
-classifier-backed property and individual entailments remain under items 588 and 609.
+supply bounded property hierarchies and named individual types. These views report the
+availability and named-class coverage of the kept classification at the same scope.
 
 **Frame.** Selecting an entity opens its frame. The frame lists the entity's annotations,
 its characteristics as checkboxes for properties, and its axioms in sections such as
@@ -730,10 +827,11 @@ unchanged main branch against a real server.
 The editor reuses neither the shape-driven forms of U02 nor their field editors. Its
 annotation and axiom editors are its own components, so editing an entity's terms
 through a form remains for later. Rename covers the one graph the page
-reads and does not reach IRIs inside triple terms. Real-time co-editing stays with the
-U05 §1 open question. The page decides whether the caller can write from its level on
+reads and does not reach IRIs inside triple terms. Real-time co-editing is covered
+below under [Real-time co-editing](#real-time-co-editing). The page decides whether the caller can write from its level on
 the dataset, so write grants on a branch alone leave the page read-only, roadmap item
-611. Roadmap item 609 adds inferred property and individual trees, and 610 adds an IRI
+611. Roadmap item 1380 adds kept property and individual entailments to the trees of
+item 609, and item 610 adds an IRI
 policy kept on the server with
 the resource catalog of [C30](../C30-resource-catalog/README.md).
 
@@ -758,7 +856,8 @@ blocks are not read, and stay with F21's syntaxes phase.
 
 The DL Query phase is built as the **DL Query** tab of the Ontology page and the
 `POST /$/ontology/{ds}/dl-query` route, with `ds.ontology().dl_query()` in the library
-and `dl_query` or `dlQuery` in the Python, Node.js and JVM bindings. A query answers a
+and `dl_query` or `dlQuery` in the Python, Node.js and JVM bindings. The CLI
+exposes `sparkles ontology dl-query` and MCP exposes `ontology_dl_query`. A query answers a
 class expression's equivalent classes, direct and inferred superclasses and subclasses,
 and instances. The tab's Manchester editor completes names, `Enter` runs the query, and
 the query is kept in the page's address so that a link runs it again. The answers are
@@ -766,13 +865,16 @@ lists of names that open each entity's frame beside them, and the commit the pag
 runs the query again when it changes.
 
 Inside OWL 2 EL the EL classifier of [F24](../F24-owl-classification/SPEC.md#outcome)
-answers. The dataset's kept saturation reads `EquivalentClasses(urn:x-sparkles:dl-query C)`
+answers. Instance reads reuse an eligible assertion-inclusive kept slot.
+Terminology reads use their compatible slot. The dataset's kept saturation reads `EquivalentClasses(urn:x-sparkles:dl-query C)`
 beside the ontology's axioms, which it reads in place, saturates again only what the
 axiom and any change since its last run reach, and gives the answers from the saturated
 contexts without building a taxonomy. The next run over the kept state lets the axiom go,
 so the ontology's classification is reused and its taxonomy left as it was. Outside EL the OWL 2 RL rules answer by demand reasoning over a copy in
 memory of the terminology, the defining axioms and the assertions. Automatic reasoning
-chooses EL when the expression and every logical axiom are inside it. Every answer
+chooses EL when the expression and every logical axiom are inside it. Explicit
+EL-only refuses an expression outside EL and reports omitted ontology axioms.
+Every answer
 carries its reasoning label, which names the engine and why it was chosen, says whether
 the class answers and the instances are complete, and lists the axioms outside the
 profile. The tab shows the label as badges, with the gaps in a collapsed list. The RL
@@ -787,8 +889,21 @@ engines, the three syntaxes of an expression, the error spans and the caller's g
 Playwright covers the tab, links that run a query, the underline of an unknown name,
 completion and the Manchester add fields against the mock backend and a real server.
 The instances need a classification with the assertions, which the dataset does not
-keep, so an instance query classifies the ontology again. Roadmap item 588 can reuse
-the same engine to answer the entity accessors from the kept classification.
+keep, so an instance query classifies the ontology again. Item 588 answers the named-class
+entity accessors from the kept classification, and instance answers wait for item 590.
+
+Item 661 adds DL queries and Manchester parsing to MCP and the CLI. Over MCP, read-only
+`ontology_dl_query` and `ontology_parse` evaluate class expressions in Manchester,
+functional-style or JSON form and parse Manchester text (`classExpression`, `dataRange`,
+`individual`, `literal` or `axiom`) against the caller's visible graphs, resolving
+`owl:imports` through the dataset import map and vocabulary resources under MCP memory,
+deadline, cancellation and result-byte bounds. Parse failures return `invalid-manchester`
+with UTF-16 spans and candidates bounded to `--mcp-max-bytes`, reporting `candidateCount` and
+`candidatesTruncated` when candidates are trimmed. In the CLI, `sparkles ontology dl-query`
+and `sparkles ontology parse` answer the same operations against a local database (`--loc`),
+an ontology file (`--file`) or a remote server (`--server` with `--dataset`), printing
+unknown satisfiability or consistency statuses explicitly and emitting structured Manchester
+span diagnostics in JSON or text mode.
 
 ### Thesaurus editor
 
@@ -1048,15 +1163,19 @@ counts as one row of chips and a More menu for buttons that do not fit are share
 of the UI. The Hierarchy card draws the graph in its own body. The Workbench editors' trees
 show labels before short forms and keep their ancestors in view, and the two columns of
 cards balance their heights. Item 726 adds the bounded read-only kept-classification
-route used by Browse and editor named-class frames. A page reads availability and then
-direct-parent/equivalence pages at its displayed branch/commit, with one immutable result
-pin and labels from that source. Automatic loading, retry, paging and toggles never POST
-to classify. Empty frames keep their outcome region visible, and partial page errors,
+route used by Browse and editor named-class frames. A page checks availability at its
+displayed branch and commit before reading the first direct-parent and equivalence pages
+through the entity report. Standalone taxonomy pages also cover built-in classes without
+an asserted entity report. Continuations use one immutable result pin and labels from
+that source. The **Kept taxonomy axioms** disclosure reads the emitted subclass and
+equivalence axioms that mention the selected IRI. Subclass edges name the representatives
+of their groups. Automatic loading, retry, paging and toggles use only reads. Empty frames keep their outcome region visible, and partial page errors,
 replacement, exclusions, unsatisfiability and inconsistency have distinct notices.
 
-A deliberate **Classify** click asks for one bounded frame projection when no matching
-result is available. Restricted views retain useful authorized clauses from that explicit
-computation, with actual producer/source/outcome and bounded diagnostic samples. They do
+When no matching result is available, **Read fresh materialized axioms** reads a
+matching materialization at the frame's displayed scope. A deliberate **Classify**
+click asks for one bounded frame projection at that scope. Restricted views retain
+useful authorized clauses from that explicit computation, with actual producer/source/outcome and bounded diagnostic samples. They do
 not advertise a shared continuation or silently recompute for more rows. An eligible
 publication supports bounded GET continuation. The separate explicit full-tree action
 retains its legacy multi-POST transfer, pins every page and name batch to its original
@@ -1081,8 +1200,7 @@ Characteristics clause. Self-subsumptions, types and superclasses of `owl:Thing`
 `rdfs:Resource` and subproperty relations to the top property of the same kind are counted
 instead of listed. Annotations, declarations and other rows that no clause takes keep their
 functional-style form. Profile completeness, consistency and
-arbitrary-axiom explanations remain unknown or unavailable. General classifier-backed
-entailments and matching F24 justifications remain in items 588, 622 and 609. The existing
+arbitrary-axiom explanations remain unknown or unavailable. The existing
 mapper and exact-total scans can cost more than a page's output size, and this phase
 establishes no new cold or warm latency claim.
 
@@ -1103,13 +1221,64 @@ kind in place of a table, with hidden labels behind their toggle. Identifiers sa
 page already has for them, and keep the exact value as their title. Typed literals show their exact value with a datatype chip,
 and copied Manchester text keeps its syntax. A phone puts Metadata and Hierarchy before Axioms.
 
-**Remaining work.** Item 622 still covers general classifier-backed inferred axiom
-frames and explanation links dependent on matching F24 justifications. Classifier-backed
-property and individual entailments remain in item 609, general entity and axiom reads
-with classification in item 588, search at a past state in item 658 and other servers'
-term pages in item 461. The kept named-class and strict materialization-backed slices
-do not complete these parent items, compute on a read miss or use RL witnesses as
-classification explanations.
+**Remaining work.** Items 609 and 622 depend on item 1380 for kept property and
+individual entailments. Individual reads need retained classification with assertions
+from item 590. Explanation links depend on item 1381 and F24 justifications for the
+selected axiom and result. Search at a past state remains in item 658 and other servers'
+term pages in item 461.
+
+### Ontology summary head
+
+Item 735 adds `view=head` to `GET /$/ontology/{ds}`, with the same `view` on the Rust JSON
+`summary` operation and the Python `summary()`. The head answers the dataset, commit, mode,
+graphs, imports, warnings, inferences, header, entity counts and closure of the summary, and
+leaves out the axioms, the triple counts, the unmapped triples and the diagnostics, which need
+the mapping of the whole ontology. The ontology editor reads the head when it opens. Its
+Header tab reads the full summary, and the header panel beside the tree reads it when
+**Count the axioms** is pressed.
+
+**Reads.** The header comes from the quads of the ontology nodes and of the `owl:Axiom` and
+`owl:Annotation` nodes that annotate their triples, and the counts from the `rdf:type`
+triples of each declaring type, with the OWL 1 property rules of the full read. A counted
+subject with a reified type triple is mapped from its own type triples and reifiers. The
+head reads through the caller's masked view, at the requested branch or past state, and has
+its own entity tag, which an edit's `If-Match` can name.
+
+**Closure.** The head answers from these reads only when an allow-list shows that no other
+triple can change the answer, and otherwise opens the ontology and answers every member
+from its mapping. An ontology node may hold its type, `owl:imports`, `owl:versionIRI` and
+annotation triples. A reifier is a blank node with exactly one type, `owl:Annotation`, or
+`owl:Axiom` when it annotates a root triple, with its source, property, target and
+annotations, and only the reifiers of its own annotations may name it. A reified property is
+an annotation property, `owl:imports` or `owl:versionIRI` on an ontology node, or
+`rdf:type` with a structural OWL, RDF Schema or RDF type on a root triple. The ontology also opens when a graph types
+`rdf:type` or another structural predicate as an OWL property, when an IRI the header uses
+has an annotated declaration, and past the head's bounds of 1,000 ontology nodes, 100,000
+fragment quads and 10,000 reified type triples. The argument walks each step of the full
+read that can use a triple of the fragment, which are the choice of header candidates, the
+order of first triples, the annotation nodes keyed by source, property and target, the
+blank axiom types and the expression parses that consume blank nodes.
+
+**Tests.** `head_tests.rs` checks the head against the full summary on 41 fixtures pinned in
+`head_fixtures.json`, most of them in both modes, among them header candidates, punning, OWL 1 properties,
+reified declarations and annotation properties and blank axiom types on header nodes, and
+covers grants, masked views, past states, cancellation and the bounds.
+`head_gen_tests.rs` builds 6,000 seeded random ontologies by default, with ontology nodes,
+both reifier types, nested reifiers, blank axiom types on those nodes, declared and custom
+annotation properties, terminology elsewhere, several graphs and both modes. It checks that
+the head equals the full summary on each and that at least a fifth of them answer without
+opening the ontology. `SPARKLES_HEAD_GEN_CASES` and `SPARKLES_HEAD_GEN_SEED` set the number
+of cases and the first seed.
+
+**Measurements.** On `wally` the head's first call takes 9.6 ms on ChEBI lite, 8.7 ms on a
+taxonomy of 300,000 classes and 25.1 ms on one of 1 million, against 2.77, 1.35 and 5.63 s
+for the full summary, and the server holds 175 to 203 MB after it instead of 1.36 to
+4.21 GB. The [web UI at scale results](../../benchmarks/web-ui-scale/RESULTS.md#the-head-of-the-summary)
+give the table.
+
+**Remaining work.** Item 1297 narrows the fallbacks, such as nested `owl:Axiom` nodes, IRI
+reifiers, reifiers of custom predicates and the bound on reified type triples, which counts
+class assertions. Item 736 speeds up the mapping that the full summary and a fallback pay.
 
 ### Rendering preferences
 
@@ -1209,3 +1378,66 @@ whole ontology, and later previews took 0.16 to 0.4 s.
 editor, and property assertions, keys and chains have no form of their own, 706.
 The first preview's wait on a large ontology is 707. Phone dialogs dock as bottom
 sheets after the design review of item 633.
+
+### Real-time co-editing
+
+Item 629 adds real-time co-editing to the Ontology Workbench for one entity at a time.
+The server tracks active editor sessions per `(branch_id, graph, entity)` in a bounded
+in-memory hub (`CoeditHub`) keyed by the store's branch UUID so distinct branches and
+deleted-then-recreated branches never share rooms. The hub enforces a 45-second heartbeat
+TTL, up to 256 active rooms, 32 editors per room, 1,024 total sessions, 64 sessions per
+authenticated principal, 256 active SSE streams, 32 streams per room, 16 streams per
+authenticated principal, a 256 KiB per-delta serialized byte limit, a 16 MiB retained
+delta byte budget across room rings, and a four-slot concurrency semaphore with
+stream-owned cancellation and a 20-second deadline for historical recomputations.
+`GET /$/ontology/{ds}/coedit/presence` lists active editors,
+`POST /$/ontology/{ds}/coedit/presence` joins or refreshes a session and broadcasts
+updates, `DELETE /$/ontology/{ds}/coedit/presence` removes a session owned by the
+caller or any session as dataset admin, and `GET /$/ontology/{ds}/coedit/stream` streams
+`presence`, `delta`, `resync` and `error` events over Server-Sent Events. Every route
+enforces dataset, branch and graph read authorization, and presence lists are visible to
+every reader of the graph. Presence carries only viewing or editing mode with no axiom
+text so protected literals cannot leak through presence. Announcing `mode: "editing"`
+requires write access to the dataset, branch and target graph. For authenticated
+principals, display names come from the principal record and one principal cannot
+heartbeat over or remove another principal's session without dataset admin rights;
+anonymous callers share one identity when anonymous access is enabled, and callers share
+`local` when authentication is off. Streams check credential, policy and evidence
+visibility revocation before receiving and again before emitting each event, prune
+expired sessions on their periodic tick, preserve bound sessions across clean stream
+rotation while fencing drop guards by binding generation, drain cleanly on server
+shutdown, and recompute entity deltas through the subscriber's own view whenever the
+subscriber is restricted or a write spans multiple graphs so hidden graphs, triples and
+evidence never leak.
+
+`POST /$/ontology/{ds}/axioms` accepts optional `merge`, `ifHead` and `entity` fields.
+When `merge` is true, the handler computes a lock-free merge plan comparing `ifHead` (or a
+single commit `If-Match` tag) against the published head across the write's mutation scope
+(the named graphs and the target graph), then verifies under the writer lock that the
+opened head still matches the checked head before committing, waiting briefly for
+publication and retrying up to five times if another commit lands first. Non-conflicting
+concurrent edits to different axioms rebase and commit cleanly with `merged: true`, while
+concurrent edits that remove an axiom present at the base and gone at the head, add an
+axiom whose core matches a remotely added axiom with different annotations, or add axioms
+to an entity whose declaration was removed remotely are refused with `409 Conflict`
+(`coedit-conflict`) and a deterministic conflict report without writing. An axiom absent
+at both base and head remains an ordinary `absent` outcome. Remote addition and removal
+lists in both success and conflict replies, as well as remote axiom content in conflicts,
+are drawn from the caller's `diff` endpoint read view and capped with `remoteTruncated`
+when larger than the per-side limit.
+
+In the Ontology Workbench, `PresenceBadges` shows other active editors on the open
+entity with their viewing or editing state, and `OntoFrame` uses stable per-axiom row keys
+so non-conflicting remote updates merge live without unmounting unsaved drafts. When a
+remote commit alters or removes an axiom being edited locally, the frame retains the
+active draft row while letting the user keep the draft against its original base commit
+or discard it. `OntoPreview` opts into concurrent merge only for Workbench frame axiom
+edits while Browse, Thesaurus, Shapes and Workbench bulk, tree and header previews retain
+strict `If-Match` preconditions. When `OntoPreview` receives `409 coedit-conflict`, it
+keeps the operation open and offers **Review on latest** to re-run the dry run against
+the conflict's head commit beside **Reload latest**. Live delta broadcasts currently cover
+`POST /$/ontology/{ds}/axioms` and `DELETE /$/ontology/{ds}/entity` while other writes
+reach open pages through the commit feed (roadmap item 1630), and charging historical
+recomputations to the query memory pool grant is tracked in roadmap item 1631. Real-time
+co-editing for notebooks stays out of scope for
+[U05](../U05-notebooks.md#1-summary-goals-non-goals).

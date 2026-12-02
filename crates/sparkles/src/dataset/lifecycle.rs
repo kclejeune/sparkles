@@ -225,6 +225,7 @@ impl Closing {
     fn close(
         mut self,
         release_entries: impl FnOnce(),
+        on_closed: impl FnOnce(u64, &Store),
     ) -> std::result::Result<Option<crate::reasoning::ReasoningRecord>, RefusedClose> {
         match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.prepare())) {
             Ok(true) => {}
@@ -233,7 +234,6 @@ impl Closing {
         }
         let root = self.root.as_mut().expect("root stays present");
         let state = Arc::get_mut(&mut root.state).expect("exclusive root state");
-        let reasoning = state.reasoning.get_mut().clone();
         let StoreHandle::Own(main) = &mut state.store else {
             unreachable!("main owns its Store")
         };
@@ -249,6 +249,7 @@ impl Closing {
             return Err(self.refused(reserved.err()));
         }
         core.commit();
+        let reasoning = state.reasoning.get_mut().value.clone();
         self.finished = true;
         root.frozen.take().expect("frozen root").close();
         for node in self.nodes.values_mut() {
@@ -257,6 +258,12 @@ impl Closing {
         Self::restore_slots(&mut self.nodes, &self.stores, Some(&core));
         release_entries();
         let (_lease, mut panic) = core.finish_commit();
+        let observed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            on_closed(state.open_id, &state.store);
+        }));
+        if panic.is_none() {
+            panic = observed.err();
+        }
         drop(self.edges.drain(..));
         drop(self.shell.take());
         for (_, node) in std::mem::take(&mut self.nodes) {
@@ -287,6 +294,7 @@ impl Drop for Closing {
 pub(super) fn close(
     dataset: Dataset,
     release_entries: impl FnOnce(),
+    on_closed: impl FnOnce(u64, &Store),
 ) -> std::result::Result<Option<crate::reasoning::ReasoningRecord>, RefusedClose> {
-    Closing::new(dataset).close(release_entries)
+    Closing::new(dataset).close(release_entries, on_closed)
 }

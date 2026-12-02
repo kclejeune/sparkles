@@ -13,7 +13,7 @@ use object_store::{GetOptions, ObjectMeta, ObjectStore};
 use std::collections::HashSet;
 
 /// Parse a stored manifest: at most [`MAX_MANIFEST_BYTES`], JSON, `kind`
-/// `sparkles-backup` and `format` 1, unknown fields ignored. Violations are
+/// `sparkles-backup` and `format` 1 or 2, unknown fields ignored. Violations are
 /// `422 invalid-backup` naming the field. Does not run [`validate`].
 pub fn parse(bytes: &[u8]) -> Result<Manifest> {
     if bytes.len() as u64 > MAX_MANIFEST_BYTES {
@@ -30,22 +30,58 @@ pub fn parse(bytes: &[u8]) -> Result<Manifest> {
             format!("{:?} is not {MANIFEST_KIND}", m.kind),
         ));
     }
-    if m.format != 1 {
+    if !sparkles_core::formats::BACKUP_MANIFEST
+        .reads
+        .contains(&m.format)
+    {
         return Err(BackupError::invalid_backup(
             "format",
-            format!("{} is not 1", m.format),
+            format!("{} is not 1 or 2", m.format),
         ));
     }
     Ok(m)
 }
 
-/// Whether a configuration generation's content-addressed name agrees with its
-/// digest. Other paths have no name-derived digest and always agree.
+/// Whether a configuration generation's or imported source descriptor's
+/// content-addressed name agrees with its digest. Other paths have no
+/// name-derived digest and always agree.
 pub(crate) fn generation_name_matches(path: &str, sha256: &str) -> bool {
-    !crate::layout::configuration_history_path(path)
-        || path
-            .rsplit_once("/generations/")
-            .is_none_or(|(_, file)| file.strip_suffix(".json") == Some(sha256))
+    if !crate::layout::configuration_history_path(path) {
+        return true;
+    }
+    if let Some(rest) = path.strip_prefix("evidence-history/imports/")
+        && let Some((digest, "origin.json")) = rest.split_once('/')
+    {
+        return digest == sha256;
+    }
+    path.rsplit_once("/generations/")
+        .is_none_or(|(_, file)| file.strip_suffix(".json") == Some(sha256))
+}
+
+pub(crate) fn validate_for_repo(
+    m: &Manifest,
+    marker: &crate::layout::Marker,
+    index_formats: &[u32],
+) -> Result<()> {
+    validate(m, marker.piece_bytes, index_formats)?;
+    if marker.chunking.is_none() && m.requires.iter().any(|f| f == crate::chunking::FEATURE) {
+        return Err(BackupError::new(
+            Code::IncompatibleFormat,
+            "a content-defined backup requires a repository with vocabulary chunking enabled",
+        ));
+    }
+    Ok(())
+}
+
+/// The manifest format of a backup of branch `name` (`None` for `main`): 2 for a
+/// hierarchical name such as `git/<remote>/<ref>`, which older releases cannot read, and
+/// 1 otherwise.
+pub(crate) fn manifest_format(branch: Option<&str>) -> u32 {
+    if branch.is_some_and(|n| n.contains('/')) {
+        2
+    } else {
+        1
+    }
 }
 
 /// Everything a restore checks before writing (`422 invalid-backup` naming the field;
@@ -65,8 +101,15 @@ pub fn validate(m: &Manifest, piece_bytes: u64, index_formats: &[u32]) -> Result
     if m.kind != MANIFEST_KIND {
         return bad("kind", format!("{:?} is not {MANIFEST_KIND}", m.kind));
     }
-    if m.format != 1 {
-        return bad("format", format!("{} is not 1", m.format));
+    // format 2 marks, and only marks, a branch backup with a hierarchical name
+    if m.format != manifest_format(m.dataset.branch.as_ref().map(|b| b.name.as_str())) {
+        return bad(
+            "format",
+            format!(
+                "{} is not the format of this backup's branch name",
+                m.format
+            ),
+        );
     }
     // a backup restores as written when its index format is inside the window, and the
     // restored dataset then opens under the same rules as a database
@@ -203,16 +246,49 @@ pub fn validate(m: &Manifest, piece_bytes: u64, index_formats: &[u32]) -> Result
     }
     let mut seen = HashSet::with_capacity(m.files.len());
     let mut total = 0u64;
-    let history_required = m
+    let history_v2 = m
         .requires
         .iter()
-        .any(|feature| feature == "evidence-configuration-history/1");
+        .any(|feature| feature == "evidence-configuration-history/2");
+    let history_required = history_v2
+        || m.requires
+            .iter()
+            .any(|feature| feature == "evidence-configuration-history/1");
     let mut history_files = false;
+    let mut imported_source_files = false;
+    let chunker_required = m.requires.iter().any(|f| f == crate::chunking::FEATURE);
+    let mut chunked_files = false;
     for (i, f) in m.files.iter().enumerate() {
         let field = |k: &str| format!("files[{i}].{k}");
+        if let Some(crate::chunking::Chunker::Unknown(name)) = &f.chunker {
+            return Err(BackupError::new(
+                Code::IncompatibleFormat,
+                format!("unsupported chunker {name:?}"),
+            ));
+        }
+        if f.chunker.is_some() {
+            chunked_files = true;
+            if !chunker_required
+                || !crate::chunking::eligible(&f.path, f.kind)
+                || f.definition.is_some()
+                || !crate::chunking::valid_sizes(&f.blobs)
+            {
+                return bad(&field("chunker"), "invalid FastCDC vocabulary file".into());
+            }
+        }
         let history = crate::layout::configuration_history_path(&f.path);
+        let imported = crate::layout::imported_configuration_history_path(&f.path);
         if history {
             history_files = true;
+            if f.path.starts_with("evidence-history/imports/") {
+                imported_source_files = true;
+            }
+            if imported && !history_v2 {
+                return bad(
+                    &field("path"),
+                    "imported configuration history needs evidence-configuration-history/2".into(),
+                );
+            }
             if !history_required {
                 return bad(
                     &field("path"),
@@ -232,11 +308,23 @@ pub fn validate(m: &Manifest, piece_bytes: u64, index_formats: &[u32]) -> Result
                 );
             }
         }
+        let source_manifest = crate::layout::source_manifest_seq(&f.path);
+        if let Some(seq) = source_manifest
+            && (seq > m.commit.seq
+                || f.definition.is_some()
+                || f.kind != sparkles_core::store::FileKind::Immutable)
+        {
+            return bad(
+                &field("path"),
+                "source manifest must be immutable data at the backup cut".into(),
+            );
+        }
         if let Some(d) = &f.definition {
             check_definition(m, i, f, d)?;
         } else if !valid_backup_path(&f.path) {
             return bad(&field("path"), format!("{:?} is not allowed", f.path));
         } else if !history
+            && source_manifest.is_none()
             && let Some((dir, _)) = f.path.split_once('/')
             && dir != m.generation
         {
@@ -282,6 +370,12 @@ pub fn validate(m: &Manifest, piece_bytes: u64, index_formats: &[u32]) -> Result
             .checked_add(f.size)
             .ok_or_else(|| BackupError::invalid_backup("files", "sizes overflow"))?;
     }
+    if chunker_required && !chunked_files {
+        return bad(
+            "requires",
+            "FastCDC requires a chunked vocabulary file".into(),
+        );
+    }
     if !seen.contains("CURRENT") {
         return bad("files", "no CURRENT".into());
     }
@@ -289,6 +383,12 @@ pub fn validate(m: &Manifest, piece_bytes: u64, index_formats: &[u32]) -> Result
         return bad(
             "files",
             "configuration history needs its primary closure and managed.json".into(),
+        );
+    }
+    if history_v2 && (!seen.contains("evidence-history/origin.json") || !imported_source_files) {
+        return bad(
+            "files",
+            "evidence-configuration-history/2 requires evidence-history/origin.json and evidence-history/imports/".into(),
         );
     }
     // The control closure (spec C26 §7.3): the feature and the jobs settings each need
@@ -499,6 +599,18 @@ mod tests {
 
     const PIECE: u64 = 100;
 
+    #[test]
+    fn future_chunker_refuses_with_incompatible_format() {
+        let mut value = serde_json::to_value(good()).unwrap();
+        value["files"][0]["chunker"] = json!("future-chunker/2");
+        value["requires"] = json!(["future-chunker/2"]);
+        let manifest = parse(&serde_json::to_vec(&value).unwrap()).unwrap();
+        assert_eq!(
+            validate(&manifest, PIECE, &[2]).unwrap_err().code(),
+            Code::IncompatibleFormat
+        );
+    }
+
     fn hex64(c: char) -> String {
         c.to_string().repeat(64)
     }
@@ -516,6 +628,7 @@ mod tests {
                     size: *s,
                 })
                 .collect(),
+            chunker: None,
             definition: None,
         }
     }
@@ -574,6 +687,42 @@ mod tests {
             f.path = f.path.replace("gen-0001/", "gen-0002/");
         }
         validate(&m, PIECE, &[2]).unwrap();
+    }
+
+    /// Astra r2 9: a branch backup of a `git/` tracking branch is written as format 2,
+    /// which older releases refuse by its version, and the format matches the name.
+    #[test]
+    fn hierarchical_branch_names_need_manifest_format_two() {
+        let branch = |name: &str| sparkles_core::store::BackupBranch {
+            dataset_id: uuid::Uuid::new_v4(),
+            id: good().dataset.id,
+            name: name.into(),
+            next_ordinal: 2,
+        };
+        for (name, format, ok) in [
+            ("git/origin/main", 2, true),
+            ("git/origin/main", 1, false),
+            ("dev", 1, true),
+            ("dev", 2, false),
+        ] {
+            let mut m = good();
+            m.dataset.branch = Some(branch(name));
+            m.format = format;
+            assert_eq!(
+                manifest_format(Some(name)),
+                if name == "dev" { 1 } else { 2 }
+            );
+            assert_eq!(
+                validate(&m, PIECE, &[2]).is_ok(),
+                ok,
+                "{name} format {format}"
+            );
+            let bytes = serde_json::to_vec(&m).unwrap();
+            assert!(parse(&bytes).is_ok(), "{name} format {format} parses");
+        }
+        let mut m = good();
+        m.format = 3;
+        assert!(parse(&serde_json::to_vec(&m).unwrap()).is_err());
     }
 
     /// A22: the control feature and the jobs settings need the checkpoint, and the

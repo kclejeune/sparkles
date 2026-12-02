@@ -1055,3 +1055,425 @@ fn diff_performance() {
     assert!(s.head_commit().bulk);
     time("compare across a bulk commit", before, s.head_commit().seq);
 }
+
+#[test]
+fn changed_id_admission_reuses_capacity_across_cancelled_wal_toggles() {
+    use sparkles_core::id::Id;
+    let dir = tempfile::tempdir().unwrap();
+    let s = Store::open(
+        &dir.path().join("db"),
+        StoreOptions {
+            bulk_threshold: 10_000,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    s.set_retention(keep_all()).unwrap();
+    let before = s.snapshot().commit;
+    for _ in 0..32 {
+        update(&s, "INSERT DATA { <urn:s> <urn:p> 1 }", &Default::default()).unwrap();
+        update(&s, "DELETE DATA { <urn:s> <urn:p> 1 }", &Default::default()).unwrap();
+    }
+    update(&s, "INSERT DATA { <urn:s> <urn:p> 1 }", &Default::default()).unwrap();
+    let held = std::cell::Cell::new(0);
+    let head = s.snapshot();
+    let admission = |bytes| {
+        let next = held.get() + bytes;
+        if next > 512 {
+            return Err(Error::BudgetExceeded(sparkles_core::error::Budget {
+                kind: sparkles_core::error::BudgetKind::Memory,
+                limit: 512,
+                requested: next,
+            }));
+        }
+        held.set(next);
+        Ok(())
+    };
+    let changes = s
+        .changed_ids_with_admission(
+            before,
+            &head,
+            &[Id::DEFAULT_GRAPH],
+            &DiffOptions::default(),
+            Some(&admission),
+        )
+        .unwrap()
+        .expect("the WAL is retained");
+    assert_eq!(changes.len(), 1);
+    assert!(changes[0].1);
+    assert!(held.get() > size_of::<([Id; 4], bool)>() as u64);
+}
+
+#[test]
+fn changed_id_table_admits_both_backings_at_resize_and_returns_table_credit() {
+    use sparkles_budget::sizes::table_bytes_for;
+    use sparkles_core::id::Id;
+    type Row = ([Id; 4], bool);
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(
+        &dir.path().join("db"),
+        StoreOptions {
+            bulk_threshold: 10_000,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let before = store.snapshot().commit;
+    update(
+        &store,
+        "INSERT DATA { <urn:a> <urn:p> 1, 2, 3, 4 }",
+        &Default::default(),
+    )
+    .unwrap();
+    let head = store.snapshot();
+    let live = std::cell::Cell::new(0u64);
+    let peak = std::cell::Cell::new(0u64);
+    // Steady live WAL cursor bytes while iterating a 4-quad transaction (4 KiB I/O buffer
+    // + 4 * 33 = 132 B txn buffer). Peak cursor during txn growth is 4096 + 66 + 132 = 4294.
+    let cursor_live = 4096u64 + 132;
+    let limit = std::cell::Cell::new(cursor_live + table_bytes_for::<Row>(7) as u64);
+    let admit = |bytes| {
+        let next = live.get() + bytes;
+        if next > limit.get() {
+            return Err(Error::invalid("resize cannot fit both tables"));
+        }
+        live.set(next);
+        peak.set(peak.get().max(next));
+        Ok(())
+    };
+    let release = |bytes| live.set(live.get() - bytes);
+    let run = || {
+        store.changed_ids_metered(
+            before,
+            &head,
+            &[Id::DEFAULT_GRAPH],
+            &DiffOptions::default(),
+            Some(&admit),
+            &release,
+        )
+    };
+    assert!(run().unwrap_err().to_string().contains("both tables"));
+    assert_eq!(live.get(), 0);
+    limit.set(cursor_live + 4096);
+    let result = run().unwrap().unwrap();
+    assert_eq!(result.len(), 4);
+    assert!(
+        peak.get() >= cursor_live + (table_bytes_for::<Row>(3) + table_bytes_for::<Row>(7)) as u64
+    );
+    assert_eq!(live.get(), (result.capacity() * size_of::<Row>()) as u64);
+}
+
+#[test]
+fn changed_id_table_admits_tombstone_triggered_resize() {
+    use sparkles_budget::sizes::table_bytes_for;
+    use sparkles_core::id::Id;
+    type Row = ([Id; 4], bool);
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(&dir.path().join("db"), StoreOptions::default()).unwrap();
+    use std::hash::BuildHasher;
+
+    // Intern the names before the measured WAL range. Choose keys with identical
+    // starting buckets so a deletion inside the full marker run leaves a tombstone.
+    let names: Vec<_> = (0..1024).map(|i| format!("urn:subject:{i}")).collect();
+    let mut seed = String::from("INSERT DATA { GRAPH <urn:seed> { <urn:o> <urn:p> ");
+    seed.push_str(
+        &names
+            .iter()
+            .map(|name| format!("<{name}>"))
+            .collect::<Vec<_>>()
+            .join(", "),
+    );
+    seed.push_str(" } }");
+    update(&store, &seed, &Default::default()).unwrap();
+    let snap = store.snapshot();
+    let before = snap.commit;
+    let p = snap.lookup_iri("urn:p").unwrap();
+    let o = snap.lookup_iri("urn:o").unwrap();
+    let row = |subject: &str| [snap.lookup_iri(subject).unwrap(), p, o, Id::DEFAULT_GRAPH];
+    let mut buckets = [const { Vec::new() }; 32];
+    for subject in &names {
+        let bucket = rustc_hash::FxBuildHasher.hash_one(row(subject)) as usize & 31;
+        buckets[bucket].push(subject);
+    }
+    let subjects = buckets.iter().find(|bucket| bucket.len() >= 28).unwrap();
+    let mut table = hashbrown::HashMap::<_, bool, rustc_hash::FxBuildHasher>::default();
+    for subject in &subjects[..28] {
+        table.reserve(1);
+        table.insert(row(subject), true);
+        update(
+            &store,
+            &format!("INSERT DATA {{ <{subject}> <urn:p> <urn:o> }}"),
+            &Default::default(),
+        )
+        .unwrap();
+    }
+    assert_eq!(table.capacity(), 28);
+    let cancelled = subjects[..28]
+        .iter()
+        .find(|subject| {
+            let mut copy = table.clone();
+            copy.remove(&row(subject));
+            copy.capacity() == copy.len()
+        })
+        .expect("at least one deletion leaves a tombstone");
+    update(
+        &store,
+        &format!("DELETE DATA {{ <{cancelled}> <urn:p> <urn:o> }}"),
+        &Default::default(),
+    )
+    .unwrap();
+    update(
+        &store,
+        "INSERT DATA { <urn:extra> <urn:p> <urn:o> }",
+        &Default::default(),
+    )
+    .unwrap();
+
+    let head = store.snapshot();
+    // Steady live WAL cursor bytes for 1-quad transactions (4 KiB I/O buffer + 33 B txn buffer).
+    let cursor_live = 4096u64 + 33;
+    let old = table_bytes_for::<Row>(28) as u64;
+    let grown = table_bytes_for::<Row>(56) as u64;
+    let live = std::cell::Cell::new(0);
+    let peak = std::cell::Cell::new(0);
+    let limit = std::cell::Cell::new(cursor_live + old + grown - 1);
+    let admit = |bytes| {
+        let next = live.get() + bytes;
+        if next > limit.get() {
+            assert_eq!(live.get(), cursor_live + old);
+            assert_eq!(bytes, grown);
+            return Err(Error::invalid("tombstone resize overlap"));
+        }
+        live.set(next);
+        peak.set(peak.get().max(next));
+        Ok(())
+    };
+    let release = |bytes| live.set(live.get() - bytes);
+    let run = || {
+        store.changed_ids_metered(
+            before,
+            &head,
+            &[Id::DEFAULT_GRAPH],
+            &DiffOptions::default(),
+            Some(&admit),
+            &release,
+        )
+    };
+    assert!(
+        run()
+            .unwrap_err()
+            .to_string()
+            .contains("tombstone resize overlap")
+    );
+    assert_eq!(live.get(), 0);
+    limit.set(cursor_live + old + grown + 4096);
+    let rows = run().unwrap().unwrap();
+    assert_eq!(rows.len(), 28);
+    assert!(peak.get() >= cursor_live + old + grown);
+    assert_eq!(live.get(), (rows.capacity() * size_of::<Row>()) as u64);
+}
+
+#[test]
+fn changed_ids_metered_enforces_admission_before_reading_filtered_out_wal_txn() {
+    use sparkles_core::error::BudgetKind;
+    use sparkles_core::id::Id;
+
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(
+        &dir.path().join("db"),
+        StoreOptions {
+            bulk_threshold: 100_000,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let before = store.snapshot().commit;
+    let mut body = String::from("INSERT DATA { GRAPH <urn:other> { ");
+    for i in 0..4_000 {
+        body.push_str(&format!("<urn:s{i}> <urn:p> <urn:o{i}> . "));
+    }
+    body.push_str("} }");
+    update(&store, &body, &Default::default()).unwrap();
+    let head = store.snapshot();
+
+    let live = std::cell::Cell::new(0u64);
+    let peak = std::cell::Cell::new(0u64);
+    let limit = 8 * 1024u64;
+    let admit = |bytes: u64| {
+        let next = live.get().saturating_add(bytes);
+        if next > limit {
+            return Err(Error::BudgetExceeded(sparkles_core::error::Budget {
+                kind: BudgetKind::Memory,
+                limit,
+                requested: next,
+            }));
+        }
+        live.set(next);
+        peak.set(peak.get().max(next));
+        Ok(())
+    };
+    let release = |bytes: u64| live.set(live.get().saturating_sub(bytes));
+
+    let err = store
+        .changed_ids_metered(
+            before,
+            &head,
+            &[Id::DEFAULT_GRAPH],
+            &DiffOptions::default(),
+            Some(&admit),
+            &release,
+        )
+        .expect_err("wide other-graph WAL transaction must refuse under 8 KiB budget");
+    assert!(
+        matches!(err, Error::BudgetExceeded(ref b) if b.kind == BudgetKind::Memory),
+        "expected Memory BudgetExceeded, got {err:?}"
+    );
+    assert!(peak.get() <= limit, "peak {} exceeded {limit}", peak.get());
+}
+
+#[test]
+fn changed_ids_metered_stops_mid_transaction_on_cancellation() {
+    use sparkles_core::id::Id;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(
+        &dir.path().join("db"),
+        StoreOptions {
+            bulk_threshold: 100_000,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let before = store.snapshot().commit;
+    let mut body = String::from("INSERT DATA { GRAPH <urn:other> { ");
+    for i in 0..4_000 {
+        body.push_str(&format!("<urn:s{i}> <urn:p> <urn:o{i}> . "));
+    }
+    body.push_str("} }");
+    update(&store, &body, &Default::default()).unwrap();
+    let head = store.snapshot();
+
+    let flag = Arc::new(AtomicBool::new(false));
+    let opts = DiffOptions {
+        cancellation: Some(sparkles_core::task::Cancellation::from_flags(
+            [flag.clone()],
+        )),
+        ..Default::default()
+    };
+    let calls = std::cell::Cell::new(0usize);
+    let live = std::cell::Cell::new(0u64);
+    let peak = std::cell::Cell::new(0u64);
+    let admit = |bytes: u64| {
+        let next = live.get().saturating_add(bytes);
+        live.set(next);
+        peak.set(peak.get().max(next));
+        let n = calls.get() + 1;
+        calls.set(n);
+        // Trip cancellation once the cursor has opened and begun growing the wide txn.
+        if n >= 3 {
+            flag.store(true, Ordering::Relaxed);
+        }
+        Ok(())
+    };
+    let release = |bytes: u64| live.set(live.get().saturating_sub(bytes));
+
+    let err = store
+        .changed_ids_metered(
+            before,
+            &head,
+            &[Id::DEFAULT_GRAPH],
+            &opts,
+            Some(&admit),
+            &release,
+        )
+        .expect_err("mid-transaction cancellation must stop reading the wide WAL transaction");
+    assert!(
+        matches!(err, Error::Cancelled),
+        "expected Cancelled, got {err:?}"
+    );
+    assert!(
+        peak.get() < 64 * 1024,
+        "cursor must stop before allocating the full 132 KiB txn (peak={})",
+        peak.get()
+    );
+}
+
+#[test]
+fn changed_ids_with_admission_charges_live_peak_across_filtered_out_wide_wal_txn() {
+    use sparkles_core::error::BudgetKind;
+    use sparkles_core::id::Id;
+
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(
+        &dir.path().join("db"),
+        StoreOptions {
+            bulk_threshold: 100_000,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let before = store.snapshot().commit;
+    let mut body = String::from("INSERT DATA { GRAPH <urn:other> { ");
+    for i in 0..4_000 {
+        body.push_str(&format!("<urn:s{i}> <urn:p> <urn:o{i}> . "));
+    }
+    body.push_str("} }");
+    update(&store, &body, &Default::default()).unwrap();
+    let head = store.snapshot();
+
+    // 4,000 records grow the txn backing by doubling up to 135,168 bytes; with the
+    // 4,096-byte I/O buffer, simultaneous live allocations peak at 206,848 bytes
+    // (4096 + 67584 + 135168), whereas naive cumulative requests total 274,399 bytes.
+    let run_with_limit = |limit: u64| {
+        let held = std::cell::Cell::new(0u64);
+        let admit = |bytes: u64| {
+            let next = held.get().saturating_add(bytes);
+            if next > limit {
+                return Err(Error::BudgetExceeded(sparkles_core::error::Budget {
+                    kind: BudgetKind::Memory,
+                    limit,
+                    requested: next,
+                }));
+            }
+            held.set(next);
+            Ok(())
+        };
+        let res = store.changed_ids_with_admission(
+            before,
+            &head,
+            &[Id::DEFAULT_GRAPH],
+            &DiffOptions::default(),
+            Some(&admit),
+        );
+        (res, held.get())
+    };
+
+    let between_peak_and_cumulative = 230 * 1024u64;
+    let (ok_res, ok_held) = run_with_limit(between_peak_and_cumulative);
+    let changes = ok_res
+        .expect("cap above live peak (206,848 B) must succeed without double-charging freed WAL buffers")
+        .expect("the WAL is retained");
+    assert!(changes.is_empty());
+    assert!(
+        ok_held <= between_peak_and_cumulative,
+        "charged {ok_held} exceeded {between_peak_and_cumulative}"
+    );
+    assert!(
+        ok_held >= 206_848,
+        "wrapper must still admit the live cursor peak (charged {ok_held})"
+    );
+
+    let below_peak = 200 * 1024u64;
+    let (err_res, err_held) = run_with_limit(below_peak);
+    let err = err_res.expect_err("cap below live cursor peak must still refuse");
+    assert!(
+        matches!(err, Error::BudgetExceeded(ref b) if b.kind == BudgetKind::Memory),
+        "expected Memory BudgetExceeded below live peak, got {err:?}"
+    );
+    assert!(
+        err_held <= below_peak,
+        "charged {err_held} exceeded {below_peak}"
+    );
+}

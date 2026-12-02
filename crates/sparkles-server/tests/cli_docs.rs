@@ -1,5 +1,8 @@
 //! `sparkles completions`, `sparkles man` and `sparkles openapi` as the real binary
-//! (spec X03).
+//! (spec X03), and the CLI output and status scenarios from X12.
+
+#[path = "cli_docs/scenarios.rs"]
+mod scenarios;
 
 use std::process::{Command, Output};
 
@@ -18,6 +21,9 @@ fn completions_for_each_shell() {
     let zsh = run(&["completions", "zsh"]);
     assert!(zsh.status.success());
     assert!(out(&zsh).starts_with("#compdef sparkles"));
+    for alias in ["(riot)", "(rdfcompare)", "(rdfdiff)"] {
+        assert!(out(&zsh).contains(alias), "{alias}");
+    }
     // subcommands and their flags are completed
     assert!(out(&zsh).contains("--auth-config"));
     // `memory sync --no-ingest` exists only with the memory feature
@@ -45,11 +51,13 @@ fn man_pages() {
     let o = run(&["man", "--dir", man.to_str().unwrap()]);
     assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
     let mut pages = vec![
+        "sparkles-infer-run.1",
         "sparkles.1",
         "sparkles-serve.1",
         "sparkles-completions.1",
         "sparkles-settings-edit.1",
         "sparkles-settings-apply.1",
+        "sparkles-shacl-validate.1",
     ];
     // these commands exist only with their features
     if cfg!(feature = "auth") {
@@ -61,13 +69,48 @@ fn man_pages() {
             "sparkles-memory-maintenance.1",
         ]);
     }
+    for repo_page in ["sparkles-repo-list.1", "sparkles-backup-repo-list.1"] {
+        if cfg!(feature = "backup") {
+            pages.push(repo_page);
+        } else {
+            assert!(!man.join(repo_page).exists());
+        }
+    }
     for page in pages {
         let text = std::fs::read_to_string(man.join(page)).unwrap_or_else(|_| panic!("{page}"));
         assert!(text.contains(".TH"), "{page}");
     }
     assert!(!man.join("sparkles-help.1").exists());
+    let serve = std::fs::read_to_string(man.join("sparkles-serve.1")).unwrap();
+    let (_, memory) = serve.split_once(".SH \"MEMORY AND SPILL\"\n").unwrap();
+    assert!(
+        memory
+            .split("\n.SH ")
+            .next()
+            .unwrap()
+            .contains(r"\-\-spill\-dir")
+    );
     let stdout = run(&["man"]);
     assert!(out(&stdout).contains(".SH SUBCOMMANDS"));
+}
+
+#[cfg(not(feature = "reasoning"))]
+#[test]
+fn infer_run_refuses_a_build_without_reasoning() {
+    let legacy = run(&["infer", "--loc", "unused"]);
+    let explicit = run(&["infer", "run", "--loc", "unused"]);
+    assert_eq!(legacy.status.code(), Some(1));
+    assert_eq!(explicit.status.code(), legacy.status.code());
+    assert!(legacy.stdout.is_empty() && explicit.stdout.is_empty());
+    for output in [legacy, explicit] {
+        assert!(
+            output
+                .stderr
+                .starts_with(b"Error: built without the `reasoning` feature\n"),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
 }
 
 #[test]
@@ -77,12 +120,155 @@ fn openapi_document() {
     let doc: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
     assert_eq!(doc["openapi"], "3.1.0");
     assert!(doc["paths"]["/$/datasets"]["get"].is_object());
+    assert!(
+        doc["components"]["parameters"]["kind"]["schema"]["enum"]
+            .as_array()
+            .unwrap()
+            .contains(&serde_json::json!("index"))
+    );
+    assert!(
+        doc["components"]["schemas"]["SettingsKind"]["properties"]["base"]["$ref"]
+            == "#/components/schemas/IndexSettings"
+    );
+    for method in ["get", "put", "patch", "delete"] {
+        let operation = &doc["paths"]["/$/settings/{ds}/{kind}"][method];
+        assert!(
+            operation["parameters"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|param| param["name"] == "branch"
+                    || param["$ref"] == "#/components/parameters/branch"),
+            "{operation}"
+        );
+        if method != "get" {
+            assert!(
+                operation["description"]
+                    .as_str()
+                    .unwrap()
+                    .contains("whole dataset")
+            );
+        }
+    }
     let y = run(&["openapi", "--format", "yaml"]);
     assert!(out(&y).contains("\nopenapi: \"3.1.0\"\n"));
 }
 
 #[test]
 fn help_and_unknown_option_exit_codes() {
-    assert_eq!(run(&["--help"]).status.code(), Some(0));
+    for flag in ["-h", "--help", "help"] {
+        let output = run(&[flag]);
+        assert_eq!(output.status.code(), Some(0), "{flag}");
+        assert!(output.stderr.is_empty(), "{flag}");
+        let help = out(&output);
+        assert!(help.contains("sparkles load --loc ./db data.ttl"), "{help}");
+        assert!(help.contains("Server and SPARQL:"), "{help}");
+        assert!(help.contains("Load and export data:"), "{help}");
+        assert!(help.contains("Datasets and history:"), "{help}");
+        assert!(
+            help.contains("Use log for commits, diff for state differences"),
+            "{help}"
+        );
+        assert!(help.contains("convert (riot)"), "{help}");
+        assert!(help.contains("compare (rdfcompare, rdfdiff)"), "{help}");
+        assert!(help.contains("--cache-mb"), "{help}");
+        assert!(!help.contains("Other commands:"), "{help}");
+        let (groups, _) = help.split_once("\nOptions:\n").unwrap();
+        assert!(groups.lines().all(|line| line.len() <= 80), "{groups}");
+    }
     assert_eq!(run(&["--item60-unknown-option"]).status.code(), Some(2));
+}
+
+#[test]
+fn backup_repo_discovery() {
+    let backup = run(&["backup", "--help"]);
+    assert!(backup.status.success());
+    let has_subcommand = |help: &str, name| {
+        help.lines()
+            .any(|line| line.split_whitespace().next() == Some(name))
+    };
+    let enabled = cfg!(feature = "backup");
+    assert_eq!(has_subcommand(&out(&backup), "repo"), enabled);
+
+    let (arg, code) = if enabled { ("--help", 0) } else { ("list", 2) };
+    for prefix in [&["repo"][..], &["backup", "repo"]] {
+        let output = run(&[prefix, &[arg]].concat());
+        assert_eq!(output.status.code(), Some(code), "{prefix:?}");
+        if enabled {
+            let help = out(&output);
+            for subcommand in ["list", "key", "verify"] {
+                assert!(has_subcommand(&help, subcommand), "{prefix:?}");
+            }
+        } else {
+            assert!(output.stdout.is_empty(), "{prefix:?}");
+            assert!(String::from_utf8_lossy(&output.stderr).contains("repo"));
+        }
+    }
+
+    let bash = run(&["completions", "bash"]);
+    assert!(bash.status.success());
+    assert_eq!(
+        out(&bash).contains("sparkles__subcmd__backup,repo)"),
+        enabled
+    );
+}
+
+#[test]
+fn serve_and_map_help() {
+    let serve = run(&["serve", "--help"]);
+    assert!(serve.status.success());
+    let help = out(&serve);
+    for (heading, option) in [
+        ("Network and HTTP", "--port"),
+        ("Datasets and storage", "--data"),
+        ("Queries and request limits", "--max-rows"),
+        ("Memory and spill", "--spill-dir"),
+        ("Search, reasoning, and validation", "--query-reasoning"),
+        ("Authentication and access", "--auth-config"),
+        ("Logging, metrics, and tracing", "--no-access-log"),
+        ("Optional services and models", "--models-dir"),
+    ] {
+        let (_, section) = help
+            .split_once(&format!("{heading}:\n"))
+            .unwrap_or_else(|| panic!("{heading}: {help}"));
+        assert!(
+            section
+                .lines()
+                .take_while(|line| line.is_empty() || line.starts_with(' '))
+                .any(|line| line.split_whitespace().next() == Some(option)),
+            "{heading}: {option}"
+        );
+    }
+
+    assert_eq!(help.contains("--format-endpoint"), cfg!(feature = "fmt"));
+
+    for command in ["run", "get"] {
+        let map = run(&["map", command, "--help"]);
+        assert!(map.status.success());
+        let help = out(&map);
+        assert!(
+            help.contains("Server URL for the stored mapping operation"),
+            "{help}"
+        );
+        assert!(!help.contains("SPARKLES_SERVER"), "{help}");
+    }
+}
+
+#[cfg(not(feature = "shacl"))]
+#[test]
+fn shacl_validate_refuses_a_build_without_shacl() {
+    let legacy = run(&["shacl", "--shapes", "unused"]);
+    let explicit = run(&["shacl", "validate", "--shapes", "unused"]);
+    assert_eq!(legacy.status.code(), Some(1));
+    assert_eq!(explicit.status.code(), legacy.status.code());
+    assert!(legacy.stdout.is_empty() && explicit.stdout.is_empty());
+    for output in [legacy, explicit] {
+        assert!(
+            output
+                .stderr
+                .starts_with(b"Error: built without the `shacl` feature\n"),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
 }

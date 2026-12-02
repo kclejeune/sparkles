@@ -971,6 +971,7 @@ fn repository_request(headers: &axum::http::HeaderMap, body: &[u8]) -> bool {
 /// `POST /$/backups/{ds}` (body `CreateBackupRequest`) → `202` task `backup-create` +
 /// `Location: /$/backups/{ds}/{repo}/{name}`, `detail: BackupSummary`
 async fn create_backup(State(st): St, Path(ds_name): Path<String>, body: Bytes) -> Res {
+    use crate::resources::export;
     let b = backups(&st)?;
     let Some(ds) = st.get(&ds_name) else {
         return Err(no_such_dataset(&ds_name));
@@ -1002,6 +1003,16 @@ async fn create_backup(State(st): St, Path(ds_name): Path<String>, body: Bytes) 
         .with("task", t)
         .into());
     }
+    let warning = crate::http::blocking({
+        let st = st.clone();
+        let ds = ds.clone();
+        move || {
+            let blocked = ops::backup_blocked(&st, &ds, ds.store.snapshot().commit)?;
+            export::http(st.license_policy, blocked, "backup-repository")
+        }
+    })
+    .await
+    .map_err(|e| Fail(Box::new(e.into_response())))?;
     let r = b.open_repo(&repo).await?;
     // `fs` repositories keep the disk reserve (each blob is checked again as it is
     // written)
@@ -1030,6 +1041,7 @@ async fn create_backup(State(st): St, Path(ds_name): Path<String>, body: Bytes) 
         name: name.clone(),
         note: text("note"),
         policy: None,
+        license_warned: warning.warned(),
     };
     let repo2 = repo.clone();
     let task = st.start_task_opts(id, "backup-create", &ds_name, Some(&name), true, move |h| {
@@ -1049,7 +1061,7 @@ async fn create_backup(State(st): St, Path(ds_name): Path<String>, body: Bytes) 
         location.push('?');
         location.push_str(&query);
     }
-    Ok(accepted(started_task(&st, task, rx).await, Some(location)))
+    Ok(warning.response(accepted(started_task(&st, task, rx).await, Some(location))))
 }
 
 /// `GET /$/backups/{ds}/{repo}/{backup}` → `Backup`

@@ -1,0 +1,5 @@
+#!/usr/bin/env bash
+D=$HOME/lanes/wc-1025
+bash $D/fsweep.sh fix base fin
+bash $D/mutate2.sh > $D/out/mutate2.log 2>&1
+echo CHECK2-DONE > $D/out/check2.done

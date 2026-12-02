@@ -1,4 +1,5 @@
 """Exercise the batch gate's selection of checks from a batch's changed files (scripts/gate/select-checks.py)."""
+import git_isolation  # noqa: F401, first, so no fixture sees the host Git settings
 import importlib.util
 import os
 import re
@@ -151,6 +152,8 @@ class Selection(unittest.TestCase):
             "crates/sparkles-ffi/src/lib.rs": ["jvm:lint", "jvm:rust-test", "jvm:test"],
             "js/client/src/x.ts": ["node:fmt:check", "node:lint", "node:test", "node:client:check"],
             "crates/sparkles-node/src/lib.rs": ["node:fmt:check", "node:lint", "node:test", "node:client:check"],
+            "ui/scripts/seed-design.mjs": gs.GROUPS["node"],
+            "ui/scripts/ask-stub.mjs": gs.GROUPS["node"],
         }
         binding = {t for ts in cases.values() for t in ts}
         for f, want in cases.items():

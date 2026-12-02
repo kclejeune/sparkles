@@ -221,22 +221,30 @@ export async function deleteSuggestion(ds: string, id: string): Promise<void> {
 /** A provider and model. */
 export type Pair = { provider: string; model: string };
 
-/** What `GET /$/assistant/{ds}` says about asking. */
+/** What `GET /$/assistant/{ds}` says about asking and server ingestion. */
 export type AssistantStatus = {
   models: boolean;
+  /** Opaque revision of the installed model configuration. */
+  modelRevision?: string;
   historyDays: number;
   ask: boolean;
   reason?: string;
   draft?: Pair[];
   /** Whether an answer can carry a summary. */
   summary?: boolean;
+  /** Whether server-side document ingestion can extract facts with an extract provider. */
+  ingest?: boolean;
+  /** The effective extract role list for this dataset. */
+  extract?: Pair[];
 };
 
 /** A dataset's `assistant.json` with the server's `status`. */
 export type AssistantSettings = {
   enabled?: boolean;
   ask?: boolean;
+  ingest?: boolean;
   send?: 'schema' | 'rows' | 'documents';
+  sendByProvider?: Record<string, 'schema' | 'rows' | 'documents'>;
   historyDays?: number;
   status?: AssistantStatus;
   [k: string]: unknown;
@@ -265,6 +273,10 @@ export type AskRequest = {
   thread?: string;
   /** The resource on the page the question is asked from. */
   about?: AskAbout;
+  /** Review policy for local claim citations or policy-filtered global reports (C25). */
+  reviewPolicy?: string;
+  /** Matching policy for local entity resolution or global report identity resolution (C25). */
+  matchingPolicy?: string;
 };
 
 /** The resource a question is about, which the server renders into the question. */
@@ -272,8 +284,23 @@ export type AskAbout = { iri: string; kind?: string; label?: string };
 
 export type AskMode = 'auto' | 'local' | 'global';
 
+/** A mapped identity referenced by a community report under a matching policy. */
+export type AskResolvedIdentity = {
+  entity: string;
+  representative: string;
+  members: string[];
+  membersComplete: boolean;
+};
+
 /** A finding of a community report, with the facts it cites as N-Triples terms. */
-export type AskFinding = { iri: string; text: string; cites: string[] };
+export type AskFinding = {
+  iri: string;
+  text: string;
+  cites: string[];
+  about?: string[];
+  claims?: string[];
+  decisions?: string[];
+};
 
 /** A report a global answer used (C22 §7.2). */
 export type AskReport = {
@@ -282,6 +309,8 @@ export type AskReport = {
   level: number;
   status: string;
   rating?: number | null;
+  reviewPolicy?: { iri: string; version?: number | null; configuration?: string | null };
+  identities?: AskResolvedIdentity[];
   findings: AskFinding[];
 };
 
@@ -304,6 +333,14 @@ export type AskGlobal = {
     reportsGraph?: string;
     selected?: number;
     batches?: number;
+    reviewPolicy?: { name: string; iri: string; version: number };
+  };
+  resolution?: {
+    policy: string;
+    version: number;
+    revision: string | null;
+    number: number;
+    entities: AskResolvedIdentity[];
   };
 };
 
@@ -402,7 +439,16 @@ export type AskEvent =
   | { event: 'scope'; data: { scope: 'global'; provider?: string; model?: string } }
   | {
       event: 'reports';
-      data: { level?: number; ranking?: string; reports: Pick<AskReport, 'iri' | 'title'>[] };
+      data: {
+        level?: number;
+        ranking?: string;
+        reports: Pick<
+          AskReport,
+          'iri' | 'title' | 'level' | 'status' | 'rating' | 'reviewPolicy'
+        >[];
+        reviewPolicy?: { name: string; iri: string; version: number };
+        resolution?: { policy: string; version: number; revision: string | null; number: number };
+      };
     }
   | { event: 'global'; data: AskGlobal }
   | { event: 'usage'; data: AskUsage }
@@ -526,6 +572,7 @@ export type AskStoredAnswer = {
     points?: { n: number; text: string; reports?: string[] }[];
     reports?: { iri: string; title?: string }[];
     uncitedSentences?: string[];
+    reviewPolicy?: { name: string; iri: string; version: number };
   };
   graph?: AskGraph;
   verdict?: 'query' | 'data' | 'unknown';

@@ -1,0 +1,15 @@
+#!/usr/bin/env bash
+# pipeline2.sh: after pipeline.sh, the controls of the final binary against the base and the
+# one-thread instruction counts per classification of base, the final binary and its level 2.
+D=$HOME/lanes/wc-1025
+until [ -f $D/out/pipeline.done ]; do sleep 30; done
+REPEAT=5 bash $D/timing.sh timeG 6 "ore_ont_16444 ore_ont_10016 ore_ont_5566 ore_ont_9855 ore_ont_12414 ore_ont_10073 ore_ont_4755" "base=base:- fin=fin:-"
+ins() { env $1 perf stat -e instructions:u -x, $D/bin/$2 --threads 1 --repeat $3 $D/data/dev/$4.owl 2>&1 >/dev/null | grep instructions | cut -d, -f1; }
+O=$D/out/insn-final.txt; : > $O
+for f in ore_ont_4510 ore_ont_12901 ore_ont_14375 ore_ont_10951 ore_ont_3914 ore_ont_4572 ore_ont_9654 ore_ont_9151 ore_ont_11378 ore_ont_16444 ore_ont_10016 ore_ont_5566 ore_ont_9855 ore_ont_12414 ore_ont_10073 ore_ont_4755; do
+  for arm in "X=1 base" "X=1 fin" "SPARKLES_HORN_RULES=2 fin" "SPARKLES_HORN_RULES=3 fin"; do
+    set -- $arm; a1=$(ins $1 $2 1 $f); a6=$(ins $1 $2 6 $f)
+    echo "$f $2 $1 process1=$a1 per-classify=$(( (a6-a1)/5 ))" >> $O
+  done
+done
+echo PIPELINE2-DONE > $D/out/pipeline2.done

@@ -1,0 +1,25 @@
+# wc-722 phase 2 rules (written before any result)
+
+Purpose. Test the pin of the saturation's hot functions at 9390dcc5 on forge. Check that it
+holds the one-thread times against cold-code perturbations, and compare the worker's body
+offsets.
+
+Builds as in phase 1 (Boat bx_her43qgt, rustc 1.99.1, mbx 1.29.1), hashes in SHA256SUMS.
+- base: 9390dcc5.
+- pin: base plus `pin_layout()` (an `asm!` with `.p2align 6, , 1`) at the entry of
+  `Run::worker`, `Out::send_all`, `Run::deliver`, `Run::flush_links` and `horn_rules::flush`.
+  Each starts at 0 mod 64, and the Horn worker's code is identical to base's.
+- pin-p1, pin-p3: pin plus phase 1's p1 and p3 perturbations (cold lines in the disjunctive worker).
+- q1: base plus one cold `eprintln!` in `dl_rules::drain`, which the EL and Horn rules never run.
+  Its Horn worker starts at 32 mod 64.
+- pin-q1, pin-q3: pin plus one or three such lines. Pinned functions stay at 0 mod 64, and
+  unpinned `Sink::send` and `Subs::insert` move.
+- w16, w32, w48: pin plus 16, 32 or 48 bytes of executed no-ops after the worker's prologue,
+  which put the worker's body 16, 32 or 48 bytes past a 64-byte boundary.
+
+Host, cells, rounds, order and taxonomy check are as in phase 1.
+
+Metric. As in phase 1, with base as the reference. The pin holds when pin-p1, pin-p3, pin-q1
+and pin-q3 are each within 0.5% of pin on every one-thread cell, with intervals reaching 1.0
+against pin (analysed with pin as reference). The cells that the perturbations move at base
+are GO, ChEBI lite, `ore_ont_3836`, `ore_ont_7914` and `ore_ont_9855`.

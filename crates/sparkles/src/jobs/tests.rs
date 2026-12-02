@@ -1862,3 +1862,1689 @@ fn a_failed_attempt_keeps_the_lease_of_the_claim_that_follows_it() {
         "the failed attempt's cleanup ended the later lease: {renewed:?}"
     );
 }
+
+fn delivery_settings() -> Settings {
+    let mut settings = settings();
+    settings.profile = DELIVERY_PROFILE;
+    settings.destinations.insert(
+        "sink".into(),
+        Destination {
+            channel: "webhook".into(),
+            recipient: principal("recipient").as_str().to_owned(),
+            definitions: vec!["collect".into()],
+        },
+    );
+    settings
+}
+
+fn event(destination: &str) -> DeliveryInput {
+    DeliveryInput {
+        destination: destination.into(),
+        event_type: "collector.changed".into(),
+        schema_version: 1,
+        payload: serde_json::json!({"secretEvidence": "redact this"}),
+        stream: Some("ordered".into()),
+    }
+}
+
+#[test]
+fn outbox_publication_refusal_and_replay_are_atomic() {
+    let ds = Dataset::memory();
+    let jobs = ds.jobs();
+    jobs.configure(&delivery_settings()).unwrap();
+    submit(&ds, "k");
+    let worker = worker("alice");
+    let run = claim(&ds, &worker);
+    let mut p = publication(Uuid::new_v4(), 1);
+    p.deliveries = vec![event("sink"), event("invalid")];
+    assert!(jobs.publish(run.run, &run.token, &p, &worker).is_err());
+    assert!(!has(&ds, 1));
+    assert!(jobs.deliveries(None, 100, &admin()).unwrap().is_empty());
+
+    p.deliveries.pop();
+    assert!(
+        jobs.publish_with_delivery_grants(
+            run.run,
+            &run.token,
+            &p,
+            &worker,
+            &DeliveryReadAccess::Denied
+        )
+        .is_err()
+    );
+    assert!(!has(&ds, 1));
+    assert!(jobs.deliveries(None, 100, &admin()).unwrap().is_empty());
+    let receipt = jobs.publish(run.run, &run.token, &p, &worker).unwrap();
+    assert!(has(&ds, 1));
+    let rows = jobs.deliveries(None, 100, &admin()).unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].commit, receipt.commit);
+    assert!(
+        jobs.publish(run.run, &run.token, &p, &worker)
+            .unwrap()
+            .replayed
+    );
+    p.deliveries[0].payload = serde_json::json!({"changed": true});
+    assert_eq!(
+        code(jobs.publish(run.run, &run.token, &p, &worker)),
+        "publication-conflict"
+    );
+    assert_eq!(
+        jobs.deliveries(None, 100, &admin()).unwrap()[0].id,
+        rows[0].id
+    );
+    assert!(jobs.deliveries(None, 100, &worker).is_err());
+}
+
+#[test]
+fn outbox_refuses_deliveries_from_a_profile_one_run() {
+    let ds = Dataset::memory();
+    configured(&ds);
+    let submitted = submit(&ds, "profile-one");
+    let jobs = ds.jobs();
+    jobs.configure(&delivery_settings()).unwrap();
+    let worker = worker("alice");
+    let lease = claim(&ds, &worker);
+    assert_eq!(lease.run, submitted.run);
+
+    let mut p = publication(Uuid::new_v4(), 1);
+    p.deliveries.push(event("sink"));
+    assert!(matches!(
+        jobs.publish(lease.run, &lease.token, &p, &worker),
+        Err(Error::NotPermitted(_))
+    ));
+    assert!(!has(&ds, 1));
+    assert!(jobs.deliveries(None, 1, &admin()).unwrap().is_empty());
+    p.deliveries.clear();
+    assert!(jobs.publish(lease.run, &lease.token, &p, &worker).is_ok());
+}
+
+#[test]
+fn outbox_pauses_a_legacy_delivery_without_recorded_authority() {
+    let ds = Dataset::memory();
+    let jobs = ds.jobs();
+    jobs.configure(&delivery_settings()).unwrap();
+    submit(&ds, "legacy-header");
+    let worker = worker("alice");
+    let lease = claim(&ds, &worker);
+    let mut p = publication(Uuid::new_v4(), 1);
+    p.deliveries.push(event("sink"));
+    jobs.publish(lease.run, &lease.token, &p, &worker).unwrap();
+    let row = jobs.deliveries(None, 1, &admin()).unwrap().remove(0);
+
+    let store = ds.store();
+    let mut t = store.write();
+    t.set_control(
+        store
+            .control_writer(crate::store::ControlOwner::Jobs)
+            .unwrap(),
+    )
+    .unwrap();
+    let base = t.control_base().unwrap();
+    let (key, raw) = base
+        .prefix(sparkles_core::jobs::DELIVERY_RECORD_PREFIX)
+        .next()
+        .unwrap();
+    let mut record: serde_json::Value = ledger::decode(key, raw).unwrap();
+    assert_eq!(
+        record.as_object_mut().unwrap().remove("authority_recorded"),
+        Some(serde_json::Value::Bool(true))
+    );
+    t.control_put(key, ledger::encode(&record)).unwrap();
+    t.commit().unwrap();
+
+    assert!(jobs.claim_delivery(&admin()).unwrap().is_none());
+    let paused = jobs.deliveries(None, 1, &admin()).unwrap().remove(0);
+    assert_eq!(paused.state, DeliveryState::Paused);
+    assert_eq!(paused.attempts, 0);
+    assert!(jobs.resolve_delivery(row.id, false, &admin()).is_err());
+    let discarded = jobs.resolve_delivery(row.id, true, &admin()).unwrap();
+    assert_eq!(discarded.state, DeliveryState::Discarded);
+}
+
+#[test]
+fn outbox_retry_dead_letter_stream_order_and_fencing() {
+    let ds = Dataset::memory();
+    let jobs = ds.jobs();
+    let admin = admin();
+    jobs.configure(&delivery_settings()).unwrap();
+    submit(&ds, "k");
+    let worker = worker("alice");
+    let run = claim(&ds, &worker);
+    let mut p = publication(Uuid::new_v4(), 1);
+    p.deliveries = vec![event("sink"), event("sink")];
+    jobs.publish(run.run, &run.token, &p, &worker).unwrap();
+    let mut claim = jobs.claim_delivery(&admin).unwrap().unwrap();
+    let first = claim.id;
+    assert!(jobs.claim_delivery(&admin).unwrap().is_none());
+    let stored = jobs.delivery_event(&claim, &admin).unwrap().unwrap();
+    assert_eq!(stored.payload.get(), r#"{"secretEvidence":"redact this"}"#);
+    assert!(
+        !serde_json::to_string(&stored.delivery)
+            .unwrap()
+            .contains("secretEvidence")
+    );
+
+    for attempt in 1..=8 {
+        let before = ledger::now_ms();
+        let row = jobs
+            .finish_delivery(
+                &claim,
+                &admin,
+                DeliveryOutcome::Retry {
+                    after_ms: Some(10_000),
+                },
+            )
+            .unwrap();
+        assert_eq!(row.attempts, attempt);
+        assert_eq!(
+            code(jobs.finish_delivery(&claim, &admin, DeliveryOutcome::Delivered)),
+            "lease-lost"
+        );
+        if attempt == 8 {
+            assert_eq!(row.state, DeliveryState::DeadLetter);
+            break;
+        }
+        assert_eq!(row.state, DeliveryState::RetryWait);
+        assert!(row.next_eligible_ms >= before + 10_000);
+        assert!(
+            jobs.claim_delivery_at(&admin, row.next_eligible_ms - 1)
+                .unwrap()
+                .is_none()
+        );
+        claim = jobs
+            .claim_delivery_at(&admin, row.next_eligible_ms)
+            .unwrap()
+            .unwrap();
+        assert_eq!(claim.id, first);
+    }
+    assert!(jobs.claim_delivery(&admin).unwrap().is_none());
+    let row = jobs.resolve_delivery(first, false, &admin).unwrap();
+    assert_eq!(row.attempts, 8);
+    let redelivery = jobs.claim_delivery(&admin).unwrap().unwrap();
+    assert_eq!(redelivery.id, first);
+    assert_eq!(
+        code(jobs.finish_delivery(&claim, &admin, DeliveryOutcome::Delivered)),
+        "lease-lost"
+    );
+    jobs.finish_delivery(&redelivery, &admin, DeliveryOutcome::Delivered)
+        .unwrap();
+    assert_ne!(jobs.claim_delivery(&admin).unwrap().unwrap().id, first);
+}
+
+fn interval(overlap: Overlap, catch_up: usize) -> RecurringDefinition {
+    RecurringDefinition {
+        definition: "collect".into(),
+        principal: principal("ops"),
+        schedule: Schedule::Interval { every_ms: 1000 },
+        payload: serde_json::json!({"page": 1}),
+        catch_up,
+        overlap,
+    }
+}
+
+#[test]
+fn scheduler_coalesces_and_does_not_overlap() {
+    let dir = tempfile::tempdir().unwrap();
+    let ds = Dataset::open(dir.path()).unwrap();
+    configured(&ds);
+    let jobs = ds.jobs();
+    let item = jobs
+        .put_recurring("nightly", &interval(Overlap::Skip, 1), &admin())
+        .unwrap();
+    let due = item.next_ms + 5000;
+    let run = jobs.schedule_at(due, |_| Some(admin())).unwrap()[0];
+    assert!(jobs.schedule_at(due, |_| Some(admin())).unwrap().is_empty());
+    assert_eq!(jobs.recurring(&admin()).unwrap()[0].skipped, 5);
+    assert!(
+        jobs.schedule_at(due + 1000, |_| Some(admin()))
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(jobs.recurring(&admin()).unwrap()[0].skipped, 6);
+    drop((jobs, ds));
+    let ds = Dataset::open(dir.path()).unwrap();
+    let jobs = ds.jobs();
+    assert!(
+        jobs.schedule_at(due + 1000, |_| Some(admin()))
+            .unwrap()
+            .is_empty()
+    );
+    jobs.cancel(run, &admin()).unwrap();
+    assert_eq!(
+        jobs.schedule_at(due + 2000, |_| Some(admin()))
+            .unwrap()
+            .len(),
+        1
+    );
+    assert!(
+        jobs.pause_recurring("nightly", true, &admin())
+            .unwrap()
+            .paused
+    );
+    assert!(
+        jobs.schedule_at(due + 100_000, |_| Some(admin()))
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        !jobs
+            .pause_recurring("nightly", false, &admin())
+            .unwrap()
+            .paused
+    );
+    jobs.delete_recurring("nightly", &admin()).unwrap();
+    assert!(jobs.recurring(&admin()).unwrap().is_empty());
+}
+
+#[test]
+fn scheduler_catch_up_is_bounded_and_uses_current_authority() {
+    let ds = Dataset::memory();
+    configured(&ds);
+    let jobs = ds.jobs();
+    let mut def = interval(Overlap::Allow, 2);
+    def.schedule = Schedule::Cron {
+        expression: "*/10 * * * * *".into(),
+    };
+    let item = jobs.put_recurring("schedule", &def, &admin()).unwrap();
+    let due = item.next_ms + 60_000;
+    assert_eq!(jobs.schedule_at(due, |_| Some(admin())).unwrap().len(), 2);
+    assert!(jobs.schedule_at(due, |_| Some(admin())).unwrap().is_empty());
+    assert_eq!(jobs.recurring(&admin()).unwrap()[0].skipped, 5);
+    assert!(jobs.schedule_at(due + 10_000, |_| None).unwrap().is_empty());
+    assert_eq!(jobs.recurring(&admin()).unwrap()[0].skipped, 6);
+}
+
+#[cfg(feature = "failpoints")]
+#[test]
+fn outbox_and_schedule_reopen_across_the_commit_boundary() {
+    for committed in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let ds = Dataset::open(dir.path()).unwrap();
+        let jobs = ds.jobs();
+        jobs.configure(&delivery_settings()).unwrap();
+        submit(&ds, "k");
+        let w = worker("alice");
+        let run = claim(&ds, &w);
+        let mut p = publication(Uuid::new_v4(), 1);
+        p.deliveries.push(event("sink"));
+        let fail = if committed {
+            "jobs-published"
+        } else {
+            "jobs-before-publish-commit"
+        };
+        ds.store()
+            .set_failpoint(fail, Some(Arc::new(|_| panic!("simulated interruption"))));
+        assert!(
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                jobs.publish(run.run, &run.token, &p, &w)
+            }))
+            .is_err()
+        );
+        drop((jobs, ds));
+        let ds = Dataset::open(dir.path()).unwrap();
+        let jobs = ds.jobs();
+        let rows = jobs.deliveries(None, 100, &admin()).unwrap();
+        assert_eq!(rows.len(), usize::from(committed));
+        assert_eq!(has(&ds, 1), committed);
+        if committed {
+            assert!(jobs.publish(run.run, &run.token, &p, &w).unwrap().replayed);
+            let claim = jobs.claim_delivery(&admin()).unwrap().unwrap();
+            drop((jobs, ds));
+            let ds = Dataset::open(dir.path()).unwrap();
+            let jobs = ds.jobs();
+            assert_eq!(
+                code(jobs.finish_delivery(&claim, &admin(), DeliveryOutcome::Delivered)),
+                "lease-lost"
+            );
+            assert!(jobs.claim_delivery(&admin()).unwrap().is_none());
+            let row = &jobs.deliveries(None, 100, &admin()).unwrap()[0];
+            let next = jobs
+                .claim_delivery_at(&admin(), row.next_eligible_ms)
+                .unwrap()
+                .unwrap();
+            assert_eq!(next.id, claim.id);
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let ds = Dataset::open(dir.path()).unwrap();
+    configured(&ds);
+    let jobs = ds.jobs();
+    let item = jobs
+        .put_recurring("scheduler", &interval(Overlap::Skip, 1), &admin())
+        .unwrap();
+    ds.store().set_failpoint(
+        "jobs-before-scheduled-commit",
+        Some(Arc::new(|_| panic!("simulated interruption"))),
+    );
+    assert!(
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            jobs.schedule_at(item.next_ms, |_| Some(admin()))
+        }))
+        .is_err()
+    );
+    drop((jobs, ds));
+    let ds = Dataset::open(dir.path()).unwrap();
+    let jobs = ds.jobs();
+    assert!(
+        jobs.list(&ListFilter::default(), &admin())
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        jobs.schedule_at(item.next_ms, |_| Some(admin()))
+            .unwrap()
+            .len(),
+        1
+    );
+    assert!(
+        jobs.schedule_at(item.next_ms, |_| Some(admin()))
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[test]
+fn outbox_reads_exact_payload_bytes_and_reclaims_terminal_payloads() {
+    use sparkles_core::jobs::digest_hex;
+
+    let dir = tempfile::tempdir().unwrap();
+    let ds = Dataset::open(dir.path()).unwrap();
+    let jobs = ds.jobs();
+    let mut settings = delivery_settings();
+    settings.max_control_bytes = 1 << 20;
+    jobs.configure(&settings).unwrap();
+    let w = worker("alice");
+    let admin = admin();
+    let mut input = event("sink");
+    input.payload = serde_json::json!({
+        "large": "a".repeat(60 << 10),
+        "small": 1.151091206325409e-292_f64,
+    });
+    let canonical = canonical_json(&input.payload);
+    let mut bytes = 0;
+    for i in 0..20 {
+        submit(&ds, &format!("payload-{i}"));
+        let run = claim(&ds, &w);
+        let mut p = Publication::new(Uuid::new_v4());
+        p.deliveries.push(input.clone());
+        jobs.publish(run.run, &run.token, &p, &w).unwrap();
+        let lease = jobs.claim_delivery(&admin).unwrap().unwrap();
+        let live = jobs.delivery_event(&lease, &admin).unwrap().unwrap();
+        assert_eq!(live.payload.get().as_bytes(), canonical);
+        assert_eq!(live.delivery.payload_digest, digest_hex(&canonical));
+        bytes += canonical.len() as u64;
+        if i % 2 == 0 {
+            jobs.finish_delivery(&lease, &admin, DeliveryOutcome::Delivered)
+                .unwrap();
+        } else {
+            jobs.finish_delivery(&lease, &admin, DeliveryOutcome::PermanentFailure)
+                .unwrap();
+            assert!(
+                ds.store()
+                    .control_state()
+                    .unwrap()
+                    .prefix(b"jobs/delivery-payload/")
+                    .next()
+                    .is_some()
+            );
+            jobs.resolve_delivery(lease.id, true, &admin).unwrap();
+        }
+        assert!(
+            ds.store()
+                .control_state()
+                .unwrap()
+                .prefix(b"jobs/delivery-payload/")
+                .next()
+                .is_none()
+        );
+    }
+    assert!(bytes > settings.max_control_bytes);
+    assert_eq!(jobs.deliveries(None, 0, &admin).unwrap().len(), 1);
+    drop((jobs, ds));
+    let reopened = Dataset::open(dir.path()).unwrap().jobs();
+    reopened.recover().unwrap();
+    assert_eq!(reopened.deliveries(None, 256, &admin).unwrap().len(), 20);
+}
+
+#[test]
+fn outbox_pauses_a_changed_destination_after_claim_and_continues_other_work() {
+    let ds = Dataset::memory();
+    let jobs = ds.jobs();
+    let mut settings = delivery_settings();
+    settings
+        .destinations
+        .insert("other".into(), settings.destinations["sink"].clone());
+    jobs.configure(&settings).unwrap();
+    submit(&ds, "revocation");
+    let w = worker("alice");
+    let run = claim(&ds, &w);
+    let mut p = Publication::new(Uuid::new_v4());
+    p.deliveries = vec![event("sink"), event("sink"), event("other")];
+    jobs.publish(run.run, &run.token, &p, &w).unwrap();
+
+    let admin = admin();
+    let first = jobs.claim_delivery(&admin).unwrap().unwrap();
+    settings.destinations.get_mut("sink").unwrap().recipient = "urn:changed".into();
+    jobs.configure(&settings).unwrap();
+    assert!(jobs.delivery_event(&first, &admin).unwrap().is_none());
+    assert_eq!(
+        code(jobs.finish_delivery(&first, &admin, DeliveryOutcome::Delivered)),
+        "lease-lost"
+    );
+    let next = jobs.claim_delivery(&admin).unwrap().unwrap();
+    assert_eq!(
+        jobs.delivery_event(&next, &admin)
+            .unwrap()
+            .unwrap()
+            .delivery
+            .destination,
+        "other"
+    );
+    assert!(
+        jobs.deliveries(None, 256, &admin)
+            .unwrap()
+            .into_iter()
+            .any(|row| row.id == first.id && row.state == DeliveryState::Paused)
+    );
+}
+
+#[test]
+fn outbox_releases_before_send_without_spending_retries_and_accepts_late_ack() {
+    let ds = Dataset::memory();
+    let jobs = ds.jobs();
+    jobs.configure(&delivery_settings()).unwrap();
+    submit(&ds, "release");
+    let w = worker("alice");
+    let run = claim(&ds, &w);
+    let mut p = Publication::new(Uuid::new_v4());
+    p.deliveries.push(event("sink"));
+    jobs.publish(run.run, &run.token, &p, &w).unwrap();
+    let admin = admin();
+    let mut lease = jobs.claim_delivery(&admin).unwrap().unwrap();
+    for _ in 0..7 {
+        let row = jobs
+            .finish_delivery(&lease, &admin, DeliveryOutcome::Retry { after_ms: None })
+            .unwrap();
+        lease = jobs
+            .claim_delivery_at(&admin, row.next_eligible_ms)
+            .unwrap()
+            .unwrap();
+    }
+    for _ in 0..3 {
+        let row = jobs
+            .finish_delivery(&lease, &admin, DeliveryOutcome::Release)
+            .unwrap();
+        assert_eq!(row.state, DeliveryState::Pending);
+        let previous = lease;
+        lease = jobs
+            .claim_delivery_at(&admin, row.next_eligible_ms)
+            .unwrap()
+            .unwrap();
+        assert_eq!(lease.id, previous.id);
+        assert_eq!(
+            code(jobs.finish_delivery(&previous, &admin, DeliveryOutcome::Delivered)),
+            "lease-lost"
+        );
+    }
+    expire(&ds, lease.id);
+    assert_eq!(code(jobs.delivery_event(&lease, &admin)), "lease-lost");
+    let row = jobs
+        .finish_delivery(&lease, &admin, DeliveryOutcome::Delivered)
+        .unwrap();
+    assert_eq!(row.state, DeliveryState::Delivered);
+    assert!(row.possible_duplicate);
+}
+
+#[test]
+fn scheduler_skips_overlapping_catch_up_and_continues_after_a_bad_schedule() {
+    let ds = Dataset::memory();
+    let jobs = ds.jobs();
+    configured(&ds);
+    let operator = Caller::admin(principal("operator"));
+    let bad = jobs
+        .put_recurring("a-bad", &interval(Overlap::Allow, 1), &operator)
+        .unwrap();
+    let healthy = jobs
+        .put_recurring("b-healthy", &interval(Overlap::Skip, 3), &operator)
+        .unwrap();
+    assert_eq!(
+        healthy.updated_by.as_deref(),
+        Some(operator.principal.as_str())
+    );
+    let store = ds.store();
+    let mut txn = store.write();
+    txn.set_control(
+        store
+            .control_writer(crate::store::ControlOwner::Jobs)
+            .unwrap(),
+    )
+    .unwrap();
+    txn.control_put(b"jobs/schedule/a-bad", Arc::from([0u8]))
+        .unwrap();
+    txn.commit().unwrap();
+
+    let due = bad.next_ms.max(healthy.next_ms) + 2_000;
+    let runs = jobs.schedule_at(due, |_| Some(admin())).unwrap();
+    assert_eq!(runs.len(), 1);
+    assert_eq!(
+        jobs.get(runs[0], &admin()).unwrap().unwrap().principal,
+        admin().principal.as_str()
+    );
+    assert!(jobs.schedule_at(due, |_| Some(admin())).unwrap().is_empty());
+
+    jobs.delete_recurring("a-bad", &operator).unwrap();
+    let row = &jobs.recurring(&operator).unwrap()[0];
+    assert!(row.skipped >= 2);
+    let editor = Caller::admin(principal("editor"));
+    let row = jobs.pause_recurring("b-healthy", true, &editor).unwrap();
+    assert_eq!(row.updated_by.as_deref(), Some(editor.principal.as_str()));
+}
+
+#[test]
+fn disabled_outbox_and_schedules_are_idle_after_reopen() {
+    let dir = tempfile::tempdir().unwrap();
+    let ds = Dataset::open(dir.path()).unwrap();
+    let jobs = ds.jobs();
+    let mut settings = delivery_settings();
+    jobs.configure(&settings).unwrap();
+    let slot = jobs
+        .put_recurring("scheduler", &interval(Overlap::Skip, 1), &admin())
+        .unwrap()
+        .next_ms;
+    submit(&ds, "pending");
+    let w = worker("alice");
+    let run = claim(&ds, &w);
+    let mut p = Publication::new(Uuid::new_v4());
+    p.deliveries.push(event("sink"));
+    jobs.publish(run.run, &run.token, &p, &w).unwrap();
+    settings.enabled = false;
+    jobs.configure(&settings).unwrap();
+    drop((jobs, ds));
+
+    let jobs = Dataset::open(dir.path()).unwrap().jobs();
+    assert!(jobs.claim_delivery(&admin()).unwrap().is_none());
+    assert!(
+        jobs.schedule_at(slot, |_| panic!("disabled schedule resolved its principal"))
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        jobs.deliveries(None, 1, &admin()).unwrap()[0].state,
+        DeliveryState::Pending
+    );
+    settings.enabled = true;
+    jobs.configure(&settings).unwrap();
+    assert!(jobs.claim_delivery(&admin()).unwrap().is_some());
+    assert_eq!(jobs.schedule_at(slot, |_| Some(admin())).unwrap().len(), 1);
+}
+
+/// The built-in `classify` kind (spec F24, item 589).
+#[cfg(feature = "ontology")]
+mod classify_kind {
+    use super::*;
+    use crate::handles::ontology::OntologyRequest;
+    use crate::handles::ontology::classify::ClassifyRequest;
+    use std::sync::atomic::AtomicBool;
+
+    const TAXONOMY: &str = "urn:taxonomy";
+
+    fn ontology(ds: &Dataset) {
+        ds.update(
+            "PREFIX owl: <http://www.w3.org/2002/07/owl#>
+             PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>
+             PREFIX : <http://ex.org/>
+             INSERT DATA {
+               :A a owl:Class . :B a owl:Class . :C a owl:Class .
+               :A rdfs:subClassOf :B . :B rdfs:subClassOf :C .
+             }",
+        )
+        .unwrap();
+    }
+
+    fn classify_settings(graph: Option<&str>) -> Settings {
+        let mut s = Settings {
+            enabled: true,
+            ..Settings::default()
+        };
+        s.definitions.insert(
+            "classify".into(),
+            Definition::classify(graph.map(str::to_string)),
+        );
+        s
+    }
+
+    fn submit_classify(ds: &Dataset, key: &str, payload: serde_json::Value) -> Result<Submitted> {
+        ds.jobs()
+            .submit(&Submission::new("classify", payload, key), &admin())
+    }
+
+    fn run(ds: &Dataset, stop: bool) -> ClassifyRun {
+        let worker = Caller::builtin();
+        let claimed = ds
+            .jobs()
+            .claim_builtin(&[], &worker)
+            .unwrap()
+            .expect("a classify run is eligible");
+        ds.jobs()
+            .run_classify(
+                &claimed,
+                &worker,
+                Default::default(),
+                &Arc::new(AtomicBool::new(stop)),
+            )
+            .unwrap()
+    }
+
+    fn in_taxonomy(ds: &Dataset, sub: &str, sup: &str) -> bool {
+        ds.ask(&format!(
+            "ASK {{ GRAPH <{TAXONOMY}> {{ <http://ex.org/{sub}> <http://www.w3.org/2000/01/rdf-schema#subClassOf> <http://ex.org/{sup}> }} }}"
+        ))
+        .unwrap()
+    }
+
+    #[test]
+    fn definitions_of_the_kind_are_checked() {
+        let ds = Dataset::memory();
+        let mut s = classify_settings(None);
+        s.definitions.get_mut("classify").unwrap().graphs = vec!["urn:a".into(), "urn:b".into()];
+        assert!(ds.jobs().configure(&s).is_err());
+        let mut s = classify_settings(None);
+        s.definitions.get_mut("classify").unwrap().workers =
+            vec!["urn:x-sparkles:principal:w".into()];
+        assert!(ds.jobs().configure(&s).is_err());
+        let mut s = classify_settings(None);
+        s.definitions.get_mut("classify").unwrap().concurrency = 2;
+        assert!(ds.jobs().configure(&s).is_err());
+        ds.jobs()
+            .configure(&classify_settings(Some(TAXONOMY)))
+            .unwrap();
+    }
+
+    #[test]
+    fn a_submission_checks_its_payload_and_its_submitter_reads_every_graph() {
+        let ds = Dataset::memory();
+        ds.jobs()
+            .configure(&classify_settings(Some(TAXONOMY)))
+            .unwrap();
+        for bad in [
+            serde_json::json!({"unknown": 1}),
+            serde_json::json!({"at": 1}),
+            serde_json::json!({"elOnly": "yes"}),
+            serde_json::json!({"threads": 5000}),
+            serde_json::json!({"expansion": "lazy"}),
+            serde_json::json!({"graph": [TAXONOMY]}),
+            serde_json::json!([1]),
+        ] {
+            assert!(submit_classify(&ds, "k", bad.clone()).is_err(), "{bad}");
+        }
+        use crate::access::{GraphAccess, GraphRule, Graphs};
+        let mut narrow = Caller::user(principal("narrow"));
+        narrow.read = Some(Arc::new(GraphAccess::graphs(
+            Graphs::Only(GraphRule::new(["urn:g"], &[])),
+            Graphs::All,
+        )));
+        assert!(matches!(
+            ds.jobs().submit(
+                &Submission::new("classify", serde_json::json!({}), "k"),
+                &narrow
+            ),
+            Err(Error::NotPermitted(_))
+        ));
+        submit_classify(
+            &ds,
+            "k",
+            serde_json::json!({"elOnly": true, "graph": "default"}),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn only_the_builtin_worker_claims_a_classify_run() {
+        let ds = Dataset::memory();
+        let mut s = classify_settings(None);
+        s.definitions
+            .insert("collect".into(), Definition::quads(vec![G.into()]));
+        ds.jobs().configure(&s).unwrap();
+        submit_classify(&ds, "k", serde_json::json!({})).unwrap();
+        assert!(ds.jobs().claim(&[], &admin()).unwrap().is_none());
+        assert!(
+            ds.jobs()
+                .claim(&["classify".into()], &worker("w"))
+                .unwrap()
+                .is_none()
+        );
+        // a built-in claim takes no run of an ordinary kind
+        submit(&ds, "q");
+        let c = ds
+            .jobs()
+            .claim_builtin(&[], &Caller::builtin())
+            .unwrap()
+            .unwrap();
+        assert_eq!(c.kind, KIND_CLASSIFY);
+        assert!(
+            ds.jobs()
+                .claim_builtin(&[], &Caller::builtin())
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(claim(&ds, &worker("w")).kind, KIND_QUADS);
+    }
+
+    #[test]
+    fn a_run_publishes_the_taxonomy_and_keeps_the_classification_of_its_commit() {
+        let ds = Dataset::memory();
+        ds.jobs()
+            .configure(&classify_settings(Some(TAXONOMY)))
+            .unwrap();
+        ontology(&ds);
+        let submitted = submit_classify(&ds, "k1", serde_json::json!({})).unwrap();
+        let head = ds.store().head_commit().seq;
+        let ClassifyRun::Published {
+            receipt,
+            checkpoint,
+        } = run(&ds, false)
+        else {
+            panic!("the run did not publish");
+        };
+        assert!(receipt.committed);
+        assert_eq!(checkpoint.commit, head);
+        assert!(checkpoint.complete);
+        assert!(checkpoint.retained);
+        assert_eq!(checkpoint.graph.as_deref(), Some(TAXONOMY));
+        assert!(in_taxonomy(&ds, "A", "B") && in_taxonomy(&ds, "B", "C"));
+        let view = ds.jobs().get(submitted.run, &admin()).unwrap().unwrap();
+        assert_eq!(view.state, State::Succeeded);
+        let recorded: super::super::ClassifyCheckpoint =
+            serde_json::from_str(view.checkpoint.as_deref().unwrap()).unwrap();
+        assert_eq!(recorded, checkpoint);
+        // a later run replaces the taxonomy it published
+        ds.update(
+            "PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>
+             DELETE DATA { <http://ex.org/B> rdfs:subClassOf <http://ex.org/C> }",
+        )
+        .unwrap();
+        submit_classify(&ds, "k2", serde_json::json!({})).unwrap();
+        let ClassifyRun::Published { checkpoint, .. } = run(&ds, false) else {
+            panic!("the second run did not publish");
+        };
+        assert_eq!(checkpoint.commit, ds.store().head_commit().seq - 1);
+        assert!(
+            !in_taxonomy(&ds, "B", "C"),
+            "the earlier taxonomy is replaced"
+        );
+        assert!(in_taxonomy(&ds, "A", "B"));
+        let comments = ds
+            .query(&format!(
+                "SELECT ?c WHERE {{ GRAPH <{TAXONOMY}> {{ <{TAXONOMY}> <http://www.w3.org/2000/01/rdf-schema#comment> ?c }} }}"
+            ))
+            .unwrap();
+        assert_eq!(comments.len(), 1, "one provenance comment stays");
+    }
+
+    #[test]
+    fn a_run_without_a_graph_publishes_its_checkpoint_alone() {
+        let ds = Dataset::memory();
+        ds.jobs().configure(&classify_settings(None)).unwrap();
+        ontology(&ds);
+        submit_classify(&ds, "k", serde_json::json!({"elOnly": true})).unwrap();
+        let head = ds.store().head_commit().seq;
+        let ClassifyRun::Published {
+            receipt,
+            checkpoint,
+        } = run(&ds, false)
+        else {
+            panic!("the run did not publish");
+        };
+        assert!(!receipt.committed, "a checkpoint alone changes no quad");
+        assert_eq!(checkpoint.commit, head);
+        assert!(checkpoint.el_only);
+        assert_eq!(checkpoint.assertions, Some(true));
+        assert!(checkpoint.retained);
+        assert_eq!(ds.store().head_commit().seq, head);
+        let again = ds
+            .ontology()
+            .classify(
+                &OntologyRequest::default(),
+                &ClassifyRequest {
+                    assertions: true,
+                    el_only: true,
+                    ..ClassifyRequest::default()
+                },
+                &Default::default(),
+            )
+            .unwrap();
+        assert!(again.reused, "the head's kept classification answers");
+    }
+
+    #[test]
+    fn a_cancelled_run_publishes_nothing() {
+        let ds = Dataset::memory();
+        ds.jobs()
+            .configure(&classify_settings(Some(TAXONOMY)))
+            .unwrap();
+        ontology(&ds);
+        let submitted = submit_classify(&ds, "k", serde_json::json!({})).unwrap();
+        let worker = Caller::builtin();
+        let claimed = ds.jobs().claim_builtin(&[], &worker).unwrap().unwrap();
+        ds.jobs().cancel(submitted.run, &admin()).unwrap();
+        let ended = ds
+            .jobs()
+            .run_classify(
+                &claimed,
+                &worker,
+                Default::default(),
+                &Arc::new(AtomicBool::new(false)),
+            )
+            .unwrap();
+        assert!(matches!(ended, ClassifyRun::LeaseLost), "{ended:?}");
+        assert!(!in_taxonomy(&ds, "B", "C"));
+        assert_eq!(
+            ds.jobs()
+                .get(submitted.run, &admin())
+                .unwrap()
+                .unwrap()
+                .state,
+            State::Cancelled
+        );
+    }
+
+    #[test]
+    fn a_stopped_run_waits_for_its_retry() {
+        let ds = Dataset::memory();
+        ds.jobs()
+            .configure(&classify_settings(Some(TAXONOMY)))
+            .unwrap();
+        ontology(&ds);
+        let submitted = submit_classify(&ds, "k", serde_json::json!({})).unwrap();
+        let ended = run(&ds, true);
+        assert!(matches!(ended, ClassifyRun::Stopped), "{ended:?}");
+        let view = ds.jobs().get(submitted.run, &admin()).unwrap().unwrap();
+        assert_eq!(view.state, State::RetryWait);
+        assert!(!in_taxonomy(&ds, "B", "C"));
+        // the retry policy's backoff applies, and one attempt is spent
+        assert_eq!(view.attempts, 1);
+        assert!(
+            ds.jobs()
+                .claim_builtin(&[], &Caller::builtin())
+                .unwrap()
+                .is_none()
+        );
+        force_eligible(&ds, submitted.run);
+        assert!(matches!(run(&ds, false), ClassifyRun::Published { .. }));
+        assert!(in_taxonomy(&ds, "B", "C"));
+    }
+
+    #[test]
+    fn an_interrupted_run_is_classified_again_after_a_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let run_id = {
+            let ds = Dataset::open(dir.path()).unwrap();
+            ds.jobs()
+                .configure(&classify_settings(Some(TAXONOMY)))
+                .unwrap();
+            ontology(&ds);
+            let submitted = submit_classify(&ds, "k", serde_json::json!({})).unwrap();
+            let c = ds
+                .jobs()
+                .claim_builtin(&[], &Caller::builtin())
+                .unwrap()
+                .unwrap();
+            assert_eq!(c.run, submitted.run);
+            submitted.run
+        };
+        let ds = Dataset::open(dir.path()).unwrap();
+        let r = ds.jobs().recover().unwrap();
+        assert_eq!(r.interrupted, vec![run_id]);
+        force_eligible(&ds, run_id);
+        assert!(matches!(run(&ds, false), ClassifyRun::Published { .. }));
+        assert!(in_taxonomy(&ds, "B", "C"));
+        let view = ds.jobs().get(run_id, &admin()).unwrap().unwrap();
+        assert_eq!(view.state, State::Succeeded);
+        assert_eq!(view.attempts, 2);
+    }
+
+    #[test]
+    fn an_edited_definition_fences_an_accepted_classify_run() {
+        let ds = Dataset::memory();
+        ds.jobs().configure(&classify_settings(None)).unwrap();
+        ontology(&ds);
+        submit_classify(&ds, "k", serde_json::json!({"graph": [TAXONOMY]})).unwrap();
+        // the definition now names the graph the accepted payload reads, and its new
+        // revision fences the run, so no claim takes it
+        ds.jobs()
+            .configure(&classify_settings(Some(TAXONOMY)))
+            .unwrap();
+        assert!(
+            ds.jobs()
+                .claim_builtin(&[], &Caller::builtin())
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn a_run_that_imports_the_definition_graph_fails_and_keeps_it() {
+        let ds = Dataset::memory();
+        ds.jobs()
+            .configure(&classify_settings(Some(TAXONOMY)))
+            .unwrap();
+        ontology(&ds);
+        ds.update(&format!(
+            "PREFIX owl: <http://www.w3.org/2002/07/owl#>
+             INSERT DATA {{ <urn:o> a owl:Ontology ; owl:imports <{TAXONOMY}> .
+                            GRAPH <{TAXONOMY}> {{ <{TAXONOMY}> a owl:Ontology .
+                              <http://ex.org/X> a owl:Class }} }}"
+        ))
+        .unwrap();
+        let submitted = submit_classify(&ds, "k", serde_json::json!({"imports": true})).unwrap();
+        let ended = run(&ds, false);
+        assert!(
+            matches!(
+                ended,
+                ClassifyRun::Failed {
+                    transient: false,
+                    ..
+                }
+            ),
+            "{ended:?}"
+        );
+        assert_eq!(
+            ds.jobs()
+                .get(submitted.run, &admin())
+                .unwrap()
+                .unwrap()
+                .state,
+            State::Failed
+        );
+        assert!(
+            ds.ask(&format!(
+                "ASK {{ GRAPH <{TAXONOMY}> {{ <http://ex.org/X> a ?t }} }}"
+            ))
+            .unwrap(),
+            "the graph the run read is left as it was"
+        );
+    }
+
+    #[test]
+    fn a_taxonomy_past_the_output_bound_fails_without_writing() {
+        let ds = Dataset::memory();
+        let mut s = classify_settings(Some(TAXONOMY));
+        s.definitions.get_mut("classify").unwrap().max_output_quads = 3;
+        ds.jobs().configure(&s).unwrap();
+        ontology(&ds);
+        submit_classify(&ds, "k", serde_json::json!({})).unwrap();
+        let ended = run(&ds, false);
+        assert!(
+            matches!(&ended, ClassifyRun::Failed { transient: false, reason } if reason.contains("quads")),
+            "{ended:?}"
+        );
+        assert!(!in_taxonomy(&ds, "A", "B"));
+    }
+
+    #[test]
+    fn a_long_run_renews_its_lease_and_publishes() {
+        let ds = Dataset::memory();
+        let mut s = classify_settings(Some(TAXONOMY));
+        let d = s.definitions.get_mut("classify").unwrap();
+        d.lease_ms = 300;
+        d.max_lease_extension_ms = 300;
+        ds.jobs().configure(&s).unwrap();
+        ontology(&ds);
+        submit_classify(&ds, "k", serde_json::json!({})).unwrap();
+        let worker = Caller::builtin();
+        let claimed = ds.jobs().claim_builtin(&[], &worker).unwrap().unwrap();
+        *ds.jobs().runtime().classify_pause.lock() = Some(Duration::from_millis(1500));
+        let ended = ds
+            .jobs()
+            .run_classify(
+                &claimed,
+                &worker,
+                Default::default(),
+                &Arc::new(AtomicBool::new(false)),
+            )
+            .unwrap();
+        let ClassifyRun::Published { receipt, .. } = ended else {
+            panic!("a run that outlives its lease length did not publish: {ended:?}");
+        };
+        // each renewal and the publication raise the run's version
+        assert!(receipt.version > claimed.version + 2, "{receipt:?}");
+        assert!(in_taxonomy(&ds, "A", "B"));
+    }
+
+    #[test]
+    fn a_cancellation_stops_a_running_classification() {
+        let ds = Dataset::memory();
+        ds.jobs()
+            .configure(&classify_settings(Some(TAXONOMY)))
+            .unwrap();
+        ontology(&ds);
+        let submitted = submit_classify(&ds, "k", serde_json::json!({})).unwrap();
+        let worker = Caller::builtin();
+        let claimed = ds.jobs().claim_builtin(&[], &worker).unwrap().unwrap();
+        *ds.jobs().runtime().classify_pause.lock() = Some(Duration::from_secs(30));
+        let started = Instant::now();
+        let ended = std::thread::scope(|scope| {
+            let runner = scope.spawn(|| {
+                ds.jobs()
+                    .run_classify(
+                        &claimed,
+                        &worker,
+                        Default::default(),
+                        &Arc::new(AtomicBool::new(false)),
+                    )
+                    .unwrap()
+            });
+            std::thread::sleep(Duration::from_millis(300));
+            ds.jobs().cancel(submitted.run, &admin()).unwrap();
+            runner.join().unwrap()
+        });
+        assert!(matches!(ended, ClassifyRun::LeaseLost), "{ended:?}");
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "the run stopped early"
+        );
+        assert!(!in_taxonomy(&ds, "A", "B"));
+        assert_eq!(
+            ds.jobs()
+                .get(submitted.run, &admin())
+                .unwrap()
+                .unwrap()
+                .state,
+            State::Cancelled
+        );
+    }
+
+    #[test]
+    fn a_stop_during_a_run_records_a_transient_failure() {
+        let ds = Dataset::memory();
+        ds.jobs()
+            .configure(&classify_settings(Some(TAXONOMY)))
+            .unwrap();
+        ontology(&ds);
+        let submitted = submit_classify(&ds, "k", serde_json::json!({})).unwrap();
+        let worker = Caller::builtin();
+        let claimed = ds.jobs().claim_builtin(&[], &worker).unwrap().unwrap();
+        *ds.jobs().runtime().classify_pause.lock() = Some(Duration::from_secs(30));
+        let stop = Arc::new(AtomicBool::new(false));
+        let ended = std::thread::scope(|scope| {
+            let runner = scope.spawn(|| {
+                ds.jobs()
+                    .run_classify(&claimed, &worker, Default::default(), &stop)
+                    .unwrap()
+            });
+            std::thread::sleep(Duration::from_millis(300));
+            stop.store(true, std::sync::atomic::Ordering::Release);
+            runner.join().unwrap()
+        });
+        assert!(matches!(ended, ClassifyRun::Stopped), "{ended:?}");
+        let view = ds.jobs().get(submitted.run, &admin()).unwrap().unwrap();
+        assert_eq!(view.state, State::RetryWait);
+        assert!(view.next_eligible_ms.is_some());
+    }
+
+    // Round 1 review regressions.
+
+    #[test]
+    fn a_submitter_whose_write_view_protects_triples_is_refused() {
+        use crate::access::triples::{Caller as Viewer, Limits, Protection, Rule, TripleRules};
+        use crate::access::{GraphAccess, GraphRule, Graphs};
+        let ds = Dataset::memory();
+        ds.jobs()
+            .configure(&classify_settings(Some(TAXONOMY)))
+            .unwrap();
+        let mut masked = Caller::user(principal("masked"));
+        masked.write = Some(Arc::new(GraphAccess::with_triples(
+            Graphs::All,
+            Graphs::All,
+            TripleRules {
+                rules: vec![Rule {
+                    protection: Arc::new(Protection {
+                        name: "labels".into(),
+                        predicates: Some(vec!["http://www.w3.org/2000/01/rdf-schema#label".into()]),
+                        classes: None,
+                        subclasses: false,
+                        graphs: Some(Graphs::Only(GraphRule::new([TAXONOMY], &[]))),
+                        pattern: None,
+                        prefixes: Default::default(),
+                        hide_inferences: false,
+                    }),
+                    read: Graphs::All,
+                    write: Graphs::none(),
+                }],
+                caller: Viewer::default(),
+                limits: Limits::default(),
+            },
+        )));
+        let refused = ds.jobs().submit(
+            &Submission::new("classify", serde_json::json!({}), "k"),
+            &masked,
+        );
+        assert!(
+            matches!(refused, Err(Error::NotPermitted(_))),
+            "{refused:?}"
+        );
+    }
+
+    #[test]
+    fn a_classify_submission_needs_a_durable_submitter() {
+        let ds = Dataset::memory();
+        ds.jobs()
+            .configure(&classify_settings(Some(TAXONOMY)))
+            .unwrap();
+        let refused = ds.jobs().submit_with_delivery_authority(
+            &Submission::new("classify", serde_json::json!({}), "k"),
+            &admin(),
+            false,
+        );
+        assert!(
+            matches!(refused, Err(Error::NotPermitted(_))),
+            "{refused:?}"
+        );
+        assert!(
+            ds.jobs()
+                .list(&ListFilter::default(), &admin())
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn a_builtin_claim_needs_the_builtin_worker() {
+        let ds = Dataset::memory();
+        ds.jobs().configure(&classify_settings(None)).unwrap();
+        let submitted = submit_classify(&ds, "k", serde_json::json!({})).unwrap();
+        assert!(
+            ds.jobs()
+                .claim_builtin(&[], &worker("w"))
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(
+            ds.jobs()
+                .get(submitted.run, &admin())
+                .unwrap()
+                .unwrap()
+                .state,
+            State::Queued
+        );
+        assert!(
+            ds.jobs()
+                .claim_builtin(&[], &Caller::builtin())
+                .unwrap()
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn a_run_replaces_the_blank_nodes_of_its_graph() {
+        let ds = Dataset::memory();
+        ds.jobs()
+            .configure(&classify_settings(Some(TAXONOMY)))
+            .unwrap();
+        ontology(&ds);
+        ds.update(&format!(
+            "INSERT DATA {{ GRAPH <{TAXONOMY}> {{ _:b <urn:p> \"stale\" . <urn:s> <urn:q> _:c }} }}"
+        ))
+        .unwrap();
+        submit_classify(&ds, "k", serde_json::json!({})).unwrap();
+        assert!(matches!(run(&ds, false), ClassifyRun::Published { .. }));
+        assert!(in_taxonomy(&ds, "A", "B"));
+        assert!(
+            !ds.ask(&format!(
+                "ASK {{ GRAPH <{TAXONOMY}> {{ {{ ?s <urn:p> ?o }} UNION {{ ?s <urn:q> ?o }} }} }}"
+            ))
+            .unwrap(),
+            "the earlier content of the graph is replaced, blank nodes too"
+        );
+    }
+
+    #[test]
+    fn a_write_to_the_graph_during_a_run_is_replaced() {
+        let ds = Dataset::memory();
+        ds.jobs()
+            .configure(&classify_settings(Some(TAXONOMY)))
+            .unwrap();
+        ontology(&ds);
+        submit_classify(&ds, "k", serde_json::json!({})).unwrap();
+        let worker = Caller::builtin();
+        let claimed = ds.jobs().claim_builtin(&[], &worker).unwrap().unwrap();
+        *ds.jobs().runtime().classify_pause.lock() = Some(Duration::from_millis(800));
+        let ended = std::thread::scope(|scope| {
+            let runner = scope.spawn(|| {
+                ds.jobs()
+                    .run_classify(
+                        &claimed,
+                        &worker,
+                        Default::default(),
+                        &Arc::new(AtomicBool::new(false)),
+                    )
+                    .unwrap()
+            });
+            std::thread::sleep(Duration::from_millis(300));
+            ds.update(&format!(
+                "INSERT DATA {{ GRAPH <{TAXONOMY}> {{ <urn:late> <urn:p> 1 }} }}"
+            ))
+            .unwrap();
+            runner.join().unwrap()
+        });
+        assert!(matches!(ended, ClassifyRun::Published { .. }), "{ended:?}");
+        assert!(in_taxonomy(&ds, "A", "B"));
+        assert!(
+            !ds.ask(&format!(
+                "ASK {{ GRAPH <{TAXONOMY}> {{ <urn:late> ?p ?o }} }}"
+            ))
+            .unwrap(),
+            "the publication replaces what the graph holds when it commits"
+        );
+    }
+
+    #[test]
+    fn a_steady_reclassification_counts_only_its_changes() {
+        let ds = Dataset::memory();
+        let mut s = classify_settings(Some(TAXONOMY));
+        s.definitions.get_mut("classify").unwrap().max_output_quads = 64;
+        ds.jobs().configure(&s).unwrap();
+        ontology(&ds);
+        submit_classify(&ds, "k1", serde_json::json!({})).unwrap();
+        let ClassifyRun::Published { receipt: first, .. } = run(&ds, false) else {
+            panic!("the first run did not publish");
+        };
+        submit_classify(&ds, "k2", serde_json::json!({})).unwrap();
+        let ClassifyRun::Published { receipt, .. } = run(&ds, false) else {
+            panic!("the second run did not publish");
+        };
+        // the header's run, time and commit change, and the taxonomy stays
+        assert!(receipt.inserted < first.inserted, "{receipt:?} {first:?}");
+        assert_eq!(receipt.inserted, receipt.deleted, "{receipt:?}");
+        assert!(in_taxonomy(&ds, "A", "B") && in_taxonomy(&ds, "B", "C"));
+    }
+
+    #[test]
+    fn a_recurring_classification_checks_its_payload() {
+        let dir = tempfile::tempdir().unwrap();
+        let ds = Dataset::open(dir.path()).unwrap();
+        ds.jobs()
+            .configure(&classify_settings(Some(TAXONOMY)))
+            .unwrap();
+        let recurring = |payload: serde_json::Value| RecurringDefinition {
+            definition: "classify".into(),
+            principal: principal("ops"),
+            schedule: Schedule::Interval { every_ms: 60_000 },
+            payload,
+            catch_up: 1,
+            overlap: Overlap::Skip,
+        };
+        for bad in [
+            serde_json::json!({"unknown": 1}),
+            serde_json::json!({"graph": [TAXONOMY]}),
+        ] {
+            let refused = ds
+                .jobs()
+                .put_recurring("nightly", &recurring(bad.clone()), &admin());
+            assert!(
+                matches!(refused, Err(Error::Invalid(_))),
+                "{bad}: {refused:?}"
+            );
+        }
+        ds.jobs()
+            .put_recurring(
+                "nightly",
+                &recurring(serde_json::json!({"elOnly": true})),
+                &admin(),
+            )
+            .unwrap();
+    }
+
+    // Round 2 review regressions.
+
+    #[test]
+    fn a_stop_before_the_publication_commits_records_a_transient_failure() {
+        let ds = Dataset::memory();
+        ds.jobs()
+            .configure(&classify_settings(Some(TAXONOMY)))
+            .unwrap();
+        ontology(&ds);
+        let submitted = submit_classify(&ds, "k", serde_json::json!({})).unwrap();
+        let worker = Caller::builtin();
+        let claimed = ds.jobs().claim_builtin(&[], &worker).unwrap().unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let at_commit = stop.clone();
+        ds.store().set_failpoint(
+            "jobs-before-publish-commit",
+            Some(Arc::new(move |_| {
+                at_commit.store(true, std::sync::atomic::Ordering::Release)
+            })),
+        );
+        let ended = ds
+            .jobs()
+            .run_classify(&claimed, &worker, Default::default(), &stop)
+            .unwrap();
+        ds.store().set_failpoint("jobs-before-publish-commit", None);
+        assert!(matches!(ended, ClassifyRun::Stopped), "{ended:?}");
+        let view = ds.jobs().get(submitted.run, &admin()).unwrap().unwrap();
+        assert_eq!(view.state, State::RetryWait, "{view:?}");
+        assert!(view.publication.is_none());
+        assert!(
+            !in_taxonomy(&ds, "A", "B"),
+            "the stopped publication wrote nothing"
+        );
+    }
+
+    #[test]
+    fn the_lease_is_renewed_until_the_publication_takes_the_writer() {
+        let ds = Dataset::memory();
+        let mut s = classify_settings(Some(TAXONOMY));
+        let d = s.definitions.get_mut("classify").unwrap();
+        d.lease_ms = 300;
+        d.max_lease_extension_ms = 300;
+        ds.jobs().configure(&s).unwrap();
+        ontology(&ds);
+        submit_classify(&ds, "k", serde_json::json!({})).unwrap();
+        let worker = Caller::builtin();
+        let claimed = ds.jobs().claim_builtin(&[], &worker).unwrap().unwrap();
+        // the publication waits past several lease lengths before it takes the writer
+        ds.store().set_failpoint(
+            "jobs-before-publish-writer",
+            Some(Arc::new(|_| {
+                std::thread::sleep(Duration::from_millis(1500))
+            })),
+        );
+        let ended = ds
+            .jobs()
+            .run_classify(
+                &claimed,
+                &worker,
+                Default::default(),
+                &Arc::new(AtomicBool::new(false)),
+            )
+            .unwrap();
+        ds.store().set_failpoint("jobs-before-publish-writer", None);
+        let ClassifyRun::Published { receipt, .. } = ended else {
+            panic!("a publication that waited past its lease length did not publish: {ended:?}");
+        };
+        assert!(receipt.version > claimed.version + 2, "{receipt:?}");
+        assert!(in_taxonomy(&ds, "A", "B"));
+    }
+
+    #[test]
+    fn a_live_lease_of_another_kind_holds_the_waiting_check_back() {
+        let ds = Dataset::memory();
+        // the definition is first an ordinary one with a live lease
+        let mut s = classify_settings(None);
+        s.definitions
+            .insert("classify".into(), Definition::quads(vec![G.into()]));
+        ds.jobs().configure(&s).unwrap();
+        ds.jobs()
+            .submit(
+                &Submission::new("classify", serde_json::json!({}), "q"),
+                &admin(),
+            )
+            .unwrap();
+        let leased = ds
+            .jobs()
+            .claim(&[], &worker("w"))
+            .unwrap()
+            .expect("the ordinary run is claimed");
+        // then a built-in one of the same name, whose run the lease's concurrency holds
+        ds.jobs().configure(&classify_settings(None)).unwrap();
+        submit_classify(&ds, "k", serde_json::json!({})).unwrap();
+        let now = ledger::now_ms();
+        assert!(!ds.jobs().builtin_waiting(now).unwrap());
+        assert!(
+            ds.jobs()
+                .claim_builtin(&[], &Caller::builtin())
+                .unwrap()
+                .is_none()
+        );
+        ds.jobs().cancel(leased.run, &admin()).unwrap();
+        assert!(ds.jobs().builtin_waiting(now).unwrap());
+    }
+
+    // Round 3 review regressions.
+
+    /// A guard that passes every commit and sets `stop` while it checks one, as a
+    /// shutdown during the validation of a publication would.
+    struct StopWhileValidating {
+        stop: Arc<AtomicBool>,
+        checked: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl crate::guard::CommitGuard for StopWhileValidating {
+        fn check(
+            &self,
+            _: &crate::guard::Candidate<'_>,
+        ) -> crate::Result<crate::guard::ValidationSummary> {
+            use crate::guard::{GuardMode, GuardStatus, Severity, ValidationSummary};
+            self.checked
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.stop.store(true, std::sync::atomic::Ordering::Release);
+            Ok(ValidationSummary::empty(
+                GuardStatus::Passed,
+                GuardMode::Reject,
+                Severity::Violation,
+            ))
+        }
+        fn describe(&self) -> String {
+            "stops while it validates".into()
+        }
+    }
+
+    #[test]
+    fn a_stop_during_the_commit_validation_publishes_nothing() {
+        let ds = Dataset::memory();
+        ds.jobs()
+            .configure(&classify_settings(Some(TAXONOMY)))
+            .unwrap();
+        ontology(&ds);
+        let submitted = submit_classify(&ds, "k", serde_json::json!({})).unwrap();
+        let worker = Caller::builtin();
+        let claimed = ds.jobs().claim_builtin(&[], &worker).unwrap().unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let checked = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        ds.store().set_guard(Some(Arc::new(StopWhileValidating {
+            stop: stop.clone(),
+            checked: checked.clone(),
+        })));
+        let ended = ds
+            .jobs()
+            .run_classify(&claimed, &worker, Default::default(), &stop)
+            .unwrap();
+        ds.store().set_guard(None);
+        assert_eq!(
+            checked.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "the guard validated the publication"
+        );
+        assert!(matches!(ended, ClassifyRun::Stopped), "{ended:?}");
+        let view = ds.jobs().get(submitted.run, &admin()).unwrap().unwrap();
+        assert_eq!(view.state, State::RetryWait, "{view:?}");
+        assert!(view.publication.is_none(), "{view:?}");
+        assert!(
+            !in_taxonomy(&ds, "A", "B"),
+            "the stopped publication wrote nothing"
+        );
+    }
+
+    #[test]
+    fn a_submission_at_a_revision_refuses_a_changed_definition() {
+        let ds = Dataset::memory();
+        ds.jobs().configure(&classify_settings(None)).unwrap();
+        let revision = ds.jobs().settings().unwrap().settings.definitions["classify"].revision();
+        // the same name now registers an ordinary definition
+        let mut s = classify_settings(None);
+        s.definitions
+            .insert("classify".into(), Definition::quads(vec![G.into()]));
+        ds.jobs().configure(&s).unwrap();
+        let refused = ds.jobs().submit_at_revision(
+            &Submission::new("classify", serde_json::json!({}), "k"),
+            &revision,
+            &Caller::builtin(),
+        );
+        assert!(matches!(refused, Err(Error::Conflict(_))), "{refused:?}");
+        assert!(
+            ds.jobs()
+                .list(&Default::default(), &admin())
+                .unwrap()
+                .is_empty()
+        );
+        // the current revision is admitted
+        let current = ds.jobs().settings().unwrap().settings.definitions["classify"].revision();
+        ds.jobs()
+            .submit_at_revision(
+                &Submission::new("classify", serde_json::json!({}), "k"),
+                &current,
+                &Caller::builtin(),
+            )
+            .unwrap();
+    }
+
+    #[test]
+    fn durable_classify_reuses_persisted_kept_classification_after_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let commit1 = {
+            let ds = Dataset::open(dir.path()).unwrap();
+            ds.jobs().configure(&classify_settings(None)).unwrap();
+            ontology(&ds);
+            let _ = submit_classify(&ds, "k1", serde_json::json!({})).unwrap();
+            let worker = Caller::builtin();
+            let claimed = ds.jobs().claim_builtin(&[], &worker).unwrap().unwrap();
+            let stop = Arc::new(AtomicBool::new(false));
+            let ended = ds
+                .jobs()
+                .run_classify(&claimed, &worker, Default::default(), &stop)
+                .unwrap();
+            match ended {
+                ClassifyRun::Published { checkpoint, .. } => {
+                    assert!(checkpoint.retained, "{checkpoint:?}");
+                    assert!(!checkpoint.reused, "{checkpoint:?}");
+                    checkpoint.commit
+                }
+                other => panic!("expected Published, got {other:?}"),
+            }
+        };
+
+        // Reopen the persistent dataset and run another durable classify at the same commit.
+        let ds2 = Dataset::open(dir.path()).unwrap();
+        let _ = submit_classify(&ds2, "k2", serde_json::json!({})).unwrap();
+        let worker = Caller::builtin();
+        let claimed = ds2.jobs().claim_builtin(&[], &worker).unwrap().unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let ended = ds2
+            .jobs()
+            .run_classify(&claimed, &worker, Default::default(), &stop)
+            .unwrap();
+        match ended {
+            ClassifyRun::Published { checkpoint, .. } => {
+                assert_eq!(checkpoint.commit, commit1);
+                assert!(checkpoint.retained, "{checkpoint:?}");
+                assert!(
+                    checkpoint.reused,
+                    "durable classify after restart must reuse persisted kept classification: {checkpoint:?}"
+                );
+            }
+            other => panic!("expected Published, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn the_waiting_scan_finds_an_older_run_behind_other_revisions() {
+        let ds = Dataset::memory();
+        ds.jobs().configure(&classify_settings(None)).unwrap();
+        let first = ds.jobs().settings().unwrap().settings.definitions["classify"].revision();
+        submit_classify(&ds, "older", serde_json::json!({})).unwrap();
+        let mut s = classify_settings(None);
+        s.definitions.get_mut("classify").unwrap().lease_ms += 1;
+        ds.jobs().configure(&s).unwrap();
+        let second = ds.jobs().settings().unwrap().settings.definitions["classify"].revision();
+        for i in 0..300 {
+            submit_classify(&ds, &format!("newer-{i}"), serde_json::json!({})).unwrap();
+        }
+        assert!(ds.jobs().waiting_at_revision("classify", &first).unwrap());
+        assert!(ds.jobs().waiting_at_revision("classify", &second).unwrap());
+        assert!(!ds.jobs().waiting_at_revision("other", &first).unwrap());
+        assert!(
+            !ds.jobs()
+                .waiting_at_revision("classify", "unknown")
+                .unwrap()
+        );
+    }
+}
+
+/// Astra r2 3: a `git-import` definition is the one Git sync registers, and no schedule
+/// stages its runs, whatever principal it names.
+#[test]
+fn git_import_definitions_are_pinned_and_never_scheduled() {
+    let ds = Dataset::memory();
+    let mut s = settings();
+    s.definitions
+        .insert("git-sync".into(), Definition::git_import());
+    ds.jobs().configure(&s).unwrap();
+    let mut opened = s.clone();
+    opened
+        .definitions
+        .get_mut("git-sync")
+        .unwrap()
+        .submitters
+        .clear();
+    assert_eq!(code(ds.jobs().configure(&opened)), "invalid");
+    let mut paused = s.clone();
+    paused.definitions.get_mut("git-sync").unwrap().enabled = false;
+    assert_eq!(code(ds.jobs().configure(&paused)), "invalid");
+    let recurring: RecurringDefinition = serde_json::from_value(serde_json::json!({
+        "definition": "git-sync",
+        "principal": GIT_IMPORT_SUBMITTER,
+        "schedule": {"kind": "interval", "everyMs": 1000}
+    }))
+    .unwrap();
+    assert_eq!(
+        code(ds.jobs().put_recurring("sneaky", &recurring, &admin())),
+        "invalid"
+    );
+}
+
+/// Astra r2 14: the dispatcher's read-only probe finds a due retry behind more than a
+/// list page of newer runs that are not due, and an expired lease.
+#[test]
+fn has_due_finds_an_older_due_retry_behind_newer_waiting_runs() {
+    let ds = Dataset::memory();
+    configured(&ds);
+    let w = worker("w");
+    let defs = ["collect".to_string()];
+    assert!(!ds.jobs().has_due(&defs, &w).unwrap());
+    let fail = |retry_after_ms| Failure {
+        transient: true,
+        reason: "later".into(),
+        retry_after_ms: Some(retry_after_ms),
+    };
+    submit(&ds, "first");
+    let c = claim(&ds, &w);
+    // due once the newer runs below have been claimed and are waiting
+    let first = ds
+        .jobs()
+        .fail(c.run, &c.token, &fail(5_000), None, &w)
+        .unwrap();
+    for i in 0..20 {
+        submit(&ds, &format!("later-{i}"));
+        let c = claim(&ds, &w);
+        ds.jobs()
+            .fail(c.run, &c.token, &fail(3_600_000), None, &w)
+            .unwrap();
+    }
+    assert!(!ds.jobs().has_due(&defs, &w).unwrap());
+    let due_at = first.next_eligible_ms.unwrap();
+    let wait = due_at - ledger::now_ms();
+    assert!(wait < 120_000, "the first retry is due within {wait} ms");
+    if wait > 0 {
+        std::thread::sleep(Duration::from_millis(wait as u64 + 5));
+    }
+    assert!(ds.jobs().has_due(&defs, &w).unwrap());
+    // another worker of no definition sees nothing
+    assert!(!ds.jobs().has_due(&["other".to_string()], &w).unwrap());
+    let c = claim(&ds, &w);
+    assert_eq!(c.run, first.id);
+    assert!(!ds.jobs().has_due(&defs, &w).unwrap());
+    expire(&ds, c.run);
+    assert!(ds.jobs().has_due(&defs, &w).unwrap());
+}

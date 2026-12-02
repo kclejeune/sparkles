@@ -27,7 +27,7 @@ use crate::access::GraphAccess;
 use crate::dataset::{DatasetState, StoreHandle};
 use crate::error::{Error, Result};
 use crate::incr::{Host, Inference, Kind, LiveOptions, LiveQuery, PlanNode, ViewDef, ViewInfo};
-use crate::sparql::viewsvc::{ViewRead, ViewRows, ViewSource};
+use crate::sparql::viewsvc::{OpenedView, ViewOpen, ViewRead, ViewRows, ViewSource};
 use std::sync::Arc;
 #[cfg(test)]
 use std::sync::Weak;
@@ -108,16 +108,46 @@ impl ViewSource for Source {
         drop(state);
         rt.read(r)
     }
+    fn read_view_with_check(
+        &self,
+        r: &ViewRead<'_>,
+        check: &dyn Fn() -> Result<()>,
+        cancellation: &dyn Fn() -> crate::task::Cancellation,
+    ) -> Result<ViewRows> {
+        let state = self
+            .state
+            .try_upgrade()?
+            .ok_or_else(|| Error::invalid("the dataset is closed"))?;
+        start(&state, None);
+        let rt = state.views.clone();
+        drop(state);
+        rt.read_controlled(r, check, cancellation)
+    }
+    fn streams_views(&self) -> bool {
+        true
+    }
+    fn open_view(
+        &self,
+        open: &ViewOpen<'_>,
+        check: &dyn Fn() -> Result<()>,
+        admit: &mut dyn FnMut(u64) -> Result<()>,
+    ) -> Result<OpenedView> {
+        let state = self
+            .state
+            .try_upgrade()?
+            .ok_or_else(|| Error::invalid("the dataset is closed"))?;
+        start(&state, None);
+        let rt = state.views.clone();
+        drop(state);
+        rt.open_view(open, check, admit)
+    }
     fn view_reading(
         &self,
         name: &str,
         deadline: Option<std::time::Instant>,
     ) -> Option<crate::sparql::AggregateErrors> {
         let state = self.state.try_upgrade().ok()??;
-        start(&state, None);
-        let rt = state.views.clone();
-        drop(state);
-        rt.view_reading(name, deadline)
+        state.views.view_reading(name, deadline)
     }
 }
 
@@ -217,13 +247,54 @@ impl Views {
         self.rt().list(&self.ds.inner.store)
     }
 
-    /// View `name` with its state, or `None`.
     /// Whether a reader with `access` may read view `name`'s rows and what they
-    /// disclose, such as their count (`None`: every graph).
+    /// disclose, such as their count (`None`: every graph). It writes no audit
+    /// record.
     pub fn readable_by(&self, name: &str, access: Option<&Arc<GraphAccess>>) -> bool {
         self.rt().readable_by(name, access)
     }
 
+    /// Whether a reader with `access` may `op` view `name` (spec F13 §6.1), recorded
+    /// in the audit log as [`ViewAccessEvent`](crate::incr::ViewAccessEvent)
+    /// describes. Surfaces that read or watch a view for a caller ask this first.
+    ///
+    /// `access: None` is a reader of every quad, which is always allowed. A surface
+    /// that decides for a request checks first that the request may read the dataset,
+    /// and only then passes the request's view of it.
+    pub fn authorize(
+        &self,
+        name: &str,
+        access: Option<&Arc<GraphAccess>>,
+        op: crate::incr::ViewOp,
+    ) -> Result<crate::incr::ViewDecision> {
+        self.rt().authorize_view(name, access, op)
+    }
+
+    /// The counters of the cache of decisions on who reads which view.
+    pub fn auth_stats(&self) -> crate::incr::ViewAuthStats {
+        self.rt().view_auth_stats()
+    }
+
+    /// View `name` with its state and whether a reader with `access` may read its rows
+    /// and what they disclose, decided on the same definition as the state (`None`:
+    /// no such view). It writes no audit record.
+    pub fn get_readable(
+        &self,
+        name: &str,
+        access: Option<&Arc<GraphAccess>>,
+    ) -> Option<(ViewInfo, bool)> {
+        self.rt()
+            .get_readable(&self.ds.inner.store, name, access)
+            .ok()
+    }
+
+    /// Every view with its state and whether a reader with `access` may read it, as
+    /// [`get_readable`](Self::get_readable) decides. It writes no audit record.
+    pub fn list_readable(&self, access: Option<&Arc<GraphAccess>>) -> Vec<(ViewInfo, bool)> {
+        self.rt().list_readable(&self.ds.inner.store, access)
+    }
+
+    /// View `name` with its state, or `None`.
     pub fn get(&self, name: &str) -> Option<ViewInfo> {
         self.rt().get(&self.ds.inner.store, name).ok()
     }
@@ -271,7 +342,15 @@ impl Views {
             caller: None,
             deadline: None,
             aggregate_errors: None,
+            memory_parent: None,
+            memory_pool: self.ds.inner.pool.as_ref(),
+            max_memory_bytes: None,
         })
+    }
+
+    /// Run a worker round and report whether it completed before the timeout.
+    pub fn settle_checked(&self, timeout: Duration) -> bool {
+        self.rt().settle_checked(timeout)
     }
 
     /// Wait for one round of the views' thread, at most `timeout`: the views defined
@@ -565,16 +644,12 @@ mod tests {
         let mut cases = vec![
             ("list", "inference", 1),
             ("get", "inference", 1),
-            ("wait", "inference", 1),
-            ("read", "inference", 1),
             ("live", "inference", 1),
             ("explain", "inference", 1),
             ("put", "inference", 1),
             ("round", "inference", 1),
             ("round", "epoch", 1),
             ("list", "aggregate-errors", 1),
-            ("read", "aggregate-errors", 1),
-            ("view-reading", "aggregate-errors", 1),
         ];
         for method in ["access", "prefixes", "stored-query"] {
             cases.push(("put", method, 1));
@@ -600,20 +675,6 @@ mod tests {
                     "get" => {
                         let _ = state.views.get(&state.store, "v");
                     }
-                    "wait" => {
-                        let _ = state.views.wait_built("v", Duration::ZERO);
-                    }
-                    "read" => {
-                        let _ = state.views.read(&ViewRead {
-                            name: "v",
-                            at: 0,
-                            snap: None,
-                            allow_stale: false,
-                            caller: None,
-                            deadline: None,
-                            aggregate_errors: None,
-                        });
-                    }
                     "live" => {
                         let _ = state.views.live(
                             &state.store,
@@ -637,9 +698,6 @@ mod tests {
                     }
                     "round" => {
                         state.views.round(&state.store);
-                    }
-                    "view-reading" => {
-                        state.views.view_reading("v", None);
                     }
                     _ => unreachable!(),
                 }
@@ -783,11 +841,7 @@ mod tests {
             let (done_tx, done) = std::sync::mpsc::channel();
             let reader = std::thread::spawn(move || {
                 let panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    if method == "inference" {
-                        state.views.list(&state.store);
-                    } else {
-                        state.views.view_reading("v", None);
-                    }
+                    state.views.list(&state.store);
                 }));
                 assert!(panic.is_err());
                 assert!(state.views.is_closed());

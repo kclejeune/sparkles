@@ -97,10 +97,15 @@ impl ResultStore {
     }
 }
 
+static RESULT_CACHE_UIDS: AtomicU64 = AtomicU64::new(1);
+
 /// A store's view of the cache of query results. Hits and misses are the view's own.
 pub struct ResultCache {
-    /// the cache of remote SERVICE results, cleared with this one
-    pub service: super::svccache::ServiceCache,
+    /// process-unique identity of this result cache view
+    uid: u64,
+    /// the cache of remote SERVICE results, cleared with this one, which the view of a
+    /// transaction's uncommitted data shares with the store
+    pub service: Arc<super::svccache::ServiceCache>,
     store: Arc<ResultStore>,
     ns: u32,
     /// whether other views share the storage
@@ -121,7 +126,12 @@ impl ResultCache {
     pub fn with_service(bytes: u64, min_ms: f64, service_bytes: u64) -> ResultCache {
         let store = Arc::new(ResultStore::new(bytes, service_bytes));
         ResultCache {
-            service: super::svccache::ServiceCache::view(store.service().clone(), 0, false),
+            uid: RESULT_CACHE_UIDS.fetch_add(1, Ordering::Relaxed),
+            service: Arc::new(super::svccache::ServiceCache::view(
+                store.service().clone(),
+                0,
+                false,
+            )),
             store,
             ns: 0,
             shared: false,
@@ -131,10 +141,22 @@ impl ResultCache {
         }
     }
 
+    /// A cache that keeps no query results and shares `of`'s cache of remote SERVICE
+    /// results, for a view of a transaction's uncommitted data. Its local results differ
+    /// from those of the commit it starts from, so none are read or kept, while an
+    /// endpoint's answer, which a caller's scope keys, is the same, and the service
+    /// enhancer's functions in an update see the caller's entries.
+    pub(crate) fn sharing_service(of: &ResultCache) -> ResultCache {
+        let mut c = ResultCache::new(0, 0.0);
+        c.service = of.service.clone();
+        c
+    }
+
     /// A view of `store` for namespace `ns`.
     pub fn attach(store: &Arc<ResultStore>, ns: u32, min_ms: f64) -> ResultCache {
         ResultCache {
-            service: super::svccache::ServiceCache::attach(store.service(), ns),
+            uid: RESULT_CACHE_UIDS.fetch_add(1, Ordering::Relaxed),
+            service: Arc::new(super::svccache::ServiceCache::attach(store.service(), ns)),
             store: store.clone(),
             ns,
             shared: true,
@@ -142,6 +164,10 @@ impl ResultCache {
             hits: AtomicU64::new(0),
             misses: AtomicU64::new(0),
         }
+    }
+
+    pub(crate) fn uid(&self) -> u64 {
+        self.uid
     }
 
     pub fn enabled(&self) -> bool {
@@ -577,7 +603,14 @@ fn write_node(n: &Node, ctx: &Ctx, s: &mut String) -> bool {
     };
     let _ = write!(s, "({} [{}] {{{}}}", n.operator(), n.desc, names(&n.vars));
     let ok = match &n.kind {
-        Kind::Service { .. } | Kind::VectorSearch(_) | Kind::HybridSearch(_) => false,
+        Kind::Service { .. }
+        | Kind::VectorSearch(_)
+        | Kind::HybridSearch(_)
+        | Kind::GraphNames(_)
+        | Kind::GraphBranches(_) => false,
+        // the caller's own SERVICE cache entries, which change without a commit and
+        // belong to one caller
+        Kind::Values(_) if n.desc.starts_with(super::svcfn::LS_DESC) => false,
         Kind::Values(t) => {
             // include the actual rows (local ids make it uncacheable)
             if t.cols.iter().flatten().any(|id| id.tag() == Tag::Local) {
@@ -677,7 +710,12 @@ fn write_node(n: &Node, ctx: &Ctx, s: &mut String) -> bool {
             // An immutable unavailable view must never reuse a ready view's result,
             // even when its generation, commit and epoch otherwise match.
             #[cfg(feature = "text")]
-            if ctx.snap.text.as_ref().is_some_and(|v| !v.is_available()) {
+            if ctx
+                .snap
+                .text
+                .as_ref()
+                .is_some_and(|v| v.overlay_base.is_some() || !v.is_available())
+            {
                 return false;
             }
             // the view's epoch changes with every rebuild of the index
@@ -711,8 +749,9 @@ fn write_node(n: &Node, ctx: &Ctx, s: &mut String) -> bool {
             // and generated names are local to it
             let _ = write!(
                 s,
-                "{}|{}|{:?}|{:?}|{:?}|{:?}",
+                "{}|{:?}|{}|{:?}|{:?}|{:?}|{:?}",
                 l.pattern,
+                l.optional,
                 l.unscoped,
                 match &l.graph {
                     super::plan::ActiveGraph::Var(v) => format!("?{}", ctx.var_name(*v)),
@@ -728,8 +767,14 @@ fn write_node(n: &Node, ctx: &Ctx, s: &mut String) -> bool {
                     .map(|v| ctx.var_name(*v))
                     .collect::<Vec<_>>(),
             );
-            // a remote loop's results are the endpoint's
-            l.service.is_none() && super::exists::pure_pattern(&l.pattern)
+            // a remote loop's results are the endpoint's, and the right side and the
+            // condition of an OPTIONAL one are compiled only as rows reach them
+            l.service.is_none()
+                && super::exists::pure_pattern(&l.pattern)
+                && l.optional
+                    .as_ref()
+                    .and_then(Option::as_ref)
+                    .is_none_or(super::exists::pure)
         }
         Kind::RegisteredProperty(_) => false,
         Kind::PropertyFn(spec) => {

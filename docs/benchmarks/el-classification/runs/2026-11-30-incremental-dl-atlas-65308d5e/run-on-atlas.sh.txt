@@ -1,0 +1,20 @@
+#!/usr/bin/env bash
+set -euo pipefail
+job=$(cd -- "$(dirname -- "$0")" && pwd)
+cd "$job"
+exec > "$job/run.log" 2>&1
+trap 'code=$?; printf "%s\n" "$code" > "$job/exit"; date -u +%FT%TZ > "$job/finished"' EXIT
+(cd overlay-stage && sha256sum -c SHA256SUMS)
+(cd binary && sha256sum -c binaries.SHA256SUMS)
+exec 8>>"$HOME/lanes/.bench.lock"
+flock -w 3600 8
+exec 9>>"$HOME/lanes/.heavy.lock"
+flock -w 3600 9
+{ lscpu -e=CPU,CORE,SOCKET,ONLINE; cat /proc/loadavg; } > host.before.txt
+binary="$job/binary/bin/wc1725_incremental_bench"
+binary_hash=$(sha256sum "$binary" | cut -d ' ' -f1)
+python3 overlay-stage/run_atlas.py --bin "$binary" --bin-sha256 "$binary_hash" \
+    --out-dir "$job/out" --rounds-horn 3 --rounds-dl 5 --edits 10 --seed 7 \
+    --pin-1t 2 --pin-4t 2,4,6,8
+(cd out && sha256sum -c RESULTS.SHA256SUMS)
+cat /proc/loadavg > host.after.txt

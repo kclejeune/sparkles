@@ -12,9 +12,17 @@
 //! the NOTICE, [`rdf`] describes the catalog in DCAT 3, PROV-O, SPDX, VANN and VoID, and
 //! [`http`] serves the routes.
 
+#[cfg(feature = "auth")]
+pub(crate) mod cli;
+pub(crate) mod export;
+pub(crate) mod harvest;
 pub mod http;
 pub mod license;
+pub(crate) mod load;
+pub(crate) mod manager;
+pub(crate) mod mint;
 pub mod rdf;
+pub(crate) mod recipe;
 pub mod report;
 #[cfg(test)]
 mod tests;
@@ -23,7 +31,9 @@ use license::Class;
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
+use std::fs::Metadata;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, LazyLock};
 
 /// The catalog's file in the data directory.
 pub const FILE: &str = "resources.json";
@@ -147,6 +157,10 @@ pub struct GraphRecord {
 pub struct VersionInput {
     pub version: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version_iri: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snapshot: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub issued: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub notes: Option<String>,
@@ -203,6 +217,8 @@ pub struct ResourceInput {
     /// the server dataset a dataset resource describes
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dataset: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub iri_policy: Option<mint::Policy>,
 }
 
 /// A resource as the catalog keeps it.
@@ -487,6 +503,9 @@ pub fn check_input(r: &ResourceInput) -> Result<()> {
             )));
         }
     }
+    if let Some(policy) = &r.iri_policy {
+        mint::validate(r, policy)?;
+    }
     let mut locations = BTreeSet::new();
     for l in &r.graphs {
         if !sparkles::catalog::valid_name(&l.dataset) {
@@ -513,6 +532,14 @@ pub fn check_version(kind: Kind, v: &VersionInput) -> Result<()> {
             "version: {:?} is not a version (1 to 64 letters, digits, '.', '_', '+' and '-')",
             v.version
         )));
+    }
+    if let Some(vi) = &v.version_iri {
+        iri("versionIri", vi)?;
+    }
+    if let Some(snap) = &v.snapshot {
+        text("snapshot", snap, 256, true)?;
+        snap.parse::<sparkles::history::At>()
+            .map_err(|e| invalid(format!("snapshot: {e}")))?;
     }
     if let Some(d) = &v.issued
         && !date(d)
@@ -605,6 +632,7 @@ pub fn check(c: &CatalogFile) -> Result<()> {
     let mut ids = BTreeSet::new();
     let mut prefixes = std::collections::BTreeMap::new();
     let mut iris = std::collections::BTreeMap::new();
+    let mut version_iris = std::collections::BTreeMap::new();
     for r in &c.resources {
         if !valid_id(&r.id) {
             return Err(invalid(format!(
@@ -633,6 +661,18 @@ pub fn check(c: &CatalogFile) -> Result<()> {
                 return Err(Error::Conflict(
                     "version-exists",
                     format!("{} has the version {} twice", r.id, v.input.version),
+                ));
+            }
+            if let Some(vi) = v.input.version_iri.as_deref()
+                && let Some((o_id, o_ver)) =
+                    version_iris.insert(vi, (r.id.as_str(), v.input.version.as_str()))
+            {
+                return Err(Error::Conflict(
+                    "version-iri-owned",
+                    format!(
+                        "{o_id} {o_ver} and {} {} both claim version IRI {vi}; a version IRI belongs to one resource version",
+                        r.id, v.input.version
+                    ),
                 ));
             }
         }
@@ -735,19 +775,88 @@ fn check_match(r: &Resource, if_match: Option<&str>) -> Result<()> {
 
 // --------------------------------------------------------------------- store ------
 
+/// Whether a raw JSON catalog object contains any format-2 version members (`versionIri`
+/// or `snapshot`), including explicit `null` values.
+fn raw_has_format_2_members(v: &serde_json::Value) -> bool {
+    v.get("resources")
+        .and_then(serde_json::Value::as_array)
+        .is_some_and(|resources| {
+            resources.iter().any(|r| {
+                r.get("versions")
+                    .and_then(serde_json::Value::as_array)
+                    .is_some_and(|versions| {
+                        versions.iter().any(|ver| {
+                            ver.as_object().is_some_and(|o| {
+                                o.contains_key("versionIri") || o.contains_key("snapshot")
+                            })
+                        })
+                    })
+            })
+        })
+}
+
+/// Whether any record in `c` uses fields introduced in `resources.json` format 2
+/// (`versionIri` or `snapshot` on a version).
+fn uses_format_2(c: &CatalogFile) -> bool {
+    c.resources.iter().any(|r| {
+        r.versions
+            .iter()
+            .any(|v| v.input.version_iri.is_some() || v.input.snapshot.is_some())
+    })
+}
+
+// Atomic replacements have a new inode. The change time also detects edits in
+// place and replacements that preserve the original modification time.
+fn same_catalog_file(a: &Metadata, b: &Metadata) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        a.dev() == b.dev()
+            && a.ino() == b.ino()
+            && a.len() == b.len()
+            && a.mtime() == b.mtime()
+            && a.mtime_nsec() == b.mtime_nsec()
+            && a.ctime() == b.ctime()
+            && a.ctime_nsec() == b.ctime_nsec()
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (a, b);
+        false
+    }
+}
+
 /// The catalog of a server: its file, or memory for a server without a data directory.
 pub struct Resources {
+    loads: load::MemoryManifests,
+    manifest_cache: Mutex<load::ExportManifestCache>,
+    pub(crate) stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
     path: Option<PathBuf>,
     /// the catalog in memory without a file; with one, the lock of read-modify-write
     mem: Mutex<CatalogFile>,
+    export_cache: Mutex<Option<(Metadata, Arc<CatalogFile>)>>,
 }
 
 impl Resources {
     /// The catalog of a data directory, or one in memory when `dir` is empty.
     pub fn in_dir(dir: &Path) -> Resources {
+        if !dir.as_os_str().is_empty()
+            && let Err(e) = load::clean_staging(dir)
+        {
+            tracing::warn!(target: "sparkles::resources", error = %e, "cannot clean source load staging");
+        }
+        Self::at_dir(dir)
+    }
+
+    /// A read-only catalog lookup does not own the server's staging area.
+    pub(crate) fn at_dir(dir: &Path) -> Resources {
         Resources {
+            loads: Default::default(),
+            manifest_cache: Mutex::new(load::ExportManifestCache::default()),
+            stop: Default::default(),
             path: (!dir.as_os_str().is_empty()).then(|| dir.join(FILE)),
             mem: Mutex::new(CatalogFile::default()),
+            export_cache: Mutex::new(None),
         }
     }
 
@@ -755,6 +864,10 @@ impl Resources {
         let Some(path) = &self.path else {
             return Ok(mem.clone());
         };
+        Self::load_file(path)
+    }
+
+    fn load_file(path: &Path) -> Result<CatalogFile> {
         let file = match std::fs::File::open(path) {
             Ok(f) => f,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
@@ -776,8 +889,39 @@ impl Resources {
                 path.display()
             )));
         }
-        let c: CatalogFile = sparkles::formats::settings_from_slice(FILE, &bytes)
+        let mut raw: serde_json::Value = serde_json::from_slice(&bytes)
             .map_err(|e| Error::Unreadable(format!("{}: {e}", path.display())))?;
+        let found = sparkles::formats::check_settings(FILE, &raw)
+            .map_err(|e| Error::Unreadable(format!("{}: {e}", path.display())))?;
+        if found < 3
+            && raw["resources"].as_array().is_some_and(|resources| {
+                resources
+                    .iter()
+                    .any(|resource| resource.get("iriPolicy").is_some())
+            })
+        {
+            return Err(Error::Unreadable(format!(
+                "{}: iriPolicy requires format 3",
+                path.display()
+            )));
+        }
+        if found == 1 && raw_has_format_2_members(&raw) {
+            return Err(Error::Unreadable(format!(
+                "{}: versionIri and snapshot require format 2",
+                path.display()
+            )));
+        }
+        if let Some(o) = raw.as_object_mut() {
+            o.remove("format");
+        }
+        let c: CatalogFile = serde_json::from_value(raw)
+            .map_err(|e| Error::Unreadable(format!("{}: {e}", path.display())))?;
+        if found == 1 && uses_format_2(&c) {
+            return Err(Error::Unreadable(format!(
+                "{}: versionIri and snapshot require format 2",
+                path.display()
+            )));
+        }
         check(&c).map_err(|e| Error::Unreadable(format!("{}: {}", path.display(), message(&e))))?;
         Ok(c)
     }
@@ -788,6 +932,35 @@ impl Resources {
         self.load(&mem)
     }
 
+    pub(super) fn read_for_export(&self) -> Result<Arc<CatalogFile>> {
+        static EMPTY: LazyLock<Arc<CatalogFile>> = LazyLock::new(Arc::default);
+        let Some(path) = &self.path else {
+            let mem = self.mem.lock();
+            return if mem.resources.is_empty() {
+                Ok(EMPTY.clone())
+            } else {
+                Ok(Arc::new(mem.clone()))
+            };
+        };
+        let mut cache = self.export_cache.lock();
+        let metadata = match std::fs::metadata(path) {
+            Ok(metadata) => metadata,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                *cache = None;
+                return Ok(EMPTY.clone());
+            }
+            Err(e) => return Err(Error::Unreadable(format!("{}: {e}", path.display()))),
+        };
+        if let Some((previous, catalog)) = &*cache
+            && same_catalog_file(previous, &metadata)
+        {
+            return Ok(catalog.clone());
+        }
+        let catalog = Arc::new(Self::load_file(path)?);
+        *cache = Some((metadata, catalog.clone()));
+        Ok(catalog)
+    }
+
     /// Change the catalog: `f` changes a copy, which is checked whole and written.
     pub fn update<T>(&self, f: impl FnOnce(&mut CatalogFile) -> Result<T>) -> Result<T> {
         let mut mem = self.mem.lock();
@@ -795,8 +968,15 @@ impl Resources {
         let out = f(&mut c)?;
         c.resources.sort_by(|a, b| a.id.cmp(&b.id));
         check(&c)?;
-        let bytes =
-            sparkles::formats::settings_to_vec(FILE, &c).map_err(|e| Error::Io(e.to_string()))?;
+        let format = if c.resources.iter().any(|r| r.input.iri_policy.is_some()) {
+            3
+        } else if uses_format_2(&c) {
+            2
+        } else {
+            1
+        };
+        let bytes = sparkles::formats::settings_to_vec_at(FILE, &c, format)
+            .map_err(|e| Error::Io(e.to_string()))?;
         if bytes.len() > MAX_FILE_BYTES {
             return Err(Error::Limit(format!(
                 "the catalog would take {} bytes, more than the {MAX_FILE_BYTES} allowed",

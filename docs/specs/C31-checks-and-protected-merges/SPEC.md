@@ -1,6 +1,6 @@
 # C31: Checks and protected merges
 
-> **Status:** planned.
+> **Status:** implemented in part. Gate suites and required checks are available.
 >
 > **Roadmap:** [item 459](../../ROADMAP.md) holds this work. Each candidate phase below gets
 > its own numbered roadmap item when it is ready to start, and the items already numbered
@@ -10,8 +10,8 @@ The design covers gate suites of SHACL, ShEx, lint, reasoning and quality checks
 
 ## Problem and goal
 
-Protected branches accept merges that pass the write guard, but nothing else is
-checked. A vocabulary release can break the datasets that depend on it without warning,
+Before gate suites, protected branches accepted merges that passed only the
+write guard. A vocabulary release can break the datasets that depend on it without warning,
 and review on branches has no states, required reviewers or comments.
 
 The goal is continuous integration for knowledge graphs inside the server.
@@ -26,9 +26,9 @@ override recorded otherwise. Check results are kept per commit.
 
 **Ontology quality report pack.** Ship SPARQL and SHACL checks for the ROBOT report set, OOPS! pitfalls, qSKOS and SKOS integrity, OBO principles and FOOPS! FAIR checks with ERROR, WARN and INFO levels, a report UI and sparkles ontology report, usable as a guard and a release gate. The checks are cheap and declarative. It depends on item 31.
 
-**Gate suites.** Define in RDF a suite of checks (SHACL, ShEx, lint, RL diagnostics, unsatisfiable classes, quality packs, stored-query must-be-empty, breaking-change) with severities. It is continuous integration for knowledge graphs.
+**Gate suites.** Item 1136 delivered SHACL, ShEx, reasoning diagnostics and stored-query checks with severities. The [Outcome](#outcome) gives the contract. Lint, broader quality checks and semantic change checks remain planned.
 
-**Required checks on protected branches.** Run the gate suite on the merge candidate's dry-run state, attach results to the merge request and refuse the merge unless it passes or an authorized override is recorded. Protected branches accept merges but require no checks beyond the write guard.
+**Required checks on protected branches.** Item 1136 delivered required suites on the merge candidate, including failure and authorized override handling. The [Outcome](#outcome) describes it. Item 1139 tracks general proposed merges.
 
 **Breaking-change analysis for vocabularies.** Diff a vocabulary release against dependents' pinned usage, classify it as major, minor or patch, and block or warn. Shared vocabularies must not silently break datasets.
 
@@ -73,8 +73,128 @@ This design derives from Sparkles' existing specs and code. Its phases also draw
 
 ## Outcome
 
-The checks, workflow and badge phases are not built, and
-[item 459](../../ROADMAP.md) tracks them.
+Item 1136 delivered gate suites and required checks. Item 627 delivered the
+separate [governed vocabulary workflow](../U12-ontology-workbench/SPEC.md#outcome).
+Items 1138 and 1139 cover lint and general proposed merges. Item 1730 owns the
+shared conservativity contract. [Item 459](../../ROADMAP.md) indexes remaining phases.
+
+A suite is stored in the named graph whose name is its IRI, and a protected branch pins
+each suite it requires at its revision in `branches.json`. A table that requires suites is
+stamped format 4, so an older build refuses the dataset instead of merging without the
+checks. Requiring suites needs a protected branch, and a branch keeps its protection while
+it requires them. The requirement is read from the branch table by the target's id on
+every merge, so a store opened without the gate refuses with
+`gate-missing` rather than merging unchecked. `sparkles::write_guard::install`, which
+every surface calls when it opens a dataset, installs the gate.
+
+The gate reads each suite and its shapes graphs from the state the merge starts from and
+runs them on the candidate after the merge's changes are applied and before the commit,
+under the target's writer lock, so the verdict describes the commit that lands. The
+write guard's `bypass_validation` does not reach the gate. A suite that is missing,
+invalid or no longer at its pinned revision fails and cannot be overridden. An
+administrator's override is bound to both expected heads and must name every blocking
+check, and the HTTP route records the caller's authenticated name. A check that timed out
+or could not run leaves its suite unjudged, so no override covers it. Accepted overrides
+are audited as `gate_override` on the request and the task path alike, and refused ones
+as `gate_override_refused` with the refusal's code. The gate always runs with a deadline,
+since it holds the target's writer lock. A request brings its own, and a merge task gets
+the gate's default of 5 minutes, with 60 seconds for each check. The checks poll the
+task's cancel flag as their queries and validators run, so cancelling a merge task stops
+the running check. A replay into a gated
+branch is refused, since the gate judges one merge commit, and
+[item 1377](../../ROADMAP.md) covers gated replays.
+
+The requirement pins each suite's revision together with the digest of each shapes graph
+it reads, and `PUT /$/gate` computes them from the branch's head under the branch's
+writer lock. A merge reads the requirement under the same lock, so a change of the
+requirement and a merge publication never interleave, and a replay checks it again at
+each replayed commit. A merge that changes a pinned shapes graph is judged by the old
+shapes, and later merges are refused with `suite-input-changed` until an administrator
+requires the suite again, so an ordinary merge cannot change the rules that later merges
+meet. An override must name the source and target branch identities as well as their
+heads, so a branch deleted and made again under its name cannot reuse one. The gate's
+checks run under finite budgets, the server's query limits and memory pool lowered to
+the gate's own defaults, and a blocking check past a budget leaves its suite unjudged.
+An advisory check's error is reported without changing the verdict, and a check that
+proved a violation before it stopped is a judged failure. Each check's result is charged
+against the gate's 64 MiB report budget as it is retained, with at most 20 messages of
+4 KiB, and once the budget is spent the later suites are marked unjudged without being
+read. Each suite, judged or not, is also charged the whole run record it writes, as a
+page of run history charges it, so a record a gate admits is never passed over by the
+history. The gate reads stored queries from a catalog opened before the merge takes the
+writer, and a lookup behind a stored-query write stops at the check's bound. The gate
+reads a suite up to its 1 MiB limit and digests a shapes graph up to 64 MiB of N-Triples
+without holding a joined copy. The catalog is opened when the gate is installed, so the
+gate's clock covers no file read, the reading of SHACL shapes stops at a cancel as well as at the deadline, and a
+merge's wait for each branch's writer when it reads the heads stops at its cancel and
+deadline. That read waits for a pending group commit under the same controls and leaves
+the commit's own writer to write it, unless that writer failed before writing it, when
+the read writes it as the next writer would. A budget too small for the compact
+verdicts refuses the merge, a gate budget is at most 64 MiB, and a gate past its own
+deadline at its last record refuses. ShEx polls between its stages only, and [item 1455](../../ROADMAP.md) makes
+the bounds configurable. A request merge stops when its client disconnects. A merge's
+dry run, through HTTP or MCP, returns the verdict it would merge under, and its merge
+fields describe the same source head. The task of a merge is visible only to callers who may read both branches
+whole, and it is bound to the incarnations of both, so a branch listed again under a
+name neither inherits the task's visibility nor receives its queued merge. Setting the
+required suites checks that the branch table still lists the incarnation whose writer it
+holds. A page of run history is bounded in the records it selects and the bytes it
+decodes. It decodes only the properties a record uses and charges each kept term before
+it keeps it, and the staleness pass remembers at most 16 MiB of the suites it read. It still scans the subjects of the whole runs graph, and
+[item 1378](../../ROADMAP.md) covers an index. MCP callers limited to some graphs cannot
+merge into a gated branch, a refusal that core makes again under the target's writer
+([item 1457](../../ROADMAP.md)), and the UI has no gate view
+([item 1456](../../ROADMAP.md)).
+
+The record design writes each run into `urn:x-sparkles:checks:runs` in the merge commit
+itself rather than in a second write after it, so a crash cannot leave an overridden merge
+without its record. Three-way merges leave both sides' changes to the runs graph out of
+the plan, so a record never reaches another branch and a source branch cannot forge one.
+An unprotected branch still accepts ordinary writes to that graph, and
+[item 1378](../../ROADMAP.md) registers it as a managed graph. A record keeps the digest of
+each shapes graph its suite read, and a record is stale when the suite's revision or one
+of those digests differs on the branch now, or when a stored query that the suite pins no
+longer resolves to its digest. Replays leave the runs graph out as three-way merges do.
+The run history reads a page of the branch's records by their IRIs without decoding the
+rest of the graph, so it stays available past the gate's graph read cap. Reverts and cherry-picks never reach a gated branch,
+since a protected branch refuses them. A merge with `dryRun` runs the gate as the merge
+would, but the merge preview does not ([item 1375](../../ROADMAP.md)), and the CLI, MCP and bindings run the gate on their
+merges but cannot require suites or override ([item 1376](../../ROADMAP.md)). Commits of
+the embedding worker, which a protected branch accepts beside merges, are not gated.
+
+Item 1136 leaves lint out of the gate suites, since lint reads document text and not a
+dataset state, and [item 1138](../../ROADMAP.md) adds a lint check for stored queries and
+SHACL-SPARQL literals. Gate results attach to the merge response, the task detail and the
+run record in the merge commit, and [item 1139](../../ROADMAP.md) adds a first-class merge
+request.
+
+The Rust gate runner evaluates standalone queries and supported SHACL and ShEx checks
+against the candidate. These checks refuse `SERVICE` even inside an expression. SHACL
+queries read the selected candidate data and refuse explicit `GRAPH`, `FROM` and
+`FROM NAMED` clauses. The SHACL profile also refuses unsupported and malformed targets,
+conflicting node-expression forms and malformed SPARQL constraint deactivation flags.
+ShEx refuses semantic actions and fixed blank-node data selectors. Its SPARQL selectors
+read the full validation data as their default graph and have no named graphs. The
+[reasoning and validation guide](../../reasoning/README.md#gate-suite-validation)
+describes the supported profiles.
+
+The controlled Rust runner shares one deadline and produced-row allowance across each
+check's setup and queries, and bounds retained validation results including SHACL
+details. The deadline covers SHACL list and property path compilation, SPARQL path
+substitution, pinned shapes reads, and physical scans for targets and their
+conformance probes. Each embedded SHACL query's memory ceiling includes preparing
+its default graph IDs and retaining the graph filter shared by its plan. ShEx also shares its
+query memory ceiling across preparation, FOCUS scan
+workspace and retained selector output. Diagnostics with materialized inference reading
+turned off exclude the inferred graph even when the store's SPARQL default is a union.
+
+A suite can name a `chk:UnsatisfiableClassesCheck`, which parses and counts in the suite's
+revision, but no build runs it. Its result is an error with the code `check-unavailable`,
+so a required one fails the suite. The OWL reader cannot yet read a terminology with the
+guarantee that no axiom is lost, and a check that dropped an axiom could pass on a
+terminology with an unsatisfiable class. [Item 1207](../../ROADMAP.md) makes the reader
+fail closed and enables the check, and [item 1163](../../ROADMAP.md) then adds an
+assertion-aware mode.
 
 The storage format of the comments phase is chosen, and the ontology editor's
 discussions of item 618 use it, as the
@@ -91,3 +211,11 @@ is an ordinary commit. They therefore appear in history and exports, protected b
 refuse them and writing needs `write`. Item 769 covers an optional separate store that
 keeps comments outside versioning. Diff-line anchors, C21 notifications and the threads
 in Explore, forms and the review page remain open.
+
+A review workflow for governed vocabularies shipped under item 627, as the
+[U12 Outcome](../U12-ontology-workbench/SPEC.md#vocabulary-governance) describes. A
+governed release branch takes merges only through approved change requests, which
+`branches.json` records beside the required suites and stamps format 5, and a
+change-request merge meets the branch's gate suites like any other merge. A general
+merge request for every protected branch, which [item 1139](../../ROADMAP.md) tracks,
+remains open.

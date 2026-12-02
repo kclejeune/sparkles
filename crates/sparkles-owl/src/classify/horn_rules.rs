@@ -31,11 +31,11 @@
 
 use super::horn::HornIx;
 use super::index::{BOTTOM, Ex, Index, Node, Role, TOP};
-use super::saturate::{Concl, Sink, Small, State};
+use super::saturate::{Concl, Out, Sink, Small, State};
 use rustc_hash::{FxHashMap, FxHashSet};
 
 /// What a context keeps for the Horn rules.
-#[derive(Default, Clone)]
+#[derive(Clone)]
 pub struct HornSt {
     /// the successors, by role and context
     pub succ: Small<(Role, Ex)>,
@@ -65,6 +65,10 @@ pub struct HornSt {
     /// an at-most restriction of a singular successor counts the context, which makes it
     /// a witness when it is not real
     pub counted: bool,
+    /// first causal parent that marked this context real (`REAL_NONE`, `REAL_ROOT`, or a
+    /// parent context id), packed alongside the flags above for incremental Horn
+    /// invalidation with individuals (roadmap item 753)
+    pub real_parent: Ex,
     /// the predecessors that are real
     pub real_preds: Small<Ex>,
     /// the contexts that stand for the same element, which take what this one holds
@@ -86,6 +90,42 @@ pub struct HornSt {
     /// `(M, N)`: R6 sent the predecessor M the core of the successor N, in a run that
     /// passes over dominated successors
     pub told: Small<(Ex, Ex)>,
+    /// the prefix of `alls` already flushed to the first `flushed_succ` entries of
+    /// `succ` while the context was real and satisfiable, so later `dirty` flushes do
+    /// not resend old universal fillers to nominal successors (roadmap item 1620)
+    pub flushed_alls: u32,
+    pub flushed_succ: u32,
+}
+
+impl Default for HornSt {
+    fn default() -> Self {
+        Self {
+            succ: Small::default(),
+            alls: Vec::new(),
+            all_roles: Vec::new(),
+            atmost: Vec::new(),
+            succ_in: Small::default(),
+            pred_in: Small::default(),
+            fills: Vec::new(),
+            pending: Vec::new(),
+            dirty: false,
+            merges: Vec::new(),
+            singular: false,
+            counted: false,
+            real_parent: super::saturate::REAL_NONE,
+            real_preds: Small::default(),
+            same: Small::default(),
+            told_singular: Small::default(),
+            live: Vec::new(),
+            meta: Vec::new(),
+            cores: Vec::new(),
+            dominated: Small::default(),
+            sorted: 0,
+            told: Small::default(),
+            flushed_alls: 0,
+            flushed_succ: 0,
+        }
+    }
 }
 
 impl HornSt {
@@ -109,6 +149,11 @@ impl HornSt {
             + self.told.bytes()
     }
 
+    /// Whether the context has no pending R3 extension or R5 merge waiting for [`flush`].
+    pub fn is_idle(&self) -> bool {
+        !self.dirty && self.pending.is_empty() && self.merges.is_empty()
+    }
+
     /// Forgets which successors dominate which, which [`sync`] finds again from the
     /// successors in their order, for a state whose context ids change.
     pub fn forget_dominance(&mut self) {
@@ -117,6 +162,8 @@ impl HornSt {
         self.cores = Vec::new();
         self.dominated = Small::default();
         self.sorted = 0;
+        self.flushed_alls = 0;
+        self.flushed_succ = 0;
     }
 }
 
@@ -127,6 +174,128 @@ enum Member {
     Link(Role, Ex),
     Loop(Role),
 }
+
+/// Whether a context with an instance tells a successor linked by `r` that it is real
+/// (`RealBack`). R7 reads it at the successor only of a predecessor that an at-most
+/// restriction counts, which a link by a role that [`HornIx::uncounted`] lists never is,
+/// at the successor or at a context that stands for the same element and takes the link
+/// by the same role (roadmap item 1025).
+#[inline]
+pub fn real_back_along(ix: &Index, r: Role) -> bool {
+    ix.horn.as_ref().is_none_or(|h| h.counts_back(r))
+}
+
+/// The at-most restrictions that `owl:Thing` holds directly on the index (level 5).
+#[inline]
+fn top_atmost(ix: &Index) -> &[(Role, Ex)] {
+    ix.horn.as_ref().map_or(&[], |h| &h.top_atmost)
+}
+
+/// Whether the context holds any at-most restriction, either from `owl:Thing` on the
+/// index or on its own Horn state.
+#[inline]
+fn has_atmost(ix: &Index, st: &State) -> bool {
+    !top_atmost(ix).is_empty() || st.extra.as_ref().is_some_and(|x| !x.horn.atmost.is_empty())
+}
+
+/// The at-most restriction at `i`, reading `owl:Thing`'s restrictions from the index
+/// before the context's own list. The rules that change the context while they read the
+/// list take its entries one at a time.
+#[inline]
+fn atmost_at(ix: &Index, st: &State, i: usize) -> Option<(Role, Ex)> {
+    let top = top_atmost(ix);
+    if i < top.len() {
+        return Some(top[i]);
+    }
+    st.extra
+        .as_ref()
+        .and_then(|x| x.horn.atmost.get(i - top.len()).copied())
+}
+
+#[cfg(test)]
+thread_local! {
+    static R4_BACK_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+fn reset_r4_back_visits() {
+    R4_BACK_VISITS.with(|c| c.set(0));
+}
+
+#[cfg(test)]
+fn r4_back_visits() -> usize {
+    R4_BACK_VISITS.with(std::cell::Cell::get)
+}
+
+/// Whether `back` already holds a backward link from `n` under `inv_s`, polling
+/// `out.go_on()` every [`POLL`] scanned entries. Returns `None` if the run stopped.
+#[inline]
+fn back_has_poll<S: Sink>(
+    roles: &super::index::Roles,
+    back: &[(Role, Small<Ex>)],
+    n: Ex,
+    inv_s: Role,
+    work: &mut usize,
+    out: &S,
+) -> Option<bool> {
+    for (r_back, srcs) in back {
+        *work += 1;
+        #[cfg(test)]
+        R4_BACK_VISITS.with(|c| c.set(c.get() + 1));
+        if (*work).is_multiple_of(POLL) && !out.go_on() {
+            return None;
+        }
+        if roles.sub(*r_back, inv_s) && srcs.contains(&n) {
+            return Some(true);
+        }
+    }
+    Some(false)
+}
+
+/// Whether R4 already sends the non-nominal filler `a` of a universal on `s` from this
+/// satisfiable context to `n` through a backward link from `n` under `s⁻`, polling
+/// `out.go_on()` across the backward-role bucket scan. Returns `None` if the run stopped.
+#[inline]
+fn r4_covers_poll<S: Sink>(
+    ix: &Index,
+    back: &[(Role, Small<Ex>)],
+    s: Role,
+    a: Ex,
+    n: Ex,
+    work: &mut usize,
+    out: &S,
+) -> Option<bool> {
+    if back.is_empty() || matches!(ix.head(a).node, Node::Nominal(_)) {
+        return Some(false);
+    }
+    match ix.roles.inv(s) {
+        Some(inv_s) => back_has_poll(&ix.roles, back, n, inv_s, work, out),
+        None => Some(false),
+    }
+}
+
+/// Whether a context with the Horn state `h` passes over a link by `r` to `n` that the
+/// Horn rules give it, because it links to `n` by a subrole of `r` already
+/// (item 1025). [`succ`] asks it for a context of few successors, and the
+/// search for witnesses for any, since a context may have passed over the link while it
+/// had few.
+pub fn covered(ix: &Index, h: &HornSt, r: Role, n: Ex) -> bool {
+    let roles = &ix.roles;
+    // the rules at `n` read a backward link through the inverse of its role, so the
+    // subrole's link stands for the other only when its inverse is under the other's
+    let inverse = |r2: Role| match roles.inv(r) {
+        None => true,
+        Some(i) => roles.inv(r2).is_some_and(|i2| roles.sub(i2, i)),
+    };
+    h.succ
+        .list
+        .iter()
+        .any(|&(r2, n2)| n2 == n && r2 != r && roles.sub(r2, r) && inverse(r2))
+}
+
+/// The successors past which a context keeps every link the Horn rules give it, so
+/// that the search of [`covered`] for each link costs at most this many comparisons.
+const COVERED_MOST: usize = 16;
 
 fn hs(st: &mut State) -> &mut HornSt {
     &mut st.extra().horn
@@ -184,7 +353,24 @@ fn subset(a: &[Ex], b: &[Ex]) -> bool {
 /// of `n'`: every rule that reads the second derives from the first what it would derive
 /// from the second, or more. A successor that a new one dominates leaves `live`, and one
 /// that a successor in `live` dominates when it comes goes to `dominated` at once.
+#[inline(always)]
 fn sync<S: Sink>(ix: &Index, st: &mut State, out: &mut S) {
+    out.horn_sync(ix, st);
+}
+
+// SAFETY: `.text.sparkles_sat` is a valid Linux ELF executable `.text.*` input section;
+// only the hot `Out` specialization enters it so cold `Sink` edits stay in ordinary `.text`.
+#[cfg_attr(target_os = "linux", unsafe(link_section = ".text.sparkles_sat"))]
+pub(super) fn sync_sat(ix: &Index, st: &mut State, out: &mut Out<'_, '_>) {
+    sync_body(ix, st, out);
+}
+
+pub(super) fn sync_cold<S: Sink>(ix: &Index, st: &mut State, out: &mut S) {
+    sync_body(ix, st, out);
+}
+
+#[inline(always)]
+fn sync_body<S: Sink>(ix: &Index, st: &mut State, out: &mut S) {
     if !dominates(ix) {
         return;
     }
@@ -405,6 +591,7 @@ fn send_core<S: Sink>(ix: &Index, to: Ex, n: Ex, out: &mut S) {
 
 /// A successor by `r` in `n`, which the context links to unless `sent` says the EL rule
 /// of an existential restriction did. The answer says whether the successor was new.
+#[inline(always)]
 pub fn succ<S: Sink>(
     ix: &Index,
     me: Ex,
@@ -414,10 +601,65 @@ pub fn succ<S: Sink>(
     sent: bool,
     out: &mut S,
 ) -> bool {
+    out.horn_succ(ix, me, st, r, n, sent)
+}
+
+// SAFETY: `.text.sparkles_sat` is a valid Linux ELF executable `.text.*` input section;
+// only the hot `Out` specialization enters it so cold `Sink` edits stay in ordinary `.text`.
+#[cfg_attr(target_os = "linux", unsafe(link_section = ".text.sparkles_sat"))]
+pub(super) fn succ_sat(
+    ix: &Index,
+    me: Ex,
+    st: &mut State,
+    r: Role,
+    n: Ex,
+    sent: bool,
+    out: &mut Out<'_, '_>,
+) -> bool {
+    succ_body(ix, me, st, r, n, sent, out)
+}
+
+pub(super) fn succ_cold<S: Sink>(
+    ix: &Index,
+    me: Ex,
+    st: &mut State,
+    r: Role,
+    n: Ex,
+    sent: bool,
+    out: &mut S,
+) -> bool {
+    succ_body(ix, me, st, r, n, sent, out)
+}
+
+#[inline(always)]
+fn succ_body<S: Sink>(
+    ix: &Index,
+    me: Ex,
+    st: &mut State,
+    r: Role,
+    n: Ex,
+    sent: bool,
+    out: &mut S,
+) -> bool {
+    let roles = &ix.roles;
+    // a link that the Horn rules give the context beside one to the same context by a
+    // subrole says nothing new: every rule reads a link's role as a role under another,
+    // through a chain that the subrole composes as well, or against a clash that the
+    // subrole has too (roadmap item 1025)
+    // only in a run with individuals, whose asserted inverse pairs make such links,
+    // so that a run without them searches for none
+    if !sent
+        && ix.has_individuals()
+        && st
+            .extra
+            .as_ref()
+            .is_some_and(|x| x.horn.succ.list.len() <= COVERED_MOST && covered(ix, &x.horn, r, n))
+    {
+        return false;
+    }
     if !hs(st).succ.insert((r, n)) {
         return false;
     }
-    let roles = &ix.roles;
     debug_assert!(
         ix.horn.as_ref().is_none_or(|h| !h.dead_over(roles, r)),
         "a link by a role under one whose universals the automata dropped"
@@ -434,8 +676,10 @@ pub fn succ<S: Sink>(
     // a real context's successors are real (roadmap item 692); the EL rule sent `Real`
     // to a successor it created
     if st.real && !sent {
-        out.send(n, Concl::Real);
-        out.send(n, Concl::RealBack(me));
+        out.send(n, Concl::Real(me));
+        if real_back_along(ix, r) {
+            out.send(n, Concl::RealBack(me));
+        }
     }
     let h = hs(st);
     for &b in &h.fills {
@@ -444,21 +688,47 @@ pub fn succ<S: Sink>(
     // R5 reads the successors that no other dominates as they come, so a context with an
     // at-most restriction sorts them here; R3 reads them at the end of the activation,
     // whose flush sorts them and passes over the dominated ones it finds pending
-    if !h.atmost.is_empty() {
+    if has_atmost(ix, st) {
         sync(ix, st, out);
         if is_dominated(ix, st, r, n) {
             return true;
         }
     }
-    let h = hs(st);
+    let real = st.real;
+    let bottom = st.bottom;
+    let back = &st.back;
+    let h = &mut st.extra.as_mut().expect("the context's Horn state").horn;
     if !h.dirty && h.all_roles.iter().any(|&s| roles.sub(r, s)) {
-        h.pending.push((r, n));
+        let mut skip = real && !bottom && matches!(ix.head(n).node, Node::Nominal(_));
+        if skip {
+            let mut work = 0usize;
+            for &(s, a) in &h.alls {
+                work += 1;
+                if work.is_multiple_of(POLL) && !out.go_on() {
+                    return false;
+                }
+                if roles.sub(r, s) && a != TOP && a != n {
+                    match r4_covers_poll(ix, back, s, a, n, &mut work, out) {
+                        Some(true) => {}
+                        Some(false) => {
+                            skip = false;
+                            break;
+                        }
+                        None => return false,
+                    }
+                }
+            }
+        }
+        if !skip {
+            h.pending.push((r, n));
+        }
     }
-    let atmost = hs(st).atmost.clone();
-    for (s, b) in atmost {
+    let mut i = 0;
+    while let Some((s, b)) = atmost_at(ix, st, i) {
         if roles.sub(r, s) && held_succ(st, n, b) {
             counted(ix, me, st, s, b, Member::Link(r, n), out);
         }
+        i += 1;
     }
     true
 }
@@ -498,7 +768,10 @@ fn extend<S: Sink>(
             return true;
         }
         None if core.len() == 1 => core[0],
-        None => out.intern(&core),
+        None => match out.conjunction(&core) {
+            Some(m) => m,
+            None => return false,
+        },
     };
     out.me(Concl::Succ(r, m));
     true
@@ -581,7 +854,24 @@ fn send_named<S: Sink>(a: Ex, core: &[Ex], sends: &mut Sends, out: &mut S) {
 /// universal the context holds by then, so that universals that come one after another
 /// create no context for each conjunction on the way. The answer is whether it sent a
 /// conclusion to the context.
+#[inline(always)]
 pub fn flush<S: Sink>(ix: &Index, me: Ex, st: &mut State, out: &mut S) -> bool {
+    out.horn_flush(ix, me, st)
+}
+
+// SAFETY: `.text.sparkles_sat` is a valid Linux ELF executable `.text.*` input section;
+// only the hot `Out` specialization enters it so cold `Sink` edits stay in ordinary `.text`.
+#[cfg_attr(target_os = "linux", unsafe(link_section = ".text.sparkles_sat"))]
+pub(super) fn flush_sat(ix: &Index, me: Ex, st: &mut State, out: &mut Out<'_, '_>) -> bool {
+    flush_body(ix, me, st, out)
+}
+
+pub(super) fn flush_cold<S: Sink>(ix: &Index, me: Ex, st: &mut State, out: &mut S) -> bool {
+    flush_body(ix, me, st, out)
+}
+
+#[inline(always)]
+fn flush_body<S: Sink>(ix: &Index, me: Ex, st: &mut State, out: &mut S) -> bool {
     let Some(x) = st.extra.as_mut() else {
         return false;
     };
@@ -602,7 +892,7 @@ pub fn flush<S: Sink>(ix: &Index, me: Ex, st: &mut State, out: &mut S) -> bool {
         let gave = merge_all(ix, st, s, b, &mut sends, out);
         // a run that stopped keeps nothing of the flush
         if sends.stop {
-            return sent | gave;
+            return false;
         }
         // The conclusions R5 gives the context wait in the activation's own list, which
         // no bound counts. One restriction gives at most a link for each successor it
@@ -615,8 +905,14 @@ pub fn flush<S: Sink>(ix: &Index, me: Ex, st: &mut State, out: &mut S) -> bool {
             return true;
         }
     }
+    let real = st.real;
+    let bottom = st.bottom;
+    let back = &st.back;
     let h = &mut st.extra.as_mut().expect("the context's Horn state").horn;
-    let mut todo: Vec<(Role, Ex)> = if h.dirty {
+    let was_dirty = h.dirty;
+    let prev_alls = h.flushed_alls as usize;
+    let prev_succ = h.flushed_succ as usize;
+    let mut todo: Vec<(Role, Ex)> = if was_dirty {
         h.pending.clear();
         if dominates(ix) {
             h.live
@@ -636,9 +932,10 @@ pub fn flush<S: Sink>(ix: &Index, me: Ex, st: &mut State, out: &mut S) -> bool {
         todo.retain(|&(r, n)| !h.dominated.contains(&(r, n)));
     }
     h.dirty = false;
-    let real = st.real;
     // the fillers of the universals that apply to each role of the successors
     let roles = &ix.roles;
+    let use_nom_fast = real && !bottom;
+    let mut nom_fs: Vec<Ex> = Vec::new();
     // a short list for the few roles of most contexts, and a map beyond them
     let mut few: Vec<(Role, Vec<Ex>)> = Vec::new();
     let mut many: FxHashMap<Role, Vec<Ex>> = FxHashMap::default();
@@ -649,7 +946,53 @@ pub fn flush<S: Sink>(ix: &Index, me: Ex, st: &mut State, out: &mut S) -> bool {
             .map(|&(_, a)| a)
             .collect()
     };
-    for (r, n) in todo {
+    let mut scan_work = 0usize;
+    for (idx, (r, n)) in todo.into_iter().enumerate() {
+        if use_nom_fast && matches!(ix.head(n).node, Node::Nominal(_)) {
+            let start_all = if was_dirty && !dominates(ix) && idx < prev_succ {
+                prev_alls
+            } else {
+                0
+            };
+            nom_fs.clear();
+            let mut has_other_nom = false;
+            for &(s, a) in &h.alls[start_all..] {
+                scan_work += 1;
+                if scan_work.is_multiple_of(POLL) && !out.go_on() {
+                    return false;
+                }
+                if roles.sub(r, s) && a != TOP && a != n {
+                    if matches!(ix.head(a).node, Node::Nominal(_)) {
+                        has_other_nom = true;
+                        break;
+                    }
+                    match r4_covers_poll(ix, back, s, a, n, &mut scan_work, out) {
+                        Some(true) => {}
+                        Some(false) => nom_fs.push(a),
+                        None => return false,
+                    }
+                }
+            }
+            if !has_other_nom {
+                if nom_fs.is_empty() {
+                    scan_work += 1;
+                    if scan_work.is_multiple_of(POLL) && !out.go_on() {
+                        return false;
+                    }
+                    continue;
+                }
+                if nom_fs.len() > 1 {
+                    nom_fs.sort_unstable();
+                    nom_fs.dedup();
+                }
+                send_named(n, &nom_fs, &mut sends, out);
+                sent = true;
+                if sends.stop {
+                    return false;
+                }
+                continue;
+            }
+        }
         let fs = if many.is_empty() {
             match few.iter().position(|(x, _)| *x == r) {
                 Some(at) => &few[at].1,
@@ -668,8 +1011,12 @@ pub fn flush<S: Sink>(ix: &Index, me: Ex, st: &mut State, out: &mut S) -> bool {
         sent |= extend(ix, real, fs, n, r, &mut sends, out);
         // a run that stopped keeps nothing of the flush
         if sends.stop {
-            break;
+            return false;
         }
+    }
+    if use_nom_fast && was_dirty && !dominates(ix) {
+        h.flushed_alls = h.alls.len() as u32;
+        h.flushed_succ = h.succ.list.len() as u32;
     }
     sent
 }
@@ -693,22 +1040,65 @@ pub fn forall<S: Sink>(ix: &Index, _me: Ex, st: &mut State, s: Role, a: Ex, out:
     if absorbed(ix, a) {
         return;
     }
-    let h = hs(st);
-    if h.alls.contains(&(s, a)) {
-        return;
-    }
+    let real = st.real;
+    let bottom = st.bottom;
+    let back = &st.back;
+    let h = &mut st.extra.get_or_insert_with(Box::default).horn;
+    // the rule runs once for each universal the context derives, whose node is the only
+    // one of its role and filler, so the list holds it already only when it came twice
+    debug_assert!(
+        !h.alls.contains(&(s, a)),
+        "a universal that the context derived twice"
+    );
     h.alls.push((s, a));
     if !h.all_roles.contains(&s) {
         h.all_roles.push(s);
     }
-    if h.succ.list.iter().any(|&(r, _)| roles.sub(r, s)) {
-        h.dirty = true;
+    if !h.dirty {
+        let nom_fast = real && !bottom;
+        let inv_s = if nom_fast && !back.is_empty() && !matches!(ix.head(a).node, Node::Nominal(_))
+        {
+            roles.inv(s)
+        } else {
+            None
+        };
+        let mut work = 0usize;
+        let mut needs = false;
+        for &(r, n) in &h.succ.list {
+            work += 1;
+            if work.is_multiple_of(POLL) && !out.go_on() {
+                return;
+            }
+            if !roles.sub(r, s) {
+                continue;
+            }
+            if nom_fast && matches!(ix.head(n).node, Node::Nominal(_)) {
+                if a == TOP {
+                    continue;
+                }
+                if let Some(i) = inv_s {
+                    match back_has_poll(roles, back, n, i, &mut work, out) {
+                        Some(true) => continue,
+                        Some(false) => {}
+                        None => return,
+                    }
+                }
+            }
+            needs = true;
+            break;
+        }
+        if needs {
+            h.dirty = true;
+        }
     }
 }
 
 /// The context derives `≤1 s.b`: R5 over its successors and R6 over its predecessors,
 /// and at a singular context the predecessors it counts learn so, and R7 runs.
 pub fn at_most<S: Sink>(ix: &Index, me: Ex, st: &mut State, s: Role, b: Ex, out: &mut S) {
+    if top_atmost(ix).binary_search(&(s, b)).is_ok() {
+        return;
+    }
     let h = hs(st);
     if h.atmost.contains(&(s, b)) {
         return;
@@ -817,7 +1207,10 @@ fn merge_all<S: Sink>(
             a
         }
         None if u.len() == 1 => u[0],
-        None => out.intern(&u),
+        None => match out.conjunction(&u) {
+            Some(m) => m,
+            None => return false,
+        },
     };
     // the individual can be the context itself, whose conclusions wait in the
     // activation's own list, so the caller applies them before it ends
@@ -852,8 +1245,9 @@ fn identify<S: Sink>(
                 out.me(Concl::Loop(r2));
                 return;
             }
-            // a predecessor holds for good the core it was sent once
-            if told.first(m, n2) {
+            // a predecessor holds for good the core it was sent once, and one that is
+            // the successor itself holds its own
+            if m != n2 && told.first(m, n2) {
                 send_core(ix, m, n2, out);
             }
             if let Some(i) = roles.inv(r2) {
@@ -892,9 +1286,10 @@ pub fn fill<S: Sink>(ix: &Index, me: Ex, st: &mut State, b: Ex, out: &mut S) {
         return;
     }
     let roles = &ix.roles;
-    let atmost = hs(st).atmost.clone();
     let loops = st.loops.clone();
-    for (s, b2) in atmost {
+    let mut i = 0;
+    while let Some((s, b2)) = atmost_at(ix, st, i) {
+        i += 1;
         if b2 != b {
             continue;
         }
@@ -912,21 +1307,29 @@ pub fn fill<S: Sink>(ix: &Index, me: Ex, st: &mut State, b: Ex, out: &mut S) {
 /// R6 runs for the fillers the source holds, `owl:Thing` and those it told the context
 /// of through an earlier link.
 pub fn back<S: Sink>(ix: &Index, me: Ex, st: &mut State, e: Ex, r: Role, out: &mut S) {
-    if st.extra.as_ref().is_some_and(|x| !x.horn.atmost.is_empty()) {
-        sync(ix, st, out);
-    }
-    let Some(x) = &st.extra else { return };
-    for &b in &x.horn.fills {
-        out.send(e, Concl::SuccIn(me, b));
+    if let Some(x) = &st.extra {
+        for &b in &x.horn.fills {
+            out.send(e, Concl::SuccIn(me, b));
+        }
     }
     let roles = &ix.roles;
     let Some(i) = roles.inv(r) else { return };
-    if x.horn.atmost.is_empty() {
+    if !has_atmost(ix, st) {
         return;
     }
+    if st.loops.is_empty()
+        && st
+            .extra
+            .as_ref()
+            .is_none_or(|x| x.horn.succ.list.is_empty())
+    {
+        return;
+    }
+    sync(ix, st, out);
     let mut told = Told::take(ix, st);
-    let x = st.extra.as_ref().expect("the context's Horn state");
-    for &(s, b) in &x.horn.atmost {
+    let mut idx = 0;
+    while let Some((s, b)) = atmost_at(ix, st, idx) {
+        idx += 1;
         if roles.sub(i, s) && held_pred(st, e, b) {
             for y in members(ix, st, s, b) {
                 identify(ix, me, st, &mut told, e, r, y, out);
@@ -941,15 +1344,15 @@ pub fn succ_in<S: Sink>(ix: &Index, me: Ex, st: &mut State, n: Ex, b: Ex, out: &
     if !hs(st).succ_in.insert((n, b)) {
         return false;
     }
-    if !hs(st).atmost.is_empty() {
+    if has_atmost(ix, st) {
         sync(ix, st, out);
     }
     let roles = &ix.roles;
     let dom = dominates(ix);
     let h: &HornSt = hs(st);
-    let found: Vec<(Role, Role)> = h
-        .atmost
+    let found: Vec<(Role, Role)> = top_atmost(ix)
         .iter()
+        .chain(&h.atmost)
         .filter(|&&(_, b2)| b2 == b)
         .flat_map(|&(s, _)| {
             h.succ
@@ -972,13 +1375,13 @@ pub fn pred_in<S: Sink>(ix: &Index, me: Ex, st: &mut State, m: Ex, b: Ex, out: &
     if !hs(st).pred_in.insert((m, b)) {
         return false;
     }
-    if !hs(st).atmost.is_empty() {
+    if has_atmost(ix, st) {
         sync(ix, st, out);
     }
     let roles = &ix.roles;
-    let atmost: Vec<Role> = hs(st)
-        .atmost
+    let atmost: Vec<Role> = top_atmost(ix)
         .iter()
+        .chain(&hs(st).atmost)
         .filter(|&&(_, b2)| b2 == b)
         .map(|&(s, _)| s)
         .collect();
@@ -1013,9 +1416,12 @@ pub fn self_loop<S: Sink>(ix: &Index, me: Ex, st: &mut State, r: Role, out: &mut
         out.me(Concl::Sub(BOTTOM));
         return;
     }
-    let Some(x) = &st.extra else { return };
-    let atmost = x.horn.atmost.clone();
-    for (s, b) in atmost {
+    if !has_atmost(ix, st) {
+        return;
+    }
+    let mut i = 0;
+    while let Some((s, b)) = atmost_at(ix, st, i) {
+        i += 1;
         if roles.sub(r, s) && held_own(st, b) {
             counted(ix, me, st, s, b, Member::Loop(r), out);
         }
@@ -1162,13 +1568,15 @@ pub fn derived_nominal<S: Sink>(ix: &Index, me: Ex, st: &mut State, n: Ex, out: 
 
 /// The context becomes real: its individuals take its loops and Horn successors, and its
 /// successors learn that a predecessor is real.
-pub fn became_real<S: Sink>(me: Ex, st: &State, out: &mut S) {
+pub fn became_real<S: Sink>(ix: &Index, me: Ex, st: &State, out: &mut S) {
     if let Some(x) = &st.extra {
         for &n in &x.noms {
             send_own(st, n, out);
         }
-        for &(_, n) in &x.horn.succ.list {
-            out.send(n, Concl::RealBack(me));
+        for &(r, n) in &x.horn.succ.list {
+            if real_back_along(ix, r) {
+                out.send(n, Concl::RealBack(me));
+            }
         }
     }
 }
@@ -1211,18 +1619,14 @@ fn propagate_singular<S: Sink>(ix: &Index, st: &mut State, out: &mut S) {
     if !is_singular(st) {
         return;
     }
-    let atmost = hs(st).atmost.clone();
-    let mut told = Vec::new();
-    for (s, b) in atmost {
+    let mut i = 0;
+    while let Some((s, b)) = atmost_at(ix, st, i) {
         for (m, _) in preds(ix, st, s, b) {
-            told.push(m);
+            if hs(st).told_singular.insert(m) {
+                out.send(m, Concl::Singular);
+            }
         }
-    }
-    let h = hs(st);
-    for m in told {
-        if h.told_singular.insert(m) {
-            out.send(m, Concl::Singular);
-        }
+        i += 1;
     }
 }
 
@@ -1234,39 +1638,131 @@ fn r7<S: Sink>(ix: &Index, me: Ex, st: &mut State, only: Option<Ex>, out: &mut S
     if !is_singular(st) {
         return;
     }
-    let Some(x) = &st.extra else { return };
-    let atmost = x.horn.atmost.clone();
-    for (s, b) in atmost {
-        let real: Vec<(Ex, Role)> = preds(ix, st, s, b)
-            .into_iter()
-            .filter(|&(m, _)| {
-                st.extra
-                    .as_ref()
-                    .is_some_and(|x| x.horn.real_preds.contains(&m))
-            })
-            .collect();
-        let looped = members(ix, st, s, b)
-            .iter()
-            .any(|m| matches!(m, Member::Loop(_)));
-        // the pairs to consider: all of them, or those with the one predecessor the
-        // trigger named
-        let firsts: Vec<(Ex, Role)> = match only {
-            Some(o) => real.iter().copied().filter(|&(m, _)| m == o).collect(),
-            None => real.clone(),
-        };
-        let mut work = 0usize;
-        for &(m1, r1) in &firsts {
+    r7_spare(ix, me, st, only, out);
+}
+
+/// The steps of reading after which [`r7_spare`] checks the run's bounds: one for an
+/// at-most restriction, for each group of backward links it looks at, for each source
+/// of a group it counts, for each loop and for each predecessor of a pair it visits,
+/// and the length of the table of the roles that clash for each lookup in it.
+const R7_SCAN: usize = 64;
+
+/// [`r7`] without the work that changes nothing (roadmap item 1025). A predecessor that
+/// triggers the rule and is not real, or that a restriction does not count, is in no
+/// pair of that restriction, so the search for the pairs is left out for it. The run's
+/// bounds are checked after a restriction that made a pair or a send, and once for
+/// every [`R7_SCAN`] steps of reading restrictions, groups of backward links, their
+/// sources, loops and pairs, so that a context with many of any of them still stops
+/// with the run.
+fn r7_spare<S: Sink>(ix: &Index, me: Ex, st: &mut State, only: Option<Ex>, out: &mut S) {
+    let is_real = |st: &State, m: Ex| {
+        st.extra
+            .as_ref()
+            .is_some_and(|x| x.horn.real_preds.contains(&m))
+    };
+    if let Some(o) = only
+        && !is_real(st, o)
+    {
+        return;
+    }
+    let roles = &ix.roles;
+    let mut i = 0;
+    let mut steps = 0usize;
+    // counts steps of reading, and answers whether the run goes on
+    let mut read = |n: usize, out: &mut S| {
+        steps += n;
+        if steps < R7_SCAN {
+            return true;
+        }
+        steps = 0;
+        out.go_on()
+    };
+    while let Some((s, b)) = atmost_at(ix, st, i) {
+        i += 1;
+        if !read(1, out) {
+            return;
+        }
+        // whether the restriction counts the predecessor that triggers the rule, by a
+        // backward link from it by a role under S⁻ and B among what it holds, and then
+        // the real predecessors it counts in the order of [`preds`]
+        if let Some(o) = only {
+            let mut counts = false;
+            if held_pred(st, o, b) {
+                for (r, srcs) in &st.back {
+                    if !read(1, out) {
+                        return;
+                    }
+                    if roles.inv(*r).is_some_and(|i| roles.sub(i, s)) && srcs.contains(&o) {
+                        counts = true;
+                        break;
+                    }
+                }
+            }
+            if !counts {
+                continue;
+            }
+        }
+        let mut real: Vec<(Ex, Role)> = Vec::new();
+        for (r, srcs) in &st.back {
+            if !read(1, out) {
+                return;
+            }
+            if roles.inv(*r).is_some_and(|i| roles.sub(i, s)) {
+                // the links that carry realness are those of the roles a restriction of
+                // the index counts, the context's own among them
+                debug_assert!(
+                    ix.horn.as_ref().is_none_or(|h| h.counts_back(*r)),
+                    "an at-most restriction counts a link whose role carries no realness"
+                );
+                for &m in &srcs.list {
+                    if !read(1, out) {
+                        return;
+                    }
+                    if held_pred(st, m, b) && is_real(st, m) {
+                        real.push((m, *r));
+                    }
+                }
+            }
+        }
+        if real.is_empty() {
+            continue;
+        }
+        // whether a loop of the context is a successor that the restriction counts,
+        // which [`members`] lists with the links
+        let mut looped = false;
+        if held_own(st, b) {
+            for &l in &st.loops {
+                if !read(1, out) {
+                    return;
+                }
+                if roles.sub(l, s) {
+                    looped = true;
+                    break;
+                }
+            }
+        }
+        // a lookup of a clash reads the table of the roles that clash twice
+        let lookup = 2 * roles.clash.len();
+        for &(m1, r1) in &real {
+            if !read(1, out) {
+                return;
+            }
+            if only.is_some_and(|o| m1 != o) {
+                continue;
+            }
             if looped {
                 out.send(m1, Concl::Same(me));
                 out.me(Concl::Same(m1));
             }
             for &(m2, r2) in &real {
-                work += 1;
-                if work.is_multiple_of(64) && !out.go_on() {
+                if !read(1, out) {
                     return;
                 }
                 if m2 == m1 || (only.is_none() && m2 > m1) {
                     continue;
+                }
+                if !read(lookup, out) {
+                    return;
                 }
                 if clash(ix, r1, r2) {
                     out.send(m1, Concl::Sub(BOTTOM));
@@ -1277,7 +1773,8 @@ fn r7<S: Sink>(ix: &Index, me: Ex, st: &mut State, only: Option<Ex>, out: &mut S
                 }
             }
         }
-        if !out.go_on() {
+        // a restriction with one real predecessor and no loop made no pair and no send
+        if (looped || real.len() > 1) && !out.go_on() {
             return;
         }
     }
@@ -1457,6 +1954,8 @@ mod tests {
             base: it.nodes.len() as Ex,
             dominate: true,
             dead: Vec::new(),
+            uncounted: Vec::new(),
+            top_atmost: Vec::new(),
         }));
         (ix, cs)
     }
@@ -1489,6 +1988,383 @@ mod tests {
         }
     }
 
+    /// An index of two classes, an individual and three roles, of which role 0 is under role 1 and
+    /// roles 0 and 2 are inverses, for the rules that read a link's role.
+    fn roles_index() -> (Index, Ex, Ex) {
+        let mut it = Interner::new();
+        let me = it.class(&Class::new("urn:spare:me"));
+        let n = it.class(&Class::new("urn:spare:n"));
+        // the rules pass over a covered link only in a run with individuals
+        let _ = it.nominal(&crate::model::NamedIndividual::new("urn:spare:a"));
+        let _ = it.node(Node::Top);
+        let mut ix = Index::build(&Axioms::default(), &mut it, None, &|| false).unwrap();
+        ix.roles.sup = vec![vec![0, 1], vec![1], vec![2]];
+        ix.roles.inv = vec![2, super::super::index::NO_ROLE, 0];
+        ix.horn = Some(Box::new(HornIx {
+            flags: Vec::new(),
+            base: it.nodes.len() as Ex,
+            dominate: false,
+            dead: Vec::new(),
+            uncounted: Vec::new(),
+            top_atmost: Vec::new(),
+        }));
+        (ix, me, n)
+    }
+
+    /// A sink that records the messages and counts the checks of the run's bounds.
+    struct Polled {
+        sent: Vec<(Ex, Concl)>,
+        local: Vec<Concl>,
+        checks: std::cell::Cell<usize>,
+    }
+
+    impl Polled {
+        fn new() -> Polled {
+            Polled {
+                sent: Vec::new(),
+                local: Vec::new(),
+                checks: std::cell::Cell::new(0),
+            }
+        }
+    }
+
+    impl Sink for Polled {
+        fn send(&mut self, to: Ex, c: Concl) {
+            self.sent.push((to, c));
+        }
+        fn me(&mut self, c: Concl) {
+            self.local.push(c);
+        }
+        fn go_on(&self) -> bool {
+            self.checks.set(self.checks.get() + 1);
+            true
+        }
+        fn core(&self, ix: &Index, e: Ex, out: &mut Vec<Ex>) {
+            out.clear();
+            super::super::saturate::flatten(ix, e, out);
+        }
+    }
+
+    /// A link that the Horn rules give a context beside a link to the same context by a
+    /// subrole is passed over and sends nothing, while the link by the subrole that
+    /// comes second is kept, as is a link by another role (item 1025).
+    #[test]
+    fn a_link_beside_one_by_a_subrole_is_passed_over() {
+        let (ix, me, n) = roles_index();
+        let mut st = State::default();
+        let mut out = Polled::new();
+        assert!(succ(&ix, me, &mut st, 0, n, false, &mut out));
+        assert_eq!(out.sent, vec![(n, Concl::Back(me, 0))]);
+        let mut out = Polled::new();
+        assert!(!succ(&ix, me, &mut st, 1, n, false, &mut out));
+        assert!(out.sent.is_empty() && out.local.is_empty());
+        assert_eq!(hs(&mut st).succ.list, vec![(0, n)]);
+        // a link by a role with an inverse stays beside a subrole's link whose inverse
+        // the run does not have, since the target reads its links through the inverse
+        let mut other =
+            Index::build(&Axioms::default(), &mut Interner::new(), None, &|| false).unwrap();
+        other.nominals = ix.nominals.clone();
+        other.roles.sup = vec![vec![0, 1], vec![1], vec![2]];
+        other.roles.inv = vec![super::super::index::NO_ROLE, 2, 1];
+        other.horn = Some(Box::new(HornIx {
+            flags: Vec::new(),
+            base: ix.horn.as_ref().unwrap().base,
+            dominate: false,
+            dead: Vec::new(),
+            uncounted: Vec::new(),
+            top_atmost: Vec::new(),
+        }));
+        let mut st2 = State::default();
+        let mut out = Polled::new();
+        assert!(succ(&other, me, &mut st2, 0, n, false, &mut out));
+        assert!(succ(&other, me, &mut st2, 1, n, false, &mut out));
+        assert_eq!(hs(&mut st2).succ.list, vec![(0, n), (1, n)]);
+        // with both inverses in the run, as every named role has, the link by role 1 is
+        // passed over when the inverse of role 0 is under its inverse, and kept when not
+        for under in [true, false] {
+            let mut both =
+                Index::build(&Axioms::default(), &mut Interner::new(), None, &|| false).unwrap();
+            both.nominals = ix.nominals.clone();
+            both.roles.sup = vec![
+                vec![0, 1],
+                vec![1],
+                if under { vec![2, 3] } else { vec![2] },
+                vec![3],
+            ];
+            both.roles.inv = vec![2, 3, 0, 1];
+            both.horn = Some(Box::new(HornIx {
+                flags: Vec::new(),
+                base: ix.horn.as_ref().unwrap().base,
+                dominate: false,
+                dead: Vec::new(),
+                uncounted: Vec::new(),
+                top_atmost: Vec::new(),
+            }));
+            let over = under;
+            let mut st3 = State::default();
+            let mut out = Polled::new();
+            assert!(succ(&both, me, &mut st3, 0, n, false, &mut out));
+            assert_eq!(succ(&both, me, &mut st3, 1, n, false, &mut out), !over);
+            let kept = if over {
+                vec![(0, n)]
+            } else {
+                vec![(0, n), (1, n)]
+            };
+            assert_eq!(hs(&mut st3).succ.list, kept);
+            let backs = if over {
+                vec![(n, Concl::Back(me, 0))]
+            } else {
+                vec![(n, Concl::Back(me, 0)), (n, Concl::Back(me, 1))]
+            };
+            assert_eq!(out.sent, backs);
+        }
+        // a link by a role that is not above the first is another link
+        let mut out = Polled::new();
+        assert!(succ(&ix, me, &mut st, 2, n, false, &mut out));
+        assert_eq!(out.sent, vec![(n, Concl::Back(me, 2))]);
+        // the link by the superrole that came first stays beside the subrole's
+        let mut st = State::default();
+        let mut out = Polled::new();
+        assert!(succ(&ix, me, &mut st, 1, n, false, &mut out));
+        assert!(succ(&ix, me, &mut st, 0, n, false, &mut out));
+        assert_eq!(hs(&mut st).succ.list, vec![(1, n), (0, n)]);
+    }
+
+    /// R7 at a singular context searches for no pair and checks no bound for a
+    /// predecessor that is not real or that no restriction counts, and identifies two
+    /// real predecessors that a restriction counts (item 1025).
+    #[test]
+    fn r7_does_nothing_for_a_predecessor_outside_every_pair() {
+        let (ix, me, n) = roles_index();
+        let m = TOP;
+        let mut st = State::default();
+        // the restriction on role 0 counts the sources of links by its inverse, role 2
+        hs(&mut st).atmost.push((0, TOP));
+        hs(&mut st).singular = true;
+        st.back.push((2, Small::default()));
+        st.back[0].1.insert(n);
+        st.back[0].1.insert(m);
+        st.back.push((1, Small::default()));
+        st.back[1].1.insert(me);
+        // no predecessor is real
+        let mut out = Polled::new();
+        r7(&ix, me, &mut st, Some(n), &mut out);
+        assert!(out.sent.is_empty() && out.local.is_empty());
+        assert_eq!(out.checks.get(), 0);
+        // one real predecessor makes no pair
+        hs(&mut st).real_preds.insert(n);
+        let mut out = Polled::new();
+        r7(&ix, me, &mut st, Some(n), &mut out);
+        assert!(out.sent.is_empty());
+        assert_eq!(out.checks.get(), 0);
+        // a real predecessor that the restriction does not count is in no pair
+        hs(&mut st).real_preds.insert(me);
+        let mut out = Polled::new();
+        r7(&ix, me, &mut st, Some(me), &mut out);
+        assert!(out.sent.is_empty());
+        assert_eq!(out.checks.get(), 0);
+        // two real predecessors that it counts are one element
+        hs(&mut st).real_preds.insert(m);
+        let mut out = Polled::new();
+        r7(&ix, me, &mut st, Some(m), &mut out);
+        assert_eq!(out.sent, vec![(m, Concl::Same(n)), (n, Concl::Same(m))]);
+        let mut out = Polled::new();
+        r7(&ix, me, &mut st, None, &mut out);
+        assert_eq!(out.sent.len(), 2);
+    }
+
+    /// A sink that counts the checks of the run's bounds and stops the run at the check
+    /// after the first `allow`.
+    struct Stopped {
+        sent: usize,
+        checks: std::cell::Cell<usize>,
+        allow: usize,
+    }
+
+    impl Sink for Stopped {
+        fn send(&mut self, _: Ex, _: Concl) {
+            self.sent += 1;
+        }
+        fn me(&mut self, _: Concl) {
+            self.sent += 1;
+        }
+        fn go_on(&self) -> bool {
+            self.checks.set(self.checks.get() + 1);
+            self.checks.get() <= self.allow
+        }
+        fn core(&self, ix: &Index, e: Ex, out: &mut Vec<Ex>) {
+            out.clear();
+            super::super::saturate::flatten(ix, e, out);
+        }
+    }
+
+    /// R7 at a singular context of many at-most restrictions that make no pair still
+    /// checks the run's bounds while it reads them and stops with the run, whether the
+    /// restrictions count the predecessor that triggers the rule, or none, or every
+    /// predecessor is considered (item 1025).
+    #[test]
+    fn r7_over_many_restrictions_without_a_pair_stops_with_the_run() {
+        let (ix, me, n) = roles_index();
+        let mut st = State::default();
+        hs(&mut st).singular = true;
+        // role 0 counts the sources of links by its inverse, role 2, and role 2 counts
+        // those of links by role 0, of which there are none
+        for k in 0..200 {
+            hs(&mut st)
+                .atmost
+                .push((if k % 2 == 0 { 0 } else { 2 }, TOP));
+        }
+        st.back.push((2, Small::default()));
+        st.back[0].1.insert(n);
+        st.back.push((1, Small::default()));
+        st.back[1].1.insert(me);
+        hs(&mut st).real_preds.insert(n);
+        hs(&mut st).real_preds.insert(me);
+        // `n` is the one real predecessor that half of the restrictions count, `me` is
+        // one that none counts, and without a trigger every restriction is read
+        for only in [Some(n), Some(me), None] {
+            let mut out = Stopped {
+                sent: 0,
+                checks: std::cell::Cell::new(0),
+                allow: 0,
+            };
+            r7(&ix, me, &mut st, only, &mut out);
+            assert_eq!(out.sent, 0);
+            assert_eq!(out.checks.get(), 1, "for {only:?}");
+        }
+    }
+
+    /// R7 at a singular context checks the run's bounds while it reads one restriction's
+    /// groups of backward links and their sources, and stops at the first check that
+    /// ends the run: a group of many sources of which one or none is real, and many
+    /// groups that the restriction does not count (item 1025).
+    #[test]
+    fn r7_over_many_backward_links_without_a_pair_stops_with_the_run() {
+        let (ix, me, _) = roles_index();
+        let srcs: Vec<Ex> = (100..600).collect();
+        // one group by role 2, the inverse of the restriction's role, with 500 sources
+        let mut wide = State::default();
+        hs(&mut wide).singular = true;
+        hs(&mut wide).atmost.push((0, TOP));
+        wide.back.push((2, Small::default()));
+        for &m in &srcs {
+            wide.back[0].1.insert(m);
+        }
+        let mut one = wide.clone();
+        hs(&mut one).real_preds.insert(srcs[0]);
+        // 500 groups by role 1, whose sources the restriction does not count
+        let mut many = State::default();
+        hs(&mut many).singular = true;
+        hs(&mut many).atmost.push((0, TOP));
+        for &m in &srcs {
+            many.back.push((1, Small::default()));
+            many.back.last_mut().unwrap().1.insert(m);
+        }
+        hs(&mut many).real_preds.insert(me);
+        let cases = [
+            (one, Some(srcs[0])),
+            (wide, None),
+            (many.clone(), Some(me)),
+            (many, None),
+        ];
+        for (mut st, only) in cases {
+            let st = &mut st;
+            let mut out = Stopped {
+                sent: 0,
+                checks: std::cell::Cell::new(0),
+                allow: 0,
+            };
+            r7(&ix, me, st, only, &mut out);
+            assert_eq!((out.sent, out.checks.get()), (0, 1), "for {only:?}");
+            // the rules as they were check once after the restriction
+            let mut out = Polled::new();
+            r7(&ix, me, st, only, &mut out);
+            assert!(out.sent.is_empty());
+            let least = srcs.len() / 64;
+            assert!(out.checks.get() >= least, "for {only:?}");
+        }
+    }
+
+    /// R7 at a singular context checks the run's bounds while it reads the context's
+    /// loops, the predecessors of a pair and the table of the roles that clash, and a
+    /// check that ends the run after one that let it go on stops the rule before the
+    /// pair it was about to make (item 1025).
+    #[test]
+    fn r7_stops_with_the_run_before_a_pair_it_has_not_reached() {
+        let (mut ix, me, n) = roles_index();
+        let m = TOP;
+        let stopped = |allow| Stopped {
+            sent: 0,
+            checks: std::cell::Cell::new(0),
+            allow,
+        };
+        // two real predecessors that the restriction counts, behind 500 that are not real
+        let mut st = State::default();
+        hs(&mut st).singular = true;
+        hs(&mut st).atmost.push((0, TOP));
+        st.back.push((2, Small::default()));
+        for k in 100..600 {
+            st.back[0].1.insert(k);
+        }
+        st.back[0].1.insert(n);
+        st.back[0].1.insert(m);
+        hs(&mut st).real_preds.insert(n);
+        hs(&mut st).real_preds.insert(m);
+        let mut out = Polled::new();
+        r7(&ix, me, &mut st, None, &mut out);
+        assert_eq!(out.sent.len(), 2);
+        let all = out.checks.get();
+        // the run ends at the second check, which falls among the predecessors that are
+        // not real; the rules as they were check first after the pair
+        let mut out = stopped(1);
+        r7(&ix, me, &mut st, None, &mut out);
+        assert!(all >= 500 / 64);
+        assert_eq!((out.sent, out.checks.get()), (0, 2));
+        // 200 real predecessors that the restriction counts, of which the first triggers
+        // the rule: after its pairs the rule passes the other 199 as first members, and
+        // the eighth check, which ends the run, falls among them
+        let mut st = State::default();
+        hs(&mut st).singular = true;
+        hs(&mut st).atmost.push((0, TOP));
+        st.back.push((2, Small::default()));
+        for k in 100..300 {
+            st.back[0].1.insert(k);
+            hs(&mut st).real_preds.insert(k);
+        }
+        let mut out = stopped(7);
+        r7(&ix, me, &mut st, Some(100), &mut out);
+        assert_eq!(out.sent, 2 * 199);
+        assert_eq!(out.checks.get(), 8);
+        // loops by roles that the restriction does not count, and one real predecessor
+        let mut st = State::default();
+        hs(&mut st).singular = true;
+        hs(&mut st).atmost.push((0, TOP));
+        st.back.push((2, Small::default()));
+        st.back[0].1.insert(n);
+        hs(&mut st).real_preds.insert(n);
+        st.loops = vec![2; 500];
+        let mut out = stopped(0);
+        r7(&ix, me, &mut st, Some(n), &mut out);
+        assert_eq!((out.sent, out.checks.get()), (0, 1));
+        // a long table of roles that clash, none of them the roles of the pair, is read
+        // for each pair, so the run ends before the first pair is made
+        ix.roles.clash = vec![(1, 1); 500];
+        let mut st = State::default();
+        hs(&mut st).singular = true;
+        hs(&mut st).atmost.push((0, TOP));
+        st.back.push((2, Small::default()));
+        st.back[0].1.insert(n);
+        st.back[0].1.insert(m);
+        hs(&mut st).real_preds.insert(n);
+        hs(&mut st).real_preds.insert(m);
+        let mut out = stopped(0);
+        r7(&ix, me, &mut st, None, &mut out);
+        assert_eq!((out.sent, out.checks.get()), (0, 1));
+        let mut out = Polled::new();
+        r7(&ix, me, &mut st, None, &mut out);
+        assert_eq!(out.sent.len(), 2);
+    }
+
     /// R3 at a real context sends each individual among its successors the fillers of
     /// its universals, counts the messages of each against the run's bounds, and stops
     /// with the run (item 869).
@@ -1510,6 +2386,8 @@ mod tests {
             base: it.nodes.len() as Ex,
             dominate: false,
             dead: Vec::new(),
+            uncounted: Vec::new(),
+            top_atmost: Vec::new(),
         }));
         let state = |real: bool| {
             let mut st = State {
@@ -1565,6 +2443,8 @@ mod tests {
             base: it.nodes.len() as Ex,
             dominate: false,
             dead: Vec::new(),
+            uncounted: Vec::new(),
+            top_atmost: Vec::new(),
         }));
         // a is its own successor by three roles, each with a filler of its own and one
         // that all three share
@@ -1617,6 +2497,8 @@ mod tests {
             base: it.nodes.len() as Ex,
             dominate: false,
             dead: Vec::new(),
+            uncounted: Vec::new(),
+            top_atmost: Vec::new(),
         }));
         // a has itself and three classes as successors by one role, and four at-most
         // restrictions on the role, each of which counts all of them
@@ -1677,6 +2559,8 @@ mod tests {
             base: it.nodes.len() as Ex,
             dominate: false,
             dead: Vec::new(),
+            uncounted: Vec::new(),
+            top_atmost: Vec::new(),
         }));
         // each role has an at-most restriction of its own, with an individual and a class
         // as its successors, so each restriction merges into a target of its own
@@ -1779,6 +2663,8 @@ mod tests {
             base: it.nodes.len() as Ex,
             dominate: true,
             dead: Vec::new(),
+            uncounted: Vec::new(),
+            top_atmost: Vec::new(),
         }));
         let mut st = State::default();
         let mut out = Checks::new(usize::MAX);
@@ -1847,6 +2733,8 @@ mod tests {
             base: it.nodes.len() as Ex,
             dominate: true,
             dead: Vec::new(),
+            uncounted: Vec::new(),
+            top_atmost: Vec::new(),
         }));
         let mut st = State::default();
         for &m in &parts {
@@ -1859,5 +2747,303 @@ mod tests {
         assert_eq!(h.cores.len(), 40, "the sort did not compact");
         let kept = SORT_BYTES + h.dominated.list.len() * SORT_BYTES + 4 * h.cores.len();
         assert_eq!(out.0, kept);
+    }
+
+    #[derive(Default)]
+    struct Capture {
+        sent: Vec<(Ex, Concl)>,
+        own: Vec<Concl>,
+    }
+
+    impl Sink for Capture {
+        fn send(&mut self, to: Ex, c: Concl) {
+            self.sent.push((to, c));
+        }
+        fn me(&mut self, c: Concl) {
+            self.own.push(c);
+        }
+        fn core(&self, ix: &Index, e: Ex, out: &mut Vec<Ex>) {
+            out.clear();
+            super::super::saturate::flatten(ix, e, out);
+        }
+    }
+
+    /// `HornIx::top_atmost` triggers R6 in `back` (without `st.extra` when a loop holds),
+    /// skips leaf contexts with neither loops nor successors, and triggers R5/R7 via
+    /// `atmost_at` without storing a copy in `HornSt::atmost`.
+    #[test]
+    fn top_atmost_drives_back_and_skips_leaf_contexts() {
+        let mut it = Interner::new();
+        let me = it.class(&Class::new("urn:top_atmost:me"));
+        let pred = it.class(&Class::new("urn:top_atmost:pred"));
+        let mut ix = Index::build(&Axioms::default(), &mut it, None, &|| false).unwrap();
+        ix.roles.sup = vec![vec![0], vec![1]];
+        ix.roles.inv = vec![1, 0];
+        ix.horn = Some(Box::new(HornIx {
+            flags: vec![0; it.nodes.len()],
+            base: it.nodes.len() as Ex,
+            dominate: false,
+            dead: Vec::new(),
+            uncounted: Vec::new(),
+            top_atmost: vec![(0, TOP)],
+        }));
+        // Leaf context with no loops and no successors: `back` does not allocate `extra`.
+        let mut leaf = State::default();
+        let mut out = Capture::default();
+        back(&ix, me, &mut leaf, pred, 1, &mut out);
+        assert!(leaf.extra.is_none());
+        assert!(out.sent.is_empty());
+
+        // Context with a loop on role 0 and no `extra`: `top_atmost` still triggers R6.
+        let mut looped = State::default();
+        looped.loops.push(0);
+        back(&ix, me, &mut looped, pred, 1, &mut out);
+        assert!(
+            out.sent.contains(&(pred, Concl::Loop(0))),
+            "R6 must read top_atmost even when HornSt::atmost is empty"
+        );
+        // `at_most` for a lifted restriction is a no-op and does not allocate `extra`.
+        let mut fresh = State::default();
+        at_most(&ix, me, &mut fresh, 0, TOP, &mut out);
+        assert!(fresh.extra.is_none());
+    }
+
+    /// Level 8 skips R3 sends to nominal successors already covered by R4 over `st.back`,
+    /// avoids resending already-flushed universal prefixes on later `dirty` flushes, and
+    /// still delivers old universals to new nominal successors and new universals to old
+    /// ones.
+    #[test]
+    fn nominal_r3_fast_path_skips_r4_covered_and_tracks_flushed_prefix() {
+        let mut it = Interner::new();
+        let ind =
+            |name: &str| crate::model::Individual::Named(crate::model::NamedIndividual::new(name));
+        let a = it.individual(&ind("urn:nom:a"));
+        let b1 = it.individual(&ind("urn:nom:b1"));
+        let b2 = it.individual(&ind("urn:nom:b2"));
+        let c1 = it.class(&Class::new("urn:nom:C1"));
+        let c2 = it.class(&Class::new("urn:nom:C2"));
+        let c3 = it.class(&Class::new("urn:nom:C3"));
+        let mut ix = Index::build(&Axioms::default(), &mut it, None, &|| false).unwrap();
+        ix.roles.sup = vec![vec![0], vec![1]];
+        ix.roles.inv = vec![1, 0];
+        ix.horn = Some(Box::new(HornIx {
+            flags: vec![0; it.nodes.len()],
+            base: it.nodes.len() as Ex,
+            dominate: false,
+            dead: Vec::new(),
+            uncounted: Vec::new(),
+            top_atmost: Vec::new(),
+        }));
+        let mut st = State {
+            real: true,
+            ..State::default()
+        };
+        // b1 has a backward link under role 1 (inverse of 0), so R4 covers ∀0.c1 for b1.
+        st.back.push((1, Small::default()));
+        st.back[0].1.insert(b1);
+        let mut out = Capture::default();
+        forall(&ix, a, &mut st, 0, c1, &mut out);
+        assert!(
+            out.sent.contains(&(b1, Concl::Sub(c1))),
+            "R4 sends c1 to b1"
+        );
+        out.sent.clear();
+
+        // Adding successor (0, b1): covered by R4, so level 8 does not queue R3 pending.
+        succ(&ix, a, &mut st, 0, b1, true, &mut out);
+        assert!(
+            !flush(&ix, a, &mut st, &mut out),
+            "R4-covered nominal successor needs no R3 flush"
+        );
+        assert!(out.sent.is_empty());
+        out.sent.clear();
+
+        // Adding uncovered nominal successor (0, b2): R3 sends c1 to b2.
+        succ(&ix, a, &mut st, 0, b2, true, &mut out);
+        assert!(flush(&ix, a, &mut st, &mut out));
+        assert_eq!(out.sent, vec![(b2, Concl::Sub(c1))]);
+        out.sent.clear();
+
+        // Now force a dirty flush by deriving ∀0.c2: R4 sends c2 to b1, and at level 8 R3
+        // sends c1, c2 to b2 and advances flushed_alls/flushed_succ.
+        forall(&ix, a, &mut st, 0, c2, &mut out);
+        assert_eq!(out.sent, vec![(b1, Concl::Sub(c2))]);
+        out.sent.clear();
+        assert!(flush(&ix, a, &mut st, &mut out));
+        assert_eq!(
+            out.sent,
+            vec![(b2, Concl::Sub(c1)), (b2, Concl::Sub(c2))],
+            "first dirty flush advances flushed_alls/flushed_succ"
+        );
+        out.sent.clear();
+
+        // A third universal ∀0.c3 on a later dirty flush must send only c3 to b2 at level 8,
+        // not resend c1 or c2.
+        forall(&ix, a, &mut st, 0, c3, &mut out);
+        assert_eq!(out.sent, vec![(b1, Concl::Sub(c3))]);
+        out.sent.clear();
+        assert!(flush(&ix, a, &mut st, &mut out));
+        assert_eq!(
+            out.sent,
+            vec![(b2, Concl::Sub(c3))],
+            "second dirty flush sends only the new universal c3 to b2"
+        );
+    }
+
+    /// A sink that defers R4 sends (like real saturation) and cancels on its first `go_on`
+    /// poll during an all-covered nominal R3 scan.
+    struct CancelOnFirstPoll {
+        checks: std::cell::Cell<usize>,
+        sent: Vec<(Ex, Concl)>,
+    }
+
+    impl CancelOnFirstPoll {
+        fn new() -> Self {
+            Self {
+                checks: std::cell::Cell::new(0),
+                sent: Vec::new(),
+            }
+        }
+    }
+
+    impl Sink for CancelOnFirstPoll {
+        fn send(&mut self, to: Ex, c: Concl) {
+            self.sent.push((to, c));
+        }
+        fn me(&mut self, _: Concl) {}
+        fn defer(&mut self) -> bool {
+            true
+        }
+        fn go_on(&self) -> bool {
+            self.checks.set(self.checks.get() + 1);
+            false
+        }
+        fn core(&self, ix: &Index, e: Ex, out: &mut Vec<Ex>) {
+            out.clear();
+            super::super::saturate::flatten(ix, e, out);
+        }
+    }
+
+    /// Level 8 coverage scans in `forall`, `flush` (all-covered no-send path) and `succ`
+    /// must poll `out.go_on()` before visiting the full N x M product, and an interrupted
+    /// flush must not advance `(flushed_alls, flushed_succ)`.
+    #[test]
+    fn nominal_r3_all_covered_scans_poll_and_do_not_advance_flushed_prefix() {
+        let n_succ = 64usize;
+        let m_irrel = 64usize;
+        let full_product = n_succ * (m_irrel + 1);
+
+        let mut it = Interner::new();
+        let ind =
+            |name: &str| crate::model::Individual::Named(crate::model::NamedIndividual::new(name));
+        let me = it.individual(&ind("urn:poll:me"));
+        let noms: Vec<Ex> = (0..n_succ)
+            .map(|k| it.individual(&ind(&format!("urn:poll:n{k}"))))
+            .collect();
+        let extra_nom = it.individual(&ind("urn:poll:extra"));
+        let cs: Vec<Ex> = (0..n_succ)
+            .map(|k| it.class(&Class::new(format!("urn:poll:C{k}"))))
+            .collect();
+
+        let n_roles = m_irrel + 2;
+        let mut ix = Index::build(&Axioms::default(), &mut it, None, &|| false).unwrap();
+        ix.roles.sup = (0..n_roles as Role).map(|r| vec![r]).collect();
+        ix.roles.inv = vec![super::super::index::NO_ROLE; n_roles];
+        ix.roles.inv[0] = 1;
+        ix.roles.inv[1] = 0;
+        ix.horn = Some(Box::new(HornIx {
+            flags: vec![0; it.nodes.len()],
+            base: it.nodes.len() as Ex,
+            dominate: false,
+            dead: Vec::new(),
+            uncounted: Vec::new(),
+            top_atmost: Vec::new(),
+        }));
+
+        let mut st = State {
+            real: true,
+            ..State::default()
+        };
+        // M irrelevant backward-role buckets ahead of bucket 1 (the inverse of role 0).
+        for r in 2..n_roles as Role {
+            let mut s = Small::default();
+            s.insert(me);
+            st.back.push((r, s));
+        }
+        let mut covered = Small::default();
+        for &n in &noms {
+            covered.insert(n);
+        }
+        covered.insert(extra_nom);
+        st.back.push((1, covered));
+        {
+            let h = hs(&mut st);
+            for &n in &noms {
+                h.succ.insert((0, n));
+            }
+        }
+
+        // 1. `forall`: all N nominal successors are covered by R4 over M+1 buckets.
+        reset_r4_back_visits();
+        let mut out = CancelOnFirstPoll::new();
+        forall(&ix, me, &mut st, 0, cs[0], &mut out);
+        let forall_visits = r4_back_visits();
+        assert!(
+            out.checks.get() >= 1,
+            "forall all-covered scan must poll out.go_on()"
+        );
+        assert!(
+            forall_visits < full_product,
+            "forall must stop before full product ({full_product}), visited {forall_visits}"
+        );
+        assert!(!hs(&mut st).dirty);
+
+        // 2. `flush` on all-covered dirty scan (`nom_fs.is_empty()`): must stop early and
+        //    leave `(flushed_alls, flushed_succ)` unadvanced.
+        {
+            let h = hs(&mut st);
+            h.dirty = true;
+            h.flushed_alls = 0;
+            h.flushed_succ = 0;
+        }
+        reset_r4_back_visits();
+        let mut out = CancelOnFirstPoll::new();
+        let sent = flush(&ix, me, &mut st, &mut out);
+        let flush_visits = r4_back_visits();
+        assert!(!sent);
+        assert!(
+            out.checks.get() >= 1,
+            "flush all-covered scan must poll out.go_on()"
+        );
+        assert!(
+            flush_visits < full_product,
+            "flush must stop before full product ({full_product}), visited {flush_visits}"
+        );
+        assert_eq!(
+            (hs(&mut st).flushed_alls, hs(&mut st).flushed_succ),
+            (0, 0),
+            "interrupted flush must never advance flushed_alls or flushed_succ"
+        );
+
+        // 3. `succ`: K covered universals over M+1 buckets.
+        {
+            let h = hs(&mut st);
+            h.dirty = false;
+            for &c in &cs[1..] {
+                h.alls.push((0, c));
+            }
+        }
+        reset_r4_back_visits();
+        let mut out = CancelOnFirstPoll::new();
+        succ(&ix, me, &mut st, 0, extra_nom, true, &mut out);
+        let succ_visits = r4_back_visits();
+        assert!(
+            out.checks.get() >= 1,
+            "succ all-covered scan must poll out.go_on()"
+        );
+        assert!(
+            succ_visits < full_product,
+            "succ must stop before full product ({full_product}), visited {succ_visits}"
+        );
     }
 }

@@ -283,10 +283,13 @@ pub fn matches_dataset(pattern: &str, name: &str) -> bool {
     rest.is_empty()
 }
 
+type CaptureCheck<'a> = dyn Fn(&str, &crate::store::Store, u64) -> Result<()> + Sync + 'a;
+
 struct CatalogEngine<'a> {
     catalog: &'a crate::Catalog,
     repository: std::sync::Arc<Repository>,
     selected: Option<&'a [String]>,
+    check_capture: &'a CaptureCheck<'a>,
     ctl: Ctl,
 }
 impl Engine for CatalogEngine<'_> {
@@ -330,7 +333,12 @@ impl Engine for CatalogEngine<'_> {
             .get(dataset)
             .ok_or_else(|| BackupError::new(Code::InvalidRequest, "no such dataset"))?;
         ds.backups(&self.repository)
-            .create_with(&options, &options.ctl.control())
+            .create_checked_with(
+                &options,
+                &options.ctl.control(),
+                &std::env::temp_dir(),
+                |cap| (self.check_capture)(dataset, ds.store(), cap.commit.seq),
+            )
             .map_err(to_backup)
     }
     fn delete(&self, _: &str, backup: &str) -> std::result::Result<bool, BackupError> {
@@ -380,6 +388,18 @@ impl crate::Catalog {
         repository: std::sync::Arc<Repository>,
         ctl: &Control,
     ) -> Result<PolicyRun> {
+        self.run_policy_in_checked(p, repository, ctl, |_, _, _| Ok(()))
+    }
+
+    /// Check each selected dataset at its capture cut before uploading it.
+    #[doc(hidden)]
+    pub fn run_policy_in_checked(
+        &self,
+        p: &PolicyConfig,
+        repository: std::sync::Arc<Repository>,
+        ctl: &Control,
+        check_capture: impl Fn(&str, &crate::store::Store, u64) -> Result<()> + Sync,
+    ) -> Result<PolicyRun> {
         ctl.check()?;
         check_policy(p).map_err(error)?;
         if repository.config().name != p.repository {
@@ -427,6 +447,7 @@ impl crate::Catalog {
             catalog: self,
             repository,
             selected: Some(&p.datasets),
+            check_capture: &check_capture,
             // `run` reports retention at 0.95, so the collection's progress fills the rest.
             ctl: (&ctl.part(0.95, 1.0)).into(),
         };
@@ -467,6 +488,7 @@ impl crate::Catalog {
             catalog: self,
             repository: self.repositories()?.open(&p.repository)?,
             selected: None,
+            check_capture: &|_, _, _| Ok(()),
             ctl: Ctl::default(),
         };
         apply_retention(&engine, p, dry_run, Utc::now()).map_err(error)
@@ -690,6 +712,7 @@ mod tests {
             catalog: &catalog,
             repository: catalog.repositories().unwrap().open("local").unwrap(),
             selected: Some(&patterns),
+            check_capture: &|_, _, _| Ok(()),
             ctl: Ctl::default(),
         };
         let writer = unrelated.store().write();
@@ -811,6 +834,7 @@ mod tests {
             catalog: &catalog,
             repository: repository.clone(),
             selected: Some(&patterns),
+            check_capture: &|_, _, _| Ok(()),
             ctl: Ctl::default(),
         };
         let control = Control::default();

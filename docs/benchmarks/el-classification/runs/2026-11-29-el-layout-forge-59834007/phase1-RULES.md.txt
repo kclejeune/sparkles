@@ -1,0 +1,25 @@
+# wc-722 phase 1 rules (written before any result)
+
+Purpose. Measure on forge whether code placement alone moves one-thread EL classification
+at 9390dcc5, and attribute item 1224's composition cost with layout fixed.
+
+Builds. `el_classify` release builds on Boat worker bx_her43qgt (rustc 1.99.1, mbx 1.29.1,
+`mbx build --release -p sparkles-owl --example el_classify`), hashes in SHA256SUMS.
+- base: 9390dcc5. copy: the same file under another name (A/A).
+- p1, p2, p3, p5: 9390dcc5 plus 1, 2, 3 or 5 `eprintln!` lines that only the disjunctive
+  worker can reach, behind an environment variable that is unset. The Horn worker's code is
+  identical to base's after normalizing call targets; its start is 48 mod 64 in base, p2 and
+  p3, 0 in p1 and 16 in p5.
+- nochain: base with SPARKLES_LINEAR_CHAINS=0 (same binary).
+
+Host. forge (i5-13500) under ~/lanes/.bench.lock then ~/lanes/.heavy.lock, nothing else heavy.
+One process at a time, cpu 2 on one thread, cpus 2,4,6,8 on four, 12 GiB scope without swap,
+`perf stat` counting user-mode P-core events.
+
+Cells. GO, ChEBI lite (repeat 3), ore_ont_3836, ore_ont_13482, ore_ont_7914, ore_ont_9855 on
+one thread and ore_ont_13482 on four, repeat 5 unless noted. 9 rounds; round r runs the arms
+in the plan order rotated by r. Afterwards one taxonomy per file and arm, which must agree.
+
+Metric. Per cell, the median over rounds of the per-round ratio of `classifyMedianMs` to base,
+with a 95% bootstrap interval over rounds. An arm moves when its interval excludes 1.0 and the
+A/A copy's does not. Counters are reported as ratios of medians.
