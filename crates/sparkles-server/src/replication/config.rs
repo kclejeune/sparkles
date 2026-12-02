@@ -240,6 +240,9 @@ pub struct ReplicaSpec {
     pub advertise: bool,
     /// Allow plain `http://` for non-loopback targets (loopback is always allowed).
     pub allow_http: bool,
+    /// Enforce the server's `OutboundPolicy` on every connection (set true for
+    /// HTTP-admin-configured `follow` specs; P2-3).
+    pub enforce_outbound: bool,
     /// Readiness threshold: max lag in commits (None = off).
     pub max_lag_commits: Option<u64>,
     /// Readiness threshold: max lag in seconds (None = off).
@@ -292,6 +295,7 @@ impl ReplicaSpec {
             bulk: BulkMode::Copy,
             advertise: false,
             allow_http: false,
+            enforce_outbound: false,
             max_lag_commits: None,
             max_lag_seconds: None,
             max_contact_age_seconds: None,
@@ -468,6 +472,7 @@ impl ReplicationConfig {
                     bulk: BulkMode::Copy,
                     advertise: false,
                     allow_http: false,
+                    enforce_outbound: false,
                     max_lag_commits: None,
                     max_lag_seconds: None,
                     max_contact_age_seconds: None,
@@ -561,6 +566,7 @@ pub fn load_toml_config(path: &Path) -> Result<(Vec<ReplicaSpec>, Vec<StaticPeer
             bulk: r.bulk.or(d.bulk).unwrap_or(BulkMode::Copy),
             advertise: r.advertise.or(d.advertise).unwrap_or(false),
             allow_http: r.allow_http.or(d.allow_http).unwrap_or(false),
+            enforce_outbound: false,
             max_lag_commits: r.max_lag_commits.or(d.max_lag_commits),
             max_lag_seconds: r.max_lag_seconds.or(d.max_lag_seconds),
             max_contact_age_seconds: r.max_contact_age_seconds.or(d.max_contact_age_seconds),
@@ -587,6 +593,9 @@ fn default_replica_name(dataset: &str) -> String {
 pub fn validate_primary_url(raw: &str, allow_http: bool) -> Result<url::Url> {
     let parsed =
         url::Url::parse(raw).with_context(|| format!("invalid replication primary URL '{raw}'"))?;
+    if parsed.cannot_be_a_base() || parsed.host_str().is_none() {
+        bail!("invalid replication primary URL '{raw}': missing host");
+    }
     match parsed.scheme() {
         "https" => Ok(parsed),
         "http" => {
@@ -600,6 +609,84 @@ pub fn validate_primary_url(raw: &str, allow_http: bool) -> Result<url::Url> {
         }
         other => bail!("unsupported replication primary URL scheme '{other}' (expected https)"),
     }
+}
+
+/// Build an upstream replication URL from a validated base URL, appending percent-encoded
+/// path segments and query parameters safely (never via raw string concatenation).
+pub fn build_replication_url(
+    base: &str,
+    segments: &[&str],
+    query: &[(&str, String)],
+) -> Result<url::Url> {
+    let mut url =
+        url::Url::parse(base).with_context(|| format!("invalid replication base URL '{base}'"))?;
+    {
+        let mut segs = url.path_segments_mut().map_err(|()| {
+            anyhow::anyhow!("replication base URL '{base}' cannot carry path segments")
+        })?;
+        segs.pop_if_empty();
+        for &seg in segments {
+            segs.push(seg);
+        }
+    }
+    if !query.is_empty() {
+        let mut qp = url.query_pairs_mut();
+        for (k, v) in query {
+            qp.append_pair(k, v);
+        }
+    }
+    Ok(url)
+}
+
+/// Parse a CLI duration flag accepting either bare integer seconds (`"0"`, `"3600"`) or
+/// suffixed duration strings (`"30s"`, `"15m"`, `"1h"`, `"1h30m"`, `"2d"`; spec F10 §2.8).
+pub fn parse_duration_or_secs(raw: &str) -> std::result::Result<Duration, String> {
+    let s = raw.trim();
+    if s.is_empty() {
+        return Err("duration must not be empty".into());
+    }
+    if let Ok(secs) = s.parse::<u64>() {
+        return Ok(Duration::from_secs(secs));
+    }
+    let bytes = s.as_bytes();
+    let mut i = 0usize;
+    let mut total_secs: u64 = 0;
+    while i < bytes.len() {
+        let start = i;
+        while i < bytes.len() && bytes[i].is_ascii_digit() {
+            i += 1;
+        }
+        if i == start {
+            return Err(format!(
+                "invalid duration '{raw}': expected digits before unit"
+            ));
+        }
+        let num: u64 = s[start..i]
+            .parse()
+            .map_err(|_| format!("invalid number in duration '{raw}'"))?;
+        let unit_start = i;
+        while i < bytes.len() && bytes[i].is_ascii_alphabetic() {
+            i += 1;
+        }
+        let mult: u64 = match &s[unit_start..i] {
+            "s" | "sec" | "secs" => 1,
+            "m" | "min" | "mins" => 60,
+            "h" | "hr" | "hrs" => 3600,
+            "d" | "day" | "days" => 86_400,
+            other => {
+                return Err(format!(
+                    "unsupported duration unit '{other}' in '{raw}' (expected s, m, h, or d)"
+                ));
+            }
+        };
+        let add = num
+            .checked_mul(mult)
+            .ok_or_else(|| format!("duration '{raw}' overflows seconds"))?;
+        total_secs = total_secs
+            .checked_add(add)
+            .ok_or_else(|| format!("duration '{raw}' overflows seconds"))?;
+    }
+    Ok(Duration::from_secs(total_secs))
 }
 
 fn is_loopback_host(u: &url::Url) -> bool {

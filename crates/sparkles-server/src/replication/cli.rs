@@ -1,12 +1,14 @@
 //! `sparkles replication` CLI subcommands (spec F10 §2.8, §2.7).
 
-use super::config::{BulkMode, read_token_file};
+use super::config::{BulkMode, build_replication_url, parse_duration_or_secs, read_token_file};
 use anyhow::{Context, Result, bail};
 use clap::{Args, Subcommand};
 use serde_json::{Value as J, json};
-use sparkles::commit::rfc3339_ms;
+use sparkles::commit::{self, rfc3339_ms};
+use sparkles::replication::read_replication_file;
 use sparkles::store::{Store, StoreOptions};
 use std::path::PathBuf;
+use std::time::Duration;
 
 /// Manage dataset replication (status, promote, demote, pause, resume, reseed, follow).
 #[derive(Args, Debug)]
@@ -42,9 +44,9 @@ pub enum ReplicationAction {
         /// Offline database directory (mutually exclusive with `--server`)
         #[arg(long)]
         loc: Option<PathBuf>,
-        /// Seconds to wait for replica catch-up before promoting (online only)
-        #[arg(long, default_value_t = 0)]
-        catch_up: u64,
+        /// Duration to wait for replica catch-up before promoting (online only, e.g. `10s`, `1m`, or seconds)
+        #[arg(long, default_value = "0s", value_parser = parse_duration_or_secs)]
+        catch_up: Duration,
         #[arg(long)]
         token: Option<String>,
         #[arg(long)]
@@ -188,18 +190,53 @@ fn print_value(val: &J, as_json: bool) -> Result<()> {
     Ok(())
 }
 
-/// Run offline `sparkles replication status --loc DB`.
+/// Run offline `sparkles replication status --loc DB` strictly read-only without
+/// creating, mutating, or recovering the database on disk (P3-1).
 pub fn offline_status(loc: &std::path::Path) -> Result<J> {
-    let store = Store::open(loc, StoreOptions::default())
-        .with_context(|| format!("opening database at {}", loc.display()))?;
-    let head = store.head_commit();
-    let role = store.role();
-    let rep = store.replication_file();
+    if !loc.is_dir() {
+        bail!("database directory does not exist: {}", loc.display());
+    }
+    let ds_json_path = loc.join("dataset.json");
+    if !ds_json_path.is_file() {
+        bail!(
+            "not a Sparkles database directory (missing {}): {}",
+            ds_json_path.display(),
+            loc.display()
+        );
+    }
+    let raw_ds = std::fs::read_to_string(&ds_json_path)
+        .with_context(|| format!("reading {}", ds_json_path.display()))?;
+    let ds_val: J = serde_json::from_str(&raw_ds)
+        .with_context(|| format!("parsing {}", ds_json_path.display()))?;
+    let dataset_id = ds_val
+        .get("id")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| anyhow::anyhow!("{} is missing 'id'", ds_json_path.display()))?;
+    let _ = uuid::Uuid::parse_str(dataset_id)
+        .with_context(|| format!("invalid dataset id in {}", ds_json_path.display()))?;
+    let lineage = commit::read_dataset_lineage(loc)
+        .with_context(|| format!("reading lineage from {}", loc.display()))?;
+
+    let catalog_path = loc.join("commits.bin");
+    let (_, commits) = commit::read_catalog(&catalog_path)
+        .with_context(|| format!("reading {}", catalog_path.display()))?
+        .ok_or_else(|| anyhow::anyhow!("missing commit catalog at {}", catalog_path.display()))?;
+    let head = commits
+        .last()
+        .ok_or_else(|| anyhow::anyhow!("empty commit catalog at {}", catalog_path.display()))?;
+
+    let rep = read_replication_file(loc)
+        .with_context(|| format!("reading replication.json from {}", loc.display()))?
+        .unwrap_or_default();
+    let role = rep
+        .role()
+        .with_context(|| format!("invalid role in {}/replication.json", loc.display()))?;
+
     Ok(json!({
         "loc": loc.display().to_string(),
         "role": role.as_str(),
-        "datasetId": store.dataset_id().to_string(),
-        "lineage": store.lineage(),
+        "datasetId": dataset_id,
+        "lineage": lineage,
         "head": {
             "seq": head.seq,
             "timestamp": rfc3339_ms(head.timestamp_ms),
@@ -224,8 +261,10 @@ pub fn offline_promote(loc: &std::path::Path) -> Result<J> {
         "loc": loc.display().to_string(),
         "role": "primary",
         "datasetId": new_id.to_string(),
-        "previousDatasetId": entry.id.to_string(),
-        "forkSeq": entry.end,
+        "forkedFrom": {
+            "id": entry.id.to_string(),
+            "seq": entry.end,
+        },
         "lineage": store.lineage(),
     }))
 }
@@ -251,8 +290,8 @@ pub fn run(cmd: ReplicationCmd) -> Result<()> {
             let ds =
                 dataset.ok_or_else(|| anyhow::anyhow!("--dataset is required with --server"))?;
             let bearer = resolve_bearer(token, token_file)?;
-            let url = format!("{}/$/replication/{ds}", srv.trim_end_matches('/'));
-            let val = http_call(reqwest::Method::GET, &url, bearer.as_deref(), None)?;
+            let url = build_replication_url(&srv, &["$", "replication", &ds], &[])?;
+            let val = http_call(reqwest::Method::GET, url.as_str(), bearer.as_deref(), None)?;
             print_value(&val, as_json)
         }
         ReplicationAction::Promote {
@@ -275,9 +314,14 @@ pub fn run(cmd: ReplicationCmd) -> Result<()> {
             let ds =
                 dataset.ok_or_else(|| anyhow::anyhow!("--dataset is required with --server"))?;
             let bearer = resolve_bearer(token, token_file)?;
-            let url = format!("{}/$/replication/{ds}/promote", srv.trim_end_matches('/'));
-            let body = json!({ "catchUpSeconds": catch_up });
-            let val = http_call(reqwest::Method::POST, &url, bearer.as_deref(), Some(body))?;
+            let url = build_replication_url(&srv, &["$", "replication", &ds, "promote"], &[])?;
+            let body = json!({ "catchUpSeconds": catch_up.as_secs() });
+            let val = http_call(
+                reqwest::Method::POST,
+                url.as_str(),
+                bearer.as_deref(),
+                Some(body),
+            )?;
             print_value(&val, as_json)
         }
         ReplicationAction::Demote {
@@ -288,11 +332,9 @@ pub fn run(cmd: ReplicationCmd) -> Result<()> {
             json: as_json,
         } => {
             let bearer = resolve_bearer(token, token_file)?;
-            let url = format!(
-                "{}/$/replication/{dataset}/demote",
-                server.trim_end_matches('/')
-            );
-            let val = http_call(reqwest::Method::POST, &url, bearer.as_deref(), None)?;
+            let url =
+                build_replication_url(&server, &["$", "replication", &dataset, "demote"], &[])?;
+            let val = http_call(reqwest::Method::POST, url.as_str(), bearer.as_deref(), None)?;
             print_value(&val, as_json)
         }
         ReplicationAction::Pause {
@@ -303,11 +345,9 @@ pub fn run(cmd: ReplicationCmd) -> Result<()> {
             json: as_json,
         } => {
             let bearer = resolve_bearer(token, token_file)?;
-            let url = format!(
-                "{}/$/replication/{dataset}/pause",
-                server.trim_end_matches('/')
-            );
-            let val = http_call(reqwest::Method::POST, &url, bearer.as_deref(), None)?;
+            let url =
+                build_replication_url(&server, &["$", "replication", &dataset, "pause"], &[])?;
+            let val = http_call(reqwest::Method::POST, url.as_str(), bearer.as_deref(), None)?;
             print_value(&val, as_json)
         }
         ReplicationAction::Resume {
@@ -318,11 +358,9 @@ pub fn run(cmd: ReplicationCmd) -> Result<()> {
             json: as_json,
         } => {
             let bearer = resolve_bearer(token, token_file)?;
-            let url = format!(
-                "{}/$/replication/{dataset}/resume",
-                server.trim_end_matches('/')
-            );
-            let val = http_call(reqwest::Method::POST, &url, bearer.as_deref(), None)?;
+            let url =
+                build_replication_url(&server, &["$", "replication", &dataset, "resume"], &[])?;
+            let val = http_call(reqwest::Method::POST, url.as_str(), bearer.as_deref(), None)?;
             print_value(&val, as_json)
         }
         ReplicationAction::Reseed {
@@ -333,11 +371,9 @@ pub fn run(cmd: ReplicationCmd) -> Result<()> {
             json: as_json,
         } => {
             let bearer = resolve_bearer(token, token_file)?;
-            let url = format!(
-                "{}/$/replication/{dataset}/reseed",
-                server.trim_end_matches('/')
-            );
-            let val = http_call(reqwest::Method::POST, &url, bearer.as_deref(), None)?;
+            let url =
+                build_replication_url(&server, &["$", "replication", &dataset, "reseed"], &[])?;
+            let val = http_call(reqwest::Method::POST, url.as_str(), bearer.as_deref(), None)?;
             print_value(&val, as_json)
         }
         ReplicationAction::Follow {
@@ -352,10 +388,8 @@ pub fn run(cmd: ReplicationCmd) -> Result<()> {
             json: as_json,
         } => {
             let bearer = resolve_bearer(token, token_file)?;
-            let url = format!(
-                "{}/$/replication/{dataset}/follow",
-                server.trim_end_matches('/')
-            );
+            let url =
+                build_replication_url(&server, &["$", "replication", &dataset, "follow"], &[])?;
             let body = json!({
                 "primary": primary,
                 "dataset": primary_dataset,
@@ -363,7 +397,12 @@ pub fn run(cmd: ReplicationCmd) -> Result<()> {
                 "advertise": advertise,
                 "bulk": BulkMode::Copy,
             });
-            let val = http_call(reqwest::Method::POST, &url, bearer.as_deref(), Some(body))?;
+            let val = http_call(
+                reqwest::Method::POST,
+                url.as_str(),
+                bearer.as_deref(),
+                Some(body),
+            )?;
             print_value(&val, as_json)
         }
     }

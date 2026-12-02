@@ -16,11 +16,12 @@ use config::{PeerRoster, ReplicaSpec, ReplicationConfig, StaticPeer};
 use parking_lot::{Mutex, RwLock};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
-use sparkles::replication::{CaptureManifest, Role, boottime_ms};
+use sparkles::replication::{CaptureManifest, Role, SEED_DIR_PREFIX, boottime_ms};
 use sparkles::store::BackupCapture;
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 use tokio::sync::Notify;
 
@@ -36,9 +37,6 @@ pub const SPARKLES_MIN_COMMIT: &str = "sparkles-min-commit";
 pub const SPARKLES_MIN_COMMIT_WAIT: &str = "sparkles-min-commit-wait";
 /// Previous record hash supplied by a follower on stream continuation.
 pub const SPARKLES_REPLICATION_PREV_HASH: &str = "sparkles-replication-prev-hash";
-
-/// Maximum entries retained in the primary's per-dataset `recordHash` ring buffer.
-const MAX_CACHED_HASHES: usize = 4096;
 
 /// Wait until `store`'s head commit reaches at least `target` or `timeout` elapses.
 pub async fn wait_for_commit(
@@ -134,13 +132,18 @@ pub struct FollowerHandle {
     pub spec: RwLock<ReplicaSpec>,
     pub state: RwLock<FollowerState>,
     pub primary_head: Mutex<Option<u64>>,
-    pub last_primary_commit_ms: Mutex<Option<i64>>,
+    /// `CLOCK_BOOTTIME` millisecond when the follower first observed `primary_head > applied`,
+    /// cleared to `None` once caught up (`applied >= primary_head`; spec F10 §13.3, P2-2).
+    pub lag_since_boottime_ms: Mutex<Option<u64>>,
     pub last_contact_boottime_ms: Mutex<Option<u64>>,
     pub last_error: Mutex<Option<String>>,
     pub paused: Mutex<bool>,
     pub stopped: Mutex<bool>,
     pub wake: Arc<Notify>,
     pub task_handle: Mutex<Option<tokio::task::JoinHandle<()>>>,
+    /// Held while the follower executes blocking apply / settings / lineage / adoption work
+    /// so administrative role transitions wait for in-flight work to finish (P1-8).
+    pub work_lock: Arc<tokio::sync::Mutex<()>>,
 }
 
 impl FollowerHandle {
@@ -151,13 +154,14 @@ impl FollowerHandle {
             spec: RwLock::new(spec),
             state: RwLock::new(initial_state),
             primary_head: Mutex::new(None),
-            last_primary_commit_ms: Mutex::new(None),
+            lag_since_boottime_ms: Mutex::new(None),
             last_contact_boottime_ms: Mutex::new(None),
             last_error: Mutex::new(None),
             paused: Mutex::new(paused),
             stopped: Mutex::new(false),
             wake: Arc::new(Notify::new()),
             task_handle: Mutex::new(None),
+            work_lock: Arc::new(tokio::sync::Mutex::new(())),
         })
     }
 
@@ -165,13 +169,33 @@ impl FollowerHandle {
         *self.state.write() = st;
     }
 
-    pub fn note_contact(&self, primary_head: Option<u64>, commit_ts_ms: Option<i64>) {
-        *self.last_contact_boottime_ms.lock() = Some(boottime_ms());
+    /// Record verified primary contact and update `CLOCK_BOOTTIME`-based lag tracking.
+    pub fn note_contact(&self, applied: u64, primary_head: Option<u64>) {
+        let now = boottime_ms();
+        *self.last_contact_boottime_ms.lock() = Some(now);
         if let Some(h) = primary_head {
             *self.primary_head.lock() = Some(h);
+            let mut lag_since = self.lag_since_boottime_ms.lock();
+            if h > applied {
+                lag_since.get_or_insert(now);
+            } else {
+                *lag_since = None;
+            }
         }
-        if let Some(ts) = commit_ts_ms {
-            *self.last_primary_commit_ms.lock() = Some(ts);
+    }
+
+    /// Update observed primary head without modifying last contact time (used when a
+    /// response reports a newer primary head while catching up).
+    pub fn note_progress(&self, applied: u64, primary_head: Option<u64>) {
+        let now = boottime_ms();
+        if let Some(h) = primary_head {
+            *self.primary_head.lock() = Some(h);
+            let mut lag_since = self.lag_since_boottime_ms.lock();
+            if h > applied {
+                lag_since.get_or_insert(now);
+            } else {
+                *lag_since = None;
+            }
         }
     }
 
@@ -196,15 +220,14 @@ impl FollowerHandle {
         let lag_ms = if matches!(
             state,
             FollowerState::Disconnected | FollowerState::Bootstrapping
-        ) {
+        ) || primary_head.is_none()
+        {
             None
         } else if lag_commits == Some(0) {
             Some(0)
         } else {
-            let now_wall = chrono::Utc::now().timestamp_millis();
-            (*self.last_primary_commit_ms.lock())
-                .map(|ts| now_wall.saturating_sub(ts).max(0) as u64)
-                .or(last_contact_age_ms)
+            let since = *self.lag_since_boottime_ms.lock();
+            Some(since.map_or(0, |t0| now_boot.saturating_sub(t0)))
         };
 
         let last_error = state
@@ -238,6 +261,13 @@ impl FollowerHandle {
             other => {
                 return (false, Some(format!("replica state is '{other}'")));
             }
+        }
+        // Require at least one verified primary contact and known head before reporting ready (P2-2).
+        if snap.last_contact_boottime_ms.is_none() || snap.primary_head.is_none() {
+            return (
+                false,
+                Some("replica has not established verified primary contact".into()),
+            );
         }
         if let Some(max_c) = snap.max_lag_commits
             && let Some(lag_c) = snap.lag_commits
@@ -282,35 +312,82 @@ impl ActiveCapture {
     }
 }
 
-/// Per-dataset cache of recent `(seq, record_hash)` pairs emitted on the primary stream.
-#[derive(Default)]
-struct DatasetHashCache {
-    dataset_id: Option<uuid::Uuid>,
-    entries: BTreeMap<u64, [u8; 32]>,
-    order: VecDeque<u64>,
+/// Slot in the capture registry: reserved atomically while building so concurrent
+/// `POST /captures` requests cannot exceed `--replication-max-captures` (P1-10).
+pub enum CaptureSlot {
+    Building {
+        dataset: String,
+        created_at: Instant,
+        ttl: Duration,
+    },
+    Ready(Arc<ActiveCapture>),
 }
 
-impl DatasetHashCache {
-    fn get(&self, dataset_id: uuid::Uuid, seq: u64) -> Option<[u8; 32]> {
-        if self.dataset_id != Some(dataset_id) {
-            return None;
+impl CaptureSlot {
+    fn dataset(&self) -> &str {
+        match self {
+            CaptureSlot::Building { dataset, .. } => dataset,
+            CaptureSlot::Ready(c) => &c.dataset,
         }
-        self.entries.get(&seq).copied()
     }
 
-    fn insert(&mut self, dataset_id: uuid::Uuid, seq: u64, hash: [u8; 32]) {
-        if self.dataset_id != Some(dataset_id) {
-            self.dataset_id = Some(dataset_id);
-            self.entries.clear();
-            self.order.clear();
+    fn is_expired(&self) -> bool {
+        match self {
+            CaptureSlot::Building {
+                created_at, ttl, ..
+            } => created_at.elapsed() > *ttl,
+            CaptureSlot::Ready(c) => c.is_expired(),
         }
-        if self.entries.insert(seq, hash).is_none() {
-            self.order.push_back(seq);
-            while self.order.len() > MAX_CACHED_HASHES {
-                if let Some(old) = self.order.pop_front() {
-                    self.entries.remove(&old);
-                }
+    }
+}
+
+/// RAII guard for a reserved capture slot; releases the slot if building fails or cancels.
+pub struct CaptureReservation {
+    mgr: Arc<ReplicationManager>,
+    id: String,
+    committed: bool,
+}
+
+impl CaptureReservation {
+    pub fn commit(mut self, cap: Arc<ActiveCapture>) {
+        self.mgr
+            .captures
+            .lock()
+            .insert(self.id.clone(), CaptureSlot::Ready(cap));
+        self.committed = true;
+    }
+}
+
+impl Drop for CaptureReservation {
+    fn drop(&mut self) {
+        if !self.committed {
+            let mut map = self.mgr.captures.lock();
+            if matches!(map.get(&self.id), Some(CaptureSlot::Building { .. })) {
+                map.remove(&self.id);
             }
+        }
+    }
+}
+
+/// Remove abandoned `databases/.seed-*` staging directories left behind by an interrupted
+/// server-side bootstrap, catch-up, or reseed (P2-6).
+pub fn cleanup_server_seed_dirs(data_dir: &Path) {
+    let databases = data_dir.join("databases");
+    let Ok(entries) = std::fs::read_dir(&databases) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name.starts_with(SEED_DIR_PREFIX)
+            && entry.file_type().is_ok_and(|t| t.is_dir())
+            && let Err(e) = std::fs::remove_dir_all(entry.path())
+        {
+            tracing::warn!(
+                target: "sparkles::replication",
+                dir = %entry.path().display(),
+                error = %e,
+                "failed to clean up abandoned server replication staging directory"
+            );
         }
     }
 }
@@ -382,28 +459,68 @@ pub struct DatasetReplicationReadiness {
 pub struct ReplicationManager {
     pub config: ArcSwap<ReplicationConfig>,
     pub peers: Arc<PeerRoster>,
-    pub captures: Mutex<BTreeMap<String, Arc<ActiveCapture>>>,
+    /// True when static mTLS peer allowlist authentication is active (even if all peers
+    /// are later revoked via reload, so open-server fallback can never bypass it; P1-1/P1-2).
+    peer_auth_enforced: AtomicBool,
+    pub captures: Mutex<BTreeMap<String, CaptureSlot>>,
     pub followers: RwLock<BTreeMap<String, Arc<FollowerHandle>>>,
+    /// Per-dataset async mutex serializing `promote`, `demote`, `follow`, and `reseed` (P1-8).
+    role_locks: Mutex<BTreeMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    /// Existing datasets configured as replicas whose durable role conversion failed at
+    /// startup; fenced from accepting writes until resolved (P1-8).
+    startup_fenced: RwLock<BTreeSet<String>>,
     pub metrics: ReplicationMetrics,
-    hash_cache: Mutex<BTreeMap<String, DatasetHashCache>>,
     auth_policy_digest: ArcSwap<String>,
 }
 
 impl ReplicationManager {
     pub fn new(config: ReplicationConfig, peers: Arc<PeerRoster>) -> Arc<Self> {
+        let enforced =
+            config.peer_roster_file.is_some() || !config.peers.is_empty() || !peers.is_empty();
         Arc::new(Self {
             config: ArcSwap::from_pointee(config),
             peers,
+            peer_auth_enforced: AtomicBool::new(enforced),
             captures: Mutex::new(BTreeMap::new()),
             followers: RwLock::new(BTreeMap::new()),
+            role_locks: Mutex::new(BTreeMap::new()),
+            startup_fenced: RwLock::new(BTreeSet::new()),
             metrics: ReplicationMetrics::default(),
-            hash_cache: Mutex::new(BTreeMap::new()),
             auth_policy_digest: ArcSwap::from_pointee(String::new()),
         })
     }
 
     pub fn disabled() -> Arc<Self> {
         Self::new(ReplicationConfig::default(), PeerRoster::empty())
+    }
+
+    /// Enable or query whether replication data routes require static mTLS peer auth
+    /// independently of `--auth-config` (P1-1).
+    pub fn set_peer_auth_enforced(&self, enforced: bool) {
+        self.peer_auth_enforced.store(enforced, Ordering::Release);
+    }
+
+    pub fn peer_auth_enforced(&self) -> bool {
+        self.peer_auth_enforced.load(Ordering::Acquire) || !self.peers.is_empty()
+    }
+
+    /// Per-dataset lock serializing administrative role transitions and reseeds (P1-8).
+    pub fn role_lock(&self, ds: &str) -> Arc<tokio::sync::Mutex<()>> {
+        self.role_locks
+            .lock()
+            .entry(ds.to_string())
+            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+            .clone()
+    }
+
+    /// Whether `ds` is fenced at startup because a configured replica conversion failed.
+    pub fn is_startup_fenced(&self, ds: &str) -> bool {
+        self.startup_fenced.read().contains(ds)
+    }
+
+    /// Clear any startup conversion fence on `ds` after an explicit role transition.
+    pub fn clear_startup_fence(&self, ds: &str) {
+        self.startup_fenced.write().remove(ds);
     }
 
     /// Look up a static mTLS peer by its verified leaf SPKI SHA-256 bytes.
@@ -428,51 +545,59 @@ impl ReplicationManager {
         (**self.auth_policy_digest.load()).clone()
     }
 
-    pub fn cached_record_hash(
-        &self,
+    /// Atomically prune expired captures, enforce `max_captures`, and reserve a slot for
+    /// `id` before building the capture so concurrent requests cannot exceed the cap (P1-10).
+    pub fn try_reserve_capture(
+        self: &Arc<Self>,
         ds: &str,
-        dataset_id: uuid::Uuid,
-        seq: u64,
-    ) -> Option<[u8; 32]> {
-        self.hash_cache
-            .lock()
-            .get(ds)
-            .and_then(|c| c.get(dataset_id, seq))
-    }
-
-    pub fn note_record_hash(&self, ds: &str, dataset_id: uuid::Uuid, seq: u64, hash: [u8; 32]) {
-        self.hash_cache
-            .lock()
-            .entry(ds.to_string())
-            .or_default()
-            .insert(dataset_id, seq, hash);
+        id: &str,
+        max_captures: usize,
+        ttl: Duration,
+    ) -> std::result::Result<CaptureReservation, usize> {
+        let mut map = self.captures.lock();
+        map.retain(|_, slot| !slot.is_expired());
+        let active = map.values().filter(|s| s.dataset() == ds).count();
+        if active >= max_captures {
+            return Err(active);
+        }
+        map.insert(
+            id.to_string(),
+            CaptureSlot::Building {
+                dataset: ds.to_string(),
+                created_at: Instant::now(),
+                ttl,
+            },
+        );
+        Ok(CaptureReservation {
+            mgr: Arc::clone(self),
+            id: id.to_string(),
+            committed: false,
+        })
     }
 
     /// Prune expired captures and return count of currently active captures for `ds`.
     pub fn prune_and_count_captures(&self, ds: &str) -> usize {
         let mut map = self.captures.lock();
         map.retain(|_, c| !c.is_expired());
-        map.values().filter(|c| c.dataset == ds).count()
-    }
-
-    pub fn insert_capture(&self, cap: Arc<ActiveCapture>) {
-        self.captures.lock().insert(cap.id.clone(), cap);
+        map.values().filter(|c| c.dataset() == ds).count()
     }
 
     pub fn get_capture(&self, ds: &str, id: &str) -> Option<Arc<ActiveCapture>> {
         let mut map = self.captures.lock();
         map.retain(|_, c| !c.is_expired());
-        let c = map.get(id)?.clone();
+        let CaptureSlot::Ready(c) = map.get(id)? else {
+            return None;
+        };
         if c.dataset != ds {
             return None;
         }
         c.touch();
-        Some(c)
+        Some(c.clone())
     }
 
     pub fn remove_capture(&self, ds: &str, id: &str) -> bool {
         let mut map = self.captures.lock();
-        if map.get(id).is_some_and(|c| c.dataset == ds) {
+        if map.get(id).is_some_and(|c| c.dataset() == ds) {
             map.remove(id);
             true
         } else {
@@ -484,14 +609,14 @@ impl ReplicationManager {
         let mut map = self.captures.lock();
         map.retain(|_, c| !c.is_expired());
         map.values()
-            .filter(|c| c.dataset == ds)
-            .map(|c| {
-                serde_json::json!({
+            .filter_map(|slot| match slot {
+                CaptureSlot::Ready(c) if c.dataset == ds => Some(serde_json::json!({
                     "id": c.id,
                     "commit": c.manifest.commit.seq,
                     "expires": c.manifest.expires,
                     "files": c.manifest.files.len(),
-                })
+                })),
+                _ => None,
             })
             .collect()
     }
@@ -510,8 +635,10 @@ impl ReplicationManager {
         match role {
             Role::Primary => DatasetReplicationReadiness {
                 role: "primary".into(),
-                ready: true,
-                reason: None,
+                ready: !self.is_startup_fenced(ds),
+                reason: self
+                    .is_startup_fenced(ds)
+                    .then(|| "configured replica conversion is unresolved".into()),
                 state: None,
                 lag_commits: None,
                 lag_ms: None,
@@ -570,13 +697,65 @@ impl ReplicationManager {
         None
     }
 
-    /// Start configured follower tasks, guard unconfigured existing replicas, and start
-    /// periodic capture TTL & peer-roster maintenance tasks.
+    /// Decide whether a configured `ReplicaSpec` should spawn a follower for `ds`, honoring
+    /// persisted administrative transitions (`promote`, `demote`) and synchronously fencing
+    /// non-promoted existing primaries before serving writes (P1-8).
+    fn prepare_configured_follower(&self, st: &Arc<AppState>, spec: &ReplicaSpec) -> bool {
+        match st.lookup(&spec.dataset) {
+            crate::state::Lookup::Missing => true,
+            crate::state::Lookup::Unavailable(_) => true,
+            crate::state::Lookup::Open(d) => match d.store.role() {
+                Role::Replica { .. } => true,
+                Role::Demoted => {
+                    tracing::warn!(
+                        target: "sparkles::replication",
+                        dataset = %spec.dataset,
+                        "dataset is persisted as demoted; honoring persisted role instead of starting configured follower"
+                    );
+                    false
+                }
+                Role::Primary => {
+                    let rep_file = d.store.replication_file();
+                    if rep_file.last_transition.as_deref() == Some("promote")
+                        || !d.store.lineage().is_empty()
+                    {
+                        tracing::warn!(
+                            target: "sparkles::replication",
+                            dataset = %spec.dataset,
+                            "dataset was administratively promoted to primary; honoring persisted primary role"
+                        );
+                        return false;
+                    }
+                    // Non-promoted existing primary configured as replica: fence durably
+                    // BEFORE building the HTTP client or opening writes (P1-8).
+                    if let Err(e) = d.store.set_primary_ref(spec.primary_ref()) {
+                        tracing::error!(
+                            target: "sparkles::replication",
+                            dataset = %spec.dataset,
+                            error = %e,
+                            "failed to convert existing primary to replica; fencing writes until resolved"
+                        );
+                        self.startup_fenced.write().insert(spec.dataset.clone());
+                        return false;
+                    }
+                    true
+                }
+            },
+        }
+    }
+
+    /// Start configured follower tasks, guard unconfigured existing replicas, sweep
+    /// abandoned server staging dirs, and start periodic capture TTL & peer-roster tasks.
     pub fn start_background(self: &Arc<Self>, st: Arc<AppState>) {
-        // 1. Spawn configured followers.
+        // 0. Clean abandoned `databases/.seed-*` staging directories on startup (P2-6).
+        cleanup_server_seed_dirs(&st.data_dir);
+
+        // 1. Spawn configured followers while honoring persisted role transitions & fencing.
         let cfg = self.config.load_full();
         for spec in &cfg.replicas {
-            follower::spawn_or_replace(st.clone(), spec.dataset.clone(), spec.clone());
+            if self.prepare_configured_follower(&st, spec) {
+                follower::spawn_or_replace(st.clone(), spec.dataset.clone(), spec.clone());
+            }
         }
 
         // 2. Warn about existing replica datasets on disk that have no configured follower:
@@ -618,7 +797,7 @@ impl ReplicationManager {
         });
     }
 
-    /// Reload replication config & peer roster on SIGHUP (spec F10 §7).
+    /// Reload replication config & peer roster on SIGHUP (spec F10 §7, P1-2, P1-8).
     pub fn reload_on_sighup(&self, st: &Arc<AppState>) {
         if let Err(e) = self.peers.reload() {
             tracing::error!(target: "sparkles::replication", "peer roster reload failed: {e:#}");
@@ -627,20 +806,24 @@ impl ReplicationManager {
         if cfg.config_file.is_some() {
             match cfg.reload_file() {
                 Ok((new_replicas, inline_peers)) => {
-                    if !inline_peers.is_empty()
-                        && let Err(e) = self.peers.replace_inline(inline_peers)
-                    {
+                    // Always replace the inline peer map on successful config reload,
+                    // including when the final peer was removed (`inline_peers` empty; P1-2).
+                    if !inline_peers.is_empty() {
+                        self.peer_auth_enforced.store(true, Ordering::Release);
+                    }
+                    if let Err(e) = self.peers.replace_inline(inline_peers) {
                         tracing::error!(
                             target: "sparkles::replication",
                             "inline peer roster reload failed: {e:#}"
                         );
                     }
-                    // Update existing follower specs dynamically (lag bounds, token file, etc.).
+                    // Update existing follower specs dynamically and honor persisted roles
+                    // before spawning any new follower (P1-8).
                     for spec in &new_replicas {
                         if let Some(fh) = self.follower(&spec.dataset) {
                             *fh.spec.write() = spec.clone();
                             fh.wake.notify_one();
-                        } else {
+                        } else if self.prepare_configured_follower(st, spec) {
                             follower::spawn_or_replace(
                                 st.clone(),
                                 spec.dataset.clone(),

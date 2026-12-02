@@ -49,6 +49,7 @@ pub async fn promote(
     Query(q): Query<PromoteParams>,
     body: Option<Json<PromoteBody>>,
 ) -> Result<Response, ApiError> {
+    let _role_guard = st.replication.role_lock(&ds).lock_owned().await;
     let dataset = open_dataset(&st, &ds)?;
     if !dataset.store.role().is_replica() {
         return Err(ApiError::new(
@@ -79,17 +80,29 @@ pub async fn promote(
         }
     }
 
-    // Stop the follower task before mutating role & dataset identity.
-    follower::stop_follower(&st, &ds);
+    // Stop and drain the follower task before mutating role & dataset identity (P1-8).
+    follower::stop_follower_and_drain(&st, &ds).await;
 
     let ds_handle = Arc::clone(&dataset);
+    let st_save = Arc::clone(&st);
+    let ds_name = ds.clone();
     let (new_id, entry, lineage) = tokio::task::spawn_blocking(move || {
         let (nid, entry) = ds_handle.store.promote()?;
         let lineage = ds_handle.store.lineage();
+        if let Err(e) = st_save.catalog.save() {
+            tracing::warn!(
+                target: "sparkles::replication",
+                dataset = %ds_name,
+                error = %e,
+                "failed to persist updated catalog identity after promote"
+            );
+        }
         Ok::<_, sparkles::error::Error>((nid, entry, lineage))
     })
     .await
     .map_err(|e| ApiError::internal(&format!("promote task failed: {e}")))??;
+
+    st.replication.clear_startup_fence(&ds);
 
     Ok((
         StatusCode::OK,
@@ -97,8 +110,10 @@ pub async fn promote(
             "dataset": ds,
             "role": "primary",
             "datasetId": new_id.to_string(),
-            "previousDatasetId": entry.id.to_string(),
-            "forkSeq": entry.end,
+            "forkedFrom": {
+                "id": entry.id.to_string(),
+                "seq": entry.end,
+            },
             "lineage": lineage,
         })),
     )
@@ -111,13 +126,20 @@ pub async fn demote(
     State(st): State<Arc<AppState>>,
     Path(ds): Path<String>,
 ) -> Result<Response, ApiError> {
+    let _role_guard = st.replication.role_lock(&ds).lock_owned().await;
     let dataset = open_dataset(&st, &ds)?;
-    follower::stop_follower(&st, &ds);
+    follower::stop_follower_and_drain(&st, &ds).await;
 
     let ds_handle = Arc::clone(&dataset);
-    tokio::task::spawn_blocking(move || ds_handle.store.set_role(Role::Demoted))
-        .await
-        .map_err(|e| ApiError::internal(&format!("demote task failed: {e}")))??;
+    tokio::task::spawn_blocking(move || {
+        ds_handle
+            .store
+            .set_role_with_transition(Role::Demoted, Some("demote"))
+    })
+    .await
+    .map_err(|e| ApiError::internal(&format!("demote task failed: {e}")))??;
+
+    st.replication.clear_startup_fence(&ds);
 
     Ok((
         StatusCode::OK,
@@ -157,13 +179,13 @@ pub async fn follow(
     Path(ds): Path<String>,
     Json(body): Json<FollowBody>,
 ) -> Result<Response, ApiError> {
+    let _role_guard = st.replication.role_lock(&ds).lock_owned().await;
     validate_primary_url(&body.primary, body.allow_http)
         .map_err(|e| ApiError::bad_request(&format!("{e:#}")))?;
 
-    // Check SSRF / outbound policy unless explicitly permitted on loopback in tests.
-    if !body.allow_http
-        && let Err(e) = st.outbound.check_url(&body.primary)
-    {
+    // Always enforce SSRF / outbound policy on HTTP-admin-supplied primary URLs,
+    // regardless of `allowHttp` (P2-3).
+    if let Err(e) = st.outbound.check_url(&body.primary) {
         return Err(ApiError::new(
             StatusCode::FORBIDDEN,
             json!({
@@ -187,6 +209,7 @@ pub async fn follow(
         spec.token_file = cfg.default_token_file.clone();
     }
     spec.allow_http = body.allow_http;
+    spec.enforce_outbound = true;
     if body.tls_ca.is_some() {
         spec.ca_file = body.tls_ca;
     }
@@ -219,14 +242,22 @@ pub async fn follow(
                 }),
             ));
         }
+        follower::stop_follower_and_drain(&st, &ds).await;
         let ds_handle = Arc::clone(&dataset);
         let pref = PrimaryRef {
             url: spec.primary.clone(),
             dataset: pds.clone(),
         };
-        tokio::task::spawn_blocking(move || ds_handle.store.set_primary_ref(pref))
-            .await
-            .map_err(|e| ApiError::internal(&format!("set_primary_ref task failed: {e}")))??;
+        tokio::task::spawn_blocking(move || {
+            ds_handle
+                .store
+                .set_role_with_transition(Role::Replica { primary: pref }, Some("follow"))
+        })
+        .await
+        .map_err(|e| ApiError::internal(&format!("set_primary_ref task failed: {e}")))??;
+        st.replication.clear_startup_fence(&ds);
+    } else {
+        follower::stop_follower_and_drain(&st, &ds).await;
     }
 
     follower::spawn_or_replace(Arc::clone(&st), ds.clone(), spec.clone());
@@ -258,6 +289,8 @@ pub async fn pause(
     *fh.paused.lock() = true;
     fh.set_state(FollowerState::Paused);
     fh.wake.notify_one();
+    // Wait for any in-flight blocking apply to finish so pause is immediately quiescent.
+    let _work = fh.work_lock.lock().await;
     Ok((
         StatusCode::OK,
         Json(json!({ "dataset": ds, "state": "paused" })),
@@ -300,6 +333,7 @@ pub async fn reseed(
     State(st): State<Arc<AppState>>,
     Path(ds): Path<String>,
 ) -> Result<Response, ApiError> {
+    let _role_guard = st.replication.role_lock(&ds).lock_owned().await;
     let Some(fh) = st.replication.follower(&ds) else {
         return Err(ApiError::not_found(&format!(
             "no configured replication follower for /{ds}"
@@ -461,6 +495,86 @@ fn is_fenced_mutation(
     }
 }
 
+/// Return true if `(route, method, uri, headers)` is a dataset read route where
+/// `minCommit` / `Sparkles-Min-Commit` and replica `at=commit:N` waits apply (P2-4).
+fn is_dataset_read_route(
+    route: &str,
+    method: &Method,
+    uri: &axum::http::Uri,
+    headers: &HeaderMap,
+) -> bool {
+    let safe = matches!(*method, Method::GET | Method::HEAD);
+    match route {
+        "/{ds}" => {
+            if safe {
+                return true;
+            }
+            if *method != Method::POST {
+                return false;
+            }
+            let ct = headers
+                .get(header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("")
+                .split(';')
+                .next()
+                .unwrap_or("")
+                .trim()
+                .to_ascii_lowercase();
+            let params = Params::from_query(uri);
+            if params.get("update").is_some() || ct == "application/sparql-update" {
+                return false;
+            }
+            params.get("query").is_some()
+                || ct == "application/sparql-query"
+                || ct == "application/x-www-form-urlencoded"
+        }
+        "/{ds}/sparql"
+        | "/{ds}/query"
+        | "/{ds}/queries/{name}"
+        | "/{ds}/explain"
+        | "/{ds}/text"
+        | "/{ds}/graphql" => safe || *method == Method::POST,
+        "/{ds}/get"
+        | "/{ds}/data"
+        | "/{ds}/{*graph}"
+        | "/{ds}/diff"
+        | "/{ds}/changes"
+        | "/{ds}/history"
+        | "/{ds}/geo"
+        | "/{ds}/live"
+        | "/{ds}/prefixes"
+        | "/{ds}/sources"
+        | "/{ds}/graphql/schema"
+        | "/$/commits/{ds}"
+        | "/$/commits/{ds}/timeline"
+        | "/$/commits/{ds}/{reference}"
+        | "/$/commit-graph/{ds}"
+        | "/$/stats/{ds}"
+        | "/$/prefixes/{ds}"
+        | "/$/schema/{ds}"
+        | "/$/schema/{ds}/classes"
+        | "/$/schema/{ds}/predicates"
+        | "/$/schema/{ds}/shapes"
+        | "/$/schema/{ds}/constraints"
+        | "/$/schema/{ds}/profiles"
+        | "/$/schema/{ds}/diff" => safe,
+        "/{ds}/shacl"
+        | "/{ds}/shex"
+        | "/{ds}/check"
+        | "/{ds}/recall"
+        | "/{ds}/sparql/diff"
+        | "/{ds}/sparql/diagnose"
+        | "/{ds}/sparql/explain"
+        | "/{ds}/ask"
+        | "/{ds}/memory/brief"
+        | "/{ds}/claims/resolve"
+        | "/{ds}/claims/identities"
+        | "/{ds}/claims/dependents" => *method == Method::POST,
+        _ => false,
+    }
+}
+
 /// Extract requested `minCommit` (or replica `at=commit:N`) and bounded wait duration.
 fn parse_min_commit(
     req: &Request,
@@ -551,8 +665,18 @@ pub async fn replication_middleware(
     let store = &dataset.store;
     let role = store.role();
 
-    // 1. Write & followed-settings fencing on Replica / Demoted datasets.
-    if !role.is_primary() && is_fenced_mutation(route_str, req.method(), req.uri(), req.headers()) {
+    // 1. Write & followed-settings fencing on Replica / Demoted / startup-fenced datasets.
+    let mutation = is_fenced_mutation(route_str, req.method(), req.uri(), req.headers());
+    if mutation && st.replication.is_startup_fenced(&ds_name) {
+        return json_error_resp(
+            StatusCode::FORBIDDEN,
+            json!({
+                "error": format!("dataset /{ds_name} is fenced after a failed startup replica conversion"),
+                "code": "replica-conversion-failed",
+            }),
+        );
+    }
+    if !role.is_primary() && mutation {
         return match role {
             Role::Replica { .. } => {
                 let mut body = json!({
@@ -575,11 +699,16 @@ pub async fn replication_middleware(
         };
     }
 
-    // 2. Read-your-writes `minCommit` / `Sparkles-Min-Commit` & replica `at=commit:N` wait.
-    let cfg = st.replication.config.load_full();
-    let parsed = match parse_min_commit(&req, role.is_replica(), cfg.min_commit_wait) {
-        Ok(p) => p,
-        Err(e) => return e.into_response(),
+    // 2. Read-your-writes `minCommit` / `Sparkles-Min-Commit` & replica `at=commit:N` wait
+    //    (restricted to dataset read routes; P2-4).
+    let parsed = if is_dataset_read_route(route_str, req.method(), req.uri(), req.headers()) {
+        let cfg = st.replication.config.load_full();
+        match parse_min_commit(&req, role.is_replica(), cfg.min_commit_wait) {
+            Ok(p) => p,
+            Err(e) => return e.into_response(),
+        }
+    } else {
+        None
     };
 
     let req_dataset_id = req
@@ -702,6 +831,10 @@ pub async fn replication_middleware(
                 );
                 r.headers_mut()
                     .insert(header::RETRY_AFTER, HeaderValue::from_static("1"));
+                if let Ok(v) = HeaderValue::from_str(&after.to_string()) {
+                    r.headers_mut()
+                        .insert(crate::http::history::SPARKLES_HEAD, v);
+                }
                 return r;
             }
         }

@@ -1892,12 +1892,22 @@ enum Cmd {
         /// Default maximum seconds to wait for `minCommit` / `Sparkles-Min-Commit` (default 10, max 60)
         #[arg(long, value_name = "SECS", help_heading = "Replication")]
         min_commit_wait: Option<u64>,
-        /// Seconds a primary retains history generations for a known follower (default 3600)
-        #[arg(long, value_name = "SECS", help_heading = "Replication")]
-        replication_hold_ttl: Option<u64>,
-        /// Idle TTL in seconds for an open primary replication capture lease (default 3600)
-        #[arg(long, value_name = "SECS", help_heading = "Replication")]
-        replication_capture_ttl: Option<u64>,
+        /// How long a primary retains history generations for a known follower (e.g. `1h`, `30m`, or seconds; default `1h`; `0` disables holds)
+        #[arg(
+            long,
+            value_name = "DUR",
+            value_parser = replication::config::parse_duration_or_secs,
+            help_heading = "Replication"
+        )]
+        replication_hold_ttl: Option<Duration>,
+        /// Idle TTL for an open primary replication capture lease (e.g. `1h`, `30m`, or seconds; default `1h`)
+        #[arg(
+            long,
+            value_name = "DUR",
+            value_parser = replication::config::parse_duration_or_secs,
+            help_heading = "Replication"
+        )]
+        replication_capture_ttl: Option<Duration>,
         /// Maximum concurrent open replication captures per dataset (default 4)
         #[arg(long, value_name = "N", help_heading = "Replication")]
         replication_max_captures: Option<usize>,
@@ -3335,6 +3345,10 @@ fn run_command(
             // a read-only server writes no index files (it still reads good ones)
             opts.geo_files = !read_only;
             opts.service_cache_files = !read_only;
+            opts.replication_hold_ttl_ms = replication_hold_ttl
+                .unwrap_or(replication::config::DEFAULT_HOLD_TTL)
+                .as_millis()
+                .min(u64::MAX as u128) as u64;
             if let Some(url) = &map_style_url {
                 ui::map_style_origin(url)?;
             }
@@ -3415,8 +3429,8 @@ fn run_command(
                     config_file: replication_config,
                     peer_roster_file: peer_roster_file.clone(),
                     min_commit_wait_secs: min_commit_wait,
-                    hold_ttl: replication_hold_ttl.map(Duration::from_secs),
-                    capture_ttl: replication_capture_ttl.map(Duration::from_secs),
+                    hold_ttl: replication_hold_ttl,
+                    capture_ttl: replication_capture_ttl,
                     max_captures: replication_max_captures,
                 },
             )?;
@@ -3425,7 +3439,10 @@ fn run_command(
             } else {
                 replication::config::PeerRoster::from_peers(rep_cfg.peers.clone(), None)?
             };
+            let peer_auth_enforced =
+                tls_client_ca.is_some() || peer_roster_file.is_some() || !rep_cfg.peers.is_empty();
             let rep_mgr = replication::ReplicationManager::new(rep_cfg, peer_roster);
+            rep_mgr.set_peer_auth_enforced(peer_auth_enforced);
             let auth_bytes = auth_config.as_deref().and_then(|p| std::fs::read(p).ok());
             rep_mgr.set_auth_policy_digest(auth_bytes.as_deref());
             st.replication = rep_mgr;

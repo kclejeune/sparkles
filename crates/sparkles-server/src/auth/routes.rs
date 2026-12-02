@@ -1515,6 +1515,20 @@ fn direct_read_only(st: &AppState, route: &str, uri: &Uri) -> bool {
 /// The CSRF header of ambient principals.
 pub const CSRF_HEADER: &str = "x-sparkles-csrf";
 
+/// Replication data routes subject to independent peer authentication and non-anonymous
+/// enforcement (spec F10 §4.8, R13, P1-1).
+fn is_replication_data_route(route: &str) -> bool {
+    matches!(
+        route,
+        "/$/replication/{ds}"
+            | "/$/replication/{ds}/commits"
+            | "/$/replication/{ds}/captures"
+            | "/$/replication/{ds}/captures/{id}"
+            | "/$/replication/{ds}/captures/{id}/files/{*path}"
+            | "/$/replication/{ds}/settings"
+    )
+}
+
 /// Authenticate, then authorize against the route table (see the module docs).
 pub async fn middleware(State(st): State<Arc<AppState>>, mut req: Request, next: Next) -> Response {
     #[cfg(feature = "auth")]
@@ -1536,6 +1550,61 @@ pub async fn middleware(State(st): State<Arc<AppState>>, mut req: Request, next:
             .map(str::to_string);
         crate::http::add_request_id(&mut r, id);
         return r;
+    }
+    // Enforce static mTLS peer allowlist on replication data routes independently of the
+    // open-server fallback when `--tls-client-ca` / `--peer-roster-file` / `[[peers]]` is
+    // configured (spec F10 §4.8, §13.1, P1-1). Ordinary non-replication routes keep open
+    // TLS behavior.
+    let matched_route = req
+        .extensions()
+        .get::<MatchedPath>()
+        .map(|m| m.as_str().to_string());
+    if let Some(route) = matched_route.as_deref()
+        && is_replication_data_route(route)
+        && st.replication.peer_auth_enforced()
+    {
+        let id = req
+            .headers()
+            .get(&crate::obs::X_REQUEST_ID)
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_string);
+        let peer = req
+            .extensions()
+            .get::<axum::extract::ConnectInfo<super::Peer>>()
+            .map(|c| c.0);
+        let Some(spki) = peer.and_then(|p| p.client_spki_sha256()) else {
+            let mut r = json_error(
+                StatusCode::UNAUTHORIZED,
+                "replication requires an authenticated peer client certificate",
+            );
+            crate::http::add_request_id(&mut r, id);
+            return r;
+        };
+        let Some(matched_peer) = st.replication.lookup_peer(&spki) else {
+            let mut r = json_error(
+                StatusCode::UNAUTHORIZED,
+                "client certificate is not in the replication peer roster",
+            );
+            crate::http::add_request_id(&mut r, id);
+            return r;
+        };
+        let p = Principal::mtls_peer(&matched_peer.node_id, &matched_peer.datasets);
+        let ds = ds_of(route, req.uri()).unwrap_or_default();
+        if p.level_at(&ds, Endpoint::Replication)
+            .is_none_or(|h| h < Level::Read)
+        {
+            let mut r = json_error(
+                StatusCode::FORBIDDEN,
+                &format!(
+                    "replication peer '{}' is not permitted for /{ds}",
+                    matched_peer.node_id
+                ),
+            );
+            crate::http::add_request_id(&mut r, id);
+            return r;
+        }
+        req.extensions_mut().insert(p);
+        return next.run(req).await;
     }
     let local = Principal::local();
     mark_stored_run(&st, &local, &mut req);
@@ -1899,6 +1968,11 @@ async fn enforce(st: &AppState, auth: &super::Auth, mut req: Request, next: Next
             }
         }
         Need::Dataset(lvl) | Need::DatasetAndServer(lvl, _) => {
+            // Replication data routes never admit anonymous callers even when the policy
+            // grants anonymous dataset read access (spec F10 §4.8, R13, P1-1).
+            if is_replication_data_route(&route) && p.is_anonymous() {
+                return finish(deny(Denied::Unauthenticated, unauth(req.headers()), &p));
+            }
             let ds = ds_of(&route, req.uri()).unwrap_or_default();
             // the branch routes need the dataset visible on some branch; their handlers
             // check each branch a request names

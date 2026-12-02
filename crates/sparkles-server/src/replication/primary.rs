@@ -21,10 +21,11 @@ use sparkles::patch::PatchWriter;
 use sparkles::replication::{
     CAPTURE_MANIFEST_FORMAT, CaptureCommitInfo, CaptureDatasetInfo, CaptureFileEntry,
     CaptureManifest, DEFAULT_PIECE_BYTES, LineageCheck, ReplicatedCommit, ReplicationEnvelope,
-    Role, check_lineage, hex_decode_32, hex_encode, write_envelope,
+    Role, check_lineage, compute_cut_anchor_hash, hex_decode_32, hex_encode,
+    validate_capture_rel_path, write_envelope,
 };
 use sparkles::store::DiffOptions;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path as StdPath;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -35,9 +36,10 @@ const HARD_MAX_BYTES: usize = 64 * 1024 * 1024;
 const MAX_COMMITS_PER_RESPONSE: usize = 10_000;
 const MAX_WAIT_SECS: u64 = 60;
 
-/// Followed settings file paths relative to a dataset root on `main` (spec F10 §2.9, R14a).
+/// Followed settings file paths relative to a dataset root on `main` (spec F10 §4.6, R14a).
+/// `prefixes.json` and `prefixes-removed.json` travel in the typed `prefixes` and
+/// `removedPrefixes` fields of [`FollowedSettingsPayload`].
 pub const FOLLOWED_SETTINGS_FILES: &[&str] = &[
-    "prefixes.json",
     "queries.json",
     "reasoning.json",
     "rdfs.json",
@@ -48,14 +50,66 @@ pub const FOLLOWED_SETTINGS_FILES: &[&str] = &[
     "vector.json",
 ];
 
+/// Return true if `rel` is explicitly permitted inside a followed-settings bundle (P1-9).
+pub fn is_allowed_followed_settings_path(rel: &str) -> bool {
+    if FOLLOWED_SETTINGS_FILES.contains(&rel) {
+        return true;
+    }
+    if let Some(name) = rel.strip_prefix("validation/") {
+        return !name.is_empty()
+            && !name.contains('/')
+            && !name.contains('\\')
+            && !name.contains('\0')
+            && name != "."
+            && name != "..";
+    }
+    false
+}
+
 /// Payload returned by `GET /$/replication/{ds}/settings`.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct FollowedSettingsPayload {
     pub tag: String,
     pub prefixes: BTreeMap<String, String>,
-    /// Relative path -> base64-encoded file bytes.
+    #[serde(default)]
+    pub removed_prefixes: BTreeSet<String>,
+    /// Relative path -> base64-encoded file bytes (allowlisted paths only).
     pub files: BTreeMap<String, String>,
+}
+
+/// Compute the canonical SHA-256 settings tag over typed prefixes, removed prefixes, and
+/// decoded allowlisted settings files. Used by both primary and follower to verify integrity.
+pub fn compute_followed_settings_tag(
+    prefixes: &BTreeMap<String, String>,
+    removed_prefixes: &BTreeSet<String>,
+    files: &BTreeMap<String, Vec<u8>>,
+) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(b"sparkles-followed-settings-v2\0");
+
+    for (k, v) in prefixes {
+        hasher.update(b"P\0");
+        hasher.update((k.len() as u32).to_le_bytes());
+        hasher.update(k.as_bytes());
+        hasher.update((v.len() as u32).to_le_bytes());
+        hasher.update(v.as_bytes());
+    }
+    for k in removed_prefixes {
+        hasher.update(b"R\0");
+        hasher.update((k.len() as u32).to_le_bytes());
+        hasher.update(k.as_bytes());
+    }
+    for (rel, bytes) in files {
+        hasher.update(b"F\0");
+        hasher.update((rel.len() as u32).to_le_bytes());
+        hasher.update(rel.as_bytes());
+        hasher.update((bytes.len() as u64).to_le_bytes());
+        hasher.update(bytes);
+    }
+
+    let digest: [u8; 32] = hasher.finalize().into();
+    format!("sha256:{}", hex_encode(&digest))
 }
 
 /// Collect the dataset's followed settings files and compute their canonical SHA-256 tag.
@@ -64,30 +118,22 @@ pub fn collect_followed_settings(
     root: Option<&StdPath>,
 ) -> FollowedSettingsPayload {
     let prefixes = store.prefixes();
-    let mut files: BTreeMap<String, String> = BTreeMap::new();
-    let mut hasher = Sha256::new();
-    hasher.update(b"sparkles-followed-settings-v1\0");
-
-    for (k, v) in &prefixes {
-        hasher.update(b"P\0");
-        hasher.update((k.len() as u32).to_le_bytes());
-        hasher.update(k.as_bytes());
-        hasher.update((v.len() as u32).to_le_bytes());
-        hasher.update(v.as_bytes());
-    }
+    let removed_prefixes = store.removed_prefixes();
+    let mut raw_files: BTreeMap<String, Vec<u8>> = BTreeMap::new();
 
     if let Some(dir) = root {
         let mut rel_paths: Vec<String> = FOLLOWED_SETTINGS_FILES
             .iter()
             .map(|s| (*s).to_string())
             .collect();
-        // Also include validation shapes/schemas stored under `validation/` if present.
+        // Also include validation shapes/schemas stored directly under `validation/` if present.
         let val_dir = dir.join("validation");
         if let Ok(entries) = std::fs::read_dir(&val_dir) {
             let mut extra: Vec<String> = entries
                 .flatten()
                 .filter(|e| e.file_type().is_ok_and(|t| t.is_file()))
                 .filter_map(|e| e.file_name().to_str().map(|n| format!("validation/{n}")))
+                .filter(|rel| is_allowed_followed_settings_path(rel))
                 .collect();
             extra.sort();
             rel_paths.extend(extra);
@@ -96,26 +142,99 @@ pub fn collect_followed_settings(
         for rel in rel_paths {
             let path = dir.join(&rel);
             if let Ok(bytes) = std::fs::read(&path) {
-                hasher.update(b"F\0");
-                hasher.update((rel.len() as u32).to_le_bytes());
-                hasher.update(rel.as_bytes());
-                hasher.update((bytes.len() as u64).to_le_bytes());
-                hasher.update(&bytes);
-                files.insert(
-                    rel,
-                    base64::engine::general_purpose::STANDARD.encode(&bytes),
-                );
+                raw_files.insert(rel, bytes);
             }
         }
     }
 
-    let digest: [u8; 32] = hasher.finalize().into();
-    let tag = format!("sha256:{}", hex_encode(&digest));
+    let tag = compute_followed_settings_tag(&prefixes, &removed_prefixes, &raw_files);
+    let files = raw_files
+        .into_iter()
+        .map(|(rel, bytes)| {
+            (
+                rel,
+                base64::engine::general_purpose::STANDARD.encode(&bytes),
+            )
+        })
+        .collect();
     FollowedSettingsPayload {
         tag,
         prefixes,
+        removed_prefixes,
         files,
     }
+}
+
+/// Resolve the canonical `recordHash` for commit `target_seq` strictly from committed store
+/// state and persisted anchors — never trusting caller-supplied hashes (P1-6).
+///
+/// Returns `Error::HistoryGone` if no persisted anchor covers the history prefix needed to
+/// compute `target_seq`.
+pub fn resolve_canonical_hash(
+    store: &sparkles::store::Store,
+    target_seq: u64,
+) -> Result<[u8; 32], Error> {
+    if target_seq == 0 {
+        return Ok([0u8; 32]);
+    }
+    if let Some(h) = store.canonical_record_hash(target_seq)? {
+        return Ok(h);
+    }
+
+    // Find the highest persisted/cached anchor strictly below `target_seq` (or genesis 0).
+    let rep = store.replication_file();
+    let (start_seq, mut parent_hash) = rep
+        .record_hashes
+        .range(..target_seq)
+        .next_back()
+        .map(|(&s, hex)| Ok::<_, Error>((s, hex_decode_32(hex)?)))
+        .transpose()?
+        .unwrap_or((0, [0u8; 32]));
+
+    for seq in (start_seq + 1)..=target_seq {
+        let info = store.commit(seq).ok_or_else(|| {
+            Error::HistoryGone(Box::new(sparkles::history::HistoryGone {
+                message: format!("commit {seq} is no longer reconstructable"),
+                seq: Some(seq),
+                at: None,
+                head: store.head_commit().seq,
+                snapshot: None,
+                reconstructable: Vec::new(),
+                metadata: None,
+            }))
+        })?;
+        let next_bnode = store.commit_next_bnode(seq)?;
+        let ann = store.annotation(seq);
+        let origin_id = store.origin_dataset_id(seq);
+        let env = if info.bulk {
+            ReplicationEnvelope::bulk_copy(
+                origin_id,
+                seq,
+                parent_hash,
+                info,
+                next_bnode,
+                ann.as_ref().and_then(|a| a.message.clone()),
+                ann.as_ref().and_then(|a| a.digest),
+            )
+        } else {
+            let diff = store.diff(
+                &At::Commit(seq - 1),
+                &At::Commit(seq),
+                &DiffOptions::default(),
+            )?;
+            let rc = ReplicatedCommit {
+                commit: info,
+                next_bnode,
+                message: ann.as_ref().and_then(|a| a.message.clone()),
+                digest: ann.as_ref().and_then(|a| a.digest),
+                changes: diff.iter().collect(),
+            };
+            ReplicationEnvelope::data_commit(origin_id, seq, parent_hash, rc)
+        };
+        parent_hash = env.record_hash;
+        store.note_canonical_record_hash(seq, parent_hash, seq == target_seq)?;
+    }
+    Ok(parent_hash)
 }
 
 fn open_dataset(st: &AppState, ds: &str) -> Result<Arc<crate::state::Dataset>, ApiError> {
@@ -273,6 +392,29 @@ pub struct CommitsQuery {
     pub follower: Option<String>,
 }
 
+fn history_gone_error(store: &sparkles::store::Store, head: u64, seq: u64) -> ApiError {
+    let hist = store.history();
+    let body = json!({
+        "error": format!("commit {seq} history is no longer retained"),
+        "code": "history-gone",
+        "head": head,
+        "oldestReconstructable": hist.oldest_reconstructable(),
+    });
+    ApiError::new(StatusCode::GONE, body)
+}
+
+fn validate_follower_name(raw: Option<&str>) -> Result<Option<&str>, ApiError> {
+    let Some(name) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    if name.len() > 128 || name.chars().any(|c| c.is_control()) {
+        return Err(ApiError::bad_request(
+            "invalid follower query parameter (max 128 printable characters)",
+        ));
+    }
+    Ok(Some(name))
+}
+
 /// `GET /$/replication/{ds}/commits` — long-poll replication commit stream (spec F10 §2.3.1, §4.1).
 pub async fn commits(
     State(st): State<Arc<AppState>>,
@@ -283,6 +425,7 @@ pub async fn commits(
     let dataset = open_dataset(&st, &ds)?;
     let ds_id = dataset.store.dataset_id();
     let lineage = dataset.store.lineage();
+    let follower_name = validate_follower_name(q.follower.as_deref())?;
 
     // 1. Validate caller's dataset identity / lineage header if supplied.
     if let Some(raw_id) = headers
@@ -304,27 +447,7 @@ pub async fn commits(
         }
     }
 
-    // Parse optional previous recordHash for unbroken chain across stream polls.
-    let caller_prev_hash: Option<[u8; 32]> = headers
-        .get(SPARKLES_REPLICATION_PREV_HASH)
-        .and_then(|v| v.to_str().ok())
-        .and_then(|s| hex_decode_32(s.trim()).ok());
-    let caller_prev_hash_hex = caller_prev_hash.map(|h| hex_encode(&h));
-
-    // Record follower heartbeat and update bounded `Hold::Replica`.
-    let cfg = st.replication.config.load_full();
-    let hold_ttl_ms = cfg.hold_ttl.as_millis().min(u64::MAX as u128) as u64;
-    if let Some(fname) = q.follower.as_deref().filter(|s| !s.is_empty()) {
-        let _ = dataset.store.record_follower(
-            fname,
-            q.after,
-            q.after,
-            caller_prev_hash_hex.clone(),
-            None,
-            hold_ttl_ms,
-        );
-    }
-
+    // 2. Reject ahead-of-primary cursors BEFORE recording any follower hold (P2-1).
     let head_now = dataset.store.head_commit().seq;
     if q.after > head_now {
         let body = json!({
@@ -334,6 +457,28 @@ pub async fn commits(
             "requested": q.after,
         });
         return Ok((StatusCode::CONFLICT, Json(body)).into_response());
+    }
+
+    // Optional previous recordHash header is recorded for observability only; the primary
+    // never trusts caller-supplied hashes to chain envelopes (P1-6).
+    let caller_prev_hash_hex = headers
+        .get(SPARKLES_REPLICATION_PREV_HASH)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| hex_decode_32(s.trim()).ok())
+        .map(|h| hex_encode(&h));
+
+    // Record follower heartbeat and update bounded `Hold::Replica`.
+    let cfg = st.replication.config.load_full();
+    let hold_ttl_ms = cfg.hold_ttl.as_millis().min(u64::MAX as u128) as u64;
+    if let Some(fname) = follower_name {
+        let _ = dataset.store.record_follower(
+            fname,
+            q.after,
+            q.after,
+            caller_prev_hash_hex.clone(),
+            None,
+            hold_ttl_ms,
+        );
     }
 
     // Long-poll when caught up.
@@ -347,7 +492,7 @@ pub async fn commits(
             m.active_streams.fetch_sub(1, Ordering::Relaxed);
         });
         // Refresh follower heartbeat at end of wait.
-        if let Some(fname) = q.follower.as_deref().filter(|s| !s.is_empty()) {
+        if let Some(fname) = follower_name {
             let _ = dataset.store.record_follower(
                 fname,
                 q.after,
@@ -383,8 +528,6 @@ pub async fn commits(
         .unwrap_or(DEFAULT_MAX_BYTES)
         .clamp(1, HARD_MAX_BYTES);
     let bulk_changes = q.bulk_changes;
-    let rep_mgr = st.replication.clone();
-    let ds_clone = ds.clone();
     let ds_handle = Arc::clone(&dataset);
 
     let result =
@@ -392,13 +535,17 @@ pub async fn commits(
             let store = &ds_handle.store;
             let mut body = Vec::new();
             let mut last_seq = q.after;
-            let mut parent_hash = if q.after == 0 {
+            let mut emitted_any = false;
+            let mut parent_hash = if q.after == 0 || q.after >= head {
                 [0u8; 32]
             } else {
-                rep_mgr
-                    .cached_record_hash(&ds_clone, ds_id_now, q.after)
-                    .or(caller_prev_hash)
-                    .unwrap_or([0u8; 32])
+                match resolve_canonical_hash(store, q.after) {
+                    Ok(h) => h,
+                    Err(Error::HistoryGone(_)) => {
+                        return Err(history_gone_error(store, head, q.after));
+                    }
+                    Err(e) => return Err(e.into()),
+                }
             };
 
             for (emitted, seq) in ((q.after + 1)..=head).enumerate() {
@@ -407,26 +554,30 @@ pub async fn commits(
                 }
                 let Some(info) = store.commit(seq) else {
                     if emitted == 0 {
-                        let hist = store.history();
-                        let body = json!({
-                            "error": format!("commit {seq} is no longer retained in history"),
-                            "code": "history-gone",
-                            "head": head,
-                            "oldestReconstructable": hist.oldest_reconstructable(),
-                        });
-                        return Err(ApiError::new(StatusCode::GONE, body));
+                        return Err(history_gone_error(store, head, seq));
                     }
                     break;
                 };
+                let next_bnode = match store.commit_next_bnode(seq) {
+                    Ok(n) => n,
+                    Err(Error::HistoryGone(_)) => {
+                        if emitted == 0 {
+                            return Err(history_gone_error(store, head, seq));
+                        }
+                        break;
+                    }
+                    Err(e) => return Err(e.into()),
+                };
 
                 let ann = store.annotation(seq);
-                let env = if info.bulk && !bulk_changes {
+                let origin_id = store.origin_dataset_id(seq);
+                if info.bulk && !bulk_changes {
                     let env = ReplicationEnvelope::bulk_copy(
-                        ds_id_now,
+                        origin_id,
                         seq,
                         parent_hash,
                         info,
-                        store.next_bnode_counter(),
+                        next_bnode,
                         ann.as_ref().and_then(|a| a.message.clone()),
                         ann.as_ref().and_then(|a| a.digest),
                     );
@@ -439,42 +590,37 @@ pub async fn commits(
                         break;
                     }
                     body.extend_from_slice(&tmp);
-                    rep_mgr.note_record_hash(&ds_clone, ds_id_now, seq, env.record_hash);
+                    parent_hash = env.record_hash;
+                    store.note_canonical_record_hash(seq, parent_hash, false)?;
+                    emitted_any = true;
                     last_seq = seq;
                     // BulkCopy stops the batch so follower can adopt the generation cleanly.
                     break;
-                } else {
-                    let diff = match store.diff(
-                        &At::Commit(seq - 1),
-                        &At::Commit(seq),
-                        &DiffOptions::default(),
-                    ) {
-                        Ok(d) => d,
-                        Err(Error::HistoryGone(_)) => {
-                            if emitted == 0 {
-                                let hist = store.history();
-                                let body = json!({
-                                    "error": format!("commit {seq} history is no longer retained"),
-                                    "code": "history-gone",
-                                    "head": head,
-                                    "oldestReconstructable": hist.oldest_reconstructable(),
-                                });
-                                return Err(ApiError::new(StatusCode::GONE, body));
-                            }
-                            break;
+                }
+
+                let diff = match store.diff(
+                    &At::Commit(seq - 1),
+                    &At::Commit(seq),
+                    &DiffOptions::default(),
+                ) {
+                    Ok(d) => d,
+                    Err(Error::HistoryGone(_)) => {
+                        if emitted == 0 {
+                            return Err(history_gone_error(store, head, seq));
                         }
-                        Err(e) => return Err(e.into()),
-                    };
-                    let changes = diff.iter().collect();
-                    let rc = ReplicatedCommit {
-                        commit: info,
-                        next_bnode: store.next_bnode_counter(),
-                        message: ann.as_ref().and_then(|a| a.message.clone()),
-                        digest: ann.as_ref().and_then(|a| a.digest),
-                        changes,
-                    };
-                    ReplicationEnvelope::data_commit(ds_id_now, seq, parent_hash, rc)
+                        break;
+                    }
+                    Err(e) => return Err(e.into()),
                 };
+                let changes = diff.iter().collect();
+                let rc = ReplicatedCommit {
+                    commit: info,
+                    next_bnode,
+                    message: ann.as_ref().and_then(|a| a.message.clone()),
+                    digest: ann.as_ref().and_then(|a| a.digest),
+                    changes,
+                };
+                let env = ReplicationEnvelope::data_commit(origin_id, seq, parent_hash, rc);
 
                 let mut tmp = Vec::new();
                 {
@@ -486,8 +632,13 @@ pub async fn commits(
                 }
                 body.extend_from_slice(&tmp);
                 parent_hash = env.record_hash;
-                rep_mgr.note_record_hash(&ds_clone, ds_id_now, seq, env.record_hash);
+                store.note_canonical_record_hash(seq, parent_hash, false)?;
+                emitted_any = true;
                 last_seq = seq;
+            }
+
+            if emitted_any {
+                store.note_canonical_record_hash(last_seq, parent_hash, true)?;
             }
 
             let settings = collect_followed_settings(store, store.root());
@@ -532,35 +683,66 @@ pub async fn create_capture(
 ) -> Result<Response, ApiError> {
     let dataset = open_dataset(&st, &ds)?;
     let cfg = st.replication.config.load_full();
-    let active = st.replication.prune_and_count_captures(&ds);
-    if active >= cfg.max_captures {
-        let mut resp = (
-            StatusCode::TOO_MANY_REQUESTS,
-            Json(json!({
-                "error": format!("dataset /{ds} already has {active} active replication captures (limit {})", cfg.max_captures),
-                "code": "too-many-captures",
-            })),
-        )
-            .into_response();
-        resp.headers_mut()
-            .insert(header::RETRY_AFTER, HeaderValue::from_static("5"));
-        return Ok(resp);
-    }
-
     let id = uuid::Uuid::new_v4().to_string();
+    let reservation = match st.replication.try_reserve_capture(
+        &ds,
+        &id,
+        cfg.max_captures,
+        cfg.capture_ttl,
+    ) {
+        Ok(r) => r,
+        Err(active) => {
+            let mut resp = (
+                StatusCode::TOO_MANY_REQUESTS,
+                Json(json!({
+                    "error": format!("dataset /{ds} already has {active} active replication captures (limit {})", cfg.max_captures),
+                    "code": "too-many-captures",
+                })),
+            )
+                .into_response();
+            resp.headers_mut()
+                .insert(header::RETRY_AFTER, HeaderValue::from_static("5"));
+            return Ok(resp);
+        }
+    };
+
     let ds_handle = Arc::clone(&dataset);
     let ds_name = ds.clone();
     let id_clone = id.clone();
     let ttl = cfg.capture_ttl;
-    let rep_mgr = st.replication.clone();
 
     let active_cap = tokio::task::spawn_blocking(move || -> Result<Arc<ActiveCapture>, Error> {
         let cap = ds_handle.store.replication_capture(&id_clone)?;
         let now_ms = chrono::Utc::now().timestamp_millis();
         let expires_ms = now_ms.saturating_add(ttl.as_millis().min(i64::MAX as u128) as i64);
-        let cut_hash = rep_mgr
-            .cached_record_hash(&ds_name, cap.dataset_id, cap.commit.seq)
-            .map(|h| hex_encode(&h));
+        let cut_hash = if cap.commit.seq == 0 {
+            None
+        } else {
+            let h = match resolve_canonical_hash(&ds_handle.store, cap.commit.seq) {
+                Ok(h) => h,
+                Err(Error::HistoryGone(_)) => {
+                    let next_bnode = ds_handle
+                        .store
+                        .commit_next_bnode(cap.commit.seq)
+                        .unwrap_or_else(|_| ds_handle.store.next_bnode_counter());
+                    let ann = ds_handle.store.annotation(cap.commit.seq);
+                    let origin_id = ds_handle.store.origin_dataset_id(cap.commit.seq);
+                    let anchor = compute_cut_anchor_hash(
+                        origin_id,
+                        &cap.commit,
+                        next_bnode,
+                        ann.as_ref().and_then(|a| a.message.as_deref()),
+                        ann.as_ref().and_then(|a| a.digest),
+                    );
+                    ds_handle
+                        .store
+                        .note_canonical_record_hash(cap.commit.seq, anchor, true)?;
+                    anchor
+                }
+                Err(e) => return Err(e),
+            };
+            Some(hex_encode(&h))
+        };
 
         let files: Vec<CaptureFileEntry> = cap
             .files
@@ -622,7 +804,7 @@ pub async fn create_capture(
     .map_err(|e| ApiError::internal(&format!("capture creation task failed: {e}")))??;
 
     let manifest = active_cap.manifest.clone();
-    st.replication.insert_capture(active_cap);
+    reservation.commit(active_cap);
 
     Ok((StatusCode::CREATED, Json(manifest)).into_response())
 }
@@ -666,27 +848,25 @@ pub async fn download_piece(
     Query(q): Query<PieceQuery>,
 ) -> Result<Response, ApiError> {
     let _ = open_dataset(&st, &ds)?;
+    validate_capture_rel_path(&rel_path)
+        .map_err(|e| ApiError::bad_request(&format!("invalid capture file path: {e}")))?;
     let Some(cap) = st.replication.get_capture(&ds, &id) else {
         return Err(ApiError::not_found(&format!("no such capture: {id}")));
     };
-    let clean_path = rel_path.trim_start_matches('/').to_string();
     let piece_bytes = cap.manifest.piece_bytes.max(1);
     let piece_idx = q.piece;
     let cap_clone = cap.clone();
 
     let (bytes, digest_hdr) =
         tokio::task::spawn_blocking(move || -> Result<(Vec<u8>, String), ApiError> {
-            let Some(file) = cap_clone
-                .capture
-                .files
-                .iter()
-                .find(|f| f.path == clean_path)
-            else {
+            let Some(file) = cap_clone.capture.files.iter().find(|f| f.path == rel_path) else {
                 return Err(ApiError::not_found(&format!(
-                    "file '{clean_path}' not in capture"
+                    "file '{rel_path}' not in capture"
                 )));
             };
-            let offset = piece_idx.saturating_mul(piece_bytes);
+            let offset = piece_idx.checked_mul(piece_bytes).ok_or_else(|| {
+                ApiError::bad_request(&format!("piece {piece_idx} offset overflow for '{rel_path}'"))
+            })?;
             if file.len == 0 && piece_idx == 0 {
                 let d: [u8; 32] = Sha256::digest([]).into();
                 let b64 = base64::engine::general_purpose::STANDARD.encode(d);
@@ -694,7 +874,7 @@ pub async fn download_piece(
             }
             if offset >= file.len {
                 return Err(ApiError::bad_request(&format!(
-                    "piece {piece_idx} is out of range for '{clean_path}' (size {})",
+                    "piece {piece_idx} is out of range for '{rel_path}' (size {})",
                     file.len
                 )));
             }
@@ -710,7 +890,11 @@ pub async fn download_piece(
                 }
                 filled += n;
             }
-            buf.truncate(filled);
+            if filled != to_read {
+                return Err(ApiError::internal(&format!(
+                    "short read on capture file '{rel_path}' at offset {offset}: expected {to_read} bytes, read {filled}"
+                )));
+            }
             let d: [u8; 32] = Sha256::digest(&buf).into();
             let b64 = base64::engine::general_purpose::STANDARD.encode(d);
             Ok((buf, format!("sha-256=:{b64}:")))
