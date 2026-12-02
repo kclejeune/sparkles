@@ -13,7 +13,10 @@
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
-#[cfg(feature = "mimalloc")]
+// The `sparkles` binary installs the global allocator in `src/main.rs`. Enabling it here
+// under `cfg(test)` keeps the library's unit tests on mimalloc without imposing a global
+// allocator on other crates or integration tests that link `sparkles_server`.
+#[cfg(all(test, feature = "mimalloc"))]
 #[global_allocator]
 static GLOBAL: sparkles_alloc::Mimalloc = sparkles_alloc::Mimalloc;
 

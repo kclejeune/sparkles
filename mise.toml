@@ -468,8 +468,9 @@ cache = { enabled = true, command_inputs = [
 ] }
 description = "All Rust tests with cargo-nextest (unit, W3C SPARQL + SHACL suites when the Jena checkout is present), then the doctests"
 depends = ["ui:build"]
-# The first step builds the server's unit-test binary on its own. It and the server binary
-# that the integration tests run each compile the whole server crate, at about 11.4 GiB and
+# The first step builds the workspace's library unit tests (including `sparkles-server`) on
+# their own. The server's `cfg(test)` library unit tests and the non-test server library that
+# the thin `sparkles` binary links each compile the whole server crate, at about 11.4 GiB and
 # 8.3 GiB of rustc memory, and nextest would build them at the same time. Building them one
 # after the other halves the peak at the cost of a few minutes. nextest does not run
 # doctests, so `mbx test --doc` runs them afterwards.
@@ -482,7 +483,7 @@ run = [
 set -e
 pkgs=$(python3 scripts/changed-crates.py --cargo-args)
 if [ "$pkgs" = none ]; then echo "no workspace package reads a changed file"; exit 0; fi
-mbx test --workspace --no-run --bin sparkles
+mbx test --workspace --no-run --lib
 ''',
   '''
 set -e
@@ -893,7 +894,7 @@ run = [
 [tasks.openapi]
 description = "Rewrite docs/openapi.json, the checked-in copy of the OpenAPI description (a test fails while it is out of date)"
 env = { SPARKLES_UPDATE_OPENAPI = "1" }
-run = "mbx test -p sparkles-server --bin sparkles openapi::tests::checked_in_copy_is_current"
+run = "mbx test -p sparkles-server --lib openapi::tests::checked_in_copy_is_current"
 
 [tasks."docs:screenshots"]
 description = "The README's screenshots (docs/images/*.png): the release build serves the demo dataset of docs/demo on a free port for the dark-mode pages, the mock backend serves the branch, agent, map-of-relations, Pattern pane, query-page path finder and model configuration pages, all in dark mode, Playwright drives the UI, oxipng shrinks the images (not part of ci)"

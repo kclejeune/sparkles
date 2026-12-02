@@ -212,7 +212,7 @@ class Rerun(unittest.TestCase):
             self.assertTrue((out / "test-retry/1-junit.xml").exists())
             self.assertEqual(sum("--doc" in c for c in calls), 1)
             doc = [c for c in calls if "--doc" in c][0]
-            # sparkles-server has no library, so only sparkles-core has doctests.
+            # sparkles-server disables doctests, so only sparkles-core has doctests.
             self.assertEqual(doc[-5:], ["mbx", "test", "-p", "sparkles-core", "--doc"])
             for c in calls:
                 if "--doc" not in c:

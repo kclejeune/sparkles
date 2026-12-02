@@ -5,9 +5,15 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[lib]
+name = "sparkles_server"
+path = "src/lib.rs"
+doctest = false
+
 [[bin]]
 name = "sparkles"
 path = "src/main.rs"
+test = false
 
 [dependencies]
 sparkles = { workspace = true, features = ["zstd", "brotli"] }

@@ -1420,7 +1420,7 @@ mod tests {
     }
 
     // The cost of a child: `SPARKLES_CHILD_EXE=target/release/sparkles cargo test
-    // --bin sparkles overhead -- --ignored --nocapture` converts a small DOCX 200 times
+    // --lib overhead -- --ignored --nocapture` converts a small DOCX 200 times
     // in a child and prints the median and the 90th percentile.
     #[cfg(feature = "office")]
     #[test]

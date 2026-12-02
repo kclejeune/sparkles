@@ -404,15 +404,17 @@ jobs:
       # Boxington collects the target after the first command, and the next rebuilds the
       # workspace.
       #
-      # The server's binary and its unit tests each compile in one rustc process, of about
-      # 7 GiB and 11 GiB on four CPUs. Built by one archive command they overlap, and on a
+      # The server's non-test library (linked by the thin `sparkles` binary) and its
+      # `cfg(test)` library unit tests each compile in one rustc process, of about 7 GiB
+      # and 11 GiB on four CPUs. Built by one archive command they overlap, and on a
       # 16 GB runner that left the machine unresponsive past the job's limit, so the job
       # ended without a log and without its cleanup steps. The first command therefore
-      # builds only the unit tests of the server's binary. The archive commands that follow
-      # find them fresh, because they select the same packages, features and profile, so
-      # the second large compile starts after the first has ended. The test --no-run line
-      # must keep the --workspace and --locked flags of the archive commands, since a
-      # package selection of its own can unify different features and rebuild the tests.
+      # builds the workspace's library unit tests (including `sparkles-server`) on their
+      # own. The archive commands that follow find them fresh, because they select the
+      # same packages, features and profile, so the second large compile starts after the
+      # first has ended. The test --no-run line must keep the --workspace and --locked
+      # flags of the archive commands, since a package selection of its own can unify
+      # different features and rebuild the tests.
       # A sampler prints memory, swap, load and the largest compilers every 30 seconds,
       # and the commands stop at 38 minutes, so a run that still stalls fails inside the
       # step, lists its processes and keeps its log.
@@ -425,7 +427,7 @@ jobs:
           # shellcheck disable=SC2016 # the inner shell expands the variables
           PATH="$PWD/scripts:$PATH" timeout --kill-after=1m 38m mbx sparkles-task -- bash -euo pipefail -c '
             echo "server unit tests from $(date -u +%H:%M:%S)"
-            mbx test --locked --workspace --bin sparkles --no-run
+            mbx test --locked --workspace --lib --no-run
             echo "full archive from $(date -u +%H:%M:%S)"
             mbx nextest archive --locked --workspace --zstd-level -7 --archive-file "$RUNNER_TEMP/raw.tar.zst"
             echo "heavy archive from $(date -u +%H:%M:%S)"

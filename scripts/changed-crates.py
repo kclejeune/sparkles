@@ -282,7 +282,7 @@ def workspace():
         deps = {d["name"] for d in p["dependencies"] if d.get("path")}
         deps |= cross_reads(os.path.join(root, rel))
         packages[p["name"]] = (rel, deps)
-        if any("lib" in t["kind"] or "proc-macro" in t["kind"] for t in p["targets"]):
+        if any(("lib" in t["kind"] or "proc-macro" in t["kind"]) and t.get("doctest", True) for t in p["targets"]):
             LIBS.add(p["name"])
     return packages
 
