@@ -332,7 +332,7 @@ Log targets keep their names too. A `tracing` event without a `target:` takes it
 path, which the move changed from `sparkles::store` to `sparkles_core::store`. That broke
 filters such as `RUST_LOG=sparkles::store=debug` and renamed the targets in JSON logs.
 Every event and span in the core now names its target, the module path it had in the
-`sparkles` package. A test in `crates/sparkles-core/tests/log_targets.rs` fails on a new
+`sparkles` package. A test in `crates/sparkles-core/tests/integration/log_targets.rs` fails on a new
 event without one, and checks that a `sparkles::store` directive enables a store event.
 Rewriting `sparkles::` directives when the server builds its filter would have fixed
 filtering but not the names in JSON logs or OTLP records, and a crate-wide macro cannot
@@ -1085,7 +1085,7 @@ question 7 asks whether the parity test should also cover the MCP tools.
 
 ### 7.1 Operations to library calls
 
-The facade gains an integration test, `crates/sparkles/tests/parity.rs`, compiled with
+The facade gains an integration test, `crates/sparkles/tests/integration/parity.rs`, compiled with
 `--features full`. It holds one entry per OpenAPI operation:
 
 ```rust
@@ -1108,7 +1108,7 @@ The test reads `docs/openapi.json`, as the client's test does, and checks four t
 
 1. Every operation has exactly one entry. A missing one fails with a message that names
    it and says what to add, for example *operation `getSchemaDiff` (`GET
-   /$/schema/{ds}/diff`) has no entry in `crates/sparkles/tests/parity.rs`. Map it with
+   /$/schema/{ds}/diff`) has no entry in `crates/sparkles/tests/integration/parity.rs`. Map it with
    `op!` to the library call that performs it, or mark it `server_only!` with a reason
    from §6 of spec P06.*
 2. Every entry names an operation that the description has. A stale one fails with *`parity.rs`
@@ -1618,7 +1618,7 @@ The notes below record step 7, which moved the local commands onto the handles.
   run a stored query with the engine's defaults. It now passes the dataset's RDFS on
   read and DESCRIBE setting, as `/{ds}/queries/{name}` does, so a stored DESCRIBE query
   follows `describe.json` and a query over a class matches its subclasses when
-  `rdfs.json` is set. `crates/sparkles-server/tests/cli_queries.rs` tests both. Since
+  `rdfs.json` is set. `crates/sparkles-server/tests/integration/cli_queries.rs` tests both. Since
   step 5 the run takes the dataset's query defaults, so the materialized inferences are
   part of the default graph too, and the command no longer passes the settings itself.
 * **Reading stored queries takes no lock.** `queries list`, `get` and `versions` read
@@ -1672,8 +1672,8 @@ the fix of the library's query defaults that came with it.
   settings of its own. The Python binding applies RDFS on read and the DESCRIBE
   setting from the defaults and keeps `include_inferred` for the inferences, which
   P01 makes opt-in. The JVM binding builds its own options over a snapshot and is
-  unchanged. `crates/sparkles/tests/query_defaults.rs`, the router test
-  `query_defaults` and `crates/sparkles-server/tests/cli_query_defaults.rs` check RDFS
+  unchanged. `crates/sparkles/tests/integration/query_defaults.rs`, the router test
+  `query_defaults` and `crates/sparkles-server/tests/integration/cli_query_defaults.rs` check RDFS
   on read and the inferences across the library query, a stored query, a transaction
   query, the local query and HTTP.
 * **The cost of the defaults.** A library query reads the RDFS setting and the

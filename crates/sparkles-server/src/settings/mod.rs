@@ -17,8 +17,12 @@
 //! ([`secrets`]).
 
 pub mod connections;
+pub mod evidence;
+#[cfg(test)]
+mod evidence_tests;
 pub mod forms;
 pub mod http;
+pub mod index;
 pub mod merge;
 pub mod paths;
 #[cfg(test)]
@@ -31,6 +35,7 @@ mod server_tests;
 #[cfg(test)]
 mod tests;
 
+pub use evidence::EVIDENCE;
 pub use prefixes::PREFIXES;
 pub use server::MODELS;
 
@@ -39,7 +44,7 @@ use crate::state::{AppState, Dataset};
 use anyhow::Context;
 use arc_swap::ArcSwap;
 use merge::{at, forbidden_member, leaves, merged, parse_path, path_string, starts_with};
-use parking_lot::Mutex;
+use parking_lot::{ArcRwLockReadGuard, Mutex, RawRwLock, RwLock};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
@@ -146,6 +151,7 @@ pub static MEMORY: Kind = Kind {
         "retention",
         "review",
         "scratchBranches",
+        "redaction",
     ],
     removable: &[],
     shared: false,
@@ -206,8 +212,16 @@ pub static FORMS: Kind = Kind {
 };
 
 /// Every dataset-wide kind, in the order the answers list them.
-pub static KINDS: [&Kind; 7] = [
-    &ASSISTANT, &MEMORY, &INGEST, &PREFIXES, &GRAPHRAG, &PATHS, &FORMS,
+pub static KINDS: [&Kind; 9] = [
+    &ASSISTANT,
+    &MEMORY,
+    &INGEST,
+    &PREFIXES,
+    &GRAPHRAG,
+    &PATHS,
+    &FORMS,
+    &EVIDENCE,
+    &index::INDEX,
 ];
 
 /// The server-wide `notifications` kind (spec C21 §5): channels, routes and delivery,
@@ -319,6 +333,8 @@ struct Entry {
 /// The settings file of `serve --settings` (§5).
 #[derive(Clone, Debug, Default)]
 pub struct Declared {
+    // Invocation defaults sit below both layers of the settings file.
+    index_defaults: sparkles::store::IndexSettings,
     defaults: Entry,
     datasets: BTreeMap<String, Entry>,
     /// `server.locked`: the locked fields of server-wide kinds, such as
@@ -521,6 +537,9 @@ fn parse_entry(v: &Value) -> Result<Entry, String> {
         if !v.is_object() {
             return Err(format!("{k}: an object"));
         }
+        if index::is(kind) {
+            index::validate_layer(v).map_err(|e| format!("{k}: {e}"))?;
+        }
         e.values.insert(kind.name, v.clone());
     }
     Ok(e)
@@ -580,9 +599,13 @@ fn parse_server(v: &Value) -> Result<ServerEntry, String> {
 fn parse_lock(s: &str) -> Result<(&'static str, Vec<String>), String> {
     let bad = || format!("locked: {s:?} is not a field such as \"assistant.send\"");
     let mut p = parse_path(s).ok_or_else(bad)?;
-    // `prefixes` locks every prefix, and `prefixes.NAME` one (spec C20 §3.3)
+    // `prefixes` locks every prefix, and `prefixes.NAME` one (spec C20 §3.3).
+    // `evidence` locks every evidence setting, and `evidence.FIELD` one (spec C25).
     if p.len() == 1 && p[0] == prefixes::NAME {
         return Ok((PREFIXES.name, Vec::new()));
+    }
+    if p.len() == 1 && p[0] == evidence::NAME {
+        return Ok((EVIDENCE.name, Vec::new()));
     }
     if p.len() < 2 {
         return Err(bad());
@@ -599,6 +622,10 @@ fn parse_lock(s: &str) -> Result<(&'static str, Vec<String>), String> {
                 "locked: {s:?} is not a prefix such as \"prefixes.ex\""
             ));
         }
+    } else if evidence::is(k) {
+        evidence::check_lock_path(&p[1..])?;
+    } else if index::is(k) && p.len() != 2 {
+        return Err(format!("locked: {s:?} must name an index field"));
     } else if !k.members.contains(&p[1].as_str()) {
         return Err(format!("locked: {} has no member {:?}", k.name, p[1]));
     }
@@ -649,10 +676,27 @@ pub fn resolve(
     runtime: Value,
     providers: Providers,
 ) -> Resolved {
+    resolve_with_index_codec(kind, declared, dataset, runtime, providers, None)
+}
+
+fn resolve_with_index_codec(
+    kind: &'static Kind,
+    declared: &Declared,
+    dataset: &str,
+    runtime: Value,
+    providers: Providers,
+    current: Option<sparkles::builder::VocabCodec>,
+) -> Resolved {
     let (dd, de) = declared.layers(kind, dataset);
     let layers: Vec<&Value> = [dd, de].into_iter().flatten().collect();
-    resolve_layers(
+    let defaults = if index::is(kind) {
+        index::build_defaults(declared, current)
+    } else {
+        (kind.defaults)()
+    };
+    resolve_layers_with_base(
         kind,
+        defaults,
         &layers,
         declared.locked(kind, dataset),
         runtime,
@@ -672,11 +716,26 @@ pub fn resolve_layers(
     runtime: Value,
     providers: Providers,
 ) -> Resolved {
+    resolve_layers_with_base(kind, (kind.defaults)(), layers, locked, runtime, providers)
+}
+
+fn resolve_layers_with_base(
+    kind: &'static Kind,
+    mut base: Value,
+    layers: &[&Value],
+    locked: Vec<Vec<String>>,
+    runtime: Value,
+    providers: Providers,
+) -> Resolved {
     let mut decl = Value::Object(Map::new());
-    let mut base = (kind.defaults)();
     for l in layers {
         merge::merge(&mut decl, l);
-        merge::merge(&mut base, l);
+        if !index::is(kind) {
+            merge::merge(&mut base, l);
+        }
+    }
+    if index::is(kind) {
+        merge::merge(&mut base, &decl);
     }
     let unlocked = merged(&base, &runtime);
     let mut eff = unlocked.clone();
@@ -697,7 +756,13 @@ pub fn resolve_layers(
     if let Ok(n) = (kind.normalize)(&eff) {
         eff = n;
     }
-    let in_declared = |p: &[String]| layers.iter().any(|l| covers(l, p));
+    let in_declared = |p: &[String]| {
+        if index::is(kind) {
+            covers(&decl, p)
+        } else {
+            layers.iter().any(|l| covers(l, p))
+        }
+    };
     let sources = leaves(&eff)
         .into_iter()
         .map(|p| {
@@ -806,7 +871,7 @@ impl Resolved {
             .iter()
             .map(|(p, s)| (path_string(p), Value::from(*s)))
             .collect();
-        json!({
+        let mut value = json!({
             "dataset": dataset,
             "kind": self.kind.name,
             "effective": self.effective,
@@ -829,8 +894,11 @@ impl Resolved {
                 Err(e) => json!({ "valid": false, "error": e }),
             },
             "etag": self.etag,
-        })
-        .tap_warnings(self)
+        });
+        if index::is(self.kind) {
+            value["base"] = self.base.clone();
+        }
+        value.tap_warnings(self)
     }
 
     /// The answer of `GET /$/server/settings/{kind}`: the members of [`json`](Self::json)
@@ -895,6 +963,8 @@ pub struct Settings {
     /// shared with the stores' prefix filters ([`prefixes::filter`]), so a start keeps
     /// the handle and a reload swaps what it holds
     declared: Arc<ArcSwap<Declared>>,
+    // Order declared settings reloads with evidence administration and publication.
+    evidence_declarations: Arc<RwLock<()>>,
     status: Mutex<FileStatus>,
     /// `--model-config` and its reads (§7)
     models_file: Option<PathBuf>,
@@ -953,6 +1023,23 @@ impl Settings {
         self.declared.load_full()
     }
 
+    pub(crate) fn hold_evidence_declarations(&self) -> ArcRwLockReadGuard<RawRwLock, ()> {
+        // Evidence administration can hold a read guard while waiting on the store
+        // lock. A publisher already holding that lock must still be able to enter.
+        self.evidence_declarations.read_arc_recursive()
+    }
+
+    fn replace_declared(&self, mut d: Arc<Declared>) {
+        let _guard = self.evidence_declarations.write();
+        Arc::make_mut(&mut d).index_defaults = self.declared.load().index_defaults;
+        self.declared.store(d);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn replace_declared_for_test(&self, d: Arc<Declared>) {
+        self.replace_declared(d);
+    }
+
     /// The store's filter for the prefixes that loaded data brings to the dataset
     /// `name` (spec C20 §3.4).
     pub fn prefix_filter(&self, name: &str) -> sparkles::store::PrefixFilter {
@@ -969,7 +1056,7 @@ impl Settings {
         };
         match read_file(path, Providers::Checked(models)) {
             Ok(d) => {
-                self.declared.store(Arc::new(d));
+                self.replace_declared(Arc::new(d));
                 let mut s = self.status.lock();
                 s.read_at = Some(now());
                 s.error = None;
@@ -1056,6 +1143,12 @@ pub fn runtime(st: &AppState, ds: &Dataset, kind: &Kind) -> anyhow::Result<Value
     if prefixes::is(kind) {
         return Ok(prefixes::runtime_layer(ds));
     }
+    if evidence::is(kind) {
+        return evidence::runtime_layer(st, ds);
+    }
+    if index::is(kind) {
+        return Ok(serde_json::to_value(ds.store.index_settings_layer())?);
+    }
     let v = crate::assist::read_file(st, ds, kind.file)?;
     Ok(match v {
         None => Value::Object(Map::new()),
@@ -1085,6 +1178,11 @@ pub fn store_runtime(
     let ds = main.as_deref().unwrap_or(ds);
     if prefixes::is(kind) {
         return Ok(prefixes::store_layer(ds, layer)?);
+    }
+    if index::is(kind) {
+        return Ok(ds
+            .store
+            .set_index_settings(serde_json::from_value(layer.clone())?)?);
     }
     let mut m = match layer {
         Value::Object(m) => m.clone(),
@@ -1117,12 +1215,13 @@ pub fn resolved(st: &AppState, ds: &Dataset, kind: &'static Kind) -> Resolved {
         Value::Object(Map::new())
     });
     let models = st.models();
-    resolve(
+    resolve_with_index_codec(
         kind,
         &st.settings.declared(),
         &ds.name,
         rt,
         Providers::Checked(models.as_deref()),
+        index::current_codec(kind, ds),
     )
 }
 
@@ -1147,13 +1246,22 @@ pub fn effective_at<T: Typed>(dir: &Path, kind: &'static Kind) -> anyhow::Result
     )?))
 }
 
-/// After a reload, log the effective objects that are no longer valid (§4.3).
+/// After a reload, log the effective objects that are no longer valid (§4.3) and any
+/// datasets whose declared and recorded evidence settings now differ.
 pub fn log_invalid(st: &AppState) {
     for ds in st.datasets().values() {
         for k in KINDS {
             if let Err(e) = resolved(st, ds, k).status {
                 tracing::warn!(dataset = %ds.name, kind = k.name, "settings are not valid: {e}");
             }
+        }
+        if let Ok(state) = evidence::inspect(st, ds)
+            && state.drift
+        {
+            tracing::warn!(
+                dataset = %ds.name,
+                "declared and recorded evidence settings differ; typed evidence operations are refused until reconciled"
+            );
         }
     }
 }

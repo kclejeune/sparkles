@@ -1,0 +1,324 @@
+{
+ "suite": "el-classification",
+ "kind": "measurement",
+ "scale": "GO 2026-07-26, ChEBI lite 256, and ORE 2015 EL ontologies ore_ont_3836, ore_ont_13482, ore_ont_7914 and ore_ont_9855 on forge (1T on all six files and 4T on ore_ont_13482)",
+ "host": {
+  "name": "forge",
+  "cpu": "13th Gen Intel(R) Core(TM) i5-13500",
+  "cpus": 20,
+  "ram_mib": 15614,
+  "kernel": "7.3.3"
+ },
+ "manifest": {
+  "base_commit": "9390dcc521d5ec019ed441151aa5a25683f93d36",
+  "reverted_experiment_commit": "77d7dbf5",
+  "revert_commit": "66536e33",
+  "round1_code_commit": "63885e86",
+  "round1_crates_tree": "69f46e69503582bc6f79cdba9e47867291f3d690",
+  "exact_crates_tree": "598340077e15d7aea5dbd8cb07faa0f84b98efd5",
+  "build_cargo_toml_blob": "8e01cb5e4bb951cd3e2c736b8c20126e8468ef6f",
+  "historical_commits": {
+   "item_1224_base": "5f3f69c2",
+   "item_1224_tip": "0134cd85",
+   "item_1288_base": "b47b582b",
+   "item_1288_tip": "89deb60f"
+  },
+  "build": {
+   "host": "boat:bx_her43qgt",
+   "command_phase4": "MBX_LEARNED_INCREMENTAL=false mbx build --release -p sparkles-owl --example el_classify (rustc 1.99.1 (58cf8f9c3 2026-10-13), mbx 1.29.1)",
+   "command_earlier_phases": "mbx build --release -p sparkles-owl --example el_classify (rustc 1.99.1 (58cf8f9c3 2026-10-13), mbx 1.29.1; default MBX_LEARNED_INCREMENTAL)",
+   "provenance_note": "phase4 measures r2-cand and its five perturbation variants built with MBX_LEARNED_INCREMENTAL=false on Boat worker bx_her43qgt from the pre-commit working tree over 045c10db intended to match crates tree 598340077e15d7aea5dbd8cb07faa0f84b98efd5 and Cargo.toml blob 8e01cb5e4bb951cd3e2c736b8c20126e8468ef6f (the later documentation commit edits only a comment in Cargo.toml and leaves crates unchanged), alongside clean 9390dcc5 (r2-base). The retained release build logs bind each binary to its SHA-256 digest, MBX_LEARNED_INCREMENTAL=false, base commit 045c10db and working-tree diffstat, but do not record a source-tree hash or full build-input diff; the post-commit Boat verification log independently binds format, Clippy and sparkles-owl tests to signed commit e0872439 (crates tree 598340077e15d7aea5dbd8cb07faa0f84b98efd5). The five archived only-{p1,p3,q1,q3,w1}.patch.txt files are regenerated -p1 (-U2) unified diffs that apply cleanly with git apply --check against crates tree 598340077e15d7aea5dbd8cb07faa0f84b98efd5 and produce byte-for-byte identical patched source files to the original -p5 Boat build diffs (digests in perturbation_patches_original_p5_sha256). Earlier phases phase1, phase2, phase2b and phase3 used binaries built on the same Boat worker under default MBX_LEARNED_INCREMENTAL rather than MBX_LEARNED_INCREMENTAL=false; phase4-hist reused the byte-identical 5f3f69c2-o and b47b582b-o binaries from phase3 alongside r2-cand. Matching ELF .comment sections verify identical compiler and linker versions, not MBX_LEARNED_INCREMENTAL=false for those reused historical baselines. sec-c4 in phase2b and phase3 was built from 9390dcc5 plus the section/as_chunks::<4>() prototype matching 63885e86's production code up to comments, formatting and #[cfg(test)] tests.",
+   "elf_comment_verified_identical": [
+    "GCC: (Ubuntu 13.3.0-6ubuntu2~24.04.1) 13.3.0",
+    "clang version 23.1.0git",
+    "rustc version 1.99.1 (58cf8f9c3 2026-10-13)",
+    "Linker: LLD 23.1.1 (/checkout/src/llvm-project/llvm 1b9c0d5ff9bbe7634aead059efe6b11a7eeba145)"
+   ],
+   "command_phase4_hist": "r2-cand built with MBX_LEARNED_INCREMENTAL=false (same binary as phase4); 5f3f69c2-o and b47b582b-o reused byte-identically from phase3 (built under default MBX_LEARNED_INCREMENTAL)"
+  },
+  "binaries_sha256": {
+   "phase1": {
+    "bin/base": "4a02ea5f33fcc6067ca0e8b35041fd2089ed3b384c292cec1a25c008681771c9",
+    "bin/copy": "4a02ea5f33fcc6067ca0e8b35041fd2089ed3b384c292cec1a25c008681771c9",
+    "bin/p1": "ce7c4722d83e7228b74b59cf365c2dcc4489b443902ca19eca6346e145b940c0",
+    "bin/p2": "7795ffb0c30027174a44704b1d36482426777b0b8a810e1cc5744387f7885ddf",
+    "bin/p3": "0839b736f03790545def12231c49f62b8aefe91a9aab909c771093998ccde97b",
+    "bin/p5": "bdaae55235603c153a61b6125814f6956e138bcfb51d36af940bf89f3e966d27"
+   },
+   "phase2": {
+    "bin/base": "4a02ea5f33fcc6067ca0e8b35041fd2089ed3b384c292cec1a25c008681771c9",
+    "bin/pin": "49c3a3dc34e4bfcbb4c9af3db66a59c5f096b2c8eabe6b3831966e16fe665e1b",
+    "bin/pin-p1": "0162f6146bf7b3d727ce4999476f724d05336744a98a8b62a02b3537b3ee72dc",
+    "bin/pin-p3": "45d2744275bbfd01a34b31662279360d211957a5e33cf96e30e3bd398f917d3c",
+    "bin/pin-q1": "f29a0ed45cbb7ca6b12402ae2d882ca125894b200de9446da5d3a1a2fe7f2d03",
+    "bin/pin-q3": "89283f734342c50696e3d1b2290f1b91f81efac1064ed6347a863b48d5a289c1",
+    "bin/q1": "39dc1cf7955000b4289bfb5f187c41151f1e473bfe2556b7239207be7e1cf4a5",
+    "bin/w16": "3a645ef9dea2b4f4ecd68090a985d98f617e63dfeafde0dbb01e74436fb14301",
+    "bin/w32": "a73c8503943c8d509c912b29708f109dddf3a6817d7fc5dc5b1a6c21bd441103",
+    "bin/w48": "8031090199710bbb6f6af037e3a14ba97f15e671d19581f96bdd7479f79e9ca9"
+   },
+   "phase2b": {
+    "bin/base": "4a02ea5f33fcc6067ca0e8b35041fd2089ed3b384c292cec1a25c008681771c9",
+    "bin/copy": "4a02ea5f33fcc6067ca0e8b35041fd2089ed3b384c292cec1a25c008681771c9",
+    "bin/sec-c4": "3de4e532d1da8fbbbb40ba974d195506ae754a03ca26dc4372a5eacc20e7974f",
+    "bin/sec-c4-p1": "6197ef4566df2b983facdadaec1317d13e949d70e450e122ec9646370722c01b",
+    "bin/sec-c4-p3": "3b07994b2732b043f8f2f36239da85c43ce634bdc208ccb3cc6cf0c228bf0db1",
+    "bin/sec-c4-q1": "87d10875c609fd99e1bed0e9c21d07671be560b7265e0c52192a6cf4cf4b131d",
+    "bin/sec-c4-q3": "25290a5f28e3730d9f42101f40e06a7ba6fcbecfe20c3dcbf052aeb45005f2ca"
+   },
+   "phase3": {
+    "bin/5f3f69c2-o": "5120988cc0fc0192a0fe6fbb05cb47199b92bdd309fa8473b29c39680331a8d6",
+    "bin/5f3f69c2-pin": "335491a0c31481ddd0cb23a5e05dae9bfee9fc099c86561fa1f5cf9afea444fa",
+    "bin/0134cd85-o": "41a5216306d4092798e2601c967db26eaecc1616986c829b2fb451cf66b7d4ab",
+    "bin/0134cd85-pin": "7383996a86e6efe4c11513241fd5f20cd0a55f9568a0119c9de9e0ee8959a79b",
+    "bin/b47b582b-o": "9a2988a3135eadd46295563aecc28db86a4e2b65fa978425547f284b59af0c69",
+    "bin/b47b582b-pin": "21e57293dabc3c4da7a7a2ba904825ba6d4c55c6cc8fa68d2ec63d89a0047133",
+    "bin/89deb60f-o": "606f16ba4713da3c5d315e38c9432d540df11c4644f29b8de636d6ad74839977",
+    "bin/89deb60f-pin": "a72392115b60fbd1c242ab52c753ecf801ff079d3518b53a47f169cbf63996e7",
+    "bin/sec-c4": "3de4e532d1da8fbbbb40ba974d195506ae754a03ca26dc4372a5eacc20e7974f"
+   },
+   "phase4": {
+    "bin/r2-base": "6853baf05894c788b33de1c51b2f9916a8216759206ef98a60293c0cd12f5af6",
+    "bin/r2-copy": "6853baf05894c788b33de1c51b2f9916a8216759206ef98a60293c0cd12f5af6",
+    "bin/r2-cand": "2ea370aa8397f57e3fe155251da7aac01f68f32e839407810d4c4239bb4222c0",
+    "bin/r2-cand-p1": "7d0e0cee14594855829e72e2adab282798eb3a81879fe11dbae731051485c748",
+    "bin/r2-cand-p3": "e259e7b6f4b8f31a3eb807ef3bf79c5f5b9d077e77bcf3ff73aab1d4e86e7f92",
+    "bin/r2-cand-q1": "5e0ddc7eba6fc501c302c100541a08ef62c54b6619bc3713b8df1190efec1f1f",
+    "bin/r2-cand-q3": "9439bef4833892ee25e121528dd18785ad77fb124e6fff53757a9c102c22856f",
+    "bin/r2-cand-w1": "ee6d418acfe14e139276f742b0405796cdf47548f7ab012b97f99ea1393b02f8"
+   },
+   "phase4-hist": {
+    "bin/5f3f69c2-o": "5120988cc0fc0192a0fe6fbb05cb47199b92bdd309fa8473b29c39680331a8d6",
+    "bin/b47b582b-o": "9a2988a3135eadd46295563aecc28db86a4e2b65fa978425547f284b59af0c69",
+    "bin/r2-cand": "2ea370aa8397f57e3fe155251da7aac01f68f32e839407810d4c4239bb4222c0"
+   }
+  },
+  "perturbation_patches_sha256": {
+   "only-p1.patch.txt": "bad96c77e975503323fc61911db700e461100e0d6b31d7f61677c86a7453afe4",
+   "only-p3.patch.txt": "eb36ab3214e7395992cef85ce2f3a9da60cab2f4e60a248d259d9b85470ceb98",
+   "only-q1.patch.txt": "d5e793f5dcfa78cd69481b2950bdcc7fe18a60464efbf6f84c049035ad8ef127",
+   "only-q3.patch.txt": "787d451cb1bc355376d0cb958abd6256198fcf3214f16763ade7fcbe0dc985f3",
+   "only-w1.patch.txt": "18437b3f027352788e85da512f536a57e9267f5b0c8b38b4062df1693280e171"
+  },
+  "perturbation_patches_original_p5_sha256": {
+   "only-p1.patch": "7c70cd4565521de8c9220c518e6d3bc52be4ebf441c00d887d9b21f9aa85ea63",
+   "only-p3.patch": "9728ee861df0c0bdfdf0364ddf990c0e459d03ffc35667efc659bafb8fe1acaf",
+   "only-q1.patch": "51ae3d8bf2b9c8619c26c6110aeb9718d797f7941dc2c58cab07455a41f0cda6",
+   "only-q3.patch": "b543d3998bbb4deea128c42f8ec67085c2e62b06e847358faa06895f014d3e65",
+   "only-w1.patch": "930cf25be49ae1490c7ec35defe65f514f73c07c243934bb7ec7d10ed995d642"
+  },
+  "perturbation_definitions": {
+   "p1": "1 cold eprintln! behind unset env var SPARKLES_WC722_PERTURB in Run::worker_disj (only-p1.patch.txt)",
+   "p3": "3 cold eprintln! lines behind unset env var SPARKLES_WC722_PERTURB in Run::worker_disj (only-p3.patch.txt)",
+   "q1": "1 cold eprintln! behind unset env var SPARKLES_WC722_PERTURB in dl_rules::drain (only-q1.patch.txt)",
+   "q3": "3 cold eprintln! lines behind unset env var SPARKLES_WC722_PERTURB in dl_rules::drain (only-q3.patch.txt)",
+   "w1": "3 cold eprintln! lines behind unset env var SPARKLES_WC722_PERTURB in WorldSink::reserve_data (only-w1.patch.txt)"
+  },
+  "pinned_symbols_r2_cand_identical_across_all_5_perturbations": {
+   "count": 20,
+   "worldsink_in_sparkles_sat": 0,
+   "sha256": "ba30c13afa31bc81b712df5bfe57ce0488fddd414f452b98274bb53701ecf718",
+   "symbols": [
+    "0000000000286000 0000000000002fce T <sparkles_owl::classify::saturate::Run>::worker_sat::<sparkles_owl::classify::saturate::Full>",
+    "0000000000288fd0 000000000000335c T <sparkles_owl::classify::saturate::Run>::worker_sat::<sparkles_owl::classify::saturate::Horn>",
+    "000000000028c330 0000000000002d8e T <sparkles_owl::classify::saturate::Run>::worker_sat::<sparkles_owl::classify::saturate::Plain>",
+    "000000000028f0c0 0000000000003d5c T <sparkles_owl::classify::saturate::Run>::worker_sat::<sparkles_owl::classify::saturate::HornFull>",
+    "0000000000292e20 0000000000000304 t <sparkles_owl::classify::saturate::Subs>::insert",
+    "0000000000293130 00000000000013bb T <sparkles_owl::classify::saturate::Run>::flush_links",
+    "00000000002944f0 00000000000008d0 T <sparkles_owl::classify::saturate::Run>::deliver",
+    "0000000000294dc0 00000000000001fa t <sparkles_owl::classify::saturate::Small<(u32, u32)>>::insert",
+    "0000000000294fc0 0000000000000274 t <sparkles_owl::classify::saturate::Small<u32>>::insert",
+    "0000000000295240 0000000000000542 t <sparkles_owl::classify::saturate::Out>::send_all",
+    "0000000000295790 0000000000000b18 T sparkles_owl::classify::horn_rules::succ_sat",
+    "00000000002962b0 0000000000000df3 T sparkles_owl::classify::horn_rules::sync_sat",
+    "00000000002970b0 0000000000003343 T sparkles_owl::classify::horn_rules::flush_sat",
+    "000000000029a400 0000000000000322 t <sparkles_owl::classify::saturate::Out as sparkles_owl::classify::saturate::Sink>::send",
+    "00000000005c3000 000000000000069d T <sparkles_owl::classify::index::Interner>::node",
+    "00000000005c36a0 0000000000000475 T <sparkles_owl::classify::index::Interner>::class",
+    "00000000005c3b20 0000000000007230 T <sparkles_owl::classify::index::Index>::build",
+    "00000000005cad50 0000000000001573 t sparkles_owl::classify::index::class_expression",
+    "00000000005cc2d0 00000000000002f8 t sparkles_owl::classify::dtcheck::comp::class_may_trigger",
+    "00000000005cc5d0 00000000000004cd t sparkles_owl::profiles::el::certainly_el::ce"
+   ]
+  },
+  "data_sha256": {
+   "chebi_lite.ofn": "be39711a4cfe44c245f5a5406445ad7f8284d7df1cb80d0c67a4450057a7c3f4",
+   "go.ofn": "fd3f1a9962e4693bd3d62c8e2a4c8f0fadbdae0d8fd4be583ee813e77c68a375",
+   "ore_ont_13482.owl": "f732cc7d4ebdb45099e421d062e05d64837b22e60b53d6848a723aa8f0e8d971",
+   "ore_ont_3836.owl": "fc559045f566b2837188505b707480dc3416b3e699c5188632fa5be3d4cf2473",
+   "ore_ont_7914.owl": "bfd003b43e573acfbaf62d1456cdff714f26ace592287a0bc262910419113037",
+   "ore_ont_9855.owl": "73e70d6d8af1c80ae7ce10d8e95cc2bb20e7ff8c6bc600d3f0e445bb59dbd9d4"
+  },
+  "raw_runs_jsonl_sha256": {
+   "phase1": "d13a01181b61b559f07aee6d34272b74b7953342712e020b03c96604c79a9657",
+   "phase2": "576cb2842c49b41455a44bd37ca042b9862daf1d473e5df857f2e8cafb669f8c",
+   "phase2b": "34f75e8e780964c08fe70cef464d439039c0ed20a3b4ec2a41516a827748f5a9",
+   "phase3": "98da2a9480e602f8bd0190f79948971fc9752e8fb99d1f003fed7261e2384379",
+   "phase4": "e32454f0ea9b7e081e875c8b512b5ca716f1ee661c0d70caf58425341886dfc8",
+   "phase4-hist": "588dfa77751259b4d9cb610e7a8cd13eb3ba7f88da70529945ed576c6cb4f64e"
+  },
+  "retained_files_sha256": {
+   "analyze.py.txt": "eb4c3437e5ac741be6d4d4764ecf824949356352d601100cd38e651345ffacc6",
+   "only-p1.patch.txt": "bad96c77e975503323fc61911db700e461100e0d6b31d7f61677c86a7453afe4",
+   "only-p3.patch.txt": "eb36ab3214e7395992cef85ce2f3a9da60cab2f4e60a248d259d9b85470ceb98",
+   "only-q1.patch.txt": "d5e793f5dcfa78cd69481b2950bdcc7fe18a60464efbf6f84c049035ad8ef127",
+   "only-q3.patch.txt": "787d451cb1bc355376d0cb958abd6256198fcf3214f16763ade7fcbe0dc985f3",
+   "only-w1.patch.txt": "18437b3f027352788e85da512f536a57e9267f5b0c8b38b4062df1693280e171",
+   "phase1-RULES.md.txt": "ca82e9f1936907b6b7ff8d7ab9fed84f6c3f615a6c29a90f4716a479b1c27675",
+   "phase1-plan.json": "a2c156f8b528aedba736e1b00b3057a76a58c0f4b9edfa2368542546c542135f",
+   "phase1-rows.jsonl": "1a3d49236347622ed27361c62936125bf91c06c98ff79b5041ba61482c72472f",
+   "phase1-summary.md": "b23bafc61793c7877b3231c86259d06bd8c10464f572df13ce62be4d860a890d",
+   "phase2-RULES.md.txt": "236712edf9427f97a393269c68f1fd81ed4777d4ccb0fe8154b4b5002c1b340f",
+   "phase2-plan.json": "a16333006a21c2a624043f37f6c52833361b4b46065cb6dab54ca8a5067ea9c2",
+   "phase2-rows.jsonl": "80ec9ca0c61cf205f8f75e6c936b06727e2f6a753dfe3c73b9c6daeb88cc4521",
+   "phase2-summary.md": "54966fe069ba6aba6d1ae86833ee7f9f0c019047f825a8ee422228797a3c292e",
+   "phase2b-RULES.md.txt": "5d077f13f104ecfb199b8c6c691dd7f205706b162ea4dc5b1c1d1f7f2f8723b3",
+   "phase2b-plan.json": "60edbf7de5adfc0c4e516e3c41d1c9a6e4f031ff9c7fafdcfdfe16e94bb42f50",
+   "phase2b-rows.jsonl": "ecfb1c474e07d34e06f95a20870985485ce277c3c010c32b99b9669475a90460",
+   "phase2b-summary.md": "0b386775832b042b74697677b63d386b6217ae03fbf2e02983f0d592c6de1d17",
+   "phase3-RULES.md.txt": "6c3cfd968b983313e1d7e077c1fd14105fd850053bd37af9c8c080c7e5fe2b54",
+   "phase3-plan.json": "fc76fc4122115e89c6c9b9baf3880d1af690a8808706059ebf90fb4a68915866",
+   "phase3-rows.jsonl": "97eb54c3c710beeb9ec42ec01426cf4497d4bc0f3305aacd697a864122820ebb",
+   "phase3-summary.md": "76930993af51976f6940ffd579f1686331dbb3390afc7b9c8a6ba417eff9aab8",
+   "phase4-RULES.md.txt": "b3b71bded6681ca3e176b914e6e874091b80558cd10dbeb95321bf9910fa548f",
+   "phase4-hist-RULES.md.txt": "b83805c169df5b001706a5819eef60dc5c76a020cf081f4ea55326f983f20adb",
+   "phase4-hist-plan.json": "b896e6faea5a0393ae844789b6dedb9272e035a13c87a211e44852a421c66f7c",
+   "phase4-hist-rows.jsonl": "940ecdb023191496474b3f176cf6d3855e076a14ba3aa4d56f3bd8fde8c2b6ac",
+   "phase4-hist-summary.md": "3882c4c40114828a2e64e2dcb7164d5c5c279ddf088e8c413ce883e2e0c9d802",
+   "phase4-plan.json": "bd344269cf083b6d1b9322a8f811b243c90a306541c1a9851a9a7d0e57ab2e23",
+   "phase4-rows.jsonl": "f54816f5d7fea57e65562852afa5bff02fdf1a3d6c0388ae8a0775e16099328e",
+   "phase4-summary.md": "db0d190b314d82acdadb68b8b16ca0d01686f17f3558322a8ee96cfd6f359ce1",
+   "r2-pinned-syms.txt": "ba30c13afa31bc81b712df5bfe57ce0488fddd414f452b98274bb53701ecf718",
+   "run.sh.txt": "0bb8403555c599ea56234b187ac333c1796e3f00b11950bf93595b886cfb1ba4",
+   "timing.py.txt": "373bf9414466c0d18d29c69e29920d31e4174439ed67d0a924dac591c572ab11"
+  }
+ },
+ "settings": {
+  "rounds": 9,
+  "repeat": {
+   "chebi_lite.ofn": 3,
+   "go.ofn": 5,
+   "ore_ont_3836.owl": 5,
+   "ore_ont_13482.owl": 5,
+   "ore_ont_7914.owl": 5,
+   "ore_ont_9855.owl": 5
+  },
+  "threads": [
+   1,
+   4
+  ],
+  "pinning": "taskset -c 2 on one thread and taskset -c 2,4,6,8 on four threads (distinct P-cores)",
+  "scope": "systemd-run --user --scope -q -p MemoryMax=12G -p MemorySwapMax=0 -p OOMPolicy=continue with timeout 1800",
+  "perf_events": [
+   "cpu_core/instructions/u",
+   "cpu_core/cycles/u",
+   "cpu_core/idq.dsb_uops/u",
+   "cpu_core/idq.mite_uops/u",
+   "cpu_core/frontend_retired.dsb_miss/u",
+   "cpu_core/icache_data.stalls/u",
+   "cpu_core/br_misp_retired.all_branches/u",
+   "cpu_core/baclears.any/u"
+  ],
+  "locks": "~/lanes/.bench.lock then ~/lanes/.heavy.lock inside named systemd user units (wc-722-phase1, wc-722-phase2, wc-722-phase2b, wc-722-phase3, wc-722-phase4, wc-722-phase4-hist)",
+  "bootstrap": "median of per-round ratios with 4,000 bootstrap resamples, seed 722"
+ },
+ "method": "Each phase runs nine interleaved rounds on quiet forge under ~/lanes/.bench.lock and ~/lanes/.heavy.lock, rotating arm order by round. Each timed process runs one arm on one cell under perf stat and a 12 GiB no-swap systemd scope pinned to P-cores. After the nine timed rounds, one untimed --repeat 1 --taxonomy process runs per file and arm at the cell's first thread count (all six files at 1T in phases 1, 2, 2B and 4; go and ore_ont_9855 at 1T and ore_ont_13482 at 4T in phases 3 and 4-hist), and the harness verifies agreement on the first 16 hex digits (64-bit prefix) of each arm's sorted taxonomy SHA-256 digest (timing.py.txt line 96). Sibling <phase>-rows.jsonl files retain all 2,598 timed and taxonomy process rows projected to the published comparison inputs: top-level kind, round, file, threads, repeat, arm, status, wallS (rounded to six decimal places), perf (all eight user-mode perf stat counters on timed rows, null on untimed taxonomy rows), and out fields classifyMs, classifyMedianMs, indexMs, saturationMs, taxonomyMs, readMs, addMs, tier, outside, conclusions, contexts, classes, axioms, estimatedBytes, peakEstimatedBytes, peakRssKib, peakRssKibAfterRead, threads, consistency, unsatisfiable, complete, completeForTaken and incompleteCount (replacing the repeated 147 KB ore_ont_7914 incomplete class list). Top-level args and out fields input, nodes, consistent, rules, conjunctions, clauses, coverageMs, coverageOver, coverageStopped, peakHeapBytes, partial, incomplete and the outside*, horn* and dl* breakdown counters are omitted. The unmodified Forge runs.jsonl files (~52 MiB total) are not committed to the repository and are archived out-of-repo under local .artifacts/lanes/wc-722-el-layout/forge-raw/<phase>/out/runs.jsonl (copied from forge ~/lanes/wc-722-el-layout/<phase>/out/runs.jsonl); their SHA-256 digests are recorded in manifest.raw_runs_jsonl_sha256, while the committed <phase>-rows.jsonl files are the repository-retained audit inputs for all published tables and ratios.",
+ "phases": {
+  "phase1": {
+   "before": "host=forge start=2026-11-29T01:08:15-05:00\n 01:08:15  up 7 days 10:55,  0 users,  load average: 0.00, 0.10, 0.12\n               total        used        free      shared  buff/cache   available\nMem:           15614        1664        4346          10        9947       13950\nSwap:           8191         140        8051\n  atuin-daemon.service                 loaded active running Atuin daemon\n  codex-remote-control.service         loaded active running Codex app server with remote control\n  dbus-broker.service                  loaded active running D-Bus User Message Bus\n  hc-hold-4338c759.service             loaded active running [systemd-run] /nix/store/3404bs5p7z9fgvp0mjfvi4gmks5jmvp0-herdr-core-0.1.21/bin/herdr-core hold --socket /run/user/1000/herdr-core/default.holder.6de5938a.sock\n  hc-serve-15b8d21e.service            loaded active running [systemd-run] /nix/store/3404bs5p7z9fgvp0mjfvi4gmks5jmvp0-herdr-core-0.1.21/bin/herdr-core serve\n  hc-shutdown-2a3ca9e7a5128a32.service loaded active exited  [systemd-run] /bin/sh -c :\n  herdr-remote-control.service         loaded active running Herdr remote control\n  nixos-activation.service             loaded active exited  Run user-specific NixOS activation\n  systemd-tmpfiles-setup.service       loaded active exited  Create User Files and Directories\n  t3code-worker.service                loaded active running T3 Code headless server\n  wc-722-phase1.service                loaded active running [systemd-run] /home/kclejeune/lanes/wc-722-el-layout/phase1/run.sh",
+   "after": "end=2026-11-29T01:38:12-05:00\n 01:38:12  up 7 days 11:25,  0 users,  load average: 1.22, 1.19, 1.05\n               total        used        free      shared  buff/cache   available\nMem:           15614        1662        5322          10        8974       13952\nSwap:           8191         146        8045",
+   "warm_processes": 441,
+   "taxonomy_processes": 42,
+   "failed_processes": 0,
+   "taxonomy_agreement": [
+    "2026-11-29T06:37:14Z taxonomy go.ofn same {\"base\": \"e8828808260eb2a4\", \"copy\": \"e8828808260eb2a4\", \"p1\": \"e8828808260eb2a4\", \"p2\": \"e8828808260eb2a4\", \"p3\": \"e8828808260eb2a4\", \"p5\": \"e8828808260eb2a4\", \"nochain\": \"e8828808260eb2a4\"}",
+    "2026-11-29T06:37:26Z taxonomy chebi_lite.ofn same {\"base\": \"53702d90248f0453\", \"copy\": \"53702d90248f0453\", \"p1\": \"53702d90248f0453\", \"p2\": \"53702d90248f0453\", \"p3\": \"53702d90248f0453\", \"p5\": \"53702d90248f0453\", \"nochain\": \"53702d90248f0453\"}",
+    "2026-11-29T06:37:44Z taxonomy ore_ont_3836.owl same {\"base\": \"8e65785e3163d2ca\", \"copy\": \"8e65785e3163d2ca\", \"p1\": \"8e65785e3163d2ca\", \"p2\": \"8e65785e3163d2ca\", \"p3\": \"8e65785e3163d2ca\", \"p5\": \"8e65785e3163d2ca\", \"nochain\": \"8e65785e3163d2ca\"}",
+    "2026-11-29T06:37:58Z taxonomy ore_ont_13482.owl same {\"base\": \"4082a15f76c7f800\", \"copy\": \"4082a15f76c7f800\", \"p1\": \"4082a15f76c7f800\", \"p2\": \"4082a15f76c7f800\", \"p3\": \"4082a15f76c7f800\", \"p5\": \"4082a15f76c7f800\", \"nochain\": \"4082a15f76c7f800\"}",
+    "2026-11-29T06:38:05Z taxonomy ore_ont_7914.owl same {\"base\": \"1855b9309a4e6f59\", \"copy\": \"1855b9309a4e6f59\", \"p1\": \"1855b9309a4e6f59\", \"p2\": \"1855b9309a4e6f59\", \"p3\": \"1855b9309a4e6f59\", \"p5\": \"1855b9309a4e6f59\", \"nochain\": \"1855b9309a4e6f59\"}",
+    "2026-11-29T06:38:12Z taxonomy ore_ont_9855.owl same {\"base\": \"aee3f05379847b91\", \"copy\": \"aee3f05379847b91\", \"p1\": \"aee3f05379847b91\", \"p2\": \"aee3f05379847b91\", \"p3\": \"aee3f05379847b91\", \"p5\": \"aee3f05379847b91\", \"nochain\": \"aee3f05379847b91\"}"
+   ],
+   "rows_file": "phase1-rows.jsonl",
+   "rows_file_sha256": "1a3d49236347622ed27361c62936125bf91c06c98ff79b5041ba61482c72472f"
+  },
+  "phase2": {
+   "before": "host=forge start=2026-11-29T01:41:45-05:00\n 01:41:45  up 7 days 11:29,  0 users,  load average: 0.67, 0.75, 0.89\n               total        used        free      shared  buff/cache   available\nMem:           15614        1647        4714          10        9597       13967\nSwap:           8191         146        8045\n  atuin-daemon.service                 loaded active running Atuin daemon\n  codex-remote-control.service         loaded active running Codex app server with remote control\n  dbus-broker.service                  loaded active running D-Bus User Message Bus\n  hc-hold-4338c759.service             loaded active running [systemd-run] /nix/store/3404bs5p7z9fgvp0mjfvi4gmks5jmvp0-herdr-core-0.1.21/bin/herdr-core hold --socket /run/user/1000/herdr-core/default.holder.6de5938a.sock\n  hc-serve-15b8d21e.service            loaded active running [systemd-run] /nix/store/3404bs5p7z9fgvp0mjfvi4gmks5jmvp0-herdr-core-0.1.21/bin/herdr-core serve\n  hc-shutdown-2a3ca9e7a5128a32.service loaded active exited  [systemd-run] /bin/sh -c :\n  herdr-remote-control.service         loaded active running Herdr remote control\n  nixos-activation.service             loaded active exited  Run user-specific NixOS activation\n  systemd-tmpfiles-setup.service       loaded active exited  Create User Files and Directories\n  t3code-worker.service                loaded active running T3 Code headless server\n  wc-722-phase2.service                loaded active running [systemd-run] /home/kclejeune/lanes/wc-722-el-layout/phase2/run.sh",
+   "after": "end=2026-11-29T02:24:09-05:00\n 02:24:09  up 7 days 12:11,  0 users,  load average: 1.12, 1.14, 1.10\n               total        used        free      shared  buff/cache   available\nMem:           15614        1683        4685          10        9589       13931\nSwap:           8191         146        8045",
+   "warm_processes": 630,
+   "taxonomy_processes": 60,
+   "failed_processes": 0,
+   "taxonomy_agreement": [
+    "2026-11-29T07:22:46Z taxonomy go.ofn same {\"base\": \"e8828808260eb2a4\", \"pin\": \"e8828808260eb2a4\", \"pin-p1\": \"e8828808260eb2a4\", \"pin-p3\": \"e8828808260eb2a4\", \"pin-q1\": \"e8828808260eb2a4\", \"pin-q3\": \"e8828808260eb2a4\", \"q1\": \"e8828808260eb2a4\", \"w16\": \"e8828808260eb2a4\", \"w32\": \"e8828808260eb2a4\", \"w48\": \"e8828808260eb2a4\"}",
+    "2026-11-29T07:23:03Z taxonomy chebi_lite.ofn same {\"base\": \"53702d90248f0453\", \"pin\": \"53702d90248f0453\", \"pin-p1\": \"53702d90248f0453\", \"pin-p3\": \"53702d90248f0453\", \"pin-q1\": \"53702d90248f0453\", \"pin-q3\": \"53702d90248f0453\", \"q1\": \"53702d90248f0453\", \"w16\": \"53702d90248f0453\", \"w32\": \"53702d90248f0453\", \"w48\": \"53702d90248f0453\"}",
+    "2026-11-29T07:23:28Z taxonomy ore_ont_3836.owl same {\"base\": \"8e65785e3163d2ca\", \"pin\": \"8e65785e3163d2ca\", \"pin-p1\": \"8e65785e3163d2ca\", \"pin-p3\": \"8e65785e3163d2ca\", \"pin-q1\": \"8e65785e3163d2ca\", \"pin-q3\": \"8e65785e3163d2ca\", \"q1\": \"8e65785e3163d2ca\", \"w16\": \"8e65785e3163d2ca\", \"w32\": \"8e65785e3163d2ca\", \"w48\": \"8e65785e3163d2ca\"}",
+    "2026-11-29T07:23:49Z taxonomy ore_ont_13482.owl same {\"base\": \"4082a15f76c7f800\", \"pin\": \"4082a15f76c7f800\", \"pin-p1\": \"4082a15f76c7f800\", \"pin-p3\": \"4082a15f76c7f800\", \"pin-q1\": \"4082a15f76c7f800\", \"pin-q3\": \"4082a15f76c7f800\", \"q1\": \"4082a15f76c7f800\", \"w16\": \"4082a15f76c7f800\", \"w32\": \"4082a15f76c7f800\", \"w48\": \"4082a15f76c7f800\"}",
+    "2026-11-29T07:23:59Z taxonomy ore_ont_7914.owl same {\"base\": \"1855b9309a4e6f59\", \"pin\": \"1855b9309a4e6f59\", \"pin-p1\": \"1855b9309a4e6f59\", \"pin-p3\": \"1855b9309a4e6f59\", \"pin-q1\": \"1855b9309a4e6f59\", \"pin-q3\": \"1855b9309a4e6f59\", \"q1\": \"1855b9309a4e6f59\", \"w16\": \"1855b9309a4e6f59\", \"w32\": \"1855b9309a4e6f59\", \"w48\": \"1855b9309a4e6f59\"}",
+    "2026-11-29T07:24:09Z taxonomy ore_ont_9855.owl same {\"base\": \"aee3f05379847b91\", \"pin\": \"aee3f05379847b91\", \"pin-p1\": \"aee3f05379847b91\", \"pin-p3\": \"aee3f05379847b91\", \"pin-q1\": \"aee3f05379847b91\", \"pin-q3\": \"aee3f05379847b91\", \"q1\": \"aee3f05379847b91\", \"w16\": \"aee3f05379847b91\", \"w32\": \"aee3f05379847b91\", \"w48\": \"aee3f05379847b91\"}"
+   ],
+   "rows_file": "phase2-rows.jsonl",
+   "rows_file_sha256": "80ec9ca0c61cf205f8f75e6c936b06727e2f6a753dfe3c73b9c6daeb88cc4521"
+  },
+  "phase2b": {
+   "before": "host=forge start=2026-11-29T03:23:17-05:00\n 03:23:17  up 7 days 13:10,  0 users,  load average: 0.61, 1.03, 0.93\n               total        used        free      shared  buff/cache   available\nMem:           15614        1648        3646          10       10663       13965\nSwap:           8191         145        8046\n  atuin-daemon.service                 loaded active running Atuin daemon\n  codex-remote-control.service         loaded active running Codex app server with remote control\n  dbus-broker.service                  loaded active running D-Bus User Message Bus\n  hc-hold-4338c759.service             loaded active running [systemd-run] /nix/store/3404bs5p7z9fgvp0mjfvi4gmks5jmvp0-herdr-core-0.1.21/bin/herdr-core hold --socket /run/user/1000/herdr-core/default.holder.6de5938a.sock\n  hc-serve-15b8d21e.service            loaded active running [systemd-run] /nix/store/3404bs5p7z9fgvp0mjfvi4gmks5jmvp0-herdr-core-0.1.21/bin/herdr-core serve\n  hc-shutdown-2a3ca9e7a5128a32.service loaded active exited  [systemd-run] /bin/sh -c :\n  herdr-remote-control.service         loaded active running Herdr remote control\n  nixos-activation.service             loaded active exited  Run user-specific NixOS activation\n  systemd-tmpfiles-setup.service       loaded active exited  Create User Files and Directories\n  t3code-worker.service                loaded active running T3 Code headless server\n  wc-722-phase2b.service               loaded active running [systemd-run] /home/kclejeune/lanes/wc-722-el-layout/phase2b/run.sh",
+   "after": "end=2026-11-29T03:53:00-05:00\n 03:53:00  up 7 days 13:40,  0 users,  load average: 1.21, 1.13, 1.09\n               total        used        free      shared  buff/cache   available\nMem:           15614        1656        3633          10       10668       13957\nSwap:           8191         145        8046",
+   "warm_processes": 441,
+   "taxonomy_processes": 42,
+   "failed_processes": 0,
+   "taxonomy_agreement": [
+    "2026-11-29T08:52:02Z taxonomy go.ofn same {\"base\": \"e8828808260eb2a4\", \"copy\": \"e8828808260eb2a4\", \"sec-c4\": \"e8828808260eb2a4\", \"sec-c4-p1\": \"e8828808260eb2a4\", \"sec-c4-p3\": \"e8828808260eb2a4\", \"sec-c4-q1\": \"e8828808260eb2a4\", \"sec-c4-q3\": \"e8828808260eb2a4\"}",
+    "2026-11-29T08:52:13Z taxonomy chebi_lite.ofn same {\"base\": \"53702d90248f0453\", \"copy\": \"53702d90248f0453\", \"sec-c4\": \"53702d90248f0453\", \"sec-c4-p1\": \"53702d90248f0453\", \"sec-c4-p3\": \"53702d90248f0453\", \"sec-c4-q1\": \"53702d90248f0453\", \"sec-c4-q3\": \"53702d90248f0453\"}",
+    "2026-11-29T08:52:31Z taxonomy ore_ont_3836.owl same {\"base\": \"8e65785e3163d2ca\", \"copy\": \"8e65785e3163d2ca\", \"sec-c4\": \"8e65785e3163d2ca\", \"sec-c4-p1\": \"8e65785e3163d2ca\", \"sec-c4-p3\": \"8e65785e3163d2ca\", \"sec-c4-q1\": \"8e65785e3163d2ca\", \"sec-c4-q3\": \"8e65785e3163d2ca\"}",
+    "2026-11-29T08:52:46Z taxonomy ore_ont_13482.owl same {\"base\": \"4082a15f76c7f800\", \"copy\": \"4082a15f76c7f800\", \"sec-c4\": \"4082a15f76c7f800\", \"sec-c4-p1\": \"4082a15f76c7f800\", \"sec-c4-p3\": \"4082a15f76c7f800\", \"sec-c4-q1\": \"4082a15f76c7f800\", \"sec-c4-q3\": \"4082a15f76c7f800\"}",
+    "2026-11-29T08:52:53Z taxonomy ore_ont_7914.owl same {\"base\": \"1855b9309a4e6f59\", \"copy\": \"1855b9309a4e6f59\", \"sec-c4\": \"1855b9309a4e6f59\", \"sec-c4-p1\": \"1855b9309a4e6f59\", \"sec-c4-p3\": \"1855b9309a4e6f59\", \"sec-c4-q1\": \"1855b9309a4e6f59\", \"sec-c4-q3\": \"1855b9309a4e6f59\"}",
+    "2026-11-29T08:53:00Z taxonomy ore_ont_9855.owl same {\"base\": \"aee3f05379847b91\", \"copy\": \"aee3f05379847b91\", \"sec-c4\": \"aee3f05379847b91\", \"sec-c4-p1\": \"aee3f05379847b91\", \"sec-c4-p3\": \"aee3f05379847b91\", \"sec-c4-q1\": \"aee3f05379847b91\", \"sec-c4-q3\": \"aee3f05379847b91\"}"
+   ],
+   "rows_file": "phase2b-rows.jsonl",
+   "rows_file_sha256": "ecfb1c474e07d34e06f95a20870985485ce277c3c010c32b99b9669475a90460"
+  },
+  "phase3": {
+   "before": "host=forge start=2026-11-29T03:06:30-05:00\n 03:06:30  up 7 days 12:53,  0 users,  load average: 0.43, 0.34, 0.29\n               total        used        free      shared  buff/cache   available\nMem:           15614        1646        3845          10       10467       13968\nSwap:           8191         145        8046\n  atuin-daemon.service                 loaded active running Atuin daemon\n  codex-remote-control.service         loaded active running Codex app server with remote control\n  dbus-broker.service                  loaded active running D-Bus User Message Bus\n  hc-hold-4338c759.service             loaded active running [systemd-run] /nix/store/3404bs5p7z9fgvp0mjfvi4gmks5jmvp0-herdr-core-0.1.21/bin/herdr-core hold --socket /run/user/1000/herdr-core/default.holder.6de5938a.sock\n  hc-serve-15b8d21e.service            loaded active running [systemd-run] /nix/store/3404bs5p7z9fgvp0mjfvi4gmks5jmvp0-herdr-core-0.1.21/bin/herdr-core serve\n  hc-shutdown-2a3ca9e7a5128a32.service loaded active exited  [systemd-run] /bin/sh -c :\n  herdr-remote-control.service         loaded active running Herdr remote control\n  nixos-activation.service             loaded active exited  Run user-specific NixOS activation\n  systemd-tmpfiles-setup.service       loaded active exited  Create User Files and Directories\n  t3code-worker.service                loaded active running T3 Code headless server\n  wc-722-phase3.service                loaded active running [systemd-run] /home/kclejeune/lanes/wc-722-el-layout/phase3/run.sh",
+   "after": "end=2026-11-29T03:21:41-05:00\n 03:21:41  up 7 days 13:09,  0 users,  load average: 1.33, 1.31, 1.00\n               total        used        free      shared  buff/cache   available\nMem:           15614        1686        3841          10       10431       13928\nSwap:           8191         145        8046",
+   "warm_processes": 270,
+   "taxonomy_processes": 30,
+   "failed_processes": 0,
+   "taxonomy_agreement": [
+    "2026-11-29T08:21:15Z taxonomy go.ofn same {\"5f3f69c2-o\": \"e8828808260eb2a4\", \"0134cd85-o\": \"e8828808260eb2a4\", \"0134cd85-nochain\": \"e8828808260eb2a4\", \"5f3f69c2-pin\": \"e8828808260eb2a4\", \"0134cd85-pin\": \"e8828808260eb2a4\", \"b47b582b-o\": \"e8828808260eb2a4\", \"89deb60f-o\": \"e8828808260eb2a4\", \"b47b582b-pin\": \"e8828808260eb2a4\", \"89deb60f-pin\": \"e8828808260eb2a4\", \"sec-c4\": \"e8828808260eb2a4\"}",
+    "2026-11-29T08:21:25Z taxonomy ore_ont_9855.owl same {\"5f3f69c2-o\": \"aee3f05379847b91\", \"0134cd85-o\": \"aee3f05379847b91\", \"0134cd85-nochain\": \"aee3f05379847b91\", \"5f3f69c2-pin\": \"aee3f05379847b91\", \"0134cd85-pin\": \"aee3f05379847b91\", \"b47b582b-o\": \"aee3f05379847b91\", \"89deb60f-o\": \"aee3f05379847b91\", \"b47b582b-pin\": \"aee3f05379847b91\", \"89deb60f-pin\": \"aee3f05379847b91\", \"sec-c4\": \"aee3f05379847b91\"}",
+    "2026-11-29T08:21:41Z taxonomy ore_ont_13482.owl same {\"5f3f69c2-o\": \"4082a15f76c7f800\", \"0134cd85-o\": \"4082a15f76c7f800\", \"0134cd85-nochain\": \"4082a15f76c7f800\", \"5f3f69c2-pin\": \"4082a15f76c7f800\", \"0134cd85-pin\": \"4082a15f76c7f800\", \"b47b582b-o\": \"4082a15f76c7f800\", \"89deb60f-o\": \"4082a15f76c7f800\", \"b47b582b-pin\": \"4082a15f76c7f800\", \"89deb60f-pin\": \"4082a15f76c7f800\", \"sec-c4\": \"4082a15f76c7f800\"}"
+   ],
+   "rows_file": "phase3-rows.jsonl",
+   "rows_file_sha256": "97eb54c3c710beeb9ec42ec01426cf4497d4bc0f3305aacd697a864122820ebb"
+  },
+  "phase4": {
+   "before": "host=forge start=2026-11-29T09:47:11-05:00\n 09:47:11  up 7 days 19:34,  0 users,  load average: 0.19, 0.06, 0.02\n               total        used        free      shared  buff/cache   available\nMem:           15614        1660        2776          10       11521       13953\nSwap:           8191         142        8049\n  atuin-daemon.service                 loaded active running Atuin daemon\n  codex-remote-control.service         loaded active running Codex app server with remote control\n  dbus-broker.service                  loaded active running D-Bus User Message Bus\n  hc-hold-4338c759.service             loaded active running [systemd-run] /nix/store/3404bs5p7z9fgvp0mjfvi4gmks5jmvp0-herdr-core-0.1.21/bin/herdr-core hold --socket /run/user/1000/herdr-core/default.holder.6de5938a.sock\n  hc-serve-15b8d21e.service            loaded active running [systemd-run] /nix/store/3404bs5p7z9fgvp0mjfvi4gmks5jmvp0-herdr-core-0.1.21/bin/herdr-core serve\n  hc-shutdown-2a3ca9e7a5128a32.service loaded active exited  [systemd-run] /bin/sh -c :\n  herdr-remote-control.service         loaded active running Herdr remote control\n  nixos-activation.service             loaded active exited  Run user-specific NixOS activation\n  systemd-tmpfiles-setup.service       loaded active exited  Create User Files and Directories\n  t3code-worker.service                loaded active running T3 Code headless server\n  wc-722-phase4.service                loaded active running [systemd-run] /home/kclejeune/lanes/wc-722-el-layout/phase4/run.sh",
+   "after": "end=2026-11-29T10:21:36-05:00\n 10:21:36  up 7 days 20:09,  0 users,  load average: 1.10, 1.12, 1.02\n               total        used        free      shared  buff/cache   available\nMem:           15614        1704        3153          10       11100       13910\nSwap:           8191         142        8049",
+   "warm_processes": 504,
+   "taxonomy_processes": 48,
+   "failed_processes": 0,
+   "taxonomy_agreement": [
+    "2026-11-29T15:20:29Z taxonomy go.ofn same {\"base\": \"e8828808260eb2a4\", \"copy\": \"e8828808260eb2a4\", \"cand\": \"e8828808260eb2a4\", \"cand-p1\": \"e8828808260eb2a4\", \"cand-p3\": \"e8828808260eb2a4\", \"cand-q1\": \"e8828808260eb2a4\", \"cand-q3\": \"e8828808260eb2a4\", \"cand-w1\": \"e8828808260eb2a4\"}",
+    "2026-11-29T15:20:43Z taxonomy chebi_lite.ofn same {\"base\": \"53702d90248f0453\", \"copy\": \"53702d90248f0453\", \"cand\": \"53702d90248f0453\", \"cand-p1\": \"53702d90248f0453\", \"cand-p3\": \"53702d90248f0453\", \"cand-q1\": \"53702d90248f0453\", \"cand-q3\": \"53702d90248f0453\", \"cand-w1\": \"53702d90248f0453\"}",
+    "2026-11-29T15:21:03Z taxonomy ore_ont_3836.owl same {\"base\": \"8e65785e3163d2ca\", \"copy\": \"8e65785e3163d2ca\", \"cand\": \"8e65785e3163d2ca\", \"cand-p1\": \"8e65785e3163d2ca\", \"cand-p3\": \"8e65785e3163d2ca\", \"cand-q1\": \"8e65785e3163d2ca\", \"cand-q3\": \"8e65785e3163d2ca\", \"cand-w1\": \"8e65785e3163d2ca\"}",
+    "2026-11-29T15:21:20Z taxonomy ore_ont_13482.owl same {\"base\": \"4082a15f76c7f800\", \"copy\": \"4082a15f76c7f800\", \"cand\": \"4082a15f76c7f800\", \"cand-p1\": \"4082a15f76c7f800\", \"cand-p3\": \"4082a15f76c7f800\", \"cand-q1\": \"4082a15f76c7f800\", \"cand-q3\": \"4082a15f76c7f800\", \"cand-w1\": \"4082a15f76c7f800\"}",
+    "2026-11-29T15:21:28Z taxonomy ore_ont_7914.owl same {\"base\": \"1855b9309a4e6f59\", \"copy\": \"1855b9309a4e6f59\", \"cand\": \"1855b9309a4e6f59\", \"cand-p1\": \"1855b9309a4e6f59\", \"cand-p3\": \"1855b9309a4e6f59\", \"cand-q1\": \"1855b9309a4e6f59\", \"cand-q3\": \"1855b9309a4e6f59\", \"cand-w1\": \"1855b9309a4e6f59\"}",
+    "2026-11-29T15:21:36Z taxonomy ore_ont_9855.owl same {\"base\": \"aee3f05379847b91\", \"copy\": \"aee3f05379847b91\", \"cand\": \"aee3f05379847b91\", \"cand-p1\": \"aee3f05379847b91\", \"cand-p3\": \"aee3f05379847b91\", \"cand-q1\": \"aee3f05379847b91\", \"cand-q3\": \"aee3f05379847b91\", \"cand-w1\": \"aee3f05379847b91\"}"
+   ],
+   "rows_file": "phase4-rows.jsonl",
+   "rows_file_sha256": "f54816f5d7fea57e65562852afa5bff02fdf1a3d6c0388ae8a0775e16099328e"
+  },
+  "phase4-hist": {
+   "before": "host=forge start=2026-11-29T10:23:00-05:00\n 10:23:00  up 7 days 20:10,  0 users,  load average: 0.42, 0.87, 0.94\n               total        used        free      shared  buff/cache   available\nMem:           15614        1644        3030          10       11283       13970\nSwap:           8191         142        8049\n  atuin-daemon.service                 loaded active running Atuin daemon\n  codex-remote-control.service         loaded active running Codex app server with remote control\n  dbus-broker.service                  loaded active running D-Bus User Message Bus\n  hc-hold-4338c759.service             loaded active running [systemd-run] /nix/store/3404bs5p7z9fgvp0mjfvi4gmks5jmvp0-herdr-core-0.1.21/bin/herdr-core hold --socket /run/user/1000/herdr-core/default.holder.6de5938a.sock\n  hc-serve-15b8d21e.service            loaded active running [systemd-run] /nix/store/3404bs5p7z9fgvp0mjfvi4gmks5jmvp0-herdr-core-0.1.21/bin/herdr-core serve\n  hc-shutdown-2a3ca9e7a5128a32.service loaded active exited  [systemd-run] /bin/sh -c :\n  herdr-remote-control.service         loaded active running Herdr remote control\n  nixos-activation.service             loaded active exited  Run user-specific NixOS activation\n  systemd-tmpfiles-setup.service       loaded active exited  Create User Files and Directories\n  t3code-worker.service                loaded active running T3 Code headless server\n  wc-722-phase4-hist.service           loaded active running [systemd-run] /home/kclejeune/lanes/wc-722-el-layout/phase4-hist/run.sh",
+   "after": "end=2026-11-29T10:27:39-05:00\n 10:27:39  up 7 days 20:15,  0 users,  load average: 1.25, 1.14, 1.03\n               total        used        free      shared  buff/cache   available\nMem:           15614        1649        3036          10       11272       13964\nSwap:           8191         142        8049",
+   "warm_processes": 81,
+   "taxonomy_processes": 9,
+   "failed_processes": 0,
+   "taxonomy_agreement": [
+    "2026-11-29T15:27:31Z taxonomy go.ofn same {\"5f3f69c2-o\": \"e8828808260eb2a4\", \"b47b582b-o\": \"e8828808260eb2a4\", \"cand\": \"e8828808260eb2a4\"}",
+    "2026-11-29T15:27:34Z taxonomy ore_ont_9855.owl same {\"5f3f69c2-o\": \"aee3f05379847b91\", \"b47b582b-o\": \"aee3f05379847b91\", \"cand\": \"aee3f05379847b91\"}",
+    "2026-11-29T15:27:39Z taxonomy ore_ont_13482.owl same {\"5f3f69c2-o\": \"4082a15f76c7f800\", \"b47b582b-o\": \"4082a15f76c7f800\", \"cand\": \"4082a15f76c7f800\"}"
+   ],
+   "rows_file": "phase4-hist-rows.jsonl",
+   "rows_file_sha256": "940ecdb023191496474b3f176cf6d3855e076a14ba3aa4d56f3bd8fde8c2b6ac"
+  }
+ }
+}

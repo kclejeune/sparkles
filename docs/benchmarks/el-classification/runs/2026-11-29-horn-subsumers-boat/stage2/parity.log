@@ -1,0 +1,24 @@
+[1/5] ORE 2015 DL dev: 207 files x 1T,4T
+  dev 5G: ok=410/414 mismatches=0 errs=4 changed_1T=74
+    err: ore_ont_7192.owl t1 base=('err', -9) cand=('err', -9)
+    err: ore_ont_7192.owl t4 base=('err', -9) cand=('err', -9)
+    err: ore_ont_9881.owl t1 base=('err', 101) cand=('err', 101)
+    err: ore_ont_9881.owl t4 base=('err', 101) cand=('err', 101)
+  ore_ont_7192 13G t1: ok=True base=('ok', '116564162182aa0f', 'disjunctive', False, True, 80566604, 214662, 0) cand=('ok', '116564162182aa0f', 'disjunctive', False, True, 80566604, 214662, 0)
+  ore_ont_7192 13G t4: ok=True base=('ok', '116564162182aa0f', 'disjunctive', False, True, 80566604, 214662, 0) cand=('ok', '116564162182aa0f', 'disjunctive', False, True, 80566604, 214662, 0)
+  changed dev files: 74 fewer=74 more=0
+  top 15 changed: [('ore_ont_10621.owl', 10730361, 7149056, -3581305), ('ore_ont_9855.owl', 9502228, 7487843, -2014385), ('ore_ont_9654.owl', 6918571, 5948177, -970394), ('ore_ont_1199.owl', 20436396, 19498213, -938183), ('ore_ont_16462.owl', 6702707, 6094449, -608258), ('ore_ont_786.owl', 2148814, 1552796, -596018), ('ore_ont_8480.owl', 4646506, 4233394, -413112), ('ore_ont_1673.owl', 9220665, 8836166, -384499), ('ore_ont_9151.owl', 1018237, 671784, -346453), ('ore_ont_4510.owl', 1690752, 1431073, -259679), ('ore_ont_12901.owl', 1295992, 1090710, -205282), ('ore_ont_9663.owl', 30714729, 30555395, -159334), ('ore_ont_11378.owl', 553536, 394261, -159275), ('ore_ont_13928.owl', 1938033, 1830837, -107196), ('ore_ont_12698.owl', 422862, 332022, -90840)]
+[2/5] cand-da on 74 changed dev files (1T, 4T)
+  cand-da changed dev fails=0
+[3/5] EL benchmarks (go.ofn, chebi_lite.ofn)
+  go.ofn t1: ok=True base_concl=('ok', 'e8828808260eb2a4', 'horn', True, True, 2816167, 54596, 2609) cand_concl=('ok', 'e8828808260eb2a4', 'horn', True, True, 2816167, 54596, 2609)
+  go.ofn t4: ok=True base_concl=('ok', 'e8828808260eb2a4', 'horn', True, True, 2829459, 54742, 2755) cand_concl=('ok', 'e8828808260eb2a4', 'horn', True, True, 2826211, 54727, 2740)
+  chebi_lite.ofn t1: ok=True base_concl=('ok', '53702d90248f0453', 'horn', True, True, 17660432, 238151, 0) cand_concl=('ok', '53702d90248f0453', 'horn', True, True, 17660432, 238151, 0)
+  chebi_lite.ofn t4: ok=True base_concl=('ok', '53702d90248f0453', 'horn', True, True, 17660432, 238151, 0) cand_concl=('ok', '53702d90248f0453', 'horn', True, True, 17660432, 238151, 0)
+[4/5] Generated sets (gen692, gen1025, genchain) x 1T,8T (base vs cand vs cand-da)
+  gen692: files=300 ok_pairs=600/600 fewer_1T=174 more_1T=0
+  gen1025: files=300 ok_pairs=600/600 fewer_1T=213 more_1T=1
+  genchain: files=300 ok_pairs=600/600 fewer_1T=0 more_1T=0
+[5/5] Test fixtures: 3875 files x 1T,8T
+  fixtures: total=3875 ok_pairs=2714 both_rejected_pairs=5036 fewer_1T=151 more_1T=2 fails=0
+PARITY_DONE {"dev_ok": 410, "dev_mismatches": 0, "dev_errs": 4, "dev_changed": 74, "dev_more": 0, "da_dev_fail": 0, "el_fail": 0, "gen_fail": 0, "fix_ok": 2714, "fix_rej": 5036, "fix_fewer": 151, "fix_more": 2, "fix_fail": 0}

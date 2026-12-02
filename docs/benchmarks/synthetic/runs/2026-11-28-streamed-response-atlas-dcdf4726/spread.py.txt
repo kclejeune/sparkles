@@ -1,0 +1,31 @@
+import csv, sys, statistics, math
+from collections import defaultdict
+path = sys.argv[1]; metric = sys.argv[2] if len(sys.argv) > 2 else "exec_ms"
+d = defaultdict(list)  # (q,v,epoch) -> xs
+for r in csv.DictReader(open(path), delimiter="\t"):
+    d[(r["query"], r["variant"], int(r["epoch"]))].append(float(r[metric]))
+meds = {k: statistics.median(v) for k, v in d.items()}
+byqv = defaultdict(list)
+for (q, v, e), m in meds.items(): byqv[(q, v)].append((e, m))
+qs = sorted({q for q, _ in byqv}); vs = sorted({v for _, v in byqv})
+def pct(xs, p):
+    xs = sorted(xs); i = (len(xs) - 1) * p; lo = math.floor(i); hi = math.ceil(i)
+    return xs[lo] + (xs[hi] - xs[lo]) * (i - lo)
+for v in vs:
+    rng, iqr, n = [], [], 0
+    for q in qs:
+        ms = [m for _, m in byqv[(q, v)]]; n = len(ms)
+        if statistics.median(ms) < 0.3: continue
+        rng.append(max(ms) / min(ms) - 1); iqr.append(pct(ms, 0.9) / pct(ms, 0.1) - 1)
+    print(f"{v}: processes {n}, queries>=0.3ms {len(rng)}, median range {statistics.median(rng)*100:.1f}%, median p90/p10 {statistics.median(iqr)*100:.1f}%")
+# per-process speed (geomean of process median / variant median)
+speed = {}
+vm = {(q, v): statistics.median([m for _, m in byqv[(q, v)]]) for (q, v) in byqv}
+eps = defaultdict(list)
+for (q, v, e), m in meds.items():
+    if vm[(q, v)] > 0: eps[(v, e)].append(math.log(m / vm[(q, v)]))
+sp = {k: math.exp(sum(x) / len(x)) for k, x in eps.items()}
+mid = statistics.median(sp.values())
+vals = sorted((s / mid, k) for k, s in sp.items())
+print("fastest and slowest processes:", [(round(s, 3), k) for s, k in vals[:3]], [(round(s, 3), k) for s, k in vals[-3:]])
+print("process speed p5..p95:", round(pct([s for s, _ in vals], .05), 3), round(pct([s for s, _ in vals], .95), 3))

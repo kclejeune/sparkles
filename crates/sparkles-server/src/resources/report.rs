@@ -201,6 +201,56 @@ pub fn license_report(
     })
 }
 
+/// The export gate uses the same classification and pinned import traversal as the
+/// report. It can stop at the first blocking obligation, without constructing a NOTICE
+/// or walking sources of graphs outside the export.
+pub(super) fn blocks(
+    catalog: &CatalogFile,
+    resource: &Resource,
+    version: Option<&Version>,
+    sources: &[Pin],
+) -> bool {
+    if !redistributable(resource, version) {
+        return true;
+    }
+    let mut todo: Vec<_> = sources.iter().collect();
+    if let Some(version) = version {
+        todo.extend(&version.input.imports);
+    }
+    let mut seen = BTreeSet::new();
+    while let Some(pin) = todo.pop() {
+        if !seen.insert(pin) {
+            continue;
+        }
+        let Some((resource, version)) = pinned(catalog, pin) else {
+            return true;
+        };
+        if !redistributable(resource, Some(version)) {
+            return true;
+        }
+        todo.extend(Resource::pins(version));
+    }
+    false
+}
+
+pub(super) fn pinned<'a>(
+    catalog: &'a CatalogFile,
+    pin: &Pin,
+) -> Option<(&'a Resource, &'a Version)> {
+    let resource = find(catalog, &pin.resource)?;
+    Some((resource, resource.version(&pin.version)?))
+}
+
+fn redistributable(resource: &Resource, version: Option<&Version>) -> bool {
+    license::verdict(
+        Policy::Enforce,
+        resource
+            .licence_of(version)
+            .class()
+            .unwrap_or(Class::Unknown),
+    ) == Verdict::Allow
+}
+
 fn version_suffix(v: &str) -> String {
     if v.is_empty() {
         String::new()

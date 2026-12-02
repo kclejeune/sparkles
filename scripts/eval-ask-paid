@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""Run Ask evaluation sets against Anthropic or OpenAI models under a local cost cap.
+"""Run Ask evaluation sets against paid models under a local cost cap.
 
 A run file names the provider, sets, models, cap and binary. The provider is
-`anthropic` unless the run file's `provider` says `openai`. The proxy alone reads
-ANTHROPIC_API_KEY or OPENAI_API_KEY, so launch it through a secret manager, for
+`anthropic` unless the run file selects `openai` or `gemini`. The proxy alone holds
+the provider key, so launch it through a secret manager, for
 example `fnox exec -- scripts/eval-ask-paid --run RUN.json`. `eval-ask-anthropic` is
 the same command under its earlier name. --dry-run replaces the API with a local fake
 and reads no key. --preflight-only stops after the checks.
@@ -244,9 +244,9 @@ def main():
         fake = FakeAnthropic(qsets, api=api.name)
         upstream, key = fake.upstream(), FAKE_KEY
     else:
-        key = px.clean_key(os.environ.pop(api.key_env, ""), api.key_env)
+        key = px.take_key(api)
         upstream = px.HTTPUpstream(key, api=api)
-    # Neither provider's key reaches a child.
+    # No provider key reaches a child.
     for other in px.APIS.values():
         os.environ.pop(other.key_env, None)
     out = pathlib.Path(run["out"])

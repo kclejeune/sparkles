@@ -1,0 +1,22 @@
+#!/usr/bin/env bash
+# r4.sh: disjoint copies with the bound off and with the default (base, t1 and t4), then ten 2738 runs per thread
+# count (2, 4, 8) with the diag build and a bound of 2,400,000 for the drop share at 2^21.
+set -u
+L=~/lanes/wc-1011; cd $L; mkdir -p out/r4
+for f in g02304x1 g02304x2 g02304x3 g02304x4 g02304x8 g02304x16 g00740x8 g00740x10 g00740x16 g01228x16 g01228x20 g01228x32; do
+  for t in 1 4; do
+    for mode in default unbounded; do
+      case $mode in default) extra="";; unbounded) extra="--dl-attempt-work 0";; esac
+      systemd-run --user --scope -q -p MemoryMax=8G -p MemorySwapMax=0 -p OOMPolicy=continue \
+        timeout -k 10 600 bin/base --threads $t $extra data/syn/$f.ofn > out/r4/$f.t$t.$mode.json 2>/dev/null
+      st=$?
+      echo "$f t=$t $mode status=$st $(jq -c "[.classes,.dlWork,.dlAttemptOver,.dlOverBudget,.complete,.outside,.classifyMs]" out/r4/$f.t$t.$mode.json)" >> out/r4/log.txt
+    done
+  done
+done
+for r in 1 2 3 4 5 6 7 8 9 10; do
+  for t in 2 4 8; do
+    SPARKLES_DL_DIAG=1 ./sweep.sh r4-2738-t$t-$r bin/diag $t 1 6G 120 <(grep "/ore_ont_2738.owl" lists/attempts.txt) --dl-attempt-work 2400000 --dl-attempt-width 0
+  done
+done
+echo R4-DONE >> out/r4/log.txt

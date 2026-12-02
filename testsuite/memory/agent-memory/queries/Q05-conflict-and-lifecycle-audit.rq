@@ -1,0 +1,71 @@
+# Q05: Conflict, supersession, open review queue, and withdrawal lifecycle audit.
+PREFIX ev: <urn:x-sparkles:evidence:>
+PREFIX g: <urn:x-sparkles:demo:agent-memory:graph:>
+PREFIX rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#>
+PREFIX prov: <http://www.w3.org/ns/prov#>
+
+SELECT ?category ?claim ?related ?detail
+WHERE {
+  {
+    # Opposite-polarity candidate conflict pairs sharing a proposition
+    GRAPH g:proposals-public {
+      ?claim a ev:Claim ;
+        rdf:reifies ?prop ;
+        ev:polarity ev:Positive .
+      ?related a ev:Claim ;
+        rdf:reifies ?prop ;
+        ev:polarity ev:Negative .
+    }
+    BIND("opposite-polarity" AS ?category)
+    BIND("candidate-conflict" AS ?detail)
+  }
+  UNION
+  {
+    # Explicit ev:Contradicts links
+    GRAPH g:proposals-public {
+      ?related a ev:EvidenceLink ;
+        ev:target ?claim ;
+        ev:relation ev:Contradicts .
+    }
+    BIND("contradicts-link" AS ?category)
+    BIND("contrary-evidence" AS ?detail)
+  }
+  UNION
+  {
+    # Superseded review decisions
+    GRAPH g:decisions {
+      ?related a ev:ReviewDecision ;
+        ev:target ?claim ;
+        ev:supersedes ?prior .
+    }
+    BIND("superseded-decision" AS ?category)
+    BIND(STR(?prior) AS ?detail)
+  }
+  UNION
+  {
+    # Active NeedsEvidence queue items (not superseded)
+    GRAPH g:decisions {
+      ?related a ev:ReviewDecision ;
+        ev:target ?claim ;
+        ev:disposition ev:NeedsEvidence .
+      FILTER NOT EXISTS {
+        ?newer a ev:ReviewDecision ;
+          ev:supersedes ?related .
+      }
+    }
+    BIND("open-review-queue" AS ?category)
+    BIND("needs-evidence" AS ?detail)
+  }
+  UNION
+  {
+    # Withdrawn claims
+    GRAPH g:proposals-public {
+      ?related a ev:Withdrawal ;
+        ev:withdraws ?claim ;
+        prov:invalidatedAtTime ?when .
+    }
+    BIND("withdrawn-claim" AS ?category)
+    BIND(STR(?when) AS ?detail)
+  }
+}
+ORDER BY ?category ?claim ?related

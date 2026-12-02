@@ -1,6 +1,6 @@
 # U08: A two-way visual query builder
 
-> **Status:** partly implemented
+> **Status:** implemented in part (Phases 1–2)
 >
 > **Phases:** Phase 1 shipped on 2026-10-23, with the splice core of Phase 2. Phase 1
 > draws the pattern graph of any query, from the editor's text or from a query that ran.
@@ -714,7 +714,7 @@ on a real server. The mock server's class profiles now count literal datatypes a
 incoming predicates, as the real route does. The four code reviews of Phase 2 found 20, 9, 3 and 0
 problems, and each fix has a regression test in Vitest or the mock suite.
 
-**Tests.** In Rust, `crates/sparkles-fmt/tests/pattern.rs` checks the classification of
+**Tests.** In Rust, `crates/sparkles-fmt/tests/integration/pattern.rs` checks the classification of
 each construct, the ranges of `;` and `,` lists, paths, modifiers, the other query forms,
 errors and byte ranges after multi-byte characters. Its corpus test runs A3 over the
 golden inputs and every positive W3C SPARQL 1.0, 1.1 and 1.2 query the formatter's tests

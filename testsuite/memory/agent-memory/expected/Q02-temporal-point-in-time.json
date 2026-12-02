@@ -1,0 +1,97 @@
+{
+  "schemaVersion": 1,
+  "query": "queries/Q02-temporal-point-in-time.rq",
+  "description": "Bitemporal point-in-time verdicts evaluated at T1 (2026-01-20) and T2 (2026-02-20) with policy=all.",
+  "vars": [
+    "claim",
+    "revision",
+    "firstAvailableAt",
+    "verdict",
+    "normalizationStatus"
+  ],
+  "cases": [
+    {
+      "id": "T1-jan-20",
+      "bindings": {
+        "asOf": "2026-01-20T00:00:00Z",
+        "validAt": "2026-01-20T00:00:00Z",
+        "policy": "all"
+      },
+      "rows": [
+        {
+          "claim": "urn:x-sparkles:demo:agent-memory:data:claim-billing-oncall-q1",
+          "revision": "urn:x-sparkles:demo:agent-memory:data:rev-handover-2026-01",
+          "firstAvailableAt": "2026-01-10T09:00:00Z",
+          "verdict": "definite",
+          "normalizationStatus": "urn:x-sparkles:valid-time:Normalized"
+        },
+        {
+          "claim": "urn:x-sparkles:demo:agent-memory:data:claim-ledger-owner-mirror",
+          "revision": "urn:x-sparkles:demo:agent-memory:data:rev-mirror-handover-2026-01",
+          "firstAvailableAt": "2026-01-12T12:00:00Z",
+          "verdict": "definite",
+          "normalizationStatus": "urn:x-sparkles:valid-time:Normalized"
+        },
+        {
+          "claim": "urn:x-sparkles:demo:agent-memory:data:claim-ledger-owner-q1",
+          "revision": "urn:x-sparkles:demo:agent-memory:data:rev-handover-2026-01",
+          "firstAvailableAt": "2026-01-10T09:00:00Z",
+          "verdict": "definite",
+          "normalizationStatus": "urn:x-sparkles:valid-time:Normalized"
+        }
+      ]
+    },
+    {
+      "id": "T2-feb-20",
+      "bindings": {
+        "asOf": "2026-02-20T00:00:00Z",
+        "validAt": "2026-02-20T00:00:00Z",
+        "policy": "all"
+      },
+      "rows": [
+        {
+          "claim": "urn:x-sparkles:demo:agent-memory:data:claim-billing-batch-hypothesis",
+          "revision": "urn:x-sparkles:demo:agent-memory:data:rev-postmortem-2026-02",
+          "firstAvailableAt": "2026-02-11T09:00:00Z",
+          "verdict": "unknown",
+          "normalizationStatus": "urn:x-sparkles:valid-time:Normalized"
+        },
+        {
+          "claim": "urn:x-sparkles:demo:agent-memory:data:claim-billing-oncall-q1",
+          "revision": "urn:x-sparkles:demo:agent-memory:data:rev-handover-2026-01",
+          "firstAvailableAt": "2026-01-10T09:00:00Z",
+          "verdict": "definite",
+          "normalizationStatus": "urn:x-sparkles:valid-time:Normalized"
+        },
+        {
+          "claim": "urn:x-sparkles:demo:agent-memory:data:claim-ledger-owner-mirror",
+          "revision": "urn:x-sparkles:demo:agent-memory:data:rev-mirror-handover-2026-01",
+          "firstAvailableAt": "2026-01-12T12:00:00Z",
+          "verdict": "definite",
+          "normalizationStatus": "urn:x-sparkles:valid-time:Normalized"
+        },
+        {
+          "claim": "urn:x-sparkles:demo:agent-memory:data:claim-ledger-owner-not-platform",
+          "revision": "urn:x-sparkles:demo:agent-memory:data:rev-postmortem-2026-02",
+          "firstAvailableAt": "2026-02-11T09:00:00Z",
+          "verdict": "definite",
+          "normalizationStatus": "urn:x-sparkles:valid-time:Normalized"
+        },
+        {
+          "claim": "urn:x-sparkles:demo:agent-memory:data:claim-ledger-owner-q1",
+          "revision": "urn:x-sparkles:demo:agent-memory:data:rev-handover-2026-01",
+          "firstAvailableAt": "2026-01-10T09:00:00Z",
+          "verdict": "outside",
+          "normalizationStatus": "urn:x-sparkles:valid-time:Normalized"
+        },
+        {
+          "claim": "urn:x-sparkles:demo:agent-memory:data:claim-ledger-owner-v2",
+          "revision": "urn:x-sparkles:demo:agent-memory:data:rev-postmortem-2026-02",
+          "firstAvailableAt": "2026-02-11T09:00:00Z",
+          "verdict": "definite",
+          "normalizationStatus": "urn:x-sparkles:valid-time:Normalized"
+        }
+      ]
+    }
+  ]
+}

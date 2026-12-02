@@ -701,7 +701,7 @@ capabilities and remaining work are described by the spec status and Outcome.
 
 **Tests at landing.**
 
-- `crates/sparkles-core/tests/graph_access.rs` checks that 47 queries through five views give
+- `crates/sparkles-core/tests/integration/graph_access.rs` checks that 47 queries through five views give
   exactly the answers of a store that holds only the view's graphs. The queries cover
   `GRAPH ?g`, `FROM` and `FROM NAMED` of hidden graphs, the union graph, property paths,
   counts with and without patterns, grouped counts, `DESCRIBE`, `CONSTRUCT`, `EXISTS`,

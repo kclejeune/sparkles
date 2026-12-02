@@ -839,7 +839,7 @@ into a new lineage, mint a new id and record `forkedFrom`. Default response bodi
 unchanged (question 2). The non-decreasing clock clamp and v4 UUIDs are as proposed. The
 catalog is not pruned.
 
-**Tests at landing.** `crates/sparkles-core/tests/commits.rs` covers the root commit, net
+**Tests at landing.** `crates/sparkles-core/tests/integration/commits.rs` covers the root commit, net
 counting, restart and replay, a lost catalog tail, a torn WAL tail, compaction and bulk
 commits, migration, the monotone clock and the library API. Router tests cover receipts,
 headers, the catalog routes, paging and errors. The W3C SPARQL results did not change.
@@ -900,7 +900,7 @@ requests, the `Sparkles-Commit-Message` header and `--message`.
 - Messages are single lines. The rule against control characters rejects newlines in the
   library as well as over HTTP, where a header cannot carry them.
 
-**Phase 3 tests.** `crates/sparkles-core/tests/annotations.rs` covers messages through
+**Phase 3 tests.** `crates/sparkles-core/tests/integration/annotations.rs` covers messages through
 updates, replaces and bulk loads, their survival across reopen, lost and torn
 annotations, digest values and chaining, the sticky setting, failed preconditions and
 concurrent writers with one precondition. `http/conditional_tests.rs` covers tags per
@@ -938,7 +938,7 @@ question 5.
   commit. See [F06 Outcome](F06-snapshots-and-point-in-time.md#outcome) for the feed,
   its formats and its budgets.
 
-**Tests.** `crates/sparkles-core/tests/annotations.rs` prunes a catalog with messages and
+**Tests.** `crates/sparkles-core/tests/integration/annotations.rs` prunes a catalog with messages and
 digests on, through a pin, a reopen, an offline read, `sparkles check` and a backup
 restore. `http/diff_tests.rs` covers the horizon over HTTP.
 

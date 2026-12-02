@@ -1,0 +1,432 @@
+{
+  "schemaVersion": 1,
+  "fixtureId": "sparkles.demo.2.1.agent-memory",
+  "title": "Flagship Demo 2.1: Agent Memory & Reviewed Ontology Evolution",
+  "version": "0.1.0-pre",
+  "roadmapItem": 462,
+  "status": "pre-release-fixture-pack",
+  "dependencies": {
+    "waveB": [
+      81,
+      341,
+      395,
+      462,
+      509
+    ],
+    "waveC": [
+      459
+    ]
+  },
+  "sharedIds": {
+    "datasetName": "ops-memory-demo",
+    "datasetId": "11111111-2100-4a10-8000-000000000001",
+    "branches": {
+      "main": {
+        "name": "main",
+        "branchId": "11111111-2100-4a10-8000-000000000001"
+      },
+      "migration": {
+        "name": "ontology-v2-migration",
+        "branchId": "22222222-2100-4a10-8000-000000000002"
+      }
+    },
+    "graphs": {
+      "ontology": "urn:x-sparkles:demo:agent-memory:graph:ontology",
+      "shapes": "urn:x-sparkles:demo:agent-memory:graph:shapes",
+      "entities": "urn:x-sparkles:demo:agent-memory:graph:entities",
+      "sourcesPublic": "urn:x-sparkles:demo:agent-memory:graph:sources-public",
+      "proposalsPublic": "urn:x-sparkles:demo:agent-memory:graph:proposals-public",
+      "sourcesRestricted": "urn:x-sparkles:demo:agent-memory:graph:sources-restricted",
+      "proposalsRestricted": "urn:x-sparkles:demo:agent-memory:graph:proposals-restricted",
+      "decisions": "urn:x-sparkles:demo:agent-memory:graph:decisions",
+      "supports": "urn:x-sparkles:demo:agent-memory:graph:supports",
+      "accepted": "urn:x-sparkles:demo:agent-memory:graph:accepted",
+      "decisionsRestricted": "urn:x-sparkles:demo:agent-memory:graph:decisions-restricted",
+      "supportsRestricted": "urn:x-sparkles:demo:agent-memory:graph:supports-restricted",
+      "acceptedRestricted": "urn:x-sparkles:demo:agent-memory:graph:accepted-restricted"
+    },
+    "roles": {
+      "publicAgent": "role:public-agent",
+      "securityReviewer": "role:security-reviewer"
+    },
+    "policies": {
+      "opsMemory": {
+        "name": "ops-memory",
+        "iri": "urn:x-sparkles:demo:agent-memory:policy:ops-memory",
+        "version": 1
+      },
+      "securityIr": {
+        "name": "security-ir",
+        "iri": "urn:x-sparkles:demo:agent-memory:policy:security-ir",
+        "version": 1
+      }
+    }
+  },
+  "evidenceSettings": {
+    "format": 1,
+    "profile": 1,
+    "enabled": true,
+    "sourceRecords": [
+      "urn:x-sparkles:demo:agent-memory:graph:sources-public",
+      "urn:x-sparkles:demo:agent-memory:graph:sources-restricted"
+    ],
+    "proposals": [
+      "urn:x-sparkles:demo:agent-memory:graph:proposals-public",
+      "urn:x-sparkles:demo:agent-memory:graph:proposals-restricted"
+    ],
+    "decisions": [
+      "urn:x-sparkles:demo:agent-memory:graph:decisions",
+      "urn:x-sparkles:demo:agent-memory:graph:decisions-restricted"
+    ],
+    "supports": [
+      "urn:x-sparkles:demo:agent-memory:graph:supports",
+      "urn:x-sparkles:demo:agent-memory:graph:supports-restricted"
+    ],
+    "identity": [],
+    "projections": [
+      "urn:x-sparkles:demo:agent-memory:graph:accepted",
+      "urn:x-sparkles:demo:agent-memory:graph:accepted-restricted"
+    ],
+    "policies": {
+      "ops-memory": {
+        "version": 1,
+        "admittedKinds": [
+          "reported",
+          "observation"
+        ],
+        "requiredScope": [
+          "urn:x-sparkles:demo:agent-memory:vocab#domainScope"
+        ],
+        "conflicts": "refuse",
+        "boundary": [
+          "urn:x-sparkles:demo:agent-memory:graph:sources-public",
+          "urn:x-sparkles:demo:agent-memory:graph:proposals-public"
+        ],
+        "decisions": "urn:x-sparkles:demo:agent-memory:graph:decisions",
+        "supports": "urn:x-sparkles:demo:agent-memory:graph:supports",
+        "output": "urn:x-sparkles:demo:agent-memory:graph:accepted"
+      },
+      "security-ir": {
+        "version": 1,
+        "admittedKinds": [
+          "reported",
+          "observation"
+        ],
+        "requiredScope": [
+          "urn:x-sparkles:demo:agent-memory:vocab#domainScope"
+        ],
+        "conflicts": "refuse",
+        "boundary": [
+          "urn:x-sparkles:demo:agent-memory:graph:sources-restricted",
+          "urn:x-sparkles:demo:agent-memory:graph:proposals-restricted"
+        ],
+        "decisions": "urn:x-sparkles:demo:agent-memory:graph:decisions-restricted",
+        "supports": "urn:x-sparkles:demo:agent-memory:graph:supports-restricted",
+        "output": "urn:x-sparkles:demo:agent-memory:graph:accepted-restricted"
+      }
+    },
+    "matchingPolicies": {}
+  },
+  "sharedErrors": {
+    "profile-managed-graph": {
+      "httpStatus": 409,
+      "pythonException": "ConflictError",
+      "tsErrorClass": "ConflictError",
+      "meaning": "Direct SPARQL UPDATE or Graph Store write attempted on a C25 protected graph."
+    },
+    "head-changed": {
+      "httpStatus": 409,
+      "pythonException": "ConflictError",
+      "tsErrorClass": "ConflictError",
+      "meaning": "ifHead precondition did not match the branch head at commit time."
+    },
+    "idempotency-conflict": {
+      "httpStatus": 409,
+      "pythonException": "ConflictError",
+      "tsErrorClass": "ConflictError",
+      "meaning": "An idempotencyKey was reused with a different request payload digest."
+    },
+    "evidence-conflict": {
+      "httpStatus": 409,
+      "pythonException": "ConflictError",
+      "tsErrorClass": "ConflictError",
+      "meaning": "Acceptance met contrary evidence under a policy with conflicts set to refuse."
+    },
+    "target-withdrawn": {
+      "httpStatus": 409,
+      "pythonException": "ConflictError",
+      "tsErrorClass": "ConflictError",
+      "meaning": "Acceptance targeted a claim that has already been withdrawn."
+    },
+    "evidence-unavailable": {
+      "httpStatus": 422,
+      "pythonException": "WriteRejectedError",
+      "tsErrorClass": "WriteRejectedError",
+      "meaning": "Reference is missing, unretained, outside the policy boundary, or hidden by caller grants; message follows `evidence reference `<key>` is unavailable`."
+    },
+    "incomplete-evidence": {
+      "httpStatus": 422,
+      "pythonException": "WriteRejectedError",
+      "tsErrorClass": "WriteRejectedError",
+      "meaning": "Resolution or policy preparation hit its bounded memory or record budget."
+    },
+    "span-mismatch": {
+      "httpStatus": 422,
+      "pythonException": "WriteRejectedError",
+      "tsErrorClass": "WriteRejectedError",
+      "meaning": "Passage Unicode code-point span or SHA-256 textDigest did not match its rendition."
+    },
+    "origin-not-reproduced": {
+      "httpStatus": 422,
+      "pythonException": "WriteRejectedError",
+      "tsErrorClass": "WriteRejectedError",
+      "meaning": "Record receipt or protection nonce did not authenticate under the graph's current protection."
+    },
+    "write-rejected": {
+      "httpStatus": 422,
+      "pythonException": "WriteRejectedError",
+      "tsErrorClass": "WriteRejectedError",
+      "meaning": "SHACL write guard rejected a non-conforming candidate commit or ontology migration."
+    },
+    "permission-denied": {
+      "httpStatus": 403,
+      "pythonException": "PermissionDeniedError",
+      "tsErrorClass": "PermissionDeniedError",
+      "meaning": "Caller lacks the required read, update, or admin grant for the target resource."
+    },
+    "not-found": {
+      "httpStatus": 404,
+      "pythonException": "NotFoundError",
+      "tsErrorClass": "NotFoundError",
+      "meaning": "Named dataset, branch, or hold was not found."
+    },
+    "projection-unavailable": {
+      "httpStatus": 503,
+      "pythonException": "SparklesError",
+      "tsErrorClass": "SparklesError",
+      "meaning": "A policy graph was detached and re-protected, invalidating projection authentication."
+    }
+  },
+  "replaySemantics": {
+    "headerOrField": "idempotencyKey",
+    "proposals": {
+      "endpoint": "POST /{ds}/claims",
+      "httpStatus": 200,
+      "committed": false,
+      "replayed": true,
+      "sameOperationIri": true,
+      "sameCommit": true,
+      "hasChangedField": false
+    },
+    "reviewsAndWithdrawals": {
+      "endpoints": [
+        "POST /{ds}/claims/review",
+        "POST /{ds}/claims/withdraw"
+      ],
+      "httpStatus": 200,
+      "committed": false,
+      "replayed": true,
+      "sameOperationIri": true,
+      "sameCommit": true,
+      "hasChangedField": true,
+      "changedEmpty": true
+    },
+    "divergentPayload": {
+      "httpStatus": 409,
+      "code": "idempotency-conflict",
+      "writesCommitted": 0,
+      "headUnchanged": true
+    },
+    "existingRecord": {
+      "existing": true,
+      "writesDuplicated": false
+    }
+  },
+  "files": [
+    {
+      "path": "README.md",
+      "bytes": 15539,
+      "sha256": "sha256:d7775126d70624f7e95c17b83a265c884029a9b35acaa197311dc6811e067da1"
+    },
+    {
+      "path": "data/claims-dataset.trig",
+      "bytes": 31093,
+      "sha256": "sha256:dae8c7d4c8f0caed8d943b401f104288b13a96ca236998a19fdbc73f6e8532be"
+    },
+    {
+      "path": "data/claims-invalid-overlays/missing-timezone.ttl",
+      "bytes": 577,
+      "sha256": "sha256:aefd95f41a44546f3ac723f62a252cc891b56abc1e155dcfb49b21d7f51592dd"
+    },
+    {
+      "path": "data/claims-invalid-overlays/reversed-valid-interval.ttl",
+      "bytes": 878,
+      "sha256": "sha256:225094af5b83759f7194f07674403069e649d24bc8be4791e7c701780b0fbe49"
+    },
+    {
+      "path": "data/claims-invalid-overlays/unscoped-claim.ttl",
+      "bytes": 670,
+      "sha256": "sha256:c007e1b5bc072d5aa561f82af749644f054d5f3bfe1b22d46ffe9f0d1122248b"
+    },
+    {
+      "path": "data/entities.ttl",
+      "bytes": 1910,
+      "sha256": "sha256:524580f1299b0d464277a50711fa22dab7300c8084ce2b079d82708bf107d982"
+    },
+    {
+      "path": "data/replay-fixture.json",
+      "bytes": 13546,
+      "sha256": "sha256:868ac89fc928152f9d765d7c78b488a99acbd31b83f75b0d57c9e144518c7c91"
+    },
+    {
+      "path": "data/sources/handover-2026-01.txt",
+      "bytes": 133,
+      "sha256": "sha256:3726be62587b4f14f835911b8d3c51fd30dde4ddebad938517562e047e6f2c42"
+    },
+    {
+      "path": "data/sources/incident-postmortem-2026-02.txt",
+      "bytes": 207,
+      "sha256": "sha256:61977f819f97496283f33a9b2b9a533d4acd82ecceeedf5ef8ddca0de3be4cb4"
+    },
+    {
+      "path": "data/sources/mirror-handover-2026-01.txt",
+      "bytes": 133,
+      "sha256": "sha256:3726be62587b4f14f835911b8d3c51fd30dde4ddebad938517562e047e6f2c42"
+    },
+    {
+      "path": "data/sources/runbook-audit-2026-03.json",
+      "bytes": 243,
+      "sha256": "sha256:c69acd7a813e6d2c46f8724e603f73b28c757d5d0d0142269391aa0084a8259b"
+    },
+    {
+      "path": "data/sources/security-restricted-brief-2026-02.txt",
+      "bytes": 155,
+      "sha256": "sha256:51c4c07c63ada7cf290a18b90669f77434fe779332bd0167cf2d43ff5497b8df"
+    },
+    {
+      "path": "expected/Q01-memory-accepted-retrieval.json",
+      "bytes": 3012,
+      "sha256": "sha256:4be7cb35c657640ed5086c6abbb062fa58516ef31bf134b96df42c514aa99abd"
+    },
+    {
+      "path": "expected/Q02-temporal-point-in-time.json",
+      "bytes": 3882,
+      "sha256": "sha256:957b77a5954f415e25e784dab11b6f9b5442a136b8b0b661a6b1b960a9905d99"
+    },
+    {
+      "path": "expected/Q03-temporal-interval-overlap.json",
+      "bytes": 2459,
+      "sha256": "sha256:d5ff6cb08c9530298745d033a7fb9facc44931f5caeda28e1a13131b0bdcd758"
+    },
+    {
+      "path": "expected/Q04-citation-and-lineage-accuracy.json",
+      "bytes": 8673,
+      "sha256": "sha256:8e5854b7c2ad4a646d2a36b138434bbf53df937afeaf4f8d270ff8b28cbb6631"
+    },
+    {
+      "path": "expected/Q05-conflict-and-lifecycle-audit.json",
+      "bytes": 1848,
+      "sha256": "sha256:a4466f35e94958435f769be1bc1d76046e175773e329447e873a625eba0cee68"
+    },
+    {
+      "path": "expected/Q06-auth-hidden-vs-missing.json",
+      "bytes": 5553,
+      "sha256": "sha256:65dcd77c48fe639b3c25e6c65beb9abc3c0a4551a848c89da89f11bcd14dd265"
+    },
+    {
+      "path": "harness/clients/python_walkthrough.py",
+      "bytes": 5420,
+      "sha256": "sha256:4cc75fe9ffa9fa66ab9bae47b2bffef4e516775af8cb604d1f18a85414953c3d"
+    },
+    {
+      "path": "harness/clients/ts_walkthrough.mjs",
+      "bytes": 3477,
+      "sha256": "sha256:6067232b6ddd8a45483f8b604290cdfcbc05ccfafc6a38a2c80480302ba732d6"
+    },
+    {
+      "path": "harness/verify_fixtures.py",
+      "bytes": 86905,
+      "sha256": "sha256:11b84432dedab281756fa13179ed689bd332f6cef9c2f24febae68161ae5a8f0"
+    },
+    {
+      "path": "harness/walkthrough.sh",
+      "bytes": 15413,
+      "sha256": "sha256:002f5a6ef522f40f62fe895c4a0fc9bc43a02e4cf5b9a681c98785f71a5b7329"
+    },
+    {
+      "path": "migration/failing-candidate.ttl",
+      "bytes": 841,
+      "sha256": "sha256:03a8d64b30cc520581e8a6c57a2b8ddf010a26c3f983f7fd7a269af3550c8bf5"
+    },
+    {
+      "path": "migration/proposal.json",
+      "bytes": 5673,
+      "sha256": "sha256:e63e91863aee754306490e6d875ceb2509ae78a851d0d0aec8e72763222aecd9"
+    },
+    {
+      "path": "migration/remediation-patch.ttl",
+      "bytes": 753,
+      "sha256": "sha256:098846d67b0cc78f21e26eafd7f4fc8232d66aa052c7f9705937ff8d2f4cff72"
+    },
+    {
+      "path": "migration/review-receipt.json",
+      "bytes": 1904,
+      "sha256": "sha256:3cbb953126a0165e8f5dba27ee299ee5d259468ec6385f25f071f29ecfd3fafa"
+    },
+    {
+      "path": "migration/rollback.json",
+      "bytes": 2497,
+      "sha256": "sha256:32733389aa6d4ea55cbdf4ff26c6f56d3738b53414063c2f8f26badd09893d66"
+    },
+    {
+      "path": "ontology/v1/ops-memory.ttl",
+      "bytes": 3783,
+      "sha256": "sha256:7ee69cb65399d1a2ccd233fd0b1f806ee9281af3e69b47c90e6b4c4fe570785a"
+    },
+    {
+      "path": "ontology/v1/shapes.ttl",
+      "bytes": 3090,
+      "sha256": "sha256:99f880dfa41b78d3875558cd0a0a54afbd628372d2b8998320e3ca821dc37662"
+    },
+    {
+      "path": "ontology/v2/ops-memory.ttl",
+      "bytes": 5027,
+      "sha256": "sha256:ae826f5f2e1b951b34dc4cb4af33c44e2378780058e12a2095403d73c9234ee3"
+    },
+    {
+      "path": "ontology/v2/shapes.ttl",
+      "bytes": 3490,
+      "sha256": "sha256:af3669633f56a47d47558c5e582525b0a866a6467de0cd7aa2db37f79145feae"
+    },
+    {
+      "path": "queries/Q01-memory-accepted-retrieval.rq",
+      "bytes": 1332,
+      "sha256": "sha256:d8b2d2ef67a1ea289a2fba406f5c6b72e41a1bc58f46e3e94ed01516d0b665e0"
+    },
+    {
+      "path": "queries/Q02-temporal-point-in-time.rq",
+      "bytes": 2612,
+      "sha256": "sha256:4f91ff7a8c618e48b476a9b2ac5e915b41f3541f389e9cde4ba3e6b85a4216e1"
+    },
+    {
+      "path": "queries/Q03-temporal-interval-overlap.rq",
+      "bytes": 2603,
+      "sha256": "sha256:15a0745a32666b6aca497d0773fe20066cccc7a64e269a644f3e667e4739cc1b"
+    },
+    {
+      "path": "queries/Q04-citation-and-lineage-accuracy.rq",
+      "bytes": 1585,
+      "sha256": "sha256:abf4f4257cb44696e35ff104c9870a462c2b3b7f942c149eea53916b3e058882"
+    },
+    {
+      "path": "queries/Q05-conflict-and-lifecycle-audit.rq",
+      "bytes": 1908,
+      "sha256": "sha256:9aa3bd1d190a2fb03e89a06540c9105c22b29e886440e227383383fdc7c063c4"
+    },
+    {
+      "path": "queries/Q06-auth-hidden-vs-missing.rq",
+      "bytes": 1117,
+      "sha256": "sha256:14ce7d238e9b6051debdc216fb30ef4a2e0acbdd338024bd498e1a00f6d436bd"
+    }
+  ]
+}

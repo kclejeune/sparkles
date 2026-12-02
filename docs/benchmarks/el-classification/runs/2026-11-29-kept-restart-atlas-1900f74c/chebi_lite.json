@@ -1,0 +1,52 @@
+{
+  "axioms": 647721,
+  "classes": 238150,
+  "coldStageMs": [
+    625.6115410000001,
+    622.483524,
+    662.460045,
+    606.046073,
+    632.278182
+  ],
+  "coldTotalMs": [
+    3122.1182280000003,
+    2860.2473059999998,
+    2903.936008,
+    2842.793278,
+    2862.814938
+  ],
+  "contentFingerprint": "sha256:1b23a207ec3b75f4e08d3a388220480c55b7759e4610253ded4025f8d5f93107",
+  "elOnly": false,
+  "label": "chebi_lite.ofn",
+  "loadMs": 1282.066012,
+  "maxRssKib": 2094492,
+  "medianColdStageMs": 625.6115410000001,
+  "medianColdTotalMs": 2862.814938,
+  "medianReloadClassifyMs": 2057.406885,
+  "medianReloadKeptMs": 78.991932,
+  "nodes": 238152,
+  "parityOk": true,
+  "parseMs": 446.67710999999997,
+  "persistedBytes": 14831712,
+  "quads": 975615,
+  "reloadClassifyMs": [
+    2071.013356,
+    2045.595129,
+    2075.1854519999997,
+    2057.406885,
+    2055.340455
+  ],
+  "reloadKeptMs": [
+    78.841679,
+    78.991932,
+    83.26404099999999,
+    81.722762,
+    78.352824
+  ],
+  "rounds": 5,
+  "speedupStageVsReloadKept": 7.919942267015321,
+  "speedupTotalVsReloadClassify": 1.3914675599036892,
+  "speedupTotalVsReloadKept": 36.2418650299628,
+  "threads": 8,
+  "unsatisfiable": 0
+}

@@ -49,9 +49,12 @@ impl PyStoredQueries {
             results,
             mcp,
             questions: Vec::new(),
+            kind: Default::default(),
+            owner: None,
+            visibility: Default::default(),
         };
         let change = sparkles::stored::Change {
-            author,
+            author: author.clone(),
             message,
             if_version,
             dataset_commit: Some(ds.head_commit().seq),
@@ -85,6 +88,11 @@ impl PyStoredQueries {
         let (stored, bindings) = py
             .detach(|| ds.queries().bind(name, version, &params))
             .py(py)?;
+        if stored.definition.kind == sparkles::stored::DefKind::Update {
+            return Err(pyo3::exceptions::PyValueError::new_err(format!(
+                "'{name}' is a stored update: run it through the server's HTTP API or MCP"
+            )));
+        }
         let kwargs = match query_kwargs {
             Some(d) => d.copy()?,
             None => PyDict::new(py),
@@ -93,8 +101,16 @@ impl PyStoredQueries {
             Some(d) if !d.is_none() => d.cast::<PyDict>()?.copy()?,
             _ => PyDict::new(py),
         };
-        for (name, value) in bindings {
-            values.set_item(name, crate::terms::term_to_py(py, &value)?)?;
+        for (name, value) in &bindings.initial {
+            values.set_item(name, crate::terms::term_to_py(py, value)?)?;
+        }
+        // a list parameter binds a list, which the query joins as one VALUES block
+        for (name, terms) in &bindings.lists {
+            let items = terms
+                .iter()
+                .map(|t| crate::terms::term_to_py(py, t))
+                .collect::<PyResult<Vec<_>>>()?;
+            values.set_item(name, pyo3::types::PyList::new(py, items)?)?;
         }
         kwargs.set_item("bindings", values)?;
         let token = kwargs.get_item("cancel")?;

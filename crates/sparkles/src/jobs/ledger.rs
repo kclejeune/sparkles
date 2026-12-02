@@ -84,7 +84,7 @@ pub(super) fn now_ms() -> i64 {
 }
 
 /// IRIs as their string in a record.
-mod iri {
+pub(super) mod iri {
     use oxrdf::NamedNode;
     use serde::{Deserialize, Deserializer, Serializer};
 
@@ -191,6 +191,9 @@ pub(super) struct Run {
     /// The control sequence number of the submission's frame, which orders submissions
     /// and decides a restored run's membership in a recovery (spec C26 §7.3).
     pub submitted_seq: u64,
+    /// The run was submitted under the delivery profile by a durable credential.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub delivery_authority: bool,
     pub state: State,
     pub version: u64,
     pub attempts: u32,
@@ -455,7 +458,7 @@ pub(super) fn encode<T: Serialize>(record: &T) -> Arc<[u8]> {
     out.into()
 }
 
-fn decode<T: DeserializeOwned>(key: &[u8], value: &[u8]) -> Result<T> {
+pub(super) fn decode<T: DeserializeOwned>(key: &[u8], value: &[u8]) -> Result<T> {
     match value.split_first() {
         Some((&RECORD_VERSION, json)) => {
             serde_json::from_slice(json).map_err(|e| corrupt(key, &e.to_string()))
@@ -550,6 +553,14 @@ impl<'a> Ledger<'a> {
             run.checkpoint = p.checkpoint;
         }
         Ok(Some(run))
+    }
+
+    /// The write-once source checkpoint recorded on `id`'s submission input record, even
+    /// after a publication replaces the run's current checkpoint.
+    pub fn run_input_checkpoint(&mut self, id: Uuid) -> Result<Option<String>> {
+        let key = input_key(id);
+        let input: Option<RunInput> = self.get(&key)?;
+        Ok(input.and_then(|i| i.checkpoint))
     }
 
     /// The record of run `id` without its payload, checkpoint and inputs, which a

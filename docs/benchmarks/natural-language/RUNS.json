@@ -353,6 +353,62 @@
           "schema": 1
         }
       }
+    },
+    {
+      "run_id": "sha256-adebafb575f13020e5c0ecc2f6ee99b2dbfa471c713c11cd97757ff9c1077eca",
+      "path": "runs/2026-11-30-ask-gemini-paid/record.json",
+      "sha256": "adebafb575f13020e5c0ecc2f6ee99b2dbfa471c713c11cd97757ff9c1077eca",
+      "format": "legacy-assessment",
+      "context": {
+        "suite": null,
+        "scale": null,
+        "manifest": null,
+        "settings": {
+          "effort": "medium",
+          "contextTokens": 200000,
+          "clarifications": "answer",
+          "maxOutputTokens": 16384,
+          "askOptions": [
+            "--explore",
+            "--no-shape-check",
+            "--no-type-hints",
+            "--drafts=1"
+          ],
+          "requestTimeoutSecs": 120,
+          "askDeadlineSecs": 300,
+          "queryTimeoutSecs": 60,
+          "askTokenBudget": 100000,
+          "projectionMargin": 1.25,
+          "jobs": 6,
+          "batch": true
+        },
+        "durability_classes": [],
+        "legacy_metadata": {
+          "host": "stanley",
+          "source": {
+            "binaryCommit": "d51f1c0d1aa64e8023dea2f28443f0cf4da7371c",
+            "binarySha256": "b93038745746d50f3b60f11813bcccc15f8ecfbb28898115f503a9b451943a49",
+            "harnessCommit": "ec3d8560e8bd157f3951acba7bc3e8de5db7d30e",
+            "evaluatorSha256": "e7e6ba7a0803eca4b6663933b679cc4d5a71c727a9a16c3563536f848971f55e",
+            "evaluatorSupportSha256": "259c8b340f09bfe0efd865e8c3b0ff71846d35600829c709f69e7f82b1a2e37f",
+            "dataset": "English DBpedia 2022.12.01",
+            "sourceFiles": 38,
+            "quads": 1014683275,
+            "vocabularyTerms": 205941262,
+            "textDocs": 23372583,
+            "datasetFormat": 2,
+            "datasetMetadataSha256": "a8f91c63df774f5707e95f4369dc4f4f8819f49590dd6141bc3d64554768c8bc",
+            "questionSets": {
+              "unseen-150.json": "e7aad6335530b1243626cfba382072607a1a3da5df93b3d1bd54f631bc426231",
+              "qald9plus-dbpedia-2022.12.01.json": "330687b410db3cbe4fdb1f7b69a7a7b832ab7b4212a5b9db2a952b8a63f78a45",
+              "db25-dbpedia-2022.12.01.json": "4bfd65b30e0dfa74ee05e7f7f0e0031c829a40789ca938a1e5f607bb74c991fa"
+            }
+          },
+          "measurement": "Gemini 4 Hydrogen and Neon on the DBpedia Ask question sets",
+          "kind": "paid Ask evaluation",
+          "schema": 1
+        }
+      }
     }
   ]
 }

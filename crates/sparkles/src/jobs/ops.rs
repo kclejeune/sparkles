@@ -257,6 +257,18 @@ pub struct Publication {
     pub delete: Vec<Quad>,
     pub checkpoint: Option<String>,
     pub message: Option<String>,
+    pub deliveries: Vec<super::DeliveryInput>,
+    /// Definition graphs whose content the publication replaces with its inserts: under
+    /// the writer, every stored quad of these graphs that the inserts do not hold is
+    /// deleted, blank-node quads and quads written after the result was computed
+    /// included. Only a built-in kind's worker sets it, and the definition's output
+    /// bound counts the quads that change.
+    pub(crate) replace: Vec<String>,
+    /// The worker's stop, set at a shutdown. The wait for the writer, the replacement's
+    /// staging, the validation and the commit's last check before it publishes read it,
+    /// so a publication that a stop interrupts writes nothing and a worker that is asked
+    /// to stop does not wait for the scan of a large graph. It is not part of the digest.
+    pub(crate) stop: Option<Arc<std::sync::atomic::AtomicBool>>,
 }
 
 impl Publication {
@@ -268,6 +280,9 @@ impl Publication {
             delete: Vec::new(),
             checkpoint: None,
             message: None,
+            deliveries: Vec::new(),
+            replace: Vec::new(),
+            stop: None,
         }
     }
 
@@ -288,6 +303,18 @@ impl Publication {
             &mut bytes,
             self.checkpoint.as_ref().map(|c| c.as_bytes().to_vec()),
         );
+        // Keep Phase 1 operation digests replayable.
+        if !self.deliveries.is_empty() {
+            let value = serde_json::to_value(&self.deliveries).expect("deliveries serialize");
+            frame(&mut bytes, &canonical_json(&value));
+        }
+        // and the digests of publications that replace no graph
+        if !self.replace.is_empty() {
+            let mut graphs = self.replace.clone();
+            graphs.sort();
+            frame(&mut bytes, b"replace");
+            frame(&mut bytes, graphs.join("\n").as_bytes());
+        }
         digest_hex(&bytes)
     }
 }
@@ -368,6 +395,8 @@ fn refused(e: &Error) -> bool {
             | Error::Invalid(_)
             | Error::Rejected(_)
             | Error::GuardMissing(_)
+            | Error::GateFailed(_)
+            | Error::GateMissing(_)
             | Error::BudgetExceeded(_)
             | Error::NotFound(_)
             | Error::Unsupported(_)
@@ -380,6 +409,14 @@ fn refused(e: &Error) -> bool {
 
 /// The time the retries of `run` end under the policy it was accepted with (spec C26
 /// §4.4).
+/// Whether a claim on the `builtin` side of the kinds may take `run` under `def`: the
+/// definition is enabled, of that side, and of the revision the run was accepted under.
+fn claimable(def: &Definition, run: &Run, builtin: bool) -> bool {
+    def.enabled
+        && sparkles_core::jobs::builtin_kind(&def.kind) == builtin
+        && def.revision() == run.revision
+}
+
 fn retry_horizon(run: &Run) -> i64 {
     run.submitted_ms
         .saturating_add(i64::try_from(run.retry_horizon_ms).unwrap_or(i64::MAX))
@@ -430,23 +467,30 @@ fn after_failure(
 
 /// A transaction under the jobs owner's control capability, with the recorded settings
 /// and the control state it starts from.
-struct Begun<'s> {
-    t: WriteTxn<'s>,
-    settings: Settings,
-    base: Arc<ControlState>,
+pub(super) struct Begun<'s> {
+    pub(super) t: WriteTxn<'s>,
+    pub(super) settings: Settings,
+    pub(super) base: Arc<ControlState>,
+}
+
+/// A background tick may become idle when jobs are disabled or unconfigured.
+pub(super) fn jobs_disabled(error: &Error) -> bool {
+    matches!(error, Error::Managed(error) if error.kind == ManagedErrorKind::UnsupportedProfile)
 }
 
 /// What a submission checked before it took the writer.
-struct Staging<'a> {
-    s: &'a Submission,
-    caller: &'a Caller,
-    def: &'a Definition,
-    payload: &'a str,
-    inputs: &'a [CommitRef],
-    digest: &'a str,
-    revision: &'a str,
-    op: Uuid,
-    run: Uuid,
+pub(super) struct Staging<'a> {
+    pub(super) s: &'a Submission,
+    pub(super) caller: &'a Caller,
+    pub(super) durable_submitter: bool,
+    pub(super) def: &'a Definition,
+    pub(super) payload: &'a str,
+    pub(super) inputs: &'a [CommitRef],
+    pub(super) digest: &'a str,
+    pub(super) revision: &'a str,
+    pub(super) op: Uuid,
+    pub(super) run: Uuid,
+    pub(super) operation_kind: &'a str,
 }
 
 /// A submission under the writer: its staged transaction, or the receipt of the run
@@ -489,7 +533,7 @@ impl Drop for HeldForPublication {
 }
 
 impl Jobs {
-    fn begin<'s>(
+    pub(super) fn begin<'s>(
         &'s self,
         operation: Uuid,
         write: Option<Arc<crate::access::GraphAccess>>,
@@ -507,7 +551,21 @@ impl Jobs {
         message: Option<String>,
         before_publish: Option<crate::guard::PublishHook>,
     ) -> Result<Begun<'s>> {
-        let begun = self.begin_inner(operation, write, message, before_publish)?;
+        self.begin_cancellable(operation, write, message, before_publish, None)
+    }
+
+    /// [`begin_with`](Self::begin_with) under a stop that the wait for the writer, the
+    /// validation and the commit's last check before it publishes all read, so a
+    /// transaction that a stop interrupts publishes nothing.
+    fn begin_cancellable<'s>(
+        &'s self,
+        operation: Uuid,
+        write: Option<Arc<crate::access::GraphAccess>>,
+        message: Option<String>,
+        before_publish: Option<crate::guard::PublishHook>,
+        cancel: Option<Arc<std::sync::atomic::AtomicBool>>,
+    ) -> Result<Begun<'s>> {
+        let begun = self.begin_inner(operation, write, message, before_publish, cancel)?;
         // A restored checkpoint's origin entry fences every transition but the first
         // recovery frame, which removes it (spec C26 §7.3).
         if begun.base.get(ORIGIN_KEY).is_some() {
@@ -525,6 +583,7 @@ impl Jobs {
         write: Option<Arc<crate::access::GraphAccess>>,
         message: Option<String>,
         before_publish: Option<crate::guard::PublishHook>,
+        cancel: Option<Arc<std::sync::atomic::AtomicBool>>,
     ) -> Result<Begun<'s>> {
         let ds = self.main()?;
         let (settings, bytes) = self.enabled_settings()?;
@@ -537,6 +596,7 @@ impl Jobs {
             message: message.map(Arc::from),
             graphs: None,
             before_publish,
+            cancel,
             ..Default::default()
         };
         let mut t = store.try_write_with(crate::commit::CommitKind::Transaction, opts)?;
@@ -572,6 +632,9 @@ impl Jobs {
                 interrupted: Vec::new(),
             });
         }
+        let published = self.published()?;
+        super::outbox::validate_records(&published)?;
+        super::schedule::validate_records(&published)?;
         // Restored work is paused before the epoch is installed, so no admission check
         // passes before then (spec C26 §7.3).
         self.pause_restored()?;
@@ -627,6 +690,7 @@ impl Jobs {
                 }
                 interrupted.push(run.id);
             }
+            full |= super::outbox::interrupt_leases(&mut t, &base, rt.epoch(), now)?;
             if !full {
                 ch.epoch(&Epoch {
                     epoch: rt.epoch(),
@@ -651,7 +715,7 @@ impl Jobs {
 
     /// The published control state, read outside the writer. A dataset whose keyspace
     /// is not enabled reads as an empty ledger.
-    fn published(&self) -> Result<Arc<ControlState>> {
+    pub(super) fn published(&self) -> Result<Arc<ControlState>> {
         Ok(self.main()?.store().control_state().unwrap_or_default())
     }
 
@@ -662,8 +726,13 @@ impl Jobs {
     /// where this one stopped.
     fn pause_restored(&self) -> Result<()> {
         loop {
-            let Begun { mut t, base, .. } =
-                self.begin_inner(Uuid::new_v4(), None, Some("jobs: recovery".into()), None)?;
+            let Begun { mut t, base, .. } = self.begin_inner(
+                Uuid::new_v4(),
+                None,
+                Some("jobs: recovery".into()),
+                None,
+                None,
+            )?;
             let mut l = Ledger::new(&base);
             let now = now_ms();
             let mut ch = Changes::default();
@@ -762,6 +831,7 @@ impl Jobs {
                 }
             }
             rec.paused += paused as u64;
+            full |= super::outbox::pause_restored(&mut t, &base, rec.id)?;
             if !full {
                 rec.phase = RecoveryPhase::AwaitingDecision;
             }
@@ -773,7 +843,7 @@ impl Jobs {
     }
 
     /// Refuse `what` while a recovery is pausing restored work (spec C26 §7.3).
-    fn refuse_while_recovering(&self, l: &mut Ledger<'_>, what: &str) -> Result<()> {
+    pub(super) fn refuse_while_recovering(&self, l: &mut Ledger<'_>, what: &str) -> Result<()> {
         if l.recovery()?
             .is_some_and(|r| r.phase == RecoveryPhase::Pausing)
         {
@@ -883,8 +953,20 @@ impl Jobs {
         Ok(left)
     }
 
-    fn ensure_epoch(&self) -> Result<()> {
+    pub(super) fn ensure_epoch(&self) -> Result<()> {
         self.recover().map(|_| ())
+    }
+
+    /// A disabled dataset can retain scheduled or pending work across a restart.
+    pub(super) fn ensure_background_epoch(&self) -> Result<bool> {
+        if self.runtime().installed() {
+            return Ok(true);
+        }
+        match self.enabled_settings().and_then(|_| self.ensure_epoch()) {
+            Ok(()) => Ok(true),
+            Err(error) if jobs_disabled(&error) => Ok(false),
+            Err(error) => Err(error),
+        }
     }
 
     /// Stage a run's state change: state, version, next eligible time and reason.
@@ -955,6 +1037,41 @@ impl Jobs {
     /// run, a different request is `idempotency-conflict`, and admission past the
     /// dataset's bound on waiting runs is `jobs-overloaded` without storing a run.
     pub fn submit(&self, s: &Submission, caller: &Caller) -> Result<Submitted> {
+        self.submit_with_delivery_authority(s, caller, true)
+    }
+
+    /// Submit with a credential that may or may not authorize durable delivery.
+    /// The credential does not change the run's owner or idempotency key.
+    pub fn submit_with_delivery_authority(
+        &self,
+        s: &Submission,
+        caller: &Caller,
+        durable_submitter: bool,
+    ) -> Result<Submitted> {
+        self.submit_checked(s, caller, durable_submitter, None)
+    }
+
+    /// [`submit`](Self::submit), only while the definition's revision is `revision`. A
+    /// definition edited, replaced by one of another kind or removed since the caller read
+    /// it refuses the submission with a conflict, under the writer that admits the run, so
+    /// a caller that chose the definition for its kind cannot have its payload admitted
+    /// under another. The server's automatic classification submits this way.
+    pub fn submit_at_revision(
+        &self,
+        s: &Submission,
+        revision: &str,
+        caller: &Caller,
+    ) -> Result<Submitted> {
+        self.submit_checked(s, caller, true, Some(revision))
+    }
+
+    fn submit_checked(
+        &self,
+        s: &Submission,
+        caller: &Caller,
+        durable_submitter: bool,
+        revision: Option<&str>,
+    ) -> Result<Submitted> {
         let ds = self.main()?;
         self.ensure_epoch()?;
         let key = s.idempotency_key.as_str();
@@ -967,33 +1084,24 @@ impl Jobs {
         let def = settings.definitions.get(&s.definition).ok_or_else(|| {
             Error::NotFound(format!("definition {:?} is not registered", s.definition))
         })?;
-        if !def.enabled {
+        // The writer admits the run only under the definition read here, so this check
+        // holds through the commit.
+        if revision.is_some_and(|r| def.revision() != r) {
             return Err(Error::Conflict(format!(
-                "definition {:?} is disabled",
+                "definition {:?} changed since the submission was prepared",
                 s.definition
             )));
         }
-        if !def.submitters.is_empty()
-            && !def
-                .submitters
-                .iter()
-                .any(|p| p == caller.principal.as_str())
-        {
+        Self::may_submit(def, &s.definition, caller)?;
+        Self::check_kind(def, &s.payload)?;
+        // The server's worker authorizes a built-in run again when it starts it, from the
+        // submitter's identity alone, so a credential that cannot be resolved again
+        // cannot submit one. The check reads the definition that admission uses.
+        if sparkles_core::jobs::builtin_kind(&def.kind) && !durable_submitter {
             return Err(Error::NotPermitted(format!(
-                "{} may not submit runs of {:?}",
-                caller.principal.as_str(),
+                "a run of {:?} is authorized again when the server's worker starts it, so it needs a durable identity such as a user or a configured token",
                 s.definition
             )));
-        }
-        // A submitter whose own grants do not reach a definition graph cannot have
-        // work published there on its behalf (C26 §4.2).
-        if let Some(access) = &caller.write {
-            for g in &def.graphs {
-                let term = Term::NamedNode(NamedNode::new_unchecked(g));
-                if !access.writable(Some(&term)) {
-                    return Err(crate::access::GraphAccess::refused(Some(&term)));
-                }
-            }
         }
         let payload = canonical_json(&s.payload);
         if payload.len() as u64 > def.max_input_bytes {
@@ -1063,6 +1171,7 @@ impl Jobs {
             Staging {
                 s,
                 caller,
+                durable_submitter,
                 def,
                 payload: &payload,
                 inputs: &inputs,
@@ -1070,6 +1179,7 @@ impl Jobs {
                 revision: &revision,
                 op,
                 run,
+                operation_kind: s.operation_kind(),
             },
             hook,
         );
@@ -1116,6 +1226,77 @@ impl Jobs {
         })
     }
 
+    pub(super) fn may_submit(def: &Definition, name: &str, caller: &Caller) -> Result<()> {
+        if !def.enabled {
+            return Err(Error::Conflict(format!(
+                "definition {:?} is disabled",
+                name
+            )));
+        }
+        if !def.submitters.is_empty()
+            && !def
+                .submitters
+                .iter()
+                .any(|p| p == caller.principal.as_str())
+        {
+            return Err(Error::NotPermitted(format!(
+                "{} may not submit runs of {:?}",
+                caller.principal.as_str(),
+                name
+            )));
+        }
+        // A built-in run that reads the dataset reads it with the server's authority, so
+        // its submitter reads every graph (spec F24, item 589).
+        if def.kind == sparkles_core::jobs::KIND_CLASSIFY && caller.read.is_some() {
+            return Err(Error::NotPermitted(format!(
+                "{} does not read every graph, so it may not submit runs of {:?}, which classify the whole dataset",
+                caller.principal.as_str(),
+                name
+            )));
+        }
+        // The server's worker publishes a built-in run's result with the server's
+        // authority, so the submitter's own write view must protect no triple, as a
+        // publication under such a view is refused.
+        if sparkles_core::jobs::builtin_kind(&def.kind)
+            && caller.write.as_ref().is_some_and(|a| a.triples.is_some())
+        {
+            return Err(Error::NotPermitted(format!(
+                "{} writes under a view that protects triples, so it may not submit runs of {:?}",
+                caller.principal.as_str(),
+                name
+            )));
+        }
+        // A submitter whose own grants do not reach a definition graph cannot have
+        // work published there on its behalf (C26 §4.2).
+        if let Some(access) = &caller.write {
+            for g in &def.graphs {
+                let term = Term::NamedNode(NamedNode::new_unchecked(g));
+                if !access.writable(Some(&term)) {
+                    return Err(crate::access::GraphAccess::refused(Some(&term)));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// The checks of a run's payload that its kind makes: a `classify` payload must parse
+    /// and read no definition graph, and needs a build with the `ontology` feature.
+    /// Submissions, recurring jobs and their occurrences all make them.
+    pub(super) fn check_kind(def: &Definition, payload: &serde_json::Value) -> Result<()> {
+        if def.kind == sparkles_core::jobs::KIND_CLASSIFY {
+            #[cfg(feature = "ontology")]
+            super::ClassifyPayload::parse(payload)?.check_graphs(def)?;
+            #[cfg(not(feature = "ontology"))]
+            {
+                let _ = payload;
+                return Err(Error::unsupported(
+                    "a classify run needs a build with the `ontology` feature",
+                ));
+            }
+        }
+        Ok(())
+    }
+
     /// Take the writer and stage the run of a submission, or answer a key that another
     /// submission recorded in the meantime. Nothing is committed.
     fn stage_submission<'s>(
@@ -1123,8 +1304,6 @@ impl Jobs {
         st: Staging<'_>,
         hook: Option<crate::guard::PublishHook>,
     ) -> Result<Staged<'s>> {
-        let ds = self.main()?;
-        let store = ds.store();
         let Begun {
             mut t,
             settings,
@@ -1145,9 +1324,22 @@ impl Jobs {
                 .replay(&mut l, found, st.digest, base.follows)
                 .map(Staged::Replayed);
         }
-        self.refuse_while_recovering(&mut l, "a submission")?;
-        let waiting = Self::exact_count(&mut l, State::Queued)?
-            + Self::exact_count(&mut l, State::RetryWait)?;
+        let state = self.stage_new_run(&mut t, &settings, &mut l, st)?;
+        Ok(Staged::Ready(Box::new(t), state))
+    }
+
+    pub(super) fn stage_new_run(
+        &self,
+        t: &mut WriteTxn<'_>,
+        settings: &Settings,
+        l: &mut Ledger<'_>,
+        st: Staging<'_>,
+    ) -> Result<State> {
+        let ds = self.main()?;
+        let store = ds.store();
+        self.refuse_while_recovering(l, "a submission")?;
+        let waiting =
+            Self::exact_count(l, State::Queued)? + Self::exact_count(l, State::RetryWait)?;
         if waiting >= settings.max_queued as usize {
             return Err(managed(
                 ManagedErrorKind::JobsOverloaded,
@@ -1187,7 +1379,7 @@ impl Jobs {
                 run: st.run,
                 request_digest: st.digest.to_string(),
                 idempotency_key: st.s.idempotency_key.clone(),
-                operation_kind: st.s.operation_kind().to_string(),
+                operation_kind: st.operation_kind.to_string(),
                 principal: st.caller.principal.clone(),
                 definition: st.s.definition.clone(),
                 revision: st.revision.to_string(),
@@ -1207,6 +1399,8 @@ impl Jobs {
                 submitted_ms: stamp.time_ms,
                 submitted_commit: stamp.head,
                 submitted_seq: stamp.seq,
+                delivery_authority: st.durable_submitter
+                    && settings.profile == sparkles_core::jobs::DELIVERY_PROFILE,
                 state,
                 version: 1,
                 attempts: 0,
@@ -1226,7 +1420,7 @@ impl Jobs {
             },
             &input,
         );
-        ch.apply(&mut t)?;
+        ch.apply(t)?;
         // Admission is bounded by the size of the control state with every record the
         // submission stages, so that the memory it takes stays within the settings'
         // bound. A transition of an admitted run is never refused for it (spec C26 §7).
@@ -1239,7 +1433,7 @@ impl Jobs {
                 ),
             ));
         }
-        Ok(Staged::Ready(Box::new(t), state))
+        Ok(state)
     }
 
     fn replay(
@@ -1275,7 +1469,120 @@ impl Jobs {
     /// policy, like an interrupted attempt (spec C26 §4.2), and is claimed with a later
     /// generation once it is due. A waiting run whose horizon passed, and one whose
     /// attempts ran out, fails instead. Every such change commits with the claim.
+    ///
+    /// Runs of a built-in kind ([`builtin_kind`](sparkles_core::jobs::builtin_kind)) are
+    /// never claimed here: only the server's own worker takes them, through
+    /// [`claim_builtin`](Self::claim_builtin), so no external worker can publish their
+    /// result.
     pub fn claim(&self, definitions: &[String], caller: &Caller) -> Result<Option<Claimed>> {
+        self.claim_as(definitions, caller, false)
+    }
+
+    /// Claim one eligible run of a built-in kind for the server's own worker, `caller`,
+    /// as [`claim`](Self::claim) claims the other kinds.
+    pub fn claim_builtin(
+        &self,
+        definitions: &[String],
+        caller: &Caller,
+    ) -> Result<Option<Claimed>> {
+        self.claim_as(definitions, caller, true)
+    }
+
+    /// Whether [`claim_builtin`](Self::claim_builtin) could change a run at `now_ms`
+    /// without a commit of its own: a run of an enabled built-in definition of the run's
+    /// revision is queued or due for a retry within the definition's concurrency, or a
+    /// built-in run's retry passed its horizon or its lease expired, which the claim
+    /// settles. It reads the ledger as the claim does, without the writer.
+    pub fn builtin_waiting(&self, now_ms: i64) -> Result<bool> {
+        let (settings, _) = self.enabled_settings()?;
+        let builtin =
+            |def: &Definition| def.enabled && sparkles_core::jobs::builtin_kind(&def.kind);
+        if !settings.definitions.values().any(builtin) {
+            return Ok(false);
+        }
+        let rt = self.runtime();
+        let state = self.published()?;
+        let mut l = Ledger::new(&state);
+        let mut takeable: Vec<String> = Vec::new();
+        let mut leased: std::collections::HashMap<String, u32> = Default::default();
+        for st in [State::Queued, State::RetryWait, State::Leased] {
+            let scan = l.runs_in(st)?;
+            // a claim answers an overloaded ledger, which the worker logs
+            if scan.truncated {
+                return Ok(true);
+            }
+            for id in scan.ids {
+                let Some(run) = l.run_header(id)? else {
+                    continue;
+                };
+                let builtin = sparkles_core::jobs::builtin_kind(&run.kind);
+                match run.state {
+                    // a live lease counts against the definition's concurrency whatever
+                    // its kind, as the claim counts it
+                    State::Leased if !rt.lease_expired(run.id, run.version) => {
+                        *leased.entry(run.definition.clone()).or_default() += 1;
+                        continue;
+                    }
+                    _ if !builtin => continue,
+                    State::Queued => {}
+                    State::RetryWait => {
+                        if run.next_eligible_ms.is_some_and(|n| n > now_ms) {
+                            continue;
+                        }
+                        if now_ms > retry_horizon(&run) {
+                            return Ok(true);
+                        }
+                    }
+                    State::Leased => return Ok(true),
+                    _ => continue,
+                }
+                if settings
+                    .definitions
+                    .get(&run.definition)
+                    .is_some_and(|def| claimable(def, &run, true))
+                {
+                    takeable.push(run.definition);
+                }
+            }
+        }
+        Ok(takeable.iter().any(|name| {
+            leased.get(name).copied().unwrap_or(0) < settings.definitions[name].concurrency
+        }))
+    }
+
+    /// Whether a run of `definition` at its revision `revision` is queued, leased or
+    /// waiting to retry. The scan reads every waiting run header before it filters, so
+    /// runs of other revisions do not hide an older one of `revision`, and a ledger too
+    /// large to scan answers true.
+    pub fn waiting_at_revision(&self, definition: &str, revision: &str) -> Result<bool> {
+        let state = self.published()?;
+        let mut l = Ledger::new(&state);
+        for st in [State::Queued, State::RetryWait, State::Leased] {
+            let scan = l.runs_in(st)?;
+            if scan.truncated {
+                return Ok(true);
+            }
+            for id in scan.ids {
+                if l.run_header(id)?
+                    .is_some_and(|run| run.definition == definition && run.revision == revision)
+                {
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
+    }
+
+    fn claim_as(
+        &self,
+        definitions: &[String],
+        caller: &Caller,
+        builtin: bool,
+    ) -> Result<Option<Claimed>> {
+        // only the server's own worker runs a built-in kind
+        if builtin && caller.principal.as_str() != sparkles_core::jobs::BUILTIN_WORKER {
+            return Ok(None);
+        }
         let ds = self.main()?;
         self.ensure_epoch()?;
         let rt = self.runtime();
@@ -1287,8 +1594,9 @@ impl Jobs {
         let mut l = Ledger::new(&base);
         self.refuse_while_recovering(&mut l, "a claim")?;
         let now = now_ms();
-        let permitted = |def: &Definition, name: &str| {
-            def.enabled
+        let permitted = |def: &Definition, run: &Run| {
+            let name = run.definition.as_str();
+            claimable(def, run, builtin)
                 && (definitions.is_empty() || definitions.iter().any(|d| d == name))
                 && (def.workers.is_empty()
                     || def.workers.iter().any(|w| w == caller.principal.as_str()))
@@ -1368,7 +1676,7 @@ impl Jobs {
                 let Some(def) = def else {
                     continue;
                 };
-                if def.revision() != run.revision || !permitted(def, &run.definition) {
+                if !permitted(def, &run) {
                     continue;
                 }
                 candidates.push(run);
@@ -1602,6 +1910,24 @@ impl Jobs {
         })
     }
 
+    /// Check, without writing, what [`renew`](Self::renew) checks: that `caller` holds the
+    /// live lease of `run` under `token`, at version `expected_version` when it is given.
+    /// It reads the published ledger only, so a worker can run it inside a commit of
+    /// this dataset, where a renewal would wait for that commit's own writer.
+    pub fn check_lease_live(
+        &self,
+        run: Uuid,
+        token: &str,
+        expected_version: Option<u64>,
+        caller: &Caller,
+    ) -> Result<()> {
+        let settings = self.settings()?.settings;
+        let state = self.published()?;
+        let mut l = Ledger::new(&state);
+        let (run, _, _) = self.check_lease(&mut l, &settings, run, token, caller)?;
+        Self::expect_version(&run, expected_version)
+    }
+
     /// Publish the typed result of `run` under its lease: the business quads, the
     /// publication record, the checkpoint and the completion state in one commit. A
     /// repeated operation id with the same digest returns the original receipt, even
@@ -1613,6 +1939,35 @@ impl Jobs {
         p: &Publication,
         caller: &Caller,
     ) -> Result<Published> {
+        self.publish_with_delivery_grants(run_id, token, p, caller, &super::DeliveryReadAccess::All)
+    }
+
+    /// Publish with additional query grants for the event's graph footprint.
+    pub fn publish_with_delivery_grants(
+        &self,
+        run_id: Uuid,
+        token: &str,
+        p: &Publication,
+        caller: &Caller,
+        read: &super::DeliveryReadAccess,
+    ) -> Result<Published> {
+        self.publish_with_delivery_fence(run_id, token, p, caller, read, |_| Ok(()))
+    }
+
+    /// Recheck the request's authority before answering a replay or, under the
+    /// writer, before committing. The returned guard is held through commit.
+    /// For a new outbox publication, the fence also receives the recorded
+    /// submitter and the graph footprint to authorize. The check must resolve
+    /// grants in process and must not take the dataset writer or perform I/O.
+    pub fn publish_with_delivery_fence<G>(
+        &self,
+        run_id: Uuid,
+        token: &str,
+        p: &Publication,
+        caller: &Caller,
+        read: &super::DeliveryReadAccess,
+        authorize: impl Fn(Option<(&NamedNode, &[String])>) -> Result<G>,
+    ) -> Result<Published> {
         let ds = self.main()?;
         self.ensure_epoch()?;
         let digest = p.digest();
@@ -1620,41 +1975,85 @@ impl Jobs {
             let state = self.published()?;
             let mut l = Ledger::new(&state);
             if let Some(found) = l.publication(p.operation)? {
+                let _authority = authorize(None)?;
                 return Self::replay_publication(&mut l, &found, run_id, token, caller, &digest);
             }
         }
+        ds.store().failpoint("jobs-before-publish-writer");
         let Begun {
             mut t,
             settings,
             base,
-        } = self.begin(p.operation, caller.write.clone(), p.message.clone())?;
+        } = self.begin_cancellable(
+            p.operation,
+            caller.write.clone(),
+            p.message.clone(),
+            None,
+            p.stop.clone(),
+        )?;
         let mut l = Ledger::new(&base);
         if let Some(found) = l.publication(p.operation)? {
+            let _authority = authorize(None)?;
             return Self::replay_publication(&mut l, &found, run_id, token, caller, &digest);
         }
         self.refuse_while_recovering(&mut l, "a publication")?;
         let (run, attempt, def) = self.check_lease(&mut l, &settings, run_id, token, caller)?;
         Self::expect_version(&run, p.expected_version)?;
-        let count = (p.insert.len() + p.delete.len()) as u64;
-        if count > def.max_output_quads {
-            return Err(Error::invalid(format!(
-                "the result holds {count} quads, more than the definition's {}",
-                def.max_output_quads
-            )));
+        if !p.deliveries.is_empty()
+            && (!run.delivery_authority
+                || !read.allows(&def.graphs)
+                || caller
+                    .write
+                    .as_ref()
+                    .is_some_and(|view| def.graphs.iter().any(|graph| !view.writable_iri(graph))))
+        {
+            return Err(Error::NotPermitted(
+                "the submission or publisher cannot authorize the delivery footprint".into(),
+            ));
+        }
+        let bound = def.max_output_quads;
+        let past_bound = |count: u64| {
+            Error::invalid(format!(
+                "the result holds {count} quads, more than the definition's {bound}"
+            ))
+        };
+        // A replacement's bound counts the quads it changes, under the writer below.
+        let count = (p.insert.len() as u64).saturating_add(p.delete.len() as u64);
+        if p.replace.is_empty() && count > bound {
+            return Err(past_bound(count));
+        }
+        if !p.replace.is_empty() && !sparkles_core::jobs::builtin_kind(&def.kind) {
+            return Err(Error::invalid(
+                "only the server's worker replaces a graph's content",
+            ));
         }
         if caller.write.as_ref().is_some_and(|a| a.triples.is_some()) {
             return Err(Error::NotPermitted(
                 "a publication under a view that protects triples is not supported; the worker needs graph-level grants".into(),
             ));
         }
+        let replaced = p
+            .replace
+            .iter()
+            .map(|g| {
+                NamedNode::new(g.as_str()).map_err(|e| Error::invalid(format!("graph <{g}>: {e}")))
+            })
+            .collect::<Result<Vec<_>>>()?;
         {
             let registry = ds.store().managed_snapshot()?;
-            for q in p.insert.iter().chain(&p.delete) {
-                let GraphName::NamedNode(g) = &q.graph_name else {
-                    return Err(Error::invalid(
+            let graphs = p
+                .insert
+                .iter()
+                .chain(&p.delete)
+                .map(|q| match &q.graph_name {
+                    GraphName::NamedNode(g) => Ok(g),
+                    _ => Err(Error::invalid(
                         "a publication's quads lie in named graphs of the definition",
-                    ));
-                };
+                    )),
+                })
+                .chain(replaced.iter().map(Ok));
+            for g in graphs {
+                let g = g?;
                 if !def.graphs.iter().any(|d| d == g.as_str()) {
                     return Err(Error::NotPermitted(format!(
                         "graph <{}> is not among the definition's graphs",
@@ -1682,14 +2081,19 @@ impl Jobs {
             }
         }
         let mut labels = std::collections::HashMap::new();
-        for q in &p.delete {
-            let ids = t.encode_quad(q, &mut labels)?;
-            t.delete(ids)?;
-        }
-        for q in &p.insert {
-            let ids = t.encode_quad(q, &mut labels)?;
-            t.insert(ids)?;
-        }
+        let (inserted, deleted) = if replaced.is_empty() {
+            for q in &p.delete {
+                let ids = t.encode_quad(q, &mut labels)?;
+                t.delete(ids)?;
+            }
+            for q in &p.insert {
+                let ids = t.encode_quad(q, &mut labels)?;
+                t.insert(ids)?;
+            }
+            (p.insert.len() as u64, p.delete.len() as u64)
+        } else {
+            Self::replace_graphs(&mut t, p, &replaced, bound)?
+        };
         // A result that changes no quad makes no commit: its record names the head it
         // follows, and its receipt says no commit was made (spec C26 §4.3).
         let stamp = t.control_stamp()?;
@@ -1701,8 +2105,8 @@ impl Jobs {
             digest: digest.clone(),
             commit: stamp.commit.unwrap_or(stamp.head),
             committed: stamp.commit.is_some(),
-            inserted: p.insert.len() as u64,
-            deleted: p.delete.len() as u64,
+            inserted,
+            deleted,
             checkpoint: p.checkpoint.clone(),
             published_ms: stamp.time_ms,
         });
@@ -1710,8 +2114,21 @@ impl Jobs {
         ch.run(&run).publication = Some(p.operation);
         ch.attempt(&attempt).state = AttemptState::Published;
         ch.apply(&mut t)?;
+        super::outbox::stage(
+            &mut t,
+            &base,
+            &settings,
+            &run,
+            &attempt,
+            p.operation,
+            &p.deliveries,
+        )?;
         ds.store().failpoint("jobs-before-publish-commit");
+        let footprint =
+            (!p.deliveries.is_empty()).then_some((&run.principal, def.graphs.as_slice()));
+        let authority = authorize(footprint)?;
         let receipt = t.commit()?;
+        drop(authority);
         ds.store().failpoint("jobs-published");
         self.runtime().revoke_through(run.id, run.version + 1);
         if !run.inputs.is_empty() {
@@ -1723,10 +2140,95 @@ impl Jobs {
             commit: receipt.commit.seq,
             committed: receipt.committed,
             version: run.version + 1,
-            inserted: p.insert.len() as u64,
-            deleted: p.delete.len() as u64,
+            inserted,
+            deleted,
             replayed: false,
         })
+    }
+
+    /// Stage a publication that replaces the content of the graphs `replaced` under the
+    /// writer: delete its deletes and every stored quad of those graphs that its inserts
+    /// do not hold, then insert the inserts that the graphs lack. The change is worked out
+    /// before the transaction changes a quad, and a change of more than `bound` quads is
+    /// refused then. The counts of inserted and deleted quads are answered.
+    ///
+    /// The scan and the encoding of the inserts hold the writer for time that grows with
+    /// the size of the graph, which roadmap item 1497 moves off the writer.
+    fn replace_graphs(
+        t: &mut WriteTxn<'_>,
+        p: &Publication,
+        replaced: &[NamedNode],
+        bound: u64,
+    ) -> Result<(u64, u64)> {
+        let past = |count: u64| {
+            Error::invalid(format!(
+                "the result changes {count} quads, more than the definition's {bound}"
+            ))
+        };
+        let stopped = || {
+            p.stop
+                .as_ref()
+                .is_some_and(|s| s.load(std::sync::atomic::Ordering::Acquire))
+        };
+        let mut labels = std::collections::HashMap::new();
+        let mut kept: std::collections::HashSet<[crate::id::Id; 4]> =
+            std::collections::HashSet::with_capacity(p.insert.len());
+        for (i, q) in p.insert.iter().enumerate() {
+            if i.is_multiple_of(4096) && stopped() {
+                return Err(Error::Cancelled);
+            }
+            kept.insert(t.encode_quad(q, &mut labels)?);
+        }
+        let mut deletes = Vec::with_capacity(p.delete.len());
+        for q in &p.delete {
+            deletes.push(t.encode_quad(q, &mut labels)?);
+        }
+        let mut stale = Vec::new();
+        let mut present = std::collections::HashSet::new();
+        for g in replaced {
+            let pattern = crate::embed::QuadPattern {
+                graph: crate::embed::GraphMatch::Named(oxrdf::NamedOrBlankNode::NamedNode(
+                    g.clone(),
+                )),
+                ..crate::embed::QuadPattern::any()
+            };
+            let mut it = crate::embed::quads_in(t.base().clone(), &pattern);
+            let mut read = 0usize;
+            while let Some(q) = it.next_ids() {
+                let q = q?;
+                read += 1;
+                if read.is_multiple_of(4096) && stopped() {
+                    return Err(Error::Cancelled);
+                }
+                if kept.contains(&q) {
+                    present.insert(q);
+                    continue;
+                }
+                stale.push(q);
+                // a replacement that already deletes more than the bound is refused
+                // without reading the rest of the graph
+                let count = (stale.len() as u64).saturating_add(deletes.len() as u64);
+                if count > bound {
+                    return Err(past(count));
+                }
+            }
+        }
+        let missing: Vec<[crate::id::Id; 4]> =
+            kept.into_iter().filter(|q| !present.contains(q)).collect();
+        let count = (deletes.len() as u64)
+            .saturating_add(stale.len() as u64)
+            .saturating_add(missing.len() as u64);
+        if count > bound {
+            return Err(past(count));
+        }
+        let (mut inserted, mut deleted) = (0u64, 0u64);
+        for q in deletes.into_iter().chain(stale) {
+            deleted += u64::from(t.delete(q)?);
+        }
+        for q in missing {
+            inserted += u64::from(t.insert(q)?);
+        }
+        Ok((inserted, deleted))
     }
 
     /// The original receipt of a completed publication, for the worker that made it:
@@ -1898,6 +2400,17 @@ impl Jobs {
     /// Create a new run from a failed or cancelled one, with its payload, checkpoint and
     /// inputs, under a new idempotency key. The old run stays as evidence.
     pub fn retry(&self, run_id: Uuid, idempotency_key: &str, caller: &Caller) -> Result<Submitted> {
+        self.retry_with_delivery_authority(run_id, idempotency_key, caller, true)
+    }
+
+    /// Retry with the acting credential's delivery authority for the new run.
+    pub fn retry_with_delivery_authority(
+        &self,
+        run_id: Uuid,
+        idempotency_key: &str,
+        caller: &Caller,
+        durable_submitter: bool,
+    ) -> Result<Submitted> {
         let Some(view) = self.get(run_id, caller)? else {
             return Err(not_found(run_id));
         };
@@ -1915,7 +2428,7 @@ impl Jobs {
                 Error::Corrupt(format!("the payload of run {run_id} is not JSON: {e}"))
             })?
         };
-        self.submit(
+        self.submit_with_delivery_authority(
             &Submission {
                 definition: view.definition,
                 payload,
@@ -1926,6 +2439,7 @@ impl Jobs {
                 retry_of: Some(run_id),
             },
             caller,
+            durable_submitter,
         )
     }
 
@@ -1949,6 +2463,41 @@ impl Jobs {
             None => None,
         };
         Ok(Some(run.view(attempt.as_ref(), publication.as_ref())))
+    }
+
+    /// The write-once source checkpoint recorded when `run_id` was submitted, for callers
+    /// permitted to inspect the run.
+    #[doc(hidden)]
+    pub fn run_input_checkpoint(&self, run_id: Uuid, caller: &Caller) -> Result<Option<String>> {
+        let state = self.published()?;
+        let mut l = Ledger::new(&state);
+        let Some(run) = l.run_header(run_id)? else {
+            return Ok(None);
+        };
+        let attempt = match run.current_attempt {
+            Some(a) => l.attempt(a)?,
+            None => None,
+        };
+        if !visible(&run, attempt.as_ref(), caller) {
+            return Ok(None);
+        }
+        l.run_input_checkpoint(run_id)
+    }
+
+    /// The payload `run` was submitted with, for an administrator and for its submitter.
+    /// `None` when the run is unknown or the caller is neither.
+    pub fn payload(&self, run_id: Uuid, caller: &Caller) -> Result<Option<serde_json::Value>> {
+        let state = self.published()?;
+        let mut l = Ledger::new(&state);
+        let Some(run) = l.run(run_id)? else {
+            return Ok(None);
+        };
+        if !(caller.admin || run.principal == caller.principal) {
+            return Ok(None);
+        }
+        serde_json::from_str(&run.payload)
+            .map(Some)
+            .map_err(|e| Error::Corrupt(format!("the payload of run {run_id} is not JSON: {e}")))
     }
 
     /// The visible runs matching `filter`, newest first, at most the filter's limit
@@ -1990,6 +2539,59 @@ impl Jobs {
         out.sort_by_key(|a| std::cmp::Reverse((a.submitted_commit, a.submitted_ms)));
         out.truncate(limit);
         Ok(out)
+    }
+
+    /// Whether a run of `definitions` is ready for `caller` to claim: queued, due to
+    /// retry, or holding an expired lease, under a current revision of a definition the
+    /// caller may work. It reads run headers only, under a claim's scan bounds, and
+    /// writes nothing, so a dispatcher can ask it often.
+    pub fn has_due(&self, definitions: &[String], caller: &Caller) -> Result<bool> {
+        let settings = self.settings()?.settings;
+        let revisions: std::collections::HashMap<&str, String> = settings
+            .definitions
+            .iter()
+            .filter(|(name, def)| {
+                def.enabled
+                    && definitions.iter().any(|d| d == *name)
+                    && (def.workers.is_empty()
+                        || def.workers.iter().any(|w| w == caller.principal.as_str()))
+            })
+            .map(|(name, def)| (name.as_str(), def.revision()))
+            .collect();
+        if revisions.is_empty() {
+            return Ok(false);
+        }
+        let state = self.published()?;
+        let mut l = Ledger::new(&state);
+        let rt = self.runtime();
+        let now = now_ms();
+        for st in [State::Queued, State::RetryWait, State::Leased] {
+            let scan = l.runs_in(st)?;
+            // an overloaded ledger is the claim's to report
+            if scan.truncated {
+                return Ok(true);
+            }
+            for id in scan.ids {
+                let Some(run) = l.run_header(id)? else {
+                    continue;
+                };
+                let Some(revision) = revisions.get(run.definition.as_str()) else {
+                    continue;
+                };
+                let due = match run.state {
+                    State::Queued => *revision == run.revision,
+                    State::RetryWait => {
+                        *revision == run.revision && run.next_eligible_ms.is_none_or(|n| n <= now)
+                    }
+                    State::Leased => rt.lease_expired(run.id, run.version),
+                    _ => false,
+                };
+                if due {
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
     }
 
     /// Release the source holds of runs that no longer exist or are terminal and were

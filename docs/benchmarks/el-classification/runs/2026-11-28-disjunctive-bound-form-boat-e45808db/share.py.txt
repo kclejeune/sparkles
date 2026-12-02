@@ -1,0 +1,32 @@
+#!/usr/bin/env python3
+"""share.py DIR...: the drop share addSub/(addOk+addSub) of each file's last attempt at the first
+checkpoint at or past 2^21 and 2^22 conclusions, with the outcome; one TSV row per file and run."""
+import json, os, re, sys
+FINAL = set(n[:-4] for n in os.listdir(os.path.expanduser("~/lanes/wc-1011/data/final")))
+print("file\tset\tdir\toutcome\twork\tshare2M\tshare4M\tlive2M\tlive4M")
+for d in sys.argv[1:]:
+    log = os.path.join(d, "log.txt")
+    if not os.path.exists(log): continue
+    for l in open(log):
+        m = re.match(r"(\S+) status=(\d+)", l)
+        if not m: continue
+        n = m.group(1)
+        try: j = json.loads(open(os.path.join(d, n + ".json")).read().strip().splitlines()[-1])
+        except Exception: j = {}
+        runs, cur = [], None
+        for x in open(os.path.join(d, n + ".err"), errors="replace"):
+            if not x.startswith("DLDIAG"): continue
+            p = x.split()
+            if p[1] == "begin": cur = []; runs.append(cur); continue
+            if p[1] == "endstats": continue
+            if cur is None: cur = []; runs.append(cur)
+            kv = {k: int(v) for k, v in (y.split("=") for y in p[2:])}; cur.append(kv)
+        r = runs[-1] if runs else []
+        def at(w):
+            for x in r:
+                if x["work"] >= w:
+                    return f"{x['addSub']/max(x['addOk']+x['addSub'],1):.3f}", str(x["addOk"] - x["killed"])
+            return "-", "-"
+        out = "BOUND" if j.get("dlAttemptOver") else "MEMBUDGET" if j.get("dlOverBudget") else "FINISH" if j else f"UNKNOWN{m.group(2)}"
+        s2, l2 = at(1 << 21); s4, l4 = at(1 << 22)
+        print(f"{n}\t{'final' if n in FINAL else 'dev'}\t{os.path.basename(d)}\t{out}\t{j.get('dlWork')}\t{s2}\t{s4}\t{l2}\t{l4}")

@@ -216,6 +216,9 @@ bypass validation with a request parameter.
 
 ### 2.4 CLI
 
+See [Outcome](#outcome) for the explicit commands under `sparkles settings validation`.
+The top-level flags remain available.
+
 ```
 sparkles validation --loc DB --status [--format text|json]
 sparkles validation --loc DB --mode reject|warn \
@@ -1119,6 +1122,23 @@ capabilities and remaining work are described by the spec status and Outcome.
   - diff semantics (new results only) as the Phase 1 default.
 
 ## Outcome
+
+`sparkles settings validation status`, `set` and `disable` are the explicit local guard
+operations. They require `--loc` and share the database open, guard transaction and
+recovery paths of the top-level command in §2.4. Both spellings keep the same output and
+exit status for the same operation. The top-level command still treats a missing mode
+as status and gives `--status` precedence over `--mode`. Its `--off` conflicts are
+unchanged. The nested `set` requires `--mode reject|warn`. The nested `status` produces
+JSON with `--format json`.
+
+The local operations refuse explicit server options before opening a database. A server
+URL from `SPARKLES_SERVER` leaves the local target in effect. The nested commands
+reject a non-UTF-8 value with status 2 before opening the database. The top-level
+command ignores the variable. Both setters check the
+guard language and validate its options after opening the store, preserving store-open
+errors and recovery order. Status leaves the guard in place and uses the same database
+open, which can create a missing store or recover its files. See
+[local CLI usage](../USAGE.md#managing-the-write-time-guard).
 
 Computed SPARQL predicates use the existing full validation fallback until their actual
 read dependencies can be localized. This includes list and container property functions,

@@ -15,6 +15,7 @@ use crate::commit::{self, CommitInfo};
 use crate::error::{Error, Result};
 use crate::store::{Generation, Snapshot};
 use serde::{Deserialize, Serialize};
+use std::cmp::Ordering;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -127,6 +128,8 @@ pub struct NamedSnapshot {
     pub reconstructable: bool,
     /// kept materialized (see [`SnapshotOptions::warm`])
     pub warm: bool,
+    /// Disk space held by this snapshot's full-text index, when requested.
+    pub text_bytes: u64,
 }
 
 /// Options of a named snapshot ([`Store::create_snapshot_opts`](crate::store::Store::create_snapshot_opts)).
@@ -367,10 +370,25 @@ pub struct HistoryOptions {
 // A prepared scan must poll the complete same-root control view, including
 // composed query cancellation, inside decoders and their lock waits. Ordinary
 // historical readers keep the existing HistoryOptions behavior unchanged.
-pub(crate) trait ReadControl: Send + Sync {
+pub(crate) trait ReadControl {
     fn check_read(&self) -> Result<()>;
     fn no_wait(&self) -> bool {
         false
+    }
+    /// Optional external memory admission hook for callers whose memory budget is
+    /// enforced outside [`ReadLimit::memory`] (such as [`Store::changed_ids_metered`]).
+    /// `bytes` is the total live bytes required under this `ReadLimit` tree.
+    fn admit_read_bytes(&self, _bytes: u64) -> Result<()> {
+        Ok(())
+    }
+    /// Optional release hook paired with [`Self::admit_read_bytes`] to lower live
+    /// externally admitted bytes when temporary buffers are freed or dropped.
+    fn sync_read_bytes(&self, _bytes: u64) {}
+    /// Transfer `bytes` currently accounted under a live temporary `Preparation`
+    /// into this control's parent `ReadLimit` charge (`new_total`), without
+    /// double-admitting or briefly releasing external credit.
+    fn adopt_temporary_bytes(&self, new_total: u64, _bytes: u64) -> Result<()> {
+        self.admit_read_bytes(new_total)
     }
     /// A synchronous temporary preparation with this read's complete controls
     /// and its own allowance, for a cold check that needs a Preparation.
@@ -520,8 +538,9 @@ pub(crate) struct ReadLimit<'a> {
 impl ReadLimit<'_> {
     pub(crate) fn check(&self, bytes: u64) -> Result<()> {
         self.options.check_read()?;
+        let total = bytes.saturating_add(self.held);
         if let Some(limit) = self.memory
-            && bytes.saturating_add(self.held) > limit
+            && total > limit
         {
             return Err(Error::BudgetExceeded(crate::Budget {
                 kind: crate::BudgetKind::Memory,
@@ -530,7 +549,7 @@ impl ReadLimit<'_> {
                 requested: limit.saturating_add(1),
             }));
         }
-        Ok(())
+        self.options.admit_read_bytes(total)
     }
 
     pub(crate) fn remaining(&self) -> u64 {
@@ -611,6 +630,8 @@ struct PinFile {
     warm: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     configuration: Option<PinnedConfiguration>,
+    #[serde(default, rename = "textIndex", skip_serializing_if = "Option::is_none")]
+    text_index: Option<uuid::Uuid>,
 }
 
 #[derive(Clone, Debug)]
@@ -622,6 +643,9 @@ pub(crate) struct Pin {
     /// kept materialized in the history cache
     pub warm: bool,
     pub configuration: Option<PinnedConfiguration>,
+    pub text_index: Option<uuid::Uuid>,
+    /// Derived index bytes, observed from its independently versioned directory.
+    pub text_bytes: u64,
 }
 
 /// What `history.json` holds.
@@ -647,7 +671,23 @@ pub(crate) fn read_file(root: &Path, dataset_id: uuid::Uuid) -> Result<HistoryCo
     let Some(bytes) = read_bytes(root)? else {
         return Ok(HistoryConfig::default());
     };
-    decode_file(&bytes, dataset_id, None)
+    decode_file_with(&bytes, dataset_id, &mut crate::budgeted::Unlimited)
+}
+
+/// Read `history.json` under `budget` without opening the store.
+pub(crate) fn read_file_controlled(
+    root: &Path,
+    dataset_id: uuid::Uuid,
+    budget: &mut crate::store::cold::ColdBudget<'_>,
+) -> Result<HistoryConfig> {
+    let bytes = match budget.read_file(&root.join("history.json")) {
+        Ok(b) => b,
+        Err(Error::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(HistoryConfig::default());
+        }
+        Err(e) => return Err(e),
+    };
+    decode_file_with(&bytes, dataset_id, budget)
 }
 
 /// Validate current history metadata without startup writers or recovery cleanup.
@@ -665,54 +705,44 @@ pub(crate) fn preflight_file(root: &Path) -> Result<()> {
     let dataset_id = commit::read_dataset_file(root)?.ok_or_else(|| {
         Error::Corrupt("history.json requires its recorded dataset.json identity".into())
     })?;
-    checked_document(&f, &bytes, dataset_id, &|| Ok(()))
+    checked_document(&f, &bytes, dataset_id, &crate::budgeted::Unlimited)
 }
 
 // The capture reader uses the same legacy semantics and format2 validation as
 // ordinary open. Its caller retains a real Preparation loan across all decoded
 // containers; no decoded metadata escapes that loan.
-fn decode_file(
+fn decode_file_with<C: crate::budgeted::BudgetControl>(
     bytes: &[u8],
     dataset_id: uuid::Uuid,
-    budget: Option<&mut crate::store::cold::ColdBudget<'_>>,
+    control: &mut C,
 ) -> Result<HistoryConfig> {
-    if let Some(budget) = budget {
-        return decode_file_controlled(bytes, dataset_id, budget);
-    }
-    let v: serde_json::Value =
-        serde_json::from_slice(bytes).map_err(|e| Error::Corrupt(format!("history.json: {e}")))?;
-    crate::formats::check_settings("history.json", &v)?;
-    let f: HistoryFile =
-        serde_json::from_value(v).map_err(|e| Error::Corrupt(format!("history.json: {e}")))?;
-    checked_file(f, bytes, dataset_id, &|| Ok(()))
-}
-
-fn decode_file_controlled(
-    bytes: &[u8],
-    dataset_id: uuid::Uuid,
-    budget: &mut crate::store::cold::ColdBudget<'_>,
-) -> Result<HistoryConfig> {
-    let raw: crate::store::cold::Loaded<serde_json::Value> = budget.json(bytes)?;
+    let raw: crate::store::cold::Loaded<serde_json::Value> = control.json(bytes, "history.json")?;
     crate::formats::check_settings("history.json", &raw.value)?;
-    let f: HistoryFile = budget.value(raw.value)?;
-    checked_file(f, bytes, dataset_id, &|| budget.check())
+    let f: HistoryFile = control.value(raw.value, "history.json")?;
+    checked_file(f, bytes, dataset_id, control)
 }
 
-fn checked_document(
+fn checked_document<C: crate::budgeted::Control>(
     f: &HistoryFile,
     bytes: &[u8],
     dataset_id: uuid::Uuid,
-    check: &dyn Fn() -> Result<()>,
+    control: &C,
 ) -> Result<()> {
-    check()?;
+    control.check(0)?;
     if f.format == 1 && f.snapshots.iter().any(|pin| pin.configuration.is_some()) {
         return Err(Error::Corrupt(
             "legacy history cannot certify a configuration binding".into(),
         ));
     }
-    if f.format == 2 {
-        if bytes.len() > super::store::managed_history::MAX_BYTES
-            || serde_json::to_vec_pretty(&f)
+    if f.format < 3 && f.snapshots.iter().any(|pin| pin.text_index.is_some()) {
+        return Err(Error::Corrupt(
+            "older history format contains a text index reference".into(),
+        ));
+    }
+    let has_bindings = f.format == 2 || f.snapshots.iter().any(|pin| pin.configuration.is_some());
+    if f.format >= 2 {
+        if (has_bindings && bytes.len() > super::store::managed_history::MAX_BYTES)
+            || serde_json::to_vec_pretty(f)
                 .map_err(|_| Error::Corrupt("history metadata does not encode".into()))?
                 != bytes
         {
@@ -721,17 +751,24 @@ fn checked_document(
             ));
         }
         let mut names = std::collections::BTreeSet::new();
+        let mut text_indexes = std::collections::BTreeSet::new();
         for pin in &f.snapshots {
-            check()?;
-            let configuration = pin.configuration.as_ref().ok_or_else(|| {
-                Error::Corrupt("named snapshot configuration binding is missing".into())
-            })?;
-            let family = configuration
-                .binding
-                .configuration()
-                .map_or(dataset_id, |identity| identity.dataset_id());
-            configuration.validate(family)?;
-            if !valid_name(&pin.name)
+            control.check(0)?;
+            if let Some(configuration) = &pin.configuration {
+                let family = configuration
+                    .binding
+                    .configuration()
+                    .map_or(dataset_id, |identity| identity.dataset_id());
+                configuration.validate(family)?;
+            } else if has_bindings {
+                return Err(Error::Corrupt(
+                    "named snapshot configuration binding is missing".into(),
+                ));
+            }
+            if pin
+                .text_index
+                .is_some_and(|id| id.is_nil() || !text_indexes.insert(id))
+                || !valid_name(&pin.name)
                 || !names.insert(pin.name.as_str())
                 || pin.note.as_ref().is_some_and(|note| note.len() > 1024)
                 || pin.created.len() > 64
@@ -752,19 +789,19 @@ fn checked_document(
             f.dataset_id
         )));
     }
-    check()
+    control.check(0)
 }
 
-fn checked_file(
+fn checked_file<C: crate::budgeted::Control>(
     f: HistoryFile,
     bytes: &[u8],
     dataset_id: uuid::Uuid,
-    check: &dyn Fn() -> Result<()>,
+    control: &C,
 ) -> Result<HistoryConfig> {
-    checked_document(&f, bytes, dataset_id, check)?;
+    checked_document(&f, bytes, dataset_id, control)?;
     let mut pins = BTreeMap::new();
     for p in f.snapshots {
-        check()?;
+        control.check(0)?;
         let created_ms = commit::parse_rfc3339_ms(&p.created).unwrap_or(0);
         pins.insert(
             p.name,
@@ -775,10 +812,12 @@ fn checked_file(
                 expires_ms: p.expires.as_deref().and_then(commit::parse_rfc3339_ms),
                 warm: p.warm,
                 configuration: p.configuration,
+                text_index: p.text_index,
+                text_bytes: 0,
             },
         );
     }
-    check()?;
+    control.check(0)?;
     Ok(HistoryConfig {
         pins,
         retention: f.retention,
@@ -796,7 +835,10 @@ pub(crate) fn write_file(
     schedules: &[Schedule],
     catalog: CatalogHorizon,
 ) -> Result<()> {
-    let format = if pins.values().any(|pin| pin.configuration.is_some()) {
+    let has_bindings = pins.values().any(|pin| pin.configuration.is_some());
+    let format = if pins.values().any(|pin| pin.text_index.is_some()) {
+        3
+    } else if has_bindings {
         2
     } else {
         1
@@ -814,7 +856,7 @@ pub(crate) fn write_file(
                 note: p.note.clone(),
                 expires: p.expires_ms.map(commit::rfc3339_ms),
                 warm: p.warm,
-                configuration: if format == 2 {
+                configuration: if has_bindings {
                     Some(
                         p.configuration
                             .clone()
@@ -823,26 +865,28 @@ pub(crate) fn write_file(
                 } else {
                     None
                 },
+                text_index: p.text_index,
             })
             .collect(),
         schedules: schedules.to_vec(),
         catalog,
     };
     let bytes = serde_json::to_vec_pretty(&f).expect("history serializes");
-    if format == 2 {
-        if bytes.len() > super::store::managed_history::MAX_BYTES
+    if format >= 2
+        && ((has_bindings && bytes.len() > super::store::managed_history::MAX_BYTES)
             || pins.values().any(|pin| {
                 commit::parse_rfc3339_ms(&commit::rfc3339_ms(pin.created_ms))
                     != Some(pin.created_ms)
                     || pin.expires_ms.is_some_and(|expiry| {
                         commit::parse_rfc3339_ms(&commit::rfc3339_ms(expiry)) != Some(expiry)
                     })
-            })
-        {
-            return Err(Error::invalid(
-                "history configuration metadata exceeds its format limits",
-            ));
-        }
+            }))
+    {
+        return Err(Error::invalid(
+            "history configuration metadata exceeds its format limits",
+        ));
+    }
+    if has_bindings {
         crate::commit::require_reader(root, super::store::managed_history::READER)?;
     }
     crate::store::write_atomic(&root.join("history.json"), &bytes)
@@ -856,6 +900,8 @@ pub(crate) fn reidentify_file(root: &Path, old: uuid::Uuid, new: uuid::Uuid) -> 
     }
     let mut c = read_file(root, old)?;
     for pin in c.pins.values_mut() {
+        pin.text_index = None;
+        pin.text_bytes = 0;
         if let Some(configuration) = &mut pin.configuration
             && let ConfigurationBinding::Known {
                 configuration: source,
@@ -935,38 +981,17 @@ pub(crate) struct HistoryState {
     /// live replay retention fences on this store, read lock-free when collecting
     pub(crate) replay_fences: Option<crate::store::replay_contract::ReplayFenceView>,
     /// the byte budget the cached states are charged to, shared with other stores when
-    /// the server shares its caches
+    /// the server shares its caches. Individual cached snapshots own a
+    /// [`BudgetHold`](crate::store::caches::BudgetHold) against this budget so evicted
+    /// states stay accounted while any view pins them.
     pub budget: Arc<crate::store::caches::ByteBudget>,
-    /// what this state has charged to `budget`
-    charged: u64,
-}
-
-impl Drop for HistoryState {
-    fn drop(&mut self) {
-        self.budget.settle(self.charged, 0);
-    }
 }
 
 impl HistoryState {
-    /// Charge the cached states to `budget` from now on.
+    /// Charge newly cached states to `budget` from now on.
     pub fn use_budget(&mut self, budget: Arc<crate::store::caches::ByteBudget>) {
-        self.budget.settle(self.charged, 0);
-        self.charged = 0;
+        debug_assert!(self.cache.is_empty());
         self.budget = budget;
-        self.settle();
-    }
-
-    /// Bring the charge to the budget in line with the cached states. Call it after the
-    /// cache changes.
-    pub fn settle(&mut self) {
-        let now: u64 = self.cache.iter().map(|e| e.bytes).sum();
-        self.settle_precounted(now);
-    }
-
-    /// A controlled caller has already summed the entries before publishing a change.
-    pub(crate) fn settle_precounted(&mut self, now: u64) {
-        self.budget.settle(self.charged, now);
-        self.charged = now;
     }
 
     pub fn new(pins: BTreeMap<String, Pin>, retention: Retention) -> HistoryState {
@@ -989,7 +1014,6 @@ impl HistoryState {
             held: None,
             replay_fences: None,
             budget: Arc::new(crate::store::caches::ByteBudget::new(u64::MAX)),
-            charged: 0,
         }
     }
 
@@ -1218,7 +1242,17 @@ impl HistoryState {
         // and at most `max_bytes` of disk, counting every kept generation
         if let Some(max) = self.retention.max_bytes {
             let size = |no: &u32| self.gens.get(no).map_or(0, |g| g.bytes);
-            let mut total: u64 = out.keys().map(size).sum();
+            let pinned_text: u64 = self
+                .pins
+                .values()
+                .map(|pin| pin.text_bytes)
+                .try_fold(0u64, u64::checked_add)
+                .unwrap_or(u64::MAX);
+            let mut total: u64 = out
+                .keys()
+                .map(size)
+                .try_fold(pinned_text, u64::checked_add)
+                .unwrap_or(u64::MAX);
             for no in &window_only[dropped..] {
                 if total <= max {
                     break;
@@ -1301,9 +1335,16 @@ impl MemHistory {
         seq: u64,
         limit: &C,
     ) -> Result<Option<Arc<Snapshot>>> {
-        if C::ACCOUNTS {
-            limit.check(0)?;
-        }
+        self.get_checked(seq, &|| if C::ACCOUNTS { limit.check(0) } else { Ok(()) })
+    }
+
+    /// Check before the map lookups and before each window or pin entry compared.
+    pub(crate) fn get_checked(
+        &self,
+        seq: u64,
+        check: &impl Fn() -> Result<()>,
+    ) -> Result<Option<Arc<Snapshot>>> {
+        check()?;
         if let Some((_, snapshot)) = self.branch_bases.get(&seq) {
             return Ok(Some(snapshot.clone()));
         }
@@ -1313,10 +1354,20 @@ impl MemHistory {
         if let Some((_, snapshot)) = self.replay_held.get(&seq) {
             return Ok(Some(snapshot.clone()));
         }
-        for snapshot in self.window.iter().chain(self.pins.values().map(|(_, s)| s)) {
-            if C::ACCOUNTS {
-                limit.check(0)?;
+        let mut low = 0;
+        let mut high = self.window.len();
+        while low < high {
+            check()?;
+            let mid = low + (high - low) / 2;
+            let snapshot = &self.window[mid];
+            match snapshot.commit.cmp(&seq) {
+                Ordering::Less => low = mid + 1,
+                Ordering::Greater => high = mid,
+                Ordering::Equal => return Ok(Some(snapshot.clone())),
             }
+        }
+        for (_, snapshot) in self.pins.values() {
+            check()?;
             if snapshot.commit == seq {
                 return Ok(Some(snapshot.clone()));
             }
@@ -1726,6 +1777,7 @@ pub(crate) const STORE_TEMP_FILES: &[&str] = &[
     "dataset.tmp",
     "commits.tmp",
     "annotations.tmp",
+    crate::store::INDEX_SETTINGS_TEMP_FILE,
 ];
 
 /// Remove the [`STORE_TEMP_FILES`] of the dataset root that are regular files, and return
@@ -1867,6 +1919,8 @@ mod tests {
                 expires_ms: None,
                 warm: false,
                 configuration: None,
+                text_index: None,
+                text_bytes: 0,
             },
         );
         h.pins.insert(
@@ -1878,6 +1932,8 @@ mod tests {
                 expires_ms: None,
                 warm: false,
                 configuration: None,
+                text_index: None,
+                text_bytes: 0,
             },
         );
         let n = h.needed(3, 12, 0, &ts, 8);
@@ -1894,6 +1950,8 @@ mod tests {
                 expires_ms: None,
                 warm: false,
                 configuration: None,
+                text_index: None,
+                text_bytes: 0,
             },
         );
         assert!(h.needed(3, 12, 0, &ts, 8).is_empty());
@@ -1954,6 +2012,8 @@ mod tests {
                 expires_ms: None,
                 warm: false,
                 configuration: None,
+                text_index: None,
+                text_bytes: 0,
             },
         );
         assert_eq!(keep(&h), [1]);
@@ -2021,9 +2081,71 @@ mod tests {
     }
 
     #[test]
+    fn pin_text_version_does_not_activate_configuration_history() {
+        for already_activated in [false, true] {
+            for (text, bindings, expected_format) in [
+                (false, false, 1),
+                (false, true, 2),
+                (true, false, 3),
+                (true, true, 3),
+            ] {
+                let dir = tempfile::tempdir().unwrap();
+                let root = dir.path();
+                let store = crate::store::Store::open(root, Default::default()).unwrap();
+                let dataset_id = store.dataset_id();
+                drop(store);
+                let reader = crate::store::managed_history::READER;
+                if already_activated {
+                    crate::commit::require_reader(root, reader).unwrap();
+                }
+                let before = crate::commit::read_dataset_versions(root)
+                    .unwrap()
+                    .unwrap()
+                    .minimum_reader;
+                let pin = Pin {
+                    seq: 0,
+                    created_ms: 0,
+                    note: None,
+                    expires_ms: None,
+                    warm: false,
+                    configuration: bindings.then(PinnedConfiguration::legacy),
+                    text_index: text.then(uuid::Uuid::new_v4),
+                    text_bytes: 0,
+                };
+                let pins = BTreeMap::from([("example".into(), pin)]);
+                write_file(
+                    root,
+                    dataset_id,
+                    &pins,
+                    Default::default(),
+                    &[],
+                    Default::default(),
+                )
+                .unwrap();
+                let after = crate::commit::read_dataset_versions(root)
+                    .unwrap()
+                    .unwrap()
+                    .minimum_reader;
+                assert_eq!(after, if bindings { reader.max(before) } else { before });
+                let serialized = std::fs::read(root.join("history.json")).unwrap();
+                let value: serde_json::Value = serde_json::from_slice(&serialized).unwrap();
+                assert_eq!(value["format"], expected_format);
+                let decoded = read_file(root, dataset_id).unwrap();
+                assert_eq!(
+                    decoded.pins["example"].text_index,
+                    pins["example"].text_index
+                );
+                if text && !bindings {
+                    assert!(decoded.pins["example"].configuration.is_none());
+                }
+            }
+        }
+    }
+
+    #[test]
     fn a_newer_history_file_is_unsupported() {
         let dir = tempfile::tempdir().unwrap();
-        std::fs::write(dir.path().join("history.json"), br#"{"format": 3}"#).unwrap();
+        std::fs::write(dir.path().join("history.json"), br#"{"format": 4}"#).unwrap();
         let e = read_file(dir.path(), uuid::Uuid::nil())
             .err()
             .expect("refused");
@@ -2038,5 +2160,112 @@ mod tests {
             .err()
             .expect("refused");
         assert!(matches!(error, Error::Corrupt(_)), "{error:?}");
+    }
+
+    #[test]
+    fn decode_file_with_matches_unlimited_and_cold_budget_and_refuses_cancel() {
+        use crate::store::cold::ColdBudget;
+        use std::sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let id = uuid::Uuid::new_v4();
+        let mut pins = BTreeMap::new();
+        pins.insert(
+            "release-1".to_string(),
+            Pin {
+                seq: 3,
+                created_ms: 1_700_000_000_000,
+                note: Some("baseline".to_string()),
+                expires_ms: None,
+                warm: true,
+                configuration: None,
+                text_index: None,
+                text_bytes: 0,
+            },
+        );
+        write_file(
+            dir.path(),
+            id,
+            &pins,
+            Retention::default(),
+            &[],
+            CatalogHorizon::default(),
+        )
+        .unwrap();
+        let bytes = std::fs::read(dir.path().join("history.json")).unwrap();
+
+        let plain = decode_file_with(&bytes, id, &mut crate::budgeted::Unlimited).unwrap();
+        let options = HistoryOptions::default();
+        let mut budget = ColdBudget::new(ReadLimit {
+            options: &options,
+            memory: Some(1 << 20),
+            held: 0,
+        })
+        .unwrap();
+        let controlled = decode_file_with(&bytes, id, &mut budget).unwrap();
+        assert_eq!(plain.pins.len(), controlled.pins.len());
+        assert_eq!(
+            plain.pins["release-1"].seq,
+            controlled.pins["release-1"].seq
+        );
+
+        let mut tiny = ColdBudget::new(ReadLimit {
+            options: &options,
+            memory: Some(16),
+            held: 0,
+        })
+        .unwrap();
+        assert!(matches!(
+            decode_file_with(&bytes, id, &mut tiny),
+            Err(Error::BudgetExceeded(_))
+        ));
+
+        let cancel = Arc::new(AtomicBool::new(false));
+        let cancel_opts = HistoryOptions {
+            cancel: Some(cancel.clone()),
+            deadline: None,
+        };
+        let mut cancelled = ColdBudget::new(ReadLimit {
+            options: &cancel_opts,
+            memory: None,
+            held: 0,
+        })
+        .unwrap();
+        cancel.store(true, Ordering::Relaxed);
+        assert!(matches!(
+            decode_file_with(&bytes, id, &mut cancelled),
+            Err(Error::Cancelled)
+        ));
+
+        struct SwitchTimeout(AtomicBool);
+        impl ReadControl for SwitchTimeout {
+            fn check_read(&self) -> Result<()> {
+                if self.0.load(Ordering::Relaxed) {
+                    Err(Error::Timeout)
+                } else {
+                    Ok(())
+                }
+            }
+
+            fn temporary(&self, memory_bytes: u64) -> Result<crate::access::Preparation> {
+                crate::access::Preparation::new(crate::task::Control::none(), memory_bytes)
+            }
+        }
+        let timeout = SwitchTimeout(AtomicBool::new(false));
+        let mut timed_out = ColdBudget::new(ReadLimit {
+            options: &timeout,
+            memory: None,
+            held: 0,
+        })
+        .unwrap();
+        timeout.0.store(true, Ordering::Relaxed);
+        assert!(matches!(
+            decode_file_with(&bytes, id, &mut timed_out),
+            Err(Error::Timeout)
+        ));
+        assert_eq!(timed_out.used(), 0);
     }
 }

@@ -55,7 +55,8 @@ machinery, and an agent reads and runs it over MCP.
   the design of this spec, and [ROADMAP](../ROADMAP.md) item 468 plans it in this spec's
   Roadmap follow-ups.
 - Real-time co-editing. Two people editing one notebook commit separately, and branches
-  and merges reconcile them.
+  and merges reconcile them. Real-time entity co-editing for the Ontology Workbench is
+  covered separately in [U12](U12-ontology-workbench/SPEC.md#real-time-co-editing).
 - Scheduled runs and reports. A later spec can run notebooks on C21's notifications.
   Scheduled notebook runs with delivery are outside the design of this spec, and
   [ROADMAP](../ROADMAP.md) item 467 plans them in the Roadmap follow-ups of

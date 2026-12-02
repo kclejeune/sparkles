@@ -1,0 +1,11 @@
+UNSAT http://example.org/hcnt#Q
+UNSAT http://example.org/hcnt#Q2
+SUB http://example.org/hcnt#A http://www.w3.org/2002/07/owl#Thing
+SUB http://example.org/hcnt#G http://www.w3.org/2002/07/owl#Thing
+SUB http://example.org/hcnt#H http://www.w3.org/2002/07/owl#Thing
+SUB http://example.org/hcnt#H2 http://www.w3.org/2002/07/owl#Thing
+SUB http://example.org/hcnt#X1 http://www.w3.org/2002/07/owl#Thing
+SUB http://example.org/hcnt#X2 http://www.w3.org/2002/07/owl#Thing
+SUB http://example.org/hcnt#Y http://www.w3.org/2002/07/owl#Thing
+TOP http://www.w3.org/2002/07/owl#Thing
+END

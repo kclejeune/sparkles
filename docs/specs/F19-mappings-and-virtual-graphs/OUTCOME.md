@@ -70,6 +70,13 @@ roadmap item 43.
   every mapping kind, with `--source`, `--connection`, `--csvw-mode`, `--csvw-check`,
   `--lookup` and `--max-json-mb`. `sparkles csv convert` takes the CSVW options and
   leaves engine mappings to `sparkles map run`.
+* `sparkles map render FILE` renders a mapping to RDF without opening a Sparkles store.
+  `sparkles map apply NAME` runs a stored mapping with `--loc DIR` or with both
+  `--server URL` and `--dataset NAME`. For `map apply`, `--dry-run` requires a local
+  store and reports generated rows and quads without submitting a write. The two commands
+  share the corresponding execution paths of `sparkles map run`, which remains
+  available with its original syntax. The [usage guide](../../USAGE.md#mappings-r2rml-rml-and-yarrrml)
+  documents the target and input options.
 * **CSVW.** `tabular::Options.standard` adds the table group, table and row
   descriptions of §6.1, and the metadata's notes and common properties as RDF, where a
   node object becomes a blank node and a value object keeps its datatype or language. `tabular::KeyRegistry` keeps the primary and foreign key values of a load
@@ -190,7 +197,7 @@ Tests and conformance:
   `http/router_tests/mappings.rs` covers the routes, A11 and the `connections` kind, and
   `crates/sparkles-py/tests/test_mappings.py` covers Python. The Node administration
   and JVM structured administration tests cover mapping revisions, runs and refusals.
-  `crates/sparkles/tests/mapping_stored_control.rs` checks that a cancelled or expired
+  `crates/sparkles/tests/integration/mapping_stored_control.rs` checks that a cancelled or expired
   stored run refuses before conversion in add and replace modes, that a stop during
   conversion takes effect at the next conversion checkpoint and commits nothing, and
   that an unstopped run publishes and records its run.
@@ -198,7 +205,7 @@ Tests and conformance:
   options of both mapping runs, that the package timeout refuses both runs without a
   commit, and that both runs time out at writer admission while another transaction
   holds the writer.
-  `crates/sparkles/tests/mapping_native_control.rs` covers native conversion checks
+  `crates/sparkles/tests/integration/mapping_native_control.rs` covers native conversion checks
   and bounds, every supplied cancellation source, actual final writer waits and
   unchanged state on refusal. Writer-acquisition and committed callbacks latch the
   exact phases for cancellation and deadline checks. The native tests retain

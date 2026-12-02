@@ -558,13 +558,33 @@ fn run(
     }
     let counter = Arc::new(AtomicU64::new(0));
     let stop = Arc::new(AtomicBool::new(false));
+    // The reader also reads the head as a merge task does, holding the writer under a
+    // cancel flag alone. A read that a commit whose committer panicked after queueing it
+    // holds up would hold the writer for ever, so a watchdog cancels it and the run fails.
+    let watch = Arc::new(AtomicBool::new(false));
+    let fired = Arc::new(AtomicBool::new(false));
+    let (done, finished) = std::sync::mpsc::channel::<()>();
+    let watchdog = {
+        let (watch, fired) = (watch.clone(), fired.clone());
+        std::thread::spawn(move || {
+            if finished.recv_timeout(Duration::from_secs(120)).is_err() {
+                fired.store(true, Ordering::SeqCst);
+                watch.store(true, Ordering::SeqCst);
+            }
+        })
+    };
     let reader = {
-        let (s, stop) = (s.clone(), stop.clone());
+        let (s, stop, watch) = (s.clone(), stop.clone(), watch.clone());
         let mut rseed = Rng(rng.next() | 1);
         let what = format!("seed {seed:#x}");
         std::thread::spawn(move || {
             let mut seen = Vec::new();
+            let controlled = crate::guard::WriteOptions {
+                cancel: Some(watch),
+                ..Default::default()
+            };
             while !stop.load(Ordering::Relaxed) {
+                let _ = s.head_commit_until(&controlled);
                 let snap = s.snapshot();
                 seen.push((snap.commit, snap.len() / quads_per_name(indexed)));
                 if indexed {
@@ -595,6 +615,12 @@ fn run(
     }
     stop.store(true, Ordering::Relaxed);
     let seen = reader.join().unwrap();
+    let _ = done.send(());
+    watchdog.join().unwrap();
+    assert!(
+        !fired.load(Ordering::SeqCst),
+        "seed {seed:#x} {fault:?}: a head read under a cancel alone held the writer"
+    );
     // guarantee 6: after a failed synchronization the writer stays poisoned
     let failed = ops
         .iter()
@@ -873,13 +899,12 @@ fn model_runs(runs: u64, first: u64, faults: &'static [Fault], indexed: bool) {
         let fault = faults[rng.below(faults.len() as u64) as usize];
         let opts = StoreOptions {
             group_commit: true,
-            group_commit_idle_direct: rng.below(2) == 0,
             wal_direct_writes: rng.below(2) == 0,
             ..Default::default()
         };
         let what = format!(
-            "seed {seed:#x} (messages {messages}, {fault:?}, idle direct {}, direct {}, indexed {indexed})",
-            opts.group_commit_idle_direct, opts.wal_direct_writes
+            "seed {seed:#x} (messages {messages}, {fault:?}, direct {}, indexed {indexed})",
+            opts.wal_direct_writes
         );
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().to_path_buf();

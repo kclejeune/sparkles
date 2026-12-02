@@ -6,11 +6,11 @@ This is a [manual report](../README.md#evidence-and-generated-reports). Read the
 ## Comparison summary
 
 The suite's churn of 5,000 single-triple commits runs at 778 and 935 Sparkles commits/s
-  against 809 and 744 for unsynced Oxigraph at 1.05M, and at 681 and 684 against 715 at
-  10.5M. Sparkles synchronizes before acknowledgement. With sixteen unpaced readers,
-  Oxigraph completes about five times as many writes at 1.05M but 12 to 16 reads/s, against
-  Sparkles' 2,101 to 2,198. The [focused write assessment](#serial-writes-with-reader-work)
-  of 2026-10-25 predates the write-through fences of items 501 and 502.
+against 809 and 744 for unsynced Oxigraph at 1.05M, and at 681 and 684 against 715 at
+10.5M. Sparkles synchronizes before acknowledgement. With sixteen unpaced readers,
+Oxigraph completes about five times as many writes at 1.05M but 12 to 16 reads/s, against
+Sparkles' 2,101 to 2,198. The [focused write assessment](#serial-writes-with-reader-work)
+of 2026-10-25 predates the write-through fences of items 501 and 502.
 
 ## Writes and updates
 
@@ -62,6 +62,47 @@ a second pair at 1.05M, 778 against 809 commits/s, with Sparkles at commit b62d3
 The WAL preallocates space in steps from 64 KiB up to 4 MiB (`--wal-prealloc-kb`, `0`
 disables it). Replay, readers, backups and quotas use the logical end of the last commit,
 and recovery recognizes a torn tail.
+
+### Serial latency of the unified WAL path
+
+The native serial runs on `forge` compare the build immediately before the unified WAL
+merge, `3ba8f6d6`, with `a599af6a`. The newer build includes later
+engine changes. Every process started from a fresh copy of a 1.05M-triple dataset and
+sent one update at a time, with 200 warmups and 2,000 timed requests. The client checked
+commit receipts and the harness reopened the store to verify durable data and history.
+The [run record](runs/2026-11-28-unified-wal-forge/README.md) gives the commands and
+process records.
+
+All eleven cases met the 10% limit for p50 and p90. The latencies in each arm are
+medians across ten processes. The ratios are medians of the ten adjacent tip-to-base
+pairs, so division of the two arm medians can give a different value.
+
+| Index | Batching | Write | Base p50 / p90 (ms) | Tip p50 / p90 (ms) | Paired p50 / p90 ratio |
+|---|---|---|---:|---:|---:|
+| None | On | Literal insert | 0.4314 / 0.4632 | 0.4388 / 0.4711 | 1.025 / 1.039 |
+| None | On | IRI insert | 0.4190 / 0.4434 | 0.4323 / 0.4798 | 1.038 / 1.067 |
+| None | On | Delete | 0.4241 / 0.4534 | 0.4356 / 0.4690 | 1.036 / 1.045 |
+| Full-text | On | Literal insert | 0.4458 / 0.4973 | 0.4634 / 0.5060 | 1.034 / 1.025 |
+| Full-text | On | IRI insert | 0.4285 / 0.4558 | 0.4379 / 0.4681 | 1.024 / 1.018 |
+| Full-text | On | Delete | 0.4283 / 0.4664 | 0.4432 / 0.4845 | 1.028 / 1.022 |
+| None | Off | Literal insert | 0.4285 / 0.4642 | 0.4401 / 0.4743 | 1.014 / 1.004 |
+| None | Off | IRI insert | 0.4200 / 0.4444 | 0.4290 / 0.4558 | 1.021 / 1.024 |
+| None | Off | Delete | 0.4264 / 0.4625 | 0.4324 / 0.4589 | 1.016 / 0.999 |
+| None | On | Literal insert with message | 0.6711 / 0.7153 | 0.5117 / 0.5679 | 0.757 / 0.791 |
+| None | Off | Literal insert with message | 0.6710 / 0.7131 | 0.5004 / 0.5614 | 0.746 / 0.787 |
+
+With batching enabled, the paired p50 increased by 2.4% to 3.8% for writes without
+messages. The largest p90 increase was 6.7% for unindexed IRI inserts, a 30.3 µs
+paired increase with a 95% ratio interval of 1.059 to 1.073. With batching disabled,
+the paired p50 increases for writes without messages were 1.4% to 2.1%. Annotated
+literal inserts took 24.3% and 25.4% less at p50 with batching enabled and disabled,
+respectively. The [run record](runs/2026-11-28-unified-wal-forge/record.json) also
+includes p99 and the paired intervals. Roadmap item 1490 tracks isolating and
+recovering the measured slowdowns.
+
+Across 220 processes, 440,000 timed writes completed and all 616,000 receipts,
+including warmup and delete setup writes, matched the reopened histories. With batching
+enabled, the tip recorded 198,000 fences and every fence held one commit.
 
 ### Serial writes with reader work
 
@@ -250,7 +291,7 @@ certificate subtracts the lower sampled bound of the ordinary process, so it err
 #### Rerun on forge
 
 These campaigns ran on `forge` with a release build of commit `a202e8f2`, five blocks each
-in the order ordinary, grouped, grouped, ordinary, while another lane shared the host under
+in the order ordinary, grouped, grouped, ordinary, while another job shared the host under
 its heavy-job lock. The [run record](runs/2026-10-31-indexed-group-commit-forge/README.md)
 holds the results, the gate summaries and the process list at the start of each campaign.
 
@@ -639,6 +680,40 @@ On the native store, a one-triple commit without geometry takes 0.025 ms with th
 index on and off, medians of 200. A commit of 1,000 `geo:asWKT` points takes 4.119 ms with
 the index and 3.546 ms without it, medians of 20.
 
+### Persistent collections of the commit path
+
+The delta's predicate statistics, the control keyspace and the spatial index's tail are
+persistent collections that a write clones from the last snapshot. A commit changes the
+statistics of the predicates it touches, a control frame changes the keys it sets or removes,
+and a commit that adds spatial rows appends them to the tail, so each write changes only the
+collections its own operations reach. A write copies the path to each entry it changes, and
+a removal can also copy a neighbouring node at each level. Collection microbenchmarks on the Boat
+worker `bx_4xarzecx` compare the persistent map and vector that hold them with `imbl` 7.0.2,
+on one pinned core in eight alternating rounds. They time the collection operations alone,
+with no whole-store commit or spatial query, and Boat timings are approximate. The harness
+was built with Rust 1.99.1 and mbx 1.29.1 in a release profile with thin LTO, and its
+correctness evidence is the unit tests of the same sources, which compare the map with
+`BTreeMap`, together with the `sparkles-core` test suite. Each figure is the median per
+operation over the rounds. The table comes from a run of an unhashed working tree of
+the change, before its formatting and before the repair of removal and tail appends in 6e6405bf. A run of the
+repaired code read the update at 10,000 predicates at 454 against 417 ns and the control
+removal at a million entries at 1.68 against 1.54 µs.
+
+| Case at 10,000 and at 1,000,000 entries | `imbl` | `PMap` or `AppendVec` |
+|---|---:|---:|
+| Clone and update one existing predicate, 10,000 | 409 ns | 465 ns |
+| Clone and add one new predicate, 10,000 | 475 ns | 553 ns |
+| Clone and update one existing predicate, 1,000,000 | 1.34 µs | 1.44 µs |
+| Insert into one unshared map, 1,000,000 | 202 ns | 322 ns |
+| Clone and set one control key, 1,000,000 | 2.51 µs | 2.41 µs |
+| Clone and remove one control key, 1,000,000 | 1.90 µs | 2.36 µs |
+
+The [outcome of item 1152](../../specs/X16-storage-consolidation/SPEC.md#item-1152-outcome)
+gives the ratios of every case at three sizes, including the spatial tails, which take about
+half of `imbl`'s time. The [run record](runs/2026-11-27-persistent-collections-boat/README.md)
+holds the raw output, the harness and the binaries' identities, and item 1246 of the
+[roadmap](../../ROADMAP.md) times the slower cases on an Intel host.
+
 <a id="branches-and-merges-105m-triples"></a>
 
 ### Branches and merges
@@ -691,7 +766,7 @@ A base of 200,000 typed resources with one link each takes one commit of 1,000, 
 100,000 changes, half of them type triples of new resources and half links from those
 resources to the base. `Diff::group_by_class` reads the classes of both ends of each
 change, which here gives 30 groups. Times are the best of five, and
-`cargo test --release -p sparkles-core --test diff_groups -- --ignored` runs it.
+`cargo test --release -p sparkles-core --test integration -- diff_groups:: --ignored` runs it.
 
 | Changes | Diff | Grouping by class |
 |---:|---:|---:|
@@ -963,9 +1038,9 @@ median does not.
 
 The run below used a release build of commit 1f051759 on stanley, an Intel Core Ultra X7
 358H laptop with 16 threads, with `RAYON_NUM_THREADS=12`, under the host's heavy lock
-with other lanes' builds waiting, and 200,000 people. Every view's maintained rows matched
+with other builds waiting, and 200,000 people. Every view's maintained rows matched
 its query evaluated again at the end, and no view had a `recompute` node. The raw output
-is the lane's `aggregate_pass_against_recompute-stanley-1f051759.log`. The numbers are a
+is `aggregate_pass_against_recompute-stanley-1f051759.log`. The numbers are a
 laptop measurement for the design, not a published result.
 
 | View | Build ms | Query ms | Pass median ms | Pass p95 ms | Query / pass | State MiB |
@@ -992,6 +1067,42 @@ the writers' predicate, ran three rounds of `serial-literal`, `writers` and `mix
 Namespace instance for the build before item 418 and the build with it. The medians were
 0.85, 1.23 and 0.94 of the base's transactions per second, with every range overlapping,
 and item 907 pins them on the batch screen and forge.
+
+### Ordered windows in views
+
+The ignored test `window_against_recompute` of `crates/sparkles-core/tests/incr_bench.rs`
+measures the ordered windows of
+[F13 §4.4](../../specs/F13-incremental-views-and-provenance.md#ordered-windows) on the
+people data of the other view tests. Its 400 commits are small. Half of them remove the
+age of the oldest person, so the window loses its first row and the reserve runs out, a
+quarter change one person's age and a quarter add a member with an age. Before item 419
+each such view was a `recompute` node that evaluated the query at every commit that
+touched it, so the query time is what each commit cost then. `oldest` and
+`oldest-page-5` order the ages with the person as a tie-breaker, the second at offset 40,
+and `largest-teams` orders the team sizes of a grouped count.
+
+The run below used a release build of commit `1396fa6c` on wally, an Intel Core i7-12800H
+with 20 threads, under the host's heavy lock, with 200,000 people. Every view's
+maintained rows matched its query evaluated again at the end. The
+[run record](runs/2026-11-21-ordered-windows-wally/README.md) holds the raw output. The
+numbers are a development-host measurement for the design, not a published result.
+
+| View | Build ms | Query ms | Pass median ms | Pass p95 ms | Pass max ms | Query / pass | State MiB |
+|---|--:|--:|--:|--:|--:|--:|--:|
+| `oldest` | 68.7 | 2.0 | 0.015 | 0.038 | 54.980 | 132 | 0.0 |
+| `oldest-page-5` | 53.3 | 2.1 | 0.017 | 0.022 | 55.073 | 121 | 0.0 |
+| `largest-teams` | 31.4 | 0.8 | 0.013 | 0.034 | 0.075 | 64 | 0.2 |
+
+A pass costs 13 to 17 µs at the median against 0.8 to 2.1 ms for the query. The largest
+pass of `oldest` and `oldest-page-5` is a refill, which evaluates the window's input
+again, here a scan of the 200,000 ages, at about 55 ms. A full window keeps its 100 rows
+of reserve, so the first 100 deletions at the front promote reserve rows and the 101st
+refills it. By the benchmark's schedule of commits that is the 201st commit, and the 99
+deletions after it fit the new reserve, so one of the 400 commits should refill. The run
+recorded the slowest pass and not a count of refills. The engine answers
+the query itself from a bounded top-k in about 2 ms, and a refill that read the engine's
+answer instead would cost that, which roadmap item 1294 takes up for inputs whose
+evaluation gives the same ids as the circuit.
 
 ### Incremental view gate baseline
 

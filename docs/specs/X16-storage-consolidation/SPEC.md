@@ -1,11 +1,11 @@
 # X16: Storage consolidation
 
-> **Status:** in progress. The plan below is ordered and audited against the code, and
-> phase 2 has shipped.
+> Phases 1 through 5, the unified WAL commit path of Phase 6, and items 846, 1062 and
+> 1152 have shipped.
 >
-> **Roadmap:** [item 455](../../ROADMAP.md) holds this work. Items 479 and 830 to 833
-> hold the phases that are ready to start, and each is named in its phase. Item 484 is
-> complete. The later candidate phases get their numbers when their prerequisites land.
+> [Roadmap item 455](../../ROADMAP.md) tracks the remaining work. The [Phase 6 outcome](#phase-6-outcome)
+> records the Intel writes verification.
+> The later candidate phases get their numbers when their prerequisites land.
 
 The design covers a first-release format cutoff, budgeted readers through one Control
 trait, a shared commit publish tail, one load plan, partitioned vocabularies with
@@ -109,7 +109,7 @@ dataset file gains `format` 2 and the index gains format 5.
 | Kind | Today | After the cutoff | How |
 |---|---|---|---|
 | `index` | It reads 2, 3 and 4, and writes 3 without features and 4 with them. | It reads and writes 5. Format 5 is format 4 with the `features` list always present and `vocab.idx` required. | Drop the format 2 unsegmented layout from the open paths of `index.rs` and `cold.rs`, and `PLAIN_FORMAT_VERSION` from `builder.rs`. Add format 5 to `READABLE_INDEX_FORMATS` alone and move `builder::FORMAT_VERSION` to it. The tests keep the whole-column writer as a reference decoder for the segmented one, and item 847 removes the `Option` around `Segments`. |
-| `vocab-index` | Every build writes `vocab.idx`, but a reader opens a generation without one, and `add_vocab_index` writes it for a generation an older build left bare. | Index format 5 requires it, and a format 5 generation without one, or whose index does not describe its vocabulary's block offsets, is corrupt. The open compares the first and last offsets and `check` every entry's offset and key, and item 848 measures a full key check at open. | Require the file in `Vocab::open_codec` and `open_controlled`, delete `add_vocab_index`, and add a refusal test for a format 4 generation and a corruption test for a format 5 generation without the file. The `sparse` field stays optional for the empty vocabulary and the `SPARKLES_SPARSE_VOCAB` switch, and item 847 makes it and the permutations' `segs` required. |
+| `vocab-index` | Every build writes `vocab.idx`, but a reader opens a generation without one, and `add_vocab_index` writes it for a generation an older build left bare. | Index format 5 requires it, and a format 5 generation without one, or whose index does not describe its vocabulary's block offsets, is corrupt. The open compares the first and last offsets and `check` every entry's offset and key, and item 848 measures a full key check at open. | Require the file in `Vocab::open_codec` and `open_controlled`, delete `add_vocab_index`, and add a refusal test for a format 4 generation and a corruption test for a format 5 generation without the file. The `sparse` field stays optional for empty vocabularies and reads whose budget cannot hold the index. Item 847 tracks making the index structures required. |
 | `wal` | It reads 0, 1 and 2. A plain store writes 1 and an activated store writes 2. | It reads 1 and 2 and writes them as today. | Delete `Framing::Mixed`, `fold_legacy`, `walStrictFrom` in `commit.json`, the headerless branches of `WalCursor`, `WalIndex::scan`, `apply_backward`, `probe.rs`, `history_limited.rs`, `backup.rs` and `diff.rs`. |
 | `delta-vocab` | It reads 1 and 2, with a `migrate` step from 1. | It reads and writes 2. | Delete `convert_legacy_file`, the step and the legacy parser of `vocab/delta.rs`. |
 | `dataset` | It reads `format` 1 with readers 1 to 8. A new plain store writes reader 5 and an activated store reader 8. | It reads and writes `format` 2 with readers 5 to 8, and `minimumReader` keeps its meaning. | Write `format` 2 from both dataset writers, `dataset_file_bytes` and `clone_dataset_file_bytes`, which `Store::clone_to` uses, refuse `format` 1 with the dump-and-reload message in `check_dataset_value`, and delete the branches that handle readers below 5, which are a dataset without branches, relinked generations, framed deltas or log headers. The branches for `managed.json` and `holds.json` stay, since a plain store still lacks both. |
@@ -299,8 +299,9 @@ does not check each quad's graph. A batch from `insert_bulk` or a patch has its 
 checked as it is staged, so a restriction does not keep it out of a rebuild, as before the
 phase. The table test includes a patch whose delete row removes nothing and still takes
 the transactional path. The group admission's
-`Fallback::Bulk` reads the same plan. SPARQL `LOAD` keeps inserting per quad, as
-[decision 4](#decisions) records.
+`Fallback::Bulk` reads the same plan. SPARQL `LOAD` stayed transactional in Phase 4, and
+item 846 added `Entry::SparqlLoad` for a single-operation `LOAD`, as [decision 4](#decisions)
+and the Outcome section record.
 
 The gate is the load benchmark of [docs/benchmarks](../../benchmarks/README.md) at 1.05M
 and 10.5M with no load slower, and the table test, which records the plan each entry
@@ -362,11 +363,10 @@ item 448 measured at about 1,000 user instructions goes and the leader keeps
 `commit_direct`. It is a hypothesis until the writes benchmark measures it, and a
 measured slowdown that the screen accepts gets a follow-up item in the same change.
 
-The gates are those of Phase 2 with the writes benchmark of
-[docs/benchmarks/writes](../../benchmarks/writes/README.md) on a benchmark worker before
-the phase reports, since its goal is a single path at no cost in serial latency. Items
-446, 447, 448 and Phase 2 land first. This is concurrency and WAL-ordering work, and its
-planner implements it.
+The gates are those of Phase 2 plus the
+[writes benchmark](../../benchmarks/writes/README.md) on an Intel benchmark worker to
+verify serial latency. The implementation builds on items 446 and 447, the idle-writer
+optimization from item 448 and the shared publish tail from Phase 2.
 
 ### Phase 7. Partitioned vocabulary and per-range generations
 
@@ -420,8 +420,8 @@ the loader entry points of `store.rs`, and Phase 5 touches `index.rs`, `builder/
 and `io.rs`. Phases 1 and 2 both edit `store.rs` and `compaction.rs`, so the first to
 land merges forward and the second rebases its tests. Phase 3 follows Phase 1, since the
 cutoff removes the legacy branches that its readers would otherwise carry. Phase 6
-follows Phase 2 and item 448. Phase 7 follows item 14 and Phase 1. Phase 8 follows item
-40 and nothing in this spec.
+builds on Phase 2 and the idle-writer optimization from item 448. Phase 7 follows item
+14 and Phase 1. Phase 8 follows item 40 and nothing in this spec.
 
 ### Routine and judgment
 
@@ -504,9 +504,16 @@ written under the writer before a compaction or a bulk commit switches `CURRENT`
 generation switch never discards a control frame that no other file holds, and a switch
 installs a new log only at the version the store writes at that moment.
 
-A transaction that carries a control record drains the group and commits through the
-serial path. The group-of-one commit of item 833 must keep that rule, or carry control
-frames through the group's fence with the same durability order, which C26 §7.1 states.
+Dataset reader 12 adds the [C26 application outbox and recurring jobs](../C26-durable-jobs-and-delivery.md#outcome).
+Their version 1 values use the existing control frame. Jobs settings keep format 1,
+with profile 2 for application destinations. Captures declare reader 12 when they
+contain these settings or records. The `configurationRequirement` field preserves
+the native or imported history requirement when another feature raises the dataset reader.
+
+The writer drains earlier commits and encodes the control frame in the same WAL
+transaction as the quads. It seals and leads a fence for that commit alone while
+holding the writer lock. The fence makes the commit durable, then publishes the snapshot
+and then the control state. This order follows [C26 §7.1](../C26-durable-jobs-and-delivery.md#71-ordering-against-the-write-ahead-log-and-the-commit-tail).
 
 ## Decisions
 
@@ -531,12 +538,13 @@ follows them.
    which is format 4 with the `features` list always present and `vocab.idx` required,
    since a second write form and an optional file serve nobody after the cutoff and the
    mandatory index then has a version of its own.
-4. **SPARQL `LOAD` and the load plan.** `LOAD` inserts per quad today whatever its size.
-   Letting it take the bulk plan when it is the only operation of its request would make
-   a large `LOAD` as fast as `sparkles load`, but changes which path an update takes and
-   therefore its memory and lock profile. The recommendation is to leave `LOAD` alone in
-   Phase 4 and record the choice in the load plan's table. Item 846 takes the bulk plan
-   for a large `LOAD` with its own memory and lock measurement.
+4. **SPARQL `LOAD` and the load plan.** `LOAD` stayed transactional in Phase 4 so that an
+   update kept one memory and lock profile. Item 846 added `Entry::SparqlLoad` to
+   `LoadPlan::choose` for a `LOAD` that is the only operation of its request, following the
+   strict threshold rule of `replace_with` so small loads stay transactional and large
+   unrestricted loads take the bulk rebuild path. Multi-operation requests, calls inside an
+   open write transaction and graph-restricted writes stay transactional. The Outcome
+   section records the measured memory and lock profile.
 5. **The import transport's reader.** The unwired import transport writes `minimumReader`
    one above the build's `DATASET_READER` for an imported destination, which is 10 now
    that reader 9 belongs to the job ledger. The recommendation is to
@@ -547,8 +555,8 @@ follows them.
 
 ## Dependencies
 
-* Items 446 and 447 have landed. Item 448 and Phase 2 land before the group-of-one
-  commit of item 833.
+* The unified WAL commit path built on items 446 and 447, the idle-writer optimization
+  from item 448 and the shared publish tail from Phase 2.
 * Items 4 and 14 settle cold reads and per-block deltas before the layout changes of
   Phase 7.
 * Item 409 settles the cost of controlled preparation before the vocabulary scanners move
@@ -693,8 +701,10 @@ read-only branch reads of `branching/readonly.rs` replay their logs through the 
 to stage 3. No query path, executor, index reader or spill path changed in this stage,
 so the X14 gate and the spill matrices of `test:w3c` have nothing of it to measure, and
 the batch screen covers the query paths as usual.
-[Item 1062](../../ROADMAP.md) takes the read-only change-log
-reader. `changelog/readonly.rs` reads captured descriptors into borrowed record views,
+#### Item 1062 read-only change-log reader
+
+Item 1062 consolidated the recovery path. `changelog/readonly.rs` reads captured
+descriptors into borrowed record views,
 while `changelog.rs` reads its in-memory segment index into owned records, so the two
 share only their codec and are not twins of one reader.
 
@@ -715,6 +725,71 @@ vocabulary cases by up to 3.9% through the single codegen unit's inlining, and t
 finished stage does not. The `insn_screen` binary's text grew by 0.08%. The compile
 time of `sparkles-core` before and after the stage is still to be timed on a quiet
 host.
+
+The third stage of Phase 3 is built for the cold, commit, index, link, history,
+branching and lifecycle readers. `budgeted.rs` adds `BudgetControl` for mutable
+accounting carriers (`Unlimited` and `ColdBudget`), implements `Control` for
+`Preparation`, `WriteOptions` and `FnControl`, and adds `read_lock` and `no_wait` to
+`Control`. Under `Unlimited`, every accounting step compiles away and file, JSON and
+digest helpers lower directly to `std::fs`, `serde_json` and `sha2`. Twenty-four twin
+readers fold into generic implementations: `Segments::open_with`, `PermIndex::open_with`,
+`PermIndex::contains_with`, `decode_point_column_with`, `for_each_key_range_masked_with`
+and `for_each_segment_rows` in `index.rs`; `Snapshot::scan_between_cols_with`,
+`distinct_first_with`, `for_each_graph_id_with`, `Store::history_generation_with` and
+`Store::resolve_under` in `store.rs` and `store/history_limited.rs`;
+`Generation::open_base_with`, `open_sealed_with` and `retained_bytes_with` in
+`store/cold.rs`; `read_link_with`, `apply_overlay_with` and `Generation::open_linked_with`
+in `store/link.rs`; `parse_dataset_with`, `read_dataset_file_with`,
+`decode_gen_commit_bytes_with`, `read_gen_commit_with` and `walk_catalog_with` in
+`commit.rs`; `decode_file_with`, `checked_document` and `checked_file` in `history.rs`;
+`any_by_id_with`, `normalize_with`, `listed_with` and `Control::lock` in
+`store/branching.rs`; and `WeakLink::upgrade_with` in `store/lifecycle.rs`. Ordinary
+`read_catalog` now shares `walk_catalog_with` and refuses a recognized primary header with
+a future version before `Catalog::open` reconciles it, while keeping a zero version
+reconcilable on the ordinary path. The `limit.read_limit()` bridges in `store/wal.rs` and
+the unified index, link, branching and lifecycle readers are removed. `read_limit` still
+serves Stage 2's vocabulary bridges (`dvocab.len_limited` and
+`dvocab.resident_bytes_limited`), `Control`'s default lock and refusal helpers,
+`HistoryCeiling` lock acquisition, `cache_limited_snapshot`,
+`authenticate_retained_generation`, and `ColdBudget` initialization in
+`history_generation_with` and `retained_bytes_with`.
+
+The second stage of Phase 3 finishes item 830 across the vocabulary stack. `budgeted.rs`
+extends `BudgetControl` with `key_step`, `read_from`, `read_mutable_prefix` and `crc32`,
+removes its three vocabulary-specific bridge methods, implements `Control` for
+`task::Control` and adds `FnMutControl` for fallible closure callers. `vocab/cold.rs`
+folds `hash_with`, `compare_with`, `equal_with`, `copy_with`, `Index::find_with` and
+`Index::insert_with` onto `BudgetControl`, keeping chunked `FxHasher` fingerprints
+identical between `Unlimited` and controlled opens. `vocab/numeric.rs` folds `open` and
+`open_controlled` into `NumColumn::open_with`, and `vocab/fsst.rs` folds
+`first_byte_with` over `Control` and `measure_with` over a zero-cost `SuffixMeasure`
+trait. `vocab/delta.rs` folds `parse_delta_with`, `open_read_only_with`,
+`open_layered_with`, `extend_read_only_with`, `len_with`, `resident_bytes_with` and
+`with_control`, removing the `dvocab.len_limited` and `dvocab.resident_bytes_limited`
+`read_limit` bridges across `store.rs`, `store/cold.rs`, `store/branching/readonly.rs`
+and `store/configuration_history/validation.rs`. `vocab.rs` folds `Sparse::read_with`,
+`Sparse::decode_with`, `Vocab::open_with`, `boundary_with` and `AppendVocab::push_with`
+onto `BudgetControl` and `Control`, and introduces zero-cost `BlockScratch` and
+`HintAdmit` traits so `decode_block_with`, `get_sorted_with`, `find_with`,
+`prefetch_sorted_with`, `prefetch_value_pages_with` and `prefetch_terms_with` serve the
+unlimited, checked, owned-checked, exact and controlled-capacity paths from single
+implementations while preserving the unchecked dense loop and plain checked register loop.
+
+Item 1062 unifies the change-log and read-only change-log codecs in `store/changelog.rs`
+and `store/changelog/readonly.rs`. A single `decode_record_with` generic over `Control`
+and a zero-cost `RecordSink` trait serves `OwnedRecordSink` for owned `Record` values,
+`ViewRecordSink` for borrowed `RecordView` slices with in-place trailing entry
+validation, and `TimestampRecordSink` for timestamp-only validation. Shared `Control`
+and `BudgetControl` helpers (`read_settings_with`, `crc32_with`, `frame_with`,
+`read_exact_at_loop_with`, `read_exact_at_with`, `arc_bytes_with`, `valid_utf8_with`,
+`arc_text_with`, `decode_meta_with`, `footprint_with`, `read_file_frame_with`,
+`ChangeLog::read_with`, `SegIndex::decode_with`, `ChangeLog::index_with`,
+`ChangeLog::read_index_with` and the hole sorting and deduplication helpers shared by
+`HoleCollector::finish_with` and `ReadOnlyLog::scan`) replace the `_checked` twins and
+the duplicate decoders and hole normalizers in `changelog/readonly.rs`. The quiet-Intel
+`bench:insn`, `sparkles-core` binary size, compile time and spill matrix acceptance
+measurements for Stage 2 and Stage 3 run at the batch gate before push and are appended
+here once recorded.
 
 Phase 4 is built. `LoadPlan::choose` in `store/load_plan.rs` takes a `LoadInputs` and a
 `Sizes` that reads a source's estimate or probes its streams only when the plan depends
@@ -760,6 +835,243 @@ took 1.01, 1.00 and 0.94 times the base's time persistent and 1.02, 0.99 and 0.9
 memory. The gates were the table test, the entry-point tests, the deadline tests at the
 default and the saturated threshold, lane CI and eight review rounds. Durability, the write-ahead
 log and the on-disk formats did not change.
+
+Item 846 extends `LoadPlan::choose` with `Entry::SparqlLoad` for a SPARQL `LOAD` that is
+the only operation of its request. It follows the strict threshold rule of `replace_with`
+on both empty and non-empty stores, so a small file or HTTP stream stays transactional and
+avoids the rebuild's fixed cost, while an unrestricted file whose estimate exceeds
+`bulk_threshold` or an HTTP stream whose decoded bytes exceed `bulk_threshold * 80`
+(20 MiB at the default threshold of 250,000 quads) takes the bulk rebuild path through
+`Store::load_sparql`. A graph-restricted write, a multi-operation update request and an
+update inside an open write transaction stay transactional so that per-quad graph checks,
+triple protections and multi-operation atomicity are unchanged. `LOAD <uri>` and
+`LOAD <uri> INTO GRAPH <g>` keep their default-graph remapping and named-graph retention
+across all RDF, Jena and OWL functional-style syntaxes, and a bulk `LOAD INTO GRAPH`
+leaves the commit's default-graph change flag false. Repeating an above-threshold `LOAD` of
+already-present ground quads preserves the head commit, returns `committed: false`,
+skips commit-only branch protection and publication-fit checks, and still registers newly
+declared source prefixes. For a single-operation `LOAD` through `run_single_load`,
+`LOAD SILENT` carries source-error provenance through preparation, probing and parsing so
+it hides only source, fetch, format and parse failures (returning an unchanged-head
+receipt) while preserving permission refusals, outbound timeouts and response-size
+ceilings, outbound and decompression budgets, cancellation, deadlines, preconditions, write
+guards, publish hooks, dry runs, managed-graph boundaries, storage limits and store or
+builder failures. Multi-operation updates and `update_in` stay on the legacy transactional
+handler, where outbound policy timeouts and raw response-size limits still surface as
+`Error::Invalid`.
+
+File permission checks, codec detection, outbound HTTP requests and the stream size probe
+now run before the exclusive writer lock is acquired, so network latency and stream
+probing no longer block concurrent writers. Once the plan is chosen, the bulk path holds
+the exclusive writer lock across the generation build, write-guard validation and atomic
+`CURRENT` switch while concurrent readers continue lock-free against the previous
+snapshot. For an HTTP `LOAD`, stream probing holds at most `bulk_threshold * 80 + 1`
+decoded bytes in memory (with buffer capacity capped at that limit) before the parse starts
+and releases that prefix buffer once replayed; a file `LOAD` buffers nothing to choose its
+plan. An approximate directional profile on an 8-vCPU, 16 GiB Boat worker in release builds
+at 1,000,000 N-Triples quads (~80 MiB) loaded into a 1,000-quad seeded store (one process
+per arm; Boat timings are approximate rather than a quiet Intel host A/B, recorded in the
+[loading report](../../benchmarks/loading/RESULTS.md#bulk-sparql-load)) measured wall time,
+peak resident set (`VmHWM`), maximum concurrent snapshot read latency and the first
+observed `WriterBusy` probe sample (`first_busy`, polled every 1 ms to estimate pre-lock
+time at millisecond resolution rather than the writer's full hold interval). A persistent
+file load took 1.811 s and 575 MiB peak RSS on the bulk path against 3.009 s and 1,011 MiB
+transactional, and a persistent loopback HTTP load took 1.376 s with a 12.8 ms first busy
+sample and 560 MiB peak RSS against 2.287 s and 1,014 MiB transactional. An in-memory file
+load took 1.192 s and 798 MiB against 2.090 s and 1,013 MiB, and an in-memory HTTP load
+took 1.750 s with a 13.8 ms first busy sample and 778 MiB against 2.190 s and 1,016 MiB.
+Maximum concurrent snapshot read latency stayed within 5 to 27 µs during all bulk rebuilds,
+and each bulk load left an empty delta. Durability, the write-ahead log and the on-disk
+formats did not change.
+
+Phase 5 is built apart from the `imbl` maps. `index::encode_deltas` writes the zig-zag
+delta varints of an index column frame and of a run block's column, and
+`index::decode_varints_strided`, the index's decoder with its eight-byte fast path, reads
+both. It writes every `S`th element of its output, so the run reader decodes a column
+straight into every fourth word of the flattened keys and the index's frames use a stride
+of one. Tests pin the varint bytes of a sample column in a column frame and in a run block,
+which the shared coder writes unchanged, and check that the strided decode matches
+the contiguous one in each of the four columns for row counts on both sides of the
+eight-value step. They also check that the strided decode rejects a missing value, a value
+left over and a truncated last value. The new
+`delta_coder_bench` harness times the four cases over 2^20 sorted keys on one P core. The
+first shared version decoded a run column into a 256 KiB scratch vector and copied it into
+the keys. On `atlas`, in five interleaved A,B,B,A rounds, it left the run encode and the
+index's encode and decode within the spread of their rounds, and made the run decode
+slower in every round, 14.35 against 11.98 ns a key in the medians, which is about 20%. An
+instruction count on the laptop had found that version's run decode 4.4% shorter. A profile on the laptop put the extra cycles in that copy, whose stores
+stride 32 bytes through a megabyte of keys. Decoding in place removed the copy. On a
+laptop P core over two interleaved rounds the run decode then took 41.3 million cycles a
+pass against 45.1 million before the sharing, and the index's decode 38.8 million against
+41.4 million, with the encodes unchanged. On `atlas`, in five interleaved A,C,C,A rounds against the
+version before the sharing, the run decode took 11.55 against 11.99 ns a key, 4% faster in
+every round, and the index's decode 11.06 against 11.90 ns, faster in every round, while
+the medians of both encodes stayed within 1%. `bench:insn` reaches neither coder, so the harness stands in for it. It ran with the
+default features, whose run blocks use LZ4, while the server's builder uses zstd.
+The ungated test hooks `set_clock`, `wal_direct_active`, `vocab_direct_active`, the
+vector pause and sequential-build hooks, the full-text failure, checkpoint and tick hooks,
+`Spill::inject_fault` and `io::parse_lines_in_blocks` build only for tests or with the
+`failpoints` feature, and `sparkles-core` and `sparkles` turn the feature on for their own
+tests through a dev-dependency on themselves, so a run of one package keeps every test a
+workspace run has. The `ordinary_sync_probe` points of `publish_log` call empty inline
+functions outside tests in place of their `cfg` blocks. `parse_source` and
+`parse_source_into` choose their first rung, Jena's syntaxes, the functional-style syntax
+or a buffered document, through one `Rung`, and a buffered document of either is parsed by
+one whole-slice parser, with a test that both entry points agree for every parse mode,
+codec and kind of data. Item 1152 replaced the `imbl` maps and vectors that Phase 5 left,
+as the [outcome of item 1152](#item-1152-outcome) describes. No on-disk format changed.
+
+The query matrix on `atlas` compared Phase 5, d05e6b9d, with its base, 5f3f69c2, at 1.05M and
+10.5M triples with one and twelve Rayon threads, in eager and streamed execution. No query of 0.3 ms or
+more read 5% slower with twelve threads. At 1.05M with one thread, a 24-round confirmation run found
+the execution of `lang-filter` 1.08 times as long in both modes, and streamed `optional-chain` 1.063
+times as long in client wall time with its execution time unchanged. At 10.5M with one thread, an
+eight-round first pass without a confirmation run found `lang-filter` 1.08 to 1.09 times as long in both
+modes and both metrics, and `optional-chain` within 2.1%. On `stanley`, the batch 46 commit 416186c8,
+which includes item 1204's ASCII key check, and the same commit with d05e6b9d merged count the same
+user-space instructions per request within the noise floor of the counts, with ratios from 0.9996 to
+1.0012 over the 31 benchmark queries in both modes and eight rounds. These cells therefore point to code
+placement rather than added work, and [item 1246](../../ROADMAP.md) confirms them on the forge matrix
+after the push.
+
+Item 1208 closes a tenth-byte overflow gap in the shared delta-varint decoders of Phase 5
+and the temporary pattern run reader. `read_varint10` loops over the first nine bytes and
+validates the tenth byte only after nine continuation bytes, accepting `0x00` or `0x01` and
+rejecting `0x02` through `0xff` as corrupt so that index column frames and builder run blocks
+cannot truncate values wider than 64 bits. `read_varint_checked` and `patterns::read_run`
+apply the same tenth-byte bound at shift 63 for bounded point column reads, temporary pattern
+runs and the other checked varint callers, and `patterns::read_run` checks cumulative subject
+addition for overflow. Unit tests cover every overflowing tenth byte from `0x02` through
+`0x7f`, non-terminating tenth bytes, padded tenth-byte zero encodings and round-trips of the
+largest valid 64-bit varint across index column frames, bounded reads, builder run blocks and
+temporary pattern runs.
+
+### Item 1152 outcome
+
+The `imbl` crate has left the workspace, the three binding workspaces and every workspace
+lockfile.
+A `BTreeMap` behind an `Arc` would copy the whole map at the first change after a snapshot,
+which measured 38 µs a commit at 10,000 predicates, 8.4 ms at a million and 30 ms a frame
+for a control state of a million entries, as
+[PERFORMANCE-EXPERIMENTS](../../PERFORMANCE-EXPERIMENTS.md#writes) records. The predicate
+statistics of `Delta` and the entries of `ControlState` are therefore a `store::pmap::PMap`,
+the persistent B+ tree of `KeySet` with a value beside each key and without the range
+counts. It shares the node-copy helpers of `KeySet`, whose own code did not change. A clone
+shares every node, and a write of one entry copies the nodes on its path from the root to a
+leaf, so a commit or a control frame that changes several entries copies a path for each.
+A removal also copies the neighbouring child at each level where the child on its path holds
+the fewest entries a node may hold, since it prepares that neighbour for a merge before the
+leaf changes. That copy happens even when the child keeps enough entries and no merge
+follows.
+
+Maps whose keys or values own heap memory, such as the byte strings of the control keyspace,
+use nodes of 16 entries in place of 32, so a path copy clones fewer keys. Their binary
+searches stop at an equal key, because the branchless search of the standard library made
+each step wait for the previous comparison through a key's pointer. With that search and
+32-entry nodes, control lookups measured 1.3 to 2.7 times as slow as `imbl` and writes up to
+1.7 times as slow. `get_mut`, `remove` and an update through `get_or_insert_with` find an
+entry's path in one descent that compares keys, and copy that path in a second descent that
+compares none, so a missing key copies no node. A const assertion checks that a node of the
+predicate statistics stays within the 8 KiB that `Delta::predicate_bytes_bound` charges for
+each node.
+
+The rows that commits add to the spatial index after its overlay was built are kept in a
+`store::append_vec::AppendVec`. It is a radix tree of full 32-row chunks with the last,
+partly filled chunk beside it, so an append to a clone copies at most that last chunk and the
+branches above a new chunk. Iteration walks the chunks in order. A shared tail is copied
+into a buffer with room for a chunk, and a tail that fills moves into the tree and leaves no
+buffer behind, so a view whose rows end at a full chunk allocates its next buffer at its
+next append.
+
+The memory charges keep their logical definitions. `maxControlBytes` counts each control
+key and value once, and the spatial `overlay_bytes` counts each tail row once, as before.
+Neither counts the structure around those entries. Each branch of a `PMap` keeps a copy of
+the largest key under each child to route a descent, so a control map of byte-string keys
+holds one more copy of a key for each node below its root, and a write that copies a branch
+allocates new copies of its keys. A spatial tail that holds a row reserves room for 32,
+which is 1,280 bytes for 40-byte `TailRow` values on a 64-bit build against the 40 bytes the
+view charges for one row, and full chunks add their branches and allocation headers. The
+spatial formula left out the tree around the tail with `imbl` as well.
+
+A write copies every shared node it changes before it changes any, so a key or value whose
+`Clone` panics during those copies leaves a `PMap` as it was, which a unit test checks at
+every value clone of a set of writes to a shared tree. The bounds that branches keep are cloned
+after a leaf changes, so a panicking key clone there can leave the writer's map
+inconsistent. The maps of the store hold integer and byte-string keys, whose clones fail
+only when an allocation fails, and that aborts the process. Unit tests compare `PMap` with `BTreeMap` under random
+inserts, removals, updates and ranges with integer and heap keys, and check after each phase
+that every snapshot kept its entries, that a write to a clone of a million entries leaves
+at most one path with a split or a neighbour at each level unshared, and that a missing
+key copies nothing. The tests of `AppendVec` cover sizes past three levels of branches and two clones of one version that
+append different rows.
+
+A [collection harness](../../benchmarks/writes/RESULTS.md#persistent-collections-of-the-commit-path)
+timed both crates in one process on one pinned core of the Boat worker
+`bx_4xarzecx`, an AMD Ryzen 9 9950X, against `imbl` 7.0.2, in eight rounds that alternate
+the order of the two. Each commit case clones a map and changes one entry, as a single-quad
+commit and a control frame do. The table gives the ratio of the medians, `PMap` or
+`AppendVec` over `imbl`, at 100, 10,000 and 1,000,000 entries, and at 4,096, 100,000 and
+1,000,000 rows for the tails. Boat timings are approximate. The table is the run of an
+unhashed working tree of the change before its formatting, which the
+[run record](../../benchmarks/writes/runs/2026-11-27-persistent-collections-boat/README.md)
+identifies with the others. Two later runs of the sources of d2c524f6, which predate the
+repair of removal and tail appends in 6e6405bf, read the random inserts into one map of a
+million predicates at 1.89 and 1.98 and the control removal at a million entries at 1.17 and
+1.44, after a long test run on the worker. A run of the repaired code of 6e6405bf read the
+commits at 10,000 predicates at 1.09 and 1.18, the inserts into one map of 10,000 and of a
+million predicates at 1.12 and 1.24, the control removal at a million entries at 1.09 and the
+control lookup at 10,000 entries at 1.04, with the spatial tails again at about half of
+`imbl`'s time. Item 1246 holds the cases that ran slower, the commits at 10,000 predicates,
+the inserts into one map of 10,000 and of a million predicates, the control removal at a
+million entries and the control lookup at 10,000 entries, for an Intel host to confirm. The harness times collection operations alone and no
+whole-store commit or spatial query.
+
+| Case | Small | Medium | Large |
+|---|---|---|---|
+| Predicate commit, existing predicate | 0.77 | 1.14 | 1.08 |
+| Predicate commit, new predicate | 0.90 | 1.16 | 1.02 |
+| Predicate lookup | 0.46 | 0.53 | 0.82 |
+| Predicate iteration | 0.62 | 0.47 | 0.56 |
+| Predicate inserts into one unshared map | 1.02 | 1.13 | 1.60 |
+| Control frame, existing key | 0.93 | 0.95 | 0.96 |
+| Control frame, new key | 0.98 | 0.95 | 0.95 |
+| Control frame, removal | 1.00 | 1.03 | 1.24 |
+| Control lookup | 0.84 | 1.02 | 1.12 |
+| Control prefix of 16 entries | 0.79 | 0.85 | 1.14 |
+| Spatial tail commit of one row | 0.53 | 0.52 | 0.53 |
+| Spatial tail commit of 16 rows | 0.47 | 0.47 | 0.47 |
+| Spatial tail iteration | 0.47 | 0.48 | 0.44 |
+| Spatial tail lookup by position | 0.50 | 0.52 | 0.49 |
+
+A commit that changes one predicate of a million took 1.44 µs against 1.34 µs, and a control
+frame that sets one of a million keys 2.41 µs against 2.51 µs. A commit that appends one row
+to a spatial tail took 0.19 to 0.21 µs against 0.37 to 0.39 µs. Building a map of a million
+predicates by random inserts took 322 ns an insert against 202 ns. Integer maps with 16-entry
+nodes were measured as well and were not kept, as
+[PERFORMANCE-EXPERIMENTS](../../PERFORMANCE-EXPERIMENTS.md#writes) records.
+
+### Phase 6 outcome
+
+Persistent WAL transactions use one commit path. Each transaction enqueues its WAL
+records, vocabulary changes and optional annotation. A fence leader makes the batch
+durable and publishes its commits in order. Disabling batching or falling back from it
+seals a fence of one under the writer lock. A writer that finds a healthy idle
+coordinator skips speculative admission and predecessor checks under that lock.
+
+The fence uses write-through I/O for the writes that qualify and buffered writes with
+`fdatasync` otherwise. A WAL commit with an annotation carries `WAL_FLAG_ANNOTATED`.
+Recovery drops a torn tail whose required annotation is missing and retains all earlier
+acknowledged commits and their annotations. The crash-image suite exercises this case
+with a single writer on both the buffered and direct I/O paths. The WAL and annotation
+formats are unchanged.
+
+The native writes benchmark on `forge` compared `a599af6a` with the pre-merge `3ba8f6d6`.
+All eleven serial cases met the 10% p50 and p90 limit. With batching enabled, paired
+p50 rose by 2.4% to 3.8% for commits without messages and fell by 24.3% for annotated
+literal inserts. The newer build includes intervening engine changes. Item 1490 tracks
+isolating and recovering the measured costs. Every receipt matched the reopened history,
+and the [writes results](../../benchmarks/writes/RESULTS.md#serial-latency-of-the-unified-wal-path)
+record the full measurements.
 
 [Item 455](../../ROADMAP.md) tracks the remaining work. The plan above replaced
 the earlier candidate list for the first eight phases on 2026-11-09 after an audit of the

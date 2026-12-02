@@ -1,0 +1,13 @@
+base-r e45808db99339ea7df368648b85d13d391d3002b dirty=0 2164205889afc3ac
+head-r a0bd90da3c94cca0ed45e4a0645cffbb71fc12da dirty=0 5acd53d3ade8f8bb
+01c03411f94ba805cb6243116ac24eb3ea916f1fd2971f7fc6625ce800006cd2  /home/user/lanes/wc-1025/bin/base
+2164205889afc3acce7d331ccf88dc2d692d82ea6d1a714b1d762f3bea800941  /home/user/lanes/wc-1025/bin/base-r
+afe4baeeef9561741afb0837d18460671bd610417481d72e9cd0d6ac73da4298  /home/user/lanes/wc-1025/bin/fix-head
+5acd53d3ade8f8bb31fc1ef08c382839b6cd9763b99a7302095be1dd76e4ba37  /home/user/lanes/wc-1025/bin/head-r
+-rwxrwxr-x 2 user user 59233192 Nov 29 02:20 /home/user/lanes/wc-1025/bin/base
+-rwxrwxr-x 1 user user 57393328 Nov 29 06:06 /home/user/lanes/wc-1025/bin/base-r
+-rwxrwxr-x 1 user user 59262408 Nov 29 06:03 /home/user/lanes/wc-1025/bin/fix-head
+-rwxrwxr-x 1 user user 57420352 Nov 29 06:08 /home/user/lanes/wc-1025/bin/head-r
+a0bd90da3c94cca0ed45e4a0645cffbb71fc12da
+0
+REBUILD-DONE

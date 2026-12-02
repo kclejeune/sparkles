@@ -145,7 +145,7 @@ pub(super) struct GenControlIndex {
     pub base_seq: u64,
     pub dir: std::path::PathBuf,
     /// Highest commit through which this generation has been authenticated as a sealed
-    /// generation via `history_generation_limited`. Always `None` while live so compaction
+    /// generation via `history_generation_with_proven`. Always `None` while live so compaction
     /// never bypasses sealed-generation authentication.
     pub sealed_authenticated_through: Option<u64>,
     pub indexed_point: super::wal::WalPoint,
@@ -1233,7 +1233,7 @@ impl Store {
         if inspect_changelog && let Some(log) = self.changelog.as_ref().filter(|l| l.is_enabled()) {
             options.check()?;
             log.flush(false)?;
-            if let Some((first, last)) = log.bounds() {
+            if let Some((first, last)) = log.commit_bounds() {
                 let scan_from = inspect_from.unwrap_or(first).max(first);
                 let scan_cap = inspect_to.map_or(head_commit, |t| t.min(head_commit));
                 let scan_to = scan_cap.min(last);
@@ -2234,7 +2234,7 @@ impl Store {
             .into_error());
         };
         log.flush(false)?;
-        let oldest_log = log.bounds().map(|(first, _)| first);
+        let oldest_log = log.commit_bounds().map(|(first, _)| first);
         for &(from, to) in uncovered {
             for hole in log.unrecorded_in(from, to)? {
                 match hole.reason {

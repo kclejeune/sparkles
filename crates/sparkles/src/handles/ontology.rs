@@ -137,9 +137,9 @@ impl OntologyRequest {
         out
     }
 
-    fn key(&self, commit: u64, inferred: bool) -> String {
+    fn req_key(&self, inferred: bool) -> String {
         format!(
-            "{commit}|{:?}|{:?}|{}|{inferred}|{:016x}",
+            "{:?}|{:?}|{}|{inferred}|{:016x}",
             self.graphs(),
             self.imports,
             self.mode.as_str(),
@@ -154,20 +154,104 @@ impl OntologyRequest {
         view: &Snapshot,
         readable: &dyn Fn(Id) -> bool,
     ) -> (sparkles_reasoner::inputs::Resolved, Vec<ImportEdge>) {
-        let inputs = Inputs {
+        sparkles_reasoner::inputs::resolve_closure(
+            view,
+            &self.inputs(),
+            readable,
+            &self.import_targets,
+        )
+    }
+
+    fn inputs(&self) -> Inputs {
+        Inputs {
             data_graphs: self.graphs(),
             ontology_graphs: Vec::new(),
             imports: self.imports,
             location_mapping: Default::default(),
-        };
-        sparkles_reasoner::inputs::resolve_closure(view, &inputs, readable, &self.import_targets)
+        }
+    }
+}
+
+/// Read-only ontology data that keeps its admission while the reader shares it.
+#[derive(Debug)]
+pub struct SharedOntology {
+    value: read::Ontology,
+    _memory: Option<Arc<sparkles_budget::MemoryLease>>,
+    /// the triples of SWRL rules that the read took with the terminology, found once and
+    /// charged to `_memory` at the read ([`classify::RuleTriples::BYTES`])
+    rules: std::sync::OnceLock<classify::RuleTriples>,
+    /// held by the one request that searches for `rules`, so that requests that find the
+    /// cell empty together search once
+    rules_search: parking_lot::Mutex<()>,
+}
+
+impl SharedOntology {
+    /// The triples of SWRL rules that the read took with the terminology and mapped to
+    /// axioms, which a classification counts as unmapped ([`classify::rule_triples_of`]).
+    /// They are found at the first call, under the cancellation and deadline of `opts`,
+    /// and kept with the ontology, so a kept classification's repeat does not look for
+    /// them again. What they hold is bounded, and the read charged it with the ontology.
+    /// One request searches at a time, so the search and its sample happen once for the
+    /// ontology. A request that finds another searching waits for it while it checks its
+    /// own cancellation and deadline, and searches itself when the other stopped first.
+    pub(crate) fn rule_triples(&self, opts: &QueryOptions) -> Result<&classify::RuleTriples> {
+        if let Some(rules) = self.rules.get() {
+            return Ok(rules);
+        }
+        check(opts)?;
+        loop {
+            if let Some(_search) = self
+                .rules_search
+                .try_lock_for(std::time::Duration::from_millis(5))
+            {
+                // another request may have searched while this one waited, and the
+                // request's controls hold for what it was waiting on too
+                check(opts)?;
+                if let Some(rules) = self.rules.get() {
+                    return Ok(rules);
+                }
+                let found = classify::rule_triples_of(&self.value, opts)?;
+                return Ok(self.rules.get_or_init(|| found));
+            }
+            check(opts)?;
+            #[cfg(test)]
+            if let Some(after) = AFTER_RULES_WAIT_CHECK.with(|h| h.borrow_mut().take()) {
+                after();
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Runs once on this thread just after a waiting [`SharedOntology::rule_triples`]
+    /// checks its request controls after a timed lock miss.
+    #[allow(clippy::type_complexity)]
+    static AFTER_RULES_WAIT_CHECK: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
+    /// Optional clock override for [`check`] on the current test thread so deadline
+    /// interleavings can be driven deterministically without wall-clock races.
+    static TEST_NOW: std::cell::Cell<Option<Instant>> = const { std::cell::Cell::new(None) };
+}
+
+impl std::ops::Deref for SharedOntology {
+    type Target = read::Ontology;
+
+    fn deref(&self) -> &Self::Target {
+        &self.value
+    }
+}
+
+impl AsRef<read::Ontology> for SharedOntology {
+    fn as_ref(&self) -> &read::Ontology {
+        &self.value
     }
 }
 
 /// An open ontology: its terminology read from one state, through the caller's view.
 #[derive(Clone)]
 pub struct Opened {
-    pub ontology: Arc<read::Ontology>,
+    pub ontology: Arc<SharedOntology>,
     /// the state read, as the caller's view sees it
     pub snapshot: Arc<Snapshot>,
     /// the graphs read: index `n` is graph `n` of [`read::Ontology::graph_of`]. The
@@ -185,6 +269,14 @@ pub struct Opened {
     /// them and the dataset has them; `None` reads the asserted axioms only
     pub inferences: Option<Inferences>,
     inner: Arc<Inner>,
+    /// the mapped ontology this open supplied, for provenance: a read that takes an
+    /// opened ontology checks that the caller has not replaced its public `ontology`
+    origin_ontology: Arc<SharedOntology>,
+    /// the snapshot the ontology was opened at, before the caller's grants masked it
+    source: Arc<Snapshot>,
+    /// the view [`snapshot`](Self::snapshot) was set to when the ontology was opened
+    view: Arc<Snapshot>,
+    request_bytes: u64,
 }
 
 /// The materialized inferences an open ontology read (spec F21 §7): the profile of the
@@ -217,12 +309,24 @@ struct Inner {
     /// the main triples of reified axioms whose predicate is not terminological, read
     /// eagerly with their `owl:Axiom` node and left out of the assertion stream
     mains: FxHashSet<[Id; 4]>,
+    /// the `[s, p, o]` triples named by reified `owl:Axiom` nodes whose predicate is not
+    /// terminological (whether or not the main triple existed at read time)
+    reification_triples: FxHashSet<[Id; 3]>,
+    /// the blank nodes whose class assertions `x rdf:type _:c` were read eagerly, as
+    /// the class expressions of the terminology
+    class_nodes: FxHashSet<Id>,
+    /// the dictionary id of `rdf:type` in the snapshot when this terminology was read
+    rdf_type: Option<Id>,
+    _memory: Option<Arc<sparkles_budget::MemoryLease>>,
 }
 
 /// One kept ontology.
 pub struct CacheEntry {
     key: String,
-    ontology: Arc<read::Ontology>,
+    req_key: String,
+    commit: u64,
+    generation: String,
+    ontology: Arc<SharedOntology>,
     graphs: Vec<GraphRef>,
     requested: usize,
     imports: Vec<Import>,
@@ -268,6 +372,23 @@ impl ReadView<'_> {
 }
 
 impl Opened {
+    fn source_bytes(&self) -> usize {
+        self.graphs
+            .iter()
+            .map(|g| 64 + g.as_str().len())
+            .sum::<usize>()
+            + self
+                .imports
+                .iter()
+                .map(|i| {
+                    128 + i.iri.len()
+                        + i.location.as_ref().map_or(0, String::len)
+                        + i.graph.as_ref().map_or(0, String::len)
+                })
+                .sum::<usize>()
+            + self.warnings.iter().map(|w| 64 + w.len()).sum::<usize>()
+    }
+
     /// The name of graph `n` of the ontology.
     pub fn graph_name(&self, n: u32) -> &str {
         self.graphs.get(n as usize).map_or("", |g| g.as_str())
@@ -319,21 +440,57 @@ impl Opened {
     pub fn assertions(
         &self,
         opts: &QueryOptions,
+        f: impl FnMut(Option<Axiom>, &Triple, u32) -> Result<bool>,
+    ) -> Result<()> {
+        self.assertions_with_memory(opts, None, f)
+    }
+
+    fn assertions_with_memory(
+        &self,
+        opts: &QueryOptions,
+        memory: Option<&classify::Working>,
         mut f: impl FnMut(Option<Axiom>, &Triple, u32) -> Result<bool>,
     ) -> Result<()> {
-        let opts = &*crate::overview::one_deadline(opts)?;
-        let mut stream = self.stream(opts);
-        for (g, id) in self.inner.graph_ids.iter().enumerate() {
-            let Some(id) = id else { continue };
-            let more = stream.scan(Perm::Gspo, &[id.0], |t, _| {
-                let ax = self.ontology.map_assertion(&t);
-                f(ax, &t, g as u32)
-            })?;
-            if !more {
-                break;
+        self.assertion_triples_with_memory(opts, memory, |t, graph| {
+            let scratch = 512 + read::triple_payload(t) as u64 * 2;
+            if let Some(memory) = memory {
+                memory.lock().grow(scratch)?;
             }
+            let ax = self.ontology.map_assertion(t);
+            let result = f(ax, t, graph);
+            if let Some(memory) = memory {
+                let mut held = memory.lock();
+                let bytes = held.bytes() - scratch;
+                held.shrink_to(bytes);
+            }
+            result
+        })
+    }
+
+    fn assertion_triples_with_memory(
+        &self,
+        opts: &QueryOptions,
+        memory: Option<&classify::Working>,
+        mut f: impl FnMut(&Triple, u32) -> Result<bool>,
+    ) -> Result<()> {
+        let mut scan = || {
+            let opts = &*crate::overview::one_deadline(opts)?;
+            let mut stream = self.stream(opts);
+            stream.memory = memory;
+            for (g, id) in self.inner.graph_ids.iter().enumerate() {
+                let Some(id) = id else { continue };
+                let more = stream.scan(Perm::Gspo, &[id.0], |t, _| f(&t, g as u32))?;
+                if !more {
+                    break;
+                }
+            }
+            Ok(())
+        };
+        if memory.is_some() {
+            sparkles_core::sparql::pool::QueryPool::with_deferred_release_wakes(scan)
+        } else {
+            scan()
         }
-        Ok(())
     }
 
     fn stream<'a>(&'a self, opts: &'a QueryOptions) -> Stream<'a> {
@@ -342,6 +499,7 @@ impl Opened {
             opts,
             rdf_type: self.snapshot.lookup_iri(vocab::RDF_TYPE),
             n: 0,
+            memory: None,
         }
     }
 
@@ -571,11 +729,24 @@ impl Opened {
         &self,
         c: &sparkles_owl::Class,
         opts: &QueryOptions,
+        f: impl FnMut(Individual, u32) -> Result<bool>,
+    ) -> Result<()> {
+        self.instances_with_poll(c, opts, f, check)
+    }
+
+    pub(super) fn instances_with_poll(
+        &self,
+        c: &sparkles_owl::Class,
+        opts: &QueryOptions,
         mut f: impl FnMut(Individual, u32) -> Result<bool>,
+        mut poll: impl FnMut(&QueryOptions) -> Result<()>,
     ) -> Result<()> {
         let opts = &*crate::overview::one_deadline(opts)?;
         let ce = sparkles_owl::ClassExpression::from(c);
-        for (ax, origins) in &self.ontology.axioms {
+        for (idx, (ax, origins)) in self.ontology.axioms.iter().enumerate() {
+            if idx & 255 == 0 {
+                poll(opts)?;
+            }
             if let AxiomKind::ClassAssertion(x, i) = &ax.kind
                 && *x == ce
             {
@@ -611,10 +782,23 @@ impl Opened {
         &self,
         i: &Individual,
         opts: &QueryOptions,
+        f: impl FnMut(sparkles_owl::ClassExpression, u32) -> Result<bool>,
+    ) -> Result<()> {
+        self.types_of_with_poll(i, opts, f, check)
+    }
+
+    pub(super) fn types_of_with_poll(
+        &self,
+        i: &Individual,
+        opts: &QueryOptions,
         mut f: impl FnMut(sparkles_owl::ClassExpression, u32) -> Result<bool>,
+        mut poll: impl FnMut(&QueryOptions) -> Result<()>,
     ) -> Result<()> {
         let opts = &*crate::overview::one_deadline(opts)?;
-        for (ax, origins) in &self.ontology.axioms {
+        for (idx, (ax, origins)) in self.ontology.axioms.iter().enumerate() {
+            if idx & 255 == 0 {
+                poll(opts)?;
+            }
             if let AxiomKind::ClassAssertion(c, x) = &ax.kind
                 && x == i
             {
@@ -656,6 +840,16 @@ impl Opened {
         opts: &QueryOptions,
         mut f: impl FnMut(Axiom, u32) -> Result<bool>,
     ) -> Result<()> {
+        self.property_assertions_with_poll(i, opts, |ax, g| f(ax.clone(), g), check)
+    }
+
+    pub(super) fn property_assertions_with_poll(
+        &self,
+        i: &Individual,
+        opts: &QueryOptions,
+        mut f: impl FnMut(&Axiom, u32) -> Result<bool>,
+        mut poll: impl FnMut(&QueryOptions) -> Result<()>,
+    ) -> Result<()> {
         use AxiomKind as K;
         let opts = &*crate::overview::one_deadline(opts)?;
         let about = |ax: &Axiom| match &ax.kind {
@@ -665,10 +859,13 @@ impl Opened {
             | K::NegativeDataPropertyAssertion(_, s, _) => s == i,
             _ => false,
         };
-        for (ax, origins) in &self.ontology.axioms {
+        for (idx, (ax, origins)) in self.ontology.axioms.iter().enumerate() {
+            if idx & 255 == 0 {
+                poll(opts)?;
+            }
             if about(ax) {
                 for g in origin_graphs(origins) {
-                    if !f(ax.clone(), g)? {
+                    if !f(ax, g)? {
                         return Ok(());
                     }
                 }
@@ -682,7 +879,7 @@ impl Opened {
             let Some(id) = id else { continue };
             let more = stream.scan(Perm::Gspo, &[id.0, iid.0], |t, _| {
                 match self.ontology.map_assertion(&t) {
-                    Some(ax) if about(&ax) => f(ax, g as u32),
+                    Some(ax) if about(&ax) => f(&ax, g as u32),
                     _ => Ok(true),
                 }
             })?;
@@ -706,14 +903,31 @@ impl Opened {
         opts: &QueryOptions,
         mut f: impl FnMut(Axiom, u32) -> Result<bool>,
     ) -> Result<()> {
+        self.equalities_with_poll(i, opts, |ax, g, _| f(ax.clone(), g), check)
+    }
+
+    pub(super) fn equalities_with_poll(
+        &self,
+        i: &Individual,
+        opts: &QueryOptions,
+        mut f: impl FnMut(&Axiom, u32, &mut dyn FnMut() -> Result<()>) -> Result<bool>,
+        mut poll: impl FnMut(&QueryOptions) -> Result<()>,
+    ) -> Result<()> {
         use AxiomKind as K;
         let opts = &*crate::overview::one_deadline(opts)?;
-        for (ax, origins) in &self.ontology.axioms {
-            if let K::SameIndividual(set) | K::DifferentIndividuals(set) = &ax.kind
-                && set.contains(i)
-            {
+        for (idx, (ax, origins)) in self.ontology.axioms.iter().enumerate() {
+            if idx & 255 == 0 {
+                poll(opts)?;
+            }
+            let matches_i = match &ax.kind {
+                K::SameIndividual(set) => set.contains(i),
+                K::DifferentIndividuals(bag) => bag.contains(i),
+                _ => false,
+            };
+            if matches_i {
                 for g in origin_graphs(origins) {
-                    if !f(ax.clone(), g)? {
+                    let mut p = || poll(opts);
+                    if !f(ax, g, &mut p)? {
                         return Ok(());
                     }
                 }
@@ -737,7 +951,8 @@ impl Opened {
                     match self.ontology.map_assertion(&t) {
                         Some(ax) => {
                             streamed.insert((q[2], q[3]));
-                            f(ax, g as u32)
+                            let mut p = || poll(opts);
+                            f(&ax, g as u32, &mut p)
                         }
                         None => Ok(true),
                     }
@@ -753,7 +968,10 @@ impl Opened {
                     return Ok(true);
                 }
                 match (self.graph_index(q[3]), self.ontology.map_assertion(&t)) {
-                    (Some(g), Some(ax)) => f(ax, g),
+                    (Some(g), Some(ax)) => {
+                        let mut p = || poll(opts);
+                        f(&ax, g, &mut p)
+                    }
                     _ => Ok(true),
                 }
             })?;
@@ -797,23 +1015,54 @@ struct Stream<'a> {
     opts: &'a QueryOptions,
     rdf_type: Option<Id>,
     n: usize,
+    memory: Option<&'a classify::Working>,
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The assertion triples this thread decoded outside any memory budget.
+    pub(crate) static UNADMITTED_DECODES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 impl Stream<'_> {
     /// The triple of a stored quad when it is an assertion the read left in the store:
     /// not terminological, not the main triple of an annotated axiom the read holds, and
-    /// not a class assertion of a structural type or a class expression.
-    fn assertion(o: &Opened, rdf_type: Option<Id>, q: &[Id; 4]) -> Option<Triple> {
+    /// not a class assertion of a structural type or of a class expression the read
+    /// collected. A class assertion whose blank-node class the read did not collect
+    /// stays in the stream, where it maps to no axiom.
+    fn assertion(
+        o: &Opened,
+        rdf_type: Option<Id>,
+        q: &[Id; 4],
+        opts: &QueryOptions,
+        memory: Option<&classify::Working>,
+    ) -> Result<Option<Triple>> {
         let inner = &o.inner;
         if inner.terminological.contains(&q[1]) || inner.mains.contains(q) {
-            return None;
+            return Ok(None);
         }
-        let t = triple_of(&o.snapshot, q)?;
-        // class assertions with a structural type or a class expression were read
-        if Some(q[1]) == rdf_type && read::is_terminological(&t, &|_| false) {
-            return None;
+        let triple = if let Some(memory) = memory {
+            let mut held = memory.lock();
+            triple_of_admitted(&o.snapshot, q, opts, &mut held)?
+        } else {
+            #[cfg(test)]
+            UNADMITTED_DECODES.with(|n| n.set(n.get() + 1));
+            triple_of(&o.snapshot, q)
+        };
+        let Some(t) = triple else {
+            return Ok(None);
+        };
+        // class assertions with a structural type or a collected class expression were
+        // read
+        if Some(q[1]) == rdf_type
+            && match &t.object {
+                Term::BlankNode(_) => inner.class_nodes.contains(&q[2]),
+                _ => read::is_terminological(&t, &|_| false),
+            }
+        {
+            return Ok(None);
         }
-        Some(t)
+        Ok(Some(t))
     }
 
     /// Scan `perm` under `prefix`, calling `f` with each assertion and its quad until it
@@ -825,17 +1074,23 @@ impl Stream<'_> {
         mut f: impl FnMut(Triple, &[Id; 4]) -> Result<bool>,
     ) -> Result<bool> {
         let stopped = std::cell::Cell::new(false);
-        let (o, opts, rdf_type) = (self.o, self.opts, self.rdf_type);
+        let (o, opts, rdf_type, memory) = (self.o, self.opts, self.rdf_type, self.memory);
         let n = &mut self.n;
         let mut each = |q: &[Id; 4]| -> Result<bool> {
             *n += 1;
             if n.is_multiple_of(4096) {
                 check(opts)?;
             }
-            let Some(t) = Self::assertion(o, rdf_type, q) else {
-                return Ok(true);
-            };
-            let more = f(t, q)?;
+            let before = memory.map_or(0, |work| work.lock().bytes());
+            let assertion = Self::assertion(o, rdf_type, q, opts, memory)?;
+            let scratch = memory.map_or(0, |work| work.lock().bytes() - before);
+            let more = assertion.map_or(Ok(true), |term| f(term, q));
+            if let Some(memory) = memory {
+                let mut held = memory.lock();
+                let retained = held.bytes() - scratch;
+                held.shrink_to(retained);
+            }
+            let more = more?;
             stopped.set(!more);
             Ok(more)
         };
@@ -918,16 +1173,137 @@ pub struct EditOutcome {
 #[derive(Clone)]
 pub struct Ontologies {
     pub(crate) ds: Dataset,
+    /// The snapshot every read of this handle answers at, when it was pinned with
+    /// [`Ontologies::at_snapshot`].
+    pub(crate) pinned: Option<Arc<Snapshot>>,
 }
 
 impl Dataset {
     /// The OWL 2 ontology of this dataset's graphs (spec F21).
     pub fn ontology(&self) -> Ontologies {
-        Ontologies { ds: self.clone() }
+        Ontologies {
+            ds: self.clone(),
+            pinned: None,
+        }
     }
 }
 
 impl Ontologies {
+    /// This handle with its reads pinned to `snap`, a snapshot of the same dataset that a
+    /// read transaction or a historical view holds. Every read then answers at that
+    /// snapshot, as if the request named its commit, without resolving history again,
+    /// so a pinned snapshot stays readable after retention prunes its commit. A request
+    /// whose `at` names anything other than `commit:N` of the snapshot is refused, and
+    /// so are edits, entity removals, classifications that write a taxonomy, diffs and
+    /// entity searches. Every read refuses a snapshot of another dataset or branch, or
+    /// of a separately opened copy of this dataset, before it reads a cache. The
+    /// methods that take a state, [`open_at`](Self::open_at), [`head_at`](Self::head_at),
+    /// [`kept_entity_at_opened`](Self::kept_entity_at_opened) and
+    /// [`dl_query_opened`](Self::dl_query_opened), check the request's `at` the same way
+    /// and refuse any snapshot other than the pinned one, or an ontology opened from
+    /// another, even at the same commit.
+    pub fn at_snapshot(mut self, snap: Arc<Snapshot>) -> Ontologies {
+        self.pinned = Some(snap);
+        self
+    }
+
+    /// The pinned snapshot, once it is known to be a state of this handle's own branch in
+    /// its open dataset family, whose caches key their entries by commit alone. A
+    /// snapshot of a separately opened copy is refused even when its persisted UUIDs and
+    /// commit number are the same.
+    pub(crate) fn pin(&self) -> Result<Option<&Arc<Snapshot>>> {
+        let Some(snap) = &self.pinned else {
+            return Ok(None);
+        };
+        if !self.ds.store().holds_state(snap) {
+            return Err(Error::invalid(
+                "a pinned ontology read takes a snapshot of its own open dataset and branch",
+            ));
+        }
+        Ok(Some(snap))
+    }
+
+    /// Refuse a request through a handle pinned to `pin` whose `at` names anything other
+    /// than `commit:N` of the pin.
+    fn check_pinned_selector(pin: &Snapshot, at: Option<&crate::history::At>) -> Result<()> {
+        match at {
+            None => Ok(()),
+            Some(crate::history::At::Commit(n)) if *n == pin.commit => Ok(()),
+            Some(_) => Err(Error::invalid(format!(
+                "a pinned ontology read answers at commit:{}: leave out 'at' or name that commit",
+                pin.commit
+            ))),
+        }
+    }
+
+    /// Refuse a read of `req` at `snap` through a pinned handle unless `snap` is the
+    /// pinned snapshot itself and `req.at` names no other state. Another snapshot is
+    /// refused even at the same commit, since a view such as
+    /// [`Snapshot::with_overlay`] keeps the commit while its data differs.
+    pub(crate) fn check_pinned_at(
+        &self,
+        snap: &Arc<Snapshot>,
+        req: &OntologyRequest,
+    ) -> Result<()> {
+        if let Some(pin) = self.pin()? {
+            Self::check_pinned_selector(pin, req.at.as_ref())?;
+            if !Arc::ptr_eq(snap, pin) {
+                return Err(Error::invalid(format!(
+                    "a pinned ontology read answers only at its own snapshot of commit:{}",
+                    pin.commit
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    /// [`check_pinned_at`](Self::check_pinned_at) for an ontology the caller opened: it
+    /// must have been opened from a state of this handle's own open dataset and branch,
+    /// pinned or not, and through a pinned handle from the pinned snapshot, still
+    /// reading the view it was opened with.
+    pub(crate) fn check_pinned_opened(&self, o: &Opened, req: &OntologyRequest) -> Result<()> {
+        let store = self.ds.store();
+        if !store.holds_state(&o.source) || !store.holds_state(&o.snapshot) {
+            return Err(Error::invalid(
+                "an ontology read takes an ontology opened from its own open dataset and branch",
+            ));
+        }
+        if !Arc::ptr_eq(&o.ontology, &o.origin_ontology) {
+            return Err(Error::invalid(
+                "an ontology read takes the mapped ontology its open supplied",
+            ));
+        }
+        if self.pinned.is_none() {
+            return Ok(());
+        }
+        if !Arc::ptr_eq(&o.snapshot, &o.view) {
+            return Err(Error::invalid(
+                "a pinned ontology read takes an ontology opened through it, with its own snapshot",
+            ));
+        }
+        self.check_pinned_at(&o.source, req)
+    }
+
+    /// Refuse a read through a pinned handle that cannot answer at the pin.
+    pub(crate) fn refuse_pinned(&self, what: &str) -> Result<()> {
+        if self.pinned.is_some() {
+            return Err(Error::invalid(format!(
+                "{what}: a pinned ontology read answers only at its own commit"
+            )));
+        }
+        Ok(())
+    }
+
+    /// Refuse a write through a handle pinned with [`Ontologies::at_snapshot`].
+    pub(crate) fn check_unpinned(&self, what: &str) -> Result<()> {
+        if self.pinned.is_some() {
+            return Err(Error::invalid(format!(
+                "{what} starts from the head: a pinned ontology read is read-only"
+            )));
+        }
+        Ok(())
+    }
+
     /// A scope over one graph, `"default"` or an IRI, as spec F21 §2.1 writes it:
     /// `ds.ontology().graph(iri).imports(true).open()`. An invalid IRI is reported by
     /// the call that ends the scope.
@@ -1159,6 +1535,16 @@ impl Editor {
     }
 }
 
+#[cfg(not(test))]
+fn check_now() -> Instant {
+    Instant::now()
+}
+
+#[cfg(test)]
+fn check_now() -> Instant {
+    TEST_NOW.with(|c| c.get()).unwrap_or_else(Instant::now)
+}
+
 fn check(opts: &QueryOptions) -> Result<()> {
     if opts
         .cancel
@@ -1170,7 +1556,7 @@ fn check(opts: &QueryOptions) -> Result<()> {
     if let Some(c) = &opts.cancellation {
         c.check()?;
     }
-    if opts.deadline.is_some_and(|d| Instant::now() >= d) {
+    if opts.deadline.is_some_and(|d| check_now() >= d) {
         return Err(Error::Timeout);
     }
     Ok(())
@@ -1188,6 +1574,24 @@ fn triple_of(snap: &Snapshot, q: &[Id; 4]) -> Option<Triple> {
     Some(Triple::new(s, p, snap.term(q[2])?))
 }
 
+fn triple_of_admitted(
+    snap: &Snapshot,
+    q: &[Id; 4],
+    opts: &QueryOptions,
+    memory: &mut crate::reasoning::memory::Memory,
+) -> Result<Option<Triple>> {
+    let mut decode =
+        |i: usize| crate::reasoning::memory::term(snap, q[i], memory, &mut || check(opts));
+    let (Some(subject), Some(Term::NamedNode(predicate)), Some(object)) =
+        (decode(0)?, decode(1)?, decode(2)?)
+    else {
+        return Ok(None);
+    };
+    Ok(NamedOrBlankNode::try_from(subject)
+        .ok()
+        .map(|s| Triple::new(s, predicate, object)))
+}
+
 impl Ontologies {
     /// The state `req.at` names through the caller's view, with the options anchored to
     /// one deadline.
@@ -1198,6 +1602,10 @@ impl Ontologies {
     ) -> Result<(Arc<Snapshot>, QueryOptions)> {
         let defaults = self.ds.with_query_defaults(opts);
         let opts = crate::overview::one_deadline(&defaults)?.into_owned();
+        if let Some(snap) = self.pin()? {
+            Self::check_pinned_selector(snap, req.at.as_ref())?;
+            return Ok((snap.clone(), opts));
+        }
         let snap = match &req.at {
             None => self.ds.store().snapshot(),
             Some(at) => {
@@ -1226,7 +1634,9 @@ impl Ontologies {
         self.open_at(&snap, req, &opts)
     }
 
-    /// [`open`](Self::open) at a state the caller has.
+    /// [`open`](Self::open) at a state the caller has. The state must belong to this
+    /// handle's own open dataset and branch: a snapshot of another dataset, branch or
+    /// separately opened copy is refused, pinned or not, before any cache is read.
     pub fn open_at(
         &self,
         snap: &Arc<Snapshot>,
@@ -1234,12 +1644,76 @@ impl Ontologies {
         opts: &QueryOptions,
     ) -> Result<Opened> {
         req.validate()?;
+        self.check_pinned_at(snap, req)?;
+        self.open_unchecked(snap, req, opts)
+    }
+
+    /// [`open_at`](Self::open_at) while the caller holds the dataset writer lock (for
+    /// example inside `edit_from_head`, `edit_with`, or a `before_commit` hook).
+    pub(super) fn open_at_in_txn(
+        &self,
+        snap: &Arc<Snapshot>,
+        req: &OntologyRequest,
+        opts: &QueryOptions,
+    ) -> Result<Opened> {
+        self.open_at(snap, req, opts)
+    }
+
+    /// [`open_at`](Self::open_at) without the pin's checks, for a view that a read
+    /// through this handle derived from the snapshot [`state`](Self::state) gave it,
+    /// such as one masked by the caller's grants.
+    pub(crate) fn open_unchecked(
+        &self,
+        snap: &Arc<Snapshot>,
+        req: &OntologyRequest,
+        opts: &QueryOptions,
+    ) -> Result<Opened> {
+        self.open_unchecked_with(snap, req, opts, false)
+    }
+
+    /// [`open_at`](Self::open_at) for the idle kept-classification reuse fast path,
+    /// where a warm ontology cache hit is allowed even if `opts` has already expired or
+    /// been cancelled so the legacy Batch 84 idle reuse contract holds. Cache misses
+    /// still enforce `opts`.
+    pub(super) fn open_at_allow_warm_after_stop(
+        &self,
+        snap: &Arc<Snapshot>,
+        req: &OntologyRequest,
+        opts: &QueryOptions,
+    ) -> Result<Opened> {
+        req.validate()?;
+        self.check_pinned_at(snap, req)?;
+        self.open_unchecked_with(snap, req, opts, true)
+    }
+
+    fn open_unchecked_with(
+        &self,
+        snap: &Arc<Snapshot>,
+        req: &OntologyRequest,
+        opts: &QueryOptions,
+        allow_warm_after_stop: bool,
+    ) -> Result<Opened> {
+        req.validate()?;
+        // the dataset's caches key an open ontology by commit alone, so a state of
+        // another dataset, branch or separately opened copy, which can have the same
+        // commit number, is refused before they are read
+        if !self.ds.store().holds_state(snap) {
+            return Err(Error::invalid(
+                "an ontology opens only at a state of its own open dataset and branch",
+            ));
+        }
+        let defaults = self.ds.with_query_defaults(opts);
+        let opts = &*defaults;
+        let request_parent = opts.grant.is_some() || opts.pool.is_some();
         let access = opts.graphs.as_ref().map(|a| a.bound(snap));
         let view = match &access {
             Some(a) => a.masked(snap)?,
             None => snap.clone(),
         };
-        let keep = access.is_none() && snap.cacheable;
+        let keep = !opts.no_cache
+            && access.is_none()
+            && snap.cacheable
+            && (self.ds.pool().is_some() || !request_parent);
         // an inferred view reads the inferred graph while the dataset records a
         // materialization; without one it reads the asserted axioms only (§7)
         let record = if req.inferences {
@@ -1247,14 +1721,18 @@ impl Ontologies {
         } else {
             None
         };
-        let key = req.key(snap.commit, record.is_some());
+        let req_key = req.req_key(record.is_some());
+        let key = format!("{}|{req_key}", snap.commit);
+        if !allow_warm_after_stop {
+            check(opts)?;
+        }
         if keep {
             let mut cache = self.ds.state().ontology_cache.lock();
             if let Some(i) = cache.iter().position(|e| e.key == key) {
                 let e = cache.remove(i);
                 let mut opened = Opened {
                     ontology: e.ontology.clone(),
-                    snapshot: view,
+                    snapshot: view.clone(),
                     graphs: e.graphs.clone(),
                     requested: e.requested,
                     imports: e.imports.clone(),
@@ -1263,6 +1741,10 @@ impl Ontologies {
                     cached: true,
                     inferences: None,
                     inner: e.inner.clone(),
+                    origin_ontology: e.ontology.clone(),
+                    source: snap.clone(),
+                    view,
+                    request_bytes: 0,
                 };
                 cache.push(e);
                 drop(cache);
@@ -1270,11 +1752,35 @@ impl Ontologies {
                 return Ok(opened);
             }
         }
+        check(opts)?;
+        let mut memory = crate::reasoning::memory::Memory::query(opts);
+        let opening_bytes = 1024
+            + req
+                .graphs
+                .iter()
+                .map(|graph| 128 + graph.as_str().len())
+                .sum::<usize>();
+        memory.grow(opening_bytes as u64)?;
         let readable = |g: Id| access.as_ref().is_none_or(|a| a.readable_id(snap, g));
-        let (resolved, closure) = req.resolve(&view, &readable);
+        let resolved = {
+            let memory = std::cell::RefCell::new(&mut memory);
+            sparkles_reasoner::inputs::resolve_closure_admitted(
+                &view,
+                &req.inputs(),
+                &readable,
+                &req.import_targets,
+                &|| check(opts),
+                &|bytes| memory.borrow_mut().grow(bytes as u64),
+            )
+            .map_err(crate::handles::from_anyhow)?
+        };
+        let (resolved, closure) = resolved;
         let mut graphs = resolved.graphs.clone();
         let inferred = GraphRef::Named(INFERRED_GRAPH.to_string());
-        if record.is_some() && !graphs.contains(&inferred) {
+        if record.is_some()
+            && !graphs.contains(&inferred)
+            && inferred.id(&view).is_some_and(readable)
+        {
             graphs.push(inferred);
         }
         let requested = req.graphs().len();
@@ -1282,18 +1788,112 @@ impl Ontologies {
             .iter()
             .map(|g| g.id(&view).filter(|id| readable(*id)))
             .collect();
-        let (ontology, inner) = read_store(&view, &graph_ids, requested, req.mode, opts)?;
-        check(opts)?;
-        let ontology = Arc::new(ontology);
-        let inner = Arc::new(inner);
-        if keep && ontology.triples.len() <= CACHE_MAX_TRIPLES {
-            let mut cache = self.ds.state().ontology_cache.lock();
-            cache.retain(|e| e.key != key);
-            if cache.len() >= CACHE_ENTRIES {
-                cache.remove(0);
+        // When a newer commit only edits assertion quads (no structural predicates,
+        // structural types, declared annotation properties, blank-node class expressions,
+        // or reification main triples), reuse the cached terminology and Inner in O(delta).
+        if keep {
+            let candidate = {
+                let cache = self.ds.state().ontology_cache.lock();
+                cache
+                    .iter()
+                    .rev()
+                    .find(|e| {
+                        e.req_key == req_key
+                            && e.generation == view.generation.name
+                            && e.commit < view.commit
+                            && e.graphs == graphs
+                            && e.requested == requested
+                            && e.inner.graph_ids == graph_ids
+                            && e.imports == resolved.imports
+                            && e.closure == closure
+                            && e.warnings == resolved.warnings
+                    })
+                    .map(|e| (e.commit, e.ontology.clone(), e.inner.clone()))
+            };
+            if let Some((prev_commit, prev_ontology, prev_inner)) = candidate
+                && self.try_reuse_terminology(&prev_inner, prev_commit, &view, opts, &mut memory)?
+            {
+                drop(memory);
+                let mut cache = self.ds.state().ontology_cache.lock();
+                let retired = cache
+                    .iter()
+                    .position(|entry| entry.key == key)
+                    .map(|index| cache.remove(index))
+                    .or_else(|| (cache.len() >= CACHE_ENTRIES).then(|| cache.remove(0)));
+                cache.push(CacheEntry {
+                    key,
+                    req_key,
+                    commit: view.commit,
+                    generation: view.generation.name.clone(),
+                    ontology: prev_ontology.clone(),
+                    graphs: graphs.clone(),
+                    requested,
+                    imports: resolved.imports.clone(),
+                    closure: closure.clone(),
+                    warnings: resolved.warnings.clone(),
+                    inner: prev_inner.clone(),
+                });
+                drop(cache);
+                drop(retired);
+                let origin_ontology = prev_ontology.clone();
+                let mut opened = Opened {
+                    ontology: prev_ontology,
+                    snapshot: view.clone(),
+                    graphs,
+                    requested,
+                    imports: resolved.imports,
+                    closure,
+                    warnings: resolved.warnings,
+                    cached: false,
+                    inferences: None,
+                    inner: prev_inner,
+                    origin_ontology,
+                    source: snap.clone(),
+                    view,
+                    request_bytes: 0,
+                };
+                opened.inferences = self.inferences(&opened, record.as_ref());
+                return Ok(opened);
             }
+        }
+        let (ontology, mut inner) = read_store(
+            &view,
+            &graph_ids,
+            requested,
+            req.mode,
+            opts,
+            Some(&mut memory),
+        )?;
+        check(opts)?;
+        // the triples of SWRL rules that a classification finds and keeps with the
+        // ontology ([`SharedOntology::rule_triples`]), which are bounded
+        memory.grow(classify::RuleTriples::BYTES)?;
+        let mut keep = keep && ontology.triples.len() <= CACHE_MAX_TRIPLES;
+        if keep && let Some(pool) = self.ds.pool() {
+            keep = kept::admit_cached_memory(opts, pool, &mut memory);
+        }
+        let request_bytes = if keep { 0 } else { memory.bytes() };
+        let lease = memory.into_lease().map(Arc::new);
+        inner._memory = lease.clone();
+        let ontology = Arc::new(SharedOntology {
+            value: ontology,
+            _memory: lease,
+            rules: std::sync::OnceLock::new(),
+            rules_search: parking_lot::Mutex::new(()),
+        });
+        let inner = Arc::new(inner);
+        if keep {
+            let mut cache = self.ds.state().ontology_cache.lock();
+            let retired = cache
+                .iter()
+                .position(|entry| entry.key == key)
+                .map(|index| cache.remove(index))
+                .or_else(|| (cache.len() >= CACHE_ENTRIES).then(|| cache.remove(0)));
             cache.push(CacheEntry {
                 key,
+                req_key,
+                commit: view.commit,
+                generation: view.generation.name.clone(),
                 ontology: ontology.clone(),
                 graphs: graphs.clone(),
                 requested,
@@ -1302,10 +1902,13 @@ impl Ontologies {
                 warnings: resolved.warnings.clone(),
                 inner: inner.clone(),
             });
+            drop(cache);
+            drop(retired);
         }
+        let origin_ontology = ontology.clone();
         let mut opened = Opened {
             ontology,
-            snapshot: view,
+            snapshot: view.clone(),
             graphs,
             requested,
             imports: resolved.imports,
@@ -1314,9 +1917,216 @@ impl Ontologies {
             cached: false,
             inferences: None,
             inner,
+            origin_ontology,
+            source: snap.clone(),
+            view,
+            request_bytes,
         };
         opened.inferences = self.inferences(&opened, record.as_ref());
         Ok(opened)
+    }
+
+    /// Checks via the store's commit log whether every quad changed between `prev_commit`
+    /// and `view` is guaranteed to lie outside `read_store`'s terminology selection.
+    fn try_reuse_terminology(
+        &self,
+        prev: &Inner,
+        prev_commit: u64,
+        view: &Snapshot,
+        opts: &QueryOptions,
+        memory: &mut crate::reasoning::memory::Memory,
+    ) -> Result<bool> {
+        let view_rdf_type = view.lookup_iri(vocab::RDF_TYPE);
+        if prev.rdf_type != view_rdf_type {
+            return Ok(false);
+        }
+        let live_graph_ids: Vec<Id> = prev.graph_ids.iter().flatten().copied().collect();
+        let diff_opts = crate::store::DiffOptions {
+            max_quads: 4096,
+            cancel: opts.cancel.clone(),
+            cancellation: opts.cancellation.clone(),
+            deadline: opts.deadline,
+            graphs: None,
+            ..Default::default()
+        };
+        let diff_base = memory.bytes();
+        let id_changes = {
+            let mem = std::cell::RefCell::new(&mut *memory);
+            let admit = |bytes: u64| mem.borrow_mut().grow(bytes);
+            let release = |bytes: u64| {
+                let mut m = mem.borrow_mut();
+                let target = m.bytes().saturating_sub(bytes);
+                m.shrink_to(target);
+            };
+            match self.ds.store().changed_ids_metered(
+                prev_commit,
+                view,
+                &live_graph_ids,
+                &diff_opts,
+                Some(&admit),
+                &release,
+            ) {
+                Ok(Some(changes)) => changes,
+                Ok(None) => {
+                    mem.borrow_mut().shrink_to(diff_base);
+                    return Ok(false);
+                }
+                Err(Error::BudgetExceeded(b)) if b.kind == crate::error::BudgetKind::Rows => {
+                    mem.borrow_mut().shrink_to(diff_base);
+                    return Ok(false);
+                }
+                Err(e) => {
+                    mem.borrow_mut().shrink_to(diff_base);
+                    return Err(e);
+                }
+            }
+        };
+        let mut non_eager_preds: FxHashSet<Id> = FxHashSet::default();
+        let mut non_eager_preds_bytes = 0usize;
+        let mut non_structural_types: FxHashSet<Id> = FxHashSet::default();
+        let mut non_structural_types_bytes = 0usize;
+        let insert_admitted_id = |set: &mut FxHashSet<Id>,
+                                  table_bytes: &mut usize,
+                                  id: Id,
+                                  memory: &mut crate::reasoning::memory::Memory|
+         -> Result<()> {
+            if set.len() == set.capacity() {
+                let next_cap = sparkles_budget::sizes::table_grown(set.capacity(), set.len(), 1);
+                let next_table = sparkles_budget::sizes::table_bytes_for::<Id>(next_cap);
+                memory.grow(next_table as u64)?;
+                set.insert(id);
+                let actual_table = sparkles_budget::sizes::table_bytes_for::<Id>(set.capacity());
+                let old_table = *table_bytes;
+                *table_bytes = actual_table;
+                if actual_table > next_table {
+                    memory.grow((actual_table - next_table) as u64)?;
+                    let target = memory.bytes().saturating_sub(old_table as u64);
+                    memory.shrink_to(target);
+                } else {
+                    let release = old_table.saturating_add(next_table - actual_table);
+                    let target = memory.bytes().saturating_sub(release as u64);
+                    memory.shrink_to(target);
+                }
+            } else {
+                set.insert(id);
+            }
+            Ok(())
+        };
+        let mut reusable = true;
+        for (i, (quad, _added)) in id_changes.iter().enumerate() {
+            if i.is_multiple_of(1024)
+                && let Err(e) = check(opts)
+            {
+                drop((non_eager_preds, non_structural_types, id_changes));
+                memory.shrink_to(diff_base);
+                return Err(e);
+            }
+            if prev.terminological.contains(&quad[1])
+                || prev.mains.contains(quad)
+                || prev
+                    .reification_triples
+                    .contains(&[quad[0], quad[1], quad[2]])
+            {
+                reusable = false;
+                break;
+            }
+            if Some(quad[1]) == view_rdf_type {
+                if prev.class_nodes.contains(&quad[2]) {
+                    reusable = false;
+                    break;
+                }
+                if !non_structural_types.contains(&quad[2]) {
+                    let term_before = memory.bytes();
+                    let term =
+                        match crate::reasoning::memory::term(view, quad[2], memory, &mut || {
+                            check(opts)
+                        }) {
+                            Ok(t) => t,
+                            Err(e) => {
+                                drop((non_eager_preds, non_structural_types, id_changes));
+                                memory.shrink_to(diff_base);
+                                return Err(e);
+                            }
+                        };
+                    let Some(term) = term else {
+                        memory.shrink_to(term_before);
+                        reusable = false;
+                        break;
+                    };
+                    let is_structural = matches!(
+                        &term,
+                        Term::NamedNode(n) if vocab::STRUCTURAL_TYPES.contains(&n.as_str())
+                    );
+                    drop(term);
+                    memory.shrink_to(term_before);
+                    if is_structural {
+                        reusable = false;
+                        break;
+                    }
+                    if let Err(e) = insert_admitted_id(
+                        &mut non_structural_types,
+                        &mut non_structural_types_bytes,
+                        quad[2],
+                        memory,
+                    ) {
+                        drop((non_eager_preds, non_structural_types, id_changes));
+                        memory.shrink_to(diff_base);
+                        return Err(e);
+                    }
+                }
+            } else if !non_eager_preds.contains(&quad[1]) {
+                let term_before = memory.bytes();
+                let term = match crate::reasoning::memory::term(view, quad[1], memory, &mut || {
+                    check(opts)
+                }) {
+                    Ok(t) => t,
+                    Err(e) => {
+                        drop((non_eager_preds, non_structural_types, id_changes));
+                        memory.shrink_to(diff_base);
+                        return Err(e);
+                    }
+                };
+                let Some(term) = term else {
+                    memory.shrink_to(term_before);
+                    reusable = false;
+                    break;
+                };
+                let eager = match &term {
+                    Term::NamedNode(n) => {
+                        let p = n.as_str();
+                        vocab::STRUCTURAL_PREDICATES.contains(&p)
+                            || vocab::FACETS.contains(&p)
+                            || vocab::BUILTIN_ANNOTATION_PROPERTIES.contains(&p)
+                    }
+                    _ => true,
+                };
+                drop(term);
+                memory.shrink_to(term_before);
+                if eager {
+                    reusable = false;
+                    break;
+                }
+                if let Err(e) = insert_admitted_id(
+                    &mut non_eager_preds,
+                    &mut non_eager_preds_bytes,
+                    quad[1],
+                    memory,
+                ) {
+                    drop((non_eager_preds, non_structural_types, id_changes));
+                    memory.shrink_to(diff_base);
+                    return Err(e);
+                }
+            }
+        }
+        drop((non_eager_preds, non_structural_types, id_changes));
+        memory.shrink_to(diff_base);
+        Ok(reusable)
+    }
+
+    fn can_keep(&self, o: &Opened, opts: &QueryOptions) -> bool {
+        !opts.no_cache
+            && o.request_bytes == 0
+            && (self.ds.pool().is_some() || (opts.pool.is_none() && opts.grant.is_none()))
     }
 
     /// The inferences `o` read, when `record` made it read the inferred graph and the
@@ -1326,11 +2136,23 @@ impl Ontologies {
         o: &Opened,
         record: Option<&crate::reasoning::ReasoningRecord>,
     ) -> Option<Inferences> {
+        self.inferences_of(&o.graphs, &o.inner.graph_ids, o.snapshot.commit, record)
+    }
+
+    /// [`inferences`](Self::inferences) of a read of `graphs`, with their store ids, at
+    /// `commit`.
+    fn inferences_of(
+        &self,
+        graphs: &[GraphRef],
+        graph_ids: &[Option<Id>],
+        commit: u64,
+        record: Option<&crate::reasoning::ReasoningRecord>,
+    ) -> Option<Inferences> {
         let record = record?;
         let inferred = GraphRef::Named(INFERRED_GRAPH.to_string());
-        let n = o.graphs.iter().position(|g| *g == inferred)?;
-        o.inner.graph_ids.get(n).copied().flatten()?;
-        let f = crate::reasoning::freshness(record, self.ds.store(), o.snapshot.commit);
+        let n = graphs.iter().position(|g| *g == inferred)?;
+        graph_ids.get(n).copied().flatten()?;
+        let f = crate::reasoning::freshness(record, self.ds.store(), commit);
         Some(Inferences {
             profile: record.profile.clone(),
             graph: n as u32,
@@ -1388,6 +2210,114 @@ impl Ontologies {
         self.edit_with(req, edit, None, opts, Extra::default())
     }
 
+    /// Acquire the writer lock, check preconditions, protected-branch status and target
+    /// graph write permissions, let `prepare_req` populate the head-bound request
+    /// (such as import targets captured under the writer lock), open the ontology from
+    /// the writer head snapshot, run `build` against that opened ontology to produce the
+    /// [`EditRequest`] and an extra return value, and commit the edit on that exact
+    /// snapshot.
+    ///
+    /// For dry runs (`opts.write.dry_run.is_some()`), any failing precondition is checked
+    /// before `build` runs and immediately reported through `txn.commit()` as a coherent
+    /// [`Error::DryRun`] preview with `Outcome::PreconditionFailed`.
+    pub fn edit_from_head<T, E, P, F>(
+        &self,
+        base_req: &OntologyRequest,
+        target_graph: Option<&GraphRef>,
+        message: Option<&str>,
+        opts: &QueryOptions,
+        prepare_req: P,
+        build: F,
+    ) -> std::result::Result<(EditOutcome, T), EditFromHeadError<E>>
+    where
+        P: FnOnce(&Arc<Snapshot>, &mut OntologyRequest),
+        F: FnOnce(&Opened) -> std::result::Result<(EditRequest, T), E>,
+    {
+        base_req.validate().map_err(EditFromHeadError::Store)?;
+        self.check_unpinned("an edit")
+            .map_err(EditFromHeadError::Store)?;
+        if base_req.at.is_some() {
+            return Err(EditFromHeadError::Store(Error::invalid(
+                "an edit starts from the head: leave out 'at'",
+            )));
+        }
+        if base_req.inferences {
+            return Err(EditFromHeadError::Store(Error::invalid(
+                "an edit changes the asserted axioms: leave out 'inferences'",
+            )));
+        }
+        let opts = self.anchored(opts).map_err(EditFromHeadError::Store)?;
+        let store = self.ds.store();
+        let mut wopts = opts.write.clone();
+        if wopts.graphs.is_none() {
+            wopts.graphs = opts.graphs.clone();
+        }
+        if let Some(m) = message {
+            wopts.message = Some(Arc::from(m));
+        }
+        if wopts.deadline.is_none() {
+            wopts.deadline = opts.deadline;
+        }
+        if wopts.cancel.is_none() {
+            wopts.cancel = opts.cancel.clone();
+        }
+        let mut txn = store
+            .try_write_with(CommitKind::Update, wopts)
+            .map_err(EditFromHeadError::Store)?;
+        txn.check_protected().map_err(EditFromHeadError::Store)?;
+        let target = target_graph
+            .cloned()
+            .unwrap_or_else(|| base_req.graphs()[0].clone());
+        let target_id = match &target {
+            GraphRef::Default => Id::DEFAULT_GRAPH,
+            GraphRef::Named(g) => txn
+                .intern(&Term::NamedNode(
+                    oxrdf::NamedNode::new(g.as_str()).map_err(|e| {
+                        EditFromHeadError::Store(Error::invalid(format!("graph <{g}>: {e}")))
+                    })?,
+                ))
+                .map_err(EditFromHeadError::Store)?,
+        };
+        txn.check_graph_writable(target_id)
+            .map_err(EditFromHeadError::Store)?;
+        if txn.is_dry_run()
+            && let Err(pre_err) = txn.check_precondition()
+        {
+            // Report stale preconditions through the normal dry-run commit preview so the
+            // response carries dry-run headers and `outcome: "precondition-failed"` (412)
+            // instead of running `build` against a stale snapshot.
+            return match txn.commit() {
+                Err(e) => Err(EditFromHeadError::Store(e)),
+                Ok(_) => Err(EditFromHeadError::Store(pre_err)),
+            };
+        }
+        let head = txn.base().clone();
+        let mut req = base_req.clone();
+        prepare_req(&head, &mut req);
+        let o = self
+            .open_at_in_txn(&head, &req, &opts)
+            .map_err(EditFromHeadError::Store)?;
+        let (edit, extra_val) = build(&o).map_err(EditFromHeadError::Build)?;
+        for ax in edit.add.iter().chain(&edit.remove) {
+            sparkles_owl::validate::axiom(ax)
+                .map_err(|e| EditFromHeadError::Store(Error::invalid(e.0)))?;
+        }
+        let outcome = self
+            .apply_edit_in_txn(
+                txn,
+                head,
+                o,
+                &req,
+                &edit,
+                target_id,
+                None,
+                &opts,
+                Extra::default(),
+            )
+            .map_err(EditFromHeadError::Store)?;
+        Ok((outcome, extra_val))
+    }
+
     /// [`edit`](Self::edit), also removing what mentions `entity`, selected from the
     /// head under the writer lock.
     fn edit_with(
@@ -1396,9 +2326,10 @@ impl Ontologies {
         edit: &EditRequest,
         entity: Option<&str>,
         opts: &QueryOptions,
-        mut extra: Extra<'_>,
+        extra: Extra<'_>,
     ) -> Result<EditOutcome> {
         req.validate()?;
+        self.check_unpinned("an edit")?;
         if req.at.is_some() {
             return Err(Error::invalid(
                 "an edit starts from the head: leave out 'at'",
@@ -1429,7 +2360,7 @@ impl Ontologies {
         }
         let mut txn = store.try_write_with(CommitKind::Update, wopts)?;
         let head = txn.base().clone();
-        let o = self.open_at(&head, req, &opts)?;
+        let o = self.open_at_in_txn(&head, req, &opts)?;
         let target = edit
             .graph
             .clone()
@@ -1441,6 +2372,22 @@ impl Ontologies {
                     .map_err(|e| Error::invalid(format!("graph <{g}>: {e}")))?,
             ))?,
         };
+        self.apply_edit_in_txn(txn, head, o, req, edit, target_id, entity, &opts, extra)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn apply_edit_in_txn(
+        &self,
+        mut txn: crate::store::WriteTxn<'_>,
+        head: Arc<Snapshot>,
+        o: Opened,
+        req: &OntologyRequest,
+        edit: &EditRequest,
+        target_id: Id,
+        entity: Option<&str>,
+        opts: &QueryOptions,
+        mut extra: Extra<'_>,
+    ) -> Result<EditOutcome> {
         let mut outcome = Plan::default();
         // removals edit the graphs the request names and the target it names (§5.4):
         // an axiom read from an imported graph is removed there only when the edit
@@ -1490,7 +2437,7 @@ impl Ontologies {
                     })
                     .map(|(a, _)| a.clone()),
             );
-            o.assertions(&opts, |ax, _, g| {
+            o.assertions(opts, |ax, _, g| {
                 if let Some(ax) = ax
                     && scope.contains(&g)
                     && ax.mentions(iri)
@@ -1596,7 +2543,7 @@ impl Ontologies {
         }
         let mut count_deleted = 0;
         for q in deleted {
-            check(&opts)?;
+            check(opts)?;
             if txn.delete(q)? {
                 count_deleted += 1;
             }
@@ -1610,24 +2557,20 @@ impl Ontologies {
                 continue;
             }
             // present after the removals above: a form this edit removed is not
-            let mut present = true;
-            for form in ax.normal_forms() {
+            let present = ax.for_each_normal_form(|form| -> Result<bool> {
                 let kept =
-                    if done.get(&form) == Some(&true) {
+                    if done.get(form.as_ref()) == Some(&true) {
                         // removed here, but it may still be read from a graph outside the
                         // scope, or as an assertion this transaction left
-                        o.ontology.axioms.get(&form).is_some_and(|origins| {
+                        o.ontology.axioms.get(form.as_ref()).is_some_and(|origins| {
                             origins.iter().any(|x| !scope.contains(&x.graph))
-                        }) || assertion_quads(&o, &form, &txn, &all_graphs)?.is_some()
+                        }) || assertion_quads(&o, form.as_ref(), &txn, &all_graphs)?.is_some()
                     } else {
-                        o.ontology.contains(&form)
-                            || assertion_quads(&o, &form, &txn, &all_graphs)?.is_some()
+                        o.ontology.contains(form.as_ref())
+                            || assertion_quads(&o, form.as_ref(), &txn, &all_graphs)?.is_some()
                     };
-                if !kept {
-                    present = false;
-                    break;
-                }
-            }
+                Ok(kept)
+            })?;
             if present {
                 outcome.present += 1;
                 continue;
@@ -1676,7 +2619,7 @@ impl Ontologies {
         let mut labels: FxHashMap<String, Id> = FxHashMap::default();
         let mut inserted = 0;
         for ax in &adding {
-            check(&opts)?;
+            check(opts)?;
             for t in write::axiom_triples(ax, &mut fresh) {
                 let s = subject_term(&t.subject);
                 let q = [
@@ -1758,6 +2701,25 @@ fn encode(
     })
 }
 
+/// Error returned by [`Ontologies::edit_from_head`].
+pub enum EditFromHeadError<E> {
+    Store(Error),
+    Build(E),
+}
+
+impl Opened {
+    /// Whether `ax` is already present in this opened ontology, checking both the loaded
+    /// terminology (`self.ontology`) and store-resident ABox assertions on `self.snapshot`
+    /// across all graphs read — matching [`Ontologies::edit`].
+    pub fn contains_axiom(&self, ax: &Axiom) -> Result<bool> {
+        let all_graphs: BTreeSet<u32> = (0..self.graphs.len() as u32).collect();
+        ax.for_each_normal_form(|form| {
+            Ok(self.ontology.contains(form.as_ref())
+                || snapshot_assertion_quads(self, form.as_ref(), &all_graphs, None)?.is_some())
+        })
+    }
+}
+
 /// The stored quads of an assertion that the open read left in the store, in every
 /// graph read; `None` when it has none. Such an assertion is one triple: the one the
 /// forward mapping writes, or for an equality or inequality of two individuals, that
@@ -1768,8 +2730,17 @@ fn assertion_quads(
     txn: &crate::store::WriteTxn<'_>,
     graphs: &BTreeSet<u32>,
 ) -> Result<Option<Vec<[Id; 4]>>> {
+    snapshot_assertion_quads(o, ax, graphs, Some(txn))
+}
+
+fn snapshot_assertion_quads(
+    o: &Opened,
+    ax: &Axiom,
+    graphs: &BTreeSet<u32>,
+    txn: Option<&crate::store::WriteTxn<'_>>,
+) -> Result<Option<Vec<[Id; 4]>>> {
     use sparkles_owl::AxiomKind as K;
-    if !ax.annotations.is_empty() {
+    if !ax.annotations.is_empty() || write::axiom_triple_count(ax) != 1 {
         return Ok(None);
     }
     let mut fresh = || oxrdf::BlankNode::new_unchecked(format!("{FRESH}x"));
@@ -1803,8 +2774,13 @@ fn assertion_quads(
             }
             let q = [s, p, obj, *g];
             // through the caller's view, so a protected triple is absent, and as this
-            // transaction leaves it
-            if snap.contains(&q)? && txn.contains(&q)? {
+            // transaction leaves it (when inside a write transaction)
+            if snap.contains(&q)?
+                && match txn {
+                    Some(tx) => tx.contains(&q)?,
+                    None => true,
+                }
+            {
                 out.push(q);
             }
         }
@@ -1896,7 +2872,13 @@ fn read_store(
     requested: usize,
     mode: Mode,
     opts: &QueryOptions,
+    memory: Option<&mut crate::reasoning::memory::Memory>,
 ) -> Result<(read::Ontology, Inner)> {
+    let mut memory = memory;
+    let base = memory.as_ref().map_or(0, |memory| memory.bytes());
+    if let Some(memory) = &mut memory {
+        memory.grow((graph_ids.len() * 128 + 8192) as u64)?;
+    }
     let graph_of_id: FxHashMap<Id, u32> = graph_ids
         .iter()
         .enumerate()
@@ -1908,8 +2890,10 @@ fn read_store(
         quads: Vec::new(),
         seen: FxHashSet::default(),
         opts,
+        memory: memory.as_deref_mut(),
     };
     let mut terminological: FxHashSet<Id> = FxHashSet::default();
+    let mut class_nodes: FxHashSet<Id> = FxHashSet::default();
     let predicates = vocab::STRUCTURAL_PREDICATES
         .iter()
         .chain(vocab::FACETS.iter())
@@ -1922,7 +2906,8 @@ fn read_store(
             c.prefix(&[id.0])?;
         }
     }
-    if let Some(rdf_type) = snap.lookup_iri(vocab::RDF_TYPE) {
+    let rdf_type = snap.lookup_iri(vocab::RDF_TYPE);
+    if let Some(rdf_type) = rdf_type {
         let before = c.quads.len();
         for t in vocab::STRUCTURAL_TYPES {
             if let Some(o) = snap.lookup_iri(t) {
@@ -1954,11 +2939,13 @@ fn read_store(
         for b in bnodes {
             check(opts)?;
             c.prefix(&[rdf_type.0, b.0])?;
+            class_nodes.insert(b);
         }
     }
     // the main triples of reified axioms whose predicate was not read: an annotated
     // assertion keeps its main triple outside the terminology's predicates
     let mut mains: FxHashSet<[Id; 4]> = FxHashSet::default();
+    let mut reification_triples: FxHashSet<[Id; 3]> = FxHashSet::default();
     let ids = |p: &str| snap.lookup_iri(p);
     if let (Some(src), Some(prop), Some(tgt)) = (
         ids(vocab::OWL_ANNOTATED_SOURCE),
@@ -1984,25 +2971,45 @@ fn read_store(
                 continue;
             };
             check(opts)?;
-            for g in &graphs {
-                let q = [s, p, o, *g];
-                if !terminological.contains(&p) && snap.contains(&q)? && c.seen.insert(q) {
-                    c.quads.push(q);
-                    mains.insert(q);
+            if !terminological.contains(&p) {
+                reification_triples.insert([s, p, o]);
+                for g in &graphs {
+                    let q = [s, p, o, *g];
+                    if snap.contains(&q)? && c.push(q)? {
+                        mains.insert(q);
+                    }
                 }
             }
         }
     }
-    let quads = c.quads;
-    finish(
-        snap,
-        quads,
-        &graph_of_id,
+    let (ontology, inner) = c.finish(
         graph_ids.len(),
         requested,
         mode,
-        (terminological, mains),
-    )
+        (
+            terminological,
+            mains,
+            reification_triples,
+            class_nodes,
+            rdf_type,
+        ),
+    )?;
+    drop(graph_of_id);
+    if let Some(memory) = memory {
+        use sparkles_budget::sizes::table_bytes_for;
+        let retained = ontology.retained_bytes()
+            + size_of::<Inner>()
+            + inner.quads.capacity() * size_of::<[Id; 4]>()
+            + inner.graph_ids.capacity() * size_of::<Option<Id>>()
+            + table_bytes_for::<Id>(inner.terminological.capacity())
+            + table_bytes_for::<[Id; 4]>(inner.mains.capacity())
+            + table_bytes_for::<[Id; 3]>(inner.reification_triples.capacity())
+            + table_bytes_for::<Id>(inner.class_nodes.capacity());
+        let target = base.saturating_add(retained as u64);
+        memory.cover(target)?;
+        memory.shrink_to(target);
+    }
+    Ok((ontology, inner))
 }
 
 /// The quads of the graphs read that POS prefixes select, each once.
@@ -2012,23 +3019,36 @@ struct Collect<'a> {
     quads: Vec<[Id; 4]>,
     seen: FxHashSet<[Id; 4]>,
     opts: &'a QueryOptions,
+    memory: Option<&'a mut crate::reasoning::memory::Memory>,
 }
 
 impl Collect<'_> {
+    fn push(&mut self, quad: [Id; 4]) -> Result<bool> {
+        if self.seen.contains(&quad) {
+            return Ok(false);
+        }
+        if let Some(memory) = &mut self.memory {
+            memory.grow(512)?;
+        }
+        self.seen.insert(quad);
+        self.quads.push(quad);
+        Ok(true)
+    }
+
     fn prefix(&mut self, prefix: &[u64]) -> Result<()> {
         let mut n = 0usize;
-        let (graphs, seen, quads, opts) = (self.graphs, &mut self.seen, &mut self.quads, self.opts);
+        let (snap, graphs, opts) = (self.snap, self.graphs, self.opts);
         let mut each = |q: [Id; 4]| -> Result<()> {
             n += 1;
             if n.is_multiple_of(4096) {
                 check(opts)?;
             }
-            if graphs.contains_key(&q[3]) && seen.insert(q) {
-                quads.push(q);
+            if graphs.contains_key(&q[3]) {
+                self.push(q)?;
             }
             Ok(())
         };
-        self.snap.scan(Perm::Pos, prefix, |c| {
+        snap.scan(Perm::Pos, prefix, |c| {
             match c {
                 Chunk::Block(b, s, e) => {
                     for i in s..e {
@@ -2040,54 +3060,90 @@ impl Collect<'_> {
             Ok(true)
         })
     }
-}
-
-fn finish(
-    snap: &Snapshot,
-    quads: Vec<[Id; 4]>,
-    graph_of_id: &FxHashMap<Id, u32>,
-    graphs: usize,
-    requested: usize,
-    mode: Mode,
-    (terminological, mains): (FxHashSet<Id>, FxHashSet<[Id; 4]>),
-) -> Result<(read::Ontology, Inner)> {
-    let mut triples = Vec::with_capacity(quads.len());
-    let mut graph_of = Vec::with_capacity(quads.len());
-    let mut kept = Vec::with_capacity(quads.len());
-    for q in quads {
-        if let Some(t) = triple_of(snap, &q) {
-            triples.push(t);
-            graph_of.push(graph_of_id[&q[3]]);
-            kept.push(q);
+    #[allow(clippy::type_complexity)]
+    fn finish(
+        self,
+        graph_count: usize,
+        requested: usize,
+        mode: Mode,
+        (terminological, mains, reification_triples, class_nodes, rdf_type): (
+            FxHashSet<Id>,
+            FxHashSet<[Id; 4]>,
+            FxHashSet<[Id; 3]>,
+            FxHashSet<Id>,
+            Option<Id>,
+        ),
+    ) -> Result<(read::Ontology, Inner)> {
+        let Self {
+            snap,
+            quads,
+            graphs: graph_of_id,
+            opts,
+            mut memory,
+            ..
+        } = self;
+        let mut triples = Vec::with_capacity(quads.len());
+        let mut graph_of = Vec::with_capacity(quads.len());
+        let mut kept = Vec::with_capacity(quads.len());
+        for q in quads {
+            let triple = match &mut memory {
+                None => triple_of(snap, &q),
+                Some(memory) => triple_of_admitted(snap, &q, opts, memory)?,
+            };
+            if let Some(t) = triple {
+                triples.push(t);
+                graph_of.push(graph_of_id[&q[3]]);
+                kept.push(q);
+            }
         }
-    }
-    let primary: Vec<u32> = (0..requested.min(graphs) as u32).collect();
-    let o = read::read(
-        triples,
-        graph_of,
-        &primary,
-        ReadOptions {
+        let primary: Vec<u32> = (0..requested.min(graph_count) as u32).collect();
+        let read_opts = ReadOptions {
             mode,
             terminology_only: true,
             max_diagnostics: 0,
-        },
-    );
-    let graph_ids = {
-        let mut ids = vec![None; graphs];
-        for (id, n) in graph_of_id {
-            ids[*n as usize] = Some(*id);
-        }
-        ids
-    };
-    Ok((
-        o,
-        Inner {
-            quads: kept,
-            graph_ids,
-            terminological,
-            mains,
-        },
-    ))
+        };
+        let o =
+            if let Some(memory) = memory {
+                let memory = std::cell::RefCell::new(memory);
+                let refused = std::cell::RefCell::new(None);
+                let admitted =
+                    read::read_admitted(triples, graph_of, &primary, read_opts, &|bytes| {
+                        match check(opts).and_then(|()| memory.borrow_mut().grow(bytes as u64)) {
+                            Ok(()) => true,
+                            Err(error) => {
+                                *refused.borrow_mut() = Some(error);
+                                false
+                            }
+                        }
+                    });
+                match admitted {
+                    Some(ontology) => ontology,
+                    None => return Err(refused.into_inner().expect("reader refused by admission")),
+                }
+            } else {
+                read::read(triples, graph_of, &primary, read_opts)
+            };
+        let graph_ids = {
+            let mut ids = vec![None; graph_count];
+            for (id, n) in graph_of_id {
+                ids[*n as usize] = Some(*id);
+            }
+            ids
+        };
+        Ok((
+            o,
+            Inner {
+                quads: kept,
+                graph_ids,
+                terminological,
+                mains,
+                reification_triples,
+                class_nodes,
+                rdf_type,
+                _memory: None,
+            },
+        ))
+    }
 }
 
 /// The most changed quads an ontology diff reads from the store's diff.
@@ -2152,6 +3208,7 @@ impl Ontologies {
         opts: &QueryOptions,
     ) -> Result<OntologyDiff> {
         req.validate()?;
+        self.refuse_pinned("a diff reads two states of the history")?;
         if req.inferences {
             return Err(Error::invalid(
                 "a diff compares the asserted axioms: leave out 'inferences'",
@@ -2485,7 +3542,17 @@ pub fn rl_warnings(
     let resolved = sparkles_reasoner::inputs::resolve_readable(snap, &inputs, &|_| true);
     let graph_ids: Vec<Option<Id>> = resolved.graphs.iter().map(|g| g.id(snap)).collect();
     let requested = inputs.data_graphs.len();
-    let (ontology, _) = read_store(snap, &graph_ids, requested, Mode::Lenient, opts)?;
+    check(opts)?;
+    let mut memory = crate::reasoning::memory::Memory::query(opts);
+    let (ontology, _) = read_store(
+        snap,
+        &graph_ids,
+        requested,
+        Mode::Lenient,
+        opts,
+        Some(&mut memory),
+    )?;
+    check(opts)?;
     let part = sparkles_owl::profiles::partition(&ontology, Profile::Rl);
     let render = sparkles_owl::ofn::Renderer::new(prefixes.clone());
     let mut out = Vec::new();
@@ -2539,6 +3606,7 @@ pub mod browse;
 pub mod classify;
 pub mod dl_query;
 pub mod file;
+pub mod head;
 pub mod kept;
 pub mod metrics;
 pub mod search;
@@ -2550,3 +3618,9 @@ mod tests;
 
 #[cfg(test)]
 mod individual_lookup_tests;
+
+#[cfg(test)]
+mod head_tests;
+
+#[cfg(test)]
+mod head_gen_tests;

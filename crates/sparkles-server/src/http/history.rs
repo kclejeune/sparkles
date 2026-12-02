@@ -51,32 +51,65 @@ pub(super) fn reject_at(params: &Params) -> ApiResult<()> {
 }
 
 /// The snapshot a read uses: the live one, or the state `at` selects.
-pub(super) fn snapshot_for(
+pub(crate) fn snapshot_for(
     ds: &Dataset,
     at: Option<&At>,
     opts: &QueryOptions,
 ) -> sparkles::Result<(Arc<Snapshot>, Option<Resolved>)> {
+    let (snap, resolved, _) = snapshot_for_limited(ds, at, opts, None)?;
+    Ok((snap, resolved))
+}
+
+/// Like [`snapshot_for`], bounding historical replay memory to `max_memory_bytes` when
+/// given and returning the snapshot's retained byte charge (`0` for live or unbounded
+/// snapshots).
+pub(crate) fn snapshot_for_limited(
+    ds: &Dataset,
+    at: Option<&At>,
+    opts: &QueryOptions,
+    max_memory_bytes: Option<u64>,
+) -> sparkles::Result<(Arc<Snapshot>, Option<Resolved>, u64)> {
     let Some(at) = at else {
-        return Ok((ds.store.snapshot(), None));
+        return Ok((ds.store.snapshot(), None, 0));
     };
     let o = HistoryOptions {
         cancel: opts.cancel.clone(),
         deadline: opts.timeout.map(|t| std::time::Instant::now() + t),
     };
-    let (snap, r) = match ds.store.snapshot_at(at, &o) {
-        // a commit a branch shares with its upstream is read there
-        Err(e) if sparkles::branch::inherited_commit(&e).is_some() => match ds.main() {
-            Some(main) => main.store.branch_snapshot_at(&ds.branch_name(), at, &o)?,
-            None => return Err(e),
+    let (snap, r, retained) = match max_memory_bytes {
+        Some(cap) => match ds.store.snapshot_at_limited_bytes(at, &o, cap) {
+            // a commit a branch shares with its upstream is read there under the same cap
+            Err(e) if sparkles::branch::inherited_commit(&e).is_some() => match ds.main() {
+                Some(main) => {
+                    let (snap, r, _, retained) = main
+                        .store
+                        .snapshot_at_with_branch_limited_bytes(&ds.store, at, &o, cap)?;
+                    (snap, r, retained)
+                }
+                None => return Err(e),
+            },
+            r => r?,
         },
-        r => r?,
+        None => match ds.store.snapshot_at(at, &o) {
+            Err(e) if sparkles::branch::inherited_commit(&e).is_some() => match ds.main() {
+                Some(main) => {
+                    let (snap, r) = main.store.branch_snapshot_at(&ds.branch_name(), at, &o)?;
+                    (snap, r, 0)
+                }
+                None => return Err(e),
+            },
+            r => {
+                let (snap, r) = r?;
+                (snap, r, 0)
+            }
+        },
     };
-    Ok((snap, Some(r)))
+    Ok((snap, Some(r), retained))
 }
 
 /// `Sparkles-At`, `Sparkles-Head`, and for a past state the Memento headers:
 /// `Memento-Datetime` and `Link: <original>; rel="original"` (RFC 7089).
-pub(super) fn history_headers(mut resp: Response, r: Option<&Resolved>, uri: &Uri) -> Response {
+pub(crate) fn history_headers(mut resp: Response, r: Option<&Resolved>, uri: &Uri) -> Response {
     let Some(r) = r else { return resp };
     let h = resp.headers_mut();
     if let Ok(v) = header::HeaderValue::from_str(&r.at.to_string()) {
@@ -149,7 +182,7 @@ fn snapshot_json_for(s: &NamedSnapshot, restricted: bool) -> J {
 }
 
 fn snapshot_json(s: &NamedSnapshot) -> J {
-    json!({
+    let mut json = json!({
         "name": s.name,
         "ref": format!("snapshot:{}", s.name),
         "seq": s.seq,
@@ -160,7 +193,11 @@ fn snapshot_json(s: &NamedSnapshot) -> J {
         "generation": s.generation,
         "reconstructable": s.reconstructable,
         "warm": s.warm,
-    })
+    });
+    if s.text_bytes != 0 {
+        json["textBytes"] = s.text_bytes.into();
+    }
+    json
 }
 
 fn history_json(name: &str, ds: &Dataset, h: &sparkles::history::HistoryStatus) -> J {
@@ -334,6 +371,44 @@ pub(super) async fn list_snapshots(
     })))
 }
 
+pub(super) async fn rebuild_snapshot_text(
+    State(st): St,
+    Path((dataset_name, name)): Path<(String, String)>,
+) -> ApiResult {
+    if st.read_only {
+        return Err(err(StatusCode::FORBIDDEN, "server is read-only"));
+    }
+    let ds = dataset(&st, &dataset_name)?;
+    let (cancel, _cancel_on_drop) = super::cancel_on_drop();
+    let controls = HistoryOptions {
+        cancel: Some(cancel),
+        deadline: std::time::Instant::now().checked_add(st.default_timeout),
+    };
+    blocking(move || {
+        let snapshot = ds.dataset.snapshots().rebuild_text(&name, &controls)?;
+        Ok(Json(snapshot_json(&snapshot)).into_response())
+    })
+    .await
+}
+
+pub(super) async fn drop_snapshot_text(
+    State(st): St,
+    Path((dataset_name, name)): Path<(String, String)>,
+) -> ApiResult {
+    if st.read_only {
+        return Err(err(StatusCode::FORBIDDEN, "server is read-only"));
+    }
+    let ds = dataset(&st, &dataset_name)?;
+    blocking(move || {
+        if ds.dataset.snapshots().drop_text(&name)? {
+            Ok(StatusCode::NO_CONTENT.into_response())
+        } else {
+            Err(err(StatusCode::NOT_FOUND, "snapshot does not exist"))
+        }
+    })
+    .await
+}
+
 pub(super) async fn create_snapshot(
     State(st): St,
     Path(name): Path<String>,
@@ -350,7 +425,7 @@ pub(super) async fn create_snapshot(
         "application/json" => {
             let j: J = serde_json::from_slice(&body)
                 .map_err(|e| err(StatusCode::BAD_REQUEST, format!("invalid JSON: {e}")))?;
-            for k in ["name", "at", "note", "expires", "warm"] {
+            for k in ["name", "at", "note", "expires", "warm", "text"] {
                 match j.get(k) {
                     Some(J::String(v)) => params.0.push((k.to_string(), v.clone())),
                     Some(J::Number(n)) => params.0.push((k.to_string(), n.to_string())),
@@ -389,16 +464,24 @@ pub(super) async fn create_snapshot(
         ),
     };
     let warm = params.get("warm").is_some_and(truthy);
+    let text = params.get("text").is_some_and(truthy);
+    let (cancel, _cancel_on_drop) = super::cancel_on_drop();
+    let controls = HistoryOptions {
+        cancel: Some(cancel),
+        deadline: std::time::Instant::now().checked_add(st.default_timeout),
+    };
     blocking(move || {
-        let (snap, created) = ds.dataset.snapshots().create(
-            &snap_name,
-            &at,
-            &sparkles::history::SnapshotOptions {
-                note,
-                expires_ms: expires,
-                warm,
-            },
-        )?;
+        let options = sparkles::history::SnapshotOptions {
+            note,
+            expires_ms: expires,
+            warm,
+        };
+        let snapshots = ds.dataset.snapshots();
+        let (snap, created) = if text {
+            snapshots.create_with_text(&snap_name, &at, &options, &controls)?
+        } else {
+            snapshots.create(&snap_name, &at, &options)?
+        };
         let status = if created {
             StatusCode::CREATED
         } else {

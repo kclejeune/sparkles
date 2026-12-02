@@ -6,6 +6,7 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+sparkles-budget.workspace = true
 oxiri.workspace = true
 oxrdf.workspace = true
 serde_json.workspace = true
@@ -21,3 +22,8 @@ num-traits = "=0.2.19"
 sparkles-alloc.workspace = true
 oxrdfio.workspace = true
 proptest.workspace = true
+
+# the report's claim fields have a test (roadmap item 1231)
+[[example]]
+name = "el_classify"
+test = true

@@ -171,7 +171,7 @@ shared document model.
   picks the language from the syntax switch. The OpenAPI document and the TypeScript
   client list the new language. The linter checks SHACLC too, which
   [X04](../X04-linter.md#linter-extensions-item-48-part-b) records.
-* **Checks.** `crates/sparkles-fmt/tests/shaclc.rs` runs the corpus under 32 option sets.
+* **Checks.** `crates/sparkles-fmt/tests/integration/shaclc.rs` runs the corpus under 32 option sets.
   Each output parses, gives a shapes graph isomorphic to the input's, keeps every
   comment and formats to itself. The corpus is Jena's `shaclc-valid` pairs and syntax
   tests, the documents of the G03 spec and of the compact syntax draft's examples, and

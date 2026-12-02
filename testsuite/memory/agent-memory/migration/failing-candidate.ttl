@@ -1,0 +1,20 @@
+@prefix ops: <urn:x-sparkles:demo:agent-memory:vocab#> .
+@prefix ex: <urn:x-sparkles:demo:agent-memory:data:> .
+@prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .
+@prefix xsd: <http://www.w3.org/2001/XMLSchema#> .
+
+# Negative migration control: conforms to v1 shapes, but fails v2 SHACL gate on two counts:
+# 1. ex:svc-legacy-gateway is an ops:CriticalService with ops:retentionDays 30 (< 90).
+# 2. ex:team-legacy-ops still carries only deprecated ops:escalationEmail and omits ops:escalationChannel.
+
+ex:team-legacy-ops
+    a ops:Team ;
+    rdfs:label "Legacy Operations"@en ;
+    ops:escalationEmail "legacy-ops@northwind.example" .
+
+ex:svc-legacy-gateway
+    a ops:CriticalService, ops:Service ;
+    rdfs:label "Legacy Edge Gateway"@en ;
+    ops:ownedBy ex:team-legacy-ops ;
+    ops:serviceTier "tier-1" ;
+    ops:retentionDays 30 .

@@ -3,6 +3,7 @@
     python3 -m unittest discover -s scripts/bench-tests
 """
 
+import git_isolation  # noqa: F401, first, so no fixture sees the host Git settings
 import http.server
 import hashlib
 import importlib.util
@@ -420,6 +421,53 @@ class Handler(http.server.BaseHTTPRequestHandler):
         n = int(self.headers.get("Content-Length") or 0)
         sent = self.rfile.read(n).decode()
         Handler.bodies.append((self.path, sent))
+        if self.path == "/http507-stall":
+            self.send_response(507)
+            self.send_header("Content-Type", "text/plain")
+            self.send_header("Content-Length", "1000")
+            self.end_headers()
+            try:
+                self.wfile.write(b"budget ")
+                self.wfile.flush()
+                for _ in range(100):
+                    time.sleep(0.05)
+                    self.wfile.write(b"x")
+                    self.wfile.flush()
+            except OSError:
+                pass
+            return
+        if self.path == "/ask-string-false":
+            body = b'{"head": {}, "boolean": "false"}'
+            self.send_response(200)
+            self.send_header("Content-Type", "application/sparql-results+json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
+        if self.path == "/http507":
+            body = b"query exceeded intermediate row budget (200000000 rows)"
+            self.send_response(507)
+            self.send_header("Content-Type", "text/plain")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
+        if self.path == "/http406":
+            body = b"Accept: application/rdf+xml is not supported"
+            self.send_response(406)
+            self.send_header("Content-Type", "text/plain")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
+        if self.path == "/tsv-plain":
+            body = b"?name1\t?name2\nAlice\tBob\n"
+            self.send_response(200)
+            self.send_header("Content-Type", "text/tab-separated-values")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
         if self.path in ("/tsv", "/tsv-short", "/tsv-chunked-short"):
             body = b'?x\n"1"\n"2"\n'
             self.send_response(200)
@@ -556,6 +604,82 @@ class RequestTests(unittest.TestCase):
         rec, _ = self.answer("/slow", "SELECT ?x { ?s ?p ?x }", max_time="1", ANSWERS_RAW_DIR=raw)
         self.assertEqual(rec["rows"], "error")
         self.assertEqual(os.listdir(raw), [])
+
+    def test_first_and_last_row_previews_are_recorded_for_select_and_streamed_tsv(self):
+        ordered, _ = self.answer("/ok", "SELECT ?x { ?s ?p ?x } ORDER BY ?x")
+        self.assertEqual(ordered["first_row"], {"x": '"2"'})
+        self.assertEqual(ordered["last_row"], {"x": '"1"'})
+        tsv, _ = self.answer("/tsv", "SELECT ?x {}", flags=("--stream-tsv",))
+        self.assertEqual(tsv["first_row"], {"x": '"1"'})
+        self.assertEqual(tsv["last_row"], {"x": '"2"'})
+
+    def test_http_errors_and_nonconformant_tsv_record_explicit_failure_diagnostics(self):
+        budget, _ = self.answer("/http507", "SELECT ?x {}")
+        self.assertEqual(budget["rows"], "error")
+        self.assertEqual(budget["failure_class"], "http-507-budget")
+        self.assertEqual(budget["http_status"], 507)
+        self.assertIn("200000000", budget["response_snippet"])
+
+        unsupported, _ = self.answer("/http406", "CONSTRUCT { ?s ?p ?o } WHERE { ?s ?p ?o }")
+        self.assertEqual(unsupported["rows"], "error")
+        self.assertEqual(unsupported["failure_class"], "http-406-unsupported-format")
+        self.assertEqual(unsupported["http_status"], 406)
+
+        plain_tsv, _ = self.answer("/tsv-plain", "SELECT ?name1 ?name2 {}", flags=("--stream-tsv",))
+        self.assertEqual(plain_tsv["rows"], "error")
+        self.assertEqual(plain_tsv["failure_class"], "unsupported-tsv-dialect")
+
+        timed_out, _ = self.answer("/slow", "SELECT ?x { ?s ?p ?x }", max_time="1")
+        self.assertEqual(timed_out["rows"], "error")
+        self.assertEqual(timed_out["failure_class"], "timeout")
+
+        stalled_err, took = self.answer("/http507-stall", "SELECT ?x {}", max_time="1")
+        self.assertLess(took, 4)
+        self.assertEqual(stalled_err["rows"], "error")
+        self.assertEqual(stalled_err["http_status"], 507)
+        self.assertEqual(stalled_err["failure_class"], "http-507-budget")
+
+        bad_ask, _ = self.answer("/ask-string-false", "ASK { ?s ?p ?o }")
+        self.assertEqual(bad_ask["rows"], "error")
+        self.assertEqual(bad_ask["failure_class"], "invalid-response")
+
+    def test_order_keys_resolves_projected_select_alias_for_bi_q4(self):
+        q = ("Select ?feature (?withFeaturePrice/?withoutFeaturePrice As ?priceRatio) { } "
+             "Order By desc(?withFeaturePrice/?withoutFeaturePrice) ?feature Limit 10")
+        self.assertEqual(ba.order_keys(q, ["feature", "priceRatio"]), ["priceRatio", "feature"])
+        # Case-sensitive variables and distinct IRIs must not falsely match projected aliases.
+        case_diff = "SELECT (?x + 1 AS ?shown) WHERE { VALUES (?x ?X) { (1 0) (2 0) } } ORDER BY DESC(?X + 1)"
+        self.assertIsNone(ba.order_keys(case_diff, ["shown"]))
+        iri_diff = "SELECT (<urn:a>(?x) AS ?shown) WHERE { ?x ?p ?o } ORDER BY DESC(<urn:b>(?x))"
+        self.assertIsNone(ba.order_keys(iri_diff, ["shown"]))
+        # Inline SPARQL comments inside ORDER BY keys must be treated as whitespace.
+        commented = "SELECT ?x WHERE { VALUES ?x { 1 2 } } ORDER BY DESC(?x # sort descending\n)"
+        self.assertEqual(ba.order_keys(commented, ["x"]), ["x"])
+        up = ba.select_record(commented, result(["x"], [lit("1", "integer")], [lit("2", "integer")]), False)
+        down = ba.select_record(commented, result(["x"], [lit("2", "integer")], [lit("1", "integer")]), False)
+        self.assertIn("order", up)
+        self.assertNotEqual(up["order"], down["order"])
+
+        # Full SPARQL VARNAME support (exact W3C PN_CHARS_U/VARNAME ranges, $ prefix), with and without comments.
+        for var in ("é", "1", "a\u200c", "a\u200d", "\u3001a", "\U0001f600"):
+            for query in (
+                f"SELECT ?{var} WHERE {{ VALUES ?{var} {{ 1 2 }} }} ORDER BY DESC(?{var})",
+                f"SELECT ?{var} WHERE {{ VALUES ?{var} {{ 1 2 }} }} ORDER BY DESC(?{var} # comment\n)",
+                f"SELECT ?{var} WHERE {{ VALUES ?{var} {{ 1 2 }} }} ORDER BY ?{var}",
+                f"SELECT ?{var} WHERE {{ VALUES ?{var} {{ 1 2 }} }} ORDER BY ${var}",
+            ):
+                with self.subTest(var=var, query=query):
+                    self.assertEqual(ba.order_keys(query, [var]), [var])
+                    r_up = ba.select_record(query, result([var], [lit("1", "integer")], [lit("2", "integer")]), False)
+                    r_down = ba.select_record(query, result([var], [lit("2", "integer")], [lit("1", "integer")]), False)
+                    self.assertIn("order", r_up)
+                    self.assertNotEqual(r_up["order"], r_down["order"])
+        # U+00B2 (superscript 2) is excluded from PN_CHARS_U / VARNAME.
+        self.assertIsNone(ba.order_keys("SELECT ?\u00b2 WHERE { VALUES ?\u00b2 { 1 2 } } ORDER BY ?\u00b2", ["\u00b2"]))
+        alias_unicode = "SELECT (?x + 1 AS ?é) WHERE { VALUES ?x { 1 2 } } ORDER BY DESC(?x + 1)"
+        self.assertEqual(ba.order_keys(alias_unicode, ["é"]), ["é"])
+        alias_digit = "SELECT (?x + 1 AS $1) WHERE { VALUES ?x { 1 2 } } ORDER BY DESC(?x + 1)"
+        self.assertEqual(ba.order_keys(alias_digit, ["1"]), ["1"])
 
 
 if __name__ == "__main__":

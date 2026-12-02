@@ -1,0 +1,8 @@
+ore_ont_4755 t1 base   median=   139.05 ratio=1.000 range=1.000..1.000 faster=0/10 min=   112.39 minratio=1.000 minfaster=0/10 concl=[1225406]
+ore_ont_4755 t1 fin    median=   143.29 ratio=1.040 range=0.772..1.065 faster=2/10 min=   113.12 minratio=1.046 minfaster=4/10 concl=[1225406]
+ore_ont_4755 t4 base   median=    95.44 ratio=1.000 range=1.000..1.000 faster=0/10 min=    67.98 minratio=1.000 minfaster=0/10 concl=-
+ore_ont_4755 t4 fin    median=    91.67 ratio=0.934 range=0.667..1.193 faster=7/10 min=    69.41 minratio=1.004 minfaster=4/10 concl=-
+ore_ont_9855 t1 base   median=   742.38 ratio=1.000 range=1.000..1.000 faster=0/10 min=   675.86 minratio=1.000 minfaster=0/10 concl=[10851176]
+ore_ont_9855 t1 fin    median=   714.84 ratio=1.006 range=0.929..1.184 faster=4/10 min=   679.09 minratio=1.000 minfaster=5/10 concl=[10851176]
+ore_ont_9855 t4 base   median=   288.28 ratio=1.000 range=1.000..1.000 faster=0/10 min=   250.42 minratio=1.000 minfaster=0/10 concl=-
+ore_ont_9855 t4 fin    median=   288.18 ratio=1.003 range=0.922..1.408 faster=5/10 min=   249.56 minratio=1.018 minfaster=2/10 concl=-

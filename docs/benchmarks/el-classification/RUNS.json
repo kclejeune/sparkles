@@ -1374,6 +1374,1190 @@
     }
    },
    "metadata_note": "Manual record of roadmap item 889 on atlas: three rounds of ore_ont_8737 of every side on one, four and twelve threads, the rounds of GO, ChEBI lite, ore_ont_3836 and ore_ont_13482, the profiles on atlas, and the profiles, rounds and taxonomy sweeps taken on the laptop."
+  },
+  {
+   "run_id": "sha256-e22cec10d3b9a13e2f28b723963b8eb98bf9a99d88e2b0e114f6c22aebe0b548",
+   "path": "runs/sha256-e22cec10d3b9a13e2f28b723963b8eb98bf9a99d88e2b0e114f6c22aebe0b548/record.json",
+   "sha256": "e22cec10d3b9a13e2f28b723963b8eb98bf9a99d88e2b0e114f6c22aebe0b548",
+   "format": "legacy-assessment",
+   "context": {
+    "suite": "el-classification",
+    "scale": "15 ORE 2015 DL development ontologies, Gene Ontology and ChEBI lite",
+    "manifest": {
+     "commits": {
+      "base": "48344bca4066b70552b8305b9caa6248e77e2d82",
+      "candidate": "8b311a59255af60a20689a3cd6df5987ebed541b",
+      "hermit_comparison": "c1619c3726f12c64acf9c05a6554de4fe3ff1a55"
+     },
+     "build_host": "stanley",
+     "build_command": "mbx build -j 8 --release -p sparkles-owl --example el_classify",
+     "rustc": "1.99.1 (58cf8f9c3 2026-10-13)",
+     "binaries_sha256": {
+      "base2": "cf23ad585b136964a838f6ece8cf8ddb7d6e4455084052716d49b35be6459633",
+      "fix": "b7b96085ba6a8ae34ad4e27d097ddafccf20827ea21bdd5018345944722d2227",
+      "fixr": "df98475d34a55bd79b1d87e4d0e2ce34c2b82e43d77fc93fde25b6aa11c10e07",
+      "fixdiagw": "56419c7ff2d765ab6b4805b89e79113cc838f78a50180d3757263d491eb63540"
+     },
+     "data_sha256": {
+      "chebi_lite.ofn": "be39711a4cfe44c245f5a5406445ad7f8284d7df1cb80d0c67a4450057a7c3f4",
+      "go.ofn": "fd3f1a9962e4693bd3d62c8e2a4c8f0fadbdae0d8fd4be583ee813e77c68a375",
+      "ore_ont_10073.owl": "ad0146f453b0f4f75c4a0e91730fe136cda8387b1563b6f8596c882707d6d1b6",
+      "ore_ont_10754.owl": "acd5d5f758e629b0322846bdbecef876350e812966336a20662f260115a1de6d",
+      "ore_ont_10951.owl": "cb814e4020b7c45892ff45a781c1530014721f2f293a4f7f0049fbb4461597ae",
+      "ore_ont_12901.owl": "6b68cf4ade1e3e27961d609ab1e46b456b34617606b9edc2ebad665056895c2d",
+      "ore_ont_1370.owl": "984580a8e09cbad8a44b0413a28dae22c0e49cff296e8bd00ac71af1077af75e",
+      "ore_ont_14375.owl": "021b73ea8a49c9ecce3323c98ac3ce83353e797d5906338d3f2229ffda886660",
+      "ore_ont_14817.owl": "c9ef59caad989ff6ab355038030256b9ac6409c1dd11265fa28e8266b63c100f",
+      "ore_ont_16744.owl": "14e1d911dddd8863c088733a4c27ed66a9323e6ea4e12af7b9c3ac3bf816a4fc",
+      "ore_ont_4510.owl": "9d6246688fe292693f91ced5d096d3c732ccfa1bcf5fb57bad1f25ae2aa8766a",
+      "ore_ont_4572.owl": "b08b653cca5f336c9b278bc8af0111ffba9be0900264f5a7d664ac345e611077",
+      "ore_ont_6132.owl": "8a4bd9612f1aaab4e24e5c0a7c2236867473587d6f1616c165a205f7cbca4077",
+      "ore_ont_8737.owl": "2f5e2478a6a21f304d5c49fa65aa6fc447cf5fe907b3a68ec375da05320f1cc6",
+      "ore_ont_9654.owl": "9b80e89d2d93b66d438ba597a125905f576fd0871502a000ac3676db87eb2513",
+      "ore_ont_9663.owl": "13497cacd9c6fc1035450e50255c8f2d605a7aa85829958aa4c5d9fedfc7c86b",
+      "ore_ont_9855.owl": "73e70d6d8af1c80ae7ce10d8e95cc2bb20e7ff8c6bc600d3f0e445bb59dbd9d4"
+     }
+    },
+    "settings": {
+     "rounds": 6,
+     "threads": [
+      1,
+      4
+     ],
+     "scope": "One process per file, arm and thread count, with a 13 GiB systemd scope without swap",
+     "lock": "horn-1025b-ab held ~/lanes/.heavy.lock",
+     "arms": {
+      "base": "old binary",
+      "l0": "new binary with the old rule bodies",
+      "l1": "new binary with guarded R7 and reduced copying",
+      "l2": "new binary with default Horn rules",
+      "base-el": "old binary with --el-only on the four main files",
+      "el": "new binary with --el-only on the four main files",
+      "-horn": "--dl-attempt-work 1 on the two Uberon files"
+     }
+    },
+    "durability_classes": [],
+    "legacy_metadata": {
+     "host": {
+      "name": "atlas",
+      "role": "Intel benchmark worker"
+     },
+     "method": "Within each round, compute the ratio of the two process medians. Report the median of the six ratios, their range, and the two-sided percentile interval over all 46656 six-pair resamples with replacement. Median added time is the median of paired differences. Odd and even rounds used reverse arm orders.",
+     "kind": "measurement",
+     "scope": "Atlas classification timing and separately traced HermiT correctness checks"
+    }
+   }
+  },
+  {
+   "run_id": "sha256-5573f8d9ac3c19caf3a624027fa9dfa37fa574fe58ddb0f6aa7134e7f6b37859",
+   "path": "runs/sha256-5573f8d9ac3c19caf3a624027fa9dfa37fa574fe58ddb0f6aa7134e7f6b37859/record.json",
+   "sha256": "5573f8d9ac3c19caf3a624027fa9dfa37fa574fe58ddb0f6aa7134e7f6b37859",
+   "format": "legacy-assessment",
+   "context": {
+    "suite": "el-classification",
+    "scale": "21 hand cases and 968 generated cases. The HermiT-checked phase includes 348 of the generated cases.",
+    "manifest": {
+     "commit": "c1619c3726f12c64acf9c05a6554de4fe3ff1a55",
+     "diagnostic_patch_sha256": "68485372d20d1c45a6d8bb8cc48ed881ad8ced154586d8e56c4c4d17a3ee6e74",
+     "diagnostic_binary_sha256": "bf55846b4c87ecce1a67125e4e7f8f869b533361c29ce366487fe5891d19d338",
+     "rustc": "1.99.1 (58cf8f9c3 2026-10-13)",
+     "mbx": "1.29.1",
+     "build": "mbx build -j 6 --release -p sparkles-owl --example el_classify inside mbx sparkles-task",
+     "atlas_timing_record": "runs/sha256-e22cec10d3b9a13e2f28b723963b8eb98bf9a99d88e2b0e114f6c22aebe0b548/record.json",
+     "fixture_input_sha256": "8d6458e9b9299ffbb7db391df435dcc304d73dff313a785c787943b6d004557c",
+     "fixture_hermit_taxonomy_sha256": "18b901cacf57dbf26f2d70d2c52c073e79d77348db6f982c9e4214378620c332"
+    },
+    "settings": {
+     "threads": [
+      1,
+      8
+     ],
+     "horn_rules_level": 2,
+     "phase_sizes": {
+      "hermit-checked": 369,
+      "generated": 968
+     }
+    },
+    "durability_classes": [],
+    "legacy_metadata": {
+     "host": {
+      "name": "stanley"
+     },
+     "method": "Evaluate the production witness predicate twice on the same post-saturation state, toggling only recognition of a covered successor. Call the ordinary world-reachability routine on both witness sets and record sorted class IRIs before any world runs. The classifier then continues using the enabled result.",
+     "kind": "correctness-evidence",
+     "scope": "Same-snapshot Horn witness and named-class world-selection comparison"
+    }
+   }
+  },
+  {
+   "run_id": "sha256-bd270f0721daa1055ea67a1a7a82a4c4a1ed96732fc09277a3299c1ec8489851",
+   "path": "runs/2026-11-20-el-linear-chains-forge-0134cd85/record.json",
+   "sha256": "bd270f0721daa1055ea67a1a7a82a4c4a1ed96732fc09277a3299c1ec8489851",
+   "format": "legacy-assessment",
+   "context": {
+    "suite": "el-classification",
+    "scale": "ore_ont_8737 and ore_ont_9855 of the ORE 2015 DL development set, GO 2026-07-26, ChEBI lite 256, ore_ont_3836 and ore_ont_13482 of the ORE 2015 EL sample on forge",
+    "manifest": {
+     "sides": {
+      "base": "5f3f69c2, the lane base, origin/main of batch 40",
+      "tip": "0134cd85, the left-linear composition of transitive roles of item 956, whose engine code is that of 05838a64"
+     },
+     "build": "mbx build --release -p sparkles-owl --example el_classify on wally through scripts/remote-ci.sh --cmd, rustc 1.99.1, mbx 1.29.1, both sides from clean checkouts, copied to forge",
+     "commits": {
+      "base": "5f3f69c2",
+      "tip": "0134cd85"
+     },
+     "binaries_sha256": {
+      "base": "618b940ec1e7f2a5c2092eac3aa0937483307dd760a5f28cf4242f4e2be869ee",
+      "tip": "2d3c9e1a725dd63c123a66eb4eec364eddf7cce95cb896792e5e8ff14c572a98"
+     },
+     "data_sha256": {
+      "go.ofn": "fd3f1a9962e4693bd3d62c8e2a4c8f0fadbdae0d8fd4be583ee813e77c68a375",
+      "chebi_lite.ofn": "be39711a4cfe44c245f5a5406445ad7f8284d7df1cb80d0c67a4450057a7c3f4",
+      "ore_ont_8737.owl": "2f5e2478a6a21f304d5c49fa65aa6fc447cf5fe907b3a68ec375da05320f1cc6",
+      "ore_ont_9855.owl": "73e70d6d8af1c80ae7ce10d8e95cc2bb20e7ff8c6bc600d3f0e445bb59dbd9d4",
+      "ore_ont_3836.owl": "fc559045f566b2837188505b707480dc3416b3e699c5188632fa5be3d4cf2473",
+      "ore_ont_13482.owl": "f732cc7d4ebdb45099e421d062e05d64837b22e60b53d6848a723aa8f0e8d971"
+     },
+     "scripts": [
+      "timing.py.txt",
+      "analyze.py.txt",
+      "run.sh.txt",
+      "RULES.md.txt",
+      "make-record.py.txt",
+      "run8737.sh.txt",
+      "insn.sh.txt",
+      "corpus.sh.txt",
+      "stats.patch.txt"
+     ]
+    },
+    "settings": {
+     "threads": "one, four and twelve in the warm rounds, one in the cold rounds",
+     "scope": "one process per run in a 12 GiB systemd scope with at most 1 GiB of swap on forge, no pinning",
+     "lock": "the rounds ran under ~/lanes/.bench.lock and ~/lanes/.heavy.lock as the systemd user unit el-956-timing"
+    },
+    "durability_classes": [],
+    "legacy_metadata": {
+     "host": {
+      "name": "forge",
+      "cpu": "13th Gen Intel(R) Core(TM) i5-13500",
+      "cpus": 20,
+      "ram_mib": 15620
+     },
+     "method": "RULES.md fixed the rules before the run. timing.py ran warm cells of el_classify --threads T --repeat 5, three rounds of ore_ont_8737 and six of GO, ChEBI lite, ore_ont_3836, ore_ont_13482 and ore_ont_9855, and cold cells of --threads 1 --repeat 1 of ore_ont_3836 and ore_ont_13482 in twenty rounds, the base first in odd rounds and the tip first in even ones, then one untimed run per file and side on four threads that wrote the taxonomy. analyze.py takes each side's median over the rounds, the ratio of the medians and a 95% bootstrap interval over whole rounds, and applies the Intel rule of AGENTS.md.",
+     "kind": "measurement"
+    }
+   },
+   "metadata_note": "Manual record of roadmap item 956 on forge: the rounds of ore_ont_8737, GO, ChEBI lite, ore_ont_3836, ore_ont_13482 and ore_ont_9855 on one, four and twelve threads, the cold rounds of ore_ont_3836 and ore_ont_13482, the taxonomy hashes, and the instruction counts, message counts and taxonomy sweeps taken on the laptop."
+  },
+  {
+   "run_id": "sha256-780481bb0fe38e430cadf00685be81d3a396eda3539cee5dfd1ce778a21ff0ff",
+   "path": "runs/2026-11-21-el-index-alloc-forge-89deb60f/record.json",
+   "sha256": "780481bb0fe38e430cadf00685be81d3a396eda3539cee5dfd1ce778a21ff0ff",
+   "format": "legacy-assessment",
+   "context": {
+    "suite": "el-classification",
+    "scale": "ore_ont_13482 of the ORE 2015 EL sample, GO 2026-07-26 and ChEBI lite 256 on forge, with separate atlas rounds and the laptop's counts and corpus sweep",
+    "manifest": {
+     "sides": {
+      "base": "b47b582b, origin/main, the lane base",
+      "e21": "15a9f9b2, the allocation-free profile check (el_first)",
+      "tip": "89deb60f, e21 and the role table looked up by IRI (Interner::object_role)",
+      "clone": "89deb60f with a dropped copy of the IRI at each role found, a layout probe run on atlas only, uncommitted"
+     },
+     "build": "~/.local/bin/sparkles-heavy-run 8 mbx build --release -p sparkles-owl --example el_classify on stanley, the laptop, mbx 1.29.1, rustc 1.99.1, copied to forge and atlas",
+     "commits": {
+      "base": "b47b582b",
+      "e21": "15a9f9b2",
+      "tip": "89deb60f"
+     },
+     "binaries_sha256": {
+      "base": "c2551d058fc649ef0e4b1d525b794a12ba6a8c6674f8114f10b285d24ee091d2",
+      "e21": "4bd50e05d3e805e3fe3b3a26ca916e6cfe4fb0aec850b06414795c1177490cc7",
+      "tip": "378c970b9f21cb213df4e999233cc9ec6e97aad1573c6847a47aa2bade3c0d42"
+     },
+     "data_sha256": {
+      "chebi_lite.ofn": "be39711a4cfe44c245f5a5406445ad7f8284d7df1cb80d0c67a4450057a7c3f4",
+      "go.ofn": "fd3f1a9962e4693bd3d62c8e2a4c8f0fadbdae0d8fd4be583ee813e77c68a375",
+      "ore_ont_13482.owl": "f732cc7d4ebdb45099e421d062e05d64837b22e60b53d6848a723aa8f0e8d971"
+     }
+    },
+    "settings": {
+     "threads": "one and four",
+     "pinning": "taskset on P-cores of separate physical cores, cpu 2 on one thread and cpus 2, 4, 6 and 8 on four",
+     "scope": "one process per run in a 12 GiB systemd scope without swap, with a 900 s timeout",
+     "lock": "the rounds ran under ~/lanes/.bench.lock and ~/lanes/.heavy.lock as the systemd user unit el-index-alloc-ab, alone on the host"
+    },
+    "durability_classes": [],
+    "legacy_metadata": {
+     "host": {
+      "name": "forge",
+      "cpu": "13th Gen Intel(R) Core(TM) i5-13500",
+      "cpus": 20,
+      "ram_mib": 15620
+     },
+     "method": "timing.sh ran nine rounds on forge of the three sides in an order that rotates with the round and thread count, one process per side, file and thread count, with --repeat 5 on ore_ont_13482 and GO and 3 on ChEBI lite. analyze.py takes the median over the rounds of each process's median classification and of its last classification's index time, the ratio of each side to the base and the range of the rounds' ratios. Each line of the log gives the round, the side, the file, the thread count, the exit status, the first 16 hex digits of the SHA-256 of the sorted taxonomy and report fields.",
+     "kind": "measurement"
+    }
+   },
+   "metadata_note": "Manual record of roadmap item 1269 on forge: nine rounds of the base, the allocation-free profile check and the tip on ore_ont_13482, GO and ChEBI lite on one and four threads, the separate atlas rounds with the layout probe, the laptop's instruction counts and stage probe, and the taxonomy and exclusion sweep."
+  },
+  {
+   "run_id": "sha256-b8c1354645d8d6d2096e590b944adfa2065e47bd09c7b21479319a28f038fb5b",
+   "path": "runs/2026-11-28-rooted-atmost-boat/record.json",
+   "sha256": "b8c1354645d8d6d2096e590b944adfa2065e47bd09c7b21479319a28f038fb5b",
+   "format": "legacy-assessment",
+   "context": {
+    "suite": "rooted-atmost-agreement",
+    "scale": "3,000 generated at-most and 3,000 qualified at-most inputs",
+    "manifest": null,
+    "settings": null,
+    "durability_classes": [],
+    "legacy_metadata": {
+     "host": "Boat bx_9cw43z44",
+     "source": {
+      "base": "05e2278eda08247c44a01f37fa6048ac7ba3597e",
+      "base_binary_sha256": "e8420ab0299f8003323a81fc46be1609b6bd9d07d14025f06d745b67d08dad91",
+      "repair_binary_sha256": "de54eb9b1ec04a4cccc050aafc2499837dd881bfee2e3707bca1b0a7f406e3ab",
+      "repair_sources_sha256": {
+       "crates/sparkles-owl/src/classify/dl_root.rs": "60c4fc3298ce61d53d1c01271f199a2ae5100a7c132883d9f125db7e9660a92f",
+       "crates/sparkles-owl/src/classify/dl_root/count.rs": "2b17317fe413744a73ff308ded246c71446e99815dc504c2e994133da18a6fd0",
+       "crates/sparkles-owl/src/classify/dl_rules.rs": "cf0eef4c6c9f05b705721fc09d77763e71507d84f7844e41bde8b8b0c5e5eced"
+      }
+     },
+     "method": "Rust 1.99.1, Mr. Boxington 1.29.1, mbx build --release -j 1 -p sparkles-owl --example el_classify. Ran el_classify with --rooted --counting, default bounds, cautious and eager expansion on one and four threads. HermiT 1.4.5.519 checked consistency, unsatisfiable named classes and the named subsumption closure. The clean base and repaired example ran on the same worker against the same HermiT references. No timings were compared."
+    }
+   },
+   "metadata_note": "Generated rooted-counting agreement and inference counters on the two at-most sets."
+  },
+  {
+   "run_id": "sha256-33be66d4405e4fd51e5ac35978f136386a700312b7db0ef02d186aa3c0e1de25",
+   "path": "runs/2026-11-28-counting-products-boat/record.json",
+   "sha256": "33be66d4405e4fd51e5ac35978f136386a700312b7db0ef02d186aa3c0e1de25",
+   "format": "legacy-assessment",
+   "context": {
+    "suite": "rooted-atmost-agreement",
+    "scale": "3,000 generated at-most and 3,000 qualified at-most inputs, and 23,329 gate corpus inputs on three routes",
+    "manifest": null,
+    "settings": null,
+    "durability_classes": [],
+    "legacy_metadata": {
+     "host": "Boat bx_ddthxzdc",
+     "source": {
+      "base": "a599af6a00f6170474149fa7d4692c7404fa706c",
+      "base_binary_sha256": "fc25482b4bb8a515c7529c641a726bc06051e1c53c26f6e92255cc1a58962328",
+      "tip": "9d7d4a853b1c0129ffdd53c6523886e493abf371",
+      "tip_binary_sha256": "67db2bddda0b88bf377dc812c2d9e4e5bc82aa9577d9fd9969718389444bcb1c",
+      "tip_sources_sha256": {
+       "crates/sparkles-owl/src/classify/dl_rules.rs": "612c7aa8eef3dda8f35eeca3a5fa4ab5931e8b599a07ce9df800b103cfa86e82",
+       "crates/sparkles-owl/src/classify/saturate.rs": "3790e92e7944df3d94a543efd97c29c5d9d8916cddd231f8af7f96fdd1dcfd65"
+      },
+      "candidate": {
+       "patch": "candidate/c1.patch on a599af6a, which also pruned in contexts that promote to the root and is not the committed rule",
+       "binary_sha256": "1654153b5fccb4e29f97c9dcc4c5f46c2c2b1b4dcc38a052d6a93aa1cf4494b8"
+      }
+     },
+     "method": "Rust 1.99.1, Mr. Boxington 1.29.1, mbx build --release -j 8 -p sparkles-owl --example el_classify for the base and the tip on the same worker. hunt.py from the item 1229 agreement record ran each input with default bounds, cautious and eager expansion on one and four threads, with a 120 second limit, and HermiT 1.4.5.519 checked consistency, unsatisfiable named classes and the named subsumption closure of every complete answer. The generated sets ran with --rooted --counting. The gate corpora ran with --rooted --counting, --rooted and --counting. The resid-* runs repeated the tip on the four configurations of 30 at-most and 51 qualified files chosen before the residual was pinned, with SPARKLES_ROOTED_SHARED_FACTS=1, SPARKLES_ROOTED_MERGE=1 or SPARKLES_ROOTED_EQ_KNOWN=1. The f1 runs raised the bound to 8,388,608 conclusions to record each file's need. with-term-gate.txt counts the qualified rule's scans through with_term on one thread with a diagnostic build. No timings were compared. An attempt is one input on one configuration. Both builds rejected the same 1,508 attempts of the at-most set and the same 2,844 attempts of each gate route, on 711 gate inputs, at parse time. The checked counts are the complete answers with a HermiT reference, among which the hits are counted. joint_work_ratio is the ratio of summed dlWork, the Tier D conclusions that the work bound counts, over the configurations that both builds complete, and the summed conclusions field changed by less than 0.01% on every route. The rows of the SPARKLES_COUNTING_LATE_EDGED=2 control are not retained. The candidate's rows on the generated sets are kept under candidate/."
+    }
+   },
+   "metadata_note": "Generated rooted-counting agreement of item 1232's replay and ground-product rules against a599af6a on the two at-most sets and the gate corpora."
+  },
+  {
+   "run_id": "sha256-fc834bf3feb6e0bf7b10b0419061f31a05ecea2e141476b3fb3bb8ae99e4c6c6",
+   "path": "runs/2026-11-28-counting-products-r1-boat/record.json",
+   "sha256": "fc834bf3feb6e0bf7b10b0419061f31a05ecea2e141476b3fb3bb8ae99e4c6c6",
+   "format": "legacy-assessment",
+   "context": {
+    "suite": "rooted-atmost-agreement",
+    "scale": "130 at-most and 218 qualified at-most residual configurations, 150 sampled complete configurations of each set, and 5,263 complete one-thread configurations and 12 f1 fixture configurations timed",
+    "manifest": null,
+    "settings": null,
+    "durability_classes": [],
+    "legacy_metadata": {
+     "host": "Boat bx_7ghn4kdv",
+     "source": {
+      "commit": "ae227098c1b6402a3104dfe51dae2551ef17b6f2",
+      "tree": "1612d0922c2b508edc59b58f5cc31a8d45965878",
+      "binary_sha256": "b45540d2f6a1db0c4d1f3d6b03bb5aa3b01f96a2355afd9bd212a36c29f97bbc",
+      "sources_sha256": {
+       "crates/sparkles-owl/src/classify/dl_rules.rs": "a0cb416abd2362b69be8dbdad45f53aab29a0379b9c978f8e784e31c9f47f5f8",
+       "crates/sparkles-owl/src/classify/dl_root.rs": "3a52c65cbbfdfbb25e5d4937473052a4b0f1d7e31ca3da41a6047f0b36fe301a"
+      },
+      "compared_with": "runs/2026-11-28-counting-products-boat/record.json, tip 9d7d4a853b1c0129ffdd53c6523886e493abf371"
+     },
+     "method": "Rust 1.99.1, Mr. Boxington 1.29.1, mbx build --release -j 8 -p sparkles-owl --example el_classify at the commit on the worker, which ran no other work. The inputs were regenerated with the item 1229 generators beside their HermiT 1.4.5.519 references. harness/keyhunt.py runs hunt.py's classification and HermiT check on exact (file, configuration) keys with --rooted --counting and default bounds, four at a time. B1 ran the residual keys of the earlier record, the configurations that item 1229's baseline 05e2278e completed correctly and 9d7d4a85 did not, and 150 complete configurations of each set sampled with seed 1232, and compared each row with the earlier record's tip rows. B2 ran the residual keys with SPARKLES_ROOTED_ATMOST=0, SPARKLES_ROOTED_SHARED_FACTS=1, SPARKLES_ROOTED_MERGE=1 and SPARKLES_ROOTED_EQ_KNOWN=1. B3 ran harness/timeab.py, one run at a time, with SPARKLES_ROOTED_GROUND_PRUNE unset (A) and =0 (B) in the order A, B, B, A per case: one round over the 5,263 configurations on one thread with cautious expansion that the earlier record's tip completed, and ten rounds over the three f1 fixtures with --rooted --counting and --rooted on one thread with both strategies. Wall time comes from the parent and maximum resident memory from wait4. Boat timings are approximate and are not compared with any other host."
+    }
+   },
+   "metadata_note": "Generated rooted-counting residual switch runs, archive checks and an approximate same-binary ground-prune timing on Boat."
+  },
+  {
+   "run_id": "sha256-6b3bd0abfa4b5131be0c2f835a6959ca8b262bd5e5cfa31dbca7bd6a3835e375",
+   "path": "runs/2026-11-28-counting-products-r2-boat/record.json",
+   "sha256": "6b3bd0abfa4b5131be0c2f835a6959ca8b262bd5e5cfa31dbca7bd6a3835e375",
+   "format": "legacy-assessment",
+   "context": {
+    "suite": "rooted-atmost-agreement",
+    "scale": "one synthetic ground product of 4,096 waiting choices in two shapes, and the 4 qualified at-most configurations that item 1232 gained",
+    "manifest": null,
+    "settings": null,
+    "durability_classes": [],
+    "legacy_metadata": {
+     "host": "Boat bx_7ghn4kdv",
+     "source": {
+      "parent_commit": "b925032c6a04734a2afd9f1b79124d9af6c414d2",
+      "crates_tree": "795a8c37b72fbfae4e8356be96ac249e9d65b286",
+      "crates_tree_note": "The measured tree is the parent commit with the follow-up commit's crates tree, which the exact-tree verification of that commit confirms.",
+      "sources_sha256": {
+       "crates/sparkles-owl/src/classify/dl_rules.rs": "ce2db254f7d94617e46a92561dfd787850ba5abd9a986c1bc8e08ac671d61727",
+       "crates/sparkles-owl/src/classify/dl_root.rs": "908097759c550d831c8570116787e2d25e49fe8dc92ad1ffd980ebfa9370b158"
+      },
+      "el_classify_sha256": "f99a71d603d6552822d27d2b2be9b043aa67826976daa24aa3168b447cbee87c"
+     },
+     "method": "Rust 1.99.1, Mr. Boxington 1.29.1, on a worker running no other work. The synthetic timing is the ignored unit test time_a_full_wait_of_incomparable_choices in classify/dl_rules.rs, run with mbx test --release -p sparkles-owl --lib -- --ignored --nocapture --test-threads 1. It drains one ground product whose single list holds 4,096 sides, with SPARKLES_ROOTED_GROUND_PRUNE's test override on (A) and off (B) in the order A, B, B, A for five rounds, and records wall milliseconds, the sink's peak admitted bytes and the choices derived. The singles shape has 4,096 one-literal sides, which the comparison tells apart by length. The nested shape has sides of a shared prefix of 64 + i % 64 literals and a literal of their own above it, so none contains another and each subset test scans the shorter prefix. The collect deriver records each choice and costs nothing. The derive deriver is the context's own derivation on a rooted index. It stores the nested choices and sends the singles, which are units, to the sink as conclusions, so its count of the singles is 0. The gained runs are the four qualified at-most configurations that 9d7d4a85 completed and a599af6a did not, run with harness keyhunt.py from the earlier record and the el_classify release example of this tree, with SPARKLES_ROOTED_GROUND_PRUNE unset and =0. Boat timings are approximate and are not compared with any other host."
+    }
+   },
+   "metadata_note": "Synthetic full-wait timing of ground choice pruning and the pruning dependence of the gained qualified answers on Boat."
+  },
+  {
+   "run_id": "sha256-2a3f2f009173fb1e09c0963b29dd75e8e9c28acb2aab87c029c2b622b7c46b43",
+   "path": "runs/2026-11-28-dl-marker-default-boat-4d50167b/record.json",
+   "sha256": "2a3f2f009173fb1e09c0963b29dd75e8e9c28acb2aab87c029c2b622b7c46b43",
+   "format": "legacy-assessment",
+   "context": {
+    "suite": "el-classification",
+    "scale": "33 generated DL corpus sets (18,916 input files, 18,870 usable HermiT 1.4.5 references, 36,360 usable rows across 1c and 4e) plus separate 4-worker --no-dl-steps correctness runs on 6 sets and Classifier runs on 9 sets",
+    "manifest": {
+     "arms": {
+      "flip-def": "new default (rooted_marker_repair=true mode 129, rooted_decline=false) on patched flip build; retained output dir out/flip-def",
+      "flip-old": "previous default (rooted_marker_repair=false, rooted_decline=true) on patched flip build; retained output dir out/flip-old",
+      "flip-r0": "both repair and decline off (SPARKLES_ROOTED_MARKER_REPAIR=0, SPARKLES_ROOTED_MARKER_DECLINE=0) on patched flip build; retained output dir out/flip-r0",
+      "m1247-def": "new default with side-table MTab on patched m1247 build; retained output dir out/m1247-def",
+      "m1247-old": "previous default with side-table MTab on patched m1247 build; retained output dir out/m1247-old",
+      "m1247-r0": "both repair and decline off with side-table MTab on patched m1247 build; retained output dir out/m1247-r0"
+     },
+     "correctness_runs": {
+      "flip_four_worker_no_steps": [
+       "out/flip-nds1",
+       "out/flip-nds2",
+       "out/flip-nds3"
+      ],
+      "m1247_four_worker_no_steps": [
+       "out/m1247-nds1",
+       "out/m1247-nds2"
+      ],
+      "classifier_handle_sets": [
+       "out/flip-owned",
+       "out/flip-owned-old",
+       "out/flip-owned-r0"
+      ],
+      "classifier_forest_copies": "out/ownf holds copies of the three forest files from out/flip-owned, out/flip-owned-old and out/flip-owned-r0"
+     },
+     "builds": {
+      "flip": "patched checkout over tree edfabf58; subsequent flipfix.patch pinned tests after the corpus run and corresponds to committed revision 748a4a4f",
+      "m1247": "patched checkout over tree 507cc20b (m1247.patch); subsequent formatting and test fixes (final.patch) correspond to committed revision 629fc9d7",
+      "verified_followup": "4d50167b (tree 61796eb7) changes slot-admission locking, OnceLock::set race cleanup, post-saturation live_record_bytes recount, tests and docs; verified by targeted sparkles-owl (1,586 tests) and handles::ontology (214 tests) suites on boat:bx_azx7qhs7 with mbx 1.29.1 and rustc 1.99.1 without re-running the generated corpus"
+     },
+     "retained_evidence_sha256": {
+      "corpora.tgz": "eafedef559d03f1d9f7f99a38a4510f7276107b2d279b20b9a87a311f7e2cfdf",
+      "dl1231-logs.tgz": "fefc263eac3da7f4076dfe84a457ea67921f6cbaf18d14d9198f1b496eed4be1",
+      "final.patch": "bfe2acea8adac6c320089420e5991f2889646084796744c27bcf5bcc3e010b89",
+      "flip.patch": "dbce1e4b974b66a1235bf52ce3157c4806f7a23de31d439edd688dfd53700447",
+      "flipfix.patch": "e2ba639995ddf6f7e2f6080ec769798283d80b600d03aab8ce3a4ba41b910dc0",
+      "m1247.patch": "8deea5b4461e6c61bba73673d11c3affc0c14c097fdbfe3de63f6bf6bbea99b0",
+      "out-base.tgz": "64e97aa1c48edf57a69009207ec42fede3d9770deb37b100f6db7f3882c9139e",
+      "out-flip.tgz": "17feb35128adff3514a7ea894eff8d00a7d2038fa349644473ea586e5bc72850",
+      "out-m1247.tgz": "c479f0060e572d72d0e2fcc942395e0758aa897a7348ff2ccde1c4b7579ad841",
+      "out-own.tgz": "69ab81802436118e5fbb9896b2973b6f2e3ae43f3a702defde2000c79c3482dd",
+      "r1-fix-logs/boat-logs.tgz": "963f4718309fb740d03d2faa9e351f22f80d154be6cf24a47feb793c345da40d",
+      "scripts/check2.py": "595a63e041794db3ed7d81c4c5f153d32a20f041b00ff53506307decd7228554",
+      "scripts/mem.py": "3055fdecf8688019745f7b79f2d61ddc51a1b311c24294ca6ec39323e73eae22"
+     },
+     "commits": {
+      "base": "f60157c0",
+      "flip": "748a4a4f",
+      "side_table": "629fc9d7",
+      "r1_fix": "4d50167b"
+     }
+    },
+    "settings": {
+     "configurations": {
+      "1c": "1 thread, cautious strategy, default fixed rooted steps",
+      "4e": "4 threads requested, eager strategy, default fixed rooted steps (saturates on 1 worker under default rooted steps)",
+      "4w_no_steps": "4 threads with --no-dl-steps (4 concurrent saturation workers sharing MTab), repeated runs on 6 sets (av, ps, fxall and 3 others)",
+      "classifier_api": "Classifier handle runs on 9 sets including forest (976/994 claimed, 18 over bound with and without repair)"
+     },
+     "oracle": "HermiT 1.4.5"
+    },
+    "durability_classes": [],
+    "legacy_metadata": {
+     "host": {
+      "name": "boat:bx_azx7qhs7",
+      "note": "Boat overflow worker; records HermiT agreement and conclusion/memory accounting results (with the single one-conclusion p3 variance noted below), while wall-clock timing of the shared side-table mutex on 4 concurrent workers remains open for Intel host atlas"
+     },
+     "kind": "corpus-agreement-and-accounting"
+    }
+   },
+   "metadata_note": "Manual generated-corpus agreement and accounting record for items 1231 and 1247 on boat:bx_azx7qhs7."
+  },
+  {
+   "run_id": "sha256-fb985e8c37ab23502b6aadf6b820071703681bb1f57e7307f00a175f862836ea",
+   "path": "runs/2026-11-28-horn-konclude-atlas-a599af6a/record.json",
+   "sha256": "fb985e8c37ab23502b6aadf6b820071703681bb1f57e7307f00a175f862836ea",
+   "format": "legacy-assessment",
+   "context": {
+    "suite": "el-classification",
+    "scale": "the 47 Horn files with individuals, functional data properties or top properties of the ORE 2015 DL development set (affected-files.txt), the files of roadmap item 692's comparison",
+    "manifest": {
+     "commit": "a599af6a",
+     "binary": "crates/sparkles-owl/examples/el_classify.rs",
+     "binary_sha256": {
+      "bin/sparkles": "95a543b33be7f38d758a8d4d60eeb05268b226ebd7e2d8ac6aaa27f2e2a1047b"
+     },
+     "build": "mbx build --release -p sparkles-owl --example el_classify (mbx 1.31.0) on wally in a clean detached worktree at a599af6a00f6170474149fa7d4692c7404fa706c, copied to atlas through stanley with matching sha256.",
+     "konclude": {
+      "version": "0.7.0-1138",
+      "store_path": "/nix/store/wdpc7cr8as4kscxmaxlf7wh9rhayd0r6-konclude-0.7.0-1138",
+      "package": "nix/reasoners konclude, copied from stanley to atlas with nix copy",
+      "driver": "scripts/elk-compare/konclude.py sha256 42eb3da4d10c2627b43bd7c13fdef4bbe9f14ce2959e6c63d38f39e5188f7d83"
+     },
+     "hermit": {
+      "version": "1.4.5.519",
+      "references": "the HermiT references of roadmap item 692 (runs/2026-11-10-horn-individuals-atlas-0f944b5c, hermit-references.log.txt), 44 of the 47 files, hashes in hermit-references.sha256"
+     },
+     "judges": {
+      "scripts/elk-compare/ours-compare.py": "29df36691636275a88d7121916cd6727dbbd8dcde9788ac6c93cd867746051d9",
+      "scripts/el-oracle.py": "3de919bd5fc88b11a7f2915f4b49e3677c2992c2fc633bb6e96b547b5b67e06a"
+     },
+     "data": "the ORE 2015 sample from Zenodo record 18578, the 47 development files of item 692's affected-files.txt as item 692 extracted them, sha256 in files.sha256. No file of the held-out set was read."
+    },
+    "settings": {
+     "rounds": 3,
+     "threads": [
+      1,
+      4
+     ],
+     "sparkles_repeat": 3,
+     "sparkles_repeat_large": {
+      "ore_ont_8737": 1,
+      "ore_ont_16744": 1
+     },
+     "konclude_processes_per_round": 1,
+     "memory_max": "13G",
+     "memory_swap_max": "0",
+     "timeout_s": 900
+    },
+    "durability_classes": [],
+    "legacy_metadata": {
+     "host": {
+      "name": "atlas",
+      "cpu": "13th Gen Intel(R) Core(TM) i5-13500",
+      "cpus": 20,
+      "ram_mib": 15614,
+      "kernel": "7.3.3"
+     },
+     "method": "timing885.sh.txt runs as the systemd user unit wc885-timing on atlas under flock ~/lanes/.bench.lock and ~/lanes/.heavy.lock, with nothing else running on the host. Three rounds over affected-files.txt, each file on one and then four threads, Sparkles and Konclude in turn with the order alternating by round, every process in a 13G scope without swap and a 900 s limit. Sparkles' round value is its process's median classification (classifyMedianMs), which excludes reading the file. Konclude's round value is one process's classifyMs from scripts/elk-compare/konclude.py, Konclude's logged total processing time minus its parse, which covers the classification and the written hierarchy. The table takes the median over the rounds. The process columns set Sparkles' read plus first classification against Konclude's whole process wall time. Round 1 wrote both taxonomies, and judge885.sh.txt judged them on stanley against HermiT 1.4.5.519, or against Konclude where HermiT has no reference, with ours-compare.py for Sparkles and el-oracle.py for Konclude. analyze885.py.txt builds rows.jsonl and table.md.",
+     "kind": "measurement"
+    }
+   }
+  },
+  {
+   "run_id": "sha256-1f2cc23cb922413e69f76d5f5c35ae6aaf7c5a9cc93a2f446107b57bc4750e35",
+   "path": "runs/2026-11-28-el-incr-norm-boat/record.json",
+   "sha256": "1f2cc23cb922413e69f76d5f5c35ae6aaf7c5a9cc93a2f446107b57bc4750e35",
+   "format": "legacy-assessment",
+   "context": {
+    "suite": "el-classification",
+    "scale": "one 52,668-axiom synthetic OWL 2 EL ontology with 20,000 classes (bench_el.ofn), 10 edits per process, threads 1 and 4, two A/B runs",
+    "manifest": null,
+    "settings": null,
+    "durability_classes": [],
+    "legacy_metadata": {
+     "provenance": "Manual record of the item 1254 A/Bs. Run 1 (bench4.log.txt, first-edit.txt): base built from 9621fb27, tip built from an uncommitted working state of the item's branch at 15:47Z, before the branch's first commit 0a173fef, identified by its digest only. Run 2 (bench-f6afc3bb.log.txt): fresh builds of 9621fb27 and of commit f6afc3bb, which holds the item's later fixes, from clean checkouts, at 18:33Z on the same worker, which ran slower overall than during run 1.",
+     "host": {
+      "name": "boat:bx_4xarzecx",
+      "note": "Boat worker; timings are approximate and decide nothing (an Intel A/B on atlas is open under roadmap item 1365)"
+     },
+     "base_commit": "9621fb27ac7cd7c0bdb87468f115f2e88ead2ce8",
+     "candidate_commit": {
+      "run1": "uncommitted state of the item's branch before 0a173fef (binary identified by its digest only)",
+      "run2": "f6afc3bb2e137734f2106d0b57c3fc67b115270b"
+     },
+     "native_compiler": "rustc 1.99.1 (58cf8f9c3 2026-10-13), mbx 1.29.1, release profile, example incremental_classify of sparkles-owl",
+     "native_sha256": {
+      "run1": {
+       "base": "9db49af6ea01b3adc98e262358dfb1dcb32b0c6662831e91a710548429725769",
+       "tip": "14dd588c0e833d25393a0e6b080a263568b3250eac8237c6a61357717dce9c83"
+      },
+      "run2": {
+       "base": "c5e0db85c3675d9ee3ba7da75082fa27cb53ca1a494afcb43f77a5cb3f7c7413",
+       "tip": "7f5e0e4125b6a744ccd916eb9d4d0c6af20fe5f68fe25e68ef1f046ec76e904a"
+      }
+     },
+     "method": "bench4.sh.txt and bench-f6afc3bb.sh.txt: three rounds; for threads 1 and 4 the arms run base, tip, tip, base, each `incremental_classify --threads T --edits 10 --seed 7 --check bench_el.ofn`. analyze.py.txt gives the reported figures: kept edit is the median of removal_ms[0] over an arm's six processes, the kept index stage the median of kept_steps_ms[0], and per-round ratios use the mean of the round's two processes of each arm. first-edit.txt holds 24 runs of each arm of run 1 in ABBA order with the first and second edit times in ms.",
+     "measurement": {
+      "input_sha256": "06e381c34e02f4b1de9fdce74c14b6a328016606f9d2b755a4bab31a9561ec42",
+      "correctness": "every process of both runs exited 0 with \"checked\":true, which compares each kept run with a fresh classifier (24 of 24 in each run)",
+      "raw": {
+       "bench4.log.txt": "f1dbcf2cbb093ae5732888029ca86ffcb84d40ba57b1e013f55e417cadbc3614",
+       "first-edit.txt": "1a3e2bc10d9f5a430a94f1674034cc5c61ca428bc308a132120da21cb5e7279a",
+       "bench4.sh.txt": "e028d919c1ce05fef463264eed9bff9052b931c00a5475230b2a7f9a0f166bf7",
+       "bench-f6afc3bb.log.txt": "d825946406cfc989c68f7c8fb0f9719a9526d97ec23f3c3a93845fe2fe41ef40",
+       "bench-f6afc3bb.sh.txt": "4b057c2ee212e531f19d484854416d829e6bb524419794eec0d66a38d04ba2ea",
+       "analyze.py.txt": "500bbeb6d38a1ece9ccdfe5421575f8302eb9eaea4250242d16426edbbdfb2b2"
+      }
+     },
+     "kind": "kept-edit-ab"
+    }
+   }
+  },
+  {
+   "run_id": "sha256-27912f09bedfe96dad58e3f18f799123936a7e1e0a32669e494296e24d29ae3c",
+   "path": "runs/2026-11-28-disjunctive-bound-form-boat-e45808db/record.json",
+   "sha256": "27912f09bedfe96dad58e3f18f799123936a7e1e0a32669e494296e24d29ae3c",
+   "format": "legacy-assessment",
+   "context": {
+    "suite": "el-classification",
+    "scale": "The 207 ORE 2015 DL development files and the 187 files of the final set, of which the 82 with an axiom outside the Horn fragment by the scan of ore-dl.py ran first and the other 105 in a later triage, with 32 files in all reaching a disjunctive attempt, and disjoint copies of item 969's generated ontologies g02304, g00740 and g01228. The held-out set was not read.",
+    "manifest": {
+     "base": "e45808db (tree 1d02cc9b), el_classify built with mbx build --release -p sparkles-owl --example el_classify",
+     "diag": "e45808db with diag.patch.txt, whose SPARKLES_DL_DIAG counters print at 65,536 conclusions and at every power of two and every point halfway between two powers after it, and at the end of an attempt or when it passes its bound, never committed; its blank context lines are stored empty",
+     "binaries": "binaries.sha256"
+    },
+    "settings": {
+     "threads": "one in the triage; eight in the unbounded run; one, four and eight, three runs each, in the drop-share matrix; two, four and eight, ten runs each, for ore_ont_2738; one and four in the paired base checks of ore_ont_1603 and ore_ont_2738 and in the copies; eight in the base check of ore_ont_3215",
+     "scope": "each classification in a systemd user scope of 6, 8 or 12 GiB without swap, with a timeout of 120 s for the extra ore_ont_2738 runs, 300 s for the triages and the matrix's capped runs, 600 s for the copies, 900 s for the unbounded runs, 1,800 s in a 12 GiB scope for the paired base checks of ore_ont_1603 and ore_ont_2738, and 900 s in a 12 GiB scope for the eight-thread base check of ore_ont_3215",
+     "commands": "el_classify --threads N [--dl-attempt-work 0|8388608|2400000] [--dl-attempt-width 0] [--taxonomy FILE] INPUT"
+    },
+    "durability_classes": [],
+    "legacy_metadata": {
+     "host": {
+      "name": "boat:bx_ddthxzdc",
+      "role": "Boat worker sparkles-dev-overflow-w14, 8 vCPU and 16 GiB. Each step ran as one job under the heavy lock. Within a job the triages and the drop-share matrix ran two classifications at a time, and the unbounded eight-thread run, the base checks, the copies and the extra ore_ont_2738 runs ran one at a time.",
+      "toolchain": "rustc 1.99.1, mbx 1.29.1"
+     },
+     "kind": "exploratory-measurement"
+    }
+   }
+  },
+  {
+   "run_id": "sha256-f7c8120228a594534fa241f4261e03702503848a89468aeca7723505de978ee3",
+   "path": "runs/2026-11-29-el-incr-index-boat/record.json",
+   "sha256": "f7c8120228a594534fa241f4261e03702503848a89468aeca7723505de978ee3",
+   "format": "legacy-assessment",
+   "context": {
+    "suite": "el-classification",
+    "scale": "one 52,668-axiom synthetic OWL 2 EL ontology with 20,000 classes (bench_el.ofn) and the same ontology with 5,000 named individuals, 5,000 class assertions and 3,000 object property assertions over a role without a range (bench_abox.ofn), 10 edits per process, threads 1 and 4",
+    "manifest": null,
+    "settings": null,
+    "durability_classes": [],
+    "legacy_metadata": {
+     "kind": "kept-edit-ab",
+     "host": {
+      "name": "boat:bx_z8s55a5v",
+      "node": "box-node-c9be8cf961d951cb",
+      "note": "Boat worker; timings are approximate and decide nothing (an Intel A/B on atlas stays open under roadmap item 1365)"
+     },
+     "provenance": "Manual record of the item 1365 Boat A/Bs. Stage 1 hardening (bench-p3.log.txt): clean builds of base e45808db and tip cb52c6e0 over bench_el.ofn. Stage 2b and 2e (bench6.log.txt, bench-p6-tbox.log.txt, bench-p6-abox.log.txt): base e45808db against the working tree whose write-tree 78593abe matches commit c351c8ed (crates tree d615ed7d), run over both bench_el.ofn and bench_abox.ofn generated by gen_abox.py.txt.",
+     "base_commit": "e45808db99339ea7df368648b85d13d391d3002b",
+     "candidate_commit": {
+      "stage1": "cb52c6e035e0508817b8db4f520888fcad562c08",
+      "stage2e": "c351c8ed7b88e4ff42a4b81ccb6a789c159b029e"
+     },
+     "native_sha256": {
+      "stage1": {
+       "base": "5c239a50ec85d19cb6c08c5d408c650bb4d144204d70af3183e494640fd32975",
+       "tip": "9da1e390f4e73865d9f0fa5f71b7a9b24da05526a04fa60ee2f79897be86b149"
+      },
+      "stage2e": {
+       "base": "5c239a50ec85d19cb6c08c5d408c650bb4d144204d70af3183e494640fd32975",
+       "tip": "bb2315c2d697189082d43d77536460382070559b7cc71645a7c860da32ada5aa"
+      }
+     },
+     "native_compiler": "rustc 1.99.1 (58cf8f9c3 2026-10-13), mbx 1.29.1, release profile, example incremental_classify of sparkles-owl",
+     "method": "Three rounds for threads 1 and 4 running arms in the order base, tip, tip, base, each invoking `incremental_classify --threads T --edits 10 --seed 7 --check` (with `--abox` for bench_abox.ofn). bench6.sh.txt builds both arms and runs the TBox and ABox inputs in turn; analyze.py.txt computes the medians of removal_ms[0] (kept edit) and kept_steps_ms[0] (kept index stage) and the per-round mean ratios.",
+     "measurement": {
+      "input_sha256": {
+       "bench_el.ofn": "06e381c34e02f4b1de9fdce74c14b6a328016606f9d2b755a4bab31a9561ec42",
+       "bench_abox.ofn": "f2a5f4566b580f0cffdcd8efc66883074ae8ef2f53dbc27fec2e35c621dcae2b"
+      },
+      "correctness": "every process of all three runs exited 0 with \"checked\":true and 20 of 20 kept runs incremental, comparing each kept run with a fresh classifier (24 of 24 in each run)",
+      "raw": {
+       "bench-p3.log.txt": "af36dbceb7b1fab7bbd5f224079155f2f1f78221659e9cc7af2af854bc0bbfdf",
+       "bench-p6-tbox.log.txt": "271bd042246dba67b7ef521bbed1ee065d80a008b17471e81fc3a2aa71727f3f",
+       "bench-p6-abox.log.txt": "b44116d2b21e70b76218aa967ff768a673551c02d18d64f467d8db9c8223bc1a",
+       "bench6.log.txt": "e6908152b401c5ad2e1192228e9eb3ad682983211a82d97dc0243caf28a04e5e",
+       "bench6.sh.txt": "d9fe732bf6fb1f7d113470b28e36b59c81021c0467f61b817145499193078456",
+       "gen_abox.py.txt": "2e189182918f34991008793934d0ac1636c24be63ebbb68e8e79461eab3af34d",
+       "analyze.py.txt": "500bbeb6d38a1ece9ccdfe5421575f8302eb9eaea4250242d16426edbbdfb2b2"
+      }
+     }
+    }
+   }
+  },
+  {
+   "run_id": "sha256-e363d6735f4e8debde52e3131c4c1063f47b62e09f9c24be2cae81248abfc3b4",
+   "path": "runs/2026-11-29-el-layout-forge-59834007/record.json",
+   "sha256": "e363d6735f4e8debde52e3131c4c1063f47b62e09f9c24be2cae81248abfc3b4",
+   "format": "legacy-assessment",
+   "context": {
+    "suite": "el-classification",
+    "scale": "GO 2026-07-26, ChEBI lite 256, and ORE 2015 EL ontologies ore_ont_3836, ore_ont_13482, ore_ont_7914 and ore_ont_9855 on forge (1T on all six files and 4T on ore_ont_13482)",
+    "manifest": {
+     "base_commit": "9390dcc521d5ec019ed441151aa5a25683f93d36",
+     "reverted_experiment_commit": "77d7dbf5",
+     "revert_commit": "66536e33",
+     "round1_code_commit": "63885e86",
+     "round1_crates_tree": "69f46e69503582bc6f79cdba9e47867291f3d690",
+     "exact_crates_tree": "598340077e15d7aea5dbd8cb07faa0f84b98efd5",
+     "build_cargo_toml_blob": "8e01cb5e4bb951cd3e2c736b8c20126e8468ef6f",
+     "historical_commits": {
+      "item_1224_base": "5f3f69c2",
+      "item_1224_tip": "0134cd85",
+      "item_1288_base": "b47b582b",
+      "item_1288_tip": "89deb60f"
+     },
+     "build": {
+      "host": "boat:bx_her43qgt",
+      "command_phase4": "MBX_LEARNED_INCREMENTAL=false mbx build --release -p sparkles-owl --example el_classify (rustc 1.99.1 (58cf8f9c3 2026-10-13), mbx 1.29.1)",
+      "command_earlier_phases": "mbx build --release -p sparkles-owl --example el_classify (rustc 1.99.1 (58cf8f9c3 2026-10-13), mbx 1.29.1; default MBX_LEARNED_INCREMENTAL)",
+      "provenance_note": "phase4 measures r2-cand and its five perturbation variants built with MBX_LEARNED_INCREMENTAL=false on Boat worker bx_her43qgt from the pre-commit working tree over 045c10db intended to match crates tree 598340077e15d7aea5dbd8cb07faa0f84b98efd5 and Cargo.toml blob 8e01cb5e4bb951cd3e2c736b8c20126e8468ef6f (the later documentation commit edits only a comment in Cargo.toml and leaves crates unchanged), alongside clean 9390dcc5 (r2-base). The retained release build logs bind each binary to its SHA-256 digest, MBX_LEARNED_INCREMENTAL=false, base commit 045c10db and working-tree diffstat, but do not record a source-tree hash or full build-input diff; the post-commit Boat verification log independently binds format, Clippy and sparkles-owl tests to signed commit e0872439 (crates tree 598340077e15d7aea5dbd8cb07faa0f84b98efd5). The five archived only-{p1,p3,q1,q3,w1}.patch.txt files are regenerated -p1 (-U2) unified diffs that apply cleanly with git apply --check against crates tree 598340077e15d7aea5dbd8cb07faa0f84b98efd5 and produce byte-for-byte identical patched source files to the original -p5 Boat build diffs (digests in perturbation_patches_original_p5_sha256). Earlier phases phase1, phase2, phase2b and phase3 used binaries built on the same Boat worker under default MBX_LEARNED_INCREMENTAL rather than MBX_LEARNED_INCREMENTAL=false; phase4-hist reused the byte-identical 5f3f69c2-o and b47b582b-o binaries from phase3 alongside r2-cand. Matching ELF .comment sections verify identical compiler and linker versions, not MBX_LEARNED_INCREMENTAL=false for those reused historical baselines. sec-c4 in phase2b and phase3 was built from 9390dcc5 plus the section/as_chunks::<4>() prototype matching 63885e86's production code up to comments, formatting and #[cfg(test)] tests.",
+      "elf_comment_verified_identical": [
+       "GCC: (Ubuntu 13.3.0-6ubuntu2~24.04.1) 13.3.0",
+       "clang version 23.1.0git",
+       "rustc version 1.99.1 (58cf8f9c3 2026-10-13)",
+       "Linker: LLD 23.1.1 (/checkout/src/llvm-project/llvm 1b9c0d5ff9bbe7634aead059efe6b11a7eeba145)"
+      ],
+      "command_phase4_hist": "r2-cand built with MBX_LEARNED_INCREMENTAL=false (same binary as phase4); 5f3f69c2-o and b47b582b-o reused byte-identically from phase3 (built under default MBX_LEARNED_INCREMENTAL)"
+     },
+     "binaries_sha256": {
+      "phase1": {
+       "bin/base": "4a02ea5f33fcc6067ca0e8b35041fd2089ed3b384c292cec1a25c008681771c9",
+       "bin/copy": "4a02ea5f33fcc6067ca0e8b35041fd2089ed3b384c292cec1a25c008681771c9",
+       "bin/p1": "ce7c4722d83e7228b74b59cf365c2dcc4489b443902ca19eca6346e145b940c0",
+       "bin/p2": "7795ffb0c30027174a44704b1d36482426777b0b8a810e1cc5744387f7885ddf",
+       "bin/p3": "0839b736f03790545def12231c49f62b8aefe91a9aab909c771093998ccde97b",
+       "bin/p5": "bdaae55235603c153a61b6125814f6956e138bcfb51d36af940bf89f3e966d27"
+      },
+      "phase2": {
+       "bin/base": "4a02ea5f33fcc6067ca0e8b35041fd2089ed3b384c292cec1a25c008681771c9",
+       "bin/pin": "49c3a3dc34e4bfcbb4c9af3db66a59c5f096b2c8eabe6b3831966e16fe665e1b",
+       "bin/pin-p1": "0162f6146bf7b3d727ce4999476f724d05336744a98a8b62a02b3537b3ee72dc",
+       "bin/pin-p3": "45d2744275bbfd01a34b31662279360d211957a5e33cf96e30e3bd398f917d3c",
+       "bin/pin-q1": "f29a0ed45cbb7ca6b12402ae2d882ca125894b200de9446da5d3a1a2fe7f2d03",
+       "bin/pin-q3": "89283f734342c50696e3d1b2290f1b91f81efac1064ed6347a863b48d5a289c1",
+       "bin/q1": "39dc1cf7955000b4289bfb5f187c41151f1e473bfe2556b7239207be7e1cf4a5",
+       "bin/w16": "3a645ef9dea2b4f4ecd68090a985d98f617e63dfeafde0dbb01e74436fb14301",
+       "bin/w32": "a73c8503943c8d509c912b29708f109dddf3a6817d7fc5dc5b1a6c21bd441103",
+       "bin/w48": "8031090199710bbb6f6af037e3a14ba97f15e671d19581f96bdd7479f79e9ca9"
+      },
+      "phase2b": {
+       "bin/base": "4a02ea5f33fcc6067ca0e8b35041fd2089ed3b384c292cec1a25c008681771c9",
+       "bin/copy": "4a02ea5f33fcc6067ca0e8b35041fd2089ed3b384c292cec1a25c008681771c9",
+       "bin/sec-c4": "3de4e532d1da8fbbbb40ba974d195506ae754a03ca26dc4372a5eacc20e7974f",
+       "bin/sec-c4-p1": "6197ef4566df2b983facdadaec1317d13e949d70e450e122ec9646370722c01b",
+       "bin/sec-c4-p3": "3b07994b2732b043f8f2f36239da85c43ce634bdc208ccb3cc6cf0c228bf0db1",
+       "bin/sec-c4-q1": "87d10875c609fd99e1bed0e9c21d07671be560b7265e0c52192a6cf4cf4b131d",
+       "bin/sec-c4-q3": "25290a5f28e3730d9f42101f40e06a7ba6fcbecfe20c3dcbf052aeb45005f2ca"
+      },
+      "phase3": {
+       "bin/5f3f69c2-o": "5120988cc0fc0192a0fe6fbb05cb47199b92bdd309fa8473b29c39680331a8d6",
+       "bin/5f3f69c2-pin": "335491a0c31481ddd0cb23a5e05dae9bfee9fc099c86561fa1f5cf9afea444fa",
+       "bin/0134cd85-o": "41a5216306d4092798e2601c967db26eaecc1616986c829b2fb451cf66b7d4ab",
+       "bin/0134cd85-pin": "7383996a86e6efe4c11513241fd5f20cd0a55f9568a0119c9de9e0ee8959a79b",
+       "bin/b47b582b-o": "9a2988a3135eadd46295563aecc28db86a4e2b65fa978425547f284b59af0c69",
+       "bin/b47b582b-pin": "21e57293dabc3c4da7a7a2ba904825ba6d4c55c6cc8fa68d2ec63d89a0047133",
+       "bin/89deb60f-o": "606f16ba4713da3c5d315e38c9432d540df11c4644f29b8de636d6ad74839977",
+       "bin/89deb60f-pin": "a72392115b60fbd1c242ab52c753ecf801ff079d3518b53a47f169cbf63996e7",
+       "bin/sec-c4": "3de4e532d1da8fbbbb40ba974d195506ae754a03ca26dc4372a5eacc20e7974f"
+      },
+      "phase4": {
+       "bin/r2-base": "6853baf05894c788b33de1c51b2f9916a8216759206ef98a60293c0cd12f5af6",
+       "bin/r2-copy": "6853baf05894c788b33de1c51b2f9916a8216759206ef98a60293c0cd12f5af6",
+       "bin/r2-cand": "2ea370aa8397f57e3fe155251da7aac01f68f32e839407810d4c4239bb4222c0",
+       "bin/r2-cand-p1": "7d0e0cee14594855829e72e2adab282798eb3a81879fe11dbae731051485c748",
+       "bin/r2-cand-p3": "e259e7b6f4b8f31a3eb807ef3bf79c5f5b9d077e77bcf3ff73aab1d4e86e7f92",
+       "bin/r2-cand-q1": "5e0ddc7eba6fc501c302c100541a08ef62c54b6619bc3713b8df1190efec1f1f",
+       "bin/r2-cand-q3": "9439bef4833892ee25e121528dd18785ad77fb124e6fff53757a9c102c22856f",
+       "bin/r2-cand-w1": "ee6d418acfe14e139276f742b0405796cdf47548f7ab012b97f99ea1393b02f8"
+      },
+      "phase4-hist": {
+       "bin/5f3f69c2-o": "5120988cc0fc0192a0fe6fbb05cb47199b92bdd309fa8473b29c39680331a8d6",
+       "bin/b47b582b-o": "9a2988a3135eadd46295563aecc28db86a4e2b65fa978425547f284b59af0c69",
+       "bin/r2-cand": "2ea370aa8397f57e3fe155251da7aac01f68f32e839407810d4c4239bb4222c0"
+      }
+     },
+     "perturbation_patches_sha256": {
+      "only-p1.patch.txt": "bad96c77e975503323fc61911db700e461100e0d6b31d7f61677c86a7453afe4",
+      "only-p3.patch.txt": "eb36ab3214e7395992cef85ce2f3a9da60cab2f4e60a248d259d9b85470ceb98",
+      "only-q1.patch.txt": "d5e793f5dcfa78cd69481b2950bdcc7fe18a60464efbf6f84c049035ad8ef127",
+      "only-q3.patch.txt": "787d451cb1bc355376d0cb958abd6256198fcf3214f16763ade7fcbe0dc985f3",
+      "only-w1.patch.txt": "18437b3f027352788e85da512f536a57e9267f5b0c8b38b4062df1693280e171"
+     },
+     "perturbation_patches_original_p5_sha256": {
+      "only-p1.patch": "7c70cd4565521de8c9220c518e6d3bc52be4ebf441c00d887d9b21f9aa85ea63",
+      "only-p3.patch": "9728ee861df0c0bdfdf0364ddf990c0e459d03ffc35667efc659bafb8fe1acaf",
+      "only-q1.patch": "51ae3d8bf2b9c8619c26c6110aeb9718d797f7941dc2c58cab07455a41f0cda6",
+      "only-q3.patch": "b543d3998bbb4deea128c42f8ec67085c2e62b06e847358faa06895f014d3e65",
+      "only-w1.patch": "930cf25be49ae1490c7ec35defe65f514f73c07c243934bb7ec7d10ed995d642"
+     },
+     "perturbation_definitions": {
+      "p1": "1 cold eprintln! behind unset env var SPARKLES_WC722_PERTURB in Run::worker_disj (only-p1.patch.txt)",
+      "p3": "3 cold eprintln! lines behind unset env var SPARKLES_WC722_PERTURB in Run::worker_disj (only-p3.patch.txt)",
+      "q1": "1 cold eprintln! behind unset env var SPARKLES_WC722_PERTURB in dl_rules::drain (only-q1.patch.txt)",
+      "q3": "3 cold eprintln! lines behind unset env var SPARKLES_WC722_PERTURB in dl_rules::drain (only-q3.patch.txt)",
+      "w1": "3 cold eprintln! lines behind unset env var SPARKLES_WC722_PERTURB in WorldSink::reserve_data (only-w1.patch.txt)"
+     },
+     "pinned_symbols_r2_cand_identical_across_all_5_perturbations": {
+      "count": 20,
+      "worldsink_in_sparkles_sat": 0,
+      "sha256": "ba30c13afa31bc81b712df5bfe57ce0488fddd414f452b98274bb53701ecf718",
+      "symbols": [
+       "0000000000286000 0000000000002fce T <sparkles_owl::classify::saturate::Run>::worker_sat::<sparkles_owl::classify::saturate::Full>",
+       "0000000000288fd0 000000000000335c T <sparkles_owl::classify::saturate::Run>::worker_sat::<sparkles_owl::classify::saturate::Horn>",
+       "000000000028c330 0000000000002d8e T <sparkles_owl::classify::saturate::Run>::worker_sat::<sparkles_owl::classify::saturate::Plain>",
+       "000000000028f0c0 0000000000003d5c T <sparkles_owl::classify::saturate::Run>::worker_sat::<sparkles_owl::classify::saturate::HornFull>",
+       "0000000000292e20 0000000000000304 t <sparkles_owl::classify::saturate::Subs>::insert",
+       "0000000000293130 00000000000013bb T <sparkles_owl::classify::saturate::Run>::flush_links",
+       "00000000002944f0 00000000000008d0 T <sparkles_owl::classify::saturate::Run>::deliver",
+       "0000000000294dc0 00000000000001fa t <sparkles_owl::classify::saturate::Small<(u32, u32)>>::insert",
+       "0000000000294fc0 0000000000000274 t <sparkles_owl::classify::saturate::Small<u32>>::insert",
+       "0000000000295240 0000000000000542 t <sparkles_owl::classify::saturate::Out>::send_all",
+       "0000000000295790 0000000000000b18 T sparkles_owl::classify::horn_rules::succ_sat",
+       "00000000002962b0 0000000000000df3 T sparkles_owl::classify::horn_rules::sync_sat",
+       "00000000002970b0 0000000000003343 T sparkles_owl::classify::horn_rules::flush_sat",
+       "000000000029a400 0000000000000322 t <sparkles_owl::classify::saturate::Out as sparkles_owl::classify::saturate::Sink>::send",
+       "00000000005c3000 000000000000069d T <sparkles_owl::classify::index::Interner>::node",
+       "00000000005c36a0 0000000000000475 T <sparkles_owl::classify::index::Interner>::class",
+       "00000000005c3b20 0000000000007230 T <sparkles_owl::classify::index::Index>::build",
+       "00000000005cad50 0000000000001573 t sparkles_owl::classify::index::class_expression",
+       "00000000005cc2d0 00000000000002f8 t sparkles_owl::classify::dtcheck::comp::class_may_trigger",
+       "00000000005cc5d0 00000000000004cd t sparkles_owl::profiles::el::certainly_el::ce"
+      ]
+     },
+     "data_sha256": {
+      "chebi_lite.ofn": "be39711a4cfe44c245f5a5406445ad7f8284d7df1cb80d0c67a4450057a7c3f4",
+      "go.ofn": "fd3f1a9962e4693bd3d62c8e2a4c8f0fadbdae0d8fd4be583ee813e77c68a375",
+      "ore_ont_13482.owl": "f732cc7d4ebdb45099e421d062e05d64837b22e60b53d6848a723aa8f0e8d971",
+      "ore_ont_3836.owl": "fc559045f566b2837188505b707480dc3416b3e699c5188632fa5be3d4cf2473",
+      "ore_ont_7914.owl": "bfd003b43e573acfbaf62d1456cdff714f26ace592287a0bc262910419113037",
+      "ore_ont_9855.owl": "73e70d6d8af1c80ae7ce10d8e95cc2bb20e7ff8c6bc600d3f0e445bb59dbd9d4"
+     },
+     "retained_files_sha256": {
+      "analyze.py.txt": "eb4c3437e5ac741be6d4d4764ecf824949356352d601100cd38e651345ffacc6",
+      "only-p1.patch.txt": "bad96c77e975503323fc61911db700e461100e0d6b31d7f61677c86a7453afe4",
+      "only-p3.patch.txt": "eb36ab3214e7395992cef85ce2f3a9da60cab2f4e60a248d259d9b85470ceb98",
+      "only-q1.patch.txt": "d5e793f5dcfa78cd69481b2950bdcc7fe18a60464efbf6f84c049035ad8ef127",
+      "only-q3.patch.txt": "787d451cb1bc355376d0cb958abd6256198fcf3214f16763ade7fcbe0dc985f3",
+      "only-w1.patch.txt": "18437b3f027352788e85da512f536a57e9267f5b0c8b38b4062df1693280e171",
+      "phase1-RULES.md.txt": "ca82e9f1936907b6b7ff8d7ab9fed84f6c3f615a6c29a90f4716a479b1c27675",
+      "phase1-plan.json": "a2c156f8b528aedba736e1b00b3057a76a58c0f4b9edfa2368542546c542135f",
+      "phase1-rows.jsonl": "1a3d49236347622ed27361c62936125bf91c06c98ff79b5041ba61482c72472f",
+      "phase1-summary.md": "b23bafc61793c7877b3231c86259d06bd8c10464f572df13ce62be4d860a890d",
+      "phase2-RULES.md.txt": "236712edf9427f97a393269c68f1fd81ed4777d4ccb0fe8154b4b5002c1b340f",
+      "phase2-plan.json": "a16333006a21c2a624043f37f6c52833361b4b46065cb6dab54ca8a5067ea9c2",
+      "phase2-rows.jsonl": "80ec9ca0c61cf205f8f75e6c936b06727e2f6a753dfe3c73b9c6daeb88cc4521",
+      "phase2-summary.md": "54966fe069ba6aba6d1ae86833ee7f9f0c019047f825a8ee422228797a3c292e",
+      "phase2b-RULES.md.txt": "5d077f13f104ecfb199b8c6c691dd7f205706b162ea4dc5b1c1d1f7f2f8723b3",
+      "phase2b-plan.json": "60edbf7de5adfc0c4e516e3c41d1c9a6e4f031ff9c7fafdcfdfe16e94bb42f50",
+      "phase2b-rows.jsonl": "ecfb1c474e07d34e06f95a20870985485ce277c3c010c32b99b9669475a90460",
+      "phase2b-summary.md": "0b386775832b042b74697677b63d386b6217ae03fbf2e02983f0d592c6de1d17",
+      "phase3-RULES.md.txt": "6c3cfd968b983313e1d7e077c1fd14105fd850053bd37af9c8c080c7e5fe2b54",
+      "phase3-plan.json": "fc76fc4122115e89c6c9b9baf3880d1af690a8808706059ebf90fb4a68915866",
+      "phase3-rows.jsonl": "97eb54c3c710beeb9ec42ec01426cf4497d4bc0f3305aacd697a864122820ebb",
+      "phase3-summary.md": "76930993af51976f6940ffd579f1686331dbb3390afc7b9c8a6ba417eff9aab8",
+      "phase4-RULES.md.txt": "b3b71bded6681ca3e176b914e6e874091b80558cd10dbeb95321bf9910fa548f",
+      "phase4-hist-RULES.md.txt": "b83805c169df5b001706a5819eef60dc5c76a020cf081f4ea55326f983f20adb",
+      "phase4-hist-plan.json": "b896e6faea5a0393ae844789b6dedb9272e035a13c87a211e44852a421c66f7c",
+      "phase4-hist-rows.jsonl": "940ecdb023191496474b3f176cf6d3855e076a14ba3aa4d56f3bd8fde8c2b6ac",
+      "phase4-hist-summary.md": "3882c4c40114828a2e64e2dcb7164d5c5c279ddf088e8c413ce883e2e0c9d802",
+      "phase4-plan.json": "bd344269cf083b6d1b9322a8f811b243c90a306541c1a9851a9a7d0e57ab2e23",
+      "phase4-rows.jsonl": "f54816f5d7fea57e65562852afa5bff02fdf1a3d6c0388ae8a0775e16099328e",
+      "phase4-summary.md": "db0d190b314d82acdadb68b8b16ca0d01686f17f3558322a8ee96cfd6f359ce1",
+      "r2-pinned-syms.txt": "ba30c13afa31bc81b712df5bfe57ce0488fddd414f452b98274bb53701ecf718",
+      "run.sh.txt": "0bb8403555c599ea56234b187ac333c1796e3f00b11950bf93595b886cfb1ba4",
+      "timing.py.txt": "373bf9414466c0d18d29c69e29920d31e4174439ed67d0a924dac591c572ab11"
+     }
+    },
+    "settings": {
+     "rounds": 9,
+     "repeat": {
+      "chebi_lite.ofn": 3,
+      "go.ofn": 5,
+      "ore_ont_3836.owl": 5,
+      "ore_ont_13482.owl": 5,
+      "ore_ont_7914.owl": 5,
+      "ore_ont_9855.owl": 5
+     },
+     "threads": [
+      1,
+      4
+     ],
+     "pinning": "taskset -c 2 on one thread and taskset -c 2,4,6,8 on four threads (distinct P-cores)",
+     "scope": "systemd-run --user --scope -q -p MemoryMax=12G -p MemorySwapMax=0 -p OOMPolicy=continue with timeout 1800",
+     "perf_events": [
+      "cpu_core/instructions/u",
+      "cpu_core/cycles/u",
+      "cpu_core/idq.dsb_uops/u",
+      "cpu_core/idq.mite_uops/u",
+      "cpu_core/frontend_retired.dsb_miss/u",
+      "cpu_core/icache_data.stalls/u",
+      "cpu_core/br_misp_retired.all_branches/u",
+      "cpu_core/baclears.any/u"
+     ],
+     "locks": "~/lanes/.bench.lock then ~/lanes/.heavy.lock inside named systemd user units (wc-722-phase1, wc-722-phase2, wc-722-phase2b, wc-722-phase3, wc-722-phase4, wc-722-phase4-hist)",
+     "bootstrap": "median of per-round ratios with 4,000 bootstrap resamples, seed 722"
+    },
+    "durability_classes": [],
+    "legacy_metadata": {
+     "host": {
+      "name": "forge",
+      "cpu": "13th Gen Intel(R) Core(TM) i5-13500",
+      "cpus": 20,
+      "ram_mib": 15614,
+      "kernel": "7.3.3"
+     },
+     "method": "Each phase runs nine interleaved rounds on quiet forge under ~/lanes/.bench.lock and ~/lanes/.heavy.lock, rotating arm order by round. Each timed process runs one arm on one cell under perf stat and a 12 GiB no-swap systemd scope pinned to P-cores. After the nine timed rounds, one untimed --repeat 1 --taxonomy process runs per file and arm at the cell's first thread count (all six files at 1T in phases 1, 2, 2B and 4; go and ore_ont_9855 at 1T and ore_ont_13482 at 4T in phases 3 and 4-hist), and the harness verifies agreement on the first 16 hex digits (64-bit prefix) of each arm's sorted taxonomy SHA-256 digest (timing.py.txt line 96). Sibling <phase>-rows.jsonl files retain all 2,598 timed and taxonomy process rows projected to the published comparison inputs: top-level kind, round, file, threads, repeat, arm, status, wallS (rounded to six decimal places), perf (all eight user-mode perf stat counters on timed rows, null on untimed taxonomy rows), and out fields classifyMs, classifyMedianMs, indexMs, saturationMs, taxonomyMs, readMs, addMs, tier, outside, conclusions, contexts, classes, axioms, estimatedBytes, peakEstimatedBytes, peakRssKib, peakRssKibAfterRead, threads, consistency, unsatisfiable, complete, completeForTaken and incompleteCount (replacing the repeated 147 KB ore_ont_7914 incomplete class list). Top-level args and out fields input, nodes, consistent, rules, conjunctions, clauses, coverageMs, coverageOver, coverageStopped, peakHeapBytes, partial, incomplete and the outside*, horn* and dl* breakdown counters are omitted. The unmodified Forge runs.jsonl files (~52 MiB total) are not committed to the repository and are archived out-of-repo under local .artifacts/lanes/wc-722-el-layout/forge-raw/<phase>/out/runs.jsonl (copied from forge ~/lanes/wc-722-el-layout/<phase>/out/runs.jsonl); their SHA-256 digests are recorded in manifest.raw_runs_jsonl_sha256, while the committed <phase>-rows.jsonl files are the repository-retained audit inputs for all published tables and ratios.",
+     "kind": "measurement"
+    }
+   },
+   "metadata_note": "Manual forge measurement record for items 722, 1224 (4T remains open) and 1288 (phases 1, 2, 2B and 3 under default MBX_LEARNED_INCREMENTAL; phase 4 under MBX_LEARNED_INCREMENTAL=false; phase 4-hist pairing MBX_LEARNED_INCREMENTAL=false r2-cand with reused phase 3 historical baselines)."
+  },
+  {
+   "run_id": "sha256-4e01f6fc2dcbb77b11e80a34a114c1be41ba990a8b5267f9c54bda066e7ffb06",
+   "path": "runs/2026-11-29-kept-restart-atlas-1900f74c/record.json",
+   "sha256": "4e01f6fc2dcbb77b11e80a34a114c1be41ba990a8b5267f9c54bda066e7ffb06",
+   "format": "legacy-assessment",
+   "context": {
+    "suite": "el-classification",
+    "scale": "Gene Ontology 2026-07-26 (51,986 classes), ChEBI lite 256 (238,150 classes) and a deterministic 370,001-class SNOMED-scale synthetic OWL 2 EL ontology, 5 rounds each on 8 threads",
+    "manifest": {
+     "base_commit": "99691a712582bdca1448120c569a15043e8fcf05",
+     "crates_tree": "1900f74c10c309433f987e0bcb8d3a294969cc04",
+     "binary": "crates/sparkles/examples/kept_restart_bench.rs",
+     "binary_sha256": "8a124ed0147f9aeb71e9928f0639a0d2ab2ba2903b4baa7a2bdca44dec0d4c45",
+     "build": "mbx build --release -p sparkles --features ontology --example kept_restart_bench on wally (rustc 1.99.1, mbx 1.29.1), copied to atlas",
+     "build_note": "Built from the exact formatted crates/ tree 1900f74c10c309433f987e0bcb8d3a294969cc04 before committing the benchmark documentation.",
+     "started": "2026-11-29T19:03:22Z",
+     "ended": "2026-11-29T19:06:57Z",
+     "host_load_before": "0.06 0.04 0.02",
+     "host_load_after": "1.41 0.63 0.25",
+     "data": {
+      "go": {
+       "release": "2026-07-26",
+       "ofn_sha256": "fd3f1a9962e4693bd3d62c8e2a4c8f0fadbdae0d8fd4be583ee813e77c68a375"
+      },
+      "chebi_lite": {
+       "release": "256",
+       "ofn_sha256": "be39711a4cfe44c245f5a5406445ad7f8284d7df1cb80d0c67a4450057a7c3f4"
+      },
+      "synthetic_snomed_370k": {
+       "generator": "kept_restart_bench --synthetic-snomed 370000",
+       "note": "SNOMED CT is not available to the project; this deterministic OWL 2 EL generator matches SNOMED CT's ~370,000-class scale with four-way subclass hierarchy and existential role definitions."
+      }
+     }
+    },
+    "settings": {
+     "harness": "crates/sparkles/examples/kept_restart_bench.rs",
+     "threads": 8,
+     "rounds": 5,
+     "el_only": false,
+     "scope": "systemd-run --user --scope -p MemoryMax=13G -p MemorySwapMax=0 -p OOMPolicy=continue under /home/kclejeune/lanes/.bench.lock"
+    },
+    "durability_classes": [],
+    "legacy_metadata": {
+     "host": {
+      "name": "atlas",
+      "cpu": "13th Gen Intel(R) Core(TM) i5-13500",
+      "cpus": 20,
+      "ram_mib": 15614,
+      "kernel": "7.3.3"
+     },
+     "method": "For each ontology, load the functional-style axioms into a fresh persistent Dataset once, then run five rounds: remove kept-classification/, open Dataset and time cold Dataset::ontology().classify() (both end-to-end and pure classifier stages), reopen Dataset and time kept_classification(Part::Status) reloading the persisted SPKCLSF v1 file, and reopen Dataset again to time classify() reusing the reloaded publication. Verify identical resultId, contentFingerprint, kept_axioms total and Taxonomy across cold and reloaded runs in every round.",
+     "measurement": {
+      "parity_all_ok": true,
+      "summary": {
+       "go": {
+        "classes": 51986,
+        "axioms": 135031,
+        "quads": 267499,
+        "persisted_bytes": 3110298,
+        "median_cold_total_ms": 789.5,
+        "median_cold_stage_ms": 215.74,
+        "median_reload_kept_ms": 15.71,
+        "median_reload_classify_ms": 517.35,
+        "speedup_total_vs_reload_kept": 50.3,
+        "speedup_stage_vs_reload_kept": 13.7,
+        "content_fingerprint": "sha256:ef49837442bc4bb1e73e19365d34ab588cf327e192912f02024807536d2a4140"
+       },
+       "chebi_lite": {
+        "classes": 238150,
+        "axioms": 647721,
+        "quads": 975615,
+        "persisted_bytes": 14831712,
+        "median_cold_total_ms": 2862.81,
+        "median_cold_stage_ms": 625.61,
+        "median_reload_kept_ms": 78.99,
+        "median_reload_classify_ms": 2057.41,
+        "speedup_total_vs_reload_kept": 36.2,
+        "speedup_stage_vs_reload_kept": 7.9,
+        "content_fingerprint": "sha256:1b23a207ec3b75f4e08d3a388220480c55b7759e4610253ded4025f8d5f93107"
+       },
+       "synthetic_snomed_370k": {
+        "classes": 370001,
+        "axioms": 740004,
+        "quads": 1405968,
+        "persisted_bytes": 18049367,
+        "median_cold_total_ms": 4526.21,
+        "median_cold_stage_ms": 1030.27,
+        "median_reload_kept_ms": 110.62,
+        "median_reload_classify_ms": 3140.41,
+        "speedup_total_vs_reload_kept": 40.9,
+        "speedup_stage_vs_reload_kept": 9.3,
+        "content_fingerprint": "sha256:c30c146aea1b05666ebf82711de0c647faa5d7b1cb77bdcc9bf1e06010ee819f"
+       }
+      },
+      "raw": {
+       "meta.txt": "7f10df2cbe90ac514c15b7bce3841e92ff09105a22ae35497f088e22e02ad76d",
+       "go.json": "55e0c138d03fec2e78d05f7d000aac1e1074c0b072ed1666dcbd27d88cb18de4",
+       "chebi_lite.json": "94445bc3d81d0dd1595fb0ef7b34ab986a552df5d322bb50d032e3940837beac",
+       "synthetic_snomed_370k.json": "050ae7914921b4dc45cfcaf4df715483f2dfdde29abb46e978e1df0853902720"
+      }
+     },
+     "kind": "kept-restart-measurement"
+    }
+   },
+   "metadata_note": "Manual measurement record of persisted kept-classification reload after restart against cold classification on atlas (roadmap item 1495)."
+  },
+  {
+   "run_id": "sha256-29ebbd421281dd765230558b7ebe85cc2e187976a40e8a8b334cfb17396a48c0",
+   "path": "runs/item-823-rooted-default/ore-dev-hermit-summary.json",
+   "sha256": "29ebbd421281dd765230558b7ebe85cc2e187976a40e8a8b334cfb17396a48c0",
+   "format": "legacy-assessment",
+   "context": {
+    "suite": null,
+    "scale": null,
+    "manifest": null,
+    "settings": null,
+    "durability_classes": [],
+    "legacy_metadata": {}
+   }
+  },
+  {
+   "run_id": "sha256-77d75ad19ddefee1d4848e3fc1532f99ed3ae7264f8694fe772a722de11c2e56",
+   "path": "runs/item-823-rooted-default/gen3000-report.json",
+   "sha256": "77d75ad19ddefee1d4848e3fc1532f99ed3ae7264f8694fe772a722de11c2e56",
+   "format": "legacy-assessment",
+   "context": {
+    "suite": null,
+    "scale": null,
+    "manifest": null,
+    "settings": null,
+    "durability_classes": [],
+    "legacy_metadata": {}
+   }
+  },
+  {
+   "run_id": "sha256-1cb19dde589578438f9a16d52d1d1cd9821b3f0a5edb207ccf4c7c01bc269add",
+   "path": "runs/item-823-rooted-default/el-parity-boat-timing.json",
+   "sha256": "1cb19dde589578438f9a16d52d1d1cd9821b3f0a5edb207ccf4c7c01bc269add",
+   "format": "legacy-assessment",
+   "context": {
+    "suite": null,
+    "scale": null,
+    "manifest": null,
+    "settings": null,
+    "durability_classes": [],
+    "legacy_metadata": {}
+   }
+  },
+  {
+   "run_id": "sha256-5ece141a14a2a107641f6e902706dbf9260c1fcacb00369c89dc712dc0947ece",
+   "path": "runs/item-823-rooted-default/intel-el-atlas-r3.json",
+   "sha256": "5ece141a14a2a107641f6e902706dbf9260c1fcacb00369c89dc712dc0947ece",
+   "format": "legacy-assessment",
+   "context": {
+    "suite": null,
+    "scale": null,
+    "manifest": null,
+    "settings": null,
+    "durability_classes": [],
+    "legacy_metadata": {
+     "host": "atlas"
+    }
+   }
+  },
+  {
+   "run_id": "sha256-fba039401f6c75280a52a1f5371fa4ab2fc01409a61bca3b7e88bde80d9b1afd",
+   "path": "runs/2026-11-30-incremental-dl-atlas-65308d5e/record.json",
+   "sha256": "fba039401f6c75280a52a1f5371fa4ab2fc01409a61bca3b7e88bde80d9b1afd",
+   "format": "legacy-assessment",
+   "context": {
+    "suite": "el-classification",
+    "scale": "Three item 753 generated DL workloads on Atlas",
+    "manifest": {
+     "commit": "65308d5e4dd550d69588033b7acbb64fba290d17",
+     "tree": "e9af5feb7aae49929aaa340b10c8e0971f27f01b",
+     "crates_tree": "a06229f80518710634d1a4686284ac3a502ee6c0",
+     "binary_sha256": "21c818dd4ccc5fbf3fe178e03c99befe96f87d50e546baf3b665e3b46395ea41",
+     "overlay_sha256": "a43d3ec8db3be4d90c7f80e8bfbb00b2bf5ecebb1ca067f783466fbe7a9ad0e6",
+     "build": "MBX_LEARNED_INCREMENTAL=false mbx build --locked --release -p sparkles-owl --example wc1725_incremental_bench",
+     "build_host": "wally",
+     "compiler": "Rust 1.99.1 (58cf8f9c3), LLVM 23.1.1, Boxington 1.29.1",
+     "started": "2026-11-30T14:16:49Z",
+     "ended": "2026-11-30T14:30:18Z",
+     "workloads_sha256": {
+      "horn_indiv_keys_univ_data.ofn": "0deb95d3a081060f85933e0eb64b691a4de485bb5165025d135c85ad54c52836",
+      "counting_alchiq.ofn": "16998d75cc05183c298a45576dcda1d0826707e8ba5480edc1c9c3d4b624ec48",
+      "tierd_data_disj.ofn": "e8248fb5623b2d0c71b2e35ce8e58712f5318e31cbb997cfd8dd9c0f2ad102d4"
+     }
+    },
+    "settings": {
+     "limits": "Production defaults with one or four threads and explicit cautious or eager counting modes as applicable.",
+     "seed": 7,
+     "seeded_edits": 10,
+     "explicit_rebuild_edits": 3,
+     "order": [
+      "kept",
+      "fresh",
+      "fresh",
+      "kept"
+     ],
+     "horn_rounds": 3,
+     "counting_rounds": 5,
+     "affinity": {
+      "1": [
+       2
+      ],
+      "4": [
+       2,
+       4,
+       6,
+       8
+      ]
+     },
+     "isolated_by": [
+      "benchmark lock",
+      "heavy-work lock"
+     ],
+     "load_samples": "Endpoints only."
+    },
+    "durability_classes": [],
+    "legacy_metadata": {
+     "host": {
+      "name": "atlas",
+      "cpu": "Intel Core i5-13500",
+      "kernel": "Linux atlas 7.3.3 #1-NixOS SMP PREEMPT_DYNAMIC @1793989110 x86_64 "
+     },
+     "method": "One process per ABBA position. The timer covers classification through taxonomy completion. Kept removals match fresh removals of the same axiom. Kept returns restore the initial ontology. Report medians and observed whole-round ratios. The receiver summaries in the archive preserve their original process-bootstrap intervals.",
+     "kind": "measurement"
+    }
+   },
+   "metadata_note": "Native Atlas confirmation of item 753's incremental classifier and same-tier rebuild controls."
+  },
+  {
+   "run_id": "sha256-73af813c21039a9227901be697519e8f6f9c1fcfad50e5cc8e248d481884efb8",
+   "path": "runs/2026-12-01-incremental-elk-atlas-1c2b1bd0/record.json",
+   "sha256": "73af813c21039a9227901be697519e8f6f9c1fcfad50e5cc8e248d481884efb8",
+   "format": "legacy-assessment",
+   "context": {
+    "suite": "el-classification",
+    "scale": "300-case ORE 2015 EL, GO and ChEBI lite incremental parity gate and Atlas timing against ELK 0.6.0",
+    "manifest": {
+     "commit": "1c2b1bd0f1a81cb875ac58a7673c4f49c3a2bb3c",
+     "tree": "39be323095b28e468849a6831c85015b814ec2a6",
+     "parity_overlay_sha256": "be8dacf03d4aac0beca54ffa3d0daf33915ef090d6ffd14988e1ce20c32e4b9b",
+     "parity_binaries_sha256": {
+      "el_classify": "01bab5ef8d9f915cd2d6ddfbcc1e1904c2cc066160ed229c66499fab9027f19c",
+      "wc793_kept": "84982192aadea224e9386032fa0bd44dc5022acc0b0b36ed863dd88b5ab0fb7e"
+     },
+     "timing_binaries_sha256": {
+      "wc793_bench": "d0e8e94f0f6c41ef0699d014d2abc7cbf1838471e526678777392d2f4b7f8bdd",
+      "wc793_bench_nocov": "eabd2ea12da8848f47acce3a5eebf6b44bc2110b478ca53d28f60deaa4b22331",
+      "ElkEditBench.class": "394deb8cfdda927dc4a89b395790682c36bdb325cbe569625609abec7219d561"
+     },
+     "elk": {
+      "version": "ELK 0.6.0 with OWL API 5.1.20 (67 pinned jars matching nix/reasoners/elk.tsv)",
+      "java": "Temurin 17.0.20+8",
+      "java_sha256": "6dce8306ebf735a85decdc801d84431f6e84525b60adc885624df05edeffb481",
+      "heap": "4g"
+     },
+     "compiler": "Rust 1.99.1 (58cf8f9c3), LLVM 23.1.1, Boxington 1.31.0 (atlas timing build) / 1.29.1 (parity build)",
+     "packet_manifest_sha256": "77ba279c94827e375afe9457955923f1b1909e24eaaa00c97bdda71213fbd16d",
+     "roster_sha256": "10985c88a55b4cf6fb1299abb25cbc231b507410867e5961e0d5060f4dac2a9b",
+     "oracle_sha256": "3de919bd5fc88b11a7f2915f4b49e3677c2992c2fc633bb6e96b547b5b67e06a",
+     "workloads_sha256": {
+      "chebi_lite": "be39711a4cfe44c245f5a5406445ad7f8284d7df1cb80d0c67a4450057a7c3f4",
+      "go": "fd3f1a9962e4693bd3d62c8e2a4c8f0fadbdae0d8fd4be583ee813e77c68a375",
+      "ore": "775064eb6dfee404d8f0b0e8500974eb420006b656f5cf413e05a9b33c2252e7"
+     }
+    },
+    "settings": {
+     "parity": {
+      "cases": 300,
+      "threads": 1,
+      "elk_heap": "4g",
+      "timeout_seconds": 900,
+      "sparkles_limits": "Limits { el_only: true, threads: 1, ..Limits::default() }"
+     },
+     "timing": {
+      "host": "atlas",
+      "threads": [
+       1,
+       4
+      ],
+      "affinity": {
+       "1": [
+        2
+       ],
+       "4": [
+        2,
+        4,
+        6,
+        8
+       ]
+      },
+      "elk_heap": "4g",
+      "elk_logging": "error (stage trace disabled)",
+      "abba_cases": [
+       "go",
+       "chebi_lite",
+       "ore_ont_14499",
+       "ore_ont_2129"
+      ],
+      "large_ore_cases": [
+       "ore_ont_13482",
+       "ore_ont_868",
+       "ore_ont_1559",
+       "ore_ont_15059",
+       "ore_ont_3524",
+       "ore_ont_3836"
+      ],
+      "multi10_cases": [
+       "go",
+       "chebi_lite"
+      ],
+      "rounds": 3,
+      "isolated_by": [
+       "benchmark lock",
+       "heavy-work lock"
+      ],
+      "memory_cap": "MemoryMax=12G, MemorySwapMax=2G, OOMPolicy=continue",
+      "load_samples": "Not captured in archived sample logs (default run exited before writing load_start/load_end; --no-coverage runner omitted per-sample host/affinity/load fields). Host execution, lock invocations and scope wall/memory peaks are retained in atlas-scope-journal.txt and atlas-invocations.txt."
+     }
+    },
+    "durability_classes": [],
+    "legacy_metadata": {
+     "host": {
+      "name": "atlas",
+      "cpu": "13th Gen Intel(R) Core(TM) i5-13500",
+      "kernel": "Linux atlas 7.3.3 #1-NixOS SMP PREEMPT_DYNAMIC @1793989110 x86_64",
+      "parity_first_80_host": "stanley (Linux 7.3.5 x86_64)"
+     },
+     "method": "Strict 300-case parity across 298 ORE 2015 EL files, GO 2026-07-26 and ChEBI lite 256 (0:80 on stanley, 80:300 on atlas) comparing kept and fresh Sparkles against kept and fresh ELK 0.6.0 across initial, changed and restored phases (18 checks per case). Matched-host timing on atlas under both host locks and 12 GiB systemd scopes with separate processes per interleaved round, parse and output outside classification timers, covering default coverage:true across 10 roster cases plus 10-edit GO/ChEBI series and a separate --no-coverage confirmation for GO and ChEBI lite. Sparkles resets Linux VmHWM after parsing and before each edit; ELK reports cumulative VmHWM through restore. Endpoint loadavg samples were not captured in the archived logs; scope journal receipts are retained.",
+     "kind": "measurement"
+    }
+   },
+   "metadata_note": "Item 793 300-case incremental EL parity gate and Atlas timing comparison against ELK 0.6.0."
   }
  ]
 }

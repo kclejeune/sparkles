@@ -44,6 +44,7 @@ A machine-readable description of this API is served at `/$/openapi.json`. See
 * [Branches and merges](#branches-and-merges)
 * [Point-in-time reads and snapshots](#point-in-time-reads-and-snapshots)
 * [Resource catalog](#resource-catalog)
+* [Linked-data publishing](#linked-data-publishing)
 * [Backup repositories](#backup-repositories)
 
 **Search and graph analytics**
@@ -326,7 +327,12 @@ its first request, and from then on with all nine outcomes. The `denied` outcome
 refusal by the auth layer. Health checks (`/$/ping`, `/$/ready`), `/$/metrics` and UI
 assets are not counted. The validation series cover every validated write to a dataset
 with write-time validation, whether it comes over HTTP, over MCP or from a reasoning task.
-Deleting a dataset removes its series. The block, result, SERVICE and history caches are
+Deleting a dataset removes its named series. Once datasets past
+`--metrics-max-datasets` have recorded activity under `$other`, the `$other` series keeps
+its accumulated counters and retired rebuild counts across Prometheus, JSON, and OTLP even
+when no overflow dataset remains open. Request series use `$none` for requests that name
+no existing dataset, while dataset work, peak memory, and rebuild series apply only to
+existing datasets and `$other`. The block, result, SERVICE and history caches are
 shared by all datasets and sized once by `--cache-mb`, `--result-cache-mb`,
 `--service-cache-mb` and `--history-cache-mb`. The per-dataset cache series count the
 bytes, entries, hits and misses that the dataset caused. Before this sharing, the capacity
@@ -404,6 +410,8 @@ type MetricsSnapshot = {
   processResidentBytes: number | null;
   limits: Limits;
   bucketBounds: number[];                  // histogram upper bounds in seconds, without +Inf
+  queryMemoryPeakBucketBounds: number[];   // query memory peak upper bounds in bytes, without +Inf
+  rebuildDurationBucketBounds: number[];   // rebuild duration upper bounds in seconds, without +Inf
   active: Record<Operation, number>;       // requests in progress
   requests: {
     dataset: string; operation: Operation;
@@ -415,6 +423,18 @@ type MetricsSnapshot = {
   datasets: {
     name: string; quads: number; deltaInserts: number; deltaDeletes: number;
     walBytes: number; diskBytes: number; quotaBytes: number /* 0: unlimited */; resultRows: number;
+    rowsProduced: number;                  // rows produced by all operators of queries and updates
+    queryMemoryPeak: null | {              // null before the first query on the dataset
+      count: number; sumBytes: number;
+      buckets: number[];                   // cumulative counts for queryMemoryPeakBucketBounds plus +Inf
+    };
+    rebuilds: Record<"compact" | "bulk", {
+      count: number;                       // resets to 0 when the dataset opens
+      duration: null | {                   // null while count is 0
+        count: number; sumSeconds: number;
+        buckets: number[];                 // cumulative counts for rebuildDurationBucketBounds plus +Inf
+      };
+    }>;
     groupCommit: boolean;                  // concurrent commits share one synchronization
     commits: { fences: number; failures: number; fallbacks: Record<string, number> }; // group commit counters, fences counts successful fences
     budgetExceeded: Record<BudgetKind, number> | null;
@@ -511,14 +531,28 @@ is exported as observable instruments read at collection time, so nothing is cou
 twice and `/$/metrics` does not change. These instruments are
 `sparkles.requests` (`dataset`, `operation`, `outcome`),
 `sparkles.response.size`, `sparkles.requests.active`, `sparkles.result.rows`,
-`sparkles.budget.exceeded`, `sparkles.rate_limited`, `sparkles.dataset.quads`,
+`sparkles.rows.produced`, `sparkles.query.memory.peak.{bucket,sum,count}` (`dataset`, with
+`le` on `.bucket`), `sparkles.rebuilds` (`dataset`, `reason`),
+`sparkles.rebuild.duration.{bucket,sum,count}` (`dataset`, `reason`, with `le` on
+`.bucket`), `sparkles.budget.exceeded`, `sparkles.rate_limited`, `sparkles.dataset.quads`,
 `sparkles.delta.quads`, `sparkles.wal.size`, `sparkles.disk.size`,
 `sparkles.block_cache.{size,capacity,hits,misses}`,
 `sparkles.result_cache.{size,capacity,entries,hits,misses}`, `sparkles.geo.rows`
 (`dataset`, `part`), `sparkles.geo.build.duration`,
 `sparkles.geo.{candidates,refined,matches,rechecked}`,
 `sparkles.memory.review.pending` and `sparkles.memory.review.oldest` (`dataset`, `kind`),
-`sparkles.ready`, `process.uptime` and `process.memory.usage`.
+`sparkles.ready`, `process.uptime` and `process.memory.usage`. Integer counters for
+produced rows, query memory peaks, and rebuild counts export as exact 64-bit integers up
+to the signed 64-bit OTLP wire limit. Per-stream cardinality limits scale with
+`--metrics-max-datasets` up to a ceiling of 250,000 attribute sets per stream, so a
+sufficiently large `--metrics-max-datasets` can still overflow individual multi-label
+streams such as `sparkles.rebuild.duration.bucket`. Deleting and recreating a named
+dataset between two consecutive OTLP collections carries prior emitted Phase 2 totals
+forward so neither cumulative nor delta counters decrease. When an intervening collection
+observes the dataset absent, a later recreation restarts at zero to match Prometheus and
+JSON. Under delta temporality the recreated series begins a fresh accumulation interval,
+while under cumulative temporality the OpenTelemetry Rust SDK retains the instrument
+start timestamp without emitting an explicit gap marker.
 
 **Logs.** With `--otel-logs` or `OTEL_LOGS_EXPORTER=otlp`, every log event that passes
 `RUST_LOG` is also exported as an OTLP log record, with the trace and span id of its
@@ -1859,6 +1893,30 @@ the commit it read.
 }
 ```
 
+`view=head` answers the head of the summary, which has the members above that need no
+mapping of the whole graph. These are `dataset`, `commit`, `mode`, `graphs`, `imports`,
+`warnings`, `inferences`, `header`, `entities` and `closure`, with `"view": "head"`, and
+`axioms`, `axiomCount`, `triples`, `unmapped`, `diagnostics` and `cached` are left out.
+The server reads the header from the quads of the ontology nodes and of the `owl:Axiom`
+and `owl:Annotation` nodes that annotate their triples, and the entity counts from the
+`rdf:type` triples of each declaring type, so its time grows with the header and the
+declarations and not with the axioms, which the full summary maps first. Its values equal
+the full summary's. The server answers from these reads only when no other triple can
+change the answer. An ontology node may hold its type, `owl:imports`, `owl:versionIRI` and
+annotations. An annotation node may hold one type, one source, the property and target it
+annotates and its own annotations, and only the annotation nodes that annotate its own
+annotations may name it. Any other part in the
+mapping opens the ontology and answers from the mapping. Examples are an
+`owl:AllDisjointClasses` type on an ontology or annotation node, an `owl:Axiom` node that
+annotates another annotation node, and the reification of a predicate other than an
+annotation property, `owl:imports` or `owl:versionIRI` on an ontology node, or `rdf:type` with a structural OWL, RDF Schema or RDF type on a root triple. The ontology also opens when a graph types `rdf:type` or another
+structural predicate as an OWL property, when an IRI the header uses has an annotated
+declaration, and past the head's bounds, such as more than 1,000 ontology nodes or 10,000
+reified type triples.
+The head has its own entity tag, which an edit's `If-Match` can name as it names the
+summary's. `view=full` is the default, and `view=head` refuses `metrics`. The Rust JSON `summary` operation and the
+Python `summary()` take the same `view`.
+
 `metrics=true` adds an on-demand `metrics` object without changing the ordinary
 summary. The Rust JSON `summary` operation accepts the same boolean. Counts, signature entities, expressivity and the four OWL 2 profile reports
 read one authorized revision and the same graphs and resolved dataset-local imports.
@@ -1906,12 +1964,42 @@ also apply. A stopped read returns an error, never partial counts or conformance
 
 `GET /$/ontology/{ds}/axioms` lists the axioms, 100 at a time by default and at most
 10,000 (`limit`, `offset`, and `next` in the answer). `type` keeps the axiom types it
-lists, comma separated, and `about` keeps the axioms that mention an IRI. An `about` IRI
-that the ontology neither declares nor uses is `404`. `assertions=true` adds the
+lists, comma separated, and `about` keeps the axioms that mention an IRI. In an asserted
+listing, an `about` IRI that the ontology neither declares nor uses is `404`. `assertions=true` adds the
 assertions the store holds, which the listing streams from the graphs. Each axiom comes
 in functional-style syntax (`ofn`), with the dataset's prefixes, and in its JSON form
 (`axiom`), with the graph it was read from. `format=ofn` answers one functional-style
-document of the page, as `text/owl-functional`.
+document of the page, as `text/owl-functional`. When `inferences=true` is also given on
+`format=ofn`, the response carries a `Sparkles-Inferences` header (`none`,
+`fresh; profile=P`, `stale; profile=P` with optional `; commits-since=N`, or
+`unknown; profile=P`, with `; reason=…` when present) so document-format clients can
+report materialization freshness without a second request.
+
+With `classification=kept` the listing reads the axioms that the dataset's kept
+classification infers instead of the asserted axioms, without classifying, mapping or
+warming anything on a miss. Each group of several equivalent classes gives an
+`EquivalentClasses` axiom and each direct parent group a `SubClassOf` axiom from the
+group's first class to the parent's first class, in the order that a classification
+written with `format=ofn` uses. `type` and `about` filter them, so a class that is not the
+first of its group appears only in its group's equivalence. The answer has the kept read's
+`commit`, `status`, `reason`, `result`, `outcome`, `activity` and `staleCommit`, with
+`source: "keptClassification"`, `axioms`, `total`, `offset`, `limit` and `next`. `axioms`
+and `total` are null unless the status is `available`, so a miss never reads as an empty
+listing. With `about`, the `entity` member reports whether the class is present, and a class
+that the kept result does not hold answers `200` with `entity.present: false` and no
+axioms rather than `404`. `limit` is from 1 to 1,000, and a nonzero `offset` needs
+`resultId` and `at=commit:N`. The page walks the retained taxonomy in its own order and
+builds only its own rows, whose estimated bytes count against the request's memory limit
+and the server pool. The server admits a kept listing to its query memory pool and to the
+query class's rate and concurrency limits, as it admits a SPARQL query. A page past the
+request's limit or the whole pool is `507`, and one that the busy pool cannot take is
+`503`. `elOnly` reads the kept EL-only classification. The selector takes each parameter
+once, apart from `graph`, and `inferences` and `assertions` only as `true` or `false`. It
+refuses `inferences=true`, `assertions=true` and `format=ofn`. Every answer to a `GET`
+that names `classification` is `Cache-Control: no-store`. This includes the route's own
+refusals and those of branch selection, authentication, the rate limiter and the pool
+admission, which answer before the route. A stop or a deadline ends the page while it is scanned, rendered
+or serialized, even when one equivalence of an inconsistent ontology names every class.
 
 `GET /$/ontology/{ds}/entities` lists the entities the ontology declares or, in a lenient
 read, types by their use, as `{kind, iri}` in IRI order, 100 at a time by default and at
@@ -2099,6 +2187,22 @@ property assertion, or the subject of an assertion or object of an equality or m
 for an individual. With `inferences=true` the lists include the
 materialized closure, such as the inferred superclasses of a class.
 
+With `classification=kept` the answer adds a `classification` member, which reads the
+dataset's kept classification. The entity report beside it still opens and maps the
+asserted ontology as every entity read does, and the kept lookup itself classifies, maps
+and warms nothing more on a miss.
+It has the members of the kept read below, `commit`, `status`, `reason`, `result`,
+`outcome`, `entity`, `activity` and `staleCommit`, with `source: "keptClassification"` and
+`covers: ["namedClass"]`. `parents`, `children` and `equivalents` are the first pages of
+the class's direct parent groups, direct child groups and equivalent named classes, in the
+page form of the kept read, and are null unless the class is present in an available result.
+`limit` bounds each page from 1 to 1,000, `lang` or `Accept-Language` selects their labels,
+and `elOnly` and `resultId` select the result as the kept read does. The asserted accessors
+beside it are unchanged. The selector takes each parameter once, apart from `graph`, and
+`inferences` and `assertions` only as `true` or `false`. It refuses `inferences=true`.
+Every answer to a `GET` that names `classification` is `Cache-Control: no-store`, including
+the refusals of authentication and the rate limiter, which answer before the route.
+
 ```json
 { "dataset": "uni", "commit": 12, "iri": "http://ex.org/Professor", "kinds": ["Class"],
   "labels": [{ "@value": "Professor" }], "annotations": [],
@@ -2217,12 +2321,21 @@ terminology mapping cost and type/bucket budgets still apply. Term axioms and st
 retain their actual graph provenance, including facts also asserted in an input graph.
 These facts do not establish classifier completeness or provide entailment proofs.
 
+### Reading a kept classification
+
 `GET /$/ontology/{ds}/classification` reads an existing classification without running
 one. It never maps an ontology on a miss, reserves classifier workers, materializes
-inferences or writes. `graph`, `imports`, `mode`, `branch` and `at` select the asserted
-source. Its named-class capabilities are direct parent and child equivalence groups, roots,
-equivalent named classes and unsatisfiability. General property and individual entailments,
-classification justifications and inferred axiom listings remain separate work.
+inferences or writes. `graph`, `imports`, `mode`, `branch`, `at`, `assertions` and
+`elOnly` select the asserted source and whether to read the terminology-only or
+assertion-inclusive, default or EL-only kept classification (`assertions` and `elOnly`
+default to `false`). Each of the four slots can reload lazily from a matching
+sidecar in a persistent dataset. Browse and Workbench typically use the terminology
+slot. Use the producing run's selectors for a dedicated read of its pinned result.
+Its named-class capabilities are direct parent and child
+equivalence groups, roots, equivalent named classes and unsatisfiability. The entity and
+axiom routes read the terminology-only kept result with `classification=kept`, and
+`GET /$/ontology/{ds}/axioms?classification=kept` refuses `assertions=true`. Property
+and individual entailments and classification justifications remain separate work.
 
 The response has `commit`, `status`, nullable `reason`, `result`, `outcome`, `entity`,
 `activity`, `page` and `staleCommit`. `available` describes an immutable completed result
@@ -2241,11 +2354,14 @@ assertions, EL-only, partial-request and expansion options, source counts, finit
 capabilities and `justifications: "unavailable"`. Producer-only partial/expansion choices
 are reported as originally used, rather than replaced by a later compatible caller's
 options. A DL query may advance the mutable saturation without relabeling a previously
-published result. `outcome` gives the actual tier, consistency, partial/completeness flags
-and excluded/incomplete counts. Unknown outcomes are null. A completed run with exclusions
-has `partial: false` and `complete: false`. Stopped partial taxonomies are never retained.
-An available result with an unknown class returns `entity.present: false`, not an empty
-inference success.
+published result. `outcome` gives the actual tier, consistency, partial and completeness flags
+and excluded, incomplete and unmapped counts. Unknown outcomes are null. A completed run with exclusions
+or unmapped triples has `partial: false` and `complete: false`. Stopped partial taxonomies are never retained.
+An available result with an unknown class returns `entity.present: false`, with
+`entity.unsatisfiable` and `entity.incomplete` set to null, not an empty inference success.
+For a present class, `entity.incomplete` reports whether that class is in the retained
+classification's incomplete set and may miss inferred clauses because excluded axioms or
+unmapped triples could affect it.
 
 `part` is `status` by default, or `parents`, `children`, `roots`, `equivalents`, `sources`
 or `excluded`. `about` is an absolute named-class IRI, required for parents, children and
@@ -2276,20 +2392,45 @@ and name buffers, not scan work or arbitrary scalar IRI/axiom sizes.
 The same read is `Ontologies::kept_classification`, `OntologyScope::kept_classification`,
 Python `Dataset.ontology.kept_classification`, Node.js
 `Dataset.ontology.keptClassification` and JVM `SparklesOntology.keptClassification`,
-with a `SparklesOnt` convenience and an operation/cancellation overload. These adapters
-omit the inherited false inferences default rather than sending a refused selector.
-The new JVM kept-read and frame-projection conveniences throw `JenaTransactionException`
-on pinned dataset wrappers and during active read or write transactions, before any native
-read, classification, write flush or cache warming. A live dataset with `OntologyRead.at`
-reads a retained committed view on its bound branch. Full wrapper-source integration
-remains in item 588; legacy ontology methods keep their existing behavior.
+with a `SparklesOnt` convenience and an operation/cancellation overload. Pass
+`assertions=true` to read the result of a default classification. A continuation must
+use the same `assertions` and EL-only selectors as its first page. These adapters
+omit the inherited false inferences default.
+The library's `Ontologies::kept_entity` and `Ontologies::kept_axioms` are typed reads of
+the kept classification in their own right, and the `classification=kept` selector
+belongs to HTTP and the wire calls. `Ontologies::at_snapshot` pins a handle to a snapshot
+that a read transaction or a historical view holds, so that its reads answer at that
+commit without resolving history again. A pinned read refuses a snapshot of another
+dataset or branch before it reads a cache, and `Ontologies::open_at` and
+`Ontologies::kept_entity_at_opened` refuse a snapshot or an opened ontology of another
+state. Pinned or not, `open_at` and `head_at` refuse a state of another dataset, branch or
+separately opened copy before they read a cache, and `kept_entity_at_opened` and
+`dl_query_opened` refuse an ontology opened from one. A pinned handle refuses diffs and entity searches, which read
+other states. A classification through a handle pinned to a commit older than the head
+reuses that commit's kept result while the dataset holds it, and otherwise classifies
+without replacing the head's kept result. The FFI's `FfiReadTxn::ontology_call` answers
+only `keptClassification`, `axioms` and `entity` with `classification=kept`,
+`hierarchy`, `individuals` and `term` with `inferences=true`, and `classify` with
+`projection=frame` and no target. The JVM's `keptClassification`, `keptAxioms`, `keptEntity`, frame projection and
+materialized hierarchy, individual and term reads answer a pinned `DatasetGraphSparkles`
+and an active read transaction at their own commit, and the live dataset outside a
+transaction at the head or at `OntologyRead.at`. An `OntologyRead.at` other than the pinned
+commit is refused. They throw `JenaTransactionException` in a write transaction before
+anything is flushed, since kept and materialized state describe commits and not pending
+writes. The other ontology methods keep their existing behavior.
 
-`POST /$/ontology/{ds}/classify` classifies the ontology by OWL 2 EL, in the manner of
-the ELK reasoner. It takes `graph`, `imports` and `mode` in the body and `at` as a query
-parameter, and answers the inferred class hierarchy and the unsatisfiable classes.
+### Classifying an ontology
+
+`POST /$/ontology/{ds}/classify` classifies the ontology's terminology and, by default, the
+assertions the store holds, choosing the OWL 2 EL, Horn or disjunctive rules that the axioms
+need. It takes `graph`, `imports` and `mode` in the body, `at` as a query parameter and
+`assertions` in the body or the query string, and answers the inferred class hierarchy and
+the unsatisfiable classes.
 An optional `projection: "frame"` requires a valid `about` and returns bounded direct
 parents, equivalents, source/warning samples and exclusion samples with totals and
-truncation flags, exact immutable result/source identity and outcome. `limit` is from
+truncation flags, exact immutable result/source identity, outcome and `frame.incomplete`
+to report whether the queried class is in the incomplete set and may miss inferred clauses
+because the run stopped early or excluded axioms or unmapped triples could affect it. `limit` is from
 1 to 1,000 for this projection. It branches before constructing legacy ancestor or
 whole-equivalence arrays. It accepts harmless `nodes: false`, null/zero offset and null
 target defaults, but refuses `nodes: true`, nonzero offset, an effective write target or
@@ -2316,48 +2457,80 @@ the rule it breaks. An axiom that the classifier uses only in part, such as one 
 individual in a class expression, a data range, an assertion on a property with a range
 or the top or bottom property, is listed with `partial` and the reason. An axiom with
 an expression nested more than 256 deep is left out and listed as partial too.
-`complete` is false when anything is listed, and for a partial answer. Every subsumption the answer gives
-is entailed, and a complete answer has every entailed subsumption between named classes.
+`complete` is false when anything is listed in `excluded`, when any input triple is
+unmapped with `stats.unmapped` above zero, or for a partial answer, while `completeForTaken`
+stays true whenever the run finished for the axioms it took. Every subsumption the answer
+gives is entailed, a complete answer has every entailed subsumption between named classes
+for the whole input ontology, and a class outside `incomplete` keeps its exact
+superclasses, equivalents and satisfiability even when axioms are left out. A run with
+`assertions: false` reads the terminology alone and reports any unread assertion with
+logical content under the `assertion-not-read` rule, leaving `complete` false, every class
+in `incomplete` and a consistent verdict `unknown` until the ontology is classified with
+its assertions. `strict: true` in the body or query string refuses an incomplete
+answer with `422` and code `classification-incomplete`, naming the left-out axioms and any
+unmapped triples, before writing a target graph.
+
 The answer counts the classes, the nodes of the taxonomy, the unsatisfiable classes and
 the excluded axioms, lists at most `limit` of the last two, 100 by default and at most
 10,000, and gives the times of the run under `stats`. `about` names a class and answers
-its node under `class`, with its equivalent classes, direct superclasses and subclasses
-and all its superclasses. An unsatisfiable class is a subclass of every class, so its
+its node under `class`, with its equivalent classes, direct superclasses and subclasses,
+all its superclasses and `incomplete` to report whether that class is in the incomplete set
+and may miss inferred clauses because the run stopped early or excluded axioms or unmapped
+triples could affect it, even when `limit` truncates the top-level `incomplete` list.
+
+An unsatisfiable class is a subclass of every class, so its
 node lists no superclasses and `unsatisfiable` is true. An `about` class that the
 taxonomy does not have is `404`, and a run that would write then writes nothing.
 `nodes: true` lists the taxonomy's nodes, `limit` from `offset`, each with its classes
 and its direct superclasses, and `next` when more remain. Node 0 holds `owl:Thing` and
 node 1 holds `owl:Nothing` and the unsatisfiable classes. `format=ofn` answers the
 taxonomy as a functional-style document of `EquivalentClasses` and `SubClassOf` axioms,
-as ELK and ROBOT write one, and it is `400` with `target`. `assertions: true` also
-classifies with the assertions the
-store holds, which can make the ontology inconsistent. `threads` asks for worker
+as ELK and ROBOT write one, and it is `400` with `target`. A classification reads the
+assertions the store holds with the terminology by default, which can make the ontology
+inconsistent, and `assertions: false` in the body or the query string classifies the
+terminology alone, which counts an assertion with logical content as left out under
+`assertion-not-read`. `elOnly: true` in the body or the
+query string classifies by the OWL 2 EL rules alone, reproducing ELK's taxonomy and
+leaving out every axiom outside OWL 2 EL. `threads` asks for worker
 threads, which the algorithm pool admits up to its share for one call. `inferences` is
 `400`, since a classification reads the asserted axioms.
 
-The dataset keeps its last classification for callers who read every graph, without
-assertions. A classification of the same ontology at the same commit answers from it
-with `reused: true`. One at a later commit gives the kept classifier the axioms that
-changed, so that it saturates again only the classes those axioms can reach, and
+The dataset keeps its last classification for callers who read every graph across four
+independent `(assertions, elOnly)` slots, so terminology-only, assertion-inclusive,
+default and EL-only runs never clobber or mis-serve each other. A classification of the
+same ontology and mode at the same commit answers from its slot with `reused: true`. One
+at a later commit gives the kept classifier the axioms that changed, computing exact
+assertion deltas from the commit log with a full-scan fallback when mapping inputs or
+unmapped triples change and reusing the cached terminology across assertion-only commits,
+so that it saturates again only the classes those axioms can reach, and
 `stats.incremental` says so. A change to the property hierarchy, chains, reflexivity or
-ranges, or to an axiom with a data property or datatype, saturates everything again.
-The kept state costs memory for the time the dataset is open, about 115 MB estimated
-and 190 MB resident for GO, and it is dropped after a run whose estimate passes one
-gigabyte. A run is bounded by the request's deadline and memory budget, from indexing
-to the taxonomy, and answers `507` with `budget: "memory"` past the budget.
+ranges, or to an axiom with a data property or datatype, saturates everything again. The
+kept state costs memory for the time the dataset is open, about 115 MB estimated and
+190 MB resident for GO, and it is dropped after a run whose estimate passes one gigabyte,
+evicting least-recently-used slots across the four slots when their combined retained
+bytes pass that cap. A run is bounded by the request's deadline and memory budget, from
+indexing to the taxonomy and through the coverage pass that lists `incomplete`, and
+answers `507` with `budget: "memory"` past the budget.
 
 `tier` names the rules that the ontology's axioms need, `el`, `horn` or `disjunctive`.
-`partial: true` in the body or the query string asks a run of the disjunctive rules that
-its deadline, cancellation or memory budget stops to answer what it proved instead of
-failing with `408` or `507`. Runs of the EL and Horn rules fail as before. The answer of
-such a run has `partial: true` and `complete: false`. Its subsumptions and unsatisfiable
+`partial: true` in the body or the query string asks a classification run at any tier
+(EL, Horn or disjunctive) that its deadline, cancellation or memory budget stops after
+saturation begins to answer what it proved instead of failing with `408` or `507`. The
+answer of such a run has `partial: true` and `complete: false`. Its subsumptions and
+unsatisfiable
 classes are entailed, `incomplete` lists the classes whose superclasses it may miss, at
 most `limit` of them in IRI order with `incompleteCount` counting them all, and every
-other class has its full answer. `consistency` is `consistent`, `inconsistent` or, for
-a run that stopped before it decided, `unknown`, and then every class is in
-`incomplete`. `consistent` is false only for an ontology proved inconsistent, so a
-caller that needs to know reads `consistency`. A finished run has `partial: false`,
-an empty `incomplete` and a `consistency` that is never `unknown`. A partial taxonomy
+other class has its full answer. `consistency` is `consistent`, `inconsistent` or `unknown`.
+It is `unknown` when a run stopped before deciding, when an excluded axiom, unread assertion
+or unmapped triple could change consistency, or when a deadline, a cancellation or, in a
+`partial` run, the memory budget stopped the coverage pass before it decided, and in those
+cases every class is in `incomplete`. When the
+coverage pass hits its work bound instead, classes not yet decided stay in `incomplete`, and
+`consistency` becomes `unknown` only if consistency had not yet been established. `consistent`
+is false only for an ontology proved inconsistent, so a caller that needs to know reads
+`consistency`. A finished run has
+`partial: false` and `completeForTaken: true`, and when nothing is left out or unmapped
+its `incomplete` list is empty and `consistency` is never `unknown`. A partial taxonomy
 builds after the deadline that stopped the run. It is never kept, so a later call runs
 again. `partial` is `400` with `target`, which writes a taxonomy as the classifier's,
 and with `format=ofn`, which has no place to say that the taxonomy is partial.
@@ -2375,19 +2548,37 @@ provenance as annotations: `prov:wasGeneratedBy` a `urn:uuid:` activity,
 one, and a header without an IRI is `409`. A later write replaces the PROV-O
 annotations and the comment that the classifier wrote, and keeps other comments. When
 the terminology read changes between the classification and the write, the write is
-`409` and the classification can run again. With `assertions: true`, any commit in
-between is `409`. A write takes the parameters of the other writes, such as
+`409` and the classification can run again. With the assertions, the default, any
+commit in between is `409`. A write takes the parameters of the other writes, such as
 `dryRun` and `If-Match`, and needs write access to the target graph.
 
 ```json
 { "dataset": "go", "commit": 3, "mode": "lenient", "graphs": ["default"], "imports": [],
-  "warnings": [], "consistent": true, "complete": true, "reused": false,
-  "classes": 51986, "nodeCount": 51988, "unsatisfiableCount": 0, "unsatisfiable": [],
-  "excludedCount": 0, "excluded": [],
+  "warnings": [], "consistent": true, "consistency": "consistent", "complete": true,
+  "completeForTaken": true, "partial": false, "tier": "el", "incompleteCount": 0,
+  "incomplete": [], "reused": false, "classes": 51986, "nodeCount": 51988,
+  "unsatisfiableCount": 0, "unsatisfiable": [], "excludedCount": 0, "excluded": [],
+  "unmappedTriples": [], "unmappedTruncated": false,
+  "classificationSource": { "boundStoreId": "019a2e8c-5b3a-7f10-8a11-4f9e2f8c7b10",
+    "familyId": "019a2e8c-5b3a-7f10-8a11-4f9e2f8c7b10", "commit": 3,
+    "inputFingerprint": "sha256:...", "contentFingerprint": "sha256:...",
+    "producer": { "assertions": false, "elOnly": false, "partialRequested": false,
+      "expansion": "cautious" } },
+  "resultId": "019a2e8c-5b3a-7f10-8a11-4f9e2f8c7b11",
   "stats": { "incremental": false, "added": 117650, "removed": 0, "cleared": 0,
     "contexts": 51987, "conclusions": 2801981, "estimatedBytes": 54673800, "threads": 4,
-    "indexMs": 453.1, "saturationMs": 402.7, "taxonomyMs": 251.8 } }
+    "indexMs": 453.1, "saturationMs": 402.7, "taxonomyMs": 251.8, "coverageMs": 0.0,
+    "coverageOver": false, "coverageStopped": false, "unmapped": 0 } }
 ```
+
+A triple of the input that maps to no axiom, such as the domain of a property that is not
+declared, may carry any logical content, so it leaves the answer incomplete although no
+`excluded` entry names it. `stats.unmapped` counts such triples, and `unmappedTriples`
+lists the first 100 in the order the input gave them, each with its `subject`,
+`predicate` and `object` as N-Triples terms, with `unmappedTruncated` true when there are
+more. The OWL API calls these unparsed triples and reports them through its RDF parser's
+metadata. Sparkles calls them unmapped, since a read of the store maps stored triples and
+parses nothing.
 
 `POST /$/ontology/{ds}/parse` reads `text` in the OWL 2 Manchester Syntax as the value
 that `as` names, which is `classExpression` by default or `dataRange`, `individual`,
@@ -2434,21 +2625,24 @@ class asked about is among its own equivalents.
 `reasoning` chooses the engine. `auto`, the default, uses the EL classifier when the
 expression and every logical axiom of the ontology are in OWL 2 EL, and the OWL 2 RL rules
 otherwise. `el` keeps to the classifier, which leaves out the axioms outside EL and lists
-them, and refuses an expression outside EL. `rl` asks for the rules. The classifier
-answers by reading `EquivalentClasses(urn:x-sparkles:dl-query C)` beside the ontology's
-axioms in the dataset's kept classification, saturating again only what that axiom and
-any change since the last run reach, and reading the answer from the saturated contexts
-without a taxonomy. The next run over the kept state lets the axiom go, the kept
-taxonomy stays as it was, and `incremental` is true when the kept state answered. Its class answers read the
-terminology, and its instances come from a classification with the assertions, which the
-dataset does not keep. Inside EL its answers are complete. The RL rules answer by demand
-reasoning over a copy in memory of the terminology, the defining axioms and the
-assertions, and derive only what the query's patterns need. Their instances are complete
-when the ontology and the expression are in OWL 2 RL, and their class answers can miss
-entailed subsumptions, since the RL rules are incomplete for classification.
+them, and refuses an expression outside EL. `rl` asks for the rules. `elOnly: true` runs
+the EL classifier by the OWL 2 EL rules alone, reproducing ELK against the dataset's
+EL-only kept saturation, and refuses `reasoning: "rl"` or an expression outside OWL 2 EL.
+The classifier answers by reading `EquivalentClasses(urn:x-sparkles:dl-query C)` beside
+the ontology's axioms in the dataset's kept classification for that mode, saturating again
+only what that axiom and any change since the last run reach, and reading the answer from
+the saturated contexts without a taxonomy. The next run over the kept state lets the axiom
+go, the kept taxonomy stays as it was, and `incremental` is true when the kept state
+answered. Its class answers read the terminology, and its instances come from a
+classification with the assertions, which the dataset does not keep. Inside EL its answers
+are complete. The RL rules answer by demand reasoning over a copy in memory of the
+terminology, the defining axioms and the assertions, and derive only what the query's
+patterns need. Their instances are complete when the ontology and the expression are in
+OWL 2 RL, and their class answers can miss entailed subsumptions, since the RL rules are
+incomplete for classification.
 
 The answer's `reasoning` names the `engine` and its `title`, says `why` it was chosen,
-whether the class answers are `complete` and whether the instances are
+reports `elOnly`, whether the class answers are `complete` and whether the instances are
 (`instancesComplete`), and lists under `gaps` the axioms outside the engine's profile or
 used in part, at most `limit` of `gapCount`, with notes on what the engine cannot tell.
 `satisfiable` and `consistent` come from the classifier and are null under the rules. A
@@ -2459,8 +2653,8 @@ caller whose grants limit endpoints needs the `query` endpoint.
   "expression": { "manchester": "Person and (teaches some Course)",
     "ofn": "ObjectIntersectionOf(:Person ObjectSomeValuesFrom(:teaches :Course))", "json": {} },
   "reasoning": { "engine": "el", "title": "OWL 2 EL classifier",
-    "why": "the expression and the ontology are inside OWL 2 EL", "complete": true,
-    "instancesComplete": true, "gapCount": 0, "gaps": [], "notes": [] },
+    "why": "the expression and the ontology are inside OWL 2 EL", "elOnly": false,
+    "complete": true, "instancesComplete": true, "gapCount": 0, "gaps": [], "notes": [] },
   "satisfiable": true, "consistent": true, "incremental": true, "elapsedMs": 1.8,
   "equivalents": ["http://ex.org/Teacher"], "directSuperclasses": ["http://ex.org/Person"],
   "subclasses": ["http://ex.org/Professor"], "instances": ["http://ex.org/ada"],
@@ -2483,9 +2677,11 @@ axiom with structural equality. Node.js's `dataset.ontology` has `summary`, `axi
 edit is its JSON form or a string in functional-style syntax with the dataset's
 prefixes. Manchester text that `parse` or `dl_query` cannot read raises Python's
 `InvalidInputError`, a `ValueError`, with `reason`, `start`, `end` and `candidates` as
-attributes, and Node.js's `InvalidInputError` with them under `details`. A
-classification's `partial` and `expansion` are keyword arguments in Python, options in
-Node.js and members of `ClassifyQuery` on the JVM. A partial run stops at the call's
+attributes, and Node.js's `InvalidInputError` with them under `details`. A classification's `el_only`, `partial` and `expansion` are keyword arguments in Python
+(with `el_only` also on `kept_classification` and `dl_query`), `elOnly`, `partial` and
+`expansion` are options in Node.js (with `elOnly` also on `keptClassification` and
+`dlQuery`), and `elOnly`, `partial` and `expansion` are members of `ClassifyQuery` on the
+JVM (with `elOnly` also on `KeptClassificationQuery` and `DlQuery`). A partial run stops at the call's
 `timeout`, which is in milliseconds in Node.js and is the `SparklesOperation` timeout on the
 JVM, or when the caller cancels it with Python's `cancel` token, Node.js's `signal` or the
 JVM's `SparklesOperation.cancel()`. In Node.js, a dataset that closes before the caller stops the call still fails it.
@@ -2541,6 +2737,115 @@ Graph Store writes and `/{ds}/upload` read an OWL 2 functional-style document se
 `text/owl-functional` or in a `.ofn` file. It is loaded as the triples its axioms map
 to by the OWL 2 Mapping to RDF Graphs.
 
+### Automatic classification
+
+A classification through `POST /$/ontology/{ds}/classify` runs within the request's
+deadline. An ontology whose classification takes longer, such as SNOMED CT, is classified
+as a [durable job](#durable-jobs) of the built-in `classify` kind. A definition of that
+kind names at most one graph, which receives the taxonomy, and has concurrency 1. Only the
+server's own worker, `urn:x-sparkles:principal:builtin-worker`, claims its runs, so a
+definition's `workers` list is empty or names that principal alone, and
+`POST /$/jobs/{ds}/claim` never returns such a run.
+
+```json
+{
+  "format": 1, "profile": 1, "enabled": true,
+  "definitions": {
+    "classify": {"kind": "classify", "graphs": ["https://example.org/taxonomy"],
+                 "maxOutputQuads": 2000000}
+  }
+}
+```
+
+A submission's payload takes `graph`, `imports`, `mode`, `assertions`, `elOnly`,
+`expansion` and `threads` with the meaning they have on `POST /$/ontology/{ds}/classify`
+(`assertions` defaults to `true`), and refuses other members, `at` and `inferences`. A
+payload that reads the definition's graph is
+refused, and so is a recurring job whose payload is. The submitter must read every graph,
+write the definition's graph under a view that protects no triple and have a durable
+identity, such as a user or a configured token, because the worker checks those grants
+again when it starts the run. The run then reads the whole ontology and publishes with the
+server's authority.
+
+The worker classifies the head it reads when the run starts, with the server's memory
+budget, no request deadline and its lease renewed at a third of its length. A renewal
+that waits behind a writer for longer than the rest of the lease ends the attempt, which
+then follows the retry policy. A cancellation of the run stops the classifier within
+about 200 ms. A shutdown stops the run as soon as the server starts to drain and records a
+transient failure, also when the run has started its publication but not committed it,
+and a restart interrupts a run that was leased. The lease is renewed until the
+publication takes the writer. Either way the run spends one of its attempts
+and waits for the retry policy's backoff before the worker classifies again. The
+publication replaces the content of the definition's graph with the taxonomy and its
+PROV-O provenance in the commit that completes the run. It reads the graph under the
+writer, so blank-node quads and quads written there during the run are removed as well.
+A definition without a graph publishes the checkpoint alone and makes no commit. A run
+that reads the definition's graph, such as through an import, fails without writing. The
+quads that the publication inserts or removes count against the definition's
+`maxOutputQuads`, 100,000 by default, so a reclassification that changes little stays
+well below it. A first taxonomy past the bound fails the run without writing after the
+classification is done, so a definition for a large ontology raises it, as the example
+does. The run's checkpoint is JSON with the
+classified `commit`, `assertions`, `elOnly`, `complete`, `consistency`, the counts of
+`classes` and `unsatisfiable` classes, `retained`, `reused` and `graph`. A classification
+of the whole
+dataset becomes the dataset's kept classification of that commit when it fits the kept
+classification's bound, as an interactive one does, so later reads of that commit answer
+from it. A persistent dataset reloads an eligible retained result on demand from
+the matching checksummed sidecar. The next edit rebuilds the mutable classifier
+state. On a cache miss, an explicit classification can build a fresh result within
+its bounds. A dedicated kept GET reports the requested result's availability and
+starts no build. See [reading a kept classification](#reading-a-kept-classification).
+
+`GET`, `PUT` and `DELETE /$/ontology/{ds}/auto` read and change the dataset's automatic
+classification, which `<db>/ontology-classify.json` keeps as format 1. The body of `PUT`
+is `{"enabled": true, "definition": "classify", "payload": {...}, "debounceSeconds": 5,
+"maxDelaySeconds": 60}`, with every member but `enabled` optional, or `{"enabled": false}`.
+The file also keeps an `activation`, which the server renews whenever a `PUT` changes the
+definition or the payload, and a body that gives one is `400`.
+The definition must be an enabled `classify` definition whose `submitters` are empty or
+include the built-in worker, or the request is `409` with code `auto-unavailable`. Reading
+needs `read`, and changing needs `admin`.
+
+While it is on, the worker submits a run once the head has not changed for the debounce,
+5 seconds by default, or once the maximum delay, 12 times the debounce by default, has
+passed since the classified commit went stale while writes continue. It submits no run
+while another run of the definition's current revision is queued, leased or waiting to
+retry, and it submits only while the definition is an enabled `classify` one of the
+revision it read, so a definition replaced by another kind takes no run. A run accepted
+under an earlier revision is fenced, so it holds nothing back, settles nothing whatever
+its outcome and stays in the job ledger for inspection, and an edit of the definition
+classifies the head again. A run
+classifies the head it reads when it starts, so the commits that arrive while it waits are
+classified together. A head that a successful run classified is not classified again, and
+neither is the commit of the run's own taxonomy. A failed or cancelled run is not
+repeated until the head changes. A refused submission, as when the dataset's queue is
+full, is tried again after a delay that starts at the debounce, at least one second, and
+doubles up to ten minutes, and a change of the definition or the payload classifies the
+head again, also when the setting returns to an earlier value between two of the worker's
+passes, while a change of the timing alone does not. A
+hand-edited file whose timing is out of range is skipped and logged.
+
+On startup the worker checks up to 1,000 succeeded runs of the configured definition.
+It looks for a retained checkpoint that matches the current automatic activation,
+definition revision, payload digest, assertion scope and EL mode. The checkpoint
+must cover the current head directly or through the run's own committed taxonomy
+publication, exactly one commit after the classified commit. The worker skips a new
+run if the matching kept slot can supply the result for that input and classified
+commit. A newer unrelated success leaves an older eligible checkpoint in
+consideration. When no eligible result is available, the worker follows the normal
+automatic scheduling and bounded classification path.
+
+Each run stays in the job ledger as a terminal record. Roadmap item 934 covers
+record retention. A classification reads a snapshot, so it never blocks a writer. Its
+publication holds the writer while it encodes the taxonomy and compares it with the
+graph, so writers wait for a time that grows with the size of the taxonomy, and roadmap
+item 1497 moves that work off the writer. The answer reports the setting,
+`active`, the checkpoint of the latest successful run as `classified`, and `stale` when the
+head has moved past it. The payload is reported without the null members that a request
+may give for a default. A caller who does not read every graph sees neither the payload
+nor `classified`.
+
 ### Import resolution
 
 A read with imports resolves each `owl:imports` IRI of the graphs it reads to the graph
@@ -2589,6 +2894,78 @@ commit. A destination the policy refuses is `403`, and a document that does not 
 `422`. Both actions follow the branch's write rules and take `If-Match` with the branch's
 head, and if the map cannot be written after the commit, the `500` answer
 (`import-map-unwritten`) carries the commit and the entries to `PATCH`.
+
+### Pattern-based axiom generation
+
+`POST /$/ontology/{ds}/patterns/preview` evaluates CSV or TSV spreadsheet rows against a
+declarative template or pattern specification without modifying the dataset, requiring
+dataset read access on the `query` endpoint. The JSON body takes `table` with `data` and
+an optional `format` of `auto`, `csv`, or `tsv`, `spec` with `mode` set to `robot` or
+`pattern`, optional `baseIri` and `prefixes`, and optional `graph`, `imports`, `mode`,
+`declare`, `target`, and `limit` from 1 to 2,000 with a default of 200.
+
+In `robot` mode, `headerTemplateRow` reads ROBOT column directives from row 2, and
+explicit `columns` entries either override individual columns in row 2 or define the full
+mapping when `headerTemplateRow` is false. Supported directives are `ID`, `LABEL`,
+`LABEL@lang`, `TYPE`, `SC`, `EC`, `DC`, `SP`, `C`, `I`, `TI`, `A`, `AL`, `AT`, `AI`,
+`SPLIT=<sep>`, and axiom annotations `>A`, `>AL`, `>AT`, and `>AI`. Multiple `EC`
+expressions on one row combine into a single `EquivalentClasses` intersection axiom, and
+`TI` adds class assertions to the row's named individual. In `pattern` mode, `rules`
+define parameterized Manchester or functional-style axiom templates with `${col}`
+placeholders and optional `iri`, `slug`, `str`, `lang(...)`, and `type(...)` filters,
+alongside optional `declarations`, per-column `split` delimiters, and axiom `annotations`.
+Inputs are bounded at 2 MiB, 5,000 data rows, 128 columns, 50,000 unique generated
+axioms, 100,000 evaluation attempts, 250,000 projected triples, 1,000 recorded
+diagnostics, and 256 split values or rule combinations per row. The answer reports row counts, generated axioms with their `new` or `existing` status
+against both terminology and stored assertions, auto-declarations, estimated RDF triples,
+and per-row diagnostics, together with the pattern preview entity tag (covering the head
+commit, import targets, and dataset prefix bindings) and commit headers.
+
+`POST /$/ontology/{ds}/patterns/apply` evaluates the table and specification under the
+writer lock against the head snapshot and commits all generated axioms in one atomic
+ontology edit, requiring dataset write access on the `update` endpoint. It enforces
+read-only mode, protected branches, target graph write grants, `If-Match` preconditions,
+`receipt=true`, `message`, and `dryRun=true` preview parity before reporting pattern
+diagnostics. For `If-Match`, ordinary ontology entity tags pin the head commit and
+import-target digest, while pattern preview entity tags pin the head commit and the
+combined import-target and dataset-prefix digest. With `onError` set to `abort` (the
+default), any error refuses the commit with `422` (`pattern-errors`) and writes nothing. With `onError` set to
+`skip`, erroneous rows are discarded atomically, valid rows are committed, and diagnostics
+are returned alongside the edit outcome under `pattern`. Request-wide budget failures and
+structural specification errors refuse the commit under either error policy.
+
+### Real-time co-editing (Ontology Workbench)
+
+`GET /$/ontology/{ds}/coedit/presence`, `POST /$/ontology/{ds}/coedit/presence`,
+`DELETE /$/ontology/{ds}/coedit/presence` and `GET /$/ontology/{ds}/coedit/stream`
+coordinate live editor presence and entity-axiom delta broadcasts per branch, graph and
+entity IRI. Rooms are keyed by the store's branch identifier so distinct branches and
+recreated branches never share presence or deltas. Read access on the dataset, branch and
+requested graph is required for all four routes, and presence lists are visible to every
+reader of the graph. Presence carries only `viewing` or `editing` mode with no axiom
+text, and announcing `mode: "editing"` requires write access on the dataset, branch and
+graph. For authenticated principals, session ownership prevents another caller from
+refreshing or removing a session without dataset admin rights; anonymous callers share
+one identity when anonymous access is enabled, and all callers share `local` when
+authentication is off. Sessions expire after a 45-second heartbeat TTL. Streams enforce
+global and per-principal room, session and connection limits (`429` when full), delta
+byte and retained-buffer budgets, clean shutdown drain, credential, policy and evidence
+visibility revocation checks before each event, and masked delta recomputation for
+restricted subscribers and multi-graph writes. Live delta broadcasts cover
+`POST /$/ontology/{ds}/axioms` and `DELETE /$/ontology/{ds}/entity`, while other writes
+reach open pages through the commit feed.
+
+`POST /$/ontology/{ds}/axioms` accepts optional `merge: true`, `ifHead` (base commit
+sequence, falling back to a single commit `If-Match` tag) and `entity` IRI. The handler
+plans the concurrent merge lock-free over the write's mutation scope (its named graphs
+and target graph) and verifies under the writer lock that the opened head still matches
+the planned head before committing, retrying up to five times if another commit lands
+first. Non-conflicting concurrent axiom edits rebase onto the current head and commit
+cleanly (`merged: true`), while conflicting edits to the same axiom or a remotely
+deleted entity are refused with `409 Conflict` (`code: "coedit-conflict"`) and a
+deterministic conflict list without writing. Remote addition and removal lists on both
+success and conflict, as well as remote axiom content in conflicts, come from the
+caller's `diff` endpoint read view and set `remoteTruncated: true` when capped.
 
 ## Per-dataset SPARQL protocol (Fuseki compatible)
 
@@ -2684,8 +3061,7 @@ Query parameters beyond the standard protocol:
   LIMIT, a grouping, a DISTINCT and a join write what does not fit to disk and finish
   within the budget (see [Disk spill](#disk-spill)). A query that exceeds the budget
   otherwise fails, so streaming does not keep every query in constant memory. SELECT in SPARQL
-  Results Thrift is not supported in streaming mode and returns `501`. An invalid mode
-  returns `400`.
+  Results Thrift streams in the same bytes as the eager answer. An invalid mode returns `400`.
 
   `auto` streams a plain SELECT of scans and projections when it expects at least a
   thousand rows and the data comes from immutable blocks with no pending changes. Any graph
@@ -2705,8 +3081,7 @@ Query parameters beyond the standard protocol:
   budget fails it with a status before any output. Every other plan runs eagerly, with the
   same response as `execution=eager`. A query that ran in under 10 ms the last time also
   runs eagerly without being planned for the decision, also when its last run streamed and
-  its answer fit in one 1 MiB body. A request for SPARQL
-  Results Thrift runs eagerly because that encoding has no streaming writer. A stored-query run with
+  its answer fit in one 1 MiB body. A stored-query run with
   parameter values also runs eagerly, because initial bindings rule out every automatic
   plan. A streamed answer that passes a lowered `max-result-mb` within its first
   1 MiB is refused with a status before any output, as an eager one is. The policy is
@@ -2727,8 +3102,12 @@ Query parameters beyond the standard protocol:
   response starts gets the normal status and JSON error. An error after it has started,
   such as a timeout or an exhausted budget, aborts the body transfer. The client then sees a truncated
   response with a `200` status, and in TSV, CSV or N-Triples the rows before
-  the cut are well formed, so only a transfer that completes is a complete answer. Treat
-  a failed or truncated transfer as an error. The clients Sparkles ships do. With `send`,
+  the cut are well formed, so only a transfer that completes is a complete answer. The
+  result-size budget follows the same rule. An answer that passes `max-result-mb` before
+  its response starts gets `507`, and one that passes it later is cut. The exact byte at
+  which a response starts depends on how the format's writer hands its bytes on and is
+  not part of the interface, so an answer that passes the budget near that point can get
+  either outcome. Treat a failed or truncated transfer as an error. The clients Sparkles ships do. With `send`,
   the native metadata reports `stopped` and an unknown total instead of the full count.
   Rows come in the same order as eagerly. Streamed answers skip the full-result cache,
   and the access log entry and the metrics are recorded once both the query and the
@@ -3320,6 +3699,7 @@ one request, and a second run answers from the cache without a request.
 | `cache`, `cache+default` | Reads the dataset's cache of remote results, one entry per solution of the loop, and stores what it fetches. Without `loop`, the whole result is one entry. |
 | `cache+clear` | Drops the entries of this SERVICE's inputs, fetches them again and stores them. |
 | `cache+off` | Neither reads nor writes the cache. |
+| `parallel`, `parallel+n` | Keeps up to `n` requests of a loop to a remote endpoint in flight at once. `parallel` alone takes `--service-parallel-max` (4), and `n` is capped at it. The answer does not depend on the order in which responses arrive. |
 | `optimize` | Accepted for compatibility. It has no effect. |
 
 `SERVICE <urn:x-arq:self> { … }`, and options without an endpoint, read the dataset of
@@ -3348,20 +3728,73 @@ cached. Both shapes are plain SPARQL 1.1, which Fuseki, QLever and Wikidata answ
 
 Every request follows the outbound policy and counts against the request's outbound
 budget. A caller without `federate`, or a server with SERVICE turned off, is refused even
-when the cache holds the answer. Cache entries are kept per caller and per endpoint of
-the request, so callers with different credentials or graph views never read each
-other's entries. Library users choose the scope with `QueryOptions::service_scope`. The
-cache holds `--service-cache-mb` (64) for the whole server, skips any entry larger than an eighth
-of that, and keeps no entry for a response that was cut short. `POST /$/cache/clear/{ds}`
-empties it, the `no_cache` query option skips it, and the dataset's statistics report it
-as `serviceCache`.
+when the cache holds the answer. Cache entries are kept per credential, endpoint of the
+request, dataset branch and graph view, so callers with different credentials, OIDC scopes
+or graph views never read each other's entries. Library users choose the scope with
+`QueryOptions::service_scope`. The cache holds `--service-cache-mb` (64) for the whole
+server, skips any entry larger than an eighth of that, and keeps no entry for a response
+that was cut short. `POST /$/cache/clear/{ds}` empties it, the `no_cache` query option
+skips it, and the dataset's statistics report it as `serviceCache`.
 
 EXPLAIN shows a loop as a `Lateral` operator with the endpoint, the keys, the bulk size
 and shape, and the cache mode. Its counters give the inputs, the requests, the cache hits
 and the bulk requests sent again.
 
-Jena's slice-aware cache, which serves overlapping LIMIT and OFFSET ranges from stored
-pages, and its management functions `se:cacheRm` and `se:cacheLs` are not supported.
+A cache entry is keyed without the outermost LIMIT and OFFSET of its request and holds
+the solutions that request got. A later request for the same pattern and input is
+answered from the entry when it is the same request, or when it has a LIMIT and every
+solution it asks for is among the entry's rows. So `LIMIT 5` and `OFFSET 2 LIMIT 3` are
+answered from an entry that `LIMIT 10` stored. Any other request is sent as the query
+writes it. A response with fewer solutions than its LIMIT, or one without a LIMIT, is not
+taken as the end of the result, since an endpoint may cap its responses without saying
+so. Sparkles never rewrites a slice. A LIMIT that the planner passes into the request of
+a plain SERVICE bounds its entry in the same way.
+
+Entries answer for `--service-cache-ttl` seconds (3,600) after they are stored, since a
+remote endpoint's data changes without notice. A dataset's own setting comes first, and
+`0` keeps entries until they are evicted. A persistent dataset can keep its entries on
+disk too, so that they outlive a restart. Its `service-cache.json` sets `disk`, the MiB
+the files may take (`diskMb`, default `--service-cache-disk-mb`, 256) and the time to live
+(`ttlSeconds`). Library users call `Dataset::settings().service_cache()` or
+`Store::set_service_cache_settings`. Each entry is one file in `service-cache/` under the
+dataset's directory, named by the SHA-256 of its key, and the least recently used files
+are removed first. The files hold neither the caller's scope nor the user information,
+query string and fragment of the endpoint's URL. Backups and clones leave the directory
+out, `POST /$/cache/clear/{ds}` empties it, and turning `disk` off removes it. A file
+from a newer release is neither read nor overwritten. A read-only server leaves the
+directory as it is and does not read it.
+
+Jena's management functions list and remove the caller's own entries:
+
+```sparql
+PREFIX se: <http://jena.apache.org/service-enhancer#>
+SELECT ?id ?service ?rows { ?id se:cacheLs (?service ?query ?binding ?rows ?bytes ?age) }
+SELECT (se:cacheRm() AS ?removed) { }
+SELECT (SUM(se:cacheRm(?id)) AS ?removed) { ?id se:cacheLs (<https://dbpedia.org/sparql>) }
+```
+
+`se:cacheLs` binds the entry's id and up to six positions, each optional and each a
+variable or a term the entry must match. The first three are Jena's, the endpoint, the
+pattern and the values substituted into it. The last three are the entry's solutions,
+its bytes and its age in seconds. An http or https endpoint is listed without its user
+information, query string and fragment, and any other endpoint is listed as
+`urn:x-sparkles:unlisted-endpoint`. `se:cacheRm()` removes every entry of the caller and
+`se:cacheRm(?id)` one entry, and each returns the number removed once the removal is on
+disk. A removal that the disk could not sync fails the query. A query may call
+`se:cacheRm` only when the server runs with `--service-cache-mgmt` and the caller has
+`admin` on the dataset through the endpoint it uses, which is Jena's `enableMgmt`. Without
+both, a query that calls it fails with `403`, and a call inside EXISTS, including one
+within a SERVICE that runs against the dataset itself, is refused before the query runs.
+A call through `fn:apply` or `afn:eval` is an error of the expression and removes nothing.
+Both functions work in the WHERE clause of an UPDATE, which uses the store's SERVICE
+cache, under the same rules. A SERVICE call in an UPDATE WHERE clause does not read
+from or publish to the SERVICE cache, so an uncommitted or rolled-back value never
+reaches a cached entry. The management functions are independent of this: `se:cacheRm`
+removes entries as an external side effect and its removal survives an RDF rollback
+of the same UPDATE, since the cache is not part of the RDF transaction.
+Library users set `QueryOptions::service_cache_mgmt`. Neither function reaches another
+caller's entries, and the results of `se:cacheLs`, and of a LATERAL or EXISTS that calls
+either function, are never kept in the query result cache.
 
 ### Aggregate errors
 
@@ -3753,10 +4186,10 @@ growing the write-ahead log.
 
 The design and its rationale are in [C16 Stored queries](specs/C16-stored-queries.md).
 
-A dataset can keep named SPARQL queries with typed parameters. Clients run them by name,
-and the MCP server offers each one as a tool. The definitions are kept in the database
-directory as `queries.json`, which backups and clones include. An in-memory dataset keeps
-them in memory.
+A dataset can keep named SPARQL queries and updates with typed parameters. Clients run
+them by name, and the MCP server offers each one as a tool. The definitions are kept in
+the database directory as `queries.json` (format 2), which backups and clones include. An
+in-memory dataset keeps them in memory.
 
 ```json
 {
@@ -3769,15 +4202,31 @@ them in memory.
 
 | Field | Meaning |
 |---|---|
-| `query` | One `SELECT`, `ASK`, `CONSTRUCT` or `DESCRIBE` query. It declares its own prefixes. Updates are refused. |
+| `query` | One SPARQL query (`SELECT`, `ASK`, `CONSTRUCT` or `DESCRIBE`) or, with `kind: "update"`, one SPARQL Update request. |
+| `kind` | `"query"` (default) or `"update"`. |
 | `description` | Shown in listings, in the UI and as the MCP tool's description. |
 | `parameters` | The parameters by variable name, without `?`. |
-| `results` | The format of runs that ask for none: `json`, `xml`, `csv` or `tsv`, or `turtle`, `ntriples`, `jsonld` or `rdfxml` for graphs. |
-| `mcp` | `false` keeps the query out of the MCP tools. The default is `true`. |
+| `results` | The format of runs that ask for none: `json`, `xml`, `csv` or `tsv`, or `turtle`, `ntriples`, `jsonld` or `rdfxml` for graphs. Not valid for updates. |
+| `mcp` | `false` keeps the definition out of the MCP tools. The default is `true`. |
 | `questions` | Up to 20 example questions the query answers, each at most 500 characters. The MCP tool `similar_queries` ranks stored queries by them. |
+| `kind` | `"query"` (the default) or `"update"`, which stores one SPARQL Update request. A read gives the SPARQL form, such as `"SELECT"` or `"UPDATE"`, and a `PUT` accepts either form. |
+| `visibility` | `"dataset"` (the default) for every reader of the dataset, or `"private"` for its owner and the dataset's admins. |
 
 A parameter has a `type`, and optionally a `description`, a `default`, `required`
-(which defaults to `true` without a default), and `enum`, the values a run may give.
+(which defaults to `true` without a default), and `enum`, the values a run may give. A
+parameter with `list: true` accepts several values. The HTTP form repeats the name
+(`?city=a&city=b`), JSON takes an array, and the MCP tool's input schema declares an
+array. `minItems` and `maxItems` (default 1,000, ceiling 10,000) bound the count, of the
+`default` as well as of a run's values. A definition has at most 16 list parameters, and
+one run binds at most 10,000 list values in all. The parser places the values as a
+`VALUES` block at the start of the outermost WHERE group, exactly where an explicit
+`VALUES` written first in that group goes. A filter of the group and the OPTIONAL and
+MINUS parts that follow see them, and a nested group or a subquery that uses the
+variable on its own does not. `SELECT *` projects the list variables. A WHERE clause
+that is one subquery, `CONSTRUCT WHERE`, `DELETE WHERE` and `DESCRIBE` without a WHERE
+clause join the values with their whole pattern. An empty list is an empty `VALUES`
+block, so the query has no solutions and an update changes nothing. An optional list
+parameter that a run leaves out stays unbound.
 
 | `type` | Value | Bound as |
 |---|---|---|
@@ -3791,20 +4240,27 @@ A value is checked against its type and becomes one RDF term, which replaces the
 variable everywhere in the parsed query, as Jena's `QueryExec.substitution` does. A
 projected parameter reports its value. The value never becomes query text, so it cannot
 change the query: `Ann" } UNION { ?s ?p ?o } #` given as a string is one literal that
-matches nothing. A definition is refused (`400`) when the query is an update or does not
-parse, when a parameter is not a variable of the query, when the query assigns it itself
-(`BIND`, `VALUES` or `AS`), when its name is one of the request parameters below, or
-when its default or allowed values do not fit its type. A name has 1 to 64 characters
+matches nothing. A definition is refused (`400`) when its text is not of its `kind` or
+does not parse, when a parameter is not a variable of the query, when the query assigns
+it itself (`BIND`, `VALUES` or `AS`), when its name is one of the request parameters
+below, or when its default or allowed values do not fit its type. A name has 1 to 64 characters
 from `[A-Za-z0-9_-]` and starts with a letter or digit.
 
 | Method | Path | Needs | Description |
 |---|---|---|---|
-| GET | `/$/queries/{ds}` | `read` | `{dataset, queries: [...]}`: each definition without its text, with `name`, `kind` and `version`. |
-| GET | `/$/queries/{ds}/{name}` | `read` | The definition with `name`, `dataset`, `kind` and `version`. `?version=N` reads an older version while it is kept. `ETag: "v<N>"`. |
-| GET | `/$/queries/{ds}/{name}/versions` | `read` | The kept versions, newest first. |
-| PUT | `/$/queries/{ds}/{name}` | `admin` | Stores the JSON definition as the next version. The body may also carry `message`, or the request a `Sparkles-Commit-Message` header. `201` for a new query, `200` otherwise, with `changed: false` when the definition was already current. `If-Match: "v<N>"` stores only over version N, and `If-None-Match: *` only when the query does not exist, otherwise `412`. A `GET` answer can be sent back as is. |
-| DELETE | `/$/queries/{ds}/{name}` | `admin` | Removes the query and its versions (`204`). `If-Match` applies. |
-| GET, POST | `/{ds}/queries/{name}` | `read` | Runs the query. |
+| GET | `/$/queries/{ds}` | `read` | `{dataset, queries: [...]}`: each definition the caller may see, without its text, with `name`, `kind` and `version`. |
+| GET | `/$/queries/{ds}/{name}` | `read` | The definition with `name`, `dataset`, `kind` and `version`. `?version=N` reads an older version while it is kept and the caller may see it. `ETag: "v<N>"`. |
+| GET | `/$/queries/{ds}/{name}/versions` | `read` | The kept versions the caller may see, newest first. |
+| PUT | `/$/queries/{ds}/{name}` | `read` through `query`, `admin` for a dataset-visible definition or an update | Stores the JSON definition as the next version. The body may also carry `message`, or the request a `Sparkles-Commit-Message` header. `201` for a new query and `200` otherwise, with `changed: false` when the definition was already current. A `GET` answer can be sent back as is. |
+| DELETE | `/$/queries/{ds}/{name}` | `read` through `query`, `admin` for a dataset-visible definition | Removes the query and its versions (`204`). `If-Match` applies. |
+| GET, POST | `/{ds}/queries/{name}` | `read` through `query`, or `write` through `update` for a stored update | Runs the query or update. |
+
+`If-Match: "v<N>"` on a `PUT` stores only over version N, and `If-None-Match: *` stores
+only when the caller has no query of the name, otherwise the answer is `412`. The
+management routes take `?owner=NAME` to reach the private query of another owner, which
+only an admin may name. A write that names another owner without a private query of that
+name answers `404` and changes nothing, whatever the visibility of its body, so an admin
+cannot create a private query for another owner.
 
 Each version records `version`, `parent`, `created`, `author` (the caller's name),
 `message`, `datasetCommit` (the dataset's head when it was saved) and `digest`, a hex
@@ -3813,20 +4269,55 @@ kept. A `--read-only` server refuses changes with `403`. If `queries.json` canno
 read when the dataset opens, the server logs the error, lists no queries and refuses
 changes with `409` until the file is fixed or removed.
 
-**Running.** `GET /{ds}/queries/{name}?minAge=40` runs the query with `?minAge` bound to
-`40`. Values come from the query string, from a form body, or from a JSON object body
-(`Content-Type: application/json`), where numbers and booleans may be JSON values.
+**Running a query.** `GET /{ds}/queries/{name}?minAge=40` runs the query with `?minAge`
+bound to `40`. Values come from the query string, from a form body, or from a JSON object
+body (`Content-Type: application/json`), where numbers and booleans may be JSON values.
 `$minAge=40` is the same as `minAge=40`. The run has the request parameters of
 `/{ds}/sparql`: `format`, `timeout`, `reasoning`, `nocache`, `at`, `send` and the budget
 overrides, plus `version` to run an older version. These names, and `query`, `update`,
-`output`, `results`, `receipt`, `default-graph-uri` and `named-graph-uri`, are reserved
-and cannot name a parameter. The query runs as one sent to `/{ds}/sparql` would, with the
+`output`, `results`, `receipt`, `default-graph-uri`, `named-graph-uri` and
+`aggregate-errors`, are reserved and cannot name a parameter. A request parameter goes
+in the query string or the form body, and one in a JSON body is refused with `400`. The query runs as one sent to `/{ds}/sparql` would, with the
 same content negotiation, budgets, timeouts, rate-limit class, metrics, commit and
 history headers, and the caller's graph view. When the request names no format and its
 `Accept` is missing or `*/*`, the definition's `results` decides. The response carries
-`Sparkles-Query-Version`. A value that does not fit its type, a missing required value,
-an unknown parameter and a parameter given twice are `400`, and the message names the
-parameter. An unknown query is `404`.
+`Sparkles-Query-Version`. A value that does not fit its type, a missing required value
+and an unknown parameter are `400`. An unknown query is `404`.
+
+**Running a stored update.** A stored update runs only with `POST`, and a `GET` of one
+answers `405`. The caller needs `write` through the `update` endpoint, as for
+`/{ds}/update`, and a grant limited to that endpoint is enough. The run goes through the
+same write path as `/{ds}/update`: the server's file-load and outbound policy, the USING
+parameters, the update timeout and budgets, the validation guard, the `dryRun` preview,
+branch selection, the commit author and the receipt. `ifHead=N` writes only while commit
+N is the head, and answers `412` otherwise. `message` sets the commit message, as the
+`Sparkles-Commit-Message` header does. An update's parameters may not be named `dryRun`,
+`message`, `ifHead`, `branch`, `validate`, `validationLimit`, `timeoutSeconds`,
+`changes`, `entailments`, `maxMemory`, `using-graph-uri`, `using-named-graph-uri`,
+`profile`, `rules`, `inputs`, `vocabularies`, `geoDefaultGeometry`, `maxInferred` or
+`threads`, in addition to the names reserved for queries. A run is charged to the
+`update` rate-limit class and reads its body under `--max-update-body-mb`. The server
+resolves the definition in the catalog of the request's branch, from the URI's `version`
+and the owner header, before it charges the run, so a form body's `version` that names a definition of the other kind answers
+`409`, and so does a redefinition of the other kind while the request waits.
+
+**Private definitions.** A definition with `visibility: "private"` belongs to the caller
+that stores it, and any caller with `read` through the `query` endpoint keeps private
+queries of its own, at most 200 of them. The server sets `owner` from the authenticated
+caller and ignores one in the body. The owner is the caller's name with its kind, such
+as `user:bob` or `oidc:alice@example.org`. A Basic-auth user and a UI session of the
+same user are one owner. A minted token is its own owner, `token:tok_…`, and so is a
+static token, `token:cfg-NAME`, so a token never reaches the private queries of the
+user who minted it. The anonymous caller cannot own a query. A
+private query is listed, read and run only for its owner and for the dataset's admins.
+Each owner has its own private names, so a name that another owner uses is free and
+answers as an unused name, and nothing in an answer tells that it exists. A private
+name that a dataset query has answers `409`, and so does a dataset name that another
+owner's private query has, which only an admin meets. An admin publishes a private query
+with a `PUT` of `visibility: "dataset"` and `?owner=user:bob`, which keeps its history, and
+readers then see only its dataset-visible versions. An admin's edit of a private query
+keeps its owner. A run names another owner's private query with the
+`Sparkles-Query-Owner` header.
 
 `sparkles queries --loc DB list|get|versions|put|delete|run` manages and runs the
 stored queries of a database directory (see [Usage](USAGE.md#stored-queries)). The Rust
@@ -3990,10 +4481,42 @@ that commit, and `503 view-ahead` answers when neither is possible. `view:allowS
 instead. A suspended view answers `503 view-suspended`, and an unknown one
 `404 view-not-found`.
 
-A caller may read a view when its own grants cover every graph, or when its grants equal
-those of the view's principal. Otherwise the read fails with `403 view-access`. Phase 1
-does not compare grant sets for containment and has no grant that declassifies a view by
-name.
+A caller may read a view when its grants cover every quad of the dataset, when its
+grants contain those of the view's principal, or when a grant names the view. Its grants
+contain the principal's when it reads every graph the principal reads and lifts every
+protection wherever the principal lifts it. The comparison uses the grant sets alone,
+and a containment it cannot prove, such as one between IRI patterns with text between
+two `*`, counts as none. A protection pattern in force for the caller must give the same
+answer every time it runs on one snapshot, so a pattern that calls `NOW()`, `RAND()` or
+an extension function refuses containment. Request principals of the server decide their
+GraphRAG guard at the snapshot they read, under which some evidence is read differently,
+so a caller under a pattern protection reads a view only with full access or a grant
+that names it. Otherwise the read fails with `403 view-access`, which names no graph.
+The decision comes before anything else the read reports, so a refused caller learns
+nothing of a view's state. A view that is suspended, failed to attach or waits to be
+attached again after a policy reload is decided as one that reads every quad, which
+refuses a contained caller until the view is attached. An administrator who publishes a view to callers
+who cannot read its inputs names it in a grant's `endpoints` as `view:{name}`, which
+declassifies the view for that grantee:
+
+```toml
+[[users.grants]]
+dataset = "org"
+level = "read"
+graphs = ["http://example.org/public/*"]
+endpoints = ["query", "view:team-sizes"]
+```
+
+Naming a view opens no endpoint and adds no graph, so the grantee reads the view through
+an endpoint that a grant opens, here `query`. A grant that names only views must be a
+`read` grant without `graphs`, `lifts` or `server_models`, and grants no level on the
+dataset by itself. Each refusal, each declassified read and
+each other decision not already cached is written to the audit log as a `view_access`
+record with the dataset, the view, the operation, the decision, its reason and the
+caller. A refused `PUT`, `DELETE` or `rebuild` of a view by a caller who sees the dataset
+is recorded the same way with the operation `manage`. Listings return a view's `rows` and
+`stateBytes` only to callers who may read it, decided on the same definition as the rest
+of the listing, and give other callers a suspended view's reason as its code alone.
 
 **Persistence.** A view's state is checkpointed to `views/{name}/main/state-{commit}.bin`
 every 60 seconds while it changes and when the dataset closes. On open the newest
@@ -4054,6 +4577,17 @@ and `count` when the row was added or removed more than once. CONSTRUCT streams 
 `subject`, `predicate` and `object`. ASK streams `{commit, value}` at the start and a
 `diff` of `{commit, from, value}` only when the value changes. Each event's id is the
 commit it reflects.
+
+A SELECT with `ORDER BY` and `LIMIT` streams its window. Each row then has a `position`,
+0 for the first row of the result, and a row with a `count` above 1 stands at that many
+consecutive positions from it. A snapshot lists the rows in order. A diff lists the rows
+that left the window with their positions before the commit and the rows that entered it
+with their positions after it. The rows that stay keep their order, so a client removes
+the removed rows and then inserts the added rows in ascending position. A row that moves
+inside the window, because its sort key changed while its projected values did not,
+appears in both lists. The positions add to the format of the other queries, which a
+client that ignores them reads as before. An ordered stream does not merge diffs under
+`coalesceMs`, and a resume with `Last-Event-ID` starts with a `reset`.
 
 `Last-Event-ID: N` or `after=commit:N` resumes after commit N. The first event is then
 the change from N, taken from the diffs the query's circuit keeps or by evaluating the
@@ -4946,7 +5480,7 @@ through the merge base, because it merged the target after the target moved, ans
 `409 cannot-replay`. A replay commits as it goes. When the target moves during the
 replay, or the merge is cancelled, the replay stops after the commits it made, each of
 which is complete, and a later merge goes on from there. A protected target accepts a
-replay, as it accepts other merges.
+replay, as it accepts other merges, unless it requires gate suites.
 
 **Squash merges.** With `squash: true`, the merge applies the same changes as one commit
 of kind `merge` that records no second parent. The commit carries no `mergedFrom`, and
@@ -5054,8 +5588,259 @@ its own range, so labels never collide across branches.
 | The target's validation refuses the result | 422 | as for any write |
 | The change sets exceed `--max-rows` or the quota | 507 | `budget` |
 | A write to a protected branch outside a merge | 403 | `branch-protected` |
+| A required gate suite fails and no override covers it | 422 | `gate-failed`, with the verdict under `gate` |
+| The target requires gate suites and the server has no merge gate | 501 | `gate-missing` |
+| A replay into a target that requires gate suites | 409 | `cannot-replay` |
 | An unknown or hidden branch | 404 | `no-such-branch` |
 | A bad name or request | 400 | `invalid-branch` or `invalid-merge` |
+
+### Required gate suites
+
+A protected branch can require gate suites on every merge into it. A protected branch
+refuses reverts and cherry-picks, so none reaches a gated branch. A gate suite is an RDF description of checks with severities, as the
+[reasoning and validation guide](reasoning/README.md#gate-suite-validation) describes,
+stored in the named graph whose name is the suite's IRI. `PUT /$/gate/{ds}/{name}` with
+`{"suites": [IRI, …]}` requires the suites and pins each one at the revision the branch
+holds now, together with the digest of each shapes graph the suite reads. The route
+waits for the branch's writer lock and reads the suites under it, so a merge in progress
+publishes under the old requirement before the new one is saved, and every later merge
+meets the new one. An empty list removes the requirement. The route needs `admin` on the branch,
+and the branch must be protected, which `409 branch-not-protected` reports otherwise. A
+branch that requires suites keeps its protection, and removing it answers
+`409 gate-suites-required`. `GET /$/gate/{ds}/{name}` lists the required suites, their
+pinned `inputs` and the `state` of each on the branch, which is `current`, `changed`,
+`missing` or `invalid`. A suite is `changed` when its revision or one of its pinned
+shapes graphs differs on the branch now.
+The requirement is kept in `branches.json`, which a build that requires suites stamps
+format 4, so that older builds refuse the dataset rather than merge without the checks.
+
+A merge into such a branch builds its candidate, reads each suite and its shapes graphs
+from the state the merge starts from and runs the suite on the candidate under the
+target's writer lock, so the verdict is about the commit that lands and a source branch
+cannot weaken the checks it is judged by. A suite fails when a check of severity
+`sh:Violation` does not pass. A failing merge answers `422 gate-failed` with the verdict
+under `gate`, which lists each suite, the checks that block it and the suite's report,
+names the `source` and `target` branches with their `branchId` and head `seq`, and
+nothing is written. A suite that is missing, invalid or no longer at its pinned
+revision fails as well, with `suite-missing`, `suite-invalid` or
+`suite-revision-mismatch`. A suite whose shapes graph differs from the pinned digest
+fails with `suite-input-changed`, so a merge that changes a shapes graph is judged by the
+old shapes and leaves later merges refused until an administrator requires the suite
+again. Requiring the suite again pins the new revision and shapes. A replay answers
+`409 cannot-replay`, since the gate judges one merge commit, and a replay that is
+running stops with `cannot-replay` at its next commit once suites are required. A merge
+that passes returns the verdict under `gate` in its result. A merge with
+`dryRun: true` runs the gate as the merge would and returns the verdict under
+`merge.gate`, for a passing gate and for an override it would accept, while the preview
+`GET /$/merge/{ds}` does not run it.
+
+An administrator of the target overrides a failing gate with
+`"gateOverride": {"reason": "…", "checks": [IRI, …]}` in the merge body. The override
+must name every blocking check and comes with `expect` naming both heads and both
+branch identities, `source`, `target`, `sourceId` and `targetId`, which the refusal's
+`gate.source` and `gate.target` give. The override then applies to the one merge the
+administrator saw, and a branch deleted and made again under the same name answers
+`412 precondition-failed`. Without all four the merge answers `400 invalid-merge`, and
+a caller without `admin` on the target gets `403`. A suite that
+could not be judged cannot be overridden. A blocking check that timed out, could not run
+or passed a budget before it proved a violation leaves its suite unjudged, so no
+override covers it. An advisory check's error is reported in the suite's report and does
+not change the verdict, and a blocking check that proved a violation before it stopped,
+such as diagnostics cut short after a finding, is a judged failure that an override can
+cover. The override records the caller's
+authenticated name and the reason, each at most 4096 bytes. Changes to the required suites and accepted overrides
+are also written to the `sparkles::audit` log as `gate_requirement` and `gate_override`
+events, whether the merge answers at once or runs as a task with
+`Prefer: respond-async`. An override that does not merge writes a
+`gate_override_refused` event with the caller, the reason, the checks it names and the
+refusal's `code`. That covers a caller refused by the merge's access checks or without
+`admin`, a task that the server cannot queue, an override that does not cover the
+verdict, a merge that fails for another reason and a merge that conflicts, whose code
+is `merge-conflict`. The worker that runs the merge writes the `gate_override` event, so
+it is written also when the client is gone before the answer. The worker that saves the
+required suites writes `gate_requirement` with the branch and the suites and revisions it
+saved, also when the request then times out or its client is gone. A dry
+run writes the event only for the authorization refusal, since it would not merge in any
+case. The event repeats at most 512 characters of the reason and the first 32 checks.
+
+The gate runs under the target's writer lock, so it always has a deadline and finite
+budgets. Its deadline is the earlier of the request's deadline and 5 minutes from the
+gate's start, so the 5-minute bound also caps a request that brings a longer timeout,
+and a merge task, which has no request deadline, gets the 5 minutes. Each check also
+stops after 60 seconds. These bounds are fixed in this release. A check that reaches its
+bound ends with `check-timeout`, and a gate that reaches its deadline refuses the merge
+with `timeout`. A merge request stops when its client disconnects, and cancelling a
+merge task stops the check that is running, including the reading of its shapes, and
+the merge then writes nothing. The checks' queries run under the server's query memory,
+row and produced-row limits and its query memory pool, and under the gate's own bounds
+of 2 GiB of query memory and 1 billion produced rows per check, whichever is lower. A
+check retains at most 100,000 results and 16 MiB of report while it runs. Its result
+keeps at most 20 messages of at most 4 KiB each. One gate holds at most 64 MiB of
+reports, and each result is charged against that budget as it is retained. Each suite is
+then charged the whole run record it writes, as a page of run history charges it, and a
+suite that could not be judged is charged its report too. A suite graph
+is read up to its 1 MiB limit and a shapes graph is digested up to 64 MiB of N-Triples.
+A check past one of its budgets ends with `budget-exceeded`. A suite whose results or
+record would pass the gate's report budget is left unjudged with
+`gate-report-too-large`, and so is every later suite, which is not read. Room for those
+compact verdicts is set aside before the first suite runs, and each suite's share goes to
+its own verdict. A budget too small to hold them refuses the merge with
+`budget-exceeded` before any suite is read. The budget is never above 64 MiB, the bound a
+page of run history assumes. The gate reads
+stored queries from the dataset's catalog, which it opens before a merge takes the
+writer lock, and a lookup that waits for a stored-query write stops at the check's
+bound. The heads a merge reads wait for a pending group commit under the merge's deadline
+and cancel, and the commit's own writer writes it. A commit whose writer failed before it
+wrote the group is written by the head read, as the next writer would write it, since no
+other thread would. A gate whose own deadline passes while it records its last verdict
+refuses the merge.
+
+Each gated merge writes one run record per required suite into the graph
+`urn:x-sparkles:checks:runs` in the merge commit itself. A record names the suite and its
+revision, the source and target heads, the report, the digests of the shapes graphs the
+suite read and any override. Merges never carry the runs graph from one branch to
+another, so a record exists only on the branch whose gated merge wrote it.
+A replay carries no runs-graph changes either. `GET /$/gate/{ds}/{name}/runs` lists
+the records of the gated merges into the branch, oldest first, leaving out the records
+it inherited from its upstream. It answers one page of at least `limit` records (100 by
+default, at most 1,000) in whole merges, and `next`, when set, is the `after` parameter
+of the next page. A page ends after the merge that brings its decoded records past
+16 MiB, and the records of one merge past 80 MiB are passed over, since a gate charges
+each record as a page does and keeps them within 64 MiB, which leaves 16 MiB for the
+override's name and reason. The cursor still moves past such a merge. A page decodes
+only the properties a record uses, and it charges each literal its value, datatype and
+language. Only subjects named
+`urn:x-sparkles:checks:run:{branch}:{parent}:{i}`, with `i` below 32 in its plain form,
+are read as records. Each page scans the subjects of the whole runs graph, so its cost
+grows with the number of records the branch holds. A record is marked `stale` when the suite, a shapes graph or a pinned
+stored query it read is different on the branch now, with the changed inputs under
+`staleInputs`, where a stored query is named by its check's IRI. The gate and run routes
+need read on the branch and grants without graph restrictions, run under the server's
+default timeout and stop when the client disconnects. The task of a merge that runs
+with `Prefer: respond-async` is visible only to callers who may read both branches
+without graph restrictions, since its detail holds the verdict and any conflicts. The
+task names the incarnations of both branches, and the queued merge is bound to them. Once
+a branch is deleted or renamed and another is listed under the name, only server admins
+see the task, including the caller who started it. Merges through MCP and the CLI run
+the same gate, and an override is given through the HTTP API. An MCP caller whose access
+is limited to some graphs or triples cannot merge into a branch that requires gate
+suites. The merge answers `forbidden`, also when the suites were required after the
+merge started, and the gate does not run.
+
+### Change requests
+
+A governed vocabulary puts one protected release branch of a dataset under review. It
+names the branch, the graphs that hold the vocabulary there and the members of three
+roles. Editors open change requests, which propose the edits of a source branch.
+Reviewers comment and ask for changes. Approvers approve, reject and merge. Once a
+branch is governed, it takes merges only through change requests that enough approvers
+approved at the source's current head. The server records this requirement in
+`branches.json`, which a build with governed branches stamps format 6, so every merge
+surface refuses other merges with `403 change-request-required` and older builds refuse
+the dataset. A replay into a governed branch answers `409 cannot-replay`, and removing the
+branch's protection answers `409 change-requests-required`.
+
+`PUT /$/vocabularies/{ds}/{id}` governs a branch or changes a vocabulary. Its body names
+the `branch`, an optional `title`, the `graphs` as IRIs, the `editors`, `reviewers` and
+`approvers`, and `requiredApprovals` from 1 to 10, which defaults to 1. A member is
+`user:NAME`, `oidc:NAME`, `proxy:NAME`, `group:NAME`, `role:NAME` or `local`. An approver
+also holds the reviewer role. The route needs `admin` on the whole release branch, and
+the branch must be protected, which `409 branch-not-protected` reports otherwise. A branch
+has at most one vocabulary, and a vocabulary keeps its branch. A change of the roles or of
+the required approvals raises the vocabulary's `revision`, so reviews made before it no
+longer count. `DELETE /$/vocabularies/{ds}/{id}` removes the vocabulary and the branch's
+requirement, and answers `409 vocabulary-in-use` while the vocabulary has open requests.
+`GET /$/vocabularies/{ds}` lists the vocabularies whose release branch the caller can
+read, each with the roles the caller holds under `yourRoles`. A server without
+authentication answers `409 governance-needs-auth` when a branch would be governed, since
+every caller there is the server's operator, who cannot approve its own requests. On a
+persistent server, governing an in-memory dataset answers
+`409 governance-needs-persistence` because an in-memory dataset receives a new identity on
+restart.
+
+`POST /$/change-requests/{ds}` opens a request with the `vocabulary`, the `source` branch,
+a `title`, an optional `description` and `review: true` to open it for review at once
+instead of as a draft. A source branch has at most one open request per vocabulary, which
+`409 change-request-exists` reports. `GET /$/change-requests/{ds}` lists the requests
+newest first, filtered by `vocabulary` and by `state`, which is `draft`, `review`,
+`approved`, `merged`, `rejected` or `open`. It returns at most `limit` requests and a
+`next` value for the following page's `after`. A page starts its 2-second deadline at the
+beginning of the handler, bounds branch head reads to that deadline, stops early after
+2 seconds or 2000 scanned requests and then answers `partial: true`, with `next` after the
+last request it scanned. A request whose source or release branch cannot be read is listed
+with `unreadable: true`, a null `sourceHead` and its stored status, and it is never
+approved. `GET /$/change-requests/{ds}/{id}` returns one request with its history under
+`events`. `PATCH` on it authorizes each supplied field independently against the current
+record. The author changes the title and description and moves the request between `draft`
+and `review` with write access on the source branch. The author withdraws a request with
+source write access, or an approver rejects one with release write access, using
+`status: "rejected"`. A no-op `PATCH` from a caller who holds neither role answers `403`,
+and a no-op from an authorized caller returns the request without rewriting the file.
+
+`POST /$/change-requests/{ds}/{id}/reviews` records a comment, an approval or a request
+for changes as `verdict` `comment`, `approve` or `changes`, with an optional `body` of at
+most 16 KiB. An approval names the source `head` it approves, and a head that moved
+answers `409 head-moved`. Approvals and requests for changes need the reviewer or
+approver role and a request in review. A request is `approved` while it is in review, no
+reviewer's latest verdict asks for changes, and at least the required number of
+approvers other than the author approved the source's current head under the
+vocabulary's current revision. A new commit on the source therefore dismisses earlier
+approvals. Each approval records under `via` the approver entry it rested on. An
+approval through a `group:` or `role:` entry counts only while the approver still holds
+that recorded entry and that membership can be read again, which holds for the caller,
+whose credentials are live, and for configured users, whose roles the auth configuration
+gives. The groups of other OIDC and proxy accounts are known only from their own sign-in,
+so their approvals through a group or role do not count, and a vocabulary that needs
+several approvals from such accounts lists them by identity.
+
+`POST /$/change-requests/{ds}/{id}/merge` merges an approved request into its release
+branch. The body takes `message`, `dryRun`, `changes`, `gateOverride` and `expect.target`
+as `POST /$/merge/{ds}` does, and nothing else. On both merge routes, a `dryRun` value
+that is neither a boolean nor null answers `400 invalid-merge` before anything merges. A
+successful dry run answers the write preview with the merge report under `merge`, except
+when the release branch is already up to date, in which case it answers the top-level
+merge result with `upToDate: true`. The
+merge is bound to the approved source head and to the incarnations of both branches. It
+takes no resolutions, conflict rule, squash or replay, and it meets the branch's
+[required gate suites](#required-gate-suites), so a failing gate answers `422 gate-failed`
+and leaves the request in review. A request that is not approved answers
+`409 not-approved`, and a request whose source branch was deleted, including one made
+again under its name, answers `409 source-gone`. The route checks the approvals and the
+caller's approver role once more as it records the merge's intent, under the same lock as
+reviews and role changes, so none of them comes between the decision and the merge. At
+most one merge runs on a release branch at a time, and admission binds the release branch
+head so each merge can land only as the next commit. The
+merge then runs to its end even when the client goes away, and the request records it as
+`merged` with the merge commit under `mergedCommit`. Reviews and state changes of a
+request whose merge runs answer `409 merge-in-progress`. After a crash between the merge
+commit and the record, or an inline refusal, reconciliation checks the release branch's
+direct merge records for the admitted commit slot (`target + 1`) and normalized source
+head on slot-bound intents, even if the source branch later advanced or was deleted,
+without crediting another request's merge. Earlier format-1 intents written without slot
+binding search unclaimed direct merge records strictly after `target` (`seq > target`)
+and keep the intent pending when multiple candidates, another pending intent, or a
+completed peer without a recorded merge commit leaves ownership ambiguous. Request
+pruning retains closed merged requests whose ownership evidence an outstanding pending
+intent may still need. Both ambiguous legacy outcomes and transient branch lookup errors
+leave the intent in place. Mutations that require settlement answer `503
+branch-unreadable`, while a detail `GET` logs the reconciliation failure and still
+returns `200` with the pending request.
+
+Roles narrow access and never widen it. Every route also needs the ordinary grants, and
+callers whose grants cover only non-main branches can use the governance routes for those
+branches. A vocabulary or request on a branch the caller cannot read answers `404`. Once
+a branch is deleted, visibility and mutations check grants against the branch's final
+name recorded by core at deletion rather than opening access, using a stale pre-rename
+name or falling back to `main`, and hide records whose final branch name cannot be
+established from branch-scoped callers. Every change needs write
+access, so a read-only grant or token only reads and lists. Opening a request, the
+author's edits and withdrawal need write on the whole source branch through the branch
+routes. Approvals, requests for changes, an approver's rejection and a merge need write on
+the whole release branch through the merge route, and a comment needs write on either
+branch. A minted token acts for its owner, so its approvals and requests carry the
+owner's name. Anonymous callers and static tokens hold no role.
+
+The vocabularies and requests are kept in `governance.json` in the data directory, written privately and atomically as format 1 for plain bodies and as format 2 when the file holds `pendingForgets` cleanup journal entries or slot-bound (`targetBound`) merge intents. A file of a newer format, or one that does not parse, is refused and never rewritten. The routes then answer `503 governance-unavailable`, and the governed branches keep refusing merges. Records are kept by dataset identity, so they follow a renamed dataset, a dataset made again under a deleted one's name starts without them, and deleting a dataset or replacing it in place with a new identity removes its records. In-place restores that keep a dataset identity and server startup reapply branch protection and the change-request requirement for every governed branch that still exists. The server keeps at most 1000 vocabularies and 10,000 requests. Once full, the oldest closed request not needed as merge ownership evidence for an outstanding pending merge intent makes room, and a server with no prunable closed requests answers `409 governance-limit`. A request holds at most 500 events. Non-terminal events stop at 499, and ordinary writes keep a 4 KiB system reserve plus 2 KiB per open request free below the 16 MiB file ceiling while preserving the full return-to-review reserve across in-flight merge intents, so an open request can always admit, settle, or be rejected and upgraded format-1 files can reduce an inherited deficit through terminal transitions without exceeding 16 MiB. Vocabularies are created, changed and removed through this API. Change requests are also opened, reviewed and merged on the web UI's Change requests page, while the CLI, MCP and the bindings only meet the merge refusal.
 
 ### Reverts and cherry-picks
 
@@ -5095,7 +5880,9 @@ Unauthorized and hidden-branch refusals do not disclose these identity headers.
 recreated under the same name with `412`, even when its commit number matches the old
 branch's. `expect.target` retains the head check and returns `409 head-moved` when the
 head advances. Authoring clients use both expectations for revert previews and writes.
-A revert resolves its commit and target from one captured branch incarnation, including
+`expect.source` and `expect.sourceId` answer `400 invalid-merge`, since the query names
+the commit. A revert or cherry-pick that runs as a task is bound to the branch
+incarnations it was asked for. A revert resolves its commit and target from one captured branch incarnation, including
 commits inherited from an upstream branch. Renaming branches during the operation
 cannot combine one branch's inverse with another branch's target identity.
 
@@ -5288,7 +6075,8 @@ Responses add `Sparkles-At`, the selector in canonical form, and `Sparkles-Head`
 past state they also add `Memento-Datetime`, the commit's time, and
 `Link: <…>; rel="original"` (RFC 7089). `Sparkles-Commit` is the commit read. The
 freshness of inferences (`Sparkles-Inferences`) is reported for the live state only.
-`text:query` works only at the head and returns `501` at a past commit. Vector search
+`text:query` supports bounded reads within the current generation and named snapshots
+with their own text index. See [Full-text search](#full-text-search). Vector search
 works at any commit, and a past commit is always searched exactly. Writes with `at`, even `at=head`, are refused with `400` and
 `code: "at-on-write"`.
 
@@ -5682,7 +6470,11 @@ retained generation.
 
 **Access.** A caller sees the changes of the graphs it may read, without the triples its
 protections hide. A caller with a protection that depends on the data (classes or
-patterns) gets `403` for history queries, as for the change feed.
+patterns) gets `403` for history queries, as for the change feed. A restricted caller,
+including a graph-only reader without triple protections, also gets `403` when
+support-aware projection visibility applies to its view, when the dataset's managed
+evidence registry is unavailable, or when configuration history is activated and earlier
+change-log commits may hold projected triples from prior review policies.
 
 **The log.** The changes are written by a background thread shortly after each commit,
 so a commit does no extra I/O. The log is synced before a compaction or a bulk commit
@@ -5701,7 +6493,10 @@ dataset's own settings go in the `changeLog` member of `PUT /$/history/{ds}`:
 commit of the given age, and `maxBytes` caps the total (0 is unlimited), winning over the
 other two. A field that is left out takes the server's default, and `"changeLog": null`
 restores every default. Turning the log off deletes it, and turning it on starts it at
-the next commit. `GET /$/history/{ds}` reports the log as `changeLog`: `enabled`, the
+the next commit. A streamed history query without `hist:limit` or input holds the
+commits from the start of its range until it has read them or is closed. While it does,
+retention keeps the segments that hold them, past `maxBytes` too, and turning the log
+off is refused with `409 Conflict`. `GET /$/history/{ds}` reports the log as `changeLog`: `enabled`, the
 `first` and `last` commits covered, `segments`, `bytes`, `pending` commits not yet
 written, `maxBytes`, `settings` and an `error` if the log stopped. Backups and clones do
 not copy the log.
@@ -5711,9 +6506,11 @@ not copy the log.
 | Method | Path | Description |
 |---|---|---|
 | GET | `/$/snapshots/{ds}` | `{ dataset, datasetId, head, snapshots: NamedSnapshot[] }` |
-| POST | `/$/snapshots/{ds}` | Pins a commit. The body is `{ name, at?: selector (default head), note?, expires?, warm? }`, as JSON, a form or the query string. `expires` is an RFC 3339 time or a duration from now (`90s`, `30m`, `12h`, `7d`, `2w`). `warm: true` keeps the pinned state materialized (see below). Returns `201` and `Location`, or `200` if the name already pins that commit. `409` if the name pins another commit. `409` with `code: "history-limit"` beyond `--max-snapshots` (256) or `--history-max-generations` (8). `410` if the commit is no longer readable. |
+| POST | `/$/snapshots/{ds}` | Pins a commit. The body is `{ name, at?: selector (default head), note?, expires?, warm?, text? }`, as JSON, a form or the query string. `expires` is an RFC 3339 time or a duration from now (`90s`, `30m`, `12h`, `7d`, `2w`). `warm: true` keeps the pinned state materialized. `text: true` builds a full-text index for the pin on a persistent dataset. Returns `201` and `Location` for a new pin. Returns `200` when an existing pin meets the request, or `409` when it pins another commit or lacks a requested text index. `409` with `code: "history-limit"` beyond `--max-snapshots` (256) or `--history-max-generations` (8). `410` if the commit is no longer readable. |
 | GET | `/$/snapshots/{ds}/{name}` | `NamedSnapshot` |
 | DELETE | `/$/snapshots/{ds}/{name}` | `204`. Generations that only this snapshot kept are removed. |
+| PUT | `/$/snapshots/{ds}/{name}/text` | Builds or replaces the pin's full-text index and returns `NamedSnapshot`. |
+| DELETE | `/$/snapshots/{ds}/{name}/text` | Releases the index and keeps the RDF pin. Returns `204`. |
 | GET | `/$/history/{ds}` | `HistoryStatus` |
 | PUT | `/$/history/{ds}` | Sets the retention window and returns `HistoryStatus`. The body is `{ keepCommits?, keepAge?, maxBytes?, schedules?, catalog?, changeLog? }`. `schedules` replaces the pin schedules when it is present, `catalog` replaces the catalog horizon (`null` turns it off), and `changeLog` replaces the change log settings (see [History queries](#history-queries)). |
 
@@ -5721,14 +6518,14 @@ not copy the log.
 type NamedSnapshot = { name: string; ref: string; seq: number; commit: Commit | null;
   created: string; expires: string | null; note: string | null;
   generation: string | null; reconstructable: boolean;
-  warm: boolean };                                   // kept materialized
+  warm: boolean; textBytes?: number };
 type Retention = { keepCommits: number | null;      // the last N commits
   keepAge: string | null;                            // "7d", or seconds
   maxBytes: number | null };                         // a number, or "10GiB" in a PUT
 type Schedule = { prefix: string; every: string; keepLast: number };
 type HistoryStatus = { dataset: string; datasetId: string; head: number;
   oldestReconstructable: number | null; reconstructable: { from: number; to: number }[];
-  bytes: number;   // disk of kept non-current generations
+  bytes: number;   // disk of kept non-current generations and pinned text indexes
   generations: { name: string; baseSeq: number; endSeq: number; bytes: number;
                  current: boolean; heldBy: string[] }[];   // "head", "snapshot:NAME", "retention", "source-holds"
   retention: Retention; schedules: Schedule[]; snapshots: number;
@@ -5759,6 +6556,23 @@ by the history upkeep, so it is ready again within a minute of a restart. The hi
 cache evicts warm states last, only when they alone pass `--history-cache-mb`, so a read
 at a warm pin costs no replay. A pin at the head needs no warming, and an in-memory
 dataset keeps every pinned state in memory anyway.
+
+A pin created with `text: true` keeps a full-text index built with the active
+configuration at creation. Query it with `at=snapshot:NAME`. Its bytes count toward
+dataset quota and `retention.maxBytes`. Pin indexes are kept until they are dropped
+or the RDF pin is deleted or expires. Creating or rebuilding a pin index holds the
+dataset writer, so RDF commits wait during the build. The server applies its default
+query timeout to the build and returns `408` if the deadline expires. To add an index
+to an existing pin, use `PUT /$/snapshots/{ds}/{name}/text`. A build that needs the
+active configuration returns `503` while that index recovers.
+
+The first text search opens the pin's index. A missing or unreadable index returns
+`503` when searched, and RDF reads remain available. Rebuild the index using its saved configuration, or the active
+configuration if the pin has no readable saved settings. Ordinary backups omit
+named pins and their index files. When history metadata is carried separately,
+identity-preserving copies keep the reference and reidentified copies keep the
+RDF pin and clear its text reference. Clones and branches use their own active
+full-text configurations.
 
 The **catalog horizon** bounds the commit catalog. Without one, `/$/commits` and
 `sparkles log` keep every commit's metadata forever, at 64 bytes a commit. With
@@ -5821,8 +6635,9 @@ The design is in [C30 Resource catalog](specs/C30-resource-catalog/README.md).
 The resource catalog records the sources, vocabularies and datasets a server works with,
 their versions and their licences. It describes data and never holds any. The catalog
 is the file `resources.json` of the data directory, and a server without a data
-directory keeps it in memory. Every route needs server `admin`, except the install
-route, which needs `admin` on its dataset. Writes answer `403 server-read-only` on a
+directory keeps it in memory. Catalog administration needs server `admin`. The
+prefix install needs dataset `admin` and the IRI reservation uses Query and Update
+grants. Writes answer `403 server-read-only` on a
 read-only server.
 
 | Route | What it does |
@@ -5839,6 +6654,7 @@ read-only server.
 | `GET /$/resources/{id}/license` | Reports a version's licence obligations and the gate's verdict. |
 | `GET /$/resources/{id}/notice` | Writes a version's NOTICE as plain text. |
 | `GET /$/resources/{id}/header` | Reads a vocabulary's header from its graphs. |
+| `GET /$/resources/{id}/recipes` | Exports Apache `.htaccess`, w3id or PURL redirection recipes for a vocabulary. |
 | `POST /$/resources/{id}/install/{ds}` | Binds a vocabulary's namespaces as prefixes of a dataset. |
 
 A resource has an `id` of 1 to 64 letters, digits, `.`, `_` and `-` that starts with a
@@ -5869,8 +6685,14 @@ that depends on item 339, so both are refused with `400 bad-resource`.
 ```
 
 A version has a `version` of 1 to 64 letters, digits, `.`, `_`, `+` and `-`, and it may
-carry `issued`, `notes`, a `license` that overrides the resource's, `distributions` and
-`imports`. A version of a dataset resource lists its `graphs`, each with the `sources` it
+carry `versionIri`, `snapshot`, `issued`, `notes`, a `license` that overrides the
+resource's, `distributions` and `imports`. `versionIri` is an absolute IRI unique across
+the catalog that is emitted as `owl:versionIRI` in DCAT output, and `snapshot` is a
+point-in-time selector (`snapshot:NAME`, `commit:N`, `N`, `time:<RFC 3339>` or `head`)
+that pins linked-data reads of that version. Catalogs with an `iriPolicy` use format 3
+of `resources.json`. Catalogs with `versionIri` or `snapshot` use format 2 when there is
+no IRI policy. Other catalogs use format 1. A version of
+a dataset resource lists its `graphs`, each with the `sources` it
 was built from. An import or a source is a pin, `{"resource": …, "version": …}`, of a
 version that exists. A version never changes once it is added, so a correction is a new
 version, and the version added last is the current one. Removing a version or a
@@ -5911,9 +6733,16 @@ of its imports and of its graphs' sources. Each graph of a dataset version has i
 class, which is the most restrictive of its obligations. The report gives
 `redistributable`, the `policy` and the `verdict` of the licence gate. The verdict is
 `warn` for data that may not be redistributed under `serve --license-policy warn`, the
-default, and `refuse` only under `--license-policy enforce`. The export and publication
-routes do not consult the verdict in this release. `GET /$/resources/{id}/notice`
+default, and `refuse` under `--license-policy enforce`. `GET /$/resources/{id}/notice`
 writes the NOTICE with each licence, its attribution, its page and the graphs it covers.
+
+Graph Store reads, Fuseki dumps, repository backup creation, hosted IRI negotiation,
+and ontology and resource HTML apply the verdict. A warned response includes
+`Sparkles-License-Warning: license-policy-warning`. Enforce mode answers `403`
+with code `license-policy-refused`. Graph Store GET and HEAD requests can request
+the same enforcement with `Sparkles-License-Policy: enforce`. The server applies its
+own policy or the stricter policy requested by the client. Both outcomes respect the
+caller’s graph and triple permissions and give no catalog identifiers.
 
 A resource with restricted terms needs an administrator's acceptance, which
 `POST /$/resources/{id}/acceptance` records with the caller and the time. The
@@ -5921,6 +6750,8 @@ acceptance names the licences it accepted, so a later version under other terms 
 it stale, and the report lists the resource in `unaccepted`. A change of the resource's
 licences through `PUT` withdraws it. A resource without restricted terms answers
 `409 not-restricted`.
+Recorded acceptance authorizes the source load. Redistribution still follows the
+resource's licence class.
 
 ### Vocabulary resources
 
@@ -5947,6 +6778,163 @@ A prefix that the dataset binds to another IRI is `409 prefix-conflict` with the
 `installed`, those it `replaced` and those that were `unchanged`. A prefix write that
 lands between the install's read and its write makes the install read again, so it
 never overwrites a binding it did not check.
+
+### Source manager
+
+Source management responses carry `Cache-Control: no-store`. Its load operations
+target the main branch. With `If-Match`, the dataset head must match the supplied tag
+before the write.
+
+| Route | Operation |
+|---|---|
+| `GET /$/sources` | Lists the source resources of the catalog. |
+| `POST /$/sources/harvest` | Reads `kind` and `document` and previews source candidates or file rules. |
+| `GET /$/resources/{id}/versions/{version}/recipe` | Builds a recipe from a dataset version's graph sources. |
+| `POST /$/sources/plan` | Resolves a recipe to its distribution URLs, byte sizes when known, checksums and graph assignments. |
+| `POST /$/sources/{ds}/load` | Runs a recipe and returns the commit receipt and manifest. |
+| `GET /$/sources/{ds}/manifests/{commit}` | Reads the manifest of a retained source-load commit. |
+| `POST /$/sources/{ds}/manifests/{commit}/reload` | Verifies the original pinned plan and replaces the same graphs in a new commit. |
+| `GET /$/resources/{id}/versions/{version}/lock` | Exports a deterministic lock with digests of the root and transitive imports. |
+| `POST /$/resources/{id}/versions/{version}/lock` | Validates the supplied lock against the catalog. |
+| `POST /$/resources/{id}/versions/{version}/bundle/{ds}` | Replaces a graph per pinned vocabulary version and binds its namespaces. |
+| `POST /$/resources/{id}/mint/{ds}` | Reserves an IRI using the vocabulary's policy. The JSON body may supply `label`. |
+
+A recipe is `{"kind":"recipe","format":1,"inputs":[...]}`. Each input names a
+`source` with `resource` and `version`, and an absolute named `graph` IRI outside
+the Sparkles reserved namespace. Optional `files` matches the last URL path segment
+with `*`. Optional `rdfFormat` specifies the single-graph RDF syntax. Distributions
+need a pinned SHA-256 and an HTTP or HTTPS URL. Optional `prefixes` binds new
+dataset prefixes in the same commit. Optional `recommendedIndexes` carries
+recommendations for the administrator.
+
+A load needs server `admin`, Query access to each target graph and write access to
+each through the Upload endpoint. Manifest reads and reloads require full Query
+access to the dataset. Restricted terms must have recorded acceptance before any of
+their bytes are fetched. The load verifies the raw response bytes, including any
+compression, before parsing. A load also aborts if the server access policy changes
+during execution. A digest or size mismatch leaves the dataset unchanged.
+
+A manifest is bound to the original dataset ID and to a retained commit by the
+digest in its commit annotation. A same-identity restore preserves that reference.
+An identity-changing restore keeps the copied files and returns `404 no-source-manifest`
+for the source dataset's manifest. A matching annotation with incomplete or corrupt
+files returns `503 source-manifest-unreadable`. An I/O failure while persisting a
+manifest leaves the commit unpublished and blocks further writes until the store
+reopens. In-memory datasets share a limit of 128 manifests and 16 MiB of manifest
+data per server. Pruning and dataset removal free those records at the next
+in-memory source load.
+
+A vocabulary resource can carry an `iriPolicy` with `namespace` and `rule`. Rules
+have `kind` of `slug`, `uuid`, `ulid`, `sequence` or `obo`. Slug rules require
+a `template` containing `{slug}`. A sequence has `stem`, `width`, `start` and
+`end`. An OBO rule has `stem`, `width` and non-overlapping `ranges` keyed by
+principal ID, each with `start` and `end`. The vocabulary must already name a graph
+on the target dataset. Minting requires full Query access on the dataset and write
+access to its reservation graph through Update.
+
+## Linked-data publishing
+
+The design is in [C32 Linked-data publishing](specs/C32-linked-data-publishing/README.md).
+
+The linked-data front end resolves IRIs under hosted vocabulary namespaces and configured
+version IRIs from the resource catalog. Browsers receive escaped HTML and semantic-web
+agents receive bounded `DESCRIBE` RDF, negotiated through `Accept` with `Vary: Accept`.
+
+| Route | What it does |
+|---|---|
+| `GET /$/ld` | Resolves `?iri=<IRI>`, answering `303 See Other` to `/$/ld/doc` for slash IRIs and `200 OK` directly for hash IRIs. |
+| `GET /$/ld/doc` | Returns the negotiated HTML or RDF representation of `?iri=<IRI>` directly with `200 OK`. |
+| `GET /$/ld/ns/{prefix}` | Resolves the namespace root of hosted `prefix` with the same 303 or 200 behaviour as `/$/ld` (also served with a trailing slash at `/$/ld/ns/{prefix}/`). |
+| `GET /$/ld/ns/{prefix}/{*local}` | Resolves `<namespace_iri><local>` under hosted `prefix` with the same 303 or 200 behaviour as `/$/ld`. |
+| `GET /$/resources/{id}/recipes` | Exports w3id, Apache `.htaccess` or PURL redirection rules for a vocabulary resource. |
+
+Content negotiation supports `text/html`, `text/turtle`, `application/ld+json`,
+`application/rdf+xml` and `application/n-triples`, or explicit selection with `format=`
+(`html`, `turtle`, `jsonld`, `rdfxml` or `ntriples`). Unacceptable `Accept` headers answer
+`406 Not Acceptable` with `Vary: Accept`.
+
+Version IRIs configured with `versionIri` and `snapshot` on a catalog version, or requests
+that pass `version=<ver>`, resolve against the pinned snapshot or commit. When all
+returned triples come from a single dataset at a resolved historical state, the response
+carries `Sparkles-At`, `Sparkles-Head` and `Memento-Datetime` headers, together with
+`Link: <...>; rel="original"` when stripping `version` and `at` yields a live equivalent
+URL. Descriptions merged from multiple contributing datasets omit single-dataset history
+headers. Descriptions run through the caller's query permissions, dataset and graph access
+rules, triple protections, rate limits and query budgets, with a default ceiling of 10,000
+triples and depth 16 that dataset `DESCRIBE` settings and `describe-*` parameters may
+lower. When the caller has no read access to the backing dataset or graph, or when no
+readable triples match the IRI, the server answers `404 Not Found` without issuing a
+redirect.
+
+`GET /$/resources/{id}/recipes` needs server `admin` and accepts `kind=w3id` (the default),
+`kind=htaccess` or `kind=purl`, an optional `base=` public URL, an optional `mount=`
+directory path stripped from `.htaccess` patterns (defaulting to the shared first path
+segment for `w3id` and the site root for `htaccess`) and `format=text` or `format=json`.
+Generated Apache rules delegate `Accept` content negotiation to Sparkles. Terms whose path
+contains percent-encoded slashes (`%2F`) require `AllowEncodedSlashes NoDecode` in the
+enclosing Apache virtual host, because Apache does not permit that directive in `.htaccess`.
+
+
+### Ontology and term documentation
+
+| Route | What it does |
+|---|---|
+| `GET /$/ontology/{ds}/doc` | Generates an ontology document from the dataset's default and named graphs. |
+| `GET /$/ld/resources/{id}/doc` | Generates documentation for a catalog resource. A vocabulary reads its registered graph locations, and a dataset resource reads the dataset it names. |
+
+Both routes serve HTML with a term index, annotation coverage, and sections for asserted
+hierarchy, definitions, usage and examples. Pass `iri=<IRI>` to focus on a single term
+and `download=true` to receive a self-contained `ontology.html` attachment. Whole
+documents link to local sections, so the export can be opened offline. Hosted IRI
+lookups also group their authorized `DESCRIBE` facts into these sections when returning
+HTML.
+
+### Catalog term search
+
+`GET /$/ld/search?q=<text>` returns `total`, `hits` and `facets`. Each hit includes an
+`iri`, `ontology` catalog id, `label`, `kind` and a `documentation` URL. A term
+registered in two resources can appear once in each. Facets count matching terms by
+catalog id before paging. Repeat `ontology` or pass comma-separated ids to limit the
+scope. `lang` selects a preferred display label when available.
+
+Search covers labels, synonyms, definitions, and identifiers. `mode=lexical` ranks
+exact matches, prefixes, then matches on all query words. `mode=vector` uses cosine
+similarity on sparse Unicode character trigram vectors, which can match spelling
+variants. The default `mode=hybrid` uses the lexical tiers before vector matches.
+`mode=prefix` autocompletes labels, synonyms and identifiers. The query has at most
+1,000 bytes. `limit` defaults to 20, may be 1 to 100, and must end by position 10,000
+after `offset`.
+
+### OLS4-compatible API
+
+The [OLS legacy REST contract](https://www.ebi.ac.uk/ols4/ols3help) is available under
+`/ols4/api`. A catalog id names each ontology.
+
+| Route under `/ols4/api` | Response |
+|---|---|
+| `GET /` | Links to the supported endpoints at `/ols4/api`. |
+| `GET /search` and `GET /select` | OLS full-text search with `response.docs`, `numFound` and ontology facets. |
+| `GET /suggest` | Prefix matches on labels and synonyms in `response.docs[].autosuggest`. |
+| `GET /ontologies` and `GET /ontologies/{id}` | The HAL ontology list and a readable ontology's metadata. |
+| `GET /ontologies/{id}/terms` | A HAL page of classes. `iri` can select one term by its full IRI. `short_form` and `obo_id` filter by identifiers. |
+| `GET /ontologies/{id}/terms/{iri}` | A single term with descriptions, synonyms and hierarchy links. Percent-encode the IRI twice as one path segment. |
+| `GET /ontologies/{id}/terms/{iri}/{relation}` | A HAL page of direct or transitive asserted relations. Use `parents`, `children`, `ancestors` or `descendants`. |
+
+Search uses `q`, `ontology`, `type`, `queryFields`, `lang`, `obsoletes`, and `rows`
+and `start` for paging. `exact=true` restricts search and select to exact normalized
+values. HAL lists use zero-based `page` and `size`. `size` defaults to 20 and `rows`
+defaults to 10. Both accept 1 to 100, with a window ending by position 10,000. HAL links
+are relative to the server unless its public URL is configured. Each hierarchy traversal
+can visit at most 100,000 edges and return a set of at most 10,000 distinct related terms
+before paging.
+
+Documentation, search and OLS use live asserted data from the main branch. Each
+catalog scope needs at least one readable triple. Page contents, hierarchy, suggestions
+and counts use only facts allowed by the caller's query grants and graph and triple
+protections. An absent or unreadable resource or term answers the same `404 Not Found`.
+Responses are private and prohibit caching. A request that exceeds a server query
+deadline, row limit, memory budget or response budget returns an error. The
+request-local index uses a 128 MiB memory ceiling when `--query-memory-mb` is unset.
 
 ## Backup repositories
 
@@ -6410,8 +7398,8 @@ Errors are `{error, code, requestId}`. Some codes add `task`, `holder`, `policie
 | 400 | `invalid-name`. `invalid-config`: a bad repository or policy setting, a repository body that is JSON but not a repository configuration, or a refused destination. `field` names the setting. `invalid-request`: a body that is not JSON (on every route), a backup, restore, verification, GC or policy body of the wrong shape, a malformed query parameter, a repository verification at level `restore`, or a negative `graceHours`. `invalid-schedule`: a bad schedule or an unknown time zone. |
 | 403 | `server-read-only` |
 | 404 | `no-such-repository`, `no-such-backup` (also for a backup of another dataset), `no-such-policy`, `no-such-dataset`, `no-such-lock` |
-| 409 | `repository-exists`, `policy-exists`, `not-a-repository` (a location with other files), `location-immutable`, `repository-in-use` (with `policies` or `task`), `read-only-config`, `backup-exists`, `backup-in-progress` (with `task`), `backup-busy` (with `task`), `repository-read-only`, `repository-locked` (a conflicting lock outlived the 10 min wait, with `holder`), `dataset-exists`, `dataset-busy` (with `task`), `not-managed`, `duplicate-dataset-id`, `policy-running` (with `task`) |
-| 422 | `incompatible-repository` (an unsupported repository format or encryption configuration), `incompatible-format` (an index format this build cannot read), `invalid-backup` (a manifest that fails validation, with `field`) |
+| 409 | `repository-exists`, `policy-exists`, `not-a-repository` (a location with other files), `location-immutable`, `repository-in-use` (with `policies` or `task`), `read-only-config`, `backup-exists`, `backup-in-progress` (with `task`), `backup-busy` (with `task`), `repository-read-only`, `repository-locked` (a conflicting lock outlived the wait, a new lease was absent from the listing, or a held lease was lost), `dataset-exists`, `dataset-busy` (with `task`), `not-managed`, `duplicate-dataset-id`, `policy-running` (with `task`), `object-retained` (S3 Object Lock prevents deletion), `archive-restore-required` (S3 must thaw a requested blob) |
+| 422 | `incompatible-repository` (an unsupported repository format or encryption configuration), `incompatible-format` (an index format, blob codec or chunker this build cannot read), `invalid-backup` (a manifest that fails validation, with `field`) |
 | 500 | `restore-mismatch`, `internal` |
 | 501 | `not-implemented` (backup repositories are not enabled on this server) |
 | 502 | `repository-unavailable`: a storage error after retries. The message never includes URL query strings. |
@@ -6425,12 +7413,21 @@ component. Storage requests are retried with exponential backoff, up to 10 retri
 ### Locks and garbage collection
 
 Operations take a lease object `locks/<uuid>.json` in the repository. Create, delete,
-restore and verify take a **shared** lock, and GC's sweep takes an **exclusive** one. A
-held lock is rewritten every 5 minutes. A lock not rewritten for 30 minutes is **stale**:
-other operations ignore it and GC removes it. Staleness is judged by the storage server's
-clock, never this host's. An operation that meets a conflicting lock retries with backoff
-for up to 10 minutes, then fails with `409 repository-locked`. These leases let several
-servers, and the CLI, share a repository. Read-only repositories take no locks.
+restore and verify take a **shared** lock, and GC's sweep takes an **exclusive** one.
+A held lease renews every 5 minutes. Object stores with conditional writes update
+the held version. On a filesystem the holder updates the mtime of the open inode.
+Single-writer object stores check that the lease exists and then overwrite it, so
+a concurrent manual lock break can race with renewal.
+
+A lease without renewal for 30 minutes becomes **stale**. Acquirers use the
+storage server's clock to ignore stale leases and GC removes them. Time spent
+suspended counts toward the holder's expiry. Restore and verify check their lease
+between batches of blob requests. A lost or expired lease returns
+`409 repository-locked` on those checks, when create or copy tries to publish, or
+during a GC sweep. An operation that meets a conflicting lock retries with backoff
+for up to 10 minutes and then returns the same code with `holder` when known.
+These leases let several servers and the CLI share a repository. Read-only
+repositories take no locks.
 
 GC first marks the blobs that every manifest references, under a shared lock, so backups
 continue. It then takes the exclusive lock, lists the manifests again and deletes the
@@ -6453,8 +7450,8 @@ repositories and policies replace the ones it defined before, and those created 
 the API stay. If the file does not load on SIGHUP, everything stays as it was and the
 error is logged. Entries from the file have `source: "config"` and return
 `409 read-only-config` to `PUT` and `DELETE`. The file holds no secrets, only references
-to them, and the server warns when it is readable by group or others. `sparkles repo add`
-and `repo remove` edit the same file for the CLI.
+to them, and the server warns when it is readable by group or others.
+`sparkles backup repo add` and `sparkles backup repo remove` edit the same file for the CLI.
 
 ```toml
 version = 1
@@ -6516,7 +7513,7 @@ they like.
   config file, an `s3` repository cannot be registered through the API.
 
   To set one up, first define the source in the config file. Write it by hand, or run
-  `sparkles repo add NAME --s3 BUCKET … --credentials-name lab
+  `sparkles backup repo add NAME --s3 BUCKET … --credentials-name lab
   --credentials env:LAB_ACCESS_KEY,LAB_SECRET_KEY`. That command writes
   `[credentials.lab]` next to its own repository. Without `--credentials` it names an
   existing source instead. Then start the server with `--backup-config` on that file, or
@@ -6794,8 +7791,10 @@ SELECT ?s ?score ?label WHERE {
   store's terms, and the index is then built again with writes waiting. A full rebuild
   reads only the quads whose object is a literal. A bulk commit, such as a large load,
   updates the index by the documents it adds and removes when they are few next to the
-  index, and rebuilds it otherwise. Enabling or reconfiguring an index builds it with
-  writes waiting.
+  index, and rebuilds it otherwise. Online enablement and reconfiguration record commits
+  during a bounded build. Reconfiguration keeps serving the active index until the
+  replacement is installed. During a first build, text search returns `503`. The
+  final catch-up and directory swap take the writer lock.
 * **Startup recovery.** When a persistent dataset opens, a reusable index is verified
   and caught up before the open returns. An index that is missing, damaged, ahead of the
   store or not covering it is rebuilt from RDF by a background worker. RDF reads and
@@ -6810,7 +7809,8 @@ SELECT ?s ?score ?label WHERE {
   is ready at once. A clone builds its index before the clone completes, so the clone
   is ready at once as well. Missing indexes after backup restore, and branch indexes that cannot
   be copied, use the background recovery path.
-  Enabling or reconfiguring an index still builds it synchronously inside its task. An
+  An interrupted online configuration resumes on open. If the installed index already
+  matches the pending configuration, startup reuses it and promotes its settings. An
   explicit rebuild joins a running startup recovery, retries a failed one, or otherwise
   runs the usual online build. Cancelling the HTTP task does not stop a native rebuild
   that has started, and waiters cannot cancel individually. Disabling, reconfiguring or
@@ -6822,6 +7822,15 @@ SELECT ?s ?score ?label WHERE {
   by a `text.dirty` file next to it, is checksum-verified and caught up from the WAL. The
   WAL also restores what was only staged. The index is rebuilt only if it is damaged or
   older than the WAL.
+* **Transaction and historical reads.** Text queries in a write transaction see its
+  staged quad inserts and deletes. A retained commit in the live generation can be
+  searched by reversing at most 10,000 changed quads. A transaction can add at most
+  10,000 indexed literals to a search. Writes staged for a bulk commit become searchable
+  after publication. These adjusted searches build a RAM index for added documents and
+  score both sources using committed index statistics. Rankings can differ from an
+  index built directly at the queried state. The searches account for their working
+  memory and check cancellation and deadlines during the delta walk and hit scan.
+  To search a named snapshot across generations, create it with `text: true`.
 * **Errors.** `400` for malformed calls, unparseable or refused query strings, predicates
   that are not indexed, and datasets without an index. `507` when a search matches more
   than `maxHits` literals and has no limit, or a limit above `maxHits`. A limit of at most
@@ -6854,7 +7863,7 @@ type TextStatus = {
   enabled: true; state: "ready" | "stale" | "rebuilding" | "failed"; docs: number;
   seq: number; storeSeq: number;       // ready when equal: the commit the index reflects
   epoch: number; diskBytes: number; segments: number;
-  config: TextConfig; formatVersion: 2;
+  config: TextConfig; pendingConfig?: TextConfig; formatVersion: 2;
   lastRebuild?: { at: string; ms: number; docs: number }; message?: string;
 };
 type TextHits = {
@@ -7454,7 +8463,7 @@ described under "Edges from a pattern" below.
   node the source reaches, and one with a target and no source gets the paths from every
   node that reaches the target. A search whose source and target are both unbound fails
   with `400`. `path:kShortest` needs both ends bound, and so does a weighted search with
-  `path:maxLength` in the shortest modes.
+  `path:maxLength` in `path:allShortest`.
 * **Weights.** `path:weight ex:km` reads the weight of the edge `(s p o)` from the
   reifiers of the triple term `<<( s p o )>>`, which is what the Turtle annotation
   `ex:a ex:road ex:b {| ex:km 12 |}` writes. The smallest value counts when there are
@@ -7462,6 +8471,9 @@ described under "Edges from a pattern" below.
   modes then use Dijkstra's algorithm and `path:kShortest` uses Yen's algorithm with
   Dijkstra's. The cheapest path of one pair, every cheapest path of one pair, the cheapest
   cycles through a node and Yen's spur searches between two nodes run from both ends.
+  With `path:maxLength`, weighted `path:shortest` and Yen's weighted spurs search over
+  `(node, length)` pairs and prune labels dominated in both cost and length instead of
+  enumerating longer paths.
   Weights are added with about twice the precision of a double, so two paths whose
   weights have equal sums tie whatever order the weights come in, as long as the weights
   lie within a factor of 2^28 of each other. With weights further apart, the sums are
@@ -8485,7 +9497,7 @@ rewrite or an index. `?f spatial:equals ex:A` derives `sfEquals` between feature
 geometries and geometry literals in the same way, and never matches asserted triples.
 
 **RDFS entailment** of the GeoSPARQL vocabulary comes from
-`sparkles infer --loc DB --profile rdfs --vocab geosparql`, or from `POST /$/reason/{ds}`
+`sparkles infer run --loc DB --profile rdfs --vocab geosparql`, or from `POST /$/reason/{ds}`
 with `"vocabularies": ["geosparql"]`. It adds the GeoSPARQL 1.1 and Simple Features class
 and property axioms to the profile's rules. These include
 `sf:Polygon ⊑ sf:Surface ⊑ sf:Geometry ⊑ geo:Geometry`,
@@ -8516,7 +9528,7 @@ SELECT ?g WHERE { ?g a sf:Surface }            # every geometry with a polygon s
 ```
 
 **Default geometries.** Query rewrite follows `geo:hasDefaultGeometry` only.
-`sparkles infer --geo-default-geometry` (`"geoDefaultGeometry": true`) materializes
+`sparkles infer run --geo-default-geometry` (`"geoDefaultGeometry": true`) materializes
 `F geo:hasDefaultGeometry G` for every feature `F` that has exactly one `geo:hasGeometry`
 (`G`) and no `geo:hasDefaultGeometry`, like Jena's `applyDefaultGeometry`. It runs with
 the profile, which is `rdfs` unless another is given, and the profile's rules see these
@@ -8810,9 +9822,10 @@ are `spk:` properties, and evidence with several terms is an RDF list. The repor
 
 In the CLI, `sparkles infer --loc DB --status` prints the status.
 `sparkles infer --loc DB --check [--checks a,b] [--limit N] [--no-inferences] [--graph G]… [--closure subclass|none] [--format text|json|turtle]`
-runs the checks, after materializing when `--profile` or `--rules` is given. `--graph`
-works as the `graph` parameter. It exits
-with 0 (`none-found`), 1 (`violations-found`) or 2 (`incomplete` or an error).
+runs the checks. Use `sparkles infer run --loc DB --check` to materialize before checking.
+The original form also materializes when given a profile, rules or vocabulary extras.
+`--graph` works as the `graph` parameter. The checks exit with 0 (`none-found`),
+1 (`violations-found`) or 2 (`incomplete` or a diagnostics error).
 `sparkles stats` shows a `reasoning` line.
 
 ### Input graphs and imports
@@ -9149,7 +10162,7 @@ Jena answers a triple pattern by its shape:
 A schema without `rdfs:subClassOf`, `rdfs:domain` and `rdfs:range` answers type
 patterns from stored triples. Fixtures run the same queries over the same data and three
 schemas in Jena 6.2 and in Sparkles, and compare the answers
-([tests](../crates/sparkles-core/tests/rdfs_jena.rs)). Two differences remain. Jena may return
+([tests](../crates/sparkles-core/tests/integration/rdfs_jena.rs)). Two differences remain. Jena may return
 a derived triple more than once, and Sparkles returns it once per graph. Jena picks the
 shape from what its evaluation has bound when it reads a pattern, and Sparkles from the
 pattern as written. The answers then differ only for literals with a range type and for
@@ -9169,6 +10182,19 @@ schema reports, SHACL and ShEx read stored triples. Updates write to the stored 
 as in Jena. Schema terms that are blank nodes cannot be constants of the rewritten query,
 so they are left out and counted in `skipped`. Everyone who may query the dataset sees
 the consequences of the schema, whatever graphs they may read.
+
+A property that the application registered as a property function
+([USAGE.md](USAGE.md#registered-property-functions)) is a call, so the rewrite never
+calls it where the query does not. A triple pattern that names it keeps its call and its
+list arguments as written, and its subproperties do not join it. The call follows the
+rewritten patterns of its group, so it still reads the inputs they bind. The rewrite
+does not add the property as a subproperty of a queried property, as the property of a
+domain or range, or as the predicate of a superproperty pair. When `rdf:type` is
+registered, a pattern with a variable predicate gets no type branches. A path link of a
+registered property that the rewrite expands reads stored triples, while a simple
+inverse or sequence that the parser has already turned into triple patterns remains a
+call. The schema therefore derives nothing through a registered property, and the
+closure of the schema keeps the entailments that pass through it to other properties.
 
 **Cost.** `cargo run --release -p sparkles-reasoner --example rdfs_on_read -- 1000000`
 compares stored answers, RDFS on read and materialized `rdfs-simple` inferences on the
@@ -9213,7 +10239,12 @@ sparkles query --loc db --reasoning demand --rules family.rules --explain 'SELEC
 
 Each triple pattern that rules can give facts for becomes a demand, with the pattern's
 constants bound. A pattern whose subject or object an earlier pattern of its group binds
-is seeded with that pattern's values, up to 10,000 of them. The demand (magic sets)
+is seeded with that pattern's values, up to 10,000 of them. Seeds are not read through a
+registered property function, which runs only in the query itself, so a pattern whose
+seeds would need one is derived with its constants alone. The plan of the executed query
+names this fallback as `constants (a registered call binds the seeds)`. The OWL 2 QL
+rewrite does not tell registered properties apart from ontology properties, which
+roadmap item 1205 covers. The demand (magic sets)
 transformation rewrites the rules for each demand, so that only the facts that can reach
 its answers are derived. LUBM query 1 at 100 universities under OWL 2 RL derives no facts
 beyond the schema, where a materialization derives 10.9 million.
@@ -9395,10 +10426,11 @@ since only a materialization fetches imports and records them.
 
 The design and its rationale are in [C10 Write-time SHACL validation](specs/C10-write-time-validation.md). The ShEx guard is described in [G02 ShEx](specs/G02-shex/README.md).
 
-A dataset can validate every write against SHACL shapes or a ShEx schema before it
-commits. It uses one language at a time. The configuration lives in the database
-directory as `validation.json`. SHACL writes format 2 and also reads format 1 without
-`language`. ShEx writes format 3 and also reads format 2:
+A dataset can validate every write against SHACL shapes, a ShEx schema, or both
+before it commits. The configuration lives in `validation.json` in the database
+directory. Standalone SHACL writes format 2 and reads format 1 without `language`.
+Standalone ShEx reads formats 2 and 3. A combined guard or a ShEx schema that uses
+both a graph and a file requires format 4.
 
 ```json
 { "format": 2, "language": "shacl", "mode": "reject", "shapes": { "graphs": ["urn:x-shapes:main"] },
@@ -9432,8 +10464,16 @@ directory as `validation.json`. SHACL writes format 2 and also reads format 1 wi
 | `threshold` | — | Not accepted. Every nonconformant association blocks. |
 | `baseline` | `strict`, `grandfather` | As for SHACL. In grandfather mode a write is blocked only by the nonconformant associations it introduces. When a write changes a schema graph, the state before it is judged under the old schema, so its associations are compared with those the old schema gave. |
 
+A ShEx schema can give `graphs` alongside `inline` on a PUT or `file` when reusing
+a stored copy. The combined schema allows cross-references in either direction.
+Duplicate shape or triple-expression labels and two definitions of `START` are errors.
+A copied file is closed over its imports at setup. The graph portion is read from the
+candidate state and cannot contain imports. The file source and its closed copy are
+limited to 16 MiB each. The named graphs can supply up to 100,000 triples and 16 MiB of
+decoded term data.
+
 A copied schema's `copySha256` is checked before the guard is installed or a stored
-source is reused in a settings change. A mismatch or a missing digest in format 3 is an
+source is reused in a settings change. A mismatch or a missing digest in format 3 or 4 is an
 error and leaves writes requiring a guard refused. Restore the configured copy or set
 the schema again to replace it. A settings change that reuses the copy checks it against
 the stored `validation.json`. The `format` and `copySha256` a `PUT` sends do not change
@@ -9465,15 +10505,50 @@ import bodies or externs, so an EXTERNAL shape is a `400`. Labels the schema doe
 define, START without a start shape, and SPARQL node selectors are `400` too. Node
 selectors are refused because every validated write would run them.
 
+### Combined guard configuration
+
+Send the two guard configurations in evaluation order. Each entry has its own
+`language`, `mode`, graph selection, report limit and baseline policy.
+
+```json
+{
+  "format": 4,
+  "guards": [
+    { "language": "shacl", "mode": "reject", "shapes": { "graphs": ["urn:shapes:main"] } },
+    { "language": "shex", "mode": "warn", "schema": { "graphs": ["urn:schemas:main"] },
+      "shapeMap": "{FOCUS a <urn:Person>}@<urn:PersonShape>" }
+  ]
+}
+```
+
+Both guards evaluate the same candidate state on a write or merge. If either rejects,
+the candidate is not published. A failed evaluation such as a timeout also aborts the
+write. The server returns a combined write summary with `language: "combined"` and a
+`guards` array containing each language's regular summary in order. The
+`Sparkles-Validation` header describes the combined decision and includes
+`lang=combined`, `shacl-status` and `shex-status`. Combined rejections use JSON. Graph-restricted writers get the
+rejection status without guard findings.
+
+`GET` returns `config.guards` and `status.guards` for a combined guard. For a combined
+configuration, supply file sources inline. Each can hold up to 16 MiB, subject to the
+request body limit. The database keeps both source copies in the atomic configuration
+file. Two sources at the limit can produce a file of 32 MiB or more after JSON escaping.
+The store reads this file when it opens. Use named graphs or smaller source files to
+keep the configuration file small. Standalone guard summaries and status keep their flat format. To drop one of the
+guards while preserving the other's live baseline, send a format 4 list containing just
+the unchanged configuration entry returned by `GET`.
+
 | Method | Path | Description |
 |---|---|---|
 | GET | `/$/validation/{ds}` | `{ language, config, unionDefaultGraph, status }`, or `{ config: null, unionDefaultGraph }`. `unionDefaultGraph` says whether the server serves the union of the graphs as the default graph, which a `default` data graph then validates. `status` holds the mode, the shape count, the `baseline` of the last commit with its counts by severity, counters and warnings. It also holds `lastCheck`, the last validated write, and `recentRejections`, the last ten rejected writes. Each of these has the time, the commit kind, the status, the strategy, the counts, the focus nodes validated, the fallback reason and the first result. SHACL adds `incremental`, with the number of shapes validated incrementally and the shapes validated in full on every write. ShEx adds `associations`, the size of the result map. |
-| PUT | `/$/validation/{ds}` | Sets the configuration, in either language, and replaces the other language's files. The current data is validated under the writer lock. A `reject` configuration on data that does not pass is refused with `409` and the summary. `400` for a bad configuration, or for shapes or a schema that cannot be used. `501` for a language this binary was built without. |
+| PUT | `/$/validation/{ds}` | Replaces the guard configuration with a standalone guard or a format 4 guard list. The current data is validated under the writer lock. A `reject` configuration on data that does not pass is refused with `409` and the summary. `400` for a bad configuration, or for shapes or a schema that cannot be used. `501` for a language this binary was built without. |
 | DELETE | `/$/validation/{ds}` | Turns validation off (`204`) and removes every validation file. |
 
 The dataset page's **Write-time validation** panel lets an administrator configure or
-disable the guard on a writable server. It covers both SHACL and ShEx, with shapes or a
-schema taken from source graphs or given inline, and it sets the mode, baseline, data
+disable the guard on a writable server. It shows both sections of a combined guard.
+Its editor configures a standalone SHACL or ShEx guard, with sources taken from named
+graphs, supplied inline, or both. The combined editor is tracked in
+[roadmap item 1350](ROADMAP.md#tier-4-worth-doing-not-urgent). It sets the mode, baseline, data
 selection, inferences, timeout and report limit. For an in-memory dataset, `GET`
 returns the guard configuration with its inline source, so the settings can be edited
 without supplying the source again. A persistent dataset keeps its copy of the source
@@ -9723,13 +10798,14 @@ type ShaclResult = {
 };
 ```
 
-The CLI equivalent is `sparkles shacl --loc DB --shapes shapes.ttl [--graph default|union|IRI]
-[--format ttl|json|text|nt|jsonld|rdfxml] [--no-inferences]`, or `--data FILE…` in place
-of `--loc` to validate files in memory. The shapes file's syntax comes from its name, and
-`.shaclc` and `.shc` files are SHACLC. Like Jena's `shacl validate`, it exits with status
-1 when the data does not conform. `sparkles shacl parse FILE… [--in SYNTAX] [--out
-shaclc|turtle|nt|jsonld|rdfxml] [--base IRI]` checks shapes files and prints them in
-another syntax, like Jena's `shacl parse`.
+The CLI equivalent is `sparkles shacl validate --loc DB --shapes shapes.ttl
+[--graph default|union|IRI] [--format ttl|json|text|nt|jsonld|rdfxml] [--no-inferences]`.
+Use `--data FILE` for each input file to validate in memory. The shapes file's syntax
+comes from its name, and `.shaclc` and `.shc` files are SHACLC. Both the explicit and
+original `sparkles shacl --shapes` spellings exit with status 1 when the data does not
+conform. `sparkles shacl parse FILE… [--in SYNTAX] [--out shaclc|turtle|nt|jsonld|rdfxml]
+[--base IRI]` checks shapes files and prints them in another syntax, like Jena's
+`shacl parse`.
 
 ### SHACL Compact Syntax (SHACLC)
 
@@ -10722,8 +11798,11 @@ caches. With reasoning enabled, `caches.derivedTable` reports the process-wide d
 table cache, and both `/$/stats` routes include it as `derivedTableCache` for callers
 with that permission. Its `capacityBytes` is set by `--derived-table-cache-mb`, which
 defaults to 256 MiB in both memory profiles. `estimatedBytes` and `tables` describe retained entries, `hits` and `misses` count
-lookups over the process lifetime, and `scope` is `process`. A shared chunk counts
-once per cached table retaining it, and a caller may keep an evicted table alive.
+lookups over the process lifetime, and `scope` is `process`. The calibrated estimate
+deduplicates shared tables and chunks across cached entries and includes spare vector
+capacity, local-term buffers, cache-key strings, hash-table bucket capacity, and
+per-allocation allocator metadata. Evicted tables kept alive by running queries are
+excluded from `estimatedBytes` but reduce the cache's eviction allowance until dropped.
 The estimate is neither allocator usage nor RSS. Zero disables retention. The
 host-derived query pool leaves out this configured capacity beside the other caches.
 
@@ -11153,6 +12232,7 @@ server_models = true
 | `shacl`, `shex` | `/{ds}/shacl`, `/{ds}/shex`, and the MCP validation tools |
 | `diff` | `/{ds}/diff` and the change feed `/{ds}/changes` |
 | `graphql` | `/{ds}/graphql` and `/{ds}/graphql/schema`. A grant for `query` covers them too. |
+| `view:{name}` | No endpoint. It declassifies the incremental view `name` for the grantee, who reads it through an endpoint another grant opens ([incremental views](#incremental-views)). |
 | `info` | The dataset's other routes that need `read` or `write`: its description, schema, prefixes, commits, index and reasoning status, snapshots, history and validation settings, and backups. MCP's `list_commits`, `describe_schema`, `draft_shapes` and resources count as `info`, and so do the stored-query definitions under `/$/queries/{ds}`. |
 
 A request through an endpoint that no grant names gets
@@ -11790,7 +12870,8 @@ runs as the HTTP request's caller (see [HTTP endpoint](#http-endpoint-mcp)).
 
 ```
 sparkles mcp (--loc [NAME=]PATH)... | (--data FILE... [--name NAME])
-             [--allow-update] [--allow-service] [--timeout SECS] [--query-memory-mb N]
+             [--allow-update] [--allow-service] [--model-config FILE]
+             [--model-secret NAME=SOURCE]... [--timeout SECS] [--query-memory-mb N]
              [--max-rows N] [--mcp-max-rows N] [--mcp-max-bytes N] [--max-concurrent N]
              [--disable-tool NAME]... [--profile NAME]... [--tools NAME,...]...
              [--no-stored-queries] [--schema-max-entries N] [--text]
@@ -11803,6 +12884,8 @@ sparkles mcp --url URL [--token TOKEN] [--insecure-http]
 | `--loc [NAME=]PATH` | | A database directory (repeatable). The name defaults to the directory's name. |
 | `--data FILE…`, `--name` | `data` | RDF files loaded into one in-memory dataset. |
 | `--text` | off | Indexes the `--data` dataset for `search_text`. A `--loc` database keeps the index it has (see `sparkles text-index`). |
+| `--model-config FILE` | | Model providers and role lists as JSON, as for `sparkles serve`. Applies with `--loc` databases whose assistant is enabled (`assistant.json` with `enabled: true`); `--data` creates an in-memory dataset with the assistant disabled, and `--url` refuses this flag. |
+| `--model-secret NAME=SOURCE` | | Secret source (`NAME=env:VAR` or `NAME=file:PATH`, repeatable) for API keys referenced by `--model-config`. Refused with `--url`. |
 | `--timeout SECS` | `60` | Largest `timeoutSeconds` a call may ask for. Calls default to 30. |
 | `--query-memory-mb N` | `2048` | Memory budget of every call's queries. `0` means unlimited. |
 | `--max-rows N` | `200000000` | Rows of any intermediate result. |
@@ -11909,9 +12992,17 @@ profiles are defined in one table of the server.
 | Profile | Tools |
 |---|---|
 | `all` | Every tool. |
-| `explore` | `list_datasets`, `describe_schema`, `draft_shapes`, `diff_schema`, `sparql_query`, `explain_query`, `describe_resource`, `find_paths`, `graph_algorithm`, `list_commits`, `list_changes`, `search_text`, `search_semantic`, `similar_entities`, `check_query`, `similar_queries`, `community_reports`, `why_empty`, `share_query`, `explain_inference` and `graphql_query`. |
+| `explore` | `list_datasets`, `describe_schema`, `draft_shapes`, `diff_schema`, `sparql_query`, `explain_query`, `describe_resource`, `find_paths`, `graph_algorithm`, `list_commits`, `list_changes`, `search_text`, `search_semantic`, `similar_entities`, `check_query`, `similar_queries`, `community_reports`, `why_empty`, `ask`, `share_query`, `explain_inference`, `graphql_query`, `ontology_entities`, `ontology_entity`, `ontology_dl_query` and `ontology_parse`. |
 | `memory` | `list_datasets`, `describe_schema`, `sparql_query`, `describe_resource`, `search_text`, `search_semantic`, `similar_entities`, `check_query`, `similar_queries`, `link_entities`, `recall`, `community_reports`, `read_chunks`, `list_sources`, `ingest_profile`, `assert_facts`, `register_source`, `propose_claims`, `withdraw_claims`, `resolve_evidence` and `find_evidence_dependents`. |
-| `admin` | `list_datasets`, `describe_schema`, `draft_shapes`, `diff_schema`, `sparql_query`, `explain_query`, `list_commits`, `list_changes`, `validate_shacl`, `validate_shex`, `format`, `lint`, `ontology_axioms`, `entailment_diff`, `review_claims`, `resolve_identities`, `sparql_update` and the branch tools. |
+| `admin` | `list_datasets`, `describe_schema`, `draft_shapes`, `diff_schema`, `sparql_query`, `explain_query`, `list_commits`, `list_changes`, `validate_shacl`, `validate_shex`, `format`, `lint`, `ontology_axioms`, `ontology_entities`, `ontology_entity`, `ontology_classify`, `ontology_dl_query`, `ontology_parse`, `entailment_diff`, `review_claims`, `resolve_identities`, `sparql_update`, the branch tools and the resource catalog tools. |
+
+The resource catalog tools are `catalog_sources`, `catalog_plan`, `catalog_harvest`,
+`catalog_import_lock`, `catalog_manifest`, `catalog_load`, `catalog_reload`,
+`catalog_install_bundle` and `catalog_mint_iri`. These tools use the same permissions
+as the [source manager routes](#source-manager). Loads, reloads, bundle installation
+and minting require MCP writes to be enabled. On HTTP, a caller with server admin
+grants and a narrower OAuth token can discover the administrative tools and
+request `sparkles:admin` when making the call.
 
 Several profiles and tool names combine into the union of their tools, and `all` among
 them offers every tool. A tool that the build lacks is skipped. An unknown profile or
@@ -11932,7 +13023,9 @@ ones its grants allow.
 Tools appear in this order. All but `sparql_update`, `assert_facts`, `create_branch`,
 `merge_branch` and `delete_branch` are read-only
 (`annotations: {"readOnlyHint": true, "openWorldHint": false}`). `sparql_query` is
-open-world when SERVICE is allowed. The common arguments are:
+open-world when SERVICE is allowed, `search_semantic` is open-world because query text
+goes to the index's embedding provider, and `ask` is open-world because prompts go to the
+configured model providers. The common arguments are:
 
 * `dataset`: a name from `list_datasets`. It is optional when the server has one
   dataset.
@@ -11954,7 +13047,7 @@ open-world when SERVICE is allowed. The common arguments are:
 
 | Tool | Arguments (besides the common ones) | Result |
 |---|---|---|
-| `list_datasets` | none | `{datasets: [{name, quads, commit, modified, reasoning: null\|{profile, stale}, textSearch, writable, graphql?}], limits: {defaultMaxRows, maxRows, defaultMaxBytes, maxBytes, defaultTimeoutSeconds, maxTimeoutSeconds, service, updates}}`. `graphql: true` marks a dataset that `graphql_query` reads. |
+| `list_datasets` | none | `{datasets: [{name, quads, commit, modified, reasoning: null\|{profile, stale}, textSearch, writable, graphql?, ask?}], limits: {defaultMaxRows, maxRows, defaultMaxBytes, maxBytes, defaultTimeoutSeconds, maxTimeoutSeconds, service, updates}}`. `graphql: true` marks a dataset that `graphql_query` reads, and `ask: true` marks a dataset with an enabled assistant that `ask` queries. |
 | `describe_schema` | `section` (`summary`\|`classes`\|`predicates`\|`constraints`\|`profiles`), `graph` (`default`\|`union`\|IRI), `includeBuiltin`, `limit` (1–500; 25 for the summary, 100 for lists), `cursor`, `subjectClasses`, `shapes`, `classes` (IRIs, with `profiles`), `query` (1–2000 characters, with `summary`) | `{dataset, commit, graph, reasoning, section, totals: {triples, classes, predicates}, builtinClassesHidden, ontology?, roots?, classes?: [{iri, label?, instances, declared, superClasses?, superClassExpressions?}], predicates?: [{iri, label?, triples, distinctSubjects, distinctObjects, maxPerSubject, objects: ["iri 120", "xsd:string 98", "rdf:langString@en,de 12", …], domains?, ranges?, vector?, subjectClasses?: ["ex:Person 120", …, "untyped 3"]}], constraints?: [{source, graphs, mode?, threshold?, classes: [{class, closed?, properties: [{path, constraints: "min 1 · max 1 · datatype xsd:string", enforcement}]}]}], next, prefixes}`. The summary lists the largest classes and predicates. With `query`, it ranks every visible entry by words shared with its label or local name before applying the limit, using counts to break ties. `classes` and `predicates` page through all entries in IRI order. `subjectClasses: true` adds the ten classes of each predicate's subjects with the most triples. `constraints` lists the [constraints layer](#constraints-layer), from the write-time SHACL validation or from the sources in `shapes`. `profiles` lists the [class profiles](#class-profiles) of the classes with the most instances, or of those in `classes`: `profiles: [{class, instances, properties: [{predicate, instances, triples, valuesPerInstance: "1..2", objects: {iri?, "xsd:string"?: n, …}, objectClasses?}], incoming}]`, with at most 25 properties and 10 incoming predicates per class. |
 | `diff_schema` | `from` (a commit, or `time:…` / `snapshot:…`), `to` (the head), `graph`, `reasoning`, `limit` (50, at most 500 entries per list), `timeoutSeconds` | `{dataset, from, to, graph, reasoning, counts, report: [Change], classes: {added: [iri], removed: [iri], changed: [{iri, changes: [Change]}]}, predicates: {…}, truncated, prefixes}`: the [schema diff](#schema-diffs) between two readable states. `404` for a commit beyond the head and `410` for one whose history is gone. |
 | `draft_shapes` | `graph`, `language` (`shacl`\|`shex`), `shapesFormat` (`turtle`\|`shaclc`, for SHACL), `support` (1), `classes` (IRIs), `minInstances` (1), `maxIn` (10), `maxCount` (1), `maxInverse` (10), `closed` (false), `timeoutSeconds` (30). `reasoning` defaults to false here. | `{dataset, commit, graph, support, language, totals, shapes: [{class, shape, instances, properties, constraints, excluding: [{path, component, excluded}]}], shapesFormat?, shacl? \| shex?, shapeMap?}`: the [drafted shapes](#drafted-shapes) of the caller's visible graphs, as SHACL in Turtle or SHACLC, or as ShExC with its shape map. `excluding` lists the constraints that reject existing instances. Nothing is installed. |
@@ -11972,8 +13065,9 @@ open-world when SERVICE is allowed. The common arguments are:
 | `similar_queries` | `question` (required, ≤ 2000 characters), `k` (5, ≤ 20), `withText` (true), `embeddingIndex` (a vector index name), `timeoutSeconds` (30) | `{dataset, queries: [{name, tool?, description?, score, matchedBy, parameters: [{name, type, required, description?}], questions?, query?}], ranking, prefixes}`. The [stored queries](#stored-queries) the caller may run whose `mcp` is not `false`, ranked by BM25 over their description, parameters, the words of their IRIs and their `questions`. When the dataset has one vector index whose provider embeds query text, or `embeddingIndex` names one, the cosine similarity of embeddings is fused with BM25 by reciprocal rank (k = 60) and `ranking` is `hybrid`. If the provider fails, the ranking falls back to `text`. `tool` is the query's MCP tool name. |
 | `link_entities` | `mentions` (required, 1–20 of `{text (≤ 200 characters), types? (≤ 5 class IRIs), context? (≤ 500 characters)}`), `k` (5, ≤ 20), `labelPredicates` (≤ 20 IRIs, by default the label predicates of `describe_resource` and `skos:altLabel`), `graphs` (≤ 20 IRIs or `default`), `vectors` (true; false leaves the vector index out, so nothing is embedded), `evidence` (false), `popularity` (false), `timeoutSeconds` (30) | `{dataset, commit, mentions: [{text, verdict, candidates: [{iri, label?, altLabels?, types, score, typeMatch, matchedBy, sameAs?, triples, uses?}]}], search: {text, vector}, prefixes}`. Candidates come from exact label matches, labels equal after case folding and collapsing white space, `text:query` over the label predicates the full-text index covers, and `spk:vectorSearch` with the mention and its context on a vector index that embeds labels. `verdict` is `exact`, `ambiguous`, `candidates` or `none`, and it is advice. Candidates of a type in `types`, or of a subclass, come first. `triples` holds up to 5 sampled outgoing triples, and `sameAs` the other candidates linked by `owl:sameAs` or `skos:exactMatch`. With `popularity: true`, label matches of the same kind are ordered by how many triples of the caller's view name each one as their object, counted up to 2000, and each label match reports that count as `uses`. The verdict does not change. `search` says which indexes took part. With `evidence: true`, each mention adds version 1 evidence with `observedCandidates`, `poolTruncated`, `displayTruncated`, `exactStringLabelsComplete`, `typeHintLookupComplete`, `normalizedLabelsComplete` and `candidateUniverseComplete`. Each displayed candidate adds version 1 evidence with its full `iri`, up to 20 retained named `types`, `typesComplete`, up to 20 retained non-vector literal `labels` as `{predicate, term}`, and `labelsComplete`. Evidence type and predicate IRIs and escaped literal terms are unabridged. Completeness concerns the same snapshot and caller's query view, within the requested label predicates and graph selection. A cap, RDFS-on-read expansion or an unproven language/view scope gives incomplete evidence. Evidence-enabled structured content over `--mcp-max-bytes` is refused with `budget-result-bytes`, before MCP adds mirrored text and its envelope. The normalized and complete-universe flags are always false for the bounded searches, so this evidence never establishes unique intent. |
 | `recall` | `query` (≤ 2000 characters) or `seeds` (≤ 20 IRIs) or both, `types` (≤ 5 class IRIs), `graphs` (≤ 20 IRIs or `default`), `hops` (1, ≤ 2), `seedLimit` (10, ≤ 50), `maxTriples` (150, ≤ 1000), `maxBytes` (32768, ≤ `--mcp-max-bytes`), `includeSuperseded` (false), `statuses` (both), `unreviewedWeight` (0.7), `recency` (a half-life such as `90d`), `communities` (false), `communityLevel` (the finest), `format` (`text`\|`json`), `timeoutSeconds` (30) | One text block: the facts around the seeds with their citations, described below. No `structuredContent`. |
-| `community_reports` | `query` (≤ 2000 characters), `level` (the finest level with at most 100 reports), `reviewedOnly` (false), `limit` (10, ≤ 100), `findings` (true), `timeoutSeconds` (30) | `{dataset, available, reason?, message?, reportsGraph, level, levels: [{level, reports}], ranking, stale, reports: [{iri, community, level, title, summary, status, rating, memberCount, score?, findings: [{iri, text, cites}]}]}`, described below. |
+| `community_reports` | `query` (≤ 2000 characters), `level` (the finest level with at most 100 reports), `reviewedOnly` (false), `limit` (10, ≤ 100), `findings` (true), `reviewPolicy` (a review policy name), `matchingPolicy` (a matching policy name), `timeoutSeconds` (30) | `{dataset, available, reason?, message?, reportsGraph, level, levels: [{level, reports}], ranking, stale, reviewPolicy?, resolution?, reports: [{iri, community, level, title, summary, status, rating, memberCount, score?, reviewPolicy?, identities?, findings: [{iri, text, cites, about?, claims?, decisions?}]}]}`, described below. |
 | `why_empty` | `query` (required, ≤ 65536 characters), `timeoutSeconds` (30) | `{dataset, commit, empty, first?, steps, unchecked?, complete, message, prefixes}`, described in [Checking and explaining queries](#checking-and-explaining-queries). |
+| `ask` | `question` (required, 1–2000 characters), `context` (≤ 5 `{question, query}` turns), `clarification` (string or `{id?, value}`), `mode` (`auto`\|`local`\|`global`), `run` (true; false stops after `check_query` in local/auto mode and is rejected with `mode: "global"`), `summary` (true; local mode only), `maxRows` (1000, ≤ `--mcp-max-rows`), `reviewedOnly` (false), `query` (≤ 65536 characters), `tryHarder` (earlier `askId`), `explore`, `shapeCheck`, `drafts` (1–5), `typeHints`, `about` (`{iri, kind?, label?}`), `reviewPolicy`, `matchingPolicy`, `provider` and `model` (together; requires `serverModels` or dataset admin), `maxTokens` (≤ dataset `budget.perRequest`), `timeoutSeconds` (30, bounded by dataset `deadlineSecs` and `--timeout`) | `{outcome, mode, dataset, branch?, question, result?, summary?, clarify?, claims?, resolution?, points?, reports?, global?, attempts, notes, error?, usage}`. Runs the checked, self-repairing [Ask pipeline](#asking-in-the-server) as the caller over the caller's view, respecting grants, graph visibility, branches, MCP deadlines and cancellation, and Ask token and row-egress budgets. Listed only while models are configured and a visible dataset has an enabled assistant with an allowed draft pair, and open-world (`openWorldHint: true`) because prompts go to configured model providers. Read-only MCP sessions keep usage and retry state in memory without writing `asks.json`. |
 | `explain_inference` | `triple` (required, Turtle with the dataset's prefixes, such as `ex:tom a ex:Animal`), `mode` (`why` or `whyNot`), `maxTrees` (1, at most 10), `maxDepth` (32, at most 64), `timeoutSeconds` | The answer of [Explanations](#explanations) with `dataset`, `summaries` (one line per tree, such as `ex:tom a ex:Animal because ex:tom a ex:Cat (asserted) and ex:Cat rdfs:subClassOf ex:Animal (asserted), by rdfs9`) and `prefixes`. A triple with no derivation from facts the caller reads gives `entailed: false` and a `message`. Offered in builds with the `reasoning` feature. |
 | `entailment_diff` | `dataset`, `from` (required), `to` (`head`), `profile`, `rules`, `inputs`, `sampleLimit` (100, 1–100 per direction), `timeoutSeconds` (30, capped by server policy) | Complete entailment counts, bounded samples and new findings between two retained states. The tool is read-only and requires the reasoning feature. |
 | `share_query` | `query` (required, ≤ 65536 characters), `question` (≤ 2000 characters), `explanation` (≤ 400 characters), `assumptions` (≤ 5), `branch`, `atCommit` | `{url, dataset, commit, ok, issues, prefixes}`. The link opens the query in a new tab of the UI's query page with the question header. The query is checked and never run. Listed only when the server knows the UI's address, which is the request's own host over HTTP and `--ui-url` over stdio. A payload over 32 KiB is refused with `too-large`, and an update with `not-a-query`. |
@@ -11982,6 +13076,12 @@ open-world when SERVICE is allowed. The common arguments are:
 | `format` | `text` (required, ≤ 1 MiB), `language` (`sparql`\|`turtle`\|`trig`\|`ntriples`\|`nquads`\|`jsonld`\|`shaclc`; detected when left out), `options` (the camelCase style options of [`POST /$/format`](#formatting)), `timeoutSeconds` (30). It takes no `dataset`. | `{language, changed, text, warnings: [{code, message, line, column}]}`: the text formatted by the engine of `sparkles fmt`. A syntax error is `syntax`, with the line and column in the message. RDF/XML is `unsupported-language`. A result larger than `--mcp-max-bytes` is `too-large`. Only in builds with the `fmt` feature. |
 | `lint` | `text` (required, ≤ 1 MiB), `language` (as for `format`; detected when left out), `options` (rule levels with camelCase rule names, such as `{"unusedPrefix": "off", "singleUseVariable": "error"}`, each `error`, `warning`, `info`, `hint` or `off`), `fix` (false), `timeoutSeconds` (30). It takes no `dataset`. | `{language, diagnostics: [{rule, severity, message, line, column, endLine, endColumn, from, to, fix?}], total, counts: {error, warning, info, hint}, truncated?, fixed?, applied?}`: the findings of `sparkles lint` and `POST /$/lint`, in the same shape. A syntax error is a finding, not an error. With `fix` true the safe fixes are applied, `fixed` is the new text, `applied` the number of fixes, and the findings are those of the fixed text. The result is measured as its structured content serializes, escapes included. A result over `--mcp-max-bytes` lists as many findings as fit and sets `truncated`, and a result whose `fixed` text alone does not fit is `too-large`. RDF/XML is `unsupported-language`. Only in builds with the `fmt` feature. |
 | `graphql_query` | `query` (a GraphQL document, ≤ 65536 characters; leave it out for the API schema), `variables`, `operationName`, `maxBytes` (65536), `timeoutSeconds` (30) | One text block: the [GraphQL](#graphql) response as JSON with the dataset and commit added, `{dataset, commit, data?, errors?, extensions?}`, or the API schema (SDL) without `query`. Mutations are refused. Listed only while a dataset the caller may query through GraphQL has a schema installed. Only in builds with the `graphql` feature. |
+| `ontology_axioms` | `graph` (`default` or graph IRIs), `imports` (true), `mode` (`lenient`\|`strict`), `inferences` (false; listing only), `type` (comma-separated axiom types), `about` (IRI or prefixed name), `assertions` (false), `limit` (100, ≤ 1000), `offset` (0), `add` and `remove` (≤ 500 axioms in functional-style syntax or JSON), `target`, `declare` (true), `message`, `source: {iri, title?}`, `agent: {name, model?}`, `provenance` (true), `dryRun`, `changes` (0–100), `ifHead`, `timeoutSeconds` (30) | Without `add` and `remove`, `{dataset, commit, graphs, axioms: [{type, ofn, graph?}], total, offset, next, inferences?, prefixes}` bounded by `--mcp-max-bytes`, with `inferences` reporting materialized freshness when `inferences` is true. With `add` or `remove` (when `--allow-update` and write grants apply), edits in one commit with PROV-O annotations on added axioms unless `provenance` is false, and refuses `inferences`. Only in builds with the `ontology` feature. |
+| `ontology_entities` | `graph`, `imports` (true), `mode` (`lenient`\|`strict`), `inferences` (false), `kind` (comma-separated entity kinds), `limit` (100, ≤ 1000), `offset` (0), `timeoutSeconds` (30) | `{dataset, commit, mode, graphs, imports, warnings, inferences?, entities: [{kind, iri}], total, offset, next, prefixes}` in IRI order, bounded by `--mcp-max-bytes`. Only in builds with the `ontology` feature. |
+| `ontology_entity` | `iri` (required; IRI or prefixed name), `graph`, `imports` (true), `mode` (`lenient`\|`strict`), `inferences` (false), `kind` (one entity kind), `assertions` (false), `limit` (100, ≤ 1000), `timeoutSeconds` (30) | `{dataset, commit, mode, graphs, imports, warnings, inferences?, iri, kinds, labels, annotations, class?, objectProperty?, dataProperty?, annotationProperty?, datatype?, namedIndividual?, assertions, truncated, prefixes}`, matching `GET /$/ontology/{ds}/entity`, bounded by `--mcp-max-bytes`. Only in builds with the `ontology` feature. |
+| `ontology_classify` | `graph`, `imports` (true), `mode` (`lenient`\|`strict`), `assertions` (true), `elOnly` (false), `about`, `nodes` (false), `limit` (100, ≤ 1000), `offset` (0), `threads` (0), `partial` (false), `strict` (false), `expansion` (`cautious`\|`eager`), `projection` (`frame`), `lang`, `timeoutSeconds` (30); with updates enabled also `target`, `message`, `dryRun`, `changes` (0–100), `ifHead` | Classifies the ontology by OWL 2 EL, Horn or disjunctive rules and returns the classification JSON of `POST /$/ontology/{ds}/classify`, resolving imports through the dataset import map and vocabulary resources. With `target`, it previews or commits the inferred taxonomy to that named graph under write grants and `ifHead`, exposing the new head sequence in `written.commit`. When a committed response exceeds `--mcp-max-bytes` or hits post-commit admission or deadline limits, it falls back to a compact `truncated: true` receipt so a completed commit never returns a budget or timeout error. Without `--allow-update`, the tool is read-only and omits the write arguments. Only in builds with the `ontology` feature. |
+| `ontology_dl_query` | `expression` (required: Manchester string, functional-style string with `syntax: "functional"`, or JSON object), `syntax` (`manchester`\|`functional`), `reasoning` (`auto`\|`el`\|`rl`), `elOnly` (false), `answers`, `limit` (100, ≤ 1000), `threads` (0), `maxDerived`, `graph`, `imports` (true), `mode` (`lenient`\|`strict`), `timeoutSeconds` (30) | Evaluates the class expression and returns `{dataset, commit, expression, reasoning, satisfiable, consistent, incremental, equivalents?, superclasses?, directSuperclasses?, subclasses?, directSubclasses?, instances?, counts, elapsedMs}` as `POST /$/ontology/{ds}/dl-query` does, respecting `--mcp-max-bytes`. Parse failures return `invalid-manchester` with UTF-16 span and candidates (truncated to fit `--mcp-max-bytes` with `candidatesTruncated`). Read-only; only in builds with the `ontology` feature. |
+| `ontology_parse` | `text` (required: Manchester syntax), `as` (`classExpression`\|`dataRange`\|`individual`\|`literal`\|`axiom`), `graph`, `imports` (true), `mode` (`lenient`\|`strict`), `timeoutSeconds` (30) | Parses Manchester text against the ontology's vocabulary, prefixes and labels and returns `{dataset, commit, as, value, ofn, manchester}` as `POST /$/ontology/{ds}/parse` does, or `invalid-manchester` with `reason`, `start`, `end` and bounded `candidates` within `--mcp-max-bytes`. Read-only; only in builds with the `ontology` feature. |
 | `sparql_update` | `update` or `patch` (one of them, ≤ 1 Mi characters), `message` (the commit message), `ifHead` (a commit), `dryRun` (preview instead of committing), `changes` (0–100, with `dryRun`), `timeoutSeconds` (30) | `{dataset, committed, commit, inserted, deleted, patch?, message?, validation?, elapsedMs}`: the receipt of the write. A patch adds `patch: {rows, aborted, prevChecked, prefixesSet, prefixesRemoved}`. A dry run adds `dryRun`, `wouldCommit`, `outcome`, `head`, `graphs`, `changes?`, `storage` and `error?` (below). Listed only when the server allows updates and the caller may write to a dataset (below). |
 | `assert_facts` | `graph` or `source: {iri, title?}` (one is required), `entities` (≤ 200 of `{key, label, types, altLabels?, distinctFrom?}`), `facts` (≤ 500 of `{s, p, o, mode?, confidence?, quote?, span?, derivedFrom?}`), `retract` (≤ 500 reifier IRIs or `{s, p, o, graph}`), `replaceScope` (`graph`\|`writable`), `message`, `idempotencyKey` (≤ 128 characters), `agent: {name, model?}`, `iriBase`, `allowUnknownIris` (false), `dryRun`, `changes` (0–100, with `dryRun`), `ifHead`, `retractStale` (a rendition IRI), `timeoutSeconds` (30) | `{dataset, branch?, graph, committed, commit?, head, alreadyApplied?, activity, minted, inserted, deleted, superseded, retracted, conflicts, warnings, validation?, dryRun?, notice?, elapsedMs, prefixes}`: facts written with their provenance as one commit, described [below](#memory-writes). `span`, `derivedFrom` and `retractStale` are described in [Ingest profiles](#ingest-profiles). Listed like `sparql_update`. |
 | `register_source` | `text` (required, ≤ 2 MiB), `iri`, `graph`, `title`, `format` (`text/plain`), `profile`, `message`, `dryRun`, `timeoutSeconds` (30) | `{dataset, branch?, graph, source, rendition, digest, length, alreadyRegistered, committed, commit?, head?, textKept?, profile?, previousRendition?, staleFacts?, chunks: [{iri, index, start, end, text?}], elapsedMs?, prefixes}`: the document's text as a source with chunks, described in [Ingest profiles](#ingest-profiles). Listed like `sparql_update`. |
@@ -12072,13 +13172,23 @@ the reports, the text says `# communities unavailable=off` or `unavailable=acces
 JSON says `communities: {unavailable, reports: []}`.
 
 `community_reports` lists the GraphRAG reports that match a text by full-text and
-vector search over the reports graph, a hit on a finding counting for its report, and
-fills the rest of `limit` with the best rated reports of the level. `ranking` says
-whether a search ranked them. Rejected and failed reports are never listed, and stale
-ones are listed and counted in `stale`. When the reports cannot be used, `available` is
-`false` and `reason` is `off`, `unavailable` (the caller's access does not cover the
-build's footprint) or `no-reports`, and `reports` is empty. Global answering in Ask
-selects its reports with this tool.
+vector search over the eligible reports of the chosen level, a hit on a finding counting
+for its report, and fills the rest of `limit` with the best rated reports of the level.
+`ranking` says whether a search ranked them. Rejected and failed reports are never
+listed, and stale ones are listed and counted in `stale`. When `reviewPolicy` is given,
+only reports recorded under that policy take part in counting, level selection, search
+ranking and results, and the response adds `reviewPolicy`, per-report `reviewPolicy`
+metadata and finding `claims` and `decisions`. When `matchingPolicy` is given, the server
+resolves the distinct entity IRIs referenced by returned findings through that policy's
+resolution map, adds finding `about`, per-report `identities` and top-level `resolution`,
+and shortens cluster `members` with `membersComplete: false` when needed to stay within
+the aggregate response budget. Naming either policy requires activated configuration
+history and caller read grants on the policy's graphs, refusing inactive history with
+`409`, unknown or unauthorized policies with `400`, unavailable projections or maps with
+`503` and selections over 10,000 distinct entities or the identity response budget with
+`422`. When the reports cannot be used, `available` is `false` and `reason` is `off`,
+`unavailable` (the caller's access does not cover the build's footprint) or `no-reports`,
+and `reports` is empty. Global answering in Ask selects its reports with this tool.
 
 The memory tools read as the caller, through the caller's graph grants and
 protections. A hidden entity is never a candidate, a seed or a fact, a citation never
@@ -12813,15 +13923,18 @@ prefix of every import graph in `imports`:
 ```json
 {
   "agentGraphs": ["https://example.org/memory/import/*"],
-  "imports": { "base": "https://example.org/memory/import/", "extract": "agent",
-               "secretPatterns": [ { "name": "internal-token", "regex": "itk_[A-Za-z0-9]{32}" } ] }
+  "imports": { "base": "https://example.org/memory/import/", "extract": "agent" },
+  "redaction": {
+    "patterns": [{ "name": "internal-token", "regex": "itk_[A-Za-z0-9]{32}" }],
+    "personal": ["email"],
+    "serverIngest": "redact"
+  }
 }
 ```
 
 `base` is an IRI that ends in `/` or `#`, and `agentGraphs` must cover it, so imported
-facts are unreviewed until a person promotes them. `secretPatterns` adds redaction
-patterns to the built-in ones, and each regex must compile. `transcripts` (off by
-default) lets the people who opt in import their session transcripts. `extract` is
+facts are unreviewed until a person promotes them. `transcripts` is off by default.
+It lets the people who opt in import their session transcripts. `extract` is
 `agent` (the default), `server` or `none`, and says who extracts facts from the prose
 of imported files. With `server`, each `sparkles memory sync` starts a server extraction
 of every new, edited or renamed file that needs one, with `source` and `mode: "memory"`
@@ -12848,12 +13961,6 @@ query parameters, needs `read` and counts as a query. Three arguments of
 | `reanchor` | For a changed text, the same commit gives each fact that cites the previous rendition a second reifier at the one place its quote occurs in the new text, and retracts with supersession the facts whose quote no longer occurs exactly once. The result counts `reanchored` and `retracted`. |
 | `reanchorFrom` | An earlier source, such as a renamed file's. Each fact that cites it and whose quote occurs in the new text is copied into the new graph with a reifier derived from the old one, and the result counts `copied`. It needs `write` on both graphs. |
 
-In a graph under `imports.base`, a text that matches a built-in secret pattern or one of
-`secretPatterns` is refused with a `422` and code `secret-detected`. The error names the
-pattern and the offset of the match, never the matched text, so a client that skipped
-redaction cannot store a secret the server recognizes. Pattern matching cannot find
-every secret.
-
 `list_sources` reports `needsExtraction` for each source. A rendition needs extraction
 until a fact cites a span of it through an activity that is neither a re-anchoring nor
 the import's own, whose agent is named `sparkles-import/<harness>`. With
@@ -12873,6 +13980,7 @@ scope, as plain text a session start hook can print:
 | Member | Meaning |
 |---|---|
 | `scope` | `project` (with `projectKey`), `entity` (with `entity`, an IRI or a label that must link exactly) or `session` (with `query`). |
+| `includeProjectAliases` | Include readable imports under both the project key and its redacted alias in a project brief. The default is false. |
 | `includeUnreviewed` | Adds unreviewed facts, each marked `(unreviewed)`. By default the brief holds reviewed facts only. |
 | `maxChars`, `maxFacts` | The bounds, 8000 characters and 60 facts by default. The brief stops at whichever comes first. |
 | `halfLifeDays`, `unreviewedWeight` | The ranking: a fact's weight halves every 90 days by default, grows with the number of graphs that assert it, and is multiplied by 0.7 when it is unreviewed. |
@@ -12898,6 +14006,31 @@ unless `includeUnreviewed` is set. They follow the header as a `# communities le
 line, a `##` line per report with its IRI, quoted title, member count and status, and a
 `summary` line with the quoted summary, and the answer lists them in `communities`. The
 reports count toward `maxChars`, so a brief drops the lowest rated reports that do not fit.
+
+#### Memory redaction
+
+`memory.redaction` is stored as format 4 of `memory.json`. The policy combines
+the built-in patterns with `redaction.patterns` and legacy `imports.secretPatterns`.
+Every regex must compile. The optional `entropy` detector scans values in
+assignments, headers, query parameters and quoted strings. It accepts
+`minLength` from 8 to 1024 and `minBitsPerChar` from 0 to 8. Their defaults are
+20 and 4. Zero entropy matches any eligible token meeting the length threshold.
+`personal` can enable `email`, `phone`, `payment-card`, `iban` and `ip`. A
+detection wholly covered by a regex in `allow` is ignored.
+
+`knownValues` defaults to true. On the server it enables exact matching against the
+server's secret inventory only for a server-wide administrator or the local operator.
+A dataset reader, writer or dataset administrator uses the same pattern, entropy and
+personal data detectors regardless of the server secret inventory. The CLI checks
+its own sensitive environment variables when `knownValues` is true and can also read
+explicit local values using `--redact-known-values`.
+
+Direct `register_source` and `POST /{ds}/sources` check normalized text, retained
+original bytes, the title and source and graph IRIs when the graph is under
+`imports.base` or `redaction.everywhere` is true. A detected match fails with
+`422 secret-detected` and gives its detector and character offset. Ingestion tasks
+use the independent `redaction.serverIngest` setting described under
+[Ingestion](#ingestion).
 
 ### Ingest profiles
 
@@ -12963,6 +14096,16 @@ role for the facts, links their entities with `link_entities`, and writes them w
 `assert_facts`, each with the span of its quote. Every tool runs as the caller, so an
 ingestion writes nothing the caller could not write with those tools.
 
+**`GET /$/assistant/{ds}`** includes `status.ingest`, which says if server extraction
+is on, and `status.extract`, which lists the configured extract provider and model
+pairs before their send limits. Only pairs allowed by the installed model configuration
+appear in the list. The Web UI confirms the proposed enable patch and its document recipients. It sends
+`If-Match` and `If-Ingest-Confirmation` on the assistant settings PATCH. The latter
+is percent-encoded JSON with `fields` in the order `enabled`, `ingest`, `send`, each
+as `[field, currentValue, source]`, `recipients` as the proposed ordered
+`[provider, model]` pairs, and `modelRevision` from `status.modelRevision`.
+A change to the approved fields, recipients or installed model revision fails with `412`.
+
 **`POST /$/ingest/{ds}`** starts a task and answers `202` with it and a `Location`
 header. The document is the `file` part of a multipart upload, with the options as
 further fields, or JSON with `text` or a `url` that the server fetches through its
@@ -12978,7 +14121,7 @@ curl -H 'Content-Type: application/json' \
 | Option | Meaning |
 |---|---|
 | `format` | The media type, when the file name or content does not say it. |
-| `title`, `iri`, `graph`, `profile`, `message` | As `register_source` takes them. A `url` is the source's IRI by default. |
+| `title`, `iri`, `graph`, `profile`, `message` | As `register_source` takes them. An eligible fetch `url` is the default source IRI. A URL with user info, a query string, a fragment or a policy match gets a generated IRI. An explicitly supplied IRI matching the policy fails with `sensitive-locator`. |
 | `mode` | `branch` (the default) writes on `ingest.<slug>-<n>`, or `proposals.<agent>.ingest-<slug>-<n>` for an agent of the memory settings. `preview` writes nothing until an approval. `auto` merges into `main` when every check passes and needs `admin`. `memory` needs `source` and writes the facts on `main` into the source's graph, which must be an agent graph (`not-agent-memory` otherwise), so they are unreviewed memory. A `source` cannot be previewed. |
 | `source` | The IRI of a registered source, or of its graph, to extract from instead of a new document. The task reads the source's live rendition with `read_chunks`. It cannot be combined with `file`, `text` or `url`, and fails with `unknown-source` (`404`) when no live source matches. |
 | `branch` | The review branch to use instead. |
@@ -13022,6 +14165,19 @@ bound of the converter, such as a ZIP bomb or a small file that would need more 
 128 MiB of output, fails with `too-large`, and a conversion that outlasts the task's
 deadline with `conversion-timeout`.
 
+The default `redaction.serverIngest: "redact"` applies the memory policy to converted
+document text and title before storage and extraction. The result includes
+`redactions` with counts by detector when there are replacements. In `refuse` mode a
+match fails the task with `secret-detected`. In `off` mode the ingestion pipeline leaves
+the text alone, including in graphs covered by the direct registration policy. An
+extraction from a stored rendition requiring replacement fails with
+`422 redaction-required` before model calls or writes. Register a redacted rendition
+before retrying. A table draft applies the policy to the model sample and reports the
+sample's counts. A workbook also reports the sum of its sheet counts. The preview
+and table upload use the original rows. Task listings keep the request mode, canonical
+media type and size when available. When redaction would exceed the rendition size
+or replacement limit, the task fails with `too-large`.
+
 Before any model call the task estimates the extraction's tokens from the chunks, the
 profile and the answer, and its cost from the first pair's pricing. Above the dataset's
 `confirmTokens` the task waits in `awaiting-confirmation` for
@@ -13050,12 +14206,20 @@ it and to admins of the dataset, and finished tasks are kept for 7 days.
 **`DELETE /$/ingest/{ds}/{task}`** cancels a running task, which keeps what it already
 wrote on its branch, or forgets one that has ended.
 
-A `preview` task ends in `awaiting-approval` with the proposals in its result.
+A new `preview` task ends in `awaiting-approval` with its pending source and any proposals.
 **`POST /$/ingest/{ds}/{task}/approve`** writes the source and the facts to `main` as the
 caller, and fails with `409` when `main` changed since the preview. An `auto` task
 merges its branch when no fact failed, no entity is ambiguous, the guard reported
 nothing, every fact's confidence is at least `autoConfidence` and the merge preview has
-no conflict. Otherwise it keeps the branch and gives the reason as `autoFallback`.
+no conflict. A source-only `auto` task runs the merge checks without fact checks.
+When a check blocks the merge, the task keeps the branch and reports `autoFallback`.
+
+A `claims` task publishes an evidence batch and reports the evidence `operation`,
+`revision`, `evidenceRendition`, `records` and `recordCounts`. Its `previousRevision`
+is the linked prior evidence `SourceRevision` IRI. The C18 `previousRendition` identifies a
+prior rendition. The task omits `previousRevision` when no predecessor evidence revision
+is linked, when the recorded link is hidden from the caller or when `outcome` is
+`already-proposed`.
 
 The review page's sources carry `pages` with each page's number and start, and
 `ocrPages` and `omittedPages`, so the UI shows the page of each fact.
@@ -13303,14 +14467,68 @@ profile does not protect is a `404`. A detach refuses with `503 managed-unavaila
 and changes nothing when this build cannot read the recorded settings. A registry that this build cannot enforce answers
 `503 managed-unavailable` on all three routes.
 
+`POST /$/evidence/{ds}/reauthenticate` needs `admin` on the dataset and target branch, and
+requires activated configuration history (`409 configuration-history-inactive` otherwise).
+After a graph is detached and protected again under a new nonce, records of the earlier
+protection answer `422 origin-not-reproduced` and their identities refuse new proposals.
+This route takes `{"graph": IRI}` with optional `branch` (`main` by default), `records`
+(an explicit list of `{"iri": IRI, "recordDigest"?: "sha256:…"}` entries, or omitted to
+reconcile up to 10,000 profile records in `graph`), `ifHead`, `idempotencyKey`,
+`dryRun` and `message`, capped at 4 MiB while streaming the request body. Only protected
+record-role graphs (`sourceRecords`, `proposals`, `decisions`, `supports` and `identity`)
+are accepted, and projection graphs are refused with `400`. Every stale candidate is
+verified against its retained, configuration-bound publication view (`BoundEvidenceView`)
+for original protection, receipt, digest and commit timestamp, as well as its recomputed
+`ev:recordDigest`, retained bytes or normalized text, passage span, structured selection
+and audit lineage within the 64 MiB preparation limit. Any tampered, unretained or
+mismatched record refuses the whole operation without writing
+(`409 immutable-record-conflict`, `409 target-changed`, `422 origin-not-reproduced`,
+`422 span-mismatch`, `422 evidence-unavailable` or `422 incomplete-evidence`). When all
+candidates pass, one atomic commit updates `ev:graphProtection` on the verified records
+and their receipt operations to the graph's current nonce, preserves the original receipts
+and timestamps, and writes an audit `ev:Operation`. Idempotency keys are checked across
+all configured record graphs before `ifHead`, and keyed whole-graph replays reproduce both
+renewed and already-authenticated records. It returns `409 evidence-settings-drift` while
+declared and recorded settings differ, `409 unsupported-profile` while the graph is
+detached, `409 head-changed` for a stale `ifHead`, `409 idempotency-conflict` for a reused
+key with another payload, and `503 authority-changed` when authorization changes before
+publication.
+
+With [`serve --settings`](#settings), put `evidence` under `defaults` or a named
+dataset. Lock the entire kind with `evidence`, a field such as `evidence.sourceRecords`,
+a policy such as `evidence.policies.advisories`, or a field such as
+`evidence.matchingPolicies.people.output`. `GET /$/settings/{ds}/evidence` needs
+`admin` and returns the layers alongside `recorded`, which includes the canonical
+settings, digest, revision, managed and detached graphs, and the `drift` flag.
+The dataset-wide settings listing includes this kind only for dataset administrators.
+
+Startup and SIGHUP resolve the declarations without changing the recorded settings or
+graph protection. Typed evidence operations, including recall and ask with a review
+or matching policy, answer `409 evidence-settings-drift` while the effective and
+recorded values disagree. Claims-mode ingestion and GraphRAG builds and refreshes
+with a review policy also refuse drift in their task results. A valid disabled
+declaration for a dataset that never configured evidence supplies defaults for
+future enablement and reports no drift.
+Record the effective settings with `DELETE /$/settings/{ds}/evidence` to clear runtime
+overrides and apply the declared values, or use `PUT` or `PATCH` on the layered route
+to reconcile while setting permitted overrides. A `PATCH` with a named policy set to
+`null` clears its runtime override and reveals any declared policy. The complete settings endpoint also reconciles and
+records any differences from the declared values as runtime overrides. Both routes
+refuse changes that violate the locks or remove a protected graph. Detaching a graph
+returns `409 locked-by-config` when the declaration locks evidence enabled and
+locks a role or policy that requires that graph. Dataset backups keep the runtime
+overrides for use when the restored dataset has the same declarations.
+
 ### Evidence holds
 
 An evidence reference names a commit of a dataset branch by the branch's identity. A
 durable source hold keeps such commits readable. History trimming, the retention window
 and its limits, compaction and generation retirement keep the generations that serve a
 held commit, and an in-memory dataset keeps the held states. The holds of a dataset and
-all its branches are kept in `<db>/holds.json` as format 1, and in the process for an
-in-memory dataset. Together they name at most 65,536 commits. The design is in
+all its branches are kept in `<db>/holds.json`. The file uses format 1 for local holds
+and format 2 when a hold names another dataset through `forDatasetId`. An in-memory
+dataset keeps its holds in the process. Together a dataset's holds name at most
+65,536 commits. The design is in
 [C25 §7](specs/C25-evidence-and-assessments.md#7-configuration-access-and-retention).
 
 | Method and path | Needs | Effect |
@@ -13324,15 +14542,17 @@ name commits of any branch and decide what history is retained. A grant without 
 branch list or with the branch pattern `*` reaches every branch. A grant limited to
 some branches or graphs does not give it.
 
-A hold is `{id, owner, created, commits}`, and each commit is `{branch, branchId,
-commit}`, where `branch` is `null` once the branch is deleted. A request names each
+A hold is `{id, owner, created, forDatasetId?, commits}`. The optional `forDatasetId`
+identifies the dataset whose proposal acquired the hold when it differs from the dataset
+holding the commits. Each commit is `{branch, branchId, commit}`. The `branch` field is
+`null` once the branch is deleted. A request names each
 commit's branch by `branch`, by `branchId` as an evidence reference does, or by neither
 for `main`. A commit at or below a branch's starting point is held in its upstream's
 history, and a read of the starting commit on the branch is served there once the
 branch no longer keeps its own copy. A hold without an `id` gets a random one. The hold is durable when the answer
 arrives, and the first hold raises the dataset reader to 7. The same `id` with the same
-commits answers `200` with the existing hold. Other commits under that `id` are a `409`
-with code `hold-conflict`, and more than 65,536 held commits in the dataset are a `409`
+commits answers `200` with the existing local hold. Other commits or an originating
+dataset under that `id` produce `409 hold-conflict`, and more than 65,536 held commits in the dataset are a `409`
 with code `holds-limit`. A commit that is no longer readable is `410 history-gone`, and
 a branch that is not listed is `404 no-such-branch`. An acquisition refused for one of
 these reasons records nothing. An acquisition that fails with a `5xx` error while it
@@ -13342,7 +14562,8 @@ A release is durable before the commits it held can be collected, and the next
 collection removes what only the hold kept.
 
 A branch that a hold names is deleted only with `?releaseHolds=true`, which releases
-those holds first. Deleting a dataset deletes its holds. Backups and clones do not carry
+those holds first. Deleting a dataset deletes the holds stored there. Administrators
+can release holds that an origin left in another dataset. Backups and clones do not carry
 holds, as they do not carry past states. A `holds.json` that cannot be read or belongs
 to another dataset keeps every past state of the dataset and its branches until it is
 repaired, and acquisitions, releases and branch deletions answer `503
@@ -13425,9 +14646,11 @@ A malformed reference is a `400` with code `invalid-reference` whose message sta
 the field, such as `references[2].storedFact.triple`. The request deadline and
 cancellation keep their usual answers. One resolution reads each commit once and
 prepares the caller's view of it once, within a 64 MiB allowance shared by all its
-references. That allowance charges up to 2 KiB for each quad in a state's unindexed
-delta, so a state with tens of thousands of recent writes that compaction has not yet
-folded in may answer `incomplete-evidence`.
+references. Live snapshots and persistent history-cache hits charge a 4 KiB delta
+handle. In-memory historical snapshots and private historical WAL replays charge by
+delta size, up to 2 KiB per unindexed delta quad plus 128 KiB. Permission preparation
+and the retained dictionary and metadata of a non-live generation also consume this
+allowance. Reads that exceed the allowance answer `incomplete-evidence`.
 
 ### Evidence proposals
 
@@ -13460,7 +14683,11 @@ update endpoint and counts as an update. The design is in
 ```
 
 A record names another record of the batch as `{"key"}` and an existing authenticated
-record as `{"iri"}`. Content is `{"text"}`, `{"base64"}` or the `{"digest"}` of content
+record as `{"iri"}`. A source revision's optional `wasRevisionOf` names its predecessor
+`SourceRevision` the same way, is written as `prov:wasRevisionOf`, and is verified as an
+authenticated, caller-readable `SourceRevision` before publication. Self-links and cycles
+among batch revisions are refused, and a revision without `wasRevisionOf` keeps the record
+and payload digests it would have had before the field existed. Content is `{"text"}`, `{"base64"}` or the `{"digest"}` of content
 that is not retained. A proposition, scope value, rights term and conclusion is an
 N-Triples term without blank nodes. A stored fact has the form of
 [evidence resolution](#evidence-resolution). `ifHead`, `dryRun` and `message` have their
@@ -13512,7 +14739,8 @@ Source revisions, renditions and passages go to the
 identity graph, and the other records to the proposal graph. The caller needs update grants on every graph the batch writes, and
 read access to every record and stored fact it references, decided as evidence
 resolution decides it. A reference the caller cannot read answers as a missing one.
-Record IRIs are `urn:uuid:` identities derived from the dataset, the authenticated
+A foreign stored fact also requires `admin` on every branch and graph of the dataset
+that serves it. Record IRIs are `urn:uuid:` identities derived from the dataset, the authenticated
 caller, what the record belongs to and its occurrence key, so the same caller publishing
 the same occurrence again names the same record.
 
@@ -13523,37 +14751,52 @@ the commit's own time. The operation is an `ev:Operation` and `prov:Activity` wh
 `prov:wasAssociatedWith` is the caller, `urn:x-sparkles:principal:` followed by its
 log name. It records the dataset, branch and commit, the payload digest, the
 idempotency key, the source hold and each written graph's protection nonce. The stored
-facts of this dataset that the batch references are kept by a durable
-[source hold](#evidence-holds) named by the operation before the commit. Stored facts of
-other datasets are verified but not held.
+facts that the batch references stay readable through durable source holds. Before
+publishing, the proposal acquires one hold per referenced dataset under the same
+operation UUID. Each dataset must be uniquely registered by UUID in the same catalog,
+and all must be persistent or all must be in memory. A hold in another dataset
+records the proposing dataset's UUID as `forDatasetId`.
+See [Evidence holds](#evidence-holds).
 
 The answer `200` is `{operation, committed, replayed, commit, branchId,
 firstAvailableAt, hold, records}`, and each record is `{key, kind, iri, graph,
 recordDigest, existing}`. A record already published with equal content by an earlier
 operation is not written again and has `existing: true`. A repeated `idempotencyKey`
-with the same payload answers the first receipt with `replayed: true` and writes
-nothing. A dry run answers `committed: false` and `dryRun: {wouldCommit, inserted,
+with the same payload answers the first receipt with `replayed: true`. A replay
+that finds the receipt before resolution writes nothing. Competing proposals can
+acquire their holds before one finds the receipt at the writer check. A dry run answers `committed: false` and `dryRun: {wouldCommit, inserted,
 deleted, error}`, and holds nothing.
 
 | Status and code | Meaning |
 |---|---|
 | `400 invalid-proposal`, `400 invalid-reference` | The body is malformed, or a field is invalid or inconsistent. The message names the field. |
-| `403` | The caller may not update a graph the batch writes. |
+| `403` | The caller lacks an update grant on a written graph or full admin on a foreign source dataset. |
 | `409 head-changed` | `ifHead` is not the branch head. |
 | `409 idempotency-conflict` | The key was used with a different payload. |
 | `409 immutable-record-conflict` | A record identity already holds other content, or content that is not an authenticated record. |
 | `409 hold-conflict` | An earlier attempt of the operation holds other commits. |
+| `409 holds-limit` | A referenced dataset cannot hold more commits. |
 | `409 unsupported-profile` | The profile is not enabled, or a written graph is detached. |
-| `422` | A reference does not verify, with the codes of evidence resolution. A passage of an existing rendition and a structured value outside a retained JSON revision of the batch are `incomplete-evidence`. |
+| `422` | A reference or selection does not verify, with the codes of evidence resolution, or the catalog identity or persistence check failed. Unsupported structured normalization methods and exhausted resolution budgets answer `incomplete-evidence`. |
+| `503 holds-unavailable` | A referenced dataset could not confirm a durable hold. |
 | `503 authority-changed` | The caller's credential was revoked, expired or the access policy changed before the commit published. |
 
-A refusal writes nothing. A failure after the hold was acquired leaves the hold without
-an operation. The next published proposal releases such a hold once it is an hour
-old and no graph describes its operation, and a retry with the same idempotency key
-acquires it again meanwhile. Releasing a hold waits for a commit that is publishing a
-reference to it, and a commit whose hold was released before it published is a `409
-hold-conflict`. Capability discovery is in `GET /$/server`, whose `capabilities.claims`
-lists the profile versions this build serves.
+A refusal before publication leaves the proposal records unwritten. A storage
+failure during publication can leave a proposal that recovers when the origin
+reopens. Either outcome can leave its source holds in place.
+After a successful proposal, the server checks holds in the proposing dataset and
+each dataset the proposal held. The checks share up to one second of the request's
+remaining time. A durable hold release that has started runs to completion.
+Reconciliation can release a hold after an hour
+when the originating dataset has no receipt that accounts for it and no retained
+foreign receipt could be inherited by a fork. Legacy receipts keep their holds.
+Ambiguous identities, unresolved registrations, busy or uncertain origin writers
+and incomplete checks keep holds for later reconciliation or an administrator's
+explicit release.
+A retry with the same key can reacquire the same holds. A release waits for a
+commit that is publishing a reference to the hold. Publication answers
+`409 hold-conflict` if a required hold was already released.
+`GET /$/server` lists the supported profile versions under `capabilities.claims`.
 
 ### Evidence reviews
 
@@ -13650,10 +14893,33 @@ results that depend on them. A replay answers the first receipt with an empty
 | `409 idempotency-conflict` | The key was used with a different payload. |
 | `422 evidence-unavailable` | A target, or evidence that an acceptance must read, is missing, unreadable or outside the policy's boundary. |
 | `422 incomplete-evidence` | The acceptances need more than 10,000 evidence records. |
-| `503 projection-unavailable` | A graph of the policy's projection was detached and protected again, so its supports no longer authenticate, or its output holds triples without a projection record. |
+| `503 projection-unavailable` | A graph of the policy's projection was detached and protected again, so its supports no longer authenticate, or its output holds triples without a projection record. An administrator reconciles a review policy's projection through `POST /$/evidence/{ds}/projections/reconcile`. |
 | `503 authority-changed` | The caller's credential or the access policy changed before the commit published. |
 
 A refusal writes nothing. `GET /$/server` lists both routes in `capabilities.claims`.
+
+`POST /$/evidence/{ds}/projections/reconcile` needs `admin` on the dataset or selected
+branch (`?branch=NAME`, `main` by default), update grants on the policy's supports and
+output graphs and unmasked read grants on its decisions, supports and output graphs and
+on every configured proposal graph. Its body is
+`{"policy", "policyVersion"?, "ifHead"?, "idempotencyKey"?, "dryRun"?, "message"?}`. It
+rebuilds the review policy's output graph to hold exactly the triples owned by live
+acceptance supports that authenticate under the current protections, or empties it when
+none vouch, and records the new protection nonces in a fresh `ev:Projection` record in
+the supports graph that supersedes prior unsuperseded projection records of the policy,
+or reuses the active projection record when the protections and output already match.
+The answer is `{operation, committed, replayed, commit, branchId, policy,
+policyVersion, output, projection, vouchedSupports, changed}` with `dryRun` on a
+preview. Reconciling restores normal reviews, withdrawals and policy reads. It refuses
+with `400` for a malformed request, unknown policy or matching policy, `403` for a
+read-only server or missing or masked grants, `409` for `evidence-settings-drift`,
+`policy-changed`, `head-changed`, `idempotency-conflict`, `immutable-record-conflict`
+or `unsupported-profile` while a policy graph is still detached, `422
+incomplete-evidence` beyond the record or 64 MiB per-operation memory bounds, `503` for
+`managed-unavailable`, `projection-unavailable` when the supports, output or conflict mode
+changed without raising `policyVersion`, `authority-changed`, or temporary query memory
+pool exhaustion (with `Retry-After`), and `507` when the request exceeds the configured
+query memory pool.
 
 ### Evidence identities
 
@@ -13716,9 +14982,44 @@ it answers `422 incomplete-evidence`.
 A map follows the matches of the identity graphs it was built from. When one of them
 leaves the boundary, or is detached and protected again so that its proposals no longer
 authenticate, reviews and reads under the policy answer `503 projection-unavailable`
-until the boundary is restored. A graph added to the boundary keeps the map available.
-No operation rebuilds a map from its decisions after such a change, so a new matching
-policy with its own maps and output graphs starts a new map.
+until the boundary is restored or an administrator rebuilds the map. A new graph added
+to the boundary with no current accepted proposals keeps the map available for unmasked
+callers, while an added boundary graph that holds current accepted proposals answers
+`503 projection-unavailable` until rebuilt. A caller whose view masks triples also
+receives `503 projection-unavailable` whenever the boundary includes an added identity
+graph not yet recorded on the latest revision, so the map status never discloses
+whether a masked acceptance exists in the added graph.
+
+`POST /$/evidence/{ds}/identities/rebuild` rebuilds a matching policy's resolution map
+on `main` or on a selected `?branch=NAME`. It needs unrestricted `admin` on the dataset
+or branch and refuses when the server is read-only or when declared and recorded evidence
+settings differ (`409 evidence-settings-drift`). Its body is `{"policy", "policyVersion"?,
+"ifHead"?, "idempotencyKey"?, "dryRun"?, "message"?}`. The operation recomputes the
+clusters of the policy's current authenticated accepted decisions whose targets remain
+authenticated identity proposals in the current protected identity graphs of the boundary,
+checks all current effective separations, rewrites the output graph atomically to match
+those clusters and appends a fresh `ev:ResolutionMap` revision with the current graph
+and boundary protections. The answer is `{operation, committed, replayed, commit,
+branchId, policy, policyVersion, revision, number, previous, boundary, changed, dryRun?}`,
+where `changed` names the inserted and removed output triples and `changed.map` records
+the new revision, its predecessor, the decisions added and ended, and the entities whose
+selected representative changed. A replay with the same `idempotencyKey` and payload
+returns the first receipt with an empty `changed`. After the rebuild succeeds, reviews
+and `POST /{ds}/claims/identities` reads resume normally.
+
+| Status and code | Meaning |
+|---|---|
+| `400` | The body is malformed or names no matching policy. |
+| `403` | The server is read-only or the caller lacks unrestricted `admin` on the dataset or branch. |
+| `409 policy-changed` | `policyVersion` does not match the policy's current version. |
+| `409 head-changed` | `ifHead` is not the branch head, or the head moved while the rebuild read it. |
+| `409 identity-conflict` | The current effective accepted decisions would put two entities of an accepted separation in one cluster. |
+| `409 idempotency-conflict` | The idempotency key was used with a different payload. |
+| `409 immutable-record-conflict` | A target has multiple current decisions or the maps graph has a numbering gap or conflicting record identity. |
+| `409 unsupported-profile` | The evidence profile is disabled or a policy graph (`decisions`, `maps` or `output`) is detached. |
+| `409 evidence-settings-drift` | The declared and recorded evidence settings differ. |
+| `422 incomplete-evidence` | The policy's decisions, revision chain, identifiers or output graph exceed the operation's bounds. |
+| `503 authority-changed` | The caller's credential or the access policy changed before the commit published. |
 
 `POST /{ds}/claims/identities` with `{"policy", "entities"}` reads the current map. It
 needs `read` on the dataset or branch through the query endpoint and read grants on the
@@ -13740,7 +15041,7 @@ it.
 | `400` | The body is malformed or the policy is unknown. |
 | `403` | The caller may not read a graph of the policy. |
 | `422 incomplete-evidence` | A cluster's records exceed 10,000. |
-| `503 projection-unavailable` | A graph of the policy was detached and protected again, an identity graph the map was built from left the boundary, or the output holds a map without a revision. |
+| `503 projection-unavailable` | A graph of the policy was detached and protected again, an identity graph the map was built from left the boundary, an added boundary graph holds current accepted proposals or is unrecorded under a triple-masked view, or the output holds a map without a revision. |
 
 `GET /$/server` lists the route in `capabilities.claims.identities`.
 
@@ -13748,11 +15049,15 @@ it.
 
 `POST /{ds}/claims/dependents` with `{"changed", "transitive"}` finds the authenticated
 assessments whose `ev:target` or `prov:used` names one of 1 to 1,000 changed record
-identities, so that a maintained analysis built on them can be reviewed or recomputed.
-It decides nothing about the assessments, whose conclusions may still hold. With
-`transitive: true` it also finds the assessments that depend on a dependent. It needs
-`read` on the dataset or branch through the query endpoint and counts as a query. The
-design is in [C25 §6](specs/C25-evidence-and-assessments.md#6-identity-validity-and-correction).
+identities, together with the community reports in guarded reports graphs proven for the
+caller under the C22 §6 disclosure guard whose generating activity recorded `prov:used`
+for one of them, so that a maintained analysis built on them can be reviewed or
+recomputed. It decides nothing about the assessments or reports, whose conclusions may
+still hold. With `transitive: true` it also finds the assessments and higher-level
+reports that depend on a dependent. It needs `read` on the dataset or branch through the
+query endpoint and counts as a query. The design is in
+[C25 §6](specs/C25-evidence-and-assessments.md#6-identity-validity-and-correction) and
+[Reading reports](specs/C25-evidence-and-assessments.md#reading-reports).
 
 ```json
 {"changed": ["urn:uuid:5c0e…"], "transitive": true}
@@ -13762,17 +15067,26 @@ The changed identities of an operation are the claims it withdrew, the decisions
 superseded, the supports in `changed.supportsEnded`, and for a new resolution map
 revision the revision in `changed.map.previous` and the decisions in
 `changed.map.decisionsEnded`. `sparkles::evidence::Changed::identities` gathers those of
-`changed`. The answer is `{commit, dependents}`, and each dependent is `{assessment,
-graph, on, dependence, depth}`, where `on` is the changed record or, for a transitive
-dependent, the assessment it depends on, `dependence` is `target` or `used`, and `depth`
-is 0 for a direct dependent. Each assessment is reported once, at its smallest depth,
-sorted by depth and IRI. Only the proposal graphs the caller can read are searched, and a
-record any of whose triples the caller's view hides is neither reported nor followed.
+`changed`. The answer is `{commit, dependents, reports}`. Each assessment entry in
+`dependents` is `{assessment, graph, on, dependence, depth}`, where `on` is the changed
+record or, for a transitive dependent, the assessment it depends on, `dependence` is
+`target` or `used`, and `depth` is 0 for a direct dependent. Each report entry in
+`reports` is `{report, community, graph, on, dependence, depth}`, where `community` is
+the report's `gr:community` IRI or `null` when absent, `graph` is its guarded reports
+graph, `dependence` is `used`, `on` is the changed record or, for a transitive dependent,
+the assessment or report it depends on, and `depth` is 0 for a direct dependent. Person-edited
+reports linked through `gr:editOf` inherit the edited report's inputs at the same depth,
+while build replacements linked only by `prov:wasRevisionOf` are not followed. Each
+assessment and each report is reported once, at its smallest depth, sorted by depth and
+IRI. Only proposal graphs the caller can read and guarded reports graphs the caller's
+view both grants and proves at the read snapshot are searched, and a record or activity
+any of whose triples the caller's view hides is neither reported nor followed. Unproven
+or unreadable graphs do not count toward the 10,000-record bound.
 
 | Status and code | Meaning |
 |---|---|
 | `400` | The body is malformed or names no identity. |
-| `422 incomplete-evidence` | More than 10,000 candidate records would be read. |
+| `422 incomplete-evidence` | More than 10,000 visible candidate records would be read. |
 
 `GET /$/server` lists the route in `capabilities.claims.dependents`.
 
@@ -13791,14 +15105,16 @@ is in [C26](specs/C26-durable-jobs-and-delivery.md), and its ordering argument a
 the log and the commit tail in
 [C26 §7.1](specs/C26-durable-jobs-and-delivery.md#71-ordering-against-the-write-ahead-log-and-the-commit-tail).
 
-The settings are kept in `<db>/jobs.json` as format 1 and profile 1. They register the
+The settings are kept in `<db>/jobs.json` as format 1. Profiles 1 and 2 register the
 definitions, each with a kind, the graphs its publications may change, the principals
-that may submit and claim it, and its retry and lease policy. The only kind in this build
-is `quads`, whose typed result is bounded insert and delete quads in the definition's
-graphs with an opaque source checkpoint. The first configuration raises the dataset reader
+that may submit and claim it, and its retry and lease policy. The `quads` kind's typed
+result is bounded insert and delete quads in the definition's graphs with an opaque source
+checkpoint. The built-in `classify` kind classifies the dataset's OWL ontology on the
+server's own worker, as [automatic classification](#automatic-classification) describes. The first configuration raises the dataset reader
 to 9 durably, enables the control keyspace and upgrades the write-ahead log to version 3,
 so a release that does not know the ledger refuses to open the dataset. The settings
-status reports `control: true` once the keyspace is enabled.
+status reports `control: true` once the keyspace is enabled. Profile 2 settings and
+recurring job records require dataset reader 12.
 
 ```json
 {
@@ -13864,11 +15180,14 @@ worker of one of the run's attempts gets the `404` of an unknown run instead. A 
 definition's largest extension. A
 publication names its `operation`, a UUID the worker keeps across retries, and its
 `insert` and `delete` quads as N-Quads lines in the definition's graphs, with an optional
-`checkpoint`. The same operation with the same quads and checkpoint answers the original
+`checkpoint`. The same operation with the same quads, checkpoint and deliveries answers the original
 receipt with `replayed: true`, even after the lease ended, and another result under the
 same operation is `409 publication-conflict`, so a retry after a lost response can never
 duplicate its effects. A publication whose quads make no net change creates no commit,
-and its receipt has `committed: false` and names the head it follows as its commit. A failure is `transient`, which enters `retry-wait` with
+and its receipt has `committed: false` and names the head it follows as its commit.
+Publication returns `503 authority-changed` if the caller's credential or the access
+policy changes before the server can commit or replay the result.
+A failure is `transient`, which enters `retry-wait` with
 exponential backoff and jitter and honors `retryAfterMs` within the definition's attempts
 and horizon, or permanent, which ends the run. A `retryAfterMs` that does not fit in the
 remaining horizon ends the run too.
@@ -13900,9 +15219,79 @@ request that arrives before every restored run is paused is `409 jobs-recovering
 the server finishes the pausing before it answers, so the operator decides on a complete
 paused set with the next request. The recovery stays after its last paused run is
 resumed or cancelled, and a retry of a restored run creates its new run paused in the
-same set. A clone starts with an empty ledger and the
-source's definitions. Delivery through an outbox and recurring definitions are
-[roadmap](ROADMAP.md) work.
+same set. A clone starts with an empty ledger and the source's registered job
+definitions.
+
+#### Application outbox
+
+To enable delivery, set jobs settings profile `2` and add named `destinations`. Each
+destination names a C21 webhook `channel` with a signing secret, a `recipient` principal
+IRI, and the registered `definitions` permitted to publish to it. The worker supplies
+the destination name in each `deliveries` entry of a publication, together with
+`eventType`, `schemaVersion`, `payload` and an optional `stream`. Up to 16 entries of
+at most 64 KiB of canonical payload each commit with the publication. The definition's
+named graphs are the delivery footprint. Include only data within that footprint.
+The publishing worker needs current query and update grants for the footprint. Before
+every send the server rechecks the publishing worker and submitting principal's
+grants, the definition and destination, and the recipient's query grants for the
+footprint. Outbox publication requires a run submitted under profile 2 with a durable
+submitter and a durable publishing worker. Configured local users, static tokens and
+the anonymous policy principal can be resolved outside a request. Minted tokens,
+token-backed sessions, OIDC and proxy credentials can publish quads without deliveries.
+Minted tokens and their sessions use the token owner's identity for run routes,
+including worker allowlists and submission replay.
+When authentication is off, the durable principal is `urn:x-sparkles:principal:local`.
+
+The signed event UUID is the receiver's deduplication key. Retries have a 24-hour
+horizon and at most eight attempts per retry cycle with jitter and a bounded
+`Retry-After`. A permanent failure ends in `dead-letter`. Loss of authorization,
+a changed destination or an unreadable webhook secret pauses the entry. Shutdown
+or a policy reload that stops a send before transmission releases the claim
+without spending the retry budget. A timeout before transmission uses the regular
+retry policy. Earlier unresolved entries block the same
+destination and stream. Failure to admit new entries returns `429 jobs-overloaded`
+and leaves the lease and publication available to retry. A delivered or discarded
+event retains its header and digest while releasing its payload. Retained headers
+and unresolved payloads count toward `maxControlBytes`. The outbox uses the C21
+webhook transport and outbound policy.
+
+| Method and path | Effect |
+|---|---|
+| `GET /$/jobs/{ds}/deliveries` | Lists redacted entries in UUID order. The page starts after `after`, the previous page's last UUID. The server clamps `limit` to 1–256 and defaults it to 100. |
+| `POST /$/jobs/{ds}/deliveries/{id}` | Accepts `{"discard": false}` to resume a paused or dead-lettered event under the same UUID. Set `discard` to `true` to release any blocked stream without sending the event. |
+
+Both routes require dataset admin. A restore pauses pending, retrying and leased
+deliveries until an administrator decides whether to resume or discard them. A send
+that reached the receiver before the prior process recorded its result may be repeated.
+The `possibleDuplicate` field flags an event with more than one claim as a precaution
+for receivers that could have acted on a prior attempt.
+
+#### Recurring jobs
+
+A recurring job invokes a registered definition under a configured effective principal.
+The `definition` member of the request contains the registered `definition` name,
+`principal` IRI, `schedule` and optional `payload`, `catchUp` and `overlap`. Use
+`{"kind": "interval", "everyMs": 60000}` for an interval from one second to 31 days
+or `{"kind": "cron", "expression": "0 2 * * *"}` for UTC cron with five fields or a
+leading seconds field. A schedule records its run and cursor in one transaction and
+rechecks the effective principal on each occurrence.
+
+`catchUp` retains the latest missed slots, from 1 to 32. It defaults to 1.
+`overlap` defaults to `skip`, which skips new slots while a run of the schedule
+is still active. When multiple retained slots are due together, the first admitted
+run causes the rest to be skipped. The `allow` policy admits up to 32 concurrent active
+runs of the schedule. The cursor counts skipped slots. For large cron backlogs, `skippedIsLowerBound`
+indicates that the count exceeds the bounded scan.
+
+| Method and path | Effect |
+|---|---|
+| `GET /$/jobs/{ds}/recurring` | Lists definitions and their next slot, skipped count, pause status and last administrator in `updatedBy`. |
+| `PUT /$/jobs/{ds}/recurring/{name}` | Creates or updates the definition. Changes take effect at the next future slot. |
+| `POST /$/jobs/{ds}/recurring/{name}` | Accepts `{"paused": true}` to pause or `{"paused": false}` to resume at its next future slot. |
+| `DELETE /$/jobs/{ds}/recurring/{name}` | Deletes the schedule. Previously admitted runs keep their lifecycle. |
+
+These routes require dataset admin. Restored schedules report paused until resumed.
+A clone starts without schedules.
 
 ### Suggested examples
 
@@ -14148,6 +15537,8 @@ a term the caller cannot read.
 | `query` | A query to check, run and summarize without a draft, for a query that the caller edited. |
 | `thread` | The `threadId` of an earlier ask, for a follow-up in the same thread: 1 to 64 letters, digits, `_` or `-`. Without it the ask starts a thread under its own id. |
 | `about` | The resource the question is about, `{iri, kind?, label?}`, such as the class on the page it was asked from. The pipeline reads the question with ` (about <iri>)` after it, and the [history](#ask-history) keeps the question as written with `about` beside it. `iri` is an absolute IRI, `kind` holds at most 32 characters and `label` at most 200. |
+| `reviewPolicy` | A review policy of the dataset's evidence settings. In local answers, the summary reads and may cite claim occurrences about linked entities under that policy. In global answers, only community reports built under that policy are selected. Requires activated configuration history and read grants on the policy's graphs. |
+| `matchingPolicy` | A matching policy of the dataset's evidence settings. In local answers, it resolves linked entities for claims grounding. In global answers, it resolves the entity identities referenced by the selected community reports' findings and returns the map revision and mapped entities in `resolution` and per-report `identities`. |
 
 The answer is a stream of server-sent events. Each event's data is one JSON object.
 
@@ -14163,8 +15554,8 @@ The answer is a stream of server-sent events. Each event's data is one JSON obje
 | `result` | `{query, explanation, assumptions, terms, graph, commit, attempt, verdict, results}`. `results` has the `application/x-sparkles+json` form of `/{ds}/sparql`, with the rows, the plan and the timings. |
 | `summary` | `{text, citations, rowsSent, provider, model}`. Each `[n]` marker of `text` names a row of `results`, counted from 1. In a global answer each marker names a point, and `uncitedSentences` lists the sentences without one. |
 | `scope` | `{scope: "global", provider, model}` when the draft classified the question as global. |
-| `reports` | `{level, ranking, reports: [{iri, title, level, status, rating}]}`, the community reports a global answer reads. |
-| `global` | `{points: [{n, text, score, reports, findings}], reports: [{iri, title, level, status, rating, findings: [{iri, text, cites}]}], global: {level, ranking, reportsGraph, selected, batches}}`, sent before the summary of a global answer. |
+| `reports` | `{level, ranking, reports: [{iri, title, level, status, rating}]}`, the community reports a global answer reads. When the request names `reviewPolicy` or `matchingPolicy`, the event also carries top-level `reviewPolicy`, per-report `reviewPolicy` and the `resolution` header `{policy, version, revision, number}` when present. |
+| `global` | `{points: [{n, text, score, reports, findings}], reports: [{iri, title, level, status, rating, findings: [{iri, text, cites}]}], global: {level, ranking, reportsGraph, selected, batches}}`, sent before the summary of a global answer. With `reviewPolicy`, `global` also includes `reviewPolicy` and each report carries its `reviewPolicy` and finding `claims` and `decisions`. With `matchingPolicy`, the event also carries `resolution` and each report carries `identities` and finding `about`. |
 | `error` | `{code, message}`, such as `no-model`, `provider-unavailable`, `budget-exceeded` or `timeout`. A draft that says the data cannot answer ends with `unanswerable`, and a draft that still fails after its repairs ends with `no-valid-query` or the error of its last run. These two carry the last draft in `result`. |
 | `usage` | The last event. It holds the `outcome` of the ask, `askId`, `threadId`, the tokens, the estimated cost, the `complexity`, every model step with its pair, outcome and `signal`, the `escalations`, the `answeredBy` pair and `tryHarder`, which is `true` when the draft role has a later pair. |
 
@@ -14201,7 +15592,7 @@ answers plus one per batch. When the reports are off, missing, not readable by t
 caller, or more than half stale, or when the ask reads another branch or an earlier
 state, the ask answers with a query and says why in `notes`. A caller whose access the
 guard does not prove always gets the note that the summaries are unavailable to it.
-The history keeps the reports a global answer used, and `GET /$/asks/{ds}` lists them
+When `reviewPolicy` is supplied, global answers select only community reports whose stored `gr:reviewPolicy` matches that policy, excluding reports built under other policies or without a policy, while enforcing the reports graph's disclosure footprint and the policy's read grants. When `matchingPolicy` is supplied, the server resolves entity identities referenced by the selected reports' findings through that matching policy's resolution map, supplies the mapped cluster links to the map step as data without rewriting source IRIs, and returns `resolution` and per-report `identities`. Unknown, wrong-kind or unauthorized policies are refused with `400` before reading reports or calling a model, inactive configuration history answers `409`, and a change to caller authority, selected reports or the resolution map before publication withholds the answer with `403`. The history keeps the reports a global answer used, and `GET /$/asks/{ds}` lists them
 only while the caller may read their graph.
 
 A local question's grounding also holds the titles and summaries of the communities of
@@ -14372,21 +15763,24 @@ request and before each commit, and it fails without sending or committing when 
 them changed. It also fails when a review changed a report link while it ran. All
 branches of a dataset share its daily token ledger.
 
-With `refresh.mode` set to `auto`, the server starts a refresh itself. It looks at the
-dataset once a second, and a dataset is due after `refresh.debounceSeconds` without a
-new commit, or after ten debounce periods while commits continue. A due dataset reads
-the change feed from the commit of its last build or refresh, through the view of the
-settings' `principal`, and counts the changed facts of each community. A refresh starts
-when the changed facts of a community reach `refresh.minChangedFraction` of the facts
-its report was written from, when a link joins an entity outside every community to a
-member, or when the feed cannot list the changes. The task needs no confirmation, its
-message starts with `automatic refresh` and the reason, and its `detail` holds the
-reason as `trigger`. The daily token budget bounds it as it bounds any run. The server
-never starts a first build, follows main only, waits while another GraphRAG task of the
-dataset is queued or running, and retries a run that left pending communities once a
-day without waiting for a commit. Commits that GraphRAG made itself start nothing. A
-check or a refresh that fails is tried again after a backoff that starts at two
-debounce periods and doubles up to 64.
+With `refresh.mode` set to `auto`, the server starts a refresh itself. For each enabled
+dataset with a build on `main`, the server attaches an internal F13 accumulator circuit
+over the projection's graphs and predicates, read through the view of the settings'
+`principal`, and maintains per-community change counts incrementally on commits with
+checkpoints across restarts. It looks at the dataset once a second, and a dataset is due
+after `refresh.debounceSeconds` without a new commit, or after ten debounce periods while
+commits continue. A due dataset totals the accumulator's counts since the commit of its
+last build or refresh. A refresh starts when the changed facts of a community reach
+`refresh.minChangedFraction` of the facts its report was written from, when a link joins
+an entity outside every community to a member, or when the accumulator cannot cover every
+commit, such as after a bulk commit, a change-log gap, memory eviction or data-dependent
+protections on the principal's view. The task needs no confirmation, its message starts
+with `automatic refresh` and the reason, and its `detail` holds the reason as `trigger`.
+The daily token budget bounds it as it bounds any run. The server never starts a first
+build, follows main only, waits while another GraphRAG task of the dataset is queued or
+running, and retries a run that left pending communities once a day without waiting for a
+commit. Commits that GraphRAG made itself start nothing. A check or a refresh that fails
+is tried again after a backoff that starts at two debounce periods and doubles up to 64.
 
 ```json
 { "mode": "build", "sourceCommit": 41, "communities": 12, "written": 12, "kept": 0,
@@ -14460,9 +15854,10 @@ figures of the runs and reviews since the server started.
 
 ### Settings
 
-A dataset's `assistant`, `memory`, `ingest`, `prefixes`, `graphrag`, `paths` and `forms`
-settings are settings kinds. The effective value of a kind is computed from four layers, and a
-later layer overrides an earlier one.
+A dataset's `assistant`, `memory`, `ingest`, `prefixes`, `graphrag`, `paths`, `forms`,
+[`evidence`](#evidence-settings), and [`index`](#index-settings) settings are settings kinds.
+The effective value of a kind is computed from four layers, and a later layer overrides
+an earlier one.
 
 1. The built-in defaults of the kind.
 2. The `defaults` of the settings file of `serve --settings`.
@@ -14517,7 +15912,7 @@ not define or a secret that no provider uses. The other subcommands of `sparkles
 |---|---|---|---|
 | GET | `/$/settings` | `server-admin` | The settings file's `path`, `readAt`, the last reload `error` and `errorAt`, the `declared` dataset names, the `unmatched` names that match no dataset, the dataset-wide `kinds`, the `serverKinds`, and the same report for the model configuration under `models`. |
 | GET | `/$/settings/{ds}` | `read` | `{dataset, kinds}`, with each kind as below. |
-| GET | `/$/settings/{ds}/{kind}` | `read` | The kind, with an `ETag` of its runtime layer. |
+| GET | `/$/settings/{ds}/{kind}` | `read` or `admin` for `evidence` | The kind, with an `ETag` of its runtime layer. |
 | PATCH | `/$/settings/{ds}/{kind}` | `admin` | Merges the body into the runtime layer as RFC 7396 says. `null` removes a runtime value, so the field falls back to the declared value or the default. |
 | PUT | `/$/settings/{ds}/{kind}` | `admin` | Makes the effective object equal to the body. A member the body leaves out takes its built-in default, and a locked field it leaves out keeps its value. The runtime layer keeps the fields where the body differs from the declared values and the defaults, with `null` for a declared member the body removes. |
 | DELETE | `/$/settings/{ds}/{kind}[?field=PATH]` | `admin` | Clears the runtime layer, or one field of it. |
@@ -14563,6 +15958,29 @@ is `400` with the code `bad-settings`. An unknown kind is `404` with `unknown-ki
 read-only server (`serve --read-only`) refuses every settings write with `403`, the
 older `PUT /$/assistant/{ds}`, `PUT /$/memory/{ds}` and `PUT /$/ingest/{ds}/settings`
 included.
+
+#### Index settings
+
+`GET /$/settings/{ds}/index` reports the choices for the next generation build.
+The `vocabCodec` field takes `front` or `fsst`, and `patterns` takes a boolean. The
+built-in choices are `front` for a new dataset and `true` for patterns. Without a configured
+codec, an existing dataset or branch inherits its current generation's codec.
+Server invocation flags `--vocab-codec` and `--no-patterns` also contribute to the
+default layer. A runtime edit of a field such as `patterns` follows
+the same locking and reset rules as other kinds. The settings file can lock
+`index.patterns`. A request with `?branch=NAME` reads the choices for that
+branch and writes overrides shared by the dataset. A write requires administration
+rights over the whole dataset.
+
+The response includes `base`, the choices inherited before applying runtime overrides.
+A `PUT` replaces the runtime layer with the explicit values even when they match
+`base`. An omitted or null field inherits its base value again.
+
+The runtime overrides are kept in the dataset's `index-settings.json`. A bulk
+load or compaction captures the effective choices for the generation it builds.
+Queries keep using the files of their selected generation. The
+[storage guide](storage/README.md#dataset-index-settings) covers the command line
+and compaction behavior.
 
 #### Prefixes
 
@@ -15078,10 +16496,14 @@ own id becomes the thread's `threadId`, which the `usage` event and the JSON ans
 `POST /{ds}/ask` carry. A follow-up sends it back as `thread`. An entry kept before
 threads is the thread of its own id.
 
-`asks.json` is format 2, and format 1 still reads. The list and delete routes refuse a
-file of a newer format, or one this server cannot parse, with `409`
-(`unsupported-format` or `unreadable-history`). An ask still answers and feedback on a
-recent ask still counts, but neither they nor the hourly prune write over such a file.
+`asks.json` is format 3, and formats 1 and 2 still read. Format 3 records both the Query
+view and the grounding Info view (or an explicit absence of Info access) so that answers
+and generated queries are withheld whenever either view narrows, and legacy format-1 and
+format-2 records require unrestricted Info access when their grounding footprint is
+unknown. The list and delete routes refuse a file of a newer format, or one this server
+cannot parse, with `409` (`unsupported-format` or `unreadable-history`). An ask still
+answers and feedback on a recent ask still counts, but neither they nor the hourly prune
+write over such a file.
 
 | Method and path | Needs | Effect |
 |---|---|---|
@@ -15092,3 +16514,98 @@ recent ask still counts, but neither they nor the hourly prune write over such a
 Feedback also counts in the routing counters, so `GET /$/models/usage` shows how often
 each pair's answers were kept. It works for the recent asks of the process when history
 is off.
+
+## Git sync
+
+A dataset imports a canonical Git tree onto a `git/<remote>/<ref>` tracking branch as a
+net-change commit and can merge it into a target branch with F09. The tracking branch
+starts at the target's empty genesis commit, so it holds only what the repository holds,
+and a first merge into a populated target adds the repository's data. Later imports
+delete what the repository deleted. A merge with `onConflict: theirs` also replaces the
+target's own values in the cells where they conflict with the repository's. A tracking branch
+starts only from a first commit of the target that the import can read and that holds no
+quads. A first commit that holds quads, as a clone's does, refuses with
+`tracking-base-not-empty`, and one that history can no longer reconstruct refuses with
+`history-unavailable`, both before the branch is created. A restore keeps its commit
+sequence, so it starts a tracking branch only when its first commit is still readable and
+empty. The `fast-forward` policy merges while the target holds exactly the quads of the
+last import, compared by stored identity, which suits a dataset that mirrors its
+repository. A target that replaced a blank node, even with an isomorphic copy, has changed
+and refuses with `not-fast-forward`. The `merge` policy runs a three-way merge, which suits a target
+that also takes other writes. Prefixes stay on the tracking branch, since F09 merges
+quads only.
+
+The server reads repositories only under the directory that the operator names with
+`serve --git-sync-root`, and without that flag it refuses remotes. A remote's `repoPath`
+is relative to that directory and must be a repository's top level, and `fetchRemote`
+must name a remote that the operator configured in that repository. A name that is not
+one of its remotes is refused, even when a directory or URL has that spelling. The fetch resolves the remote's effective URL and transport settings from the
+configuration snapshot it reads and pins them through Git's environment rather than
+`git fetch` process arguments, so a relative URL that matches another remote's name still names a
+directory and later configuration or URL rewrite changes cannot redirect the fetch. Every repository under
+the directory is visible to each dataset administrator who configures a remote, so an
+operator who serves several tenants gives each one its own server or keeps their
+repositories apart.
+
+Each persistent dataset keeps its configuration in `git-sync.json`. The file has
+`formatVersion` 1, and a server that finds another version refuses to read it and does
+not replace it. It holds a `remotes` object of at most 64 remotes, each with these members.
+
+| Member | Default | Meaning |
+|---|---|---|
+| `repoPath` | | The repository, relative to `--git-sync-root`. |
+| `fetchRemote` | none | A remote of that repository to fetch before each import. URLs are refused. |
+| `defaultRef` | `main` | The ref a trigger imports when it names none. A short name means `refs/heads/<name>`. |
+| `allowedRefs` | `defaultRef` only | The refs triggers may import. A trailing `*` makes a prefix. |
+| `targetBranch` | `main` | The branch merged into, where `null` also means `main`. It cannot be a `git/` branch. |
+| `mergePolicy` | `fast-forward` | `none`, `fast-forward` or `merge`. |
+| `conflictScope` | `cell` | The conflict granularity of `merge`. |
+| `onConflict` | none | `ours`, `theirs` or `union`. Without it, a conflicting merge fails. |
+| `webhook` | none | `signingSecret` as `{"secret": "NAME"}`, `signatureScheme`, `maxTimestampSkewSecs` and `jobDefinition`. |
+
+Runs are durable jobs of the `git-import` kind. Their definitions admit only the server's
+own submitter and worker, the jobs settings refuse any other definition of the kind, no
+schedule stages their runs, and the generic `/$/jobs` routes refuse to submit, claim or
+retry them. The worker runs only a run that Git sync submitted. A dispatcher runs them
+in the background, including runs accepted before a restart and retries that come due,
+and it renews the run's lease while git commands run, between git phases and before it
+creates a tracking branch. A failed renewal stops the running command and the run. A failed run records the error code and the failing
+Git subcommand, never the command's arguments or output. Remote branches appear in
+branch URLs with `/` encoded as `%2F`, as in `/$/branches/{ds}/git%2Forigin%2Fmain`.
+
+| Method and path | Needs | Effect |
+|---|---|---|
+| `GET /$/git-sync/{ds}/config` | `admin` | Returns `git-sync.json`, which holds secret references only. |
+| `PUT /$/git-sync/{ds}/config` | `admin` on every branch and graph | Validates and saves `git-sync.json` and registers each remote's job definition. |
+| `POST /$/git-sync/{ds}/remotes/{remote}/sync` | `write`, see below | Enqueues a run for an allowed ref and answers `202` with the run's `Location`, or `200` for a repeated `idempotencyKey`. |
+| `GET /$/git-sync/{ds}/remotes/{remote}/runs/{id}?ref=` | the requester | Shows a manual run to the caller who asked for it and to admins of every branch and graph. |
+| `POST /$/git-sync/{ds}/webhook/{remote}` | HMAC signature | Verifies a GitHub or Standard Webhooks delivery and enqueues a run of the pushed ref. |
+
+A webhook run writes the tracking and target branches under Git sync's own authority, so
+configuring remotes needs `admin` on every branch and graph of the dataset. An admin
+whose grants name some branches cannot configure them. The `Location` of a manual sync
+names the Git sync run route, which recognizes the requester's run by the digest of its
+payload. Other callers, and webhook runs, answer `404` there.
+
+The manual sync route needs write on the dataset and on the tracking branch from grants
+that no graph or triple restriction limits. When the remote's policy merges, it also needs
+F09's merge grants, which are read on the tracking branch and write on the target. The
+run checks these grants again before it imports, so a sync needs a credential whose grants
+the server can resolve later, such as a configured user, a configured token or the local
+principal.
+
+The webhook route answers every delivery it cannot authenticate with the same `401`,
+whether the dataset or remote is unknown, the webhook is disabled, the secret cannot be
+resolved or the signature is wrong. A GitHub signature covers the body alone, so a
+delivery's key comes from the body, and a replayed body makes no new run whatever its
+`X-GitHub-Delivery` header says. A Standard Webhooks delivery's key comes from its signed
+`webhook-id`, and its timestamp must fall within `maxTimestampSkewSecs`. A key is scoped to
+the remote's job definition, so a replayed delivery makes no new run while the remote
+keeps its `jobDefinition`. Renaming the definition starts a new scope, and a replay can
+then sync the ref's current tip once. A run imports the ref's tip when it runs, and its
+result names the commit the delivery announced when that differs.
+
+A GitHub delivery makes a run only as a `push` event whose body names `ref` and `after`,
+since the signature does not cover the event header. A Standard Webhooks body without
+`ref` syncs the remote's `defaultRef`. Pings, other events, bodies that are not pushes,
+deleted refs and refs outside `allowedRefs` answer `200` without a run.

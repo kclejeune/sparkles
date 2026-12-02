@@ -1,0 +1,19 @@
+#!/usr/bin/env bash
+# sweep.sh TAG BIN THREADS PAR MEM TIMEOUT LIST [EXTRA...]: classify each file of LIST (paths)
+# with BIN, PAR at a time, each in its own scope of MEM; JSON report to out/TAG/NAME.json,
+# stderr to NAME.err (DLDIAG lines when SPARKLES_DL_DIAG is set), status in out/TAG/log.txt.
+set -u
+L=~/lanes/wc-1011
+TAG=$1 BIN=$2 THREADS=$3 PAR=$4 MEM=$5 TO=$6 LIST=$7; shift 7
+export L TAG BIN THREADS MEM TO EXTRA="$*"
+mkdir -p $L/out/$TAG
+{ echo "host=$(hostname) start=$(date -Is) bin=$(sha256sum $BIN | cut -c1-16) threads=$THREADS extra=$EXTRA"; uptime; } > $L/out/$TAG/before.txt
+xargs -a "$LIST" -P "$PAR" -I{} bash -c '
+f={}; n=$(basename $f); n=${n%.*}
+s=$(date +%s.%N)
+systemd-run --user --scope -q -p MemoryMax=$MEM -p MemorySwapMax=0 -p OOMPolicy=continue \
+  timeout -k 10 $TO $BIN --threads $THREADS $EXTRA $f > $L/out/$TAG/$n.json 2> $L/out/$TAG/$n.err
+st=$?
+e=$(date +%s.%N)
+echo "$n status=$st wall=$(echo "$e - $s" | bc)" >> $L/out/$TAG/log.txt'
+echo SWEEP-DONE >> $L/out/$TAG/log.txt

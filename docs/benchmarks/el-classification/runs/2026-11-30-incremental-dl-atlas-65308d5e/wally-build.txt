@@ -1,0 +1,283 @@
+wc1725-timing-overlay.patch: OK
+OVERLAY_TARGET.SHA256SUMS: OK
+gen_workloads.py: OK
+workloads.SHA256SUMS: OK
+build_overlay_wally.sh: OK
+run_atlas.sh: OK
+run_atlas.py: OK
+analyze.py: OK
+README.md: OK
+Filesystem          1G-blocks  Used Available Use% Mounted on
+/dev/mapper/vg-root      460G  301G      136G  69% /
+               total        used        free      shared  buff/cache   available
+Mem:            31Gi       4.1Gi       6.5Gi        13Mi        20Gi        26Gi
+Swap:          8.0Gi       3.8Gi       4.2Gi
+mbx 1.29.1
+rustc 1.99.1 (58cf8f9c3 2026-10-13)
+binary: rustc
+commit-hash: 58cf8f9c35b355199727627d07ae34a4e2846d67
+commit-date: 2026-10-13
+host: x86_64-unknown-linux-gnu
+release: 1.99.1
+LLVM version: 23.1.1
+cargo 1.99.1 (5f94df478 2026-08-27)
+   Compiling libc v0.2.191
+    Checking cfg-if v1.0.5
+   Compiling proc-macro2 v1.0.107
+   Compiling unicode-ident v1.0.27
+   Compiling quote v1.0.47
+    Checking typenum v1.20.1
+   Compiling zerocopy v0.8.63
+   Compiling getrandom v0.3.4
+    Checking hybrid-array v0.4.15
+   Compiling syn v3.0.9
+    Checking cpufeatures v0.3.1
+   Compiling thiserror v2.0.21
+   Compiling thiserror-impl v2.0.21
+    Checking const-oid v0.10.2
+    Checking crypto-common v0.2.2
+    Checking block-buffer v0.12.1
+   Compiling autocfg v1.5.1
+    Checking rand_core v0.10.1
+   Compiling num-traits v0.2.19
+    Checking oxilangtag v0.1.6
+    Checking rand_core v0.9.5
+    Checking hex v0.4.3
+   Compiling getrandom v0.4.3
+    Checking digest v0.11.3
+    Checking memchr v2.8.3
+    Checking oxiri v0.2.11
+    Checking sha2 v0.11.1
+   Compiling find-msvc-tools v0.1.15
+   Compiling shlex v2.0.1
+   Compiling rustix v1.1.6
+   Compiling cc v1.11.0
+   Compiling serde_core v1.0.229
+   Compiling parking_lot_core v0.9.12
+   Compiling zmij v1.0.23
+    Checking bitflags v2.13.2
+    Checking linux-raw-sys v0.12.1
+   Compiling libmimalloc-sys v0.1.49
+    Checking fastrand v2.5.0
+    Checking scopeguard v1.2.0
+   Compiling serde_json v1.0.154
+    Checking smallvec v1.16.4
+    Checking once_cell v1.21.4
+    Checking lock_api v0.4.14
+    Checking num-integer v0.1.47
+    Checking ppv-lite86 v0.2.21
+    Checking rand_chacha v0.9.0
+    Checking tempfile v3.27.0
+    Checking rand v0.9.5
+    Checking quick-xml v0.37.5
+    Checking oxrdf v0.3.5
+    Checking wait-timeout v0.2.1
+    Checking json-event-parser v0.2.3
+    Checking itoa v1.0.18
+    Checking cty v0.2.2
+    Checking ryu-js v1.0.3
+    Checking bit-vec v0.10.1
+    Checking quick-error v1.2.3
+    Checking fnv v1.0.7
+    Checking rusty-fork v0.3.1
+    Checking oxjsonld v0.2.7
+    Checking bit-set v0.11.1
+    Checking oxttl v0.2.5
+    Checking oxrdfxml v0.2.5
+    Checking num-bigint v0.4.8
+    Checking parking_lot v0.12.5
+    Checking rand v0.10.3
+    Checking chacha20 v0.10.2
+    Checking rand_xorshift v0.5.0
+    Checking oxsdatatypes v0.2.4
+    Checking unarray v0.1.4
+    Checking rustc-hash v2.1.3
+    Checking sparkles-budget v0.1.0 (/home/kclejeune/lanes/wc1725-overlay-wally-01/src/crates/sparkles-budget)
+    Checking regex-syntax v0.8.11
+    Checking hashbrown v0.16.1
+    Checking core_detect v1.0.0
+    Checking oxrdfio v0.2.7
+    Checking sparkles-alloc v0.1.0 (/home/kclejeune/lanes/wc1725-overlay-wally-01/src/crates/sparkles-alloc)
+    Checking sparkles-owl v0.1.0 (/home/kclejeune/lanes/wc1725-overlay-wally-01/src/crates/sparkles-owl)
+    Checking proptest v1.12.0
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 11.48s
+mbx[cache]: 23 hits, 84 misses, 3 not looked up, 5 bypassed; 0 B downloaded, 0 B uploaded, 58.2 MiB stored locally
+mbx[savings]: escorted 19.6 TiB logical of ownerless outputs off the premises.
+   Compiling libc v0.2.191
+   Compiling cfg-if v1.0.5
+   Compiling proc-macro2 v1.0.107
+   Compiling unicode-ident v1.0.27
+   Compiling quote v1.0.47
+   Compiling getrandom v0.3.4
+   Compiling zerocopy v0.8.63
+   Compiling typenum v1.20.1
+   Compiling hybrid-array v0.4.15
+   Compiling syn v3.0.9
+   Compiling cpufeatures v0.3.1
+   Compiling thiserror v2.0.21
+   Compiling thiserror-impl v2.0.21
+   Compiling ppv-lite86 v0.2.21
+   Compiling rand_core v0.9.5
+   Compiling crypto-common v0.2.2
+   Compiling block-buffer v0.12.1
+   Compiling const-oid v0.10.2
+   Compiling rand_chacha v0.9.0
+   Compiling digest v0.11.3
+   Compiling autocfg v1.5.1
+   Compiling rand_core v0.10.1
+   Compiling rand v0.9.5
+   Compiling num-traits v0.2.19
+   Compiling sha2 v0.11.1
+   Compiling getrandom v0.4.3
+   Compiling oxiri v0.2.11
+   Compiling memchr v2.8.3
+   Compiling oxilangtag v0.1.6
+   Compiling hex v0.4.3
+   Compiling find-msvc-tools v0.1.15
+   Compiling oxrdf v0.3.5
+   Compiling shlex v2.0.1
+   Compiling rustix v1.1.6
+   Compiling cc v1.11.0
+   Compiling serde_core v1.0.229
+   Compiling bitflags v2.13.2
+   Compiling zmij v1.0.23
+   Compiling parking_lot_core v0.9.12
+   Compiling linux-raw-sys v0.12.1
+   Compiling libmimalloc-sys v0.1.49
+   Compiling once_cell v1.21.4
+   Compiling smallvec v1.16.4
+   Compiling serde_json v1.0.154
+   Compiling scopeguard v1.2.0
+   Compiling fastrand v2.5.0
+   Compiling lock_api v0.4.14
+   Compiling tempfile v3.27.0
+   Compiling num-integer v0.1.47
+   Compiling quick-xml v0.37.5
+   Compiling wait-timeout v0.2.1
+   Compiling cty v0.2.2
+   Compiling ryu-js v1.0.3
+   Compiling bit-vec v0.10.1
+   Compiling quick-error v1.2.3
+   Compiling json-event-parser v0.2.3
+   Compiling fnv v1.0.7
+   Compiling itoa v1.0.18
+   Compiling oxjsonld v0.2.7
+   Compiling bit-set v0.11.1
+   Compiling rusty-fork v0.3.1
+   Compiling oxrdfxml v0.2.5
+   Compiling num-bigint v0.4.8
+   Compiling parking_lot v0.12.5
+   Compiling rand v0.10.3
+   Compiling oxttl v0.2.5
+   Compiling rand_xorshift v0.5.0
+   Compiling chacha20 v0.10.2
+   Compiling oxsdatatypes v0.2.4
+   Compiling unarray v0.1.4
+   Compiling hashbrown v0.16.1
+   Compiling regex-syntax v0.8.11
+   Compiling rustc-hash v2.1.3
+   Compiling core_detect v1.0.0
+   Compiling sparkles-budget v0.1.0 (/home/kclejeune/lanes/wc1725-overlay-wally-01/src/crates/sparkles-budget)
+   Compiling sparkles-alloc v0.1.0 (/home/kclejeune/lanes/wc1725-overlay-wally-01/src/crates/sparkles-alloc)
+   Compiling oxrdfio v0.2.7
+   Compiling proptest v1.12.0
+   Compiling sparkles-owl v0.1.0 (/home/kclejeune/lanes/wc1725-overlay-wally-01/src/crates/sparkles-owl)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 12.61s
+     Running unittests examples/wc1725_incremental_bench.rs (target/debug/examples/wc1725_incremental_bench-add51d557542a0b6)
+
+running 3 tests
+test tests::derive_tier_distinguishes_fallbacks ... ok
+test tests::spread_computes_median_and_extremes ... ok
+test tests::explicit_ofn_resolves_against_ontology ... ok
+
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+mbx[cache]: 104 hits, 3 misses, 1 not looked up; 0 B downloaded, 0 B uploaded, 158.3 MiB stored locally
+mbx[gc]: removed 1 target directories (5.5 GiB logical, 1 abandoned and 0 live); 7.8 GiB logical remain
+mbx[gc]: evicted 0 objects and 0 action results (74.0 MiB logical); 27.9 GiB logical remain
+mbx[savings]: 2.7 TiB on loan to every checkout simultaneously. the paperwork is an inode.
+   Compiling libc v0.2.191
+   Compiling cfg-if v1.0.5
+   Compiling proc-macro2 v1.0.107
+   Compiling quote v1.0.47
+   Compiling unicode-ident v1.0.27
+   Compiling getrandom v0.3.4
+   Compiling typenum v1.20.1
+   Compiling zerocopy v0.8.63
+   Compiling hybrid-array v0.4.15
+   Compiling syn v3.0.9
+   Compiling cpufeatures v0.3.1
+   Compiling thiserror v2.0.21
+   Compiling thiserror-impl v2.0.21
+   Compiling rand_core v0.9.5
+   Compiling block-buffer v0.12.1
+   Compiling crypto-common v0.2.2
+   Compiling ppv-lite86 v0.2.21
+   Compiling const-oid v0.10.2
+   Compiling autocfg v1.5.1
+   Compiling digest v0.11.3
+   Compiling rand_chacha v0.9.0
+   Compiling rand_core v0.10.1
+   Compiling num-traits v0.2.19
+   Compiling sha2 v0.11.1
+   Compiling rand v0.9.5
+   Compiling oxilangtag v0.1.6
+   Compiling memchr v2.8.3
+   Compiling hex v0.4.3
+   Compiling oxiri v0.2.11
+   Compiling getrandom v0.4.3
+   Compiling rustix v1.1.6
+   Compiling oxrdf v0.3.5
+   Compiling shlex v2.0.1
+   Compiling find-msvc-tools v0.1.15
+   Compiling cc v1.11.0
+   Compiling serde_core v1.0.229
+   Compiling linux-raw-sys v0.12.1
+   Compiling bitflags v2.13.2
+   Compiling zmij v1.0.23
+   Compiling parking_lot_core v0.9.12
+   Compiling libmimalloc-sys v0.1.49
+   Compiling smallvec v1.16.4
+   Compiling scopeguard v1.2.0
+   Compiling once_cell v1.21.4
+   Compiling serde_json v1.0.154
+   Compiling fastrand v2.5.0
+   Compiling lock_api v0.4.14
+   Compiling tempfile v3.27.0
+   Compiling num-integer v0.1.47
+   Compiling quick-xml v0.37.5
+   Compiling wait-timeout v0.2.1
+   Compiling quick-error v1.2.3
+   Compiling fnv v1.0.7
+   Compiling cty v0.2.2
+   Compiling itoa v1.0.18
+   Compiling bit-vec v0.10.1
+   Compiling ryu-js v1.0.3
+   Compiling json-event-parser v0.2.3
+   Compiling bit-set v0.11.1
+   Compiling oxjsonld v0.2.7
+   Compiling rusty-fork v0.3.1
+   Compiling oxrdfxml v0.2.5
+   Compiling num-bigint v0.4.8
+   Compiling parking_lot v0.12.5
+   Compiling rand v0.10.3
+   Compiling oxttl v0.2.5
+   Compiling chacha20 v0.10.2
+   Compiling rand_xorshift v0.5.0
+   Compiling oxsdatatypes v0.2.4
+   Compiling rustc-hash v2.1.3
+   Compiling sparkles-budget v0.1.0 (/home/kclejeune/lanes/wc1725-overlay-wally-01/src/crates/sparkles-budget)
+   Compiling core_detect v1.0.0
+   Compiling unarray v0.1.4
+   Compiling regex-syntax v0.8.11
+   Compiling hashbrown v0.16.1
+   Compiling oxrdfio v0.2.7
+   Compiling sparkles-alloc v0.1.0 (/home/kclejeune/lanes/wc1725-overlay-wally-01/src/crates/sparkles-alloc)
+   Compiling sparkles-owl v0.1.0 (/home/kclejeune/lanes/wc1725-overlay-wally-01/src/crates/sparkles-owl)
+   Compiling proptest v1.12.0
+mbx[progress]: 15s elapsed; 107 hits, 0 misses, 0 bypassed, 1 not looked up; ~1m 41s compiler work saved
+mbx[progress]: 30s elapsed; 107 hits, 0 misses, 0 bypassed, 1 not looked up; ~1m 41s compiler work saved
+mbx[progress]: 45s elapsed; 107 hits, 0 misses, 0 bypassed, 1 not looked up; ~1m 41s compiler work saved
+    Finished `release` profile [optimized + debuginfo] target(s) in 46.28s
+mbx[cache]: 107 hits, 0 misses, 1 not looked up; 0 B downloaded, 0 B uploaded, 46.4 MiB stored locally
+mbx[savings]: 1192553 compilations old. not one compiled twice.

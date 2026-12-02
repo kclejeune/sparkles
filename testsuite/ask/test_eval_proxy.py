@@ -1227,7 +1227,10 @@ class OpenAI(Base):
                 SOL: ((2000, 2500, 5000, 100, 10000), (4000, 5000, 10000, 200, 15000)),
             },
         )
-        self.assertEqual(px.HARD_CAPS, {"anthropic": 105 * 10**9, "openai": 50 * 10**9})
+        self.assertEqual(
+            px.HARD_CAPS,
+            {"anthropic": 105 * 10**9, "openai": 50 * 10**9, "gemini": 40 * 10**9},
+        )
 
     def test_cost_splits_reads_writes_and_long_context(self):
         u = CHAT_REPLY["usage"]
@@ -1393,3 +1396,162 @@ class OpenAI(Base):
                          ("openai", "http://127.0.0.1:5/v1", "medium"))
         # a repair repeats the first draft's message, so it reads the cached question
         self.assertEqual(p["promptCaching"], {"enabled": True})
+
+
+class Gemini(Base):
+    def ledger(self):
+        ledger = px.Ledger(self.root / "ledger.jsonl", 40 * 10**9, provider="gemini")
+        self.addCleanup(ledger.close)
+        return ledger
+
+    def test_cost_uses_cached_input_and_all_output_including_thinking(self):
+        usage = {
+            "prompt_tokens": 1000,
+            "completion_tokens": 40,
+            "total_tokens": 1140,
+            "prompt_tokens_details": {"cached_tokens": 600},
+            "completion_tokens_details": {"reasoning_tokens": 100},
+        }
+        hydrogen, neon = px.GEMINI_MODELS
+        self.assertEqual(px.gemini_cost(hydrogen, usage), 1_695_000)
+        self.assertEqual(px.gemini_cost(neon, usage), 3_390_000)
+        self.assertEqual(
+            px.gemini_cost(neon, dict(usage, completion_tokens_details=None)), 3_390_000
+        )
+        self.assertIsNone(px.gemini_cost(neon, dict(usage, completion_tokens=140)))
+        self.assertIsNone(px.gemini_cost(neon, dict(usage, completion_tokens=39)))
+        self.assertIsNone(px.gemini_cost(neon, dict(usage, total_tokens=1039)))
+        self.assertIsNone(px.gemini_cost(neon, dict(usage, prompt_tokens_details=[])))
+        self.assertIsNone(px.gemini_cost(neon, dict(usage, prompt_tokens=599)))
+
+    def test_route_translation_and_ledger_reserve(self):
+        model = px.GEMINI_MODELS[0]
+        usage = {"prompt_tokens": 100, "completion_tokens": 40, "total_tokens": 200}
+        reply = dict(CHAT_REPLY, model=model, usage=usage)
+        upstream = Upstream((200, [], json.dumps(reply).encode()), (503, [], b"{}"))
+        proxy = px.Proxy(self.ledger(), upstream, KEY, effort="medium", api=px.GEMINI)
+        self.assertEqual(proxy.handle(chat(model=model))[0], 200)
+        self.assertEqual(proxy.handle(chat(model=model))[0], 503)
+        self.assertEqual(proxy.handle(chat(model=model, service_tier="priority"))[0], 400)
+        path, body = upstream.calls[0]
+        self.assertEqual(path, "/v1beta/openai/chat/completions")
+        self.assertEqual(proxy.api.child_path, "/v1/chat/completions")
+        self.assertEqual(body["max_tokens"], 1024)
+        self.assertEqual(body["reasoning_effort"], "medium")
+        self.assertFalse(body["stream"])
+        self.assertNotIn("max_completion_tokens", body)
+        self.assertNotIn("service_tier", body)
+        self.assertEqual(body["response_format"], json.loads(chat())["response_format"])
+        _, reserve, settle, failed_reserve, failed_settle = self.lines()
+        self.assertGreater(reserve["bound"], settle["cost"])
+        self.assertEqual(settle["cost"], 900_000)
+        self.assertEqual(failed_settle["cost"], failed_reserve["bound"])
+        self.assertEqual(failed_settle["status"], "failure:http-503")
+
+    def test_contradictory_reasoning_usage_holds_the_reservation(self):
+        model = px.GEMINI_MODELS[0]
+        usage = {
+            "prompt_tokens": 100,
+            "completion_tokens": 40,
+            "total_tokens": 200,
+            "completion_tokens_details": {"reasoning_tokens": 61},
+        }
+        reply = dict(CHAT_REPLY, model=model, usage=usage)
+        upstream = Upstream((200, [], json.dumps(reply).encode()))
+        proxy = px.Proxy(self.ledger(), upstream, KEY, api=px.GEMINI)
+        self.assertEqual(proxy.handle(chat(model=model))[0], 200)
+        _, reserve, settle = self.lines()
+        self.assertEqual(settle["cost"], reserve["bound"])
+        self.assertEqual(settle["status"], "usage-unknown")
+
+    def test_an_output_overrun_stops_requests_even_when_it_fits_the_reservation(self):
+        model = px.GEMINI_MODELS[0]
+        usage = {"prompt_tokens": 100, "completion_tokens": 40, "total_tokens": 1125}
+        reply = dict(CHAT_REPLY, model=model, usage=usage)
+        upstream = Upstream((200, [], json.dumps(reply).encode()))
+        ledger = self.ledger()
+        proxy = px.Proxy(ledger, upstream, KEY, api=px.GEMINI)
+        self.assertEqual(proxy.handle(chat(model=model))[0], 502)
+        _, reserve, settle = self.lines()
+        self.assertLess(px.gemini_cost(model, usage), reserve["bound"])
+        self.assertEqual(settle["cost"], reserve["bound"])
+        self.assertEqual(settle["status"], "failure:output-limit")
+        self.assertEqual(proxy.handle(chat(model=model))[0], 402)
+        self.assertEqual(len(upstream.calls), 1)
+        ledger.close()
+        with self.assertRaises(px.CapExceeded):
+            self.ledger().reserve(model, 1)
+
+    def test_an_output_overrun_records_a_charge_above_the_reservation(self):
+        model = px.GEMINI_MODELS[0]
+        usage = {"prompt_tokens": 100, "completion_tokens": 20000, "total_tokens": 20100}
+        reply = dict(CHAT_REPLY, model=model, usage=usage)
+        upstream = Upstream((200, [], json.dumps(reply).encode()))
+        proxy = px.Proxy(self.ledger(), upstream, KEY, api=px.GEMINI)
+        self.assertEqual(proxy.handle(chat(model=model))[0], 502)
+        _, reserve, settle = self.lines()
+        self.assertGreater(settle["cost"], reserve["bound"])
+        self.assertEqual(settle["cost"], px.gemini_cost(model, usage))
+        self.assertTrue(settle["overBound"])
+
+    def test_contradictory_reasoning_overrun_trips_durable_stop_and_keeps_reservation(self):
+        model = px.GEMINI_MODELS[0]
+        usage = {
+            "prompt_tokens": 100,
+            "completion_tokens": 40,
+            "total_tokens": 200,
+            "completion_tokens_details": {"reasoning_tokens": 20000},
+        }
+        reply = dict(CHAT_REPLY, model=model, usage=usage)
+        upstream = Upstream((200, [], json.dumps(reply).encode()), (200, [], json.dumps(CHAT_REPLY).encode()))
+        ledger = self.ledger()
+        proxy = px.Proxy(ledger, upstream, KEY, api=px.GEMINI)
+        self.assertEqual(proxy.handle(chat(model=model, max_completion_tokens=1024))[0], 502)
+        _, reserve, settle = self.lines()
+        self.assertEqual(settle["status"], "failure:output-limit")
+        self.assertEqual(settle["cost"], reserve["bound"])
+        self.assertEqual(proxy.handle(chat(model=model, max_completion_tokens=1024))[0], 402)
+        self.assertEqual(len(upstream.calls), 1)
+        ledger.close()
+        with self.assertRaises(px.CapExceeded):
+            self.ledger().reserve(model, 1)
+
+    def test_completion_overrun_without_total_tokens_trips_durable_stop(self):
+        model = px.GEMINI_MODELS[0]
+        usage = {"prompt_tokens": 100, "completion_tokens": 2000}
+        reply = dict(CHAT_REPLY, model=model, usage=usage)
+        upstream = Upstream((200, [], json.dumps(reply).encode()))
+        ledger = self.ledger()
+        proxy = px.Proxy(ledger, upstream, KEY, api=px.GEMINI)
+        self.assertEqual(proxy.handle(chat(model=model, max_completion_tokens=1024))[0], 502)
+        _, reserve, settle = self.lines()
+        self.assertEqual(settle["status"], "failure:output-limit")
+        self.assertEqual(settle["cost"], reserve["bound"])
+        self.assertEqual(proxy.handle(chat(model=model, max_completion_tokens=1024))[0], 402)
+        self.assertEqual(len(upstream.calls), 1)
+
+    def test_json_escaped_credential_in_upstream_error_is_redacted(self):
+        model = px.GEMINI_MODELS[0]
+        escaped_key = f"\\u{ord(KEY[0]):04x}{KEY[1:]}"
+        raw_error = ('{"error":{"message":"bad key ' + escaped_key + '"}}').encode()
+        upstream = Upstream((503, [], raw_error))
+        proxy = px.Proxy(self.ledger(), upstream, KEY, api=px.GEMINI)
+        status, _, body = proxy.handle(chat(model=model))
+        self.assertEqual(status, 503)
+        decoded = json.loads(body)
+        self.assertNotIn(KEY, decoded["error"]["message"])
+        self.assertIn("[REDACTED]", decoded["error"]["message"])
+        self.assertNotIn(KEY.encode(), body)
+
+    def test_json_escaped_credential_with_unpaired_surrogate_preserves_http_status(self):
+        model = px.GEMINI_MODELS[0]
+        escaped_key = f"\\u{ord(KEY[0]):04x}{KEY[1:]}"
+        raw_error = ('{"error":{"message":"bad key ' + escaped_key + ' \\ud800"}}').encode()
+        upstream = Upstream((503, [], raw_error))
+        proxy = px.Proxy(self.ledger(), upstream, KEY, api=px.GEMINI)
+        status, _, body = proxy.handle(chat(model=model))
+        self.assertEqual(status, 503)
+        decoded = json.loads(body)
+        self.assertNotIn(KEY, decoded["error"]["message"])
+        self.assertIn("[REDACTED]", decoded["error"]["message"])
+        self.assertNotIn(KEY.encode(), body)

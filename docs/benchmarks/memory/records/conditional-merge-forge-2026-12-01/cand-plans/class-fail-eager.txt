@@ -1,0 +1,12 @@
+?n	?w
+12	0
+
+
+parse 0.28 ms · plan 0.37 ms · exec 96.43 ms · total 97.08 ms
+Project ?n ?w  [1 rows (est 1), 96.43 ms]
+  Bind ?w := ?64c96f4f1721a9502e6afe9b4f5facba  [1 rows (est 1), 96.42 ms]
+    Bind ?n := ?26c434beb7114b310eaf64055dd92287  [1 rows (est 1), 96.41 ms]
+      GroupBy by  aggs ?26c434beb7114b310eaf64055dd92287=Count ?64c96f4f1721a9502e6afe9b4f5facba=Count [incremental]  [1 rows (est 1), 96.41 ms]
+        OptionalJoin filter (?x = <http://example.org/nobody>) [flat hash table: 11 keys in 256 parts]  [12 rows (est 1064012), 96.40 ms]
+          IndexScan PSO ?c rdfs:label ?l [decodes SOG]  [12 rows (est 12), 0.08 ms]
+          IndexScan PSO ?x rdf:type ?c [decodes SOG]  [1520017 rows (est 1520017), 13.05 ms]

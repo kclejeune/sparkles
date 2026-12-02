@@ -21,6 +21,7 @@ pub mod sh {
         TARGET_SUBJECTS_OF = "targetSubjectsOf",
         TARGET_OBJECTS_OF = "targetObjectsOf",
         TARGET_WHERE = "targetWhere",
+        TARGET = "target",
         DEACTIVATED = "deactivated",
         SEVERITY = "severity",
         MESSAGE = "message",
@@ -238,6 +239,7 @@ pub mod rdfs {
     use super::NamedNodeRef;
     terms! { "http://www.w3.org/2000/01/rdf-schema#";
         CLASS = "Class",
+        DATATYPE = "Datatype",
         SUB_CLASS_OF = "subClassOf",
         LABEL = "label",
         COMMENT = "comment",

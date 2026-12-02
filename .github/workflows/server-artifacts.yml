@@ -43,20 +43,21 @@ concurrency:
 
 jobs:
   build:
-    # SPARKLES_RUNNER_LARGE for same-repository events, GitHub's runner otherwise
+    # Set SPARKLES_RUNNER_LARGE to a 32 GiB runner for parallel builds on same-repository events.
     runs-on: ${{ !inputs.github-hosted && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && vars.SPARKLES_RUNNER_LARGE || 'ubuntu-24.04' }}
     timeout-minutes: 90
     # UI, Wasm and Rust use one workspace and one managed target in this container. On
-    # GitHub's runner the container is held to 4 CPUs and 14 GB with two compiler jobs.
-    # A larger runner lends the container all of its CPUs and memory.
+    # GitHub's runner the container is held to 4 CPUs and 14 GiB. One Cargo job
+    # keeps the default-feature server's ThinLTO build within that memory budget.
+    # The 32 GiB runner leaves 2 GiB of memory for the host.
     container:
       image: quay.io/pypa/manylinux_2_28_x86_64@sha256:e0adf18521ad35192df733a6c62d35df7801957d24e0470238aacecfab2188a3
-      options: ${{ !inputs.github-hosted && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && vars.SPARKLES_RUNNER_LARGE && '--pids-limit 2048' || '--cpus 4 --memory 14g --memory-swap 14g --pids-limit 2048' }}
+      options: ${{ !inputs.github-hosted && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && vars.SPARKLES_RUNNER_LARGE && '--memory 30g --memory-swap 34g --pids-limit 2048' || '--cpus 4 --memory 14g --memory-swap 14g --pids-limit 2048' }}
     defaults:
       run:
         shell: bash
     env:
-      CARGO_BUILD_JOBS: ${{ !inputs.github-hosted && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && vars.SPARKLES_RUNNER_LARGE && 'default' || '2' }}
+      CARGO_BUILD_JOBS: ${{ !inputs.github-hosted && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && vars.SPARKLES_RUNNER_LARGE && 'default' || '1' }}
       SPARKLES_ARTIFACT_BUILDER_IMAGE: quay.io/pypa/manylinux_2_28_x86_64@sha256:e0adf18521ad35192df733a6c62d35df7801957d24e0470238aacecfab2188a3
     steps:
       - uses: actions/checkout@v5
@@ -129,7 +130,21 @@ jobs:
       - name: Packaging regressions and tiny ELF fixture
         run: python3 -m unittest discover -s scripts/bench-tests -p test_server_artifact.py
       - name: Build and assemble the default-feature candidate
-        run: mise run server:artifact -- .artifacts/server-candidate
+        run: |
+          log_cgroup_memory() {
+            local phase=$1 cgroup metric
+            cgroup=$(sed -n 's|^0::|/sys/fs/cgroup|p' /proc/self/cgroup)
+            if [[ ! -r "${cgroup%/}/memory.events" ]]; then
+              cgroup=/sys/fs/cgroup
+            fi
+            for metric in memory.max memory.peak memory.events; do
+              printf '%s build: %s\n' "$phase" "$metric"
+              cat "${cgroup%/}/$metric" || true
+            done
+          }
+          trap 'log_cgroup_memory After' EXIT
+          log_cgroup_memory Before
+          mise run server:artifact -- .artifacts/server-candidate
       - uses: actions/upload-artifact@v4
         with:
           name: server-candidate-x86_64-unknown-linux-gnu

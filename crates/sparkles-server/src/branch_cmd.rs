@@ -47,6 +47,10 @@ impl From<Store> for Db {
 }
 
 impl Db {
+    pub(crate) fn main_store(&self) -> &Store {
+        &self.main
+    }
+
     /// The library's dataset of the chosen branch, with the state its directory
     /// configures, and the database's main store, which a branch's dataset needs open
     /// while it is used.
@@ -63,13 +67,30 @@ impl Db {
 
 /// Open the database `loc` and choose the global `--branch` in it.
 pub fn open_db(loc: &Path, opts: StoreOptions) -> Result<Db> {
-    let main = Store::open(loc, opts)?;
+    select_branch(Store::open(loc, opts)?, false)
+}
+
+/// Open the database `loc` and select any named global `--branch` without
+/// creating missing branch storage.
+pub(crate) fn open_query_db(loc: &Path, opts: StoreOptions) -> Result<Db> {
+    select_branch(Store::open(loc, opts)?, true)
+}
+
+/// Recover an existing family and the selected member under their writer locks.
+pub(crate) fn open_existing_db(loc: &Path, opts: StoreOptions) -> Result<Db> {
+    select_branch(Store::open_existing(loc, opts, None)?, true)
+}
+
+fn select_branch(main: Store, existing_only: bool) -> Result<Db> {
     let branch = match branch() {
-        Some(b) => Some(
-            main.branch(b)?
-                .shared()
-                .expect("a branch other than main has its own store"),
-        ),
+        Some(name) => {
+            let selected = if existing_only {
+                main.branch_existing(name)?
+            } else {
+                main.branch(name)?
+            };
+            Some(selected.shared().expect("a named branch has its own store"))
+        }
         None => None,
     };
     Ok(Db { main, branch })
@@ -931,6 +952,15 @@ fn conflicts_json(c: &ConflictReport) -> J {
 
 fn local_merge(loc: &Path, a: &MergeArgs, res: Option<&J>, opts: StoreOptions) -> Result<Out> {
     let s = Store::open(loc, opts)?;
+    // The merge gate reads the dataset's stored queries, which live at the owner's root
+    // whatever the target, as on a server. Core prefers the gate of the store the merge
+    // runs on, so the gate goes there, with the catalog opened before the merge takes a
+    // writer. It goes first, so that the write validation of main keeps it and opens
+    // the catalog no second time.
+    sparkles::gate::merge::install_with_catalog(
+        &s,
+        std::sync::Arc::new(sparkles::stored::Catalog::open_or_broken(s.root())),
+    );
     // the target's write-time validation, as for any write
     if a.into == MAIN {
         crate::write_validation::install(&s)?;
@@ -961,7 +991,7 @@ fn local_merge(loc: &Path, a: &MergeArgs, res: Option<&J>, opts: StoreOptions) -
         ..Default::default()
     };
     if let Some(m) = &a.message {
-        o.write.message = sparkles::annotations::validate_message(m)?;
+        o.write.message = sparkles::annotations::validate_user_message(m)?;
     }
     if let Some(rs) = res {
         for r in rs
@@ -1339,7 +1369,7 @@ fn pick_options(a: &PickArgs, res: Option<&J>) -> Result<MergeOptions> {
         ..Default::default()
     };
     if let Some(m) = &a.message {
-        o.write.message = sparkles::annotations::validate_message(m)?;
+        o.write.message = sparkles::annotations::validate_user_message(m)?;
     }
     if let Some(rs) = res {
         for r in rs

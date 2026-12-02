@@ -1,0 +1,34 @@
+#!/usr/bin/env bash
+# judge885.sh OUT: judges round 1's taxonomies of timing885.sh against HermiT 1.4.5.519's
+# references of item 692 (data/hermit/NAME.txt), or against Konclude's where HermiT wrote
+# none. Sparkles goes through scripts/elk-compare/ours-compare.py and Konclude through
+# scripts/el-oracle.py. Writes one JSON line per file and thread count to OUT/judge.jsonl.
+set -u
+OUT=$1
+W=/home/kclejeune/repositories/github.com/kclejeune/sparkles/.artifacts/worktrees/wc-885-horn-konclude
+H=/home/kclejeune/repositories/github.com/kclejeune/sparkles/.artifacts/archived-worktrees/horn-individuals-692/.artifacts/lanes/horn-individuals-692/data/hermit
+L=$(dirname "$0")
+: > "$OUT/judge.jsonl"
+for n in $(cat "$L/affected.txt"); do
+  for t in 1 4; do
+    s=$OUT/r1/sparkles k=$OUT/r1/konclude
+    ref=""; [ -s "$H/$n.txt" ] && ref=$H/$n.txt
+    status=$(awk -v n="$n" -v t="t$t" '$1=="r1" && $2=="sparkles" && $3==n && $4==t {sub("status=","",$5); print $5}' "$OUT/log.txt")
+    kstatus=$(awk -v n="$n" -v t="t$t" '$1=="r1" && $2=="konclude" && $3==n && $4==t {sub("status=","",$5); print $5}' "$OUT/log.txt")
+    ktax=""; [ "$kstatus" = 0 ] && [ -s "$k/$n.t$t.ofn" ] && ktax=$k/$n.t$t.ofn
+    sj=$(python3 -I "$W/scripts/elk-compare/ours-compare.py" --status "$status" --name "$n" \
+      --hermit "$ref" --konclude "$ktax" --report "$s/$n.t$t.json" --stderr "$s/$n.t$t.err" \
+      --taxonomy "$s/$n.t$t.tax" 2>> "$OUT/judge.err")
+    if [ -z "$ktax" ]; then
+      kj="{\"outcome\": \"failed\", \"status\": \"$kstatus\"}"
+    elif [ -z "$ref" ]; then
+      kj='{"outcome": "no-reference"}'
+    else
+      kraw=$(python3 -I "$W/scripts/el-oracle.py" "$ref" "$ktax" 2>> "$OUT/judge.err"); krc=$?
+      kj=$(python3 -c 'import json,sys; d=json.loads(sys.argv[1]); d["outcome"]="equal" if sys.argv[2]=="0" else "differs"; print(json.dumps(d))' "$kraw" "$krc")
+    fi
+    python3 -c 'import json,sys; print(json.dumps({"name": sys.argv[1], "threads": int(sys.argv[2]), "reference": sys.argv[3], "sparkles": json.loads(sys.argv[4]), "konclude": json.loads(sys.argv[5])}))' \
+      "$n" "$t" "$([ -n "$ref" ] && echo hermit || echo konclude)" "$sj" "$kj" >> "$OUT/judge.jsonl"
+  done
+done
+echo JUDGE-DONE

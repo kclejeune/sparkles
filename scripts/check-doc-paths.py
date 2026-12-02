@@ -29,7 +29,6 @@ PLANNED = {
     "crates/sparkles-node",  # P05
     "crates/sparkles-py/tests/test_parity.py",  # P06 Phase 1
     "crates/sparkles/bindings.toml",  # P06 Phase 1
-    "crates/sparkles/tests/parity.rs",  # P06 Phase 1
     # Roadmap specs (2026-10-12)
     "crates/sparkles-core/src/algo",  # F14
     "crates/sparkles-core/src/batch.rs",  # C23

@@ -1,0 +1,17 @@
+#!/usr/bin/env bash
+# pipeline6.sh: ore_ont_7192 base vs fix at 13 GiB, instructions of fin and fix on ore_ont_4510, and a
+# build of the fix with debug assertions over the composed-link family.
+D=$HOME/lanes/wc-1025
+sed -e "s|O=\$D/out/g7192;|O=\$D/out/x7192;|" -e "s/bin=fin; e=X=1/bin=fix; e=X=1/" $D/two7192.sh > $D/three7192.sh
+bash $D/three7192.sh
+sudo -n sysctl -w kernel.perf_event_paranoid=1 >/dev/null
+ins() { env $1 perf stat -e instructions:u -x, $D/bin/$2 --threads 1 --repeat $3 $D/data/dev/$4.owl 2>&1 >/dev/null | grep instructions | cut -d, -f1; }
+O=$D/out/insn-fix.txt; : > $O
+for f in ore_ont_4510 ore_ont_16444; do for b in fin fix fin fix; do
+  a1=$(ins X=1 $b 1 $f); a6=$(ins X=1 $b 6 $f); echo "$f $b process1=$a1 per-classify=$(( (a6-a1)/5 ))" >> $O
+done; done
+sudo -n sysctl -w kernel.perf_event_paranoid=4 >/dev/null
+echo "paranoid $(cat /proc/sys/kernel/perf_event_paranoid)" >> $O
+CARGO_PROFILE_RELEASE_DEBUG_ASSERTIONS=true bash $D/build.sh fix-da > $D/out/fixda-build.log 2>&1
+bash $D/gsweep.sh chainDA fix X=1 fix-da X=1 genchain
+echo PIPELINE6-DONE > $D/out/pipeline6.done

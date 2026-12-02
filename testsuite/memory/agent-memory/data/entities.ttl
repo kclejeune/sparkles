@@ -1,0 +1,68 @@
+@prefix ops: <urn:x-sparkles:demo:agent-memory:vocab#> .
+@prefix ex: <urn:x-sparkles:demo:agent-memory:data:> .
+@prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .
+@prefix xsd: <http://www.w3.org/2001/XMLSchema#> .
+
+# Base entities conforming to ontology/v1/shapes.ttl.
+
+ex:region-eu-zurich
+    a ops:DeploymentRegion ;
+    rdfs:label "EU Zürich"@en .
+
+ex:team-platform
+    a ops:Team ;
+    rdfs:label "Platform Core"@en ;
+    ops:escalationEmail "platform-core@northwind.example" .
+
+ex:team-payments
+    a ops:Team ;
+    rdfs:label "Payments Ops"@en ;
+    ops:escalationEmail "payments-ops@northwind.example" .
+
+ex:team-security
+    a ops:Team ;
+    rdfs:label "Security IR"@en ;
+    ops:escalationEmail "security-ir@northwind.example" .
+
+ex:svc-ledger
+    a ops:CriticalService, ops:Service ;
+    rdfs:label "Ledger Service"@en ;
+    ops:ownedBy ex:team-platform ;
+    ops:serviceTier "tier-0" ;
+    ops:retentionDays 365 ;
+    ops:deployedIn ex:region-eu-zurich .
+
+ex:svc-billing-api
+    a ops:CriticalService, ops:Service ;
+    rdfs:label "Billing API"@en ;
+    ops:ownedBy ex:team-payments ;
+    ops:serviceTier "tier-1" ;
+    ops:retentionDays 180 ;
+    ops:dependsOn ex:svc-ledger ;
+    ops:deployedIn ex:region-eu-zurich .
+
+ex:rb-ledger-failover
+    a ops:Runbook ;
+    rdfs:label "Ledger Failover Runbook"@en .
+
+ex:rb-billing-throttle
+    a ops:Runbook ;
+    rdfs:label "Billing API Throttle Runbook"@en .
+
+ex:inc-2026-0210
+    a ops:Incident ;
+    rdfs:label "INC-2026-0210 Ledger Failover Drill"@en ;
+    ops:affectsService ex:svc-ledger ;
+    ops:incidentSeverity "sev-2" .
+
+ex:inc-2026-0214
+    a ops:Incident ;
+    rdfs:label "INC-2026-0214 Billing Key Rotation"@en ;
+    ops:affectsService ex:svc-billing-api ;
+    ops:incidentSeverity "sev-1" .
+
+ex:scope-platform-ops
+    rdfs:label "Platform Operations Scope"@en .
+
+ex:scope-security-ir
+    rdfs:label "Restricted Security IR Scope"@en .

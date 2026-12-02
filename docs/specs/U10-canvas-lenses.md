@@ -786,7 +786,7 @@ its sharing and depth cuts, and F18's engines can fill them as they are. The rou
 access and budget answers, the library call, the CLI, the MCP tool, the bindings and the
 Why? panel are F18 §2's surfaces for the `why` mode, so F18 Phase 1 adds `whyNot` behind
 them and replaces the search with its demand engine. The tests in
-`crates/sparkles-reasoner/tests/explain.rs` check well-foundedness and the visible leaves on
+`crates/sparkles-reasoner/tests/integration/explain.rs` check well-foundedness and the visible leaves on
 any tree, so they can compare the two engines on the same closures as §3.3 asks. The RDFS
 on read explainer stays as it is, because F17 does not cover that path. The mock's
 explainer gives F18's UI work a backend without a reasoner build.
