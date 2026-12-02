@@ -14,6 +14,8 @@ fn cli(args: &[&str]) -> Command {
         .env_remove("SPARKLES_TOKEN")
         .env_remove("SPARKLES_TEXT_DICTS")
         .env_remove("SPARKLES_GEO_CRS")
+        .env_remove("RUST_BACKTRACE")
+        .env_remove("RUST_LIB_BACKTRACE")
         .env("RUST_LOG", "off");
     cmd
 }
