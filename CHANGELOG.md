@@ -2,6 +2,25 @@
 
 ## Unreleased
 
+### Asynchronous read replicas (F10 Phase 2a)
+
+Sparkles adds single-dataset asynchronous read replicas on `main` under
+[F10 Phase 2a](docs/specs/F10-replication.md#outcome). Datasets persist durable roles
+(`primary`, `replica`, `demoted`) in versioned `replication.json` (format 1) with clean
+refusal of unknown format versions and engine- and HTTP-level write fencing. Followers
+bootstrap from verified primary captures (with RFC 9530 `Content-Digest` piece checks) or
+F05 backups with preserved identity, stream versioned `replication-record` envelopes
+chained by canonical SHA-256 `recordHash` values, apply commits in WAL-batched
+transactions with strict divergence checks, adopt generations online across bulk commits
+and history gaps, synchronize followed settings on `main`, and support cascading
+topologies. Replication supports C12 `replication` endpoint bearer tokens, hot-reloaded
+static mutual TLS peer allowlists (`--tls-client-ca`, `--peer-roster-file`),
+`minCommit` / `Sparkles-Min-Commit` waits with failover lineage verification, manual
+promotion and demotion with crash-safe lineage updates, reseed retaining replaced copies,
+monotonic `CLOCK_BOOTTIME` contact-age readiness drain, `/$/health/primary|replica|read`,
+Prometheus `sparkles_replication_*` metrics, `sparkles replication` CLI subcommands, and
+`services.sparkles.replication` NixOS options. Phases 2b and 3 remain tracked under item 66.
+
 ### Isolated atlas evidence for the streamed response hand-off (item 534)
 
 An isolated quiet `atlas` comparison of `fbe62c12` against its first parent `5369883f` at

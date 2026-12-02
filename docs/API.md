@@ -16515,6 +16515,56 @@ Feedback also counts in the routing counters, so `GET /$/models/usage` shows how
 each pair's answers were kept. It works for the recent asks of the process when history
 is off.
 
+## Replication
+
+Single-dataset asynchronous read replicas on `main` are designed in
+[F10 §13](specs/F10-replication.md#13-replication-and-high-availability-design). Each
+dataset persists its role (`primary`, `replica`, or `demoted`) in `replication.json`
+(format 1) and refuses unrecognized format versions before mutating any file on disk.
+Replicas refuse local data writes and followed-settings mutations with `403` and
+`code: "read-replica"` (including `primary` when configured with `advertise = true`), and
+demoted datasets refuse writes with `403` and `code: "demoted"`.
+
+| Method and path | Needs | Effect |
+|---|---|---|
+| `GET /$/replication/{ds}` | `read` (`replication`) | Reports role, dataset id, lineage, head commit, followers, active captures, holds, or replica lag and contact age. |
+| `GET /$/replication/{ds}/commits` | `read` (`replication`) | Long-polls versioned `replication-record` envelopes (text or binary RDF Patch) chained by SHA-256 `recordHash`. Returns `409 lineage-mismatch` on promotion lineage change and `410 history-gone` when history has expired. |
+| `POST /$/replication/{ds}/captures` | `read` (`replication`) | Opens a consistent capture lease (`Hold::Capture`) and returns a format-1 `CaptureManifest`. Returns `429` with `Retry-After` when `--replication-max-captures` is reached. |
+| `GET /$/replication/{ds}/captures/{id}` | `read` (`replication`) | Returns the open capture's manifest. |
+| `GET /$/replication/{ds}/captures/{id}/files/{*path}?piece=K` | `read` (`replication`) | Streams piece `K` of a captured file with RFC 9530 `Content-Digest: sha-256=:<base64>:`. |
+| `DELETE /$/replication/{ds}/captures/{id}` | `read` (`replication`) | Releases an open capture lease early. |
+| `GET /$/replication/{ds}/settings` | `read` (`replication`) | Returns followed settings on `main` (prefixes, stored queries, reasoning, validation, text, geo and vector configs) with their canonical SHA-256 `tag`. |
+| `POST /$/replication/{ds}/promote` | `server-admin` | Stops the follower, mints a fresh dataset UUID, appends the predecessor lineage in `dataset.json`, and switches the dataset to `primary`. Optional `catchUpSeconds` waits for pending commits to drain. |
+| `POST /$/replication/{ds}/demote` | `server-admin` | Stops any follower and switches the dataset to `demoted`. |
+| `POST /$/replication/{ds}/follow` | `server-admin` | Points a non-primary dataset at an upstream primary URL, subject to outbound policy and HTTPS checks. |
+| `POST /$/replication/{ds}/pause` | `server-admin` | Pauses a replica follower without changing its role. |
+| `POST /$/replication/{ds}/resume` | `server-admin` | Resumes a paused replica follower unless it is diverged. |
+| `POST /$/replication/{ds}/reseed` | `server-admin` | Replaces a replica in place from a verified primary capture while keeping the replaced directory on disk. |
+| `GET /$/health/primary` | public | Answers `200` when at least one open dataset has role `primary`, else `503`. |
+| `GET /$/health/replica` | public | Answers `200` when at least one replica dataset is ready, else `503`. |
+| `GET /$/health/read` | public | Answers `200` when at least one non-demoted dataset is ready to serve reads, else `503`. |
+
+Replication read routes require whole-dataset `read` permission on the `replication`
+endpoint in C12 access policies, or a verified mutual-TLS client certificate signed by
+`--tls-client-ca` whose leaf SPKI SHA-256 appears in `--peer-roster-file` or `[[peers]]`.
+Graph-limited grants receive `403` on replication endpoints.
+
+Read requests accept `minCommit` (or `Sparkles-Min-Commit`) and `minCommitWait` (or
+`Sparkles-Min-Commit-Wait`, capped at 60 s), and replicas also honor `at=commit:N`. When
+`Sparkles-Dataset-Id` is sent alongside `minCommit`, Sparkles verifies the dataset id and
+its promotion lineage, returning `409 commit-not-in-lineage` for commits past a failover
+fork or `409 dataset-id-mismatch` for unrelated datasets. A request that times out before
+the target commit arrives returns `503 commit-not-visible` with `Retry-After: 1`. Replica
+responses carry an RFC 9651 `Sparkles-Replication` header reporting role, state and lag.
+
+`/$/ready` and `/$/ready/{ds}` include each dataset's replication readiness and return
+`503` when a replica is bootstrapping, paused, diverged, stalled, past configured lag
+limits, or past its monotonic `CLOCK_BOOTTIME` contact-age limit (default 15 s, or
+`max(max_lag_seconds, 15 s)`). `/$/metrics` exports the twelve `sparkles_replication_*`
+Prometheus series covering role, state, commit lag, time lag, contact age, followers,
+active captures, applied commits, bytes transferred, errors by kind, reseeds and
+`minCommit` waits.
+
 ## Git sync
 
 A dataset imports a canonical Git tree onto a `git/<remote>/<ref>` tracking branch as a

@@ -9,6 +9,7 @@ Sparkles runs as a single binary packaged for NixOS, Home Manager, Docker, and K
 | [Memory and resource limits](#memory-and-resource-limits) | Shared caches, derived-table cache, query admission pool, per-query budgets, and storage quotas. |
 | [Observability](#observability) | Audit events, structured access logs, Prometheus metrics, and OpenTelemetry traces/metrics/logs. |
 | [Backups](#backups) | Deduplicated file-system and S3 backup repositories, encryption, verification, and lifecycle policies. |
+| [Replication](#replication) | Single-dataset asynchronous read replicas on `main`, verified bootstrap, static mutual TLS, `minCommit` waits and manual promotion. |
 | [Upgrades and on-disk formats](#upgrades-and-on-disk-formats) | Format registry, `sparkles migrate`, parallel degraded startup, health probes, and graceful shutdown. |
 | [Interrupted dataset deletes](#interrupted-dataset-deletes) | Recovery decisions, retained copies and startup warnings. |
 | [API compatibility](#api-compatibility) | Compatibility policy and current development-baseline checks. |
@@ -73,6 +74,14 @@ Archive selection leaves manifests and control files in the backend's default st
 class. Copy retries compare published manifests and check blob presence and stored size
 with HEAD. Reuse of archived destination blobs also uses HEAD. Thaw blobs in S3 before
 restoring them, copying their data out of an archive, or running full data verification.
+
+### Replication
+
+Sparkles supports single-dataset asynchronous read replicas on the `main` branch ([F10](../specs/F10-replication.md), [API.md](../API.md#replication), [USAGE.md](../USAGE.md#replication)). Replicas preserve primary commit numbers, timestamps, blank-node identities, annotations and optional change digests while refusing local data writes and followed-settings mutations with `403`.
+
+* **Verified bootstrap and catch-up.** Empty replicas bootstrap from a consistent primary capture with RFC 9530 piece digests or from an F05 backup repository with preserved dataset identity. Online generation adoption handles bulk commits and history gaps without reducing visible commit numbers for active readers.
+* **Authentication and transport.** Replication endpoints require whole-dataset read access on the `replication` endpoint in C12 access policies, or a static mutual TLS peer certificate verified against `--tls-client-ca` whose leaf SPKI SHA-256 appears in `--peer-roster-file` or `[[peers]]`. Bearer token files re-read per request, and peer rosters reload on `SIGHUP` and file changes.
+* **Read-your-writes, failover and readiness.** Read requests accept `minCommit` or `Sparkles-Min-Commit` with lineage verification across promotions. Manual promotion mints a fresh dataset UUID, records the predecessor lineage in `dataset.json`, and allows followers at or before the fork commit to adopt the new lineage automatically, while diverged replicas require an operator reseed that retains the replaced directory. Readiness probes (`/$/ready`, `/$/health/primary`, `/$/health/replica`, `/$/health/read`) and `sparkles_replication_*` Prometheus metrics report lag and monotonic `CLOCK_BOOTTIME` primary contact age.
 
 ### Upgrades and on-disk formats
 
@@ -145,7 +154,7 @@ The [API compatibility policy](../DEVELOPMENT.md#api-compatibility) covers HTTP 
 |---|---|
 | NixOS, Home Manager, Docker, and Kubernetes deployment | [NixOS](../USAGE.md#deploying-on-nixos), [Home Manager](../USAGE.md#home-manager), [Docker](../USAGE.md#docker), [Kubernetes (Helm)](../USAGE.md#kubernetes-helm) |
 | Layered settings, secrets, TLS, and declared prefixes | [Declarative settings](../USAGE.md#declarative-dataset-settings), [CLI settings](../USAGE.md#changing-dataset-settings-from-the-command-line), [TLS options](../USAGE.md#internal-certificates-and-tls-options), [Declared prefixes](../USAGE.md#declared-prefixes) |
-| Outbound notifications and backup repositories | [Sending notifications](../USAGE.md#sending-notifications), [Backup repositories](../USAGE.md#backup-repositories) |
+| Outbound notifications, backups and replication | [Sending notifications](../USAGE.md#sending-notifications), [Backup repositories](../USAGE.md#backup-repositories), [Replication](../USAGE.md#replication) |
 | Upgrading databases, health probes, and server startup | [Upgrading databases](../USAGE.md#upgrading-databases), [Endpoints and operations](../USAGE.md#endpoints-and-operations), [Startup API](../API.md#startup) |
 
 ## Known gaps
@@ -154,6 +163,6 @@ Operational limits for single-node deployment, backup scope, encryption at rest,
 
 ## Roadmap
 
-Core design specifications for this area are [C01](../specs/C01-observability-and-budgets.md), [C19](../specs/C19-layered-settings.md), [C20](../specs/C20-declared-prefixes.md), [C21](../specs/C21-outbound-notifications.md), [F05](../specs/F05-snapshot-repositories/README.md), [F11](../specs/F11-encryption-at-rest.md), [X08](../specs/X08-disk-spill-and-server-memory.md), and [X12](../specs/X12-release-engineering.md).
+Core design specifications for this area are [C01](../specs/C01-observability-and-budgets.md), [C19](../specs/C19-layered-settings.md), [C20](../specs/C20-declared-prefixes.md), [C21](../specs/C21-outbound-notifications.md), [F05](../specs/F05-snapshot-repositories/README.md), [F10](../specs/F10-replication.md), [F11](../specs/F11-encryption-at-rest.md), [X08](../specs/X08-disk-spill-and-server-memory.md), and [X12](../specs/X12-release-engineering.md).
 
 The central [roadmap](../ROADMAP.md) owns priorities and dependencies, and its [completion paths](../ROADMAP.md#completion-paths-for-partially-complete-specs) link partially complete specs to their remaining work and acceptance criteria.

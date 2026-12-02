@@ -1,22 +1,22 @@
 # F10: Applying RDF Patch, replication and read replicas
 
-> **Status:** implemented in part (Phase 1). Phases 2a, 2b and 3 are fully specified in
-> [§13](#13-replication-and-high-availability-design) and remain unimplemented under
-> roadmap item 66.
+> **Status:** implemented in part (Phases 1 and 2a). Phases 2b and 3 are specified in
+> [§13](#13-replication-and-high-availability-design) and remain under roadmap item 66.
 >
 > **Phases:** Phase 1 applies RDF Patch to a dataset, as Fuseki's `patch` operation does,
 > in the text and binary forms, with `H prev` as an optimistic concurrency check. It is
 > built. Phase 2a adds single-dataset asynchronous read replicas on `main`, verified
 > capture and backup bootstrap, static mutual TLS or bearer authentication and manual
-> promotion. Phase 2b adds branch and multi-dataset replication, managed metadata and
+> promotion. It is built. Phase 2b adds branch and multi-dataset replication, managed metadata and
 > paused durable job replication, encrypted-capture re-encryption and single-use peer
 > enrollment. Phase 3 adds continuous archiving to a backup repository, replicated
 > cluster authority state, strict synchronous quorum acknowledgement, dual-fenced lease
 > failover, optional write forwarding and Kubernetes high availability.
 >
-> **User docs:** [Applying RDF Patch](../API.md#applying-rdf-patch) in the API reference,
-> and `sparkles patch` and `sparkles rdfpatch` in
-> [the usage guide](../USAGE.md#command-line-tools).
+> **User docs:** [Applying RDF Patch](../API.md#applying-rdf-patch) and
+> [Replication](../API.md#replication) in the API reference,
+> [Replication](../USAGE.md#replication) and `sparkles patch`, `sparkles rdfpatch` and
+> `sparkles replication` in [the usage guide](../USAGE.md#command-line-tools).
 >
 > Sections 1 through 10 preserve the original design as written before Phase 1. Section 13
 > completes the replication and high-availability design and resolves open questions 15
@@ -3363,6 +3363,43 @@ commits, and refuses either mismatch with 412. This preserves the default replic
 contract that ignores a foreign body `prev`, while preventing an authoring draft from
 writing into a replacement dataset or branch with the same name and commit number.
 
+
+**Phase 2a delivered** single-dataset asynchronous read replicas on `main`. Phases 2b and 3
+remain open under roadmap item 66.
+
+* **Core engine and versioned formats (`sparkles-core`, `sparkles`).** Added durable dataset
+  roles (`Primary`, `Replica`, `Demoted`) persisted in versioned `replication.json` (format 1)
+  with fail-closed refusal of unknown format versions before any disk mutation, write fencing
+  across `Store` mutation paths (`Error::ReadReplica`, `Error::Demoted`), versioned
+  `replication-record` envelopes (format 1) with an unconditional canonical SHA-256
+  `recordHash` chain in text and binary RDF Patch wire forms, batched
+  `Store::apply_replicated_envelopes` preserving primary commit numbers, timestamps, kinds,
+  flags, blank-node identities (including triple terms), annotations and optional F06 digests
+  while detecting divergence strictly (`Error::Diverged`), online `Store::adopt_generation`
+  for bulk commits and history gaps without decreasing visible commits, crash-safe
+  `Store::promote` (via a `promoting` marker in `replication.json`) and `Store::adopt_lineage`
+  updating `dataset.json`'s `lineage` and reidentifying metadata files atomically, and bounded
+  `Hold::Replica` and `Hold::Capture` history leases.
+* **Server endpoints, follower runtime, authentication and operations (`sparkles-server`,
+  `nix/module.nix`).** Added primary endpoints `GET /$/replication/{ds}`, long-poll streaming
+  `GET /$/replication/{ds}/commits` (`409 lineage-mismatch`, `410 history-gone`),
+  `POST/GET/DELETE /$/replication/{ds}/captures` with RFC 9530 `Content-Digest` piece
+  downloads, and `GET /$/replication/{ds}/settings` for followed settings on `main`. Added the
+  follower runtime supporting verified primary capture and F05 backup (`identity = keep`)
+  bootstrap, automatic lineage following, settings synchronization, `CLOCK_BOOTTIME` contact
+  age with zero-lag disconnect readiness drain (`max_contact_age`), admin endpoints
+  (`promote`, `demote`, `follow`, `pause`, `resume`, `reseed` preserving replaced copies),
+  `minCommit` / `Sparkles-Min-Commit` and replica `at=commit:N` waits with lineage checks,
+  `Sparkles-Replication` response headers, `/$/health/primary|replica|read`, `/$/ready`
+  integration, Prometheus `sparkles_replication_*` metrics, C12 `replication` endpoint
+  authorization, static mutual TLS peer allowlists (`--tls-client-ca`, `--peer-roster-file`
+  with hot reload), `sparkles replication` CLI subcommands (online and offline `--loc`), and
+  `services.sparkles.replication` / `services.sparkles.tls.clientCaFile` NixOS options.
+* **Remaining in Phases 2b and 3.** Branch and multi-dataset family replication, managed
+  metadata and paused C26 durable job replication, F11 encrypted-capture re-encryption,
+  built-in CA join tokens, continuous archiving to backup repositories, replicated cluster
+  authority state, strict synchronous quorum acknowledgement, dual-fenced lease failover,
+  write forwarding and Kubernetes HA remain deferred to Phases 2b and 3.
 
 **Phase 1 delivered on 2026-10-02** as applying RDF Patch, a Jena and Fuseki compatibility
 feature. Phases 2 and 3 are deferred. The maintainer decided during Phase 1 that

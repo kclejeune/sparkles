@@ -2149,6 +2149,50 @@ Each compaction makes the next incremental backup upload the whole new generatio
 retention window keeps the old generation until its commits age out. Raise the ratio or
 the minimum interval for datasets where that costs too much.
 
+## Replication
+
+Sparkles runs single-dataset asynchronous read replicas on `main` through `sparkles serve`
+flags, a TOML configuration file reloaded on `SIGHUP`, the `sparkles replication` CLI, or
+the NixOS module. See [API.md](API.md#replication) for the HTTP endpoints and headers.
+
+Start a replica against an HTTPS primary using CLI flags or a configuration file:
+
+```sh
+sparkles serve --port 3031 --data /srv/replica \
+  --replica-of https://primary.example.org:3030 \
+  --replicate catalog \
+  --replication-token-file /run/secrets/replication-token
+
+sparkles serve --port 3031 --data /srv/replica \
+  --replication-config /etc/sparkles/replication.toml
+```
+
+A primary serving static mutual TLS peers passes `--tls-cert`, `--tls-key`,
+`--tls-client-ca`, and `--peer-roster-file` (mapping `node_id`, `role`, and leaf
+`leaf_spki_sha256` entries, reloaded on `SIGHUP` and file modification). Followers re-read
+`token_file` on every request so bearer credentials rotate without restarting the server.
+
+`sparkles replication` manages replicas online through `--server URL --dataset DS` or
+offline through `--loc DB_PATH` for `status` and `promote`:
+
+```sh
+sparkles replication status --server https://replica.example.org:3031 --dataset catalog
+sparkles replication pause --server https://replica.example.org:3031 --dataset catalog
+sparkles replication resume --server https://replica.example.org:3031 --dataset catalog
+sparkles replication promote --server https://replica.example.org:3031 --dataset catalog --catch-up 10
+sparkles replication demote --server https://primary.example.org:3030 --dataset catalog
+sparkles replication follow --server https://replica2.example.org:3031 --dataset catalog \
+  --primary https://replica.example.org:3031
+sparkles replication reseed --server https://replica2.example.org:3031 --dataset catalog
+sparkles replication status --loc /srv/replica/databases/catalog
+sparkles replication promote --loc /srv/replica/databases/catalog
+```
+
+On NixOS, `services.sparkles.replication` exposes `configFile`, `peerRosterFile`,
+`tokenFile`, `replicaOf`, `replicate`, `minCommitWaitSeconds`, `holdTtlSeconds`,
+`captureTtlSeconds` and `maxCaptures`, alongside `services.sparkles.tls.clientCaFile`.
+Secret files (`tokenFile` and `configFile`) must be absolute paths outside `/nix/store`.
+
 ## Backup repositories
 
 Backup repositories (see [API.md](API.md#backup-repositories)) also work offline, on a
