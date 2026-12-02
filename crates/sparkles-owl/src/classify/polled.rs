@@ -133,11 +133,11 @@ pub(super) fn insert_checked<T: CopySetKey, E>(
         budget: ComparisonPoll(&|| {
             // User code may order OWL values during a poll. Suspend this
             // insertion's controller so that ordering uses the normal comparator.
-            // SAFETY: null suspends the hook for the duration of this guard.
-            let _suspended = unsafe { set_insert_hook::Scope::replace(std::ptr::null()) };
-            (poll.borrow_mut())().map_err(|err| {
-                error.replace(Some(err));
-                Error::Cancelled
+            set_insert_hook::suspend(|| {
+                (poll.borrow_mut())().map_err(|err| {
+                    error.replace(Some(err));
+                    Error::Cancelled
+                })
             })
         }),
         steps: Cell::new(*steps),
@@ -147,10 +147,12 @@ pub(super) fn insert_checked<T: CopySetKey, E>(
         ctx: std::ptr::from_ref(&compare).cast(),
         vtable: &SET_INSERT_VTABLE,
     };
-    {
-        // SAFETY: `entry` and `compare` outlive `_scope` on this stack frame.
-        let _scope = unsafe { set_insert_hook::Scope::replace(&entry) };
-        set.insert(value);
+    // SAFETY: `compare` outlives `with_entry` and is only accessed on this thread
+    // while `set.insert(value)` runs.
+    unsafe {
+        set_insert_hook::with_entry(&entry, || {
+            set.insert(value);
+        });
     }
     *steps = compare.steps.get();
     error.into_inner().map_or(Ok(()), Err)
@@ -177,6 +179,80 @@ fn checked_set_insert_suspends_polling_for_reentrant_ordering_and_restores_scope
     assert!(reentered);
     assert!(!set_insert_hook::is_active());
     assert!(set.insert(second));
+    assert_eq!(set.len(), 2);
+}
+
+#[cfg(test)]
+#[test]
+fn checked_set_insert_restores_outer_hook_after_nested_installation_and_unwind() {
+    let prefix = String::from("urn:") + &"x".repeat(256 * 1024);
+    let first = DataProperty::new(format!("{prefix}a"));
+    let second = DataProperty::new(format!("{prefix}b"));
+    let inner_first = DataProperty::new(format!("{prefix}c"));
+    let inner_second = DataProperty::new(format!("{prefix}d"));
+    let inner_third = DataProperty::new(format!("{prefix}e"));
+    let mut set = BTreeSet::from([first.clone()]);
+    let mut outer_polls = 0usize;
+    let mut inner_normal_polls = 0usize;
+    let mut inner_unwind_polls = 0usize;
+
+    let outcome = insert_checked(&mut set, second.clone(), &mut 0, || -> Result<(), ()> {
+        outer_polls += 1;
+        assert!(
+            !set_insert_hook::is_active(),
+            "outer hook must be suspended inside poll"
+        );
+        if outer_polls == 1 {
+            // Nested checked insertion installs and tears down its own hook cleanly.
+            let mut inner_set = BTreeSet::from([inner_first.clone()]);
+            insert_checked(
+                &mut inner_set,
+                inner_second.clone(),
+                &mut 0,
+                || -> Result<(), ()> {
+                    inner_normal_polls += 1;
+                    assert!(!set_insert_hook::is_active());
+                    Ok(())
+                },
+            )
+            .unwrap();
+            assert_eq!(inner_set.len(), 2);
+            assert!(
+                !set_insert_hook::is_active(),
+                "outer suspension must stay intact after nested return"
+            );
+
+            // Nested unwinding checked insertion also restores suspension, letting the
+            // outer hook resume after this poll returns.
+            let mut unwind_set = BTreeSet::from([inner_first.clone()]);
+            let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                insert_checked(
+                    &mut unwind_set,
+                    inner_third.clone(),
+                    &mut 0,
+                    || -> Result<(), ()> {
+                        inner_unwind_polls += 1;
+                        panic!("inner poll unwind");
+                    },
+                )
+            }));
+            assert!(unwound.is_err());
+            assert!(
+                !set_insert_hook::is_active(),
+                "outer suspension must stay intact after nested unwind"
+            );
+        }
+        Ok(())
+    });
+
+    assert!(outcome.is_ok());
+    assert!(
+        outer_polls >= 2,
+        "outer hook must resume after nested installation; got {outer_polls} polls"
+    );
+    assert!(inner_normal_polls >= 1);
+    assert_eq!(inner_unwind_polls, 1);
+    assert!(!set_insert_hook::is_active());
     assert_eq!(set.len(), 2);
 }
 

@@ -39,12 +39,69 @@ mod search;
 
 use serde::{Deserialize, Serialize};
 #[cfg(feature = "text-cjk-dict")]
-pub use sparkles_text::dict;
-#[cfg(feature = "text-cjk-dict")]
 use sparkles_text::filters;
 pub use sparkles_text::{Analyzer, HighlightOpts};
 #[cfg(feature = "text")]
 use sparkles_text::{highlight, lucene};
+
+/// Compiled dictionaries for CJK dictionary analyzers (`ja-dict`, `zh-dict`, `ko-dict`).
+#[cfg(feature = "text-cjk-dict")]
+pub mod dict {
+    use crate::error::Result;
+    use std::path::Path;
+    use std::sync::Arc;
+
+    pub use sparkles_text::dict::{FORMAT_VERSION, Layout, dir, path_of, set_dir};
+
+    /// A compiled dictionary in memory.
+    pub struct Dictionary {
+        inner: Arc<sparkles_text::dict::Dictionary>,
+        /// the SHA-256 of the compiled file, hex
+        pub sha256: String,
+    }
+
+    impl Dictionary {
+        fn from_arc(inner: Arc<sparkles_text::dict::Dictionary>) -> Self {
+            let sha256 = inner.sha256.clone();
+            Self { inner, sha256 }
+        }
+
+        /// Reads a compiled dictionary, checking its magic number, version and hash.
+        pub fn from_bytes(bytes: &[u8]) -> Result<Dictionary> {
+            let inner = sparkles_text::dict::Dictionary::from_bytes(bytes)?;
+            Ok(Self::from_arc(Arc::new(inner)))
+        }
+
+        pub fn layout(&self) -> Layout {
+            self.inner.layout()
+        }
+
+        pub fn words(&self) -> usize {
+            self.inner.words()
+        }
+
+        pub(super) fn tokenizer(&self) -> sparkles_text::dict::DictTokenizer {
+            sparkles_text::dict::DictTokenizer(self.inner.clone())
+        }
+    }
+
+    /// Compiles a dictionary source into Sparkles' format.
+    pub fn compile(source: &Path, layout: Layout) -> Result<Vec<u8>> {
+        Ok(sparkles_text::dict::compile(source, layout)?)
+    }
+
+    /// The installed dictionary of an analyzer (`ja-dict`, …), read once per file version.
+    pub fn load(name: &str) -> Result<Arc<Dictionary>> {
+        let inner = sparkles_text::dict::load(name)?;
+        Ok(Arc::new(Dictionary::from_arc(inner)))
+    }
+
+    /// Writes a compiled dictionary as an analyzer's installed one, replacing any, and
+    /// returns its SHA-256.
+    pub fn install(name: &str, bytes: &[u8]) -> Result<String> {
+        Ok(sparkles_text::dict::install(name, bytes)?)
+    }
+}
 
 /// Which predicates are indexed.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -978,7 +1035,7 @@ mod imp {
                 a.name()
             )));
         }
-        Ok(TextAnalyzer::builder(super::dict::DictTokenizer(d))
+        Ok(TextAnalyzer::builder(d.tokenizer())
             .filter(super::filters::MapFilter(super::filters::lowercase))
             .build())
     }

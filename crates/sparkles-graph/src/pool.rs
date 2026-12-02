@@ -190,6 +190,16 @@ impl Par {
         block: usize,
         f: impl Fn(usize, usize) -> Result<T> + Sync + Send,
     ) -> Result<Vec<T>> {
+        self.try_blocks(n, block, f)
+    }
+
+    #[doc(hidden)]
+    pub fn try_blocks<T: Send, E: Send>(
+        &self,
+        n: usize,
+        block: usize,
+        f: impl Fn(usize, usize) -> std::result::Result<T, E> + Sync + Send,
+    ) -> std::result::Result<Vec<T>, E> {
         let block = block.max(1);
         let nb = n.div_ceil(block);
         let run = |b: usize| f(b * block, ((b + 1) * block).min(n));
@@ -215,6 +225,16 @@ impl Par {
         block: usize,
         f: impl Fn(usize, &mut [T]) -> Result<()> + Sync + Send,
     ) -> Result<()> {
+        self.try_chunks_mut(data, block, f)
+    }
+
+    #[doc(hidden)]
+    pub fn try_chunks_mut<T: Send, E: Send>(
+        &self,
+        data: &mut [T],
+        block: usize,
+        f: impl Fn(usize, &mut [T]) -> std::result::Result<(), E> + Sync + Send,
+    ) -> std::result::Result<(), E> {
         let block = block.max(1);
         let run = |(i, c): (usize, &mut [T])| f(i * block, c);
         match &self.pool {
@@ -222,7 +242,7 @@ impl Par {
                 data.par_chunks_mut(block)
                     .enumerate()
                     .map(run)
-                    .collect::<Result<Vec<()>>>()
+                    .collect::<std::result::Result<Vec<()>, E>>()
                     .map(|_| ())
             }),
             _ => data.chunks_mut(block).enumerate().try_for_each(run),

@@ -18,7 +18,7 @@ const PREFIXES: &str = "PREFIX ex: <http://ex/> PREFIX algo: <urn:x-sparkles:alg
 
 mod betweenness_weight_domain {
     use super::*;
-    use sparkles_core::algo::AlgoError as Error;
+    use sparkles_core::Error;
     use sparkles_core::algo::{
         Aggregate, Control, Graph, Par, RawEdges, betweenness, pagerank, traverse,
     };

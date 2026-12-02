@@ -208,21 +208,30 @@ pub mod set_insert_hook {
         static ACTIVE: Cell<*const Entry> = const { Cell::new(std::ptr::null()) };
     }
 
-    pub struct Scope(*const Entry);
+    struct Restore(*const Entry);
 
-    impl Scope {
-        /// # Safety
-        /// `next` must either be null or point to a valid [`Entry`] whose `ctx` outlives
-        /// this [`Scope`] guard on the current thread.
-        pub unsafe fn replace(next: *const Entry) -> Self {
-            Self(ACTIVE.replace(next))
-        }
-    }
-
-    impl Drop for Scope {
+    impl Drop for Restore {
         fn drop(&mut self) {
             ACTIVE.set(self.0);
         }
+    }
+
+    /// Run `f` with `entry` installed as the active comparator hook on the current thread,
+    /// restoring the previous hook on return or unwind.
+    ///
+    /// # Safety
+    /// `entry.ctx` must remain valid for any callback in `entry.vtable` invoked during `f`
+    /// on the current thread.
+    pub unsafe fn with_entry<R>(entry: &Entry, f: impl FnOnce() -> R) -> R {
+        let _restore = Restore(ACTIVE.replace(std::ptr::from_ref(entry)));
+        f()
+    }
+
+    /// Suspend any active comparator hook on the current thread for the duration of `f`,
+    /// restoring the previous hook on return or unwind.
+    pub fn suspend<R>(f: impl FnOnce() -> R) -> R {
+        let _restore = Restore(ACTIVE.replace(std::ptr::null()));
+        f()
     }
 
     #[inline]
@@ -261,8 +270,8 @@ pub mod set_insert_hook {
         if ptr.is_null() {
             return None;
         }
-        // SAFETY: non-null pointers are installed only via `Scope::replace` for the
-        // duration of an active stack frame on this thread.
+        // SAFETY: non-null pointers are installed only via `with_entry` for the
+        // duration of an active lexical stack frame on this thread.
         let entry = unsafe { &*ptr };
         Some(T::dispatch(entry, a, b))
     }
@@ -3245,5 +3254,85 @@ mod tests {
         });
         assert_eq!(res, Err(()));
         assert_eq!(ann_checks, 7);
+    }
+
+    #[test]
+    fn set_insert_hook_nested_scopes_and_suspend_restore_outer_entry() {
+        use std::cell::Cell;
+
+        fn cmp_tag<T>(ctx: *const (), _a: &T, _b: &T) -> Ordering {
+            // SAFETY: `ctx` points to a stack-local `Cell<usize>` alive for `with_entry`.
+            let counter = unsafe { &*ctx.cast::<Cell<usize>>() };
+            counter.set(counter.get() + 1);
+            Ordering::Equal
+        }
+
+        static VTABLE: set_insert_hook::Vtable = set_insert_hook::Vtable {
+            cmp_ce: cmp_tag::<ClassExpression>,
+            cmp_dr: cmp_tag::<DataRange>,
+            cmp_dp: cmp_tag::<DataProperty>,
+            cmp_facet: cmp_tag::<FacetRestriction>,
+            cmp_ind: cmp_tag::<Individual>,
+            cmp_lit: cmp_tag::<Literal>,
+            cmp_ope: cmp_tag::<ObjectPropertyExpression>,
+        };
+
+        let a = DataProperty::new("urn:a");
+        let b = DataProperty::new("urn:b");
+        let outer_hits = Cell::new(0usize);
+        let inner_hits = Cell::new(0usize);
+        let outer = set_insert_hook::Entry {
+            ctx: std::ptr::from_ref(&outer_hits).cast(),
+            vtable: &VTABLE,
+        };
+        let inner = set_insert_hook::Entry {
+            ctx: std::ptr::from_ref(&inner_hits).cast(),
+            vtable: &VTABLE,
+        };
+
+        assert!(!set_insert_hook::is_active());
+        assert_eq!(a.cmp(&b), Ordering::Less);
+
+        // SAFETY: `outer_hits` and `inner_hits` outlive their respective `with_entry` calls.
+        unsafe {
+            set_insert_hook::with_entry(&outer, || {
+                assert!(set_insert_hook::is_active());
+                assert_eq!(a.cmp(&b), Ordering::Equal);
+                assert_eq!(outer_hits.get(), 1);
+
+                set_insert_hook::suspend(|| {
+                    assert!(!set_insert_hook::is_active());
+                    assert_eq!(a.cmp(&b), Ordering::Less);
+                });
+                assert!(set_insert_hook::is_active());
+                assert_eq!(outer_hits.get(), 1);
+
+                set_insert_hook::with_entry(&inner, || {
+                    assert_eq!(a.cmp(&b), Ordering::Equal);
+                    assert_eq!(inner_hits.get(), 1);
+                    assert_eq!(outer_hits.get(), 1);
+                });
+
+                // Outer entry is restored after inner returns.
+                assert_eq!(a.cmp(&b), Ordering::Equal);
+                assert_eq!(outer_hits.get(), 2);
+
+                // Outer entry is also restored if an inner scope unwinds.
+                let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    set_insert_hook::with_entry(&inner, || {
+                        assert_eq!(a.cmp(&b), Ordering::Equal);
+                        panic!("inner scope unwind");
+                    });
+                }));
+                assert!(unwound.is_err());
+                assert_eq!(inner_hits.get(), 2);
+                assert!(set_insert_hook::is_active());
+                assert_eq!(a.cmp(&b), Ordering::Equal);
+                assert_eq!(outer_hits.get(), 3);
+            });
+        }
+
+        assert!(!set_insert_hook::is_active());
+        assert_eq!(a.cmp(&b), Ordering::Less);
     }
 }

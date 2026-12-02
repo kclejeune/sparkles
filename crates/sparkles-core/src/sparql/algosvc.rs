@@ -26,7 +26,7 @@ use super::table::{Materialized, Table, VarId};
 use super::value::Value;
 use crate::algo::graph::OwnedRawEdges;
 use crate::algo::memory::{self, Buffer, Reservation, Work};
-use crate::algo::{self, Aggregate, Control, Graph, Par, QueryControlExt};
+use crate::algo::{self, Aggregate, Control, Graph, Par};
 use crate::error::{Error, Result};
 use crate::id::{Id, Tag};
 use crate::index::{Perm, pad};
@@ -1275,7 +1275,7 @@ pub(super) fn run(
     match spec.graph_var {
         None => each(&spec.proj.graph, None)?,
         Some(_) => ctx.snap.for_each_graph_id_checked(
-            || Ok(ctl.check()?),
+            || ctl.check(),
             |g| {
                 if spec.proj.graph.accepts(g.0) {
                     each(&GraphFilter::One(g.0), Some(g))?;
@@ -1456,7 +1456,7 @@ impl<'a> Text<'a> {
             .checked_add(text.len())
             .ok_or_else(|| bad("text capacity overflows"))?;
         self.bytes.reserve("algorithm-text", n, self.ctl)?;
-        Ok(self.bytes.extend(text)?)
+        self.bytes.extend(text)
     }
     fn formatted(&mut self, result: std::fmt::Result) -> Result<()> {
         if let Some(error) = self.error.take() {
@@ -1599,7 +1599,7 @@ pub(super) fn table_capacity(t: &Table) -> Result<u64> {
     let data = t.cols.iter().try_fold(0u64, |n, c| {
         memory::sum(&[n, memory::bytes::<Id>(c.capacity())?])
     })?;
-    Ok(memory::sum(&[
+    memory::sum(&[
         data.max(if t.width() == 0 {
             memory::bytes::<Id>(t.len)?
         } else {
@@ -1609,7 +1609,7 @@ pub(super) fn table_capacity(t: &Table) -> Result<u64> {
         memory::bytes::<Vec<Id>>(t.cols.capacity())?,
         memory::bytes::<VarId>(t.sorted.capacity())?,
         128,
-    ])?)
+    ])
 }
 fn summary(ctx: &Ctx, g: &Graph, mut stats: algo::Stats, ctl: &Control) -> Result<Id> {
     stats.insert("nodes".into(), g.n().into());
@@ -2361,7 +2361,7 @@ fn triple_id(ctx: &Ctx, s: u64, p: u64, o: u64, ctl: &Control) -> Result<Option<
         let bound = memory::bytes::<u8>(need)?
             .checked_mul(2)
             .ok_or_else(|| bad("lookup scratch overflows"))?;
-        Ok(scratch.grow_to(bound)?)
+        scratch.grow_to(bound)
     })? {
         return Ok(Some(Id::vocab(id)));
     }
@@ -2778,7 +2778,7 @@ fn build_graph_in_graph(
         ctl.check()?;
         nodes.dedup(ctl)?;
     }
-    Ok(Graph::build_owned(
+    Graph::build_owned(
         OwnedRawEdges {
             nodes,
             src: col.src,
@@ -2789,7 +2789,7 @@ fn build_graph_in_graph(
         proj.aggregate,
         par,
         ctl,
-    )?)
+    )
 }
 
 #[cfg(test)]
@@ -3482,7 +3482,7 @@ mod projection_capacity_tests {
         ));
         assert!(matches!(
             memory::bytes::<Id>(usize::MAX),
-            Err(algo::AlgoError::Invalid(_))
+            Err(Error::Invalid(_))
         ));
         drop(hook);
     }
@@ -3809,14 +3809,11 @@ mod projection_capacity_tests {
         assert!(!hit);
         // Genuine refused initialization does not publish partial incoming storage.
         let short = Control::for_query(&ctx, 0).unwrap();
-        assert!(matches!(
-            g.inn(&short),
-            Err(algo::AlgoError::BudgetExceeded(_))
-        ));
+        assert!(matches!(g.inn(&short), Err(Error::BudgetExceeded(_))));
         drop(short);
         let prior = ctx.memory().live.load(Ordering::Acquire);
         let scope = memory::probe::install(|_| {}, Some("incoming-edges"));
-        assert!(matches!(g.inn(&ctl), Err(algo::AlgoError::Invalid(_))));
+        assert!(matches!(g.inn(&ctl), Err(Error::Invalid(_))));
         drop(scope);
         assert_eq!(ctx.memory().live.load(Ordering::Acquire), prior);
         let incoming = g.inn(&ctl).unwrap();

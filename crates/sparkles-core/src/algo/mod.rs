@@ -1,13 +1,14 @@
-//! Whole-graph algorithms re-exported from `sparkles-graph`, plus the dataset projection
-//! catalog (`catalog`) and query-memory adapter (`QueryControlExt`).
+//! Whole-graph algorithms backed by `sparkles-graph`, preserving the `sparkles_core::Result`
+//! signatures, concrete cancellation handles, dataset projection catalog (`catalog`), and
+//! query-memory adapter.
 
 pub mod catalog;
 
-pub use sparkles_graph::{
-    Aggregate, CHECK_EVERY, Control, Csr, Error as AlgoError, Graph, Par, RawEdges, Stats,
-    betweenness, cache, community, components, fastrp, graph, kcore, labelprop, memory, node2vec,
-    pagerank, pool, similarity, traverse, triangles,
-};
+pub use graph::{Aggregate, Csr, Graph, RawEdges};
+pub use pool::Par;
+#[cfg(test)]
+pub(crate) use sparkles_graph::CHECK_EVERY;
+pub use sparkles_graph::Stats;
 
 #[cfg(feature = "failpoints")]
 pub use sparkles_graph::{CheckObserver, CheckOutcome, set_check_observer};
@@ -18,6 +19,7 @@ use crate::error::{Budget, BudgetKind, Error, Result};
 use std::any::Any;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::time::Instant;
 
 pub(crate) struct ServiceMemory {
     pub(crate) ledger: Arc<crate::sparql::query_memory::QueryMemoryLedger>,
@@ -105,17 +107,77 @@ impl sparkles_graph::MemoryHook for ServiceMemoryHandle {
     }
 }
 
-pub(crate) trait QueryControlExt: Sized {
-    fn for_query(ctx: &crate::sparql::Ctx, limit: u64) -> Result<Self>;
-    fn query_frame(&self) -> Result<Self>;
-    fn output_lease(
-        &self,
-        bytes: u64,
-    ) -> Result<Option<crate::sparql::query_memory::QueryMemoryLease>>;
-}
+/// The cancel flag, the deadline and the memory budget of one algorithm call. Cheap to
+/// clone, and shared by the worker threads of the call.
+#[derive(Clone)]
+pub struct Control(sparkles_graph::Control);
 
-impl QueryControlExt for Control {
-    fn for_query(ctx: &crate::sparql::Ctx, limit: u64) -> Result<Self> {
+impl Control {
+    #[inline]
+    pub(crate) fn as_inner(&self) -> &sparkles_graph::Control {
+        &self.0
+    }
+
+    /// A call that stops when `cancel` is set or the deadline passes, and holds at most
+    /// `mem_limit` bytes of estimated memory (`u64::MAX`: no limit).
+    pub fn new(cancel: Arc<AtomicBool>, deadline: Option<Instant>, mem_limit: u64) -> Control {
+        Control(sparkles_graph::Control::new(cancel, deadline, mem_limit))
+    }
+
+    /// [`new`](Self::new) that also stops when any flag of `cancellation` is set.
+    pub fn with_cancellation(
+        cancel: Arc<AtomicBool>,
+        cancellation: Option<crate::task::Cancellation>,
+        deadline: Option<Instant>,
+        mem_limit: u64,
+    ) -> Control {
+        Control(sparkles_graph::Control::with_cancellation(
+            cancel,
+            cancellation,
+            deadline,
+            mem_limit,
+        ))
+    }
+
+    /// A call without a deadline, cancel flag or memory limit.
+    pub fn unlimited() -> Control {
+        Control(sparkles_graph::Control::unlimited())
+    }
+
+    /// Fail when the call is cancelled or past its deadline.
+    #[inline]
+    #[cfg_attr(feature = "failpoints", track_caller)]
+    pub fn check(&self) -> Result<()> {
+        Ok(self.0.check()?)
+    }
+
+    /// Hold `bytes` more estimated memory. Fails, holding nothing more, when that would
+    /// pass the limit. Call it before the allocation it accounts for.
+    pub fn charge(&self, bytes: u64) -> Result<()> {
+        Ok(self.0.charge(bytes)?)
+    }
+
+    /// Fail when `bytes` more would pass the limit, without holding them.
+    pub fn require(&self, bytes: u64) -> Result<()> {
+        Ok(self.0.require(bytes)?)
+    }
+
+    /// Give back `bytes` of the memory charged.
+    pub fn release(&self, bytes: u64) {
+        self.0.release(bytes);
+    }
+
+    /// The most estimated memory the call held at once.
+    pub fn peak(&self) -> u64 {
+        self.0.peak()
+    }
+
+    /// The memory the call may still charge.
+    pub fn remaining(&self) -> u64 {
+        self.0.remaining()
+    }
+
+    pub(crate) fn for_query(ctx: &crate::sparql::Ctx, limit: u64) -> Result<Self> {
         let ledger = ctx.memory().clone();
         let owner = ledger.owner(ctx.grant())?;
         ledger.start_call();
@@ -129,24 +191,24 @@ impl QueryControlExt for Control {
             frames: AtomicUsize::new(1),
             closed: AtomicBool::new(false),
         });
-        Ok(Control::with_memory_hook(
+        Ok(Control(sparkles_graph::Control::with_memory_hook(
             ctx.cancel.clone(),
             ctx.cancellation.clone(),
             ctx.current_deadline(),
             limit,
             Arc::new(ServiceMemoryHandle(service)),
-        ))
+        )))
     }
 
-    fn query_frame(&self) -> Result<Self> {
-        Ok(self.new_frame()?)
+    pub(crate) fn query_frame(&self) -> Result<Self> {
+        Ok(Control(self.0.new_frame()?))
     }
 
-    fn output_lease(
+    pub(crate) fn output_lease(
         &self,
         bytes: u64,
     ) -> Result<Option<crate::sparql::query_memory::QueryMemoryLease>> {
-        let Some(hook) = self.memory_hook() else {
+        let Some(hook) = self.0.memory_hook() else {
             return Ok(None);
         };
         let wrapper = hook
@@ -156,8 +218,603 @@ impl QueryControlExt for Control {
         wrapper
             .0
             .ledger
-            .transfer_native(&wrapper.0, bytes, self.local_used())
+            .transfer_native(&wrapper.0, bytes, self.0.local_used())
             .map(Some)
+    }
+
+    #[cfg(any(test, feature = "failpoints"))]
+    pub(crate) fn observed_used(&self) -> u64 {
+        self.0.observed_used()
+    }
+
+    #[cfg(test)]
+    #[allow(dead_code)]
+    pub(crate) fn same(&self, other: &Self) -> bool {
+        self.0.same(&other.0)
+    }
+}
+
+pub mod pool {
+    use super::Control;
+    use crate::error::Result;
+
+    pub use sparkles_graph::pool::{
+        capacity, configure, max_exact_betweenness, max_per_call, set_exact_betweenness_max,
+    };
+    #[cfg(test)]
+    pub(crate) use sparkles_graph::pool::{notify_freed, set_wait_observer, slots_in_use};
+
+    /// The threads of one call. The threads go back to the process when it drops.
+    pub struct Par(sparkles_graph::Par);
+
+    impl Par {
+        #[inline]
+        pub(crate) fn as_inner(&self) -> &sparkles_graph::Par {
+            &self.0
+        }
+
+        /// One thread outside process admission, which runs every loop in the caller.
+        pub fn single() -> Par {
+            Par(sparkles_graph::Par::single())
+        }
+
+        /// A call with exactly `n` threads, outside the process-wide count (tests, benches).
+        pub fn with_threads(n: usize) -> Par {
+            Par(sparkles_graph::Par::with_threads(n))
+        }
+
+        /// Take `requested` threads (0: the call limit), capped by the call limit and the
+        /// process capacity, waiting while they are in use.
+        pub fn acquire(requested: usize, ctl: &Control) -> Result<Par> {
+            Ok(Par(sparkles_graph::Par::acquire(
+                requested,
+                ctl.as_inner(),
+            )?))
+        }
+
+        /// The threads of this call.
+        pub fn threads(&self) -> usize {
+            self.0.threads()
+        }
+
+        /// Run `f(lo, hi)` for each block of `block` indexes of `0..n`, on the call's
+        /// threads, and return the results in block order. Fails with the first error.
+        pub fn blocks<T: Send>(
+            &self,
+            n: usize,
+            block: usize,
+            f: impl Fn(usize, usize) -> Result<T> + Sync + Send,
+        ) -> Result<Vec<T>> {
+            self.0.try_blocks(n, block, f)
+        }
+
+        /// Sort `data`; equal elements are indistinguishable to the caller.
+        pub fn sort<T: Ord + Send>(&self, data: &mut [T]) {
+            self.0.sort(data);
+        }
+
+        /// Run `f(lo, chunk)` on disjoint chunks of `data` of `block` elements, `lo` being
+        /// the index of the chunk's first element.
+        pub fn chunks_mut<T: Send>(
+            &self,
+            data: &mut [T],
+            block: usize,
+            f: impl Fn(usize, &mut [T]) -> Result<()> + Sync + Send,
+        ) -> Result<()> {
+            self.0.try_chunks_mut(data, block, f)
+        }
+    }
+}
+
+pub mod graph {
+    use super::{Control, Par, memory};
+    use crate::error::Result;
+    use std::ops::Deref;
+    use std::sync::Arc;
+
+    pub use sparkles_graph::graph::{Aggregate, Csr, Incoming, RawEdges};
+
+    /// A projection: the nodes and the rows of their out-edges, with the in-edges built when
+    /// an algorithm asks for them.
+    #[derive(Debug)]
+    pub struct Graph {
+        inner: Arc<sparkles_graph::Graph>,
+    }
+
+    impl Deref for Graph {
+        type Target = sparkles_graph::Graph;
+
+        #[inline]
+        fn deref(&self) -> &Self::Target {
+            &self.inner
+        }
+    }
+
+    impl Graph {
+        #[inline]
+        pub(crate) fn as_inner(&self) -> &sparkles_graph::Graph {
+            &self.inner
+        }
+
+        #[inline]
+        pub(crate) fn from_arc(inner: Arc<sparkles_graph::Graph>) -> Self {
+            Self { inner }
+        }
+
+        #[inline]
+        pub(crate) fn clone_inner_arc(&self) -> Arc<sparkles_graph::Graph> {
+            self.inner.clone()
+        }
+
+        #[inline]
+        pub fn n(&self) -> usize {
+            self.inner.n()
+        }
+
+        #[inline]
+        pub fn m(&self) -> usize {
+            self.inner.m()
+        }
+
+        #[inline]
+        pub fn weighted(&self) -> bool {
+            self.inner.weighted()
+        }
+
+        pub fn inn(&self, ctl: &Control) -> Result<Incoming<'_>> {
+            Ok(self.inner.inn(ctl.as_inner())?)
+        }
+
+        pub fn bytes(&self) -> u64 {
+            self.inner.bytes()
+        }
+
+        pub fn estimate(n: u64, m: u64, weighted: bool) -> u64 {
+            sparkles_graph::Graph::estimate(n, m, weighted)
+        }
+
+        pub fn build(raw: RawEdges, agg: Aggregate, par: &Par, ctl: &Control) -> Result<Graph> {
+            Ok(Graph {
+                inner: Arc::new(sparkles_graph::Graph::build(
+                    raw,
+                    agg,
+                    par.as_inner(),
+                    ctl.as_inner(),
+                )?),
+            })
+        }
+
+        pub(crate) fn build_owned(
+            raw: OwnedRawEdges,
+            agg: Aggregate,
+            par: &Par,
+            ctl: &Control,
+        ) -> Result<Graph> {
+            let owned = sparkles_graph::graph::OwnedRawEdges {
+                nodes: raw.nodes.into_inner(),
+                src: raw.src.into_inner(),
+                dst: raw.dst.into_inner(),
+                w: raw.w.map(memory::Buffer::into_inner),
+                symmetric: raw.symmetric,
+            };
+            Ok(Graph {
+                inner: Arc::new(sparkles_graph::Graph::build_owned(
+                    owned,
+                    agg,
+                    par.as_inner(),
+                    ctl.as_inner(),
+                )?),
+            })
+        }
+
+        pub fn simple(&self, ctl: &Control) -> Result<Csr> {
+            Ok(self.inner.simple(ctl.as_inner())?)
+        }
+
+        pub fn weighted_sym(&self, ctl: &Control) -> Result<Csr> {
+            Ok(self.inner.weighted_sym(ctl.as_inner())?)
+        }
+
+        pub(crate) fn base_bytes(&self) -> Result<u64> {
+            Ok(self.inner.base_bytes()?)
+        }
+
+        #[allow(dead_code)]
+        pub(crate) fn cache_bytes(&self) -> Result<u64> {
+            Ok(self.inner.cache_bytes()?)
+        }
+    }
+
+    pub(crate) struct OwnedRawEdges {
+        pub(crate) nodes: memory::Buffer<u64>,
+        pub(crate) src: memory::Buffer<u64>,
+        pub(crate) dst: memory::Buffer<u64>,
+        pub(crate) w: Option<memory::Buffer<f32>>,
+        pub(crate) symmetric: bool,
+    }
+}
+
+pub mod cache {
+    use super::Graph;
+    use std::sync::Arc;
+
+    pub use sparkles_graph::cache::{clear, set_limit, stats};
+
+    /// The cached projection under `key`.
+    pub fn get(key: &str) -> Option<Arc<Graph>> {
+        sparkles_graph::cache::get_owner::<Graph>(key)
+            .or_else(|| sparkles_graph::cache::get(key).map(|g| Arc::new(Graph::from_arc(g))))
+    }
+
+    /// Keep `graph` under `key`, evicting the least recently used projections to make room.
+    pub fn put(key: String, graph: Arc<Graph>) {
+        let inner = graph.clone_inner_arc();
+        sparkles_graph::cache::put_with_owner(key, inner, graph);
+    }
+}
+
+pub mod betweenness {
+    use super::{Control, Graph, Par};
+    use crate::error::Result;
+
+    pub use sparkles_graph::betweenness::Params;
+
+    pub fn run(g: &Graph, p: &Params, par: &Par, ctl: &Control) -> Result<Vec<f64>> {
+        Ok(sparkles_graph::betweenness::run(
+            g.as_inner(),
+            p,
+            par.as_inner(),
+            ctl.as_inner(),
+        )?)
+    }
+}
+
+pub mod community {
+    use super::{Control, Graph};
+    use crate::error::Result;
+
+    pub use sparkles_graph::community::{Output, Params};
+
+    pub fn run(g: &Graph, p: &Params, ctl: &Control) -> Result<Output> {
+        Ok(sparkles_graph::community::run(
+            g.as_inner(),
+            p,
+            ctl.as_inner(),
+        )?)
+    }
+}
+
+pub mod components {
+    use super::{Control, Graph, Par};
+    use crate::error::Result;
+
+    pub use sparkles_graph::components::Components;
+
+    pub fn wcc(g: &Graph, par: &Par, ctl: &Control) -> Result<Components> {
+        Ok(sparkles_graph::components::wcc(
+            g.as_inner(),
+            par.as_inner(),
+            ctl.as_inner(),
+        )?)
+    }
+
+    pub fn scc(g: &Graph, ctl: &Control) -> Result<Components> {
+        Ok(sparkles_graph::components::scc(
+            g.as_inner(),
+            ctl.as_inner(),
+        )?)
+    }
+}
+
+pub mod fastrp {
+    use super::{Control, Graph, Par};
+    use crate::error::Result;
+
+    pub use sparkles_graph::fastrp::Params;
+
+    pub fn run(g: &Graph, p: &Params, par: &Par, ctl: &Control) -> Result<Vec<f32>> {
+        Ok(sparkles_graph::fastrp::run(
+            g.as_inner(),
+            p,
+            par.as_inner(),
+            ctl.as_inner(),
+        )?)
+    }
+}
+
+pub mod kcore {
+    use super::{Control, Graph};
+    use crate::error::Result;
+
+    pub fn run(g: &Graph, ctl: &Control) -> Result<Vec<u32>> {
+        Ok(sparkles_graph::kcore::run(g.as_inner(), ctl.as_inner())?)
+    }
+}
+
+pub mod labelprop {
+    use super::{Control, Graph, Par};
+    use crate::error::Result;
+
+    pub use sparkles_graph::labelprop::Output;
+
+    pub fn run(g: &Graph, max_iterations: u32, par: &Par, ctl: &Control) -> Result<Output> {
+        Ok(sparkles_graph::labelprop::run(
+            g.as_inner(),
+            max_iterations,
+            par.as_inner(),
+            ctl.as_inner(),
+        )?)
+    }
+}
+
+pub mod node2vec {
+    use super::{Control, Graph};
+    use crate::error::Result;
+
+    pub use sparkles_graph::node2vec::Params;
+
+    pub fn run(g: &Graph, p: &Params, ctl: &Control) -> Result<Vec<f32>> {
+        Ok(sparkles_graph::node2vec::run(
+            g.as_inner(),
+            p,
+            ctl.as_inner(),
+        )?)
+    }
+}
+
+pub mod pagerank {
+    use super::{Control, Graph, Par};
+    use crate::error::Result;
+
+    pub use sparkles_graph::pagerank::{Output, Params};
+
+    pub fn run(g: &Graph, p: &Params, par: &Par, ctl: &Control) -> Result<Output> {
+        Ok(sparkles_graph::pagerank::run(
+            g.as_inner(),
+            p,
+            par.as_inner(),
+            ctl.as_inner(),
+        )?)
+    }
+}
+
+pub mod similarity {
+    use super::{Control, Graph, Par};
+    use crate::error::Result;
+
+    pub use sparkles_graph::similarity::{Metric, Params};
+
+    pub fn run(g: &Graph, p: &Params, par: &Par, ctl: &Control) -> Result<Vec<(u32, u32, f64)>> {
+        Ok(sparkles_graph::similarity::run(
+            g.as_inner(),
+            p,
+            par.as_inner(),
+            ctl.as_inner(),
+        )?)
+    }
+}
+
+pub mod traverse {
+    use super::{Control, Graph, Par};
+    use crate::error::Result;
+
+    pub use sparkles_graph::traverse::UNREACHED;
+
+    pub fn bfs(g: &Graph, sources: &[u32], par: &Par, ctl: &Control) -> Result<Vec<u32>> {
+        Ok(sparkles_graph::traverse::bfs(
+            g.as_inner(),
+            sources,
+            par.as_inner(),
+            ctl.as_inner(),
+        )?)
+    }
+
+    pub fn sssp(g: &Graph, sources: &[u32], par: &Par, ctl: &Control) -> Result<Vec<f64>> {
+        Ok(sparkles_graph::traverse::sssp(
+            g.as_inner(),
+            sources,
+            par.as_inner(),
+            ctl.as_inner(),
+        )?)
+    }
+}
+
+pub mod triangles {
+    use super::{Control, Graph, Par};
+    use crate::error::Result;
+
+    pub use sparkles_graph::triangles::Clustering;
+
+    pub fn count(g: &Graph, par: &Par, ctl: &Control) -> Result<Vec<u32>> {
+        Ok(sparkles_graph::triangles::count(
+            g.as_inner(),
+            par.as_inner(),
+            ctl.as_inner(),
+        )?)
+    }
+
+    pub fn clustering(g: &Graph, par: &Par, ctl: &Control) -> Result<Clustering> {
+        Ok(sparkles_graph::triangles::clustering(
+            g.as_inner(),
+            par.as_inner(),
+            ctl.as_inner(),
+        )?)
+    }
+
+    pub fn clustering_graphalytics(g: &Graph, par: &Par, ctl: &Control) -> Result<Vec<f64>> {
+        Ok(sparkles_graph::triangles::clustering_graphalytics(
+            g.as_inner(),
+            par.as_inner(),
+            ctl.as_inner(),
+        )?)
+    }
+}
+
+pub(crate) mod memory {
+    use super::Control;
+    use crate::error::Result;
+    use std::ops::{Deref, DerefMut};
+
+    #[cfg(any(test, feature = "failpoints"))]
+    #[allow(unused_imports)]
+    pub use sparkles_graph::memory::probe;
+
+    pub fn bytes<T>(capacity: usize) -> Result<u64> {
+        Ok(sparkles_graph::memory::bytes::<T>(capacity)?)
+    }
+
+    pub fn sum(parts: &[u64]) -> Result<u64> {
+        Ok(sparkles_graph::memory::sum(parts)?)
+    }
+
+    pub fn allocate<T>(name: &'static str, capacity: usize, ctl: &Control) -> Result<Vec<T>> {
+        Ok(sparkles_graph::memory::allocate(
+            name,
+            capacity,
+            ctl.as_inner(),
+        )?)
+    }
+
+    pub struct Reservation(sparkles_graph::memory::Reservation);
+
+    impl Reservation {
+        pub fn new(ctl: &Control, bytes: u64) -> Result<Self> {
+            Ok(Self(sparkles_graph::memory::Reservation::new(
+                ctl.as_inner(),
+                bytes,
+            )?))
+        }
+
+        pub fn grow_to(&mut self, bytes: u64) -> Result<()> {
+            Ok(self.0.grow_to(bytes)?)
+        }
+
+        #[allow(dead_code)]
+        pub fn set(&mut self, bytes: u64) -> Result<()> {
+            Ok(self.0.set(bytes)?)
+        }
+
+        pub fn belongs_to(&self, ctl: &Control) -> bool {
+            self.0.belongs_to(ctl.as_inner())
+        }
+    }
+
+    pub struct Buffer<T>(sparkles_graph::memory::Buffer<T>);
+
+    impl<T> Buffer<T> {
+        pub(super) fn into_inner(self) -> sparkles_graph::memory::Buffer<T> {
+            self.0
+        }
+
+        pub fn new(name: &'static str, capacity: usize, ctl: &Control) -> Result<Self> {
+            Ok(Self(sparkles_graph::memory::Buffer::new(
+                name,
+                capacity,
+                ctl.as_inner(),
+            )?))
+        }
+
+        #[allow(dead_code)]
+        pub fn adopt(values: Vec<T>, ctl: &Control) -> Result<Self> {
+            Ok(Self(sparkles_graph::memory::Buffer::adopt(
+                values,
+                ctl.as_inner(),
+            )?))
+        }
+
+        pub fn capacity(&self) -> usize {
+            self.0.capacity()
+        }
+
+        #[allow(dead_code)]
+        pub fn truncate(&mut self, len: usize) {
+            self.0.truncate(len);
+        }
+
+        pub fn dedup(&mut self, ctl: &Control) -> Result<()>
+        where
+            T: PartialEq,
+        {
+            Ok(self.0.dedup(ctl.as_inner())?)
+        }
+
+        pub fn reserve(&mut self, name: &'static str, need: usize, ctl: &Control) -> Result<()> {
+            Ok(self.0.reserve(name, need, ctl.as_inner())?)
+        }
+
+        pub fn extend(&mut self, values: &[T]) -> Result<()>
+        where
+            T: Copy,
+        {
+            Ok(self.0.extend(values)?)
+        }
+
+        #[allow(dead_code)]
+        pub fn clear(&mut self) {
+            self.0.clear();
+        }
+
+        #[allow(dead_code)]
+        pub fn drain(&mut self) -> std::vec::Drain<'_, T> {
+            self.0.drain()
+        }
+
+        #[inline]
+        pub fn push(&mut self, value: T) -> Result<()> {
+            Ok(self.0.push(value)?)
+        }
+
+        pub fn filled(name: &'static str, capacity: usize, value: T, ctl: &Control) -> Result<Self>
+        where
+            T: Copy,
+        {
+            Ok(Self(sparkles_graph::memory::Buffer::filled(
+                name,
+                capacity,
+                value,
+                ctl.as_inner(),
+            )?))
+        }
+
+        #[allow(dead_code)]
+        pub fn into_output(self) -> Vec<T> {
+            self.0.into_output()
+        }
+    }
+
+    impl<T> Deref for Buffer<T> {
+        type Target = [T];
+
+        #[inline]
+        fn deref(&self) -> &[T] {
+            &self.0
+        }
+    }
+
+    impl<T> DerefMut for Buffer<T> {
+        #[inline]
+        fn deref_mut(&mut self) -> &mut [T] {
+            &mut self.0
+        }
+    }
+
+    pub struct Work<'a>(sparkles_graph::memory::Work<'a>);
+
+    impl<'a> Work<'a> {
+        pub fn new(ctl: &'a Control) -> Result<Self> {
+            Ok(Self(sparkles_graph::memory::Work::new(ctl.as_inner())?))
+        }
+
+        #[inline(always)]
+        pub fn tick(&mut self, phase: &'static str) -> Result<()> {
+            Ok(self.0.tick(phase)?)
+        }
+
+        #[inline(always)]
+        #[allow(dead_code)]
+        pub fn tick_n(&mut self, units: usize, phase: &'static str) -> Result<()> {
+            Ok(self.0.tick_n(units, phase)?)
+        }
     }
 }
 

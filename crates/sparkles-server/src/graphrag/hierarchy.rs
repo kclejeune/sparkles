@@ -156,9 +156,7 @@ pub fn adapt(
     min_size: usize,
     ctl: &Control,
 ) -> Result<Hierarchy, HierarchyError> {
-    let algo = |e: sparkles::algo::AlgoError| {
-        HierarchyError::Algo(sparkles::error::Error::from(e).to_string())
-    };
+    let algo = |e: sparkles::error::Error| HierarchyError::Algo(e.to_string());
     let n = adj.n();
     if let Some(l) = native.iter().find(|l| l.len() != n) {
         return Err(HierarchyError::Malformed(format!(

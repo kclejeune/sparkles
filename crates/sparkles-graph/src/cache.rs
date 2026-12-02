@@ -9,6 +9,7 @@
 
 use super::Graph;
 use parking_lot::Mutex;
+use std::any::Any;
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -25,6 +26,7 @@ pub fn set_limit(bytes: u64) {
 
 struct Entry {
     graph: Arc<Graph>,
+    owner: Option<Arc<dyn Any + Send + Sync>>,
     bytes: u64,
     used: u64,
 }
@@ -68,8 +70,30 @@ pub fn get(key: &str) -> Option<Arc<Graph>> {
     })
 }
 
+#[doc(hidden)]
+pub fn get_owner<T: Send + Sync + 'static>(key: &str) -> Option<Arc<T>> {
+    let mut c = CACHE.lock();
+    c.tick += 1;
+    let tick = c.tick;
+    let entry = c.map.get_mut(key)?;
+    entry.used = tick;
+    entry
+        .owner
+        .as_ref()
+        .and_then(|o| Arc::downcast::<T>(o.clone()).ok())
+}
+
 /// Keep `graph` under `key`, evicting the least recently used projections to make room.
 pub fn put(key: String, graph: Arc<Graph>) {
+    put_entry(key, graph, None);
+}
+
+#[doc(hidden)]
+pub fn put_with_owner<T: Send + Sync + 'static>(key: String, graph: Arc<Graph>, owner: Arc<T>) {
+    put_entry(key, graph, Some(owner));
+}
+
+fn put_entry(key: String, graph: Arc<Graph>, owner: Option<Arc<dyn Any + Send + Sync>>) {
     let limit = LIMIT.load(Ordering::Relaxed);
     // Fixed future retention, whether or not incoming rows are already initialized.
     let Ok(bytes) = graph.cache_bytes() else {
@@ -85,6 +109,7 @@ pub fn put(key: String, graph: Arc<Graph>) {
         key,
         Entry {
             graph,
+            owner,
             bytes,
             used: tick,
         },

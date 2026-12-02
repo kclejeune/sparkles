@@ -1103,7 +1103,10 @@ pub fn install(name: &str, bytes: &[u8]) -> Result<String> {
         return Err(bad(format!("the dictionary's layout does not suit {name}")));
     }
     let path = path_of(name);
-    let parent = path.parent().unwrap_or(Path::new("."));
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
     std::fs::create_dir_all(parent)?;
     // a temporary file of its own, so that concurrent installs each rename a whole file,
     // created with the permissions of a new file (0666 under the umask), since a server
@@ -1124,6 +1127,11 @@ pub fn install(name: &str, bytes: &[u8]) -> Result<String> {
 fn sync_dir(dir: &Path) -> std::io::Result<()> {
     #[cfg(unix)]
     {
+        let dir = if dir.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            dir
+        };
         std::fs::File::open(dir)?.sync_all()?;
     }
     #[cfg(not(unix))]
@@ -1448,5 +1456,38 @@ pub(crate) mod tests {
         std::fs::write(&f, "研究 lots\n").unwrap();
         let e = compile(&f, Layout::Frequency).err().unwrap().to_string();
         assert!(e.contains(":1:"), "{e}");
+    }
+
+    #[test]
+    fn install_with_empty_dir_syncs_current_directory() {
+        const CHILD: &str = "SPARKLES_TEXT_DICT_EMPTY_DIR_TEST";
+        if std::env::var_os(CHILD).is_none() {
+            let tmp = tempfile::tempdir().unwrap();
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "dict::tests::install_with_empty_dir_syncs_current_directory",
+                    "--nocapture",
+                    "--test-threads=1",
+                ])
+                .current_dir(tmp.path())
+                .env(CHILD, "1")
+                .status()
+                .unwrap();
+            assert!(status.success(), "child test failed with {status}");
+            assert!(tmp.path().join("zh-dict.sdict").is_file());
+            return;
+        }
+
+        let src = Path::new("dict.txt");
+        write_frequency(src);
+        let bytes = compile(src, Layout::Frequency).unwrap();
+        set_dir("");
+        assert_eq!(path_of("zh-dict"), PathBuf::from("zh-dict.sdict"));
+        let sha = install("zh-dict", &bytes).unwrap();
+        sync_dir(Path::new("")).unwrap();
+        let loaded = load("zh-dict").unwrap();
+        assert_eq!(loaded.sha256, sha);
+        assert_eq!(loaded.words(), 5);
     }
 }

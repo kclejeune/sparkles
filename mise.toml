@@ -574,7 +574,7 @@ run = "export $(scripts/fetch-test-suites.sh | grep '^SPARKLES_OWL2_TESTS=') && 
 
 [tasks."test:csvw"]
 description = "W3C CSV on the Web conformance: the RDF tests of the CSVW test suite under testsuite/csvw, in minimal and standard mode"
-run = "mbx test -p sparkles-core --test csvw_conformance -- --nocapture"
+run = "mbx test -p sparkles-mapping --test csvw_conformance -- --nocapture"
 
 [tasks."test:bench-scripts"]
 description = "Unit tests of the benchmark record builder and the record comparison (scripts/bench-record.py, bench-regressions.py compare), and the crash harness's own tests (scripts/crash-harness.rs)"
