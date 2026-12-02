@@ -8,7 +8,12 @@ const BIN: &str = env!("CARGO_BIN_EXE_sparkles");
 
 #[track_caller]
 fn expect(args: &[&str], code: i32) -> Output {
-    let o = Command::new(BIN).args(args).output().unwrap();
+    let o = Command::new(BIN)
+        .args(args)
+        .env_remove("RUST_BACKTRACE")
+        .env_remove("RUST_LIB_BACKTRACE")
+        .output()
+        .unwrap();
     assert_eq!(
         o.status.code(),
         Some(code),
