@@ -38,7 +38,8 @@ branches as RDF Patch streams over the change feed, with commit identity preserv
 ## Dependencies
 
 * Item 66 implements the [F10 replication design](../F10-replication.md#13-replication-and-high-availability-design),
-  whose shared `(datasetId, branchId, seq)` replay position contract ([F10 §13.2](../F10-replication.md#132-bootstrap-continuous-archiving-and-shared-replay-contract))
+  whose shared `(datasetId, lineage, branchId, seq)` replay position contract
+  ([F10 §13.2](../F10-replication.md#132-bootstrap-continuous-archiving-and-shared-replay-contract))
   aligns with F25 remotes even though remotes transfer caller-authorized branch RDF Patch
   streams over the change feed and patch logs rather than F10's internal single-primary
   cluster replication stream.
