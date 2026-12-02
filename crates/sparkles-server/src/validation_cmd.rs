@@ -1,13 +1,14 @@
-//! `sparkles validation`: the write-time validation of a database (SHACL, or ShEx with
-//! `--lang shex`): print its status, set it, or turn it off.
+//! Manage a local database's write-time guard through `settings validation` or `validation`.
 
 use anyhow::{Context, Result, bail};
-use clap::Args;
+use clap::{Args, Subcommand};
 use sparkles::Dataset;
-use sparkles::guard::GuardLanguage;
+use sparkles::guard::{GuardLanguage, GuardMode};
 use sparkles::handles::validation::GuardOutcome;
 use sparkles::store::StoreOptions;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+
+const MODES: [&str; 2] = ["reject", "warn"];
 
 #[derive(Args, Debug)]
 pub struct ValidationArgs {
@@ -17,55 +18,10 @@ pub struct ValidationArgs {
     #[arg(long)]
     pub status: bool,
     /// reject or warn
-    #[arg(long, value_parser = ["reject", "warn"])]
+    #[arg(long, value_parser = MODES)]
     pub mode: Option<String>,
-    /// the shape language: shacl, shex, or combined
-    #[arg(long, value_parser = ["shacl", "shex", "combined"])]
-    pub lang: Option<String>,
-    /// shapes graph of the dataset (repeatable; SHACL)
-    #[arg(long)]
-    pub shapes_graph: Vec<String>,
-    /// a shapes file (Turtle, another RDF syntax by its extension, or SHACLC as `.shaclc`
-    /// or `.shc`), stored in the database as Turtle (SHACL); with --shapes-graph, merged
-    /// with the graphs
-    #[arg(long)]
-    pub shapes: Option<PathBuf>,
-    /// a schema file (ShExC, ShExJ, or ShExR in Turtle), copied into the database with
-    /// its imports resolved (ShEx)
-    #[arg(long, value_name = "FILE")]
-    pub schema: Option<PathBuf>,
-    /// the schema's syntax: shexc, shexj or shexr (default: from the file name, else
-    /// sniffed)
-    #[arg(long, value_parser = ["shexc", "shexj", "shexr"], requires = "schema")]
-    pub schema_format: Option<String>,
-    /// a named graph of the dataset that holds the schema in ShExR (repeatable; ShEx),
-    /// read from the state each write leaves and combined with --schema when given
-    #[arg(long, value_name = "IRI")]
-    pub schema_graph: Vec<String>,
-    /// a prefix the shape map may use with --schema-graph, as `ex=http://ex.org/`
-    /// (repeatable)
-    #[arg(long, value_name = "PREFIX=IRI", requires = "schema_graph")]
-    pub schema_prefix: Vec<String>,
-    /// the query shape map, in compact syntax (ShEx), e.g. '{FOCUS a ex:Person}@ex:Person'
-    #[arg(long, value_name = "MAP")]
-    pub shape_map: Option<String>,
-    /// default, union, or graph IRIs (repeatable)
-    #[arg(long)]
-    pub data_graph: Vec<String>,
-    #[arg(long)]
-    pub include_inferences: bool,
-    /// violation, warning or info (SHACL; default violation)
-    #[arg(long)]
-    pub threshold: Option<String>,
-    /// judge a write by the blocking results (SHACL) or nonconformant associations
-    /// (ShEx) it introduces, so those the data already has do not block it (allows
-    /// `--mode reject` on data that does not conform)
-    #[arg(long)]
-    pub grandfather: bool,
-    #[arg(long, default_value_t = 10.0)]
-    pub timeout: f64,
-    #[arg(long, default_value_t = 100)]
-    pub report_limit: usize,
+    #[command(flatten)]
+    config: GuardArgs,
     /// turn validation off
     #[arg(long, conflicts_with_all = ["mode", "status"])]
     pub off: bool,
@@ -73,14 +29,109 @@ pub struct ValidationArgs {
     #[arg(long, default_value = "text")]
     pub format: String,
     #[command(flatten)]
-    pub imports: crate::shex_cmd::ImportArgs,
+    sources: GuardSourceArgs,
+}
+
+#[derive(Subcommand, Debug)]
+pub enum ValidationCmd {
+    /// Print the installed guard configuration and status
+    Status {
+        /// Local database directory
+        #[arg(long)]
+        loc: PathBuf,
+        /// text or json
+        #[arg(long, default_value = "text")]
+        format: String,
+    },
+    /// Install a write-time guard
+    Set(Box<SetArgs>),
+    /// Turn off write-time validation
+    Disable {
+        /// Local database directory
+        #[arg(long)]
+        loc: PathBuf,
+    },
+}
+
+#[derive(Args, Debug)]
+pub struct SetArgs {
+    /// Local database directory
+    #[arg(long)]
+    loc: PathBuf,
+    /// reject or warn
+    #[arg(long, value_parser = MODES)]
+    mode: String,
     #[command(flatten)]
-    pub outbound: crate::outbound::OutboundArgs,
+    config: GuardArgs,
+    #[command(flatten)]
+    sources: GuardSourceArgs,
+}
+
+#[derive(Args, Debug)]
+#[group(skip)]
+struct GuardArgs {
+    /// the shape language: shacl, shex, or combined
+    #[arg(long, value_parser = ["shacl", "shex", "combined"])]
+    lang: Option<String>,
+    /// shapes graph of the dataset (repeatable; SHACL)
+    #[arg(long)]
+    shapes_graph: Vec<String>,
+    /// a shapes file (Turtle, another RDF syntax by its extension, or SHACLC as `.shaclc`
+    /// or `.shc`), stored in the database as Turtle (SHACL); with --shapes-graph, merged
+    /// with the graphs
+    #[arg(long)]
+    shapes: Option<PathBuf>,
+    /// a schema file (ShExC, ShExJ, or ShExR in Turtle), copied into the database with
+    /// its imports resolved (ShEx)
+    #[arg(long, value_name = "FILE")]
+    schema: Option<PathBuf>,
+    /// the schema's syntax: shexc, shexj or shexr (default: from the file name, else
+    /// sniffed)
+    #[arg(long, value_parser = ["shexc", "shexj", "shexr"], requires = "schema")]
+    schema_format: Option<String>,
+    /// a named graph of the dataset that holds the schema in ShExR (repeatable; ShEx),
+    /// read from the state each write leaves and combined with --schema when given
+    #[arg(long, value_name = "IRI")]
+    schema_graph: Vec<String>,
+    /// a prefix the shape map may use with --schema-graph, as `ex=http://ex.org/`
+    /// (repeatable)
+    #[arg(long, value_name = "PREFIX=IRI", requires = "schema_graph")]
+    schema_prefix: Vec<String>,
+    /// the query shape map, in compact syntax (ShEx), e.g. '{FOCUS a ex:Person}@ex:Person'
+    #[arg(long, value_name = "MAP")]
+    shape_map: Option<String>,
+    /// default, union, or graph IRIs (repeatable)
+    #[arg(long)]
+    data_graph: Vec<String>,
+    #[arg(long)]
+    include_inferences: bool,
+    /// violation, warning or info (SHACL; default violation)
+    #[arg(long)]
+    threshold: Option<String>,
+    /// judge a write by the blocking results (SHACL) or nonconformant associations
+    /// (ShEx) it introduces, so those the data already has do not block it (allows
+    /// `--mode reject` on data that does not conform)
+    #[arg(long)]
+    grandfather: bool,
+    #[arg(long, default_value_t = 10.0)]
+    timeout: f64,
+    #[arg(long, default_value_t = 100)]
+    report_limit: usize,
+}
+
+// Keep these options after --format in the legacy command's help.
+#[derive(Args, Debug)]
+#[group(skip)]
+struct GuardSourceArgs {
+    #[command(flatten)]
+    imports: crate::shex_cmd::ImportArgs,
+    #[command(flatten)]
+    outbound: crate::outbound::OutboundArgs,
 }
 
 /// The language a `--mode` asks for (`--lang`, or ShEx when `--schema` or `--shape-map`
 /// is given), and the flags of the other language it may not use.
-fn language(a: &ValidationArgs) -> Result<GuardLanguage> {
+fn language(a: &GuardArgs) -> Result<GuardLanguage> {
     let shex_flags = a.schema.is_some() || a.shape_map.is_some() || !a.schema_graph.is_empty();
     let lang = match a.lang.as_deref() {
         Some("shex") => GuardLanguage::Shex,
@@ -119,28 +170,75 @@ fn data_graph(gs: &[String]) -> sparkles::guard::config::DataGraphSel {
     }
 }
 
+enum Operation<'a> {
+    Status(&'a str),
+    Set {
+        mode: &'a str,
+        config: &'a GuardArgs,
+        sources: &'a GuardSourceArgs,
+    },
+    Disable,
+}
+
 pub fn run(a: ValidationArgs, opts: StoreOptions) -> Result<()> {
-    let mut opts = opts;
+    // The legacy parser accepts --status with --mode and gives status precedence.
+    let operation = match a.mode.as_deref() {
+        _ if a.status => Operation::Status(&a.format),
+        _ if a.off => Operation::Disable,
+        Some(mode) => Operation::Set {
+            mode,
+            config: &a.config,
+            sources: &a.sources,
+        },
+        None => Operation::Status(&a.format),
+    };
+    run_operation(&a.loc, opts, operation)
+}
+
+pub fn run_explicit(cmd: ValidationCmd, opts: StoreOptions) -> Result<()> {
+    let (loc, operation) = match &cmd {
+        ValidationCmd::Status { loc, format } => (loc, Operation::Status(format)),
+        ValidationCmd::Set(a) => (
+            &a.loc,
+            Operation::Set {
+                mode: &a.mode,
+                config: &a.config,
+                sources: &a.sources,
+            },
+        ),
+        ValidationCmd::Disable { loc } => (loc, Operation::Disable),
+    };
+    run_operation(loc, opts, operation)
+}
+
+fn run_operation(loc: &Path, mut opts: StoreOptions, operation: Operation<'_>) -> Result<()> {
     opts.unvalidated_writes = true;
-    let ds = Dataset::open_with(&a.loc, opts)?;
-    if a.status || (a.mode.is_none() && !a.off) {
-        return status(&ds, &a.format);
+    let ds = Dataset::open_with(loc, opts)?;
+    match operation {
+        Operation::Status(format) => status(&ds, format),
+        Operation::Set {
+            mode,
+            config,
+            sources,
+        } => set(&ds, mode, config, sources),
+        Operation::Disable => {
+            ds.validation().guard().reset()?;
+            println!("validation off");
+            Ok(())
+        }
     }
-    if a.off {
-        ds.validation().guard().reset()?;
-        println!("validation off");
-        return Ok(());
-    }
-    let mode: sparkles::guard::GuardMode =
-        serde_json::from_value(serde_json::json!(a.mode.as_deref().unwrap_or("reject")))?;
-    let outcome = match language(&a)? {
-        GuardLanguage::Shacl => set_shacl(&ds, &a, mode)?,
-        GuardLanguage::Shex => set_shex(&ds, &a, mode)?,
+}
+
+fn set(ds: &Dataset, mode: &str, a: &GuardArgs, sources: &GuardSourceArgs) -> Result<()> {
+    let mode: GuardMode = serde_json::from_value(serde_json::json!(mode))?;
+    let outcome = match language(a)? {
+        GuardLanguage::Shacl => set_shacl(ds, a, mode)?,
+        GuardLanguage::Shex => set_shex(ds, a, sources, mode)?,
         #[cfg(all(feature = "shacl", feature = "shex"))]
         GuardLanguage::Combined => {
             use sparkles::write_guard::GuardConfig;
-            let shacl = shacl_config(&a, mode)?;
-            let (shex, resolver) = shex_config(&a, mode)?;
+            let shacl = shacl_config(a, mode)?;
+            let (shex, resolver) = shex_config(a, sources, mode)?;
             ds.validation().guard().set_guards(
                 vec![GuardConfig::Shacl(shacl), GuardConfig::Shex(shex)],
                 &resolver,
@@ -236,19 +334,12 @@ fn status(ds: &Dataset, format: &str) -> Result<()> {
 }
 
 #[cfg(feature = "shacl")]
-fn set_shacl(
-    ds: &Dataset,
-    a: &ValidationArgs,
-    mode: sparkles::guard::GuardMode,
-) -> Result<GuardOutcome> {
+fn set_shacl(ds: &Dataset, a: &GuardArgs, mode: GuardMode) -> Result<GuardOutcome> {
     Ok(ds.validation().guard().set_shacl(shacl_config(a, mode)?)?)
 }
 
 #[cfg(feature = "shacl")]
-fn shacl_config(
-    a: &ValidationArgs,
-    mode: sparkles::guard::GuardMode,
-) -> Result<sparkles_shacl::guard::ValidationConfig> {
+fn shacl_config(a: &GuardArgs, mode: GuardMode) -> Result<sparkles_shacl::guard::ValidationConfig> {
     use sparkles_shacl::guard::{self, ShapesSource, ValidationConfig};
     let threshold: sparkles::guard::Severity = serde_json::from_value(serde_json::json!(
         a.threshold.as_deref().unwrap_or("violation")
@@ -292,28 +383,26 @@ fn shacl_config(
 }
 
 #[cfg(not(feature = "shacl"))]
-fn set_shacl(
-    _: &Dataset,
-    _: &ValidationArgs,
-    _: sparkles::guard::GuardMode,
-) -> Result<GuardOutcome> {
+fn set_shacl(_: &Dataset, _: &GuardArgs, _: GuardMode) -> Result<GuardOutcome> {
     bail!("built without the `shacl` feature")
 }
 
 #[cfg(feature = "shex")]
 fn set_shex(
     ds: &Dataset,
-    a: &ValidationArgs,
-    mode: sparkles::guard::GuardMode,
+    a: &GuardArgs,
+    sources: &GuardSourceArgs,
+    mode: GuardMode,
 ) -> Result<GuardOutcome> {
-    let (cfg, resolver) = shex_config(a, mode)?;
+    let (cfg, resolver) = shex_config(a, sources, mode)?;
     Ok(ds.validation().guard().set_shex(cfg, &resolver)?)
 }
 
 #[cfg(feature = "shex")]
 fn shex_config(
-    a: &ValidationArgs,
-    mode: sparkles::guard::GuardMode,
+    a: &GuardArgs,
+    sources: &GuardSourceArgs,
+    mode: GuardMode,
 ) -> Result<(
     sparkles_shex::guard::ShexValidationConfig,
     sparkles_shex::FileResolver,
@@ -355,12 +444,12 @@ fn shex_config(
         schema.source = Some(abs.display().to_string());
         dirs.extend(abs.parent().map(PathBuf::from));
     }
-    let policy = a.outbound.local_policy()?;
+    let policy = sources.outbound.local_policy()?;
     let budget = sparkles::outbound::RequestBudget::new(&policy);
     let resolver = sparkles_shex::FileResolver {
         dirs,
         outbound: Some((policy, budget)),
-        limits: a.imports.limits()?,
+        limits: sources.imports.limits()?,
         ..Default::default()
     };
     Ok((
@@ -386,11 +475,7 @@ fn shex_config(
 }
 
 #[cfg(not(feature = "shex"))]
-fn set_shex(
-    _: &Dataset,
-    _: &ValidationArgs,
-    _: sparkles::guard::GuardMode,
-) -> Result<GuardOutcome> {
+fn set_shex(_: &Dataset, _: &GuardArgs, _: &GuardSourceArgs, _: GuardMode) -> Result<GuardOutcome> {
     bail!("built without the `shex` feature")
 }
 
@@ -405,10 +490,10 @@ mod tests {
         args: ValidationArgs,
     }
 
-    fn parse(args: &[&str]) -> Result<ValidationArgs> {
+    fn parse(args: &[&str]) -> Result<GuardArgs> {
         let mut v = vec!["validation"];
         v.extend_from_slice(args);
-        Ok(Cli::try_parse_from(v)?.args)
+        Ok(Cli::try_parse_from(v)?.args.config)
     }
 
     #[test]

@@ -17,6 +17,8 @@ mod backup;
 mod branch_cmd;
 mod check_cmd;
 mod cli_docs;
+mod cli_target;
+mod cli_update;
 mod clone;
 mod compaction;
 mod compaction_cmd;
@@ -112,13 +114,14 @@ mod watches;
 mod write_validation;
 
 use anyhow::{Context, Result, bail};
-use clap::{Parser, Subcommand};
+use clap::{CommandFactory, FromArgMatches, Parser, Subcommand};
 use sparkles::io::Source;
 use sparkles::sparql::results::{self, SolutionsFormat};
 use sparkles::sparql::{QueryKind, QueryOptions};
 use sparkles::store::{Store, StoreOptions};
 use std::io::Write;
 use std::path::PathBuf;
+use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -2064,7 +2067,7 @@ enum Cmd {
         explain: bool,
         /// Follow the query on --server as a live query: print the result, then the rows
         /// each commit adds (+) and removes (-), or JSON lines with --results json
-        #[arg(long, requires = "server", conflicts_with_all = ["explain", "at"])]
+        #[arg(long, conflicts_with_all = ["explain", "at"])]
         live: bool,
         /// Print the executed plan and timing after the results
         #[arg(long)]
@@ -2080,7 +2083,8 @@ enum Cmd {
         /// Query string (if --query is not given)
         text: Option<String>,
         /// A server to send this to instead of a local database (with --dataset)
-        #[arg(long, env = "SPARKLES_SERVER")]
+        /// Defaults to SPARKLES_SERVER when --loc and --data are absent.
+        #[arg(long)]
         server: Option<String>,
         /// The dataset on --server
         #[arg(long)]
@@ -2134,28 +2138,7 @@ enum Cmd {
         outbound: outbound::OutboundArgs,
     },
     /// Run a SPARQL update against a database
-    Update {
-        #[arg(long, required_unless_present = "server")]
-        loc: Option<PathBuf>,
-        #[arg(long)]
-        update: Option<PathBuf>,
-        text: Option<String>,
-        /// A message recorded with the commit (shown by `log` and in /$/commits)
-        #[arg(long)]
-        message: Option<String>,
-        /// A server to send this to instead of a local database (with --dataset)
-        #[arg(long, env = "SPARKLES_SERVER")]
-        server: Option<String>,
-        /// The dataset on --server
-        #[arg(long)]
-        dataset: Option<String>,
-        /// Allow plain http to a --server other than localhost
-        #[arg(long)]
-        insecure_http: bool,
-        // where SERVICE and LOAD may connect in a local run (a --server applies its own)
-        #[command(flatten)]
-        outbound: outbound::OutboundArgs,
-    },
+    Update(cli_update::Args),
     /// Apply RDF Patch files to a database, one commit per file, or send them to a
     /// server's patch endpoint
     Patch(patch_cmd::PatchArgs),
@@ -2766,7 +2749,7 @@ fn print_log(
 /// their own stack (`sparkles::sparql::depth::with_stack`).
 pub(crate) const THREAD_STACK: usize = 8 << 20;
 
-fn main() -> Result<()> {
+fn main() -> Result<ExitCode> {
     // a PDF or Office conversion child of a server (spec C18 §7.1.1), before anything
     // else of the binary starts
     #[cfg(any(feature = "pdf", feature = "office"))]
@@ -2921,11 +2904,18 @@ fn open_for_write(
     opts: StoreOptions,
     no_validate: bool,
 ) -> Result<branch_cmd::Db> {
-    let mut opts = opts;
+    open_local_write(opts, no_validate, |opts| branch_cmd::open_db(loc, opts))
+}
+
+fn open_local_write(
+    mut opts: StoreOptions,
+    no_validate: bool,
+    open: impl FnOnce(StoreOptions) -> Result<branch_cmd::Db>,
+) -> Result<branch_cmd::Db> {
     if no_validate {
         opts.unvalidated_writes = true;
     }
-    let store = branch_cmd::open_db(loc, opts)?;
+    let store = open(opts)?;
     if no_validate {
         if store.guard_required() {
             eprintln!("warning: --no-validate: write-time validation is skipped");
@@ -2936,8 +2926,30 @@ fn open_for_write(
     Ok(store)
 }
 
-fn run() -> Result<()> {
-    let cli = Cli::parse();
+fn run() -> Result<ExitCode> {
+    let mut command = Cli::command();
+    let mut matches = command.get_matches_mut();
+    #[cfg(any(feature = "shacl", feature = "shex"))]
+    let settings_server_explicit = {
+        use clap::parser::ValueSource;
+
+        // Settings keeps its inherited server option and environment default. Only
+        // an explicitly selected server conflicts with a local validation command.
+        matches
+            .subcommand_matches("settings")
+            .is_some_and(|m| m.value_source("server") == Some(ValueSource::CommandLine))
+    };
+    #[cfg(feature = "auth")]
+    let remote_query_flags = matches
+        .subcommand_matches("query")
+        .map(cli_target::RemoteQueryFlags::from_matches)
+        .unwrap_or_default();
+    let cli = Cli::from_arg_matches_mut(&mut matches)
+        .unwrap_or_else(|err| err.format(&mut command).exit());
+    let update_target = match &cli.cmd {
+        Cmd::Update(args) => Some(args.resolve(cli.branch.as_deref(), cli.commit_digests)?),
+        _ => None,
+    };
     branch_cmd::set_branch(cli.branch.clone());
     // the declared prefixes count against it too (spec C20 §4)
     settings::prefixes::set_max(cli.max_prefixes);
@@ -2945,7 +2957,7 @@ fn run() -> Result<()> {
     let branch_capable = matches!(
         &cli.cmd,
         Cmd::Query { .. }
-            | Cmd::Update { .. }
+            | Cmd::Update(_)
             | Cmd::Load { .. }
             | Cmd::Dump(_)
             | Cmd::Log { .. }
@@ -3028,6 +3040,33 @@ fn run() -> Result<()> {
         geo::register_crs_file(path)?;
     }
     let opts = store_opts(&cli);
+    if let Cmd::Update(args) = cli.cmd {
+        return args.run(
+            update_target.expect("the update target was resolved"),
+            opts,
+            cli.no_validate,
+            cli.aggregate_errors.as_deref(),
+        );
+    }
+    run_command(
+        cli,
+        opts,
+        otel_guard,
+        #[cfg(any(feature = "shacl", feature = "shex"))]
+        settings_server_explicit,
+        #[cfg(feature = "auth")]
+        remote_query_flags,
+    )
+    .map(|()| ExitCode::SUCCESS)
+}
+
+fn run_command(
+    cli: Cli,
+    opts: StoreOptions,
+    otel_guard: otel::Guard,
+    #[cfg(any(feature = "shacl", feature = "shex"))] settings_server_explicit: bool,
+    #[cfg(feature = "auth")] remote_query_flags: cli_target::RemoteQueryFlags,
+) -> Result<()> {
     let cli_memory_profile = cli.memory_profile;
     let cli_cache_sizes = server_memory::cache_sizes(&cli);
     let cli_derived_table_cache_bytes = server_memory::derived_table_cache_bytes(&cli);
@@ -4130,77 +4169,83 @@ fn run() -> Result<()> {
             describe_max_depth,
             outbound,
         } => {
-            let query_aggregate_errors = cli.aggregate_errors.clone();
-            let q = match (query, text) {
-                (Some(f), _) => std::fs::read_to_string(f)?,
-                (None, Some(t)) => t,
+            use cli_target::{QueryLocal, Selectors, Target};
+            let target = cli_target::exit_on_usage(
+                Selectors {
+                    loc: loc.as_deref(),
+                    server: server.as_deref(),
+                    dataset: dataset.as_deref(),
+                    insecure_http,
+                }
+                .query(&data, cli.branch.as_deref(), live, || {
+                    std::env::var_os("SPARKLES_SERVER")
+                }),
+            )?;
+            let read_query = || match (query, text) {
+                (Some(f), _) => Ok(std::fs::read_to_string(f)?),
+                (None, Some(t)) => Ok(t),
                 _ => bail!("no query given"),
             };
-            if live && (loc.is_some() || !data.is_empty()) {
-                bail!("--live follows a query on --server, not on --loc or --data");
-            }
-            if loc.is_none() && data.is_empty() && server.is_some() {
-                let ds = remote_dataset(server.as_deref(), dataset.as_deref())?;
-                if live {
-                    #[cfg(feature = "auth")]
-                    return views_cmd::live(server.as_deref(), insecure_http, &ds, &q, &fmt);
-                    #[cfg(not(feature = "auth"))]
-                    return no_remote(&ds, insecure_http);
-                }
-                // the server's DESCRIBE request parameters, over the dataset's setting
-                let mut params: Vec<(&str, String)> = Vec::new();
-                if let Some(execution) = &execution {
-                    params.push(("execution", execution.clone()));
-                }
-                if let Some(m) = &describe {
-                    sparkles::sparql::describe::DescribeMode::parse(m)?;
-                    params.push(("describe", m.clone()));
-                }
-                if describe_labels {
-                    params.push(("describe-labels", "true".into()));
-                }
-                if describe_reifiers {
-                    params.push(("describe-reifiers", "true".into()));
-                }
-                if let Some(n) = describe_max_triples {
-                    params.push(("describe-max-triples", n.to_string()));
-                }
-                if let Some(m) = &query_aggregate_errors {
-                    params.push(("aggregate-errors", m.clone()));
-                }
-                if let Some(n) = describe_max_depth {
-                    params.push(("describe-max-depth", n.to_string()));
-                }
-                if let Some(r) = &reasoning {
-                    params.push(("reasoning", r.clone()));
-                }
-                if let Some(p) = &profile {
-                    params.push(("reasoningProfile", p.clone()));
-                }
-                if let Some(n) = max_derived.filter(|&n| n > 0) {
-                    params.push(("maxDerived", n.to_string()));
-                }
-                if rules.is_some() {
-                    bail!("--rules needs a local database (--loc or --data), not --server");
-                }
+            let query_aggregate_errors = cli.aggregate_errors.clone();
+            let local = match target {
+                Target::Local(local) => local,
                 #[cfg(feature = "auth")]
-                return remote::client::query(
-                    server.as_deref(),
-                    insecure_http,
-                    &ds,
-                    &q,
-                    &fmt,
-                    timeout,
-                    explain,
-                    &params,
-                );
-                #[cfg(not(feature = "auth"))]
-                return no_remote(&ds, insecure_http);
-            }
+                Target::Remote(target) => {
+                    cli_target::exit_on_usage(remote_query_flags.validate(live))?;
+                    if live {
+                        return views_cmd::live(target, &read_query()?, &fmt);
+                    }
+                    // the server's DESCRIBE request parameters, over the dataset's setting
+                    let mut params: Vec<(&str, String)> = Vec::new();
+                    if let Some(execution) = &execution {
+                        params.push(("execution", execution.clone()));
+                    }
+                    if let Some(m) = &describe {
+                        sparkles::sparql::describe::DescribeMode::parse(m)?;
+                        params.push(("describe", m.clone()));
+                    }
+                    if describe_labels {
+                        params.push(("describe-labels", "true".into()));
+                    }
+                    if describe_reifiers {
+                        params.push(("describe-reifiers", "true".into()));
+                    }
+                    if let Some(n) = describe_max_triples {
+                        params.push(("describe-max-triples", n.to_string()));
+                    }
+                    if let Some(m) = &query_aggregate_errors {
+                        params.push(("aggregate-errors", m.clone()));
+                    }
+                    if let Some(n) = describe_max_depth {
+                        params.push(("describe-max-depth", n.to_string()));
+                    }
+                    if let Some(r) = &reasoning {
+                        params.push(("reasoning", r.clone()));
+                    }
+                    if let Some(p) = &profile {
+                        params.push(("reasoningProfile", p.clone()));
+                    }
+                    if let Some(n) = max_derived.filter(|&n| n > 0) {
+                        params.push(("maxDerived", n.to_string()));
+                    }
+                    if rules.is_some() {
+                        bail!("--rules needs a local database (--loc or --data), not --server");
+                    }
+                    let accept = (!explain)
+                        .then(|| remote::client::accept_for(&fmt))
+                        .transpose()?;
+                    return remote::client::query(target, &read_query()?, accept, timeout, &params);
+                }
+            };
             let outbound = outbound.local_policy()?;
-            // the dataset's query defaults (RDFS on read, the inferred overlay and
-            // DESCRIBE), as a server and the library apply them
-            let (ds, _main) = open_or_load(loc, &data, opts)?.into_dataset();
+            let q = read_query()?;
+            // The dataset's query defaults (RDFS on read, the inferred overlay and
+            // DESCRIBE), as a server and the library apply them.
+            let (ds, _main) = match local {
+                QueryLocal::Store(loc) => branch_cmd::open_db(loc, opts)?,
+                QueryLocal::Memory(data) => open_or_load(None, data, opts)?,
+            }
+            .into_dataset();
             // a query that reads views waits for them to be recovered or built
             if q.contains(sparkles::incr::VIEW_NS) && ds.state().views.has_views() {
                 ds.views().settle(Duration::from_secs(3600));
@@ -4444,72 +4489,7 @@ fn run() -> Result<()> {
             }
             Ok(())
         }
-        Cmd::Update {
-            loc,
-            update,
-            text,
-            message,
-            server,
-            dataset,
-            insecure_http,
-            outbound,
-        } => {
-            let u = match (update, text) {
-                (Some(f), _) => std::fs::read_to_string(f)?,
-                (None, Some(t)) => t,
-                _ => bail!("no update given"),
-            };
-            let message = message
-                .as_deref()
-                .map(sparkles::annotations::validate_user_message)
-                .transpose()?
-                .flatten();
-            let Some(loc) = loc else {
-                let ds = remote_dataset(server.as_deref(), dataset.as_deref())?;
-                #[cfg(feature = "auth")]
-                return remote::client::update(
-                    server.as_deref(),
-                    insecure_http,
-                    &ds,
-                    &u,
-                    message.as_deref(),
-                    cli.aggregate_errors.as_deref(),
-                );
-                #[cfg(not(feature = "auth"))]
-                return no_remote(&ds, insecure_http);
-            };
-            let outbound = outbound.local_policy()?;
-            let store = open_for_write(&loc, opts, no_validate)?;
-            let qopts = QueryOptions {
-                prefixes: store.prefixes().into_iter().collect(),
-                allow_service: true,
-                outbound,
-                write: sparkles::guard::WriteOptions {
-                    message,
-                    ..Default::default()
-                },
-                // the flag comes before the dataset's own setting, as for `query`
-                aggregate_errors: cli
-                    .aggregate_errors
-                    .as_deref()
-                    .map(|m| m.parse().expect("clap admits only the readings")),
-                ..Default::default()
-            };
-            let s = sparkles::sparql::update::update(&store, &u, &qopts)?;
-            let commit = match &s.commit {
-                Some(r) if r.committed => format!("commit {}", r.commit.seq),
-                Some(r) => format!("no change · head {}", r.commit.seq),
-                None => String::new(),
-            };
-            eprintln!(
-                "inserted {} · deleted {} · {commit} · {:.2} ms{}",
-                s.inserted,
-                s.deleted,
-                s.timing.total_ms,
-                validation_note(s.commit.as_ref().and_then(|r| r.validation.as_deref()))
-            );
-            Ok(())
-        }
+        Cmd::Update(_) => unreachable!("update has its own dispatch"),
         Cmd::Patch(a) => patch_cmd::run(a, opts, no_validate),
         #[cfg(feature = "auth")]
         Cmd::Auth { cmd } => auth::cli::run(cmd),
@@ -4578,7 +4558,13 @@ fn run() -> Result<()> {
         #[cfg(any(feature = "shacl", feature = "shex"))]
         Cmd::Validation(args) => validation_cmd::run(args, opts),
         Cmd::Quota(args) => quota_cmd::run(args, opts),
-        Cmd::Settings(args) => settings_cmd::run(args),
+        Cmd::Settings(args) => settings_cmd::run(
+            args,
+            #[cfg(any(feature = "shacl", feature = "shex"))]
+            opts,
+            #[cfg(any(feature = "shacl", feature = "shex"))]
+            settings_server_explicit,
+        ),
         Cmd::Secrets(args) => secrets_cmd::run(args),
         Cmd::Notify(args) => notify_cmd::run(args),
         Cmd::Models(args) => models_cmd::run(args),
@@ -5776,7 +5762,7 @@ fn remote_dataset(server: Option<&str>, dataset: Option<&str>) -> Result<String>
 }
 
 #[cfg(not(feature = "auth"))]
-fn no_remote(_: &str, _: bool) -> Result<()> {
+fn no_remote<T>(_: &str, _: bool) -> Result<T> {
     bail!("--server: built without the remote client (cargo feature \"auth\")")
 }
 

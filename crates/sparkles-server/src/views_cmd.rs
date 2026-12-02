@@ -356,17 +356,18 @@ fn print_event(event: &str, data: &J, json_lines: bool) {
 
 /// Follow a live query on a server until the stream ends or the process is stopped.
 #[cfg(feature = "auth")]
-pub fn live(server: Option<&str>, insecure: bool, ds: &str, query: &str, fmt: &str) -> Result<()> {
+pub fn live(target: crate::cli_target::RemoteTarget, query: &str, fmt: &str) -> Result<()> {
     use crate::remote::Remote;
     use std::io::BufRead;
-    let r = Remote::open(server, insecure)?;
+    let crate::cli_target::RemoteTarget { base, dataset } = target;
+    let r = Remote::open_base(base)?;
     let enc = |s: &str| -> String { form_urlencoded::byte_serialize(s.as_bytes()).collect() };
-    let path = format!("/{}/live?query={}", enc(ds), enc(query));
+    let path = format!("/{}/live?query={}", enc(&dataset), enc(query));
     let resp = r.check(
         r.req(reqwest::Method::GET, &path)
             .header("accept", "text/event-stream")
             .send(),
-        Some(ds),
+        Some(&dataset),
     )?;
     let json_lines = fmt == "json";
     let reader = std::io::BufReader::new(resp);

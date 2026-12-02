@@ -34,6 +34,14 @@ its statuses. No `map` command reads `SPARKLES_SERVER` to choose a target.
 accepts the same options and returns the same report and status as the original
 `sparkles shacl --shapes` form. Use `sparkles shacl parse` to convert shapes files.
 
+### Local update previews
+
+`sparkles update --loc DIR --dry-run` previews a SPARQL update on an existing
+database or branch. It runs startup recovery and takes the normal writer locks,
+then runs the update through validation and storage admission and rolls back the
+candidate. `--format json` selects the C15 document and `--changes N` lists up to
+10,000 changes. A no-change preview exits 0 and an admission refusal exits 1.
+
 ### One default OWL 2 DL classifier
 
 Classification now selects counting, rooted rules and datatype attempts from the ontology.
@@ -2881,6 +2889,22 @@ item 318). `scripts/eval-ask --profile-stages` records the Ask stage diagnostics
 each evaluation child.
 
 ### Compatibility
+
+`sparkles update` rejects explicit local and remote target options together with
+status 2 before reading the input. Explicit `--loc` takes precedence over
+`SPARKLES_SERVER`. Remote updates still require `--dataset`, and a saved login
+supplies credentials after a server is selected.
+
+`sparkles query` rejects explicit target selections that combine a local store,
+RDF files or remote options. A remote option without a server also fails with
+status 2. On a remote query, `--dataset ds@branch` and `--branch` can name the
+same branch, and different non-main selections fail with status 2. Explicit
+local stores and RDF files still take precedence over `SPARKLES_SERVER`.
+
+Remote queries reject explicit local-only query options with status 2 before
+reading input. Live queries also reject explicit execution, timeout, reasoning,
+DESCRIBE and aggregate error options. The live route still uses the server's
+query settings and supports `--results json` for event output.
 
 Combined configurations add the `combined` write-summary language with a `guards`
 array. Clients reading status for a dataset with both validators can read the

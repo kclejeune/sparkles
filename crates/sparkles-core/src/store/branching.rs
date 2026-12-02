@@ -412,6 +412,25 @@ pub(crate) fn read_branch_file(root: &Path) -> Result<Option<BranchFile>> {
     }
 }
 
+fn read_family_branch_file(
+    root: &Path,
+    dataset_id: uuid::Uuid,
+    entry: &Entry,
+) -> Result<Option<BranchFile>> {
+    let file = read_branch_file(root)?;
+    if let Some(file) = &file
+        && (file.dataset_id != dataset_id
+            || file.id != entry.id
+            || file.ordinal != entry.ordinal
+            || file.from != entry.from)
+    {
+        return Err(Error::Corrupt(
+            "branch descriptor disagrees with its family table".into(),
+        ));
+    }
+    Ok(file)
+}
+
 fn read_table(root: &Path) -> Result<Option<TableFile>> {
     let path = root.join(BRANCHES_FILE);
     let bytes = match std::fs::read(&path) {
@@ -438,17 +457,32 @@ fn write_table(root: &Path, t: &TableFile) -> Result<()> {
 
 /// Write the name in branch `root`'s identity file, if it differs (after a rename).
 fn sync_branch_file(root: &Path, name: &str) -> Result<()> {
-    let Some(mut b) = read_branch_file(root)? else {
+    let Some(file) = read_branch_file(root)? else {
         return Ok(());
     };
-    if b.name != name {
-        b.name = name.to_string();
+    write_branch_name(root, file, name)
+}
+
+fn write_branch_name(root: &Path, mut file: BranchFile, name: &str) -> Result<()> {
+    if file.name != name {
+        file.name = name.to_string();
         write_atomic(
             &root.join(BRANCH_FILE),
-            &serde_json::to_vec_pretty(&b).expect("serializes"),
+            &serde_json::to_vec_pretty(&file).expect("serializes"),
         )?;
     }
     Ok(())
+}
+
+/// Finish an interrupted rename during family open, with the family process lock
+/// already held. The caller has checked the descriptor before trying a member lock.
+fn recover_branch_name(root: &Path, dataset_id: uuid::Uuid, entry: &Entry) -> Result<()> {
+    check_existing_root(root, Some(entry.id))?;
+    let _lock = lock_database(root)?;
+    check_existing_root(root, Some(entry.id))?;
+    let file = read_family_branch_file(root, dataset_id, entry)?
+        .ok_or_else(|| Error::Corrupt(format!("branch lost its {BRANCH_FILE} during recovery")))?;
+    write_branch_name(root, file, &entry.name)
 }
 
 /// Write the branch table of a new dataset (a clone) whose data may hold blank nodes of
@@ -773,10 +807,16 @@ pub struct BranchSet {
 /// disk. A generation numbered past `CURRENT` was never published, so its link holds
 /// nothing. `None` when anything cannot be read, so that no hold is released.
 fn link_holds_on_disk(root: &Path, id: uuid::Uuid) -> Option<Vec<GenHold>> {
+    check_existing_root(root, Some(id)).ok()?;
     let current = std::fs::read_to_string(root.join("CURRENT")).ok()?;
-    let current = commit::generation_number(current.trim());
+    let generations = crate::history::scan_generations(root, id).ok()?;
+    // The attributed generations cannot establish hold ownership when CURRENT
+    // points outside of them. Leave the table alone until the member is readable.
+    let current = generations
+        .iter()
+        .find_map(|(no, name, _)| (name == current.trim()).then_some(*no))?;
     let mut holds = Vec::new();
-    for (no, name, _) in crate::history::scan_generations(root, id).ok()? {
+    for (no, name, _) in generations {
         if no > current {
             continue;
         }
@@ -801,10 +841,14 @@ fn link_holds_on_disk(root: &Path, id: uuid::Uuid) -> Option<Vec<GenHold>> {
 /// generation, and before its branch's `CURRENT` named the relinked generation,
 /// leaves such a hold, and the branch may never be opened again to release it.
 /// Holds are only ever removed here. Returns whether any changed.
-fn release_stale_holds(dir: &Path, table: &mut TableFile, broken: &HashSet<uuid::Uuid>) -> bool {
+fn release_stale_holds(
+    dir: &Path,
+    table: &mut TableFile,
+    unavailable: &HashSet<uuid::Uuid>,
+) -> bool {
     let mut changed = false;
     for e in table.branches.iter_mut().chain(table.retired.iter_mut()) {
-        if e.holds.is_empty() || broken.contains(&e.id) {
+        if e.holds.is_empty() || unavailable.contains(&e.id) {
             continue;
         }
         let Some(needed) = link_holds_on_disk(&dir.join(e.id.to_string()), e.id) else {
@@ -927,25 +971,35 @@ impl BranchSet {
             }
             sync_dir(&dir)?;
         }
+        let mut unavailable = HashSet::new();
         for e in table.all() {
-            if !dir.join(e.id.to_string()).join(BRANCH_FILE).exists() {
-                tracing::error!(target: "sparkles::store::branching",
-                    "branch {} ({}) is listed but its directory is missing; its holds are kept",
-                    e.name,
-                    e.id
-                );
-                broken.insert(e.id);
-                continue;
-            }
-            // a rename commits with the table: the identity file follows it
-            if let Err(err) = sync_branch_file(&dir.join(e.id.to_string()), &e.name) {
+            let member = dir.join(e.id.to_string());
+            let recovery = match read_family_branch_file(&member, dataset_id, e) {
+                Ok(Some(file)) if file.name != e.name => {
+                    recover_branch_name(&member, dataset_id, e)
+                }
+                Ok(Some(_)) => Ok(()),
+                Ok(None) => {
+                    tracing::error!(target: "sparkles::store::branching",
+                        "branch {} ({}) is listed but its directory is missing; its holds are kept",
+                        e.name,
+                        e.id
+                    );
+                    broken.insert(e.id);
+                    unavailable.insert(e.id);
+                    continue;
+                }
+                Err(err) => Err(err),
+            };
+            if let Err(err) = recovery {
+                // An unavailable member cannot show that its upstream holds are obsolete.
+                unavailable.insert(e.id);
                 tracing::warn!(target: "sparkles::store::branching",
-                    "branch {}: could not write its new name to {BRANCH_FILE}: {err}",
-                    e.name
+                    branch = e.name, error = %err, "could not reconcile {BRANCH_FILE} at startup"
                 );
             }
         }
-        if release_stale_holds(&dir, &mut table, &broken) {
+        if release_stale_holds(&dir, &mut table, &unavailable) {
             write_table(root, &table)?;
         }
         Ok(Arc::new_cyclic(|me| BranchSet {
@@ -1111,6 +1165,10 @@ impl BranchSet {
 
     /// The open store of branch `id` (not `main`), opening it if needed.
     pub(crate) fn open_store(&self, id: uuid::Uuid) -> Result<Arc<Store>> {
+        self.open_store_with_mode(id, super::OpenMode::Create)
+    }
+
+    fn open_store_with_mode(&self, id: uuid::Uuid, mode: super::OpenMode) -> Result<Arc<Store>> {
         let _use = self
             .me
             .enter()
@@ -1153,21 +1211,9 @@ impl BranchSet {
         if let Some(c) = self.main_current.lock().upgrade() {
             share.push(c.load().generation.clone());
         }
-        let configuration_origin = match read_branch_file(&self.branch_root(id))? {
-            Some(file) => {
-                if file.dataset_id != self.dataset_id
-                    || file.id != entry.id
-                    || file.ordinal != entry.ordinal
-                    || file.from != entry.from
-                {
-                    return Err(Error::Corrupt(
-                        "branch descriptor disagrees with its family table".into(),
-                    ));
-                }
-                file.configuration_origin
-            }
-            None => None,
-        };
+        let root = self.branch_root(id);
+        let configuration_origin = read_family_branch_file(&root, self.dataset_id, &entry)?
+            .and_then(|file| file.configuration_origin);
         let ctx = OpenCtx {
             ident: Ident {
                 name: entry.name.clone(),
@@ -1185,11 +1231,7 @@ impl BranchSet {
             share,
             family: self.family.clone(),
         };
-        let store = Arc::new(Store::open_branch(
-            &self.branch_root(id),
-            self.opts.clone(),
-            ctx,
-        )?);
+        let store = Arc::new(Store::open_branch(&root, self.opts.clone(), ctx, mode)?);
         store.branching.retired.store(retired, Ordering::Relaxed);
         self.register_opening(&store);
         self.stores.lock().insert(id, store.clone());
@@ -1977,6 +2019,29 @@ impl Store {
         let set = self.owned_set()?;
         let e = set.entry(name)?;
         Ok(BranchStore::Other(set.open_store(e.id)?))
+    }
+
+    /// Select a member that already exists with the identity from the family table.
+    /// A cold member uses the usual exclusion and recovery, with creation disabled.
+    #[doc(hidden)]
+    pub fn branch_existing(&self, name: &str) -> Result<BranchStore<'_>> {
+        if name == MAIN {
+            return Ok(BranchStore::Main(self));
+        }
+        let set = self.owned_set()?;
+        let entry = set.entry(name)?;
+        let mode = super::OpenMode::Existing(Some(entry.id));
+        let store = set.open_store_with_mode(entry.id, mode)?;
+        // A cached member may have come from the ordinary open path. Its process
+        // lock is still held, so check the same identity and CURRENT before using it.
+        let root = set.branch_root(entry.id);
+        let lock = store
+            ._lock
+            .as_deref()
+            .ok_or_else(|| Error::invalid("an existing branch requires a persistent store"))?;
+        super::verify_database_lock(&root, lock)?;
+        super::check_existing_root(&root, Some(entry.id))?;
+        Ok(BranchStore::Other(store))
     }
 
     /// The store of branch id `id`.

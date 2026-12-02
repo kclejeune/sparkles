@@ -3250,12 +3250,13 @@ impl Store {
     }
 
     /// Open the store of a branch (by the dataset's [`BranchSet`]).
-    pub(crate) fn open_branch(
+    fn open_branch(
         root: &Path,
         opts: StoreOptions,
         ctx: branching::OpenCtx,
+        mode: OpenMode,
     ) -> Result<Store> {
-        Self::open_inner(root, opts, Some(ctx), OpenMode::Create, None)
+        Self::open_inner(root, opts, Some(ctx), mode, None)
     }
 
     fn open_inner(

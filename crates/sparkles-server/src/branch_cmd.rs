@@ -67,13 +67,24 @@ impl Db {
 
 /// Open the database `loc` and choose the global `--branch` in it.
 pub fn open_db(loc: &Path, opts: StoreOptions) -> Result<Db> {
-    let main = Store::open(loc, opts)?;
+    select_branch(Store::open(loc, opts)?, false)
+}
+
+/// Recover an existing family and the selected member under their writer locks.
+pub(crate) fn open_existing_db(loc: &Path, opts: StoreOptions) -> Result<Db> {
+    select_branch(Store::open_existing(loc, opts, None)?, true)
+}
+
+fn select_branch(main: Store, existing_only: bool) -> Result<Db> {
     let branch = match branch() {
-        Some(b) => Some(
-            main.branch(b)?
-                .shared()
-                .expect("a branch other than main has its own store"),
-        ),
+        Some(name) => {
+            let selected = if existing_only {
+                main.branch_existing(name)?
+            } else {
+                main.branch(name)?
+            };
+            Some(selected.shared().expect("a named branch has its own store"))
+        }
         None => None,
     };
     Ok(Db { main, branch })
