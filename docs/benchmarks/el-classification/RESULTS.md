@@ -256,7 +256,7 @@ Matched-host timing ran on `atlas` (Intel Core i5-13500) under both
 `/home/kclejeune/lanes/.heavy.lock` and `/home/kclejeune/lanes/.bench.lock`
 inside 12 GiB memory-capped systemd scopes, pinned to P-core CPU `2` for one
 thread and CPUs `2,4,6,8` for four threads. The run package retains the
-verbatim Atlas systemd scope journal and exact lock and build invocations;
+verbatim Atlas systemd scope journal and lock and build invocation summaries;
 endpoint `/proc/loadavg` samples were not captured in the archived sample logs
 (the default runner exited while writing `meta.json` before saving load
 readings, and the supplementary `--no-coverage` runner omitted per-sample host,
@@ -318,8 +318,8 @@ performs no coverage pass. GO and ChEBI lite exercise that eligible partial
 path through their single excluded `InverseObjectProperties` axiom. A separate
 three-round ABBA confirmation on `atlas` over ten distinct named-subclass
 removals and ten returns per process with `--no-coverage` (`coverage: false`;
-480 incremental edits per engine) separates that cost from classification and
-taxonomy maintenance. Because the timing driver did not export `Stats::coverage`,
+480 incremental edits per engine) provides the coverage-disabled control for
+estimating that cost. Because the timing driver did not export `Stats::coverage`,
 comparing the median of the three round medians on later removals (`edit_idx > 0`)
 between the separate default (`coverage: true`) and disabled (`coverage: false`)
 ten-edit cohorts gives an estimated end-to-end coverage cost of about 798 ms
