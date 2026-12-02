@@ -488,7 +488,7 @@ with `README.md`, `manifest.json`, `cases.json`, `raw/`, `valid/`, `invalid/` an
 The `../../../crates/sparkles/src/shared_entity.rs` resource accessor follows
 existing explicit profile selection without opening or modifying a dataset. It is
 exposed from `../../../crates/sparkles/src/lib.rs`. The
-`../../../crates/sparkles/tests/shared_entity_profile.rs` integration test validates
+`../../../crates/sparkles/tests/integration/shared_entity_profile.rs` integration test validates
 manifest digests, unknown-version refusal, shapes, query bindings and nonassertion.
 Adding an accessor requires the ordinary additive API policy checks.
 
@@ -497,13 +497,13 @@ Phase 2 provides a private example under the
 `resolution.rs`, `evolution.rs`, `output.rs` and a `mod.rs`, invoked by
 `../../../crates/sparkles/examples/shared_entity_replay.rs`. Keep reusable helper code
 private until an API requirement is adopted. Integration tests in
-`../../../crates/sparkles/tests/shared_entity_replay.rs` consume the independent oracle.
+`../../../crates/sparkles/tests/integration/shared_entity_replay.rs` consume the independent oracle.
 Reuse the existing software-inventory fixture's immutable supplied source bytes and
 identity boundaries through an explicit versioned mapping. Do not copy its offline
 fixture IDs into C25 admitted identities or expand matcher scope implicitly.
 
-During iteration run `mbx test -p sparkles --test shared_entity_profile` and its
-`--features shacl` variant. Phase 2 adds `mbx test -p sparkles --test shared_entity_replay`.
+During iteration run `mbx test -p sparkles --test integration -- shared_entity_profile::` and its
+`--features shacl` variant. Phase 2 adds `mbx test -p sparkles --test integration -- shared_entity_replay::`.
 Validate the pinned Boxington version first. Resource-only work needs independent
 resource/oracle review, `python3 scripts/check-doc-paths.py --code`, formatting and the
 relevant tests. Before reporting an implementation phase complete, run `scripts/ci.sh`

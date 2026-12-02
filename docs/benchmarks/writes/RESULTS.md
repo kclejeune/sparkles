@@ -766,7 +766,7 @@ A base of 200,000 typed resources with one link each takes one commit of 1,000, 
 100,000 changes, half of them type triples of new resources and half links from those
 resources to the base. `Diff::group_by_class` reads the classes of both ends of each
 change, which here gives 30 groups. Times are the best of five, and
-`cargo test --release -p sparkles-core --test diff_groups -- --ignored` runs it.
+`cargo test --release -p sparkles-core --test integration -- diff_groups:: --ignored` runs it.
 
 | Changes | Diff | Grouping by class |
 |---:|---:|---:|

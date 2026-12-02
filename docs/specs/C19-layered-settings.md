@@ -683,7 +683,7 @@ token as the other remote commands do, from `--server`, `SPARKLES_SERVER` or the
 login, and from `SPARKLES_TOKEN` or the credentials file, and each takes `--json`.
 `check` works offline as before. `sparkles memory init` turns on server-side ingestion
 as §8.1 describes and takes `--no-ingest`. The tests in
-`crates/sparkles-server/tests/cli_settings.rs` cover every subcommand against a server
+`crates/sparkles-server/tests/integration/cli_settings.rs` cover every subcommand against a server
 process, a locked field, an `If-Match` conflict in `edit` with a scripted editor, and
 A8.
 

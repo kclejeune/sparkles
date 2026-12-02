@@ -822,9 +822,9 @@ vector indexes (with literal vectors, so no embedding provider is needed), and a
 plaintext and an encrypted backup repository, with the answers of twelve recorded query
 cases. The first fixture, `testsuite/formats/c7a6811c/` (36 KB), was written by the
 commit before this phase, so it holds headerless logs, settings without members and a
-`dataset.json` without `writtenBy`. `crates/sparkles-core/tests/formats.rs` opens each
+`dataset.json` without `writtenBy`. `crates/sparkles-core/tests/integration/formats.rs` opens each
 fixture's dataset, checks it, compares the quad counts at the head and at the snapshot,
-writes, compacts and opens it again. `crates/sparkles-server/tests/cli_formats.rs` runs
+writes, compacts and opens it again. `crates/sparkles-server/tests/integration/cli_formats.rs` runs
 the binary over each fixture: `migrate --check` places it inside the window, `check`
 finds no error, every case answers as recorded (past states and the branch included),
 the stored query runs, the catalog lists the dataset, both backups restore to the same

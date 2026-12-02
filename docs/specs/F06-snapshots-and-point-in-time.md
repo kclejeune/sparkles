@@ -1494,7 +1494,7 @@ graph. Large bodies stream. A diff between two `commit:` selectors gets a weak e
 
 **Diff performance.** A release build measured these times on one run, with other builds
 running on the machine. The dataset had a bulk-built base of 1,000,000 quads, then 20,000
-commits of 5 inserts each (`diff_performance` in `crates/sparkles-core/tests/diff.rs`).
+commits of 5 inserts each (`diff_performance` in `crates/sparkles-core/tests/integration/diff.rs`).
 
 | Diff | Path | Time |
 |---|---|---|
@@ -1556,7 +1556,7 @@ state with "at commit 42 · 3 h ago".
   `501`. `maxBytes` does not apply to it, and its history status lists no generations.
 - The Graph Store sends no `Cache-Control: immutable`, as in Phase 1.
 
-**Phase 2 tests.** `crates/sparkles-core/tests/diff.rs` checks diffs against the two
+**Phase 2 tests.** `crates/sparkles-core/tests/integration/diff.rs` checks diffs against the two
 materialized states for random commit sequences with deletes and re-inserts, across
 compactions, bulk commits and a collected generation, for one graph and all, in
 persistent and in-memory stores. It also covers the rows budget, pin expiry, schedules
@@ -1644,7 +1644,7 @@ stream lasts at most five minutes and ends when the server drains.
 
 **Performance.** Two measurements were taken on a machine that other builds were using,
 so they vary by tens of percent. `history_performance` in
-`crates/sparkles-core/tests/history.rs` repeats the setup of A23 in the engine with a
+`crates/sparkles-core/tests/integration/history.rs` repeats the setup of A23 in the engine with a
 1,000,000-quad base and 50,000 single-quad commits in one generation, reading with
 `snapshot_at`. A release build gave:
 

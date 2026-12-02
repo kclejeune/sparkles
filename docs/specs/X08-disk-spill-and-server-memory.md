@@ -1196,7 +1196,7 @@ build rows admitted a cursor that failed in a 6 MiB pool on a join that eager ex
 answered there. Counting one row per group admitted a `COUNT(DISTINCT …)` over a large
 product, and treating BIND as stateless admitted `BIND(STRUUID() AS ?u)` over a
 million-row product, which then failed after more than 100,000 rows. The tests in
-`crates/sparkles-core/tests/memory_admission.rs` and the decision table in
+`crates/sparkles-core/tests/integration/memory_admission.rs` and the decision table in
 `automatic_admission_streams_a_product_whose_cursor_state_fits_without_spill` cover these
 cases. The second review found that the first fix also charged a hash index to a Cartesian
 product, which has no key and builds none, and so kept a count over such a product eager

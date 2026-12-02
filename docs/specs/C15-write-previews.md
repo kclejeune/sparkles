@@ -709,7 +709,7 @@ documentation.
 
 **Tests at landing.**
 
-- `crates/sparkles-core/tests/dry_run.rs` previews 600 random updates on in-memory and
+- `crates/sparkles-core/tests/integration/dry_run.rs` previews 600 random updates on in-memory and
   persistent stores, before and after a compaction, then makes each one. The update
   mixes `INSERT DATA`, `DELETE DATA`, `DELETE … INSERT … WHERE`, `DELETE WHERE`,
   `CLEAR`, copies between graphs, new terms and blank nodes. For each, the head, the

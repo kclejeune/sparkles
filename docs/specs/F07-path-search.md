@@ -606,7 +606,7 @@ capabilities and remaining work are described by the spec status and Outcome.
 * RDFS on read does not add edges. The search reads the stored triples of the view, so
   a triple derived through `rdfs:subPropertyOf` on read is not an edge.
 
-**Tests at landing.** `crates/sparkles-core/tests/path_search.rs` has ten tests. They cover
+**Tests at landing.** `crates/sparkles-core/tests/integration/path_search.rs` has ten tests. They cover
 the acceptance examples A1 to A10, rows per path and per edge, the three directions,
 ends from `VALUES`, `BIND` and triple patterns, limits and every planning error,
 searches per named graph and in the union graph, weights from annotations, and a
@@ -660,7 +660,7 @@ edges ([C11](C11-mcp-server.md#outcome)).
   `path:predicate`, `path:edgePredicate`, `path:edge` and `path:weight` are refused with
   a pattern, and so are a pattern without `path:start` and `path:end`, those two
   without a pattern, and an end variable the pattern does not bind.
-* **Tests.** `crates/sparkles-core/tests/path_search.rs` gained a test of the three
+* **Tests.** `crates/sparkles-core/tests/integration/path_search.rs` gained a test of the three
   features and their errors, a test of edges that are a join in the block with a
   `FILTER`, and a differential test on random graphs. It compares a search with
   `ex:p0` forward and `ex:p1` backward, and the same search over the pattern
@@ -720,7 +720,7 @@ Acceptance examples:
   cycle `a t a` is not followed and the search ends.
 * **A-Z3.** A search from `ex:s` with an unbound target returns, for each node, every
   simple path of its least cost, as the brute-force enumeration in
-  `crates/sparkles-core/tests/path_search.rs` computes it. The weighted differential
+  `crates/sparkles-core/tests/integration/path_search.rs` computes it. The weighted differential
   test gains a weight of 0 among the random weights.
 
 **Landed (2026-10-13).** `dijkstra` in `pathsearch.rs` now follows the design above. With
@@ -729,7 +729,7 @@ cost is equal, and it keeps popping nodes after the last target is settled until
 next cost in the heap is higher. `Tree::paths` skips a parent that is already on the
 path it is building, so zero-weight cycles end and the paths stay simple. The other modes
 keep their earlier behaviour. The regression test `all_shortest_over_zero_weight_edges`
-in `crates/sparkles-core/tests/path_search.rs` covers A-Z1 and A-Z2 with names that put
+in `crates/sparkles-core/tests/integration/path_search.rs` covers A-Z1 and A-Z2 with names that put
 the target before and after the middle node in the dictionary, and with an unbound
 target. The weighted differential test now draws zero weights too and runs 40 graphs
 instead of 6. A review found that the walk over recorded parents could explore
@@ -783,7 +783,7 @@ or by the subject on the predecessor side, so a forward search never makes them.
 [Namespace screen](../benchmarks/graph/RESULTS.md#path-search) found no
 change above the noise in the searches that use neither new parameter.
 
-`crates/sparkles-core/tests/path_search_filters.rs` tests both parameters in every mode,
+`crates/sparkles-core/tests/integration/path_search_filters.rs` tests both parameters in every mode,
 their errors, the ends exempt from the limit, the degree after predicates and direction,
 the degree in a masked view and per named graph, and the literals. Two differential tests
 compare the search with brute-force paths on random graphs, one in a single graph where
@@ -822,7 +822,7 @@ search for every cheapest path from the source alone still adds plain doubles, a
 this change. Among paths of equal cost
 the search can return a different one than before, which §4.2 allows.
 
-A differential test in `crates/sparkles-core/tests/path_search.rs` compares the cheapest path and the four
+A differential test in `crates/sparkles-core/tests/integration/path_search.rs` compares the cheapest path and the four
 cheapest paths with brute-force paths on 60 random weighted graphs, in every direction,
 with an excluded predicate and with hub limits of 2 and 3. Three more tests cover weights
 of mixed size and weights near the largest double, and unit tests check that costs add up
@@ -914,7 +914,7 @@ counts each joined path against the deadline and cancellation, as the listing of
 halves counts its steps. The unit test `joining_halves_is_checked_against_the_deadline`
 covers it.
 
-**Tests.** `crates/sparkles-core/tests/path_search_all_shortest.rs` compares the search
+**Tests.** `crates/sparkles-core/tests/integration/path_search_all_shortest.rs` compares the search
 from both ends on 120 random weighted graphs, in every direction, with skipped predicates,
 hub limits, self-loops and parallel edges, and with weights of 0, 0.1, 0.2, 0.3, 0.5, 1, 2
 and 3. For every pair, including the source with itself, the paths must equal the simple

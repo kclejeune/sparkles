@@ -133,7 +133,7 @@ checks, not simulated power-loss measurements.
   for the doc store (`docstoreCompression`). That brings in tantivy's `zstd-compression`
   when the `zstd` feature is on.
 
-**Tests at landing.** Integration tests in `crates/sparkles-core/tests/text.rs` cover the
+**Tests at landing.** Integration tests in `crates/sparkles-core/tests/integration/text.rs` cover the
 acceptance examples, with a test hook that fails an index commit. Server tests cover the
 routes, and the Playwright smoke tests include text search.
 
@@ -320,7 +320,7 @@ follow-ups below list.
   `rel` and Snowball to `relat`, go away for such an index. The tokens still come from
   the standard tokenizer, which splits a possessive `'s` off where Lucene removes it.
   `english-lucene`, described below, removes it.
-* *Tests.* `crates/sparkles-core/tests/text.rs` covers a rebuild against the index that
+* *Tests.* `crates/sparkles-core/tests/integration/text.rs` covers a rebuild against the index that
   maintenance kept, bulk loads and replacements that update the index by their changes
   and survive a reopen, a rebuild running while writes go on (with a compaction during
   it in a second round), pushdown against the same queries without it, and query

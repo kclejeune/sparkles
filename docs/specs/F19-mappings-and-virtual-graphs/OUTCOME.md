@@ -197,7 +197,7 @@ Tests and conformance:
   `http/router_tests/mappings.rs` covers the routes, A11 and the `connections` kind, and
   `crates/sparkles-py/tests/test_mappings.py` covers Python. The Node administration
   and JVM structured administration tests cover mapping revisions, runs and refusals.
-  `crates/sparkles/tests/mapping_stored_control.rs` checks that a cancelled or expired
+  `crates/sparkles/tests/integration/mapping_stored_control.rs` checks that a cancelled or expired
   stored run refuses before conversion in add and replace modes, that a stop during
   conversion takes effect at the next conversion checkpoint and commits nothing, and
   that an unstopped run publishes and records its run.
@@ -205,7 +205,7 @@ Tests and conformance:
   options of both mapping runs, that the package timeout refuses both runs without a
   commit, and that both runs time out at writer admission while another transaction
   holds the writer.
-  `crates/sparkles/tests/mapping_native_control.rs` covers native conversion checks
+  `crates/sparkles/tests/integration/mapping_native_control.rs` covers native conversion checks
   and bounds, every supplied cancellation source, actual final writer waits and
   unchanged state on refusal. Writer-acquisition and committed callbacks latch the
   exact phases for cancellation and deadline checks. The native tests retain

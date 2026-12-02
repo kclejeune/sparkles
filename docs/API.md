@@ -10162,7 +10162,7 @@ Jena answers a triple pattern by its shape:
 A schema without `rdfs:subClassOf`, `rdfs:domain` and `rdfs:range` answers type
 patterns from stored triples. Fixtures run the same queries over the same data and three
 schemas in Jena 6.2 and in Sparkles, and compare the answers
-([tests](../crates/sparkles-core/tests/rdfs_jena.rs)). Two differences remain. Jena may return
+([tests](../crates/sparkles-core/tests/integration/rdfs_jena.rs)). Two differences remain. Jena may return
 a derived triple more than once, and Sparkles returns it once per graph. Jena picks the
 shape from what its evaluation has bound when it reads a pattern, and Sparkles from the
 pattern as written. The answers then differ only for literals with a range type and for

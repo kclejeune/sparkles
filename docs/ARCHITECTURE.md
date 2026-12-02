@@ -114,7 +114,7 @@ boundaries, so a new HTTP route does not automatically imply a method in every b
 Sources: [facade](../crates/sparkles/src/lib.rs),
 [Dataset](../crates/sparkles/src/dataset.rs), [Catalog](../crates/sparkles/src/catalog/mod.rs),
 [server state](../crates/sparkles-server/src/state.rs),
-[HTTP and library parity](../crates/sparkles/tests/parity.rs),
+[HTTP and library parity](../crates/sparkles/tests/integration/parity.rs),
 [bindings matrix](../crates/sparkles/bindings.toml), and
 [P01](specs/P01-python-bindings.md), [P02](specs/P02-rust-client.md),
 [P03](specs/P03-query-extensions.md), [P04](specs/P04-jvm-bindings/README.md),
