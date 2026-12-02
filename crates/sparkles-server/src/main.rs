@@ -3406,7 +3406,9 @@ fn run_command(
             {
                 st.ingest = ingest::Runtime::new(&ingest);
             }
-            st.asks.history_days = ask_history_days;
+            Arc::get_mut(&mut st.asks)
+                .expect("unique asks during startup")
+                .history_days = ask_history_days;
             st.schema_max_entries = schema_max_entries;
             st.schema_statistics_above = schema_statistics_above.0;
             #[cfg(feature = "shex")]

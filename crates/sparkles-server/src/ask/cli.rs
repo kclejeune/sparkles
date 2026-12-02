@@ -2125,4 +2125,137 @@ mod tests {
         let keys: Vec<&str> = used.keys().map(String::as_str).collect();
         assert_eq!(keys, ["evp", "res", "xsd"]);
     }
+
+    #[test]
+    fn abandoned_model_http_worker_does_not_hold_persistent_store_open() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::mpsc;
+
+        struct ReleaseOnDrop(Option<mpsc::Sender<()>>);
+        impl ReleaseOnDrop {
+            fn release(&mut self) {
+                if let Some(tx) = self.0.take() {
+                    let _ = tx.send(());
+                }
+            }
+        }
+        impl Drop for ReleaseOnDrop {
+            fn drop(&mut self) {
+                self.release();
+            }
+        }
+
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (mock_release_tx, mock_release_rx) = mpsc::channel();
+        let mock_release_rx = Arc::new(parking_lot::Mutex::new(mock_release_rx));
+        let mut mock_release_guard = ReleaseOnDrop(Some(mock_release_tx));
+
+        let mock = MockModel::start(move |_, _| {
+            let _ = entered_tx.send(());
+            let _ = mock_release_rx.lock().recv_timeout(Duration::from_secs(30));
+            (
+                200,
+                mock::openai(&draft("SELECT ?t WHERE { ?t a ex:Team }")),
+            )
+        });
+
+        let (worker_parked_tx, worker_parked_rx) = mpsc::channel();
+        let (worker_release_tx, worker_release_rx) = mpsc::channel();
+        let worker_parked_tx = parking_lot::Mutex::new(Some(worker_parked_tx));
+        let worker_release_rx = parking_lot::Mutex::new(worker_release_rx);
+        let mut worker_release_guard = ReleaseOnDrop(Some(worker_release_tx));
+        let _worker_hook = crate::models::OnAbandonedWorkerHook::install(
+            format!("{}/chat/completions", mock.url()),
+            move || {
+                if let Some(tx) = worker_parked_tx.lock().take() {
+                    let _ = tx.send(());
+                    let _ = worker_release_rx
+                        .lock()
+                        .recv_timeout(Duration::from_secs(30));
+                }
+            },
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("org");
+        {
+            let ds = sparkles::Dataset::open(&db).unwrap();
+            ds.store()
+                .load(&[Source::from_bytes(
+                    ORG.as_bytes().to_vec(),
+                    sparkles::io::RdfFormat::Turtle,
+                    None,
+                )])
+                .unwrap();
+        }
+        // Use a long request timeout so the mock response completes cleanly once released
+        // even under heavy CI scheduling stalls.
+        let cfg = json!({
+            "providers": {
+                "p": {
+                    "kind": "openai",
+                    "endpoint": mock.url(),
+                    "requestTimeoutSecs": 30,
+                    "allowedModels": ["m"]
+                }
+            },
+            "roles": {
+                "draft": [{"provider": "p", "model": "m"}],
+                "repair": [{"provider": "p", "model": "m"}],
+                "summarize": [{"provider": "p", "model": "m"}]
+            }
+        });
+        let models = Models::new(
+            ModelsConfig::parse(&cfg.to_string()).unwrap(),
+            Default::default(),
+            sparkles::outbound::OutboundPolicy {
+                allow_private: true,
+                ..Default::default()
+            },
+        );
+        let cancel = Arc::new(AtomicBool::new(false));
+        let cancel_on_flight = cancel.clone();
+        let canceller = std::thread::spawn(move || {
+            entered_rx
+                .recv_timeout(Duration::from_secs(30))
+                .expect("model-http request reached mock server");
+            cancel_on_flight.store(true, Ordering::Relaxed);
+        });
+
+        {
+            let mut st = AppState::standalone(StoreOptions::default(), Duration::from_secs(30));
+            st.read_only = true;
+            st.allow_service = false;
+            let st = Arc::new(st);
+            st.attach("org", DbType::Persistent, Some(&db)).unwrap();
+            let srv = McpServer::new(st, McpConfig::default());
+            let o = AskOptions {
+                dataset: "org".into(),
+                question: "Which teams does Acme have?".into(),
+                cancel: Some(cancel),
+                ..AskOptions::default()
+            };
+            let out = ask(&srv, &models, &Principal::local(), &o, &mut |_, _| {});
+            assert_eq!(out["outcome"], "error", "{out}");
+            assert_eq!(out["error"]["code"], "cancelled", "{out}");
+        }
+        canceller.join().unwrap();
+
+        // Let the mock return so the abandoned `model-http` worker reaches its abandoned
+        // path and parks at `_worker_hook` while still owning `on_abandoned`.
+        mock_release_guard.release();
+        worker_parked_rx
+            .recv_timeout(Duration::from_secs(15))
+            .expect("abandoned model-http worker must park at gate while holding on_abandoned");
+
+        // While the detached `model-http` worker is provably live and still owning
+        // `on_abandoned`, `AppState` and its persistent store must already have released
+        // `sparkles.lock`.
+        let reopened = sparkles::Dataset::open(&db).expect(
+            "persistent store lock must be released while abandoned model-http worker holds on_abandoned",
+        );
+        drop(reopened);
+
+        worker_release_guard.release();
+    }
 }

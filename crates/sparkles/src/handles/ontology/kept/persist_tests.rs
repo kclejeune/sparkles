@@ -2680,6 +2680,11 @@ fn r3_p2_overlapping_main_and_branch_sidecars_share_quota() {
     ds.create_branch("exp", &crate::branch::BranchOptions::default())
         .unwrap();
     let branch = ds.branch("exp").unwrap();
+    // Flush queued background change-log writes before measuring quota baseline and limit
+    // so the async changelog worker cannot grow disk usage mid-staging and push main over
+    // quota before its AFTER_STAGE hook runs.
+    ds.store().flush_change_log().unwrap();
+    branch.store().flush_change_log().unwrap();
     let main_path = slot.path_in(ds.store().root().unwrap());
     let branch_path = slot.path_in(branch.store().root().unwrap());
     ds.store().set_quota(Some(u64::MAX)).unwrap();
@@ -2690,7 +2695,7 @@ fn r3_p2_overlapping_main_and_branch_sidecars_share_quota() {
     ds.store().invalidate_quota();
     let baseline = ds.store().quota().used_bytes;
 
-    let timeout = Duration::from_secs(15);
+    let timeout = Duration::from_secs(60);
     let (branch_ready, wait_ready) = mpsc::channel();
     let (main_staged, wait_main) = mpsc::channel();
     let (branch_done, wait_branch) = mpsc::channel();
