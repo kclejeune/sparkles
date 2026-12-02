@@ -1092,6 +1092,50 @@ impl Terms {
         Ok((term, retained))
     }
 
+    /// Estimate the heap bytes an owned decoded term for `raw` will hold without
+    /// allocating an owned `Term`, admitting any base-vocabulary reconstruction scratch
+    /// against `budget` before allocating it.
+    pub(crate) fn term_decode_bytes_admitted(
+        &self,
+        raw: u64,
+        budget: &Arc<Budget>,
+    ) -> anyhow::Result<Option<usize>> {
+        let id = Id(raw);
+        let slot = size_of::<Term>();
+        let key_bytes = |key: &[u8]| -> anyhow::Result<usize> {
+            let bytes = usize::try_from(id::key_decode_bytes(key)?).unwrap_or(usize::MAX);
+            Ok(bytes.saturating_add(slot))
+        };
+        match id.tag() {
+            Tag::Local => match self.table.get(id.payload()) {
+                Some(LocalTerm::Key(key)) => Ok(Some(key_bytes(key)?)),
+                Some(LocalTerm::RuleBNode(key)) => {
+                    Ok(Some(rule_bnode_label_len(key).saturating_add(slot)))
+                }
+                Some(LocalTerm::BNode) => Ok(Some(32 + slot)),
+                _ => Ok(None),
+            },
+            Tag::Vocab => {
+                let scratch = std::cell::RefCell::new(Held::new(budget));
+                self.snap.generation.vocab.get_with_controlled_capacity(
+                    id.payload(),
+                    |old, new| -> anyhow::Result<()> {
+                        Ok(scratch.borrow_mut().try_set(old.saturating_add(new))?)
+                    },
+                    |capacity| Ok(scratch.borrow_mut().try_set(capacity)?),
+                    key_bytes,
+                )
+            }
+            Tag::Delta => self
+                .snap
+                .generation
+                .dvocab
+                .with(|vocab| vocab.get(id.payload()).map(key_bytes).transpose()),
+            Tag::Undef | Tag::Special => Ok(None),
+            _ => Ok(Some(256)),
+        }
+    }
+
     /// The vocabulary key of a term (`None` for a local blank node).
     pub fn key_of(&self, id: u64) -> Option<Vec<u8>> {
         let i = Id(id);

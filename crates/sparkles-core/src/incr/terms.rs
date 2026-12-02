@@ -229,7 +229,7 @@ impl Terms {
         self.keys.len()
     }
 
-    pub(crate) fn key_bytes(&self, index: usize) -> Option<&[u8]> {
+    pub fn key_bytes(&self, index: usize) -> Option<&[u8]> {
         self.keys.get(index).map(|k| k.bytes.as_ref())
     }
 
@@ -395,6 +395,116 @@ impl Terms {
             return i;
         }
         self.local(&key)
+    }
+
+    /// Like [`intern`](Self::intern), admitting temporary key-encoding and table-growth
+    /// buffers and any newly inserted local key's retained bytes BEFORE allocating them.
+    /// `temp_charge(true, n)` admits `n` temporary bytes; `temp_charge(false, n)` releases `n`.
+    pub fn intern_budgeted<E>(
+        &mut self,
+        snap: &Snapshot,
+        t: &Term,
+        mut temp_charge: impl FnMut(bool, usize) -> std::result::Result<(), E>,
+        mut admit_retained: impl FnMut(usize) -> std::result::Result<(), E>,
+        overflow: impl FnOnce() -> E,
+    ) -> std::result::Result<Id, E> {
+        if let Term::BlankNode(b) = t
+            && let Some(id) = crate::store::parse_bnode_label(b.as_str())
+        {
+            return Ok(id);
+        }
+        if let Some(i) = id::inline_id(t) {
+            return Ok(i);
+        }
+        let Some(len) = id::term_key_len(t.as_ref()) else {
+            return Err(overflow());
+        };
+        temp_charge(true, len)?;
+        let mut key = Vec::with_capacity(len);
+        let key_cap = key.capacity();
+        if key_cap > len
+            && let Err(e) = temp_charge(true, key_cap - len)
+        {
+            drop(key);
+            let _ = temp_charge(false, len);
+            return Err(e);
+        }
+        id::write_term_ref_key(t.as_ref(), &mut key);
+        debug_assert_eq!(key.len(), len);
+        if !matches!(t, Term::BlankNode(_))
+            && let Some(i) = snap.lookup_key(&key)
+        {
+            drop(key);
+            let _ = temp_charge(false, key_cap);
+            return Ok(i);
+        }
+        if let Some(&n) = self.index.get(key.as_slice()) {
+            drop(key);
+            let _ = temp_charge(false, key_cap);
+            return Ok(Id::local(n));
+        }
+        let Some(retained_u64) = Self::key_retained_bytes(key.len()) else {
+            drop(key);
+            let _ = temp_charge(false, key_cap);
+            return Err(overflow());
+        };
+        let Ok(retained) = usize::try_from(retained_u64) else {
+            drop(key);
+            let _ = temp_charge(false, key_cap);
+            return Err(overflow());
+        };
+        let vec_grow = if self.keys.len() == self.keys.capacity() {
+            let next_cap = self.keys.capacity().saturating_mul(2).max(4);
+            match next_cap.checked_mul(std::mem::size_of::<Arc<Key>>()) {
+                Some(b) => b,
+                None => {
+                    drop(key);
+                    let _ = temp_charge(false, key_cap);
+                    return Err(overflow());
+                }
+            }
+        } else {
+            0
+        };
+        let map_grow = if self.index.len() == self.index.capacity() {
+            let cur_cap = self.index.capacity();
+            let next_buckets = ((cur_cap.saturating_mul(8) / 7).saturating_add(2))
+                .checked_next_power_of_two()
+                .unwrap_or(usize::MAX)
+                .max(4);
+            let slot_bytes = std::mem::size_of::<(Arc<[u8]>, u64)>() + 1;
+            match next_buckets.checked_mul(slot_bytes) {
+                Some(b) => b,
+                None => {
+                    drop(key);
+                    let _ = temp_charge(false, key_cap);
+                    return Err(overflow());
+                }
+            }
+        } else {
+            0
+        };
+        let Some(grow_temp) = vec_grow.checked_add(map_grow) else {
+            drop(key);
+            let _ = temp_charge(false, key_cap);
+            return Err(overflow());
+        };
+        if grow_temp > 0
+            && let Err(e) = temp_charge(true, grow_temp)
+        {
+            drop(key);
+            let _ = temp_charge(false, key_cap);
+            return Err(e);
+        }
+        if let Err(e) = admit_retained(retained) {
+            drop(key);
+            let _ = temp_charge(false, key_cap.saturating_add(grow_temp));
+            return Err(e);
+        }
+        let id = self.local(&key);
+        drop(key);
+        let _ = temp_charge(false, key_cap.saturating_add(grow_temp));
+        Ok(id)
     }
 
     fn local(&mut self, key: &[u8]) -> Id {

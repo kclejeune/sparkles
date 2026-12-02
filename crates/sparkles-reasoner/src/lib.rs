@@ -3113,18 +3113,40 @@ fn prepare_changes<'a>(
                 .ok_or_else(|| anyhow::anyhow!("decoded change buffer overflow"))?,
         )
         .map_err(|e| e.with_context(context()))?;
+        let wrap_ctx = |e: anyhow::Error| -> anyhow::Error {
+            if let Some(bf) = budget::BudgetFailure::from_anyhow(&e) {
+                bf.with_context(context()).into()
+            } else {
+                e
+            }
+        };
         for t in delete.iter().chain(&insert) {
-            if let (Some(s), Some(Term::NamedNode(p)), Some(o)) =
-                (c.terms.term(t[0]), c.terms.term(t[1]), c.terms.term(t[2]))
-            {
-                let s = match s {
-                    Term::NamedNode(n) => oxrdf::NamedOrBlankNode::NamedNode(n),
-                    Term::BlankNode(b) => oxrdf::NamedOrBlankNode::BlankNode(b),
-                    other => anyhow::bail!("staged triple has non-subject term {other}"),
-                };
-                let triple = Triple::new(s, p, o);
+            let s_bytes = c
+                .terms
+                .term_decode_bytes_admitted(t[0], budget)
+                .map_err(wrap_ctx)?;
+            let p_bytes = c
+                .terms
+                .term_decode_bytes_admitted(t[1], budget)
+                .map_err(wrap_ctx)?;
+            let o_bytes = c
+                .terms
+                .term_decode_bytes_admitted(t[2], budget)
+                .map_err(wrap_ctx)?;
+            if let (Some(sb), Some(pb), Some(ob)) = (s_bytes, p_bytes, o_bytes) {
+                if !matches!(c.terms.kind(t[0]), terms::Kind::Iri | terms::Kind::BNode) {
+                    anyhow::bail!("staged triple has non-subject term");
+                }
+                if c.terms.kind(t[1]) != terms::Kind::Iri {
+                    anyhow::bail!("staged triple has non-IRI predicate");
+                }
+                let triple_bytes = size_of::<Triple>()
+                    .saturating_add(sb)
+                    .saturating_add(pb)
+                    .saturating_add(ob)
+                    .saturating_add(32);
                 ct_held
-                    .try_grow(contract::triple_approx_bytes(&triple))
+                    .try_grow(triple_bytes)
                     .map_err(|e| e.with_context(context()))?;
             }
         }
@@ -3361,9 +3383,13 @@ pub(crate) fn infer_with_exec(
         if !d.valid(&t) {
             continue;
         }
-        let (Some(s), Some(Term::NamedNode(p)), Some(o)) =
-            (d.terms.term(t[0]), d.terms.term(t[1]), d.terms.term(t[2]))
-        else {
+        let (Some(s), mut s_held) = d.terms.term_admitted(t[0], &d.budget)? else {
+            continue;
+        };
+        let (Some(Term::NamedNode(p)), mut p_held) = d.terms.term_admitted(t[1], &d.budget)? else {
+            continue;
+        };
+        let (Some(o), mut o_held) = d.terms.term_admitted(t[2], &d.budget)? else {
             continue;
         };
         let s = match s {
@@ -3379,7 +3405,17 @@ pub(crate) fn infer_with_exec(
             out.reserve_exact(new - out.len());
             out_held.shrink(old * size_of::<Triple>());
         }
-        out_held.try_grow(contract::triple_approx_bytes(&triple))?;
+        let target = contract::triple_approx_bytes(&triple);
+        let before = out_held.bytes();
+        out_held.try_merge(&mut s_held)?;
+        out_held.try_merge(&mut p_held)?;
+        out_held.try_merge(&mut o_held)?;
+        let merged = out_held.bytes() - before;
+        if target > merged {
+            out_held.try_grow(target - merged)?;
+        } else if merged > target {
+            out_held.shrink(merged - target);
+        }
         out.push(triple);
     }
     d.budget.check_peak()?;
@@ -3442,9 +3478,13 @@ pub(crate) fn infer_set_with_exec(
         if !d.valid(&t) {
             continue;
         }
-        let (Some(s), Some(Term::NamedNode(p)), Some(o)) =
-            (d.terms.term(t[0]), d.terms.term(t[1]), d.terms.term(t[2]))
-        else {
+        let (Some(s), mut s_held) = d.terms.term_admitted(t[0], budget)? else {
+            continue;
+        };
+        let (Some(Term::NamedNode(p)), mut p_held) = d.terms.term_admitted(t[1], budget)? else {
+            continue;
+        };
+        let (Some(o), mut o_held) = d.terms.term_admitted(t[2], budget)? else {
             continue;
         };
         let s = match s {
@@ -3460,7 +3500,17 @@ pub(crate) fn infer_set_with_exec(
                 out.len(),
                 size_of::<Triple>(),
             )?;
-            set_held.try_grow(contract::triple_approx_bytes(&triple))?;
+            let target = contract::triple_approx_bytes(&triple);
+            let before = set_held.bytes();
+            set_held.try_merge(&mut s_held)?;
+            set_held.try_merge(&mut p_held)?;
+            set_held.try_merge(&mut o_held)?;
+            let merged = set_held.bytes() - before;
+            if target > merged {
+                set_held.try_grow(target - merged)?;
+            } else if merged > target {
+                set_held.shrink(merged - target);
+            }
             out.insert(triple);
         }
     }

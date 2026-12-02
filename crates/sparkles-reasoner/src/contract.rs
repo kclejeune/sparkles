@@ -39,7 +39,7 @@ use sparkles_core::incr::fixpoint::{FactStore, FixedPoint};
 use sparkles_core::incr::footprint::{Entry as FootprintEntry, FGraph, Footprint};
 use sparkles_core::incr::prov::Provenance;
 use sparkles_core::index::Perm;
-use sparkles_core::store::{Chunk, Snapshot, Store, StoreOptions, WriteTxn};
+use sparkles_core::store::{Chunk, Snapshot, Store, StoreOptions, TermKind, WriteTxn};
 use sparkles_core::task::Control;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt;
@@ -1743,6 +1743,129 @@ fn stream_graph_keys(
     Ok(())
 }
 
+fn reconcile_held_opt(held: &mut Option<Held>, target_bytes: usize) -> anyhow::Result<()> {
+    if let Some(h) = held.as_mut() {
+        if target_bytes > h.bytes() {
+            h.try_grow(target_bytes - h.bytes())?;
+        } else if target_bytes < h.bytes() {
+            h.shrink(h.bytes() - target_bytes);
+        }
+    }
+    Ok(())
+}
+
+fn merge_held_opt(dest: &mut Option<Held>, src: Option<Held>) -> anyhow::Result<()> {
+    if let (Some(dst), Some(mut src)) = (dest.as_mut(), src) {
+        dst.try_merge(&mut src)?;
+    }
+    Ok(())
+}
+
+/// Decode one term from `snap` after admitting base-vocabulary reconstruction scratch and
+/// the decoded term's peak heap bytes against `budget` (when present).
+pub(crate) fn decode_snapshot_term_admitted(
+    snap: &Snapshot,
+    id: Id,
+    budget: Option<&Arc<Budget>>,
+) -> anyhow::Result<(Option<Term>, Option<Held>)> {
+    let Some(budget) = budget else {
+        return Ok((snap.term(id), None));
+    };
+    let slot = size_of::<Term>();
+    let mut retained = Held::new(budget);
+    let mut decode = |key: &[u8]| -> anyhow::Result<Term> {
+        let bytes =
+            usize::try_from(sparkles_core::id::key_decode_bytes(key)?).unwrap_or(usize::MAX);
+        retained.try_grow(bytes.saturating_add(slot))?;
+        Ok(sparkles_core::id::key_to_term(key))
+    };
+    let term = match id.tag() {
+        Tag::Vocab => {
+            let scratch = std::cell::RefCell::new(Held::new(budget));
+            snap.generation.vocab.get_with_controlled_capacity(
+                id.payload(),
+                |old, new| -> anyhow::Result<()> {
+                    Ok(scratch.borrow_mut().try_set(old.saturating_add(new))?)
+                },
+                |capacity| Ok(scratch.borrow_mut().try_set(capacity)?),
+                decode,
+            )?
+        }
+        Tag::Delta => snap
+            .generation
+            .dvocab
+            .with(|vocab| vocab.get(id.payload()).map(&mut decode).transpose())?,
+        Tag::Undef | Tag::Special | Tag::Local => None,
+        _ => {
+            retained.try_grow(256)?;
+            snap.term(id)
+        }
+    };
+    let mut retained_opt = Some(retained);
+    let live = term.as_ref().map_or(0, term_approx_bytes);
+    reconcile_held_opt(&mut retained_opt, live)?;
+    Ok((term, retained_opt))
+}
+
+/// Decode a triple of snapshot IDs after admitting scratch and owned output under `budget`.
+fn decode_snapshot_triple_admitted(
+    snap: &Snapshot,
+    ids: [Id; 3],
+    budget: Option<&Arc<Budget>>,
+) -> anyhow::Result<Option<(Triple, Option<Held>)>> {
+    let (Some(s_term), mut held) = decode_snapshot_term_admitted(snap, ids[0], budget)? else {
+        return Ok(None);
+    };
+    let s = match s_term {
+        Term::NamedNode(n) => NamedOrBlankNode::NamedNode(n),
+        Term::BlankNode(b) => NamedOrBlankNode::BlankNode(b),
+        _ => return Ok(None),
+    };
+    let (Some(p_term), p_held) = decode_snapshot_term_admitted(snap, ids[1], budget)? else {
+        return Ok(None);
+    };
+    let Term::NamedNode(p) = p_term else {
+        return Ok(None);
+    };
+    merge_held_opt(&mut held, p_held)?;
+    let (Some(o_term), o_held) = decode_snapshot_term_admitted(snap, ids[2], budget)? else {
+        return Ok(None);
+    };
+    merge_held_opt(&mut held, o_held)?;
+    let triple = Triple::new(s, p, o_term);
+    reconcile_held_opt(&mut held, triple_approx_bytes(&triple))?;
+    Ok(Some((triple, held)))
+}
+
+/// Decode a quad of snapshot IDs after admitting scratch and owned output under `budget`.
+fn decode_snapshot_quad_admitted(
+    snap: &Snapshot,
+    q: &[Id; 4],
+    budget: Option<&Arc<Budget>>,
+) -> anyhow::Result<Option<(Quad, Option<Held>)>> {
+    let Some((triple, mut held)) =
+        decode_snapshot_triple_admitted(snap, [q[0], q[1], q[2]], budget)?
+    else {
+        return Ok(None);
+    };
+    let g = if q[3] == Id::DEFAULT_GRAPH {
+        GraphName::DefaultGraph
+    } else {
+        let (Some(g_term), g_held) = decode_snapshot_term_admitted(snap, q[3], budget)? else {
+            return Ok(None);
+        };
+        merge_held_opt(&mut held, g_held)?;
+        match g_term {
+            Term::NamedNode(n) => GraphName::NamedNode(n),
+            Term::BlankNode(b) => GraphName::BlankNode(b),
+            _ => return Ok(None),
+        }
+    };
+    let quad = Quad::new(triple.subject, triple.predicate, triple.object, g);
+    reconcile_held_opt(&mut held, quad_approx_bytes(&quad))?;
+    Ok(Some((quad, held)))
+}
+
 /// Read the triples currently materialized in [`INFERRED_GRAPH`] at `snap` as decoded
 /// [`Triple`] values.
 pub fn read_inferred_triples_typed(snap: &Snapshot) -> anyhow::Result<HashSet<Triple>> {
@@ -1759,13 +1882,12 @@ pub(crate) fn read_inferred_triples_budgeted(
     };
     let mut out = HashSet::new();
     stream_graph_keys(snap, g, |k| {
-        let q = snap
-            .quad_to_terms(&Perm::Gspo.to_quad(&k))
+        let q = Perm::Gspo.to_quad(&k);
+        let (t, t_held) = decode_snapshot_triple_admitted(snap, [q[0], q[1], q[2]], budget)?
             .ok_or_else(|| anyhow::anyhow!("inferred quad could not be decoded at snapshot"))?;
-        let t = Triple::new(q.subject, q.predicate, q.object);
         if !out.contains(&t) {
             room_for_key_opt(&mut held, out.capacity(), out.len(), size_of::<Triple>())?;
-            charge_opt(&mut held, triple_approx_bytes(&t))?;
+            merge_held_opt(&mut held, t_held)?;
             out.insert(t);
         }
         Ok(())
@@ -1788,13 +1910,12 @@ pub(crate) fn read_staged_inferred_triples_budgeted(
     };
     let mut out = HashSet::new();
     stream_graph_keys(&view, g, |k| {
-        let q = view
-            .quad_to_terms(&Perm::Gspo.to_quad(&k))
+        let q = Perm::Gspo.to_quad(&k);
+        let (t, t_held) = decode_snapshot_triple_admitted(&view, [q[0], q[1], q[2]], budget)?
             .ok_or_else(|| anyhow::anyhow!("staged inferred quad could not be decoded"))?;
-        let t = Triple::new(q.subject, q.predicate, q.object);
         if !out.contains(&t) {
             room_for_key_opt(&mut held, out.capacity(), out.len(), size_of::<Triple>())?;
-            charge_opt(&mut held, triple_approx_bytes(&t))?;
+            merge_held_opt(&mut held, t_held)?;
             out.insert(t);
         }
         Ok(())
@@ -1803,13 +1924,12 @@ pub(crate) fn read_staged_inferred_triples_budgeted(
         if q_ids[3] != g {
             continue;
         }
-        let q = view
-            .quad_to_terms(q_ids)
-            .ok_or_else(|| anyhow::anyhow!("staged bulk inferred quad could not be decoded"))?;
-        let t = Triple::new(q.subject, q.predicate, q.object);
+        let (t, t_held) =
+            decode_snapshot_triple_admitted(&view, [q_ids[0], q_ids[1], q_ids[2]], budget)?
+                .ok_or_else(|| anyhow::anyhow!("staged bulk inferred quad could not be decoded"))?;
         if !out.contains(&t) {
             room_for_key_opt(&mut held, out.capacity(), out.len(), size_of::<Triple>())?;
-            charge_opt(&mut held, triple_approx_bytes(&t))?;
+            merge_held_opt(&mut held, t_held)?;
             out.insert(t);
         }
     }
@@ -1862,19 +1982,19 @@ pub(crate) fn validate_emitted_zset_in_txn(
         }
     }
     for &(ids, weight) in zset {
-        let Some(s_term) = snap.term(ids[0]) else {
+        let (Some(s_term), _s_held) = decode_snapshot_term_admitted(snap, ids[0], budget)? else {
             return Ok(Some(format!(
                 "emitted zset subject id {:?} missing from published generation",
                 ids[0]
             )));
         };
-        let Some(p_term) = snap.term(ids[1]) else {
+        let (Some(p_term), _p_held) = decode_snapshot_term_admitted(snap, ids[1], budget)? else {
             return Ok(Some(format!(
                 "emitted zset predicate id {:?} missing from published generation",
                 ids[1]
             )));
         };
-        let Some(o_term) = snap.term(ids[2]) else {
+        let (Some(o_term), _o_held) = decode_snapshot_term_admitted(snap, ids[2], budget)? else {
             return Ok(Some(format!(
                 "emitted zset object id {:?} missing from published generation",
                 ids[2]
@@ -1895,8 +2015,6 @@ pub(crate) fn validate_emitted_zset_in_txn(
             )));
         };
         let triple = Triple::new(s, p, o_term);
-        let triple_bytes = triple_approx_bytes(&triple);
-        charge_opt(&mut scratch, triple_bytes)?;
         match expected_map.get_mut(&triple) {
             Some((_, true)) => {
                 return Ok(Some(format!(
@@ -1934,9 +2052,6 @@ pub(crate) fn validate_emitted_zset_in_txn(
             return Ok(Some(format!(
                 "emitted zset -1 triple {triple} is still present in published INFERRED_GRAPH"
             )));
-        }
-        if let Some(h) = scratch.as_mut() {
-            h.shrink(triple_bytes);
         }
     }
     Ok(None)
@@ -2118,33 +2233,138 @@ pub fn verify_zset_transition(
     Ok(None)
 }
 
-fn collect_term_bnodes(
-    term: &Term,
+fn insert_bnode_admitted(
+    bnode: BlankNode,
     out: &mut HashSet<BlankNode>,
     held: &mut Option<Held>,
 ) -> anyhow::Result<()> {
-    let mut stack = vec![term];
-    while let Some(cur) = stack.pop() {
-        match cur {
-            Term::BlankNode(b) => {
-                if !out.contains(b) {
-                    room_for_key_opt(held, out.capacity(), out.len(), size_of::<BlankNode>())?;
-                    charge_opt(held, b.as_str().len().saturating_add(16))?;
-                    out.insert(b.clone());
-                }
+    if !out.contains(&bnode) {
+        room_for_key_opt(held, out.capacity(), out.len(), size_of::<BlankNode>())?;
+        charge_opt(held, bnode.as_str().len().saturating_add(16))?;
+        out.insert(bnode);
+    }
+    Ok(())
+}
+
+/// Inspect a borrowed encoded vocabulary key for blank nodes without decoding ground
+/// literals or IRIs. Triple-term framing is walked iteratively with bounds and depth
+/// checks; only `b'_'` blank-node leaves construct and admit a `BlankNode`.
+fn collect_key_bnodes(
+    key: &[u8],
+    out: &mut HashSet<BlankNode>,
+    held: &mut Option<Held>,
+    budget: Option<&Arc<Budget>>,
+) -> anyhow::Result<()> {
+    let mut stack: smallvec::SmallVec<[(&[u8], usize); 16]> = smallvec::smallvec![(key, 0)];
+    while let Some((part, depth)) = stack.pop() {
+        match part.first() {
+            Some(b'_') if part.len() == 9 => {
+                let scratch = budget.map(|b| Held::try_new(b, 32)).transpose()?;
+                let raw = u64::from_be_bytes(part[1..9].try_into().expect("8 bytes"));
+                let label = sparkles_core::id::bnode_label(raw & sparkles_core::id::PAYLOAD_MASK);
+                insert_bnode_admitted(BlankNode::new_unchecked(label), out, held)?;
+                drop(scratch);
             }
-            Term::Triple(inner) => {
-                if let NamedOrBlankNode::BlankNode(b) = &inner.subject
-                    && !out.contains(b)
-                {
-                    room_for_key_opt(held, out.capacity(), out.len(), size_of::<BlankNode>())?;
-                    charge_opt(held, b.as_str().len().saturating_add(16))?;
-                    out.insert(b.clone());
+            Some(b'(') if depth < sparkles_core::nesting::MAX_TRIPLE_TERMS => {
+                let mut pos = 1usize;
+                let mut comps: [&[u8]; 3] = [&[]; 3];
+                let mut ok = true;
+                for slot in &mut comps {
+                    let mut len = 0u64;
+                    let mut shift = 0u32;
+                    let mut done = false;
+                    while let Some(&next) = part.get(pos) {
+                        pos += 1;
+                        if shift == 63 && next > 1 {
+                            ok = false;
+                            break;
+                        }
+                        let Some(shifted) = u64::from(next & 127).checked_shl(shift) else {
+                            ok = false;
+                            break;
+                        };
+                        len |= shifted;
+                        if next & 128 == 0 {
+                            done = true;
+                            break;
+                        }
+                        shift += 7;
+                        if shift >= 64 {
+                            ok = false;
+                            break;
+                        }
+                    }
+                    if !done || !ok {
+                        ok = false;
+                        break;
+                    }
+                    let Ok(len) = usize::try_from(len) else {
+                        ok = false;
+                        break;
+                    };
+                    let Some(end) = pos.checked_add(len) else {
+                        ok = false;
+                        break;
+                    };
+                    let Some(slice) = part.get(pos..end) else {
+                        ok = false;
+                        break;
+                    };
+                    *slot = slice;
+                    pos = end;
                 }
-                stack.push(&inner.object);
+                if ok && pos == part.len() {
+                    // Only subjects and objects can carry blank nodes or nested triples.
+                    if matches!(comps[2].first(), Some(b'_' | b'(')) {
+                        stack.push((comps[2], depth + 1));
+                    }
+                    if matches!(comps[0].first(), Some(b'_' | b'(')) {
+                        stack.push((comps[0], depth + 1));
+                    }
+                }
             }
             _ => {}
         }
+    }
+    Ok(())
+}
+
+fn collect_encoded_id_bnodes(
+    snap: &Snapshot,
+    id: Id,
+    out: &mut HashSet<BlankNode>,
+    held: &mut Option<Held>,
+    budget: Option<&Arc<Budget>>,
+) -> anyhow::Result<()> {
+    match id.tag() {
+        Tag::Vocab => {
+            let scratch = budget.map(|b| std::cell::RefCell::new(Held::new(b)));
+            snap.generation.vocab.get_with_controlled_capacity(
+                id.payload(),
+                |old, new| -> anyhow::Result<()> {
+                    if let Some(s) = &scratch {
+                        s.borrow_mut().try_set(old.saturating_add(new))?;
+                    }
+                    Ok(())
+                },
+                |capacity| -> anyhow::Result<()> {
+                    if let Some(s) = &scratch {
+                        s.borrow_mut().try_set(capacity)?;
+                    }
+                    Ok(())
+                },
+                |key| collect_key_bnodes(key, out, held, budget),
+            )?;
+        }
+        Tag::Delta => {
+            if let Some(res) = snap.generation.dvocab.with(|v| {
+                v.get(id.payload())
+                    .map(|key| collect_key_bnodes(key, out, held, budget))
+            }) {
+                res?;
+            }
+        }
+        _ => {}
     }
     Ok(())
 }
@@ -2176,11 +2396,17 @@ fn collect_input_bnodes_budgeted(
             stream_graph_keys(snap, gid, |k| {
                 let q = Perm::Gspo.to_quad(&k);
                 for id in [q[0], q[2]] {
-                    if matches!(id.tag(), Tag::BNode | Tag::Vocab | Tag::Delta)
-                        && let Some(term) = snap.term(id)
-                        && matches!(term, Term::BlankNode(_) | Term::Triple(_))
-                    {
-                        collect_term_bnodes(&term, &mut out, &mut held)?;
+                    match snap.term_kind(id) {
+                        TermKind::BNode if id.tag() == Tag::BNode => {
+                            let scratch = budget.map(|b| Held::try_new(b, 32)).transpose()?;
+                            let bnode = sparkles_core::store::bnode_for(id);
+                            insert_bnode_admitted(bnode, &mut out, &mut held)?;
+                            drop(scratch);
+                        }
+                        TermKind::BNode | TermKind::Triple => {
+                            collect_encoded_id_bnodes(snap, id, &mut out, &mut held, budget)?;
+                        }
+                        TermKind::Iri | TermKind::Literal | TermKind::Other => {}
                     }
                 }
                 Ok(())
@@ -2284,10 +2510,15 @@ fn compute_reference_triples(
             for g in &graphs {
                 if let Some(gid) = g.id(snap) {
                     stream_graph_keys(snap, gid, |k| {
-                        let q = snap.quad_to_terms(&Perm::Gspo.to_quad(&k)).ok_or_else(|| {
+                        let (q, q_held) = decode_snapshot_quad_admitted(
+                            snap,
+                            &Perm::Gspo.to_quad(&k),
+                            Some(ref_budget),
+                        )?
+                        .ok_or_else(|| {
                             anyhow::anyhow!("input quad could not be decoded at snapshot")
                         })?;
-                        charge_opt(&mut iso_held_opt, quad_approx_bytes(&q))?;
+                        merge_held_opt(&mut iso_held_opt, q_held)?;
                         let before_labels = labels.len();
                         let encoded = txn.encode_quad(&q, &mut labels)?;
                         if labels.len() > before_labels {
@@ -3154,20 +3385,51 @@ impl RuleProgramMaintainer {
     }
 }
 
-fn decode_program_triple(
+fn decode_program_term_admitted(
+    snap: &Snapshot,
+    program: &RuleProgram,
+    id: Id,
+    budget: Option<&Arc<Budget>>,
+) -> anyhow::Result<(Option<Term>, Option<Held>)> {
+    if id.tag() == Tag::Local {
+        let Some(key) = program.local_key_bytes(id.payload() as usize) else {
+            return Ok((None, None));
+        };
+        let Some(budget) = budget else {
+            return Ok((Some(sparkles_core::id::key_to_term(key)), None));
+        };
+        let bytes =
+            usize::try_from(sparkles_core::id::key_decode_bytes(key)?).unwrap_or(usize::MAX);
+        let mut retained = Some(Held::try_new(
+            budget,
+            bytes.saturating_add(size_of::<Term>()),
+        )?);
+        let term = sparkles_core::id::key_to_term(key);
+        reconcile_held_opt(&mut retained, term_approx_bytes(&term))?;
+        return Ok((Some(term), retained));
+    }
+    decode_snapshot_term_admitted(snap, id, budget)
+}
+
+fn decode_program_triple_admitted(
     snap: &Snapshot,
     program: &RuleProgram,
     t: &fixpoint::Triple,
-) -> anyhow::Result<Triple> {
-    let s = program.term(snap, t[0]).ok_or_else(|| {
+    budget: Option<&Arc<Budget>>,
+) -> anyhow::Result<(Triple, Option<Held>)> {
+    let (s_opt, mut held) = decode_program_term_admitted(snap, program, t[0], budget)?;
+    let s = s_opt.ok_or_else(|| {
         anyhow::anyhow!("rule-program subject id {:?} could not be decoded", t[0])
     })?;
-    let p = program.term(snap, t[1]).ok_or_else(|| {
+    let (p_opt, p_held) = decode_program_term_admitted(snap, program, t[1], budget)?;
+    let p = p_opt.ok_or_else(|| {
         anyhow::anyhow!("rule-program predicate id {:?} could not be decoded", t[1])
     })?;
-    let o = program
-        .term(snap, t[2])
+    merge_held_opt(&mut held, p_held)?;
+    let (o_opt, o_held) = decode_program_term_admitted(snap, program, t[2], budget)?;
+    let o = o_opt
         .ok_or_else(|| anyhow::anyhow!("rule-program object id {:?} could not be decoded", t[2]))?;
+    merge_held_opt(&mut held, o_held)?;
     let s = match s {
         Term::NamedNode(n) => NamedOrBlankNode::NamedNode(n),
         Term::BlankNode(b) => NamedOrBlankNode::BlankNode(b),
@@ -3176,7 +3438,9 @@ fn decode_program_triple(
     let Term::NamedNode(p) = p else {
         anyhow::bail!("rule-program derived triple has non-IRI predicate {p}");
     };
-    Ok(Triple::new(s, p, o))
+    let triple = Triple::new(s, p, o);
+    reconcile_held_opt(&mut held, triple_approx_bytes(&triple))?;
+    Ok((triple, held))
 }
 
 fn is_derived_only(snap: &Snapshot, t: &fixpoint::Triple, rec: Record) -> anyhow::Result<bool> {
@@ -3213,7 +3477,7 @@ fn collect_derived_triples_held(
                 return;
             }
         }
-        let decoded = match decode_program_triple(snap, &fp.program, t) {
+        let (decoded, t_held) = match decode_program_triple_admitted(snap, &fp.program, t, budget) {
             Ok(d) => d,
             Err(e) => {
                 err = Some(e);
@@ -3223,7 +3487,7 @@ fn collect_derived_triples_held(
         if !out.contains(&decoded) {
             if let Err(e) =
                 room_for_key_opt(&mut held, out.capacity(), out.len(), size_of::<Triple>())
-                    .and_then(|()| charge_opt(&mut held, triple_approx_bytes(&decoded)))
+                    .and_then(|()| merge_held_opt(&mut held, t_held))
             {
                 err = Some(e);
                 return;
@@ -3306,15 +3570,6 @@ fn admit_triple_set(set: &HashSet<Triple>, budget: &Arc<Budget>) -> anyhow::Resu
         held.try_grow(triple_approx_bytes(t))?;
     }
     Ok(held)
-}
-
-fn adjust_held_bytes(held: &mut Held, target_bytes: usize) -> anyhow::Result<()> {
-    if target_bytes > held.bytes() {
-        held.try_grow(target_bytes - held.bytes())?;
-    } else if target_bytes < held.bytes() {
-        held.shrink(held.bytes() - target_bytes);
-    }
-    Ok(())
 }
 
 impl MaintainedDerivation for RuleProgramMaintainer {
@@ -3511,98 +3766,102 @@ impl MaintainedDerivation for RuleProgramMaintainer {
                                 removed: &removed,
                                 control: &control,
                             };
-                            if candidate.program.begin(&cx) {
-                                drop(clone_store_held);
-                                drop(clone_program_held);
-                                drop(candidate);
-                                pre_derived = Some(prior_derived_set);
-                                pre_derived_held = prior_held;
-                                fallback_reason = Some(FallbackReason::VocabularyRebased);
-                            } else if let Err(e) = adjust_held_bytes(
-                                &mut clone_program_held,
-                                candidate.program.heap_bytes(),
-                            ) {
-                                drop(clone_store_held);
-                                drop(clone_program_held);
-                                drop(candidate);
-                                pre_derived = Some(prior_derived_set);
-                                pre_derived_held = prior_held;
-                                if let Some(limit) =
-                                    memory_refusal_limit(&e, request.limits.max_memory_bytes)
-                                {
-                                    peak_memory_bytes =
-                                        peak_memory_bytes.max(pass_budget.peak() as u64);
-                                    fallback_reason = Some(FallbackReason::MemoryBoundExceeded {
-                                        held_bytes: (pass_budget.peak())
-                                            .max(limit.saturating_add(1)),
-                                        limit_bytes: limit,
-                                    });
-                                } else {
-                                    return Err(e);
+                            match candidate
+                                .program
+                                .begin_budgeted(&cx, &mut clone_program_held)
+                            {
+                                Ok(true) => {
+                                    drop(clone_store_held);
+                                    drop(clone_program_held);
+                                    drop(candidate);
+                                    pre_derived = Some(prior_derived_set);
+                                    pre_derived_held = prior_held;
+                                    fallback_reason = Some(FallbackReason::VocabularyRebased);
                                 }
-                            } else {
-                                let visit_limit =
-                                    request.limits.max_deletion_visits.unwrap_or_else(|| {
-                                        (candidate.len() as u64)
-                                            .saturating_mul(
-                                                crate::incremental::DEFAULT_VISITS_PER_FACT,
-                                            )
-                                            .max(1 << 20)
+                                Err(e) => {
+                                    drop(clone_store_held);
+                                    drop(clone_program_held);
+                                    drop(candidate);
+                                    pre_derived = Some(prior_derived_set);
+                                    pre_derived_held = prior_held;
+                                    if let Some(limit) =
+                                        memory_refusal_limit(&e, request.limits.max_memory_bytes)
+                                    {
+                                        peak_memory_bytes =
+                                            peak_memory_bytes.max(pass_budget.peak() as u64);
+                                        fallback_reason =
+                                            Some(FallbackReason::MemoryBoundExceeded {
+                                                held_bytes: (pass_budget.peak())
+                                                    .max(limit.saturating_add(1)),
+                                                limit_bytes: limit,
+                                            });
+                                    } else {
+                                        return Err(e);
+                                    }
+                                }
+                                Ok(false) => {
+                                    let visit_limit =
+                                        request.limits.max_deletion_visits.unwrap_or_else(|| {
+                                            (candidate.len() as u64)
+                                                .saturating_mul(
+                                                    crate::incremental::DEFAULT_VISITS_PER_FACT,
+                                                )
+                                                .max(1 << 20)
+                                        });
+                                    let held_limit =
+                                        request.limits.max_deletion_held_bytes.unwrap_or_else(
+                                            || (candidate.bytes() as usize).max(64 << 20),
+                                        );
+                                    deletion_visit_limit = Some(visit_limit);
+                                    deletion_held_limit_bytes = Some(held_limit as u64);
+
+                                    let tracker = StoreBudgetTracker::new(
+                                        pass_budget.clone(),
+                                        clone_store_held,
+                                        Some(held_limit as u64),
+                                        !removed.is_empty(),
+                                    );
+                                    let guard = RuleRunGuard::new(
+                                        &pass_budget,
+                                        Some(tracker.clone()),
+                                        request.limits.max_inferred,
+                                        request.limits.max_iterations,
+                                        Some(visit_limit),
+                                    );
+                                    candidate.store_mut().set_tracker(Some(tracker.clone()));
+                                    candidate.program.set_run_guard(Some(guard.clone()));
+
+                                    let adv_cap = request.limits.max_memory_bytes.map(|_| {
+                                        (pass_budget.available() as u64)
+                                            .saturating_add(candidate.bytes())
                                     });
-                                let held_limit = request
-                                    .limits
-                                    .max_deletion_held_bytes
-                                    .unwrap_or_else(|| (candidate.bytes() as usize).max(64 << 20));
-                                deletion_visit_limit = Some(visit_limit);
-                                deletion_held_limit_bytes = Some(held_limit as u64);
+                                    let adv_res = candidate.advance(&mut cx, adv_cap);
 
-                                let tracker = StoreBudgetTracker::new(
-                                    pass_budget.clone(),
-                                    clone_store_held,
-                                    Some(held_limit as u64),
-                                    !removed.is_empty(),
-                                );
-                                let guard = RuleRunGuard::new(
-                                    &pass_budget,
-                                    Some(tracker.clone()),
-                                    request.limits.max_inferred,
-                                    request.limits.max_iterations,
-                                    Some(visit_limit),
-                                );
-                                candidate.store_mut().set_tracker(Some(tracker.clone()));
-                                candidate.program.set_run_guard(Some(guard.clone()));
+                                    candidate.store_mut().set_tracker(None);
+                                    candidate.program.set_run_guard(None);
+                                    let surviving_held = tracker.take_store_held();
 
-                                let adv_cap = request.limits.max_memory_bytes.map(|_| {
-                                    (pass_budget.available() as u64)
-                                        .saturating_add(candidate.bytes())
-                                });
-                                let adv_res = candidate.advance(&mut cx, adv_cap);
+                                    let g = guard.lock();
+                                    deletion_visits = g.deletion_visits;
+                                    checked_facts = g.checked_facts;
+                                    iterations = g.iterations;
+                                    deletion_peak_held_bytes = tracker.peak_deletion_reserved();
+                                    peak_memory_bytes = peak_memory_bytes
+                                        .max(tracker.peak_total())
+                                        .max(pass_budget.peak() as u64);
+                                    let tripped_fallback = g.tripped_fallback.clone();
+                                    let tripped_limit = g.tripped_limit.clone();
+                                    drop(g);
 
-                                candidate.store_mut().set_tracker(None);
-                                candidate.program.set_run_guard(None);
-                                let surviving_held = tracker.take_store_held();
-
-                                let g = guard.lock();
-                                deletion_visits = g.deletion_visits;
-                                checked_facts = g.checked_facts;
-                                iterations = g.iterations;
-                                deletion_peak_held_bytes = tracker.peak_deletion_reserved();
-                                peak_memory_bytes = peak_memory_bytes
-                                    .max(tracker.peak_total())
-                                    .max(pass_budget.peak() as u64);
-                                let tripped_fallback = g.tripped_fallback.clone();
-                                let tripped_limit = g.tripped_limit.clone();
-                                drop(g);
-
-                                match adv_res {
-                                    Ok(_raw_changes) => {
-                                        // Materialize post-advance output, decoded delta,
-                                        // and emitted Z-set under the same incremental
-                                        // memory-refusal classifier as `advance` so a
-                                        // post-advance memory ceiling hit obeys bounded
-                                        // fallback / strict refusal while preserving
-                                        // attempted telemetry.
-                                        #[allow(clippy::type_complexity)]
+                                    match adv_res {
+                                        Ok(_raw_changes) => {
+                                            // Materialize post-advance output, decoded delta,
+                                            // and emitted Z-set under the same incremental
+                                            // memory-refusal classifier as `advance` so a
+                                            // post-advance memory ceiling hit obeys bounded
+                                            // fallback / strict refusal while preserving
+                                            // attempted telemetry.
+                                            #[allow(clippy::type_complexity)]
                                         let post_res: anyhow::Result<(
                                             HashSet<Triple>,
                                             Option<Held>,
@@ -3708,95 +3967,99 @@ impl MaintainedDerivation for RuleProgramMaintainer {
                                                 rem_cnt,
                                             ))
                                         })();
-                                        peak_memory_bytes =
-                                            peak_memory_bytes.max(pass_budget.peak() as u64);
-                                        match post_res {
-                                            Ok((
-                                                post_set,
-                                                post_held,
-                                                term_delta,
-                                                td_held,
-                                                ez,
-                                                ez_held,
-                                                zset_unavail,
-                                                add_cnt,
-                                                rem_cnt,
-                                            )) => {
-                                                derived_added = add_cnt;
-                                                derived_removed = rem_cnt;
-                                                emitted_zset = ez;
-                                                emitted_zset_held = ez_held;
-                                                zset_unavailable_reason = zset_unavail;
-                                                pre_derived = Some(prior_derived_set);
-                                                pre_derived_held = prior_held;
-                                                decoded_zset = Some(term_delta);
-                                                decoded_zset_held = Some(td_held);
-                                                maintained_set_opt = Some(post_set);
-                                                maintained_held_opt = post_held;
-                                                staged_fp = Some(candidate);
-                                                staged_fp_held = surviving_held;
-                                                staged_program_held = Some(clone_program_held);
-                                                executed_method = Method::Incremental;
-                                            }
-                                            Err(e) => {
-                                                drop(surviving_held);
-                                                drop(clone_program_held);
-                                                drop(candidate);
-                                                pre_derived = Some(prior_derived_set);
-                                                pre_derived_held = prior_held;
-                                                if let Some(limit) = memory_refusal_limit(
-                                                    &e,
-                                                    request.limits.max_memory_bytes,
-                                                ) {
-                                                    fallback_reason =
-                                                        Some(FallbackReason::MemoryBoundExceeded {
-                                                            held_bytes: (peak_memory_bytes
-                                                                as usize)
-                                                                .max(limit.saturating_add(1)),
-                                                            limit_bytes: limit,
-                                                        });
-                                                } else {
-                                                    return Err(e);
+                                            peak_memory_bytes =
+                                                peak_memory_bytes.max(pass_budget.peak() as u64);
+                                            match post_res {
+                                                Ok((
+                                                    post_set,
+                                                    post_held,
+                                                    term_delta,
+                                                    td_held,
+                                                    ez,
+                                                    ez_held,
+                                                    zset_unavail,
+                                                    add_cnt,
+                                                    rem_cnt,
+                                                )) => {
+                                                    derived_added = add_cnt;
+                                                    derived_removed = rem_cnt;
+                                                    emitted_zset = ez;
+                                                    emitted_zset_held = ez_held;
+                                                    zset_unavailable_reason = zset_unavail;
+                                                    pre_derived = Some(prior_derived_set);
+                                                    pre_derived_held = prior_held;
+                                                    decoded_zset = Some(term_delta);
+                                                    decoded_zset_held = Some(td_held);
+                                                    maintained_set_opt = Some(post_set);
+                                                    maintained_held_opt = post_held;
+                                                    staged_fp = Some(candidate);
+                                                    staged_fp_held = surviving_held;
+                                                    staged_program_held = Some(clone_program_held);
+                                                    executed_method = Method::Incremental;
+                                                }
+                                                Err(e) => {
+                                                    drop(surviving_held);
+                                                    drop(clone_program_held);
+                                                    drop(candidate);
+                                                    pre_derived = Some(prior_derived_set);
+                                                    pre_derived_held = prior_held;
+                                                    if let Some(limit) = memory_refusal_limit(
+                                                        &e,
+                                                        request.limits.max_memory_bytes,
+                                                    ) {
+                                                        fallback_reason = Some(
+                                                            FallbackReason::MemoryBoundExceeded {
+                                                                held_bytes: (peak_memory_bytes
+                                                                    as usize)
+                                                                    .max(limit.saturating_add(1)),
+                                                                limit_bytes: limit,
+                                                            },
+                                                        );
+                                                    } else {
+                                                        return Err(e);
+                                                    }
                                                 }
                                             }
                                         }
-                                    }
-                                    Err(e) => {
-                                        drop(surviving_held);
-                                        drop(clone_program_held);
-                                        drop(candidate);
-                                        pre_derived = Some(prior_derived_set);
-                                        pre_derived_held = prior_held;
-                                        if let Some(reason) = tripped_fallback {
-                                            fallback_reason = Some(reason);
-                                        } else if let Some((held_b, lim_b)) = tracker.tripped_held()
-                                        {
-                                            fallback_reason =
-                                                Some(FallbackReason::MemoryBoundExceeded {
-                                                    held_bytes: held_b,
-                                                    limit_bytes: lim_b,
-                                                });
-                                        } else if let Some(limit) = tripped_limit {
-                                            match limit {
-                                                TrippedRuleLimit::Inferred(ie) => {
-                                                    return Err(ie.into());
+                                        Err(e) => {
+                                            drop(surviving_held);
+                                            drop(clone_program_held);
+                                            drop(candidate);
+                                            pre_derived = Some(prior_derived_set);
+                                            pre_derived_held = prior_held;
+                                            if let Some(reason) = tripped_fallback {
+                                                fallback_reason = Some(reason);
+                                            } else if let Some((held_b, lim_b)) =
+                                                tracker.tripped_held()
+                                            {
+                                                fallback_reason =
+                                                    Some(FallbackReason::MemoryBoundExceeded {
+                                                        held_bytes: held_b,
+                                                        limit_bytes: lim_b,
+                                                    });
+                                            } else if let Some(limit) = tripped_limit {
+                                                match limit {
+                                                    TrippedRuleLimit::Inferred(ie) => {
+                                                        return Err(ie.into());
+                                                    }
+                                                    TrippedRuleLimit::Iterations { limit } => {
+                                                        anyhow::bail!(
+                                                            "iteration limit ({limit}) exceeded during rule evaluation"
+                                                        );
+                                                    }
                                                 }
-                                                TrippedRuleLimit::Iterations { limit } => {
-                                                    anyhow::bail!(
-                                                        "iteration limit ({limit}) exceeded during rule evaluation"
-                                                    );
-                                                }
+                                            } else if is_memory_error(&e) {
+                                                let lim =
+                                                    request.limits.max_memory_bytes.unwrap_or(0);
+                                                fallback_reason =
+                                                    Some(FallbackReason::MemoryBoundExceeded {
+                                                        held_bytes: (peak_memory_bytes as usize)
+                                                            .max(lim.saturating_add(1)),
+                                                        limit_bytes: lim,
+                                                    });
+                                            } else {
+                                                return Err(e.into());
                                             }
-                                        } else if is_memory_error(&e) {
-                                            let lim = request.limits.max_memory_bytes.unwrap_or(0);
-                                            fallback_reason =
-                                                Some(FallbackReason::MemoryBoundExceeded {
-                                                    held_bytes: (peak_memory_bytes as usize)
-                                                        .max(lim.saturating_add(1)),
-                                                    limit_bytes: lim,
-                                                });
-                                        } else {
-                                            return Err(e.into());
                                         }
                                     }
                                 }
@@ -3842,11 +4105,9 @@ impl MaintainedDerivation for RuleProgramMaintainer {
                 }
             }
 
-            let mut full_program_held = Held::try_new(
-                &full_budget,
-                RuleProgram::estimated_rules_bytes(&self.rules),
-            )?;
-            let mut candidate = FixedPoint::new(RuleProgram::new(&self.rules)?);
+            let (program, mut full_program_held) =
+                RuleProgram::new_budgeted(&self.rules, &full_budget)?;
+            let mut candidate = FixedPoint::new(program);
             candidate.set_provenance(Provenance::None);
             let tracker =
                 StoreBudgetTracker::new(full_budget.clone(), Held::new(&full_budget), None, false);
@@ -3867,8 +4128,9 @@ impl MaintainedDerivation for RuleProgramMaintainer {
                 removed: &[],
                 control: &control,
             };
-            candidate.program.begin(&cx);
-            adjust_held_bytes(&mut full_program_held, candidate.program.heap_bytes())?;
+            candidate
+                .program
+                .begin_budgeted(&cx, &mut full_program_held)?;
             let build_cap = request
                 .limits
                 .max_memory_bytes
@@ -3946,9 +4208,9 @@ impl MaintainedDerivation for RuleProgramMaintainer {
                 let ref_max_bytes = request.parity.limits.max_memory_bytes.map(|b| b as u64);
                 let ref_budget = Budget::new(request.parity.limits.max_memory_bytes);
                 let maintained_ref_held = admit_triple_set(&maintained_set, &ref_budget)?;
-                let mut ref_program_held =
-                    Held::try_new(&ref_budget, RuleProgram::estimated_rules_bytes(&self.rules))?;
-                let mut ref_fp = FixedPoint::new(RuleProgram::new(&self.rules)?);
+                let (ref_program, mut ref_program_held) =
+                    RuleProgram::new_budgeted(&self.rules, &ref_budget)?;
+                let mut ref_fp = FixedPoint::new(ref_program);
                 ref_fp.set_provenance(Provenance::None);
                 let ref_tracker = StoreBudgetTracker::new(
                     ref_budget.clone(),
@@ -3972,8 +4234,9 @@ impl MaintainedDerivation for RuleProgramMaintainer {
                     removed: &[],
                     control: &control,
                 };
-                ref_fp.program.begin(&ref_cx);
-                adjust_held_bytes(&mut ref_program_held, ref_fp.program.heap_bytes())?;
+                ref_fp
+                    .program
+                    .begin_budgeted(&ref_cx, &mut ref_program_held)?;
                 let ref_remaining = request
                     .parity
                     .limits
@@ -4426,5 +4689,293 @@ mod tests {
             None,
         );
         assert!(!bad.passed);
+    }
+
+    #[test]
+    fn r4_p1_input_bnode_scan_skips_oversized_ground_and_nested_literals() {
+        let store = Store::in_memory(StoreOptions::default());
+        let big_payload = "Z".repeat(256 << 10);
+        let bnode_id;
+        {
+            let mut txn = store.write();
+            let mut labels = HashMap::new();
+            let s = NamedOrBlankNode::NamedNode(NamedNode::new_unchecked("http://ex.org/s"));
+            let p_big = NamedNode::new_unchecked("http://ex.org/big");
+            let p_wrap = NamedNode::new_unchecked("http://ex.org/wrap");
+            // 1. Unrelated ground literal (256 KiB).
+            let q_big = Quad::new(
+                s.clone(),
+                p_big,
+                Term::Literal(oxrdf::Literal::new_simple_literal(big_payload.clone())),
+                GraphName::DefaultGraph,
+            );
+            let enc_big = txn.encode_quad(&q_big, &mut labels).unwrap();
+            txn.insert(enc_big).unwrap();
+            // 2. RDF 1.2 triple term combining a blank node subject with a 256 KiB literal object.
+            let bn = BlankNode::new_unchecked("inner_bn");
+            let inner = Triple::new(
+                NamedOrBlankNode::BlankNode(bn),
+                NamedNode::new_unchecked("http://ex.org/inner_p"),
+                Term::Literal(oxrdf::Literal::new_simple_literal(big_payload)),
+            );
+            let q_wrap = Quad::new(
+                s,
+                p_wrap,
+                Term::Triple(Box::new(inner)),
+                GraphName::DefaultGraph,
+            );
+            let enc_wrap = txn.encode_quad(&q_wrap, &mut labels).unwrap();
+            txn.insert(enc_wrap).unwrap();
+            bnode_id = labels["inner_bn"];
+            txn.commit().unwrap();
+        }
+        let snap = store.snapshot();
+        let tight = Budget::new(Some(32 << 10));
+        let (res, peak, largest) = crate::alloc_probe::peak_and_largest_of(|| {
+            collect_input_bnodes_budgeted(
+                &snap,
+                &Inputs::default(),
+                &Profile::RdfsSimple,
+                Some(&tight),
+            )
+        });
+        let (bnodes, _held) = res.expect("input bnode scan must succeed without decoding literals");
+        let expected_bnode = sparkles_core::store::bnode_for(bnode_id);
+        assert!(
+            bnodes.contains(&expected_bnode),
+            "expected nested blank node {expected_bnode} in {bnodes:?}"
+        );
+        assert!(
+            largest < 64 << 10 && peak < 64 << 10,
+            "input bnode scan must never allocate the 256 KiB ground/nested literals (peak={peak}, largest={largest})"
+        );
+    }
+
+    #[test]
+    fn r4_p1_pre_admission_refuses_before_decoding_oversized_terms() {
+        let store = Store::in_memory(StoreOptions::default());
+        let big_payload = "L".repeat(256 << 10);
+        let inferred_g = GraphName::NamedNode(NamedNode::new_unchecked(INFERRED_GRAPH));
+        let s_node = NamedOrBlankNode::NamedNode(NamedNode::new_unchecked("http://ex.org/s"));
+        let p_in = NamedNode::new_unchecked("http://ex.org/p");
+        let p_out = NamedNode::new_unchecked("http://ex.org/q");
+        let big_lit = Term::Literal(oxrdf::Literal::new_simple_literal(big_payload));
+        let inferred_ids: [Id; 3];
+        {
+            let mut txn = store.write();
+            let mut labels = HashMap::new();
+            let q_base = Quad::new(
+                s_node.clone(),
+                p_in.clone(),
+                big_lit.clone(),
+                GraphName::DefaultGraph,
+            );
+            let enc_base = txn.encode_quad(&q_base, &mut labels).unwrap();
+            txn.insert(enc_base).unwrap();
+            let q_inf = Quad::new(
+                s_node.clone(),
+                p_out.clone(),
+                big_lit.clone(),
+                inferred_g.clone(),
+            );
+            let enc_inf = txn.encode_quad(&q_inf, &mut labels).unwrap();
+            inferred_ids = [enc_inf[0], enc_inf[1], enc_inf[2]];
+            txn.insert(enc_inf).unwrap();
+            txn.commit().unwrap();
+        }
+        let snap = store.snapshot();
+        let rules_text = "@prefix ex: <http://ex.org/> . [r: (?x ex:p ?y) -> (?x ex:q ?y)]";
+        let rules_profile = Profile::Rules(rules_text.to_string());
+
+        // 1. Prior inferred-graph read (`read_inferred_triples_budgeted`).
+        let b1 = Budget::new(Some(32 << 10));
+        let (r1, _p1, l1) = crate::alloc_probe::peak_and_largest_of(|| {
+            read_inferred_triples_budgeted(&snap, Some(&b1))
+        });
+        assert!(
+            r1.unwrap_err()
+                .downcast_ref::<crate::budget::MemoryExceeded>()
+                .is_some()
+        );
+        assert!(
+            l1 < 128 << 10,
+            "read_inferred_triples_budgeted allocated oversized literal before admission (largest={l1})"
+        );
+
+        // 2. Staged inferred-graph read (`read_staged_inferred_triples_budgeted`), delta + bulk.
+        {
+            let mut txn = store.write();
+            let g_id = txn.view().lookup_iri(INFERRED_GRAPH).unwrap();
+            txn.insert_bulk(vec![[
+                inferred_ids[0],
+                inferred_ids[1],
+                inferred_ids[2],
+                g_id,
+            ]])
+            .unwrap();
+            let b2 = Budget::new(Some(32 << 10));
+            let (r2, _p2, l2) = crate::alloc_probe::peak_and_largest_of(|| {
+                read_staged_inferred_triples_budgeted(&txn, Some(&b2))
+            });
+            assert!(
+                r2.unwrap_err()
+                    .downcast_ref::<crate::budget::MemoryExceeded>()
+                    .is_some()
+            );
+            assert!(
+                l2 < 128 << 10,
+                "read_staged_inferred_triples_budgeted allocated oversized literal before admission (largest={l2})"
+            );
+        }
+
+        // 3. Emitted Z-set ID validation (`validate_emitted_zset_in_txn`).
+        let expected_triple = Triple::new(s_node, p_out, big_lit);
+        let zset = vec![(inferred_ids, 1i64)];
+        let expected = vec![(expected_triple, 1i64)];
+        let b3 = Budget::new(Some(32 << 10));
+        let (r3, _p3, l3) = crate::alloc_probe::peak_and_largest_of(|| {
+            validate_emitted_zset_in_txn(&snap, &[], &zset, &expected, Some(&b3))
+        });
+        assert!(
+            r3.unwrap_err()
+                .downcast_ref::<crate::budget::MemoryExceeded>()
+                .is_some()
+        );
+        assert!(
+            l3 < 128 << 10,
+            "validate_emitted_zset_in_txn allocated oversized literal before admission (largest={l3})"
+        );
+
+        // 4. Ordinary reference output (`infer_set_with_extras`).
+        let b4 = Budget::new(Some(128 << 10));
+        let opts4 = ReasonOptions {
+            max_memory: Some(128 << 10),
+            ..ReasonOptions::default()
+        };
+        let (r4, _p4, l4) = crate::alloc_probe::peak_and_largest_of(|| {
+            crate::infer_set_with_extras(
+                snap.clone(),
+                &rules_profile,
+                &Extras::default(),
+                &opts4,
+                &b4,
+            )
+        });
+        assert!(
+            r4.unwrap_err()
+                .downcast_ref::<crate::budget::MemoryExceeded>()
+                .is_some()
+        );
+        assert!(
+            l4 < 192 << 10,
+            "infer_set_with_extras allocated oversized literal before admission (largest={l4})"
+        );
+
+        // 5. Record output (`collect_derived_triples_held`).
+        let mut rp = RuleProgramMaintainer::new(rules_text).unwrap();
+        rp.maintain(&store, &MaintenanceRequest::default()).unwrap();
+        let fp = rp.fixed_point().unwrap();
+        let b5 = Budget::new(Some(32 << 10));
+        let (r5, _p5, l5) = crate::alloc_probe::peak_and_largest_of(|| {
+            collect_derived_triples_held(&snap, fp, Some(&b5))
+        });
+        assert!(
+            r5.unwrap_err()
+                .downcast_ref::<crate::budget::MemoryExceeded>()
+                .is_some()
+        );
+        assert!(
+            l5 < 128 << 10,
+            "collect_derived_triples_held allocated oversized literal before admission (largest={l5})"
+        );
+
+        // 6. `prepare_changes` sizing pass (`Terms::term_decode_bytes_admitted` + `ct_held`).
+        let terms = crate::terms::Terms::new(snap.clone());
+        let b6 = Budget::new(Some(32 << 10));
+        let (r6, _p6, l6) = crate::alloc_probe::peak_and_largest_of(|| {
+            let bytes = terms
+                .term_decode_bytes_admitted(inferred_ids[2].0, &b6)?
+                .expect("stored literal");
+            let mut ct_held = Held::new(&b6);
+            ct_held.try_grow(bytes)?;
+            Ok::<_, anyhow::Error>(bytes)
+        });
+        assert!(
+            r6.unwrap_err()
+                .downcast_ref::<crate::budget::MemoryExceeded>()
+                .is_some()
+        );
+        assert!(
+            l6 < 128 << 10,
+            "prepare_changes sizing allocated oversized literal before admission (largest={l6})"
+        );
+    }
+
+    #[test]
+    fn r4_p1_record_program_resolution_admits_buffers_and_local_vocab_before_allocating() {
+        let store = Store::in_memory(StoreOptions::default());
+        let snap = store.snapshot();
+        let control = Control::none();
+        let cx = RuleCx {
+            new: snap.clone(),
+            old: snap.clone(),
+            added: &[],
+            removed: &[],
+            control: &control,
+        };
+
+        // 1. Coexisting resolved-pattern table and constant-ID vector during re-resolution:
+        //    800 rules make the resolved + consts vectors > 100 KiB.
+        let mut many_rules_text = String::from("@prefix ex: <http://ex.org/> .\n");
+        for i in 0..800 {
+            many_rules_text.push_str(&format!("[r{i}: (?x ex:p{i} ?y) -> (?x ex:q{i} ?y)]\n"));
+        }
+        let many_rules = crate::parse_rules(&many_rules_text).unwrap();
+        let (mut prog, mut full_held) =
+            RuleProgram::new_budgeted(&many_rules, &Budget::unlimited()).unwrap();
+        prog.begin_budgeted(&cx, &mut full_held).unwrap();
+        let settled = prog.heap_bytes();
+        // Give room for the already-held program plus only 1 KiB — far below the coexisting
+        // new resolved-pattern table and constant-ID vector.
+        let tight_re = Budget::new(Some(settled + 1024));
+        let mut re_held = Held::try_new(&tight_re, settled).unwrap();
+        let (res_re, peak_re, largest_re) =
+            crate::alloc_probe::peak_and_largest_of(|| prog.begin_budgeted(&cx, &mut re_held));
+        assert!(
+            res_re
+                .unwrap_err()
+                .downcast_ref::<crate::budget::MemoryExceeded>()
+                .is_some()
+        );
+        assert!(
+            largest_re < 32 << 10 && peak_re < 32 << 10,
+            "re-resolution must refuse before allocating coexisting resolved/consts buffers (peak={peak_re}, largest={largest_re})"
+        );
+
+        // 2. Local-vocabulary growth for an unstored 256 KiB rule constant:
+        let big_const = "K".repeat(256 << 10);
+        let const_rule_text = format!(
+            "@prefix ex: <http://ex.org/> . [r: (?x ex:p ?y) -> (?x ex:q \"{big_const}\")]"
+        );
+        let const_rules = crate::parse_rules(&const_rule_text).unwrap();
+        let compile_bytes = RuleProgram::compile_bytes(&const_rules).unwrap();
+        // Allow compilation + small resolution table, but NOT the 256 KiB local key buffer.
+        let tight_local = Budget::new(Some(compile_bytes + (16 << 10)));
+        let (mut local_prog, mut local_held) =
+            RuleProgram::new_budgeted(&const_rules, &tight_local).unwrap();
+        let (res_local, _peak_local, largest_local) =
+            crate::alloc_probe::peak_and_largest_of(|| {
+                local_prog.begin_budgeted(&cx, &mut local_held)
+            });
+        assert!(
+            res_local
+                .unwrap_err()
+                .downcast_ref::<crate::budget::MemoryExceeded>()
+                .is_some()
+        );
+        assert!(
+            largest_local < 128 << 10,
+            "local-vocabulary growth must refuse before allocating the 256 KiB encoded key (largest={largest_local})"
+        );
     }
 }

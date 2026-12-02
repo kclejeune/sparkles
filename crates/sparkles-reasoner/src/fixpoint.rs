@@ -683,7 +683,7 @@ pub struct Unsupported {
 impl RuleProgram {
     /// The program of `rules`, which must be forward rules of triple patterns.
     pub fn new(rules: &[Rule]) -> Result<RuleProgram, Unsupported> {
-        let mut out = Vec::new();
+        let mut out = Vec::with_capacity(rules.len());
         for rule in rules {
             let bad = |reason: &str| Unsupported {
                 rule: rule.label(),
@@ -692,43 +692,58 @@ impl RuleProgram {
             if rule.direction != Direction::Forward {
                 return Err(bad("a backward rule"));
             }
-            let mut vars: Vec<String> = Vec::new();
-            let mut compile = |clauses: &[Clause],
-                               bind: bool|
-             -> Result<Vec<[Pos; 3]>, Unsupported> {
-                let mut pats = Vec::new();
-                for c in clauses {
-                    let Clause::Triple(t) = c else {
-                        return Err(bad("a builtin or a nested rule"));
-                    };
-                    let mut pat = Vec::with_capacity(3);
-                    for n in [&t.subject, &t.predicate, &t.object] {
-                        pat.push(match n {
-                            Node::Var(v) => match vars.iter().position(|x| x == v) {
-                                Some(i) => Pos::Var(i),
-                                None if bind => {
-                                    vars.push(v.clone());
-                                    Pos::Var(vars.len() - 1)
+            let mut vars: [&str; MAX_VARS] = [""; MAX_VARS];
+            let mut nvars = 0usize;
+            let mut body = Vec::with_capacity(rule.body.len());
+            for c in &rule.body {
+                let Clause::Triple(t) = c else {
+                    return Err(bad("a builtin or a nested rule"));
+                };
+                let mut arr = [None, None, None];
+                for (slot, n) in arr.iter_mut().zip([&t.subject, &t.predicate, &t.object]) {
+                    *slot = Some(match n {
+                        Node::Var(v) => match vars[..nvars].iter().position(|x| *x == v) {
+                            Some(i) => Pos::Var(i),
+                            None => {
+                                if nvars == MAX_VARS {
+                                    return Err(bad(&format!("more than {MAX_VARS} variables")));
                                 }
-                                None => return Err(bad("a head variable the body does not bind")),
-                            },
-                            Node::Const(t) => Pos::Const(t.clone()),
-                            Node::Any => return Err(bad("a wildcard")),
-                            Node::Functor(..) => return Err(bad("a functor")),
-                        });
-                    }
-                    let [s, p, o] = <[Pos; 3]>::try_from(pat).expect("three positions");
-                    pats.push([s, p, o]);
+                                vars[nvars] = v.as_str();
+                                let idx = nvars;
+                                nvars += 1;
+                                Pos::Var(idx)
+                            }
+                        },
+                        Node::Const(t) => Pos::Const(t.clone()),
+                        Node::Any => return Err(bad("a wildcard")),
+                        Node::Functor(..) => return Err(bad("a functor")),
+                    });
                 }
-                Ok(pats)
-            };
-            let body = compile(&rule.body, true)?;
-            let head = compile(&rule.head, false)?;
+                let [s, p, o] = arr.map(|x| x.expect("three positions"));
+                body.push([s, p, o]);
+            }
+            let mut head = Vec::with_capacity(rule.head.len());
+            for c in &rule.head {
+                let Clause::Triple(t) = c else {
+                    return Err(bad("a builtin or a nested rule"));
+                };
+                let mut arr = [None, None, None];
+                for (slot, n) in arr.iter_mut().zip([&t.subject, &t.predicate, &t.object]) {
+                    *slot = Some(match n {
+                        Node::Var(v) => match vars[..nvars].iter().position(|x| *x == v) {
+                            Some(i) => Pos::Var(i),
+                            None => return Err(bad("a head variable the body does not bind")),
+                        },
+                        Node::Const(t) => Pos::Const(t.clone()),
+                        Node::Any => return Err(bad("a wildcard")),
+                        Node::Functor(..) => return Err(bad("a functor")),
+                    });
+                }
+                let [s, p, o] = arr.map(|x| x.expect("three positions"));
+                head.push([s, p, o]);
+            }
             if body.is_empty() || head.is_empty() {
                 return Err(bad("an empty body or head"));
-            }
-            if vars.len() > MAX_VARS {
-                return Err(bad(&format!("more than {MAX_VARS} variables")));
             }
             out.push(CRule { body, head });
         }
@@ -736,6 +751,54 @@ impl RuleProgram {
             rules: out,
             ..Default::default()
         })
+    }
+
+    /// Exact heap bytes required to compile `rules` into a fresh [`RuleProgram`] before
+    /// resolution, used to admit compilation memory before allocating.
+    pub(crate) fn compile_bytes(rules: &[Rule]) -> anyhow::Result<usize> {
+        let mut bytes = size_of::<RuleProgram>()
+            .checked_add(
+                rules
+                    .len()
+                    .checked_mul(size_of::<CRule>())
+                    .ok_or_else(|| anyhow::anyhow!("rule-program size overflow"))?,
+            )
+            .ok_or_else(|| anyhow::anyhow!("rule-program size overflow"))?;
+        for rule in rules {
+            for clause in rule.body.iter().chain(&rule.head) {
+                if let Clause::Triple(t) = clause {
+                    bytes = bytes
+                        .checked_add(size_of::<[Pos; 3]>())
+                        .ok_or_else(|| anyhow::anyhow!("rule-program size overflow"))?;
+                    for node in [&t.subject, &t.predicate, &t.object] {
+                        if let Node::Const(term) = node {
+                            bytes = bytes
+                                .checked_add(crate::contract::term_approx_bytes(term))
+                                .ok_or_else(|| anyhow::anyhow!("rule-program size overflow"))?;
+                        }
+                    }
+                }
+            }
+        }
+        Ok(bytes)
+    }
+
+    /// Compile `rules` after admitting its full compilation heap against `budget`,
+    /// returning the compiled program alongside its live [`crate::budget::Held`] guard.
+    pub(crate) fn new_budgeted(
+        rules: &[Rule],
+        budget: &Arc<crate::budget::Budget>,
+    ) -> anyhow::Result<(RuleProgram, crate::budget::Held)> {
+        let compile_bytes = Self::compile_bytes(rules)?;
+        let mut held = crate::budget::Held::try_new(budget, compile_bytes)?;
+        let program = Self::new(rules)?;
+        let actual = program.heap_bytes();
+        if actual > held.bytes() {
+            held.try_grow(actual - held.bytes())?;
+        } else if actual < held.bytes() {
+            held.shrink(held.bytes() - actual);
+        }
+        Ok((program, held))
     }
 
     /// Resolve the rules' constants at the pass's new snapshot. Call it before each
@@ -746,6 +809,141 @@ impl RuleProgram {
     /// fixed point again instead of advancing it.
     pub fn begin(&mut self, cx: &RuleCx) -> bool {
         self.resolve(&cx.new)
+    }
+
+    /// Budgeted [`begin`](Self::begin) that admits the new resolved-pattern table,
+    /// constant-ID vector, temporary key-encoding buffers, and local-vocabulary growth
+    /// against `program_held`'s budget WHILE the previous resolved tables still hold
+    /// their charges, reconciling `program_held` to the settled heap after swap.
+    pub(crate) fn begin_budgeted(
+        &mut self,
+        cx: &RuleCx,
+        program_held: &mut crate::budget::Held,
+    ) -> anyhow::Result<bool> {
+        self.resolve_budgeted(&cx.new, program_held)
+    }
+
+    fn resolution_buffer_bytes(&self) -> anyhow::Result<(usize, usize)> {
+        let mut const_count = 0usize;
+        let mut bytes = self
+            .rules
+            .len()
+            .checked_mul(size_of::<Resolved>())
+            .ok_or_else(|| anyhow::anyhow!("rule-program resolved table size overflow"))?;
+        for c in &self.rules {
+            let pat_count = c
+                .body
+                .len()
+                .checked_add(c.head.len())
+                .ok_or_else(|| anyhow::anyhow!("rule-program pattern count overflow"))?;
+            bytes = bytes
+                .checked_add(
+                    pat_count
+                        .checked_mul(size_of::<[R; 3]>())
+                        .ok_or_else(|| anyhow::anyhow!("rule-program pattern buffer overflow"))?,
+                )
+                .ok_or_else(|| anyhow::anyhow!("rule-program resolution buffer overflow"))?;
+            for pat in c.body.iter().chain(&c.head) {
+                for pos in pat {
+                    if matches!(pos, Pos::Const(_)) {
+                        const_count = const_count.checked_add(1).ok_or_else(|| {
+                            anyhow::anyhow!("rule-program constant count overflow")
+                        })?;
+                    }
+                }
+            }
+        }
+        bytes = bytes
+            .checked_add(
+                const_count
+                    .checked_mul(size_of::<Id>())
+                    .ok_or_else(|| anyhow::anyhow!("rule-program constant vector overflow"))?,
+            )
+            .ok_or_else(|| anyhow::anyhow!("rule-program resolution buffer overflow"))?;
+        Ok((const_count, bytes))
+    }
+
+    fn resolve_budgeted(
+        &mut self,
+        snap: &Snapshot,
+        program_held: &mut crate::budget::Held,
+    ) -> anyhow::Result<bool> {
+        let (const_count, buffer_bytes) = self.resolution_buffer_bytes()?;
+        let mut resolve_scratch =
+            crate::budget::Held::try_new(program_held.budget(), buffer_bytes)?;
+        let mut consts = Vec::with_capacity(const_count);
+        let mut resolved = Vec::with_capacity(self.rules.len());
+        let intern_side = |terms: &mut Terms,
+                           pats: &[[Pos; 3]],
+                           consts: &mut Vec<Id>,
+                           resolve_scratch: &mut crate::budget::Held,
+                           program_held: &mut crate::budget::Held|
+         -> anyhow::Result<Vec<[R; 3]>> {
+            let mut side = Vec::with_capacity(pats.len());
+            for pat in pats {
+                let mut out = [R::Never; 3];
+                for (i, p) in pat.iter().enumerate() {
+                    out[i] = match p {
+                        Pos::Var(v) => R::Var(*v),
+                        Pos::Const(t) => {
+                            let id = terms.intern_budgeted(
+                                snap,
+                                t,
+                                |admit, n| {
+                                    if admit {
+                                        resolve_scratch.try_grow(n).map_err(anyhow::Error::from)
+                                    } else {
+                                        resolve_scratch.shrink(n);
+                                        Ok(())
+                                    }
+                                },
+                                |n| program_held.try_grow(n).map_err(anyhow::Error::from),
+                                || anyhow::anyhow!("rule-program local term size overflow"),
+                            )?;
+                            consts.push(id);
+                            R::Id(id)
+                        }
+                    };
+                }
+                side.push(out);
+            }
+            Ok(side)
+        };
+        for c in &self.rules {
+            let b = intern_side(
+                &mut self.terms,
+                &c.body,
+                &mut consts,
+                &mut resolve_scratch,
+                program_held,
+            )?;
+            let h = intern_side(
+                &mut self.terms,
+                &c.head,
+                &mut consts,
+                &mut resolve_scratch,
+                program_held,
+            )?;
+            resolved.push((b, h));
+        }
+        self.resolved = resolved;
+        let moved = !self.consts.is_empty() && self.consts != consts;
+        self.consts = consts;
+        let target = self.heap_bytes();
+        if target > program_held.bytes() {
+            let need = target - program_held.bytes();
+            let from_scratch = need.min(resolve_scratch.bytes());
+            if from_scratch > 0 {
+                program_held.absorb(resolve_scratch.split(from_scratch));
+            }
+            if need > from_scratch {
+                program_held.try_grow(need - from_scratch)?;
+            }
+        } else if target < program_held.bytes() {
+            program_held.shrink(program_held.bytes() - target);
+        }
+        drop(resolve_scratch);
+        Ok(moved)
     }
 
     /// Resolve the rules' constants at `snap`, and whether one of them moved since the
@@ -814,6 +1012,11 @@ impl RuleProgram {
     /// The term of an id of the program's facts at `snap`.
     pub fn term(&self, snap: &Snapshot, id: Id) -> Option<Term> {
         self.terms.term(snap, id)
+    }
+
+    /// Borrow the encoded vocabulary key of a `Tag::Local` id owned by this program.
+    pub(crate) fn local_key_bytes(&self, index: usize) -> Option<&[u8]> {
+        self.terms.key_bytes(index)
     }
 
     /// Bind `t` into `b` by pattern `pat`, or `false` when it does not match.
@@ -931,32 +1134,6 @@ impl RuleProgram {
                     .saturating_add(head.capacity())
                     .saturating_mul(size_of::<[R; 3]>()),
             );
-        }
-        bytes
-    }
-
-    /// Lower-bound heap estimate for compiling and resolving `rules` into a fresh
-    /// [`RuleProgram`], used to admit program memory before allocation.
-    pub(crate) fn estimated_rules_bytes(rules: &[Rule]) -> usize {
-        let mut bytes = size_of::<RuleProgram>().saturating_add(
-            rules
-                .len()
-                .saturating_mul(size_of::<CRule>().saturating_add(size_of::<Resolved>())),
-        );
-        for rule in rules {
-            for clause in rule.body.iter().chain(&rule.head) {
-                if let Clause::Triple(t) = clause {
-                    bytes = bytes
-                        .saturating_add(size_of::<[Pos; 3]>().saturating_add(size_of::<[R; 3]>()));
-                    for node in [&t.subject, &t.predicate, &t.object] {
-                        if let Node::Const(term) = node {
-                            bytes = bytes
-                                .saturating_add(crate::contract::term_approx_bytes(term))
-                                .saturating_add(size_of::<Id>());
-                        }
-                    }
-                }
-            }
         }
         bytes
     }

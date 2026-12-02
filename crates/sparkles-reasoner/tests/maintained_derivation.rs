@@ -3333,3 +3333,164 @@ fn r3_p2_1_memory_bounded_record_rebuild_propagates_prior_set_admission_failure(
     );
     assert_eq!(rp.render_facts(&store.snapshot()).unwrap().len(), 1);
 }
+
+#[test]
+fn r4_p1_unrelated_oversized_ground_literal_passes_tight_parity_and_record_resolution_refuses() {
+    // 1. Unrelated 512 KiB ground literal in the input graph must not be decoded during
+    //    `collect_input_bnodes_budgeted`, so a small closure passes parity under a 256 KiB cap.
+    let store = Store::in_memory(StoreOptions::default());
+    load_ttl(&store, "ex:B rdfs:subClassOf ex:A . ex:x a ex:B .");
+    {
+        let mut txn = store.write();
+        let mut labels = std::collections::HashMap::new();
+        let big = "G".repeat(512 << 10);
+        let q = Quad::new(
+            NamedOrBlankNode::NamedNode(iri(&format!("{EX}unused"))),
+            iri(&format!("{EX}unrelated")),
+            Term::Literal(oxrdf::Literal::new_simple_literal(big)),
+            GraphName::DefaultGraph,
+        );
+        let enc = txn.encode_quad(&q, &mut labels).unwrap();
+        txn.insert(enc).unwrap();
+        txn.commit().unwrap();
+    }
+    let mut m = ReasonerMaintainer::new(Profile::RdfsSimple, Extras::default(), Inputs::default());
+    let mut req = parity_request();
+    req.parity.limits.max_memory_bytes = Some(256 << 10);
+    let rep = m.maintain(&store, &req).unwrap();
+    assert_eq!(rep.inferred_total, 1);
+    assert!(rep.parity.as_ref().expect("parity").passed);
+
+    // 2. Record-program maintainer with an unstored 256 KiB constant refuses under a cap
+    //    that admits compilation and resolution tables but not local-vocabulary growth,
+    //    leaving prior state untouched.
+    let rstore = Store::in_memory(StoreOptions::default());
+    load_ttl(&rstore, "ex:a ex:p ex:b .");
+    let big_const = "C".repeat(256 << 10);
+    let rules =
+        format!("@prefix ex: <http://ex.org/> . [r: (?x ex:p ?y) -> (?x ex:q \"{big_const}\")]");
+    let mut rp = RuleProgramMaintainer::new(&rules).unwrap();
+    let r1 = rp
+        .maintain(&rstore, &MaintenanceRequest::default())
+        .unwrap();
+    assert_eq!(r1.inferred_total, 1);
+
+    TermTripleDelta {
+        added: vec![triple(
+            &format!("{EX}c"),
+            &format!("{EX}p"),
+            &format!("{EX}d"),
+        )],
+        removed: vec![],
+    }
+    .apply_to_graph(&rstore, &GraphRef::Default)
+    .unwrap();
+
+    // Tight cap that cannot hold the cloned program + coexisting resolution buffers.
+    let tight_req = MaintenanceRequest {
+        mode: MaintenanceMode::IncrementalOnly,
+        limits: DerivationLimits {
+            max_memory_bytes: Some(128 << 10),
+            ..DerivationLimits::default()
+        },
+        ..MaintenanceRequest::default()
+    };
+    let err = rp.maintain(&rstore, &tight_req).unwrap_err();
+    assert!(
+        matches!(
+            err.downcast_ref::<FallbackRefused>(),
+            Some(FallbackRefused(FallbackReason::MemoryBoundExceeded { .. }))
+        ),
+        "expected MemoryBoundExceeded refusal on oversized record resolution, got: {err:#}"
+    );
+    assert_eq!(
+        rp.state().unwrap().epoch.commit,
+        r1.current_state.epoch.commit
+    );
+}
+
+#[test]
+fn r4_p2_rollback_preserves_prior_cache_under_contended_shared_retained_parent() {
+    use sparkles_budget::MemoryLease;
+    use sparkles_core::sparql::pool::QueryPool;
+    use std::sync::Mutex;
+
+    let store = Store::in_memory(StoreOptions::default());
+    load_ttl(&store, "ex:B rdfs:subClassOf ex:A . ex:x a ex:B .");
+
+    let retained_cap: u64 = 512 << 10;
+    let pool = Arc::new(QueryPool::with_retained_capacity(8 << 20, retained_cap).unwrap());
+    let retained_parent = pool.retained_parent();
+    let cache =
+        sparkles_reasoner::Cache::default().with_retained_parent(Some(retained_parent.clone()));
+    let mut m = ReasonerMaintainer::new(Profile::RdfsSimple, Extras::default(), Inputs::default())
+        .with_cache(Some(cache));
+
+    let init = m.maintain(&store, &parity_request()).unwrap();
+    assert_eq!(init.inferred_total, 1);
+    assert!(m.cache().unwrap().kept().is_some());
+    let seeded_reserved = pool.domain_stats().retained_reserved;
+    assert!(
+        seeded_reserved > 0 && seeded_reserved < retained_cap,
+        "seeded closure should reserve part of the finite retained pool (reserved={seeded_reserved}, cap={retained_cap})"
+    );
+
+    TermTripleDelta {
+        added: vec![triple(
+            &format!("{EX}y"),
+            "http://www.w3.org/1999/02/22-rdf-syntax-ns#type",
+            &format!("{EX}B"),
+        )],
+        removed: vec![],
+    }
+    .apply_to_graph(&store, &GraphRef::Default)
+    .unwrap();
+
+    // Inside the rejecting parity observer, claim ALL remaining free retained credit from a
+    // clone of the shared parent and hold it until AFTER `m.maintain` returns.
+    let held_lease: Arc<Mutex<Option<MemoryLease>>> = Arc::new(Mutex::new(None));
+    let lease_slot = held_lease.clone();
+    let hook_pool = pool.clone();
+    let hook_parent = retained_parent.clone();
+    let mut reject_req = parity_request();
+    reject_req.parity.hook = Some(Arc::new(move |_| {
+        let used = hook_pool.domain_stats().retained_reserved;
+        let free = retained_cap.saturating_sub(used);
+        if free > 0 {
+            let lease = hook_parent
+                .reserve(free)
+                .expect("claim all free retained credit during in-flight maintenance");
+            *lease_slot.lock().unwrap() = Some(lease);
+        }
+        anyhow::bail!("observer rejected while holding all free retained credit")
+    }));
+    let err = m.maintain(&store, &reject_req).unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("observer rejected while holding all free retained credit")
+    );
+    assert_eq!(
+        m.state().unwrap().epoch.commit,
+        init.current_state.epoch.commit
+    );
+    assert_eq!(
+        m.cache().unwrap().kept().map(|(_, c)| c),
+        Some(init.current_state.epoch.commit),
+        "rollback must restore prior cached closure even while the observer holds all remaining retained credit"
+    );
+
+    // Release the observer's lease and verify a strict `IncrementalOnly` retry succeeds on
+    // the in-memory store (which has no persisted closure to reconstruct).
+    drop(held_lease.lock().unwrap().take());
+    let mut strict_req = parity_request();
+    strict_req.mode = MaintenanceMode::IncrementalOnly;
+    let retry = m.maintain(&store, &strict_req).unwrap();
+    assert_eq!(retry.executed_method, Method::Incremental);
+    assert_eq!(retry.inferred_total, 2);
+    assert!(retry.parity.as_ref().expect("parity").passed);
+
+    // Clearing the cache returns all retained credit cleanly back to 0.
+    m.cache().unwrap().clear();
+    assert_eq!(pool.domain_stats().retained_reserved, 0);
+    assert_eq!(pool.granted(), 0);
+}
