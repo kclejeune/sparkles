@@ -1299,8 +1299,16 @@ merge, and the
 records it. A follow-up in the
 [pair-condition X05 outcome](../X05-streaming-query-execution.md#pair-conditions-in-the-streamed-merge-2026-11-23)
 enables `merge_pair_conditions` by default to test eligible single-key pairs before
-copying output rows. Item 570 still measures the streamed-to-eager ratio on `knows-*`
-and admits eligible EXISTS conditions.
+copying output rows. Item 570 qualified forced streaming against eager execution below
+`1.10` in every round on `forge` across `knows-fail`, `knows-exists` and `knows-mixed`
+(0.9807, 1.0700 and 1.0584 on `92db6953`; 0.9957, 1.0859 and 1.0632 on the admission
+candidate), enabled automatic streaming admission for eligible single-key conditional
+merge OPTIONALs holding `EXISTS` (and hash OPTIONALs when `merge_left_join` is disabled),
+and verified native `[merge on ?p]` cursor routing, checked answers and under-`1.10`
+automatic-mode timing on `knows-exists` (1.0850) and `knows-mixed` (1.0668) while keeping
+non-mergeable `class-exists` eager (0.9983). See the
+[memory results](../../benchmarks/memory/RESULTS.md#automatic-exists) and
+[forge run record](../../benchmarks/memory/records/conditional-merge-forge-2026-12-01/README.md).
 
 Item 1105 shares the cursor's input-order rules and merge-key selection with admission.
 A cursor can merge an OPTIONAL when both input operators keep the same leading key

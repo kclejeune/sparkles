@@ -1952,11 +1952,29 @@ Batch 57 recovery deadline. The
 and the [run record](../benchmarks/memory/records/conditional-merge-atlas-445a7f11/README.md)
 holds the raw samples, answers, queries and scripts.
 
-Item 570 remains partial because all three arms used forced streaming. Finishing it
-requires measuring the shipping candidate's streamed-to-eager ratio on all three
-`knows-*` queries against the under-1.10 threshold in every round, and then admitting
-eligible EXISTS conditions in automatic execution once item 1105 gives admission and the
-cursor build the same guaranteed merge order.
+Item 570 completed after item 1105 shared guaranteed merge-key selection (`native_merge_key`)
+between admission and cursor construction. A quiet `forge` comparison at 10.5M quads with
+one Rayon thread, `--result-cache-mb 0`, server pinned to CPU 2 and client pinned to CPU 4,
+six A, B, B, A rounds and twelve timed requests per query per process qualified forced
+streaming against eager execution below `1.10` in every round across all three `knows-*`
+queries on both the `92db6953` baseline (`knows-fail` 0.9807 with rounds 0.9802–0.9851,
+`knows-exists` 1.0700 with rounds 1.0663–1.0731, `knows-mixed` 1.0584 with rounds
+1.0546–1.0658) and the automatic-admission candidate (`knows-fail` 0.9957 with rounds
+0.9949–0.9985, `knows-exists` 1.0859 with rounds 1.0783–1.0886, `knows-mixed` 1.0632 with
+rounds 1.0613–1.0643). Automatic execution now admits an `OPTIONAL` condition holding an
+`EXISTS` when `merge_left_join` is disabled so both modes hash, or when the cursor merges
+the `OPTIONAL` on its guaranteed single shared key with `merge_pair_conditions` enabled
+and no observable effects or volatility. On the candidate, automatic execution routed
+`knows-exists` (1.0850 against eager, rounds 1.0836–1.0871), `knows-mixed` (1.0668, rounds
+1.0621–1.0691) and `knows-fail` (0.9975, rounds 0.9931–1.0015) through the native streaming
+conditional merge (`OptionalJoin ... [merge on ?p]`, `materializes: false`) while keeping
+non-mergeable `class-exists` eager (0.9983 against forced eager). All 360 answer checks
+matched the checked sorted-TSV digests, as recorded in the
+[forge run record](../benchmarks/memory/records/conditional-merge-forge-2026-12-01/README.md).
+Unit tests in `cursor.rs` and `cursor/merge.rs` and integration tests in
+`tests/exists_auto.rs` cover route selection, bound, unmatched and type-error pairs,
+non-mergeable, multi-key, observable, concatenated-UNION and switch-disabled exclusions,
+`decorrelate_exists: false` parity, cancellation and tight memory budgets.
 
 ### Arbitrary EXISTS nesting depth (2026-11-24)
 

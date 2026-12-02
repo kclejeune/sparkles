@@ -368,10 +368,34 @@ with every round-paired 95% interval containing 1, and `class-exists` included 1
 comparisons. Streamed `class-fail` rose by 0.59 ms or 0.78% against `fc7b0bb9`, with a
 round-paired 95% ratio interval of 1.0060 to 1.0112, while its switch on/off ratio was
 1.0005 with an interval of 0.9976 to 1.0074; item 1143 holds that binary-level cost.
-Because all three arms used forced streaming, item 570 still requires measuring the
-streamed-to-eager ratio on all three `knows-*` queries and, after item 1105 gives
-admission and the cursor build one merge order, admitting eligible EXISTS conditions in
-automatic execution.
+
+A quiet comparison on `forge` then qualified forced streaming and automatic execution
+against eager execution on the same 10.5M-quad store with one Rayon thread,
+`--result-cache-mb 0`, server pinned to performance CPU 2 and client pinned to performance
+CPU 4, six A, B, B, A rounds and twelve timed requests per query per process (144 timed
+samples per mode, query and arm). Release binaries were built on `wally` with
+`rustc 1.99.1` and `mbx 1.31.0` and executed on `forge`. Both the `92db6953` baseline and
+the candidate enabling automatic admission for eligible single-key merge `OPTIONAL`
+conditions holding `EXISTS` stayed below the `1.10` threshold in every round across all
+three `knows-*` queries, with identical checked answer digests across all 360 answer checks.
+The [run record](records/conditional-merge-forge-2026-12-01/README.md) holds the raw
+samples, answer digests, host logs and scripts.
+
+| `forge`, 10.5M quads, one Rayon thread | Base stream / eager (round range) | Cand eager (ms) | Cand stream (ms) | Cand stream / eager (round range) | Cand auto (ms) | Cand auto / eager (round range) |
+|---|---:|---:|---:|---:|---:|---:|
+| `knows-fail` | **0.9807** (0.9802–0.9851) | 154.28 | 153.62 | **0.9957** (0.9949–0.9985) | 153.53 | **0.9975** (0.9931–1.0015) |
+| `knows-exists` | **1.0700** (1.0663–1.0731) | 104.15 | 113.10 | **1.0859** (1.0783–1.0886) | 113.11 | **1.0850** (1.0836–1.0871) |
+| `knows-mixed` | **1.0584** (1.0546–1.0658) | 544.89 | 579.35 | **1.0632** (1.0613–1.0643) | 581.56 | **1.0668** (1.0621–1.0691) |
+| `class-exists` (hash control) | 1.0978 (1.0944–1.1131) | 26.59 | 29.35 | 1.1037 (1.0999–1.1056) | 26.55 | **0.9983** (0.9953–1.0000) |
+| `class-fail` (hash control) | 0.9963 (0.9920–0.9991) | 79.80 | 84.99 | 1.0650 (1.0221–1.0877) | 81.72 | 1.0246 (1.0228–1.0258) |
+
+*Measured on `forge` on 2026-12-01.*
+
+Executed plans on the candidate confirm that automatic execution routes `knows-exists`,
+`knows-mixed` and `knows-fail` through the native streaming conditional merge
+(`OptionalJoin ... [merge on ?p]`, `materializes: false`) and keeps non-mergeable
+`class-exists` eager (`0.9983` against forced eager, avoiding its `1.1037` streamed hash
+cost). This closes item 570.
 
 Spill was measured with the cursor under a 64 MiB budget and the eager run unlimited, at
 10.5M, with the spill directory on the instance's local disk.
