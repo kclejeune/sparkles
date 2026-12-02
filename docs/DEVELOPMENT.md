@@ -287,14 +287,15 @@ so backtraces have file and line numbers but a debugger cannot show variables. S
 `CARGO_PROFILE_DEV_DEBUG=true` for full debug information.
 
 Workspace crates use optimization level 1 in development and inherited test profiles,
-with `sparkles-server` kept at optimization level 0 while its binary and unit-test
-binary both compile `main.rs`. Line tables, debug assertions and overflow checks remain
-enabled. Basic optimization speeds up compute-heavy OWL, SPARQL and reasoner tests and
-shrinks the nextest archive while keeping complete test profiles, seeds, samples and
-proof checks within the ten-minute case limit. [Item 190](ROADMAP.md) tracks the
-remaining reasoning development-build and runtime costs.
+with `sparkles-server` kept at optimization level 0 because its ordinary library and
+`cfg(test)` unit-test harness still compile separately. Line tables, debug assertions and
+overflow checks remain enabled. Basic optimization speeds up compute-heavy OWL, SPARQL
+and reasoner tests and shrinks the nextest archive while keeping complete test profiles,
+seeds, samples and proof checks within the ten-minute case limit. [Item 190](ROADMAP.md)
+tracks the remaining reasoning development-build and runtime costs.
 
-For debugging with unoptimized code and full variable information, run:
+For debugging workspace crates with unoptimized code and full variable information (while
+non-workspace dependencies remain at optimization level 2 without debug info), run:
 
 ```sh
 CARGO_PROFILE_DEV_DEBUG=true mbx test -p sparkles-reasoner --config 'profile.dev.opt-level=0'
