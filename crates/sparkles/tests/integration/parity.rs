@@ -1354,7 +1354,7 @@ fn operations() -> Vec<(String, String, String)> {
 #[test]
 fn graph_store_licence_policy_is_part_of_the_http_contract() {
     let doc: serde_json::Value =
-        serde_json::from_str(include_str!("../../../docs/openapi.json")).unwrap();
+        serde_json::from_str(include_str!("../../../../docs/openapi.json")).unwrap();
     let parameter = &doc["components"]["parameters"]["licensePolicy"];
     assert_eq!(parameter["name"], "Sparkles-License-Policy");
     assert_eq!(parameter["schema"]["enum"], serde_json::json!(["enforce"]));

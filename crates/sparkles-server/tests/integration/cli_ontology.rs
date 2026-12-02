@@ -1267,7 +1267,7 @@ SubClassOf(:A ObjectMaxCardinality(2 :r :B))
 }
 
 const DL663_TRAILING_SUPERROLES: &str = include_str!(
-    "../../sparkles-owl/tests/fixtures/dl663_top_chain_default/03-trailing-superroles.ofn"
+    "../../../sparkles-owl/tests/fixtures/dl663_top_chain_default/03-trailing-superroles.ofn"
 );
 
 fn dl663_write_input(dir: &Path) {
