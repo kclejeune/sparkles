@@ -283,13 +283,6 @@ def answer_algorithm(answer):
     return explicit or inferred
 
 
-def _verdict_for(validation, query, engine):
-    per = (validation or {}).get("queries", {}).get(query) or {}
-    if engine in per:
-        return per[engine]
-    return next((v for e, v in per.items() if engine_name(e) == engine), None)
-
-
 def _validate_bound_verdict(q, e, v, verdict, validation, source_hashes, allowed_statuses):
     matched = verdict.get("fingerprint", {})
     policy = expected_oracle_policy(q)
@@ -396,33 +389,33 @@ def fingerprints(answers, validation=None, source_hashes=()):
     return out
 
 
-def answer_error_extra(answers, query, engine, validation=None):
-    """Extract structured failure diagnostics from answers.json or bound algorithm-mismatch receipts."""
-    verdict = _verdict_for(validation, query, engine)
-    if isinstance(verdict, dict) and verdict.get("status") == "algorithm-mismatch":
+def answer_error_extra(answers, query, engine, validation=None, source_hashes=()):
+    """Extract structured failure diagnostics from answers.json or validated algorithm-mismatch receipts."""
+    per = (answers or {}).get(query) or {}
+    raw_key = engine if engine in per else next((e for e in per if engine_name(e) == engine), None)
+    raw = per.get(raw_key) if raw_key is not None else None
+    if isinstance(raw, dict) and raw.get("rows") == "error":
+        extra = {}
+        if raw.get("failure_class"):
+            extra["failure_class"] = raw["failure_class"]
+        if raw.get("http_status") is not None:
+            extra["http_status"] = raw["http_status"]
+        reasons = []
+        if raw.get("error"):
+            reasons.append(raw["error"])
+        if raw.get("response_snippet"):
+            reasons.append(raw["response_snippet"])
+        if reasons:
+            extra["status_reasons"] = reasons
+        return extra
+    if (isinstance(raw, dict) and raw.get("exact") != "unchecked" and raw.get("value") != "unchecked"
+            and is_bound_algorithm_mismatch(query, raw_key, raw, validation, source_hashes)):
+        verdict = ((validation or {}).get("queries", {}).get(query) or {}).get(raw_key) or {}
         extra = {"failure_class": "fingerprint-algorithm-mismatch"}
         if verdict.get("problems"):
             extra["status_reasons"] = list(verdict["problems"][:5])
         return extra
-    per = (answers or {}).get(query) or {}
-    raw = per.get(engine)
-    if raw is None:
-        raw = next((v for e, v in per.items() if engine_name(e) == engine), None)
-    if not isinstance(raw, dict) or raw.get("rows") != "error":
-        return {}
-    extra = {}
-    if raw.get("failure_class"):
-        extra["failure_class"] = raw["failure_class"]
-    if raw.get("http_status") is not None:
-        extra["http_status"] = raw["http_status"]
-    reasons = []
-    if raw.get("error"):
-        reasons.append(raw["error"])
-    if raw.get("response_snippet"):
-        reasons.append(raw["response_snippet"])
-    if reasons:
-        extra["status_reasons"] = reasons
-    return extra
+    return {}
 
 
 def _finite_number(x):
@@ -552,13 +545,14 @@ def load_hyperfine(d, name):
     return bench_hyperfine.load(os.path.join(d, name))
 
 
-def hyperfine_results(d, name, mode, fps, clients=1, query=None, answers=None, validation=None):
+def hyperfine_results(d, name, mode, fps, clients=1, query=None, answers=None, validation=None, source_hashes=()):
     j = load_hyperfine(d, name + ".json")
     out = []
     for r in (j or {}).get("results", []):
         en = engine_name(r["command"])
         q = query or name
-        extra = answer_error_extra(answers, q, en, validation=validation) if fps.get((q, en)) is None else {}
+        extra = (answer_error_extra(answers, q, en, validation=validation, source_hashes=source_hashes)
+                 if fps.get((q, en)) is None else {})
         row = result(en, q, mode, r.get("times", []), r.get("exit_codes"), fps.get((q, en)), clients, **extra)
         if extra.get("failure_class") == "fingerprint-algorithm-mismatch" and row["status"] == "ok":
             row["status"] = "error"
@@ -672,7 +666,7 @@ def cmd_build(a):
                                  and not f.endswith((".new.json", ".hf.json"))} | set(answers or {}))
     results = []
     for n in names:
-        results += hyperfine_results(d, n, "warm", fps, answers=answers, validation=validation)
+        results += hyperfine_results(d, n, "warm", fps, answers=answers, validation=validation, source_hashes=source_hashes)
     # a query that was answer-checked and not timed (ANSWERS_ONLY) still gets its fingerprint
     timed = {(r["engine"], r["query"]) for r in results}
     for q in names:
@@ -681,7 +675,7 @@ def cmd_build(a):
             if (en, q) in timed:
                 continue
             fp = fps.get((q, en))
-            diag = answer_error_extra(answers, q, en, validation=validation)
+            diag = answer_error_extra(answers, q, en, validation=validation, source_hashes=source_hashes)
             if v.get("rows") == "error":
                 st = "timeout" if v.get("failure_class") == "timeout" else "error"
             elif diag.get("failure_class") == "fingerprint-algorithm-mismatch":
@@ -692,7 +686,7 @@ def cmd_build(a):
                    "samples_ms": [], **latency_stats([]), "answer": fp, "status": st}
             row.update(diag)
             results.append(row)
-    results += hyperfine_results(d, "update-latency", "update", fps, answers=answers, validation=validation)
+    results += hyperfine_results(d, "update-latency", "update", fps, answers=answers, validation=validation, source_hashes=source_hashes)
     for f in sorted(os.listdir(d)):
         if f.startswith("throughput") and f.endswith(".json") and not f.endswith((".new.json", ".hf.json")):
             j = load_hyperfine(d, f)
@@ -714,7 +708,8 @@ def cmd_build(a):
             runs = cold_runs.get(e, {}).get(q, {})
             times = runs.get("times") or ([med] if med != "error" else ["error"])
             num = [isinstance(t, (int, float)) for t in times]
-            extra = answer_error_extra(answers, q, en, validation=validation) if fps.get((q, en)) is None else {}
+            extra = (answer_error_extra(answers, q, en, validation=validation, source_hashes=source_hashes)
+                     if fps.get((q, en)) is None else {})
             rec = result(en, q, "cold", [t if n else 0 for t, n in zip(times, num)],
                          [0 if n else (CURL_TIMEOUT if t == "timeout" else 1) for t, n in zip(times, num)],
                          fps.get((q, en)), **extra)

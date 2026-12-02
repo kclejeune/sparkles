@@ -21,6 +21,7 @@ IRIs and the row set must match exactly, each row once, except that q4's top ten
 out a feature whose ratio can rank below every returned one within the bounds.
 """
 import json
+import math
 import re
 import struct
 import sys
@@ -141,6 +142,7 @@ INTEGER_TYPES = {XSD + x for x in (
     "nonNegativeInteger", "positiveInteger", "negativeInteger", "nonPositiveInteger",
     "unsignedLong", "unsignedInt", "unsignedShort", "unsignedByte",
 )}
+XSD_DEC_RE = re.compile(r"^[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)$")
 XSD_FLOAT_RE = re.compile(r"^[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE]([+-]?[0-9]+))?$")
 XSD_INT_RE = re.compile(r"^[+-]?[0-9]+$")
 
@@ -171,21 +173,34 @@ def parse_fraction(binding, var):
     cell = binding.get(var)
     if not isinstance(cell, dict):
         return None
-    if cell.get("type") not in ("literal", "typed-literal"):
-        return None
     dt = cell.get("datatype")
-    if dt is not None and dt not in NUMERIC:
+    if cell.get("type") not in ("literal", "typed-literal") or not isinstance(dt, str) or dt not in NUMERIC:
         return None
     raw = cell.get("value")
-    if not isinstance(raw, str):
+    if not isinstance(raw, str) or len(raw) > 512:
         return None
+    if dt == XSD + "decimal":
+        if not XSD_DEC_RE.fullmatch(raw):
+            return None
+        try:
+            return Fraction(raw)
+        except (ValueError, TypeError, OverflowError, ZeroDivisionError):
+            return None
     m = XSD_FLOAT_RE.fullmatch(raw)
     if not m:
         return None
     if m.group(1) is not None and abs(int(m.group(1))) > 308:
         return None
     try:
-        return Fraction(raw)
+        f64 = float(raw)
+        if not math.isfinite(f64):
+            return None
+        if dt == XSD + "float":
+            f32_val = struct.unpack("<f", struct.pack("<f", f64))[0]
+            if not math.isfinite(f32_val):
+                return None
+            return Fraction(f32_val)
+        return Fraction(f64)
     except (ValueError, TypeError, OverflowError, ZeroDivisionError):
         return None
 
@@ -194,10 +209,8 @@ def parse_int_literal(binding, var):
     cell = binding.get(var)
     if not isinstance(cell, dict):
         return None
-    if cell.get("type") not in ("literal", "typed-literal"):
-        return None
     dt = cell.get("datatype")
-    if dt is not None and dt not in INTEGER_TYPES:
+    if cell.get("type") not in ("literal", "typed-literal") or not isinstance(dt, str) or dt not in INTEGER_TYPES:
         return None
     raw = cell.get("value")
     if not isinstance(raw, str) or not XSD_INT_RE.fullmatch(raw):
@@ -344,7 +357,8 @@ def main():
             # SPARQL gives xsd:float for an average or a quotient of xsd:float values
             raw_bindings = answer.get("results", {}).get("bindings") if isinstance(answer, dict) and isinstance(answer.get("results"), dict) else None
             dts = sorted({b[var].get("datatype", "") for b in raw_bindings
-                          if isinstance(b, dict) and isinstance(b.get(var), dict)}) if isinstance(raw_bindings, list) else []
+                          if isinstance(b, dict) and isinstance(b.get(var), dict)
+                          and isinstance(b[var].get("datatype", ""), str)}) if isinstance(raw_bindings, list) else []
             report.setdefault(n, {})[engine] = {"status": "ok" if not problems else "disagrees",
                                                 "datatypes": dts, "problems": problems[:5]}
             print(f"{n} {engine}: {'ok' if not problems else '; '.join(problems[:3])}")

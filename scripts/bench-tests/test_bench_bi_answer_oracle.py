@@ -220,30 +220,46 @@ class CaptureTests(unittest.TestCase):
                  / "docs/benchmarks/bsbm/runs/2026-10-25-error-recovery-forge/diagnostics"
                  / "bi-diagnostic-20261025T190001Z/query.rq").read_text().replace("ProductType3", "ProductType1")
         q5_rq = (
-            "prefix bsbm: <http://www4.wiwiss.fu-berlin.de/bizer/bsbm/v01/vocabulary/>\n"
-            "prefix bsbm-inst: <http://www4.wiwiss.fu-berlin.de/bizer/bsbm/v01/instances/>\n"
-            "prefix rev: <http://purl.org/stuff/rev#>\n"
-            "prefix xsd: <http://www.w3.org/2001/XMLSchema#>\n"
-            "Select ?country ?product ?nrOfReviews ?avgPrice {\n"
-            "  { Select ?country (max(?nrOfReviews) As ?maxReviews) {\n"
-            "      { Select ?country ?product (count(?review) As ?nrOfReviews) {\n"
-            f"          ?product a <{I}ProductType1> .\n"
-            "          ?review bsbm:reviewFor ?product ; rev:reviewer ?reviewer .\n"
-            "          ?reviewer bsbm:country ?country .\n"
-            "      } Group By ?country ?product }\n"
-            "  } Group By ?country }\n"
-            "  { Select ?product (avg(xsd:float(xsd:string(?price))) As ?avgPrice) {\n"
-            f"      ?product a <{I}ProductType1> .\n"
-            "      ?offer bsbm:product ?product ; bsbm:price ?price .\n"
-            "  } Group By ?product }\n"
-            "  { Select ?country ?product (count(?review) As ?nrOfReviews) {\n"
-            f"      ?product a <{I}ProductType1> .\n"
-            "      ?review bsbm:reviewFor ?product ; rev:reviewer ?reviewer .\n"
-            "      ?reviewer bsbm:country ?country .\n"
-            "  } Group By ?country ?product }\n"
-            "  FILTER(?nrOfReviews = ?maxReviews)\n"
-            "}\n"
-            "Order By desc(?nrOfReviews) ?country ?product\n"
+            "  prefix bsbm: <http://www4.wiwiss.fu-berlin.de/bizer/bsbm/v01/vocabulary/>\n"
+            "  prefix bsbm-inst: <http://www4.wiwiss.fu-berlin.de/bizer/bsbm/v01/instances/>\n"
+            "  prefix rev: <http://purl.org/stuff/rev#>\n"
+            "  prefix xsd: <http://www.w3.org/2001/XMLSchema#>\n\n"
+            "  Select ?country ?product ?nrOfReviews ?avgPrice\n"
+            "  {\n"
+            "    { Select ?country (max(?nrOfReviews) As ?maxReviews)\n"
+            "      {\n"
+            "        { Select ?country ?product (count(?review) As ?nrOfReviews)\n"
+            "          {\n"
+            f"            ?product a <{I}ProductType1> .\n"
+            "            ?review bsbm:reviewFor ?product ;\n"
+            "                    rev:reviewer ?reviewer .\n"
+            "            ?reviewer bsbm:country ?country .\n"
+            "          }\n"
+            "          Group By ?country ?product\n"
+            "        }\n"
+            "      }\n"
+            "      Group By ?country\n"
+            "    }\n"
+            "    { Select ?country ?product (avg(xsd:float(xsd:string(?price))) As ?avgPrice)\n"
+            "      {\n"
+            f"        ?product a <{I}ProductType1> .\n"
+            "        ?offer bsbm:product ?product .\n"
+            "        ?offer bsbm:price ?price .\n"
+            "      }\n"
+            "      Group By ?country ?product\n"
+            "    }\n"
+            "    { Select ?country ?product (count(?review) As ?nrOfReviews)\n"
+            "      {\n"
+            f"        ?product a <{I}ProductType1> .\n"
+            "        ?review bsbm:reviewFor ?product .\n"
+            "        ?review rev:reviewer ?reviewer .\n"
+            "        ?reviewer bsbm:country ?country .\n"
+            "      }\n"
+            "      Group By ?country ?product\n"
+            "    }\n"
+            "    FILTER(?nrOfReviews=?maxReviews)\n"
+            "  }\n"
+            "  Order By desc(?nrOfReviews) ?country ?product\n"
         )
         from unittest.mock import patch
         with tempfile.TemporaryDirectory() as d:
@@ -344,11 +360,78 @@ class CaptureTests(unittest.TestCase):
         huge_q5["results"]["bindings"][0]["avgPrice"]["value"] = "1e1000000"
         self.assertTrue(oracle.check_q5(expected_q5, huge_q5))
 
-        # Altered q4 and q5 query shapes must be rejected
+        # q4 typed float tie with distinct lexical forms ("1.00000001"^^xsd:float == "1.0"^^xsd:float)
+        float_tie_reversed = {"head": {"vars": ["feature", "priceRatio"]}, "results": {"bindings": [
+            {"feature": {"type": "uri", "value": "urn:b"},
+             "priceRatio": {"type": "literal", "datatype": XSD + "float", "value": "1.00000001"}},
+            {"feature": {"type": "uri", "value": "urn:a"},
+             "priceRatio": {"type": "literal", "datatype": XSD + "float", "value": "1.0"}},
+        ]}}
+        self.assertTrue(oracle.check_q4(expected_q4, float_tie_reversed))
+
+        # xsd:decimal must reject float scientific notation ("1e0"^^xsd:decimal)
+        sci_decimal_q4 = {"head": {"vars": ["feature", "priceRatio"]}, "results": {"bindings": [
+            {"feature": {"type": "uri", "value": "urn:a"},
+             "priceRatio": {"type": "literal", "datatype": XSD + "decimal", "value": "1e0"}},
+            {"feature": {"type": "uri", "value": "urn:b"},
+             "priceRatio": {"type": "literal", "datatype": XSD + "decimal", "value": "1.0"}},
+        ]}}
+        self.assertTrue(oracle.check_q4(expected_q4, sci_decimal_q4))
+
+        # Altered q4 and q5 query shapes (including wrong namespace or variable case) must be rejected
         q4_real = (Path(__file__).resolve().parents[2]
                    / "docs/benchmarks/bsbm/runs/2026-10-25-error-recovery-forge/diagnostics"
                    / "bi-diagnostic-20261025T190001Z/query.rq").read_text()
         with self.assertRaisesRegex(ValueError, "unsupported"):
             oracle.parameters(q4_real.replace("FILTER NOT EXISTS", "FILTER EXISTS"), "q4")
-        with self.assertRaisesRegex(ValueError, "unsupported"):
-            oracle.parameters(f"SELECT ?country ?product ?nrOfReviews ?avgPrice {{ ?p a <{I}ProductType1> ; <{V}reviewFor> ?r ; <{V}price> ?price }}", "q5")
+        q5_real = (
+            "  prefix bsbm: <http://www4.wiwiss.fu-berlin.de/bizer/bsbm/v01/vocabulary/>\n"
+            "  prefix bsbm-inst: <http://www4.wiwiss.fu-berlin.de/bizer/bsbm/v01/instances/>\n"
+            "  prefix rev: <http://purl.org/stuff/rev#>\n"
+            "  prefix xsd: <http://www.w3.org/2001/XMLSchema#>\n\n"
+            "  Select ?country ?product ?nrOfReviews ?avgPrice\n"
+            "  {\n"
+            "    { Select ?country (max(?nrOfReviews) As ?maxReviews)\n"
+            "      {\n"
+            "        { Select ?country ?product (count(?review) As ?nrOfReviews)\n"
+            "          {\n"
+            f"            ?product a <{I}ProductType487> .\n"
+            "            ?review bsbm:reviewFor ?product ;\n"
+            "                    rev:reviewer ?reviewer .\n"
+            "            ?reviewer bsbm:country ?country .\n"
+            "          }\n"
+            "          Group By ?country ?product\n"
+            "        }\n"
+            "      }\n"
+            "      Group By ?country\n"
+            "    }\n"
+            "    { Select ?country ?product (avg(xsd:float(xsd:string(?price))) As ?avgPrice)\n"
+            "      {\n"
+            f"        ?product a <{I}ProductType487> .\n"
+            "        ?offer bsbm:product ?product .\n"
+            "        ?offer bsbm:price ?price .\n"
+            "      }\n"
+            "      Group By ?country ?product\n"
+            "    }\n"
+            "    { Select ?country ?product (count(?review) As ?nrOfReviews)\n"
+            "      {\n"
+            f"        ?product a <{I}ProductType487> .\n"
+            "        ?review bsbm:reviewFor ?product .\n"
+            "        ?review rev:reviewer ?reviewer .\n"
+            "        ?reviewer bsbm:country ?country .\n"
+            "      }\n"
+            "      Group By ?country ?product\n"
+            "    }\n"
+            "    FILTER(?nrOfReviews=?maxReviews)\n"
+            "  }\n"
+            "  Order By desc(?nrOfReviews) ?country ?product\n"
+        )
+        self.assertEqual(oracle.parameters(q5_real, "q5")["type"], f"<{I}ProductType487>".encode())
+        for bad_q5 in (
+            q5_real.replace(f"<{V}>", "<urn:wrong:>"),
+            q5_real.replace("?reviewer bsbm:country ?country .", "?reviewer bsbm:country ?Country .", 1),
+            q5_real.replace("Order By desc(?nrOfReviews) ?country ?product", "Order By ?nrOfReviews ?country ?product"),
+            f"SELECT ?country ?product ?nrOfReviews ?avgPrice {{ ?p a <{I}ProductType1> ; <{V}reviewFor> ?r ; <{V}price> ?price }}",
+        ):
+            with self.subTest(bad_q5=bad_q5[:80]), self.assertRaisesRegex(ValueError, "unsupported"):
+                oracle.parameters(bad_q5, "q5")

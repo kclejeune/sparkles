@@ -11,6 +11,7 @@ from fractions import Fraction
 import hashlib
 import importlib.util
 import json
+import math
 from pathlib import Path
 import re
 import struct
@@ -30,6 +31,7 @@ INTEGER_TYPES = {XSD + x for x in [
     "nonNegativeInteger", "positiveInteger", "negativeInteger", "nonPositiveInteger",
     "unsignedLong", "unsignedInt", "unsignedShort", "unsignedByte",
 ]}
+XSD_DEC_RE = re.compile(r"^[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)$")
 XSD_FLOAT_RE = re.compile(r"^[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE]([+-]?[0-9]+))?$")
 XSD_INT_RE = re.compile(r"^[+-]?[0-9]+$")
 POLICIES = {
@@ -45,21 +47,37 @@ def binary32(value):
 
 
 def parse_xsd_number(node, allowed_types=NUMERIC):
-    """Parse a finite XSD numeric literal strictly, refusing rationals, non-finite values and huge exponents."""
+    """Parse a finite XSD numeric literal into the exact value represented by its declared datatype."""
     if not isinstance(node, dict):
         return None
-    if node.get("type") not in ("literal", "typed-literal") or node.get("datatype") not in allowed_types:
+    dt = node.get("datatype")
+    if node.get("type") not in ("literal", "typed-literal") or not isinstance(dt, str) or dt not in allowed_types:
         return None
     raw = node.get("value")
-    if not isinstance(raw, str):
+    if not isinstance(raw, str) or len(raw) > 512:
         return None
+    if dt == XSD + "decimal":
+        if not XSD_DEC_RE.fullmatch(raw):
+            return None
+        try:
+            return Fraction(raw)
+        except (ValueError, OverflowError, ZeroDivisionError):
+            return None
     m = XSD_FLOAT_RE.fullmatch(raw)
     if not m:
         return None
     if m.group(1) is not None and abs(int(m.group(1))) > 308:
         return None
     try:
-        return Fraction(raw)
+        f64 = float(raw)
+        if not math.isfinite(f64):
+            return None
+        if dt == XSD + "float":
+            f32 = struct.unpack("<f", struct.pack("<f", f64))[0]
+            if not math.isfinite(f32):
+                return None
+            return Fraction(f32)
+        return Fraction(f64)
     except (ValueError, OverflowError, ZeroDivisionError):
         return None
 
@@ -68,7 +86,8 @@ def parse_xsd_int(node):
     """Parse an XSD integer literal strictly, refusing blank nodes, URIs and non-integer datatypes."""
     if not isinstance(node, dict):
         return None
-    if node.get("type") not in ("literal", "typed-literal") or node.get("datatype") not in INTEGER_TYPES:
+    dt = node.get("datatype")
+    if node.get("type") not in ("literal", "typed-literal") or not isinstance(dt, str) or dt not in INTEGER_TYPES:
         return None
     raw = node.get("value")
     if not isinstance(raw, str) or not XSD_INT_RE.fullmatch(raw):
@@ -85,6 +104,7 @@ def _fmt_num(frac):
 
 QUERY_SHAPES = {
     "q4": "ea44abb11db3aa29cc65198b34aca4a4e3afe24dd0784b3e232604354421fb75",
+    "q5": "e4a1bde3ce748b023be301e50d0f3995f894fb7ac2f9bd860c51267470ad64ea",
     "q6": "d709419bd15976bda998a0a786ef5f1c90228d5f3e512349740670b7b9f89412",
     "q7": "8578fb1988308f75b996404145687b68cbfd85d7f14c83d87543c1b671e78dbd",
 }
@@ -97,50 +117,6 @@ def query_shape(text):
                   r"<http://downlode.org/rdf/iso-3166/countries#[^>]+>", "<PARAM>", text)
     text = re.sub(r"(?i)\bLIMIT\s+\d+", "limit PARAM", text)
     return hashlib.sha256(" ".join(text.split()).encode()).hexdigest()
-
-
-def verify_q5_shape(text):
-    """Verify the full normalized structure of BSBM BI q5 (allowing xsd:string/str and ;/. punctuation)."""
-    norm = re.sub(r"<http://www4.wiwiss.fu-berlin.de/bizer/bsbm/v01/instances/ProductType\d+>", "<PARAM>", text)
-    norm = " ".join(norm.split())
-    pattern = re.compile(
-        r"(?i)^"
-        r"(?:prefix\s+\S+:\s*<[^>]+>\s*)+"
-        r"select\s+\?country\s+\?product\s+\?nrOfReviews\s+\?avgPrice\s*"
-        r"(?:where\s*)?\{\s*"
-        r"\{\s*select\s+\?country\s*\(\s*max\(\s*\?nrOfReviews\s*\)\s+as\s+\?maxReviews\s*\)\s*(?:where\s*)?\{\s*"
-        r"\{\s*select\s+\?country\s+\?product\s*\(\s*count\(\s*\?review\s*\)\s+as\s+\?nrOfReviews\s*\)\s*(?:where\s*)?\{\s*"
-        r"\?product\s+a\s+<PARAM>\s*\.\s*"
-        r"\?review\s+bsbm:reviewFor\s+\?product\s*(?:;|(?:\.\s*\?review))\s+rev:reviewer\s+\?reviewer\s*\.\s*"
-        r"\?reviewer\s+bsbm:country\s+\?country\s*\.?\s*"
-        r"\}\s*group\s+by\s+\?country\s+\?product\s*\}\s*"
-        r"\}\s*group\s+by\s+\?country\s*\}\s*"
-        r"(?:"
-        r"\{\s*select\s+\?product\s*\(\s*avg\(\s*xsd:float\(\s*(?:xsd:string|str)\(\s*\?price\s*\)\s*\)\s*\)\s+as\s+\?avgPrice\s*\)\s*(?:where\s*)?\{\s*"
-        r"\?product\s+a\s+<PARAM>\s*\.\s*"
-        r"\?offer\s+bsbm:product\s+\?product\s*(?:;|(?:\.\s*\?offer))\s+bsbm:price\s+\?price\s*\.?\s*"
-        r"\}\s*group\s+by\s+\?product\s*\}\s*"
-        r"\{\s*select\s+\?country\s+\?product\s*\(\s*count\(\s*\?review\s*\)\s+as\s+\?nrOfReviews\s*\)\s*(?:where\s*)?\{\s*"
-        r"\?product\s+a\s+<PARAM>\s*\.\s*"
-        r"\?review\s+bsbm:reviewFor\s+\?product\s*(?:;|(?:\.\s*\?review))\s+rev:reviewer\s+\?reviewer\s*\.\s*"
-        r"\?reviewer\s+bsbm:country\s+\?country\s*\.?\s*"
-        r"\}\s*group\s+by\s+\?country\s+\?product\s*\}\s*"
-        r"|"
-        r"\{\s*select\s+\?country\s+\?product\s*\(\s*count\(\s*\?review\s*\)\s+as\s+\?nrOfReviews\s*\)\s*(?:where\s*)?\{\s*"
-        r"\?product\s+a\s+<PARAM>\s*\.\s*"
-        r"\?review\s+bsbm:reviewFor\s+\?product\s*(?:;|(?:\.\s*\?review))\s+rev:reviewer\s+\?reviewer\s*\.\s*"
-        r"\?reviewer\s+bsbm:country\s+\?country\s*\.?\s*"
-        r"\}\s*group\s+by\s+\?country\s+\?product\s*\}\s*"
-        r"\{\s*select\s+\?product\s*\(\s*avg\(\s*xsd:float\(\s*(?:xsd:string|str)\(\s*\?price\s*\)\s*\)\s*\)\s+as\s+\?avgPrice\s*\)\s*(?:where\s*)?\{\s*"
-        r"\?product\s+a\s+<PARAM>\s*\.\s*"
-        r"\?offer\s+bsbm:product\s+\?product\s*(?:;|(?:\.\s*\?offer))\s+bsbm:price\s+\?price\s*\.?\s*"
-        r"\}\s*group\s+by\s+\?product\s*\}\s*"
-        r")"
-        r"filter\s*\(\s*(?:\?nrOfReviews\s*=\s*\?maxReviews|\?maxReviews\s*=\s*\?nrOfReviews)\s*\)\s*\.?\s*"
-        r"\}\s*order\s+by\s+desc\(\s*\?nrOfReviews\s*\)\s+\?country\s+\?product$"
-    )
-    if not pattern.fullmatch(norm):
-        raise ValueError("unsupported BI q5 query shape")
 
 
 def parameters(text, kind, *, check_shape=True):
@@ -156,8 +132,6 @@ def parameters(text, kind, *, check_shape=True):
         return {"type": one(r"<http://www4.wiwiss.fu-berlin.de/bizer/bsbm/v01/instances/ProductType\d+>").encode(),
                 "limit": int(lim[-1]) if lim else 10}
     if kind == "q5":
-        if check_shape:
-            verify_q5_shape(text)
         return {"type": one(r"<http://www4.wiwiss.fu-berlin.de/bizer/bsbm/v01/instances/ProductType\d+>").encode()}
     if kind == "q6":
         return {"producer": one(r"<http://www4.wiwiss.fu-berlin.de/bizer/bsbm/v01/instances/dataFromProducer\d+/Producer\d+>").encode()}
@@ -647,7 +621,8 @@ def main():
             if kind in ("q4", "q5", "q6") and not problems:
                 var = {"q4": "priceRatio", "q5": "avgPrice", "q6": "reviewerAvgScore"}[kind]
                 engines[engine]["datatypes"] = sorted({b.get(var, {}).get("datatype", "")
-                    for b in answer["results"]["bindings"]})
+                    for b in answer["results"]["bindings"]
+                    if isinstance(b.get(var, {}).get("datatype", ""), str)})
         report["queries"][name] = engines
     Path(args.json).write_text(json.dumps(report, indent=1) + "\n")
 

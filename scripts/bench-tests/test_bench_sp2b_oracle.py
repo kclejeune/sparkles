@@ -231,6 +231,51 @@ class SP2BOracleTests(unittest.TestCase):
                 self.assertNotEqual(stale_sum.returncode, 0)
                 self.assertIn("stale or invalid", stale_sum.stderr)
 
+    def test_stale_algorithm_mismatch_receipt_does_not_overwrite_failed_recapture_diagnostics(self):
+        import json
+        import subprocess
+        import sys
+        with tempfile.TemporaryDirectory() as d:
+            res = pathlib.Path(d)
+            (res / "manifest.json").write_text(json.dumps({"data": {"sp2b": {"sha256": "new-source"}}}))
+            (res / "answers.json").write_text(json.dumps({
+                "q4": {
+                    "fluree": {"rows": "error", "error": "no complete answer in 600 s",
+                               "failure_class": "timeout", "query_sha256": "new-query"},
+                }
+            }))
+            (res / "q4.json").write_text(json.dumps({
+                "results": [{"command": "fluree", "mean": 600.0, "stddev": 0, "times": [600.0], "exit_codes": [28]}]
+            }))
+            (res / "answer-validation.json").write_text(json.dumps({
+                "version": 1,
+                "source_sha256": "old-source",
+                "queries": {
+                    "q4": {
+                        "fluree": {
+                            "status": "algorithm-mismatch",
+                            "problems": ["fingerprint algorithm canonical-sha256-v1 differs from source oracle row-sha256-v1"],
+                            "policy": "sp2bench-source-triple-reconstruction-v1",
+                            "query_sha256": "old-query",
+                            "fingerprint": {"rows": 1, "exact": "1234567890abcdef", "value": "1234567890abcdef"},
+                        }
+                    }
+                },
+            }))
+            rec_out = res / "record.json"
+            proc = subprocess.run(
+                [sys.executable, str(SCRIPT.parents[1] / "bench-record.py"), "build",
+                 "--suite", "sp2bench", "--scale", "tiny", "--results", str(res),
+                 "--manifest", str(res / "manifest.json"), "--out", str(rec_out),
+                 "--max-time", "600", "--queries", "q4"],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            row = json.loads(rec_out.read_text())["results"][0]
+            self.assertEqual(row["status"], "timeout")
+            self.assertEqual(row["failure_class"], "timeout")
+            self.assertEqual(row["status_reasons"], ["no complete answer in 600 s"])
+
     def test_modified_sp2b_query_bytes_are_refused(self):
         import subprocess
         import sys

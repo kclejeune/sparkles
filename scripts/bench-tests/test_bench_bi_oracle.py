@@ -21,6 +21,8 @@ spec.loader.exec_module(oracle)
 I = "http://www4.wiwiss.fu-berlin.de/bizer/bsbm/v01/instances/"
 V = "http://www4.wiwiss.fu-berlin.de/bizer/bsbm/v01/vocabulary/"
 FLOAT = "http://www.w3.org/2001/XMLSchema#float"
+INT = "http://www.w3.org/2001/XMLSchema#integer"
+DECIMAL = "http://www.w3.org/2001/XMLSchema#decimal"
 # prices whose float32 sum depends on the order of the additions
 PRICES = {"o1": "16777216.00", "o2": "1.00", "o3": "1.00", "o4": "3.50", "o5": "7.25", "o6": "100.10"}
 # offer -> product, product -> features
@@ -81,7 +83,7 @@ def q5_answer(avg, reviews=1):
     return {"head": {"vars": ["country", "product", "nrOfReviews", "avgPrice"]}, "results": {"bindings": [{
         "country": {"type": "uri", "value": "http://downlode.org/rdf/iso-3166/countries#US"},
         "product": {"type": "uri", "value": I + "p1"},
-        "nrOfReviews": {"type": "literal", "value": str(reviews)},
+        "nrOfReviews": {"type": "literal", "datatype": INT, "value": str(reviews)},
         "avgPrice": {"type": "literal", "datatype": FLOAT, "value": repr(avg)}}]}}
 
 
@@ -150,7 +152,7 @@ class OracleTests(unittest.TestCase):
 
     def answer_of(self, rows, feats):
         return {"results": {"bindings": [{"feature": {"type": "uri", "value": f[1:-1]},
-                                          "priceRatio": {"type": "literal", "value": str(float(rows[f][0]))}}
+                                          "priceRatio": {"type": "literal", "datatype": FLOAT, "value": str(float(rows[f][0]))}}
                                          for f in feats]}}
 
     def test_a_left_out_winner_is_not_rounding(self):
@@ -206,9 +208,18 @@ class OracleTests(unittest.TestCase):
         huge_q5 = q5_answer(good)
         huge_q5["results"]["bindings"][0]["avgPrice"]["value"] = "1e1000000"
         malformed_root = {"results": {"bindings": ["not-a-dict"]}}
+        array_dt_q4 = {"head": {"vars": ["feature", "priceRatio"]}, "results": {"bindings": [
+            {"feature": {"type": "uri", "value": I + "f1"},
+             "priceRatio": {"type": "literal", "datatype": [FLOAT], "value": "1.0"}}]}}
+        untyped_q4 = {"head": {"vars": ["feature", "priceRatio"]}, "results": {"bindings": [
+            {"feature": {"type": "uri", "value": I + "f1"},
+             "priceRatio": {"type": "literal", "value": "1"}}]}}
         p, rep = self.run_oracle([
             ("bi-q4-1", "scalar", scalar_q4),
             ("bi-q4-1", "root", malformed_root),
+            ("bi-q4-1", "arraydt", array_dt_q4),
+            ("bi-q4-1", "untyped", untyped_q4),
+            ("bi-q4-1", "ok", q4_answer(f32)),
             ("bi-q5-1", "slash", slash_q5),
             ("bi-q5-1", "huge", huge_q5),
             ("bi-q5-1", "ok", q5_answer(good)),
@@ -216,22 +227,39 @@ class OracleTests(unittest.TestCase):
         self.assertEqual(p.returncode, 1)
         self.assertEqual(rep["bi-q4-1"]["scalar"]["status"], "disagrees")
         self.assertEqual(rep["bi-q4-1"]["root"]["status"], "disagrees")
+        self.assertEqual(rep["bi-q4-1"]["arraydt"]["status"], "disagrees")
+        self.assertEqual(rep["bi-q4-1"]["untyped"]["status"], "disagrees")
+        self.assertEqual(rep["bi-q4-1"]["ok"]["status"], "ok")
         self.assertEqual(rep["bi-q5-1"]["slash"]["status"], "disagrees")
         self.assertEqual(rep["bi-q5-1"]["huge"]["status"], "disagrees")
         self.assertEqual(rep["bi-q5-1"]["ok"]["status"], "ok")
 
-        # q4 tie-break order and q5 descending review order must be enforced
+        # q4 tie-break order (including float32 lexical tie) and decimal grammar
         rows, order = self.ranked(["1.0", "1.0"])
         rev_q4 = self.answer_of(rows, [order[1], order[0]])
         self.assertTrue(oracle.check_q4(rows, order, rev_q4))
+        float_tie_rev = {"results": {"bindings": [
+            {"feature": {"type": "uri", "value": order[1][1:-1]},
+             "priceRatio": {"type": "literal", "datatype": FLOAT, "value": "1.00000001"}},
+            {"feature": {"type": "uri", "value": order[0][1:-1]},
+             "priceRatio": {"type": "literal", "datatype": FLOAT, "value": "1.0"}},
+        ]}}
+        self.assertTrue(oracle.check_q4(rows, order, float_tie_rev))
+        sci_dec = {"results": {"bindings": [
+            {"feature": {"type": "uri", "value": order[0][1:-1]},
+             "priceRatio": {"type": "literal", "datatype": DECIMAL, "value": "1e0"}},
+            {"feature": {"type": "uri", "value": order[1][1:-1]},
+             "priceRatio": {"type": "literal", "datatype": DECIMAL, "value": "1.0"}},
+        ]}}
+        self.assertTrue(oracle.check_q4(rows, order, sci_dec))
         q5_rows = {("<urn:c1>", "<urn:p1>"): (5, oracle.Fraction(1, 2), oracle.Fraction(1, 1000)),
                    ("<urn:c2>", "<urn:p2>"): (2, oracle.Fraction(1, 2), oracle.Fraction(1, 1000))}
         rev_q5 = {"results": {"bindings": [
             {"country": {"type": "uri", "value": "urn:c2"}, "product": {"type": "uri", "value": "urn:p2"},
-             "nrOfReviews": {"type": "literal", "value": "2"},
+             "nrOfReviews": {"type": "literal", "datatype": INT, "value": "2"},
              "avgPrice": {"type": "literal", "datatype": FLOAT, "value": "0.5"}},
             {"country": {"type": "uri", "value": "urn:c1"}, "product": {"type": "uri", "value": "urn:p1"},
-             "nrOfReviews": {"type": "literal", "value": "5"},
+             "nrOfReviews": {"type": "literal", "datatype": INT, "value": "5"},
              "avgPrice": {"type": "literal", "datatype": FLOAT, "value": "0.5"}},
         ]}}
         self.assertTrue(oracle.check_q5(q5_rows, rev_q5))

@@ -646,6 +646,11 @@ class RequestTests(unittest.TestCase):
         q = ("Select ?feature (?withFeaturePrice/?withoutFeaturePrice As ?priceRatio) { } "
              "Order By desc(?withFeaturePrice/?withoutFeaturePrice) ?feature Limit 10")
         self.assertEqual(ba.order_keys(q, ["feature", "priceRatio"]), ["priceRatio", "feature"])
+        # Case-sensitive variables and distinct IRIs must not falsely match projected aliases.
+        case_diff = "SELECT (?x + 1 AS ?shown) WHERE { VALUES (?x ?X) { (1 0) (2 0) } } ORDER BY DESC(?X + 1)"
+        self.assertIsNone(ba.order_keys(case_diff, ["shown"]))
+        iri_diff = "SELECT (<urn:a>(?x) AS ?shown) WHERE { ?x ?p ?o } ORDER BY DESC(<urn:b>(?x))"
+        self.assertIsNone(ba.order_keys(iri_diff, ["shown"]))
 
 
 if __name__ == "__main__":

@@ -543,8 +543,44 @@ def _after_order_by(query):
     return None if t is None else t[1]
 
 
+_EXPR_TOKEN_RE = re.compile(
+    r'\s*(?:'
+    r'(<(?:[^<>"{}|^`\\\s]|\\u[0-9A-Fa-f]{4}|\\U[0-9A-Fa-f]{8})*>)'
+    r'|("(?:[^"\\]|\\.)*"(?:@[A-Za-z0-9-]+|\^\^<[^>]*>)?|\'(?:[^\'\\]|\\.)*\'(?:@[A-Za-z0-9-]+|\^\^<[^>]*>)?)'
+    r'|([?$][A-Za-z_][A-Za-z_0-9]*)'
+    r'|([A-Za-z_][A-Za-z_0-9-]*:[A-Za-z_0-9.-]*)'
+    r'|([0-9]+(?:\.[0-9]*)?(?:[eE][+-]?[0-9]+)?|\.[0-9]+(?:[eE][+-]?[0-9]+)?)'
+    r'|([A-Za-z_][A-Za-z_0-9]*)'
+    r'|(<=|>=|!=|\|\||&&|[()/*+\-,=<>!])'
+    r')'
+)
+
+
+def _expr_tokens(raw_expr):
+    """Tokenize a SPARQL expression while preserving variable case, IRI contents, prefixed names and literals."""
+    pos, n, out = 0, len(raw_expr), []
+    while pos < n:
+        if raw_expr[pos].isspace():
+            pos += 1
+            continue
+        m = _EXPR_TOKEN_RE.match(raw_expr, pos)
+        if not m or m.end() == pos:
+            return None
+        pos = m.end()
+        iri, lit, var, pfx, num, word, op = m.groups()
+        if word is not None:
+            # Bare SPARQL keywords/built-ins outside IRIs, prefixed names and variables are case-insensitive.
+            out.append(("kw", word.lower()))
+        elif var is not None:
+            out.append(("var", "?" + var[1:]))
+        else:
+            out.append(("tok", iri or lit or pfx or num or op))
+    return tuple(out) if out else None
+
+
 def _select_aliases(query):
-    """Map normalized outer SELECT projection expressions `(expr AS ?var)` to `var`."""
+    """Map tokenized outer SELECT projection expressions `(expr AS ?var)` to `var`,
+    slicing the original query text so IRIs, literals and variable case are preserved."""
     q = blank_tokens(query)
     m = re.search(r"\bselect\b", q, re.I)
     if not m:
@@ -552,39 +588,43 @@ def _select_aliases(query):
     end = q.find("{", m.end())
     if end < 0:
         return {}
-    header = q[m.end():end]
     aliases = {}
-    i, n = 0, len(header)
-    while i < n:
-        if header[i] != "(":
+    i = m.end()
+    while i < end:
+        if q[i] != "(":
             i += 1
             continue
         depth, start = 1, i + 1
         i += 1
-        while i < n and depth > 0:
-            if header[i] == "(":
+        while i < end and depth > 0:
+            if q[i] == "(":
                 depth += 1
-            elif header[i] == ")":
+            elif q[i] == ")":
                 depth -= 1
             i += 1
         if depth == 0:
-            inner = header[start:i - 1].strip()
-            am = re.match(r"^(.*?)\s+\bas\s+\?(\w+)$", inner, re.I)
+            inner_blanked = q[start:i - 1]
+            am = re.search(r"\bas\s+\?(\w+)\s*$", inner_blanked, re.I)
             if am:
-                expr = re.sub(r"\s+", "", am.group(1)).lower()
-                if expr:
-                    aliases[expr] = am.group(2)
+                raw_expr = query[start:start + am.start()].strip()
+                toks = _expr_tokens(raw_expr)
+                if toks:
+                    aliases[toks] = am.group(1)
     return aliases
 
 
 def order_keys(query, head_vars):
     """The variables of the query's own ORDER BY when every key is a plain variable,
     `ASC(?v)`, `DESC(?v)`, or a projected `(expr AS ?v)` alias from the outer SELECT, else None."""
-    tail = _after_order_by(query)
-    if tail is None:
+    tail_info = _order_by_tail(query)
+    if tail_info is None:
         return None
-    clause = re.split(r"\b(?:limit|offset)\b", tail, flags=re.I)[0].strip()
-    if not clause:
+    tail_start, tail = tail_info
+    cut = re.search(r"\b(?:limit|offset)\b", tail, re.I)
+    clause_len = cut.start() if cut else len(tail)
+    clause = tail[:clause_len]
+    raw_clause = query[tail_start:tail_start + clause_len]
+    if not clause.strip():
         return None
     aliases = _select_aliases(query)
     keys = []
@@ -611,14 +651,14 @@ def order_keys(query, head_vars):
                 i += 1
             if depth != 0:
                 return None
-            inner = clause[start:i - 1].strip()
-            vm = re.fullmatch(r"\?(\w+)", inner)
+            inner_raw = raw_clause[start:i - 1].strip()
+            vm = re.fullmatch(r"\?(\w+)", inner_raw)
             if vm:
                 keys.append(vm.group(1))
                 continue
-            norm_expr = re.sub(r"\s+", "", inner).lower()
-            if norm_expr in aliases:
-                keys.append(aliases[norm_expr])
+            toks = _expr_tokens(inner_raw)
+            if toks in aliases:
+                keys.append(aliases[toks])
                 continue
             return None
         return None

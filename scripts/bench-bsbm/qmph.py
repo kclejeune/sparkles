@@ -190,6 +190,7 @@ def add(xml, out, engine, clients, name, exit_status, reason=None, *, timed_out=
     xml_ok = False
     timed_out_queries = []
     timeouts = 0
+    bad_timeout_counter = False
     try:
         root = ET.parse(xml).getroot()
         mix = root.find("querymix")
@@ -197,9 +198,16 @@ def add(xml, out, engine, clients, name, exit_status, reason=None, *, timed_out=
         query_metrics = {}
         for q in root.iter("query"):
             nr = q.get("nr")
-            tc = _opt_int(q, "timeoutcount") or 0
-            if tc < 0:
+            raw_tc = q.findtext("timeoutcount")
+            if raw_tc is None or not raw_tc.strip():
                 tc = 0
+            else:
+                parsed_tc = _opt_int(q, "timeoutcount")
+                if parsed_tc is None or parsed_tc < 0:
+                    bad_timeout_counter = True
+                    tc = 0
+                else:
+                    tc = parsed_tc
             timeouts += tc
             if tc > 0 and nr is not None:
                 timed_out_queries.append(nr)
@@ -229,6 +237,8 @@ def add(xml, out, engine, clients, name, exit_status, reason=None, *, timed_out=
             entry["timeouts"] = timeouts
             if timed_out_queries:
                 entry["timed_out_queries"] = sorted(timed_out_queries, key=lambda x: int(x) if x.isdigit() else x)
+        if bad_timeout_counter:
+            raise ValueError("malformed or negative timeoutcount in driver XML")
         if mix is None:
             raise ValueError("missing querymix element")
         qmph = float(mix.findtext("qmph"))
