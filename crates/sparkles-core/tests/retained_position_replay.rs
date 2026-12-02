@@ -2022,3 +2022,226 @@ fn control_replay_is_bounded_and_caught_up_performs_zero_wal_scans() {
         "control.log page must not scan retained WALs"
     );
 }
+
+#[test]
+fn late_control_page_skips_irrelevant_sealed_generations_and_avoids_quadratic_rescan() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(dir.path(), persistent_opts(false, false)).unwrap();
+    store.enable_control().unwrap();
+    store
+        .set_retention(sparkles_core::history::Retention {
+            keep_commits: Some(50),
+            ..Default::default()
+        })
+        .unwrap();
+    let cap = store.control_writer(ControlOwner::Jobs).unwrap();
+
+    // Build 3 sealed generations (gen-1..gen-3) plus live gen-4, each with 4 commits
+    // carrying WAL-embedded control frames (frames 1..=16 across commits 1..=16).
+    let mut seq = 0u64;
+    for g in 0..4 {
+        for _ in 0..4 {
+            seq += 1;
+            let mut txn = store.write_with(CommitKind::Transaction, Default::default());
+            txn.set_control(cap).unwrap();
+            let q = Quad::new(
+                NamedNode::new(format!("urn:sealed:s{seq}")).unwrap(),
+                NamedNode::new("urn:p").unwrap(),
+                NamedNode::new(format!("urn:sealed:o{seq}")).unwrap(),
+                GraphName::DefaultGraph,
+            );
+            let ids = txn.encode_quad(&q, &mut Default::default()).unwrap();
+            assert!(txn.insert(ids).unwrap());
+            txn.control_put(
+                format!("jobs/s{seq}").as_bytes(),
+                Arc::from(b"ok".as_slice()),
+            )
+            .unwrap();
+            txn.commit().unwrap();
+        }
+        if g < 3 {
+            store.compact().unwrap();
+        }
+    }
+    assert_eq!(store.history().generations.len(), 4);
+
+    let policy = ReplayPolicy::change_delivery();
+    let epoch = store.position_epoch(Some(1));
+
+    // 1. Late 1-frame page in live gen-4 (frame 15) must prepare ZERO sealed generations.
+    let c14 = ReplayCursor::new(
+        ReplayDomain::ChangeDelivery,
+        RetainedPosition::at_commit(epoch, 16).with_control_seq(14),
+    );
+    let gens_before = store.control_gens_prepared();
+    let (wal_before, mat_before) = store.control_scan_stats();
+    let p15 = store
+        .replay_control_frames(&c14, 1, &policy, Some(1))
+        .unwrap();
+    let gens_after = store.control_gens_prepared();
+    let (wal_after, mat_after) = store.control_scan_stats();
+    assert_eq!(p15.frames.len(), 1);
+    assert_eq!(p15.frames[0].seq, 15);
+    assert_eq!(
+        gens_after - gens_before,
+        0,
+        "late 1-frame page in live gen-4 must not prepare any sealed generation"
+    );
+    assert_eq!(mat_after - mat_before, 1);
+    assert!(
+        wal_after - wal_before <= 3,
+        "expected <= 3 WAL txns in gen-4 to reach frame 15, scanned {}",
+        wal_after - wal_before
+    );
+
+    // 2. Consecutive 1-frame page in live gen-4 (frame 16) resumes from offset after
+    //    frame 15 instead of rescanning from byte 0.
+    let gens_b2 = store.control_gens_prepared();
+    let (wal_b2, mat_b2) = store.control_scan_stats();
+    let p16 = store
+        .replay_control_frames(&p15.next_cursor, 1, &policy, Some(1))
+        .unwrap();
+    let gens_a2 = store.control_gens_prepared();
+    let (wal_a2, mat_a2) = store.control_scan_stats();
+    assert_eq!(p16.frames.len(), 1);
+    assert_eq!(p16.frames[0].seq, 16);
+    assert!(p16.caught_up);
+    assert_eq!(gens_a2 - gens_b2, 0);
+    assert_eq!(mat_a2 - mat_b2, 1);
+    assert_eq!(
+        wal_a2 - wal_b2,
+        1,
+        "consecutive 1-frame page must scan only the single next WAL txn"
+    );
+
+    // 3. Late 1-frame page in sealed gen-3 (frame 11) prepares ONLY gen-3 (never gen-1 or gen-2).
+    let c10 = ReplayCursor::new(
+        ReplayDomain::ChangeDelivery,
+        RetainedPosition::at_commit(epoch, 16).with_control_seq(10),
+    );
+    let gens_b3 = store.control_gens_prepared();
+    let (wal_b3, mat_b3) = store.control_scan_stats();
+    let p11 = store
+        .replay_control_frames(&c10, 1, &policy, Some(1))
+        .unwrap();
+    let gens_a3 = store.control_gens_prepared();
+    let (wal_a3, mat_a3) = store.control_scan_stats();
+    assert_eq!(p11.frames.len(), 1);
+    assert_eq!(p11.frames[0].seq, 11);
+    assert_eq!(
+        gens_a3 - gens_b3,
+        1,
+        "1-frame page in sealed gen-3 must prepare only gen-3, not older gen-1/gen-2"
+    );
+    assert_eq!(mat_a3 - mat_b3, 1);
+    assert!(
+        wal_a3 - wal_b3 <= 3,
+        "expected <= 3 WAL txns in gen-3 to reach frame 11, scanned {}",
+        wal_a3 - wal_b3
+    );
+
+    // 4. Consecutive 1-frame page in sealed gen-3 (frame 12) reuses the authenticated
+    //    index and resumes from offset after frame 11 (0 preparations, 1 WAL txn scanned).
+    let gens_b4 = store.control_gens_prepared();
+    let (wal_b4, mat_b4) = store.control_scan_stats();
+    let p12 = store
+        .replay_control_frames(&p11.next_cursor, 1, &policy, Some(1))
+        .unwrap();
+    let gens_a4 = store.control_gens_prepared();
+    let (wal_a4, mat_a4) = store.control_scan_stats();
+    assert_eq!(p12.frames.len(), 1);
+    assert_eq!(p12.frames[0].seq, 12);
+    assert_eq!(
+        gens_a4 - gens_b4,
+        0,
+        "consecutive 1-frame page in already-authenticated sealed gen-3 must not re-prepare"
+    );
+    assert_eq!(mat_a4 - mat_b4, 1);
+    assert_eq!(
+        wal_a4 - wal_b4,
+        1,
+        "consecutive 1-frame page in sealed gen-3 must scan only 1 WAL txn"
+    );
+}
+
+#[test]
+fn control_log_distinguishes_middle_record_corruption_from_torn_tail() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(dir.path(), persistent_opts(false, false)).unwrap();
+    store.enable_control().unwrap();
+    let cap = store.control_writer(ControlOwner::Jobs).unwrap();
+
+    // Write 2 control-only frames into control.log (seq 1 and seq 2).
+    for i in 1..=2 {
+        let mut txn = store.write_with(CommitKind::Transaction, Default::default());
+        txn.set_control(cap).unwrap();
+        txn.control_put(
+            format!("jobs/m{i}").as_bytes(),
+            Arc::from(b"payload".as_slice()),
+        )
+        .unwrap();
+        let r = txn.commit().unwrap();
+        assert!(!r.committed);
+    }
+
+    let log_path = dir.path().join("control.log");
+    let orig_bytes = std::fs::read(&log_path).unwrap();
+    let policy = ReplayPolicy::change_delivery();
+    let cursor0 = ReplayCursor::new(
+        ReplayDomain::ChangeDelivery,
+        RetainedPosition::at_commit(store.position_epoch(Some(1)), 0).with_control_seq(0),
+    );
+
+    // 1. Corrupt record 1's CRC while record 2 remains intact -> MUST report Error::Corrupt
+    //    (not HistoryGone / ControlPruned).
+    let mut bad_crc = orig_bytes.clone();
+    bad_crc[16 + 4] ^= 0xff;
+    std::fs::write(&log_path, &bad_crc).unwrap();
+    assert!(
+        matches!(
+            store.replay_control_frames(&cursor0, 2, &policy, Some(1)),
+            Err(Error::Corrupt(_))
+        ),
+        "corrupted CRC on middle control.log record must return Error::Corrupt"
+    );
+
+    // 2. Corrupt record 1's length to run past EOF while record 2 remains intact ->
+    //    streaming later_record scan MUST still detect corruption and return Error::Corrupt.
+    let mut bad_len = orig_bytes.clone();
+    bad_len[16..20].copy_from_slice(&0x00ff_ffffu32.to_le_bytes());
+    std::fs::write(&log_path, &bad_len).unwrap();
+    assert!(
+        matches!(
+            store.replay_control_frames(&cursor0, 2, &policy, Some(1)),
+            Err(Error::Corrupt(_))
+        ),
+        "corrupted length on middle control.log record before valid later record must return Error::Corrupt"
+    );
+
+    // 3. Append a torn tail (truncated record) after valid records 1 and 2 -> stops
+    //    cleanly and delivers both intact frames.
+    let mut torn_tail = orig_bytes.clone();
+    torn_tail.extend_from_slice(&64u32.to_le_bytes()); // declared 64 bytes
+    torn_tail.extend_from_slice(&0xdead_beefu32.to_le_bytes());
+    torn_tail.extend_from_slice(&[1, 2, 3, 4]); // truncated payload at EOF
+    std::fs::write(&log_path, &torn_tail).unwrap();
+    let page = store
+        .replay_control_frames(&cursor0, 2, &policy, Some(1))
+        .unwrap();
+    let seqs: Vec<u64> = page.frames.iter().map(|f| f.seq).collect();
+    assert_eq!(seqs, vec![1, 2]);
+
+    // 4. Corrupt the LAST record's CRC with only trailing zeros after it -> torn tail,
+    //    delivers intact prefix [1] without reporting Error::Corrupt.
+    let rec1_len = u32::from_le_bytes(orig_bytes[16..20].try_into().unwrap()) as usize;
+    let rec2_off = 16 + 8 + rec1_len;
+    let mut torn_last = orig_bytes.clone();
+    torn_last[rec2_off + 4] ^= 0xff;
+    torn_last.extend_from_slice(&[0u8; 32]);
+    std::fs::write(&log_path, &torn_last).unwrap();
+    let page_prefix = store
+        .replay_control_frames(&cursor0, 2, &policy, Some(1))
+        .unwrap();
+    let prefix_seqs: Vec<u64> = page_prefix.frames.iter().map(|f| f.seq).collect();
+    assert_eq!(prefix_seqs, vec![1]);
+}

@@ -128,6 +128,27 @@ impl ReplayFenceView {
     }
 }
 
+/// One WAL-embedded control frame's position inside a generation's `wal.log`.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct WalControlEntry {
+    pub frame_seq: u64,
+    pub follows: u64,
+    pub commit_seq: u64,
+    pub prev_point: super::wal::WalPoint,
+}
+
+/// Incremental per-generation control-frame index over `wal.log` so repeated or late
+/// control replay pages resume from the last scanned WAL offset and skip irrelevant older
+/// sealed generations without preparing or re-authenticating them.
+#[derive(Clone, Debug)]
+pub(super) struct GenControlIndex {
+    pub base_seq: u64,
+    pub dir: std::path::PathBuf,
+    pub authenticated: bool,
+    pub indexed_point: super::wal::WalPoint,
+    pub entries: Vec<WalControlEntry>,
+}
+
 /// Per-store registry of live replay retention fences.
 pub(crate) struct ReplayFences {
     state: Mutex<BTreeMap<uuid::Uuid, ReplayFence>>,
@@ -141,6 +162,10 @@ pub(crate) struct ReplayFences {
     /// Telemetry / regression counters for bounded control-frame scanning.
     control_wal_txns_scanned: AtomicU64,
     control_frames_materialized: AtomicU64,
+    control_gens_prepared: AtomicU64,
+    /// Leaf cache of incremental per-generation WAL control indices (never locked while
+    /// holding `history`, `writer`, `state`, or `catalog`).
+    control_wal_index: Mutex<BTreeMap<u32, GenControlIndex>>,
 }
 
 impl Default for ReplayFences {
@@ -152,6 +177,8 @@ impl Default for ReplayFences {
             has_fences: AtomicBool::new(false),
             control_wal_txns_scanned: AtomicU64::new(0),
             control_frames_materialized: AtomicU64::new(0),
+            control_gens_prepared: AtomicU64::new(0),
+            control_wal_index: Mutex::new(BTreeMap::new()),
         }
     }
 }
@@ -183,11 +210,24 @@ impl ReplayFences {
             .fetch_add(1, Ordering::Relaxed);
     }
 
+    #[inline]
+    pub(crate) fn record_control_gen_prepared(&self) {
+        self.control_gens_prepared.fetch_add(1, Ordering::Relaxed);
+    }
+
     pub(crate) fn control_scan_stats(&self) -> (u64, u64) {
         (
             self.control_wal_txns_scanned.load(Ordering::Relaxed),
             self.control_frames_materialized.load(Ordering::Relaxed),
         )
+    }
+
+    pub(crate) fn control_gens_prepared(&self) -> u64 {
+        self.control_gens_prepared.load(Ordering::Relaxed)
+    }
+
+    pub(super) fn control_wal_index(&self) -> &Mutex<BTreeMap<u32, GenControlIndex>> {
+        &self.control_wal_index
     }
 
     fn publish_locked(&self, map: &BTreeMap<uuid::Uuid, ReplayFence>, now_ms: i64) {
@@ -367,8 +407,12 @@ impl ControlMetadata {
             return None;
         }
         let mut first = head_ctrl;
-        while first > 1 && self.follows_by_seq.contains_key(&(first - 1)) {
-            first -= 1;
+        for (&seq, _) in self.follows_by_seq.range(..head_ctrl).rev() {
+            if seq + 1 == first {
+                first = seq;
+            } else {
+                break;
+            }
         }
         Some((first, head_ctrl))
     }
@@ -496,6 +540,13 @@ impl Store {
         self.replay_fences.control_scan_stats()
     }
 
+    /// Cumulative number of sealed generations prepared/authenticated during control-frame
+    /// WAL inspection (diagnostics / regression tests).
+    #[doc(hidden)]
+    pub fn control_gens_prepared(&self) -> u64 {
+        self.replay_fences.control_gens_prepared()
+    }
+
     /// Capture a consistent [`RetainedWindow`] of what this store retains right now,
     /// flushing any pending change-log queue first when `inspect_from` falls below the
     /// live head so recently published commits are visible without false gaps.
@@ -504,20 +555,191 @@ impl Store {
         control_epoch: Option<u64>,
         inspect_from: Option<u64>,
     ) -> Result<RetainedWindow> {
+        let opts = ChangesOptions::default();
         let (window, _) = self.retained_window_internal(
             control_epoch,
             inspect_from,
             None,
             ChangelogInspection::Always,
             ControlInspectionRequest::Full,
-            &mut || Ok(()),
+            &opts,
         )?;
         Ok(window)
+    }
+
+    /// Read up to `buf.len()` bytes, retrying `Interrupted`, stopping only at EOF, and
+    /// propagating every non-EOF I/O error.
+    fn read_exact_or_eof(reader: &mut impl std::io::Read, buf: &mut [u8]) -> Result<usize> {
+        let mut got = 0usize;
+        while got < buf.len() {
+            match reader.read(&mut buf[got..]) {
+                Ok(0) => break,
+                Ok(n) => got += n,
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(e.into()),
+            }
+        }
+        Ok(got)
+    }
+
+    /// Derive `(first_missing, last_missing, missing_count)` inside `min_seq..=max_seq`
+    /// directly from the sorted keys already present in `present`, scaling only with
+    /// retained keys in range (O(1) when empty) and polling `check()?` cooperatively.
+    fn missing_bounds_in_sorted<V>(
+        present: &BTreeMap<u64, V>,
+        min_seq: u64,
+        max_seq: u64,
+        check: &mut dyn FnMut() -> Result<()>,
+    ) -> Result<Option<(u64, u64, u64)>> {
+        check()?;
+        if min_seq > max_seq {
+            return Ok(None);
+        }
+        let total = max_seq - min_seq + 1;
+        let mut first_missing = min_seq;
+        let mut present_count = 0u64;
+        for (&k, _) in present.range(min_seq..=max_seq) {
+            if present_count & 0xff == 0 {
+                check()?;
+            }
+            present_count += 1;
+            if k == first_missing {
+                first_missing = first_missing.saturating_add(1);
+            }
+        }
+        if present_count >= total {
+            return Ok(None);
+        }
+        let mut last_missing = max_seq;
+        for (steps, (&k, _)) in present.range(min_seq..=max_seq).rev().enumerate() {
+            if steps & 0xff == 0 {
+                check()?;
+            }
+            if k == last_missing {
+                last_missing -= 1;
+            } else {
+                break;
+            }
+        }
+        Ok(Some((first_missing, last_missing, total - present_count)))
+    }
+
+    /// Streaming equivalent of `control::read_log`'s damaged-record check (spec C26 §7.2):
+    /// only zeros may follow a complete damaged record, and no complete valid record may
+    /// follow a damaged record at byte `at`. Propagates non-EOF I/O errors and checks
+    /// cancellation in bounded 64 KiB chunks.
+    fn verify_torn_control_tail(
+        mut file: File,
+        file_len: u64,
+        at: u64,
+        complete_end: Option<u64>,
+        check: &mut dyn FnMut() -> Result<()>,
+    ) -> Result<()> {
+        use std::io::{Seek, SeekFrom};
+
+        const CHUNK: usize = 64 << 10;
+        const PREFIX: usize = 8 + 5; // len(4) + crc(4) + frame_version(1) + frame_len(4)
+
+        let corrupt_mid = || {
+            Error::Corrupt(format!(
+                "control keyspace: {} has a damaged record at byte {at} before later records",
+                crate::control::LOG_FILE
+            ))
+        };
+
+        // 1. After a complete damaged record (`len <= MAX_FRAME && end <= file_len`), any
+        //    non-zero trailing byte proves corruption rather than a torn tail.
+        let mut buf = vec![0u8; CHUNK];
+        if let Some(end) = complete_end
+            && end < file_len
+        {
+            file.seek(SeekFrom::Start(end))?;
+            let mut pos = end;
+            while pos < file_len {
+                check()?;
+                let want = ((file_len - pos) as usize).min(buf.len());
+                let n = Self::read_exact_or_eof(&mut file, &mut buf[..want])?;
+                if n == 0 {
+                    break;
+                }
+                if buf[..n].iter().any(|b| *b != 0) {
+                    return Err(corrupt_mid());
+                }
+                pos += n as u64;
+            }
+        }
+
+        // 2. Scan `at + 1 .. file_len` with bounded memory for any complete, valid later
+        //    record (`later_record` in `control.rs`), verifying CRC in streaming chunks
+        //    only when the cheap 13-byte header filter matches.
+        let scan_start = at.saturating_add(1);
+        if scan_start.saturating_add(PREFIX as u64) > file_len {
+            return Ok(());
+        }
+        let mut window = vec![0u8; CHUNK + PREFIX - 1];
+        let mut carry = 0usize;
+        let mut scan_pos = scan_start;
+        let mut crc_buf = vec![0u8; CHUNK];
+        while scan_pos < file_len {
+            check()?;
+            file.seek(SeekFrom::Start(scan_pos))?;
+            let want = ((file_len - scan_pos) as usize).min(CHUNK);
+            let n = Self::read_exact_or_eof(&mut file, &mut window[carry..carry + want])?;
+            if n == 0 {
+                break;
+            }
+            let total = carry + n;
+            let base_offset = scan_pos - carry as u64;
+            if total >= PREFIX {
+                for off in 0..=(total - PREFIX) {
+                    if off & 0xfff == 0 {
+                        check()?;
+                    }
+                    let slice = &window[off..off + PREFIX];
+                    let len = u32::from_le_bytes(slice[0..4].try_into().unwrap()) as usize;
+                    let p = base_offset + off as u64;
+                    let end = p.saturating_add(8).saturating_add(len as u64);
+                    if len > 5
+                        && len <= crate::control::MAX_FRAME
+                        && end <= file_len
+                        && slice[8] == crate::control::FRAME_VERSION
+                        && u32::from_le_bytes(slice[9..13].try_into().unwrap()) as usize == len
+                    {
+                        let expected_crc = u32::from_le_bytes(slice[4..8].try_into().unwrap());
+                        file.seek(SeekFrom::Start(p + 8))?;
+                        let mut crc = flate2::Crc::new();
+                        let mut rem = len;
+                        while rem > 0 {
+                            check()?;
+                            let take = rem.min(crc_buf.len());
+                            let got = Self::read_exact_or_eof(&mut file, &mut crc_buf[..take])?;
+                            if got < take {
+                                break;
+                            }
+                            crc.update(&crc_buf[..got]);
+                            rem -= got;
+                        }
+                        if rem == 0 && crc.sum() == expected_crc {
+                            return Err(corrupt_mid());
+                        }
+                    }
+                }
+            }
+            scan_pos += n as u64;
+            let keep = total.min(PREFIX - 1);
+            window.copy_within(total - keep..total, 0);
+            carry = keep;
+        }
+        Ok(())
     }
 
     /// Stream records from `control.log` in ascending sequence order, polling `check`
     /// before each record, stopping as soon as `frame_seq > max_seq` or `visit` returns
     /// `Ok(false)`, and only decoding full frame operations when `need_payload` is true.
+    ///
+    /// Preserves the `control::read_log` distinction between a torn tail at EOF (stops
+    /// cleanly) and a damaged middle record before later records (`Error::Corrupt`), and
+    /// propagates all non-EOF I/O errors.
     fn visit_control_log_frames(
         &self,
         min_seq: u64,
@@ -526,7 +748,7 @@ impl Store {
         check: &mut dyn FnMut() -> Result<()>,
         visit: &mut dyn FnMut(u64, u64, Option<crate::control::Frame>) -> Result<bool>,
     ) -> Result<()> {
-        use std::io::{BufReader, Read};
+        use std::io::BufReader;
         check()?;
         if min_seq > max_seq {
             return Ok(());
@@ -540,9 +762,11 @@ impl Store {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
             Err(e) => return Err(e.into()),
         };
+        let file_len = file.metadata()?.len();
         let mut reader = BufReader::new(file);
         let mut hdr = [0u8; crate::control::LOG_HEADER_BYTES as usize];
-        if reader.read_exact(&mut hdr).is_err() || hdr[..8] != crate::control::LOG_MAGIC {
+        let hdr_got = Self::read_exact_or_eof(&mut reader, &mut hdr)?;
+        if hdr_got < hdr.len() || hdr[..8] != crate::control::LOG_MAGIC {
             return Err(Error::Corrupt(format!(
                 "control keyspace: {} has no header",
                 crate::control::LOG_FILE
@@ -556,32 +780,58 @@ impl Store {
                 crate::control::LOG_FILE
             )));
         }
+        let mut at = crate::control::LOG_HEADER_BYTES;
         let mut rec_hdr = [0u8; 8];
         let mut buf: Vec<u8> = Vec::new();
         loop {
             check()?;
-            let mut got = 0usize;
-            while got < 8 {
-                match reader.read(&mut rec_hdr[got..]) {
-                    Ok(0) => return Ok(()),
-                    Ok(n) => got += n,
-                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-                    Err(e) => return Err(e.into()),
-                }
+            let got = Self::read_exact_or_eof(&mut reader, &mut rec_hdr)?;
+            if got == 0 {
+                return Ok(());
+            }
+            if got < 8 {
+                return Self::verify_torn_control_tail(
+                    reader.into_inner(),
+                    file_len,
+                    at,
+                    None,
+                    check,
+                );
             }
             let len = u32::from_le_bytes(rec_hdr[..4].try_into().unwrap()) as usize;
             let crc = u32::from_le_bytes(rec_hdr[4..8].try_into().unwrap());
-            if len == 0 || len > crate::control::MAX_FRAME {
-                return Ok(());
+            let end = at.saturating_add(8).saturating_add(len as u64);
+            let complete = len <= crate::control::MAX_FRAME && end <= file_len;
+            if !complete || len == 0 {
+                return Self::verify_torn_control_tail(
+                    reader.into_inner(),
+                    file_len,
+                    at,
+                    complete.then_some(end),
+                    check,
+                );
             }
             buf.resize(len, 0);
-            if reader.read_exact(&mut buf).is_err() {
-                // Torn trailing record ends the readable prefix.
-                return Ok(());
+            let body_got = Self::read_exact_or_eof(&mut reader, &mut buf)?;
+            if body_got < len {
+                return Self::verify_torn_control_tail(
+                    reader.into_inner(),
+                    file_len,
+                    at,
+                    None,
+                    check,
+                );
             }
             if crate::commit::crc32_of(&[&buf]) != crc {
-                return Ok(());
+                return Self::verify_torn_control_tail(
+                    reader.into_inner(),
+                    file_len,
+                    at,
+                    Some(end),
+                    check,
+                );
             }
+            at = end;
             if buf.len() < crate::control::FRAME_HEADER || buf[0] != crate::control::FRAME_VERSION {
                 let _ = crate::control::Frame::decode(&buf)?;
             }
@@ -604,19 +854,84 @@ impl Store {
         }
     }
 
-    fn read_control_checkpoint_meta(&self) -> Result<Option<(u64, u64)>> {
+    /// Stream-verify `control.bin` magic, version, and full SHA-256 digest in bounded
+    /// 64 KiB chunks with cooperative `check()?` polling, returning `(seq, follows)`
+    /// without allocating or decoding any checkpoint key/value entries.
+    fn read_control_checkpoint_meta(
+        &self,
+        check: &mut dyn FnMut() -> Result<()>,
+    ) -> Result<Option<(u64, u64)>> {
+        use sha2::Digest;
+
+        check()?;
         let Some(root) = self.root.as_deref() else {
             return Ok(None);
         };
         let ckp_path = root.join(crate::control::CHECKPOINT_FILE);
-        match std::fs::read(&ckp_path) {
-            Ok(bytes) => {
-                let ckp = crate::control::decode_checkpoint(&bytes)?;
-                Ok(Some((ckp.seq, ckp.follows)))
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-            Err(e) => Err(e.into()),
+        let mut file = match File::open(&ckp_path) {
+            Ok(f) => f,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e.into()),
+        };
+        let file_len = file.metadata()?.len();
+        let mut hdr = [0u8; 16];
+        let hdr_got = Self::read_exact_or_eof(&mut file, &mut hdr)?;
+        if hdr_got < 16 || hdr[..8] != crate::control::CHECKPOINT_MAGIC {
+            return Err(Error::Corrupt(format!(
+                "control keyspace: {} has no header",
+                crate::control::CHECKPOINT_FILE
+            )));
         }
+        let version = u32::from_le_bytes(hdr[8..12].try_into().unwrap());
+        crate::formats::CONTROL_CHECKPOINT.check(crate::control::CHECKPOINT_FILE, version, None)?;
+        if file_len < 40 + 32 {
+            return Err(Error::Corrupt(format!(
+                "control keyspace: {} ends early",
+                crate::control::CHECKPOINT_FILE
+            )));
+        }
+        let mut meta = [0u8; 24];
+        if Self::read_exact_or_eof(&mut file, &mut meta)? < 24 {
+            return Err(Error::Corrupt(format!(
+                "control keyspace: {} ends early",
+                crate::control::CHECKPOINT_FILE
+            )));
+        }
+        let seq = u64::from_le_bytes(meta[0..8].try_into().unwrap());
+        let follows = u64::from_le_bytes(meta[8..16].try_into().unwrap());
+
+        let mut hasher = sha2::Sha256::new();
+        hasher.update(hdr);
+        hasher.update(meta);
+        let mut remaining_body = file_len - 32 - 40;
+        let mut chunk = vec![0u8; 64 << 10];
+        while remaining_body > 0 {
+            check()?;
+            let want = (remaining_body as usize).min(chunk.len());
+            let got = Self::read_exact_or_eof(&mut file, &mut chunk[..want])?;
+            if got < want {
+                return Err(Error::Corrupt(format!(
+                    "control keyspace: {} ends early",
+                    crate::control::CHECKPOINT_FILE
+                )));
+            }
+            hasher.update(&chunk[..got]);
+            remaining_body -= got as u64;
+        }
+        let mut expected_digest = [0u8; 32];
+        if Self::read_exact_or_eof(&mut file, &mut expected_digest)? < 32 {
+            return Err(Error::Corrupt(format!(
+                "control keyspace: {} ends early",
+                crate::control::CHECKPOINT_FILE
+            )));
+        }
+        if hasher.finalize().as_slice() != expected_digest {
+            return Err(Error::Corrupt(format!(
+                "control keyspace: {} fails its digest",
+                crate::control::CHECKPOINT_FILE
+            )));
+        }
+        Ok(Some((seq, follows)))
     }
 
     /// Look up `follows(req_ctrl)` without materializing any frame operation payloads.
@@ -626,7 +941,7 @@ impl Store {
         head_ctrl: u64,
         head_follows: u64,
         req_ctrl: u64,
-        check: &mut dyn FnMut() -> Result<()>,
+        options: &ChangesOptions,
     ) -> Result<Option<u64>> {
         if req_ctrl == head_ctrl {
             return Ok(Some(head_follows));
@@ -635,22 +950,11 @@ impl Store {
             return Ok(None);
         }
         let mut found: Option<u64> = None;
-        self.visit_control_log_frames(req_ctrl, req_ctrl, false, check, &mut |seq, follows, _| {
-            if seq == req_ctrl {
-                found = Some(follows);
-                return Ok(false);
-            }
-            Ok(true)
-        })?;
-        if found.is_some() {
-            return Ok(found);
-        }
-        self.visit_retained_wal_control_frames(
-            head_commit,
+        self.visit_control_log_frames(
             req_ctrl,
             req_ctrl,
             false,
-            check,
+            &mut || options.check(),
             &mut |seq, follows, _| {
                 if seq == req_ctrl {
                     found = Some(follows);
@@ -662,7 +966,25 @@ impl Store {
         if found.is_some() {
             return Ok(found);
         }
-        if let Some((ckp_seq, ckp_follows)) = self.read_control_checkpoint_meta()?
+        self.visit_retained_wal_control_frames(
+            head_commit,
+            req_ctrl,
+            req_ctrl,
+            false,
+            options,
+            &mut |seq, follows, _| {
+                if seq == req_ctrl {
+                    found = Some(follows);
+                    return Ok(false);
+                }
+                Ok(true)
+            },
+        )?;
+        if found.is_some() {
+            return Ok(found);
+        }
+        if let Some((ckp_seq, ckp_follows)) =
+            self.read_control_checkpoint_meta(&mut || options.check())?
             && req_ctrl == ckp_seq
         {
             return Ok(Some(ckp_follows));
@@ -678,9 +1000,9 @@ impl Store {
         head_ctrl: u64,
         head_follows: u64,
         mode: ControlInspection,
-        check: &mut dyn FnMut() -> Result<()>,
+        options: &ChangesOptions,
     ) -> Result<ControlMetadata> {
-        check()?;
+        options.check()?;
         if head_ctrl == 0 || self.root.is_none() {
             return Ok(ControlMetadata::empty());
         }
@@ -693,7 +1015,7 @@ impl Store {
                     head_ctrl,
                     head_follows,
                     req_ctrl,
-                    check,
+                    options,
                 )? {
                     out.follows_by_seq.insert(req_ctrl, follows);
                 }
@@ -718,16 +1040,17 @@ impl Store {
                     scan_min,
                     capped_max,
                     false,
-                    check,
+                    &mut || options.check(),
                     &mut |seq, follows, _| {
                         out.follows_by_seq.insert(seq, follows);
                         Ok(true)
                     },
                 )?;
-                // Compute the exact sub-range of sequences still missing after control.log.
+                // Compute missing bounds directly from retained keys in `out.follows_by_seq`
+                // without iterating `1..=head_ctrl`.
                 let mut wal_min: Option<u64> = None;
                 let mut wal_max: u64 = 0;
-                let mut missing = 0usize;
+                let mut missing: u64 = 0;
                 if let Some(req) = check_follows_of
                     && req > 0
                     && req <= capped_max
@@ -737,14 +1060,15 @@ impl Store {
                     wal_max = req;
                     missing += 1;
                 }
-                if capped_min <= capped_max {
-                    for s in capped_min..=capped_max {
-                        if !out.follows_by_seq.contains_key(&s) {
-                            wal_min = Some(wal_min.map_or(s, |m| m.min(s)));
-                            wal_max = wal_max.max(s);
-                            missing += 1;
-                        }
-                    }
+                if let Some((m_min, m_max, m_count)) = Self::missing_bounds_in_sorted(
+                    &out.follows_by_seq,
+                    capped_min,
+                    capped_max,
+                    &mut || options.check(),
+                )? {
+                    wal_min = Some(wal_min.map_or(m_min, |cur| cur.min(m_min)));
+                    wal_max = wal_max.max(m_max);
+                    missing = missing.saturating_add(m_count);
                 }
                 if let Some(w_min) = wal_min {
                     self.visit_retained_wal_control_frames(
@@ -752,7 +1076,7 @@ impl Store {
                         w_min,
                         wal_max,
                         false,
-                        check,
+                        options,
                         &mut |seq, follows, _| {
                             if out.follows_by_seq.insert(seq, follows).is_none()
                                 && ((seq >= capped_min && seq <= capped_max)
@@ -768,7 +1092,7 @@ impl Store {
                     && req > 0
                     && !out.follows_by_seq.contains_key(&req)
                 {
-                    out.checkpoint = self.read_control_checkpoint_meta()?;
+                    out.checkpoint = self.read_control_checkpoint_meta(&mut || options.check())?;
                 }
                 Ok(out)
             }
@@ -782,9 +1106,9 @@ impl Store {
         inspect_to: Option<u64>,
         changelog_mode: ChangelogInspection,
         control_req: ControlInspectionRequest,
-        check: &mut dyn FnMut() -> Result<()>,
+        options: &ChangesOptions,
     ) -> Result<(RetainedWindow, Option<ControlMetadata>)> {
-        check()?;
+        options.check()?;
         let now = self.now_ms();
         // C26 §7.1 load ordering: load control state before data snapshot.
         let control = self.control_state();
@@ -844,13 +1168,13 @@ impl Store {
             if matches!(control_mode, ControlInspection::None) {
                 None
             } else {
-                check()?;
+                options.check()?;
                 Some(self.inspect_control_metadata(
                     head_commit,
                     ctrl.seq,
                     ctrl.follows,
                     control_mode,
-                    check,
+                    options,
                 )?)
             }
         } else {
@@ -879,7 +1203,7 @@ impl Store {
         let mut changelog_range = None;
         let mut changelog_gaps = Vec::new();
         if inspect_changelog && let Some(log) = self.changelog.as_ref().filter(|l| l.is_enabled()) {
-            check()?;
+            options.check()?;
             log.flush(false)?;
             if let Some((first, last)) = log.bounds() {
                 let scan_from = inspect_from.unwrap_or(first).max(first);
@@ -894,7 +1218,9 @@ impl Store {
                 };
                 changelog_range = Some((first, effective_last));
                 if scan_from <= scan_to {
-                    for hole in log.unrecorded_in_checked(scan_from, scan_to, check)? {
+                    for hole in
+                        log.unrecorded_in_checked(scan_from, scan_to, &mut || options.check())?
+                    {
                         changelog_gaps.push(ReplayGap {
                             from: hole.from,
                             to: hole.to,
@@ -1378,13 +1704,14 @@ impl Store {
         } else {
             ChangelogInspection::Always
         };
+        let opts = ChangesOptions::default();
         let (window, control_meta) = self.retained_window_internal(
             control_epoch,
             inspect_from,
             None,
             changelog_mode,
             control_req,
-            &mut || Ok(()),
+            &opts,
         )?;
         Self::check_control_coordinate_consistency(cursor, &window, control_meta.as_ref())?;
         window
@@ -1440,7 +1767,7 @@ impl Store {
             Some(inspect_to),
             changelog_mode,
             control_req,
-            &mut || options.check(),
+            options,
         )?;
         Self::check_control_coordinate_consistency(cursor, &window, control_meta.as_ref())?;
         let decision = window
@@ -1639,7 +1966,7 @@ impl Store {
             None,
             ChangelogInspection::None,
             ControlInspectionRequest::None,
-            &mut || options.check(),
+            options,
         )?;
         // Enforce domain, stream identity, epoch, scope digest, event_ordinal == 0,
         // head bounds and control_follows consistency.
@@ -1749,7 +2076,7 @@ impl Store {
                 head_ctrl,
                 head_follows,
                 req_ctrl,
-                &mut || options.check(),
+                options,
             )?
             && cursor.position.commit_seq < follows
         {
@@ -1784,34 +2111,32 @@ impl Store {
 
         // Only scan retained WALs for the exact sub-range of target sequences still
         // missing after `control.log`, stopping immediately once all are found.
-        if page_frames.len() < target_count {
-            let mut wal_min: Option<u64> = None;
-            let mut wal_max: u64 = 0;
-            for s in target_from..=target_to {
-                if !page_frames.contains_key(&s) {
-                    wal_min = Some(wal_min.map_or(s, |m| m.min(s)));
-                    wal_max = wal_max.max(s);
-                }
-            }
-            if let Some(w_min) = wal_min {
-                self.visit_retained_wal_control_frames(
-                    window.head_commit,
-                    w_min,
-                    wal_max,
-                    true,
-                    &mut || options.check(),
-                    &mut |seq, _follows, frame| {
-                        if let Some(f) = frame {
-                            page_frames.insert(seq, f);
-                        }
-                        Ok(page_frames.len() < target_count)
-                    },
-                )?;
-            }
+        if page_frames.len() < target_count
+            && let Some((w_min, wal_max, _)) =
+                Self::missing_bounds_in_sorted(&page_frames, target_from, target_to, &mut || {
+                    options.check()
+                })?
+        {
+            self.visit_retained_wal_control_frames(
+                window.head_commit,
+                w_min,
+                wal_max,
+                true,
+                options,
+                &mut |seq, _follows, frame| {
+                    if let Some(f) = frame {
+                        page_frames.insert(seq, f);
+                    }
+                    Ok(page_frames.len() < target_count)
+                },
+            )?;
         }
 
         let mut delivered = Vec::with_capacity(limit.min(page_frames.len()));
         for seq in target_from..=target_to {
+            if delivered.len() & 0xff == 0 {
+                options.check()?;
+            }
             let Some(frame) = page_frames.remove(&seq) else {
                 if delivered.is_empty() {
                     return Err(ReplayRefusal::ControlPruned {
@@ -1923,6 +2248,35 @@ impl Store {
         Ok(())
     }
 
+    fn mem_state_for_promotion(
+        m: &crate::history::MemHistory,
+        live: &Snapshot,
+        seq: u64,
+    ) -> Option<Arc<Snapshot>> {
+        if seq == live.commit {
+            return Some(Arc::new(super::mem_history::past(live)));
+        }
+        if let Some((_, s)) = m.branch_bases.get(&seq) {
+            return Some(s.clone());
+        }
+        if let Some((_, s)) = m.held.get(&seq) {
+            return Some(s.clone());
+        }
+        if let Some((_, s)) = m.replay_held.get(&seq) {
+            return Some(s.clone());
+        }
+        if let Ok(i) = m.window.binary_search_by_key(&seq, |s| s.commit) {
+            return Some(m.window[i].clone());
+        }
+        m.pins
+            .values()
+            .find(|(_, s)| s.commit == seq)
+            .map(|(_, s)| s.clone())
+    }
+
+    /// Compute ascending disjoint ranges of in-memory commits that have both a retained
+    /// state and retained `CommitInfo` metadata. Uses membership in the enumerated state
+    /// collections directly (never calling linear `MemHistory::get` per snapshot).
     fn mem_reconstructable_with_metadata(
         &self,
         m: &crate::history::MemHistory,
@@ -1930,21 +2284,32 @@ impl Store {
         live: &Snapshot,
         head: u64,
     ) -> Vec<(u64, u64)> {
-        let mut seqs: Vec<u64> = m
+        let mut seqs: Vec<u64> = Vec::with_capacity(
+            m.window.len()
+                + m.pins.len()
+                + m.branch_bases.len()
+                + m.held.len()
+                + m.replay_held.len()
+                + 1,
+        );
+        // `branch_bases`, `held`, and `replay_held` unconditionally carry both state and
+        // `CommitInfo`.
+        seqs.extend(m.branch_bases.keys().copied());
+        seqs.extend(m.held.keys().copied());
+        seqs.extend(m.replay_held.keys().copied());
+        // `window`, `pins`, and the live head already establish state availability, so
+        // only metadata presence needs to be checked.
+        for seq in m
             .window
             .iter()
             .map(|s| s.commit)
             .chain(m.pins.values().map(|p| p.1.commit))
-            .chain(m.branch_bases.keys().copied())
-            .chain(m.held.keys().copied())
-            .chain(m.replay_held.keys().copied())
-            .chain(std::iter::once(head))
-            .filter(|&seq| {
-                let has_state = seq == live.commit || m.get(seq).is_some();
-                let has_meta = m.kept_commit(seq).is_some() || cat.get(seq).is_some();
-                has_state && has_meta
-            })
-            .collect();
+            .chain((head == live.commit).then_some(head))
+        {
+            if m.kept_commit(seq).is_some() || cat.get(seq).is_some() {
+                seqs.push(seq);
+            }
+        }
         seqs.sort_unstable();
         seqs.dedup();
         let mut ranges: Vec<(u64, u64)> = Vec::new();
@@ -1995,10 +2360,13 @@ impl Store {
             }
             if req_ctrl < ctrl.seq
                 && pinned_commit < ctrl.follows
-                && let Some(follows) =
-                    self.control_frame_follows(head, ctrl.seq, ctrl.follows, req_ctrl, &mut || {
-                        Ok(())
-                    })?
+                && let Some(follows) = self.control_frame_follows(
+                    head,
+                    ctrl.seq,
+                    ctrl.follows,
+                    req_ctrl,
+                    &ChangesOptions::default(),
+                )?
                 && pinned_commit < follows
             {
                 return Err(ReplayRefusal::ControlCoordinateMismatch {
@@ -2059,11 +2427,7 @@ impl Store {
                         if m.replay_held.contains_key(&seq) {
                             continue;
                         }
-                        let state = if seq == live.commit {
-                            Some(Arc::new(super::mem_history::past(&live)))
-                        } else {
-                            m.get(seq)
-                        };
+                        let state = Self::mem_state_for_promotion(&m, &live, seq);
                         let meta = m.kept_commit(seq).or_else(|| cat.get(seq));
                         if let (Some(state), Some(commit)) = (state, meta) {
                             m.replay_held.insert(seq, (commit, state));
@@ -2089,11 +2453,7 @@ impl Store {
                 if m.replay_held.contains_key(&seq) {
                     continue;
                 }
-                let state = if seq == live.commit {
-                    Some(Arc::new(super::mem_history::past(&live)))
-                } else {
-                    m.get(seq)
-                };
+                let state = Self::mem_state_for_promotion(&m, &live, seq);
                 let meta = m.kept_commit(seq).or_else(|| cat.get(seq));
                 if let (Some(state), Some(commit)) = (state, meta) {
                     m.replay_held.insert(seq, (commit, state));
@@ -2789,5 +3149,89 @@ mod tests {
             1,
             "replay_changes WAL control-follows scan must stop immediately after cancellation"
         );
+    }
+
+    /// Round 3 P2 #2: Missing-span derivation scales only with retained keys (O(1) on huge
+    /// discarded ranges), and streaming checkpoint metadata checks cancellation and SHA-256
+    /// integrity without decoding checkpoint key/value entries.
+    #[test]
+    fn missing_bounds_and_streaming_checkpoint_meta_respect_bounds_and_cancellation() {
+        // 1. O(1) missing bounds on a trillion-wide discarded range with empty/sparse map.
+        let empty: BTreeMap<u64, u64> = BTreeMap::new();
+        assert_eq!(
+            Store::missing_bounds_in_sorted(&empty, 1, 1_000_000_000_000, &mut || Ok(())).unwrap(),
+            Some((1, 1_000_000_000_000, 1_000_000_000_000))
+        );
+        let mut sparse: BTreeMap<u64, u64> = BTreeMap::new();
+        sparse.insert(1, 0);
+        sparse.insert(2, 0);
+        sparse.insert(1_000_000_000_000, 5);
+        assert_eq!(
+            Store::missing_bounds_in_sorted(&sparse, 1, 1_000_000_000_000, &mut || Ok(())).unwrap(),
+            Some((3, 999_999_999_999, 999_999_999_997))
+        );
+        let mut full: BTreeMap<u64, u64> = BTreeMap::new();
+        for s in 5..=8 {
+            full.insert(s, 1);
+        }
+        assert_eq!(
+            Store::missing_bounds_in_sorted(&full, 5, 8, &mut || Ok(())).unwrap(),
+            None
+        );
+
+        // 2. Streaming control.bin metadata check: valid read, cancellation, and tamper detection.
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(
+            dir.path(),
+            StoreOptions {
+                group_commit: false,
+                change_log: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        store.enable_control().unwrap();
+        let cap = store
+            .control_writer(crate::store::ControlOwner::Jobs)
+            .unwrap();
+        write_one(&store, "ckp-biz");
+        {
+            let mut txn = store.write_with(commit::CommitKind::Transaction, Default::default());
+            txn.set_control(cap).unwrap();
+            txn.control_put(
+                b"jobs/big",
+                Arc::from(vec![b'x'; 80_000].into_boxed_slice()),
+            )
+            .unwrap();
+            txn.commit().unwrap();
+        }
+        // Compaction writes control.bin checkpoint.
+        store.compact().unwrap();
+
+        assert_eq!(
+            store.read_control_checkpoint_meta(&mut || Ok(())).unwrap(),
+            Some((1, 1))
+        );
+        // Cancellation stops streaming digest immediately.
+        let mut polls = 0usize;
+        let cancelled = store.read_control_checkpoint_meta(&mut || {
+            polls += 1;
+            if polls >= 2 {
+                Err(Error::Cancelled)
+            } else {
+                Ok(())
+            }
+        });
+        assert!(matches!(cancelled, Err(Error::Cancelled)));
+
+        // Corrupting a payload byte inside control.bin fails SHA-256 verification.
+        let ckp_path = dir.path().join(crate::control::CHECKPOINT_FILE);
+        let mut bytes = std::fs::read(&ckp_path).unwrap();
+        bytes[45] ^= 0xff;
+        std::fs::write(&ckp_path, &bytes).unwrap();
+        assert!(matches!(
+            store.read_control_checkpoint_meta(&mut || Ok(())),
+            Err(Error::Corrupt(_))
+        ));
     }
 }
