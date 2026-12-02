@@ -333,6 +333,7 @@ pub(crate) fn recorded_controlled(
     } else {
         held.release_to(retained);
     }
+    preparation.check()?;
     Ok((std::sync::Arc::new(settings), held))
 }
 
