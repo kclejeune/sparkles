@@ -31,7 +31,14 @@ const TS_ERROR_MAPPING = {
   'not-found': { httpStatus: 404, tsErrorClass: 'NotFoundError' },
 };
 
-async function runLive(manifest, replay, serverUrl, dataset) {
+async function runLive(manifest, replay, serverUrl, dataset, { createDataset, allowMutate }) {
+  if (!createDataset && !allowMutate) {
+    throw new Error(
+      `Refusing to mutate dataset '${dataset}' in --live mode without --create-dataset or --allow-mutate. ` +
+        `Live mode overwrites C25 evidence settings and writes claim proposals; pass --create-dataset to ` +
+        `provision a fresh disposable dataset or --allow-mutate to target an existing disposable dataset.`,
+    );
+  }
   const token = process.env.SPARKLES_TOKEN || '';
   const base = serverUrl.replace(/\/+$/, '');
   const authHeaders = token ? { Authorization: `Bearer ${token}` } : {};
@@ -39,6 +46,17 @@ async function runLive(manifest, replay, serverUrl, dataset) {
   const srvRes = await fetch(`${base}/$/server`, { headers: authHeaders });
   if (srvRes.status !== 200) {
     throw new Error(`GET /$/server failed: ${srvRes.status}`);
+  }
+
+  if (createDataset) {
+    const createRes = await fetch(`${base}/$/datasets`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', ...authHeaders },
+      body: JSON.stringify({ dbName: dataset, dbType: 'mem' }),
+    });
+    if (createRes.status !== 200 && createRes.status !== 201) {
+      throw new Error(`POST /$/datasets failed for '${dataset}': ${createRes.status} ${await createRes.text()}`);
+    }
   }
 
   const setRes = await fetch(`${base}/$/evidence/${dataset}/settings`, {
@@ -101,6 +119,8 @@ async function runLive(manifest, replay, serverUrl, dataset) {
 async function main() {
   const argv = process.argv.slice(2);
   let live = false;
+  let createDataset = false;
+  let allowMutate = false;
   let serverUrl = 'http://127.0.0.1:3030';
   let dataset = 'ops-memory-demo';
   for (let i = 0; i < argv.length; i += 1) {
@@ -109,12 +129,18 @@ async function main() {
       live = false;
     } else if (arg === '--live') {
       live = true;
+    } else if (arg === '--create-dataset') {
+      createDataset = true;
+    } else if (arg === '--allow-mutate') {
+      allowMutate = true;
     } else if (arg === '--server') {
       serverUrl = argv[++i];
     } else if (arg === '--dataset') {
       dataset = argv[++i];
     } else {
-      throw new Error(`Unsupported argument: ${arg} (supported: --dry-run, --live, --server, --dataset)`);
+      throw new Error(
+        `Unsupported argument: ${arg} (supported: --dry-run, --live, --create-dataset, --allow-mutate, --server, --dataset)`,
+      );
     }
   }
 
@@ -134,7 +160,7 @@ async function main() {
   }
 
   if (live) {
-    await runLive(manifest, replay, serverUrl, dataset);
+    await runLive(manifest, replay, serverUrl, dataset, { createDataset, allowMutate });
     return;
   }
 

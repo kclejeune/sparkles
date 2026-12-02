@@ -12,29 +12,36 @@ DEMO_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
 MODE="dry-run"
 SERVER_URL="http://127.0.0.1:3030"
 DATASET="ops-memory-demo"
+CREATE_DATASET=0
+ALLOW_MUTATE=0
 TOKEN="${SPARKLES_TOKEN:-}"
 SECURITY_TOKEN="${SPARKLES_SECURITY_TOKEN:-}"
 PUBLIC_TOKEN="${SPARKLES_PUBLIC_TOKEN:-}"
 
 usage() {
   cat << 'EOF'
-Usage: walkthrough.sh [--dry-run | --live --server URL --dataset NAME]
+Usage: walkthrough.sh [--dry-run | --live --server URL --dataset NAME (--create-dataset | --allow-mutate)]
 
 Modes:
   --dry-run   Verify offline fixtures (and prebuilt sparkles CLI checks when
               available), print copyable cross-surface commands, and run Python
               and TypeScript offline metadata checks (default; no server needed).
-  --live      Execute the runnable-today HTTP steps against a running Sparkles
-              server: capability discovery, C25 evidence settings, proposal
-              commit + identical replay + divergent-payload 409 conflict without
-              advancing the head, and (when SPARKLES_SECURITY_TOKEN and
-              SPARKLES_PUBLIC_TOKEN are set) authenticated hidden-vs-missing
-              resolve equivalence.
+  --live      Execute live HTTP/MCP contract checks against a disposable dataset
+              on a running Sparkles server. Writes C25 evidence settings,
+              proposes and replays claims, accepts and withdraws a claim, and
+              verifies stateless MCP templates (and authenticated resolve
+              equivalence when SPARKLES_SECURITY_TOKEN and SPARKLES_PUBLIC_TOKEN
+              are set). Rerunning against the same dataset replays idempotency
+              keys rather than minting fresh commits.
 
 Options:
-  --server URL     Base URL of a running Sparkles server (default: http://127.0.0.1:3030)
-  --dataset NAME   Target dataset name (default: ops-memory-demo)
-  -h, --help       Show this help text
+  --server URL       Base URL of a running Sparkles server (default: http://127.0.0.1:3030)
+  --dataset NAME     Disposable target dataset name (default: ops-memory-demo)
+  --create-dataset   Provision a fresh in-memory dataset via POST /$/datasets
+                     (fails if the dataset already exists)
+  --allow-mutate     Explicitly permit overwriting evidence settings and writing
+                     fixture claims/reviews/withdrawals to an existing dataset
+  -h, --help         Show this help text
 EOF
 }
 
@@ -53,6 +60,12 @@ while [ $# -gt 0 ]; do
     --dataset)
       DATASET="${2:?--dataset requires a dataset name}"
       shift
+      ;;
+    --create-dataset)
+      CREATE_DATASET=1
+      ;;
+    --allow-mutate)
+      ALLOW_MUTATE=1
       ;;
     -h | --help)
       usage
@@ -131,10 +144,31 @@ if [ "${MODE}" = "dry-run" ]; then
   exit 0
 fi
 
+if [ "${CREATE_DATASET}" != "1" ] && [ "${ALLOW_MUTATE}" != "1" ]; then
+  echo "Refusing to mutate dataset '${DATASET}' in --live mode without --create-dataset or --allow-mutate." >&2
+  echo "Live mode overwrites /$/evidence/${DATASET}/settings and writes claim proposals, reviews, and withdrawals." >&2
+  echo "Pass --create-dataset to provision a fresh disposable dataset, or --allow-mutate to target an existing disposable dataset." >&2
+  exit 2
+fi
+
 echo "==> Live mode against ${SERVER_URL} (dataset: ${DATASET})"
 AUTH_ARGS=()
 if [ -n "${TOKEN}" ]; then
   AUTH_ARGS=(-H "Authorization: Bearer ${TOKEN}")
+fi
+
+if [ "${CREATE_DATASET}" = "1" ]; then
+  echo "    Provisioning fresh disposable dataset ${DATASET} via POST /$/datasets"
+  CREATE_TMP="$(mktemp)"
+  CREATE_STATUS="$(printf '{"dbName":"%s","dbType":"mem"}' "${DATASET}" | curl -sS -o "${CREATE_TMP}" -w '%{http_code}' "${AUTH_ARGS[@]}" \
+    -X POST -H "Content-Type: application/json" --data-binary @- \
+    "${SERVER_URL}/\$/datasets")"
+  if [ "${CREATE_STATUS}" != "200" ] && [ "${CREATE_STATUS}" != "201" ]; then
+    echo "Failed to create disposable dataset '${DATASET}' (HTTP ${CREATE_STATUS}): $(cat "${CREATE_TMP}")" >&2
+    rm -f "${CREATE_TMP}"
+    exit 1
+  fi
+  rm -f "${CREATE_TMP}"
 fi
 
 echo "    Checking server capability discovery at ${SERVER_URL}/\$/server"
@@ -332,17 +366,29 @@ print("    [PASS] Review acceptance, withdrawal, empty-changed replay, and 409 t
 ' "${REVIEW_RESP}" "${WITHDRAW_RESP}" "${WITHDRAW_REPLAY}" "${REACC_STATUS}" "${REACC_TMP}"
 rm -f "${REACC_TMP}"
 
-echo "    Checking live MCP /$/mcp resource templates (when MCP is enabled)"
+echo "    Checking live stateless MCP /$/mcp resource templates (when MCP is enabled)"
 MCP_TMP="$(mktemp)"
 MCP_STATUS="$(curl -sS -o "${MCP_TMP}" -w '%{http_code}' "${AUTH_ARGS[@]}" \
-  -X POST -H "Content-Type: application/json" -H "Accept: application/json" \
-  -H "MCP-Protocol-Version: 2025-11-25" \
-  --data-binary '{"jsonrpc":"2.0","id":1,"method":"resources/templates/list","params":{}}' \
+  -X POST -H "Content-Type: application/json" -H "Accept: application/json, text/event-stream" \
+  -H "MCP-Protocol-Version: 2026-07-28" -H "MCP-Method: resources/templates/list" \
+  --data-binary '{"jsonrpc":"2.0","id":1,"method":"resources/templates/list","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}}}}' \
   "${SERVER_URL}/\$/mcp")"
 if [ "${MCP_STATUS}" = "200" ]; then
   python3 -B -c '
 import json, pathlib, sys
-body = json.loads(pathlib.Path(sys.argv[1]).read_text(encoding="utf-8"))
+raw = pathlib.Path(sys.argv[1]).read_text(encoding="utf-8")
+body = None
+if raw.lstrip().startswith("{"):
+    body = json.loads(raw)
+else:
+    for line in raw.splitlines():
+        if line.startswith("data:"):
+            candidate = line[5:].strip()
+            if candidate.startswith("{"):
+                body = json.loads(candidate)
+                break
+assert body is not None, f"Unparseable MCP response: {raw!r}"
+assert "error" not in body, f"MCP probe returned JSON-RPC error: {body}"
 templates = {t["uriTemplate"] for t in body.get("result", {}).get("resourceTemplates", [])}
 for req in (
     "sparkles://{dataset}/graphs/{graph}",
@@ -350,10 +396,14 @@ for req in (
     "sparkles://{dataset}/queries/{query}/results",
 ):
     assert req in templates, f"Missing C33 MCP template {req} in {sorted(templates)}"
-print("    [PASS] MCP /$/mcp advertises C33 data-change resource templates.")
+print("    [PASS] Stateless MCP /$/mcp advertises C33 data-change resource templates.")
 ' "${MCP_TMP}"
+elif [ "${MCP_STATUS}" = "404" ] || [ "${MCP_STATUS}" = "405" ] || [ "${MCP_STATUS}" = "501" ]; then
+  echo "    [INFO] /$/mcp is not enabled (HTTP ${MCP_STATUS}); start server with --mcp --mcp-allow-update to run live MCP checks."
 else
-  echo "    [INFO] /$/mcp returned HTTP ${MCP_STATUS}; start server with --mcp --mcp-allow-update to run live MCP checks."
+  echo "    [FAIL] /$/mcp probe failed with HTTP ${MCP_STATUS}: $(cat "${MCP_TMP}")" >&2
+  rm -f "${MCP_TMP}"
+  exit 1
 fi
 rm -f "${MCP_TMP}"
 

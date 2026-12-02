@@ -125,10 +125,35 @@ def _http_call(
         return err.code, json.loads(raw) if raw.strip() else {}
 
 
-def run_live(manifest: dict[str, Any], server_url: str, dataset: str) -> None:
+def run_live(
+    manifest: dict[str, Any],
+    server_url: str,
+    dataset: str,
+    *,
+    create_dataset: bool = False,
+    allow_mutate: bool = False,
+) -> None:
+    if not create_dataset and not allow_mutate:
+        raise SystemExit(
+            f"Refusing to mutate dataset {dataset!r} in --live mode without --create-dataset "
+            "or --allow-mutate. Live mode overwrites C25 evidence settings and writes claim "
+            "proposals; pass --create-dataset to provision a fresh disposable dataset or "
+            "--allow-mutate to target an existing disposable dataset."
+        )
     token = os.environ.get("SPARKLES_TOKEN") or None
     st, info = _http_call(server_url, "GET", "/$/server", token=token)
     assert st == 200, f"GET /$/server failed: {st} {info}"
+
+    if create_dataset:
+        st_c, created = _http_call(
+            server_url,
+            "POST",
+            "/$/datasets",
+            body=json.dumps({"dbName": dataset, "dbType": "mem"}).encode("utf-8"),
+            content_type="application/json",
+            token=token,
+        )
+        assert st_c in (200, 201), f"POST /$/datasets failed for {dataset!r}: {st_c} {created}"
 
     st, settings_resp = _http_call(
         server_url,
@@ -189,14 +214,22 @@ def main(argv: list[str]) -> int:
     parser = argparse.ArgumentParser(description="Demo 2.1 Python walkthrough")
     parser.add_argument("--dry-run", action="store_true", help="Run offline metadata and error-mapping checks without the sparkles wheel.")
     parser.add_argument("--embedded", action="store_true", help="Run against an installed sparkles Python binding.")
-    parser.add_argument("--live", action="store_true", help="Run live HTTP contract checks against a running Sparkles server.")
+    parser.add_argument("--live", action="store_true", help="Run live HTTP contract checks against a disposable dataset on a running Sparkles server.")
     parser.add_argument("--server", default="http://127.0.0.1:3030", help="Base URL for --live mode.")
-    parser.add_argument("--dataset", default="ops-memory-demo", help="Dataset name for --live mode.")
+    parser.add_argument("--dataset", default="ops-memory-demo", help="Disposable dataset name for --live mode.")
+    parser.add_argument("--create-dataset", action="store_true", help="Provision a fresh disposable in-memory dataset via POST /$/datasets before running --live.")
+    parser.add_argument("--allow-mutate", action="store_true", help="Explicitly permit overwriting evidence settings and writing fixture claims to an existing dataset in --live mode.")
     args = parser.parse_args(argv)
 
     manifest = load_manifest()
     if args.live:
-        run_live(manifest, args.server, args.dataset)
+        run_live(
+            manifest,
+            args.server,
+            args.dataset,
+            create_dataset=args.create_dataset,
+            allow_mutate=args.allow_mutate,
+        )
     elif args.embedded:
         run_embedded(manifest)
     else:
