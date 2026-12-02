@@ -1932,14 +1932,14 @@ fn largest_output_bytes(node: &Node) -> f64 {
 /// IF or OR, when the plan of its pattern counts in turn, to any nesting depth. Its
 /// pattern is answered from a key set filled by a child cursor under the query's charges
 /// where the key set can answer it, and otherwise evaluated once per distinct outer key
-/// with a charged memo, as eager execution evaluates it. A pattern that calls a SERVICE
-/// keeps the plan eager, and so does an OPTIONAL whose condition holds an EXISTS. The
-/// cursor merges such an OPTIONAL and tests the condition on each batch's pairs, which
-/// matches eager execution where a left row has about one pair. On an Intel host at 1M
-/// people, where a left row has about 2.5 pairs, it took 1.18 to 1.36 times as long as
-/// eager execution, which tests the condition inside the merge. Each EXISTS pattern is
-/// planned at most once and cached on its [`super::expr::ExistsSpec`] for reuse by
-/// strict operator construction and key-set building.
+/// with a charged memo, as eager execution evaluates it. An OPTIONAL condition holding
+/// an EXISTS also counts only when `merge_left_join` is enabled, the cursor merges the
+/// OPTIONAL on its guaranteed single shared key, and pair-condition testing is eligible
+/// (`merge_pair_conditions` on and no observable effects or volatility). A pattern that
+/// calls a SERVICE, or any other conditional OPTIONAL holding an EXISTS (including when
+/// `merge_left_join` is disabled so the cursor hashes), keeps the plan eager. Each EXISTS
+/// pattern is planned at most once and cached on its [`super::expr::ExistsSpec`] for
+/// reuse by strict operator construction and key-set building.
 #[allow(dead_code)]
 pub(super) fn streams_natively(ctx: &Ctx, node: &Node) -> Result<bool> {
     streams_natively_with_admission(ctx, node, None)
@@ -2018,6 +2018,21 @@ fn streams_natively_with_admission(
                     }
                 }
                 verdict
+            }
+            // The cursor's conditional merge tests eligible single-key pairs before
+            // copying output when `merge_left_join` and `merge_pair_conditions` are on,
+            // which qualified within 1.10x of eager execution at higher fan-out. Any
+            // other conditional OPTIONAL holding an EXISTS, including when
+            // `merge_left_join` is disabled so the cursor hashes, stays eager.
+            Kind::LeftJoin { expr: Some(e) } if e.has_exists() => {
+                if ctx.opt.merge_left_join
+                    && native_merge_key(ctx, node).is_some()
+                    && merge::pair_condition_eligible(ctx, node, e)
+                {
+                    pattern(ctx, e, admission)?
+                } else {
+                    Some(false)
+                }
             }
             kind => Some(!own_exprs(kind).iter().any(|e| e.has_exists())),
         };
@@ -7554,19 +7569,27 @@ mod tests {
                 "SELECT (COUNT(*) AS ?n) {?s <urn:p> ?a FILTER NOT EXISTS {?s <urn:q> ?b . FILTER NOT EXISTS {?b <urn:p> ?s}}}",
                 true,
             ),
-            // an EXISTS answered from a key set in BIND, but not in the condition of an
-            // OPTIONAL, whether or not the cursor can merge it, because the cursor's
-            // conditional merge is slower than eager execution's at higher fan-out
+            // an EXISTS answered from a key set in BIND, and in the condition of an
+            // OPTIONAL that the cursor merges on a single key with pair-condition testing,
+            // but not of one that hashes, shares multiple keys, or has observable effects
             (
                 "SELECT ?e (COUNT(*) AS ?n) {?s <urn:p> ?a BIND(EXISTS {?s <urn:q> ?b} AS ?e)} GROUP BY ?e",
                 true,
             ),
             (
                 "SELECT (COUNT(*) AS ?n) {?s <urn:p> ?a OPTIONAL {?s <urn:q> ?b FILTER EXISTS {?b <urn:p> ?c}}}",
-                false,
+                true,
             ),
             (
                 "SELECT (COUNT(*) AS ?n) {?x <urn:p> ?s OPTIONAL {?s <urn:q> ?b FILTER EXISTS {?b <urn:p> ?c}}}",
+                false,
+            ),
+            (
+                "SELECT (COUNT(*) AS ?n) {?s <urn:p> ?a OPTIONAL {?s <urn:q> ?a FILTER EXISTS {?a <urn:p> ?c}}}",
+                false,
+            ),
+            (
+                "SELECT (COUNT(*) AS ?n) {?s <urn:p> ?a OPTIONAL {?s <urn:q> ?b FILTER(RAND() > 0.5 || EXISTS {?b <urn:p> ?c})}}",
                 false,
             ),
             // and one inside a larger expression, an aggregate argument or an ORDER BY
@@ -9001,7 +9024,9 @@ mod retained_variable_tests {
                 "expected streaming admission: {q}"
             );
         }
-        // Preserved exclusions at depth 8: SERVICE, OPTIONAL condition (item 570), and decorrelate_exists=false.
+        // Eligible single-key mergeable OPTIONAL with depth-8 EXISTS streams automatically;
+        // preserved exclusions at depth 8: SERVICE, non-mergeable or switch-disabled OPTIONAL
+        // conditions, and decorrelate_exists=false.
         let service8 = nested_exists_body(
             8,
             false,
@@ -9016,13 +9041,54 @@ mod retained_variable_tests {
         );
         let opt8 = nested_exists_body(8, false, "");
         assert!(
-            !decide(
+            decide(
                 &format!(
                     "SELECT (COUNT(*) AS ?n) {{ ?s <urn:e0> ?v0 OPTIONAL {{ ?s <urn:e1> ?v1{opt8} }} }}"
                 ),
                 &default_opts
             ),
-            "OPTIONAL condition holding depth-8 EXISTS must stay eager"
+            "single-key mergeable OPTIONAL condition holding depth-8 EXISTS should admit streaming"
+        );
+        assert!(
+            !decide(
+                &format!(
+                    "SELECT (COUNT(*) AS ?n) {{ ?x <urn:e0> ?s OPTIONAL {{ ?s <urn:e1> ?v1{opt8} }} }}"
+                ),
+                &default_opts
+            ),
+            "non-mergeable OPTIONAL condition holding depth-8 EXISTS must stay eager"
+        );
+        let no_pair_cond = QueryOptions {
+            optimizations: Some(super::super::Optimizations {
+                merge_pair_conditions: false,
+                ..super::super::Optimizations::ALL
+            }),
+            ..Default::default()
+        };
+        assert!(
+            !decide(
+                &format!(
+                    "SELECT (COUNT(*) AS ?n) {{ ?s <urn:e0> ?v0 OPTIONAL {{ ?s <urn:e1> ?v1{opt8} }} }}"
+                ),
+                &no_pair_cond
+            ),
+            "merge_pair_conditions=false must keep conditional OPTIONAL holding depth-8 EXISTS eager"
+        );
+        let no_merge_left = QueryOptions {
+            optimizations: Some(super::super::Optimizations {
+                merge_left_join: false,
+                ..super::super::Optimizations::ALL
+            }),
+            ..Default::default()
+        };
+        assert!(
+            !decide(
+                &format!(
+                    "SELECT (COUNT(*) AS ?n) {{ ?s <urn:e0> ?v0 OPTIONAL {{ ?s <urn:e1> ?v1{opt8} }} }}"
+                ),
+                &no_merge_left
+            ),
+            "merge_left_join=false must keep conditional OPTIONAL holding depth-8 EXISTS eager"
         );
         let no_decor = QueryOptions {
             optimizations: Some(super::super::Optimizations {

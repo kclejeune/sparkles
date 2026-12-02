@@ -1,0 +1,32 @@
+commit=92db6953
+3382e1a44c6f869c479667f2c6b92af698503195b8987ca388e299329ff47309  bin/base
+65101b045775e5a159dcded9d1e7e4f49e9ede84952eb8e464b44813df5a4097  qp2/class-exists.rq
+a4abeadbcef5e0efd960a236b948ee48242a6c221758405c8a72abe95c3237a4  qp2/class-fail.rq
+10a509c423eedf51057278ac5a8e7a4aec719d135f6c1f9866a328e83881a9a7  qp2/knows-exists.rq
+e2207e6d60def6aeffb67c25c754cf428bce1f38b97e4ac53a0e8a8e093f17d0  qp2/knows-fail.rq
+952729ccda1e3d42fe50ab361cd64cedd440388b840442cdba202d1938457c2d  qp2/knows-mixed.rq
+Linux forge 7.3.3 #1-NixOS SMP PREEMPT_DYNAMIC @1793989110 x86_64 GNU/Linux
+CPU CORE    MAXMHZ ONLINE
+  0    0 4800.0000    yes
+  1    0 4800.0000    yes
+  2    1 4800.0000    yes
+  3    1 4800.0000    yes
+  4    2 4800.0000    yes
+  5    2 4800.0000    yes
+  6    3 4800.0000    yes
+  7    3 4800.0000    yes
+  8    4 4800.0000    yes
+  9    4 4800.0000    yes
+ 10    5 4800.0000    yes
+ 11    5 4800.0000    yes
+ 12    6 3500.0000    yes
+ 13    7 3500.0000    yes
+ 14    8 3500.0000    yes
+ 15    9 3500.0000    yes
+ 16   10 3500.0000    yes
+ 17   11 3500.0000    yes
+ 18   12 3500.0000    yes
+ 19   13 3500.0000    yes
+store device=65026 inode=26100246 mtime=2026-12-01 21:27:12.270372161 -0500
+server CPU 2; client CPU 4; one Rayon thread; six ABBA rounds (A=eager, B=streaming); 2 warmup + 12 timed requests per query per process
+before base-eager-vs-streaming: 0.28 0.12 0.18 1/668 138296

@@ -125,11 +125,10 @@ const NESTED: &[&str] = &[
     "SELECT (COUNT(*) AS ?n) { ?s <urn:p> ?v FILTER NOT EXISTS { ?o <urn:r> ?k } }",
 ];
 
-/// OPTIONALs whose condition holds an EXISTS. The cursor merges them and tests the
-/// condition on each batch's pairs, but automatic execution keeps them eager, because
-/// that merge is slower than eager execution's at higher fan-out. The second and third
-/// read the condition's right variable nowhere else, and the third's condition also
-/// reads the left side.
+/// OPTIONALs whose condition holds an EXISTS. The cursor merges them on their guaranteed
+/// single shared key and tests pairs before copying output when `merge_pair_conditions` is
+/// on, so automatic execution streams them. The second and third read the condition's
+/// right variable nowhere else, and the third's condition also reads the left side.
 const OPTIONAL_CONDITION: &[&str] = &[
     "SELECT ?v (COUNT(?o) AS ?n) { ?s <urn:p> ?v OPTIONAL { ?s <urn:q> ?o FILTER EXISTS { ?o <urn:r> ?k } } } GROUP BY ?v ORDER BY ?v",
     "SELECT (COUNT(*) AS ?n) { ?s <urn:p> ?v OPTIONAL { ?s <urn:q> ?o FILTER NOT EXISTS { ?o <urn:r> ?k } } }",
@@ -182,18 +181,24 @@ fn large_groupings_with_exists_stream_and_match_eager() {
     }
 }
 
-/// Automatic execution keeps an OPTIONAL whose condition holds an EXISTS eager, and a
-/// strict cursor over it matches eager execution at several batch sizes, with the merge
-/// OPTIONAL on and with it off, when both modes hash.
+/// Eligible single-key OPTIONALs whose condition holds an EXISTS stream automatically
+/// when `merge_left_join` and `merge_pair_conditions` are on, stay eager when either
+/// switch is off, and match eager execution at several batch sizes including strict
+/// cursors.
 #[test]
-fn optional_exists_stays_eager_and_a_strict_cursor_matches() {
+fn optional_exists_streams_and_matches_eager() {
     use sparkles_core::sparql::{FallbackPolicy, select_cursor};
     let s = store();
     for q in OPTIONAL_CONDITION {
-        for merge in [true, false] {
+        for (merge, pair_cond, expect_streamed) in [
+            (true, true, true),
+            (false, true, false),
+            (true, false, false),
+        ] {
             let opts = QueryOptions {
                 optimizations: Some(sparkles_core::sparql::Optimizations {
                     merge_left_join: merge,
+                    merge_pair_conditions: pair_cond,
                     ..sparkles_core::sparql::Optimizations::ALL
                 }),
                 ..Default::default()
@@ -206,11 +211,14 @@ fn optional_exists_stays_eager_and_a_strict_cursor_matches() {
                 };
                 let (got, streamed) =
                     automatic(&s, q, &opts, &cursor).unwrap_or_else(|e| panic!("{q}: {e}"));
-                assert!(!streamed, "{q}; merge {merge}: streamed");
+                assert_eq!(
+                    streamed, expect_streamed,
+                    "{q}; merge {merge}; pair_cond {pair_cond}: streamed={streamed}"
+                );
                 assert_eq!(
                     ordered(got),
                     ordered(expected.clone()),
-                    "{q}; merge {merge}; {rows}"
+                    "{q}; merge {merge}; pair_cond {pair_cond}; {rows}"
                 );
             }
             // A strict cursor runs the merge or the hash OPTIONAL, as the switch
@@ -234,7 +242,7 @@ fn optional_exists_stays_eager_and_a_strict_cursor_matches() {
                 assert_eq!(
                     ordered(got),
                     ordered(expected.clone()),
-                    "{q}; merge {merge}; strict {batch_rows}"
+                    "{q}; merge {merge}; pair_cond {pair_cond}; strict {batch_rows}"
                 );
             }
         }
@@ -898,4 +906,337 @@ fn deep_exists_enforces_tight_memory_budget_and_cancellation() {
     };
     mid_cancel.store(true, Ordering::SeqCst);
     assert!(matches!(c.next_batch(), Err(Error::Cancelled)));
+}
+
+/// Higher-fan-out `knows-exists` and `knows-mixed` fixtures (roadmap item 570):
+/// verifies that automatic execution routes eligible single-key merge OPTIONALs through
+/// the native cursor conditional merge (`[merge on ?p]`, zero materialization), keeps
+/// non-mergeable (`class-exists`) and switch-disabled plans eager, preserves exact
+/// SPARQL semantics across bound, unmatched, and type-error pairs, and honors
+/// cancellation and memory budgets.
+#[test]
+fn knows_exists_and_knows_mixed_auto_route_and_semantics() {
+    use sparkles_core::sparql::{CursorPlan, FallbackPolicy, select_cursor};
+
+    fn find_optional(plan: &CursorPlan) -> Option<&CursorPlan> {
+        if plan.operator.operator == "OptionalJoin" {
+            return Some(plan);
+        }
+        plan.children.iter().find_map(find_optional)
+    }
+
+    fn any_materializes(plan: &CursorPlan) -> bool {
+        plan.materializes || plan.children.iter().any(any_materializes)
+    }
+
+    // 25,000 people so the grouped counts exceed AUTO_GROUP_ROWS (20,000), with
+    // fan-out 0 (unmatched), 1, 3, and 5 foaf:knows edges per person, mixed string
+    // and integer foaf:name values to exercise error pairs, and classes for the
+    // non-mergeable hash OPTIONAL control.
+    let s = Store::in_memory(StoreOptions::default());
+    let mut data = String::new();
+    for c in 0..25_000 {
+        data.push_str(&format!(
+            "<http://example.org/c{c}> <http://www.w3.org/2000/01/rdf-schema#label> \"c{c}\" .\n"
+        ));
+    }
+    for i in 0..25_000 {
+        // Mix of "nobody", string names (triggering type errors under `?n + 1`),
+        // and integer names (so `?n + 1 = 2` succeeds on `1` and fails cleanly on `2`).
+        let name = match i % 5 {
+            0 => "\"nobody\"".to_string(),
+            1 => "\"1\"^^<http://www.w3.org/2001/XMLSchema#integer>".to_string(),
+            2 => "\"2\"^^<http://www.w3.org/2001/XMLSchema#integer>".to_string(),
+            _ => format!("\"p{i}\""),
+        };
+        data.push_str(&format!(
+            "<http://example.org/p{i}> <http://xmlns.com/foaf/0.1/name> {name} .\n"
+        ));
+        data.push_str(&format!(
+            "<http://example.org/p{i}> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <http://example.org/c{}> .\n",
+            i % 25_000
+        ));
+        let fanout = match i % 4 {
+            0 => 0,
+            1 => 1,
+            2 => 3,
+            _ => 5,
+        };
+        for k in 0..fanout {
+            let f = (i + k * 7 + 1) % 25_000;
+            data.push_str(&format!(
+                "<http://example.org/p{i}> <http://xmlns.com/foaf/0.1/knows> <http://example.org/p{f}> .\n"
+            ));
+        }
+        if i % 3 == 0 {
+            data.push_str(&format!(
+                "<http://example.org/p{i}> <http://example.org/authorOf> <http://example.org/d{i}> .\n"
+            ));
+        }
+        if i % 2 == 0 {
+            data.push_str(&format!(
+                "<http://example.org/p{i}> <http://example.org/worksFor> <http://example.org/o{}> .\n",
+                i % 64
+            ));
+        }
+    }
+    s.load(&[Source::from_bytes(
+        data.into_bytes(),
+        RdfFormat::NTriples,
+        None,
+    )])
+    .unwrap();
+
+    let knows_exists = "PREFIX ex: <http://example.org/> \
+        PREFIX foaf: <http://xmlns.com/foaf/0.1/> \
+        SELECT (COUNT(*) AS ?c) (COUNT(?f) AS ?w) WHERE { \
+            ?p foaf:name ?n \
+            OPTIONAL { ?p foaf:knows ?f FILTER EXISTS { ?f ex:authorOf ?d } } \
+        }";
+    let knows_mixed = "PREFIX ex: <http://example.org/> \
+        PREFIX foaf: <http://xmlns.com/foaf/0.1/> \
+        SELECT (COUNT(*) AS ?c) (COUNT(?f) AS ?w) WHERE { \
+            ?p foaf:name ?n \
+            OPTIONAL { ?p foaf:knows ?f FILTER(?n = \"nobody\" || NOT EXISTS { ?f ex:worksFor ?o }) } \
+        }";
+    // Left disjunct evaluates `?n + 1 = 2`: true for integer 1, false for integer 2,
+    // and SPARQL type error for string names. Under 3-valued OR: error || true = true
+    // (bound pair), error || false = error (rejected pair -> unmatched extension if no
+    // other pair passes).
+    let knows_mixed_error = "PREFIX ex: <http://example.org/> \
+        PREFIX foaf: <http://xmlns.com/foaf/0.1/> \
+        SELECT (COUNT(*) AS ?c) (COUNT(?f) AS ?w) WHERE { \
+            ?p foaf:name ?n \
+            OPTIONAL { ?p foaf:knows ?f FILTER(?n + 1 = 2 || NOT EXISTS { ?f ex:worksFor ?o }) } \
+        }";
+    // Row-level sample checking bound, unmatched, and error pairs directly under a
+    // mergeable OPTIONAL with EXISTS.
+    let knows_error_rows = "PREFIX ex: <http://example.org/> \
+        PREFIX foaf: <http://xmlns.com/foaf/0.1/> \
+        SELECT ?p ?f WHERE { \
+            ?p foaf:name ?n \
+            OPTIONAL { ?p foaf:knows ?f FILTER(?n + 1 = 2 || NOT EXISTS { ?f ex:worksFor ?o }) } \
+        } ORDER BY ?p ?f LIMIT 80";
+    // Non-mergeable hash OPTIONAL control (`?x a ?c` is sorted on `?x`, not `?c`).
+    let class_exists = "PREFIX ex: <http://example.org/> \
+        PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#> \
+        SELECT (COUNT(*) AS ?n) (COUNT(?x) AS ?w) WHERE { \
+            ?c rdfs:label ?l \
+            OPTIONAL { ?x a ?c FILTER EXISTS { ?x ex:advisor ex:nobody } } \
+        }";
+
+    let per_key = QueryOptions {
+        optimizations: Some(sparkles_core::sparql::Optimizations {
+            decorrelate_exists: false,
+            ..sparkles_core::sparql::Optimizations::ALL
+        }),
+        ..Default::default()
+    };
+    let no_pair_cond = QueryOptions {
+        optimizations: Some(sparkles_core::sparql::Optimizations {
+            merge_pair_conditions: false,
+            ..sparkles_core::sparql::Optimizations::ALL
+        }),
+        ..Default::default()
+    };
+    let no_merge_left = QueryOptions {
+        optimizations: Some(sparkles_core::sparql::Optimizations {
+            merge_left_join: false,
+            ..sparkles_core::sparql::Optimizations::ALL
+        }),
+        ..Default::default()
+    };
+
+    for (label, q) in [
+        ("knows-exists", knows_exists),
+        ("knows-mixed", knows_mixed),
+        ("knows-mixed-error", knows_mixed_error),
+    ] {
+        let expected = query(s.snapshot(), q, &Default::default())
+            .unwrap()
+            .rows()
+            .unwrap();
+        let ref_per_key = query(s.snapshot(), q, &per_key).unwrap().rows().unwrap();
+        assert_eq!(
+            ordered(expected.clone()),
+            ordered(ref_per_key),
+            "{label}: eager vs per-key"
+        );
+
+        // Automatic execution streams through the native conditional merge on ?p.
+        let exec = query_execution(
+            s.snapshot(),
+            q,
+            &Default::default(),
+            &CursorOptions::default(),
+            ExecutionMode::Auto,
+        )
+        .unwrap_or_else(|e| panic!("{label}: {e}"));
+        let QueryExecution::Select(mut c) = exec else {
+            panic!("{label}: expected automatic streaming");
+        };
+        let mut got = Vec::new();
+        while let Some(b) = c.next_batch().unwrap() {
+            for i in 0..b.len() {
+                got.push(b.row(i).unwrap().values().to_vec());
+            }
+        }
+        assert_eq!(ordered(got), ordered(expected.clone()), "{label}: auto");
+        let plan = c.plan();
+        assert!(!any_materializes(plan), "{label}: materialized in {plan:?}");
+        let opt = find_optional(plan).expect("OptionalJoin in cursor plan");
+        assert!(
+            opt.operator.description.contains("[merge on ?p]"),
+            "{label}: expected [merge on ?p], got {}",
+            opt.operator.description
+        );
+
+        // Disabling merge_left_join, pair-condition testing, or EXISTS decorrelation
+        // keeps Auto eager.
+        for (tag, opts) in [
+            ("no-merge-left", &no_merge_left),
+            ("no-pair-cond", &no_pair_cond),
+            ("per-key", &per_key),
+        ] {
+            let (rows, streamed) = automatic(&s, q, opts, &CursorOptions::default()).unwrap();
+            assert!(!streamed, "{label} ({tag}): must stay eager");
+            assert_eq!(ordered(rows), ordered(expected.clone()), "{label} ({tag})");
+        }
+
+        // Cancellation after opening the automatically streamed cursor stops cleanly.
+        let cancel = Arc::new(AtomicBool::new(false));
+        let cancel_opts = QueryOptions {
+            cancel: Some(cancel.clone()),
+            ..Default::default()
+        };
+        let QueryExecution::Select(mut cc) = query_execution(
+            s.snapshot(),
+            q,
+            &cancel_opts,
+            &CursorOptions::default(),
+            ExecutionMode::Auto,
+        )
+        .unwrap() else {
+            panic!("{label}: expected streamed cursor for cancellation check");
+        };
+        cancel.store(true, Ordering::SeqCst);
+        assert!(matches!(cc.next_batch(), Err(Error::Cancelled)));
+
+        // Tight memory budgets stay within bounds and never disagree on answers.
+        for memory in [512 << 10, 4 << 20, 64 << 20] {
+            let mem_opts = QueryOptions {
+                max_memory_bytes: Some(memory),
+                ..Default::default()
+            };
+            match query_execution(
+                s.snapshot(),
+                q,
+                &mem_opts,
+                &CursorOptions::default(),
+                ExecutionMode::Auto,
+            ) {
+                Ok(QueryExecution::Select(mut mc)) => {
+                    let mut rows = Vec::new();
+                    let outcome = loop {
+                        match mc.next_batch() {
+                            Ok(Some(batch)) => {
+                                for i in 0..batch.len() {
+                                    rows.push(batch.row(i).unwrap().values().to_vec());
+                                }
+                            }
+                            Ok(None) => break Ok(()),
+                            Err(e) => break Err(e),
+                        }
+                    };
+                    match outcome {
+                        Ok(()) => {
+                            assert_eq!(
+                                ordered(rows),
+                                ordered(expected.clone()),
+                                "{label}; {memory}"
+                            )
+                        }
+                        Err(Error::BudgetExceeded(sparkles_core::error::Budget {
+                            kind: BudgetKind::Memory,
+                            ..
+                        })) => {}
+                        Err(e) => panic!("{label}; {memory}: {e}"),
+                    }
+                    assert!(mc.stats().mem_peak_bytes <= memory, "{label}; {memory}");
+                }
+                Ok(QueryExecution::Eager(r)) => {
+                    assert_eq!(
+                        ordered(r.into_result().rows().unwrap()),
+                        ordered(expected.clone()),
+                        "{label}; {memory}"
+                    );
+                }
+                Err(Error::BudgetExceeded(sparkles_core::error::Budget {
+                    kind: BudgetKind::Memory,
+                    ..
+                })) => {}
+                Err(e) => panic!("{label}; {memory}: {e}"),
+                Ok(_) => panic!("{label}: not a SELECT"),
+            }
+        }
+    }
+
+    // Row-level verification of bound, unmatched, and error pairs across strict cursor
+    // batch sizes 1, 3, and 4096 against eager execution.
+    let expected_rows = query(s.snapshot(), knows_error_rows, &Default::default())
+        .unwrap()
+        .rows()
+        .unwrap();
+    let has_bound = expected_rows.iter().any(|r| r.values()[1].is_some());
+    let has_unmatched = expected_rows.iter().any(|r| r.values()[1].is_none());
+    assert!(
+        has_bound && has_unmatched,
+        "fixture must contain both bound and unmatched rows"
+    );
+    for batch_rows in [1, 3, 4096] {
+        let cursor = CursorOptions {
+            batch_rows,
+            fallback: FallbackPolicy::RejectMaterialization,
+            ..Default::default()
+        };
+        let mut c =
+            select_cursor(s.snapshot(), knows_error_rows, &Default::default(), &cursor).unwrap();
+        let mut got = Vec::new();
+        while let Some(b) = c.next_batch().unwrap() {
+            for i in 0..b.len() {
+                got.push(b.row(i).unwrap().values().to_vec());
+            }
+        }
+        assert_eq!(
+            ordered(got),
+            ordered(expected_rows.clone()),
+            "knows-error-rows strict batch {batch_rows}"
+        );
+    }
+
+    // Non-mergeable hash OPTIONAL (`class-exists`) and an observable OPTIONAL EXISTS
+    // condition stay eager under Auto with `merge_left_join` both enabled and disabled.
+    let knows_observable = "PREFIX ex: <http://example.org/> \
+        PREFIX foaf: <http://xmlns.com/foaf/0.1/> \
+        SELECT (COUNT(*) AS ?c) (COUNT(?f) AS ?w) WHERE { \
+            ?p foaf:name ?n \
+            OPTIONAL { ?p foaf:knows ?f FILTER(RAND() < 2.0 && EXISTS { ?f ex:authorOf ?d }) } \
+        }";
+    for (label, q) in [
+        ("class-exists", class_exists),
+        ("knows-observable", knows_observable),
+    ] {
+        let expected = query(s.snapshot(), q, &Default::default())
+            .unwrap()
+            .rows()
+            .unwrap();
+        for (tag, opts) in [
+            ("default", QueryOptions::default()),
+            ("no-merge-left", no_merge_left.clone()),
+        ] {
+            let (got, streamed) = automatic(&s, q, &opts, &CursorOptions::default()).unwrap();
+            assert!(!streamed, "{label} ({tag}) must stay eager under Auto");
+            assert_eq!(ordered(got), ordered(expected.clone()), "{label} ({tag})");
+        }
+    }
 }
