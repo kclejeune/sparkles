@@ -1,0 +1,1 @@
+Postmortem INC-2026-0210: ledger-svc ownership transferred to Payments Ops on 2026-02-10; Platform Core is no longer owner of ledger-svc. Draft hypothesis: billing-api may depend on ledger-svc batch replay.

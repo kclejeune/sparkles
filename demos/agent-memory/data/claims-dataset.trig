@@ -1,0 +1,690 @@
+PREFIX ops: <urn:x-sparkles:demo:agent-memory:vocab#>
+PREFIX ex: <urn:x-sparkles:demo:agent-memory:data:>
+PREFIX ev: <urn:x-sparkles:evidence:>
+PREFIX vt: <urn:x-sparkles:valid-time:>
+PREFIX g: <urn:x-sparkles:demo:agent-memory:graph:>
+PREFIX rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#>
+PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>
+PREFIX xsd: <http://www.w3.org/2001/XMLSchema#>
+PREFIX prov: <http://www.w3.org/ns/prov#>
+PREFIX oa: <http://www.w3.org/ns/oa#>
+
+# Deterministic multi-graph agent-memory fixture dataset (Demo 2.1, item 462).
+# Offline demonstration RDF: availability receipts, nonces, and commit numbers are
+# fixed fixture coordinates, not runtime-authenticated records.
+
+GRAPH g:sources-public {
+    ex:src-handover a ev:Source ;
+        rdfs:label "Zürich Q1 Handover Note"@en .
+
+    ex:src-handover-mirror a ev:Source ;
+        rdfs:label "Wiki Mirror of Zürich Q1 Handover"@en .
+
+    ex:src-postmortem-0210 a ev:Source ;
+        rdfs:label "Postmortem INC-2026-0210"@en .
+
+    ex:src-runbook-audit a ev:Source ;
+        rdfs:label "March 2026 Runbook Audit JSON"@en .
+
+    ex:rev-handover-2026-01 a ev:SourceRevision ;
+        prov:specializationOf ex:src-handover ;
+        ev:sourceKey "handover/2026-01" ;
+        ev:contentDigest "sha256:3726be62587b4f14f835911b8d3c51fd30dde4ddebad938517562e047e6f2c42" ;
+        ev:publishedAt "2026-01-10T08:30:00+01:00"^^xsd:dateTime ;
+        ev:firstAvailableAt "2026-01-10T09:00:00Z"^^xsd:dateTime ;
+        ev:availabilityReceipt ex:op-ingest-001 ;
+        ev:sourceFamily ex:family-handover-wiki .
+
+    ex:rend-handover-2026-01 a ev:Rendition ;
+        prov:wasDerivedFrom ex:rev-handover-2026-01 ;
+        prov:wasGeneratedBy ex:op-ingest-001 ;
+        ev:contentDigest "sha256:3726be62587b4f14f835911b8d3c51fd30dde4ddebad938517562e047e6f2c42" ;
+        ev:mediaType "text/plain" ;
+        ev:language "en" ;
+        ev:normalizedText "Handover note (Zürich cluster): ledger-svc is owned by Platform Core for Q1 2026, with billing-api on-call handled by Payments Ops.\n" .
+
+    ex:sel-handover-ledger a oa:TextPositionSelector ;
+        oa:start 32 ;
+        oa:end 80 .
+
+    ex:pas-handover-ledger a ev:Passage, oa:SpecificResource ;
+        oa:hasSource ex:rend-handover-2026-01 ;
+        ev:sourceRevision ex:rev-handover-2026-01 ;
+        oa:hasSelector ex:sel-handover-ledger ;
+        oa:exact "ledger-svc is owned by Platform Core for Q1 2026" ;
+        ev:textDigest "sha256:8d06e0bfadc599857b406a08de84250ae5da99cc975dbb9010dac465f02bfe2a" .
+
+    ex:sel-handover-billing a oa:TextPositionSelector ;
+        oa:start 87 ;
+        oa:end 130 .
+
+    ex:pas-handover-billing a ev:Passage, oa:SpecificResource ;
+        oa:hasSource ex:rend-handover-2026-01 ;
+        ev:sourceRevision ex:rev-handover-2026-01 ;
+        oa:hasSelector ex:sel-handover-billing ;
+        oa:exact "billing-api on-call handled by Payments Ops" ;
+        ev:textDigest "sha256:e0fa46b6c810929c5dcea2e758c8c129e73af65f814176480ad05c0c7d714e91" .
+
+    ex:rev-mirror-handover-2026-01 a ev:SourceRevision ;
+        prov:specializationOf ex:src-handover-mirror ;
+        ev:sourceKey "mirror-handover/2026-01" ;
+        ev:contentDigest "sha256:3726be62587b4f14f835911b8d3c51fd30dde4ddebad938517562e047e6f2c42" ;
+        ev:publishedAt "2026-01-12T11:45:00Z"^^xsd:dateTime ;
+        ev:firstAvailableAt "2026-01-12T12:00:00Z"^^xsd:dateTime ;
+        ev:availabilityReceipt ex:op-ingest-002 ;
+        ev:upstreamSource ex:rev-handover-2026-01 ;
+        ev:sourceFamily ex:family-handover-wiki .
+
+    ex:rend-mirror-handover-2026-01 a ev:Rendition ;
+        prov:wasDerivedFrom ex:rev-mirror-handover-2026-01 ;
+        prov:wasGeneratedBy ex:op-ingest-002 ;
+        ev:contentDigest "sha256:3726be62587b4f14f835911b8d3c51fd30dde4ddebad938517562e047e6f2c42" ;
+        ev:mediaType "text/plain" ;
+        ev:language "en" ;
+        ev:normalizedText "Handover note (Zürich cluster): ledger-svc is owned by Platform Core for Q1 2026, with billing-api on-call handled by Payments Ops.\n" .
+
+    ex:sel-mirror-ledger a oa:TextPositionSelector ;
+        oa:start 32 ;
+        oa:end 80 .
+
+    ex:pas-mirror-ledger a ev:Passage, oa:SpecificResource ;
+        oa:hasSource ex:rend-mirror-handover-2026-01 ;
+        ev:sourceRevision ex:rev-mirror-handover-2026-01 ;
+        oa:hasSelector ex:sel-mirror-ledger ;
+        oa:exact "ledger-svc is owned by Platform Core for Q1 2026" ;
+        ev:textDigest "sha256:8d06e0bfadc599857b406a08de84250ae5da99cc975dbb9010dac465f02bfe2a" .
+
+    ex:rev-postmortem-2026-02 a ev:SourceRevision ;
+        prov:specializationOf ex:src-postmortem-0210 ;
+        ev:sourceKey "postmortem/2026-0210" ;
+        ev:contentDigest "sha256:61977f819f97496283f33a9b2b9a533d4acd82ecceeedf5ef8ddca0de3be4cb4" ;
+        ev:publishedAt "2026-02-10T18:00:00Z"^^xsd:dateTime ;
+        ev:firstAvailableAt "2026-02-11T09:00:00Z"^^xsd:dateTime ;
+        ev:availabilityReceipt ex:op-ingest-003 ;
+        ev:sourceFamily ex:family-incident-tracker .
+
+    ex:rend-postmortem-2026-02 a ev:Rendition ;
+        prov:wasDerivedFrom ex:rev-postmortem-2026-02 ;
+        prov:wasGeneratedBy ex:op-ingest-003 ;
+        ev:contentDigest "sha256:61977f819f97496283f33a9b2b9a533d4acd82ecceeedf5ef8ddca0de3be4cb4" ;
+        ev:mediaType "text/plain" ;
+        ev:language "en" ;
+        ev:normalizedText "Postmortem INC-2026-0210: ledger-svc ownership transferred to Payments Ops on 2026-02-10; Platform Core is no longer owner of ledger-svc. Draft hypothesis: billing-api may depend on ledger-svc batch replay.\n" .
+
+    ex:sel-postmortem-transfer a oa:TextPositionSelector ;
+        oa:start 26 ;
+        oa:end 88 .
+
+    ex:pas-postmortem-transfer a ev:Passage, oa:SpecificResource ;
+        oa:hasSource ex:rend-postmortem-2026-02 ;
+        ev:sourceRevision ex:rev-postmortem-2026-02 ;
+        oa:hasSelector ex:sel-postmortem-transfer ;
+        oa:exact "ledger-svc ownership transferred to Payments Ops on 2026-02-10" ;
+        ev:textDigest "sha256:31cd5d8a96c22652c32e6ba2029401cbd3de003935c0154cf5997a9ac6c4cbff" .
+
+    ex:sel-postmortem-negation a oa:TextPositionSelector ;
+        oa:start 90 ;
+        oa:end 136 .
+
+    ex:pas-postmortem-negation a ev:Passage, oa:SpecificResource ;
+        oa:hasSource ex:rend-postmortem-2026-02 ;
+        ev:sourceRevision ex:rev-postmortem-2026-02 ;
+        oa:hasSelector ex:sel-postmortem-negation ;
+        oa:exact "Platform Core is no longer owner of ledger-svc" ;
+        ev:textDigest "sha256:6cdcef27111e2d1286f6db55f55ec1cba4138e7431267836041d121edbf17e4d" .
+
+    ex:sel-postmortem-hypothesis a oa:TextPositionSelector ;
+        oa:start 156 ;
+        oa:end 205 .
+
+    ex:pas-postmortem-hypothesis a ev:Passage, oa:SpecificResource ;
+        oa:hasSource ex:rend-postmortem-2026-02 ;
+        ev:sourceRevision ex:rev-postmortem-2026-02 ;
+        oa:hasSelector ex:sel-postmortem-hypothesis ;
+        oa:exact "billing-api may depend on ledger-svc batch replay" ;
+        ev:textDigest "sha256:5d29a7679020545580d583cd294c6b7ff6fc941417b7bd74f64674e389c746bd" .
+
+    ex:rev-runbook-audit-2026-03 a ev:SourceRevision ;
+        prov:specializationOf ex:src-runbook-audit ;
+        ev:sourceKey "runbook-audit/2026-03" ;
+        ev:contentDigest "sha256:c69acd7a813e6d2c46f8724e603f73b28c757d5d0d0142269391aa0084a8259b" ;
+        ev:publishedAt "2026-03-01T12:00:00Z"^^xsd:dateTime ;
+        ev:firstAvailableAt "2026-03-01T14:00:00Z"^^xsd:dateTime ;
+        ev:availabilityReceipt ex:op-ingest-004 ;
+        ev:sourceFamily ex:family-compliance-audit .
+}
+
+GRAPH g:proposals-public {
+    # Shared temporal normalization methods
+
+    ex:norm-iso-explicit a vt:Normalization ;
+        vt:status vt:Normalized ;
+        vt:method ex:method-explicit-offset ;
+        vt:methodVersion "1" ;
+        vt:calendar vt:Gregorian .
+
+    ex:norm-open-unknown a vt:Normalization ;
+        vt:status vt:Normalized ;
+        vt:method ex:method-explicit-offset ;
+        vt:methodVersion "1" ;
+        vt:calendar vt:Gregorian .
+
+    # Claim 1: Initial ledger-svc ownership (active Jan 1 .. Feb 10, later withdrawn)
+
+    ex:int-ledger-q1 a vt:Interval ;
+        vt:start ex:b-2026-01-01 ;
+        vt:end ex:b-2026-02-10 ;
+        vt:normalization ex:norm-iso-explicit .
+
+    ex:b-2026-01-01 a vt:Boundary ;
+        vt:kind vt:Known ;
+        vt:earliest "2026-01-01T00:00:00Z"^^xsd:dateTime ;
+        vt:latest "2026-01-01T00:00:00Z"^^xsd:dateTime ;
+        vt:sourceValue "2026-01-01T00:00:00Z" ;
+        vt:precision vt:Day .
+
+    ex:b-2026-02-10 a vt:Boundary ;
+        vt:kind vt:Known ;
+        vt:earliest "2026-02-10T00:00:00Z"^^xsd:dateTime ;
+        vt:latest "2026-02-10T00:00:00Z"^^xsd:dateTime ;
+        vt:sourceValue "2026-02-10T00:00:00Z" ;
+        vt:precision vt:Day .
+
+    ex:b-2026-04-01 a vt:Boundary ;
+        vt:kind vt:Known ;
+        vt:earliest "2026-04-01T00:00:00Z"^^xsd:dateTime ;
+        vt:latest "2026-04-01T00:00:00Z"^^xsd:dateTime ;
+        vt:sourceValue "2026-04-01T00:00:00Z" ;
+        vt:precision vt:Day .
+
+    ex:b-2026-03-01 a vt:Boundary ;
+        vt:kind vt:Known ;
+        vt:earliest "2026-03-01T00:00:00Z"^^xsd:dateTime ;
+        vt:latest "2026-03-01T00:00:00Z"^^xsd:dateTime ;
+        vt:sourceValue "2026-03-01T00:00:00Z" ;
+        vt:precision vt:Day .
+
+    ex:b-unbounded a vt:Boundary ;
+        vt:kind vt:Unbounded ;
+        vt:sourceValue "until further notice" .
+
+    ex:b-unknown a vt:Boundary ;
+        vt:kind vt:Unknown ;
+        vt:sourceValue "unspecified" .
+
+    ex:claim-ledger-owner-q1 a ev:Claim ;
+        rdf:reifies <<( ex:svc-ledger ops:ownedBy ex:team-platform )>> ;
+        ops:domainScope ex:scope-platform-ops ;
+        ev:claimKind ev:Reported ;
+        ev:polarity ev:Positive ;
+        prov:wasDerivedFrom ex:rev-handover-2026-01 ;
+        prov:wasGeneratedBy ex:op-ingest-001 ;
+        prov:wasAttributedTo ex:agent-ingester ;
+        ev:recordDigest "sha256:1111111111111111111111111111111111111111111111111111111111111101" ;
+        vt:validDuring ex:int-ledger-q1 ;
+        ev:extractionConfidence ex:conf-ledger-q1 .
+
+    ex:conf-ledger-q1 a ev:Confidence ;
+        ev:value 0.96 ;
+        ev:scale ev:ZeroToOne ;
+        ev:method ex:method-span-extractor ;
+        prov:wasAttributedTo ex:agent-ingester .
+
+    ex:ref-handover-ledger a ev:EvidenceRef ;
+        ev:sourceRevision ex:rev-handover-2026-01 ;
+        ev:rendition ex:rend-handover-2026-01 ;
+        ev:passage ex:pas-handover-ledger .
+
+    ex:link-ledger-q1 a ev:EvidenceLink ;
+        ev:target ex:claim-ledger-owner-q1 ;
+        ev:evidence ex:ref-handover-ledger ;
+        ev:relation ev:Supports ;
+        prov:wasGeneratedBy ex:op-ingest-001 ;
+        prov:wasAttributedTo ex:agent-ingester .
+
+    # Claim 2: Mirror of handover claiming Q1 ownership (rejected due to mirror + contradiction)
+
+    ex:int-mirror-q1 a vt:Interval ;
+        vt:start ex:b-2026-01-01 ;
+        vt:end ex:b-2026-04-01 ;
+        vt:normalization ex:norm-iso-explicit .
+
+    ex:claim-ledger-owner-mirror a ev:Claim ;
+        rdf:reifies <<( ex:svc-ledger ops:ownedBy ex:team-platform )>> ;
+        ops:domainScope ex:scope-platform-ops ;
+        ev:claimKind ev:Reported ;
+        ev:polarity ev:Positive ;
+        prov:wasDerivedFrom ex:rev-mirror-handover-2026-01 ;
+        prov:wasGeneratedBy ex:op-ingest-002 ;
+        prov:wasAttributedTo ex:agent-sync ;
+        ev:recordDigest "sha256:1111111111111111111111111111111111111111111111111111111111111102" ;
+        vt:validDuring ex:int-mirror-q1 .
+
+    ex:ref-mirror-ledger a ev:EvidenceRef ;
+        ev:sourceRevision ex:rev-mirror-handover-2026-01 ;
+        ev:rendition ex:rend-mirror-handover-2026-01 ;
+        ev:passage ex:pas-mirror-ledger .
+
+    ex:link-mirror-ledger a ev:EvidenceLink ;
+        ev:target ex:claim-ledger-owner-mirror ;
+        ev:evidence ex:ref-mirror-ledger ;
+        ev:relation ev:Supports ;
+        prov:wasGeneratedBy ex:op-ingest-002 ;
+        prov:wasAttributedTo ex:agent-sync .
+
+    # Claim 3: Billing API on-call team (open-ended, accepted & projected)
+
+    ex:int-billing-oncall a vt:Interval ;
+        vt:start ex:b-2026-01-01 ;
+        vt:end ex:b-unbounded ;
+        vt:normalization ex:norm-iso-explicit .
+
+    ex:claim-billing-oncall-q1 a ev:Claim ;
+        rdf:reifies <<( ex:svc-billing-api ops:onCallTeam ex:team-payments )>> ;
+        ops:domainScope ex:scope-platform-ops ;
+        ev:claimKind ev:Reported ;
+        ev:polarity ev:Positive ;
+        prov:wasDerivedFrom ex:rev-handover-2026-01 ;
+        prov:wasGeneratedBy ex:op-ingest-001 ;
+        prov:wasAttributedTo ex:agent-ingester ;
+        ev:recordDigest "sha256:1111111111111111111111111111111111111111111111111111111111111103" ;
+        vt:validDuring ex:int-billing-oncall .
+
+    ex:ref-handover-billing a ev:EvidenceRef ;
+        ev:sourceRevision ex:rev-handover-2026-01 ;
+        ev:rendition ex:rend-handover-2026-01 ;
+        ev:passage ex:pas-handover-billing .
+
+    ex:link-billing-oncall a ev:EvidenceLink ;
+        ev:target ex:claim-billing-oncall-q1 ;
+        ev:evidence ex:ref-handover-billing ;
+        ev:relation ev:Supports ;
+        prov:wasGeneratedBy ex:op-ingest-001 ;
+        prov:wasAttributedTo ex:agent-ingester .
+
+    # Claim 4: Revised ledger-svc ownership from Feb 10 onward (accepted after superseding NeedsEvidence)
+
+    ex:int-ledger-v2 a vt:Interval ;
+        vt:start ex:b-2026-02-10 ;
+        vt:end ex:b-unbounded ;
+        vt:normalization ex:norm-iso-explicit .
+
+    ex:claim-ledger-owner-v2 a ev:Claim ;
+        rdf:reifies <<( ex:svc-ledger ops:ownedBy ex:team-payments )>> ;
+        ops:domainScope ex:scope-platform-ops ;
+        ev:claimKind ev:Observation ;
+        ev:polarity ev:Positive ;
+        prov:wasDerivedFrom ex:rev-postmortem-2026-02 ;
+        prov:wasGeneratedBy ex:op-ingest-003 ;
+        prov:wasAttributedTo ex:agent-triage ;
+        ev:recordDigest "sha256:1111111111111111111111111111111111111111111111111111111111111104" ;
+        vt:validDuring ex:int-ledger-v2 .
+
+    ex:ref-postmortem-transfer a ev:EvidenceRef ;
+        ev:sourceRevision ex:rev-postmortem-2026-02 ;
+        ev:rendition ex:rend-postmortem-2026-02 ;
+        ev:passage ex:pas-postmortem-transfer .
+
+    ex:link-ledger-v2 a ev:EvidenceLink ;
+        ev:target ex:claim-ledger-owner-v2 ;
+        ev:evidence ex:ref-postmortem-transfer ;
+        ev:relation ev:Supports ;
+        prov:wasGeneratedBy ex:op-ingest-003 ;
+        prov:wasAttributedTo ex:agent-triage .
+
+    # Claim 5: Explicit negative claim contradicting Platform Core ownership
+
+    ex:int-ledger-negation a vt:Interval ;
+        vt:start ex:b-2026-02-10 ;
+        vt:end ex:b-unbounded ;
+        vt:normalization ex:norm-iso-explicit .
+
+    ex:claim-ledger-owner-not-platform a ev:Claim ;
+        rdf:reifies <<( ex:svc-ledger ops:ownedBy ex:team-platform )>> ;
+        ops:domainScope ex:scope-platform-ops ;
+        ev:claimKind ev:Observation ;
+        ev:polarity ev:Negative ;
+        prov:wasDerivedFrom ex:rev-postmortem-2026-02 ;
+        prov:wasGeneratedBy ex:op-ingest-003 ;
+        prov:wasAttributedTo ex:agent-triage ;
+        ev:recordDigest "sha256:1111111111111111111111111111111111111111111111111111111111111105" ;
+        vt:validDuring ex:int-ledger-negation .
+
+    ex:ref-postmortem-negation a ev:EvidenceRef ;
+        ev:sourceRevision ex:rev-postmortem-2026-02 ;
+        ev:rendition ex:rend-postmortem-2026-02 ;
+        ev:passage ex:pas-postmortem-negation .
+
+    ex:link-ledger-negation a ev:EvidenceLink ;
+        ev:target ex:claim-ledger-owner-not-platform ;
+        ev:evidence ex:ref-postmortem-negation ;
+        ev:relation ev:Supports ;
+        prov:wasGeneratedBy ex:op-ingest-003 ;
+        prov:wasAttributedTo ex:agent-triage .
+
+    ex:link-contradicts-mirror a ev:EvidenceLink ;
+        ev:target ex:claim-ledger-owner-mirror ;
+        ev:evidence ex:ref-postmortem-negation ;
+        ev:relation ev:Contradicts ;
+        prov:wasGeneratedBy ex:op-ingest-003 ;
+        prov:wasAttributedTo ex:reviewer-claire .
+
+    # Claim 6: Structured JSON Pointer citation (valid from 2026-03-01, boundary test for [Feb 1, Mar 1))
+
+    ex:int-runbook-audit a vt:Interval ;
+        vt:start ex:b-2026-03-01 ;
+        vt:end ex:b-unbounded ;
+        vt:normalization ex:norm-iso-explicit .
+
+    ex:claim-ledger-runbook-audit a ev:Claim ;
+        rdf:reifies <<( ex:svc-ledger ops:hasRunbook ex:rb-ledger-failover )>> ;
+        ops:domainScope ex:scope-platform-ops ;
+        ev:claimKind ev:Reported ;
+        ev:polarity ev:Positive ;
+        prov:wasDerivedFrom ex:rev-runbook-audit-2026-03 ;
+        prov:wasGeneratedBy ex:op-ingest-004 ;
+        prov:wasAttributedTo ex:agent-auditor ;
+        ev:recordDigest "sha256:1111111111111111111111111111111111111111111111111111111111111106" ;
+        vt:validDuring ex:int-runbook-audit .
+
+    ex:ref-audit-runbook a ev:EvidenceRef ;
+        ev:sourceRevision ex:rev-runbook-audit-2026-03 ;
+        ev:jsonPointer "/services/ledger~1core/runbook" ;
+        ev:valueDigest "sha256:5fdfcfc7766a80333a1d73b9bf40f1a9a6fbe7882c24357336a1a5bb7d7f3990" ;
+        ev:method ex:method-json-value-utf8 ;
+        ev:methodVersion "1" .
+
+    ex:link-runbook-audit a ev:EvidenceLink ;
+        ev:target ex:claim-ledger-runbook-audit ;
+        ev:evidence ex:ref-audit-runbook ;
+        ev:relation ev:Supports ;
+        prov:wasGeneratedBy ex:op-ingest-004 ;
+        prov:wasAttributedTo ex:agent-auditor .
+
+    # Claim 7: Hypothesis with uncertain polarity and unknown valid-time bounds
+
+    ex:int-hypothesis-unknown a vt:Interval ;
+        vt:start ex:b-unknown ;
+        vt:end ex:b-unknown ;
+        vt:normalization ex:norm-open-unknown .
+
+    ex:claim-billing-batch-hypothesis a ev:Claim ;
+        rdf:reifies <<( ex:svc-billing-api ops:dependsOn ex:svc-ledger )>> ;
+        ops:domainScope ex:scope-platform-ops ;
+        ev:claimKind ev:Hypothesis ;
+        ev:polarity ev:Uncertain ;
+        prov:wasDerivedFrom ex:rev-postmortem-2026-02 ;
+        prov:wasGeneratedBy ex:op-ingest-003 ;
+        prov:wasAttributedTo ex:agent-triage ;
+        ev:recordDigest "sha256:1111111111111111111111111111111111111111111111111111111111111107" ;
+        vt:validDuring ex:int-hypothesis-unknown .
+
+    ex:ref-postmortem-hypothesis a ev:EvidenceRef ;
+        ev:sourceRevision ex:rev-postmortem-2026-02 ;
+        ev:rendition ex:rend-postmortem-2026-02 ;
+        ev:passage ex:pas-postmortem-hypothesis .
+
+    ex:link-hypothesis-mentions a ev:EvidenceLink ;
+        ev:target ex:claim-billing-batch-hypothesis ;
+        ev:evidence ex:ref-postmortem-hypothesis ;
+        ev:relation ev:Mentions ;
+        prov:wasGeneratedBy ex:op-ingest-003 ;
+        prov:wasAttributedTo ex:agent-triage .
+
+    # Withdrawal of Claim 1 after ownership transfer
+
+    ex:withdrawal-001 a ev:Withdrawal ;
+        ev:withdraws ex:claim-ledger-owner-q1 ;
+        ev:targetDigest "sha256:1111111111111111111111111111111111111111111111111111111111111101" ;
+        prov:invalidatedAtTime "2026-02-11T10:00:00Z"^^xsd:dateTime ;
+        prov:wasGeneratedBy ex:op-withdraw-001 ;
+        prov:wasAttributedTo ex:reviewer-claire .
+}
+
+GRAPH g:sources-restricted {
+    ex:src-security-brief a ev:Source ;
+        rdfs:label "Restricted Security Incident Brief INC-2026-0214"@en .
+
+    ex:rev-security-brief-2026-02 a ev:SourceRevision ;
+        prov:specializationOf ex:src-security-brief ;
+        ev:sourceKey "security-brief/2026-0214" ;
+        ev:contentDigest "sha256:51c4c07c63ada7cf290a18b90669f77434fe779332bd0167cf2d43ff5497b8df" ;
+        ev:publishedAt "2026-02-14T22:00:00Z"^^xsd:dateTime ;
+        ev:firstAvailableAt "2026-02-14T22:15:00Z"^^xsd:dateTime ;
+        ev:availabilityReceipt ex:op-ingest-sec-001 ;
+        ev:sourceFamily ex:family-security-ir .
+
+    ex:rend-security-brief-2026-02 a ev:Rendition ;
+        prov:wasDerivedFrom ex:rev-security-brief-2026-02 ;
+        prov:wasGeneratedBy ex:op-ingest-sec-001 ;
+        ev:contentDigest "sha256:51c4c07c63ada7cf290a18b90669f77434fe779332bd0167cf2d43ff5497b8df" ;
+        ev:mediaType "text/plain" ;
+        ev:language "en" ;
+        ev:normalizedText "RESTRICTED SECURITY BRIEF: billing-api signing key rotation incident INC-2026-0214 escalated to Security IR; public disclosure embargoed until 2026-04-01.\n" .
+
+    ex:sel-security-escalation a oa:TextPositionSelector ;
+        oa:start 27 ;
+        oa:end 107 .
+
+    ex:pas-security-escalation a ev:Passage, oa:SpecificResource ;
+        oa:hasSource ex:rend-security-brief-2026-02 ;
+        ev:sourceRevision ex:rev-security-brief-2026-02 ;
+        oa:hasSelector ex:sel-security-escalation ;
+        oa:exact "billing-api signing key rotation incident INC-2026-0214 escalated to Security IR" ;
+        ev:textDigest "sha256:dc21b85a76aebbe91bcdc082a6bb2fb875546db2bd3c56af0c5ed56c73aa259d" .
+}
+
+GRAPH g:proposals-restricted {
+    ex:norm-sec-explicit a vt:Normalization ;
+        vt:status vt:Normalized ;
+        vt:method ex:method-explicit-offset ;
+        vt:methodVersion "1" ;
+        vt:calendar vt:Gregorian .
+
+    ex:b-2026-02-14 a vt:Boundary ;
+        vt:kind vt:Known ;
+        vt:earliest "2026-02-14T22:00:00Z"^^xsd:dateTime ;
+        vt:latest "2026-02-14T22:00:00Z"^^xsd:dateTime ;
+        vt:sourceValue "2026-02-14T22:00:00Z" ;
+        vt:precision vt:Instant .
+
+    ex:b-sec-2026-04-01 a vt:Boundary ;
+        vt:kind vt:Known ;
+        vt:earliest "2026-04-01T00:00:00Z"^^xsd:dateTime ;
+        vt:latest "2026-04-01T00:00:00Z"^^xsd:dateTime ;
+        vt:sourceValue "2026-04-01T00:00:00Z" ;
+        vt:precision vt:Day .
+
+    ex:int-security-escalation a vt:Interval ;
+        vt:start ex:b-2026-02-14 ;
+        vt:end ex:b-sec-2026-04-01 ;
+        vt:normalization ex:norm-sec-explicit .
+
+    ex:claim-security-billing-escalation a ev:Claim ;
+        rdf:reifies <<( ex:svc-billing-api ops:onCallTeam ex:team-security )>> ;
+        ops:domainScope ex:scope-security-ir ;
+        ev:claimKind ev:Observation ;
+        ev:polarity ev:Positive ;
+        prov:wasDerivedFrom ex:rev-security-brief-2026-02 ;
+        prov:wasGeneratedBy ex:op-ingest-sec-001 ;
+        prov:wasAttributedTo ex:agent-security-ir ;
+        ev:recordDigest "sha256:2222222222222222222222222222222222222222222222222222222222222208" ;
+        vt:validDuring ex:int-security-escalation .
+
+    ex:ref-security-escalation a ev:EvidenceRef ;
+        ev:sourceRevision ex:rev-security-brief-2026-02 ;
+        ev:rendition ex:rend-security-brief-2026-02 ;
+        ev:passage ex:pas-security-escalation .
+
+    ex:link-security-escalation a ev:EvidenceLink ;
+        ev:target ex:claim-security-billing-escalation ;
+        ev:evidence ex:ref-security-escalation ;
+        ev:relation ev:Supports ;
+        prov:wasGeneratedBy ex:op-ingest-sec-001 ;
+        prov:wasAttributedTo ex:agent-security-ir .
+}
+
+GRAPH g:decisions {
+    ex:dec-001 a ev:ReviewDecision ;
+        ev:target ex:claim-ledger-owner-q1 ;
+        ev:targetDigest "sha256:1111111111111111111111111111111111111111111111111111111111111101" ;
+        ev:reviewPolicy <urn:x-sparkles:demo:agent-memory:policy:ops-memory> ;
+        ev:policyVersion "1" ;
+        ev:disposition ev:Accepted ;
+        prov:wasGeneratedBy ex:op-review-001 ;
+        prov:wasAttributedTo ex:reviewer-claire .
+
+    ex:dec-002 a ev:ReviewDecision ;
+        ev:target ex:claim-ledger-owner-mirror ;
+        ev:targetDigest "sha256:1111111111111111111111111111111111111111111111111111111111111102" ;
+        ev:reviewPolicy <urn:x-sparkles:demo:agent-memory:policy:ops-memory> ;
+        ev:policyVersion "1" ;
+        ev:disposition ev:Rejected ;
+        ev:projectionNote "mirror-of-withdrawn-source-and-contradicted" ;
+        prov:wasGeneratedBy ex:op-review-002 ;
+        prov:wasAttributedTo ex:reviewer-claire .
+
+    ex:dec-003 a ev:ReviewDecision ;
+        ev:target ex:claim-billing-oncall-q1 ;
+        ev:targetDigest "sha256:1111111111111111111111111111111111111111111111111111111111111103" ;
+        ev:reviewPolicy <urn:x-sparkles:demo:agent-memory:policy:ops-memory> ;
+        ev:policyVersion "1" ;
+        ev:disposition ev:Accepted ;
+        prov:wasGeneratedBy ex:op-review-001 ;
+        prov:wasAttributedTo ex:reviewer-claire .
+
+    ex:dec-004a a ev:ReviewDecision ;
+        ev:target ex:claim-ledger-owner-v2 ;
+        ev:targetDigest "sha256:1111111111111111111111111111111111111111111111111111111111111104" ;
+        ev:reviewPolicy <urn:x-sparkles:demo:agent-memory:policy:ops-memory> ;
+        ev:policyVersion "1" ;
+        ev:disposition ev:NeedsEvidence ;
+        prov:wasGeneratedBy ex:op-review-002 ;
+        prov:wasAttributedTo ex:reviewer-claire .
+
+    ex:dec-004b a ev:ReviewDecision ;
+        ev:target ex:claim-ledger-owner-v2 ;
+        ev:targetDigest "sha256:1111111111111111111111111111111111111111111111111111111111111104" ;
+        ev:reviewPolicy <urn:x-sparkles:demo:agent-memory:policy:ops-memory> ;
+        ev:policyVersion "1" ;
+        ev:disposition ev:Accepted ;
+        ev:supersedes ex:dec-004a ;
+        prov:wasGeneratedBy ex:op-review-003 ;
+        prov:wasAttributedTo ex:reviewer-claire .
+
+    ex:dec-005 a ev:ReviewDecision ;
+        ev:target ex:claim-ledger-owner-not-platform ;
+        ev:targetDigest "sha256:1111111111111111111111111111111111111111111111111111111111111105" ;
+        ev:reviewPolicy <urn:x-sparkles:demo:agent-memory:policy:ops-memory> ;
+        ev:policyVersion "1" ;
+        ev:disposition ev:Accepted ;
+        ev:projectionNote "negative-polarity-not-projected" ;
+        prov:wasGeneratedBy ex:op-review-003 ;
+        prov:wasAttributedTo ex:reviewer-claire .
+
+    ex:dec-006 a ev:ReviewDecision ;
+        ev:target ex:claim-ledger-runbook-audit ;
+        ev:targetDigest "sha256:1111111111111111111111111111111111111111111111111111111111111106" ;
+        ev:reviewPolicy <urn:x-sparkles:demo:agent-memory:policy:ops-memory> ;
+        ev:policyVersion "1" ;
+        ev:disposition ev:Accepted ;
+        prov:wasGeneratedBy ex:op-review-004 ;
+        prov:wasAttributedTo ex:reviewer-claire .
+
+    ex:dec-007 a ev:ReviewDecision ;
+        ev:target ex:claim-billing-batch-hypothesis ;
+        ev:targetDigest "sha256:1111111111111111111111111111111111111111111111111111111111111107" ;
+        ev:reviewPolicy <urn:x-sparkles:demo:agent-memory:policy:ops-memory> ;
+        ev:policyVersion "1" ;
+        ev:disposition ev:NeedsEvidence ;
+        prov:wasGeneratedBy ex:op-review-003 ;
+        prov:wasAttributedTo ex:reviewer-claire .
+}
+
+GRAPH g:supports {
+    ex:proj-ops-memory a ev:Projection ;
+        ev:reviewPolicy <urn:x-sparkles:demo:agent-memory:policy:ops-memory> ;
+        ev:policyVersion "1" ;
+        ev:output g:accepted ;
+        ev:conflictMode ev:Refuse ;
+        ev:decisionsProtection "33333333-2100-4a10-8000-000000000001" ;
+        ev:supportsProtection "33333333-2100-4a10-8000-000000000002" ;
+        ev:outputProtection "33333333-2100-4a10-8000-000000000003" .
+
+    # Retained historical support for withdrawn claim-ledger-owner-q1 (no longer live)
+    ex:sup-001 a ev:AcceptanceSupport ;
+        ev:claim ex:claim-ledger-owner-q1 ;
+        ev:decision ex:dec-001 ;
+        ev:reviewPolicy <urn:x-sparkles:demo:agent-memory:policy:ops-memory> ;
+        ev:output g:accepted ;
+        ev:supportedTriple <<( ex:svc-ledger ops:ownedBy ex:team-platform )>> ;
+        prov:wasGeneratedBy ex:op-review-001 .
+
+    # Live supports owning triples currently projected into g:accepted
+    ex:sup-003 a ev:AcceptanceSupport ;
+        ev:claim ex:claim-billing-oncall-q1 ;
+        ev:decision ex:dec-003 ;
+        ev:reviewPolicy <urn:x-sparkles:demo:agent-memory:policy:ops-memory> ;
+        ev:output g:accepted ;
+        ev:supportedTriple <<( ex:svc-billing-api ops:onCallTeam ex:team-payments )>> ;
+        prov:wasGeneratedBy ex:op-review-001 .
+
+    ex:sup-004 a ev:AcceptanceSupport ;
+        ev:claim ex:claim-ledger-owner-v2 ;
+        ev:decision ex:dec-004b ;
+        ev:reviewPolicy <urn:x-sparkles:demo:agent-memory:policy:ops-memory> ;
+        ev:output g:accepted ;
+        ev:supportedTriple <<( ex:svc-ledger ops:ownedBy ex:team-payments )>> ;
+        prov:wasGeneratedBy ex:op-review-003 .
+
+    ex:sup-006 a ev:AcceptanceSupport ;
+        ev:claim ex:claim-ledger-runbook-audit ;
+        ev:decision ex:dec-006 ;
+        ev:reviewPolicy <urn:x-sparkles:demo:agent-memory:policy:ops-memory> ;
+        ev:output g:accepted ;
+        ev:supportedTriple <<( ex:svc-ledger ops:hasRunbook ex:rb-ledger-failover )>> ;
+        prov:wasGeneratedBy ex:op-review-004 .
+}
+
+GRAPH g:accepted {
+    # Projected triples owned by live, non-withdrawn supports under ops-memory policy.
+    # Notice: (ex:svc-ledger ops:ownedBy ex:team-platform) is ABSENT because ex:withdrawal-001 ended ex:sup-001.
+    # Notice: restricted security escalation is ABSENT here (kept isolated in restricted graphs).
+    ex:svc-billing-api ops:onCallTeam ex:team-payments .
+    ex:svc-ledger ops:ownedBy ex:team-payments .
+    ex:svc-ledger ops:hasRunbook ex:rb-ledger-failover .
+}
+
+GRAPH g:decisions-restricted {
+    ex:dec-sec-001 a ev:ReviewDecision ;
+        ev:target ex:claim-security-billing-escalation ;
+        ev:targetDigest "sha256:2222222222222222222222222222222222222222222222222222222222222208" ;
+        ev:reviewPolicy <urn:x-sparkles:demo:agent-memory:policy:security-ir> ;
+        ev:policyVersion "1" ;
+        ev:disposition ev:Accepted ;
+        prov:wasGeneratedBy ex:op-review-sec-001 ;
+        prov:wasAttributedTo ex:reviewer-sec-omar .
+}
+
+GRAPH g:supports-restricted {
+    ex:proj-security-ir a ev:Projection ;
+        ev:reviewPolicy <urn:x-sparkles:demo:agent-memory:policy:security-ir> ;
+        ev:policyVersion "1" ;
+        ev:output g:accepted-restricted ;
+        ev:conflictMode ev:Refuse ;
+        ev:decisionsProtection "33333333-2100-4a10-8000-000000000011" ;
+        ev:supportsProtection "33333333-2100-4a10-8000-000000000012" ;
+        ev:outputProtection "33333333-2100-4a10-8000-000000000013" .
+
+    ex:sup-sec-001 a ev:AcceptanceSupport ;
+        ev:claim ex:claim-security-billing-escalation ;
+        ev:decision ex:dec-sec-001 ;
+        ev:reviewPolicy <urn:x-sparkles:demo:agent-memory:policy:security-ir> ;
+        ev:output g:accepted-restricted ;
+        ev:supportedTriple <<( ex:svc-billing-api ops:onCallTeam ex:team-security )>> ;
+        prov:wasGeneratedBy ex:op-review-sec-001 .
+}
+
+GRAPH g:accepted-restricted {
+    ex:svc-billing-api ops:onCallTeam ex:team-security .
+}

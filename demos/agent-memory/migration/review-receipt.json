@@ -1,0 +1,58 @@
+{
+  "schemaVersion": 1,
+  "fixtureId": "sparkles.demo.2.1.agent-memory",
+  "receiptIri": "urn:uuid:7c420001-2100-4a10-8001-000000000102",
+  "migrationId": "urn:uuid:7c420001-2100-4a10-8001-000000000101",
+  "idempotencyKey": "demo-2.1-ontology-v2-merge-approval",
+  "policy": "ops-ontology-governance",
+  "policyVersion": 1,
+  "reviewerPrincipal": "urn:x-sparkles:principal:reviewer-claire",
+  "reviewedAt": "2026-03-05T15:30:00Z",
+  "disposition": "approved",
+  "target": "urn:x-sparkles:demo:agent-memory:ontology:v2",
+  "targetDigest": "sha256:ea6ab0d84dc21dd490db39bda2131ede0f7bc17b28360884f608cd4cdb1d8599",
+  "shapesDigest": "sha256:af3669633f56a47d47558c5e582525b0a866a6467de0cd7aa2db37f79145feae",
+  "remediationDigest": "sha256:098846d67b0cc78f21e26eafd7f4fc8232d66aa052c7f9705937ff8d2f4cff72",
+  "sourceBranch": "ontology-v2-migration",
+  "targetBranch": "main",
+  "previewedHeads": {
+    "source": 14,
+    "target": 12
+  },
+  "mergeCommit": 15,
+  "gateResults": [
+    {
+      "id": "owl-el-profile",
+      "status": "passed",
+      "unsatisfiableClasses": 0,
+      "profile": "EL"
+    },
+    {
+      "id": "shacl-v2-guard",
+      "status": "passed",
+      "conforms": true,
+      "violations": 0
+    },
+    {
+      "id": "competency-q01-q06",
+      "status": "passed",
+      "queriesPassed": 6,
+      "queriesTotal": 6
+    }
+  ],
+  "replayContract": {
+    "repeatedIdempotencyKey": "demo-2.1-ontology-v2-merge-approval",
+    "expectedStatus": 200,
+    "expectedReplayed": true,
+    "expectedCommit": 15,
+    "conflictingPayloadError": {
+      "status": 409,
+      "code": "idempotency-conflict"
+    },
+    "staleHeadError": {
+      "status": 409,
+      "code": "head-changed"
+    }
+  },
+  "note": "Offline fixture receipt for pre-release validation. Live protected-branch gate enforcement plugs into C31 (item 459) and C33 approval queues (item 462)."
+}

@@ -1,0 +1,14 @@
+@prefix ev: <urn:x-sparkles:evidence:> .
+@prefix ops: <urn:x-sparkles:demo:agent-memory:vocab#> .
+@prefix ex: <urn:x-sparkles:demo:agent-memory:data:> .
+@prefix rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#> .
+@prefix prov: <http://www.w3.org/ns/prov#> .
+
+# Negative control: ev:Claim omits ops:domainScope required by ops:ScopedClaimShape and ops-memory policy.
+ex:claim-invalid-unscoped a ev:Claim ;
+    rdf:reifies <<( ex:svc-ledger ops:serviceTier "tier-0" )>> ;
+    ev:claimKind ev:Reported ;
+    ev:polarity ev:Positive ;
+    prov:wasDerivedFrom ex:rev-handover-2026-01 ;
+    prov:wasGeneratedBy ex:op-ingest-001 ;
+    prov:wasAttributedTo ex:agent-ingester .

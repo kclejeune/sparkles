@@ -1,0 +1,61 @@
+{
+  "schemaVersion": 1,
+  "query": "queries/Q03-temporal-interval-overlap.rq",
+  "description": "Half-open interval overlap over [2026-02-01T00:00:00Z, 2026-03-01T00:00:00Z) as of 2026-03-05T00:00:00Z; claim-ledger-runbook-audit starting at 2026-03-01T00:00:00Z is outside.",
+  "vars": [
+    "claim",
+    "revision",
+    "verdict",
+    "normalizationStatus"
+  ],
+  "bindings": {
+    "asOf": "2026-03-05T00:00:00Z",
+    "validFrom": "2026-02-01T00:00:00Z",
+    "validTo": "2026-03-01T00:00:00Z",
+    "policy": "all"
+  },
+  "rows": [
+    {
+      "claim": "urn:x-sparkles:demo:agent-memory:data:claim-billing-batch-hypothesis",
+      "revision": "urn:x-sparkles:demo:agent-memory:data:rev-postmortem-2026-02",
+      "verdict": "unknown",
+      "normalizationStatus": "urn:x-sparkles:valid-time:Normalized"
+    },
+    {
+      "claim": "urn:x-sparkles:demo:agent-memory:data:claim-billing-oncall-q1",
+      "revision": "urn:x-sparkles:demo:agent-memory:data:rev-handover-2026-01",
+      "verdict": "definite",
+      "normalizationStatus": "urn:x-sparkles:valid-time:Normalized"
+    },
+    {
+      "claim": "urn:x-sparkles:demo:agent-memory:data:claim-ledger-owner-mirror",
+      "revision": "urn:x-sparkles:demo:agent-memory:data:rev-mirror-handover-2026-01",
+      "verdict": "definite",
+      "normalizationStatus": "urn:x-sparkles:valid-time:Normalized"
+    },
+    {
+      "claim": "urn:x-sparkles:demo:agent-memory:data:claim-ledger-owner-not-platform",
+      "revision": "urn:x-sparkles:demo:agent-memory:data:rev-postmortem-2026-02",
+      "verdict": "definite",
+      "normalizationStatus": "urn:x-sparkles:valid-time:Normalized"
+    },
+    {
+      "claim": "urn:x-sparkles:demo:agent-memory:data:claim-ledger-owner-q1",
+      "revision": "urn:x-sparkles:demo:agent-memory:data:rev-handover-2026-01",
+      "verdict": "definite",
+      "normalizationStatus": "urn:x-sparkles:valid-time:Normalized"
+    },
+    {
+      "claim": "urn:x-sparkles:demo:agent-memory:data:claim-ledger-owner-v2",
+      "revision": "urn:x-sparkles:demo:agent-memory:data:rev-postmortem-2026-02",
+      "verdict": "definite",
+      "normalizationStatus": "urn:x-sparkles:valid-time:Normalized"
+    },
+    {
+      "claim": "urn:x-sparkles:demo:agent-memory:data:claim-ledger-runbook-audit",
+      "revision": "urn:x-sparkles:demo:agent-memory:data:rev-runbook-audit-2026-03",
+      "verdict": "outside",
+      "normalizationStatus": "urn:x-sparkles:valid-time:Normalized"
+    }
+  ]
+}

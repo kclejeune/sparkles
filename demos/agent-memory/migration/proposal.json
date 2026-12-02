@@ -1,0 +1,108 @@
+{
+  "schemaVersion": 1,
+  "fixtureId": "sparkles.demo.2.1.agent-memory",
+  "migrationId": "urn:uuid:7c420001-2100-4a10-8001-000000000101",
+  "idempotencyKey": "demo-2.1-ontology-v2-migration",
+  "datasetId": "11111111-2100-4a10-8000-000000000001",
+  "sourceBranch": {
+    "name": "ontology-v2-migration",
+    "branchId": "22222222-2100-4a10-8000-000000000002",
+    "scratch": true,
+    "keep": true,
+    "baseCommit": 12
+  },
+  "targetBranch": {
+    "name": "main",
+    "branchId": "11111111-2100-4a10-8000-000000000001",
+    "ifHead": 12,
+    "protected": true
+  },
+  "graphs": {
+    "ontology": "urn:x-sparkles:demo:agent-memory:graph:ontology",
+    "shapes": "urn:x-sparkles:demo:agent-memory:graph:shapes",
+    "entities": "urn:x-sparkles:demo:agent-memory:graph:entities"
+  },
+  "fromVersion": {
+    "version": "1.0.0",
+    "ontologyIri": "urn:x-sparkles:demo:agent-memory:ontology:v1",
+    "ontologyPath": "ontology/v1/ops-memory.ttl",
+    "ontologyDigest": "sha256:695c16c1f938148f712f8af69e501c0b8ba7209e0c604ad51b44b05ac07f7389",
+    "shapesPath": "ontology/v1/shapes.ttl",
+    "shapesDigest": "sha256:99f880dfa41b78d3875558cd0a0a54afbd628372d2b8998320e3ca821dc37662"
+  },
+  "toVersion": {
+    "version": "2.0.0",
+    "ontologyIri": "urn:x-sparkles:demo:agent-memory:ontology:v2",
+    "ontologyPath": "ontology/v2/ops-memory.ttl",
+    "ontologyDigest": "sha256:ea6ab0d84dc21dd490db39bda2131ede0f7bc17b28360884f608cd4cdb1d8599",
+    "shapesPath": "ontology/v2/shapes.ttl",
+    "shapesDigest": "sha256:af3669633f56a47d47558c5e582525b0a866a6467de0cd7aa2db37f79145feae"
+  },
+  "remediationPatch": {
+    "path": "migration/remediation-patch.ttl",
+    "digest": "sha256:098846d67b0cc78f21e26eafd7f4fc8232d66aa052c7f9705937ff8d2f4cff72"
+  },
+  "axiomChanges": {
+    "added": [
+      "Declaration(Class(<urn:x-sparkles:demo:agent-memory:vocab#TierZeroService>))",
+      "SubClassOf(<urn:x-sparkles:demo:agent-memory:vocab#TierZeroService> <urn:x-sparkles:demo:agent-memory:vocab#CriticalService>)",
+      "Declaration(Class(<urn:x-sparkles:demo:agent-memory:vocab#PrimaryOwner>))",
+      "SubClassOf(<urn:x-sparkles:demo:agent-memory:vocab#PrimaryOwner> <urn:x-sparkles:demo:agent-memory:vocab#Team>)",
+      "Declaration(DataProperty(<urn:x-sparkles:demo:agent-memory:vocab#escalationChannel>))",
+      "DataPropertyDomain(<urn:x-sparkles:demo:agent-memory:vocab#escalationChannel> <urn:x-sparkles:demo:agent-memory:vocab#Team>)",
+      "DataPropertyRange(<urn:x-sparkles:demo:agent-memory:vocab#escalationChannel> xsd:string)",
+      "AnnotationAssertion(owl:deprecated <urn:x-sparkles:demo:agent-memory:vocab#escalationEmail> \"true\"^^xsd:boolean)"
+    ],
+    "removed": [],
+    "changeClass": "major"
+  },
+  "requiredChecks": [
+    {
+      "id": "owl-el-profile",
+      "kind": "owl-check",
+      "profile": "el",
+      "severity": "error",
+      "expectedOutcome": "pass"
+    },
+    {
+      "id": "shacl-v2-guard",
+      "kind": "shacl",
+      "shapesGraph": "urn:x-sparkles:demo:agent-memory:graph:shapes",
+      "severity": "error",
+      "expectedOutcomeBeforeRemediation": "fail",
+      "expectedOutcomeAfterRemediation": "pass"
+    },
+    {
+      "id": "competency-q01-q06",
+      "kind": "competency-suite",
+      "queries": [
+        "queries/Q01-memory-accepted-retrieval.rq",
+        "queries/Q02-temporal-point-in-time.rq",
+        "queries/Q03-temporal-interval-overlap.rq",
+        "queries/Q04-citation-and-lineage-accuracy.rq",
+        "queries/Q05-conflict-and-lifecycle-audit.rq",
+        "queries/Q06-auth-hidden-vs-missing.rq"
+      ],
+      "severity": "error",
+      "expectedOutcome": "pass"
+    }
+  ],
+  "negativeControl": {
+    "candidatePath": "migration/failing-candidate.ttl",
+    "candidateDigest": "sha256:03a8d64b30cc520581e8a6c57a2b8ddf010a26c3f983f7fd7a269af3550c8bf5",
+    "expectedHttpStatus": 422,
+    "expectedErrorCode": "write-rejected",
+    "expectedViolations": [
+      {
+        "focusNode": "urn:x-sparkles:demo:agent-memory:data:svc-legacy-gateway",
+        "resultPath": "urn:x-sparkles:demo:agent-memory:vocab#retentionDays",
+        "sourceConstraintComponent": "http://www.w3.org/ns/shacl#MinInclusiveConstraintComponent"
+      },
+      {
+        "focusNode": "urn:x-sparkles:demo:agent-memory:data:team-legacy-ops",
+        "resultPath": "urn:x-sparkles:demo:agent-memory:vocab#escalationChannel",
+        "sourceConstraintComponent": "http://www.w3.org/ns/shacl#MinCountConstraintComponent"
+      }
+    ]
+  }
+}

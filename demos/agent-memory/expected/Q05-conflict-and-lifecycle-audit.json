@@ -1,0 +1,49 @@
+{
+  "schemaVersion": 1,
+  "query": "queries/Q05-conflict-and-lifecycle-audit.rq",
+  "description": "Opposite-polarity candidate conflicts, explicit contradicts links, superseded review decisions, open NeedsEvidence queue, and withdrawn claims.",
+  "vars": [
+    "category",
+    "claim",
+    "related",
+    "detail"
+  ],
+  "rows": [
+    {
+      "category": "contradicts-link",
+      "claim": "urn:x-sparkles:demo:agent-memory:data:claim-ledger-owner-mirror",
+      "related": "urn:x-sparkles:demo:agent-memory:data:link-contradicts-mirror",
+      "detail": "contrary-evidence"
+    },
+    {
+      "category": "open-review-queue",
+      "claim": "urn:x-sparkles:demo:agent-memory:data:claim-billing-batch-hypothesis",
+      "related": "urn:x-sparkles:demo:agent-memory:data:dec-007",
+      "detail": "needs-evidence"
+    },
+    {
+      "category": "opposite-polarity",
+      "claim": "urn:x-sparkles:demo:agent-memory:data:claim-ledger-owner-mirror",
+      "related": "urn:x-sparkles:demo:agent-memory:data:claim-ledger-owner-not-platform",
+      "detail": "candidate-conflict"
+    },
+    {
+      "category": "opposite-polarity",
+      "claim": "urn:x-sparkles:demo:agent-memory:data:claim-ledger-owner-q1",
+      "related": "urn:x-sparkles:demo:agent-memory:data:claim-ledger-owner-not-platform",
+      "detail": "candidate-conflict"
+    },
+    {
+      "category": "superseded-decision",
+      "claim": "urn:x-sparkles:demo:agent-memory:data:claim-ledger-owner-v2",
+      "related": "urn:x-sparkles:demo:agent-memory:data:dec-004b",
+      "detail": "urn:x-sparkles:demo:agent-memory:data:dec-004a"
+    },
+    {
+      "category": "withdrawn-claim",
+      "claim": "urn:x-sparkles:demo:agent-memory:data:claim-ledger-owner-q1",
+      "related": "urn:x-sparkles:demo:agent-memory:data:withdrawal-001",
+      "detail": "2026-02-11T10:00:00Z"
+    }
+  ]
+}

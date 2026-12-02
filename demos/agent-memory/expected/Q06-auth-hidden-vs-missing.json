@@ -1,0 +1,105 @@
+{
+  "schemaVersion": 1,
+  "query": "queries/Q06-auth-hidden-vs-missing.rq",
+  "description": "Role-scoped visibility and hidden-vs-missing authorization equivalence between role:security-reviewer and role:public-agent.",
+  "vars": [
+    "graph",
+    "claim",
+    "predicate",
+    "object",
+    "revision",
+    "disposition"
+  ],
+  "roles": {
+    "role:security-reviewer": {
+      "authorizedGraphs": [
+        "urn:x-sparkles:demo:agent-memory:graph:sources-public",
+        "urn:x-sparkles:demo:agent-memory:graph:proposals-public",
+        "urn:x-sparkles:demo:agent-memory:graph:decisions",
+        "urn:x-sparkles:demo:agent-memory:graph:supports",
+        "urn:x-sparkles:demo:agent-memory:graph:accepted",
+        "urn:x-sparkles:demo:agent-memory:graph:sources-restricted",
+        "urn:x-sparkles:demo:agent-memory:graph:proposals-restricted",
+        "urn:x-sparkles:demo:agent-memory:graph:decisions-restricted",
+        "urn:x-sparkles:demo:agent-memory:graph:supports-restricted",
+        "urn:x-sparkles:demo:agent-memory:graph:accepted-restricted"
+      ],
+      "rows": [
+        {
+          "graph": "urn:x-sparkles:demo:agent-memory:graph:proposals-public",
+          "claim": "urn:x-sparkles:demo:agent-memory:data:claim-billing-batch-hypothesis",
+          "predicate": "urn:x-sparkles:demo:agent-memory:vocab#dependsOn",
+          "object": "urn:x-sparkles:demo:agent-memory:data:svc-ledger",
+          "revision": "urn:x-sparkles:demo:agent-memory:data:rev-postmortem-2026-02",
+          "disposition": "urn:x-sparkles:evidence:NeedsEvidence"
+        },
+        {
+          "graph": "urn:x-sparkles:demo:agent-memory:graph:proposals-public",
+          "claim": "urn:x-sparkles:demo:agent-memory:data:claim-billing-oncall-q1",
+          "predicate": "urn:x-sparkles:demo:agent-memory:vocab#onCallTeam",
+          "object": "urn:x-sparkles:demo:agent-memory:data:team-payments",
+          "revision": "urn:x-sparkles:demo:agent-memory:data:rev-handover-2026-01",
+          "disposition": "urn:x-sparkles:evidence:Accepted"
+        },
+        {
+          "graph": "urn:x-sparkles:demo:agent-memory:graph:proposals-restricted",
+          "claim": "urn:x-sparkles:demo:agent-memory:data:claim-security-billing-escalation",
+          "predicate": "urn:x-sparkles:demo:agent-memory:vocab#onCallTeam",
+          "object": "urn:x-sparkles:demo:agent-memory:data:team-security",
+          "revision": "urn:x-sparkles:demo:agent-memory:data:rev-security-brief-2026-02",
+          "disposition": "urn:x-sparkles:evidence:Accepted"
+        }
+      ]
+    },
+    "role:public-agent": {
+      "authorizedGraphs": [
+        "urn:x-sparkles:demo:agent-memory:graph:sources-public",
+        "urn:x-sparkles:demo:agent-memory:graph:proposals-public",
+        "urn:x-sparkles:demo:agent-memory:graph:decisions",
+        "urn:x-sparkles:demo:agent-memory:graph:supports",
+        "urn:x-sparkles:demo:agent-memory:graph:accepted"
+      ],
+      "rows": [
+        {
+          "graph": "urn:x-sparkles:demo:agent-memory:graph:proposals-public",
+          "claim": "urn:x-sparkles:demo:agent-memory:data:claim-billing-batch-hypothesis",
+          "predicate": "urn:x-sparkles:demo:agent-memory:vocab#dependsOn",
+          "object": "urn:x-sparkles:demo:agent-memory:data:svc-ledger",
+          "revision": "urn:x-sparkles:demo:agent-memory:data:rev-postmortem-2026-02",
+          "disposition": "urn:x-sparkles:evidence:NeedsEvidence"
+        },
+        {
+          "graph": "urn:x-sparkles:demo:agent-memory:graph:proposals-public",
+          "claim": "urn:x-sparkles:demo:agent-memory:data:claim-billing-oncall-q1",
+          "predicate": "urn:x-sparkles:demo:agent-memory:vocab#onCallTeam",
+          "object": "urn:x-sparkles:demo:agent-memory:data:team-payments",
+          "revision": "urn:x-sparkles:demo:agent-memory:data:rev-handover-2026-01",
+          "disposition": "urn:x-sparkles:evidence:Accepted"
+        }
+      ]
+    }
+  },
+  "hiddenVsMissingEquivalence": {
+    "callerRole": "role:public-agent",
+    "hiddenClaimIri": "urn:x-sparkles:demo:agent-memory:data:claim-security-billing-escalation",
+    "missingClaimIri": "urn:uuid:00000000-2100-4a10-8000-999999999999",
+    "sparqlRowsForHidden": [],
+    "sparqlRowsForMissing": [],
+    "resolveResponseForHidden": {
+      "status": 422,
+      "body": {
+        "code": "evidence-unavailable",
+        "reference": "probe",
+        "error": "evidence reference is unavailable"
+      }
+    },
+    "resolveResponseForMissing": {
+      "status": 422,
+      "body": {
+        "code": "evidence-unavailable",
+        "reference": "probe",
+        "error": "evidence reference is unavailable"
+      }
+    }
+  }
+}

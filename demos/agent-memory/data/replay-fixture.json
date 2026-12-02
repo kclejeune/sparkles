@@ -1,0 +1,194 @@
+{
+  "schemaVersion": 1,
+  "fixtureId": "sparkles.demo.2.1.agent-memory",
+  "dataset": "ops-memory-demo",
+  "datasetId": "11111111-2100-4a10-8000-000000000001",
+  "mainBranchId": "11111111-2100-4a10-8000-000000000001",
+  "scenarios": [
+    {
+      "id": "propose-and-replay",
+      "description": "Submitting POST /{ds}/claims with an idempotencyKey commits once, replays idempotently with identical payload, and refuses a divergent payload under the same key.",
+      "endpoint": "POST /ops-memory-demo/claims",
+      "mcpTool": "propose_claims",
+      "request": {
+        "idempotencyKey": "demo-2.1-ingest-handover-2026-01",
+        "sourceGraph": "urn:x-sparkles:demo:agent-memory:graph:sources-public",
+        "proposalGraph": "urn:x-sparkles:demo:agent-memory:graph:proposals-public",
+        "revisions": [
+          {
+            "key": "rev-handover",
+            "source": "urn:x-sparkles:demo:agent-memory:data:src-handover",
+            "sourceKey": "handover/2026-01",
+            "content": {
+              "text": "Handover note (Zürich cluster): ledger-svc is owned by Platform Core for Q1 2026, with billing-api on-call handled by Payments Ops.\n"
+            },
+            "publishedAt": "2026-01-10T08:30:00+01:00"
+          }
+        ],
+        "claims": [
+          {
+            "key": "c-billing-oncall",
+            "occurrenceKey": "handover-2026-01-billing-oncall",
+            "revision": { "key": "rev-handover" },
+            "proposition": "<urn:x-sparkles:demo:agent-memory:data:svc-billing-api> <urn:x-sparkles:demo:agent-memory:vocab#onCallTeam> <urn:x-sparkles:demo:agent-memory:data:team-payments>",
+            "kind": "reported",
+            "polarity": "positive",
+            "author": "urn:x-sparkles:demo:agent-memory:data:agent-ingester",
+            "scope": {
+              "urn:x-sparkles:demo:agent-memory:vocab#domainScope": "<urn:x-sparkles:demo:agent-memory:data:scope-platform-ops>"
+            },
+            "validity": {
+              "start": {
+                "kind": "known",
+                "earliest": "2026-01-01T00:00:00Z",
+                "latest": "2026-01-01T00:00:00Z",
+                "precision": "urn:x-sparkles:valid-time:Day",
+                "sourceValue": "2026-01-01T00:00:00Z"
+              },
+              "end": {
+                "kind": "unbounded",
+                "sourceValue": "until further notice"
+              },
+              "normalization": {
+                "status": "normalized",
+                "method": "urn:x-sparkles:demo:agent-memory:data:method-explicit-offset",
+                "methodVersion": "1",
+                "calendar": "urn:x-sparkles:valid-time:Gregorian"
+              }
+            }
+          }
+        ]
+      },
+      "firstResponse": {
+        "status": 200,
+        "committed": true,
+        "replayed": false,
+        "existingRecords": false
+      },
+      "replayResponse": {
+        "status": 200,
+        "committed": false,
+        "replayed": true,
+        "sameOperationIri": true,
+        "sameCommit": true
+      },
+      "conflictingPayloadResponse": {
+        "status": 409,
+        "code": "idempotency-conflict"
+      }
+    },
+    {
+      "id": "review-conflict-refusal",
+      "description": "Accepting ex:claim-ledger-owner-mirror under ops-memory (conflicts: refuse) fails with 409 evidence-conflict because ex:link-contradicts-mirror and ex:claim-ledger-owner-not-platform contradict it.",
+      "endpoint": "POST /ops-memory-demo/claims/review",
+      "mcpTool": "review_claims",
+      "request": {
+        "policy": "ops-memory",
+        "policyVersion": 1,
+        "ifHead": 8,
+        "idempotencyKey": "demo-2.1-review-mirror-accept-attempt",
+        "decisions": [
+          {
+            "key": "d-mirror",
+            "target": "urn:x-sparkles:demo:agent-memory:data:claim-ledger-owner-mirror",
+            "targetDigest": "sha256:1111111111111111111111111111111111111111111111111111111111111102",
+            "disposition": "accepted"
+          }
+        ]
+      },
+      "expectedResponse": {
+        "status": 409,
+        "code": "evidence-conflict",
+        "writesCommitted": 0
+      }
+    },
+    {
+      "id": "withdraw-and-refuse-reaccept",
+      "description": "Withdrawing ex:claim-ledger-owner-q1 ends support ex:sup-001, removes its projected triple from g:accepted, replays idempotently, and blocks any later re-acceptance with 409 target-withdrawn.",
+      "endpoint": "POST /ops-memory-demo/claims/withdraw",
+      "mcpTool": "withdraw_claims",
+      "request": {
+        "idempotencyKey": "demo-2.1-withdraw-ledger-q1",
+        "withdrawals": [
+          {
+            "key": "w1",
+            "target": "urn:x-sparkles:demo:agent-memory:data:claim-ledger-owner-q1",
+            "targetDigest": "sha256:1111111111111111111111111111111111111111111111111111111111111101"
+          }
+        ]
+      },
+      "firstResponse": {
+        "status": 200,
+        "committed": true,
+        "replayed": false,
+        "supportsEnded": ["urn:x-sparkles:demo:agent-memory:data:sup-001"],
+        "removedFromAccepted": [
+          "<urn:x-sparkles:demo:agent-memory:data:svc-ledger> <urn:x-sparkles:demo:agent-memory:vocab#ownedBy> <urn:x-sparkles:demo:agent-memory:data:team-platform>"
+        ]
+      },
+      "replayResponse": {
+        "status": 200,
+        "replayed": true,
+        "changedEmpty": true
+      },
+      "reacceptAttemptResponse": {
+        "status": 409,
+        "code": "target-withdrawn"
+      }
+    },
+    {
+      "id": "auth-hidden-vs-missing-equivalence",
+      "description": "When role:public-agent calls POST /{ds}/claims/resolve on a restricted-graph record IRI vs. a nonexistent IRI, both return byte-identical 422 evidence-unavailable envelopes (same status, code, and error message).",
+      "endpoint": "POST /ops-memory-demo/claims/resolve",
+      "mcpTool": "resolve_evidence",
+      "callerRole": "role:public-agent",
+      "restrictedProbe": {
+        "references": [
+          {
+            "key": "probe",
+            "record": {
+              "iri": "urn:x-sparkles:demo:agent-memory:data:claim-security-billing-escalation",
+              "kinds": ["Claim"]
+            }
+          }
+        ]
+      },
+      "missingProbe": {
+        "references": [
+          {
+            "key": "probe",
+            "record": {
+              "iri": "urn:uuid:00000000-2100-4a10-8000-999999999999",
+              "kinds": ["Claim"]
+            }
+          }
+        ]
+      },
+      "expectedEquivalentResponse": {
+        "status": 422,
+        "body": {
+          "code": "evidence-unavailable",
+          "reference": "probe",
+          "error": "evidence reference is unavailable"
+        }
+      },
+      "authorizedRole": "role:security-reviewer",
+      "expectedAuthorizedResponse": {
+        "status": 200,
+        "resolvedKeys": ["probe"],
+        "resolvedIri": "urn:x-sparkles:demo:agent-memory:data:claim-security-billing-escalation"
+      }
+    },
+    {
+      "id": "managed-graph-direct-write-refusal",
+      "description": "Ordinary SPARQL UPDATE or Graph Store writes targeting any protected C25 graph fail with 409 profile-managed-graph.",
+      "endpoint": "POST /ops-memory-demo/update",
+      "mcpTool": "sparql_update",
+      "targetGraph": "urn:x-sparkles:demo:agent-memory:graph:accepted",
+      "expectedResponse": {
+        "status": 409,
+        "code": "profile-managed-graph"
+      }
+    }
+  ]
+}

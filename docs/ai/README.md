@@ -275,6 +275,13 @@ separation and citation fidelity. It uses explicit entity seeds and does not est
 retrieval quality, model accuracy or latency. Shared-profile independence, accepted
 support ownership and dependent freshness remain planned. Roadmap items 81 and 340.
 
+The pre-release [agent-memory and ontology evolution fixture pack](../../demos/agent-memory/README.md)
+provides versioned OWL 2 and SHACL assets, a protected ontology-migration and rollback
+scenario, multi-graph C25 and C27 claim fixtures, six frozen competency queries with
+expected manifests, and an offline contract harness spanning CLI, MCP, Python and
+TypeScript. Item 462 remains open while cross-surface integration and framework adapters
+proceed.
+
 Idle scratch branches expire after the dataset's `memory.scratchBranches.ttl`, over HTTP
 and in a `sparkles mcp --loc --allow-update` session. A branch created with `keep: true`
 never expires, and an administrator turns a scratch branch into an ordinary one with

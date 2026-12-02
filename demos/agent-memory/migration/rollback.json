@@ -1,0 +1,46 @@
+{
+  "schemaVersion": 1,
+  "fixtureId": "sparkles.demo.2.1.agent-memory",
+  "rollbackId": "urn:uuid:7c420001-2100-4a10-8001-000000000103",
+  "migrationId": "urn:uuid:7c420001-2100-4a10-8001-000000000101",
+  "revertsReceiptIri": "urn:uuid:7c420001-2100-4a10-8001-000000000102",
+  "idempotencyKey": "demo-2.1-ontology-v2-rollback",
+  "operatorPrincipal": "urn:x-sparkles:principal:reviewer-claire",
+  "executedAt": "2026-03-05T16:00:00Z",
+  "reason": "Downstream alerting connector still requires ops:escalationEmail before v2 cutover window.",
+  "targetBranch": "main",
+  "ifHead": 15,
+  "restoreFromCommit": 12,
+  "rollbackCommit": 16,
+  "restoredArtifacts": {
+    "ontologyVersion": "1.0.0",
+    "ontologyIri": "urn:x-sparkles:demo:agent-memory:ontology:v1",
+    "ontologyPath": "ontology/v1/ops-memory.ttl",
+    "ontologyDigest": "sha256:695c16c1f938148f712f8af69e501c0b8ba7209e0c604ad51b44b05ac07f7389",
+    "shapesPath": "ontology/v1/shapes.ttl",
+    "shapesDigest": "sha256:99f880dfa41b78d3875558cd0a0a54afbd628372d2b8998320e3ca821dc37662"
+  },
+  "preservedInvariants": {
+    "historyAppendOnly": true,
+    "commit15RetainedInHistory": true,
+    "evidenceGraphsUntouched": [
+      "urn:x-sparkles:demo:agent-memory:graph:sources-public",
+      "urn:x-sparkles:demo:agent-memory:graph:proposals-public",
+      "urn:x-sparkles:demo:agent-memory:graph:sources-restricted",
+      "urn:x-sparkles:demo:agent-memory:graph:proposals-restricted",
+      "urn:x-sparkles:demo:agent-memory:graph:decisions",
+      "urn:x-sparkles:demo:agent-memory:graph:supports",
+      "urn:x-sparkles:demo:agent-memory:graph:accepted"
+    ],
+    "postRollbackQueriesMatchExpected": [
+      "queries/Q01-memory-accepted-retrieval.rq",
+      "queries/Q02-temporal-point-in-time.rq",
+      "queries/Q03-temporal-interval-overlap.rq",
+      "queries/Q04-citation-and-lineage-accuracy.rq",
+      "queries/Q05-conflict-and-lifecycle-audit.rq",
+      "queries/Q06-auth-hidden-vs-missing.rq"
+    ]
+  },
+  "cliPreviewCommand": "sparkles diff --loc db --from commit:12 --to commit:15 --format rdf-patch",
+  "rollbackMechanism": "Apply inverse RDF Patch of commit 15 to the ontology, shapes, and entities graphs in a single atomic commit with ifHead=15, leaving append-only commit history and C25 evidence graphs intact."
+}
