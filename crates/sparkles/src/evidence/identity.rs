@@ -828,7 +828,26 @@ pub(super) fn review_with_stamp(
         {
             check_authority(options.authority.as_ref())?;
             let origin_branch = recorded_branch.unwrap_or(branch);
-            let replay_info = if uniform_policy_refusal {
+            let prepared_vis = if uniform_policy_refusal {
+                Some(
+                    ReplayVisibility {
+                        access: access.as_ref(),
+                        write_access: options.write.as_ref(),
+                        head: &head,
+                        mask_preparation: &mask_preparation,
+                    }
+                    .prepare()?,
+                )
+            } else {
+                if let Some(a) = access.as_deref() {
+                    a.validate_bound_snapshot(&head)?;
+                }
+                if let Some(w) = options.write.as_deref() {
+                    w.validate_bound_snapshot(&head)?;
+                }
+                None
+            };
+            let replay_info = if let Some(vis) = prepared_vis.as_ref() {
                 resolve_replay_policy(
                     main,
                     logical,
@@ -837,17 +856,10 @@ pub(super) fn review_with_stamp(
                     r.name,
                     r.version,
                     &preparation,
-                    access.as_ref(),
-                    options.write.as_ref(),
+                    vis,
                 )?
             } else {
                 None
-            };
-            let visibility = ReplayVisibility {
-                access: access.as_ref(),
-                write_access: options.write.as_ref(),
-                head: &head,
-                mask_preparation: &mask_preparation,
             };
             let (out, map_revision) = match &replay_info {
                 Some(info) if info.policy.kind == super::super::contract::PolicyKind::Review => {
@@ -874,7 +886,7 @@ pub(super) fn review_with_stamp(
                         decisions,
                         Some(&dec_g),
                         sup_g.as_ref(),
-                        &visibility,
+                        prepared_vis.as_ref(),
                     )?;
                     (out, None)
                 }
@@ -899,12 +911,13 @@ pub(super) fn review_with_stamp(
                         &probe.operation_iri,
                         decisions,
                         Some(&dec_g),
-                        &maps_g,
-                        &visibility,
+                        Some(&maps_g),
+                        prepared_vis.as_ref(),
                     )?
                 }
                 None => {
                     let expected_dec = (!uniform_policy_refusal).then_some(&m.decisions);
+                    let expected_maps = (!uniform_policy_refusal).then_some(&m.maps);
                     verify_replayed_matching_decisions(
                         main,
                         options,
@@ -919,8 +932,8 @@ pub(super) fn review_with_stamp(
                         &probe.operation_iri,
                         decisions,
                         expected_dec,
-                        &m.maps,
-                        &visibility,
+                        expected_maps,
+                        prepared_vis.as_ref(),
                     )?
                 }
             };

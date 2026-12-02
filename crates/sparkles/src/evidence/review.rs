@@ -1541,8 +1541,7 @@ fn resolve_replay_policy(
     policy_name: &str,
     policy_version: u32,
     preparation: &crate::access::Preparation,
-    access: Option<&Arc<GraphAccess>>,
-    write_access: Option<&Arc<GraphAccess>>,
+    visibility: &PreparedReplayVisibility<'_>,
 ) -> Result<Option<ReplayPolicyInfo>> {
     let origin_store = if origin_branch == logical.store().branch_id() {
         Some(logical.store())
@@ -1574,8 +1573,7 @@ fn resolve_replay_policy(
                     &orig_policy.supports,
                     &orig_policy.output,
                 ] {
-                    if !can_read_branch_iri(access, g) || !can_read_write_view_iri(write_access, g)
-                    {
+                    if !visibility.graph_visible(g) {
                         return Err(hidden_or_missing_policy(policy_name));
                     }
                 }
@@ -1603,9 +1601,7 @@ fn resolve_replay_policy(
                     return Ok(None);
                 }
                 for g in identity::required_graphs(&orig_settings, orig_mp) {
-                    if !can_read_branch_iri(access, &g)
-                        || !can_read_write_view_iri(write_access, &g)
-                    {
+                    if !visibility.graph_visible(&g) {
                         return Err(hidden_or_missing_policy(policy_name));
                     }
                 }
@@ -1649,36 +1645,69 @@ struct ReplayVisibility<'a> {
     mask_preparation: &'a crate::access::Preparation,
 }
 
-impl ReplayVisibility<'_> {
-    fn graph_visible(&self, graph: &str) -> bool {
-        can_read_branch_iri(self.access, graph) && can_read_write_view_iri(self.write_access, graph)
-    }
+struct PreparedReplayVisibility<'a> {
+    read_view: Option<crate::access::PreparedView>,
+    write_view: Option<crate::access::PreparedView>,
+    mask_preparation: &'a crate::access::Preparation,
+}
 
-    fn masks_triples(&self) -> bool {
-        self.access.is_some_and(|a| a.hides_triples())
-            || self.write_access.is_some_and(|w| w.hides_triples())
-    }
-
-    fn prepare_masked(
-        &self,
-    ) -> Result<(
-        Option<crate::access::PreparedView>,
-        Option<crate::access::PreparedView>,
-    )> {
-        if !self.masks_triples() {
-            return Ok((None, None));
-        }
+impl<'a> ReplayVisibility<'a> {
+    /// Validate both caller grants against `self.head` (refusing any graph-only or
+    /// triple-masked `GraphAccess::bound` grant bound to a different snapshot) and
+    /// evaluate any undecided guards against `self.head` under `self.mask_preparation`.
+    fn prepare(&self) -> Result<PreparedReplayVisibility<'a>> {
+        let map_err = |e: Error| match e {
+            Error::Unsupported(m) => managed(ManagedErrorKind::IncompleteEvidence, m),
+            e => e,
+        };
         let read_view = self
             .access
-            .filter(|a| a.hides_triples())
-            .map(|a| a.masked_controlled(self.head, self.mask_preparation))
+            .map(|a| {
+                a.masked_controlled(self.head, self.mask_preparation)
+                    .map_err(map_err)
+            })
             .transpose()?;
         let write_view = self
             .write_access
-            .filter(|w| w.hides_triples())
-            .map(|w| w.masked_controlled(self.head, self.mask_preparation))
+            .map(|w| {
+                w.masked_controlled(self.head, self.mask_preparation)
+                    .map_err(map_err)
+            })
             .transpose()?;
-        Ok((read_view, write_view))
+        Ok(PreparedReplayVisibility {
+            read_view,
+            write_view,
+            mask_preparation: self.mask_preparation,
+        })
+    }
+}
+
+impl PreparedReplayVisibility<'_> {
+    fn graph_visible(&self, graph: &str) -> bool {
+        let term = Term::NamedNode(NamedNode::new_unchecked(graph));
+        let read_ok = self
+            .read_view
+            .as_ref()
+            .is_some_and(|v| v.readable(Some(&term)));
+        let write_ok = self
+            .write_view
+            .as_ref()
+            .is_none_or(|v| v.readable(Some(&term)));
+        read_ok && write_ok
+    }
+
+    fn masked_reads(&self) -> (Option<Reads<'_>>, Option<Reads<'_>>) {
+        let read_seen = self
+            .read_view
+            .as_ref()
+            .filter(|v| v.hides_triples())
+            .map(|v| Reads::from_prepared(self.mask_preparation, v));
+        let write_seen = self
+            .write_view
+            .as_ref()
+            .filter(|v| v.hides_triples())
+            .map(|v| Reads::from_prepared(self.mask_preparation, v));
+        (read_seen, write_seen)
     }
 }
 
@@ -1719,20 +1748,11 @@ fn verify_replayed_review_decisions(
     decisions: &[DecisionInput],
     expected_decisions: Option<&G>,
     expected_supports: Option<&G>,
-    visibility: &ReplayVisibility<'_>,
+    visibility: Option<&PreparedReplayVisibility<'_>>,
 ) -> Result<Vec<Decided>> {
-    let fallback_mode = expected_decisions.is_none() || expected_supports.is_none();
-    let (read_mask, write_mask) = if fallback_mode {
-        visibility.prepare_masked()?
-    } else {
-        (None, None)
-    };
-    let mut read_seen = read_mask
-        .as_ref()
-        .map(|v| Reads::from_prepared(visibility.mask_preparation, v));
-    let mut write_seen = write_mask
-        .as_ref()
-        .map(|v| Reads::from_prepared(visibility.mask_preparation, v));
+    let (mut read_seen, mut write_seen) = visibility
+        .map(PreparedReplayVisibility::masked_reads)
+        .unwrap_or((None, None));
     let support_graphs: Vec<G> = match expected_supports {
         Some(sup) => vec![sup.clone()],
         None => settings
@@ -1747,6 +1767,7 @@ fn verify_replayed_review_decisions(
     let support_class = Term::NamedNode(NamedNode::new_unchecked(
         sparkles_core::evidence::resolve::kind_iri(RecordKind::AcceptanceSupport),
     ));
+    let op_term = Term::NamedNode(probe_operation_iri.clone());
     let mut out = Vec::with_capacity(decisions.len());
     for d in decisions {
         let placeholder_graph = expected_decisions.map(|g| &g.0).unwrap_or(&records[0].0);
@@ -1766,7 +1787,7 @@ fn verify_replayed_review_decisions(
             sparkles_core::evidence::write::ExistingRecord::Present { graph, .. }
                 if expected_decisions.is_none()
                     && settings.decisions.iter().any(|g| g == graph.as_str())
-                    && !visibility.graph_visible(graph.as_str()) =>
+                    && visibility.is_some_and(|v| !v.graph_visible(graph.as_str())) =>
             {
                 return Err(hidden_or_missing_policy(policy_name));
             }
@@ -1794,15 +1815,22 @@ fn verify_replayed_review_decisions(
                 ));
             }
         };
-        if expected_decisions.is_none()
-            && !triple_visible_in_views(
+        if visibility.is_some()
+            && (!triple_visible_in_views(
                 &mut read_seen,
                 &mut write_seen,
                 iri.as_str(),
                 "http://www.w3.org/1999/02/22-rdf-syntax-ns#type",
                 &decision_class,
                 decision_graph.0.as_str(),
-            )?
+            )? || !triple_visible_in_views(
+                &mut read_seen,
+                &mut write_seen,
+                iri.as_str(),
+                &ev("availabilityReceipt"),
+                &op_term,
+                decision_graph.0.as_str(),
+            )?)
         {
             return Err(hidden_or_missing_policy(policy_name));
         }
@@ -1841,7 +1869,7 @@ fn verify_replayed_review_decisions(
                             ),
                         ));
                     };
-                    if expected_decisions.is_none()
+                    if visibility.is_some()
                         && !triple_visible_in_views(
                             &mut read_seen,
                             &mut write_seen,
@@ -1901,7 +1929,8 @@ fn verify_replayed_review_decisions(
         let support = rv::support_iri(main.dataset_id(), &options.principal, &iri, control)?;
         let (present, support_graph) = match state.reads.record(&support, &support_graphs)? {
             sparkles_core::evidence::write::ExistingRecord::Present { graph, .. }
-                if expected_supports.is_none() && !visibility.graph_visible(graph.as_str()) =>
+                if expected_supports.is_none()
+                    && visibility.is_some_and(|v| !v.graph_visible(graph.as_str())) =>
             {
                 return Err(hidden_or_missing_policy(policy_name));
             }
@@ -1925,15 +1954,22 @@ fn verify_replayed_review_decisions(
                         ),
                     ));
                 }
-                if expected_supports.is_none()
-                    && !triple_visible_in_views(
+                if visibility.is_some()
+                    && (!triple_visible_in_views(
                         &mut read_seen,
                         &mut write_seen,
                         support.as_str(),
                         "http://www.w3.org/1999/02/22-rdf-syntax-ns#type",
                         &support_class,
                         sup_g.0.as_str(),
-                    )?
+                    )? || !triple_visible_in_views(
+                        &mut read_seen,
+                        &mut write_seen,
+                        support.as_str(),
+                        &ev("availabilityReceipt"),
+                        &op_term,
+                        sup_g.0.as_str(),
+                    )?)
                 {
                     return Err(hidden_or_missing_policy(policy_name));
                 }
@@ -1969,7 +2005,7 @@ fn verify_replayed_review_decisions(
                     })
                     .collect(),
             );
-            if expected_supports.is_none() {
+            if visibility.is_some() {
                 for conflict in &nodes {
                     if !triple_visible_in_views(
                         &mut read_seen,
@@ -2016,24 +2052,16 @@ fn verify_replayed_matching_decisions(
     probe_operation_iri: &NamedNode,
     decisions: &[DecisionInput],
     expected_decisions: Option<&G>,
-    maps_graph: &G,
-    visibility: &ReplayVisibility<'_>,
+    expected_maps: Option<&G>,
+    visibility: Option<&PreparedReplayVisibility<'_>>,
 ) -> Result<(Vec<Decided>, Option<NamedNode>)> {
-    let fallback_mode = expected_decisions.is_none();
-    let (read_mask, write_mask) = if fallback_mode {
-        visibility.prepare_masked()?
-    } else {
-        (None, None)
-    };
-    let mut read_seen = read_mask
-        .as_ref()
-        .map(|v| Reads::from_prepared(visibility.mask_preparation, v));
-    let mut write_seen = write_mask
-        .as_ref()
-        .map(|v| Reads::from_prepared(visibility.mask_preparation, v));
+    let (mut read_seen, mut write_seen) = visibility
+        .map(PreparedReplayVisibility::masked_reads)
+        .unwrap_or((None, None));
     let decision_class = Term::NamedNode(NamedNode::new_unchecked(
         sparkles_core::evidence::resolve::kind_iri(RecordKind::ReviewDecision),
     ));
+    let op_term = Term::NamedNode(probe_operation_iri.clone());
     let mut out = Vec::with_capacity(decisions.len());
     for d in decisions {
         let placeholder_graph = expected_decisions.map(|g| &g.0).unwrap_or(&records[0].0);
@@ -2053,7 +2081,7 @@ fn verify_replayed_matching_decisions(
             sparkles_core::evidence::write::ExistingRecord::Present { graph, .. }
                 if expected_decisions.is_none()
                     && settings.decisions.iter().any(|g| g == graph.as_str())
-                    && !visibility.graph_visible(graph.as_str()) =>
+                    && visibility.is_some_and(|v| !v.graph_visible(graph.as_str())) =>
             {
                 return Err(hidden_or_missing_policy(policy_name));
             }
@@ -2078,15 +2106,22 @@ fn verify_replayed_matching_decisions(
                         ),
                     ));
                 }
-                if expected_decisions.is_none()
-                    && !triple_visible_in_views(
+                if visibility.is_some()
+                    && (!triple_visible_in_views(
                         &mut read_seen,
                         &mut write_seen,
                         iri.as_str(),
                         "http://www.w3.org/1999/02/22-rdf-syntax-ns#type",
                         &decision_class,
                         dec_g.0.as_str(),
-                    )?
+                    )? || !triple_visible_in_views(
+                        &mut read_seen,
+                        &mut write_seen,
+                        iri.as_str(),
+                        &ev("availabilityReceipt"),
+                        &op_term,
+                        dec_g.0.as_str(),
+                    )?)
                 {
                     return Err(hidden_or_missing_policy(policy_name));
                 }
@@ -2114,50 +2149,89 @@ fn verify_replayed_matching_decisions(
             conflicts: Vec::new(),
         });
     }
-    // the revision the first answer published, recorded with its receipt
-    let (published, _) = state.reads.subjects_up_to(
-        &ev("availabilityReceipt"),
-        &Term::NamedNode(probe_operation_iri.clone()),
-        maps_graph.0.as_str(),
-        MAX_DECISIONS + 2,
-    )?;
+    // The revision the first answer published, recorded with its receipt. When historical
+    // configuration is unavailable (`expected_maps == None`), search all protected
+    // identity-role graphs (every eligible `MatchingPolicy::maps` location) so moving
+    // `MatchingPolicy::maps` preserves `map_revision` for authorized callers while
+    // refusing uniformly whenever the map graph or its publication association is hidden.
+    let map_graphs: Vec<G> = match expected_maps {
+        Some(mg) => vec![mg.clone()],
+        None => settings
+            .identity
+            .iter()
+            .map(|g| (NamedNode::new_unchecked(g), capability.protection(g)))
+            .collect(),
+    };
     let map_class = Term::NamedNode(NamedNode::new_unchecked(
         sparkles_core::evidence::resolve::kind_iri(RecordKind::ResolutionMap),
     ));
-    let mut map_revision = None;
-    for s in published {
-        if state.reads.contains(
-            s.as_str(),
-            "http://www.w3.org/1999/02/22-rdf-syntax-ns#type",
-            &map_class,
-            maps_graph.0.as_str(),
-        )? {
-            if !state
-                .reads
-                .authenticated(s.as_str(), maps_graph.0.as_str(), maps_graph.1)?
-            {
-                return Err(managed(
-                    ManagedErrorKind::ImmutableRecordConflict,
-                    format!(
-                        "map revision <{}> from replayed operation <{}> is not authenticated",
+    let mut map_revision: Option<NamedNode> = None;
+    for mg in &map_graphs {
+        let (published, _) = state.reads.subjects_up_to(
+            &ev("availabilityReceipt"),
+            &op_term,
+            mg.0.as_str(),
+            MAX_DECISIONS + 2,
+        )?;
+        for s in published {
+            if state.reads.contains(
+                s.as_str(),
+                "http://www.w3.org/1999/02/22-rdf-syntax-ns#type",
+                &map_class,
+                mg.0.as_str(),
+            )? {
+                if visibility.is_some_and(|v| !v.graph_visible(mg.0.as_str())) {
+                    return Err(hidden_or_missing_policy(policy_name));
+                }
+                if !state.reads.authenticated(s.as_str(), mg.0.as_str(), mg.1)? {
+                    return Err(managed(
+                        ManagedErrorKind::ImmutableRecordConflict,
+                        format!(
+                            "map revision <{}> from replayed operation <{}> is not authenticated",
+                            s.as_str(),
+                            probe_operation_iri.as_str()
+                        ),
+                    ));
+                }
+                if visibility.is_some()
+                    && (!triple_visible_in_views(
+                        &mut read_seen,
+                        &mut write_seen,
                         s.as_str(),
-                        probe_operation_iri.as_str()
-                    ),
-                ));
+                        "http://www.w3.org/1999/02/22-rdf-syntax-ns#type",
+                        &map_class,
+                        mg.0.as_str(),
+                    )? || !triple_visible_in_views(
+                        &mut read_seen,
+                        &mut write_seen,
+                        s.as_str(),
+                        &ev("availabilityReceipt"),
+                        &op_term,
+                        mg.0.as_str(),
+                    )? || !triple_visible_in_views(
+                        &mut read_seen,
+                        &mut write_seen,
+                        s.as_str(),
+                        "http://www.w3.org/ns/prov#wasGeneratedBy",
+                        &op_term,
+                        mg.0.as_str(),
+                    )?)
+                {
+                    return Err(hidden_or_missing_policy(policy_name));
+                }
+                if let Some(prev) = &map_revision
+                    && prev != &s
+                {
+                    return Err(managed(
+                        ManagedErrorKind::ImmutableRecordConflict,
+                        format!(
+                            "replayed operation <{}> published multiple map revisions",
+                            probe_operation_iri.as_str()
+                        ),
+                    ));
+                }
+                map_revision = Some(s);
             }
-            if expected_decisions.is_none()
-                && !triple_visible_in_views(
-                    &mut read_seen,
-                    &mut write_seen,
-                    s.as_str(),
-                    "http://www.w3.org/1999/02/22-rdf-syntax-ns#type",
-                    &map_class,
-                    maps_graph.0.as_str(),
-                )?
-            {
-                return Err(hidden_or_missing_policy(policy_name));
-            }
-            map_revision = Some(s);
         }
     }
     Ok((out, map_revision))
@@ -2372,7 +2446,26 @@ fn review_inner(
         {
             check_authority(options.authority.as_ref())?;
             let origin_branch = recorded_branch.unwrap_or(branch);
-            let replay_info = if uniform_policy_refusal {
+            let prepared_vis = if uniform_policy_refusal {
+                Some(
+                    ReplayVisibility {
+                        access: access.as_ref(),
+                        write_access: options.write.as_ref(),
+                        head: &head,
+                        mask_preparation: &mask_preparation,
+                    }
+                    .prepare()?,
+                )
+            } else {
+                if let Some(a) = access.as_deref() {
+                    a.validate_bound_snapshot(&head)?;
+                }
+                if let Some(w) = options.write.as_deref() {
+                    w.validate_bound_snapshot(&head)?;
+                }
+                None
+            };
+            let replay_info = if let Some(vis) = prepared_vis.as_ref() {
                 resolve_replay_policy(
                     main,
                     logical,
@@ -2381,17 +2474,10 @@ fn review_inner(
                     policy_name,
                     policy_version,
                     &preparation,
-                    access.as_ref(),
-                    options.write.as_ref(),
+                    vis,
                 )?
             } else {
                 None
-            };
-            let visibility = ReplayVisibility {
-                access: access.as_ref(),
-                write_access: options.write.as_ref(),
-                head: &head,
-                mask_preparation: &mask_preparation,
             };
             let (out, map_revision) = match &replay_info {
                 Some(info) if info.policy.kind == super::contract::PolicyKind::Matching => {
@@ -2415,8 +2501,8 @@ fn review_inner(
                         &probe.operation_iri,
                         decisions,
                         Some(&dec_g),
-                        &maps_g,
-                        &visibility,
+                        Some(&maps_g),
+                        prepared_vis.as_ref(),
                     )?
                 }
                 Some(info) => {
@@ -2443,7 +2529,7 @@ fn review_inner(
                         decisions,
                         Some(&dec_g),
                         sup_g.as_ref().or(Some(&p.supports)),
-                        &visibility,
+                        prepared_vis.as_ref(),
                     )?;
                     (out, None)
                 }
@@ -2465,7 +2551,7 @@ fn review_inner(
                         decisions,
                         expected_dec,
                         expected_sup,
-                        &visibility,
+                        prepared_vis.as_ref(),
                     )?;
                     (out, None)
                 }

@@ -4073,18 +4073,24 @@ fn same_version_policy_kind_change_enforces_original_visibility_and_kind_on_repl
 #[test]
 fn unactivated_matching_replay_enforces_decision_graph_visibility() {
     const DECISIONS_B: &str = "urn:ev:decisions-b";
+    const MAPS_B: &str = "urn:ev:maps-b";
     const MAP_B: &str = "urn:ev:map-b";
+    const EV_RECEIPT: &str = "urn:x-sparkles:evidence:availabilityReceipt";
+    const PROV_GENERATED_BY: &str = "http://www.w3.org/ns/prov#wasGeneratedBy";
 
     let matching_settings =
-        |decisions_graph: &str, map_output: &str, alt_output: &str| -> Settings {
+        |decisions_graph: &str, maps_graph: &str, map_output: &str, alt_output: &str| -> Settings {
             let mut s = settings(1);
             s.decisions = vec![DECISIONS.into(), DECISIONS_B.into()];
+            s.identity = vec![IDENTITIES.into(), MAPS.into(), MAPS_B.into()];
             s.projections = vec![OUTPUT.into(), MAP.into(), MAP_B.into()];
             let mut alt = s.matching_policies.get("people").unwrap().clone();
             let mp = s.matching_policies.get_mut("people").unwrap();
             mp.decisions = decisions_graph.into();
+            mp.maps = maps_graph.into();
             mp.output = map_output.into();
             alt.decisions = DECISIONS_B.into();
+            alt.maps = MAPS_B.into();
             alt.output = alt_output.into();
             s.matching_policies.insert("alt-people".to_string(), alt);
             s
@@ -4094,7 +4100,7 @@ fn unactivated_matching_replay_enforces_decision_graph_visibility() {
     let ds = Dataset::open(dir.path()).unwrap();
     evidence::configure(
         &ds,
-        &matching_settings(DECISIONS, MAP, MAP_B),
+        &matching_settings(DECISIONS, MAPS, MAP, MAP_B),
         &Control::none(),
     )
     .unwrap();
@@ -4166,17 +4172,28 @@ fn unactivated_matching_replay_enforces_decision_graph_visibility() {
     assert_eq!(first.policy.as_ref().unwrap().kind, PolicyKind::Matching);
     assert!(first.payload.map_revision.is_some());
 
-    // Reconfigure matching policy at same version = 1 moving decisions to DECISIONS_B
-    // and output to MAP_B while keeping DECISIONS registered and protected.
+    // Reconfigure matching policy at same version = 1 moving decisions to DECISIONS_B,
+    // maps to MAPS_B, and output to MAP_B while keeping DECISIONS and MAPS registered
+    // and protected.
     evidence::configure(
         &ds,
-        &matching_settings(DECISIONS_B, MAP_B, MAP),
+        &matching_settings(DECISIONS_B, MAPS_B, MAP_B, MAP),
         &Control::none(),
     )
     .unwrap();
 
-    // Caller authorized on current matching policy graphs (DECISIONS_B, MAPS, MAP_B,
-    // IDENTITIES) but lacking original DECISIONS must receive uniform Invalid refusal.
+    let replay_head = ds.store().head_commit().seq;
+    let make_req = |grants: ActiveGrants| {
+        let mut req = WriteContractRequest::new(principal.clone(), BranchPin::main(), grants);
+        req.precondition.head = HeadPrecondition::at(replay_head);
+        req.precondition.expected_policy = Some(PolicyTarget::versioned("people", 1));
+        req.precondition.idempotency_key = Some("match-unact-vis-key".into());
+        req
+    };
+
+    // 1. Caller authorized on current matching policy graphs (DECISIONS_B, MAPS_B,
+    // MAP_B, IDENTITIES) plus MAPS but lacking original DECISIONS must receive uniform
+    // Invalid refusal.
     let no_orig_decisions = Arc::new(GraphAccess::graphs(
         Graphs::Only(GraphRule::new(
             [
@@ -4185,6 +4202,7 @@ fn unactivated_matching_replay_enforces_decision_graph_visibility() {
                 IDENTITIES,
                 DECISIONS_B,
                 MAPS,
+                MAPS_B,
                 MAP,
                 MAP_B,
                 OUTPUT,
@@ -4198,6 +4216,7 @@ fn unactivated_matching_replay_enforces_decision_graph_visibility() {
                 IDENTITIES,
                 DECISIONS_B,
                 MAPS,
+                MAPS_B,
                 MAP,
                 MAP_B,
                 OUTPUT,
@@ -4205,27 +4224,19 @@ fn unactivated_matching_replay_enforces_decision_graph_visibility() {
             &[],
         )),
     ));
-    let mut read_restricted = |_: &Dataset, _: &str| Some(no_orig_decisions.clone());
-    let mut restricted_req = WriteContractRequest::new(
-        principal,
-        BranchPin::main(),
-        ActiveGrants::read_write(
-            Some("user:bob".into()),
-            no_orig_decisions.clone(),
-            None,
-            None,
-        ),
-    );
-    restricted_req.precondition.head = HeadPrecondition::at(ds.store().head_commit().seq);
-    restricted_req.precondition.expected_policy = Some(PolicyTarget::versioned("people", 1));
-    restricted_req.precondition.idempotency_key = Some("match-unact-vis-key".into());
+    let mut read_no_orig_dec = |_: &Dataset, _: &str| Some(no_orig_decisions.clone());
     let err = execute_review(
         None,
         &ds,
         &ds,
         std::slice::from_ref(&decision),
-        &restricted_req,
-        &mut read_restricted,
+        &make_req(ActiveGrants::read_write(
+            Some("user:bob".into()),
+            no_orig_decisions.clone(),
+            None,
+            None,
+        )),
+        &mut read_no_orig_dec,
     )
     .unwrap_err();
     assert!(
@@ -4233,24 +4244,377 @@ fn unactivated_matching_replay_enforces_decision_graph_visibility() {
         "unactivated matching replay lacking original DECISIONS must return uniform Invalid refusal, got {err:?}"
     );
 
-    // Caller authorized on both original DECISIONS and current matching policy graphs
-    // receives the authenticated replay with omitted unprovable policy metadata.
-    let mut replay_full = write_all;
-    replay_full.precondition.head = HeadPrecondition::at(ds.store().head_commit().seq);
-    replay_full.precondition.expected_policy = Some(PolicyTarget::versioned("people", 1));
-    replay_full.precondition.idempotency_key = Some("match-unact-vis-key".into());
+    // 2. Caller authorized on original DECISIONS and current matching policy graphs
+    // (including new MAPS_B) but lacking original MAPS must receive uniform Invalid
+    // refusal rather than dropping map_revision or disclosing MAPS.
+    let no_orig_maps = Arc::new(GraphAccess::graphs(
+        Graphs::Only(GraphRule::new(
+            [
+                SOURCES,
+                CLAIMS,
+                IDENTITIES,
+                DECISIONS,
+                DECISIONS_B,
+                MAPS_B,
+                MAP,
+                MAP_B,
+                OUTPUT,
+            ],
+            &[],
+        )),
+        Graphs::Only(GraphRule::new(
+            [
+                SOURCES,
+                CLAIMS,
+                IDENTITIES,
+                DECISIONS,
+                DECISIONS_B,
+                MAPS_B,
+                MAP,
+                MAP_B,
+                OUTPUT,
+            ],
+            &[],
+        )),
+    ));
+    let mut read_no_orig_maps = |_: &Dataset, _: &str| Some(no_orig_maps.clone());
+    let err = execute_review(
+        None,
+        &ds,
+        &ds,
+        std::slice::from_ref(&decision),
+        &make_req(ActiveGrants::read_write(
+            Some("user:carol".into()),
+            no_orig_maps.clone(),
+            None,
+            None,
+        )),
+        &mut read_no_orig_maps,
+    )
+    .unwrap_err();
+    assert!(
+        matches!(err, Error::Invalid(_)),
+        "unactivated matching replay lacking original MAPS after maps move must return uniform Invalid refusal, got {err:?}"
+    );
+
+    // 3. Readable MAPS with visible map rdf:type but masked publication association
+    // (ev:availabilityReceipt and/or prov:wasGeneratedBy) must receive uniform Invalid
+    // refusal, independently on the branch read grant and the write grant.
+    let mask_maps_predicates = |name: &str, predicates: &[&str]| -> Arc<GraphAccess> {
+        Arc::new(GraphAccess::with_triples(
+            Graphs::All,
+            Graphs::All,
+            TripleRules {
+                rules: vec![Rule {
+                    protection: Arc::new(Protection {
+                        name: name.into(),
+                        predicates: Some(predicates.iter().map(|p| (*p).to_string()).collect()),
+                        classes: None,
+                        subclasses: false,
+                        graphs: Some(Graphs::Only(GraphRule::new([MAPS], &[]))),
+                        pattern: None,
+                        prefixes: BTreeMap::new(),
+                        hide_inferences: false,
+                    }),
+                    read: Graphs::none(),
+                    write: Graphs::All,
+                }],
+                caller: Caller::default(),
+                limits: Limits::default(),
+            },
+        ))
+    };
+
+    for (label, predicates) in [
+        (
+            "both-publication-predicates",
+            &[EV_RECEIPT, PROV_GENERATED_BY][..],
+        ),
+        ("receipt-only", &[EV_RECEIPT][..]),
+        ("was-generated-by-only", &[PROV_GENERATED_BY][..]),
+    ] {
+        let masked_grant = mask_maps_predicates(label, predicates);
+
+        // 3a. Masked on branch read grant, unrestricted write grant.
+        let mut read_masked = |_: &Dataset, _: &str| Some(masked_grant.clone());
+        let err = execute_review(
+            None,
+            &ds,
+            &ds,
+            std::slice::from_ref(&decision),
+            &make_req(ActiveGrants::unrestricted()),
+            &mut read_masked,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err, Error::Invalid(_)),
+            "matching replay with {label} masked on branch read grant must return uniform Invalid refusal, got {err:?}"
+        );
+
+        // 3b. Unrestricted branch read grant, masked on write grant.
+        let err = execute_review(
+            None,
+            &ds,
+            &ds,
+            std::slice::from_ref(&decision),
+            &make_req(ActiveGrants::read_write(
+                Some("user:dave".into()),
+                masked_grant.clone(),
+                None,
+                None,
+            )),
+            &mut read_all,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err, Error::Invalid(_)),
+            "matching replay with {label} masked on write grant must return uniform Invalid refusal, got {err:?}"
+        );
+    }
+
+    // 4. Caller authorized on both original (DECISIONS, MAPS) and current (DECISIONS_B,
+    // MAPS_B, MAP_B, IDENTITIES) graphs receives the authenticated replay with the
+    // original map_revision preserved even after MatchingPolicy::maps moved.
     let replayed = execute_review(
         None,
         &ds,
         &ds,
         std::slice::from_ref(&decision),
-        &replay_full,
+        &make_req(ActiveGrants::unrestricted()),
         &mut read_all,
     )
-    .expect("authorized unactivated matching replay succeeds");
+    .expect("authorized unactivated matching replay succeeds after maps move");
     assert!(replayed.replayed);
     assert_eq!(replayed.coordinates.commit, first.coordinates.commit);
     assert_eq!(replayed.payload.map_revision, first.payload.map_revision);
+    assert!(replayed.policy.is_none());
+}
+
+#[test]
+fn stale_bound_graph_only_grant_is_refused_on_unactivated_replay() {
+    const DECISIONS_B: &str = "urn:ev:decisions-b";
+    const OUTPUT_B: &str = "urn:ev:accepted-b";
+
+    struct CommitAwareGuard {
+        allow_commit: u64,
+        graph: &'static str,
+    }
+
+    impl GuardDecision for CommitAwareGuard {
+        fn exempt(&self, snap: &Arc<Snapshot>) -> Vec<String> {
+            if snap.commit == self.allow_commit {
+                vec![self.graph.into()]
+            } else {
+                Vec::new()
+            }
+        }
+
+        fn exempt_controlled(
+            &self,
+            snap: &sparkles::access::GuardSnapshot<'_>,
+            preparation: &Preparation,
+        ) -> sparkles::Result<sparkles::access::Exemptions> {
+            let mut out = sparkles::access::Exemptions::new(preparation)?;
+            if snap.commit() == self.allow_commit {
+                out.push(self.graph)?;
+            }
+            Ok(out)
+        }
+    }
+
+    let review_settings = |decisions_graph: &str, output_graph: &str, alt_output: &str| {
+        let mut s = settings(1);
+        s.decisions = vec![DECISIONS.into(), DECISIONS_B.into()];
+        s.projections = vec![OUTPUT.into(), OUTPUT_B.into(), MAP.into()];
+        let mut alt = s.policies.get("main").unwrap().clone();
+        let main_pol = s.policies.get_mut("main").unwrap();
+        main_pol.decisions = decisions_graph.into();
+        main_pol.output = output_graph.into();
+        alt.decisions = DECISIONS_B.into();
+        alt.output = alt_output.into();
+        s.policies.insert("alt".to_string(), alt);
+        s
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let ds = Dataset::open(dir.path()).unwrap();
+    evidence::configure(
+        &ds,
+        &review_settings(DECISIONS, OUTPUT, OUTPUT_B),
+        &Control::none(),
+    )
+    .unwrap();
+
+    let principal = iri("urn:x-sparkles:principal:alice");
+    let mut read_all = |_: &Dataset, _: &str| Some(Arc::new(GraphAccess::all()));
+    let write_all = WriteContractRequest::new(
+        principal.clone(),
+        BranchPin::main(),
+        ActiveGrants::unrestricted(),
+    );
+
+    let prop = execute_propose(
+        None,
+        &ds,
+        &ds,
+        &claim_batch("src-stale", "occ-stale", None),
+        &write_all,
+        None,
+        None,
+        None,
+        None,
+        &mut read_all,
+    )
+    .expect("proposal");
+    let claim = prop
+        .payload
+        .records
+        .iter()
+        .find(|r| r.key == "claim")
+        .unwrap()
+        .clone();
+    let decision = DecisionInput {
+        key: "d-stale".into(),
+        target: claim.iri.clone(),
+        target_digest: claim.digest,
+        disposition: Disposition::Accepted,
+        supersedes: None,
+    };
+
+    let mut first_req = write_all.clone();
+    first_req.precondition.head = HeadPrecondition::at(ds.store().head_commit().seq);
+    first_req.precondition.expected_policy = Some(PolicyTarget::versioned("main", 1));
+    first_req.precondition.idempotency_key = Some("stale-bound-guard-key".into());
+    let first = execute_review(
+        None,
+        &ds,
+        &ds,
+        std::slice::from_ref(&decision),
+        &first_req,
+        &mut read_all,
+    )
+    .expect("initial review");
+    let snap_at_review = ds.store().snapshot();
+    let review_commit = snap_at_review.commit;
+
+    // Build a graph-only grant (no triple masks) whose guard exempts DECISIONS only at
+    // `review_commit`. Binding it against `snap_at_review` bakes in that exemption.
+    let guard = Decider(Arc::new(CommitAwareGuard {
+        allow_commit: review_commit,
+        graph: DECISIONS,
+    }));
+    let all_review_graphs = [
+        SOURCES,
+        CLAIMS,
+        DECISIONS,
+        DECISIONS_B,
+        SUPPORTS,
+        OUTPUT,
+        OUTPUT_B,
+    ];
+    let guarded = Arc::new(GraphAccess::graphs(
+        Graphs::Only(GraphRule::new(all_review_graphs, &[])).guarded_by(DECISIONS, guard.clone()),
+        Graphs::Only(GraphRule::new(all_review_graphs, &[])).guarded_by(DECISIONS, guard),
+    ));
+    let stale_bound = guarded.bound(&snap_at_review);
+    assert!(
+        !stale_bound.hides_triples(),
+        "test requires a purely graph-only grant with no triple masks"
+    );
+    assert!(
+        stale_bound.readable(Some(&oxrdf::Term::NamedNode(iri(DECISIONS)))),
+        "stale pre-bound grant carries the exemption evaluated at review_commit"
+    );
+
+    // Reconfigure policy "main" v1 moving decisions to DECISIONS_B and output to
+    // OUTPUT_B, and commit a subsequent change advancing head past `review_commit` so
+    // the guard exemption no longer applies at the replay head.
+    evidence::configure(
+        &ds,
+        &review_settings(DECISIONS_B, OUTPUT_B, OUTPUT),
+        &Control::none(),
+    )
+    .unwrap();
+    ds.update("INSERT DATA { <urn:advance> <urn:p> \"1\" }")
+        .unwrap();
+    let replay_head = ds.store().head_commit().seq;
+    assert!(replay_head > review_commit);
+
+    let make_req = |grants: ActiveGrants| {
+        let mut req = WriteContractRequest::new(principal.clone(), BranchPin::main(), grants);
+        req.precondition.head = HeadPrecondition::at(replay_head);
+        req.precondition.expected_policy = Some(PolicyTarget::versioned("main", 1));
+        req.precondition.idempotency_key = Some("stale-bound-guard-key".into());
+        req
+    };
+
+    // 1. Stale graph-only bound grant on branch read callback must be refused without
+    // returning replay data.
+    let mut read_stale = |_: &Dataset, _: &str| Some(stale_bound.clone());
+    let err = execute_review(
+        None,
+        &ds,
+        &ds,
+        std::slice::from_ref(&decision),
+        &make_req(ActiveGrants::unrestricted()),
+        &mut read_stale,
+    )
+    .unwrap_err();
+    assert!(
+        matches!(err, Error::Invalid(_)),
+        "stale graph-only bound grant on branch read callback must be refused, got {err:?}"
+    );
+
+    // 2. Stale graph-only bound grant on write grant must also be refused without
+    // returning replay data.
+    let err = execute_review(
+        None,
+        &ds,
+        &ds,
+        std::slice::from_ref(&decision),
+        &make_req(ActiveGrants::read_write(
+            Some("user:eve".into()),
+            stale_bound.clone(),
+            None,
+            None,
+        )),
+        &mut read_all,
+    )
+    .unwrap_err();
+    assert!(
+        matches!(err, Error::Invalid(_)),
+        "stale graph-only bound grant on write grant must be refused, got {err:?}"
+    );
+
+    // 3. Re-evaluating the fresh unbound guarded grant at `replay_head` denies DECISIONS
+    // and returns uniform Invalid refusal.
+    let mut read_fresh_guarded = |_: &Dataset, _: &str| Some(guarded.clone());
+    let err = execute_review(
+        None,
+        &ds,
+        &ds,
+        std::slice::from_ref(&decision),
+        &make_req(ActiveGrants::unrestricted()),
+        &mut read_fresh_guarded,
+    )
+    .unwrap_err();
+    assert!(
+        matches!(err, Error::Invalid(_)),
+        "fresh unbound guard whose exemption no longer holds at replay head must be refused, got {err:?}"
+    );
+
+    // 4. An authorized grant still succeeds with the authenticated replay.
+    let replayed = execute_review(
+        None,
+        &ds,
+        &ds,
+        std::slice::from_ref(&decision),
+        &make_req(ActiveGrants::unrestricted()),
+        &mut read_all,
+    )
+    .expect("authorized replay succeeds");
+    assert!(replayed.replayed);
+    assert_eq!(replayed.coordinates.commit, first.coordinates.commit);
     assert!(replayed.policy.is_none());
 }
 
