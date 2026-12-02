@@ -394,6 +394,20 @@ class CaptureTests(unittest.TestCase):
             "type": "literal", "datatype": XSD + "byte", "value": "200"}
         self.assertTrue(oracle.check_q5(expected_q5, out_of_range_byte))
 
+        # Zero-padded valid integer lexicals exceeding 512 total chars must still be accepted
+        for dt in (XSD + "integer", XSD + "int"):
+            self.assertEqual(
+                oracle.parse_xsd_int({"type": "literal", "datatype": dt, "value": "0" * 512 + "1"}),
+                1,
+            )
+            padded_q5 = copy.deepcopy(good_q5)
+            padded_q5["results"]["bindings"][0]["nrOfReviews"] = {
+                "type": "literal", "datatype": dt, "value": "0" * 512 + "5"}
+            self.assertEqual(oracle.check_q5(expected_q5, padded_q5), [])
+        self.assertIsNone(
+            oracle.parse_xsd_int({"type": "literal", "datatype": XSD + "integer", "value": "1" + "0" * 512})
+        )
+
         # xsd:decimal must reject float scientific notation ("1e0"^^xsd:decimal)
         sci_decimal_q4 = {"head": {"vars": ["feature", "priceRatio"]}, "results": {"bindings": [
             {"feature": {"type": "uri", "value": "urn:a"},
@@ -458,8 +472,52 @@ class CaptureTests(unittest.TestCase):
             q5_real.replace("Order By desc(?nrOfReviews) ?country ?product", "Order By ?nrOfReviews ?country ?product"),
             q5_real.replace(f"<{I}ProductType487>", f"<{I}dataFromProducer1/Producer1>", 1),
             q5_real.replace(f"<{I}ProductType487>", "<PARAM>", 1),
+            q5_real.replace(f"<{I}ProductType487>", "<PARAM:PRODUCT_TYPE>", 1),
             q5_real.replace(f"<{I}ProductType487>", f"<{I}ProductType999>", 1),
             f"SELECT ?country ?product ?nrOfReviews ?avgPrice {{ ?p a <{I}ProductType1> ; <{V}reviewFor> ?r ; <{V}price> ?price }}",
         ):
             with self.subTest(bad_q5=bad_q5[:80]), self.assertRaisesRegex(ValueError, "unsupported"):
                 oracle.parameters(bad_q5, "q5")
+
+        # q7 must reject swapping ProductType and Country IRIs across their slots
+        q7_real = (
+            "  prefix bsbm: <http://www4.wiwiss.fu-berlin.de/bizer/bsbm/v01/vocabulary/>\n"
+            "  prefix bsbm-inst: <http://www4.wiwiss.fu-berlin.de/bizer/bsbm/v01/instances/>\n"
+            "  prefix xsd: <http://www.w3.org/2001/XMLSchema#>\n\n"
+            "  Select ?product\n"
+            "  {\n"
+            "    { Select ?product\n"
+            "      {\n"
+            "        { Select ?product (count(?offer) As ?offerCount)\n"
+            "          {\n"
+            f"            ?product a <{I}ProductType1> .\n"
+            "            ?offer bsbm:product ?product .\n"
+            "          }\n"
+            "          Group By ?product\n"
+            "        }\n"
+            "      }\n"
+            "      Order By desc(?offerCount)\n"
+            "      Limit 1000\n"
+            "    }\n"
+            "    FILTER NOT EXISTS\n"
+            "    {\n"
+            "      ?offer bsbm:product ?product .\n"
+            "      ?offer bsbm:vendor ?vendor .\n"
+            "      ?vendor bsbm:country ?country .\n"
+            "      FILTER(?country=<http://downlode.org/rdf/iso-3166/countries#US>)\n"
+            "    }\n"
+            "  }\n"
+        )
+        self.assertEqual(oracle.parameters(q7_real, "q7"), {
+            "type": f"<{I}ProductType1>".encode(),
+            "country": b"<http://downlode.org/rdf/iso-3166/countries#US>",
+            "limit": 1000,
+        })
+        q7_swapped = (
+            q7_real
+            .replace(f"<{I}ProductType1>", "__SWAP_PT__")
+            .replace("<http://downlode.org/rdf/iso-3166/countries#US>", f"<{I}ProductType1>")
+            .replace("__SWAP_PT__", "<http://downlode.org/rdf/iso-3166/countries#US>")
+        )
+        with self.assertRaisesRegex(ValueError, "unsupported"):
+            oracle.parameters(q7_swapped, "q7")

@@ -659,6 +659,25 @@ class RequestTests(unittest.TestCase):
         self.assertIn("order", up)
         self.assertNotEqual(up["order"], down["order"])
 
+        # Full SPARQL VARNAME support (non-ASCII letters, leading digits, $ prefix), with and without comments.
+        for var in ("é", "1"):
+            for query in (
+                f"SELECT ?{var} WHERE {{ VALUES ?{var} {{ 1 2 }} }} ORDER BY DESC(?{var})",
+                f"SELECT ?{var} WHERE {{ VALUES ?{var} {{ 1 2 }} }} ORDER BY DESC(?{var} # comment\n)",
+                f"SELECT ?{var} WHERE {{ VALUES ?{var} {{ 1 2 }} }} ORDER BY ?{var}",
+                f"SELECT ?{var} WHERE {{ VALUES ?{var} {{ 1 2 }} }} ORDER BY ${var}",
+            ):
+                with self.subTest(var=var, query=query):
+                    self.assertEqual(ba.order_keys(query, [var]), [var])
+                    r_up = ba.select_record(query, result([var], [lit("1", "integer")], [lit("2", "integer")]), False)
+                    r_down = ba.select_record(query, result([var], [lit("2", "integer")], [lit("1", "integer")]), False)
+                    self.assertIn("order", r_up)
+                    self.assertNotEqual(r_up["order"], r_down["order"])
+        alias_unicode = "SELECT (?x + 1 AS ?é) WHERE { VALUES ?x { 1 2 } } ORDER BY DESC(?x + 1)"
+        self.assertEqual(ba.order_keys(alias_unicode, ["é"]), ["é"])
+        alias_digit = "SELECT (?x + 1 AS $1) WHERE { VALUES ?x { 1 2 } } ORDER BY DESC(?x + 1)"
+        self.assertEqual(ba.order_keys(alias_digit, ["1"]), ["1"])
+
 
 if __name__ == "__main__":
     unittest.main()

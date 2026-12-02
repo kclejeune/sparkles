@@ -543,12 +543,13 @@ def _after_order_by(query):
     return None if t is None else t[1]
 
 
+_SPARQL_VARNAME = r"\w[\w\u00B7\u0300-\u036F\u203F-\u2040]*"
 _EXPR_TOKEN_RE = re.compile(
     r'\s*(?:'
     r'(<(?:[^<>"{}|^`\\\s]|\\u[0-9A-Fa-f]{4}|\\U[0-9A-Fa-f]{8})*>)'
     r'|("(?:[^"\\]|\\.)*"(?:@[A-Za-z0-9-]+|\^\^<[^>]*>)?|\'(?:[^\'\\]|\\.)*\'(?:@[A-Za-z0-9-]+|\^\^<[^>]*>)?)'
     r'|(#[^\n]*)'
-    r'|([?$][A-Za-z_][A-Za-z_0-9]*)'
+    rf'|([?$]{_SPARQL_VARNAME})'
     r'|([A-Za-z_][A-Za-z_0-9-]*:[A-Za-z_0-9.-]*)'
     r'|([0-9]+(?:\.[0-9]*)?(?:[eE][+-]?[0-9]+)?|\.[0-9]+(?:[eE][+-]?[0-9]+)?)'
     r'|([A-Za-z_][A-Za-z_0-9]*)'
@@ -608,7 +609,7 @@ def _select_aliases(query):
             i += 1
         if depth == 0:
             inner_blanked = q[start:i - 1]
-            am = re.search(r"\bas\s+\?(\w+)\s*$", inner_blanked, re.I)
+            am = re.search(rf"\bas\s+[?$]({_SPARQL_VARNAME})\s*$", inner_blanked, re.I)
             if am:
                 raw_expr = query[start:start + am.start()].strip()
                 toks = _expr_tokens(raw_expr)
@@ -638,7 +639,7 @@ def order_keys(query, head_vars):
             i += 1
         if i >= n:
             break
-        m = re.match(r"\?(\w+)", clause[i:])
+        m = re.match(rf"[?$]({_SPARQL_VARNAME})", clause[i:])
         if m:
             keys.append(m.group(1))
             i += m.end()

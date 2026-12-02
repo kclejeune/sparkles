@@ -211,7 +211,11 @@ def add(xml, out, engine, clients, name, exit_status, reason=None, *, timed_out=
                     bad_timeout_counter = True
                     tc = 0
                 else:
-                    tc = int(raw_tc)
+                    try:
+                        tc = int(raw_tc)
+                    except ValueError:
+                        bad_timeout_counter = True
+                        tc = 0
             timeouts += tc
             if tc > 0 and nr is not None:
                 timed_out_queries.append(nr)

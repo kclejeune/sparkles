@@ -260,6 +260,39 @@ class QmphTests(unittest.TestCase):
         self.assertEqual(mr["timed_out_queries"], ["2"])
         self.assertIsNone(mr["qmph"])
 
+        # Oversized decimal timeoutcount (>4300 digits) must not abort the loop before or after a valid timeout.
+        huge = "9" * 4301
+        q_huge = f"<query nr='1'><executecount>10</executecount><avgresults>5.0</avgresults><timeoutcount>{huge}</timeoutcount></query>"
+        q_valid_to = "<query nr='2'><executecount>10</executecount><avgresults>5.0</avgresults><timeoutcount>3</timeoutcount></query>"
+        for tag, queries_xml in (("huge_first", q_huge + q_valid_to), ("huge_second", q_valid_to + q_huge)):
+            huge_xml = os.path.join(self.dir.name, f"{tag}.xml")
+            with open(huge_xml, "w") as f:
+                f.write(
+                    "<?xml version='1.0'?><bsbm><querymix>"
+                    "<qmph>1000</qmph><querymixruns>10</querymixruns>"
+                    f"<actualtotalruntime>3.0</actualtotalruntime></querymix><queries>{queries_xml}</queries></bsbm>"
+                )
+            qm.add(huge_xml, self.out, tag, "1", "bi-mix", 0)
+            hr = self.result()[tag]["1"]
+            self.assertEqual(hr["status"], "timeout", tag)
+            self.assertEqual(hr["failure_class"], "query-timeout", tag)
+            self.assertEqual(hr["timeouts"], 3, tag)
+            self.assertEqual(hr["timed_out_queries"], ["2"], tag)
+            self.assertIsNone(hr["qmph"], tag)
+
+        huge_only_xml = os.path.join(self.dir.name, "huge_only.xml")
+        with open(huge_only_xml, "w") as f:
+            f.write(
+                "<?xml version='1.0'?><bsbm><querymix>"
+                "<qmph>1000</qmph><querymixruns>10</querymixruns>"
+                f"<actualtotalruntime>3.0</actualtotalruntime></querymix><queries>{q_huge}</queries></bsbm>"
+            )
+        qm.add(huge_only_xml, self.out, "huge_only", "1", "bi-mix", 0)
+        ho = self.result()["huge_only"]["1"]
+        self.assertEqual(ho["status"], "error")
+        self.assertEqual(ho["failure_class"], "invalid-xml")
+        self.assertIsNone(ho["qmph"])
+
     def test_mix_latency_percentiles_match_xml_mix_execution_population(self):
         xml = os.path.join(self.dir.name, "pop.xml")
         with open(xml, "w") as f:

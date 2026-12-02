@@ -282,6 +282,29 @@ class OracleTests(unittest.TestCase):
         ]}}
         self.assertTrue(oracle.check_q5(q5_rows, rev_q5))
 
+        # Zero-padded valid integer lexicals exceeding 512 total chars must still be accepted
+        for dt in (INT, "http://www.w3.org/2001/XMLSchema#int"):
+            padded_q5 = {"results": {"bindings": [
+                {"country": {"type": "uri", "value": "urn:c1"}, "product": {"type": "uri", "value": "urn:p1"},
+                 "nrOfReviews": {"type": "literal", "datatype": dt, "value": "0" * 512 + "5"},
+                 "avgPrice": {"type": "literal", "datatype": FLOAT, "value": "0.5"}},
+                {"country": {"type": "uri", "value": "urn:c2"}, "product": {"type": "uri", "value": "urn:p2"},
+                 "nrOfReviews": {"type": "literal", "datatype": dt, "value": "0" * 512 + "2"},
+                 "avgPrice": {"type": "literal", "datatype": FLOAT, "value": "0.5"}},
+            ]}}
+            self.assertEqual(oracle.check_q5(q5_rows, padded_q5), [])
+            self.assertEqual(
+                oracle.parse_int_literal(
+                    {"n": {"type": "literal", "datatype": dt, "value": "0" * 512 + "1"}}, "n"
+                ),
+                1,
+            )
+        self.assertIsNone(
+            oracle.parse_int_literal(
+                {"n": {"type": "literal", "datatype": INT, "value": "1" + "0" * 512}}, "n"
+            )
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

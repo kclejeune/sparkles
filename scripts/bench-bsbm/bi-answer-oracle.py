@@ -142,9 +142,13 @@ def parse_xsd_int(node):
     if node.get("type") not in ("literal", "typed-literal") or not isinstance(dt, str) or dt not in INTEGER_BOUNDS:
         return None
     raw = node.get("value")
-    if not isinstance(raw, str) or len(raw) > 512 or not XSD_INT_RE.fullmatch(raw):
+    if not isinstance(raw, str) or not XSD_INT_RE.fullmatch(raw):
         return None
-    val = int(raw)
+    sign = raw[0] if raw[0] in "+-" else ""
+    digits = (raw[1:] if sign else raw).lstrip("0") or "0"
+    if len(digits) > 512:
+        return None
+    val = int(sign + digits)
     lo, hi = INTEGER_BOUNDS[dt]
     if (lo is not None and val < lo) or (hi is not None and val > hi):
         return None
@@ -159,15 +163,16 @@ def _fmt_num(frac):
 
 
 QUERY_SHAPES = {
-    "q4": "ea44abb11db3aa29cc65198b34aca4a4e3afe24dd0784b3e232604354421fb75",
-    "q5": "e4a1bde3ce748b023be301e50d0f3995f894fb7ac2f9bd860c51267470ad64ea",
-    "q6": "d709419bd15976bda998a0a786ef5f1c90228d5f3e512349740670b7b9f89412",
-    "q7": "8578fb1988308f75b996404145687b68cbfd85d7f14c83d87543c1b671e78dbd",
+    "q4": "c59c026335a93f1cd374d8cddf358129f83749e7a70d579f4ea8e12b069762a2",
+    "q5": "0b5b4eeaf4a33269dfc5f5461f716fcde6ef3528fdc41e3c8ff4fce47d7ce03b",
+    "q6": "dee37c70a04db0ee67037598b4a6fa8c1079dbe5e51037dc2d782734829533a3",
+    "q7": "6e701fed317bc140f8c632eead7a9795809bbc3f79d34960843d92abf3c81cd7",
 }
 PROD_TYPE_PAT = r"<http://www4\.wiwiss\.fu-berlin\.de/bizer/bsbm/v01/instances/ProductType\d+>"
 PRODUCER_PAT = r"<http://www4\.wiwiss\.fu-berlin\.de/bizer/bsbm/v01/instances/dataFromProducer\d+/Producer\d+>"
 COUNTRY_PAT = r"<http://downlode\.org/rdf/iso-3166/countries#[^>]+>"
 LIMIT_PAT = r"(?i)\bLIMIT\s+(\d+)"
+PARAM_PLACEHOLDER_PAT = re.compile(r"<PARAM(?::[A-Z_]+)?>")
 EXPECTED_PARAM_COUNTS = {
     "q4": (3, 0, 0, 1),
     "q5": (3, 0, 0, 0),
@@ -177,15 +182,17 @@ EXPECTED_PARAM_COUNTS = {
 
 
 def query_shape(text):
-    # Pin the generated template, allowing only its documented parameters to vary.
-    text = re.sub(f"{PRODUCER_PAT}|{PROD_TYPE_PAT}|{COUNTRY_PAT}", "<PARAM>", text)
+    # Pin the generated template, allowing only its documented parameters to vary in their own slots.
+    text = re.sub(PRODUCER_PAT, "<PARAM:PRODUCER>", text)
+    text = re.sub(PROD_TYPE_PAT, "<PARAM:PRODUCT_TYPE>", text)
+    text = re.sub(COUNTRY_PAT, "<PARAM:COUNTRY>", text)
     text = re.sub(r"(?i)\bLIMIT\s+\d+", "limit PARAM", text)
     return hashlib.sha256(" ".join(text.split()).encode()).hexdigest()
 
 
 def parameters(text, kind, *, check_shape=True):
     if check_shape:
-        if "<PARAM>" in text or re.search(r"(?i)\blimit\s+PARAM\b", text):
+        if PARAM_PLACEHOLDER_PAT.search(text) or re.search(r"(?i)\blimit\s+PARAM\b", text):
             raise ValueError(f"unsupported BI {kind} query shape")
         pt = re.findall(PROD_TYPE_PAT, text)
         pr = re.findall(PRODUCER_PAT, text)

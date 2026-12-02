@@ -259,9 +259,13 @@ def parse_int_literal(binding, var):
     if cell.get("type") not in ("literal", "typed-literal") or not isinstance(dt, str) or dt not in INTEGER_BOUNDS:
         return None
     raw = cell.get("value")
-    if not isinstance(raw, str) or len(raw) > 512 or not XSD_INT_RE.fullmatch(raw):
+    if not isinstance(raw, str) or not XSD_INT_RE.fullmatch(raw):
         return None
-    val = int(raw)
+    sign = raw[0] if raw[0] in "+-" else ""
+    digits = (raw[1:] if sign else raw).lstrip("0") or "0"
+    if len(digits) > 512:
+        return None
+    val = int(sign + digits)
     lo, hi = INTEGER_BOUNDS[dt]
     if (lo is not None and val < lo) or (hi is not None and val > hi):
         return None
