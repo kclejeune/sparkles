@@ -762,8 +762,10 @@ pub struct ChangeLog {
     background: AtomicBool,
     /// lowest commit pinned by an active replay retention fence (`u64::MAX` when none)
     replay_floor: arc_swap::ArcSwapOption<AtomicU64>,
-    /// number of segments inspected by `unrecorded_in*` (telemetry / regression tests)
+    /// number of segments whose index was opened by `unrecorded_in*` (telemetry / tests)
     unrecorded_segments_inspected: AtomicU64,
+    /// number of segment headers visited by `unrecorded_in*` and `commits` (telemetry / tests)
+    segment_headers_visited: AtomicU64,
     me: Weak<ChangeLog>,
 }
 
@@ -827,6 +829,7 @@ impl ChangeLog {
             background: AtomicBool::new(true),
             replay_floor: arc_swap::ArcSwapOption::empty(),
             unrecorded_segments_inspected: AtomicU64::new(0),
+            segment_headers_visited: AtomicU64::new(0),
             me: me.clone(),
         })
     }
@@ -837,10 +840,26 @@ impl ChangeLog {
         self.replay_floor.store(Some(floor));
     }
 
-    /// Cumulative number of overlapping segments inspected by `unrecorded_in*`.
+    /// Cumulative number of overlapping segment indexes opened by `unrecorded_in*`.
     #[doc(hidden)]
     pub fn unrecorded_segments_inspected(&self) -> u64 {
         self.unrecorded_segments_inspected.load(Ordering::Relaxed)
+    }
+
+    /// Cumulative number of segment headers visited by `unrecorded_in*` and `commits`.
+    #[doc(hidden)]
+    pub fn segment_headers_visited(&self) -> u64 {
+        self.segment_headers_visited.load(Ordering::Relaxed)
+    }
+
+    /// Constant-time `(first, last)` commit bounds held by the change log, avoiding the
+    /// full-segment byte sum in [`Self::status`].
+    pub(crate) fn bounds(&self) -> Option<(u64, u64)> {
+        if let Some(reader) = &self.readonly {
+            return reader.coverage().ok().and_then(|(f, l)| Some((f?, l?)));
+        }
+        let inner = self.inner.lock();
+        Some((inner.segs.first()?.first, inner.last?))
     }
 
     /// Open a persistent store's log: sealed segments are listed (their indexes are
@@ -1697,7 +1716,10 @@ impl ChangeLog {
                 reason: UnrecordedReason::Gap,
             });
         }
-        for i in 0..inner.segs.len() {
+        let start = inner.segs.partition_point(|s| s.last < from);
+        for i in start..inner.segs.len() {
+            check()?;
+            self.segment_headers_visited.fetch_add(1, Ordering::Relaxed);
             let (sf, sl) = (inner.segs[i].first, inner.segs[i].last);
             // Check intersegment gaps before skipping a following segment so a query
             // entirely enclosed between two segments still reports the gap.
@@ -1714,10 +1736,6 @@ impl ChangeLog {
             if sf > to {
                 break;
             }
-            if sl < from {
-                continue;
-            }
-            check()?;
             self.unrecorded_segments_inspected
                 .fetch_add(1, Ordering::Relaxed);
             let ix = self.index(&mut inner, i)?;
@@ -1740,6 +1758,9 @@ impl ChangeLog {
                         reason,
                     });
                 }
+            }
+            if sl >= to {
+                break;
             }
         }
         holes.sort_by_key(|h| h.from);
@@ -1765,6 +1786,7 @@ impl ChangeLog {
         check: &mut dyn FnMut() -> Result<()>,
         visit: &mut dyn FnMut(LogCommit) -> Result<bool>,
     ) -> Result<()> {
+        check()?;
         if let Some(reader) = &self.readonly {
             return reader.commits(from, to, check, visit);
         }
@@ -1773,7 +1795,10 @@ impl ChangeLog {
         }
         let mut inner = self.inner.lock();
         let mut next = from;
-        for i in 0..inner.segs.len() {
+        let start = inner.segs.partition_point(|s| s.last < next);
+        for i in start..inner.segs.len() {
+            check()?;
+            self.segment_headers_visited.fetch_add(1, Ordering::Relaxed);
             let (sf, sl) = (inner.segs[i].first, inner.segs[i].last);
             if sl < next {
                 continue;

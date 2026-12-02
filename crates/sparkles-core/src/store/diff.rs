@@ -1170,15 +1170,28 @@ impl Store {
         Ok(Ok((last, opened_steps)))
     }
 
-    /// Collect all retained WAL-embedded control frames (`WAL_CONTROL` records) across
-    /// every currently retained generation up to `head_commit`, opening all WAL file
-    /// descriptors under the history lock so a concurrent collection cannot race.
-    pub(super) fn read_retained_wal_control_frames(
+    /// Stream retained WAL-embedded control frames (`WAL_CONTROL` records) whose sequence
+    /// lies in `min_seq..=max_seq` across retained generations up to `head_commit`,
+    /// polling `check` before each generation and on every WAL transaction and stopping
+    /// as soon as `frame_seq > max_seq` or `visit` returns `Ok(false)`.
+    ///
+    /// When `need_payload` is `false`, inspects only the 33-byte frame header `(seq, follows)`
+    /// without decoding or allocating frame operations.
+    pub(super) fn visit_retained_wal_control_frames(
         &self,
         head_commit: u64,
-    ) -> Result<Vec<crate::control::Frame>> {
+        min_seq: u64,
+        max_seq: u64,
+        need_payload: bool,
+        check: &mut dyn FnMut() -> Result<()>,
+        visit: &mut dyn FnMut(u64, u64, Option<crate::control::Frame>) -> Result<bool>,
+    ) -> Result<()> {
+        check()?;
+        if min_seq > max_seq {
+            return Ok(());
+        }
         let Some(hist) = &self.history else {
-            return Ok(Vec::new());
+            return Ok(());
         };
         let opened_logs: Vec<(RetainedLog, u64)> = {
             let live = self.snapshot();
@@ -1197,6 +1210,7 @@ impl Store {
                 .collect();
             let mut logs = Vec::new();
             for (no, base, end) in gen_nos {
+                check()?;
                 let capped_end = end.min(head_commit);
                 if capped_end <= base {
                     continue;
@@ -1207,8 +1221,8 @@ impl Store {
             }
             logs
         };
-        let mut frames = Vec::new();
         for ((_gen, entry, file), capped_end) in opened_logs {
+            check()?;
             let path = entry.dir.join("wal.log");
             let mut cursor = super::wal::WalCursor::new(
                 file,
@@ -1220,20 +1234,42 @@ impl Store {
             )?;
             cursor.capture_control(true);
             while let Some((seq, _txn)) = cursor.next()? {
+                self.replay_fences.record_wal_control_txn();
+                self.failpoint("replay-wal-control-scan");
+                check()?;
                 if seq > capped_end {
                     break;
                 }
                 let payload = cursor.control_payload();
                 if !payload.is_empty() {
-                    let frame = crate::control::Frame::from_chunks(payload)?;
-                    frames.push(frame);
+                    if payload.len() < crate::control::FRAME_HEADER
+                        || payload[0] != crate::control::FRAME_VERSION
+                    {
+                        let _ = crate::control::Frame::from_chunks(payload)?;
+                    }
+                    let frame_seq = u64::from_le_bytes(payload[5..13].try_into().unwrap());
+                    let frame_follows = u64::from_le_bytes(payload[13..21].try_into().unwrap());
+                    if frame_seq > max_seq {
+                        return Ok(());
+                    }
+                    if frame_seq >= min_seq {
+                        if need_payload {
+                            let frame = crate::control::Frame::from_chunks(payload)?;
+                            self.replay_fences.record_control_frame_materialized();
+                            if !visit(frame.seq, frame.follows, Some(frame))? {
+                                return Ok(());
+                            }
+                        } else if !visit(frame_seq, frame_follows, None)? {
+                            return Ok(());
+                        }
+                    }
                 }
                 if seq >= capped_end {
                     break;
                 }
             }
         }
-        Ok(frames)
+        Ok(())
     }
 
     /// Open generation `no`'s log to read the commits after `after`: the generation, and

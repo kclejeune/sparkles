@@ -732,6 +732,16 @@ impl RetainedWindow {
         }
 
         let mut through_commit = log_last.min(self.head_commit);
+        // End a ChangeLog replay span right where retained generations begin covering
+        // deltas (`(a, b)` with `a < b` covers commit `a + 1..=b`), so the next call
+        // transitions cleanly to `ReplaySource::RetainedGenerations` instead of crossing
+        // a source boundary inside a ChangeLog page.
+        for &(a, b) in &self.reconstructable {
+            if b > a && a >= next && a < through_commit {
+                through_commit = a;
+                break;
+            }
+        }
         for gap in &self.changelog_gaps {
             if gap.to < next || gap.from > through_commit {
                 continue;

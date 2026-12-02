@@ -138,6 +138,9 @@ pub(crate) struct ReplayFences {
     /// Fast-path indicator checked by in-memory writes before loading the `ArcSwap` view
     /// or acquiring the clock mutex.
     has_fences: AtomicBool,
+    /// Telemetry / regression counters for bounded control-frame scanning.
+    control_wal_txns_scanned: AtomicU64,
+    control_frames_materialized: AtomicU64,
 }
 
 impl Default for ReplayFences {
@@ -147,6 +150,8 @@ impl Default for ReplayFences {
             view: ReplayFenceView::default(),
             floor: Arc::new(AtomicU64::new(u64::MAX)),
             has_fences: AtomicBool::new(false),
+            control_wal_txns_scanned: AtomicU64::new(0),
+            control_frames_materialized: AtomicU64::new(0),
         }
     }
 }
@@ -164,6 +169,25 @@ impl ReplayFences {
     #[inline]
     pub(crate) fn has_any(&self) -> bool {
         self.has_fences.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    pub(crate) fn record_wal_control_txn(&self) {
+        self.control_wal_txns_scanned
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
+    #[inline]
+    pub(crate) fn record_control_frame_materialized(&self) {
+        self.control_frames_materialized
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub(crate) fn control_scan_stats(&self) -> (u64, u64) {
+        (
+            self.control_wal_txns_scanned.load(Ordering::Relaxed),
+            self.control_frames_materialized.load(Ordering::Relaxed),
+        )
     }
 
     fn publish_locked(&self, map: &BTreeMap<uuid::Uuid, ReplayFence>, now_ms: i64) {
@@ -275,38 +299,85 @@ pub struct PublicationBaseline {
     pub commit_metrics: CommitMetrics,
 }
 
-struct RetainedControlFrames {
-    frames: BTreeMap<u64, crate::control::Frame>,
+/// Return the strictly longer (more protective) of two optional fence expiries
+/// (`None` means no expiry and dominates any finite deadline).
+fn longer_expiry(a: Option<i64>, b: Option<i64>) -> Option<i64> {
+    match (a, b) {
+        (None, _) | (_, None) => None,
+        (Some(x), Some(y)) => Some(x.max(y)),
+    }
+}
+
+/// What change-log metadata [`Store::retained_window_internal`] needs to inspect.
+#[derive(Clone, Copy)]
+enum ChangelogInspection {
+    /// Do not touch the change log.
+    None,
+    /// Always inspect the change log (subject to `inspect_from..=inspect_to`).
+    Always,
+    /// Inspect the change log only when `reconstructable` from the same snapshot does not
+    /// already cover `after..=through.min(head_commit)`.
+    IfUncovered { after: u64, through: u64 },
+}
+
+/// High-level request for control-frame metadata inspection resolved against the single
+/// C26 §7.1 `(control, snapshot)` pair loaded inside [`Store::retained_window_internal`].
+#[derive(Clone, Copy)]
+enum ControlInspectionRequest {
+    None,
+    Full,
+    ForCursor { commit_seq: u64, control_seq: u64 },
+}
+
+/// What control-frame metadata (never full op payloads) [`Store::inspect_control_metadata`]
+/// needs to inspect.
+#[derive(Clone, Copy)]
+enum ControlInspection {
+    /// Do not touch `control.log`, `control.bin`, or WALs (no control tracking or already
+    /// caught up at `head_control_seq`).
+    None,
+    /// Only look up `follows(req_ctrl)` when `req_ctrl < head_ctrl` and
+    /// `cursor.commit_seq < head_follows` (stops as soon as `req_ctrl` is located).
+    FollowsOnly { req_ctrl: u64 },
+    /// Check contiguous retained coverage over `min_seq..=max_seq` (metadata only, no
+    /// payload materialization) and optionally check `follows` of `check_follows_of`.
+    Coverage {
+        min_seq: u64,
+        max_seq: u64,
+        check_follows_of: Option<u64>,
+    },
+}
+
+struct ControlMetadata {
+    /// `(seq -> follows)` for inspected control frames (no op payloads stored).
+    follows_by_seq: BTreeMap<u64, u64>,
     checkpoint: Option<(u64, u64)>,
 }
 
-impl RetainedControlFrames {
+impl ControlMetadata {
     fn empty() -> Self {
         Self {
-            frames: BTreeMap::new(),
+            follows_by_seq: BTreeMap::new(),
             checkpoint: None,
         }
     }
 
-    /// Contiguous retained control frame suffix ending at `head_ctrl`, if retained.
     fn retained_range(&self, head_ctrl: u64) -> Option<(u64, u64)> {
-        if head_ctrl == 0 || !self.frames.contains_key(&head_ctrl) {
+        if head_ctrl == 0 || !self.follows_by_seq.contains_key(&head_ctrl) {
             return None;
         }
         let mut first = head_ctrl;
-        while first > 1 && self.frames.contains_key(&(first - 1)) {
+        while first > 1 && self.follows_by_seq.contains_key(&(first - 1)) {
             first -= 1;
         }
         Some((first, head_ctrl))
     }
 
-    /// Known business commit that control frame `seq` followed, when provable from
-    /// head state, retained frames, or the control checkpoint.
     fn known_follows(&self, seq: u64, head_ctrl: u64, head_follows: u64) -> Option<u64> {
         if seq == head_ctrl {
             Some(head_follows)
-        } else if let Some(frame) = self.frames.get(&seq) {
-            Some(frame.follows)
+        } else if let Some(&follows) = self.follows_by_seq.get(&seq) {
+            Some(follows)
         } else if let Some((ckp_seq, ckp_follows)) = self.checkpoint
             && seq == ckp_seq
         {
@@ -418,6 +489,13 @@ impl Store {
         }
     }
 
+    /// Cumulative `(wal_txns_scanned, control_frames_materialized)` during control-frame
+    /// replay and inspection (diagnostics / regression tests).
+    #[doc(hidden)]
+    pub fn control_scan_stats(&self) -> (u64, u64) {
+        self.replay_fences.control_scan_stats()
+    }
+
     /// Capture a consistent [`RetainedWindow`] of what this store retains right now,
     /// flushing any pending change-log queue first when `inspect_from` falls below the
     /// live head so recently published commits are visible without false gaps.
@@ -430,55 +508,271 @@ impl Store {
             control_epoch,
             inspect_from,
             None,
-            true,
-            true,
+            ChangelogInspection::Always,
+            ControlInspectionRequest::Full,
             &mut || Ok(()),
         )?;
         Ok(window)
     }
 
-    fn collect_retained_control_frames(
+    /// Stream records from `control.log` in ascending sequence order, polling `check`
+    /// before each record, stopping as soon as `frame_seq > max_seq` or `visit` returns
+    /// `Ok(false)`, and only decoding full frame operations when `need_payload` is true.
+    fn visit_control_log_frames(
         &self,
-        head_commit: u64,
-        head_ctrl: u64,
-    ) -> Result<RetainedControlFrames> {
-        if head_ctrl == 0 {
-            return Ok(RetainedControlFrames::empty());
+        min_seq: u64,
+        max_seq: u64,
+        need_payload: bool,
+        check: &mut dyn FnMut() -> Result<()>,
+        visit: &mut dyn FnMut(u64, u64, Option<crate::control::Frame>) -> Result<bool>,
+    ) -> Result<()> {
+        use std::io::{BufReader, Read};
+        check()?;
+        if min_seq > max_seq {
+            return Ok(());
         }
         let Some(root) = self.root.as_deref() else {
-            // In-memory stores retain only the materialized ControlState, not historical
-            // frame logs, so control-frame replay intervals cannot be proven retained.
-            return Ok(RetainedControlFrames::empty());
+            return Ok(());
         };
-        let mut out = RetainedControlFrames::empty();
+        let log_path = root.join(crate::control::LOG_FILE);
+        let file = match File::open(&log_path) {
+            Ok(f) => f,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(e.into()),
+        };
+        let mut reader = BufReader::new(file);
+        let mut hdr = [0u8; crate::control::LOG_HEADER_BYTES as usize];
+        if reader.read_exact(&mut hdr).is_err() || hdr[..8] != crate::control::LOG_MAGIC {
+            return Err(Error::Corrupt(format!(
+                "control keyspace: {} has no header",
+                crate::control::LOG_FILE
+            )));
+        }
+        let version = u32::from_le_bytes(hdr[8..12].try_into().unwrap());
+        crate::formats::CONTROL_LOG.check(crate::control::LOG_FILE, version, None)?;
+        if hdr[12..16] != [0; 4] {
+            return Err(Error::Corrupt(format!(
+                "control keyspace: {} header has non-zero reserved bytes",
+                crate::control::LOG_FILE
+            )));
+        }
+        let mut rec_hdr = [0u8; 8];
+        let mut buf: Vec<u8> = Vec::new();
+        loop {
+            check()?;
+            let mut got = 0usize;
+            while got < 8 {
+                match reader.read(&mut rec_hdr[got..]) {
+                    Ok(0) => return Ok(()),
+                    Ok(n) => got += n,
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(e) => return Err(e.into()),
+                }
+            }
+            let len = u32::from_le_bytes(rec_hdr[..4].try_into().unwrap()) as usize;
+            let crc = u32::from_le_bytes(rec_hdr[4..8].try_into().unwrap());
+            if len == 0 || len > crate::control::MAX_FRAME {
+                return Ok(());
+            }
+            buf.resize(len, 0);
+            if reader.read_exact(&mut buf).is_err() {
+                // Torn trailing record ends the readable prefix.
+                return Ok(());
+            }
+            if crate::commit::crc32_of(&[&buf]) != crc {
+                return Ok(());
+            }
+            if buf.len() < crate::control::FRAME_HEADER || buf[0] != crate::control::FRAME_VERSION {
+                let _ = crate::control::Frame::decode(&buf)?;
+            }
+            let frame_seq = u64::from_le_bytes(buf[5..13].try_into().unwrap());
+            let frame_follows = u64::from_le_bytes(buf[13..21].try_into().unwrap());
+            if frame_seq > max_seq {
+                return Ok(());
+            }
+            if frame_seq >= min_seq {
+                if need_payload {
+                    let frame = crate::control::Frame::decode(&buf)?;
+                    self.replay_fences.record_control_frame_materialized();
+                    if !visit(frame.seq, frame.follows, Some(frame))? {
+                        return Ok(());
+                    }
+                } else if !visit(frame_seq, frame_follows, None)? {
+                    return Ok(());
+                }
+            }
+        }
+    }
+
+    fn read_control_checkpoint_meta(&self) -> Result<Option<(u64, u64)>> {
+        let Some(root) = self.root.as_deref() else {
+            return Ok(None);
+        };
         let ckp_path = root.join(crate::control::CHECKPOINT_FILE);
         match std::fs::read(&ckp_path) {
             Ok(bytes) => {
                 let ckp = crate::control::decode_checkpoint(&bytes)?;
-                out.checkpoint = Some((ckp.seq, ckp.follows));
+                Ok(Some((ckp.seq, ckp.follows)))
             }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => return Err(e.into()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e.into()),
         }
-        let log_path = root.join(crate::control::LOG_FILE);
-        match std::fs::read(&log_path) {
-            Ok(bytes) => {
-                let read = crate::control::read_log(&bytes)?;
-                for frame in read.frames {
-                    if frame.seq <= head_ctrl {
-                        out.frames.insert(frame.seq, frame);
+    }
+
+    /// Look up `follows(req_ctrl)` without materializing any frame operation payloads.
+    fn control_frame_follows(
+        &self,
+        head_commit: u64,
+        head_ctrl: u64,
+        head_follows: u64,
+        req_ctrl: u64,
+        check: &mut dyn FnMut() -> Result<()>,
+    ) -> Result<Option<u64>> {
+        if req_ctrl == head_ctrl {
+            return Ok(Some(head_follows));
+        }
+        if req_ctrl == 0 || req_ctrl > head_ctrl || self.root.is_none() {
+            return Ok(None);
+        }
+        let mut found: Option<u64> = None;
+        self.visit_control_log_frames(req_ctrl, req_ctrl, false, check, &mut |seq, follows, _| {
+            if seq == req_ctrl {
+                found = Some(follows);
+                return Ok(false);
+            }
+            Ok(true)
+        })?;
+        if found.is_some() {
+            return Ok(found);
+        }
+        self.visit_retained_wal_control_frames(
+            head_commit,
+            req_ctrl,
+            req_ctrl,
+            false,
+            check,
+            &mut |seq, follows, _| {
+                if seq == req_ctrl {
+                    found = Some(follows);
+                    return Ok(false);
+                }
+                Ok(true)
+            },
+        )?;
+        if found.is_some() {
+            return Ok(found);
+        }
+        if let Some((ckp_seq, ckp_follows)) = self.read_control_checkpoint_meta()?
+            && req_ctrl == ckp_seq
+        {
+            return Ok(Some(ckp_follows));
+        }
+        Ok(None)
+    }
+
+    /// Inspect control-frame metadata (never op payloads) according to `mode`, stopping
+    /// early as soon as all required sequences are located.
+    fn inspect_control_metadata(
+        &self,
+        head_commit: u64,
+        head_ctrl: u64,
+        head_follows: u64,
+        mode: ControlInspection,
+        check: &mut dyn FnMut() -> Result<()>,
+    ) -> Result<ControlMetadata> {
+        check()?;
+        if head_ctrl == 0 || self.root.is_none() {
+            return Ok(ControlMetadata::empty());
+        }
+        match mode {
+            ControlInspection::None => Ok(ControlMetadata::empty()),
+            ControlInspection::FollowsOnly { req_ctrl } => {
+                let mut out = ControlMetadata::empty();
+                if let Some(follows) = self.control_frame_follows(
+                    head_commit,
+                    head_ctrl,
+                    head_follows,
+                    req_ctrl,
+                    check,
+                )? {
+                    out.follows_by_seq.insert(req_ctrl, follows);
+                }
+                Ok(out)
+            }
+            ControlInspection::Coverage {
+                min_seq,
+                max_seq,
+                check_follows_of,
+            } => {
+                let capped_max = max_seq.min(head_ctrl);
+                let capped_min = min_seq.max(1);
+                let scan_min = match check_follows_of {
+                    Some(req) if req > 0 => capped_min.min(req),
+                    _ => capped_min,
+                };
+                if scan_min > capped_max {
+                    return Ok(ControlMetadata::empty());
+                }
+                let mut out = ControlMetadata::empty();
+                self.visit_control_log_frames(
+                    scan_min,
+                    capped_max,
+                    false,
+                    check,
+                    &mut |seq, follows, _| {
+                        out.follows_by_seq.insert(seq, follows);
+                        Ok(true)
+                    },
+                )?;
+                // Compute the exact sub-range of sequences still missing after control.log.
+                let mut wal_min: Option<u64> = None;
+                let mut wal_max: u64 = 0;
+                let mut missing = 0usize;
+                if let Some(req) = check_follows_of
+                    && req > 0
+                    && req <= capped_max
+                    && !out.follows_by_seq.contains_key(&req)
+                {
+                    wal_min = Some(req);
+                    wal_max = req;
+                    missing += 1;
+                }
+                if capped_min <= capped_max {
+                    for s in capped_min..=capped_max {
+                        if !out.follows_by_seq.contains_key(&s) {
+                            wal_min = Some(wal_min.map_or(s, |m| m.min(s)));
+                            wal_max = wal_max.max(s);
+                            missing += 1;
+                        }
                     }
                 }
+                if let Some(w_min) = wal_min {
+                    self.visit_retained_wal_control_frames(
+                        head_commit,
+                        w_min,
+                        wal_max,
+                        false,
+                        check,
+                        &mut |seq, follows, _| {
+                            if out.follows_by_seq.insert(seq, follows).is_none()
+                                && ((seq >= capped_min && seq <= capped_max)
+                                    || check_follows_of == Some(seq))
+                            {
+                                missing = missing.saturating_sub(1);
+                            }
+                            Ok(missing > 0)
+                        },
+                    )?;
+                }
+                if let Some(req) = check_follows_of
+                    && req > 0
+                    && !out.follows_by_seq.contains_key(&req)
+                {
+                    out.checkpoint = self.read_control_checkpoint_meta()?;
+                }
+                Ok(out)
             }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => return Err(e.into()),
         }
-        for frame in self.read_retained_wal_control_frames(head_commit)? {
-            if frame.seq <= head_ctrl {
-                out.frames.insert(frame.seq, frame);
-            }
-        }
-        Ok(out)
     }
 
     fn retained_window_internal(
@@ -486,10 +780,10 @@ impl Store {
         control_epoch: Option<u64>,
         inspect_from: Option<u64>,
         inspect_to: Option<u64>,
-        inspect_changelog: bool,
-        inspect_control: bool,
+        changelog_mode: ChangelogInspection,
+        control_req: ControlInspectionRequest,
         check: &mut dyn FnMut() -> Result<()>,
-    ) -> Result<(RetainedWindow, Option<RetainedControlFrames>)> {
+    ) -> Result<(RetainedWindow, Option<ControlMetadata>)> {
         check()?;
         let now = self.now_ms();
         // C26 §7.1 load ordering: load control state before data snapshot.
@@ -499,26 +793,87 @@ impl Store {
         let gen_num = commit::generation_number(&snap.generation.name);
         let generation = (gen_num > 0).then_some(gen_num);
 
+        // Use metadata-aware ranges for in-memory stores so evicted commit-ring entries
+        // are not misclassified as exact-state reconstructable.
         let reconstructable = if let Some(hist) = &self.history {
             hist.lock().reconstructable(gen_num, head_commit)
         } else if let Some(mem) = &self.mem_history {
-            mem.lock().reconstructable(head_commit)
+            let m = mem.lock();
+            let cat = self.catalog.lock();
+            self.mem_reconstructable_with_metadata(&m, &cat, &snap, head_commit)
         } else {
             vec![(head_commit, head_commit)]
         };
 
-        let control_frames = if inspect_control
-            && let Some(ctrl) = &control
+        let control_meta = if let Some(ctrl) = &control
             && ctrl.seq > 0
         {
-            check()?;
-            Some(self.collect_retained_control_frames(head_commit, ctrl.seq)?)
+            let control_mode = match control_req {
+                ControlInspectionRequest::None => ControlInspection::None,
+                ControlInspectionRequest::Full => ControlInspection::Coverage {
+                    min_seq: 1,
+                    max_seq: ctrl.seq,
+                    check_follows_of: None,
+                },
+                ControlInspectionRequest::ForCursor {
+                    commit_seq,
+                    control_seq: req_ctrl,
+                } => {
+                    if req_ctrl >= ctrl.seq {
+                        // Caught up or ahead of head: `control_follows` from `ControlState`
+                        // is already in memory, so zero log or WAL inspection is required.
+                        ControlInspection::None
+                    } else {
+                        let check_follows_of = (commit_seq < ctrl.follows).then_some(req_ctrl);
+                        if commit_seq >= head_commit {
+                            ControlInspection::Coverage {
+                                min_seq: req_ctrl.saturating_add(1),
+                                max_seq: ctrl.seq,
+                                check_follows_of,
+                            }
+                        } else if let Some(req) = check_follows_of {
+                            ControlInspection::FollowsOnly { req_ctrl: req }
+                        } else {
+                            // `commit_seq >= ctrl.follows` and `follows` is monotonic, so
+                            // `follows(req_ctrl) <= ctrl.follows <= commit_seq` without I/O.
+                            ControlInspection::None
+                        }
+                    }
+                }
+            };
+            if matches!(control_mode, ControlInspection::None) {
+                None
+            } else {
+                check()?;
+                Some(self.inspect_control_metadata(
+                    head_commit,
+                    ctrl.seq,
+                    ctrl.follows,
+                    control_mode,
+                    check,
+                )?)
+            }
         } else {
             None
         };
-        let control_retained_range = match (&control, &control_frames) {
-            (Some(ctrl), Some(cf)) => cf.retained_range(ctrl.seq),
+        let control_retained_range = match (&control, &control_meta) {
+            (Some(ctrl), Some(cm)) => cm.retained_range(ctrl.seq),
             _ => None,
+        };
+
+        let inspect_changelog = match changelog_mode {
+            ChangelogInspection::None => false,
+            ChangelogInspection::Always => true,
+            ChangelogInspection::IfUncovered { after, through } => {
+                if after >= head_commit {
+                    false
+                } else {
+                    let target_end = through.min(head_commit);
+                    !reconstructable
+                        .iter()
+                        .any(|(a, b)| *a <= after && target_end <= *b)
+                }
+            }
         };
 
         let mut changelog_range = None;
@@ -526,8 +881,7 @@ impl Store {
         if inspect_changelog && let Some(log) = self.changelog.as_ref().filter(|l| l.is_enabled()) {
             check()?;
             log.flush(false)?;
-            let status = log.status();
-            if let (Some(first), Some(last)) = (status.first, status.last) {
+            if let Some((first, last)) = log.bounds() {
                 let scan_from = inspect_from.unwrap_or(first).max(first);
                 let scan_cap = inspect_to.map_or(head_commit, |t| t.min(head_commit));
                 let scan_to = scan_cap.min(last);
@@ -570,7 +924,7 @@ impl Store {
                 changelog_gaps,
                 active_fence_floor,
             },
-            control_frames,
+            control_meta,
         ))
     }
 
@@ -631,7 +985,7 @@ impl Store {
             settle.needed = true;
         }
 
-        if let Some(existing) = map.get(&id) {
+        if let Some(existing) = map.get(&id).cloned() {
             if existing.domain == domain
                 && existing.label == label
                 && existing.pinned_commit == pinned_commit
@@ -643,19 +997,31 @@ impl Store {
                 renewed.expires_ms = expires_ms;
                 let out = renewed.clone();
 
+                // Preserve the original expiry lifetime while verifying so a concurrent
+                // collection cannot drop the original live fence's protection if this
+                // shorter-TTL renewal rolls back.
+                let mut tentative = map.clone();
+                if let Some(fence) = tentative.get_mut(&id) {
+                    fence.updated_ms = out.updated_ms;
+                    fence.expires_ms = longer_expiry(existing.expires_ms, out.expires_ms);
+                }
+
                 let mut undo = UnpublishedFence {
                     fences: &self.replay_fences,
                     previous_view: Some(self.replay_fences.view.snapshot.load_full()),
                     previous_floor: self.replay_fences.floor.load(Ordering::Acquire),
                 };
-                self.replay_fences.publish_locked(&next, now);
+                settle.needed = true;
+                self.replay_fences.publish_locked(&tentative, now);
                 self.failpoint("replay-fence-before-verify");
                 self.verify_replay_pin_readable(domain, pinned_commit, control_seq)?;
                 let post_verify = self.now_ms();
                 if out.expires_ms.is_some_and(|e| e <= post_verify) {
                     return Err(ReplayRefusal::FenceMissing { fence_id: id }.into_error());
                 }
+                self.replay_fences.publish_locked(&next, post_verify);
                 undo.previous_view = None;
+                settle.needed = purged;
                 *map = next;
                 return Ok((out, false));
             }
@@ -683,7 +1049,9 @@ impl Store {
         };
 
         // Publish protection before verifying readability, rolling back on refusal or
-        // if a short TTL already elapsed during admission.
+        // if a short TTL already elapsed during admission. Keep `settle.needed = true`
+        // across tentative publication so any write-side in-memory holds captured during
+        // the tentative window are trimmed immediately if admission rolls back.
         let mut next = map.clone();
         next.insert(id, fence.clone());
         let mut undo = UnpublishedFence {
@@ -691,6 +1059,7 @@ impl Store {
             previous_view: Some(self.replay_fences.view.snapshot.load_full()),
             previous_floor: self.replay_fences.floor.load(Ordering::Acquire),
         };
+        settle.needed = true;
         self.replay_fences.publish_locked(&next, now);
 
         self.failpoint("replay-fence-before-verify");
@@ -701,6 +1070,7 @@ impl Store {
         }
 
         undo.previous_view = None;
+        settle.needed = purged;
         *map = next;
         Ok((fence, true))
     }
@@ -769,13 +1139,14 @@ impl Store {
             fence.clone()
         };
 
-        // Tentatively keep the stricter old commit floor while publishing the refreshed
-        // expiry so a failed advance never exposes commits in `existing..next_commit` to
-        // concurrent collection before rollback.
+        // Tentatively preserve both the stricter old commit floor AND the longer expiry
+        // lifetime so a failed or shorter-TTL advance never exposes the original live
+        // fence's history to concurrent collection before rollback.
         let mut tentative = map.clone();
         if let Some(fence) = tentative.get_mut(&id) {
+            fence.pinned_commit = existing.pinned_commit.min(next_commit);
             fence.updated_ms = updated.updated_ms;
-            fence.expires_ms = updated.expires_ms;
+            fence.expires_ms = longer_expiry(existing.expires_ms, updated.expires_ms);
         }
 
         let mut undo = UnpublishedFence {
@@ -783,6 +1154,7 @@ impl Store {
             previous_view: Some(self.replay_fences.view.snapshot.load_full()),
             previous_floor: self.replay_fences.floor.load(Ordering::Acquire),
         };
+        settle.needed = true;
         self.replay_fences.publish_locked(&tentative, now);
 
         self.failpoint("replay-fence-before-verify");
@@ -950,7 +1322,7 @@ impl Store {
     fn check_control_coordinate_consistency(
         cursor: &ReplayCursor,
         window: &RetainedWindow,
-        control_frames: Option<&RetainedControlFrames>,
+        control_meta: Option<&ControlMetadata>,
     ) -> Result<()> {
         let Some(req_ctrl) = cursor.position.control_seq else {
             return Ok(());
@@ -963,8 +1335,8 @@ impl Store {
         if req_ctrl > head_ctrl {
             return Ok(());
         }
-        let known_follows = match control_frames {
-            Some(cf) => cf.known_follows(req_ctrl, head_ctrl, head_follows),
+        let known_follows = match control_meta {
+            Some(cm) => cm.known_follows(req_ctrl, head_ctrl, head_follows),
             None if req_ctrl == head_ctrl => Some(head_follows),
             None => None,
         };
@@ -994,16 +1366,27 @@ impl Store {
             self.validate_live_fence_for_cursor(cursor)?;
         }
         let inspect_from = Some(cursor.position.commit_seq.saturating_add(1));
-        let inspect_control = cursor.position.control_seq.is_some();
-        let (window, control_frames) = self.retained_window_internal(
+        let control_req = match cursor.position.control_seq {
+            Some(control_seq) => ControlInspectionRequest::ForCursor {
+                commit_seq: cursor.position.commit_seq,
+                control_seq,
+            },
+            None => ControlInspectionRequest::None,
+        };
+        let changelog_mode = if policy.require_exact_state {
+            ChangelogInspection::None
+        } else {
+            ChangelogInspection::Always
+        };
+        let (window, control_meta) = self.retained_window_internal(
             control_epoch,
             inspect_from,
             None,
-            !policy.require_exact_state,
-            inspect_control,
+            changelog_mode,
+            control_req,
             &mut || Ok(()),
         )?;
-        Self::check_control_coordinate_consistency(cursor, &window, control_frames.as_ref())?;
+        Self::check_control_coordinate_consistency(cursor, &window, control_meta.as_ref())?;
         window
             .evaluate(cursor, policy)
             .map_err(ReplayRefusal::into_error)
@@ -1036,40 +1419,30 @@ impl Store {
         let inspect_from = after.saturating_add(1);
         let inspect_to = after.saturating_add(max_commits);
 
-        // Determine cheaply whether retained generations already cover the requested page
-        // so we avoid locking or scanning the change log when generations serve it.
-        let need_changelog = if policy.require_exact_state {
-            false
+        let changelog_mode = if policy.require_exact_state {
+            ChangelogInspection::None
         } else {
-            let snap = self.snapshot();
-            if after >= snap.commit {
-                false
-            } else {
-                let target_end = inspect_to.min(snap.commit);
-                let gen_ranges = if let Some(hist) = &self.history {
-                    let current = commit::generation_number(&snap.generation.name);
-                    hist.lock().reconstructable(current, snap.commit)
-                } else if let Some(mem) = &self.mem_history {
-                    mem.lock().reconstructable(snap.commit)
-                } else {
-                    vec![(snap.commit, snap.commit)]
-                };
-                !gen_ranges
-                    .iter()
-                    .any(|(a, b)| *a <= after && target_end <= *b)
+            ChangelogInspection::IfUncovered {
+                after,
+                through: inspect_to,
             }
         };
-
-        let inspect_control = cursor.position.control_seq.is_some();
-        let (window, control_frames) = self.retained_window_internal(
+        let control_req = match cursor.position.control_seq {
+            Some(control_seq) => ControlInspectionRequest::ForCursor {
+                commit_seq: after,
+                control_seq,
+            },
+            None => ControlInspectionRequest::None,
+        };
+        let (window, control_meta) = self.retained_window_internal(
             control_epoch,
             Some(inspect_from),
             Some(inspect_to),
-            need_changelog,
-            inspect_control,
+            changelog_mode,
+            control_req,
             &mut || options.check(),
         )?;
-        Self::check_control_coordinate_consistency(cursor, &window, control_frames.as_ref())?;
+        Self::check_control_coordinate_consistency(cursor, &window, control_meta.as_ref())?;
         let decision = window
             .evaluate(cursor, policy)
             .map_err(ReplayRefusal::into_error)?;
@@ -1229,6 +1602,26 @@ impl Store {
         policy: &ReplayPolicy,
         control_epoch: Option<u64>,
     ) -> Result<ControlReplayPage> {
+        self.replay_control_frames_with_options(
+            cursor,
+            max_frames,
+            &ChangesOptions::default(),
+            policy,
+            control_epoch,
+        )
+    }
+
+    /// Like [`Self::replay_control_frames`], polling cooperative cancellation and
+    /// deadline controls from `options` throughout `control.log` and WAL scans.
+    pub fn replay_control_frames_with_options(
+        &self,
+        cursor: &ReplayCursor,
+        max_frames: usize,
+        options: &ChangesOptions,
+        policy: &ReplayPolicy,
+        control_epoch: Option<u64>,
+    ) -> Result<ControlReplayPage> {
+        options.check()?;
         cursor.validate()?;
         if policy.require_live_fence {
             self.validate_live_fence_for_cursor(cursor)?;
@@ -1238,8 +1631,16 @@ impl Store {
                 "control frame replay requires a cursor with controlSeq",
             ));
         };
-        let (window, control_frames) =
-            self.retained_window_internal(control_epoch, None, None, false, true, &mut || Ok(()))?;
+        // Capture head state without scanning any control log or WAL yet; caught-up
+        // cursors and invalid headers return immediately with zero control I/O.
+        let (window, _) = self.retained_window_internal(
+            control_epoch,
+            None,
+            None,
+            ChangelogInspection::None,
+            ControlInspectionRequest::None,
+            &mut || options.check(),
+        )?;
         // Enforce domain, stream identity, epoch, scope digest, event_ordinal == 0,
         // head bounds and control_follows consistency.
         if let Some(expected) = policy.expected_domain
@@ -1310,6 +1711,7 @@ impl Store {
         let Some(head_ctrl) = window.head_control_seq else {
             return Err(ReplayRefusal::ControlUnavailable.into_error());
         };
+        let head_follows = window.control_follows.unwrap_or(0);
         if req_ctrl > head_ctrl {
             return Err(ReplayRefusal::ControlAheadOfHead {
                 requested_control_seq: req_ctrl,
@@ -1317,7 +1719,14 @@ impl Store {
             }
             .into_error());
         }
-        Self::check_control_coordinate_consistency(cursor, &window, control_frames.as_ref())?;
+        if req_ctrl == head_ctrl && cursor.position.commit_seq < head_follows {
+            return Err(ReplayRefusal::ControlCoordinateMismatch {
+                commit_seq: cursor.position.commit_seq,
+                control_seq: req_ctrl,
+                required_commit_seq: head_follows,
+            }
+            .into_error());
+        }
 
         let head_position = window.head_position();
         if req_ctrl == head_ctrl {
@@ -1332,15 +1741,82 @@ impl Store {
             });
         }
 
-        let cf = control_frames.unwrap_or_else(RetainedControlFrames::empty);
+        // Verify `follows(req_ctrl) <= cursor.commit_seq` only when `cursor.commit_seq`
+        // lags `head_follows` (monotonicity guarantees it otherwise with zero I/O).
+        if cursor.position.commit_seq < head_follows
+            && let Some(follows) = self.control_frame_follows(
+                window.head_commit,
+                head_ctrl,
+                head_follows,
+                req_ctrl,
+                &mut || options.check(),
+            )?
+            && cursor.position.commit_seq < follows
+        {
+            return Err(ReplayRefusal::ControlCoordinateMismatch {
+                commit_seq: cursor.position.commit_seq,
+                control_seq: req_ctrl,
+                required_commit_seq: follows,
+            }
+            .into_error());
+        }
+
+        // Bound frame materialization strictly to the requested page window
+        // `target_from..=target_to` (at most `max_frames.max(1)` frames).
         let limit = max_frames.max(1);
-        let mut delivered = Vec::new();
-        for seq in (req_ctrl + 1)..=head_ctrl {
-            let Some(frame) = cf.frames.get(&seq) else {
+        let target_from = req_ctrl.saturating_add(1);
+        let target_to = req_ctrl.saturating_add(limit as u64).min(head_ctrl);
+        let target_count = (target_to - target_from + 1) as usize;
+        let mut page_frames: BTreeMap<u64, crate::control::Frame> = BTreeMap::new();
+
+        self.visit_control_log_frames(
+            target_from,
+            target_to,
+            true,
+            &mut || options.check(),
+            &mut |seq, _follows, frame| {
+                if let Some(f) = frame {
+                    page_frames.insert(seq, f);
+                }
+                Ok(page_frames.len() < target_count)
+            },
+        )?;
+
+        // Only scan retained WALs for the exact sub-range of target sequences still
+        // missing after `control.log`, stopping immediately once all are found.
+        if page_frames.len() < target_count {
+            let mut wal_min: Option<u64> = None;
+            let mut wal_max: u64 = 0;
+            for s in target_from..=target_to {
+                if !page_frames.contains_key(&s) {
+                    wal_min = Some(wal_min.map_or(s, |m| m.min(s)));
+                    wal_max = wal_max.max(s);
+                }
+            }
+            if let Some(w_min) = wal_min {
+                self.visit_retained_wal_control_frames(
+                    window.head_commit,
+                    w_min,
+                    wal_max,
+                    true,
+                    &mut || options.check(),
+                    &mut |seq, _follows, frame| {
+                        if let Some(f) = frame {
+                            page_frames.insert(seq, f);
+                        }
+                        Ok(page_frames.len() < target_count)
+                    },
+                )?;
+            }
+        }
+
+        let mut delivered = Vec::with_capacity(limit.min(page_frames.len()));
+        for seq in target_from..=target_to {
+            let Some(frame) = page_frames.remove(&seq) else {
                 if delivered.is_empty() {
                     return Err(ReplayRefusal::ControlPruned {
                         requested_control_seq: seq,
-                        oldest_retained_control_seq: window.control_retained_range.map(|(a, _)| a),
+                        oldest_retained_control_seq: None,
                         head_control_seq: head_ctrl,
                         head_commit: window.head_commit,
                         reconstructable: window.reconstructable,
@@ -1354,7 +1830,7 @@ impl Store {
             if frame.follows > cursor.position.commit_seq {
                 break;
             }
-            delivered.push(frame.clone());
+            delivered.push(frame);
             if delivered.len() >= limit {
                 break;
             }
@@ -1403,7 +1879,7 @@ impl Store {
             .into_error());
         };
         log.flush(false)?;
-        let oldest_log = log.status().first;
+        let oldest_log = log.bounds().map(|(first, _)| first);
         for &(from, to) in uncovered {
             for hole in log.unrecorded_in(from, to)? {
                 match hole.reason {
@@ -1517,18 +1993,20 @@ impl Store {
                 }
                 .into_error());
             }
-            if req_ctrl < ctrl.seq && pinned_commit < ctrl.follows {
-                let cf = self.collect_retained_control_frames(head, ctrl.seq)?;
-                if let Some(follows) = cf.known_follows(req_ctrl, ctrl.seq, ctrl.follows)
-                    && pinned_commit < follows
-                {
-                    return Err(ReplayRefusal::ControlCoordinateMismatch {
-                        commit_seq: pinned_commit,
-                        control_seq: req_ctrl,
-                        required_commit_seq: follows,
-                    }
-                    .into_error());
+            if req_ctrl < ctrl.seq
+                && pinned_commit < ctrl.follows
+                && let Some(follows) =
+                    self.control_frame_follows(head, ctrl.seq, ctrl.follows, req_ctrl, &mut || {
+                        Ok(())
+                    })?
+                && pinned_commit < follows
+            {
+                return Err(ReplayRefusal::ControlCoordinateMismatch {
+                    commit_seq: pinned_commit,
+                    control_seq: req_ctrl,
+                    required_commit_seq: follows,
                 }
+                .into_error());
             }
         }
 
@@ -2003,5 +2481,313 @@ mod tests {
         // Advancing past the gap to commit 3 (where 3..=4 IS readable in current gen-3) succeeds.
         let adv = store.advance_replay_fence(fence_id, 3, None, None).unwrap();
         assert_eq!(adv.pinned_commit, 3);
+    }
+
+    /// Round 2 P1 #1: Tentative same-ID re-pin or advance with a shorter TTL must
+    /// preserve the original live fence's expiry (and commit floor) until verification
+    /// succeeds, so concurrent collection cannot drop the original fence's generation
+    /// before rollback.
+    #[test]
+    fn shorter_ttl_renewal_or_advance_preserves_original_fence_protection_on_rollback() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(
+            Store::open(
+                dir.path(),
+                StoreOptions {
+                    group_commit: false,
+                    change_log: false,
+                    ..Default::default()
+                },
+            )
+            .unwrap(),
+        );
+        let clock = Arc::new(AtomicI64::new(1_000_000));
+        let clk_ref = clock.clone();
+        store.set_clock(Arc::new(move || clk_ref.load(Ordering::SeqCst)));
+
+        write_one(&store, "s1"); // commit 1
+        let fence_id = uuid::Uuid::new_v4();
+        let (orig, created) = store
+            .pin_replay_fence(
+                fence_id,
+                ReplayDomain::Replication,
+                "replica:long-ttl",
+                1,
+                None,
+                Some(60_000),
+            )
+            .unwrap();
+        assert!(created);
+        assert_eq!(orig.expires_ms, Some(1_060_000));
+
+        write_one(&store, "s2"); // commit 2
+        store.compact().unwrap(); // gen-1 [0, 2] kept solely by fence_id
+        write_one(&store, "s3"); // commit 3 in gen-2 [2, 3]
+
+        // 1. Same-ID re-pin with a shorter TTL (100 ms) paused before verification.
+        let entered = Arc::new(Barrier::new(2));
+        let proceed = Arc::new(Barrier::new(2));
+        let e_hook = entered.clone();
+        let p_hook = proceed.clone();
+        store.set_failpoint(
+            "replay-fence-before-verify",
+            Some(Arc::new(move |_| {
+                e_hook.wait();
+                p_hook.wait();
+            })),
+        );
+
+        let s_repin = store.clone();
+        let repinner = std::thread::spawn(move || {
+            s_repin.pin_replay_fence(
+                fence_id,
+                ReplayDomain::Replication,
+                "replica:long-ttl",
+                1,
+                None,
+                Some(100),
+            )
+        });
+        entered.wait();
+        // Advance past the shorter 100 ms tentative TTL while staying well inside the
+        // original 60_000 ms TTL, then trigger history collection concurrently.
+        clock.store(1_000_500, Ordering::SeqCst);
+        store.set_retention(Retention::default()).unwrap();
+        proceed.wait();
+        let repin_res = repinner.join().unwrap();
+        store.set_failpoint("replay-fence-before-verify", None);
+        assert!(
+            matches!(repin_res, Err(Error::PreconditionFailed(_))),
+            "shorter-TTL re-pin that expired during verify must roll back, got {repin_res:?}"
+        );
+
+        // Original fence and gen-1 must both still be intact and replayable.
+        let fences = store.replay_fences();
+        assert_eq!(fences.len(), 1);
+        assert_eq!(fences[0].pinned_commit, 1);
+        assert_eq!(fences[0].expires_ms, Some(1_060_000));
+
+        let cursor = ReplayCursor::new(
+            ReplayDomain::Replication,
+            RetainedPosition::at_commit(store.position_epoch(None), 1),
+        )
+        .with_fence(fence_id);
+        let mut policy = ReplayPolicy::replication();
+        policy.require_live_fence = true;
+        policy.require_exact_state = true;
+        let page = store
+            .replay_changes(&cursor, &ChangesOptions::default(), &policy, None)
+            .unwrap();
+        let seqs: Vec<u64> = page.commits.iter().map(|c| c.commit.seq).collect();
+        assert_eq!(seqs, vec![2, 3]);
+
+        // 2. Advance to commit 3 with a shorter TTL (100 ms) paused before verification.
+        clock.store(1_010_000, Ordering::SeqCst);
+        let entered = Arc::new(Barrier::new(2));
+        let proceed = Arc::new(Barrier::new(2));
+        let e_hook = entered.clone();
+        let p_hook = proceed.clone();
+        store.set_failpoint(
+            "replay-fence-before-verify",
+            Some(Arc::new(move |_| {
+                e_hook.wait();
+                p_hook.wait();
+            })),
+        );
+
+        let s_adv = store.clone();
+        let advancer =
+            std::thread::spawn(move || s_adv.advance_replay_fence(fence_id, 3, None, Some(100)));
+        entered.wait();
+        clock.store(1_010_500, Ordering::SeqCst);
+        store.set_retention(Retention::default()).unwrap();
+        proceed.wait();
+        let adv_res = advancer.join().unwrap();
+        store.set_failpoint("replay-fence-before-verify", None);
+        assert!(
+            matches!(adv_res, Err(Error::PreconditionFailed(_))),
+            "shorter-TTL advance that expired during verify must roll back, got {adv_res:?}"
+        );
+
+        let fences = store.replay_fences();
+        assert_eq!(fences.len(), 1);
+        assert_eq!(fences[0].pinned_commit, 1);
+        assert_eq!(fences[0].expires_ms, Some(1_060_000));
+
+        let page2 = store
+            .replay_changes(&cursor, &ChangesOptions::default(), &policy, None)
+            .unwrap();
+        let seqs2: Vec<u64> = page2.commits.iter().map(|c| c.commit.seq).collect();
+        assert_eq!(seqs2, vec![2, 3]);
+    }
+
+    /// Round 2 P2 #1: Rolling back a tentative in-memory fence must immediately settle
+    /// any `replay_held` snapshots captured by concurrent writes during the tentative window.
+    #[test]
+    fn rolled_back_tentative_in_memory_fence_settles_replay_held_immediately() {
+        let store = Arc::new(Store::in_memory(StoreOptions {
+            change_log: false,
+            ..Default::default()
+        }));
+        let clock = Arc::new(AtomicI64::new(1_000_000));
+        let clk_ref = clock.clone();
+        store.set_clock(Arc::new(move || clk_ref.load(Ordering::SeqCst)));
+
+        write_one(&store, "m1"); // commit 1
+
+        let entered = Arc::new(Barrier::new(2));
+        let proceed = Arc::new(Barrier::new(2));
+        let e_hook = entered.clone();
+        let p_hook = proceed.clone();
+        store.set_failpoint(
+            "replay-fence-before-verify",
+            Some(Arc::new(move |_| {
+                e_hook.wait();
+                p_hook.wait();
+            })),
+        );
+
+        let fence_id = uuid::Uuid::new_v4();
+        let s_pin = store.clone();
+        let pinner = std::thread::spawn(move || {
+            s_pin.pin_replay_fence(
+                fence_id,
+                ReplayDomain::History,
+                "mem:tentative-rollback",
+                1,
+                None,
+                Some(100),
+            )
+        });
+
+        entered.wait();
+        // While tentative fence is live in the atomic view, commit 2 records commit 1
+        // into `mem_history.replay_held`.
+        write_one(&store, "m2"); // commit 2
+        // Now expire the tentative short TTL so admission rolls back.
+        clock.store(1_000_500, Ordering::SeqCst);
+        proceed.wait();
+        let res = pinner.join().unwrap();
+        store.set_failpoint("replay-fence-before-verify", None);
+        assert!(matches!(res, Err(Error::PreconditionFailed(_))));
+        assert!(store.replay_fences().is_empty());
+
+        // Immediately after refusal (with no further write or history_tick), commit 1
+        // must no longer be pinned in `replay_held`.
+        let cursor = ReplayCursor::new(
+            ReplayDomain::History,
+            RetainedPosition::at_commit(store.position_epoch(None), 1),
+        );
+        assert!(matches!(
+            store.replay_changes(
+                &cursor,
+                &ChangesOptions::default(),
+                &ReplayPolicy::history_feed(),
+                None
+            ),
+            Err(Error::HistoryGone(_))
+        ));
+    }
+
+    /// Round 2 P2 #4: Cooperative cancellation stops WAL control-frame scans mid-scan
+    /// (on both `replay_control_frames_with_options` and `replay_changes`) rather than
+    /// finishing the entire WAL history first.
+    #[test]
+    fn wal_control_scan_honors_cooperative_cancellation_mid_scan() {
+        use std::sync::atomic::AtomicBool;
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(
+            dir.path(),
+            StoreOptions {
+                group_commit: false,
+                change_log: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        store.enable_control().unwrap();
+        let cap = store
+            .control_writer(crate::store::ControlOwner::Jobs)
+            .unwrap();
+
+        for i in 1..=6 {
+            let mut txn = store.write_with(commit::CommitKind::Transaction, Default::default());
+            txn.set_control(cap).unwrap();
+            let q = Quad::new(
+                NamedNode::new(format!("urn:wscan:s{i}")).unwrap(),
+                NamedNode::new("urn:p").unwrap(),
+                NamedNode::new(format!("urn:wscan:o{i}")).unwrap(),
+                GraphName::DefaultGraph,
+            );
+            let ids = txn.encode_quad(&q, &mut Default::default()).unwrap();
+            assert!(txn.insert(ids).unwrap());
+            txn.control_put(format!("jobs/k{i}").as_bytes(), Arc::from(b"v".as_slice()))
+                .unwrap();
+            txn.commit().unwrap();
+        }
+
+        // 1. Cancel on the first WAL txn visited by `replay_control_frames_with_options`.
+        let cancel = Arc::new(AtomicBool::new(false));
+        let cancel_hook = cancel.clone();
+        store.set_failpoint(
+            "replay-wal-control-scan",
+            Some(Arc::new(move |_| {
+                cancel_hook.store(true, Ordering::SeqCst);
+            })),
+        );
+        let (wal_before, _) = store.control_scan_stats();
+        let cursor = ReplayCursor::new(
+            ReplayDomain::ChangeDelivery,
+            RetainedPosition::at_commit(store.position_epoch(Some(1)), 6).with_control_seq(0),
+        );
+        let opts = ChangesOptions {
+            cancel: Some(cancel.clone()),
+            ..Default::default()
+        };
+        let err = store.replay_control_frames_with_options(
+            &cursor,
+            6,
+            &opts,
+            &ReplayPolicy::change_delivery(),
+            Some(1),
+        );
+        store.set_failpoint("replay-wal-control-scan", None);
+        assert!(matches!(err, Err(Error::Cancelled)));
+        let (wal_after, _) = store.control_scan_stats();
+        assert_eq!(
+            wal_after - wal_before,
+            1,
+            "WAL control scan must stop immediately after cancellation on the first txn"
+        );
+
+        // 2. Cancel on the first WAL txn visited by `replay_changes` (`FollowsOnly` lookup).
+        let cancel2 = Arc::new(AtomicBool::new(false));
+        let cancel2_hook = cancel2.clone();
+        store.set_failpoint(
+            "replay-wal-control-scan",
+            Some(Arc::new(move |_| {
+                cancel2_hook.store(true, Ordering::SeqCst);
+            })),
+        );
+        let (wal_before2, _) = store.control_scan_stats();
+        let cursor2 = ReplayCursor::new(
+            ReplayDomain::ChangeDelivery,
+            RetainedPosition::at_commit(store.position_epoch(Some(1)), 2).with_control_seq(2),
+        );
+        let opts2 = ChangesOptions {
+            cancel: Some(cancel2),
+            ..Default::default()
+        };
+        let err2 =
+            store.replay_changes(&cursor2, &opts2, &ReplayPolicy::change_delivery(), Some(1));
+        store.set_failpoint("replay-wal-control-scan", None);
+        assert!(matches!(err2, Err(Error::Cancelled)));
+        let (wal_after2, _) = store.control_scan_stats();
+        assert_eq!(
+            wal_after2 - wal_before2,
+            1,
+            "replay_changes WAL control-follows scan must stop immediately after cancellation"
+        );
     }
 }

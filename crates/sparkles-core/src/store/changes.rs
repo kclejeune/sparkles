@@ -589,40 +589,16 @@ impl Store {
             let Some(c) = summary else {
                 break;
             };
-            let max = o.max_quads;
-            let d = self.diff(
-                &At::Commit(c.seq - 1),
-                &At::Commit(c.seq),
-                &o.diff_options(max),
-            );
-            let cc = match d {
-                Ok(d) => CommitChanges {
-                    commit: d.to.commit,
-                    added: d.added,
-                    removed: d.removed,
-                    changes: Some(d.changes),
-                },
-                Err(e @ (Error::Cancelled | Error::Timeout)) => return Err(e),
-                Err(Error::BudgetExceeded(budget)) => {
-                    if !allow_summary {
-                        if !page.commits.is_empty() {
-                            break;
-                        }
-                        return Err(Error::BudgetExceeded(budget));
-                    }
-                    CommitChanges::counts_only(meta(&c))
+            // Never silently fall back to retained states (`self.diff`) inside a
+            // ChangeLog-sourced replay page: keep stored summaries strictly as
+            // counts-only records when allowed, or stop/refuse when disallowed.
+            if !allow_summary {
+                if !page.commits.is_empty() {
+                    break;
                 }
-                Err(_) => {
-                    if !allow_summary {
-                        if !page.commits.is_empty() {
-                            break;
-                        }
-                        return Ok(None);
-                    }
-                    CommitChanges::counts_only(meta(&c))
-                }
-            };
-            if !page.push_replay(cc, allow_summary)? {
+                return Ok(None);
+            }
+            if !page.push_replay(CommitChanges::counts_only(meta(&c)), allow_summary)? {
                 break;
             }
             next = c.seq + 1;

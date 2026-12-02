@@ -1515,8 +1515,9 @@ fn bounded_replay_page_scans_only_requested_page_and_honors_cancellation() {
     ));
     assert_eq!(log.unrecorded_segments_inspected(), before_cancel);
 
-    // 2. A 1-commit page inspects only the single segment covering commit 2 (not all segments).
+    // 2. A 1-commit page at the beginning inspects only 1 segment and visits O(1) headers.
     let before_page = log.unrecorded_segments_inspected();
+    let before_hdrs = log.segment_headers_visited();
     let one_commit = ChangesOptions {
         max_commits: 1,
         ..Default::default()
@@ -1525,11 +1526,48 @@ fn bounded_replay_page_scans_only_requested_page_and_honors_cancellation() {
         .replay_changes(&cursor, &one_commit, &ReplayPolicy::replication(), None)
         .unwrap();
     let inspected = log.unrecorded_segments_inspected() - before_page;
+    let hdrs_visited = log.segment_headers_visited() - before_hdrs;
     assert_eq!(page.commits.len(), 1);
     assert_eq!(page.commits[0].commit.seq, 2);
     assert_eq!(
         inspected, 1,
         "1-commit replay page must inspect only 1 segment, not all {} segments",
+        status.segments
+    );
+    assert!(
+        hdrs_visited <= 2,
+        "1-commit replay page at start should visit <= 2 segment headers, visited {hdrs_visited} of {}",
+        status.segments
+    );
+
+    // 3. A 1-commit page near the END of a multi-segment log seeks via binary search
+    //    instead of linearly walking every preceding segment header.
+    let late_cursor = ReplayCursor::new(
+        ReplayDomain::Replication,
+        RetainedPosition::at_commit(store.position_epoch(None), 78),
+    );
+    let before_late_seg = log.unrecorded_segments_inspected();
+    let before_late_hdr = log.segment_headers_visited();
+    let late_page = store
+        .replay_changes(
+            &late_cursor,
+            &one_commit,
+            &ReplayPolicy::replication(),
+            None,
+        )
+        .unwrap();
+    let late_inspected = log.unrecorded_segments_inspected() - before_late_seg;
+    let late_hdrs = log.segment_headers_visited() - before_late_hdr;
+    assert_eq!(late_page.commits.len(), 1);
+    assert_eq!(late_page.commits[0].commit.seq, 79);
+    assert_eq!(
+        late_inspected, 1,
+        "late 1-commit replay page must inspect only 1 segment, not all {} segments",
+        status.segments
+    );
+    assert!(
+        late_hdrs < status.segments as u64 && late_hdrs <= 3,
+        "late 1-commit replay page must seek past earlier segments rather than walking all {} headers (visited {late_hdrs})",
         status.segments
     );
 }
@@ -1671,4 +1709,316 @@ fn in_memory_write_without_fences_skips_extra_clock_lock() {
         insert_quad(&store, &format!("after-release-{i}"));
     }
     assert_eq!(calls.load(Ordering::SeqCst), 5);
+}
+
+#[test]
+fn in_memory_evicted_ring_commits_use_changelog_or_fail_exact_state() {
+    let store = Store::in_memory(StoreOptions {
+        change_log: true,
+        memory_commit_ring: 2,
+        ..Default::default()
+    });
+    if let Some(log) = store.change_log() {
+        log.set_background(false);
+    }
+    store
+        .set_retention(sparkles_core::history::Retention {
+            keep_commits: Some(10),
+            ..Default::default()
+        })
+        .unwrap();
+
+    // Write 4 commits so commits 1 and 2 are evicted from the 2-slot Catalog ring while
+    // their snapshots remain in mem_history.window and commits 1..=4 are in the change log.
+    insert_quad(&store, "ev1");
+    insert_quad(&store, "ev2");
+    insert_quad(&store, "ev3");
+    insert_quad(&store, "ev4");
+    store.flush_change_log().unwrap();
+
+    let fence_id = uuid::Uuid::new_v4();
+    store
+        .pin_replay_fence(
+            fence_id,
+            ReplayDomain::Replication,
+            "mem:evicted-ring",
+            1,
+            None,
+            None,
+        )
+        .unwrap();
+
+    let cursor = ReplayCursor::new(
+        ReplayDomain::Replication,
+        RetainedPosition::at_commit(store.position_epoch(None), 1),
+    )
+    .with_fence(fence_id);
+
+    // 1. Default replication policy (require_exact_state: false) falls back to ChangeLog
+    //    because commit 2 lacks in-memory Catalog metadata.
+    let mut log_policy = ReplayPolicy::replication();
+    log_policy.require_live_fence = true;
+    log_policy.require_exact_state = false;
+    assert!(matches!(
+        store.validate_replay_cursor(&cursor, &log_policy, None),
+        Ok(ResumeDecision::Replay {
+            source: ReplaySource::ChangeLog,
+            ..
+        })
+    ));
+    let page = store
+        .replay_changes(&cursor, &ChangesOptions::default(), &log_policy, None)
+        .unwrap();
+    assert_eq!(page.source, Some(ReplaySource::ChangeLog));
+    let seqs: Vec<u64> = page.commits.iter().map(|c| c.commit.seq).collect();
+    // Commits 3..=4 are exact-reconstructable in memory, so ChangeLog stops cleanly at
+    // commit 3 and the next page hands off to RetainedGenerations for commit 4.
+    assert_eq!(seqs, vec![2, 3]);
+    assert!(!page.caught_up);
+
+    let page2 = store
+        .replay_changes(
+            &page.next_cursor,
+            &ChangesOptions::default(),
+            &log_policy,
+            None,
+        )
+        .unwrap();
+    assert_eq!(page2.source, Some(ReplaySource::RetainedGenerations));
+    let seqs2: Vec<u64> = page2.commits.iter().map(|c| c.commit.seq).collect();
+    assert_eq!(seqs2, vec![4]);
+    assert!(page2.caught_up);
+
+    // 2. Exact-state policy MUST refuse commit 1 -> 2 because commit 2's metadata was
+    //    evicted from the in-memory ring (cannot be served from RetainedGenerations).
+    let mut exact_policy = ReplayPolicy::replication();
+    exact_policy.require_live_fence = true;
+    exact_policy.require_exact_state = true;
+    assert!(matches!(
+        store.validate_replay_cursor(&cursor, &exact_policy, None),
+        Err(Error::HistoryGone(_))
+    ));
+    assert!(matches!(
+        store.replay_changes(&cursor, &ChangesOptions::default(), &exact_policy, None),
+        Err(Error::HistoryGone(_))
+    ));
+}
+
+#[test]
+fn changelog_summary_does_not_silently_read_generations_and_splits_at_gen_boundary() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(
+        dir.path(),
+        StoreOptions {
+            group_commit: false,
+            change_log: true,
+            bulk_threshold: 10,
+            change_log_bulk_max_quads: 20,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    if let Some(log) = store.change_log() {
+        log.set_background(false);
+    }
+
+    insert_quad(&store, "pre1"); // commit 1
+    insert_quad(&store, "pre2"); // commit 2
+    store.compact().unwrap(); // drops gen-1; commits 1..=2 live ONLY in change log, gen-2 is [2, 2]
+    store
+        .create_snapshot("pin2", &sparkles_core::history::At::Commit(2), None)
+        .unwrap();
+
+    // Commit 3: bulk load (> bulk_threshold & > change_log_bulk_max_quads) -> Summary in
+    // change log, exact diffable via retained generations [2, 3].
+    let nt = dir.path().join("split_bulk.nt");
+    let body: String = (0..30)
+        .map(|i| format!("<urn:sb:{i:04}> <urn:p> <urn:o:{i:04}> .\n"))
+        .collect();
+    std::fs::write(&nt, body).unwrap();
+    store
+        .load(&[sparkles_core::io::Source::from_path(&nt, None).unwrap()])
+        .unwrap();
+    store.flush_change_log().unwrap();
+
+    // Verify under both history_feed() and replication(): page 1 serves log-only prefix
+    // [1, 2] with ChangeLog, and page 2 transitions cleanly to RetainedGenerations for
+    // exact commit 3 instead of silently calling diff() inside ChangeLog replay.
+    for (domain, policy) in [
+        (ReplayDomain::History, ReplayPolicy::history_feed()),
+        (ReplayDomain::Replication, ReplayPolicy::replication()),
+    ] {
+        let cursor0 = ReplayCursor::new(
+            domain,
+            RetainedPosition::at_commit(store.position_epoch(None), 0),
+        );
+        let p1 = store
+            .replay_changes(&cursor0, &ChangesOptions::default(), &policy, None)
+            .unwrap();
+        assert_eq!(p1.source, Some(ReplaySource::ChangeLog));
+        let seqs1: Vec<u64> = p1.commits.iter().map(|c| c.commit.seq).collect();
+        assert_eq!(seqs1, vec![1, 2]);
+        assert!(!p1.caught_up);
+
+        let p2 = store
+            .replay_changes(&p1.next_cursor, &ChangesOptions::default(), &policy, None)
+            .unwrap();
+        assert_eq!(p2.source, Some(ReplaySource::RetainedGenerations));
+        assert_eq!(p2.commits.len(), 1);
+        assert_eq!(p2.commits[0].commit.seq, 3);
+        assert!(p2.commits[0].complete());
+        assert_eq!(p2.commits[0].added, 30);
+        assert!(p2.caught_up);
+    }
+
+    // Now drop the snapshot pin and compact so commit 3 is summary-only in the change log.
+    store.delete_snapshot("pin2").unwrap();
+    store.compact().unwrap();
+
+    let hist_cursor2 = ReplayCursor::new(
+        ReplayDomain::History,
+        RetainedPosition::at_commit(store.position_epoch(None), 2),
+    );
+    let summary_page = store
+        .replay_changes(
+            &hist_cursor2,
+            &ChangesOptions::default(),
+            &ReplayPolicy::history_feed(),
+            None,
+        )
+        .unwrap();
+    assert_eq!(summary_page.source, Some(ReplaySource::ChangeLog));
+    assert_eq!(summary_page.commits.len(), 1);
+    assert_eq!(summary_page.commits[0].commit.seq, 3);
+    assert!(!summary_page.commits[0].complete());
+    assert_eq!(summary_page.commits[0].added, 30);
+
+    let repl_cursor2 = ReplayCursor::new(
+        ReplayDomain::Replication,
+        RetainedPosition::at_commit(store.position_epoch(None), 2),
+    );
+    assert!(matches!(
+        store.replay_changes(
+            &repl_cursor2,
+            &ChangesOptions::default(),
+            &ReplayPolicy::replication(),
+            None
+        ),
+        Err(Error::HistoryGone(_))
+    ));
+}
+
+#[test]
+fn control_replay_is_bounded_and_caught_up_performs_zero_wal_scans() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(dir.path(), persistent_opts(false, false)).unwrap();
+    store.enable_control().unwrap();
+    let cap = store.control_writer(ControlOwner::Jobs).unwrap();
+
+    // Commits 1..=6 carry WAL-embedded control frames 1..=6.
+    for i in 1..=6 {
+        let mut txn = store.write_with(CommitKind::Transaction, Default::default());
+        txn.set_control(cap).unwrap();
+        let q = Quad::new(
+            NamedNode::new(format!("urn:ctrlb:s{i}")).unwrap(),
+            NamedNode::new("urn:p").unwrap(),
+            NamedNode::new(format!("urn:ctrlb:o{i}")).unwrap(),
+            GraphName::DefaultGraph,
+        );
+        let ids = txn.encode_quad(&q, &mut Default::default()).unwrap();
+        assert!(txn.insert(ids).unwrap());
+        txn.control_put(
+            format!("jobs/w{i}").as_bytes(),
+            Arc::from(b"wal".as_slice()),
+        )
+        .unwrap();
+        txn.commit().unwrap();
+    }
+    // Control frames 7..=8 are control-only frames in control.log.
+    for i in 7..=8 {
+        let mut txn = store.write_with(CommitKind::Transaction, Default::default());
+        txn.set_control(cap).unwrap();
+        txn.control_put(
+            format!("jobs/l{i}").as_bytes(),
+            Arc::from(b"log".as_slice()),
+        )
+        .unwrap();
+        let r = txn.commit().unwrap();
+        assert!(!r.committed);
+    }
+
+    let policy = ReplayPolicy::change_delivery();
+
+    // 1. Caught-up cursor on both replay_changes and replay_control_frames performs ZERO
+    //    WAL scans and ZERO frame materializations.
+    let caught_up_cursor = ReplayCursor::new(
+        ReplayDomain::ChangeDelivery,
+        RetainedPosition::at_commit(store.position_epoch(Some(1)), 6).with_control_seq(8),
+    );
+    let stats_before = store.control_scan_stats();
+    let biz_page = store
+        .replay_changes(
+            &caught_up_cursor,
+            &ChangesOptions::default(),
+            &policy,
+            Some(1),
+        )
+        .unwrap();
+    assert!(biz_page.caught_up);
+    assert!(biz_page.commits.is_empty());
+    let ctrl_page = store
+        .replay_control_frames(&caught_up_cursor, 4, &policy, Some(1))
+        .unwrap();
+    assert!(ctrl_page.caught_up);
+    assert!(ctrl_page.frames.is_empty());
+    assert_eq!(
+        store.control_scan_stats(),
+        stats_before,
+        "caught-up control replay must not scan WALs or materialize control frames"
+    );
+
+    // 2. A 1-frame page over WAL-embedded frames materializes ONLY 1 frame and stops
+    //    scanning WAL transactions as soon as frame 2 is found (not scanning commits 3..=6).
+    let wal_cursor = ReplayCursor::new(
+        ReplayDomain::ChangeDelivery,
+        RetainedPosition::at_commit(store.position_epoch(Some(1)), 6).with_control_seq(1),
+    );
+    let (wal_before, mat_before) = store.control_scan_stats();
+    let wal_page = store
+        .replay_control_frames(&wal_cursor, 1, &policy, Some(1))
+        .unwrap();
+    let (wal_after, mat_after) = store.control_scan_stats();
+    assert_eq!(wal_page.frames.len(), 1);
+    assert_eq!(wal_page.frames[0].seq, 2);
+    assert_eq!(wal_page.next_cursor.position.control_seq, Some(2));
+    assert_eq!(
+        mat_after - mat_before,
+        1,
+        "1-frame control page must materialize only 1 frame"
+    );
+    assert!(
+        wal_after - wal_before <= 2,
+        "1-frame WAL control page for seq 2 must stop at commit 2 instead of scanning all 6 WAL txns (scanned {})",
+        wal_after - wal_before
+    );
+
+    // 3. A 1-frame page over control.log materializes ONLY 1 frame and scans ZERO WAL txns.
+    let log_cursor = ReplayCursor::new(
+        ReplayDomain::ChangeDelivery,
+        RetainedPosition::at_commit(store.position_epoch(Some(1)), 6).with_control_seq(6),
+    );
+    let (wal_before2, mat_before2) = store.control_scan_stats();
+    let log_page = store
+        .replay_control_frames(&log_cursor, 1, &policy, Some(1))
+        .unwrap();
+    let (wal_after2, mat_after2) = store.control_scan_stats();
+    assert_eq!(log_page.frames.len(), 1);
+    assert_eq!(log_page.frames[0].seq, 7);
+    assert_eq!(log_page.next_cursor.position.control_seq, Some(7));
+    assert_eq!(mat_after2 - mat_before2, 1);
+    assert_eq!(
+        wal_after2 - wal_before2,
+        0,
+        "control.log page must not scan retained WALs"
+    );
 }
