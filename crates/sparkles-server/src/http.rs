@@ -35,6 +35,7 @@ mod cursor;
 pub(crate) mod describe;
 mod diff;
 mod dry_run;
+pub(crate) use dry_run::preview_json;
 mod entailments;
 mod explain;
 #[cfg(feature = "fmt")]

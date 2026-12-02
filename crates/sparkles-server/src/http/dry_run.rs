@@ -454,144 +454,163 @@ impl Request {
 
     /// The preview as JSON (see the spec, §2.3).
     pub(super) fn json(&self, ds: &Dataset, p: &Preview) -> J {
-        let outcome = p.outcome();
-        let would = p.commit.is_some();
-        let commit = match &p.commit {
-            Some(c) => {
-                let note = sparkles::annotations::Annotation {
-                    message: p.message.clone(),
-                    digest: None,
-                };
-                let mut j = json!(sparkles::commit::AnnotatedCommit {
-                    commit: c,
-                    annotation: Some(&note),
-                });
-                // only known when the commit is made
-                if let Some(m) = j.as_object_mut() {
-                    m.remove("timestamp");
-                }
-                j
-            }
-            None => {
-                let note = ds.store.annotation(p.head.seq);
-                json!(sparkles::commit::AnnotatedCommit {
-                    commit: &p.head,
-                    annotation: note.as_ref(),
-                })
-            }
-        };
-        let mut commit = commit;
-        if self.restricted {
-            redact_commit_json(&mut commit);
-        }
-        let graphs: Vec<J> = p
-            .graphs
-            .iter()
-            .map(|g| {
-                let name = match &g.graph {
-                    oxrdf::GraphName::DefaultGraph => J::Null,
-                    oxrdf::GraphName::NamedNode(n) => json!(n.as_str()),
-                    oxrdf::GraphName::BlankNode(b) => json!(b.to_string()),
-                };
-                json!({ "graph": name, "inserted": g.inserted, "deleted": g.deleted })
-            })
-            .collect();
-        let mut doc = json!({
-            "dryRun": true,
-            "dataset": ds.name,
-            "datasetId": ds.store.owner_dataset_id(),
-            "committed": false,
-            "wouldCommit": would,
-            "outcome": outcome.name(),
-            "head": p.head.seq,
-            "commit": commit,
-            "graphs": graphs,
-        });
-        if let Some(total) = p.changes_total.filter(|_| self.changes > 0) {
-            let quads: Vec<J> = p
-                .changes
-                .iter()
-                .take(self.changes)
-                .map(|(op, q)| diff::quad_json(*op, q))
-                .collect();
-            doc["changes"] = json!({
-                "total": total,
-                "limit": self.changes,
-                "truncated": (quads.len() as u64) < total,
-                "quads": quads,
-            });
-        }
-        if let Some(v) = p.validation.as_deref().filter(|_| !self.restricted) {
-            let mut v = serde_json::to_value(v).unwrap_or(J::Null);
-            if p.rejected() {
-                v["head"] = json!(p.head.seq);
-                v["kind"] = json!(p.kind.name());
-            }
-            doc["validation"] = v;
-        }
-        if let Some(pre) = &p.precondition {
-            doc["precondition"] = match pre {
-                Ok(()) => json!({ "status": "passed" }),
-                Err(m) => json!({ "status": "failed", "error": m }),
-            };
-        }
-        let s = &p.storage;
-        let mut storage = json!({
-            "status": if s.refused.is_some() { "refused" } else { "fits" },
-        });
-        if !self.restricted {
-            for (k, v) in [
-                ("limit", s.limit),
-                ("used", s.used),
-                ("projected", s.projected),
-            ] {
-                if let Some(v) = v {
-                    storage[k] = json!(v);
-                }
-            }
-        }
-        match &s.refused {
-            Some(Error::BudgetExceeded(b)) => {
-                storage["budget"] = json!(b.kind);
-                storage["error"] = json!(s.refused.as_ref().unwrap().to_string());
-            }
-            Some(e) => {
-                storage["code"] = json!("storage-full");
-                storage["error"] = json!(e.to_string());
-            }
-            None => {}
-        }
-        doc["storage"] = storage;
-        match outcome {
-            Outcome::PreconditionFailed => {
-                doc["code"] = json!("precondition-failed");
-            }
-            Outcome::StorageRefused => {
-                if let Some(Error::BudgetExceeded(b)) = &s.refused {
-                    doc["budget"] = json!(b.kind);
-                    if !self.restricted {
-                        doc["limit"] = json!(b.limit);
-                        doc["requested"] = json!(b.requested);
-                    }
-                } else {
-                    doc["code"] = json!("storage-full");
-                }
-            }
-            Outcome::Rejected | Outcome::Commit | Outcome::NoChange => {}
-        }
-        let error = match outcome {
-            // a limited caller learns that the guard refused, not what it found
-            Outcome::Rejected if self.restricted => Some(
-                "the write does not conform to the dataset's validation guard; it would not be committed"
-                    .to_string(),
-            ),
-            _ => p.error(),
-        };
-        if let Some(e) = error {
-            doc["error"] = json!(e);
-        }
-        doc
+        preview_json(
+            &ds.name,
+            ds.store.owner_dataset_id(),
+            &ds.store,
+            p,
+            self.changes,
+            self.restricted,
+        )
     }
+}
+
+/// The C15 preview document. HTTP applies graph-grant redaction when needed.
+pub(crate) fn preview_json(
+    dataset: &str,
+    dataset_id: uuid::Uuid,
+    store: &sparkles::store::Store,
+    p: &Preview,
+    changes: usize,
+    restricted: bool,
+) -> J {
+    let outcome = p.outcome();
+    let would = p.commit.is_some();
+    let commit = match &p.commit {
+        Some(c) => {
+            let note = sparkles::annotations::Annotation {
+                message: p.message.clone(),
+                digest: None,
+            };
+            let mut j = json!(sparkles::commit::AnnotatedCommit {
+                commit: c,
+                annotation: Some(&note),
+            });
+            // only known when the commit is made
+            if let Some(m) = j.as_object_mut() {
+                m.remove("timestamp");
+            }
+            j
+        }
+        None => {
+            let note = store.annotation(p.head.seq);
+            json!(sparkles::commit::AnnotatedCommit {
+                commit: &p.head,
+                annotation: note.as_ref(),
+            })
+        }
+    };
+    let mut commit = commit;
+    if restricted {
+        redact_commit_json(&mut commit);
+    }
+    let graphs: Vec<J> = p
+        .graphs
+        .iter()
+        .map(|g| {
+            let name = match &g.graph {
+                oxrdf::GraphName::DefaultGraph => J::Null,
+                oxrdf::GraphName::NamedNode(n) => json!(n.as_str()),
+                oxrdf::GraphName::BlankNode(b) => json!(b.to_string()),
+            };
+            json!({ "graph": name, "inserted": g.inserted, "deleted": g.deleted })
+        })
+        .collect();
+    let mut doc = json!({
+        "dryRun": true,
+        "dataset": dataset,
+        "datasetId": dataset_id,
+        "committed": false,
+        "wouldCommit": would,
+        "outcome": outcome.name(),
+        "head": p.head.seq,
+        "commit": commit,
+        "graphs": graphs,
+    });
+    if let Some(total) = p.changes_total.filter(|_| changes > 0) {
+        let quads: Vec<J> = p
+            .changes
+            .iter()
+            .take(changes)
+            .map(|(op, q)| diff::quad_json(*op, q))
+            .collect();
+        doc["changes"] = json!({
+            "total": total,
+            "limit": changes,
+            "truncated": (quads.len() as u64) < total,
+            "quads": quads,
+        });
+    }
+    if let Some(v) = p.validation.as_deref().filter(|_| !restricted) {
+        let mut v = serde_json::to_value(v).unwrap_or(J::Null);
+        if p.rejected() {
+            v["head"] = json!(p.head.seq);
+            v["kind"] = json!(p.kind.name());
+        }
+        doc["validation"] = v;
+    }
+    if let Some(pre) = &p.precondition {
+        doc["precondition"] = match pre {
+            Ok(()) => json!({ "status": "passed" }),
+            Err(m) => json!({ "status": "failed", "error": m }),
+        };
+    }
+    let s = &p.storage;
+    let mut storage = json!({
+        "status": if s.refused.is_some() { "refused" } else { "fits" },
+    });
+    if !restricted {
+        for (k, v) in [
+            ("limit", s.limit),
+            ("used", s.used),
+            ("projected", s.projected),
+        ] {
+            if let Some(v) = v {
+                storage[k] = json!(v);
+            }
+        }
+    }
+    match &s.refused {
+        Some(Error::BudgetExceeded(b)) => {
+            storage["budget"] = json!(b.kind);
+            storage["error"] = json!(s.refused.as_ref().unwrap().to_string());
+        }
+        Some(e) => {
+            storage["code"] = json!("storage-full");
+            storage["error"] = json!(e.to_string());
+        }
+        None => {}
+    }
+    doc["storage"] = storage;
+    match outcome {
+        Outcome::PreconditionFailed => {
+            doc["code"] = json!("precondition-failed");
+        }
+        Outcome::StorageRefused => {
+            if let Some(Error::BudgetExceeded(b)) = &s.refused {
+                doc["budget"] = json!(b.kind);
+                if !restricted {
+                    doc["limit"] = json!(b.limit);
+                    doc["requested"] = json!(b.requested);
+                }
+            } else {
+                doc["code"] = json!("storage-full");
+            }
+        }
+        Outcome::Rejected | Outcome::Commit | Outcome::NoChange => {}
+    }
+    let error = match outcome {
+        // a limited caller learns that the guard refused, not what it found
+        Outcome::Rejected if restricted => Some(
+            "the write does not conform to the dataset's validation guard; it would not be committed"
+                .to_string(),
+        ),
+        _ => p.error(),
+    };
+    if let Some(e) = error {
+        doc["error"] = json!(e);
+    }
+    doc
 }
 
 #[cfg(all(test, feature = "reasoning"))]

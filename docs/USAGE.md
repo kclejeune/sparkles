@@ -259,6 +259,26 @@ Every response carries an `X-Request-Id`, and each request is logged once under 
 
 ### Previewing a write
 
+Run `sparkles update --loc` with `--dry-run` to preview a SPARQL update against the head
+of an existing local database. Use `--branch NAME` to select an existing branch. Sparkles
+takes the normal exclusive writer locks and runs startup recovery, which can repair
+existing files and record the process ID in each lock file. The update runs through
+the same engine, validation and storage checks as a real write and rolls back its changes.
+
+```sh
+sparkles update --loc db --dry-run --format json --changes 20 --update migration.ru
+```
+
+The default report is human-readable. `--format json` writes the preview document to
+standard output, with the local path in `dataset`, the selected name in `branch`, and
+the owning dataset and selected branch UUIDs in `datasetId` and `branchId`.
+`--changes N` lists up to `N` changed quads, from 0 through 10,000. The default is 0.
+The status is 0 for `commit` and `no-change`, and 1 for a refused candidate. A
+refused candidate still produces a report. In JSON, `wouldCommit: true` accompanies
+a candidate receipt. A false value accompanies the unchanged head receipt. Read
+`outcome` for the admission result. `--commit-digests` and remote targets are usage errors with
+`--dry-run` and exit 2.
+
 Add `dryRun=true` to an update, a Graph Store write or an upload to see what it would do
 without doing it. The write runs against the current data, passes the dataset's
 validation and quota checks, and rolls back. The response gives the commit it would
@@ -1226,6 +1246,7 @@ of a nonzero status depends on the command.
 | `compare` | `1`, `2` | Different RDF graphs use `1`. A comparison error uses `2`. |
 | `fmt --check`, `lint` | `1`, `2` | A formatting change or lint finding uses `1`. A tool error uses `2`. |
 | `merge`, `revert`, `cherry-pick` | `2` | Conflicts prevent the operation from completing. |
+| Local `update --dry-run` | `0`, `1` | An admitted or no-change update uses `0`. A refusal uses `1` with the preview on standard output. An operational error uses `1` with diagnostics on standard error. |
 | Local `update` or `load` rejected by the validation guard | `3` | The guard refused the write. See the findings on standard error. |
 | Remote `update`, `load`, or `patch` rejected by the server | `1` | The HTTP refusal is a command error. See the returned status and message on standard error. |
 | `memory` | `3`, `75` | A partial operation uses `3`. An unreachable server uses `75`. |
@@ -1361,9 +1382,7 @@ error exits with status 1 and names the line and column, or the row of a binary 
 
 `sparkles shacl validate` and `sparkles shex validate` validate a database or data files
 on request and exit with status 1 when the data does not conform. The original
-`sparkles shacl --shapes FILE` spelling also validates. Use `sparkles validation`
-to install a guard that validates every later write before it commits.
-See the [write-time validation API](API.md#write-time-validation).
+`sparkles shacl --shapes FILE` spelling also validates.
 
 ```sh
 sparkles shacl validate --loc db --shapes shapes.ttl                  # a Turtle report; --format json|text
@@ -1371,34 +1390,51 @@ sparkles shacl validate --data data.ttl --shapes shapes.shaclc --graph union
 sparkles shex validate --loc db --schema people.shex --shape-map '{FOCUS a ex:Person}@ex:PersonShape'
 sparkles shacl parse shapes.ttl > shapes.shaclc              # Turtle to SHACLC; --out turtle|nt|jsonld|rdfxml
 sparkles shex parse people.shex --out shexr > people.ttl     # ShExC to ShExR, ShExJ or ShExC
-sparkles validation --loc db --mode reject --shapes shapes.ttl
-sparkles validation --loc db --mode warn --schema people.shex --shape-map '{FOCUS a ex:Person}@ex:PersonShape'
-sparkles validation --loc db --mode reject --lang combined --shapes shapes.ttl \
-  --schema people.shex --schema-graph urn:schemas:shared \
-  --shape-map 'PREFIX ex: <http://example.org/> {FOCUS a ex:Person}@ex:PersonShape'
-sparkles validation --loc db --status                        # the configuration and its counts
-sparkles validation --loc db --off
 ```
 
 Both commands read the default graph unless `--graph` names another, and include the
 materialized inferences unless `--no-inferences` is given. `shex validate` also takes a
 shape map file (`--map`) or a single node (`--node`), and Jena's flag names as aliases.
-`--shex-max-imports` and `--shex-max-import-mb` bound what a schema's imports may read,
-64 schemas and 16 MiB by default, as on the server. Both `shex validate` and
-`validation` accept the [outbound flags](#outbound-requests-service-and-load) for HTTP
-imports. The local commands allow private destinations by default. Use
-`--outbound-block-private` for the server's private-address policy, and repeat
-`--outbound-allow` to restrict destinations. `shex parse` prints schemas without
-resolving their imports.
+`shex parse` prints schemas without resolving their imports.
 
-`validation --lang combined` uses one mode and baseline policy for both guards. Use
-a [format 4 configuration](API.md#write-time-validation) with `serve --validate
-NAME=CONFIG.json` or `PUT /$/validation/{ds}` to set these independently. Local SHACL
-shapes files supplied to `validation` or a startup configuration can be up to 16 MiB.
+### Managing the write-time guard
+
+Use `sparkles settings validation` to inspect, install or disable the guard on a local
+database. The guard validates the state each write would commit. See the
+[write-time validation API](API.md#write-time-validation) for server-managed datasets.
+
+```sh
+sparkles settings validation status --loc db --format json
+sparkles settings validation set --loc db --mode reject --shapes shapes.ttl
+sparkles settings validation set --loc db --mode warn --schema people.shex --shape-map '{FOCUS a ex:Person}@ex:PersonShape'
+sparkles settings validation set --loc db --mode reject --lang combined --shapes shapes.ttl \
+  --schema people.shex --schema-graph urn:schemas:shared \
+  --shape-map 'PREFIX ex: <http://example.org/> {FOCUS a ex:Person}@ex:PersonShape'
+sparkles settings validation disable --loc db
+```
+
+All three commands require `--loc`. The location selects the database when
+`SPARKLES_SERVER` contains valid UTF-8. A non-UTF-8 value makes these nested
+commands exit with status 2 before opening the database. Explicit `--server` and `--insecure-http` are for
+remote settings. Use `--format json` on `status` for JSON output. The top-level
+`sparkles validation` command still accepts `--status`, `--mode reject|warn`, and `--off`
+for the same operations.
+
+Both `shex validate` and `settings validation set` accept the
+[outbound flags](#outbound-requests-service-and-load) for HTTP imports.
+`--shex-max-imports` and `--shex-max-import-mb` bound what a schema's imports may read,
+with defaults of 64 schemas and 16 MiB. The local commands allow private destinations
+by default. Use `--outbound-block-private` for the server's private-address policy, and
+repeat `--outbound-allow` to restrict destinations.
+
+`settings validation set --lang combined` uses one mode and baseline policy for both
+guards. Use a [format 4 configuration](API.md#write-time-validation) with
+`serve --validate NAME=CONFIG.json` or `PUT /$/validation/{ds}` to set those independently.
+Local SHACL shapes files passed to `set` or a startup configuration can be up to 16 MiB.
 `--schema-graph` may accompany `--schema` or supply the whole ShEx schema. Load the
 named graph as ShExR before enabling the guard.
-`validation --grandfather` blocks only the results a write introduces, so a guard in
-`reject` mode can be installed on data that does not conform.
+`settings validation set --grandfather` blocks only the results a write introduces, so
+a guard in `reject` mode can be installed on data that does not conform.
 
 ### Authoring SHACL shapes
 
@@ -1421,12 +1457,12 @@ sparkles schema --loc db --draft-shapes > shapes.ttl                 # the data 
 sparkles schema --loc db --draft-shapes --support 0.95 --closed      # rules most instances follow
 sparkles schema --loc db --draft-shapes --format shaclc > shapes.shaclc  # the SHACL Compact Syntax
 sparkles schema --loc db --draft-shapes --format shexc               # a ShEx schema and its shape map
-sparkles validation --loc db --mode warn --shapes shapes.ttl
+sparkles settings validation set --loc db --mode warn --shapes shapes.ttl
 ```
 
 Shapes files may be in any RDF syntax or in the SHACL Compact Syntax. `sparkles shacl`
-and `sparkles validation` read a file ending in `.shaclc` or `.shc` as SHACLC, and the
-database keeps write-time shapes as Turtle whatever syntax they came in
+and `sparkles settings validation set` read a file ending in `.shaclc` or `.shc` as
+SHACLC. The database keeps write-time shapes as Turtle whatever syntax they came in
 ([API.md](API.md#shacl-compact-syntax-shaclc)).
 
 `sparkles shacl parse FILE…` converts shapes files between syntaxes, like Jena's `shacl
@@ -5151,11 +5187,12 @@ same file, and the build checks it. The section
 
 ### Changing dataset settings from the command line
 
-`sparkles settings` reads and changes a dataset's settings on a running server. It
-finds the server and the token as the other remote commands do, from `--server`,
-`SPARKLES_SERVER` or the saved login of `sparkles auth login`, and from `SPARKLES_TOKEN`
-or the credentials file. Reading needs `read` on the dataset, and changing needs `admin`.
-Each command takes `--json` to print the server's answers.
+The remote `sparkles settings` commands read and change a dataset's settings on a
+running server. They find the server from `--server`, `SPARKLES_SERVER` or the saved
+login of `sparkles auth login`, and the token from `SPARKLES_TOKEN` or the credentials file.
+Reading needs `read` on the dataset, and changing needs `admin`. These commands take
+`--json` to print the server's answers. For a local database, see
+[Managing the write-time guard](#managing-the-write-time-guard).
 
 ```sh
 sparkles settings get org                    # every kind, each field with its source

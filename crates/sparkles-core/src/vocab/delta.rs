@@ -57,7 +57,6 @@ use crate::store::cold::Loaded;
 use crate::store::wal::{self, DirectLog};
 use parking_lot::{Mutex, RwLock};
 use std::fs::{File, OpenOptions};
-use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -542,15 +541,7 @@ pub fn file_version(path: &Path) -> Result<u32> {
 }
 
 fn read_file(path: &Path) -> Result<Vec<u8>> {
-    let mut buf = Vec::new();
-    match File::open(path) {
-        Ok(mut f) => {
-            f.read_to_end(&mut buf)?;
-        }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-        Err(e) => return Err(e.into()),
-    }
-    Ok(buf)
+    Ok(crate::store::read_real_file_opt(path, "delta vocabulary")?.unwrap_or_default())
 }
 
 fn corrupt_in(path: &Path, e: Error) -> Error {
@@ -690,17 +681,59 @@ impl DeltaVocab {
         let written = parsed.keys.len() as u64;
         let end = parsed.end as u64;
         drop(buf);
-        // An existing entry is opened as it is, and an absent one is created new, so a
-        // dangling symbolic link fails instead of creating its target.
+        // Reject symbolic links on both existing and newly created delta vocabularies
+        // so opening or settling can never write outside the generation directory.
         let file = match std::fs::symlink_metadata(path) {
-            Ok(_) => OpenOptions::new().read(true).write(true).open(path)?,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => OpenOptions::new()
-                .read(true)
-                .write(true)
-                .create_new(true)
-                .open(path)?,
+            Ok(meta) if meta.file_type().is_symlink() => {
+                return Err(Error::Corrupt(format!(
+                    "{}: delta vocabulary must not be a symbolic link",
+                    path.display()
+                )));
+            }
+            Ok(meta) if !meta.file_type().is_file() => {
+                return Err(Error::Corrupt(format!(
+                    "{}: delta vocabulary is not a regular file",
+                    path.display()
+                )));
+            }
+            Ok(_) => {
+                let mut opts = OpenOptions::new();
+                opts.read(true).write(true);
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::OpenOptionsExt;
+                    opts.custom_flags(libc::O_NOFOLLOW);
+                }
+                match opts.open(path) {
+                    Ok(file) => file,
+                    #[cfg(unix)]
+                    Err(e) if e.raw_os_error() == Some(libc::ELOOP) => {
+                        return Err(Error::Corrupt(format!(
+                            "{}: delta vocabulary must not be a symbolic link",
+                            path.display()
+                        )));
+                    }
+                    Err(e) => return Err(e.into()),
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                let mut opts = OpenOptions::new();
+                opts.read(true).write(true).create_new(true);
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::OpenOptionsExt;
+                    opts.custom_flags(libc::O_NOFOLLOW);
+                }
+                opts.open(path)?
+            }
             Err(e) => return Err(e.into()),
         };
+        if !file.metadata()?.is_file() {
+            return Err(Error::Corrupt(format!(
+                "{}: delta vocabulary is not a regular file",
+                path.display()
+            )));
+        }
         let alloc = file.metadata()?.len();
         let inner = Arc::new(RwLock::new(v));
         Ok(DeltaVocab {

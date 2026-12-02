@@ -753,8 +753,27 @@ the same flags, so a patch can be previewed like any other write.
 
 **Not built.** The open questions of §9 keep their defaults. Dry runs are refused on
 read-only servers, and a bulk dry run builds its generation. Only dry runs rolled their
-vocabulary back at first. A failed load now removes its terms too. The local `update`,
-`load` and `infer` commands have no `--dry-run`, and the UI does not offer previews.
+vocabulary back at first. A failed load now removes its terms too. Local CLI and UI
+previews were outside the initial delivery.
+
+### Local update preview
+
+`sparkles update --loc DIR --dry-run` previews a SPARQL update on the current head
+of an existing database. The root and any selected member open under the normal
+exclusive process locks. Member opens require the recorded UUID and an existing
+`CURRENT`. Startup can run its normal recovery, including WAL repair, and can create
+or update the process lock files. The update itself uses the ordinary SPARQL pipeline
+with C15 dry-run options, including the single-`LOAD` pipeline and the selected store's
+guard and storage checks.
+
+The preview uses standard output. `--changes N` sets the listing limit from 0 through
+10,000, with 0 as the default. `--format json` selects the existing C15 document,
+with the local path in `dataset` and the selected branch name and UUID in `branch`
+and `branchId`. As on HTTP, a refused preview can carry `wouldCommit: true` and a
+candidate receipt. `outcome` determines admission and CLI status. `commit` and
+`no-change` exit 0. Modeled refusals exit 1 with the preview, and ordinary failures
+exit 1 with diagnostics on standard error. Remote targets and the persistent
+`--commit-digests` option are usage errors in preview mode.
 
 ### Complete replay candidates, 2026-10-25
 
@@ -788,21 +807,18 @@ renumbering, so schema edits are checked in both previews and actual bulk commit
 **Local dry-run flags, previews in the UI, read-only servers and costly bulk previews**
 (item 49, Tier 5, [ROADMAP](../ROADMAP.md)).
 
-* **What is missing today.** `sparkles update`, `sparkles load` and `sparkles infer`
-  take no `--dry-run` (`main.rs` has no such flag), whether `update` and `load` work on
-  `--loc` or on `--server`; `infer` works on `--loc` only. The UI uses `dryRun` in two places only: the tabular import in
+* **What is missing today.** `sparkles update --dry-run` is available for existing
+  local databases. The remaining CLI work covers local `load`, `patch` and `infer`
+  and safe admission of remote previews. The UI uses `dryRun` in the tabular import in
   `IngestPanel.svelte`, which shows the count of triples a CSV would add, and the merge
   page (`POST /$/merge/{ds}` with `dryRun: true`). The query editor's updates, Graph
   Store uploads and RDF Patch uploads have no preview. A read-only server refuses dry
   runs (`http/dry_run_tests.rs`, `read_only_servers_refuse_dry_runs`), and a bulk dry
   run builds a whole candidate generation before discarding it.
-* **CLI.** `--dry-run` on `update`, `load`, `patch` and `infer`, with `--changes N` to
-  list up to N changes. With `--loc` it calls `WriteOptions::dry_run` and prints the
-  `Preview`; with `--server` (not available for `infer`) it sends `dryRun=true` and `changes=N`. The output is the
-  preview document with `--format json` and a summary otherwise: the commit that would
-  be made, the counts per graph, the validation outcome, quota and precondition
-  checks. The exit status is 0 for a write that would commit, 1 for one that would be
-  refused, as `sparkles shacl` uses for a non-conforming report. `infer --dry-run`
+* **CLI.** Extend local dry runs to `load`, `patch` and `infer`, using
+  `WriteOptions::dry_run` and the appropriate report for each command. Remote
+  previews need a capability and admission design before the CLI sends a request.
+  `infer --dry-run`
   reports the inferred quads that would be added and removed, from the reasoner's
   incremental maintenance, without committing them.
 * **UI.** The query editor's Run on an update gains a Preview action that sends the

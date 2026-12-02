@@ -184,11 +184,14 @@ counting and rooted reasoning. The current classifier selects the rules from the
 
 ### Write-time validation
 
-SHACL and ShEx guards validate the state a write would commit. Configure either guard or
-both through [the validation API](../API.md#write-time-validation), `sparkles validation`,
-or `serve --validate`. Each guard has its own mode and baseline. A combined report keeps
-findings from both languages in configuration order. ShEx guards can combine a file with
-ShExR in named graphs. The file's imports are resolved at setup.
+SHACL and ShEx guards validate the state a write would commit. For a local database,
+use `sparkles settings validation status`, `set` and `disable`. The top-level
+`sparkles validation` flags also work. Either guard or both can be configured through
+[the validation API](../API.md#write-time-validation) or `serve --validate`. Each guard
+has its own mode and baseline. A combined report keeps findings from both languages
+in configuration order. ShEx guards can combine a file with ShExR in named graphs.
+The file's imports are resolved at setup. See the
+[local CLI examples](../USAGE.md#managing-the-write-time-guard).
 
 * **Modes and fail-closed safety.** `reject` refuses invalid writes with HTTP `422`, `warn` commits and reports findings, and grandfather mode blocks only newly introduced violations. `--no-validate` bypasses guards on local CLI writes and marks the commit `unvalidated`. If a configured guard fails to load, writes are refused rather than accepted unvalidated.
 * **Incremental checking and schema digests.** Standalone guards record head validation counts in `validation-status.json`. Guards skip unrelated writes and validate affected focus nodes or ShEx typings when possible. They fall back to full validation when shapes change, computed predicates cannot localize, or impact is large. ShEx schemas copied into the dataset verify their digest before install or reuse (legacy configs without digests run a full locked validation on open until re-saved). Metrics and timings appear in `sparkles_validation_*`, access logs, and `sparkles stats`.

@@ -336,7 +336,11 @@ fn local_update_receipt_and_no_change_stay_on_stderr() {
         f.local_ask(r#"ASK { <urn:c> <urn:p> "new" }"#, true);
     }
     f.failure(&["update", "--loc", "db", "bad"], 1, "SPARQL syntax error");
-    f.failure(&["update", UPDATE], 2, "required arguments");
+    f.failure(
+        &["update", UPDATE],
+        2,
+        "error: give either --loc PATH or --server URL --dataset NAME",
+    );
 }
 
 #[cfg(feature = "shacl")]

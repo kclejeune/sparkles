@@ -393,8 +393,8 @@ impl BranchFile {
 
 pub(crate) fn read_branch_file(root: &Path) -> Result<Option<BranchFile>> {
     let path = root.join(BRANCH_FILE);
-    match std::fs::read(&path) {
-        Ok(b) => {
+    match super::read_real_file_opt(&path, BRANCH_FILE)? {
+        Some(b) => {
             let mut v: serde_json::Value = serde_json::from_slice(&b)
                 .map_err(|e| Error::Corrupt(format!("{}: {e}", path.display())))?;
             crate::formats::check_settings(BRANCH_FILE, &v)?;
@@ -407,17 +407,54 @@ pub(crate) fn read_branch_file(root: &Path) -> Result<Option<BranchFile>> {
             branch.check_configuration(&b)?;
             Ok(Some(branch))
         }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(e) => Err(e.into()),
+        None => Ok(None),
     }
+}
+
+fn read_family_branch_file(
+    root: &Path,
+    dataset_id: uuid::Uuid,
+    entry: &Entry,
+) -> Result<Option<BranchFile>> {
+    match super::reject_symlink_if_exists(root, "branch directory")? {
+        None => return Ok(None),
+        Some(meta) if !meta.file_type().is_dir() => {
+            return Err(Error::Corrupt("branch directory is not a directory".into()));
+        }
+        Some(_) => {}
+    }
+    let file = read_branch_file(root)?;
+    if let Some(file) = &file
+        && (file.dataset_id != dataset_id
+            || file.id != entry.id
+            || file.ordinal != entry.ordinal
+            || file.from != entry.from)
+    {
+        return Err(Error::Corrupt(
+            "branch descriptor disagrees with its family table".into(),
+        ));
+    }
+    Ok(file)
+}
+
+pub(super) fn require_family_branch_file(
+    root: &Path,
+    dataset_id: uuid::Uuid,
+    entry: &Entry,
+) -> Result<BranchFile> {
+    super::require_real_dir(root, "branch directory")?;
+    read_family_branch_file(root, dataset_id, entry)?.ok_or_else(|| {
+        Error::Corrupt(format!(
+            "branch {} is missing its {BRANCH_FILE} descriptor",
+            entry.name
+        ))
+    })
 }
 
 fn read_table(root: &Path) -> Result<Option<TableFile>> {
     let path = root.join(BRANCHES_FILE);
-    let bytes = match std::fs::read(&path) {
-        Ok(b) => b,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(e.into()),
+    let Some(bytes) = super::read_real_file_opt(&path, BRANCHES_FILE)? else {
+        return Ok(None);
     };
     let v: serde_json::Value = serde_json::from_slice(&bytes)
         .map_err(|e| Error::Corrupt(format!("{}: {e}", path.display())))?;
@@ -438,17 +475,34 @@ fn write_table(root: &Path, t: &TableFile) -> Result<()> {
 
 /// Write the name in branch `root`'s identity file, if it differs (after a rename).
 fn sync_branch_file(root: &Path, name: &str) -> Result<()> {
-    let Some(mut b) = read_branch_file(root)? else {
+    let Some(file) = read_branch_file(root)? else {
         return Ok(());
     };
-    if b.name != name {
-        b.name = name.to_string();
+    write_branch_name(root, file, name)
+}
+
+fn write_branch_name(root: &Path, mut file: BranchFile, name: &str) -> Result<()> {
+    if file.name != name {
+        super::require_real_dir(root, "branch directory")?;
+        super::reject_symlink_if_exists(&root.join(BRANCH_FILE), BRANCH_FILE)?;
+        file.name = name.to_string();
         write_atomic(
             &root.join(BRANCH_FILE),
-            &serde_json::to_vec_pretty(&b).expect("serializes"),
+            &serde_json::to_vec_pretty(&file).expect("serializes"),
         )?;
     }
     Ok(())
+}
+
+/// Finish an interrupted rename during family open, with the family process lock
+/// already held. The caller has checked the descriptor before trying a member lock.
+fn recover_branch_name(root: &Path, dataset_id: uuid::Uuid, entry: &Entry) -> Result<()> {
+    check_existing_root(root, Some(entry.id), true)?;
+    require_family_branch_file(root, dataset_id, entry)?;
+    let _lock = lock_database(root)?;
+    check_existing_root(root, Some(entry.id), true)?;
+    let file = require_family_branch_file(root, dataset_id, entry)?;
+    write_branch_name(root, file, &entry.name)
 }
 
 /// Write the branch table of a new dataset (a clone) whose data may hold blank nodes of
@@ -547,15 +601,11 @@ impl MergeLog {
     /// durable, and is cut off the file.
     pub fn open(root: &Path, head: u64) -> Result<MergeLog> {
         let path = root.join(MERGES_FILE);
-        let buf = match std::fs::read(&path) {
-            Ok(b) => b,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                return Ok(MergeLog {
-                    path: Some(path),
-                    recs: Vec::new(),
-                });
-            }
-            Err(e) => return Err(e.into()),
+        let Some(buf) = super::read_real_file_opt(&path, MERGES_FILE)? else {
+            return Ok(MergeLog {
+                path: Some(path),
+                recs: Vec::new(),
+            });
         };
         let mut recs = Vec::new();
         for r in buf.as_chunks::<MERGE_REC>().0 {
@@ -570,7 +620,7 @@ impl MergeLog {
         }
         let good = (recs.len() * MERGE_REC) as u64;
         if good != buf.len() as u64 {
-            OpenOptions::new().write(true).open(&path)?.set_len(good)?;
+            super::open_nofollow_write(&path, MERGES_FILE)?.set_len(good)?;
         }
         Ok(MergeLog {
             path: Some(path),
@@ -584,8 +634,24 @@ impl MergeLog {
             self.recs.push(m);
             return Ok(());
         };
-        let new = !path.exists();
-        let mut f = OpenOptions::new().create(true).append(true).open(path)?;
+        let new = super::reject_symlink_if_exists(path, MERGES_FILE)?.is_none();
+        let mut opts = OpenOptions::new();
+        opts.create(true).append(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.custom_flags(libc::O_NOFOLLOW);
+        }
+        let mut f = match opts.open(path) {
+            Ok(f) => f,
+            #[cfg(unix)]
+            Err(e) if e.raw_os_error() == Some(libc::ELOOP) => {
+                return Err(Error::Corrupt(format!(
+                    "{MERGES_FILE} must not be a symbolic link"
+                )));
+            }
+            Err(e) => return Err(e.into()),
+        };
         f.write_all(&m.encode())?;
         f.sync_data()?;
         if new {
@@ -710,6 +776,7 @@ impl Branching {
 /// What a branch store is opened with.
 pub(crate) struct OpenCtx {
     pub ident: Ident,
+    pub entry: Entry,
     pub set: Arc<super::lifecycle::WeakLink<BranchSet>>,
     pub cache: Arc<BlockCache>,
     pub quota: Arc<quota::Quota>,
@@ -773,10 +840,16 @@ pub struct BranchSet {
 /// disk. A generation numbered past `CURRENT` was never published, so its link holds
 /// nothing. `None` when anything cannot be read, so that no hold is released.
 fn link_holds_on_disk(root: &Path, id: uuid::Uuid) -> Option<Vec<GenHold>> {
-    let current = std::fs::read_to_string(root.join("CURRENT")).ok()?;
-    let current = commit::generation_number(current.trim());
+    check_existing_root(root, Some(id), true).ok()?;
+    let current = super::validate_current_generation(root).ok()?;
+    let generations = crate::history::scan_generations(root, id).ok()?;
+    // The attributed generations cannot establish hold ownership when CURRENT
+    // points outside of them. Leave the table alone until the member is readable.
+    let current = generations
+        .iter()
+        .find_map(|(no, name, _)| (name == &current).then_some(*no))?;
     let mut holds = Vec::new();
-    for (no, name, _) in crate::history::scan_generations(root, id).ok()? {
+    for (no, name, _) in generations {
         if no > current {
             continue;
         }
@@ -801,10 +874,14 @@ fn link_holds_on_disk(root: &Path, id: uuid::Uuid) -> Option<Vec<GenHold>> {
 /// generation, and before its branch's `CURRENT` named the relinked generation,
 /// leaves such a hold, and the branch may never be opened again to release it.
 /// Holds are only ever removed here. Returns whether any changed.
-fn release_stale_holds(dir: &Path, table: &mut TableFile, broken: &HashSet<uuid::Uuid>) -> bool {
+fn release_stale_holds(
+    dir: &Path,
+    table: &mut TableFile,
+    unavailable: &HashSet<uuid::Uuid>,
+) -> bool {
     let mut changed = false;
     for e in table.branches.iter_mut().chain(table.retired.iter_mut()) {
-        if e.holds.is_empty() || broken.contains(&e.id) {
+        if e.holds.is_empty() || unavailable.contains(&e.id) {
             continue;
         }
         let Some(needed) = link_holds_on_disk(&dir.join(e.id.to_string()), e.id) else {
@@ -901,12 +978,32 @@ impl BranchSet {
         }
         let mut broken = HashSet::new();
         let dir = root.join(BRANCHES_DIR);
-        if dir.is_dir() {
+        let branches_dir_exists = match super::reject_symlink_if_exists(&dir, BRANCHES_DIR)? {
+            Some(meta) if meta.file_type().is_dir() => true,
+            Some(_) => {
+                return Err(Error::Corrupt(format!(
+                    "{} is not a directory",
+                    dir.display()
+                )));
+            }
+            None => false,
+        };
+        if branches_dir_exists {
             let listed: HashSet<String> = table.all().map(|e| e.id.to_string()).collect();
             for e in std::fs::read_dir(&dir)? {
                 let e = e?;
                 let name = e.file_name().to_string_lossy().into_owned();
                 let path = e.path();
+                let ft = e.file_type()?;
+                if ft.is_symlink() || !ft.is_dir() {
+                    if !listed.contains(&name) {
+                        tracing::warn!(target: "sparkles::store::branching",
+                            "{}: not a branch directory of this dataset; left alone",
+                            path.display()
+                        );
+                    }
+                    continue;
+                }
                 if crate::formats::transient_branch_directory(&name) {
                     std::fs::remove_dir_all(&path)?;
                     continue;
@@ -927,25 +1024,35 @@ impl BranchSet {
             }
             sync_dir(&dir)?;
         }
+        let mut unavailable = HashSet::new();
         for e in table.all() {
-            if !dir.join(e.id.to_string()).join(BRANCH_FILE).exists() {
-                tracing::error!(target: "sparkles::store::branching",
-                    "branch {} ({}) is listed but its directory is missing; its holds are kept",
-                    e.name,
-                    e.id
-                );
-                broken.insert(e.id);
-                continue;
-            }
-            // a rename commits with the table: the identity file follows it
-            if let Err(err) = sync_branch_file(&dir.join(e.id.to_string()), &e.name) {
+            let member = dir.join(e.id.to_string());
+            let recovery = match read_family_branch_file(&member, dataset_id, e) {
+                Ok(Some(file)) if file.name != e.name => {
+                    recover_branch_name(&member, dataset_id, e)
+                }
+                Ok(Some(_)) => Ok(()),
+                Ok(None) => {
+                    tracing::error!(target: "sparkles::store::branching",
+                        "branch {} ({}) is listed but its directory is missing; its holds are kept",
+                        e.name,
+                        e.id
+                    );
+                    broken.insert(e.id);
+                    unavailable.insert(e.id);
+                    continue;
+                }
+                Err(err) => Err(err),
+            };
+            if let Err(err) = recovery {
+                // An unavailable member cannot show that its upstream holds are obsolete.
+                unavailable.insert(e.id);
                 tracing::warn!(target: "sparkles::store::branching",
-                    "branch {}: could not write its new name to {BRANCH_FILE}: {err}",
-                    e.name
+                    branch = e.name, error = %err, "could not reconcile {BRANCH_FILE} at startup"
                 );
             }
         }
-        if release_stale_holds(&dir, &mut table, &broken) {
+        if release_stale_holds(&dir, &mut table, &unavailable) {
             write_table(root, &table)?;
         }
         Ok(Arc::new_cyclic(|me| BranchSet {
@@ -1111,6 +1218,10 @@ impl BranchSet {
 
     /// The open store of branch `id` (not `main`), opening it if needed.
     pub(crate) fn open_store(&self, id: uuid::Uuid) -> Result<Arc<Store>> {
+        self.open_store_with_mode(id, super::OpenMode::Create)
+    }
+
+    fn open_store_with_mode(&self, id: uuid::Uuid, mode: super::OpenMode) -> Result<Arc<Store>> {
         let _use = self
             .me
             .enter()
@@ -1153,20 +1264,15 @@ impl BranchSet {
         if let Some(c) = self.main_current.lock().upgrade() {
             share.push(c.load().generation.clone());
         }
-        let configuration_origin = match read_branch_file(&self.branch_root(id))? {
-            Some(file) => {
-                if file.dataset_id != self.dataset_id
-                    || file.id != entry.id
-                    || file.ordinal != entry.ordinal
-                    || file.from != entry.from
-                {
-                    return Err(Error::Corrupt(
-                        "branch descriptor disagrees with its family table".into(),
-                    ));
-                }
-                file.configuration_origin
-            }
-            None => None,
+        let branches_dir = self.root.join(BRANCHES_DIR);
+        let root = self.branch_root(id);
+        let existing_only = matches!(mode, super::OpenMode::Existing(_));
+        let configuration_origin = if existing_only {
+            super::require_real_dir(&branches_dir, BRANCHES_DIR)?;
+            require_family_branch_file(&root, self.dataset_id, &entry)?.configuration_origin
+        } else {
+            read_family_branch_file(&root, self.dataset_id, &entry)?
+                .and_then(|file| file.configuration_origin)
         };
         let ctx = OpenCtx {
             ident: Ident {
@@ -1176,6 +1282,7 @@ impl BranchSet {
                 from: entry.from.into(),
                 configuration_origin,
             },
+            entry: entry.clone(),
             set: self.me.clone(),
             cache: self.cache.clone(),
             quota: self.quota.clone(),
@@ -1185,11 +1292,11 @@ impl BranchSet {
             share,
             family: self.family.clone(),
         };
-        let store = Arc::new(Store::open_branch(
-            &self.branch_root(id),
-            self.opts.clone(),
-            ctx,
-        )?);
+        let store = Arc::new(Store::open_branch(&root, self.opts.clone(), ctx, mode)?);
+        if existing_only {
+            super::require_real_dir(&branches_dir, BRANCHES_DIR)?;
+            require_family_branch_file(&root, self.dataset_id, &entry)?;
+        }
         store.branching.retired.store(retired, Ordering::Relaxed);
         self.register_opening(&store);
         self.stores.lock().insert(id, store.clone());
@@ -1977,6 +2084,36 @@ impl Store {
         let set = self.owned_set()?;
         let e = set.entry(name)?;
         Ok(BranchStore::Other(set.open_store(e.id)?))
+    }
+
+    /// Select a member that already exists with the identity from the family table.
+    /// A cold member uses the usual exclusion and recovery, with creation disabled.
+    #[doc(hidden)]
+    pub fn branch_existing(&self, name: &str) -> Result<BranchStore<'_>> {
+        if name == MAIN {
+            return Ok(BranchStore::Main(self));
+        }
+        let set = self.owned_set()?;
+        let entry = set.entry(name)?;
+        let branches_dir = set.root.join(BRANCHES_DIR);
+        let root = set.branch_root(entry.id);
+        super::require_real_dir(&branches_dir, BRANCHES_DIR)?;
+        super::require_real_dir(&root, "branch directory")?;
+        let mode = super::OpenMode::Existing(Some(entry.id));
+        let store = set.open_store_with_mode(entry.id, mode)?;
+        // A cached member may have come from the ordinary open path. Its process
+        // lock is still held, so re-check path confinement, lock identity, root
+        // metadata, CURRENT generation, and the immutable family descriptor.
+        let lock = store
+            ._lock
+            .as_deref()
+            .ok_or_else(|| Error::invalid("an existing branch requires a persistent store"))?;
+        super::require_real_dir(&branches_dir, BRANCHES_DIR)?;
+        super::require_real_dir(&root, "branch directory")?;
+        super::verify_database_lock(&root, lock)?;
+        super::check_existing_root(&root, Some(entry.id), true)?;
+        require_family_branch_file(&root, set.dataset_id, &entry)?;
+        Ok(BranchStore::Other(store))
     }
 
     /// The store of branch id `id`.
@@ -4427,6 +4564,349 @@ mod source_tests {
             set.rename_epochs.read().is_empty(),
             "rename_epochs must be empty after all renamed branches are deleted and pruned"
         );
+    }
+
+    #[test]
+    fn branch_existing_requires_and_validates_descriptor_on_cold_and_warm_members() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("db");
+        let main = Store::open(&root, StoreOptions::default()).unwrap();
+        let cold = main
+            .create_branch("cold", &BranchOptions::default())
+            .unwrap();
+        let warm = main
+            .create_branch("warm", &BranchOptions::default())
+            .unwrap();
+        // Close and reopen so `cold` starts cold in the open family while `warm` is cached.
+        drop(main);
+
+        let main = Store::open_existing(&root, StoreOptions::default(), None).unwrap();
+        let _cached = main.branch("warm").unwrap();
+        let cold_desc = root
+            .join(BRANCHES_DIR)
+            .join(cold.id.to_string())
+            .join(BRANCH_FILE);
+        let warm_desc = root
+            .join(BRANCHES_DIR)
+            .join(warm.id.to_string())
+            .join(BRANCH_FILE);
+        let cold_orig = std::fs::read(&cold_desc).unwrap();
+        let warm_orig = std::fs::read(&warm_desc).unwrap();
+
+        // Cold member: missing descriptor is refused and does not cache the member.
+        std::fs::remove_file(&cold_desc).unwrap();
+        assert!(matches!(
+            main.branch_existing("cold"),
+            Err(Error::Corrupt(_))
+        ));
+        assert!(
+            !main
+                .owned_set()
+                .unwrap()
+                .stores
+                .lock()
+                .contains_key(&cold.id)
+        );
+
+        // Cold member: mismatched immutable descriptor is refused.
+        let mut wrong_cold: serde_json::Value = serde_json::from_slice(&cold_orig).unwrap();
+        wrong_cold["ordinal"] = serde_json::json!(999);
+        std::fs::write(&cold_desc, serde_json::to_vec(&wrong_cold).unwrap()).unwrap();
+        assert!(matches!(
+            main.branch_existing("cold"),
+            Err(Error::Corrupt(_))
+        ));
+        std::fs::write(&cold_desc, &cold_orig).unwrap();
+        assert!(main.branch_existing("cold").is_ok());
+
+        // Warm (cached) member: missing descriptor is refused under the held lock.
+        std::fs::remove_file(&warm_desc).unwrap();
+        assert!(matches!(
+            main.branch_existing("warm"),
+            Err(Error::Corrupt(_))
+        ));
+
+        // Warm (cached) member: mismatched immutable descriptor is refused.
+        let mut wrong_warm: serde_json::Value = serde_json::from_slice(&warm_orig).unwrap();
+        wrong_warm["id"] = serde_json::json!(uuid::Uuid::new_v4().to_string());
+        std::fs::write(&warm_desc, serde_json::to_vec(&wrong_warm).unwrap()).unwrap();
+        assert!(matches!(
+            main.branch_existing("warm"),
+            Err(Error::Corrupt(_))
+        ));
+
+        // Restoring the descriptor with a stale display name after a rename still succeeds.
+        std::fs::write(&warm_desc, &warm_orig).unwrap();
+        main.rename_branch("warm", "renamed").unwrap();
+        std::fs::write(&warm_desc, &warm_orig).unwrap();
+        assert!(main.branch_existing("renamed").is_ok());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn existing_open_confines_symlinks_and_current_to_family() {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("db");
+        let outside = dir.path().join("outside");
+        std::fs::create_dir_all(&outside).unwrap();
+        let outside_sentinel = outside.join("sentinel.txt");
+        let sentinel_bytes = b"do-not-touch-external-file\n";
+        std::fs::write(&outside_sentinel, sentinel_bytes).unwrap();
+
+        let main = Store::open(&root, StoreOptions::default()).unwrap();
+        let branch = main
+            .create_branch("review", &BranchOptions::default())
+            .unwrap();
+        drop(main);
+
+        let member = root.join(BRANCHES_DIR).join(branch.id.to_string());
+        let saved_lock = std::fs::read(root.join("sparkles.lock")).unwrap();
+        let saved_current = std::fs::read(root.join("CURRENT")).unwrap();
+
+        // 1. Symlinked root lock must be refused without truncating external target.
+        std::fs::remove_file(root.join("sparkles.lock")).unwrap();
+        symlink(&outside_sentinel, root.join("sparkles.lock")).unwrap();
+        assert!(matches!(
+            Store::open_existing(&root, StoreOptions::default(), None),
+            Err(Error::Corrupt(_))
+        ));
+        assert_eq!(std::fs::read(&outside_sentinel).unwrap(), sentinel_bytes);
+        std::fs::remove_file(root.join("sparkles.lock")).unwrap();
+        std::fs::write(root.join("sparkles.lock"), &saved_lock).unwrap();
+
+        // 2. Out-of-namespace CURRENT (../outside) must be refused without modifying outside.
+        std::fs::write(root.join("CURRENT"), b"../outside\n").unwrap();
+        assert!(matches!(
+            Store::open_existing(&root, StoreOptions::default(), None),
+            Err(Error::Corrupt(_))
+        ));
+        assert_eq!(std::fs::read(&outside_sentinel).unwrap(), sentinel_bytes);
+        std::fs::write(root.join("CURRENT"), &saved_current).unwrap();
+
+        // 3. Symlinked member lock must be refused without modifying external target.
+        let member_lock = member.join("sparkles.lock");
+        let saved_member_lock = std::fs::read(&member_lock).ok();
+        let _ = std::fs::remove_file(&member_lock);
+        symlink(&outside_sentinel, &member_lock).unwrap();
+        let open_main = Store::open_existing(&root, StoreOptions::default(), None).unwrap();
+        assert!(matches!(
+            open_main.branch_existing("review"),
+            Err(Error::Corrupt(_))
+        ));
+        drop(open_main);
+        assert_eq!(std::fs::read(&outside_sentinel).unwrap(), sentinel_bytes);
+        std::fs::remove_file(&member_lock).unwrap();
+        if let Some(bytes) = saved_member_lock {
+            std::fs::write(&member_lock, bytes).unwrap();
+        }
+
+        // 4. Symlinked `branches` directory must be refused before scratch cleanup.
+        let outside_branches = dir.path().join("outside-branches");
+        let outside_create = outside_branches.join(".create-scratch");
+        let outside_deleting = outside_branches.join("stale.deleting");
+        std::fs::create_dir_all(&outside_create).unwrap();
+        std::fs::create_dir_all(&outside_deleting).unwrap();
+        let create_file = outside_create.join("keep.txt");
+        let deleting_file = outside_deleting.join("keep.txt");
+        std::fs::write(&create_file, sentinel_bytes).unwrap();
+        std::fs::write(&deleting_file, sentinel_bytes).unwrap();
+        let saved_branches = dir.path().join("saved-branches");
+        std::fs::rename(root.join(BRANCHES_DIR), &saved_branches).unwrap();
+        symlink(&outside_branches, root.join(BRANCHES_DIR)).unwrap();
+        assert!(matches!(
+            Store::open_existing(&root, StoreOptions::default(), None),
+            Err(Error::Corrupt(_))
+        ));
+        assert_eq!(std::fs::read(&create_file).unwrap(), sentinel_bytes);
+        assert_eq!(std::fs::read(&deleting_file).unwrap(), sentinel_bytes);
+        std::fs::remove_file(root.join(BRANCHES_DIR)).unwrap();
+        std::fs::rename(&saved_branches, root.join(BRANCHES_DIR)).unwrap();
+
+        // 5. Symlinked member directory must be refused without touching external dir.
+        let outside_member = dir.path().join("outside-member");
+        std::fs::create_dir_all(&outside_member).unwrap();
+        let outside_member_branch = outside_member.join(BRANCH_FILE);
+        let member_desc_bytes = std::fs::read(member.join(BRANCH_FILE)).unwrap();
+        std::fs::write(&outside_member_branch, &member_desc_bytes).unwrap();
+        let saved_member = dir.path().join("saved-member");
+        std::fs::rename(&member, &saved_member).unwrap();
+        symlink(&outside_member, &member).unwrap();
+        let open_main = Store::open_existing(&root, StoreOptions::default(), None).unwrap();
+        assert!(matches!(
+            open_main.branch_existing("review"),
+            Err(Error::Corrupt(_))
+        ));
+        drop(open_main);
+        assert_eq!(
+            std::fs::read(&outside_member_branch).unwrap(),
+            member_desc_bytes
+        );
+        assert!(!outside_member.join("sparkles.lock").exists());
+        std::fs::remove_file(&member).unwrap();
+        std::fs::rename(&saved_member, &member).unwrap();
+    }
+
+    #[test]
+    fn branch_existing_validates_descriptor_under_member_lock_before_recovery() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("db");
+        let main = Store::open(&root, StoreOptions::default()).unwrap();
+        let cold = main
+            .create_branch("cold", &BranchOptions::default())
+            .unwrap();
+        {
+            let branch = main.branch("cold").unwrap();
+            crate::sparql::update::update(
+                &branch,
+                "INSERT DATA { <urn:s> <urn:p> \"seeded\" }",
+                &Default::default(),
+            )
+            .unwrap();
+        }
+        drop(main);
+
+        let member = root.join(BRANCHES_DIR).join(cold.id.to_string());
+        let gen_name = std::fs::read_to_string(member.join("CURRENT"))
+            .unwrap()
+            .trim()
+            .to_string();
+        let wal_path = member.join(&gen_name).join("wal.log");
+        let mut torn_wal = std::fs::read(&wal_path).unwrap();
+        torn_wal.extend_from_slice(b"torn-tail-bytes");
+        std::fs::write(&wal_path, &torn_wal).unwrap();
+
+        let main = Store::open_existing(&root, StoreOptions::default(), None).unwrap();
+        let desc_path = member.join(BRANCH_FILE);
+        let saved_desc = std::fs::read(&desc_path).unwrap();
+        let tamper_path = desc_path.clone();
+        // Mutate the descriptor right at the lock-acquisition boundary, after pre-lock
+        // checks passed and before startup recovery reads configuration_origin or WAL.
+        super::lock_tests::set_after_open(move || {
+            let mut wrong: serde_json::Value = serde_json::from_slice(&saved_desc).unwrap();
+            wrong["ordinal"] = serde_json::json!(999);
+            std::fs::write(&tamper_path, serde_json::to_vec(&wrong).unwrap()).unwrap();
+        });
+
+        assert!(matches!(
+            main.branch_existing("cold"),
+            Err(Error::Corrupt(_))
+        ));
+        assert!(
+            !main
+                .owned_set()
+                .unwrap()
+                .stores
+                .lock()
+                .contains_key(&cold.id),
+            "rejected cold member must not be cached"
+        );
+        assert_eq!(
+            std::fs::read(&wal_path).unwrap(),
+            torn_wal,
+            "descriptor check under the member lock must run before WAL tail recovery"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn startup_recovery_confines_tmp_delta_vocab_and_merges_symlinks() {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("db");
+        let outside = tempfile::tempdir().unwrap();
+        let sentinel_bytes = b"external-recovery-sentinel-must-stay-byte-identical\n";
+
+        let main = Store::open(&root, StoreOptions::default()).unwrap();
+        crate::sparql::update::update(
+            &main,
+            "INSERT DATA { <urn:s> <urn:p> \"root\" }",
+            &Default::default(),
+        )
+        .unwrap();
+        let branch = main
+            .create_branch("review", &BranchOptions::default())
+            .unwrap();
+        drop(main);
+
+        let member = root.join(BRANCHES_DIR).join(branch.id.to_string());
+        let stale_desc = std::fs::read(member.join(BRANCH_FILE)).unwrap();
+
+        // 1. Symlinked branch.tmp during stale rename recovery must not overwrite sentinel.
+        let main = Store::open(&root, StoreOptions::default()).unwrap();
+        main.rename_branch("review", "renamed").unwrap();
+        drop(main);
+        std::fs::write(member.join(BRANCH_FILE), &stale_desc).unwrap();
+        let tmp_sentinel = outside.path().join("tmp-sentinel.txt");
+        std::fs::write(&tmp_sentinel, sentinel_bytes).unwrap();
+        let branch_tmp = member.join("branch.tmp");
+        symlink(&tmp_sentinel, &branch_tmp).unwrap();
+        let reopened = Store::open_existing(&root, StoreOptions::default(), None).unwrap();
+        drop(reopened);
+        assert_eq!(std::fs::read(&tmp_sentinel).unwrap(), sentinel_bytes);
+        assert_eq!(std::fs::read(member.join(BRANCH_FILE)).unwrap(), stale_desc);
+        // Replacing the symlink with an ordinary stale regular temp file recovers cleanly.
+        std::fs::remove_file(&branch_tmp).unwrap();
+        std::fs::write(&branch_tmp, b"stale-regular-temp").unwrap();
+        let reopened = Store::open_existing(&root, StoreOptions::default(), None).unwrap();
+        drop(reopened);
+        let recovered: BranchFile =
+            serde_json::from_slice(&std::fs::read(member.join(BRANCH_FILE)).unwrap()).unwrap();
+        assert_eq!(recovered.name, "renamed");
+        assert!(!branch_tmp.exists());
+
+        // 2. Symlinked delta.vocab with trailing bytes must not be truncated by settle().
+        let gen_name = std::fs::read_to_string(root.join("CURRENT"))
+            .unwrap()
+            .trim()
+            .to_string();
+        let dvocab_path = root.join(&gen_name).join("delta.vocab");
+        let saved_dvocab = std::fs::read(&dvocab_path).unwrap();
+        let dvocab_sentinel = outside.path().join("dvocab-sentinel.bin");
+        let mut dvocab_sentinel_bytes = saved_dvocab.clone();
+        dvocab_sentinel_bytes.extend_from_slice(b"trailing-bytes-would-be-truncated");
+        std::fs::write(&dvocab_sentinel, &dvocab_sentinel_bytes).unwrap();
+        std::fs::remove_file(&dvocab_path).unwrap();
+        symlink(&dvocab_sentinel, &dvocab_path).unwrap();
+        assert!(matches!(
+            Store::open_existing(&root, StoreOptions::default(), None),
+            Err(Error::Corrupt(_))
+        ));
+        assert!(matches!(
+            Store::open(&root, StoreOptions::default()),
+            Err(Error::Corrupt(_))
+        ));
+        assert_eq!(
+            std::fs::read(&dvocab_sentinel).unwrap(),
+            dvocab_sentinel_bytes
+        );
+        std::fs::remove_file(&dvocab_path).unwrap();
+        std::fs::write(&dvocab_path, &saved_dvocab).unwrap();
+
+        // 3. Symlinked merges.bin with torn bytes must not be truncated by MergeLog::open.
+        let merges_path = root.join(MERGES_FILE);
+        let merges_sentinel = outside.path().join("merges-sentinel.bin");
+        let torn_merges = b"torn-merge-record-bytes-for-truncation";
+        std::fs::write(&merges_sentinel, torn_merges).unwrap();
+        let _ = std::fs::remove_file(&merges_path);
+        symlink(&merges_sentinel, &merges_path).unwrap();
+        assert!(matches!(
+            Store::open_existing(&root, StoreOptions::default(), None),
+            Err(Error::Corrupt(_))
+        ));
+        assert!(matches!(
+            Store::open(&root, StoreOptions::default()),
+            Err(Error::Corrupt(_))
+        ));
+        assert_eq!(std::fs::read(&merges_sentinel).unwrap(), torn_merges);
+        // Ordinary regular merges.bin with torn bytes inside the family still recovers.
+        std::fs::remove_file(&merges_path).unwrap();
+        std::fs::write(&merges_path, torn_merges).unwrap();
+        let reopened = Store::open_existing(&root, StoreOptions::default(), None).unwrap();
+        drop(reopened);
+        assert_eq!(std::fs::read(&merges_path).unwrap(), b"");
     }
 }
 

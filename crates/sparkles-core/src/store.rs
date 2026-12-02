@@ -2798,6 +2798,153 @@ pub(crate) fn lock_database(root: &Path) -> Result<ProcessLock> {
     Ok(lock)
 }
 
+/// Whether `name` is a valid on-disk generation directory name (`gen-NNNN` with `N > 0`).
+pub(crate) fn valid_generation_name(name: &str) -> bool {
+    name.strip_prefix("gen-").is_some_and(|digits| {
+        !digits.is_empty()
+            && digits.bytes().all(|b| b.is_ascii_digit())
+            && digits.parse::<u32>().is_ok_and(|n| n > 0)
+    })
+}
+
+/// Reject symbolic links at `path` if it exists, returning its `symlink_metadata`.
+pub(crate) fn reject_symlink_if_exists(
+    path: &Path,
+    what: &str,
+) -> Result<Option<std::fs::Metadata>> {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_symlink() => Err(Error::Corrupt(format!(
+            "{what} must not be a symbolic link"
+        ))),
+        Ok(meta) => Ok(Some(meta)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e.into()),
+    }
+}
+
+/// Require `path` to exist as a real directory (never a symbolic link).
+pub(crate) fn require_real_dir(path: &Path, what: &str) -> Result<()> {
+    let meta = std::fs::symlink_metadata(path)?;
+    if meta.file_type().is_symlink() {
+        return Err(Error::Corrupt(format!(
+            "{what} must not be a symbolic link"
+        )));
+    }
+    if !meta.file_type().is_dir() {
+        return Err(Error::Corrupt(format!("{what} is not a directory")));
+    }
+    Ok(())
+}
+
+/// Open an existing regular file at `path` for reading without following symbolic links.
+pub(crate) fn open_nofollow_read(path: &Path, what: &str) -> Result<Option<File>> {
+    #[cfg(unix)]
+    let file = {
+        use std::os::unix::fs::OpenOptionsExt;
+        match OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(path)
+        {
+            Ok(file) => file,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) if e.raw_os_error() == Some(libc::ELOOP) => {
+                return Err(Error::Corrupt(format!(
+                    "{what} must not be a symbolic link"
+                )));
+            }
+            Err(e) => return Err(e.into()),
+        }
+    };
+    #[cfg(not(unix))]
+    let file = {
+        let Some(meta) = reject_symlink_if_exists(path, what)? else {
+            return Ok(None);
+        };
+        if !meta.file_type().is_file() {
+            return Err(Error::Corrupt(format!("{what} is not a regular file")));
+        }
+        match File::open(path) {
+            Ok(file) => file,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e.into()),
+        }
+    };
+    if !file.metadata()?.is_file() {
+        return Err(Error::Corrupt(format!("{what} is not a regular file")));
+    }
+    Ok(Some(file))
+}
+
+/// Open an existing regular file at `path` for writing without following symbolic links.
+pub(crate) fn open_nofollow_write(path: &Path, what: &str) -> Result<File> {
+    #[cfg(unix)]
+    let file = {
+        use std::os::unix::fs::OpenOptionsExt;
+        match OpenOptions::new()
+            .write(true)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(path)
+        {
+            Ok(file) => file,
+            Err(e) if e.raw_os_error() == Some(libc::ELOOP) => {
+                return Err(Error::Corrupt(format!(
+                    "{what} must not be a symbolic link"
+                )));
+            }
+            Err(e) => return Err(e.into()),
+        }
+    };
+    #[cfg(not(unix))]
+    let file = {
+        let Some(meta) = reject_symlink_if_exists(path, what)? else {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                format!("{what} is missing"),
+            )
+            .into());
+        };
+        if !meta.file_type().is_file() {
+            return Err(Error::Corrupt(format!("{what} is not a regular file")));
+        }
+        OpenOptions::new().write(true).open(path)?
+    };
+    if !file.metadata()?.is_file() {
+        return Err(Error::Corrupt(format!("{what} is not a regular file")));
+    }
+    Ok(file)
+}
+
+/// Read an optional regular file at `path` without following symbolic links.
+pub(crate) fn read_real_file_opt(path: &Path, what: &str) -> Result<Option<Vec<u8>>> {
+    let Some(mut file) = open_nofollow_read(path, what)? else {
+        return Ok(None);
+    };
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes)?;
+    Ok(Some(bytes))
+}
+
+/// Read `CURRENT` without following symlinks and verify that it names a real
+/// `gen-NNNN` generation directory inside `root`.
+pub(crate) fn validate_current_generation(root: &Path) -> Result<String> {
+    let Some(bytes) = read_real_file_opt(&root.join("CURRENT"), "CURRENT")? else {
+        return Err(Error::Corrupt(
+            "existing dataset is missing its CURRENT file".into(),
+        ));
+    };
+    let text = std::str::from_utf8(&bytes)
+        .map_err(|_| Error::Corrupt("CURRENT is not valid UTF-8".into()))?;
+    let name = text.trim();
+    if !valid_generation_name(name) {
+        return Err(Error::Corrupt(format!(
+            "CURRENT names an invalid generation {name:?}"
+        )));
+    }
+    require_real_dir(&root.join(name), &format!("generation {name}"))?;
+    Ok(name.to_string())
+}
+
 /// Verify that an acquired database lock still names `root/sparkles.lock`.
 ///
 /// An offline directory swap can move a lock file between opening and locking it.
@@ -2810,11 +2957,11 @@ pub fn verify_database_lock(root: &Path, lock: &File) -> Result<()> {
         path: root.to_path_buf(),
         pid: None,
     };
-    let current = match same_file::Handle::from_path(root.join("sparkles.lock")) {
-        Ok(current) => current,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Err(stale()),
-        Err(e) => return Err(e.into()),
+    let Some(current_file) = open_nofollow_read(&root.join("sparkles.lock"), "database lock file")?
+    else {
+        return Err(stale());
     };
+    let current = same_file::Handle::from_file(current_file)?;
     let locked = same_file::Handle::from_file(lock.try_clone()?)?;
     if locked != current {
         return Err(stale());
@@ -2900,17 +3047,45 @@ fn has_files(dir: &Path) -> bool {
 /// Take the exclusive process lock of a database directory.
 fn lock_dir(root: &Path) -> Result<ProcessLock> {
     let path = root.join("sparkles.lock");
-    let f = OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .read(true)
-        .write(true)
-        .open(&path)?;
+    if let Some(meta) = reject_symlink_if_exists(&path, "database lock file")?
+        && !meta.file_type().is_file()
+    {
+        return Err(Error::Corrupt(
+            "database lock file is not a regular file".into(),
+        ));
+    }
+    let f = {
+        let mut opts = OpenOptions::new();
+        opts.create(true).truncate(false).read(true).write(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.custom_flags(libc::O_NOFOLLOW);
+        }
+        match opts.open(&path) {
+            Ok(f) => f,
+            #[cfg(unix)]
+            Err(e) if e.raw_os_error() == Some(libc::ELOOP) => {
+                return Err(Error::Corrupt(
+                    "database lock file must not be a symbolic link".into(),
+                ));
+            }
+            Err(e) => return Err(e.into()),
+        }
+    };
+    if !f.metadata()?.is_file() {
+        return Err(Error::Corrupt(
+            "database lock file is not a regular file".into(),
+        ));
+    }
     #[cfg(test)]
     lock_tests::after_open();
     match f.try_lock() {
         Ok(()) => {
             let f = ProcessLock::from_locked_file(f);
+            // Verify that the locked file is still the real lock file at `root` before
+            // truncating or writing the holder PID.
+            verify_database_lock(root, &f)?;
             f.set_len(0)?;
             writeln!(&*f, "{}", std::process::id())?;
             #[cfg(test)]
@@ -2919,7 +3094,9 @@ fn lock_dir(root: &Path) -> Result<ProcessLock> {
         }
         Err(std::fs::TryLockError::WouldBlock) => {
             let mut pid = String::new();
-            let _ = File::open(&path).and_then(|mut f| f.read_to_string(&mut pid));
+            if let Ok(Some(mut f)) = open_nofollow_read(&path, "database lock file") {
+                let _ = f.read_to_string(&mut pid);
+            }
             Err(Error::Locked {
                 path: root.to_path_buf(),
                 pid: pid.trim().parse().ok(),
@@ -2956,13 +3133,28 @@ enum OpenMode {
     Existing(Option<uuid::Uuid>),
 }
 
-fn check_existing_root(root: &Path, expected: Option<uuid::Uuid>) -> Result<()> {
-    if !std::fs::metadata(root)?.is_dir() {
+fn check_existing_root(
+    root: &Path,
+    expected: Option<uuid::Uuid>,
+    reject_root_symlink: bool,
+) -> Result<()> {
+    if reject_root_symlink {
+        require_real_dir(root, "existing dataset root")?;
+    } else if !std::fs::metadata(root)?.is_dir() {
         return Err(Error::Corrupt(
             "existing dataset root is not a directory".into(),
         ));
     }
-    let id = commit::read_dataset_file(root)?;
+    let id = match read_real_file_opt(&root.join("dataset.json"), "dataset.json")? {
+        Some(bytes) => {
+            let (id, _, _) = commit::dataset_identity_reader_and_history_with(
+                &bytes,
+                &mut crate::budgeted::Unlimited,
+            )?;
+            Some(id)
+        }
+        None => None,
+    };
     if let Some(expected) = expected
         && id != Some(expected)
     {
@@ -2970,13 +3162,66 @@ fn check_existing_root(root: &Path, expected: Option<uuid::Uuid>) -> Result<()> 
             "existing dataset identity is missing or differs from expected {expected}"
         )));
     }
-    // Unknown legacy roots may still receive the existing supported metadata
-    // upgrade, but an actual CURRENT must already exist. Known recovery cannot
-    // migrate or substitute an identity. Neither path creates an empty root.
-    if !std::fs::metadata(root.join("CURRENT"))?.is_file() {
+    if let Some(meta) = reject_symlink_if_exists(&root.join("sparkles.lock"), "database lock file")?
+        && !meta.file_type().is_file()
+    {
         return Err(Error::Corrupt(
-            "existing dataset is missing its CURRENT file".into(),
+            "database lock file is not a regular file".into(),
         ));
+    }
+    // Unknown legacy roots may still receive the existing supported metadata
+    // upgrade, but an actual CURRENT must already exist and name a real
+    // generation directory inside the root. Known recovery cannot migrate or
+    // substitute an identity. Neither path creates an empty root.
+    let gen_name = validate_current_generation(root)?;
+    if let Some(meta) = reject_symlink_if_exists(&root.join(&gen_name).join("wal.log"), "wal.log")?
+        && !meta.file_type().is_file()
+    {
+        return Err(Error::Corrupt("wal.log is not a regular file".into()));
+    }
+    if let Some(meta) = reject_symlink_if_exists(
+        &root.join(&gen_name).join("delta.vocab"),
+        "delta vocabulary",
+    )? && !meta.file_type().is_file()
+    {
+        return Err(Error::Corrupt(
+            "delta vocabulary is not a regular file".into(),
+        ));
+    }
+    if let Some(meta) = reject_symlink_if_exists(&root.join("commits.bin"), "commits.bin")?
+        && !meta.file_type().is_file()
+    {
+        return Err(Error::Corrupt("commits.bin is not a regular file".into()));
+    }
+    if let Some(meta) =
+        reject_symlink_if_exists(&root.join(branching::MERGES_FILE), branching::MERGES_FILE)?
+        && !meta.file_type().is_file()
+    {
+        return Err(Error::Corrupt(format!(
+            "{} is not a regular file",
+            branching::MERGES_FILE
+        )));
+    }
+    if !reject_root_symlink {
+        if let Some(meta) = reject_symlink_if_exists(
+            &root.join(branching::BRANCHES_FILE),
+            branching::BRANCHES_FILE,
+        )? && !meta.file_type().is_file()
+        {
+            return Err(Error::Corrupt(format!(
+                "{} is not a regular file",
+                branching::BRANCHES_FILE
+            )));
+        }
+        if let Some(meta) =
+            reject_symlink_if_exists(&root.join(branching::BRANCHES_DIR), branching::BRANCHES_DIR)?
+            && !meta.file_type().is_dir()
+        {
+            return Err(Error::Corrupt(format!(
+                "{} is not a directory",
+                branching::BRANCHES_DIR
+            )));
+        }
     }
     Ok(())
 }
@@ -3250,18 +3495,19 @@ impl Store {
     }
 
     /// Open the store of a branch (by the dataset's [`BranchSet`]).
-    pub(crate) fn open_branch(
+    fn open_branch(
         root: &Path,
         opts: StoreOptions,
         ctx: branching::OpenCtx,
+        mode: OpenMode,
     ) -> Result<Store> {
-        Self::open_inner(root, opts, Some(ctx), OpenMode::Create, None)
+        Self::open_inner(root, opts, Some(ctx), mode, None)
     }
 
     fn open_inner(
         root: &Path,
         opts: StoreOptions,
-        ctx: Option<branching::OpenCtx>,
+        mut ctx: Option<branching::OpenCtx>,
         mode: OpenMode,
         index_settings_source: Option<IndexSettingsSource>,
     ) -> Result<Store> {
@@ -3274,7 +3520,7 @@ impl Store {
         commit::check_dataset_compatibility(root)?;
         match mode {
             OpenMode::Create => std::fs::create_dir_all(root)?,
-            OpenMode::Existing(expected) => check_existing_root(root, expected)?,
+            OpenMode::Existing(expected) => check_existing_root(root, expected, ctx.is_some())?,
         }
         let lock = Arc::new(lock_dir(root)?);
         if ctx.is_none() {
@@ -3285,7 +3531,14 @@ impl Store {
         // Branch roots follow the same identity rule under their parent's exclusion.
         verify_database_lock(root, &lock)?;
         if let OpenMode::Existing(expected) = mode {
-            check_existing_root(root, expected)?;
+            check_existing_root(root, expected, ctx.is_some())?;
+            if let Some(c) = ctx.as_mut() {
+                // Validate the immutable family descriptor under the acquired member
+                // lock and refresh `configuration_origin` before startup recovery uses it.
+                let descriptor =
+                    branching::require_family_branch_file(root, c.ident.dataset_id, &c.entry)?;
+                c.ident.configuration_origin = descriptor.configuration_origin;
+            }
         }
         // Declare both leases before opening resources, so failed construction also
         // destroys those resources before releasing root process exclusion.
@@ -3322,7 +3575,7 @@ impl Store {
             family.select_opening_origin(root, &lock, &configuration_preparation)?;
         }
         let current_file = root.join("CURRENT");
-        if !current_file.exists() {
+        if reject_symlink_if_exists(&current_file, "CURRENT")?.is_none() {
             if matches!(mode, OpenMode::Existing(_)) {
                 return Err(Error::Corrupt(
                     "existing dataset lost CURRENT before recovery".into(),
@@ -3367,7 +3620,7 @@ impl Store {
             sync_dir(root)?;
             write_atomic(&current_file, name.as_bytes())?;
         }
-        let name = std::fs::read_to_string(&current_file)?.trim().to_string();
+        let name = validate_current_generation(root)?;
         let gen_no = commit::generation_number(&name);
         let cache = match &ctx {
             Some(c) => c.cache.clone(),
@@ -3514,9 +3767,9 @@ impl Store {
         // the repair of the log's tail, made only once the control keyspace recovered
         let mut wal_repair = None;
         let mut imported_retained: Option<Arc<configuration_history::ImportedRetained>> = None;
-        if wal_path.exists() {
+        if let Some(mut wal_file) = open_nofollow_read(&wal_path, "wal.log")? {
             let mut buf = Vec::new();
-            File::open(&wal_path)?.read_to_end(&mut buf)?;
+            wal_file.read_to_end(&mut buf)?;
             let from = ReplayFrom {
                 generation: &gen_,
                 cache: &cache,
@@ -3562,7 +3815,7 @@ impl Store {
         // the repair of the log's tail and the catalog's included: an integrity error
         // changes no file (spec C26 §7.2). A branch has none.
         let head_seq = replayed.last().map_or(base.seq, |c| c.seq);
-        let wal_version = if wal_path.exists() {
+        let wal_version = if reject_symlink_if_exists(&wal_path, "wal.log")?.is_some() {
             wal::file_version(&wal_path).unwrap_or(0)
         } else {
             0
@@ -3589,18 +3842,17 @@ impl Store {
             // again below with its header, and the writer starts after that header. A
             // complete header counts as the log's first good part.
             Some(0) => {
+                reject_symlink_if_exists(&wal_path, "wal.log")?;
                 std::fs::remove_file(&wal_path)?;
                 sync_dir(&root.join(&name))?;
             }
             Some(good) => {
-                OpenOptions::new()
-                    .write(true)
-                    .open(&wal_path)?
-                    .set_len(good)?;
+                open_nofollow_write(&wal_path, "wal.log")?.set_len(good)?;
                 truncated = true;
             }
             None => {}
         }
+        reject_symlink_if_exists(&catalog_path, "commits.bin")?;
         let catalog = Catalog::open(&catalog_path, dataset_id, base, &replayed)?;
         // the catalog's record of the head: a commit that a compaction carried into this
         // generation's log keeps the generation it was made in

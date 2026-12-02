@@ -16,6 +16,12 @@ pub(super) fn after_open() {
     }
 }
 
+pub(super) fn set_after_open(hook: impl FnOnce() + 'static) {
+    AFTER_OPEN.with(|h| {
+        *h.borrow_mut() = Some(Box::new(hook));
+    });
+}
+
 pub(super) fn after_acquire(file: &File) {
     let hook = AFTER_ACQUIRE.with(|h| h.borrow_mut().take());
     if let Some(hook) = hook {

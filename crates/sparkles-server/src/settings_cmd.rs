@@ -1,11 +1,13 @@
-//! `sparkles settings`: the layered settings of spec C19 §8. `check` validates a
-//! settings file of `serve --settings` without a server. The other subcommands talk to a
-//! server through `/$/settings/{ds}/{kind}`, or with `--global` through the server-wide
-//! kinds of `/$/server/settings/{kind}` (§11.4), with the server and token of the other
-//! remote commands.
+//! `sparkles settings`: the layered settings of spec C19 §8 and local write-time
+//! validation of spec C10. `check` validates a settings file of `serve --settings`
+//! offline. Remote subcommands use `/$/settings/{ds}/{kind}` or the server-wide
+//! `/$/server/settings/{kind}` with `--global`. They use the server and token of the
+//! other remote commands.
 
 use anyhow::{Context, Result, bail};
 use clap::{Args, Subcommand};
+#[cfg(any(feature = "shacl", feature = "shex"))]
+use sparkles::store::StoreOptions;
 use std::path::PathBuf;
 
 #[derive(Args, Debug)]
@@ -132,15 +134,37 @@ enum SettingsCmd {
         #[arg(long, value_name = "FILE")]
         model_config: Option<PathBuf>,
     },
+    /// Manage the write-time validation guard of a local database
+    #[cfg(any(feature = "shacl", feature = "shex"))]
+    Validation {
+        #[command(subcommand)]
+        cmd: crate::validation_cmd::ValidationCmd,
+    },
 }
 
-pub fn run(args: SettingsArgs) -> Result<()> {
+pub fn run(
+    args: SettingsArgs,
+    #[cfg(any(feature = "shacl", feature = "shex"))] opts: StoreOptions,
+    #[cfg(any(feature = "shacl", feature = "shex"))] explicit_server: bool,
+) -> Result<()> {
     match args.cmd {
         SettingsCmd::Check { file, model_config } => {
             crate::settings::check_file(&file, model_config.as_deref())
         }
         _ if crate::branch_cmd::branch().is_some() => {
             bail!("settings belong to a dataset's main branch; --branch is not supported")
+        }
+        #[cfg(any(feature = "shacl", feature = "shex"))]
+        SettingsCmd::Validation { cmd } => {
+            if explicit_server || args.conn.insecure_http {
+                bail!(
+                    "settings validation takes a local --loc DIR; --server and --insecure-http are only for remote settings"
+                );
+            }
+            if args.conn.json {
+                bail!("use settings validation status --format json to print the guard as JSON");
+            }
+            crate::validation_cmd::run_explicit(cmd, opts)
         }
         cmd => remote::run(cmd, &args.conn),
     }
@@ -443,6 +467,8 @@ mod remote {
             }
             SettingsCmd::Apply { file } => apply(&c, &file),
             SettingsCmd::Check { .. } => unreachable!("check runs offline"),
+            #[cfg(any(feature = "shacl", feature = "shex"))]
+            SettingsCmd::Validation { .. } => unreachable!("validation runs locally"),
         }
     }
 
