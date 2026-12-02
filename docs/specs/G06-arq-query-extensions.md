@@ -274,7 +274,7 @@ graphs. Responses follow Fuseki, which builds a dataset from every CONSTRUCT:
 ## 8. Acceptance examples
 
 The ARQ tests named here are in Jena's `jena-arq/testing/ARQ` and are ported to
-`crates/sparkles-core/tests/arq_syntax.rs` with their data and expected results.
+`crates/sparkles-core/tests/integration/arq_syntax.rs` with their data and expected results.
 
 * **A1.** The positive and negative tests of `Syntax-Lateral` and the
   `syntax-quad-construct-*` tests of `Syntax-ARQ` parse or fail as in ARQ.
@@ -749,7 +749,7 @@ capabilities and remaining work are described by the spec status and Outcome.
   - ARQ's test suites `testing/ARQ/Syntax-Lateral`, `testing/ARQ/Lateral` and the
     `syntax-quad-construct-*` tests of `testing/ARQ/Syntax-ARQ`, and the unit tests
     `TestPath` and `TestPathQuery`, whose cases are ported with citations to
-    `crates/sparkles-core/tests/arq_syntax.rs`;
+    `crates/sparkles-core/tests/integration/arq_syntax.rs`;
   - the output of Jena 6.2.0's `arq` command on small graphs;
   - SPARQL 1.1 and 1.2 Query and the SPARQL 1.2 community proposal SEP-0006.
 - **Implementation** (2026-10-02): from the spec and the Sparkles code. The `LATERAL`
@@ -820,7 +820,7 @@ capabilities and remaining work are described by the spec status and Outcome.
 - The `Lateral` operator evaluates its groups one after another. Running them in
   parallel was left for later.
 
-**Tests.** `crates/sparkles-core/tests/arq_syntax.rs` ports ARQ's `Syntax-Lateral` (13
+**Tests.** `crates/sparkles-core/tests/integration/arq_syntax.rs` ports ARQ's `Syntax-Lateral` (13
 cases), `Lateral` (7) and `syntax-quad-construct-*` (13) tests, the range cases of
 `TestPath` and `TestPathQuery`, and Jena 6.2.0's answers to 35 queries on small graphs for
 ranges and `LATERAL` (A1 to A9). It found that a sub-select that does not project an
@@ -886,7 +886,7 @@ forms, `SEMIJOIN`, `ANTIJOIN`, `LET` and `UNFOLD`. The `JSON` query form and par
 - The setting's `GET` is not limited to callers who read the whole dataset, unlike the
   RDFS and compaction settings, because it reveals nothing about the data.
 
-**Phase 2, tests.** `crates/sparkles-core/tests/describe.rs` has 12 tests for A11 to A15:
+**Phase 2, tests.** `crates/sparkles-core/tests/integration/describe.rs` has 12 tests for A11 to A15:
 Jena 6.2.0's answers to ten queries, the reifier cases, `scbd`, `outgoing`, labels, the
 depth and size limits, the query's dataset, a union store, the inference overlay, the
 options' parsing and the persisted setting. The differential tests of

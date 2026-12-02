@@ -612,7 +612,7 @@ Embedding commits make materialized inferences stale like any commit to a watche
 Query texts have no quota of their own beyond the rate limits.
 
 **Tests at landing.**
-* `crates/sparkles-core/tests/embeddings.rs`: inserts, changes and deletions, languages,
+* `crates/sparkles-core/tests/integration/embeddings.rs`: inserts, changes and deletions, languages,
   classes, graphs and combined inputs, query sources, outages and backoff, rejected
   inputs, restarts with the record, `reembed` and a new model, bulk loads, text
   searches, secrets, the outbound policy, `--no-embedding`, configuration errors, and
@@ -622,7 +622,7 @@ Query texts have no quota of their own beyond the rate limits.
   `vector/embed/`.
 * The server's router tests (`http/router_tests/embeddings.rs`) cover the API's key and
   policy checks, the worker the server starts, text searches and `reembed`.
-  `crates/sparkles-server/tests/cli_vector.rs` covers the CLI. The Python suite runs a
+  `crates/sparkles-server/tests/integration/cli_vector.rs` covers the CLI. The Python suite runs a
   small embeddings server in Python. The UI has Vitest tests for the dialog's JSON and
   the status text.
 

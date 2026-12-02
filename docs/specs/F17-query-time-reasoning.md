@@ -1263,7 +1263,7 @@ Hybrid Jena rules (§5.2) remain in Phase 2.
    functor in a head (`QueryReasoner::mixing_hazard`).
 
 **Acceptance.** A4 and A5 hold in `auto_reads_a_fresh_materialization_and_derives_over_a_stale_one`
-(`crates/sparkles/tests/auto_reasoning.rs`) and over HTTP in
+(`crates/sparkles/tests/integration/auto_reasoning.rs`) and over HTTP in
 `auto_reasoning_and_the_query_setting_over_http`. The backward-rule and profile cases
 hold in `auto_derives_what_the_materialization_cannot_hold`, the setting in
 `the_query_setting_names_the_default_mode_and_the_stale_policy` and
@@ -1342,7 +1342,7 @@ to 38% slower in that case, which the quiet runs did not reproduce, and a build 
 the reuse steps put their cost per session below 1.2 ms. The figures are in the
 [reasoning results](../benchmarks/reasoning/RESULTS.md#reuse-of-tables-across-commits).
 
-**Tests.** `crates/sparkles-reasoner/tests/demand_reuse.rs` runs a query, commits a change,
+**Tests.** `crates/sparkles-reasoner/tests/integration/demand_reuse.rs` runs a query, commits a change,
 runs it again and compares the answer with a fresh store of the changed data. A commit
 of facts that no rule reads or gives, and a commit to a graph outside the inputs, read
 every table from the cache. An added premise, a deleted premise, a schema fact, a schema
@@ -1466,7 +1466,7 @@ the `owl-ql` profile of the query-time setting and of `reasoningProfile`.
 
 **Acceptance.** A8 holds in
 `a8_an_existential_answers_ask_and_not_a_distinguished_variable`
-(`crates/sparkles-reasoner/tests/ql_rewrite.rs`), which also shows that `owl-rl` answers
+(`crates/sparkles-reasoner/tests/integration/ql_rewrite.rs`), which also shows that `owl-rl` answers
 the ASK false. `lubm_answers_match_an_owl_2_rl_closure_of_the_ql_fragment` writes the OWL
 2 QL axioms of LUBM's ontology back as triples, materializes them with `owl-rl` over one
 university, and finds the answers of all 14 LUBM queries under `owl-ql` over the whole

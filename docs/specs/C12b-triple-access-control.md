@@ -540,7 +540,7 @@ capabilities and remaining work are described by the spec status and Outcome.
 
 **Tests at landing.**
 
-- `crates/sparkles-core/tests/triple_access.rs` compares 56 queries through random views
+- `crates/sparkles-core/tests/integration/triple_access.rs` compares 56 queries through random views
   with a store holding exactly the visible triples, which the test works out from the
   rules' definitions without the engine. Each case draws random data (a compacted base
   and a delta of inserts and deletes over five graphs, including the inferred graph), one
@@ -666,7 +666,7 @@ validation for callers whose grants cover part of a dataset, is in
   appears as a literal's lexical form, a class or predicate name in schema listings, or
   the commit sequence; the documentation lists those. The accepted leak of §9 narrows to
   a caller that already knows the IRI and probes for it.
-* **Tests.** The random-view test of `crates/sparkles-core/tests/triple_access.rs` gains
+* **Tests.** The random-view test of `crates/sparkles-core/tests/integration/triple_access.rs` gains
   the change feed: for random histories, the concatenated visible changes of commits 1 to
   n under a class or pattern protection equal the diff of the masked states at 0 and n,
   and replaying them onto an empty store gives the masked state at n. It also gains

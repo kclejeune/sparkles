@@ -626,7 +626,7 @@ manifest digests a test recomputes. Reviewing that corpus is tracked separately.
 item 407. These
 bindings do not establish release, build, artifact or deployment evidence. The CLI
 emits resolution comparisons, while these evolution and mapping helpers are exercised
-through the [replay tests](../../crates/sparkles/tests/shared_entity_replay.rs).
+through the [replay tests](../../crates/sparkles/tests/integration/shared_entity_replay.rs).
 
 All review and availability declarations in this reference remain simulated. A separately
 supplied public scope demonstrates isolation without implementing real authorization.

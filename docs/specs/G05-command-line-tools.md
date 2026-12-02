@@ -571,15 +571,15 @@ SPARQL `LOAD`, and Jena's syntaxes loaded without a temporary N-Quads copy.**
     `Source::from_bytes` takes `impl Into<RdfSyntax>`, so existing calls compile.
   * Only TriX uses the base IRI, since the other three syntaxes hold absolute IRIs.
   * The Python `parse` keeps its thread and pipe. It streams quads and writes no file.
-* **Tests.** `crates/sparkles-core/tests/jena_load.rs` loads each syntax as a source
+* **Tests.** `crates/sparkles-core/tests/integration/jena_load.rs` loads each syntax as a source
   through the bulk and the transaction loaders with and without gzip. It checks the graph
   mapping, the blank node scope of each source, byte budgets, `LOAD` of files and HTTP
   bodies with and without compression, `LOAD SILENT` of a broken body, and malformed input
-  of each syntax. `crates/sparkles/tests/format_coverage.rs` round-trips every syntax
+  of each syntax. `crates/sparkles/tests/integration/format_coverage.rs` round-trips every syntax
   through `load_bytes`, `load_str`, `load_str_into`, files, `dump`, `dump_graph` and `LOAD`,
   and runs Jena's TriX files against their N-Quads. `no_temp_files.rs` makes the
   temporary directory unusable and loads each syntax through every library entry point.
-  `crates/sparkles-server/tests/cli_jena_load.rs` does the same for `sparkles load`. The
+  `crates/sparkles-server/tests/integration/cli_jena_load.rs` does the same for `sparkles load`. The
   JVM, Node.js and Python suites cover the bindings.
 * **Measurements.** On a shared 16-core laptop, the command `sparkles load` takes 11 to
   22 percent less wall time on 1.05M-triple files. On the quiet host atlas, with the final

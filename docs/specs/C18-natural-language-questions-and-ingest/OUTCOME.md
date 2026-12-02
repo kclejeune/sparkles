@@ -901,7 +901,7 @@ none.
   with `--dry-run`, `--no-wait` and the members of the route bodies as flags.
   `sparkles memory maintenance` prints the settings, the last scheduled run of each pass
   with the outcome of its task, and the next run. The schedules are memory settings,
-  which `sparkles settings set` changes. `crates/sparkles-server/tests/cli_settings.rs`
+  which `sparkles settings set` changes. `crates/sparkles-server/tests/integration/cli_settings.rs`
   covers the commands in `memory_init_and_maintenance`. In the UI, the memory section of
   the dataset page's Settings tab shows each job's last run, its outcome and the next
   scheduled run, and offers Run now to dataset admins, with a dry run and a confirmation

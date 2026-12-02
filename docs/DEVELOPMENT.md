@@ -1639,7 +1639,7 @@ writes as raw JSON values.
 
 `testsuite/formats/<label>/` holds databases written by earlier commits or releases,
 made by `scripts/format-fixture.sh BIN LABEL` with that release's binary. The tests
-`crates/sparkles-core/tests/formats.rs` and `crates/sparkles-server/tests/cli_formats.rs`
+`crates/sparkles-core/tests/integration/formats.rs` and `crates/sparkles-server/tests/integration/cli_formats.rs`
 open every fixture, compare its recorded answers, write, compact and restore its
 backups. A change that breaks a fixture inside the window needs a reader for the old
 form or a migration step, not a new fixture.
