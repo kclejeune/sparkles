@@ -362,6 +362,25 @@
           "type": "integer"
         }
       },
+      "minCommit": {
+        "description": "Minimum commit sequence a dataset read must observe (read-your-writes).",
+        "in": "query",
+        "name": "minCommit",
+        "schema": {
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "minCommitWait": {
+        "description": "Maximum seconds to wait for `minCommit` before returning 503.",
+        "in": "query",
+        "name": "minCommitWait",
+        "schema": {
+          "maximum": 60,
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
       "name": {
         "description": "The name of the stored query, snapshot, vector index, branch, ingest profile or model secret.",
         "in": "path",
@@ -388,6 +407,15 @@
         "name": "nocache",
         "schema": {
           "type": "boolean"
+        }
+      },
+      "path": {
+        "description": "The relative file path inside a replication capture, which may contain slashes.",
+        "in": "path",
+        "name": "path",
+        "required": true,
+        "schema": {
+          "type": "string"
         }
       },
       "policy": {
@@ -509,6 +537,33 @@
         "in": "query",
         "name": "send",
         "schema": {
+          "type": "integer"
+        }
+      },
+      "sparklesDatasetId": {
+        "description": "Expected dataset UUID (checked against current identity and lineage on `minCommit` or replication polls).",
+        "in": "header",
+        "name": "Sparkles-Dataset-Id",
+        "schema": {
+          "type": "string"
+        }
+      },
+      "sparklesMinCommit": {
+        "description": "Header form of `minCommit`: minimum commit sequence a read must observe.",
+        "in": "header",
+        "name": "Sparkles-Min-Commit",
+        "schema": {
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "sparklesMinCommitWait": {
+        "description": "Header form of `minCommitWait`: maximum seconds to wait for `Sparkles-Min-Commit`.",
+        "in": "header",
+        "name": "Sparkles-Min-Commit-Wait",
+        "schema": {
+          "maximum": 60,
+          "minimum": 0,
           "type": "integer"
         }
       },
@@ -4498,6 +4553,188 @@
         "required": [
           "cleared",
           "bytes"
+        ],
+        "type": "object"
+      },
+      "CaptureCommitInfo": {
+        "description": "Commit metadata at the cut of a replication capture.",
+        "externalDocs": {
+          "url": "https://github.com/kclejeune/sparkles/blob/main/docs/API.md#replication"
+        },
+        "properties": {
+          "bulk": {
+            "type": "boolean"
+          },
+          "deleted": {
+            "type": "integer"
+          },
+          "exact": {
+            "type": "boolean"
+          },
+          "inserted": {
+            "type": "integer"
+          },
+          "kind": {
+            "type": "string"
+          },
+          "quads": {
+            "type": "integer"
+          },
+          "seq": {
+            "type": "integer"
+          },
+          "timestamp": {
+            "type": "string"
+          },
+          "unvalidated": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "seq",
+          "timestamp",
+          "kind",
+          "inserted",
+          "deleted",
+          "quads",
+          "bulk",
+          "exact",
+          "unvalidated"
+        ],
+        "type": "object"
+      },
+      "CaptureDatasetInfo": {
+        "description": "Dataset identity inside a replication capture manifest.",
+        "externalDocs": {
+          "url": "https://github.com/kclejeune/sparkles/blob/main/docs/API.md#replication"
+        },
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "kind": {
+            "enum": [
+              "persistent",
+              "memory"
+            ],
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "name",
+          "id",
+          "kind"
+        ],
+        "type": "object"
+      },
+      "CaptureFileEntry": {
+        "description": "One file listed in a replication capture manifest.",
+        "externalDocs": {
+          "url": "https://github.com/kclejeune/sparkles/blob/main/docs/API.md#replication"
+        },
+        "properties": {
+          "kind": {
+            "enum": [
+              "immutable",
+              "append",
+              "meta"
+            ],
+            "type": "string"
+          },
+          "path": {
+            "type": "string"
+          },
+          "size": {
+            "type": "integer"
+          }
+        },
+        "required": [
+          "path",
+          "kind",
+          "size"
+        ],
+        "type": "object"
+      },
+      "CaptureManifest": {
+        "description": "Consistent snapshot capture manifest returned by `/$/replication/{ds}/captures`.",
+        "externalDocs": {
+          "url": "https://github.com/kclejeune/sparkles/blob/main/docs/API.md#replication"
+        },
+        "properties": {
+          "captureKind": {
+            "type": "string"
+          },
+          "commit": {
+            "$ref": "#/components/schemas/CaptureCommitInfo"
+          },
+          "cutRecordHash": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "cutStreamPos": {
+            "type": "integer"
+          },
+          "dataset": {
+            "$ref": "#/components/schemas/CaptureDatasetInfo"
+          },
+          "expires": {
+            "type": "string"
+          },
+          "files": {
+            "items": {
+              "$ref": "#/components/schemas/CaptureFileEntry"
+            },
+            "type": "array"
+          },
+          "format": {
+            "type": "integer"
+          },
+          "generation": {
+            "type": "string"
+          },
+          "id": {
+            "type": "string"
+          },
+          "indexFeatures": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "indexFormat": {
+            "type": "integer"
+          },
+          "minimumReader": {
+            "type": "integer"
+          },
+          "pieceBytes": {
+            "type": "integer"
+          },
+          "requires": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "format",
+          "captureKind",
+          "minimumReader",
+          "id",
+          "expires",
+          "dataset",
+          "commit",
+          "generation",
+          "indexFormat",
+          "pieceBytes",
+          "cutStreamPos",
+          "files"
         ],
         "type": "object"
       },
@@ -26483,6 +26720,537 @@
         ],
         "type": "object"
       },
+      "ReplicationCaptureSummary": {
+        "description": "Summary of an open capture lease on a primary dataset.",
+        "externalDocs": {
+          "url": "https://github.com/kclejeune/sparkles/blob/main/docs/API.md#replication"
+        },
+        "properties": {
+          "commit": {
+            "type": "integer"
+          },
+          "expires": {
+            "type": "string"
+          },
+          "files": {
+            "type": "integer"
+          },
+          "id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "commit",
+          "expires",
+          "files"
+        ],
+        "type": "object"
+      },
+      "ReplicationDemoteResponse": {
+        "description": "Result of demoting a dataset so it refuses writes.",
+        "externalDocs": {
+          "url": "https://github.com/kclejeune/sparkles/blob/main/docs/API.md#replication"
+        },
+        "properties": {
+          "dataset": {
+            "type": "string"
+          },
+          "datasetId": {
+            "type": "string"
+          },
+          "role": {
+            "enum": [
+              "demoted"
+            ],
+            "type": "string"
+          }
+        },
+        "required": [
+          "dataset",
+          "role",
+          "datasetId"
+        ],
+        "type": "object"
+      },
+      "ReplicationFollowRequest": {
+        "description": "Upstream primary target and follower options for `POST /$/replication/{ds}/follow`.",
+        "externalDocs": {
+          "url": "https://github.com/kclejeune/sparkles/blob/main/docs/API.md#replication"
+        },
+        "properties": {
+          "advertise": {
+            "type": "boolean"
+          },
+          "allowHttp": {
+            "type": "boolean"
+          },
+          "bulk": {
+            "enum": [
+              "copy",
+              "stream"
+            ],
+            "type": "string"
+          },
+          "dataset": {
+            "type": "string"
+          },
+          "maxContactAgeSeconds": {
+            "type": "integer"
+          },
+          "maxLagCommits": {
+            "type": "integer"
+          },
+          "maxLagSeconds": {
+            "type": "integer"
+          },
+          "primary": {
+            "type": "string"
+          },
+          "tlsCa": {
+            "type": "string"
+          },
+          "tlsCert": {
+            "type": "string"
+          },
+          "tlsKey": {
+            "type": "string"
+          },
+          "tokenFile": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "primary"
+        ],
+        "type": "object"
+      },
+      "ReplicationFollowResponse": {
+        "description": "Result of pointing a dataset at an upstream primary.",
+        "externalDocs": {
+          "url": "https://github.com/kclejeune/sparkles/blob/main/docs/API.md#replication"
+        },
+        "properties": {
+          "dataset": {
+            "type": "string"
+          },
+          "primary": {
+            "$ref": "#/components/schemas/ReplicationPrimaryRef"
+          },
+          "role": {
+            "enum": [
+              "replica"
+            ],
+            "type": "string"
+          }
+        },
+        "required": [
+          "dataset",
+          "role",
+          "primary"
+        ],
+        "type": "object"
+      },
+      "ReplicationFollowerInfo": {
+        "description": "One known follower reported by a primary dataset.",
+        "externalDocs": {
+          "url": "https://github.com/kclejeune/sparkles/blob/main/docs/API.md#replication"
+        },
+        "properties": {
+          "address": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "applied": {
+            "type": "integer"
+          },
+          "appliedStreamPos": {
+            "type": "integer"
+          },
+          "lagCommits": {
+            "type": "integer"
+          },
+          "lastRecordHash": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "lastSeen": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "name",
+          "applied",
+          "appliedStreamPos",
+          "lastSeen",
+          "lagCommits"
+        ],
+        "type": "object"
+      },
+      "ReplicationForkedFrom": {
+        "description": "Previous dataset UUID and fork commit recorded on promotion.",
+        "externalDocs": {
+          "url": "https://github.com/kclejeune/sparkles/blob/main/docs/API.md#replication"
+        },
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "seq": {
+            "type": "integer"
+          }
+        },
+        "required": [
+          "id",
+          "seq"
+        ],
+        "type": "object"
+      },
+      "ReplicationHeadInfo": {
+        "description": "Head commit summary in a replication status payload.",
+        "externalDocs": {
+          "url": "https://github.com/kclejeune/sparkles/blob/main/docs/API.md#replication"
+        },
+        "properties": {
+          "kind": {
+            "type": "string"
+          },
+          "quads": {
+            "type": "integer"
+          },
+          "seq": {
+            "type": "integer"
+          },
+          "timestamp": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "seq",
+          "timestamp",
+          "kind",
+          "quads"
+        ],
+        "type": "object"
+      },
+      "ReplicationLineageEntry": {
+        "description": "One ancestor identity recorded when a replica is promoted to primary.",
+        "externalDocs": {
+          "url": "https://github.com/kclejeune/sparkles/blob/main/docs/API.md#replication"
+        },
+        "properties": {
+          "end": {
+            "type": "integer"
+          },
+          "id": {
+            "type": "string"
+          },
+          "promoted": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "end",
+          "promoted"
+        ],
+        "type": "object"
+      },
+      "ReplicationPrimaryRef": {
+        "description": "Reference to a replica's upstream primary server URL and dataset name.",
+        "externalDocs": {
+          "url": "https://github.com/kclejeune/sparkles/blob/main/docs/API.md#replication"
+        },
+        "properties": {
+          "dataset": {
+            "type": "string"
+          },
+          "url": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "url",
+          "dataset"
+        ],
+        "type": "object"
+      },
+      "ReplicationPromoteRequest": {
+        "description": "Optional body for `POST /$/replication/{ds}/promote`.",
+        "externalDocs": {
+          "url": "https://github.com/kclejeune/sparkles/blob/main/docs/API.md#replication"
+        },
+        "properties": {
+          "catchUpSeconds": {
+            "description": "Seconds to wait for the follower to catch up before promoting.",
+            "maximum": 60,
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "type": "object"
+      },
+      "ReplicationPromoteResponse": {
+        "description": "Result of promoting a replica to a writable primary.",
+        "externalDocs": {
+          "url": "https://github.com/kclejeune/sparkles/blob/main/docs/API.md#replication"
+        },
+        "properties": {
+          "dataset": {
+            "type": "string"
+          },
+          "datasetId": {
+            "type": "string"
+          },
+          "forkedFrom": {
+            "$ref": "#/components/schemas/ReplicationForkedFrom"
+          },
+          "lineage": {
+            "items": {
+              "$ref": "#/components/schemas/ReplicationLineageEntry"
+            },
+            "type": "array"
+          },
+          "role": {
+            "enum": [
+              "primary"
+            ],
+            "type": "string"
+          }
+        },
+        "required": [
+          "dataset",
+          "role",
+          "datasetId",
+          "forkedFrom",
+          "lineage"
+        ],
+        "type": "object"
+      },
+      "ReplicationReseedResponse": {
+        "description": "Result of reseeding a replica from a fresh verified capture.",
+        "externalDocs": {
+          "url": "https://github.com/kclejeune/sparkles/blob/main/docs/API.md#replication"
+        },
+        "properties": {
+          "dataset": {
+            "type": "string"
+          },
+          "head": {
+            "type": "integer"
+          },
+          "state": {
+            "enum": [
+              "following"
+            ],
+            "type": "string"
+          }
+        },
+        "required": [
+          "dataset",
+          "state",
+          "head"
+        ],
+        "type": "object"
+      },
+      "ReplicationSettingsPayload": {
+        "description": "Followed dataset settings snapshot and its SHA-256 tag.",
+        "externalDocs": {
+          "url": "https://github.com/kclejeune/sparkles/blob/main/docs/API.md#replication"
+        },
+        "properties": {
+          "files": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "type": "object"
+          },
+          "format": {
+            "type": "integer"
+          },
+          "prefixes": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "type": "object"
+          },
+          "removedPrefixes": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "tag": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "format",
+          "tag",
+          "prefixes",
+          "files"
+        ],
+        "type": "object"
+      },
+      "ReplicationStateResponse": {
+        "description": "Result of pausing or resuming a replica follower.",
+        "externalDocs": {
+          "url": "https://github.com/kclejeune/sparkles/blob/main/docs/API.md#replication"
+        },
+        "properties": {
+          "dataset": {
+            "type": "string"
+          },
+          "state": {
+            "enum": [
+              "paused",
+              "catching-up"
+            ],
+            "type": "string"
+          }
+        },
+        "required": [
+          "dataset",
+          "state"
+        ],
+        "type": "object"
+      },
+      "ReplicationStatus": {
+        "description": "Replication role, lineage, follower or lag status for one dataset.",
+        "externalDocs": {
+          "url": "https://github.com/kclejeune/sparkles/blob/main/docs/API.md#replication"
+        },
+        "properties": {
+          "applied": {
+            "type": "integer"
+          },
+          "authPolicyDigest": {
+            "type": "string"
+          },
+          "captures": {
+            "items": {
+              "$ref": "#/components/schemas/ReplicationCaptureSummary"
+            },
+            "type": "array"
+          },
+          "dataset": {
+            "type": "string"
+          },
+          "datasetId": {
+            "type": "string"
+          },
+          "followers": {
+            "items": {
+              "$ref": "#/components/schemas/ReplicationFollowerInfo"
+            },
+            "type": "array"
+          },
+          "head": {
+            "$ref": "#/components/schemas/ReplicationHeadInfo"
+          },
+          "holds": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "lagCommits": {
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "lagMs": {
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "lastContactAgeMs": {
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "lastError": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "lineage": {
+            "items": {
+              "$ref": "#/components/schemas/ReplicationLineageEntry"
+            },
+            "type": "array"
+          },
+          "maxContactAgeMs": {
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "maxLagCommits": {
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "maxLagSeconds": {
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "primary": {
+            "$ref": "#/components/schemas/ReplicationPrimaryRef"
+          },
+          "primaryHead": {
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "role": {
+            "enum": [
+              "primary",
+              "replica",
+              "demoted"
+            ],
+            "type": "string"
+          },
+          "settingsTag": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "state": {
+            "enum": [
+              "bootstrapping",
+              "catching-up",
+              "following",
+              "paused",
+              "disconnected",
+              "stalled",
+              "diverged"
+            ],
+            "type": "string"
+          }
+        },
+        "required": [
+          "dataset",
+          "role"
+        ],
+        "type": "object"
+      },
       "Repository": {
         "description": "A backup repository with its settings, status and totals.",
         "externalDocs": {
@@ -27742,6 +28510,43 @@
         },
         "required": [
           "revoked"
+        ],
+        "type": "object"
+      },
+      "RoleHealthResponse": {
+        "description": "Role-aware readiness response for `/$/health/primary`, `/$/health/replica` and `/$/health/read`.",
+        "externalDocs": {
+          "url": "https://github.com/kclejeune/sparkles/blob/main/docs/API.md#replication"
+        },
+        "properties": {
+          "datasets": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "primaries": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "replicas": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "status": {
+            "enum": [
+              "ok",
+              "unavailable"
+            ],
+            "type": "string"
+          }
+        },
+        "required": [
+          "status"
         ],
         "type": "object"
       },
@@ -43781,6 +44586,177 @@
         "x-sparkles-permission": "write"
       }
     },
+    "/$/health/primary": {
+      "get": {
+        "description": "Answers `200` when at least one open dataset has role `primary`, else `503`.",
+        "externalDocs": {
+          "url": "https://github.com/kclejeune/sparkles/blob/main/docs/API.md#replication"
+        },
+        "operationId": "healthPrimary",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RoleHealthResponse"
+                }
+              }
+            },
+            "description": "At least one primary dataset is open."
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RoleHealthResponse"
+                }
+              }
+            },
+            "description": "No primary dataset is open."
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "security": [
+          {},
+          {
+            "basicAuth": []
+          },
+          {
+            "apiToken": []
+          },
+          {
+            "oidcAccessToken": []
+          },
+          {
+            "sessionCookie": []
+          },
+          {
+            "cloudflareAccess": []
+          }
+        ],
+        "summary": "Role-aware readiness for primary datasets",
+        "tags": [
+          "Server"
+        ],
+        "x-sparkles-permission": "public"
+      }
+    },
+    "/$/health/read": {
+      "get": {
+        "description": "Answers `200` when at least one primary or ready replica dataset can serve reads, else `503`.",
+        "externalDocs": {
+          "url": "https://github.com/kclejeune/sparkles/blob/main/docs/API.md#replication"
+        },
+        "operationId": "healthRead",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RoleHealthResponse"
+                }
+              }
+            },
+            "description": "At least one readable dataset is ready."
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RoleHealthResponse"
+                }
+              }
+            },
+            "description": "No readable dataset is ready."
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "security": [
+          {},
+          {
+            "basicAuth": []
+          },
+          {
+            "apiToken": []
+          },
+          {
+            "oidcAccessToken": []
+          },
+          {
+            "sessionCookie": []
+          },
+          {
+            "cloudflareAccess": []
+          }
+        ],
+        "summary": "Role-aware readiness for readable datasets",
+        "tags": [
+          "Server"
+        ],
+        "x-sparkles-permission": "public"
+      }
+    },
+    "/$/health/replica": {
+      "get": {
+        "description": "Answers `200` when at least one replica dataset is ready within its lag and contact bounds, else `503`.",
+        "externalDocs": {
+          "url": "https://github.com/kclejeune/sparkles/blob/main/docs/API.md#replication"
+        },
+        "operationId": "healthReplica",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RoleHealthResponse"
+                }
+              }
+            },
+            "description": "At least one replica dataset is ready."
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RoleHealthResponse"
+                }
+              }
+            },
+            "description": "No replica dataset is ready."
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "security": [
+          {},
+          {
+            "basicAuth": []
+          },
+          {
+            "apiToken": []
+          },
+          {
+            "oidcAccessToken": []
+          },
+          {
+            "sessionCookie": []
+          },
+          {
+            "cloudflareAccess": []
+          }
+        ],
+        "summary": "Role-aware readiness for ready replica datasets",
+        "tags": [
+          "Server"
+        ],
+        "x-sparkles-permission": "public"
+      }
+    },
     "/$/history/{ds}": {
       "get": {
         "externalDocs": {
@@ -58658,6 +59634,909 @@
         "x-sparkles-permission": "admin"
       }
     },
+    "/$/replication/{ds}": {
+      "get": {
+        "description": "Returns replication role, lineage, known followers or lag state for the dataset.",
+        "externalDocs": {
+          "url": "https://github.com/kclejeune/sparkles/blob/main/docs/API.md#replication"
+        },
+        "operationId": "getReplicationStatus",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/ds"
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ReplicationStatus"
+                }
+              }
+            },
+            "description": "Replication status."
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Get replication status for a dataset",
+        "tags": [
+          "Replication"
+        ],
+        "x-sparkles-permission": "read"
+      }
+    },
+    "/$/replication/{ds}/captures": {
+      "post": {
+        "description": "Creates a bounded snapshot capture lease for replica bootstrap or catch-up. Answers `429` with `Retry-After` when active captures reach the per-dataset limit.",
+        "externalDocs": {
+          "url": "https://github.com/kclejeune/sparkles/blob/main/docs/API.md#replication"
+        },
+        "operationId": "createReplicationCapture",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/ds"
+          }
+        ],
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CaptureManifest"
+                }
+              }
+            },
+            "description": "Capture manifest."
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "429": {
+            "$ref": "#/components/responses/TooManyRequests"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "security": [
+          {
+            "basicAuth": []
+          },
+          {
+            "apiToken": []
+          },
+          {
+            "oidcAccessToken": []
+          },
+          {
+            "csrfToken": [],
+            "sessionCookie": []
+          },
+          {
+            "cloudflareAccess": []
+          }
+        ],
+        "summary": "Create a consistent replication capture",
+        "tags": [
+          "Replication"
+        ],
+        "x-sparkles-permission": "read"
+      }
+    },
+    "/$/replication/{ds}/captures/{id}": {
+      "delete": {
+        "externalDocs": {
+          "url": "https://github.com/kclejeune/sparkles/blob/main/docs/API.md#replication"
+        },
+        "operationId": "deleteReplicationCapture",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/ds"
+          },
+          {
+            "$ref": "#/components/parameters/id"
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Capture lease released."
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "security": [
+          {
+            "basicAuth": []
+          },
+          {
+            "apiToken": []
+          },
+          {
+            "oidcAccessToken": []
+          },
+          {
+            "csrfToken": [],
+            "sessionCookie": []
+          },
+          {
+            "cloudflareAccess": []
+          }
+        ],
+        "summary": "Release a replication capture lease",
+        "tags": [
+          "Replication"
+        ],
+        "x-sparkles-permission": "read"
+      },
+      "get": {
+        "externalDocs": {
+          "url": "https://github.com/kclejeune/sparkles/blob/main/docs/API.md#replication"
+        },
+        "operationId": "getReplicationCapture",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/ds"
+          },
+          {
+            "$ref": "#/components/parameters/id"
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CaptureManifest"
+                }
+              }
+            },
+            "description": "Capture manifest."
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Inspect an open replication capture",
+        "tags": [
+          "Replication"
+        ],
+        "x-sparkles-permission": "read"
+      }
+    },
+    "/$/replication/{ds}/captures/{id}/files/{path}": {
+      "get": {
+        "description": "Downloads one piece of a file listed in the capture manifest, accompanied by an RFC 9530 `Content-Digest` SHA-256 header.",
+        "externalDocs": {
+          "url": "https://github.com/kclejeune/sparkles/blob/main/docs/API.md#replication"
+        },
+        "operationId": "downloadReplicationCapturePiece",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/ds"
+          },
+          {
+            "$ref": "#/components/parameters/id"
+          },
+          {
+            "$ref": "#/components/parameters/path"
+          },
+          {
+            "description": "Zero-based piece index.",
+            "in": "query",
+            "name": "piece",
+            "schema": {
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/octet-stream": {
+                "schema": {
+                  "contentMediaType": "application/octet-stream",
+                  "type": "string"
+                }
+              }
+            },
+            "description": "Raw bytes of the requested piece.",
+            "headers": {
+              "Content-Digest": {
+                "description": "RFC 9530 SHA-256 digest of the piece bytes.",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Download one piece of a captured file",
+        "tags": [
+          "Replication"
+        ],
+        "x-sparkles-permission": "read"
+      }
+    },
+    "/$/replication/{ds}/commits": {
+      "get": {
+        "description": "Streams RDF Patch replication envelopes after `after`. Long-polls up to `wait` seconds when caught up. Answers `409` on lineage mismatch or cursor ahead of head, and `410` when history is no longer retained.",
+        "externalDocs": {
+          "url": "https://github.com/kclejeune/sparkles/blob/main/docs/API.md#replication"
+        },
+        "operationId": "streamReplicationCommits",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/ds"
+          },
+          {
+            "description": "Last commit sequence applied by the follower.",
+            "in": "query",
+            "name": "after",
+            "schema": {
+              "type": "integer"
+            }
+          },
+          {
+            "description": "Long-poll wait in seconds (0 to 60).",
+            "in": "query",
+            "name": "wait",
+            "schema": {
+              "type": "integer"
+            }
+          },
+          {
+            "description": "Soft response byte budget.",
+            "in": "query",
+            "name": "maxBytes",
+            "schema": {
+              "type": "integer"
+            }
+          },
+          {
+            "description": "Stream bulk commit net changes instead of emitting BulkCopy.",
+            "in": "query",
+            "name": "bulkChanges",
+            "schema": {
+              "type": "boolean"
+            }
+          },
+          {
+            "description": "Follower name recorded for bounded history holds.",
+            "in": "query",
+            "name": "follower",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "$ref": "#/components/parameters/sparklesDatasetId"
+          },
+          {
+            "description": "Follower's previous recordHash for observability.",
+            "in": "header",
+            "name": "Sparkles-Replication-Prev-Hash",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/rdf-patch": {
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "application/rdf-patch+binary": {
+                "schema": {
+                  "contentMediaType": "application/octet-stream",
+                  "type": "string"
+                }
+              }
+            },
+            "description": "RDF Patch stream of replication envelopes (empty body when caught up).",
+            "headers": {
+              "Sparkles-Dataset-Id": {
+                "description": "Primary dataset UUID.",
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "Sparkles-Head": {
+                "description": "Primary head commit sequence.",
+                "schema": {
+                  "type": "integer"
+                }
+              },
+              "Sparkles-Replication-Next": {
+                "description": "Last stream position included in this response.",
+                "schema": {
+                  "type": "integer"
+                }
+              },
+              "Sparkles-Settings-Tag": {
+                "description": "SHA-256 tag of followed settings.",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
+          },
+          "410": {
+            "$ref": "#/components/responses/Gone"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Long-poll replication commit stream",
+        "tags": [
+          "Replication"
+        ],
+        "x-sparkles-permission": "read"
+      }
+    },
+    "/$/replication/{ds}/demote": {
+      "post": {
+        "description": "Stops any follower and sets the dataset's durable role to `demoted`.",
+        "externalDocs": {
+          "url": "https://github.com/kclejeune/sparkles/blob/main/docs/API.md#replication"
+        },
+        "operationId": "demoteDataset",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/ds"
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ReplicationDemoteResponse"
+                }
+              }
+            },
+            "description": "Demoted dataset status."
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "security": [
+          {
+            "basicAuth": []
+          },
+          {
+            "apiToken": []
+          },
+          {
+            "oidcAccessToken": []
+          },
+          {
+            "csrfToken": [],
+            "sessionCookie": []
+          },
+          {
+            "cloudflareAccess": []
+          }
+        ],
+        "summary": "Demote a dataset so it refuses writes",
+        "tags": [
+          "Replication"
+        ],
+        "x-sparkles-permission": "server-admin"
+      }
+    },
+    "/$/replication/{ds}/follow": {
+      "post": {
+        "description": "Configures or retargets a follower against an upstream primary URL. Refuses writable primaries with `409` and enforces the server's outbound URL policy with `403`.",
+        "externalDocs": {
+          "url": "https://github.com/kclejeune/sparkles/blob/main/docs/API.md#replication"
+        },
+        "operationId": "followPrimary",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/ds"
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ReplicationFollowRequest"
+              }
+            }
+          },
+          "description": "",
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ReplicationFollowResponse"
+                }
+              }
+            },
+            "description": "Updated follower target."
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "security": [
+          {
+            "basicAuth": []
+          },
+          {
+            "apiToken": []
+          },
+          {
+            "oidcAccessToken": []
+          },
+          {
+            "csrfToken": [],
+            "sessionCookie": []
+          },
+          {
+            "cloudflareAccess": []
+          }
+        ],
+        "summary": "Point a replica or demoted dataset at an upstream primary",
+        "tags": [
+          "Replication"
+        ],
+        "x-sparkles-permission": "server-admin"
+      }
+    },
+    "/$/replication/{ds}/pause": {
+      "post": {
+        "externalDocs": {
+          "url": "https://github.com/kclejeune/sparkles/blob/main/docs/API.md#replication"
+        },
+        "operationId": "pauseReplica",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/ds"
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ReplicationStateResponse"
+                }
+              }
+            },
+            "description": "Follower paused."
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "security": [
+          {
+            "basicAuth": []
+          },
+          {
+            "apiToken": []
+          },
+          {
+            "oidcAccessToken": []
+          },
+          {
+            "csrfToken": [],
+            "sessionCookie": []
+          },
+          {
+            "cloudflareAccess": []
+          }
+        ],
+        "summary": "Pause a replica follower",
+        "tags": [
+          "Replication"
+        ],
+        "x-sparkles-permission": "server-admin"
+      }
+    },
+    "/$/replication/{ds}/promote": {
+      "post": {
+        "description": "Stops and drains the follower, appends the previous identity to `lineage`, assigns a new dataset UUID and switches the role to `primary`.",
+        "externalDocs": {
+          "url": "https://github.com/kclejeune/sparkles/blob/main/docs/API.md#replication"
+        },
+        "operationId": "promoteReplica",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/ds"
+          },
+          {
+            "description": "Seconds to wait for replica catch-up before promoting (0 to 60).",
+            "in": "query",
+            "name": "catchUp",
+            "schema": {
+              "type": "integer"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ReplicationPromoteRequest"
+              }
+            }
+          },
+          "description": "",
+          "required": false
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ReplicationPromoteResponse"
+                }
+              }
+            },
+            "description": "Promoted dataset identity and lineage."
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "security": [
+          {
+            "basicAuth": []
+          },
+          {
+            "apiToken": []
+          },
+          {
+            "oidcAccessToken": []
+          },
+          {
+            "csrfToken": [],
+            "sessionCookie": []
+          },
+          {
+            "cloudflareAccess": []
+          }
+        ],
+        "summary": "Promote a replica to a writable primary",
+        "tags": [
+          "Replication"
+        ],
+        "x-sparkles-permission": "server-admin"
+      }
+    },
+    "/$/replication/{ds}/reseed": {
+      "post": {
+        "description": "Downloads a verified capture from the primary, replaces the dataset in place while preserving `.kept-*`, clears `diverged` and resumes following.",
+        "externalDocs": {
+          "url": "https://github.com/kclejeune/sparkles/blob/main/docs/API.md#replication"
+        },
+        "operationId": "reseedReplica",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/ds"
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ReplicationReseedResponse"
+                }
+              }
+            },
+            "description": "Reseeded head commit."
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "security": [
+          {
+            "basicAuth": []
+          },
+          {
+            "apiToken": []
+          },
+          {
+            "oidcAccessToken": []
+          },
+          {
+            "csrfToken": [],
+            "sessionCookie": []
+          },
+          {
+            "cloudflareAccess": []
+          }
+        ],
+        "summary": "Reseed a replica from a fresh verified capture",
+        "tags": [
+          "Replication"
+        ],
+        "x-sparkles-permission": "server-admin"
+      }
+    },
+    "/$/replication/{ds}/resume": {
+      "post": {
+        "externalDocs": {
+          "url": "https://github.com/kclejeune/sparkles/blob/main/docs/API.md#replication"
+        },
+        "operationId": "resumeReplica",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/ds"
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ReplicationStateResponse"
+                }
+              }
+            },
+            "description": "Follower resumed."
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "security": [
+          {
+            "basicAuth": []
+          },
+          {
+            "apiToken": []
+          },
+          {
+            "oidcAccessToken": []
+          },
+          {
+            "csrfToken": [],
+            "sessionCookie": []
+          },
+          {
+            "cloudflareAccess": []
+          }
+        ],
+        "summary": "Resume a paused replica follower",
+        "tags": [
+          "Replication"
+        ],
+        "x-sparkles-permission": "server-admin"
+      }
+    },
+    "/$/replication/{ds}/settings": {
+      "get": {
+        "description": "Returns the primary's followed settings on `main` and their SHA-256 tag.",
+        "externalDocs": {
+          "url": "https://github.com/kclejeune/sparkles/blob/main/docs/API.md#replication"
+        },
+        "operationId": "getReplicationSettings",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/ds"
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ReplicationSettingsPayload"
+                }
+              }
+            },
+            "description": "Followed settings payload.",
+            "headers": {
+              "Sparkles-Settings-Tag": {
+                "description": "SHA-256 tag of followed settings.",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Get followed dataset settings snapshot",
+        "tags": [
+          "Replication"
+        ],
+        "x-sparkles-permission": "read"
+      }
+    },
     "/$/repositories": {
       "get": {
         "description": "A `server-admin` sees every repository, a caller with `admin` on a dataset sees names and types, others get an empty list.",
@@ -68503,6 +70382,21 @@
             "$ref": "#/components/parameters/aggregateErrors"
           },
           {
+            "$ref": "#/components/parameters/minCommit"
+          },
+          {
+            "$ref": "#/components/parameters/minCommitWait"
+          },
+          {
+            "$ref": "#/components/parameters/sparklesMinCommit"
+          },
+          {
+            "$ref": "#/components/parameters/sparklesMinCommitWait"
+          },
+          {
+            "$ref": "#/components/parameters/sparklesDatasetId"
+          },
+          {
             "description": "Label the response `text/plain` so a browser shows it.",
             "in": "query",
             "name": "force-accept",
@@ -68822,6 +70716,21 @@
           },
           {
             "$ref": "#/components/parameters/aggregateErrors"
+          },
+          {
+            "$ref": "#/components/parameters/minCommit"
+          },
+          {
+            "$ref": "#/components/parameters/minCommitWait"
+          },
+          {
+            "$ref": "#/components/parameters/sparklesMinCommit"
+          },
+          {
+            "$ref": "#/components/parameters/sparklesMinCommitWait"
+          },
+          {
+            "$ref": "#/components/parameters/sparklesDatasetId"
           },
           {
             "description": "Label the response `text/plain` so a browser shows it.",
@@ -70512,6 +72421,21 @@
             "$ref": "#/components/parameters/acceptDatetime"
           },
           {
+            "$ref": "#/components/parameters/minCommit"
+          },
+          {
+            "$ref": "#/components/parameters/minCommitWait"
+          },
+          {
+            "$ref": "#/components/parameters/sparklesMinCommit"
+          },
+          {
+            "$ref": "#/components/parameters/sparklesMinCommitWait"
+          },
+          {
+            "$ref": "#/components/parameters/sparklesDatasetId"
+          },
+          {
             "$ref": "#/components/parameters/licensePolicy"
           }
         ],
@@ -70597,6 +72521,21 @@
           },
           {
             "$ref": "#/components/parameters/acceptDatetime"
+          },
+          {
+            "$ref": "#/components/parameters/minCommit"
+          },
+          {
+            "$ref": "#/components/parameters/minCommitWait"
+          },
+          {
+            "$ref": "#/components/parameters/sparklesMinCommit"
+          },
+          {
+            "$ref": "#/components/parameters/sparklesMinCommitWait"
+          },
+          {
+            "$ref": "#/components/parameters/sparklesDatasetId"
           },
           {
             "$ref": "#/components/parameters/licensePolicy"
@@ -71672,6 +73611,21 @@
             "$ref": "#/components/parameters/acceptDatetime"
           },
           {
+            "$ref": "#/components/parameters/minCommit"
+          },
+          {
+            "$ref": "#/components/parameters/minCommitWait"
+          },
+          {
+            "$ref": "#/components/parameters/sparklesMinCommit"
+          },
+          {
+            "$ref": "#/components/parameters/sparklesMinCommitWait"
+          },
+          {
+            "$ref": "#/components/parameters/sparklesDatasetId"
+          },
+          {
             "$ref": "#/components/parameters/licensePolicy"
           }
         ],
@@ -71757,6 +73711,21 @@
           },
           {
             "$ref": "#/components/parameters/acceptDatetime"
+          },
+          {
+            "$ref": "#/components/parameters/minCommit"
+          },
+          {
+            "$ref": "#/components/parameters/minCommitWait"
+          },
+          {
+            "$ref": "#/components/parameters/sparklesMinCommit"
+          },
+          {
+            "$ref": "#/components/parameters/sparklesMinCommitWait"
+          },
+          {
+            "$ref": "#/components/parameters/sparklesDatasetId"
           },
           {
             "$ref": "#/components/parameters/licensePolicy"
@@ -74645,6 +76614,21 @@
             "$ref": "#/components/parameters/aggregateErrors"
           },
           {
+            "$ref": "#/components/parameters/minCommit"
+          },
+          {
+            "$ref": "#/components/parameters/minCommitWait"
+          },
+          {
+            "$ref": "#/components/parameters/sparklesMinCommit"
+          },
+          {
+            "$ref": "#/components/parameters/sparklesMinCommitWait"
+          },
+          {
+            "$ref": "#/components/parameters/sparklesDatasetId"
+          },
+          {
             "description": "Label the response `text/plain` so a browser shows it.",
             "in": "query",
             "name": "force-accept",
@@ -74778,6 +76762,21 @@
           },
           {
             "$ref": "#/components/parameters/aggregateErrors"
+          },
+          {
+            "$ref": "#/components/parameters/minCommit"
+          },
+          {
+            "$ref": "#/components/parameters/minCommitWait"
+          },
+          {
+            "$ref": "#/components/parameters/sparklesMinCommit"
+          },
+          {
+            "$ref": "#/components/parameters/sparklesMinCommitWait"
+          },
+          {
+            "$ref": "#/components/parameters/sparklesDatasetId"
           },
           {
             "description": "Label the response `text/plain` so a browser shows it.",
@@ -75588,6 +77587,21 @@
             "$ref": "#/components/parameters/aggregateErrors"
           },
           {
+            "$ref": "#/components/parameters/minCommit"
+          },
+          {
+            "$ref": "#/components/parameters/minCommitWait"
+          },
+          {
+            "$ref": "#/components/parameters/sparklesMinCommit"
+          },
+          {
+            "$ref": "#/components/parameters/sparklesMinCommitWait"
+          },
+          {
+            "$ref": "#/components/parameters/sparklesDatasetId"
+          },
+          {
             "description": "Label the response `text/plain` so a browser shows it.",
             "in": "query",
             "name": "force-accept",
@@ -75721,6 +77735,21 @@
           },
           {
             "$ref": "#/components/parameters/aggregateErrors"
+          },
+          {
+            "$ref": "#/components/parameters/minCommit"
+          },
+          {
+            "$ref": "#/components/parameters/minCommitWait"
+          },
+          {
+            "$ref": "#/components/parameters/sparklesMinCommit"
+          },
+          {
+            "$ref": "#/components/parameters/sparklesMinCommitWait"
+          },
+          {
+            "$ref": "#/components/parameters/sparklesDatasetId"
           },
           {
             "description": "Label the response `text/plain` so a browser shows it.",
@@ -77257,6 +79286,21 @@
             "$ref": "#/components/parameters/acceptDatetime"
           },
           {
+            "$ref": "#/components/parameters/minCommit"
+          },
+          {
+            "$ref": "#/components/parameters/minCommitWait"
+          },
+          {
+            "$ref": "#/components/parameters/sparklesMinCommit"
+          },
+          {
+            "$ref": "#/components/parameters/sparklesMinCommitWait"
+          },
+          {
+            "$ref": "#/components/parameters/sparklesDatasetId"
+          },
+          {
             "$ref": "#/components/parameters/licensePolicy"
           }
         ],
@@ -77339,6 +79383,21 @@
           },
           {
             "$ref": "#/components/parameters/acceptDatetime"
+          },
+          {
+            "$ref": "#/components/parameters/minCommit"
+          },
+          {
+            "$ref": "#/components/parameters/minCommitWait"
+          },
+          {
+            "$ref": "#/components/parameters/sparklesMinCommit"
+          },
+          {
+            "$ref": "#/components/parameters/sparklesMinCommitWait"
+          },
+          {
+            "$ref": "#/components/parameters/sparklesDatasetId"
           },
           {
             "$ref": "#/components/parameters/licensePolicy"
@@ -78067,6 +80126,13 @@
         "url": "https://github.com/kclejeune/sparkles/blob/main/docs/API.md#backup-repositories"
       },
       "name": "Backups"
+    },
+    {
+      "description": "Asynchronous primary-replica streaming, consistent captures, followed settings and failover.",
+      "externalDocs": {
+        "url": "https://github.com/kclejeune/sparkles/blob/main/docs/API.md#replication"
+      },
+      "name": "Replication"
     },
     {
       "description": "Repositories on a file system or S3.",

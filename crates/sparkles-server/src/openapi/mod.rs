@@ -587,6 +587,53 @@ fn parameters() -> Map<String, J> {
         ),
     );
     put(
+        "path",
+        path(
+            "path",
+            "The relative file path inside a replication capture, which may contain slashes.",
+        ),
+    );
+    put(
+        "minCommit",
+        q(
+            "minCommit",
+            json!({ "type": "integer", "minimum": 0 }),
+            "Minimum commit sequence a dataset read must observe (read-your-writes).",
+        ),
+    );
+    put(
+        "minCommitWait",
+        q(
+            "minCommitWait",
+            json!({ "type": "integer", "minimum": 0, "maximum": 60 }),
+            "Maximum seconds to wait for `minCommit` before returning 503.",
+        ),
+    );
+    put(
+        "sparklesMinCommit",
+        h(
+            "Sparkles-Min-Commit",
+            json!({ "type": "integer", "minimum": 0 }),
+            "Header form of `minCommit`: minimum commit sequence a read must observe.",
+        ),
+    );
+    put(
+        "sparklesMinCommitWait",
+        h(
+            "Sparkles-Min-Commit-Wait",
+            json!({ "type": "integer", "minimum": 0, "maximum": 60 }),
+            "Header form of `minCommitWait`: maximum seconds to wait for `Sparkles-Min-Commit`.",
+        ),
+    );
+    put(
+        "sparklesDatasetId",
+        h(
+            "Sparkles-Dataset-Id",
+            s(),
+            "Expected dataset UUID (checked against current identity and lineage on `minCommit` or replication polls).",
+        ),
+    );
+    put(
         "at",
         q(
             "at",
@@ -1057,6 +1104,11 @@ fn tags() -> J {
             "Backups",
             "Backups of a dataset, in N-Quads files or backup repositories.",
             "backup-repositories"
+        ),
+        t(
+            "Replication",
+            "Asynchronous primary-replica streaming, consistent captures, followed settings and failover.",
+            "replication"
         ),
         t(
             "Backup repositories",

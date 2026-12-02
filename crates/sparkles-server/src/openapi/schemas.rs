@@ -20,6 +20,7 @@ mod model_settings;
 mod notification_settings;
 mod ontology;
 mod policies;
+mod replication;
 mod server;
 mod watches;
 
@@ -1562,5 +1563,6 @@ pub(super) fn schemas() -> Map<String, J> {
     governance::put_all(&mut put);
     catalog::put_all(&mut put);
     ontology::put_all(&mut put);
+    replication::put_all(&mut put);
     s
 }

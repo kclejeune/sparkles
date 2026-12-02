@@ -132,6 +132,11 @@ fn query_params(o: Op) -> Op {
         "describeMaxTriples",
         "describeMaxDepth",
         "aggregateErrors",
+        "minCommit",
+        "minCommitWait",
+        "sparklesMinCommit",
+        "sparklesMinCommitWait",
+        "sparklesDatasetId",
     ])
     .query(
         "force-accept",
@@ -414,6 +419,11 @@ fn graph_store(p: &mut Paths, route: &'static str, prefix: &str, methods: &[Meth
                 "ifMatch",
                 "ifNoneMatch",
                 "acceptDatetime",
+                "minCommit",
+                "minCommitWait",
+                "sparklesMinCommit",
+                "sparklesMinCommitWait",
+                "sparklesDatasetId",
             ])
             .param("licensePolicy")
             .resp_ref("200", "GraphRead")
@@ -543,6 +553,7 @@ fn setting(
 
 pub(super) fn add_all(p: &mut Paths) {
     server(p);
+    replication(p);
     datasets(p);
     fuseki(p);
     schema(p);
@@ -2397,6 +2408,263 @@ fn server(p: &mut Paths) {
         .see("server")
         .json("200", "Ready.", "ReadyInfo")
         .json("503", "Not ready.", "ReadyInfo"),
+    );
+    p.add(
+        op(
+            GET,
+            "/$/health/primary",
+            "healthPrimary",
+            "Server",
+            "Role-aware readiness for primary datasets",
+        )
+        .doc("Answers `200` when at least one open dataset has role `primary`, else `503`.")
+        .see("replication")
+        .json(
+            "200",
+            "At least one primary dataset is open.",
+            "RoleHealthResponse",
+        )
+        .json("503", "No primary dataset is open.", "RoleHealthResponse"),
+    );
+    p.add(
+        op(
+            GET,
+            "/$/health/replica",
+            "healthReplica",
+            "Server",
+            "Role-aware readiness for ready replica datasets",
+        )
+        .doc("Answers `200` when at least one replica dataset is ready within its lag and contact bounds, else `503`.")
+        .see("replication")
+        .json("200", "At least one replica dataset is ready.", "RoleHealthResponse")
+        .json("503", "No replica dataset is ready.", "RoleHealthResponse"),
+    );
+    p.add(
+        op(
+            GET,
+            "/$/health/read",
+            "healthRead",
+            "Server",
+            "Role-aware readiness for readable datasets",
+        )
+        .doc("Answers `200` when at least one primary or ready replica dataset can serve reads, else `503`.")
+        .see("replication")
+        .json("200", "At least one readable dataset is ready.", "RoleHealthResponse")
+        .json("503", "No readable dataset is ready.", "RoleHealthResponse"),
+    );
+}
+
+fn replication(p: &mut Paths) {
+    let tag = "Replication";
+    p.add(
+        op(
+            GET,
+            "/$/replication/{ds}",
+            "getReplicationStatus",
+            tag,
+            "Get replication status for a dataset",
+        )
+        .doc("Returns replication role, lineage, known followers or lag state for the dataset.")
+        .see("replication")
+        .json("200", "Replication status.", "ReplicationStatus")
+        .errors(&[503]),
+    );
+    p.add(
+        op(
+            GET,
+            "/$/replication/{ds}/commits",
+            "streamReplicationCommits",
+            tag,
+            "Long-poll replication commit stream",
+        )
+        .doc("Streams RDF Patch replication envelopes after `after`. Long-polls up to `wait` seconds when caught up. Answers `409` on lineage mismatch or cursor ahead of head, and `410` when history is no longer retained.")
+        .see("replication")
+        .query("after", int(), "Last commit sequence applied by the follower.")
+        .query("wait", int(), "Long-poll wait in seconds (0 to 60).")
+        .query("maxBytes", int(), "Soft response byte budget.")
+        .query("bulkChanges", boolean(), "Stream bulk commit net changes instead of emitting BulkCopy.")
+        .query("follower", s(), "Follower name recorded for bounded history holds.")
+        .param("sparklesDatasetId")
+        .header(
+            "Sparkles-Replication-Prev-Hash",
+            s(),
+            "Follower's previous recordHash for observability.",
+        )
+        .resp_h(
+            "200",
+            "RDF Patch stream of replication envelopes (empty body when caught up).",
+            Some(json!({
+                "application/rdf-patch": text(),
+                "application/rdf-patch+binary": binary(),
+            })),
+            json!({
+                "Sparkles-Dataset-Id": { "description": "Primary dataset UUID.", "schema": s() },
+                "Sparkles-Head": { "description": "Primary head commit sequence.", "schema": int() },
+                "Sparkles-Replication-Next": { "description": "Last stream position included in this response.", "schema": int() },
+                "Sparkles-Settings-Tag": { "description": "SHA-256 tag of followed settings.", "schema": s() },
+            }),
+        )
+        .errors(&[400, 409, 410, 503]),
+    );
+    p.add(
+        op(
+            POST,
+            "/$/replication/{ds}/captures",
+            "createReplicationCapture",
+            tag,
+            "Create a consistent replication capture",
+        )
+        .doc("Creates a bounded snapshot capture lease for replica bootstrap or catch-up. Answers `429` with `Retry-After` when active captures reach the per-dataset limit.")
+        .see("replication")
+        .json("201", "Capture manifest.", "CaptureManifest")
+        .errors(&[429, 503]),
+    );
+    p.add(
+        op(
+            GET,
+            "/$/replication/{ds}/captures/{id}",
+            "getReplicationCapture",
+            tag,
+            "Inspect an open replication capture",
+        )
+        .see("replication")
+        .json("200", "Capture manifest.", "CaptureManifest")
+        .errors(&[503]),
+    );
+    p.add(
+        op(
+            DELETE,
+            "/$/replication/{ds}/captures/{id}",
+            "deleteReplicationCapture",
+            tag,
+            "Release a replication capture lease",
+        )
+        .see("replication")
+        .no_content("Capture lease released.")
+        .errors(&[503]),
+    );
+    p.add(
+        op(
+            GET,
+            "/$/replication/{ds}/captures/{id}/files/{*path}",
+            "downloadReplicationCapturePiece",
+            tag,
+            "Download one piece of a captured file",
+        )
+        .doc("Downloads one piece of a file listed in the capture manifest, accompanied by an RFC 9530 `Content-Digest` SHA-256 header.")
+        .see("replication")
+        .query("piece", int(), "Zero-based piece index.")
+        .resp_h(
+            "200",
+            "Raw bytes of the requested piece.",
+            Some(json!({ "application/octet-stream": binary() })),
+            json!({
+                "Content-Digest": { "description": "RFC 9530 SHA-256 digest of the piece bytes.", "schema": s() },
+            }),
+        )
+        .errors(&[400, 503]),
+    );
+    p.add(
+        op(
+            GET,
+            "/$/replication/{ds}/settings",
+            "getReplicationSettings",
+            tag,
+            "Get followed dataset settings snapshot",
+        )
+        .doc("Returns the primary's followed settings on `main` and their SHA-256 tag.")
+        .see("replication")
+        .resp_h(
+            "200",
+            "Followed settings payload.",
+            Some(json!({ "application/json": { "schema": sref("ReplicationSettingsPayload") } })),
+            json!({
+                "Sparkles-Settings-Tag": { "description": "SHA-256 tag of followed settings.", "schema": s() },
+            }),
+        )
+        .errors(&[503]),
+    );
+    p.add(
+        op(
+            POST,
+            "/$/replication/{ds}/promote",
+            "promoteReplica",
+            tag,
+            "Promote a replica to a writable primary",
+        )
+        .doc("Stops and drains the follower, appends the previous identity to `lineage`, assigns a new dataset UUID and switches the role to `primary`.")
+        .see("replication")
+        .query("catchUp", int(), "Seconds to wait for replica catch-up before promoting (0 to 60).")
+        .json_body(false, "ReplicationPromoteRequest")
+        .json("200", "Promoted dataset identity and lineage.", "ReplicationPromoteResponse")
+        .errors(&[400, 409, 503]),
+    );
+    p.add(
+        op(
+            POST,
+            "/$/replication/{ds}/demote",
+            "demoteDataset",
+            tag,
+            "Demote a dataset so it refuses writes",
+        )
+        .doc("Stops any follower and sets the dataset's durable role to `demoted`.")
+        .see("replication")
+        .json(
+            "200",
+            "Demoted dataset status.",
+            "ReplicationDemoteResponse",
+        )
+        .errors(&[503]),
+    );
+    p.add(
+        op(
+            POST,
+            "/$/replication/{ds}/follow",
+            "followPrimary",
+            tag,
+            "Point a replica or demoted dataset at an upstream primary",
+        )
+        .doc("Configures or retargets a follower against an upstream primary URL. Refuses writable primaries with `409` and enforces the server's outbound URL policy with `403`.")
+        .see("replication")
+        .json_body(true, "ReplicationFollowRequest")
+        .json("200", "Updated follower target.", "ReplicationFollowResponse")
+        .errors(&[400, 409, 503]),
+    );
+    p.add(
+        op(
+            POST,
+            "/$/replication/{ds}/pause",
+            "pauseReplica",
+            tag,
+            "Pause a replica follower",
+        )
+        .see("replication")
+        .json("200", "Follower paused.", "ReplicationStateResponse"),
+    );
+    p.add(
+        op(
+            POST,
+            "/$/replication/{ds}/resume",
+            "resumeReplica",
+            tag,
+            "Resume a paused replica follower",
+        )
+        .see("replication")
+        .json("200", "Follower resumed.", "ReplicationStateResponse")
+        .errors(&[409]),
+    );
+    p.add(
+        op(
+            POST,
+            "/$/replication/{ds}/reseed",
+            "reseedReplica",
+            tag,
+            "Reseed a replica from a fresh verified capture",
+        )
+        .doc("Downloads a verified capture from the primary, replaces the dataset in place while preserving `.kept-*`, clears `diverged` and resumes following.")
+        .see("replication")
+        .json("200", "Reseeded head commit.", "ReplicationReseedResponse")
+        .errors(&[503]),
     );
 }
 
