@@ -1028,7 +1028,7 @@ async fn a24_disconnect_cancels_the_call() {
             tool(
                 &app,
                 "sparql_query",
-                json!({"query": "SELECT ?a ?b WHERE { ?a ex:v ?x . ?b ex:v ?y }", "timeoutSeconds": 30}),
+                json!({"query": "SELECT (COUNT(*) AS ?n) WHERE { ?a ex:v ?x . ?b ex:v ?y . ?c ex:v ?z }", "timeoutSeconds": 30}),
                 &[],
             )
             .await
