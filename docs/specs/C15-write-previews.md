@@ -723,7 +723,7 @@ documentation.
   rolled back, the reporting of preconditions, rejections, bypasses and quotas, bulk
   previews of loads, replaces and a transaction with a bulk batch against their receipts,
   the bound on full listings, the full-text index, and the `PUT` change of §6.
-- `crates/sparkles-shacl/tests/dry_run.rs` and a unit test of the ShEx guard run the
+- `crates/sparkles-shacl/tests/integration/dry_run.rs` and a unit test of the ShEx guard run the
   same writes on two stores, one of which previews every write and the next one first.
   In strict `reject`, `warn` and grandfather `reject` mode, the summaries of the two
   stores and the previews agree at every step, and the guard's status, counters and

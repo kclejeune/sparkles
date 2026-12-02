@@ -41,7 +41,7 @@ a subsumption through a range on an asserted property and one through a range re
 by `ObjectHasValue`, and it finds an individual in two disjoint ranges inconsistent.
 ELK misses all three, and the classifier derives them. A fourth ontology, where one
 range clashes with a class assertion, is inconsistent for all of them. The tests in
-`crates/sparkles-owl/tests/classify.rs` hold the four cases with HermiT's answers.
+`crates/sparkles-owl/tests/integration/classify.rs` hold the four cases with HermiT's answers.
 
 <a id="complete-el"></a>
 

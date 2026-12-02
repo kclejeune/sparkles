@@ -95,7 +95,7 @@ and ROBOT is the OWL API tool that OBO release pipelines classify with.
 
 ## Correctness evidence
 
-The property tests in `crates/sparkles-owl/tests/classify.rs` compare the classifier with
+The property tests in `crates/sparkles-owl/tests/integration/classify.rs` compare the classifier with
 an independent naive implementation of the EL++ completion rules on random ontologies,
 and compare incremental runs with full runs after random additions and removals.
 

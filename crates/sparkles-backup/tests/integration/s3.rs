@@ -3,9 +3,7 @@
 //! (`SPARKLES_TEST_S3_BUCKET`, default `sparkles-test`) must exist, and credentials
 //! come from the usual `AWS_*` variables. Each run uses a fresh prefix.
 
-mod common;
-
-use common::*;
+use crate::common::*;
 use object_store::ObjectStoreExt;
 use sparkles_backup::{
     Code, ListFilter, OpenEnv, RepoConfig, Repository, VerifyLevel, VerifyOptions, VerifyStatus,

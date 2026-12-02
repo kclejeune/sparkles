@@ -3,7 +3,7 @@
 //! syntax error; output means what the input means, keeps its comments and formats to
 //! itself; the line formats stream what they print in memory.
 
-#[path = "../fuzz/src/invariants.rs"]
+#[path = "../../fuzz/src/invariants.rs"]
 mod invariants;
 
 use invariants::{Extra, HEADER, check, check_stream, decode, encode};

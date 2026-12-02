@@ -26,8 +26,7 @@
 //! number per line where Prettier fills lines; number lexemes stay as written where oxfmt
 //! rewrites `1.50` and `1E3`.
 
-mod corpus;
-
+use crate::corpus;
 use oxrdf::Quad;
 use sparkles_fmt::check::graph::isomorphic;
 use sparkles_fmt::check::json::{json_equivalent, json_reference};

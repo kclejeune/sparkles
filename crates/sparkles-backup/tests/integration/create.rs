@@ -1,8 +1,6 @@
 //! Creating, listing and deleting backups (library level, `memory://` and `fs`).
 
-mod common;
-
-use common::*;
+use crate::common::*;
 use sparkles_backup::{
     Code, FileKind, ListFilter, OpenEnv, RepoConfig, Repository, VerifyLevel, VerifyOptions,
     VerifyStatus,

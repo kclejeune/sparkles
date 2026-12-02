@@ -9,7 +9,7 @@ use sparkles_core::store::Store;
 use sparkles_shacl::{Shapes, ValidateOptions, ValidationReport, validate};
 use std::collections::{BTreeMap, BTreeSet};
 
-#[path = "draft_fixture/mod.rs"]
+#[path = "../draft_fixture/mod.rs"]
 mod draft_fixture;
 use draft_fixture::{EX, extended, fixture, random_data, store};
 

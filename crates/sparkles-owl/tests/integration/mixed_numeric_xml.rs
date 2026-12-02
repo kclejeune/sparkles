@@ -31,7 +31,7 @@ fn xml_axiom(xml: &str) -> Axiom {
 
 #[test]
 fn mixed_valid_xml_is_partial_while_huge_numeric_equality_entails_named_class() {
-    let ontology = ontology(include_str!("fixtures/mixed_numeric_xml/valid.ofn"));
+    let ontology = ontology(include_str!("../fixtures/mixed_numeric_xml/valid.ofn"));
     let expected_xml = xml_axiom(VALID_XML);
     assert!(ontology.axioms.contains_key(&expected_xml));
     let reports = profiles::check(
@@ -87,7 +87,7 @@ fn mixed_valid_xml_is_partial_while_huge_numeric_equality_entails_named_class() 
 
 #[test]
 fn mixed_unbound_xml_prefix_reports_the_specific_lexical_diagnostic() {
-    let ontology = ontology(include_str!("fixtures/mixed_numeric_xml/invalid.ofn"));
+    let ontology = ontology(include_str!("../fixtures/mixed_numeric_xml/invalid.ofn"));
     let expected_xml = xml_axiom(INVALID_XML);
     assert!(ontology.axioms.contains_key(&expected_xml));
     let reports = profiles::check(

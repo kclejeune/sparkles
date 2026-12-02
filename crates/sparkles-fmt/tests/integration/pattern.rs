@@ -5,8 +5,7 @@
 //! items of every group cover its tokens, so a splice at the reported ranges can leave
 //! every other byte as it was.
 
-mod corpus;
-
+use crate::corpus;
 use sparkles_fmt::lex::{LexMode, TokenKind, lex};
 use sparkles_fmt::pattern::{
     Form, Group, GroupKind, Item, Locked, Path, Pattern, PatternError, PredKind, TermKind, Triple,
