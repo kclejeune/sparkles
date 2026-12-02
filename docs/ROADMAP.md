@@ -553,8 +553,7 @@ flowchart LR
     CA --> CK["459 · C31 checks and protected merges"]
     CA --> FR["458 · X18 fragment composition"]
     SC --> FR
-    I280["280 · Replication decisions"] --> GR["460 · F25 git remotes"]
-    I66["66 · Replication"] --> GR
+    I66["66 · Replication"] --> GR["460 · F25 git remotes"]
     I81["81 · Shared evidence"] --> AP["462 · C33 agent platform controls"]
     I341["341 · Valid time"] --> AP
     I396["396 · Shared entities"] --> AP
@@ -573,8 +572,7 @@ flowchart LR
     E --> V
     W["write-path competitive work"] --> L8["421 · Commit-time table views"]
     P223["223 · Parallel view passes"] --> L14["427 · Per-branch views and keepCommits"]
-    B["280 · Replication decisions"] --> D["66 · Replicas and recovery"]
-    D --> S["66 · Synchronous replication and fenced failover"]
+    D["66 · Replicas and recovery"] --> S["66 · Synchronous replication and fenced failover"]
 ```
 
 Item 226 is the follow-up to measure on forge and reduce the commit-path cost of the change ring that views, live queries and GraphRAG automatic refresh circuits now incur while attached. Item 223 comes before item 427. The other item 17 parts in Stage B and Stage C are listed in the
@@ -622,7 +620,7 @@ and deferrals. Any accepted slowdown keeps its named follow-up under the enginee
 | [F06](specs/F06-snapshots-and-point-in-time.md#outcome) | 52, 395 | Complete pin rebasing, per-quad periods, graph feeds, expired-state reconstruction and settings history. Compare historical answers and diffs with fresh reconstruction through compaction and retention boundaries. Add bounded replay and permission preparation through item 395. |
 | [F07](specs/F07-path-search.md#outcome) | 276 | Resolve or explicitly disposition the measured control costs without weakening visit budgets or zero-weight semantics. |
 | [F09](specs/F09-branches-and-merges.md#outcome) | 45 | Finish relink from the remote CLI and remote/archive cloning. Compare relink identities and clone contents with offline operations, including chosen commits, lineage, cancellation and corrupt-transfer refusal. |
-| [F10](specs/F10-replication.md#outcome) | 74, 280, 66 | Settle the replication contract before implementing replicas, bootstrap, archives, promotion, synchronous acknowledgement and fenced failover. Test exact primary identities, stream gaps, restart and declared data-loss guarantees, and separately complete multi-transaction patch and blank-node semantics. |
+| [F10](specs/F10-replication.md#13-replication-and-high-availability-design) | 74, 66 | Implement the finalized replication and high-availability contract covering replicas, verified bootstrap, branches, continuous archives, authority-fresh reads, auxiliary indexes, promotion, strict synchronous acknowledgement and dual-fenced failover, passing verification gates V1 through V7. Separately complete multi-transaction patch, blank-node mapping and patch-log semantics under item 74. |
 | [F11](specs/F11-encryption-at-rest.md#outcome) | 61, 65, 58, 59 | Finish key workflows and recovery, Phase 2 chunking and write-only age-recipient repositories, then live-file and derived-index encryption. Pass the remaining phase acceptance for provider outages, read-authority separation, rotation, locked states and format compatibility. Standard builds include repository encryption with protected keys on Linux and macOS; later phases remain open. |
 | [F13](specs/F13-incremental-views-and-provenance.md#outcome) | 17, 420–430, 528, 1294–1296, 1298, 530, 531, 221, 223, 224, 225, 226, 227, 265, 1346, 1347, 1348 | Complete graph and branch views, commit-time maintenance, transports, provenance and recursion, plus the named pattern-containment, worker, guard and server-limit gaps. Differential, crash and subscriber/load tests must cover inferred data and measured commit costs. |
 | [F14](specs/F14-graph-algorithms.md#outcome) | 8 | Finish Graphalytics acceptance, completion, background progress and the remaining algorithm surfaces. The C23 writer is item 36 and openCypher procedures are item 20, and each belongs to its own capability. Items 79 and 80 extend weighted betweenness as optional work, and the exact refusal boundaries stand until a broader domain is defined and independently validated. |
@@ -1491,9 +1489,8 @@ does not waive a required phase or delay an independent accepted capability.
 | # | Item | Spec | Size |
 |---|---|---|---|
 | 63 | **Authentication additions.** Mutual TLS, OCSP, opaque-token introspection, front-channel logout and Cloudflare group lookup. | [C09](specs/C09-dataset-access-control.md#roadmap-follow-ups-2026-10-12) | M |
-| 280 | **Replication spec refresh.** Answer F10's open questions 15 to 23 before Phase 2 starts. They cover derived state on replicas, branches, encryption, the fencing and data-loss guarantees of lease-based failover, Kubernetes, scope, the estimate, how a peer joins and exchanges credentials, and one account of high availability with recovery targets and client routing. | [F10](specs/F10-replication.md#11-open-questions) | S |
 | 402 | **Startup degraded datasets and replay progress.** A dataset whose full-text, vector or spatial index is unavailable opens without that index and reports a `degraded` state with the reason, and an opening dataset reports the progress of its log replay in `/$/ready`. The bind-before-open states, policies and access rules stay as they are. A one-dataset store measured about 8 ms (6%) slower to become ready on a loaded laptop, and a quiet Intel host should confirm or remove that cost. | [C01](specs/C01-observability-and-budgets.md#roadmap-follow-ups-2026-10-12) | M |
-| 66 | **Replication.** Read replicas, preserved primary IDs, promotion, failover, synchronous replication, and a patch log or continuous archive. | [F10](specs/F10-replication.md#roadmap-follow-ups-2026-10-12) | XL |
+| 66 | **Replication.** Implement F10 Phases 2a, 2b and 3 covering asynchronous and strict synchronous read replicas, preserved primary and branch identities, verified capture and backup bootstrap, continuous archiving, authority-fresh reads, derived-index and paused-job follower handling, dual-fenced lease failover, Kubernetes HA and verification gates V1 through V7. | [F10 §13](specs/F10-replication.md#13-replication-and-high-availability-design), [gates](specs/F10-replication.md#138-verification-and-failure-injection-gates) | XL |
 
 ## Tier 7: compatibility leftovers
 
@@ -1506,6 +1503,8 @@ for them.
 | 70 | **Jena-compatible GeoSPARQL mode.** Not adopted. Sparkles keeps the answers that [COMPARISON.md](COMPARISON.md#geosparql) describes, and the number stays listed so that it is not reused. | [G01](specs/G01-geosparql/OUTCOME.md#roadmap-follow-ups-2026-10-12) | M |
 
 ## Completed
+
+- **280.** Replication and high-availability design specification. Resolved F10 open questions 15 through 23 for Phases 2a, 2b and 3, defining single-writer topology, mutual TLS peer enrollment, family captures, continuous archiving, strict-default synchronous cohort quorum with dual-sided epoch fencing, authority-fresh read routing, follower lifecycle rules for auxiliary indexes, F11 encryption and paused C26 jobs, Kubernetes deployment, and staged verification gates V1 through V7 for item 66. [F10 §13](specs/F10-replication.md#13-replication-and-high-availability-design)
 
 - Item 793 qualifies OWL 2 EL incremental classification against ELK 0.6.0 across
   300 pinned cases and records matched-host timings on

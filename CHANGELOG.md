@@ -2,6 +2,17 @@
 
 ## Unreleased
 
+### Replication and high-availability design specification
+
+[F10 §13](docs/specs/F10-replication.md#13-replication-and-high-availability-design) resolves
+open questions 15 through 23 for Phases 2a, 2b and 3, completing roadmap item 280 while
+implementation remains tracked under item 66. The specification defines single-writer
+topology with horizontal sharding kept out of scope, mutual TLS peer enrollment and
+membership-bound custody, identity-preserving family captures and continuous archiving,
+strict-default synchronous cohort quorum with dual-sided epoch fencing, authority-fresh
+read routing, follower lifecycle rules for derived indexes, F11 encryption and C26 durable
+jobs, Kubernetes deployment, and staged verification gates V1 through V7.
+
 ### Explicit inference materialization
 
 `sparkles infer run` materializes inferences with the existing profiles, graph inputs
