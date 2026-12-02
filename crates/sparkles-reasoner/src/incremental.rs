@@ -49,11 +49,12 @@ use std::sync::{Arc, Mutex};
 /// A run that cannot be maintained incrementally and must materialize in full.
 #[derive(Debug, Clone, thiserror::Error)]
 #[error("{0}")]
-pub(crate) struct Fallback(pub String);
+pub(crate) struct Fallback(pub crate::contract::FallbackReason);
 
 /// The rule instances that the deletion of an update may visit for each fact of the
 /// closure before the run gives up the update and materializes in full (see [`Bound`]).
-const VISITS_PER_FACT: u64 = 4;
+pub(crate) const DEFAULT_VISITS_PER_FACT: u64 = 4;
+const VISITS_PER_FACT: u64 = DEFAULT_VISITS_PER_FACT;
 
 /// The fewest rule instances that the deletion of an update may visit, so that a small
 /// closure is not materialized in full for a deletion of ordinary cost.
@@ -115,13 +116,25 @@ pub(crate) struct Bound {
 
 impl Bound {
     /// The bound for the deletion of an update of `c`, charged to `budget`, as it starts.
+    #[allow(dead_code)]
     pub(crate) fn for_closure(c: &Closure, budget: &Arc<Budget>) -> Bound {
+        Bound::for_closure_with(c, budget, None, None)
+    }
+
+    /// [`for_closure`](Self::for_closure) with optional overrides from
+    /// [`crate::contract::DerivationLimits`].
+    pub(crate) fn for_closure_with(
+        c: &Closure,
+        budget: &Arc<Budget>,
+        max_visits_override: Option<u64>,
+        max_held_override: Option<usize>,
+    ) -> Bound {
         let facts = c.graph.offset() as u64 + c.graph.live() as u64;
-        Bound::new(
-            budget,
-            facts.saturating_mul(VISITS_PER_FACT).max(MIN_VISITS),
-            held_bound(c.heap_bytes().max(MIN_HELD)),
-        )
+        let max_visits = max_visits_override
+            .unwrap_or_else(|| facts.saturating_mul(VISITS_PER_FACT).max(MIN_VISITS));
+        let max_held =
+            max_held_override.unwrap_or_else(|| held_bound(c.heap_bytes().max(MIN_HELD)));
+        Bound::new(budget, max_visits, max_held)
     }
 
     pub(crate) fn new(budget: &Arc<Budget>, max_visits: u64, max_held: usize) -> Bound {
@@ -140,9 +153,19 @@ impl Bound {
         self.visits.load(Ordering::Relaxed)
     }
 
+    /// The effective visit limit of this bound.
+    pub(crate) fn max_visits(&self) -> u64 {
+        self.max_visits
+    }
+
     /// The most the deletion was seen to hold beyond what the run held at its start.
     pub(crate) fn peak_held(&self) -> usize {
         self.peak_held.load(Ordering::Relaxed)
+    }
+
+    /// The effective scratch memory limit of this bound.
+    pub(crate) fn max_held(&self) -> usize {
+        self.max_held
     }
 
     /// Count `n` more visits, and give way to a full run when the visits or the memory
@@ -153,20 +176,22 @@ impl Bound {
             .fetch_add(n, Ordering::Relaxed)
             .saturating_add(n);
         if done > self.max_visits {
-            return Err(Fallback(format!(
-                "the deletion visited more than {} rule instances, {VISITS_PER_FACT} for each \
-                 fact of the closure, which costs more than a full run",
-                self.max_visits
-            )));
+            return Err(Fallback(
+                crate::contract::FallbackReason::VisitBoundExceeded {
+                    visited: done,
+                    limit: self.max_visits,
+                },
+            ));
         }
         let held = self.budget.used().saturating_sub(self.base);
         self.peak_held.fetch_max(held, Ordering::Relaxed);
         if held > self.max_held {
-            return Err(Fallback(format!(
-                "the deletion held more than {} bytes beside the closure, more than a full \
-                 run holds",
-                self.max_held
-            )));
+            return Err(Fallback(
+                crate::contract::FallbackReason::MemoryBoundExceeded {
+                    held_bytes: held,
+                    limit_bytes: self.max_held,
+                },
+            ));
         }
         Ok(())
     }
@@ -566,8 +591,12 @@ pub(crate) struct Update {
     pub checked: u64,
     /// rule instances the deletion visited (see [`Bound`])
     pub visited: u64,
+    /// effective visit bound used when deletion ran
+    pub max_visits: Option<u64>,
     /// the most the deletion was seen to hold beside what the run held when it started
     pub held_beside: usize,
+    /// effective scratch memory bound used when deletion ran
+    pub max_held: Option<usize>,
     /// semi-naive iterations of the insertion
     pub iterations: usize,
     /// the wall time of the deletion and of the insertion, in microseconds
@@ -636,6 +665,7 @@ pub(crate) fn update<'a>(
 /// rule instance with a relation premise is evaluated and the triples that relation facts
 /// support through inserted facts are derived. A part whose rules make terms falls back,
 /// since a rebuild would make other blank nodes than the stored ones.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn update_with<'a>(
     c: &mut Closure,
     rules: &'a [CRule],
@@ -645,6 +675,33 @@ pub(crate) fn update_with<'a>(
     before_delete: Option<BeforeDelete<'a>>,
     rebuild: Option<&'a crate::ir::Program>,
 ) -> anyhow::Result<Update> {
+    update_with_bounds(
+        c,
+        rules,
+        limits,
+        inserted,
+        removed,
+        before_delete,
+        rebuild,
+        None,
+        None,
+    )
+}
+
+/// [`update_with`] with optional overrides of the deletion visit and scratch memory bounds
+/// from [`crate::contract::DerivationLimits`].
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn update_with_bounds<'a>(
+    c: &mut Closure,
+    rules: &'a [CRule],
+    limits: &'a Limits,
+    inserted: &'a [Triple],
+    removed: &'a [Triple],
+    before_delete: Option<BeforeDelete<'a>>,
+    rebuild: Option<&'a crate::ir::Program>,
+    max_deletion_visits: Option<u64>,
+    max_deletion_held_bytes: Option<usize>,
+) -> anyhow::Result<Update> {
     let budget = &limits.budget;
     let mut cx = TierCx {
         rules,
@@ -653,6 +710,8 @@ pub(crate) fn update_with<'a>(
         removed,
         before_delete,
         rebuild,
+        max_deletion_visits,
+        max_deletion_held_bytes,
         out: Update::default(),
         started: std::time::Instant::now(),
     };
@@ -689,6 +748,8 @@ pub(crate) struct TierCx<'a> {
     /// the relation part of a program whose closure lacks its relation facts (item 839),
     /// which the update rebuilds first
     rebuild: Option<&'a crate::ir::Program>,
+    max_deletion_visits: Option<u64>,
+    max_deletion_held_bytes: Option<usize>,
     /// what the update reports, filled as its stages end
     out: Update,
     /// when the current stage started
@@ -951,7 +1012,14 @@ impl<'a> Program for TierProgram<'a> {
             ..
         } = self.deletion()?;
         // after the plans and the first frontier, as the deletion starts
-        let bound = &*bound.get_or_insert_with(|| Bound::for_closure(c, budget));
+        let bound = &*bound.get_or_insert_with(|| {
+            Bound::for_closure_with(
+                c,
+                budget,
+                cx.max_deletion_visits,
+                cx.max_deletion_held_bytes,
+            )
+        });
         if rayon::current_num_threads() > 1 && facts.len() >= PAR_SEARCH {
             // the searches of a round are independent: see `prove_all`
             prove_all(c, cx.rules, plans, abort, limits, bound, search, facts, out)?;
@@ -1007,7 +1075,10 @@ impl<'a> Program for TierProgram<'a> {
         let is_list = |t: &Triple| t[1] == first || t[1] == rest;
         if self.lists {
             if cx.inserted.iter().chain(cx.removed).any(is_list) {
-                return Err(Fallback("an RDF list changed and the rules read lists".into()).into());
+                return Err(Fallback(crate::contract::FallbackReason::ListMutation {
+                    detail: "an RDF list changed and the rules read lists".into(),
+                })
+                .into());
             }
             let g = &c.graph;
             for p in [first, rest] {
@@ -1016,7 +1087,10 @@ impl<'a> Program for TierProgram<'a> {
                     .iter()
                     .any(|r| g.alive(r) && g.triple(r)[1] == p && !c.flagged(r))
                 {
-                    return Err(Fallback("the rules read RDF lists that are derived".into()).into());
+                    return Err(Fallback(crate::contract::FallbackReason::ListMutation {
+                        detail: "the rules read RDF lists that are derived".into(),
+                    })
+                    .into());
                 }
             }
         }
@@ -1053,7 +1127,10 @@ impl<'a> Program for TierProgram<'a> {
                 .any(|r| crate::ir::rebuild::makes_terms(r, &c.terms))
             {
                 return Err(
-                    Fallback("the relation facts make new terms and are not kept".into()).into(),
+                    Fallback(crate::contract::FallbackReason::RelationRebuildBlocked {
+                        detail: "the relation facts make new terms and are not kept".into(),
+                    })
+                    .into(),
                 );
             }
             drop(lowered);
@@ -1098,14 +1175,19 @@ impl<'a> Program for TierProgram<'a> {
             cx.out.checked = d.search.checked;
             if let Some(b) = &d.bound {
                 cx.out.visited = b.visits();
+                cx.out.max_visits = Some(b.max_visits());
                 cx.out.held_beside = b.peak_held();
+                cx.out.max_held = Some(b.max_held());
             }
             drop(d);
             if cancelled(limits) {
                 anyhow::bail!("reasoning cancelled");
             }
             if self.list_deleted {
-                return Err(Fallback("a derived RDF list fact was removed".into()).into());
+                return Err(Fallback(crate::contract::FallbackReason::ListMutation {
+                    detail: "a derived RDF list fact was removed".into(),
+                })
+                .into());
             }
         }
         let (first, rest) = (c.terms.rdf_first, c.terms.rdf_rest);
@@ -1154,7 +1236,10 @@ impl<'a> Program for TierProgram<'a> {
             let o = engine::run(&mut c.graph, rules, &c.terms, limits, Some(from))?;
             cx.out.iterations = o.iterations;
             if self.lists && cx.out.added(c).any(|t| is_list(&t) && !c.explicit_held(&t)) {
-                return Err(Fallback("an RDF list fact was derived".into()).into());
+                return Err(Fallback(crate::contract::FallbackReason::ListMutation {
+                    detail: "an RDF list fact was derived".into(),
+                })
+                .into());
             }
         }
         // the inserted facts that the base tier holds leave the derived tier, found with
@@ -2172,7 +2257,7 @@ pub(crate) mod tests {
                 Err(e) => {
                     assert!(fails, "{e:#}");
                     let f = e.downcast_ref::<Fallback>().expect("a fallback");
-                    assert!(f.0.contains("held more than 0 bytes"), "{}", f.0);
+                    assert!(f.to_string().contains("held more than 0 bytes"), "{f}");
                     // the pass's reservations are back, beside what the closure grew by
                     drop(c);
                     assert!(lim.budget.used() <= used, "{} > {used}", lim.budget.used());
@@ -2195,9 +2280,9 @@ pub(crate) mod tests {
         assert_eq!(b.visits(), 10);
         let f = b.add(1).unwrap_err();
         assert!(
-            f.0.contains("visited more than 10 rule instances"),
-            "{}",
-            f.0
+            f.to_string()
+                .contains("visited more than 10 rule instances"),
+            "{f}"
         );
     }
 
@@ -2260,7 +2345,7 @@ pub(crate) mod tests {
         b.add(1).unwrap();
         h.try_grow(200).unwrap();
         let f = b.add(1).unwrap_err();
-        assert!(f.0.contains("held more than 500 bytes"), "{}", f.0);
+        assert!(f.to_string().contains("held more than 500 bytes"), "{f}");
         assert!(b.peak_held() > 500, "{}", b.peak_held());
         h.shrink(600);
         b.add(1).unwrap();

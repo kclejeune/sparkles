@@ -23,6 +23,7 @@ mod builtins;
 mod closure;
 #[doc(hidden)]
 pub use closure::set_batch as set_closure_batch;
+pub mod contract;
 mod demand;
 pub mod diagnostics;
 mod engine;
@@ -1211,7 +1212,7 @@ pub fn rules_digest(profile: &Profile, extras: &Extras) -> u64 {
 /// runs in full: the search for other proofs of their consequences then costs more than
 /// deriving everything again (measured on the benchmark data: removing 10% of 100,000 triples
 /// took longer incrementally, removing 1% of 1,000,000 took a quarter of a full run).
-const LARGE_DELETION: u64 = 20;
+pub(crate) const LARGE_DELETION: u64 = 20;
 
 /// What an incremental run asks for.
 #[derive(Clone, Copy, Default)]
@@ -1268,13 +1269,44 @@ pub fn materialize_incremental(
     inc: Incremental<'_>,
     opts: &ReasonOptions,
 ) -> anyhow::Result<ReasonReport> {
+    materialize_contract(
+        store,
+        profile,
+        extras,
+        inc,
+        opts,
+        &contract::ContractControls::default(),
+    )
+    .map(|o| o.report)
+}
+
+pub(crate) fn materialize_contract(
+    store: &Store,
+    profile: &Profile,
+    extras: &Extras,
+    inc: Incremental<'_>,
+    opts: &ReasonOptions,
+    controls: &contract::ContractControls,
+) -> anyhow::Result<contract::MaterializeOutcome> {
     extras.validate()?;
     opts.inputs.validate()?;
     refuse_query_only(profile)?;
     let t0 = Instant::now();
     admitted(opts, |exec| {
-        materialize_admitted(exec, store, profile, extras, inc, opts, t0)
+        materialize_admitted(exec, store, profile, extras, inc, opts, controls, t0)
     })
+}
+
+/// Telemetry from an incremental closure update surfaced to [`contract::MaterializeOutcome`].
+#[derive(Default)]
+struct UpdateTelemetry {
+    base_moved: u64,
+    deletion_visits: u64,
+    deletion_visit_limit: Option<u64>,
+    deletion_peak_held_bytes: u64,
+    deletion_held_limit_bytes: Option<u64>,
+    delete_micros: u64,
+    insert_micros: u64,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1285,11 +1317,27 @@ fn materialize_admitted(
     extras: &Extras,
     inc: Incremental<'_>,
     opts: &ReasonOptions,
+    controls: &contract::ContractControls,
     t0: Instant,
-) -> anyhow::Result<ReasonReport> {
+) -> anyhow::Result<contract::MaterializeOutcome> {
     let mut laps = Laps::new(t0);
-    let (mut txn, raw, resolved) = lock_with_changes(store, inc, &opts.inputs, &mut laps);
+    let inc_for_lock = match controls.mode {
+        contract::MaintenanceMode::PinnedFullRecompute => Incremental {
+            since: None,
+            cache: inc.cache,
+        },
+        _ => inc,
+    };
+    let (mut txn, raw, resolved) = lock_with_changes(store, inc_for_lock, &opts.inputs, &mut laps);
     let snap = txn.base().clone();
+    let target_epoch = contract::DerivationEpoch::from_snapshot(&snap);
+    let delta_source = match &raw {
+        Some(Ok(r)) => r.source(),
+        Some(Err(reason)) => contract::DeltaSource::Unavailable {
+            reason: reason.clone(),
+        },
+        None => contract::DeltaSource::None,
+    };
     let inspected = match &opts.inspect {
         Some(f) => {
             // the first progress report says the run holds the lock, so that a waiting
@@ -1300,14 +1348,26 @@ fn materialize_admitted(
         None => Vec::new(),
     };
     let digest = rules_digest(profile, extras);
-    let mut fallback = None;
+    let mut fallback_reason: Option<contract::FallbackReason> = None;
     if let Profile::ShaclAf(cfg) = profile {
-        if inc.since.is_some() {
-            fallback = Some(
-                "SHACL-AF rules are materialized in full; their maintenance follows roadmap \
-                 item 958"
-                    .to_string(),
-            );
+        let shacl_reason = || contract::FallbackReason::UnsupportedProfile {
+            profile: "shacl-af".into(),
+            detail: "SHACL-AF rules are materialized in full; their maintenance follows roadmap \
+                     item 958"
+                .to_string(),
+        };
+        match controls.mode {
+            contract::MaintenanceMode::IncrementalOnly => {
+                return Err(contract::FallbackRefused(shacl_reason()).into());
+            }
+            contract::MaintenanceMode::PinnedFullRecompute => {
+                fallback_reason = Some(contract::FallbackReason::ForcedFullRecompute);
+            }
+            contract::MaintenanceMode::IncrementalWithBoundedFallback => {
+                if inc.since.is_some() {
+                    fallback_reason = Some(shacl_reason());
+                }
+            }
         }
         if !extras.vocabularies.is_empty() || extras.geo_default_geometry {
             anyhow::bail!("the shacl-af profile takes no vocabularies or default geometries");
@@ -1365,28 +1425,68 @@ fn materialize_admitted(
             written: w,
             warnings,
             method: Method::Full,
-            fallback,
+            fallback: fallback_reason.as_ref().map(ToString::to_string),
             changes: None,
         };
-        return finish(
+        let report = finish(
             store, txn, &snap, profile, digest, &resolved, inc, opts, t0, done, laps,
-        );
+        )?;
+        return Ok(contract::MaterializeOutcome {
+            report,
+            target_epoch,
+            fallback_reason,
+            delta_source,
+            base_moved: 0,
+            deletion_visits: 0,
+            deletion_visit_limit: None,
+            deletion_peak_held_bytes: 0,
+            deletion_held_limit_bytes: None,
+            delete_micros: 0,
+            insert_micros: 0,
+        });
     }
-    if let (Some(since), Some(raw)) = (inc.since, raw) {
-        match update_closure(
-            exec, store, &mut txn, &snap, profile, extras, since, digest, &resolved, inc, raw,
-            opts, &mut laps,
-        ) {
-            Ok(mut done) => {
-                done.warnings.extend_borrowed(&inspected)?;
-                return finish(
-                    store, txn, &snap, profile, digest, &resolved, inc, opts, t0, done, laps,
-                );
-            }
-            Err(e) => {
-                let f = e.downcast::<Fallback>()?;
-                tracing::info!(reason = %f.0, "materializing in full");
-                fallback = Some(f.0);
+    match controls.mode {
+        contract::MaintenanceMode::PinnedFullRecompute => {
+            fallback_reason = Some(contract::FallbackReason::ForcedFullRecompute);
+        }
+        contract::MaintenanceMode::IncrementalOnly if inc.since.is_none() => {
+            return Err(contract::FallbackRefused(contract::FallbackReason::NoPriorEpoch).into());
+        }
+        _ => {
+            if let (Some(since), Some(raw)) = (inc.since, raw) {
+                match update_closure(
+                    exec, store, &mut txn, &snap, profile, extras, since, digest, &resolved, inc,
+                    raw, opts, controls, &mut laps,
+                ) {
+                    Ok((mut done, telemetry)) => {
+                        done.warnings.extend_borrowed(&inspected)?;
+                        let report = finish(
+                            store, txn, &snap, profile, digest, &resolved, inc, opts, t0, done,
+                            laps,
+                        )?;
+                        return Ok(contract::MaterializeOutcome {
+                            report,
+                            target_epoch,
+                            fallback_reason: None,
+                            delta_source,
+                            base_moved: telemetry.base_moved,
+                            deletion_visits: telemetry.deletion_visits,
+                            deletion_visit_limit: telemetry.deletion_visit_limit,
+                            deletion_peak_held_bytes: telemetry.deletion_peak_held_bytes,
+                            deletion_held_limit_bytes: telemetry.deletion_held_limit_bytes,
+                            delete_micros: telemetry.delete_micros,
+                            insert_micros: telemetry.insert_micros,
+                        });
+                    }
+                    Err(e) => {
+                        let f = e.downcast::<Fallback>()?;
+                        if controls.mode == contract::MaintenanceMode::IncrementalOnly {
+                            return Err(contract::FallbackRefused(f.0).into());
+                        }
+                        tracing::info!(reason = %f.0, code = f.0.code(), "materializing in full");
+                        fallback_reason = Some(f.0);
+                    }
+                }
             }
         }
     }
@@ -1441,12 +1541,25 @@ fn materialize_admitted(
         written: w,
         warnings,
         method: Method::Full,
-        fallback,
+        fallback: fallback_reason.as_ref().map(ToString::to_string),
         changes: None,
     };
-    finish(
+    let report = finish(
         store, txn, &snap, profile, digest, &resolved, inc, opts, t0, done, laps,
-    )
+    )?;
+    Ok(contract::MaterializeOutcome {
+        report,
+        target_epoch,
+        fallback_reason,
+        delta_source,
+        base_moved: 0,
+        deletion_visits: 0,
+        deletion_visit_limit: None,
+        deletion_peak_held_bytes: 0,
+        deletion_held_limit_bytes: None,
+        delete_micros: 0,
+        insert_micros: 0,
+    })
 }
 
 /// Take the writer lock, with the input graphs resolved in the state it locks, and the
@@ -1905,26 +2018,35 @@ fn update_closure(
     inc: Incremental<'_>,
     raw: Result<maintain::RawChanges, String>,
     opts: &ReasonOptions,
+    controls: &contract::ContractControls,
     laps: &mut Laps,
-) -> anyhow::Result<Done> {
+) -> anyhow::Result<(Done, UpdateTelemetry)> {
     if since > snap.commit {
-        return Err(Fallback("the store position moved backwards".into()).into());
+        return Err(Fallback(contract::FallbackReason::EpochMovedBackwards {
+            since,
+            head: snap.commit,
+        })
+        .into());
     }
     let (rules, blocker) = incremental_rules(profile, extras, digest, snap)?;
     if let Some(why) = blocker {
-        return Err(Fallback(why).into());
+        return Err(Fallback(contract::FallbackReason::RuleBlocker { detail: why }).into());
     }
     let graphs = resolved.graph_set();
-    if let Ok(r) = &raw {
+    if let (Ok(r), Some(denom)) = (&raw, controls.large_deletion_ratio_denom) {
         let removed = r.base_removed() as u64;
         let mut explicit = removed;
         for g in resolved.ids(snap) {
             explicit += snap.count(Perm::Gspo, &[g.0])?;
         }
-        if explicit >= 10_000 && removed * LARGE_DELETION > explicit {
-            return Err(Fallback(format!(
-                "{removed} of {explicit} explicit triples were removed, more than a full run handles faster"
-            ))
+        if explicit >= controls.large_deletion_min_explicit
+            && removed.saturating_mul(denom) > explicit
+        {
+            return Err(Fallback(contract::FallbackReason::LargeDeletionRatio {
+                removed,
+                explicit,
+                max_ratio_denom: denom,
+            })
             .into());
         }
     }
@@ -1992,7 +2114,7 @@ fn update_closure(
             Ok(())
         };
         let hook: Option<incremental::BeforeDelete<'_>> = if has { Some(&mut hook) } else { None };
-        let up = incremental::update_with(
+        let up = incremental::update_with_bounds(
             &mut closure,
             &compiled,
             &limits,
@@ -2000,6 +2122,8 @@ fn update_closure(
             &ch.base_removed,
             hook,
             rebuild,
+            controls.max_deletion_visits,
+            controls.max_deletion_held_bytes,
         );
         (up, rayon::current_num_threads())
     });
@@ -2108,23 +2232,35 @@ fn update_closure(
             generalized.len()
         ))?;
     }
-    Ok(Done {
-        rule_groups: Vec::new(),
-        budget,
-        base_scans,
-        threads,
-        closure: Some(ClosureState::Ready(closure)),
-        witnesses,
-        generalized_saved: prev.saved.map(|m| (m, gen_changes)),
-        generalized,
-        written,
-        rules: compiled.len(),
-        iterations: up.iterations,
-        warnings,
-        method: Method::Incremental,
-        fallback: None,
-        changes: Some(changes),
-    })
+    let telemetry = UpdateTelemetry {
+        base_moved: ch.base_moved.len() as u64,
+        deletion_visits: up.visited,
+        deletion_visit_limit: up.max_visits,
+        deletion_peak_held_bytes: up.held_beside as u64,
+        deletion_held_limit_bytes: up.max_held.map(|b| b as u64),
+        delete_micros: up.delete_micros,
+        insert_micros: up.insert_micros,
+    };
+    Ok((
+        Done {
+            rule_groups: Vec::new(),
+            budget,
+            base_scans,
+            threads,
+            closure: Some(ClosureState::Ready(closure)),
+            witnesses,
+            generalized_saved: prev.saved.map(|m| (m, gen_changes)),
+            generalized,
+            written,
+            rules: compiled.len(),
+            iterations: up.iterations,
+            warnings,
+            method: Method::Incremental,
+            fallback: None,
+            changes: Some(changes),
+        },
+        telemetry,
+    ))
 }
 
 /// Candidates of [`write_changes`] from which their probes of the inferred graph run in
@@ -2387,6 +2523,15 @@ pub fn infer(
     profile: &Profile,
     opts: &ReasonOptions,
 ) -> anyhow::Result<(Vec<Triple>, ReasonReport)> {
+    infer_with_extras(snap, profile, &Extras::default(), opts)
+}
+
+pub(crate) fn infer_with_extras(
+    snap: Arc<Snapshot>,
+    profile: &Profile,
+    extras: &Extras,
+    opts: &ReasonOptions,
+) -> anyhow::Result<(Vec<Triple>, ReasonReport)> {
     let t0 = Instant::now();
     refuse_query_only(profile)?;
     if let Profile::ShaclAf(_) = profile {
@@ -2398,9 +2543,7 @@ pub fn infer(
     opts.inputs.validate()?;
     let resolved = inputs::resolve(&snap, &opts.inputs);
     let ids = resolved.ids(&snap);
-    let d = admitted(opts, |exec| {
-        derive(exec, snap, profile, &Extras::default(), &ids, opts)
-    })?;
+    let d = admitted(opts, |exec| derive(exec, snap, profile, extras, &ids, opts))?;
     let mut out = Vec::new();
     for t in d.derived() {
         if !d.valid(&t) {

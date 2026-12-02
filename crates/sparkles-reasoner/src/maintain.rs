@@ -166,6 +166,14 @@ impl Cache {
             .map(|k| (k.closure.graph.live(), k.commit))
     }
 
+    /// Epoch of the kept closure, when one is held in memory.
+    pub fn epoch(&self) -> Option<crate::contract::DerivationEpoch> {
+        self.kept
+            .lock()
+            .as_ref()
+            .map(|k| crate::contract::DerivationEpoch::from_snapshot(&k.snap))
+    }
+
     /// Take the kept closure out for a run that wants the closure of `want`. A closure of
     /// another dataset, commit or generation, or for other rules or input graphs, is of no
     /// use to the run: it is dropped, and the run does not fail for its memory. One the run
@@ -393,8 +401,8 @@ pub(crate) fn previous(
     witnesses: Option<usize>,
 ) -> anyhow::Result<Previous> {
     let dataset_id = store.dataset_id();
-    let rules_changed = || Fallback("the rules changed since the previous run".into());
-    let inputs_changed = || Fallback("the input graphs changed since the previous run".into());
+    let rules_changed = || Fallback(crate::contract::FallbackReason::ProgramChanged);
+    let inputs_changed = || Fallback(crate::contract::FallbackReason::InputsChanged);
     let ids = input_ids(snap, None, inputs);
     let want = Want {
         dataset_id,
@@ -419,7 +427,9 @@ pub(crate) fn previous(
             saved,
             ..
         } = k;
-        let raw = raw.map_err(Fallback)?;
+        let raw = raw.map_err(|reason| {
+            Fallback(crate::contract::FallbackReason::DeltaUnavailable { reason })
+        })?;
         let mut held = Held::new(budget);
         held.grow(set_bytes(&generalized))?;
         let moved = closure.terms.rebase(snap.clone())?;
@@ -466,7 +476,11 @@ pub(crate) fn previous(
         });
     }
     let Some(root) = store.root() else {
-        return Err(Fallback("no closure of the previous run is kept in memory".into()).into());
+        return Err(Fallback(crate::contract::FallbackReason::NoPriorState {
+            since,
+            detail: "no closure of the previous run is kept in memory".into(),
+        })
+        .into());
     };
     let (meta, keys) = match read_saved(root, dataset_id, since, digest)? {
         Saved::Found(meta, _) if meta.input_graphs() != inputs => {
@@ -475,10 +489,15 @@ pub(crate) fn previous(
         Saved::Found(meta, keys) => (meta, keys),
         Saved::OtherRules => return Err(rules_changed().into()),
         Saved::Missing => {
-            return Err(Fallback(format!("no closure state is saved for commit {since}")).into());
+            return Err(Fallback(crate::contract::FallbackReason::NoPriorState {
+                since,
+                detail: format!("no closure state is saved for commit {since}"),
+            })
+            .into());
         }
     };
-    let raw = raw.map_err(Fallback)?;
+    let raw = raw
+        .map_err(|reason| Fallback(crate::contract::FallbackReason::DeltaUnavailable { reason }))?;
     let terms = Terms::new(snap.clone());
     terms.set_budget(budget)?;
     let changes = raw.resolve(&terms, snap, &ids)?;
@@ -612,15 +631,26 @@ pub(crate) enum RawChanges {
         /// whether there is more than one input graph: a triple then joins or leaves the
         /// union only when no other input graph holds it
         union: bool,
+        source: crate::contract::DeltaSource,
     },
-    Ids(Changes),
+    Ids {
+        changes: Changes,
+        source: crate::contract::DeltaSource,
+    },
 }
 
 impl RawChanges {
+    /// How these changes were obtained.
+    pub(crate) fn source(&self) -> crate::contract::DeltaSource {
+        match self {
+            RawChanges::Quads { source, .. } | RawChanges::Ids { source, .. } => source.clone(),
+        }
+    }
+
     /// Triples removed from the default graph.
     pub(crate) fn base_removed(&self) -> usize {
         match self {
-            RawChanges::Ids(c) => c.base_removed.len(),
+            RawChanges::Ids { changes, .. } => changes.base_removed.len(),
             RawChanges::Quads { base, .. } => {
                 base.iter().filter(|(op, _)| *op == DiffOp::Remove).count()
             }
@@ -631,11 +661,12 @@ impl RawChanges {
     /// the input graphs in it.
     fn resolve(self, terms: &Terms, snap: &Snapshot, inputs: &[Id]) -> anyhow::Result<Changes> {
         Ok(match self {
-            RawChanges::Ids(c) => c,
+            RawChanges::Ids { changes, .. } => changes,
             RawChanges::Quads {
                 base,
                 inferred,
                 union,
+                ..
             } => {
                 let id = |t: Term| terms.id_for(&t);
                 let triple = |q: oxrdf::Quad| -> Result<Triple, BudgetFailure> {
@@ -773,7 +804,10 @@ fn logged_ids(
         }
     }
     union_changes(by_triple, snap, &ids, &mut c)?;
-    Ok(Some(RawChanges::Ids(c)))
+    Ok(Some(RawChanges::Ids {
+        changes: c,
+        source: crate::contract::DeltaSource::CommitLogIds,
+    }))
 }
 
 /// The changes between two commits from the store's commit diff.
@@ -784,7 +818,10 @@ fn logged_changes(
     inputs: &[GraphRef],
 ) -> anyhow::Result<RawChanges> {
     if since == head {
-        return Ok(RawChanges::Ids(Changes::default()));
+        return Ok(RawChanges::Ids {
+            changes: Changes::default(),
+            source: crate::contract::DeltaSource::CommitDiffQuads,
+        });
     }
     let diff = |g: GraphName| -> anyhow::Result<Vec<(DiffOp, oxrdf::Quad)>> {
         let o = DiffOptions {
@@ -807,6 +844,7 @@ fn logged_changes(
             INFERRED_GRAPH,
         )))?,
         union: inputs.len() > 1,
+        source: crate::contract::DeltaSource::CommitDiffQuads,
     })
 }
 
@@ -874,7 +912,10 @@ fn delta_changes(
             }
         }
     }
-    Ok(RawChanges::Ids(c))
+    Ok(RawChanges::Ids {
+        changes: c,
+        source: crate::contract::DeltaSource::SnapshotDeltas,
+    })
 }
 
 /// Keep the closure after the run's commit: in the cache, while the commit kept the

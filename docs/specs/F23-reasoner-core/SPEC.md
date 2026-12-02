@@ -135,8 +135,11 @@ The columnar derived tier, the first phase of the core, is built under item 835.
 SHACL-AF and SPIN frontend of Phase 5 is built under item 838, with its maintenance in
 item 958 and SPIN's RDF syntax in item 959. The rule IR of the n-ary core is built under
 item 839, with its evaluation by strata, maintenance, explanations, witnesses, demand and
-the rule frontend, and its restricted chase and planner over relations remain. The other core and
-convergence phases remain under [item 456](../../ROADMAP.md).
+the rule frontend, and its restricted chase and planner over relations remain. The
+maintained derivation contract in `crates/sparkles-reasoner/src/contract.rs` establishes
+the shared state identity, delta input, typed fallback, budget reporting and exact parity
+verification surface over the reasoner and fixed-point maintenance engines. The other core
+and convergence phases remain under [item 456](../../ROADMAP.md).
 
 ### Columnar derived tier
 
@@ -675,3 +678,25 @@ only checks an option. Roadmap item 554 checks the difference on an Intel host.
 The [reasoning results](../../benchmarks/reasoning/RESULTS.md#reasoner-witnesses) give
 the measurements.
 
+### Maintained derivation contract
+
+`crates/sparkles-reasoner/src/contract.rs` defines the unified maintained derivation
+contract shared across incremental rule materialization, record-based fixed-point
+programs, SHACL-AF rules, demand tables and pinned full-recomputation analyses. A
+derivation state is identified by `DerivationEpoch`, `ProgramIdentity` and F13's shared
+`Footprint`, so generation switches, program changes and watched-graph edits are detected
+explicitly and freshness separates `Current`, `Stale` and `Unknown` states without
+advancing across history gaps. `MaintenanceMode` selects incremental maintenance with
+bounded full-recomputation fallback, pinned full recomputation for [F22](../F22-analysis-lifecycle.md)
+Phase 1, or strict incremental-only execution that refuses fallback with `FallbackRefused`.
+Every fallback carries a typed `FallbackReason` with a stable code and preserves the
+existing `ReasonReport::fallback` text, while `BudgetReport` records peak memory,
+deletion visit and scratch-memory bounds, checked facts, scans and stage timings.
+`ParityConfig` provides an exact parity-verification hook that compares maintained output
+and optional signed Z-set transitions against an independent bounded full recomputation at
+the same committed snapshot. `ReasonerMaintainer` wires this contract directly into the
+exact-mode `FixedPoint<TierProgram>` materialization path without changing existing
+public APIs, and `RuleProgramMaintainer` provides the matching adapter over record-based
+`FixedPoint<RuleProgram>`. OWL classification in [F24](../F24-owl-classification/README.md)
+remains decoupled from this rule core through the [F21](../F21-ontology-api.md) axiom
+model.
