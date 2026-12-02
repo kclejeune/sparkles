@@ -110,21 +110,39 @@ impl Store {
         limit: &ReadLimit<'_>,
         through: u64,
     ) -> Result<Arc<Generation>> {
+        Ok(self
+            .history_generation_limited_proven(history, owner, current, live, limit, through)?
+            .0)
+    }
+
+    /// Like [`Self::history_generation_limited`], also returning the highest commit
+    /// sequence actually proven in the retained generation's WAL (`through` for the live
+    /// generation; `entry.base.seq` if a sealed generation's WAL is missing or empty).
+    pub(super) fn history_generation_limited_proven(
+        &self,
+        history: &mut crate::history::HistoryState,
+        owner: u32,
+        current: u32,
+        live: &Snapshot,
+        limit: &ReadLimit<'_>,
+        through: u64,
+    ) -> Result<(Arc<Generation>, u64)> {
         limit.check(0)?;
         if owner == current {
-            return Ok(live.generation.clone());
+            return Ok((live.generation.clone(), through));
         }
         let entry = history.gens.get(&owner).ok_or_else(|| {
             Error::HistoryUnsupported("the selected generation is no longer retained".into())
         })?;
-        branching::readonly::authenticate_retained_generation(self, entry, limit, through)?;
+        let proven_through =
+            branching::readonly::authenticate_retained_generation(self, entry, limit, through)?;
         if let Some(index) = history.open.iter().position(|(number, _)| *number == owner) {
             history.open[index].1.retained_bytes_limited(limit)?;
             let entry = history.open.remove(index);
             let generation = entry.1.clone();
             history.open.insert(0, entry);
             limit.check(0)?;
-            return Ok(generation);
+            return Ok((generation, proven_through));
         }
         let entry = history.gens.get(&owner).ok_or_else(|| {
             Error::HistoryUnsupported("the selected generation is no longer retained".into())
@@ -161,7 +179,7 @@ impl Store {
                     .is_err()
             {
                 limit.check(loaded.charge)?;
-                return Ok(generation);
+                return Ok((generation, proven_through));
             }
         }
         while history.open.len() >= 2 {
@@ -169,7 +187,7 @@ impl Store {
         }
         history.open.insert(0, (owner, generation.clone()));
         limit.check(loaded.charge)?;
-        Ok(generation)
+        Ok((generation, proven_through))
     }
 
     pub(super) fn cache_limited_snapshot(

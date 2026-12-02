@@ -1338,7 +1338,7 @@ impl Store {
             // Read only scan cursor, bounds, sealed-proof watermark, and the matching slice
             // under a short cache lock (never cloning the full `Vec<WalControlEntry>`).
             let (
-                mut sealed_authenticated_through,
+                sealed_authenticated_through,
                 mut indexed_point,
                 mut first_seq,
                 mut last_seq,
@@ -1377,11 +1377,14 @@ impl Store {
 
             let need_sealed_auth = no != current
                 && sealed_authenticated_through.is_none_or(|through| through < capped_end);
-            let need_more_scan =
-                indexed_point.seq < capped_end && last_seq.is_none_or(|last| last < max_seq);
+            let mut effective_end = capped_end;
+            let mut need_more_scan =
+                indexed_point.seq < effective_end && last_seq.is_none_or(|last| last < max_seq);
 
             let mut predecoded: BTreeMap<u64, crate::control::Frame> = BTreeMap::new();
             if need_sealed_auth || need_more_scan {
+                let mut sealed_proof_commit: Option<u64> = None;
+                let mut invalidated_stale_cache = false;
                 let opened_file: Option<File> = {
                     let mut h = hist.lock();
                     let Some(entry) = h
@@ -1394,7 +1397,7 @@ impl Store {
                     };
                     if need_sealed_auth {
                         self.replay_fences.record_control_gen_prepared();
-                        self.history_generation_limited(
+                        let (_, proven_through) = self.history_generation_limited_proven(
                             &mut h,
                             no,
                             current,
@@ -1402,10 +1405,24 @@ impl Store {
                             &read_limit,
                             capped_end,
                         )?;
-                        sealed_authenticated_through = Some(
-                            sealed_authenticated_through
-                                .map_or(capped_end, |cur| cur.max(capped_end)),
-                        );
+                        // Record ONLY the commit actually proven by the bounded WAL proof
+                        // (never the requested `capped_end` when a WAL is missing or short).
+                        sealed_proof_commit = Some(proven_through);
+                        effective_end = capped_end.min(proven_through);
+                        if indexed_point.seq > effective_end {
+                            // Previously cached live entries outran the actual proven WAL
+                            // prefix (e.g. a truncated sealed WAL); discard stale offsets
+                            // and rescan only the proven prefix `base_seq..=effective_end`.
+                            invalidated_stale_cache = true;
+                            indexed_point = super::wal::WalPoint {
+                                seq: base_seq,
+                                offset: 0,
+                            };
+                            last_seq = None;
+                            matched.clear();
+                        }
+                        need_more_scan = indexed_point.seq < effective_end
+                            && last_seq.is_none_or(|last| last < max_seq);
                     }
                     if need_more_scan {
                         match File::open(entry.dir.join("wal.log")) {
@@ -1424,7 +1441,7 @@ impl Store {
                         let path = dir.join("wal.log");
                         let mut cursor = super::wal::WalCursor::new(file, &path, indexed_point)?;
                         cursor.capture_control(true);
-                        while indexed_point.seq < capped_end {
+                        while indexed_point.seq < effective_end {
                             let prev_point = cursor.position();
                             let Some((seq, _txn)) = cursor.next()? else {
                                 break;
@@ -1432,7 +1449,7 @@ impl Store {
                             self.replay_fences.record_wal_control_txn();
                             self.failpoint("replay-wal-control-scan");
                             options.check()?;
-                            if seq > capped_end {
+                            if seq > effective_end {
                                 break;
                             }
                             let payload = cursor.control_payload();
@@ -1463,12 +1480,12 @@ impl Store {
                                 }
                             }
                             indexed_point = cursor.position();
-                            if stop_at_max || seq >= capped_end {
+                            if stop_at_max || seq >= effective_end {
                                 break;
                             }
                         }
                     } else {
-                        indexed_point.seq = capped_end;
+                        indexed_point.seq = effective_end;
                     }
                 }
 
@@ -1502,12 +1519,15 @@ impl Store {
                             entries: Vec::new(),
                         });
 
-                    if let Some(auth_through) = sealed_authenticated_through {
-                        entry.sealed_authenticated_through = Some(
-                            entry
-                                .sealed_authenticated_through
-                                .map_or(auth_through, |cur| cur.max(auth_through)),
-                        );
+                    if let Some(proven_through) = sealed_proof_commit {
+                        entry.sealed_authenticated_through = Some(proven_through);
+                        if entry.indexed_point.seq > proven_through || invalidated_stale_cache {
+                            entry.entries.clear();
+                            entry.indexed_point = super::wal::WalPoint {
+                                seq: base_seq,
+                                offset: 0,
+                            };
+                        }
                     }
                     if need_more_scan {
                         let skip = new_entries
@@ -1526,6 +1546,8 @@ impl Store {
                         matched = entry.entries[start_i..end_i].to_vec();
                         self.replay_fences
                             .record_control_index_entries_copied(matched.len() as u64);
+                    } else if let Some(proven_through) = sealed_proof_commit {
+                        matched.retain(|e| e.commit_seq <= proven_through);
                     }
                     first_seq = entry.entries.first().map(|e| e.frame_seq);
                     last_seq = entry.entries.last().map(|e| e.frame_seq);

@@ -2430,6 +2430,68 @@ fn live_cached_control_index_still_authenticates_after_compaction() {
         ),
         "sealed gen-0001 with corrupted datasetId must reject cached frame 1 until authenticated"
     );
+
+    // 2. Short-WAL case (Round 5 P2 #1): cache a WAL-embedded frame at commit 1 while
+    //    live, compact with history retention, and truncate the retained WAL to its
+    //    valid 33-byte header before the first sealed read. The bounded proof reaches
+    //    only the generation base (0), so `retained_window(Some(1), None)` must NOT
+    //    advertise control range `1..=1` from the live cache.
+    let dir_short = tempfile::tempdir().unwrap();
+    let store_short = Store::open(dir_short.path(), persistent_opts(false, false)).unwrap();
+    store_short.enable_control().unwrap();
+    store_short
+        .set_retention(sparkles_core::history::Retention {
+            keep_commits: Some(20),
+            ..Default::default()
+        })
+        .unwrap();
+    let cap_short = store_short.control_writer(ControlOwner::Jobs).unwrap();
+    {
+        let mut txn = store_short.write_with(CommitKind::Transaction, Default::default());
+        txn.set_control(cap_short).unwrap();
+        let q = Quad::new(
+            NamedNode::new("urn:short:s1").unwrap(),
+            NamedNode::new("urn:p").unwrap(),
+            NamedNode::new("urn:short:o1").unwrap(),
+            GraphName::DefaultGraph,
+        );
+        let ids = txn.encode_quad(&q, &mut Default::default()).unwrap();
+        assert!(txn.insert(ids).unwrap());
+        txn.control_put(b"jobs/short1", Arc::from(b"v1".as_slice()))
+            .unwrap();
+        txn.commit().unwrap();
+    }
+    let epoch_short = store_short.position_epoch(Some(1));
+    let c0_short = ReplayCursor::new(
+        ReplayDomain::ChangeDelivery,
+        RetainedPosition::at_commit(epoch_short, 1).with_control_seq(0),
+    );
+    let live_p1 = store_short
+        .replay_control_frames(&c0_short, 1, &policy, Some(1))
+        .unwrap();
+    assert_eq!(live_p1.frames.len(), 1);
+    assert_eq!(live_p1.frames[0].seq, 1);
+
+    // Compact to seal gen-0001, then truncate gen-0001/wal.log to its 33-byte valid header.
+    store_short.compact().unwrap();
+    let wal_path = dir_short.path().join("gen-0001").join("wal.log");
+    let wal_bytes = std::fs::read(&wal_path).unwrap();
+    assert!(wal_bytes.len() > 33);
+    std::fs::write(&wal_path, &wal_bytes[..33]).unwrap();
+
+    let win1 = store_short.retained_window(Some(1), None).unwrap();
+    assert_eq!(
+        win1.control_retained_range, None,
+        "truncated sealed WAL must not advertise cached control range 1..=1"
+    );
+    // Repeated check must also remain None (no false watermark recorded).
+    let win2 = store_short.retained_window(Some(1), None).unwrap();
+    assert_eq!(win2.control_retained_range, None);
+    // Replay must also fail closed rather than serving stale cached frame 1.
+    assert!(matches!(
+        store_short.replay_control_frames(&c0_short, 1, &policy, Some(1)),
+        Err(Error::HistoryGone(_))
+    ));
 }
 
 #[test]
