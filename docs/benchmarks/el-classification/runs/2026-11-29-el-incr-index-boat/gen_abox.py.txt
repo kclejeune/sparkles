@@ -1,0 +1,16 @@
+#!/usr/bin/env python3
+"""Writes bench_abox.ofn: bench_el.ofn with 5,000 named individuals, one class assertion
+each over a class chosen by a fixed seed, and 3,000 object property assertions over the
+role :s, which has no range (roadmap item 1365 ABox benchmark)."""
+import random, sys
+src, dst = sys.argv[1], sys.argv[2]
+text = open(src).read().rstrip()
+assert text.endswith(")")
+body = text[:-1]
+rng = random.Random(1365)
+lines = []
+for k in range(5000):
+    lines.append(f"  ClassAssertion(:C{rng.randrange(20000)} :i{k})")
+for _ in range(3000):
+    lines.append(f"  ObjectPropertyAssertion(:s :i{rng.randrange(5000)} :i{rng.randrange(5000)})")
+open(dst, "w").write(body + "\n".join(lines) + "\n)\n")

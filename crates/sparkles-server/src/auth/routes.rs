@@ -22,6 +22,8 @@ pub enum Need {
     Interactive,
     /// that level on the route's `{ds}`
     Dataset(Level),
+    /// A dataset level together with a server permission.
+    DatasetAndServer(Level, ServerPerm),
     Server(ServerPerm),
 }
 
@@ -83,10 +85,21 @@ pub const ROUTES: &[(&str, &[&str])] = &[
     ("/$/ontology/{ds}/individuals", &["GET"]),
     ("/$/ontology/{ds}/classification", &["GET"]),
     ("/$/ontology/{ds}/term", &["GET"]),
+    // automatic classification (F24, item 589): read with read, changed with admin
+    ("/$/ontology/{ds}/auto", &["GET", "PUT", "DELETE"]),
     // the import map and the import actions (U12): read with read, changed with admin
     ("/$/ontology/{ds}/imports", &["GET", "PATCH"]),
     ("/$/ontology/{ds}/imports/catalog", &["POST"]),
     ("/$/ontology/{ds}/imports/fetch", &["POST"]),
+    // pattern-based axiom generation (U12): preview reads, apply writes
+    ("/$/ontology/{ds}/patterns/preview", &["POST"]),
+    ("/$/ontology/{ds}/patterns/apply", &["POST"]),
+    // real-time co-editing presence and SSE stream (U12, item 629)
+    (
+        "/$/ontology/{ds}/coedit/presence",
+        &["GET", "POST", "DELETE"],
+    ),
+    ("/$/ontology/{ds}/coedit/stream", &["GET"]),
     ("/$/graph/{ds}/groups", &["POST"]),
     ("/$/graph/{ds}/facets", &["POST"]),
     // editing forms (U02): the check and the save check write on the branch they name
@@ -115,6 +128,9 @@ pub const ROUTES: &[(&str, &[&str])] = &[
     // evidence-profile settings (C25 §7)
     ("/$/evidence/{ds}/settings", &["GET", "PUT"]),
     ("/$/evidence/{ds}/detach", &["POST"]),
+    ("/$/evidence/{ds}/identities/rebuild", &["POST"]),
+    ("/$/evidence/{ds}/reauthenticate", &["POST"]),
+    ("/$/evidence/{ds}/projections/reconcile", &["POST"]),
     ("/$/evidence/{ds}/holds", &["GET", "POST"]),
     ("/$/evidence/{ds}/holds/{id}", &["DELETE"]),
     // durable jobs (C26 §6)
@@ -122,12 +138,21 @@ pub const ROUTES: &[(&str, &[&str])] = &[
     ("/$/jobs/{ds}", &["GET", "POST"]),
     ("/$/jobs/{ds}/claim", &["POST"]),
     ("/$/jobs/{ds}/recover", &["POST"]),
+    ("/$/jobs/{ds}/deliveries", &["GET"]),
+    ("/$/jobs/{ds}/deliveries/{id}", &["POST"]),
+    ("/$/jobs/{ds}/recurring", &["GET"]),
+    ("/$/jobs/{ds}/recurring/{name}", &["PUT", "POST", "DELETE"]),
     ("/$/jobs/{ds}/{id}", &["GET"]),
     ("/$/jobs/{ds}/{id}/renew", &["POST"]),
     ("/$/jobs/{ds}/{id}/publish", &["POST"]),
     ("/$/jobs/{ds}/{id}/fail", &["POST"]),
     ("/$/jobs/{ds}/{id}/cancel", &["POST"]),
     ("/$/jobs/{ds}/{id}/retry", &["POST"]),
+    // git ref sync and inbound webhooks (F25 Phase 3)
+    ("/$/git-sync/{ds}/config", &["GET", "PUT"]),
+    ("/$/git-sync/{ds}/remotes/{remote}/sync", &["POST"]),
+    ("/$/git-sync/{ds}/remotes/{remote}/runs/{id}", &["GET"]),
+    ("/$/git-sync/{ds}/webhook/{remote}", &["POST"]),
     ("/$/queries/{ds}", &["GET"]),
     // suggested examples (C18 §4.6): readers suggest, admins list and remove
     ("/$/queries/{ds}/suggestions", &["GET", "POST", "DELETE"]),
@@ -196,7 +221,43 @@ pub const ROUTES: &[(&str, &[&str])] = &[
     ("/$/resources/{id}/license", &["GET"]),
     ("/$/resources/{id}/notice", &["GET"]),
     ("/$/resources/{id}/header", &["GET"]),
+    ("/$/resources/{id}/recipes", &["GET"]),
     ("/$/resources/{id}/install/{ds}", &["POST"]),
+    ("/$/sources", &["GET"]),
+    ("/$/sources/plan", &["POST"]),
+    ("/$/sources/harvest", &["POST"]),
+    ("/$/sources/{ds}/load", &["POST"]),
+    ("/$/sources/{ds}/manifests/{commit}", &["GET"]),
+    ("/$/sources/{ds}/manifests/{commit}/reload", &["POST"]),
+    ("/$/resources/{id}/versions/{version}/recipe", &["GET"]),
+    (
+        "/$/resources/{id}/versions/{version}/lock",
+        &["GET", "POST"],
+    ),
+    (
+        "/$/resources/{id}/versions/{version}/bundle/{ds}",
+        &["POST"],
+    ),
+    ("/$/resources/{id}/mint/{ds}", &["POST"]),
+    // linked-data publishing front end (C32): filtered by the handlers to datasets and
+    // graphs the caller may read
+    ("/$/ld", &["GET"]),
+    ("/$/ld/doc", &["GET"]),
+    ("/$/ld/search", &["GET"]),
+    ("/$/ld/resources/{id}/doc", &["GET"]),
+    ("/$/ontology/{ds}/doc", &["GET"]),
+    ("/ols4/api", &["GET"]),
+    ("/ols4/api/search", &["GET"]),
+    ("/ols4/api/select", &["GET"]),
+    ("/ols4/api/suggest", &["GET"]),
+    ("/ols4/api/ontologies", &["GET"]),
+    ("/ols4/api/ontologies/{id}", &["GET"]),
+    ("/ols4/api/ontologies/{id}/terms", &["GET"]),
+    ("/ols4/api/ontologies/{id}/terms/{iri}", &["GET"]),
+    ("/ols4/api/ontologies/{id}/terms/{iri}/{relation}", &["GET"]),
+    ("/$/ld/ns/{prefix}", &["GET"]),
+    ("/$/ld/ns/{prefix}/", &["GET"]),
+    ("/$/ld/ns/{prefix}/{*local}", &["GET"]),
     ("/$/asks/{ds}", &["GET", "DELETE"]),
     ("/$/asks/{ds}/{id}/feedback", &["POST"]),
     ("/$/queries/{ds}/{name}", &["GET", "PUT", "DELETE"]),
@@ -224,6 +285,16 @@ pub const ROUTES: &[(&str, &[&str])] = &[
     ("/$/branches/{ds}", &["GET", "POST", "PATCH"]),
     ("/$/branches/{ds}/{name}", &["GET", "PATCH", "DELETE"]),
     ("/$/branches/{ds}/{name}/relink", &["POST"]),
+    ("/$/gate/{ds}/{name}", &["GET", "PUT"]),
+    ("/$/gate/{ds}/{name}/runs", &["GET"]),
+    // governed vocabularies and change requests (U12, item 627): the handlers check
+    // the branches and the vocabulary roles
+    ("/$/vocabularies/{ds}", &["GET"]),
+    ("/$/vocabularies/{ds}/{id}", &["GET", "PUT", "DELETE"]),
+    ("/$/change-requests/{ds}", &["GET", "POST"]),
+    ("/$/change-requests/{ds}/{id}", &["GET", "PATCH"]),
+    ("/$/change-requests/{ds}/{id}/reviews", &["POST"]),
+    ("/$/change-requests/{ds}/{id}/merge", &["POST"]),
     ("/$/merge/{ds}", &["GET", "POST"]),
     ("/$/revert/{ds}", &["GET", "POST"]),
     ("/$/cherry-pick/{ds}", &["GET", "POST"]),
@@ -236,6 +307,7 @@ pub const ROUTES: &[(&str, &[&str])] = &[
     ("/$/vector/{ds}/{name}/projection", &["GET", "POST"]),
     ("/$/snapshots/{ds}", &["GET", "POST"]),
     ("/$/snapshots/{ds}/{name}", &["GET", "DELETE"]),
+    ("/$/snapshots/{ds}/{name}/text", &["PUT", "DELETE"]),
     ("/$/history/{ds}", &["GET", "PUT"]),
     ("/$/validation/{ds}", &["GET", "PUT", "DELETE"]),
     ("/$/rdfs/{ds}", &["GET", "PUT", "DELETE"]),
@@ -379,6 +451,8 @@ pub fn need(route: &str, method: &Method, uri: &Uri, headers: &HeaderMap) -> Opt
         "/.well-known/oauth-protected-resource" | "/.well-known/oauth-protected-resource/$/mcp" => {
             Public
         }
+        // inbound git sync webhooks authenticate via HMAC-SHA256 signature headers
+        "/$/git-sync/{ds}/webhook/{remote}" => Public,
         "/$/auth/config"
         | "/$/auth/login"
         | "/$/auth/oidc/login"
@@ -455,6 +529,10 @@ pub fn need(route: &str, method: &Method, uri: &Uri, headers: &HeaderMap) -> Opt
         "/$/ontology/{ds}/imports"
         | "/$/ontology/{ds}/imports/catalog"
         | "/$/ontology/{ds}/imports/fetch" => Dataset(Admin),
+        // automatic classification submits runs that read the whole dataset
+        "/$/ontology/{ds}/auto" if get => Dataset(Read),
+        "/$/ontology/{ds}/auto" => Dataset(Admin),
+        "/$/ontology/{ds}/patterns/apply" => Dataset(Write),
         "/$/assistant/{ds}" => Dataset(Admin),
         "/$/graphrag/{ds}"
         | "/$/graphrag/{ds}/communities"
@@ -468,7 +546,12 @@ pub fn need(route: &str, method: &Method, uri: &Uri, headers: &HeaderMap) -> Opt
         // the settings file and the model configuration are the operator's
         "/$/settings" => Server(ServerPerm::ServerAdmin),
         "/$/settings/{ds}" => Dataset(Read),
-        "/$/settings/{ds}/{kind}" if get => Dataset(Read),
+        "/$/settings/{ds}/{kind}"
+            if get
+                && !uri.path().rsplit('/').next().is_some_and(|kind| {
+                    percent_encoding::percent_decode_str(kind).decode_utf8_lossy()
+                        == crate::settings::evidence::NAME
+                }) => Dataset(Read),
         "/$/settings/{ds}/{kind}" => Dataset(Admin),
         // the model configuration and its keys: the server's outbound connections
         "/$/server/settings/{kind}" | "/$/server/secrets" | "/$/server/secrets/{name}" => {
@@ -483,6 +566,13 @@ pub fn need(route: &str, method: &Method, uri: &Uri, headers: &HeaderMap) -> Opt
         // the server's resource catalog (C30); installing a vocabulary's prefixes changes
         // one dataset's settings
         "/$/resources/{id}/install/{ds}" => Dataset(Admin),
+        "/$/sources/{ds}/manifests/{commit}" => DatasetAndServer(Read, ServerPerm::ServerAdmin),
+        "/$/sources/{ds}/load"
+        | "/$/sources/{ds}/manifests/{commit}/reload"
+        | "/$/resources/{id}/versions/{version}/bundle/{ds}" => {
+            DatasetAndServer(Write, ServerPerm::ServerAdmin)
+        }
+        "/$/resources/{id}/mint/{ds}" => Dataset(Write),
         "/$/resources"
         | "/$/resources/{id}"
         | "/$/resources/{id}/versions"
@@ -490,7 +580,32 @@ pub fn need(route: &str, method: &Method, uri: &Uri, headers: &HeaderMap) -> Opt
         | "/$/resources/{id}/acceptance"
         | "/$/resources/{id}/license"
         | "/$/resources/{id}/notice"
-        | "/$/resources/{id}/header" => Server(ServerPerm::ServerAdmin),
+        | "/$/resources/{id}/header"
+        | "/$/resources/{id}/recipes"
+        | "/$/resources/{id}/versions/{version}/recipe"
+        | "/$/resources/{id}/versions/{version}/lock"
+        | "/$/sources"
+        | "/$/sources/plan"
+        | "/$/sources/harvest" => Server(ServerPerm::ServerAdmin),
+        // linked-data publishing front end (C32): handlers enforce dataset, graph and
+        // triple read permissions
+        "/$/ld"
+        | "/$/ld/doc"
+        | "/$/ld/search"
+        | "/$/ld/resources/{id}/doc"
+        | "/$/ontology/{ds}/doc"
+        | "/ols4/api"
+        | "/ols4/api/search"
+        | "/ols4/api/select"
+        | "/ols4/api/suggest"
+        | "/ols4/api/ontologies"
+        | "/ols4/api/ontologies/{id}"
+        | "/ols4/api/ontologies/{id}/terms"
+        | "/ols4/api/ontologies/{id}/terms/{iri}"
+        | "/ols4/api/ontologies/{id}/terms/{iri}/{relation}"
+        | "/$/ld/ns/{prefix}"
+        | "/$/ld/ns/{prefix}/"
+        | "/$/ld/ns/{prefix}/{*local}" => Caller,
         // only the caller's own entries, whatever its role (C18 §6.4)
         "/$/asks/{ds}" | "/$/asks/{ds}/{id}/feedback" => Dataset(Read),
         // endpoints, models, budgets and the secret names of the operator's providers
@@ -506,6 +621,14 @@ pub fn need(route: &str, method: &Method, uri: &Uri, headers: &HeaderMap) -> Opt
         "/$/branches/{ds}"
         | "/$/branches/{ds}/{name}"
         | "/$/branches/{ds}/{name}/relink"
+        | "/$/gate/{ds}/{name}"
+        | "/$/gate/{ds}/{name}/runs"
+        | "/$/vocabularies/{ds}"
+        | "/$/vocabularies/{ds}/{id}"
+        | "/$/change-requests/{ds}"
+        | "/$/change-requests/{ds}/{id}"
+        | "/$/change-requests/{ds}/{id}/reviews"
+        | "/$/change-requests/{ds}/{id}/merge"
         | "/$/merge/{ds}"
         | "/$/revert/{ds}"
         | "/$/cherry-pick/{ds}"
@@ -536,6 +659,10 @@ pub fn need(route: &str, method: &Method, uri: &Uri, headers: &HeaderMap) -> Opt
         | "/$/ontology/{ds}/individuals"
         | "/$/ontology/{ds}/classification"
         | "/$/ontology/{ds}/term"
+        | "/$/ontology/{ds}/patterns/preview"
+        // co-editing presence checks write in the handler when mode is editing
+        | "/$/ontology/{ds}/coedit/presence"
+        | "/$/ontology/{ds}/coedit/stream"
         | "/$/graph/{ds}/groups"
         | "/$/graph/{ds}/facets"
         | "/$/forms/{ds}"
@@ -579,12 +706,14 @@ pub fn need(route: &str, method: &Method, uri: &Uri, headers: &HeaderMap) -> Opt
         | "/{ds}/graphql/schema"
         | "/$/graphql/{ds}/versions"
         | "/$/graphql/{ds}/draft" => Dataset(Read),
+        // any reader keeps private stored queries of its own: the catalog requires admin
+        // for dataset-visible definitions, updates and other owners' queries
+        "/$/queries/{ds}/{name}" => Dataset(Read),
         "/$/reason/{ds}"
         | "/$/reason/{ds}/query"
         | "/$/text/{ds}"
         | "/$/geo/{ds}"
         | "/$/vector/{ds}/{name}"
-        | "/$/queries/{ds}/{name}"
         | "/$/mappings/{ds}/{name}"
         | "/$/snapshots/{ds}"
         | "/$/snapshots/{ds}/{name}"
@@ -614,11 +743,19 @@ pub fn need(route: &str, method: &Method, uri: &Uri, headers: &HeaderMap) -> Opt
         | "/$/geo/{ds}/rebuild"
         // the definitions name the graphs workers publish into
         | "/$/jobs/{ds}/settings"
+        | "/$/git-sync/{ds}/config"
         // resuming restored work decides which uncertain effects may happen again
         | "/$/jobs/{ds}/recover"
+        | "/$/jobs/{ds}/deliveries"
+        | "/$/jobs/{ds}/deliveries/{id}"
+        | "/$/jobs/{ds}/recurring"
+        | "/$/jobs/{ds}/recurring/{name}"
         // the settings name the protected graphs and review policies
         | "/$/evidence/{ds}/settings"
         | "/$/evidence/{ds}/detach"
+        | "/$/evidence/{ds}/identities/rebuild"
+        | "/$/evidence/{ds}/reauthenticate"
+        | "/$/evidence/{ds}/projections/reconcile"
         // holds name commits of any branch and decide retained history
         | "/$/evidence/{ds}/holds"
         | "/$/evidence/{ds}/holds/{id}"
@@ -632,8 +769,8 @@ pub fn need(route: &str, method: &Method, uri: &Uri, headers: &HeaderMap) -> Opt
         | "/$/cache/clear/{ds}"
         | "/$/snapshots/{ds}"
         | "/$/snapshots/{ds}/{name}"
+        | "/$/snapshots/{ds}/{name}/text"
         | "/$/history/{ds}"
-        | "/$/queries/{ds}/{name}"
         // a stored mapping names connections, and can read any table they reach
         | "/$/mappings/{ds}/{name}"
         | "/$/validation/{ds}"
@@ -674,13 +811,16 @@ pub fn need(route: &str, method: &Method, uri: &Uri, headers: &HeaderMap) -> Opt
         "/{ds}/memory/brief" => Dataset(Read),
         // inspection of visible runs reads, and every transition writes
         "/$/jobs/{ds}" | "/$/jobs/{ds}/{id}" if get => Dataset(Read),
+        // the handler shows a run only to its requester and to admins of the dataset
+        "/$/git-sync/{ds}/remotes/{remote}/runs/{id}" => Dataset(Read),
         "/$/jobs/{ds}"
         | "/$/jobs/{ds}/claim"
         | "/$/jobs/{ds}/{id}/renew"
         | "/$/jobs/{ds}/{id}/publish"
         | "/$/jobs/{ds}/{id}/fail"
         | "/$/jobs/{ds}/{id}/cancel"
-        | "/$/jobs/{ds}/{id}/retry" => Dataset(Write),
+        | "/$/jobs/{ds}/{id}/retry"
+        | "/$/git-sync/{ds}/remotes/{remote}/sync" => Dataset(Write),
         "/{ds}/sources" if get => Dataset(Read),
         "/{ds}/sources" => Dataset(Write),
         // a method that is refused anyway needs only read, so a reader learns the 405
@@ -713,6 +853,12 @@ pub fn need(route: &str, method: &Method, uri: &Uri, headers: &HeaderMap) -> Opt
 pub fn endpoint(route: &str, method: &Method, uri: &Uri, headers: &HeaderMap) -> Option<Endpoint> {
     let get = matches!(*method, Method::GET | Method::HEAD);
     Some(match route {
+        // a run of a stored query or update: the handler checks the query endpoint for
+        // a query, and write through the update endpoint for an update, once it knows
+        // which the definition is
+        "/{ds}/queries/{name}" if *method == Method::POST => return None,
+        // keeping a private query needs the query endpoint, as C16 says
+        "/$/queries/{ds}/{name}" if !get => Endpoint::Query,
         "/{ds}/sparql"
         | "/{ds}/query"
         | "/{ds}/explain"
@@ -750,10 +896,15 @@ pub fn endpoint(route: &str, method: &Method, uri: &Uri, headers: &HeaderMap) ->
         | "/$/ontology/{ds}/individuals"
         | "/$/ontology/{ds}/classification"
         | "/$/ontology/{ds}/term"
+        | "/$/ontology/{ds}/patterns/preview"
+        // co-editing presence checks write in the handler when mode is editing
+        | "/$/ontology/{ds}/coedit/presence"
+        | "/$/ontology/{ds}/coedit/stream"
         | "/$/ontology/{ds}/entity" => Endpoint::Query,
         "/$/ontology/{ds}/axioms" if get => Endpoint::Query,
-        "/$/ontology/{ds}/axioms" => Endpoint::Update,
+        "/$/ontology/{ds}/axioms" | "/$/ontology/{ds}/patterns/apply" => Endpoint::Update,
         "/$/ontology/{ds}/imports" if get => Endpoint::Query,
+        "/$/ontology/{ds}/auto" if get => Endpoint::Query,
         "/$/ontology/{ds}/imports"
         | "/$/ontology/{ds}/imports/catalog"
         | "/$/ontology/{ds}/imports/fetch" => Endpoint::Update,
@@ -766,17 +917,25 @@ pub fn endpoint(route: &str, method: &Method, uri: &Uri, headers: &HeaderMap) ->
         "/{ds}/sources" if get => Endpoint::Query,
         "/{ds}/sources" => Endpoint::Update,
         "/$/jobs/{ds}" | "/$/jobs/{ds}/{id}" if get => Endpoint::Query,
+        "/$/git-sync/{ds}/remotes/{remote}/runs/{id}" => Endpoint::Query,
         "/$/jobs/{ds}"
         | "/$/jobs/{ds}/claim"
         | "/$/jobs/{ds}/{id}/renew"
         | "/$/jobs/{ds}/{id}/publish"
         | "/$/jobs/{ds}/{id}/fail"
         | "/$/jobs/{ds}/{id}/cancel"
-        | "/$/jobs/{ds}/{id}/retry" => Endpoint::Update,
+        | "/$/jobs/{ds}/{id}/retry"
+        | "/$/git-sync/{ds}/remotes/{remote}/sync" => Endpoint::Update,
         "/{ds}/get" => Endpoint::GspR,
         "/{ds}/data" | "/{ds}/{*graph}" if get => Endpoint::GspR,
         "/{ds}/data" | "/{ds}/{*graph}" => Endpoint::GspRw,
-        "/{ds}/upload" | "/{ds}/mappings/{name}/run" => Endpoint::Upload,
+        "/{ds}/upload"
+        | "/{ds}/mappings/{name}/run"
+        | "/$/sources/{ds}/load"
+        | "/$/sources/{ds}/manifests/{commit}/reload"
+        | "/$/resources/{id}/versions/{version}/bundle/{ds}" => Endpoint::Upload,
+        "/$/sources/{ds}/manifests/{commit}" => Endpoint::Query,
+        "/$/resources/{id}/mint/{ds}" => Endpoint::Update,
         "/{ds}/patch" => Endpoint::Patch,
         "/{ds}/shacl" => Endpoint::Shacl,
         "/{ds}/shex" => Endpoint::Shex,
@@ -892,7 +1051,9 @@ fn origin_gated(method: &Method, need: Need) -> bool {
     !safe(method)
         || matches!(
             need,
-            Need::Dataset(Level::Write | Level::Admin) | Need::Server(ServerPerm::ServerAdmin)
+            Need::Dataset(Level::Write | Level::Admin)
+                | Need::DatasetAndServer(_, ServerPerm::ServerAdmin)
+                | Need::Server(ServerPerm::ServerAdmin)
         )
 }
 
@@ -1112,6 +1273,24 @@ fn with_report(mut r: Response, report: AuthReport) -> Response {
     r
 }
 
+/// The view that a view management request names (`PUT` or `DELETE` of
+/// `/$/views/{ds}/{name}`, `POST /$/views/{ds}/{name}/rebuild`), when `route` is one.
+fn managed_view(route: &str, method: &Method, path: &str) -> Option<String> {
+    let mut segments = path.rsplit('/');
+    let name = match route {
+        "/$/views/{ds}/{name}" if !matches!(*method, Method::GET | Method::HEAD) => {
+            segments.next()?
+        }
+        "/$/views/{ds}/{name}/rebuild" => segments.nth(1)?,
+        _ => return None,
+    };
+    Some(
+        percent_encoding::percent_decode_str(name)
+            .decode_utf8_lossy()
+            .into_owned(),
+    )
+}
+
 /// A 403 (from the middleware, or a handler's own check).
 pub fn forbidden(p: &Principal, msg: &str) -> Response {
     forbidden_as(p, msg, Denied::Forbidden)
@@ -1310,8 +1489,48 @@ pub async fn middleware(State(st): State<Arc<AppState>>, mut req: Request, next:
         crate::http::add_request_id(&mut r, id);
         return r;
     }
-    req.extensions_mut().insert(Principal::local());
+    let local = Principal::local();
+    mark_stored_run(&st, &local, &mut req);
+    req.extensions_mut().insert(local);
     next.run(req).await
+}
+
+/// Mark a `POST /{ds}/queries/{name}` with the kind of the definition that `p` resolves
+/// in the catalog of the branch the request chose, for the version in its URI and the
+/// owner it names, so that the rate limiter and the
+/// memory admission behind this layer charge a stored update as an update and the run
+/// refuses a definition of the other kind ([`crate::ratelimit::StoredRun`]). A name
+/// that resolves to nothing is marked as a query.
+fn mark_stored_run(st: &AppState, p: &Principal, req: &mut Request) {
+    if req.method() != Method::POST {
+        return;
+    }
+    let route = req.extensions().get::<MatchedPath>().map(|m| m.as_str());
+    if route != Some("/{ds}/queries/{name}") {
+        return;
+    }
+    let path = req.uri().path();
+    let mut segs = path.rsplitn(3, '/');
+    let (Some(name), Some(_), Some(ds)) = (segs.next(), segs.next(), segs.next()) else {
+        return;
+    };
+    let decode = |s: &str| {
+        percent_encoding::percent_decode_str(s)
+            .decode_utf8_lossy()
+            .into_owned()
+    };
+    let (ds, name) = (decode(ds.trim_start_matches('/')), decode(name));
+    let ds = super::split_branch(&ds).0.to_string();
+    let (version, owner) = crate::http::queries::run_target(req.uri(), req.headers());
+    // the catalog of the branch the request chose, which the run reads
+    let writes = crate::http::selected_dataset(st, &ds).is_some_and(|open| {
+        open.dataset
+            .queries()
+            .get_visible(&name, version, p.viewer(&open.name, owner.as_deref()))
+            .is_some_and(|s| s.definition.kind == sparkles::stored::DefKind::Update)
+    });
+    req.extensions_mut()
+        .insert(crate::ratelimit::StoredRun { writes });
 }
 
 #[cfg(feature = "auth")]
@@ -1590,8 +1809,18 @@ async fn enforce(st: &AppState, auth: &super::Auth, mut req: Request, next: Next
 
     // 4.–6. decide
     let unauth = |h: &HeaderMap| unauthorized(realm, h, "authentication required", None, basic, "");
+    if let Need::Server(perm) | Need::DatasetAndServer(_, perm) = need
+        && !p.has(perm)
+    {
+        if p.is_anonymous() {
+            return finish(deny(Denied::Unauthenticated, unauth(req.headers()), &p));
+        }
+        count(Denied::Forbidden);
+        let msg = format!("{} permission required", perm.as_str());
+        return finish(forbidden(&p, &msg));
+    }
     match need {
-        Need::Public | Need::Caller => {}
+        Need::Public | Need::Caller | Need::Server(_) => {}
         Need::Authed => {
             if p.is_anonymous() {
                 return finish(deny(Denied::Unauthenticated, unauth(req.headers()), &p));
@@ -1610,21 +1839,14 @@ async fn enforce(st: &AppState, auth: &super::Auth, mut req: Request, next: Next
                 ));
             }
         }
-        Need::Server(perm) => {
-            if !p.has(perm) {
-                if p.is_anonymous() {
-                    return finish(deny(Denied::Unauthenticated, unauth(req.headers()), &p));
-                }
-                count(Denied::Forbidden);
-                let msg = format!("{} permission required", perm.as_str());
-                return finish(forbidden(&p, &msg));
-            }
-        }
-        Need::Dataset(lvl) => {
+        Need::Dataset(lvl) | Need::DatasetAndServer(lvl, _) => {
             let ds = ds_of(&route, req.uri()).unwrap_or_default();
             // the branch routes need the dataset visible on some branch; their handlers
             // check each branch a request names
             let branch_routes = route.starts_with("/$/branches/")
+                || route.starts_with("/$/gate/")
+                || route.starts_with("/$/vocabularies/")
+                || route.starts_with("/$/change-requests/")
                 || route.starts_with("/$/merge/")
                 || route.starts_with("/$/revert/")
                 || route.starts_with("/$/cherry-pick/")
@@ -1650,6 +1872,12 @@ async fn enforce(st: &AppState, auth: &super::Auth, mut req: Request, next: Next
             };
             if through.is_none_or(|h| h < lvl) {
                 if p.is_anonymous() {
+                    if let Some(view) = managed_view(&route, &method, req.uri().path())
+                        && p.level_any_branch(&ds).is_some()
+                        && st.declared(&ds)
+                    {
+                        crate::http::views::manage_refused(&ds, &view, &p, "level");
+                    }
                     return finish(deny(Denied::Unauthenticated, unauth(req.headers()), &p));
                 }
                 // a branch the grants do not cover answers as one that does not exist;
@@ -1669,6 +1897,9 @@ async fn enforce(st: &AppState, auth: &super::Auth, mut req: Request, next: Next
                         }
                         _ => {
                             count(Denied::Forbidden);
+                            if let Some(view) = managed_view(&route, &method, req.uri().path()) {
+                                crate::http::views::manage_refused(&ds, &view, &p, "level");
+                            }
                             let msg =
                                 format!("{} access to branch main of /{ds} required", lvl.as_str());
                             return finish(forbidden(&p, &msg));
@@ -1682,6 +1913,11 @@ async fn enforce(st: &AppState, auth: &super::Auth, mut req: Request, next: Next
                     return finish(deny(Denied::Hidden, r, &p));
                 }
                 count(Denied::Forbidden);
+                // the caller sees the dataset, so the refusal of a view's management is
+                // recorded as a decision on the view
+                if let Some(view) = managed_view(&route, &method, req.uri().path()) {
+                    crate::http::views::manage_refused(&ds, &view, &p, "level");
+                }
                 let msg = match e {
                     Some(e) => denial_message(&ds, lvl, e, have),
                     None => format!("{} access to /{ds} required", lvl.as_str()),
@@ -1706,6 +1942,7 @@ async fn enforce(st: &AppState, auth: &super::Auth, mut req: Request, next: Next
 
     // pass
     let report = report_of(&p, None);
+    mark_stored_run(st, &p, &mut req);
     req.extensions_mut().insert(p);
     let mut resp = next.run(req).await;
     if route.starts_with("/$/") && !resp.headers().contains_key(header::CACHE_CONTROL) {

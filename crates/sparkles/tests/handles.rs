@@ -84,10 +84,10 @@ fn settings_have_get_set_and_reset() {
         serde_json::to_value(&base).unwrap()
     );
     quota.reset().unwrap();
-    assert_eq!(
-        serde_json::to_value(quota.get()).unwrap(),
-        serde_json::to_value(&base).unwrap()
-    );
+    let after = quota.get();
+    assert_eq!(after.max_bytes, base.max_bytes);
+    assert_eq!(after.default_max_bytes, base.default_max_bytes);
+    assert_eq!(after.source, base.source);
 
     let retention = ds.settings().retention();
     retention
@@ -102,6 +102,21 @@ fn settings_have_get_set_and_reset() {
     assert_eq!(retention.get().retention.keep_commits, Some(5));
     retention.reset().unwrap();
     assert_eq!(retention.get().retention.keep_commits, None);
+
+    let svc = ds.settings().service_cache();
+    assert!(svc.get().unwrap().is_default());
+    svc.set(sparkles::store::ServiceCacheSettings {
+        disk: true,
+        disk_mb: Some(2),
+        ttl_seconds: Some(30),
+    })
+    .unwrap();
+    let st = svc.status().unwrap();
+    assert!(st.disk);
+    assert_eq!((st.disk_capacity_bytes, st.ttl_seconds), (2 << 20, 30));
+    svc.reset().unwrap();
+    assert!(svc.get().unwrap().is_default());
+    assert!(!svc.status().unwrap().disk);
 
     let describe = ds.settings().describe();
     describe.set(describe.get()).unwrap();

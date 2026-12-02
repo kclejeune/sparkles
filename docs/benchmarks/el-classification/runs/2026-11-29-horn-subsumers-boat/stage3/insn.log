@@ -1,0 +1,22 @@
+=== 1. Four assertion-heavy files: instructions per classification (M) by level ===
+ore_ont_4510   base=1878.12M L4=1855.13M L5=1787.50M L6=1759.68M L7=1749.91M L8=1701.37M L8/L4=0.9171 L8/base=0.9059
+ore_ont_12901  base=1460.55M L4=1442.19M L5=1388.22M L6=1364.36M L7=1357.20M L8=1321.40M L8/L4=0.9162 L8/base=0.9047
+ore_ont_14375  base= 285.23M L4= 281.66M L5= 271.17M L6= 267.15M L7= 265.98M L8= 260.35M L8/L4=0.9243 L8/base=0.9128
+ore_ont_10951  base= 135.51M L4= 133.77M L5= 128.29M L6= 125.79M L7= 125.07M L8= 121.39M L8/L4=0.9075 L8/base=0.8958
+
+=== 2. Further changed & unchanged control files: instructions per classification (M) ===
+ore_ont_10621   chg=True  base=15581.39M L4=15772.23M L8=10165.55M L8/base=0.6524 L8/L4=0.6445 r1=0.6947 concl=10730361->7149056
+ore_ont_9855    chg=True  base=10757.06M L4=11066.75M L8= 8594.81M L8/base=0.7990 L8/L4=0.7766 r1=0.8046 concl=9502228->7487843
+ore_ont_9654    chg=True  base= 7360.08M L4= 7272.07M L8= 6731.26M L8/base=0.9146 L8/L4=0.9256 r1=0.9644 concl=6918571->5948177
+ore_ont_786     chg=True  base= 2140.73M L4= 2233.98M L8= 1583.82M L8/base=0.7399 L8/L4=0.7090 r1=0.7723 concl=2148814->1552796
+ore_ont_9151    chg=True  base= 1587.28M L4= 1574.64M L8= 1196.96M L8/base=0.7541 L8/L4=0.7601 r1=0.7977 concl=1018237->671784
+ore_ont_11378   chg=True  base=  874.43M L4=  873.12M L8=  689.91M L8/base=0.7890 L8/L4=0.7902 r1=0.8352 concl=553536->394261
+ore_ont_16444   chg=False base= 1934.37M L4= 1930.96M L8= 1936.97M L8/base=1.0013 L8/L4=1.0031 r1=1.0060 concl=2924495->2924495
+ore_ont_10016   chg=False base= 1663.31M L4= 1657.91M L8= 1657.93M L8/base=0.9968 L8/L4=1.0000 r1=1.0063 concl=2143824->2143824
+ore_ont_5566    chg=False base= 1271.22M L4= 1271.23M L8= 1271.27M L8/base=1.0000 L8/L4=1.0000 r1=1.0078 concl=1046947->1046947
+ore_ont_12414   chg=False base=  695.99M L4=  684.08M L8=  684.08M L8/base=0.9829 L8/L4=1.0000 r1=1.0022 concl=636593->636593
+ore_ont_10073   chg=False base= 1345.60M L4= 1318.57M L8= 1318.61M L8/base=0.9799 L8/L4=1.0000 r1=1.0015 concl=1651932->1651932
+ore_ont_4755    chg=False base= 1908.40M L4= 1902.79M L8= 1902.76M L8/base=0.9970 L8/L4=1.0000 r1=1.0043 concl=1225406->1225406
+go.ofn          chg=False base= 5273.55M L4= 5390.88M L8= 5391.13M L8/base=1.0223 L8/L4=1.0000 r1=1.0200 concl=2816167->2816167
+chebi_lite.ofn  chg=False base= 8309.13M L4= 8276.07M L8= 8276.00M L8/base=0.9960 L8/L4=1.0000 r1=1.0017 concl=17660432->17660432
+INSN_DONE

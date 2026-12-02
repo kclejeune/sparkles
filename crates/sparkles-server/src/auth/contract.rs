@@ -181,6 +181,7 @@ mod tests {
                 lifts: Vec::new(),
                 branches: Some(vec!["review".into()]),
                 server_models: false,
+                views: Vec::new(),
             }],
             ..Default::default()
         };

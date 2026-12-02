@@ -1,0 +1,19 @@
+#!/usr/bin/env python3
+"""tsum.py DIR: one line per file of a sweep: name, classes, tier, dlWork, work/class, bound,
+dlContexts, dlStored, attemptOver, overBudget, complete, ms, status."""
+import json, os, re, sys
+d = sys.argv[1]
+st = {}
+for l in open(os.path.join(d, "log.txt")):
+    m = re.match(r"(\S+) status=(\d+) wall=(\S+)", l)
+    if m: st[m.group(1)] = (int(m.group(2)), float(m.group(3)))
+print("name\tclasses\ttier\tdlWork\tperClass\tbound\tctx\tstored\tattemptOver\toverBudget\tcountOver\tcomplete\tms\tstatus\twall")
+for n in sorted(st):
+    try:
+        j = json.loads(open(os.path.join(d, n + ".json")).read().strip().splitlines()[-1])
+    except Exception:
+        print(f"{n}\t-\t-\t-\t-\t-\t-\t-\t-\t-\t-\t-\t-\t{st[n][0]}\t{st[n][1]:.1f}"); continue
+    c = j.get("classes", 0) or 0
+    w = j.get("dlWork", 0) or 0
+    ms = j.get("classifyMs"); ms = ms[0] if isinstance(ms, list) else ms
+    print(f"{n}\t{c}\t{j.get('tier')}\t{w}\t{w/max(c,1):.0f}\t{max(1<<21, 384*c)}\t{j.get('dlContexts')}\t{j.get('dlStored')}\t{j.get('dlAttemptOver')}\t{j.get('dlOverBudget')}\t{j.get('dlCountingOver')}\t{j.get('complete')}\t{ms:.0f}\t{st[n][0]}\t{st[n][1]:.1f}")

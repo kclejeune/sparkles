@@ -51,7 +51,7 @@ experimental = true
 # raised pin reruns every check. These variables change what the checks see, so they are part of it too.
 cache = { enabled = true, command_inputs = ["rustc -V", "mbx --version", "mbx-policy-key.py"] }
 global_env = [
-  "RUSTFLAGS", "CARGO_FEATURES", "CARGO_INCREMENTAL", "RUSTC_WRAPPER", "RUSTC_WORKSPACE_WRAPPER",
+  "RUSTFLAGS", "CARGO_FEATURES", "CARGO_INCREMENTAL", "CARGO_PROFILE_TEST_DEBUG", "RUSTC_WRAPPER", "RUSTC_WORKSPACE_WRAPPER",
   "MBX_INCREMENTAL", "MBX_LEARNED_INCREMENTAL", "MBX_EAGER_INCREMENTAL", "MBX_LINKER",
   "MBX_SEED_INCREMENTAL", "MBX_VERIFY", "MBX_VERIFY_SAMPLE_RATE",
   "SPARKLES_W3C_DIR", "SPARKLES_W3C_SPILL", "SPARKLES_W3C_AGGREGATE_ERRORS", "SPARKLES_SHACL_TESTS", "SPARKLES_SHEX_TESTS",
@@ -440,8 +440,11 @@ description = "Check cited source paths and public documentation entry-page link
 run = ["python3 scripts/check-doc-paths.py --code", "python3 scripts/check-doc-links.py"]
 
 [tasks."test:quickstart"]
-description = "Build the server and exercise the README quick start"
-run = "mbx sparkles-task -- bash -ec 'mbx build -p sparkles-server && python3 scripts/test-quickstart.py'"
+description = "Exercise subprocess harnesses and build the server for the README quick start"
+run = [
+  "python3 scripts/test-sparkles-test-server.py",
+  "mbx sparkles-task -- bash -ec 'mbx build -p sparkles-server && python3 scripts/test-quickstart.py'",
+]
 
 [tasks.check]
 description = "Fast compile check of all crates and targets + UI type check"
@@ -449,14 +452,17 @@ depends = ["ui:check", "ui:build"]
 run = "mbx check --workspace --all-targets"
 
 [tasks.test]
-sources = ["@group:rust", "@group:ui", "@group:docs", "testsuite/**", "scripts/changed-crates.py", "scripts/nextest-slow.py"]
+sources = ["@group:rust", "@group:ui", "@group:docs", "testsuite/**", "scripts/changed-crates.py", "scripts/nextest-slow.py", "scripts/ci-retain-junit.py"]
 outputs = []
 # The W3C, SHACL, ShEx and JSON-LD suites read checkouts of Apache Jena and Oxigraph
 # next to this repository when they exist, so their commits are part of the key.
+# Gate passes need an origin in the cached log. All gate runs share one cache mode,
+# and standalone tests use a separate mode.
 cache = { enabled = true, command_inputs = [
   "rustc -V",
   "mbx --version",
   "mbx-policy-key.py",
+  'printf "%s" "${SPARKLES_CI_GATE_RUN:+gate-junit-v1}"',
   "git -C ../../apache/jena rev-parse HEAD 2> /dev/null || echo absent",
   "git -C ../../oxigraph/oxigraph rev-parse HEAD 2> /dev/null || echo absent",
 ] }
@@ -494,9 +500,13 @@ exit $rc
   '''
 set -e
 pkgs=$(python3 scripts/changed-crates.py --cargo-args --doc)
-[ "$pkgs" != none ] || exit 0
-if [ "$(uname -s)" = Darwin ]; then ulimit -c 0; fi
-mbx test $pkgs --doc
+if [ "$pkgs" != none ]; then
+  if [ "$(uname -s)" = Darwin ]; then ulimit -c 0; fi
+  mbx test $pkgs --doc
+fi
+if [ -n "${SPARKLES_CI_GATE_RUN:-}" ]; then
+  python3 scripts/ci-retain-junit.py cache-origin 2>> .artifacts/ci/junit-retention.log
+fi
 ''',
 ]
 
@@ -554,11 +564,21 @@ run = "mbx test -p sparkles-core --test csvw_conformance -- --nocapture"
 [tasks."test:bench-scripts"]
 description = "Unit tests of the benchmark record builder and the record comparison (scripts/bench-record.py, bench-regressions.py compare), and the crash harness's own tests (scripts/crash-harness.rs)"
 run = [
-  "python3 -m unittest discover -s scripts/bench-tests",
+  # One process per test module, up to eight at a time, since the tests mostly wait on
+  # subprocesses and sleeps. Each process discovers the whole suite and runs its module as
+  # discovered, and the verdict comes from each process's result record. The three long x08
+  # latency tests run one per process, and the process-leak check runs last on every
+  # process's report. `python3 -m unittest discover -s scripts/bench-tests` runs the same
+  # tests serially with the same verdict. docs/DEVELOPMENT.md "Script tests" has the details.
+  "python3 scripts/unittest-parallel.py --split test_x08_latency scripts/bench-tests",
   # The test binary is scratch output outside the managed target, which Boxington can
   # collect between commands and leave as a dangling link.
   'out="{{config_root}}/.artifacts/crash-harness/crash-harness-test" && mkdir -p "$(dirname "$out")" && rustc --edition 2024 --test -o "$out" scripts/crash-harness.rs && "$out"',
 ]
+
+[tasks."test:bench-scripts:compare"]
+description = "The script tests serially with unittest discover and then with scripts/unittest-parallel.py, failing when their verdicts or counts differ (scripts/unittest-compare.py; the nightly gate runs it)"
+run = "python3 scripts/unittest-compare.py --split test_x08_latency scripts/bench-tests"
 
 [tasks."test:jena-clients"]
 description = "Apache Jena's own HTTP clients (RDFConnectionRemote, RDFConnectionFuseki, GSP, DSP, QueryExecHTTP, UpdateExecHTTP) and Fuseki admin calls against a debug server on a temporary directory; Jena and a JDK come from nixpkgs unless JENA_HOME and JAVA are set (not part of ci; also the flake's jena-clients check)"
@@ -719,7 +739,10 @@ run = "pnpm --dir js build"
 
 [tasks."node:test"]
 # The remote client's tests run against a debug server, so every Rust input counts.
-sources = ["@group:rust", "@group:js", "scripts/node-native.sh"]
+sources = [
+  "@group:rust", "@group:js", "scripts/node-native.sh",
+  "ui/scripts/ask-stub.mjs", "ui/scripts/seed-design.mjs", "ui/scripts/server-process.mjs",
+]
 outputs = []
 tools = { node = "24" }
 description = "Test Node bindings, remote client and transaction/lifecycle contracts, with the remote client's tests against a debug server"

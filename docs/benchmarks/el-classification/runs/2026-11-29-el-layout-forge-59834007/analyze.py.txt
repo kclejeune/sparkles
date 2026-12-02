@@ -1,0 +1,64 @@
+#!/usr/bin/env python3
+"""analyze.py OUT [REF]: per file and thread count, each arm's median over rounds of the
+process's median classification time and its last saturation time, the median over rounds
+of the per-round ratio to REF (default the plan's first arm) with a 95% bootstrap interval
+over rounds, the range of the per-round ratios, and the medians of the user-mode P-core
+counters as ratios to REF, with the share of uops delivered by the decoded-uop cache.
+Fails when a process failed or the taxonomies of one file differ."""
+import json, random, statistics, sys
+from collections import defaultdict
+
+out = sys.argv[1]
+rows = [json.loads(l) for l in open(f"{out}/runs.jsonl")]
+plan = json.load(open(f"{out}/../plan.json"))
+arms = list(plan["arms"])
+ref = sys.argv[2] if len(sys.argv) > 2 else arms[0]
+med = statistics.median
+by = defaultdict(dict)
+for r in rows:
+    if r["kind"] == "warm" and r["out"]:
+        by[(r["file"], r["threads"], r["arm"])][r["round"]] = r
+bad = [r for r in rows if r["status"] != 0 or r["out"] is None]
+
+
+def boot(xs, n=4000):
+    rnd = random.Random(722)
+    ms = sorted(med([rnd.choice(xs) for _ in xs]) for _ in range(n))
+    return ms[int(0.025 * n)], ms[int(0.975 * n) - 1]
+
+
+C = ("instructions", "cycles", "idq.dsb_uops", "idq.mite_uops", "frontend_retired.dsb_miss",
+     "icache_data.stalls", "br_misp_retired.all_branches", "baclears.any")
+short = dict(zip(C, ("insn", "cyc", "dsb", "mite", "dsbmiss", "icstall", "brmisp", "baclr")))
+print(f"Reference arm {ref}.\n")
+print("| File | T | Arm | ms | sat ms | ratio | 95% | range | sat ratio | " +
+      " | ".join(short[c] for c in C) + " | dsb share |")
+print("|---|---:|---|---:|---:|---:|---|---|---:|" + "---:|" * len(C) + "---:|")
+cells = sorted({(f, t) for f, t, _ in by}, key=lambda x: (x[1], x[0]))
+for f, t in cells:
+    b = by[(f, t, ref)]
+    for arm in arms:
+        a = by.get((f, t, arm), {})
+        rs = sorted(set(a) & set(b))
+        if not rs:
+            continue
+        ms = lambda d, k: d[k]["out"]["classifyMedianMs"]
+        sat = lambda d, k: d[k]["out"]["saturationMs"]
+        ratios = [ms(a, k) / ms(b, k) for k in rs]
+        sratios = [sat(a, k) / sat(b, k) for k in rs]
+        lo, hi = boot(ratios)
+        cs = []
+        for c in C:
+            av = [a[k]["perf"].get(c) for k in rs if a[k].get("perf", {}).get(c)]
+            bv = [b[k]["perf"].get(c) for k in rs if b[k].get("perf", {}).get(c)]
+            cs.append(f"{med(av) / med(bv):.4f}" if av and bv else "-")
+        d = [a[k]["perf"] for k in rs if a[k].get("perf", {}).get("idq.dsb_uops")]
+        share = med([p["idq.dsb_uops"] / (p["idq.dsb_uops"] + p["idq.mite_uops"]) for p in d]) if d else 0
+        print(f"| {f.split('.')[0]} | {t} | {arm} | {med([ms(a, k) for k in rs]):.1f} | "
+              f"{med([sat(a, k) for k in rs]):.1f} | {med(ratios):.4f} | {lo:.4f} to {hi:.4f} | "
+              f"{min(ratios):.3f} to {max(ratios):.3f} | {med(sratios):.4f} | " + " | ".join(cs) +
+              f" | {share:.4f} |")
+print(f"\nprocesses {len(rows)}, failed {len(bad)}")
+tax = [l for l in open(f"{out}/log.txt") if "taxonomy" in l]
+print("".join(tax))
+sys.exit(1 if bad or any("DIFFERENT" in l for l in tax) else 0)

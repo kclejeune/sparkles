@@ -75,7 +75,8 @@ def test_kept_classification_reads_pages_without_computing(ds: sparkles.Dataset)
     cancel.cancel()
     with pytest.raises(sparkles.CancelledError):
         onto.kept_classification(cancel=cancel)
-    frame = onto.classify(projection="frame", about=EX + "Professor", limit=1)
+    # the dataset keeps the classification of the terminology alone
+    frame = onto.classify(projection="frame", about=EX + "Professor", limit=1, assertions=False)
     assert "class" not in frame and "nodes" not in frame
     assert frame["frame"]["equivalents"]["truncated"]
     assert frame["frame"]["retention"]["kept"]
@@ -93,6 +94,12 @@ def test_summary_and_axioms(ds: sparkles.Dataset) -> None:
     s = ds.ontology.summary()
     assert s["header"]["iri"] == EX + "o"
     assert s["axioms"]["SubClassOf"] == 1
+    head = ds.ontology.summary(view="head")
+    assert head["view"] == "head"
+    assert head["header"] == s["header"] and head["entities"] == s["entities"]
+    assert head["commit"] == s["commit"] and "axioms" not in head
+    with pytest.raises(ValueError):
+        ds.ontology.summary(view="light")
     page = ds.ontology.axioms(type="SubClassOf")
     assert page["total"] == 1
     entry = page["axioms"][0]
@@ -163,7 +170,8 @@ def test_strict_materialized_browse_and_kept_hierarchy_sources() -> None:
         :p a owl:ObjectProperty; rdfs:subPropertyOf :q .
         :q a owl:ObjectProperty; rdfs:subPropertyOf :r . :r a owl:ObjectProperty .
         :i a owl:NamedIndividual, :A . }}""")
-    d.ontology.classify(threads=1)
+    # the dataset keeps the classification of the terminology alone
+    d.ontology.classify(threads=1, assertions=False)
     before = d.head_commit.seq
     roots = d.ontology.kept_classification(part="roots", at=before)
     child = d.ontology.kept_classification(part="children", about=EX + "C", at=before,
@@ -397,12 +405,25 @@ def test_classify(ds: sparkles.Dataset) -> None:
         ":Teacher a owl:Class ; owl:equivalentClass [ a owl:Restriction ; "
         "owl:onProperty :teaches ; owl:someValuesFrom :Course ] . }"
     )
-    r = ds.ontology.classify(about=EX + "FullProfessor")
-    assert r["consistent"] and r["complete"]
+    # the default reads the class assertion of :ann with the terminology
+    full = ds.ontology.classify()
+    assert full["complete"] and full["consistency"] == "consistent"
+    assert full["classificationSource"]["producer"]["assertions"]
+    r = ds.ontology.classify(about=EX + "FullProfessor", assertions=False)
+    # the terminology alone leaves out the class assertion of :ann
+    assert r["consistent"] and not r["complete"] and r["completeForTaken"]
+    assert r["consistency"] == "unknown"
     assert not r["reused"]
     assert EX + "Teacher" in r["class"]["superClasses"]
+    # The two modes retain and reuse independent results.
+    again = ds.ontology.classify(assertions=False)
+    assert again["reused"] and again["resultId"] == r["resultId"]
     again = ds.ontology.classify()
-    assert again["reused"]
+    assert again["reused"] and again["resultId"] == full["resultId"]
+    kept_terms = ds.ontology.kept_classification()
+    kept_full = ds.ontology.kept_classification(assertions=True)
+    assert kept_terms["result"]["resultId"] == r["resultId"]
+    assert kept_full["result"]["resultId"] == full["resultId"]
     page = ds.ontology.classify(nodes=True, limit=2)
     assert len(page["nodes"]) == 2 and page["next"] == 2
     with pytest.raises(sparkles.NotFoundError):
@@ -414,6 +435,40 @@ def test_classify(ds: sparkles.Dataset) -> None:
         e["axiom"] for e in ds.ontology.axioms(EX + "taxonomy")["axioms"]
     ]
 
+
+def test_classify_strict_refuses_what_it_leaves_out(ds: sparkles.Dataset) -> None:
+    # a maximum on a transitive property, which OWL 2 DL does not allow and the
+    # classifier leaves out, now that it counts by default
+    ds.update(
+        f"{PREFIXES} INSERT DATA {{ :knows a owl:ObjectProperty , owl:TransitiveProperty . "
+        ":X rdfs:subClassOf [ a owl:Restriction ; "
+        "owl:onProperty :knows ; owl:maxCardinality 2 ] . }"
+    )
+    r = ds.ontology.classify()
+    assert not r["complete"] and r["completeForTaken"] and not r["partial"]
+    assert r["excludedCount"] >= 1
+    with pytest.raises(sparkles.UnsupportedError) as e:
+        ds.ontology.classify(strict=True)
+    assert "maxCardinality" in str(e.value) or "ObjectMaxCardinality" in str(e.value)
+
+
+
+def test_classify_lists_the_triples_that_map_to_no_axiom(ds: sparkles.Dataset) -> None:
+    # the domain of a property that nothing declares maps to no axiom
+    ds.update(f"{PREFIXES} INSERT DATA {{ :undeclared rdfs:domain :Teacher . }}")
+    r = ds.ontology.classify()
+    assert not r["complete"] and r["stats"]["unmapped"] == 1
+    assert r["unmappedTriples"] == [
+        {
+            "subject": f"<{EX}undeclared>",
+            "predicate": "<http://www.w3.org/2000/01/rdf-schema#domain>",
+            "object": f"<{EX}Teacher>",
+        }
+    ]
+    assert r["unmappedTruncated"] is False
+    with pytest.raises(sparkles.UnsupportedError) as e:
+        ds.ontology.classify(strict=True)
+    assert "map to no axiom" in str(e.value) and f"<{EX}undeclared>" in str(e.value)
 
 def cases(n: int, inconsistent: bool) -> str:
     """Item 603's cases, as the Rust tests write them: a classification that the
@@ -440,6 +495,56 @@ def cases(n: int, inconsistent: bool) -> str:
             ":N3 owl:disjointWith :N2 ."
         )
     return "\n".join(out)
+
+
+def check_deadline_answer(r: dict, full: dict, want: str) -> str | None:
+    """Check the answer `r` of a classification under a deadline against the full run
+    `full`, whose consistency is `want`, and return the consistency of a partial answer.
+
+    A deadline that stops the modules' pass after the saturation answers in full for the
+    axioms the run took, with every class open and the consistency unknown. Such an
+    answer is not partial and not complete, and `stats.coverageStopped` marks it."""
+    assert r["classes"] == full["classes"]
+    assert r["incompleteCount"] == len(r["incomplete"])
+    if not r["partial"]:
+        if r["stats"]["coverageStopped"]:
+            assert not r["complete"], "a stopped modules' pass is presented as complete"
+            assert r["consistency"] == "unknown"
+            assert len(r["incomplete"]) + 2 >= r["classes"]
+            return None
+        assert r["complete"] and r["consistency"] == want
+        return None
+    assert not r["complete"], "a partial answer is presented as complete"
+    assert r["consistency"] in (want, "unknown")
+    if r["consistency"] == "unknown":
+        assert len(r["incomplete"]) + 2 >= r["classes"]
+    return r["consistency"]
+
+
+def test_a_stopped_modules_pass_is_answered_but_not_partial() -> None:
+    """The answer of a deadline that falls in the modules' pass, after the saturation,
+    which the deadline ladder of `partial_answers` reaches by timing alone."""
+    body = f"{PREFIXES} INSERT DATA {{ {cases(20, True)} }}"
+    d = sparkles.Dataset()
+    d.update(body)
+    full = d.ontology.classify(partial=True, threads=1, limit=10000)
+    assert full["complete"] and not full["partial"] and not full["stats"]["coverageStopped"]
+    assert check_deadline_answer(full, full, "inconsistent") is None
+    # every class but owl:Thing and owl:Nothing is open
+    names = [f"{EX}open{i}" for i in range(full["classes"] - 2)]
+    stopped = {
+        **full,
+        "complete": False,
+        "consistency": "unknown",
+        "incomplete": names,
+        "incompleteCount": len(names),
+        "stats": {**full["stats"], "coverageStopped": True},
+    }
+    assert check_deadline_answer(stopped, full, "inconsistent") is None
+    with pytest.raises(AssertionError, match="presented as complete"):
+        check_deadline_answer({**stopped, "complete": True}, full, "inconsistent")
+    with pytest.raises(AssertionError):
+        check_deadline_answer({**stopped, "consistency": "inconsistent"}, full, "inconsistent")
 
 
 def partial_answers(inconsistent: bool) -> list[str]:
@@ -477,16 +582,9 @@ def partial_answers(inconsistent: bool) -> list[str]:
         except sparkles.QueryTimeoutError:
             return False
         answered += 1
-        assert r["classes"] == full["classes"]
-        if not r["partial"]:
-            assert r["complete"] and r["consistency"] == want
-            return True
-        assert not r["complete"], "a partial answer is presented as complete"
-        assert r["incompleteCount"] == len(r["incomplete"])
-        assert r["consistency"] in (want, "unknown")
-        if r["consistency"] == "unknown":
-            assert len(r["incomplete"]) + 2 >= r["classes"]
-        seen.append(r["consistency"])
+        c = check_deadline_answer(r, full, want)
+        if c is not None:
+            seen.append(c)
         return True
 
     def after(ms: int) -> int:
@@ -511,7 +609,7 @@ def partial_answers(inconsistent: bool) -> list[str]:
 
 def test_classify_answers_in_part_under_a_deadline(ds: sparkles.Dataset) -> None:
     assert partial_answers(False), "no deadline gave a partial answer"
-    r = ds.ontology.classify(partial=True, expansion="eager")
+    r = ds.ontology.classify(partial=True, expansion="eager", assertions=True)
     assert r["complete"] and not r["partial"] and r["consistency"] == "consistent"
     assert r["tier"] == "el" and r["incomplete"] == []
     with pytest.raises(ValueError):
@@ -580,6 +678,69 @@ def test_manchester_and_dl_query(ds: sparkles.Dataset) -> None:
         answers=["subclasses"],
     )
     assert j["reasoning"]["engine"] == "rl"
+
+
+def test_el_only_classify_kept_and_dl_query() -> None:
+    d = sparkles.Dataset()
+    d.update(
+        f"""{PREFIXES}
+        INSERT DATA {{
+          :o a owl:Ontology .
+          :A a owl:Class . :B a owl:Class . :C a owl:Class . :D a owl:Class . :BC a owl:Class .
+          :r a owl:ObjectProperty .
+          :A rdfs:subClassOf [ a owl:Restriction ; owl:onProperty :r ; owl:someValuesFrom :B ] ,
+                             [ a owl:Restriction ; owl:onProperty :r ; owl:allValuesFrom :C ] .
+          :BC owl:equivalentClass [ a owl:Class ; owl:intersectionOf ( :B :C ) ] .
+          [ a owl:Restriction ; owl:onProperty :r ; owl:someValuesFrom :BC ] rdfs:subClassOf :D .
+        }}"""
+    )
+    full = d.ontology.classify(about=EX + "A")
+    assert full["reused"] is False
+    assert full["tier"] == "horn"
+    assert full["complete"] is True
+    assert full["classificationSource"]["producer"]["elOnly"] is False
+    assert EX + "D" in full["class"]["superClasses"]
+
+    elk = d.ontology.classify(about=EX + "A", el_only=True)
+    assert elk["reused"] is False
+    assert elk["tier"] == "horn"
+    assert elk["complete"] is False
+    assert elk["completeForTaken"] is True
+    assert elk["excludedCount"] == 1
+    assert elk["classificationSource"]["producer"]["elOnly"] is True
+    assert EX + "D" not in elk["class"]["superClasses"]
+
+    # Both modes stay cached separately without clobbering each other.
+    full2 = d.ontology.classify(about=EX + "A")
+    assert full2["reused"] is True and full2["resultId"] == full["resultId"]
+    elk2 = d.ontology.classify(about=EX + "A", el_only=True)
+    assert elk2["reused"] is True and elk2["resultId"] == elk["resultId"]
+
+    assert d.ontology.kept_classification()["status"] == "unavailable"
+    kept_full = d.ontology.kept_classification(assertions=True)
+    assert kept_full["status"] == "available"
+    assert kept_full["result"]["elOnly"] is False
+    assert kept_full["result"]["resultId"] == full["resultId"]
+
+    kept_elk = d.ontology.kept_classification(assertions=True, el_only=True)
+    assert kept_elk["status"] == "available"
+    assert kept_elk["result"]["elOnly"] is True
+    assert kept_elk["result"]["resultId"] == elk["resultId"]
+
+    # DL query reproduces ELK when el_only=True and uses Horn rules when reasoning="el", el_only=False.
+    q_horn = d.ontology.dl_query("r some (B and C)", reasoning="el", answers=["subclasses"])
+    assert q_horn["reasoning"]["engine"] == "el"
+    assert q_horn["reasoning"]["elOnly"] is False
+    assert q_horn["subclasses"] == [EX + "A"]
+
+    q_elk = d.ontology.dl_query("r some (B and C)", el_only=True, answers=["subclasses"])
+    assert q_elk["reasoning"]["engine"] == "el"
+    assert q_elk["reasoning"]["elOnly"] is True
+    assert q_elk["reasoning"]["complete"] is False
+    assert q_elk["subclasses"] == []
+
+    with pytest.raises(sparkles.InvalidInputError):
+        d.ontology.dl_query("r some (B and C)", reasoning="rl", el_only=True)
 
 
 def test_search_ranks_entities_with_typos() -> None:

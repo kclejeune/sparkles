@@ -7,7 +7,7 @@ use std::cell::Cell;
 /// prepared before enabling it and remain alive through the measured insertion region.
 /// Realloc peaks conservatively include old/new overlap. No hook allocates.
 #[derive(Clone, Copy, Default, Debug)]
-pub(in crate::classify) struct Sample {
+pub(crate) struct Sample {
     enabled: bool,
     pub live: usize,
     pub peak: usize,
@@ -26,6 +26,135 @@ thread_local! {
         requested_alloc_bytes: 0, requested_realloc_bytes: 0, replaced_realloc_bytes: 0,
     }) };
 }
+const MAX_DEALLOCATION_WATCHES: usize = 32;
+
+#[derive(Clone, Copy)]
+struct DeallocationWatchEntry {
+    address: usize,
+    layout: Layout,
+    count: usize,
+}
+
+#[derive(Clone, Copy)]
+struct DeallocationWatch {
+    entries: [DeallocationWatchEntry; MAX_DEALLOCATION_WATCHES],
+    len: usize,
+}
+
+thread_local! {
+    static DEALLOCATION_WATCH: Cell<Option<DeallocationWatch>> = const { Cell::new(None) };
+}
+
+pub(in crate::classify) fn watch_deallocation(address: usize, layout: Layout) {
+    watch_deallocations(&[(address, layout)]);
+}
+
+pub(in crate::classify) fn watch_deallocations(targets: &[(usize, Layout)]) {
+    assert!(
+        !targets.is_empty() && targets.len() <= MAX_DEALLOCATION_WATCHES,
+        "watch_deallocations expects 1..={MAX_DEALLOCATION_WATCHES} targets, got {}",
+        targets.len()
+    );
+    DEALLOCATION_WATCH.with(|watch| {
+        assert!(watch.get().is_none());
+        let mut entries = [DeallocationWatchEntry {
+            address: 0,
+            layout: Layout::new::<()>(),
+            count: 0,
+        }; MAX_DEALLOCATION_WATCHES];
+        for (slot, &(address, layout)) in entries.iter_mut().zip(targets.iter()) {
+            *slot = DeallocationWatchEntry {
+                address,
+                layout,
+                count: 0,
+            };
+        }
+        watch.set(Some(DeallocationWatch {
+            entries,
+            len: targets.len(),
+        }));
+    });
+}
+
+pub(in crate::classify) fn watched_deallocations() -> Option<usize> {
+    DEALLOCATION_WATCH.with(|watch| {
+        watch
+            .get()
+            .map(|watch| watch.entries[..watch.len].iter().map(|e| e.count).sum())
+    })
+}
+
+pub(in crate::classify) fn watched_deallocations_distinct() -> Option<usize> {
+    DEALLOCATION_WATCH.with(|watch| {
+        watch.get().map(|watch| {
+            watch.entries[..watch.len]
+                .iter()
+                .filter(|e| e.count >= 1)
+                .count()
+        })
+    })
+}
+
+pub(in crate::classify) fn take_watched_deallocations() -> Option<usize> {
+    DEALLOCATION_WATCH.with(|watch| {
+        watch
+            .take()
+            .map(|watch| watch.entries[..watch.len].iter().map(|e| e.count).sum())
+    })
+}
+
+fn completed_deallocation(address: usize, layout: Layout) {
+    let _ = DEALLOCATION_WATCH.try_with(|slot| {
+        if let Some(mut watch) = slot.get() {
+            for entry in &mut watch.entries[..watch.len] {
+                if entry.address == address && entry.layout == layout {
+                    entry.count = entry.count.saturating_add(1);
+                    slot.set(Some(watch));
+                    break;
+                }
+            }
+        }
+    });
+}
+
+thread_local! {
+    /// While set, the bytes a caller has admitted, the most it has admitted and the
+    /// largest excess of the sample's live bytes over the admitted bytes at an allocation.
+    static ADMITTED: Cell<Option<(usize, usize, usize)>> = const { Cell::new(None) };
+}
+
+/// Starts comparing every allocation of the sample with the bytes admitted from here on.
+pub(in crate::classify) fn admit_begin() {
+    ADMITTED.with(|a| a.set(Some((0, 0, 0))));
+}
+
+/// Adds admitted bytes, or releases them when negative.
+pub(in crate::classify) fn admit_add(bytes: isize) {
+    let _ = ADMITTED.try_with(|a| {
+        if let Some((now, most, over)) = a.get() {
+            let now = if bytes >= 0 {
+                now.saturating_add(bytes.unsigned_abs())
+            } else {
+                now.saturating_sub(bytes.unsigned_abs())
+            };
+            a.set(Some((now, most.max(now), over)));
+        }
+    });
+}
+
+/// Ends the comparison: the most bytes admitted and the largest excess.
+pub(in crate::classify) fn admit_end() -> (usize, usize) {
+    ADMITTED.with(|a| a.take().map_or((0, 0), |(_, most, over)| (most, over)))
+}
+
+fn admit_check(live: usize) {
+    let _ = ADMITTED.try_with(|a| {
+        if let Some((now, most, over)) = a.get() {
+            a.set(Some((now, most, over.max(live.saturating_sub(now)))));
+        }
+    });
+}
+
 struct Counting;
 #[global_allocator]
 static ALLOCATOR: Counting = Counting;
@@ -39,6 +168,7 @@ fn allocated(bytes: usize) {
             v.alloc_events += 1;
             v.requested_alloc_bytes += bytes;
             s.set(v);
+            admit_check(v.live);
         }
     });
 }
@@ -58,6 +188,7 @@ fn reallocated(old: usize, new: usize) {
         if v.enabled {
             v.live += new;
             v.peak = v.peak.max(v.live);
+            admit_check(v.live);
             v.live = v.live.saturating_sub(old);
             v.events += 1;
             v.realloc_events += 1;
@@ -86,7 +217,9 @@ unsafe impl GlobalAlloc for Counting {
     }
     unsafe fn dealloc(&self, p: *mut u8, layout: Layout) {
         freed(layout.size());
-        unsafe { System.dealloc(p, layout) }
+        let address = p.addr();
+        unsafe { System.dealloc(p, layout) };
+        completed_deallocation(address, layout);
     }
     unsafe fn realloc(&self, p: *mut u8, layout: Layout, size: usize) -> *mut u8 {
         let out = unsafe { System.realloc(p, layout, size) };
@@ -96,10 +229,20 @@ unsafe impl GlobalAlloc for Counting {
         out
     }
 }
-pub(super) fn sample() -> Sample {
+pub(in crate::classify) fn sample() -> Sample {
     SAMPLE.with(Cell::get)
 }
-pub(in crate::classify) fn measure<T>(f: impl FnOnce() -> T) -> (T, Sample) {
+/// Lowers the peak of the sample to what is live now and answers that, so that a test
+/// reads the peak of a stage that starts here.
+pub(in crate::classify) fn restart_peak() -> usize {
+    SAMPLE.with(|s| {
+        let mut v = s.get();
+        v.peak = v.live;
+        s.set(v);
+        v.live
+    })
+}
+pub(crate) fn measure<T>(f: impl FnOnce() -> T) -> (T, Sample) {
     struct Reset;
     impl Drop for Reset {
         fn drop(&mut self) {
@@ -941,7 +1084,7 @@ fn a_one_shot_cancellation_during_parallel_normalization_is_reported() {
             },
         );
         if seen.load(AtomicOrdering::Relaxed) >= at && !matches!(r, Err(Error::Cancelled)) {
-            swallowed.push((at, r.map(|o| o.complete)));
+            swallowed.push((at, r.map(|o| o.complete_for_taken)));
         }
     }
     assert!(swallowed.is_empty(), "of {total} polls: {swallowed:?}");

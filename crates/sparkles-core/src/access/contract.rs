@@ -389,6 +389,7 @@ impl ActiveGrants {
                 read,
                 write,
                 triples: self.access.triples.clone(),
+                views: self.access.views.clone(),
             }),
             operation: self.operation,
             target: self.target,
@@ -411,22 +412,21 @@ pub fn prepare_bounded_snapshot(
     preparation: &Preparation,
 ) -> Result<(Arc<Snapshot>, Resolved, Uuid, Reservation)> {
     preparation.check()?;
-    let allowance = preparation.room();
-    let mut held = preparation.reserve(allowance)?;
+    let (allowance, mut held) = preparation.reserve_available()?;
     let options = HistoryOptions {
         cancel: Some(preparation.control().cancel.flag()),
         deadline: preparation.control().deadline,
     };
-    let (snapshot, resolved, serving_branch) =
-        main.snapshot_at_with_branch_limited(logical, at, &options, allowance)?;
+    let (snapshot, resolved, serving_branch, charge) =
+        main.snapshot_at_with_branch_limited_charged(logical, at, &options, allowance)?;
     let limit = ReadLimit {
         options: &options,
         memory: Some(allowance),
         held: 0,
     };
-    let retained = snapshot
-        .retained_preparation_bytes()
-        .checked_add(snapshot.generation.retained_bytes_limited(&limit)?)
+    let retained = charge
+        .delta_bytes
+        .checked_add(snapshot.generation.retained_bytes_with(&limit)?)
         .and_then(|bytes| bytes.checked_add(1024))
         .ok_or_else(|| preparation.exhausted())?;
     if retained > allowance {
@@ -442,49 +442,71 @@ pub fn prepare_bounded_snapshot(
 ///
 /// Intersects read and write graph sets via [`intersect_graphs`], retains every triple
 /// protection from both policies (intersecting lift sets for identical protections and
-/// tightening limits), and fails closed with [`Error::Unsupported`] when two triple-rule
-/// sets belong to different callers or carry unrepresentable wildcard intersections.
+/// tightening limits), intersects explicit view grants, and fails closed with
+/// [`Error::Unsupported`] when two triple-rule sets belong to different callers or carry
+/// unrepresentable wildcard intersections.
 pub fn compose_graph_access(a: &GraphAccess, b: &GraphAccess) -> Result<GraphAccess> {
     let read = intersect_graphs(&a.read, &b.read)?;
     let write = intersect_graphs(&a.write, &b.write)?;
-    match (&a.triples, &b.triples) {
-        (None, None) => Ok(GraphAccess::graphs(read, write)),
-        (Some(t), None) | (None, Some(t)) => {
-            Ok(GraphAccess::with_triples(read, write, (**t).clone()))
+    let views = {
+        let names: Vec<String> = a
+            .views
+            .names()
+            .iter()
+            .filter(|name| b.views.grants(name))
+            .cloned()
+            .collect();
+        let audit_id = if a.views.audit_id() == b.views.audit_id() {
+            a.views.audit_id()
+        } else {
+            None
+        };
+        if names.is_empty() && audit_id.is_none() {
+            super::ViewGrants::default()
+        } else {
+            super::ViewGrants::new(names, audit_id)
         }
+    };
+    let mut composed = match (&a.triples, &b.triples) {
+        (None, None) => GraphAccess::graphs(read, write),
+        (Some(t), None) | (None, Some(t)) => GraphAccess::with_triples(read, write, (**t).clone()),
         (Some(ta), Some(tb)) => {
             if Arc::ptr_eq(ta, tb) || ta == tb {
-                return Ok(GraphAccess::with_triples(read, write, (**ta).clone()));
-            }
-            if ta.caller != tb.caller {
-                return Err(Error::Unsupported(
-                    "cannot compose triple protections for different callers".into(),
-                ));
-            }
-            let mut rules: Vec<Rule> = Vec::with_capacity(ta.rules.len() + tb.rules.len());
-            for r in ta.rules.iter().chain(&tb.rules) {
-                if let Some(existing) = rules.iter_mut().find(|e| e.protection == r.protection) {
-                    existing.read = intersect_graphs(&existing.read, &r.read)?;
-                    existing.write = intersect_graphs(&existing.write, &r.write)?;
-                } else {
-                    rules.push(r.clone());
+                GraphAccess::with_triples(read, write, (**ta).clone())
+            } else {
+                if ta.caller != tb.caller {
+                    return Err(Error::Unsupported(
+                        "cannot compose triple protections for different callers".into(),
+                    ));
                 }
+                let mut rules: Vec<Rule> = Vec::with_capacity(ta.rules.len() + tb.rules.len());
+                for r in ta.rules.iter().chain(&tb.rules) {
+                    if let Some(existing) = rules.iter_mut().find(|e| e.protection == r.protection)
+                    {
+                        existing.read = intersect_graphs(&existing.read, &r.read)?;
+                        existing.write = intersect_graphs(&existing.write, &r.write)?;
+                    } else {
+                        rules.push(r.clone());
+                    }
+                }
+                let limits = Limits {
+                    max_hidden: ta.limits.max_hidden.min(tb.limits.max_hidden),
+                    max_pattern_rows: ta.limits.max_pattern_rows.min(tb.limits.max_pattern_rows),
+                };
+                GraphAccess::with_triples(
+                    read,
+                    write,
+                    TripleRules {
+                        rules,
+                        caller: ta.caller.clone(),
+                        limits,
+                    },
+                )
             }
-            let limits = Limits {
-                max_hidden: ta.limits.max_hidden.min(tb.limits.max_hidden),
-                max_pattern_rows: ta.limits.max_pattern_rows.min(tb.limits.max_pattern_rows),
-            };
-            Ok(GraphAccess::with_triples(
-                read,
-                write,
-                TripleRules {
-                    rules,
-                    caller: ta.caller.clone(),
-                    limits,
-                },
-            ))
         }
-    }
+    };
+    composed.views = views;
+    Ok(composed)
 }
 
 /// Conservative, exact intersection of two [`Graphs`] rules.

@@ -2,6 +2,2130 @@
 
 ## Unreleased
 
+### Explicit inference materialization
+
+`sparkles infer run` materializes inferences with the existing profiles, graph inputs
+and incremental updates. Add `--check` to check for inconsistencies after materializing.
+The original `sparkles infer` flags remain available, including the check-only form.
+
+### Backup repository commands
+
+`sparkles backup repo` groups repository management with the backup commands.
+`sparkles repo` also accepts the same subcommands and options. Both spellings use the
+same configuration, reports, and exit statuses.
+
+### CLI help and explicit mapping commands
+
+`sparkles --help` groups commands by task, and `sparkles serve --help` groups options by
+purpose. The usage guide summarizes command exit statuses for scripts.
+
+`sparkles map render FILE` reads mapping sources and writes RDF to standard output or
+`-o FILE` without opening a Sparkles store. `sparkles map apply NAME` runs a stored
+mapping into the target given by `--loc DIR` or by `--server URL --dataset NAME`. Its
+`--dry-run` option is local only and reports generated rows and quads without submitting
+a write. It refuses a missing, partial or second target and the file output options with
+status `2` before it opens a store or sends a request. Both commands share the code of `map run`,
+which keeps its options, its choice of action by the presence of a target, its output and
+its statuses. No `map` command reads `SPARKLES_SERVER` to choose a target.
+
+### Explicit SHACL validation
+
+`sparkles shacl validate` checks a database or data files against a shapes graph. It
+accepts the same options and returns the same report and status as the original
+`sparkles shacl --shapes` form. Use `sparkles shacl parse` to convert shapes files.
+
+### One default OWL 2 DL classifier
+
+Classification now selects counting, rooted rules and datatype attempts from the ontology.
+The Rust classifier limits and benchmark examples drop their old mode switches. Use
+`--el-only` for ELK parity and the existing expansion and resource controls to configure
+a run. Bounded retries still report excluded axioms and return partial results when
+requested (roadmap item 1430).
+
+### Kept classification across restarts
+
+Persistent datasets now persist their kept OWL classifications across restarts under
+`<store-root>/kept-classification/` in version 1 of the `SPKCLSF` binary format
+(`kept-classification` in `crates/sparkles-core/src/formats.rs`, roadmap item 1495).
+Writes stream through a SHA-256 digest into a temporary file, sync and rename atomically
+into place, and refuse to overwrite files carrying an unknown format version. Each of
+item 590's four `(assertions, el_only)` slots has its own file pinned to the
+dataset family UUID, bound store or
+branch UUID, generation name, commit sequence, quad count, delta vocabulary length floor
+and normalized input scope. After a restart, kept reads, named-class DL queries and
+`classify` calls reload the persisted snapshot lazily under caller memory limits or the
+dataset `QueryPool` within the 1 GiB retention cap, checking cancellation and deadlines
+while decoding and validating the taxonomy structure. Unknown newer format versions are
+refused with `Error::Unsupported` without modifying disk, while corrupt files degrade to
+a cache miss and commit-mismatched snapshots preserve `Mismatch` (`staleCommit`) at head
+and `Available` at the pinned commit. On server startup, automatic classification checks
+for an eligible succeeded checkpoint covering the head and skips redundant classification
+when the matching kept result is available. On `atlas` (8 threads, 5 rounds), kept reads reload
+in 15.71 ms on GO (50.3x faster than cold `classify`), 78.99 ms on ChEBI lite (36.2x) and
+110.62 ms on a 370,001-class SNOMED-scale synthetic EL ontology (40.9x) with exact
+taxonomy parity. See the
+[kept-classification reload measurements](docs/benchmarks/el-classification/RESULTS.md#kept-classification-reload).
+
+### Incremental native DL classification
+
+Incremental OWL 2 DL classification now keeps contexts across Horn ontologies
+with individuals, keys, universal properties (`owl:topObjectProperty`) and data
+restrictions, across unrooted counting disjunctive runs under both cautious and
+eager expansion, and across `tierd_data` data attempts under default counting
+(roadmap item 753). Horn runs with individuals reuse EL dependency tracking
+(`ElDeps`, conditional worlds, key merges and inline `HornSt::real_parent`
+chains across static and dynamic contexts) and coordinate assertion edits with
+item 590's `KeptAssertions` and item 589's durable and automatic `classify`
+jobs. Unrooted counting and `tierd_data` runs verify counting-table,
+data-attempt and pending-queue equality and fall back cleanly to fresh
+classification on rooted runs, counting or property table changes, universal
+support loss or passed work bounds while preserving budget, cancellation and
+deadline enforcement. `examples/incremental_classify.rs` adds `--eager`. In
+approximate development measurements on Boat worker `bx_z8s55a5v` (`crates`
+tree `325f4dfd`), 120 removals matched fresh taxonomies and exclusions, and
+120 returns matched the initial cold taxonomy. Relative to the fresh removal
+median, kept small edits run 9.25× to 26.7× faster on the Horn workload with
+individuals, keys, universal properties and data restrictions, 2.16× to 5.74×
+faster on unrooted counting ALCHIQ, and 1.84× to 2.85× faster on the
+`tierd_data` counting workload. Retained classifier memory stays within 0.4%
+of cold. Counting peak memory rises by 6,995 bytes under cautious expansion
+and 1,035 bytes under eager expansion. See the
+[comparison](docs/benchmarks/el-classification/RESULTS.md#incremental-native-dl-classification)
+and the [Atlas confirmation](docs/benchmarks/el-classification/RESULTS.md#atlas-confirmation)
+under item 1725. Atlas matched all 150 removals and 150 returns, including
+same-tier rebuilds, and confirmed latency and memory results on the three
+generated workloads. On OWL 2 EL, the [ELK incremental parity gate](docs/benchmarks/el-classification/RESULTS.md#incremental-classification-against-elk-item-793)
+(item 793) passed all 5,400 strict comparisons across 300 cases (298 ORE 2015
+EL files, GO 2026-07-26 and ChEBI lite 256) with 600 of 600 Sparkles edit and
+restore phases incremental, and recorded matched-host Atlas timings against ELK
+0.6.0.
+
+### Proof extensions and locality and domination repairs for rooted selection
+
+Extended the completeness proof for the repaired ground-body selection and non-root
+ground-body cut of rooted OWL 2 DL classification with Lemmas L7 through L13 (roadmap
+item 1220), relative to item 804's stage-of-facts model construction for uncut empty-body
+clauses. The new lemmas prove transitive marker propagation and constants-only multi-hop
+Pred (preserving constants-only shape with enlarged residues) alongside single-hop
+local-calculus preservation, productive-trigger discharge and `register_body`/`rpred_c` root
+producer delivery for bodies already in `M(I_0)`, restricted outside `f_e(u)` replacement
+for false-residue constants-only Origin A and C cases, counting lifting with maximal-pivot
+recovery at `u↓`, Join discharge to `S_0` and unblocked reverse query Eq once an active
+maximal `x ≈ u↓` producer is available, two-role reused named contexts, and `S_0` discharge
+for rooted-edge Eq and Factor in query and root contexts. Multi-context model-fragment
+lifting for outside non-`pred_ready` residual heads, body-side lifting for clauses derived
+from excluded non-productive or congruent ground triggers, outside-origin residual and
+producer induction across Origins A, C, and D, and ordered Eq and Factor pivot recovery in
+query contexts and over `f_e(u_0)` remain open in item 1220. Falsification checking also
+uncovered and repaired three calculus defects: `dl_rules::local_in` keeps selected equalities
+mixing `x` or `y` with `f_e(u)`, inequalities over `x` or `y`, reflexive role atoms
+`r(x, x)` and `r(y, y)` (where raw `r(y, y)` is omitted by `Rooted::over_y` while
+`diagonal_literal` normalizes registered `SelfLoop` roles to `pred_ready` `Self_s(y)`), and
+`diagonal_literal`-normalized `SelfLoop` and `self_atoms` `Atom(d, X)` local in `dl_eq`
+(where `r(x, x)`, diagonal atoms over `x`, and inequalities are eligible `Eq` targets and
+`Factor` acts on pairs of equalities); `dl_rules::has_dominated_local_head` prevents `gbody`
+and `sel` from deadlocking clauses whose maximal `no_xy` atom or role dominates a
+non-`pred_ready` literal over `x`, `y`, or `f_s(x)` under `Rooted::gt` symmetrically across
+arrival orders on participating alternatives in `dl_eq`, `hyper_at` (including 2- and
+3+-body `dx.by_body` partners), `hyper_roles`, `on_role`, and pure-ground counting in
+`dl_root/count.rs` (`on_max`, `on_filler`, `on_self_filler`, `Maximum::apply` with
+eligible-subset and per-subset product payload accounting, and `Maximum::product` with
+disjoint uncut/domination products and ground-restriction-aware pruning in
+`Found::ground_products_in`), with metered head and product-selection scans; and
+`Clause::maximal_rooted` prevents an `over_y` atom from hiding a non-`pred_ready`
+inequality `x ≉ y`. Direct rule-level falsification tests compare cut and uncut controls
+across arrival orders for `dl_eq`, unary, binary, and 3-body `hyper_at`, `on_role`,
+`hyper_roles`, `on_max`, `on_filler`, `on_self_filler`, competing-subrole pruning, and
+`over_y` vs `x ≉ y`, alongside separate default-cut tests for disjoint empty-body
+domination queuing, counting eligible-subset and payload-multiplier hard bounds, metered
+domination and product-selection scans with refusal checks, injected-pivot checks, and
+told-denial checks, plus eight HermiT-verified targeted fixtures.
+
+### Rooted redundancy elision and pure top-universal indexing
+
+Rooted OWL 2 DL classification adds three sound redundancy reductions (roadmap item 1284)
+while leaving unrooted runs and ordinary Horn coverage unchanged. `dl_rules::process`
+elides self- and partner-subsumed `Disj` and `Conj` conclusions when a live stored premise
+survives `derive`'s simplification unchanged. `Index::build` collects pure top-universals
+reachable from `owl:Thing` into `top_pure_univ`, `top_emit` and `top_alls` under its
+cooperative stop and scratch-admission budget so `dl_root::init`, `hyper_at`,
+`hyper_roles`, `univ_to_const`, `univ_from_x` and `on_role` avoid storing per-constant
+ground pure top-universal units and apply `dx.top_alls` selectively across matching
+superroles on eligible constant role premises under cooperative metering. Rooted
+`hyper_clause`, `unfold`, `told`, `conj`, `univ_over`, `all`, `sub` and `pred` also skip
+held-head and body-head tautologies before conclusion admission while preserving
+test-context denials and sharing a cooperative polling cadence across posting lists and
+replay passes. On Boat worker `bx_pf8y6tj5`, `ore_ont_15803` drops from 3,778,885 to
+381,444 DL work units (−89.9%) with HermiT's exact taxonomy on one thread and four eager
+threads, `ore_ont_5857` drops from 510,055 to 328,683 (−35.6%), `ore_ont_5184` with shared
+switches drops from 430,437 to 300,452 (−30.2%), and on the diagnostic uncounted route
+`ore_ont_10006` (432,512) and ablated `ore_ont_5502` (232,574) now finish below 524,288 DL
+work units even without opt-in switches. See the
+[development results](docs/benchmarks/el-classification/RESULTS.md#rooted-redundancy-elision-and-pure-top-universals-on-development-files).
+
+### Subsumers in the Horn rules with individuals
+
+The Horn classifier enables the rules measured at levels 5 to 8 of the former
+`SPARKLES_HORN_RULES` switch to eliminate
+avoidable subsumers and repeated sends on assertion-heavy ontologies (roadmap item 1620).
+Direct non-premise `owl:Thing` at-most restrictions are stored once on the index
+(`HornIx::top_atmost`) instead of copied into every context, range inverses reuse
+equivalent or covering negative `∃r.⊤` entries, non-automaton negative existentials drop
+their duplicate direct `b.exist` entry beside `∀r⁻.e`, and R3 skips sends to nominal
+successors already covered by R4 or an earlier real flush. On `ore_ont_4510` on one thread,
+conclusions drop from 1,690,752 to 1,431,073 (−15.4%) and per-classification instructions
+drop by 7.6 to 9.3% across the four assertion-heavy ORE 2015 DL files, with 0.885 to 0.924
+times the base classification time on one thread and 0.911 to 0.963 on four on a Boat
+worker, and 0.764 to 0.921 times on one thread across six further affected development
+files. Exact taxonomy parity holds across all 205 ORE 2015 DL development files that
+classify within 5 GiB, `ore_ont_7192` at 13 GiB, GO, ChEBI lite, 900 generated Horn
+ontologies and all 2,714 valid test fixture input pairs, while both builds identically
+reject `ore_ont_9881` and the 5,036 invalid or reference fixture pairs. See the
+[measurements](docs/benchmarks/el-classification/RESULTS.md#subsumers-in-the-horn-rules-with-individuals).
+
+### Rooted runs omit stably subsumed conclusions before derivation
+
+Rooted OWL 2 DL runs without counting check each context's live clause store before
+deriving single conclusions, partial fold unions, ground product choices and equality
+rewritings, and omit candidates already subsumed by a derivation-stable live non-marker
+clause (roadmap item 1435). Unmodified empty-body root clauses carry `from_root`
+provenance so promoting contexts reuse them safely, with shared root units also setting
+that flag through `unit_fact` outside promoting contexts and when pruning is disabled.
+Skipped subsumption checks and cached equality skips bill one unit of counted Tier D work
+per 128 reads so bounded fallback remains responsive, except that hits on empty-head
+subsumers contribute a fixed one-read debit independent of the denial index.
+`SPARKLES_ROOTED_SUBSUMED=0` disables the rule. On
+`s1-g1-112` with shared facts and merging on Boat `bx_dc4ft2az`, traced conclusions fall
+from 291,963 to 24,508 (-91.6%), counted work falls from 292,638 to 93,569 (-68.0%) with
+matching stored counts (21,975) and HermiT parity, five-run medians improve by 13% on one
+thread and four eager threads, and 4 to 12 more generated ontologies finish within
+524,288 units of counted work. See the
+[measurements](docs/benchmarks/el-classification/RESULTS.md#pre-derivation-subsumption-pruning-in-rooted-runs).
+
+### Cheaper probes for universal-property cases
+
+The opt-in `SPARKLES_ROOTED_TOP_CASES=1` route now folds constant universal-property
+expressions and tautological axioms before collecting case goals, retains cheap named
+equality splits before expanding universal-property cases, shares single-case hub-free
+rewrites directly onto named equality splits, and allows equality-split child branches to
+fall back to universal-property cases while preserving their branch partition and
+disequalities (roadmap item 1500). Completed Horn and OWL 2 EL universal-property leaves
+now also run cleanly after a sibling branch's merge restart, fixing 11 panics on generated
+ontologies. On Boat `bx_eedvgwb6` comparing candidate `crates` tree `dd11a426` against `99691a71`,
+`s1-g1-049` drops from 311,066 to 72,401 conclusions on one thread (322,000 to 76,149 on
+four), `s2-g2-153` drops from 434,215 to 271,362 (435,324 to 272,112 on four),
+`s2-g2-156` drops from 265,554 to 17,481 (278,562 to 18,153 on four), and `s2-g2-209`
+drops from 90,243 to 18,459 under an 8,192 probe while staying at 16,203 at the default
+probe. Across the full unfiltered public cohorts, all 36 work-bound targets, 447
+in-fragment generated files (446 exact HermiT matches plus `s2-g2-150` matching `tc=0` in
+both normalized taxonomy and raw taxonomy bytes), 50 `shoi` and 76 `dl1061` fixtures
+complete on one and four eager threads with exact HermiT parity across every previously
+exact input and all 11 recovered baseline panics. See the
+[comparison](docs/benchmarks/el-classification/RESULTS.md#universal-property-cases-in-rooted-classification).
+
+### Rooted classification by default in OWL 2 DL
+
+OWL 2 DL classification runs rooted by default (roadmap item 823). `Limits::default()` sets
+`rooted`, and the library, HTTP server, CLI and bindings take that default. Disjunctive
+ontologies with individuals, nominals, assertions, object-property keys or the universal
+object property now enter the rooted disjunctive rules automatically instead of leaving
+those axioms out, falling back when an attempt exceeds the rooted conclusion bound, while
+simpler eligible inputs with individuals can still finish in the OWL 2 EL or Horn tier.
+Setting `rooted: false` or `SPARKLES_ROOTED=0` restores unrooted classification for
+differential comparison until item 1430 consolidates the switches, and `el_classify` and
+`incremental_classify` accept `--no-rooted`. Default rooted runs keep
+`AttemptProvenance::OriginalDefault`, preserving named-domain top-property projection (item
+663) on the default path. On Boat worker `bx_azx7qhs7` (release `el_classify` built from
+`65d0e0e2`) across the 206 readable unsealed ORE 2015 DL development files, five files
+(`ore_ont_10321`, `ore_ont_10362`, `ore_ont_15803`, `ore_ont_5857` and `ore_ont_9904`) become
+complete and zero lose completeness. Across the 96 HermiT 1.4.5.519-completed development
+files with individuals or changed answers, all 49 complete Sparkles runs match HermiT
+exactly (65 of 96 exact overall including partial runs) with zero unsound extra
+subsumptions, zero extra unsatisfiable classes and zero false inconsistencies across all 96.
+Across 3,040 fresh generated fixtures (seed `8232026`), all 2,554 complete Sparkles runs
+match HermiT 1.4.5.519 exactly (2,891 of 3,019 exact overall including partial runs) with
+zero unsound extra subsumptions, zero extra unsatisfiable classes and zero false
+inconsistencies across all 3,019 HermiT-completed cases. All 361 EL runs across `ore-el`, development EL files, `go.ofn` and `chebi_lite.ofn`
+produce byte-for-byte identical taxonomies. Quiet Intel `atlas` ABBA qualification of the
+landing binary (`fdf32b0b`, binary SHA-256 `89c2f0f74ecdf4e0`, six rounds per cell) clears
+seven of ten EL benchmark cells within the Intel noise floor using an allocation-free,
+cooperatively polled pre-planner EL and rewrite-trigger scan, leaving `+0.67%` to `+0.72%`
+small costs on `ore_ont_1559.owl`, `ore_ont_3524.owl` and `ore_ont_13482.owl` at one thread
+tracked under item 1690 alongside ORE 2015 DL development timing confirmation on `atlas`,
+while item 1691 tracks the cost of failed rooted attempts and rooted setup on development
+files.
+
+### Kept classification with assertions (item 590)
+
+Datasets now retain unrestricted classifications with `assertions: true` alongside
+terminology-only runs across four independent `(assertions, el_only)` slots under the
+shared 1 GiB retention cap with LRU eviction. Assertion-inclusive slots track exact
+streamed assertion multiplicities under memory admission, compute assertion deltas from
+the commit log with automatic full-scan fallback, reuse cached terminologies across
+assertion-only commits, and pass guaranteed-distinct axiom slices to `Saturation` so
+incremental EL normalization and index patching skip the O(N) duplicate scan. EL
+DL-query instance retrieval reuses the kept assertions slot,
+`GET /$/ontology/{ds}/classification` accepts an `assertions` selector, and durable and
+automatic `classify` jobs support `assertions` in their payload and checkpoint.
+
+### EL classifier code layout and four-element list checks
+
+The OWL 2 EL and Horn classifier now separates its EL and Horn saturation workers from
+the disjunctive worker, keeps cold `WorldSink` Horn rule instantiations in ordinary
+`.text`, places hot saturation and index functions in `.text.sparkles_sat` and
+`.text.sparkles_idx` with 4 KiB input-section alignment requested on Linux x86-64 and
+AArch64 under `sparkles-owl`'s single codegen unit, and checks small subsumer lists four
+elements at a time in 128-bit SIMD registers instead of eight. On `forge`, GO classifies
+6.2% faster on one thread with 9.4% fewer user-mode instructions and stays within 0.30%
+across cold-code perturbations in the disjunctive worker, `dl_rules::drain` and
+`WorldSink`, closing items 722 and 1288, keeping item 1224 open for its four-thread
+`ore_ont_13482` closure criterion and matched historical build comparison, and tracking
+`ore_ont_13482`'s one-thread layout cost in item 1695.
+
+### Real-time co-editing in the Ontology Workbench (item 629)
+
+The Ontology Workbench supports live editor presence and concurrent axiom-level merging
+for one entity. `/$/ontology/{ds}/coedit/presence` and `/$/ontology/{ds}/coedit/stream`
+track active editors per branch, graph and entity with branch-ID isolation, read/write
+and graph authorization, masked delta recomputation under graph, triple and evidence
+restrictions, global and per-principal caps, delta byte budgets, heartbeat TTL expiry,
+access revocation checks and clean shutdown drain. `POST /$/ontology/{ds}/axioms`
+accepts opt-in `merge`, `ifHead` and `entity` to plan non-conflicting concurrent edits
+lock-free across the write's mutation scope, verify the opened head under the writer lock,
+and return `diff`-scoped remote lists or `409 coedit-conflict` with a deterministic
+conflict report. The Workbench UI displays active co-editor presence badges, applies
+non-conflicting remote updates live without unmounting unsaved drafts, keeps Browse and
+non-frame previews on strict `If-Match`, and offers conflict resolution controls to
+review on the latest commit or reload.
+
+### Vocabulary governance and change requests
+
+A governed vocabulary puts one protected release branch of a dataset under editor,
+reviewer and approver roles, set with `PUT /$/vocabularies/{ds}/{id}`. The branch then
+takes merges only through change requests that enough approvers other than the author
+approved at the source's current head. The requirement is kept in `branches.json`, which
+a build with a governed branch stamps format 6, so every merge surface refuses other
+merges with `403 change-request-required` and older builds refuse the dataset. Editors
+open requests with `POST /$/change-requests/{ds}`, reviewers comment and ask for changes,
+and an approver merges an approved request with
+`POST /$/change-requests/{ds}/{id}/merge`, which is bound to the approved head and both
+branch incarnations and meets the branch's gate suites. The merge checks the approvals
+and the caller's role again as it records its intent and runs to its end when the client
+goes away. Every change needs write access, approvals through `group:` and `role:`
+entries count only while the membership can be read again, and records are kept by
+dataset identity in `governance.json` format 1 in the data directory. A server without
+authentication governs no branch, and a persistent server refuses to govern an in-memory
+dataset. Branch requirement changes serialize across vocabulary writes, deletions,
+keep-identity restores and server startup, while new-identity in-place restores reclaim
+the retired identity's records. Non-terminal events reserve the final event slot and
+1 KiB per open request below the 16 MiB file ceiling for terminal merges and rejections,
+merge reconciliation checks release-branch ancestry against the admission baseline,
+deleted branches preserve historical read grants, and both `POST /$/merge/{ds}` and
+`POST /$/change-requests/{ds}/{id}/merge` reject non-boolean `dryRun` values with
+`400 invalid-merge`. The workbench's Change requests page lists and reviews them. This
+completes roadmap item 627.
+
+### The Nom rule in rooted classification
+
+A rooted run with counting takes ontologies in which a nominal, an inverse property and an
+at-most restriction or a functional property meet. The journal's Nom rule names the
+elements that reach a bounded constant by auxiliary constants, numbered by depth so that
+every context and schedule names each with one id, and the root seeds the `owl:Thing`
+consequences at each auxiliary constant on its first arrival. A Nom inference past the
+default depth bound of four, or a lower bound when the constant ID space fills earlier,
+passes the counting bound, and the run then starts again without counting. Across the 41 fixtures that the census found refused for this reason, 32 now
+take the rooted run, and 17 of them are taken whole with HermiT's taxonomy.
+
+### Object-key encoding per key
+
+Rooted classification chooses the reduction of each object key. Keys keep the pair
+encoding while all keys' pair encodings fit the axiom limit, and otherwise move to the
+factored encoding in order of the inclusions they save. Sparse keys with 64 and 96 names,
+which the pair limit refused, now finish with HermiT's taxonomy. The factored encoding
+uses a named enumeration that bounds the key class, for `n + s(m + 1)` inclusions over
+`s` subjects, `n` names and `m` properties. A key with several such bounds takes the one
+with the fewest subjects. Once admitted, neither the bound nor the encoding depends on
+axiom order, and the memory that the bound selection asks for does not either.
+`SPARKLES_ROOTED_FACTORED_KEYS=1` forces the factored encoding and
+`SPARKLES_ROOTED_FACTORED_KEYS=0` forces the pair encoding. See the
+[comparison](docs/benchmarks/el-classification/RESULTS.md#object-key-encoding-per-key).
+
+### Counting by default in OWL 2 DL classification
+
+OWL 2 DL classification counts by default (roadmap item 896). `Limits::default()` sets
+`counting`, and the CLI, the server and the bindings take that default. A run with
+number restrictions, functional, inverse functional, disjoint or asymmetric object
+properties takes them into its case analysis and answers in full when it finishes within
+its bound. An attempt that passes the bound classifies again without counting and
+reports those axioms as before. `counting: false` or `SPARKLES_COUNTING=0` gives the
+classification without counting. The probe of item 768's data attempt now refuses only a
+run with an axiom that needs counting, by the test that decides whether Tier D counts, so
+ontologies with data properties and no such axiom keep the data attempt. A maximum inside
+the filler of a minimum of zero needs no counting, since that minimum is `⊤`, and neither
+does a class of a disjointness that the normalization never reads. The
+universal-property cases of `SPARKLES_ROOTED_TOP_CASES=1` still split a rooted run that
+may count but has no axiom that needs counting. In a four-thread screen on a Boat worker the
+default gives the answer of the
+classification without counting on 203 of the 206 ORE 2015 DL development files that the
+reader takes, and complete taxonomies that agree with Konclude's on ore_ont_6485, ore_ont_6952 and
+ore_ont_10140. In one-thread rounds of the 39 files that a four-thread screen of all 207 files or earlier
+measurements flagged, ore_ont_6485 takes about four times its time without counting, under
+an exception that the maintainer granted for its complete taxonomy, and the other 38 stay
+within twice that time. Seventeen of them read 1.01 to 1.66 times in both rounds without a
+counting attempt, which item 1608 records. The maintainer waived the Intel confirmation
+before the change, and items 1605 and 1606 follow the confirmation on `atlas` and the cost
+of ore_ont_6485. Two generated
+fixtures with self restrictions beside counting gave a weaker but sound answer until item
+1555 resolved item 1607, and
+an ontology whose disjunctive rules count no longer keeps its contexts across edits
+(item 953). `el_classify` and
+`incremental_classify` take `--no-counting`.
+
+### The Horn rules leave unfolded negative existentials out of the table of existentials
+
+A negative existential restriction over a property that chains reach, which the automaton
+of the inverse property unfolds into universal restrictions, also stayed in the index's
+table of existentials, whose rule repeated what the universals send. Roadmap item 693
+leaves it out when the reduced automaton keeps the transition by the property's inverse
+into a final state, as F24 argues. Every unfolded restriction of GO, `ore_ont_14817` and
+`ore_ont_9663` leaves the table, and on one thread the runs derive 4.1%, 7.7% and 7.1%
+fewer conclusions and take 0.39%, 1.14% and 0.70% fewer instructions per classification on
+a Boat worker, with the same taxonomies. The worker's paired rounds do not resolve a change
+in time. On the benchmark host, an Intel Core i5-13500, five paired rounds are faster in
+every round on all three files, with median ratios of 0.995, 0.990 and 0.992. The taxonomies are also equal on the 205 ORE
+2015 DL development files that both sides classify and on 3,537 generated Horn
+ontologies. `SPARKLES_HORN_UNFOLDED=keep` keeps the entries for a comparison. A count on the same files showed that letting a
+conjunction context read its largest member's conclusions would save at most 1.2% of the
+conclusions on the Uberon files, or 5.2% if the member sent only the classes that a rule
+reads, before the cost of the messages between contexts, and that candidate was not built.
+
+### Kept helper threads for the OWL saturation
+
+A saturation on several threads that does not run in Tier D's steps runs its helpers on
+threads that the process keeps between saturations, so a later saturation wakes them
+instead of starting new ones. A kept thread ends two seconds after the end of its last
+job. On a Boat worker, waking seven helpers takes the first worker 16 to 21 us against 79
+to 114 us for starting them. The process keeps separate records of what a wake and a
+spawn last took. The first worker waits as long as the last spawn took before it creates
+threads. Before it wakes kept threads it waits as long as the last wake took and at least
+6 us for each helper, but never longer than the wait before a spawn, and it claims all the
+waiting threads it needs at once or none. With records of 17 us for a wake and 90 us for a
+spawn, a pool that has ended its threads is not restarted after a wake's short wait, and a
+saturation of 25 to 40 us on eight threads wakes none of its seven helpers. Until it
+starts the helpers, the first worker looks at the clock after about a quarter of the
+remaining wait at the rate of its activations since its last look, and after at most 16
+activations, instead of after every activation. Item 819 stays open for the measurement
+on `atlas`.
+
+### Realness only where R7 reads it
+
+The Horn rules with individuals send the realness of a link's source only along a role
+that an at-most restriction of the index can count, and along every role when a property
+chain composes into such a role, since a composed link carries no realness. In the
+global saturation the rule of an existential restriction no longer sends `owl:Thing` and
+the individuals the realness of a predecessor, since the saturation makes them real when
+it initializes them. On `ore_ont_4510` the rules apply 1.76 against 2.04 million
+conclusions on one thread with the same taxonomy. Level 4 of `SPARKLES_HORN_RULES` is
+the new default, level 3 filters only the realness of a link's source, and level 2 keeps
+the earlier notifications for comparison.
+
+### Subsumption buckets and single-premise products in the disjunctive rules
+
+The buckets that the disjunctive rules read to find a clause that subsumes a new one
+keep each clause's signature and a hint that it is dead, so the search skips most
+entries without reading the clause. Each entry grows from 4 to 16 bytes. A product
+whose lists each hold one premise builds its single conclusion in place without the
+copies and records of the general steps. On BioTop, ore_ont_12141 of the ORE 2015 DL
+sample, the two changes remove 3.1% of the instructions of a one-thread run.
+
+### Data atoms in counting classification
+
+Classification with `Limits::counting` takes supported data restrictions, ranges,
+assertions and functional data properties through the datatype checker, beside
+functional and inverse functional object properties and number restrictions, in
+unrooted and rooted runs. With counting, nine ORE 2015 DL development files that left
+axioms out classify completely and match HermiT's taxonomies, among them ore_ont_1445,
+ore_ont_3231, ore_ont_7584, ore_ont_7639, ore_ont_13306 and ore_ont_15273, and with
+counting and the rooted option so do ore_ont_10321 and ore_ont_9904. These complete runs
+take up to about 163 ms on one thread, where the Horn rules took up to 32 ms and left
+axioms out. ore_ont_8273 and ore_ont_15993 make counting attempts that pass the counting
+bound and give their earlier answers in about 539 ms and 199 ms. Classification without
+counting gives the same answers as before.
+
+### Universal restriction lookup on ordinary edges
+
+The disjunctive OWL classifier skips processed clause holders that cannot
+propagate a universal along an ordinary successor edge.
+
+### Rooted maximal literal selection
+
+Rooted classification selects maximal literals in linear time for heads of atoms over
+the local variable, heads whose atoms include a successor term, and function-free
+ground atom heads under the shared ground order. Selection preserves all maximal
+literals in head order.
+
+### Data atoms in rooted classification
+
+Opt-in rooted runs without counting classify supported data restrictions and
+assertions through the datatype checker. Data and mixed keys with singleton
+witnesses compare datatype values and can derive equality between named
+individuals. ore_ont_9904 classifies completely and matches HermiT's taxonomy
+and consistency verdict.
+
+### Rooted universal existentials with small superclasses
+
+Rooted classification treats the filler of a universal existential as empty when
+its superclass is bottom or a nominal smaller than an asserted set of pairwise
+different individuals. The generated C4 reduction finishes within the default
+rooted bound with HermiT's taxonomy. The opt-in switch
+`SPARKLES_ROOTED_WEIGHT_CLAUSE_HEADS=1` orders rooted clauses by length with
+extra weight for the head and omits normalized tautological product unions.
+With the switch enabled, part022 p01 finishes within the same bound with
+HermiT's taxonomy in every selection and marker mode tested.
+
+### Rooted Eq looks up the partners of blocked equalities (item 1521)
+
+With equality blocking on and no self restriction or irreflexive role in the ontology, a
+rooted run now finds the partners of `x ≈ u` from the two query forms the blocking admits
+instead of scanning the stored clauses, in both premise orders. Outside a query context the scans are skipped,
+and in a query context `x ↦ u` reads only the class's unit. A new literal over x skips the
+stored equalities over x while no live clause holds `x ≈ f(u)`. An ontology with a self
+restriction or an irreflexive role keeps the full scans. Conclusions, work counts and taxonomies are unchanged on the
+167 development inputs measured, and the partners Eq examined for `x ≈ u` fell from about
+1.65 million to 181,000. User-space instructions fell by up to 5.6% on the `shoi`
+fixtures. `SPARKLES_ROOTED_EQ_PRESCAN=0` restores the full scans. Debug builds check each
+skipped scan against the admission test. The live count adds 8 bytes to each store's term
+index, and its flag on each stored clause fits in existing padding.
+
+### Conditional contradictions under a body literal (item 1525)
+
+A context's store of the disjunctive rules keeps each clause with an empty head and a
+nonempty body under one literal of its body. The search for a stored clause that
+subsumes a new one reads only the buckets of the new clause's body literals, so a new
+clause with an empty body reads none, and the answers are those of the scan of every such
+clause. In the ORE 2015 DL development runs that finished, the lists and buckets that the
+searches reach are 2.9 to 4.6 times shorter in total, and Boat's timings left the
+difference unresolved. Each context's store
+takes 32 bytes more. `SPARKLES_DL_ANCHOR_CONTRADICTIONS=0` restores the single list, and
+item 1565 follows the backward pass, which still reads every stored clause.
+
+### Counted loops in Tier D
+
+The disjunctive and rooted rules count the current element as its own neighbour when a
+self restriction, a reflexive property or an equality gives it a loop on a counted role.
+A maximum then merges the element with a successor, its predecessor or a named
+individual, and the rooted rules count a named individual and its successor terms the
+same way. Such runs keep their self and reflexive axioms instead of falling back.
+
+### Witness terms of each holder beside counted loops
+
+A run without the rooted option that counts a loop and has a minimum of two or more gives
+each minimum a holder whose witness terms differ under it, as a rooted run does, in place
+of witness classes disjoint everywhere (roadmap items 1555 and 1607). A holder can then be
+one of its own witnesses, and the run keeps its self and reflexive axioms. That chosen
+holder-conditional encoding disables number-order rewrites. The fixtures sriq-019 and
+sriq-033 (item 1607) take every axiom with counting and give HermiT's taxonomy, and 23
+more fixtures of item 603 leave fewer axioms out than before. A run that passes its bound
+with these witnesses retries without holder-conditional witnesses before dropping
+counting. When OWL 2 EL took no self or reflexive axiom, that retry uses globally disjoint
+witness classes, leaves self and reflexive axioms outside OWL 2 EL out and reported, and
+retries on one thread when `Limits::dl_steps` is false on multiple threads. When OWL 2 EL
+already took a self or reflexive axiom, disjunctive normalization declines the
+disjoint-witness route and the classifier falls back to the Horn rules while keeping that
+EL axiom. In approximate development measurements on a Boat worker, `sriq-010` takes that
+retry and gives the earlier answer after about 385 ms instead of about 10 ms, which item
+1670 follows.
+
+### Data attempts in Tier D take more constructs and keep their contexts (items 1387 and 1388)
+
+An unrooted Tier D data attempt now takes universal, maximum and exact data restrictions in
+negative positions through their duals, `DisjointDataProperties` over checker properties
+and datatype definitions outside OWL 2 EL, which declined the attempt before. The valid
+clauses of a checker component are enumerated over connected sets of its atoms, so
+sixteen or more atoms no longer decline a component by themselves. A component
+declines before its first check when it has more heads than the cap of 65,536 or the
+square of its element count passes 64 times the cap, and later when its generated sets
+and checks pass the cap, a check meets a checker bound or a value space is one the checker
+does not count. The graph of links covers only the properties of a component's elements
+and those above them, with lists of disjoint partners, so a component of many properties
+and few atoms holds tables linear in its properties. The pairs of a data property
+disjointness are admitted before they are reserved, against the caller's limit and the
+pool's grant with every list that is live while they move, in Tier D and in the Horn
+normalization, and
+the largest cardinality, 4,294,967,295, is taken on the left. A disjointness of checker
+properties or a datatype definition outside OWL 2 EL asks for the attempt when no data
+restriction does.
+HermiT 1.4.5 gives the answers that the new tests pin for every construct the attempt now
+takes. A probe that asks for an attempt ends its pass before the Horn normalization and
+the index, and a data restriction over several properties no longer asks for an attempt
+that would decline. An attempt keeps its contexts for an edit whose axioms name no data
+property, datatype or literal, and after a decline in a component's clauses such an edit
+runs the pass without the attempt again, whether it adds or removes axioms, and keeps the
+cause of the decline for the next such edit. A kept run
+whose probe refuses for what its interner holds starts again from nothing when the
+interner may hold an earlier Horn normalization, unless the axioms alone refuse the
+attempt.
+A run that takes the attempt builds one index where it built two, and the nineteen ORE
+2015 DL development files that parse give the same answers as before.
+Components past the cap, edits of data axioms and the restarts of kept runs whose EL part
+holds what the probe refuses remain open as items 1595, 1596 and 1597.
+
+### Inferred ontology reads and entity reports over MCP and the CLI
+
+`sparkles ontology` adds `entities` and `entity` subcommands for local databases and
+remote servers in text and JSON forms, matching `/$/ontology/{ds}/entities` and
+`/$/ontology/{ds}/entity`. The CLI read commands `summary`, `axioms`, `entities`,
+`entity` and `check` take `--inferences` to include materialized inferences and report
+their freshness (on stderr for non-JSON `axioms` output, using the `Sparkles-Inferences`
+header that `GET /$/ontology/{ds}/axioms?format=ofn&inferences=true` now emits), while
+offline file checks refuse the flag.
+
+MCP adds the read-only tools `ontology_entities` and `ontology_entity` in the `explore`
+and `admin` profiles, and `ontology_axioms` (listing mode), `ontology_entities` and
+`ontology_entity` take `inferences` with freshness metadata in the response under caller
+graph visibility and result byte budgets. Edits through `ontology_axioms` refuse
+`inferences`.
+
+### Classification with the assertions by default (item 1279)
+
+A classification reads the assertions the store or the file holds with the terminology by
+default, in Rust, over HTTP, in the Python, Node.js, JVM and FFI bindings, and in
+`sparkles ontology classify`, so an ontology with individuals answers for the whole
+ontology. `assertions: false` and `--no-assertions` classify the terminology alone, as
+the default did before, and `--assertions` stays accepted. A default run whose
+assertions have no logical content and all map to axioms answers as the run of the
+terminology alone, which the dataset keeps and reuses, and its `classificationSource`
+reports `producer.assertions` false. A default run over assertions with logical content
+is not kept, and roadmap item 590 records keeping it. A default run that writes its
+taxonomy refuses any commit between the classification and the write. The read that
+decides whether the assertions add nothing decodes them under the request's memory
+budget. Every classification counts the triples of a SWRL rule as unmapped, since it
+cannot run the rule. A rule's atom lists already mapped to no axiom, and its own SWRL
+triples now count too, so a rule without a list, such as a `swrl:Imp` typing alone, no
+longer answers complete. That includes the triples of a SWRL predicate that the ontology
+declares an annotation property, which the terminology reads as annotation assertions, in
+a store, in a file read from triples or from axioms and in the working ontology that the
+`classify` step of a chained command reads. Their search keeps a count and a bounded
+sample under the memory budget. Roadmap item 1302 records the chained transformations,
+which still read those triples as assertions. The OpenAPI document lists `assertions` as a query parameter of the
+operation. The Ontology Workbench asks for the terminology alone, since it reads the
+kept classification.
+On GO, whose assertions have no logical content, the default costs nothing measurable.
+On GO with 400,000 individuals, each with one class assertion, the default answers
+complete and consistent where the terminology alone answered `unknown`, in a median of
+8.92 s cold against 5.86 s on an 8-vCPU Boat worker, and a repeat takes about 3.1 s
+instead of 2 ms, with the peak resident memory about 2.5 GB instead of 1.7 GB. These are
+approximate single-host numbers. See
+[the F24 outcome](docs/specs/F24-owl-classification/SPEC.md#classification-with-the-assertions-by-default).
+
+### Ontology classification, DL queries and Manchester parsing over MCP and CLI (items 586 and 661)
+
+MCP adds `ontology_classify`, `ontology_dl_query` and `ontology_parse` alongside `ontology_axioms`. `ontology_classify` runs OWL 2 EL, Horn and disjunctive classification with class descriptions, bounded class frames, `elOnly`, `partial`, `strict` and `expansion` under caller-scoped graph visibility, import-map resolution and MCP limits, and supports taxonomy writes to a `target` graph with `dryRun`, `changes`, `ifHead` and compact committed-write receipts when updates and write grants allow them. `ontology_dl_query` and `ontology_parse` evaluate DL query expressions in Manchester, functional-style or JSON form and parse Manchester syntax against the ontology's vocabulary, prefixes and import map, returning `invalid-manchester` with UTF-16 spans and bounded candidates (`candidateCount`, `candidatesTruncated`) on parse failure. The CLI adds `sparkles ontology dl-query` and `sparkles ontology parse` against local databases (`--loc`), ontology files (`--file`) and remote servers (`--server` with `--dataset`), reporting unknown satisfiability or consistency statuses and Manchester span diagnostics.
+
+### Git ref import and inbound webhooks (F25 Phase 3, item 460)
+
+Sparkles imports canonical Git trees from a Git ref onto `git/<remote>/<ref>` tracking
+branches as net-change commits through `Dataset::import_git_ref` and `sparkles git import`,
+without touching the repository's working tree or index. A tracking branch starts at its
+target's empty genesis commit, so a first import adds data to a populated target and
+deletes none. A cloned dataset, whose first commit holds its data, refuses to start one,
+and so does a restored dataset whose first commit history can no longer reconstruct. Imports merge into a target branch with F09 under the `none`, `fast-forward` or
+`merge` policy, and repeated fast-forward syncs succeed while the target has no change of
+its own. That check runs in the F09 merge through the new
+`MergeOptions::require_unchanged_target` by stored quad identity, so a target that replaced
+a blank node with an isomorphic copy is refused. F09 computes it against the heads it read
+before it takes the target's writer, and publishes only when the target's head has not
+moved by then. The check also applies when the tracking branch has not moved, so a repeat
+sync of an unchanged ref is up to date only while the target still holds the merge base's
+quads, and every sync pays for it. A target with several merge bases is refused before F09
+builds a virtual base. The check compares the commits' quad counts before it reads any
+change, and otherwise holds both branches' changes as stored keys without decoding quads.
+Where the change log supplies history that the write-ahead log no longer holds, it keeps
+one entry per logged change, so its memory follows that history's churn. Branch names under `git/` are reserved for the importer and make `branches.json`
+format 5.
+
+The server configures remotes in a versioned `git-sync.json` through
+`/$/git-sync/{ds}/config` and reads repositories only under `serve --git-sync-root`. The
+webhook route verifies GitHub and Standard Webhooks HMAC-SHA256 signatures and deduplicates
+deliveries by their signed content. The manual sync route needs unrestricted write and
+F09's merge grants, and configuring remotes needs admin on every branch and graph. Runs
+execute as `git-import` durable jobs, which only the server submits and claims and no
+schedule stages, through a dispatcher that also resumes work after a restart. Git
+commands run in their own process groups under a deadline that bounds the import, and on
+Unix their output is read without blocking and closed at return, so a helper that leaves
+the group cannot keep a reader alive. A fetch from a configured remote resolves the remote's effective URL, including
+`url.<base>.insteadOf` rewrites, and its transport settings from one configuration snapshot,
+pins them through Git's `GIT_CONFIG_COUNT` environment rather than the `git fetch` command
+line so later configuration changes cannot redirect the fetch and Sparkles omits the primary
+URL, proxy settings and secondary URLs from its `git fetch` process arguments, and a failed
+fetch withholds git's standard error. The worker renews its lease from a second
+thread while git commands run (starting with the initial repository probes) and the tree
+is read, and a failed renewal stops the running command. It checks the live attempt without
+writing right before each dataset change publishes, including each prefix operation.
+
+### Deferred marker notices in rooted classification
+
+The marker repair defers notices of processed root units until a ground return body
+needs them. With shared facts and merging, the borrowed-input run of ore_ont_14924
+finishes after 325,143 conclusions and gives HermiT's taxonomy. The cautious merge-only
+run of shoi-022 and the 300-different-individuals fixture finish within the rooted bound
+with repair enabled. Item 1425 tracks the returned products that still take the eager
+merge-only run of shoi-022 past the bound.
+
+### Rooted OWL cardinality counting
+
+A rooted run with counting enabled includes role atoms from the local element
+to named individuals and their successor terms when applying object maximum
+cardinalities. A qualified edge keeps the conditions and alternatives of its
+role and filler premises, so a query-dependent merge stays conditional.
+
+### Serial WAL commit measurements
+
+The unified commit path meets the native writes benchmark's 10% p50 and p90 limit
+in all eleven serial cases on `forge`. In the comparison of `3ba8f6d6` and `a599af6a`,
+annotated inserts took 24.3% to 25.4% less time at p50. Item 1490 follows the measured
+costs for commits without messages. See the
+[writes results](docs/benchmarks/writes/RESULTS.md#serial-latency-of-the-unified-wal-path).
+
+### The Horn rules with individuals against Konclude (item 885)
+
+On `atlas`, the classifier at a599af6a classified the 47 Horn files with individuals,
+functional data properties or top properties of the ORE 2015 DL development set faster
+than Konclude 0.7.0-1138 on every file in every round, on one and four threads. The
+geometric mean of the classification ratios is 0.087 on one thread and 0.084 on four, and
+Sparkles' read plus first classification takes 0.18 and 0.15 of Konclude's process wall time. Every taxonomy equals HermiT's on
+the 44 files with a HermiT reference and Konclude's on the other three. `ore_ont_8737` and
+`ore_ont_16744`, which took 34 and 43 s on four threads when item 692 landed, take 1.5 and
+1.8 s. No file needed a follow-up item.
+
+### Rooted classification work bounds
+
+Object keys bounded by an enumeration of named individuals generate rules only
+for pairs of those subjects. Value restrictions on the universal object property
+simplify to `owl:Thing`, and the root omits promotions subsumed by live root clauses.
+s2-g2-011 and the premerged shoi-022 fixture finish within 524,288 conclusions on
+one and four eager threads with HermiT's taxonomies.
+
+### Self restrictions in disjunctive classification
+
+Disjunctive and rooted classification now take `ObjectHasSelf` and reflexive
+properties. The classifier canonicalizes loops across inverses and equality,
+including loops formed when a rooted equality joins the endpoints of an
+asserted property. Runs that need to count a loop still fall back and report
+excluded axioms. `ore_ont_12107` gives HermiT's taxonomy with no excluded axioms
+with counting and a raised work limit.
+
+### Factored object keys in rooted classification
+
+Set `SPARKLES_ROOTED_FACTORED_KEYS=1` to try a rooted object-key reduction that
+generates one family of class axioms per named subject. A two-property key over
+64 names generates 256 inclusions. Pair enumeration remains the default because
+factoring can increase saturation work and cause a rooted run to fall back.
+
+### A rooted run ends its work sooner after a stop (item 1260)
+
+An activation of a rooted run now ends at the first conclusion after a stop of the run.
+Before, it applied and stored up to 4,096 more conclusions before its next check of the
+bounds. The root's flush ends when a stop interrupts the rules on a clause, before it offers
+that clause to the registered contexts. It also ends when the root derives the empty
+clause, and the root derives nothing more until its activation applies that clause. Before,
+the flush offered the clause and went on to the next ones. The empty clause also ends the
+inference that derived it, so its later conclusions and products admit no scratch and
+cannot stop the run before the activation applies it. The marker pass that `Limits::rooted_decline` and
+`SPARKLES_ROOTED_MARKER_DIAG` run after a rooted run saturates now checks the deadline and
+cancellation as it copies the contexts and counts the pairs, reading each list entry by
+entry so that no more than 1,024 entries pass between two checks, and a stop ends the run with
+`Error::Cancelled` or `Error::Timeout`, as the later stages of a run with `Limits::partial`
+already did for a stop after its saturation finished. The last step of a wide product has checked the bounds
+between its unions since item 1291, and a new test covers it. Rooted runs never run in
+steps, so the root's give-way after an offer in a stepped run, which matches the flush of
+another context, is not reached by any driver. Item 1510 follows the activations of runs
+that have neither a root nor named-domain rules, which still check for a stop after every
+4,096 conclusions. Answers of runs that finish are unchanged, and rooted runs stay off
+by default.
+
+### Fewer repeated counting products (item 1232)
+
+When a new unit of a restriction replays the clauses of a successor that already had an
+edge, it now leaves out each clause with no need that the unit satisfies, since Pred
+already made those products with the same premises. A ground product of Hyper or of the
+at-most rule at a constant holds its first 4,096 fresh choices and derives only those
+that contain no other choice. A context that promotes conclusions to the root derives
+every choice as the product makes it. The held choices and their comparison are charged
+to the memory budget before they are built and given back once they are done. The replay
+filter and the comparison's signatures and pairs check the run's bounds at least every
+1,024 reads, even inside one wide clause or choice. `SPARKLES_COUNTING_LATE_EDGED=0` and
+`SPARKLES_ROOTED_GROUND_PRUNE=0` restore the earlier behaviour, and exactly
+`SPARKLES_COUNTING_LATE_EDGED=2` selects the unsound control that replays none of those
+clauses.
+
+f1-chain c2766 and c3138 finish within the rooted bound on one and four threads with
+cautious expansion, and the generated qualified at-most set gains 4 complete answers.
+No configuration of the generated sets or the gate corpora lost an answer, no complete
+answer that HermiT checked disagreed with it, and their DL work fell by 0.33% to 0.46% on
+the rooted routes.
+Roadmap items 1465, 1466, 1467 and 1576 follow the remaining at-most cost, a fixture for
+the kept replay, pruning in contexts that promote to the root and the unbounded cost of
+comparing waiting choices, which a constructed product raises from 1.74 ms to 844 ms.
+
+### Licence gates on export and publication
+
+Graph Store downloads, dumps, repository backup creation, Git exports and
+linked-data documents warn when the catalog cannot clear the exported data for
+redistribution. `--license-policy enforce` refuses these exports. Warned HTTP
+responses carry `Sparkles-License-Warning`, and offline commands print one warning
+to standard error. The administrator's NOTICE records the attribution and licence
+obligations.
+
+### Durable and automatic classification (item 589)
+
+A classification can run as a durable job of the built-in `classify` kind, which the
+server's own worker claims and runs without a request deadline. The run renews its lease,
+stops when it is cancelled or the server drains, and is classified again after its retry
+when a drain or a restart interrupts it. Its publication replaces the definition's graph with the taxonomy and its
+PROV-O provenance, and its checkpoint records the classified commit. A run of the whole
+dataset becomes the dataset's kept classification of that commit. `GET`, `PUT` and
+`DELETE /$/ontology/{ds}/auto` configure automatic classification after commits, with a
+debounce and a maximum delay as `/$/reason/{ds}/auto` has. Commits that arrive while a run
+waits are classified together, and the taxonomy's own commit is not classified again.
+A submitter must read every graph and write the taxonomy's graph under a view that
+protects no triple, the publication replaces that graph under the writer, and a refused
+automatic submission is tried again after a growing delay.
+
+#### Format
+
+`jobs.json` stays at format 1 and may define the `classify` kind, which earlier releases
+refuse. The automatic classification is kept in `ontology-classify.json`, format 1.
+
+### Atlas timing of the streamed response hand-off (item 534)
+
+A pool-routed cursor opens and serializes in one blocking task, and an eligible
+`execution=auto` cursor drains in place before it hands off to a streaming producer. On
+`atlas` at 1.05M triples with 12 threads, dcdf4726 against 5369883f saved 61 to 89 µs of
+streamed wall time on the nine queries under 1 ms, and a streamed answer took 0.08 to
+0.20 ms more than an eager one on them, against 0.17 to 0.29 ms before. Every cell of the
+run failed the same-binary spread diagnostic, so item 534 stays open for a valid
+comparison of fbe62c12 against 5369883f. Item 1680 investigates the slower observations in
+the other modes across the range, and the
+[synthetic results](docs/benchmarks/synthetic/RESULTS.md#streamed-response-hand-off-on-atlas)
+give every ratio.
+
+### Verified source loads and vocabulary policies
+
+Source recipes verify pinned distribution checksums and replace the listed graphs in
+one commit. The source manager supports load manifests and reloads, deterministic
+import locks, public metadata harvest previews, vocabulary graph bundles and IRI
+reservations. The HTTP API, `sparkles source` and the MCP catalog tools expose the
+operations. The Sources page registers URLs, builds recipes and shows provenance.
+
+#### Format
+
+`resources.json` uses format 3 when a vocabulary sets `iriPolicy`. Recipes, load
+plans, import locks and commit-bound load manifests start at format 1. Persistent
+backups include source manifests through the captured commit.
+
+### Rooted runs leave out equality rewrites into held units (item 1406)
+
+A rooted run without counting now leaves out an Eq rewriting whose rewritten literal a
+context already holds as a live unit of its store. A context that sends its ground facts
+to the root uses only units that the root delivered. The unit subsumes every conclusion of
+such a rewriting, so a completed saturation stores the same clauses in every context and
+the bound counts fewer conclusions, which lets some bounded runs finish. s1-g1-112 of item 805's generated ontologies finishes within
+the rooted bound with HermiT's taxonomy after 300,911 conclusions, where it needed
+531,154 and passed the bound. On the generated ontologies that finish on one thread, with
+and without shared facts and merging, the live clauses of every context are the same
+with the rule on and off.
+`SPARKLES_ROOTED_EQ_UNITS=0` turns the rule off, and rooted runs stay off by default.
+Item 1435 follows the repeated conclusions that remain.
+
+### The rooted bound scales with the named classes (item 1061)
+
+The bound of a rooted run without counting is now 32 derived conclusions for each visible
+named class when that is more than 524,288, which is the case above 16,384 classes.
+ore_ont_15803, with 398,583 named classes, needs about 3.8 million conclusions and now
+finishes with HermiT's taxonomy on one and four threads, where it passed the fixed bound
+and gave its default answer. `SPARKLES_ROOTED_BOUND_PER_CLASS=0` keeps the fixed bound. An
+explicit `Limits::dl_work`, the adaptive bound of the stepped schedule and the counting
+bound keep their precedence, and rooted runs stay off by default. Item 1061 closes with
+shoi-022 finishing within the bound under shared facts and merging. Items 1405 and 1406
+follow the 33 generated ontologies that still pass the bound, and item 1337 follows
+ore_ont_14924, which now passes it because of the marker repair's charges.
+
+### Local universals under the rooted marker repair
+
+When a live ground marker supplies a local universal premise, the rooted run defers
+the alternative singleton premise with one ground condition. The nested-condition
+family finishes within the default rooted bound and matches HermiT's taxonomy with
+the marker repair enabled. Items 1515 and 1516 track disjunctive discharge and root
+returns that still need a completeness argument.
+
+### Universal-property cases in rooted classification
+
+Small rooted runs can replace the universal-property hub with cases over class
+nonemptiness under `SPARKLES_ROOTED_TOP_CASES=1`. The probe, cases, constant merges
+and named equality splits share the original work bound. Completed consistent leaves
+contribute closed classification and instance answers over the input signature.
+All 36 generated ontologies in the work-bound cohort match HermiT within
+524,288 conclusions on one thread and four eager threads.
+
+### Faster failed counting attempts in OWL classification
+
+A classification with counting requested, whose counting run passes its bound, now costs
+little more than the classification without counting. Unless the run is rooted, the run
+that starts again without counting takes the attempt policy of a run without counting, with the bound of
+`Limits::dl_attempt_work`, the limit on the width of a product on one thread and the
+driver without steps, where it had a bound of 4 million conclusions of its own. A run that
+counts also charges the candidate entries that its Pred rule reads to its bound, one
+conclusion for every 16, and checks its bounds during those scans, so that an attempt that
+reads millions of restrictions without deriving anything gives up. On one thread on a
+Boat worker, ore_ont_541 of the ORE 2015 DL sample with counting requested takes 1.08 times its run
+without counting, where it took 3.39 to 3.51 times, and ore_ont_14817 takes 1.23 to 1.49
+times, where it took 3.35 to 3.74 times. A quiet Intel host has not yet confirmed these
+figures. The 206 development files that give a
+taxonomy give the same taxonomies with counting as before. On four threads the run after
+a failed attempt no longer ends at 4 million conclusions, so ore_ont_14817 and
+ore_ont_9663 with counting requested cost about what their runs without counting cost.
+`Stats::dl_work` counts the charged entries with the conclusions. Counting stays off by
+default.
+
+### Combined SHACL and ShEx write-time validation
+
+A dataset can enforce both languages with independent modes, data graphs and baseline
+policies. Writes and merges evaluate both guards on the same candidate state and return
+one report section per guard. ShEx can combine a checked file copy with ShExR from named
+graphs. Both `shex validate` and `validation` accept the local outbound policy flags
+for schema imports.
+
+### Dataset storage quota accounting
+
+Dataset quotas now exclude unused write-ahead log, delta vocabulary and change-log
+segment space independently for each branch. Change records and sealed segment indexes
+count toward the shared quota.
+
+### Rooted counting rule dispatch (item 1535)
+
+Rooted counting looks up qualifier and maximum rules by role and holder when a table
+has at least 128 rows. Skipped rows are still charged to the work bound, so work counts
+and the reads where a work bound stops a run match the scan. Rooted runs whose counting
+tables are all shorter build no lookup tables and keep the scan. On padded generated
+inputs with 129 and 257 rows the lookup took 0.81 to 1.02 of the scan's time, below 1
+in 11 of 12 rounds, in approximate development timings.
+
+### Ordinary counting rule dispatch
+
+Role premises in ordinary counting look up maximum, lazy cardinality and
+qualification rules by the role each rule requires. Matching premises retain
+their original order. The classifier charges the lookup tables to its memory
+budget and uses the scan when it cannot admit them.
+
+### Counting with the order between number restrictions
+
+A run that counts without the root, with `Limits::number_order`, blocks a minimum by a
+stronger minimum that holds under the same clause, applies the inclusions between
+minimums that the order generates to units only, names each negative existential
+restriction over a simple role, and normalizes an exact or minimum cardinality on the
+left of an axiom with the axiom's other conjuncts as its guard. With these,
+ore_ont_6485 of the ORE 2015 DL sample classifies with counting and gives Konclude
+0.7.0's taxonomy, as the two versions of the Protein Ontology already did with the order. F24 records the argument for each change
+and the second idea of item 896, a positive existential restriction left unexpanded
+where its negative name holds, which is not built. Counting stays off by default, since
+ore_ont_541 and ore_ont_14817 cost 3.4 to 3.5 times their runs without counting with
+counting requested, in approximate measurements on a Boat worker. Roadmap items 1395 and 1396 follow them.
+### Lemmas of the rooted selection and ground-body cut
+
+Item 1220 records single-edge Pred transport, Join with exact producers in any holder,
+and ordinary-edge simulations of the query core's forward Eq rewrite and of Factor.
+Rule tests witness these steps, the blocked second Pred hop for a conditional head over
+a constant's successor, loss of maximality after Join, and the two repaired partner
+lookups with the repair on and off. The proof still needs producer availability or
+replacement reducts across successors and the remaining query Eq and Factor cases.
+
+Item 1220's proof work closes the fourth and fifth obligations of item 1250's ground-body
+cut and the finite part of the sixth, and an independent audit checked each argument against
+the code. No body of a context other than the root holds a literal over a successor term of
+a constant, so a ground body literal is always over constants and Join takes it as its pivot.
+The flags of the selection and the cut follow the bodies of the clauses that reach the rules,
+so no clause with an empty body is cut. The fifth obligation is vacuous under the hypotheses
+of the stage of facts, since a live subsumer of a producer has a literally empty body. The
+filter of the return passes the two uses of the return that the argument makes, relative to
+the availability of the producers and a completed saturation. The discharge in
+the query context is stated for literals that a clause with an empty body produces in that
+exact form, and not for every literal that holds in the model. Unit tests check the bodies
+and the flags after every finished saturation of the `shoi`, nominal, key and top-property
+fixtures and eleven new ones, in the default arm, the cut with the selection off and the
+uncut control, with expected flags computed independently of the rules. The census of the
+query case reads every maximal literal of a clause. A setting of the
+three switches and the Join exemption for a test's thread lets one test binary run every arm.
+The first three obligations, counting, the completeness of the repaired selection and the Eq
+and Factor query case stay open. A set of 1,500 generated ontologies built around them gives
+8,889 complete answers in 9,000 runs and none that differs from HermiT 1.4.5. The selection
+without its repair, which is known to lose, also agrees there, so the set is regression
+coverage only. The rules are unchanged.
+### Inferred ontology views use the displayed reasoning source
+
+Browse and Workbench named-class frames read their initial clauses from the kept
+entity report. A separate disclosure pages through the taxonomy axioms that mention
+the selected IRI using the same result and commit. When the kept result is missing
+or stale, Browse and Workbench offer an explicit classification or a read of a
+fresh materialization at the frame's scope. Property and individual trees and frames report kept
+classification availability and read matching fresh RDFS or OWL RL materializations.
+Kept property and individual entailments and explanation links remain in items 1380
+and 1381.
+
+### Cancellation and deadlines in datatype search
+
+The OWL datatype solver checks for cancellation and deadline expiry during each search
+node's feasibility and count-bound scans, with at most 1,024 visits between checks.
+An interrupted solve reports a stopped classification.
+
+### Data restrictions in Tier D (item 768)
+
+An unrooted classification without counting whose disjunctive rules were closed only by
+its data properties, or whose disjunctive rules left axioms out for their data
+restrictions, now starts again with every data component on the datatype checker. Tier D
+then takes the data restrictions, domains, ranges and functional data properties as
+checker atoms, with the valid clauses that relate each component's atoms. The pass
+declines as a whole, and the run answers as it did before, when anything would be left
+out, when the clause enumeration of a component passes its cap of 65,536 sets and checks
+or a checker bound, or when the Horn rules would take an axiom that Tier D leaves out. On
+the ORE 2015 DL development files that the item selected, ore_ont_11401 and ore_ont_7525
+now leave no axiom out where they left 15 and 12 out. On a Boat worker an uncommitted
+development build of the attempt, before its final preparation and publication of the
+clauses, took about 0.9 and 1.0 ms before and about 4.1 and 3.2 ms after, which were the
+times of the same files without their data axioms. Item 768's acceptance measures the
+current path. The ten other files keep their tier and their axioms left out.
+A data attempt keeps no contexts, so the next edit of such an ontology classifies from
+nothing, and after a declined attempt only an edit that removes no axiom and adds axioms
+inside OWL 2 EL and neutral to the tier keeps the contexts of the pass without it. `Limits::tierd_data`, which `SPARKLES_TIERD_DATA=0` turns off, keeps runs on the
+previous path. The rooted run's data and runs that count remain open as items 1385 and
+1386.
+
+### SERVICE enhancer cache slices, disk tier, management functions and parallel requests
+
+The cache of remote SERVICE results keys an entry without the outermost LIMIT and OFFSET
+of its request, so a request whose solutions all lie among an entry's rows is answered
+without a request. A short response is not taken as the end of the result, since an
+endpoint may cap its responses. Entries expire after `--service-cache-ttl` seconds
+(3,600), which changes the earlier behaviour of keeping them until eviction. The server
+keeps entries per credential with its OIDC scopes, endpoint, dataset branch and graph
+view, where it used to key them by principal and endpoint. A persistent dataset whose
+`service-cache.json` sets `disk` keeps its entries in `service-cache/` across restarts,
+under a cap and least recently used eviction, in files of the new kind `service-cache`
+(version 1) that hold neither the caller's scope nor credentials. A read-only server
+leaves the directory alone. Jena's `se:cacheLs` lists a caller's own entries, and
+`se:cacheRm` removes them for callers with `admin` on the dataset through the request's
+endpoint when the server runs with `--service-cache-mgmt`. `parallel+n` keeps up to `n`
+requests of a loop in flight, capped by `--service-parallel-max` (4), with the answer of
+one request at a time. The requests of a wave share the outbound time that is left, and
+admit their solutions as they arrive. A failure once the outbound time is spent now
+fails a remote loop under SILENT too, and the eager remote loop charges its answers until
+it joins them. This completes roadmap item 38.
+
+A response cut short by the request's own LIMIT is kept only when it ends at that limit,
+so an endpoint that sends more rows than it was asked for leaves no entry. Under graph
+guards the entries of a view are kept apart from those of every other view. A removal
+reaches the disk before the memory tier, a lookup between the two cannot bring the entry
+back, and a removal that the disk could not sync fails the query. SERVICE caching now
+applies in the WHERE clause of an UPDATE, which shares the store's cache, and
+`se:cacheRm` works there with the same right. A query that calls `se:cacheRm` inside
+EXISTS is refused at planning unless management is enabled, and neither function's
+results nor a LATERAL that calls them are kept in the query result cache. Listings show
+only http and https endpoints, without user information, query string and fragment, and
+every other endpoint as `urn:x-sparkles:unlisted-endpoint`. A wave of parallel requests
+that runs out of outbound time fails under SILENT as one request does, and the shares of
+a request's time keep one ledger. Entries read back from disk are admitted against the
+query's memory before they are decoded. The Fuseki converter reports a dataset that turns
+`enableMgmt` off under a server that turns it on, since Sparkles would allow it.
+
+- **Rust compatibility.** `QueryOptions`, `StoreOptions` and `OutboundPolicy` have new
+  public fields, so a literal that names every field needs them. `ServiceCache::get`
+  takes the request's `Slice`, and `ServiceCache::put` takes the key's `Parts` and the
+  `Slice` of the response. `ServiceCache::remove_in_scope` returns `Result<u64>`, and
+  `ServiceCache::clear`, `DiskTier::remove` and `DiskTier::clear` return
+  `std::io::Result<()>`. `DiskTier::remove_in_scope` is no longer public, and
+  `DiskTier::resize` and `DiskTier::retire` are new. `svccache` exports `CACHE_LS`,
+  `CACHE_RM` and `UNLISTED_ENDPOINT`, and `StoreOptions::service_cache_files` is a new
+  public field.
+
+### Entity and axiom reads from the kept classification (item 588)
+
+`GET /$/ontology/{ds}/entity` and `GET /$/ontology/{ds}/axioms`, the library's wire `entity`
+and `axioms` operations, and the new `Ontologies::kept_entity` and `Ontologies::kept_axioms`
+take `classification=kept`. The entity report gains a
+`classification` member with the kept read's status, result and outcome and the first
+pages of the class's direct parents, children and equivalents. The axiom listing pages
+the `SubClassOf` and `EquivalentClasses` axioms that the kept taxonomy infers, in the order
+of a classification's `format=ofn`, walking the retained taxonomy and charging each page's
+rows to the memory budget and the server's query memory pool, which admits the HTTP
+listing. A miss classifies nothing and answers null pages, and every answer to a `GET`
+that names the selector is `Cache-Control: no-store`, including the refusals of
+branch selection, authentication, the rate limiter and the pool that come before the
+route. A stop or a
+deadline ends a listing while it scans, renders or serializes the page.
+
+`Ontologies::at_snapshot` and `FfiReadTxn::ontology_call` answer reads at a snapshot that a
+read transaction or a historical view holds. They refuse a snapshot of another dataset or
+branch or of a separately opened copy of the dataset. The methods that take a state accept
+only the pinned snapshot, and the request's `at` only at its commit. An unpinned handle's
+`open_at` and `head_at` also refuse a state of another dataset, branch or copy before they
+read a cache, and `kept_entity_at_opened` and `dl_query_opened` refuse an ontology opened
+from one. A pinned
+classification or DL query of an older commit never replaces the head's kept result,
+including a head that was classified while the pinned run waited for the flight. On the JVM, `keptClassification`, the new
+`keptAxioms` and `keptEntity`, the frame projection and the materialized hierarchy,
+individual and term reads now answer a dataset returned by `at()` and an active read
+transaction at their own commit, where they threw `JenaTransactionException` before. They
+still throw it in a write transaction, before anything is flushed. Python and Node.js
+selectors are roadmap item 1339.
+### Ontology documentation and catalog term search
+
+Sparkles generates ontology and term documentation from readable dataset and catalog
+graphs, with definitions, hierarchy, usage, examples and a standalone HTML export.
+Catalog search adds lexical and character trigram vector ranking, ontology facets and
+autocomplete. An OLS4 REST subset serves search, ontology metadata and asserted hierarchy
+under the caller's query grants. This completes roadmap item 461.
+
+### Incremental EL index (item 1365)
+
+A kept OWL 2 EL run whose edit holds only class axioms now patches its index in place
+instead of building the whole index again. The index of a run that keeps its normalized
+axioms counts how often each expression occurs negatively and positively, and an edit
+moves those counts. An expression that starts or stops occurring gains or loses the rules
+that a build gives it, the told subsumers follow the inclusions that appear or vanish,
+and the disjointness table is grouped again when a set changes. An edit that adds a role
+or that the counts do not cover builds the index as before. On the 52,668-axiom synthetic
+EL ontology on a Boat worker, the kept index stage fell from 6.6 to 5.4 ms with one
+thread and from 5.8 to 3.7 ms with four, the kept edit fell from 18.1 to 16.6 ms with one
+thread and from 12.9 to 10.8 ms with four, and every run matched a fresh classifier. These
+are approximate Boat timings. The
+counts add 8 bytes for each interned expression, and with the room that the index's lists
+keep for later patches they add 258 KB or 0.60% of the kept memory on that ontology. The patch
+admits each list and array it allocates on the run's memory budget before allocating it,
+and it polls for cancellation and the deadline by the entries it reads, so a head with a
+long list stops in time. A kept run over a base with individuals, keys or data, which
+compared the last index with the new one, now patches the index for an edit of class
+axioms and invalidates its contexts by the expressions that the patch changed.
+
+Edits of assertions about named individuals now patch the kept normalized axioms and the
+index as well. These are class and property assertions, equal and different individuals,
+negative property assertions and class axioms with nominals. The kept state counts how
+often the held axioms name each individual, which takes 4 bytes for each individual where
+a flag took 1, and the index patch gives the individuals that an edit leaves unmet to the
+invalidation. A run over an ontology whose class assertions of anonymous individuals stand
+for one another, which reads a list without the redundant ones, now keeps and patches its
+state for these edits. On the synthetic EL ontology with 5,000 individuals and 8,000
+assertions added, on a Boat worker, a kept run after an assertion edit fell from 50.5 to
+22.5 ms with one thread and from 56.5 to 20.3 ms with four, its index stage fell from 33.2
+to 13.9 ms, and every run matched a fresh classifier. These are approximate Boat timings.
+Assertions over a role with a range, edits that name an individual beside negative self
+restrictions when the first individual comes or the last one goes, and edits that name keys,
+data, datatypes or anonymous individuals still build the whole index and compare it with the
+last one, which the rest of item 1365 follows.
+
+### Incremental EL normalization (item 1254)
+
+A classifier that keeps the contexts of an OWL 2 EL run now normalizes only the axioms
+that an edit adds and removes when the edit holds only class axioms and declarations. It
+keeps the normalized axioms of the last run, with a count of the axioms that give each
+inclusion and a count of the axioms that name each class, so that a class whose last
+axiom goes leaves the signature as it does in a run over every axiom. The first edit after
+a run without kept axioms normalizes every axiom and keeps them at the end of the run when
+the memory budget and the pool's grant cover them, and later edits patch them. An edit that
+names an individual, a key, a data property or a datatype, that changes a role or that is
+outside OWL 2 EL normalizes every axiom as before. So does an edit of more than an eighth
+of the axioms and more than 64 of them, a run over a list that holds an axiom twice or
+that leaves out interchangeable class assertions, and a run over a list that defines one
+datatype twice with different ranges. A caller other than a `Classifier`, such as the
+server's ontology handle, has its list checked for a repeated axiom before each patch. A
+kept run whose memory cap covers the run without the kept axioms but not with them starts
+again as a fresh run, also when partial answers are allowed. The patch admits the
+normalized edit, what it allocates and the growth of the kept axioms before it allocates
+them, and it admits what each axiom of the edit adds before it normalizes that axiom. The whole index is still built after each edit, which item 1365 follows.
+
+On a 52,668-axiom synthetic EL ontology with 20,000 classes on a Boat worker, a kept edit
+fell from 25.4 to 17.5 ms with one thread and from 18.6 to 12.4 ms with four, and the
+kept index stage fell from 15.6 to 6.4 ms with one thread. Every run matched a fresh
+classifier. These are approximate Boat timings. The kept state adds about 20 bytes per
+axiom, 1.08 MB or 2.6% of the kept memory on that ontology, which `Stats::memory`
+reports. The first edit after a run without kept axioms pays a pass over every axiom to
+count the classes they name, which took it from 33.1 to 42.6 ms, and the second edit
+recovers that cost.
+
+### Required gate suites on protected branches
+
+A protected branch can require gate suites, each pinned at its revision with
+`PUT /$/gate/{ds}/{branch}`, and every merge into it runs them on
+the merge candidate under the writer lock. A failing suite answers `422 gate-failed` with
+each failed check, and nothing is written, unless an administrator's `gateOverride`,
+bound to both expected heads, names every blocking check. Each gated merge writes its run
+record into `urn:x-sparkles:checks:runs` in the merge commit, merges never carry that
+graph between branches, and `GET /$/gate/{ds}/{branch}/runs` marks a record stale when the
+suite or a shapes graph it read has changed. A replay into a gated branch answers
+`409 cannot-replay`, and a branch that requires suites keeps its protection. The gate
+always has a deadline, 5 minutes for a merge task and 60 seconds for each check by
+default, and cancelling a merge task stops the running check. A check that timed out
+cannot be overridden. Accepted overrides are audited as `gate_override` on both the
+request and the task path, and refused ones as `gate_override_refused`. This completes
+roadmap item 1136.
+
+The requirement also pins the digest of each shapes graph a suite reads, and a merge
+whose starting state holds other shapes is refused with `suite-input-changed` until the
+suite is required again. Requiring suites waits for the branch's writer lock, so it never
+interleaves with a merge's publication, and a running replay stops once suites are
+required. An override names both branch identities (`expect.sourceId` and
+`expect.targetId`) as well as their heads, which the refusal's `gate.source` and
+`gate.target` give. The gate's checks run under finite memory, row, result and report
+budgets lowered by the server's query limits and memory pool. A dry run returns the
+verdict under `merge.gate`. `GET /$/gate/{ds}/{branch}/runs` is paged with `limit` and
+`after` and reports a run stale when its pinned stored query is gone. Merge tasks are
+visible only to readers of both branches, request merges stop when the client
+disconnects, and replays never carry the runs graph.
+
+A merge task names the incarnations of both branches and is bound to them, so a branch
+listed again under a name neither sees the task nor receives its merge. A cherry-pick
+checks a pinned source identity, and the HTTP pick routes refuse `expect.sourceId`. Each
+check's result is charged against the gate's 64 MiB report budget as it is retained, a
+message keeps at most 4 KiB, and once the budget is spent the later suites are not read.
+A history page selects a bounded set of records, decodes at most 16 MiB past its first
+merge and passes over a merge past 80 MiB. Setting required suites refuses when the
+branch was replaced meanwhile. A graph-restricted MCP merge into a gated branch is also
+refused under the target's writer. The gate and the history read stored queries from
+the dataset's open catalog. `gate_requirement` is written by the worker that saves the
+suites.
+
+The gate also charges each suite the whole run record it writes, and an unjudged suite
+its report, so a record it admits always fits a history page, and a cut message keeps no
+larger allocation. A history page decodes only the properties a record uses, charges a
+literal's datatype and language, and the staleness pass remembers at most 16 MiB of
+suites. Stored-query lookups, the heads a merge reads and the gate status all observe the
+caller's deadline and cancel, and the head read writes a pending commit group only when
+the commit's own writer failed before writing it. A gate budget too small for the
+compact verdicts refuses with `budget-exceeded`, a gate budget above 64 MiB is lowered to
+it, and a gate past its deadline at its last record refuses. A history page bounds the
+subjects it decodes, and a stale revision is answered before any stored-query lookup. A
+local merge into a named branch reads the dataset's stored queries, as a server does,
+and opening a dataset that owns its store reads its stored-query catalog once. The local CLI merge opens the stored-query catalog before it takes the writer.
+An MCP dry run binds its merge fields to the source the verdict judged. An override's
+principal is at most 4096 bytes.
+
+- **Format.** `branches.json` is stamped format 4 while a branch requires gate suites.
+  Older builds refuse such a dataset.
+- **Rust compatibility.** `MergeOptions` has a new public field `gate_override`, and
+  `MergeReport` has `gate`. `Error` has the variants `GateFailed` and `GateMissing`.
+  `sparkles::write_guard::install` also installs the merge gate. `GateControls` has
+  new public fields `cancel` and `pool`. `MergeOptions` also has `expect_source_id` and
+  `gate_limits`, `GateOptions` has `limits`, `GateVerdict` has `source` and `target`,
+  `RequiredSuite` has `inputs`, and `Preview` has `gate`. `MergeOptions` has
+  `whole_access_required`, `GateBudgets` has `gate_report_bytes`, and
+  `DatasetState::queries` is an `Arc<stored::Catalog>`. `sparkles::gate::merge::install`
+  keeps a gate that is already installed. `SuiteGate::new` opens the stored-query
+  catalog of its root when it is made and sees the stored queries of that moment, while
+  a `Dataset` installs its gate with its open catalog. `stored::Catalog` has `get_until`, and
+  `Staleness` has `with_memo_bytes` and `memo_bytes`. `SuiteGate` has `budgets`, and
+  `with_budgets` lowers a report budget above `MAX_GATE_REPORT_BYTES`.
+
+### View access by grant containment
+
+A caller reads an incremental view when its grants cover every quad of the dataset, when
+they contain the grants of the view's principal, or when a grant names the view. The
+containment test compares graphs, IRI patterns, guards and protections from the grant
+sets alone and refuses whatever it cannot prove. A grant names a view in its `endpoints`
+as `view:{name}`, which declassifies it for the grantee without opening an endpoint or
+adding a graph. Decisions are cached per caller and view, and refusals, declassified
+reads and uncached decisions are written to the `sparkles::audit` log as `view_access`
+records without graph names. A protection pattern that may answer differently on one
+snapshot, such as one that calls `NOW()`, and a caller whose guard is decided per request
+under a pattern protection are refused containment. The refusal comes before a read
+reports the view's state, waits for it or reserves memory, and a view that is not
+attached is decided as one that reads every quad. Listings decide on the same
+definition they report, and refused view management is audited with the operation
+`manage`. Rust callers ask `Views::authorize` before reading or watching a view for
+someone else, and `Views::get_readable` and `Views::list_readable` pair a view's state
+with the decision. This completes roadmap item 222.
+
+- **Rust compatibility.** `GraphAccess` has a new public field `views` of type
+  `ViewGrants`. Struct literals add `views: Default::default()`, and the constructors
+  set it to no views. `Host` has a new method `view_access` with a default that writes
+  the audit record. `access::Gap` has the variant `Evaluation`, and
+  `GraphAccess::guards_closed` closes the guards of protection lifts as well.
+
+### Stored updates, multi-value parameters and private stored queries (item 39)
+
+Stored queries gain three features that extend the C16 catalog. A definition with
+`kind: "update"` stores one SPARQL Update request whose parameters bind through initial
+bindings. A run goes through the full write path with the guard, dry-run preview, branch
+selection, the commit message and author, and the receipt. MCP offers stored updates as
+tools with the same preview-first flow as `sparql_update`. A parameter with `list: true`
+accepts repeated query-string values or JSON arrays, with `minItems` and `maxItems`
+bounds. The vendored SPARQL parser places its values as a `VALUES` block at the start of
+the outermost WHERE group, where an explicit leading `VALUES` goes, so nested groups and
+subqueries do not see them and `SELECT *` projects them. A definition with
+`visibility: "private"` belongs to the caller that stores it, which any reader through
+the query endpoint may do. The owner is the caller's name with its kind, such as
+`user:bob`, so a user and an OIDC login of the same name are separate owners. Private
+names are scoped by owner, so another caller learns nothing of them, and admins reach
+them by naming the owner. The `queries.json` format bumps to 2 and keeps private entries
+by owner.
+
+### Online, transactional and historical full-text search
+
+Live datasets can enable or reconfigure full-text indexing while writes continue.
+Reconfiguration keeps the active index available until it installs the replacement.
+SPARQL text searches see earlier inserts and deletes in the same write transaction.
+Retained commits in the live generation support bounded text search, and a named
+snapshot created with `text: true` keeps its own index across compaction and restart.
+Persistent copies carry the active text settings. A copy taken during first enablement
+has full-text search disabled until it is enabled on the copy.
+
+### Optional pruning of rooted equality conclusions (item 1284)
+
+With `SPARKLES_ROOTED_EQ_KNOWN=1`, rooted classification skips an equality rewrite
+when the query context already holds the class assertion the rewrite would produce.
+The partner scans check the run's bounds even when every candidate pair is skipped.
+The development census still reaches the fixed cap on the historical bound cases
+when they take the rooted route.
+
+### Shared root atom experiment (item 1410)
+
+A prototype reused exact root atoms across contexts and kept their private inferences,
+late registration and predecessor replay. Both development files still exceeded
+524,288 conclusions on the diagnostic rooted route. The prototype was reverted and the
+[experiment record](docs/PERFORMANCE-EXPERIMENTS.md#reasoning) retains the findings.
+
+### The marker repair on by default in rooted runs (items 1231 and 1247)
+
+A rooted run now repairs the delivery of conditional ground facts about individuals by
+default. `Limits::rooted_marker_repair` is true, in the filtered mode `129` of item 1250,
+and `Limits::rooted_decline`, the partial check that withdrew answers which could miss such
+facts and also withdrew complete ones, is false. The measurement covers 18,916 generated
+input files in 33 sets, 18,870 of them with a usable HermiT 1.4.5 reference. Each runs on
+one thread with the cautious strategy and with four threads requested with the eager one,
+which a rooted run with the default steps saturates on one thread. The parser rejects 690
+files of two sets in both configurations and in every build, 1,380 rows in all, which
+leaves 36,360 result rows, 18,180 for each configuration. On them the default rooted run
+claims 34,810 answers against 32,674 for the previous default and loses 3 to the work
+bound. Its answers differ from HermiT's only on s2-g2-150, as every earlier setting's did.
+Against a run with both the repair and the check off, over the answers that both claim, the
+repair derives 3 to 13% more conclusions and holds 2 to 5% more estimated memory on the
+larger generated corpora, and 1.96 and 1.26 times on the fixtures built for orders of
+arrival, of which the previous default claimed none. Runs with `--no-dl-steps` on four
+saturation workers give no answer that differs from HermiT. Item 1337 follows the cost of
+the notices that make most of the added conclusions, and item 1251 the family whose nested
+conditions pass the work bound with the repair. A run that sets the repair off should set
+the check on, which the tests of the check now do.
+
+The repair's state moves out of the contexts into a table that a run makes with the
+repair's first use, and a context names its slot in the padding of its Tier D state (item
+1247). A rooted run without the repair allocates nothing for the repair and charges 8 bytes
+less for each context with constants. A run with the repair charges the table, a slot for
+each context that holds repair state and the state itself. On the generated corpora that
+adds a median of 0.03% and at most 512 bytes to the peak estimated memory. The repair's
+handlers take a context's state out of its slot for their reads and changes and put it back
+when they are done or unwind. A context's first slot is admitted with the table's lock
+released, so the caller's memory callback never runs under it, and a worker that loses the
+race to make the table frees its own before it gives the charge back.
+
+### Backup repository copy, vocabulary chunking and S3 retention
+
+The repository library copies and verifies snapshots between repositories and
+rekeys blobs when the destination is encrypted. New repositories can opt in to
+FastCDC for vocabulary files. S3 repositories can select a blob storage class and
+enforce Object Lock on manifests and their referenced blobs. Garbage collection
+reports retention and partial deletion failures.
+
+Held backup leases renew with conditional updates, open-file mtime updates on
+local filesystems, or overwrites on single-writer object stores. Restore and
+verify stop with `repository-locked` when a lease is lost or expires.
+
+**Format.** Repositories using these layout options write format 2 markers. A
+chunked backup requires the `fastcdc-2016/1` manifest feature. Readers continue to
+accept format 1 repositories and raw and LZ4 blobs.
+
+### Dataset-local index settings
+
+The `index` settings kind controls vocabulary compression and predicate patterns for
+future bulk builds and compactions. It supports front coding, optional FSST, and a
+boolean pattern switch. The CLI, HTTP API and embedded Rust handles read the saved
+policy without relabeling existing generations. Builds without the native zstd
+feature continue to refuse zstd input.
+
+### Rooted classification keeps the Horn share (item 1286)
+
+A classification with `Limits::rooted` and without `Limits::counting` no longer trades the
+axioms that the Horn rules take for the disjunctive axioms that the rooted rules take.
+Before Tier D normalizes anything, a rooted run checks whether its rules would leave out a
+Horn axiom only for lack of counting, such as a functional or inverse-functional property
+or a minimum above one, that the Horn rules take. When one would, every axiom outside
+OWL 2 EL goes to the Horn rules, as in a run without the option, and the disjunctive axioms
+are left out and reported instead. An axiom that both rules leave out, such as a minimum
+above 64, or that the rooted rules leave out for another reason, such as a self
+restriction, keeps the rooted run's disjunctive axioms. The check changes nothing in the
+classifier's interner and polls for cancellation, so a refused run interns what the default
+run interns. On the item's fixtures and the new regression ontologies it answers, falls
+back or stops as the default run does under memory budgets, with partial answers or not.
+Over item 805's rewriting the Horn rules are asked about the original axioms, so a Horn
+piece of a rewritten disjunctive axiom keeps the rewriting. The four `dl603` fixtures
+`mixed-031`, `sroiq-017`, `sroiq-030` and `sroiq-032` now give the default run's answer,
+and `sroiq-030` and `sroiq-032` are inconsistent as HermiT finds them. Across the 640
+`dl603` fixtures a rooted run misses 1,225 of HermiT's subsumptions against 1,349 before. A
+run asked to count that passes its bound still starts again without counting and leaves
+those axioms out.
+
+### Functional-style operands and rooted irreflexivity
+
+The functional-style reader accepts repeated class union and intersection operands
+after checking written arity. An expression with one distinct operand reduces to that
+operand.
+
+Opt-in rooted classification takes simple irreflexive properties beside nominals and
+individuals. It detects explicit loops and loops closed by equalities, including on
+inverse roles and subroles.
+
+### Shared ground reasoning in rooted runs (item 1061)
+
+A rooted run with `SPARKLES_ROOTED_SHARED_FACTS=1` now forwards a unit the root delivered
+to a context on to that context's predecessors as the root's own delivery, in place of
+Pred. The context's copy takes the root's identifier when the root's delivery arrives,
+also after the context sent a copy of its own by Pred, so the predecessor takes the unit
+once, however many successors send it and in whatever order, and applies the shared-facts
+rule to it. On the forwarding build measured before the canonical-ID arrival-order fix,
+ore_ont_14924 drops from 5.07 million to about 324,000 derived conclusions on
+one thread and finishes within the rooted bound with HermiT's taxonomy.
+`SPARKLES_ROOTED_FACT_FORWARD=0` turns forwarding off. Shared facts, constant merging
+(`Limits::rooted_merge`) and the per-class rooted bound stay off by default, and 36
+generated ontologies with keys or the universal property and ore_ont_15803 still pass the
+bound, as roadmap item 1061 records.
+
+### Rooted counting applies at-most restrictions at individuals
+
+The opt-in rooted counting classifier now derives equalities between the values of a
+named individual or a successor term of an individual wherever the restriction, edges
+and qualifiers hold together. A query can use a merge that depends on its class without
+exporting that equality as an unconditional fact. This repairs missing subsumptions in
+the generated at-most and qualified at-most cases and preserves the consistent answers
+for compound qualifiers from item 897. In the corpus comparison, 302 previously
+complete configurations reached the work bound and fell back, 118 on the at-most set
+and 184 on the qualified set.
+
+### A persistent ordered map in place of `imbl` (item 1152)
+
+The predicate statistics of a delta and the control keyspace are kept in a persistent B+ tree
+map that copies one path from the root to a leaf for each write, and the rows that commits add
+to the spatial index after its overlay are kept in a persistent append-only vector. Snapshots
+still share every unchanged node. The `imbl` crate is no longer a dependency, and the
+`THIRD_PARTY_LICENSES.md` files no longer list it or the crates that only it used. The JVM library's
+notices take the MPL-2.0 text that UniFFI needs from the crates of the server binary, since no
+crate that the library links ships it any longer.
+
+### Floor-cache bypass for string pairs that rarely repeat
+
+Order comparisons of two columns of stored strings skip the per-query floor cache when
+few of its lookups hit. The first eligible comparison estimates from a sample how often
+its strings repeat and defers the floor table when the estimate predicts fewer than one
+hit in eight lookups. Between later comparisons, or between the parts of a large one, the
+cache bypasses the table when the lookups since its last check hit less often than that.
+The check needs at least 2,048 lookups. It skips a pass in which the table grew, and a
+table that the estimate sized above the first table's size must first serve lookups
+numbering half its slots. A bypassed comparison reads the two keys directly through the
+vocabulary's checked single-key walk, with scratch that each worker reuses and admits
+again only when it grows. While the cache bypasses the table, every fourth comparison
+probes the floors again, so inputs whose strings repeat in later batches return to the
+cache. A floor lookup uses the common
+prefix length that both vocabulary codecs store and reads the preceding key only at a
+block boundary. Answers are unchanged, and the memory budget, cancellation and deadlines
+still apply to the bypassed comparison. This implements roadmap item 1088, which stays
+open until the forge confirmation of `str-pair-colleague`, `str-pair-names` and
+`str-pair-lt` completes.
+
+### Hierarchical memory budgets for reasoning and views
+
+Reasoning, ontology reads and maintained views share the dataset's query memory pool.
+Retained ontology, classification and DL query results carry credit for as long as
+their admitted handles live.
+
+- **Rust compatibility.** `Opened::ontology` now uses `Arc<SharedOntology>`.
+  Borrow the original `read::Ontology` with `AsRef`. `Classified::excluded` now
+  uses `Arc<ClassifiedExclusions>`. Borrow the exclusions with `AsRef`.
+  The new types keep the credit through Arc clones. `AdmittedEntailmentDiff` and
+  `AdmittedDlQueryAnswer` provide shared ownership of admitted output. The existing
+  diff and DL query methods still return application-owned values.
+
+### The OWL modules' pass in the classifier's memory budget (item 1277)
+
+The modules' pass that decides which classes are incomplete when a classification left
+axioms out now admits its index, its extractions and its lists against the classifier's
+memory budget and the pool's grant before each growth, as the saturation is admitted.
+The new `Stats::coverage_memory` reports the pass's own peak, which raises the run's
+admitted peak in `Stats::peak_memory`, and the held estimate grows only by the list of
+incomplete classes. The walk of each axiom, its literal checks included, is admitted
+before it allocates, and the extractions no longer check literals again. A
+classification whose pass or list merge the budget or the pool refuses fails with the
+memory error, and a `partial` one answers with every class incomplete, the consistency
+unknown and `coverageStopped` set. The pass polls the deadline and the cancellation every
+4,096 axioms while it counts and indexes the axioms, marks the left-out ones and checks
+the terminology's gates. `Stats::coverage_stopped` now also covers that refusal.
+
+### Growing ground conditions with the selection off (item 1250)
+
+The F24 specification now records a conditional completeness argument for the cut of
+ground-bodied clauses in rooted runs with the selection of ground body literals off, and
+names the obligations it leaves open, which stay with item 1220. On 104 generated input
+files around g1-051_p0012 configured with a 4 million conclusion limit, every file except
+C4 finishes with item 1231's repair off, and every complete rooted disjunctive answer
+agrees with HermiT in every mode of the repair. The containment test adds the generated
+files H1 and U2, which fall back without the cut. Item 1324 follows the cut's cost on
+part022 p01 and the fallback on C4. This completes roadmap item 1250.
+
+### A closure check of the Pred replay
+
+Unit tests check after saturation that Pred, run again with every clause a successor
+sent and every restriction that reaches it, gives nothing that the context does not
+already hold. With item 1229's replay of late restrictions the check found no open
+context on the generated and fixture sets. Disabling the replay exposed inferences
+that the late restrictions left out. Item 1229 tracks the proof for all arrival orders
+and for ground counting under the rooted selection and delivery rules.
+
+### One meter for the marker repair and the rooted premise lists (item 1280)
+
+Tier D's rooted rules and the marker repair of item 1231 read their premise lists through
+one meter, which checks the run's work bound, memory budget, deadline and cancellation once
+every 1,024 reads, with the count since the last check shared across an activation and a
+wide read split at each check. It reads the premise lists of a returned clause, the copies of
+their premises and their pruning on initial arrival and on a late premise's replay, the index
+of a returned clause and of a clause that the root offers, and Hyper's, Join's and the root
+fact offer's premise lists, partners and scans on the default path. A check that stops the
+meter ends the scan that made it at once. An initial return checks the bounds in full before
+it derives, as a late replay's batch does. The diagnostic's redundancy test reads through a
+meter of its own, which checks the deadline and cancellation and counts separate deficit
+work. The new reads charge nothing to the work bound, so the counts of derived conclusions do
+not change. A returned clause admits the buffer of its lists' sizes before it makes it and its
+premise lists exactly before it builds them, and its product that is not ground charges its
+own tables as they grow in place of the upfront bound, which could exceed them more than a
+thousand times. Scans and copies of a wide premise, side or head read in spans that meet the
+checks as they go, and the diagnostic's search of a head for an equality's inequality reads
+through its meter. A test harness grows each input dimension of the metered steps and asserts
+at most 1,024 reads counted and at most 1,024 reads made between two checks. Item 1323 follows the scans that the meter does not
+read.
+
+### Strict term decoding in SPARQL update, extension, service, planner and RDFS callers
+
+Term and value decoding in SPARQL UPDATE, ARQ property functions, registered property and aggregate extensions, custom aggregates, hybrid search, history service, path search, vector top-k, remote SERVICE and LATERAL enhancers, GeoSPARQL planner rewrites and aggregates, planner range and lexical probes and RDFS schema and explanation decoding now uses checked decode helpers that enforce live cancellation, deadline and memory controls while keeping decoded-output credit alive across multi-term operations. Plan and error diagnostic rendering decodes terms through `plan_term` so describing a plan never latches a decode refusal, and RDFS explanation keeps its answer memory limit separate from its decode workspace accounting. This lands the first wave of roadmap item 1308.
+
+### JUnit evidence for reused gate test passes
+
+The batch gate verifies a cached Rust test pass against the original gate's retained
+JUnit report and manifest. The replayed log links the receipts, including when an
+earlier run's output has been archived. This completes roadmap item 1094.
+
+### Arbitrary-precision `xsd:integer` and `xsd:decimal` evaluation (item 1065)
+
+SPARQL expressions, comparisons, arithmetic, unary operations, rounding functions, casts,
+`ORDER BY`, range filters, aggregates, maintained views, ShEx digit facets and the reasoner
+now evaluate `xsd:integer`, derived integer types and `xsd:decimal` values beyond the
+fixed-width `i64` and `oxsdatatypes::Decimal` ranges using bounded arbitrary-precision
+representations capped at 4,096 significant digits and 4,096 fractional digits, while
+keeping ordinary fixed-width values on their existing fast paths. `ORDER BY` compares
+non-NaN numbers by their exact mathematical value across integer, decimal, float and double
+types so sorting and top-k selection stay transitive, while `FILTER` keeps XPath numeric
+promotion. Float and double casts to `xsd:integer` and derived integer types truncate the
+binary floating-point value directly.
+
+- **Format.** The derived numeric vocabulary sidecar `gen-*/vocab.num` moves from magic
+  `SPKVNUM3` to `SPKVNUM4` so out-of-range integers and decimals record `UNKNOWN` rather
+  than `NOT_NUMERIC`. Older `SPKVNUM2` and `SPKVNUM3` files are ignored on open while queries
+  decode from the vocabulary, and compaction or `sparkles vocab-index` rebuilds `SPKVNUM4`. The
+  incremental-view compiler version moves from `f13-phase2-4` to `f13-phase2-5` so
+  pre-upgrade view checkpoints rebuild under the new numeric semantics and arbitrary-precision
+  `SUM`/`AVG` state checkpoints and recovers cleanly.
+- **Compatibility.** In the public Rust surface (`sparkles::sparql::value`), `Value` adds
+  `BigInteger(BigIntValue)` and `BigDecimal(BigDecValue)` with opaque canonicalizing
+  wrappers, `Num<'a>` gains a lifetime parameter, and `NumConst` implements `Clone` rather
+  than `Copy`.
+### Prepared and evidence views no longer leak raw snapshots, masks or bound policies
+
+`PreparedView::{snapshot, access}`, `BoundEvidenceView::{snapshot, shared_snapshot}`,
+`Snapshot::{mask, counts}` and `access::triples::apply` are now crate-private so callers
+cannot retain uncredited masked snapshots, access masks or bound `GraphAccess` policies
+past their owning `Preparation` or `BoundEvidenceView` reservation (roadmap item 1307).
+`GuardDecision::exempt_controlled` now receives a scoped non-escaping `GuardSnapshot`
+instead of `&Arc<Snapshot>`. Checked callers now use `BoundReadSource`,
+`BoundEvidenceView::prepare_view`, `Reads::{from_prepared, from_evidence}`,
+`WriteTxn::prepare_read_view` (returning a writer-scoped `PreparedTxnView` and
+`ScopedQueryResult`), and non-escaping read-only accessors on `PreparedView` and
+`Snapshot`. `CountCache` stores non-owning weak references in separate controlled and
+legacy mask tables alongside weak visible-graph entries, with best-effort drop-time slot
+eviction and dead-entry pruning so legacy callers cannot acquire paid controlled masks
+and masks do not outlive their active holders. `GraphAccess::bound` records the view
+identity it resolved guards against, and checked read paths and facade evidence readers
+validate top-level and nested rules, accepting the matching view and refusing another
+commit, store, uncommitted view or masked derivative. GraphRAG evidence runs and MCP
+memory recall now read evidence views through `BoundReadSource` under the call's grant or
+dataset query pool while preserving the configured query memory budget and evaluating
+recall conflicts against the reader's state rather than live `HEAD`.
+
+### Tier D pre-admits memory growth and uses a deterministic input allowance
+
+Tier D classification now pre-admits clause-store, literal-interner, context-state and
+product-table growth against the memory budget and reservation callback before allocating,
+streams rooted initialization directly through clause derivation instead of buffering one
+collection across constants and `owl:Thing`, and includes the rooted literal interner in
+retained classification memory (roadmap item 1291). The discretionary memory allowance for
+Horn and Tier D runs now depends on logical input size rather than container capacities, so
+it stays identical across single-threaded and multi-threaded normalization while the hard
+memory budget and caller charge callback continue to observe actual retained capacities.
+
+### Disjointness and inequality axioms preserve repeated operands
+
+`DisjointClasses`, `DisjointUnion`, `DisjointObjectProperties`, `DisjointDataProperties`
+and `DifferentIndividuals` now keep repeated operands in a sorted `Multiset<T>` instead of
+deduplicating them into a `BTreeSet<T>`, so axioms such as `DisjointClasses(:A :A)`,
+`DisjointUnion(:C :A :A)`, `DisjointObjectProperties(:p :p)`,
+`DisjointDataProperties(:d :d)` and `DifferentIndividuals(:a :a)` retain their semantics
+across the functional-style, RDF and JSON codecs, Manchester's four binary disjointness and
+inequality forms, entity accessors and the classifier, as roadmap item 1314. Structural
+equality, ordering, hashing and serialized output remain order-independent, and
+equivalences, unions, intersections, `SameIndividual` and `HasKey` continue to deduplicate
+with `BTreeSet<T>`. In the classifier, repeated class and property operands force the
+repeated class or property empty within each tier's existing rules, repeated individuals make
+`DifferentIndividuals` inconsistent, and Horn shape detection and normalization reduce
+repeated `DisjointClasses` and `DisjointUnion` members without escalating Horn ontologies
+to Tier D. In Rust, callers that construct the five `AxiomKind` variants directly from a
+typed `BTreeSet<T>` now convert with `.into()`, and `Ontology::disjoint_unions` now returns
+`Vec<Multiset<ClassExpression>>`; `Axiom::disjoint_classes` keeps its generic signature.
+### Rooted rewriting kept when an ontology becomes Horn or EL
+
+When item 805's rooted rewriting turns every non-Horn axiom into Horn or OWL 2 EL axioms,
+such as a one-image `DisjointUnion` or two complemented disjointness members that merge to
+one image, `Saturation::run` now keeps the lower-tier classification whenever every rewritten
+axiom is taken (roadmap item 1313). Previously it discarded the result whenever Tier D did
+not run and reported the original axiom outside the supported fragment. Kept rewritten
+results preserve original-axiom counts, compute outside-EL statistics and chain range checks
+from the original ontology, restore unchanged exclusions and hide all internal fresh classes
+and the hub individual. When Tier D does not take the rewritten ontology, runs that stay
+disjunctive or leave out any rewritten axiom still fall back to the original axioms.
+
+### One result writer per format, with the engine's own SPARQL encoders
+
+Roadmap items 828 and 243 write every SELECT, ASK and graph answer through one writer per
+format, which takes an eager result and a cursor alike. Every writer keeps the bytes it
+wrote before, so the responses that already differed between the executors, such as the
+native document's graph layout, still differ, and item 1111 holds that change. The engine
+now writes SPARQL TSV, CSV, JSON and XML SELECT results with its own encoders in place of
+the sparesults writers, with the same bytes. SPARQL Results Thrift moved from the server
+into the library and streams from a cursor in the same bytes as the eager answer. A
+streamed Thrift request no longer answers `501`, and `auto` no longer runs every Thrift
+request eagerly.
+
+The result buffer records where each row ends instead of checking the row count at every
+write, and a streamed body counts a row once the transport has handed over the bytes up to
+its end. A body whose last send fails therefore no longer reports the rows of that unsent
+chunk. In per-request instruction counts on `wally` at 1.05M triples, native JSON
+`optional-chain` runs 0.894 of the base's instructions eagerly and 0.888 streamed, and
+`export-500k` 0.888 and 0.870. In the counts of their commits, the SPARQL encoders run
+`export-500k` in 0.93 and 0.89 of the sparesults writers' instructions in TSV, 0.93 and
+0.90 in CSV, 0.37 and 0.30 in JSON and 0.51 and 0.44 in XML, eager and streamed. Item 1195
+holds the per-row cost of the whole-row output that the next paragraph describes.
+
+Each row now reaches the response whole. A row that passes the result-size budget before
+the response starts answers `507` in every SELECT format and both executors, where SPARQL
+JSON and native JSON in streaming answered `200` with a cut body. A `507` before the
+response starts logs no rows. A row longer than the 8 KiB buffer in TSV, CSV, native JSON
+or Thrift is assembled in a scratch buffer that is charged to the query's memory, so a
+tight memory budget can answer `507` where it answered `200` before. The buffer, its
+scratch and its record of row ends grow under the same charge, which admits each growth
+with the old allocation that a moving reallocation holds beside the new one. Whole-row
+admission can also move a refusal earlier, so a two-cell XML row with a 70 KiB and a 20 KiB
+literal can answer `507` where sparesults committed the response and cut the body.
+
+In the Rust library, `sparql::results::write` takes a `Source`, `WriteOptions` and a writer
+and replaces the public `_counted` writer functions, such as `write_solutions_counted` and
+`write_cursor_graph_counted`, which are removed. The uncounted functions such as
+`write_solutions` and `write_cursor_graph` keep their signatures, so the bindings and the
+CLI do not change. `write_with_completion` runs a callback once after a successful write
+and its final drain, so a caller can check a `LimitedWriter` with `check_completion` for a
+cancellation that is due. `RowCount` and `RowLedger` carry the row counts.
+
+The HTTP streaming path also removes per-chunk idle timer wakeups, waking the stream timer
+only when the idle deadline starts, moves earlier or enters a terminal or aborted state,
+and raises `SwitchWriter`'s bounded stream channel from 4 to 16 entries (`CHANNEL_CAP =
+16`). Post-switch chunks are at most 64 KiB, while a threshold-driven switch queues its
+initial buffer as one entry (up to `STREAM_AFTER` + 1 byte before the remaining 15
+chunks). That trades up to 768 KiB more queued payload per active streamed response,
+released when the stream ends or aborts, so decoded cursor batches can enqueue without
+stalling the producer when queue space allows. On quiet `atlas` at 10.5M triples with 12
+threads, native streaming runs `export-500k` at 0.3710×, `optional-chain` at 0.9420×,
+`order-by-full` at 0.7782× and `star-join` at 0.8508×, and with one thread
+`optional-chain` runs at 0.4381× in streamed SPARQL JSON and 0.5691× in streamed XML while
+`long-literal` runs at 0.4234× in streamed SPARQL JSON. All 1,274 W3C streaming
+conformance tests pass.
+
+### Streamed SERVICE, text and history readers with non-materializing timestamp lookup
+
+Explicit streaming execution now serves SERVICE without SILENT, unbounded constant-query
+text searches and unbounded history queries through resumable page readers, as part of
+roadmap item 829. Checked history cursors honor cancellation and absolute deadlines
+during both paging and read-only timestamp lookup, and `ReadOnlyLog::commit_at_time`
+validates frames, metadata, term framing and quad term references in place without
+materializing term payloads. Across all 26 cells of the history timing matrix on `forge`
+for `2233637a..01b46ba1`, checked first pulls on archived ancestor logs ran 9.9% faster
+on `ancestor-one` and 15.1% faster on `ancestor-two`, while the writable history cases
+stayed within the 2% bound at +0.46% to +1.13% and are tracked under roadmap item 1074.
+
+### Default OWL classification derives named domains of top-object-property chains
+
+The default OWL classification path now derives named-domain consequences of two-link
+OWL 2 EL property chains ending in `owl:topObjectProperty` when the ontology stays within
+OWL 2 EL without datatype-checker components. When both links are `owl:topObjectProperty`,
+every live context derives the named domains of the chain's head property and its
+superproperties. When the first link is an ordinary non-empty, non-universal object
+property, every source context with an edge under that property derives those named
+domains. The rule table is bounded at 4,096 domain and rule rows under the classifier's
+memory budget, polls cancellation and deadlines, and preserves shared `Found`-row
+ownership and private-world teardown refund ordering under pooled paid admission. Explicit
+EL-only mode (`Limits::el_only`, `ClassifyRequest::el_only` and `--reasoner ELK`) and
+rooted runs are unchanged. The chain axioms remain reported as used in part while general
+composition through `owl:topObjectProperty` remains open under roadmap item 663.
+
+### Streamed conditional merge OPTIONAL tests eligible pairs before copying output
+
+The cursor's conditional merge OPTIONAL now enables `merge_pair_conditions` by default
+for partial progress on roadmap item 570. When both sides share only the merge key, the
+query references no registered scalar, aggregate or property function, and the condition
+has no observable side effects, volatility, timezone reads, SERVICE calls or unrecognized
+IRI functions inside EXISTS, the merge evaluates the condition on the pairs decided by
+the loaded right batch before copying output rows. Runs that cross a right batch, left
+rows whose pairs exceed a batch, spooled runs and ineligible conditions keep the
+post-copy path. Merge buffer memory can rise by at most one output batch and its
+pair-test scratch, while the condition's own evaluation charge stays outside that bound.
+Automatic execution still keeps an OPTIONAL whose condition holds an EXISTS eager until
+the streamed-to-eager comparison and item 1105's unified merge-order derivation finish.
+
+On quiet `atlas` at 10.5M quads with one Rayon thread and forced streaming across six
+A, B, B, A rounds (4,320 timings and 360 answer checks, all five queries agreeing), the
+integrated candidate merging `445a7f11` into `fc7b0bb9` (tree `40c5aaaf`) reduced
+`knows-fail` to 0.7375 of base time (145.41 against 197.15 ms), `knows-exists` to 0.7720
+(130.64 against 169.22 ms) and `knows-mixed` to 0.9341 (603.50 against 646.09 ms), with
+switch on/off ratios of 0.7491, 0.7880 and 0.9391 and every round improving in both
+comparisons. The same-binary check ranged from 0.9991 to 1.0008 and `class-exists` stayed
+neutral. Streamed `class-fail` increased by 0.59 ms or 0.78% against `fc7b0bb9` (76.71
+against 76.12 ms, round-paired 95% interval 1.0060 to 1.0112) while its switch on/off
+ratio was 1.0005 (0.9976 to 1.0074), which item 1143 tracks for recovery or layout
+attribution by the end of Batch 57.
+
+### A classification is complete only for the whole ontology
+
+`complete` in a classification answer now means complete for the whole input ontology, as
+HermiT and the OWL API read an answer. It was true before when the run left axioms out
+that `excluded` listed, which is ELK's convention, and that meaning moves to
+`completeForTaken` in the wire answers and `Classification::complete_for_taken` in Rust.
+`partial` and the dataset's retention now follow `completeForTaken`. `incomplete` and a
+`consistency` of `unknown` no longer imply a stopped run. A run that left axioms out lists
+the classes whose bottom-locality module holds one of them in `incomplete`, keeps every
+other class's exact superclasses, and makes the consistency `unknown` with every class
+incomplete when a left-out axiom could make the ontology inconsistent. A classification
+without `assertions` counts any assertion with logical content that it did not read as
+left out under the rule `assertion-not-read`, so an ontology with individuals answers
+incomplete, with every class incomplete and the consistency `unknown`, until it is
+classified with them. A class that only such an assertion names shows only through
+`complete` and that entry. A triple that maps to no axiom, such as the domain of an
+undeclared property or a class assertion of a blank node that no triple describes, is
+counted in the new `unmapped` statistic and leaves the answer incomplete in the same way,
+also in a classification later in a ROBOT chain (roadmap item 1276). The
+new `strict` option, `--strict` on `sparkles ontology classify` and `--strict true` on
+ROBOT's `reason`, `reduce` and `materialize` refuse an incomplete run with the error
+`classification-incomplete`, HTTP 422. ROBOT's commands are strict by default with
+`--reasoner hermit` or `jfact`, and `--strict false` turns that off. The answers' stats gain `coverageMs`,
+`coverageOver`, `coverageStopped` and `unmapped`, the answer lists the first 100 such
+triples in `unmappedTriples` with `unmappedTruncated`, the kept classification's outcome gains
+`unmappedCount`, a classification does not count a typing as `rdf:Property` alone, which has no logical content, and the content fingerprint of a retained
+classification is version 2, as roadmap item 1271.
+
+### Rooted runs keep the disjointness of members that the rewriting merges
+
+The rewriting of item 805 gives `∃top.A` and `≥1 top.A` the same image, and `≥0 top.X`
+the image `owl:Thing`, so two members of a `DisjointClasses` or `DisjointUnion` axiom
+could become one and the axiom was dropped. A rooted run of `DisjointClasses(∃top.A,
+≥1 top.A)` with `K ⊑ A` answered A and K satisfiable where HermiT finds them empty, and
+`DisjointClasses(owl:Thing, ≥0 top.X)` came out consistent, with each run reporting itself
+complete. The rewriting now makes an image of more than one member empty and keeps the
+disjointness of the distinct images, as roadmap item 1304. The report of the axioms
+left out names every original axiom that a left-out rewritten axiom stands for, where it
+named only the first, and no longer drops an axiom that the ontology states unchanged.
+Runs without `Limits::rooted` were not affected.
+
+### Views keep ORDER BY with LIMIT as an ordered window
+
+A view or live query whose SELECT has `ORDER BY` with `LIMIT` and `OFFSET` no longer
+evaluates its whole query again at every commit that touches it. It keeps the best
+`k + m + max(k, 100)` rows in order, promotes the next row when one leaves the window and
+refills the reserve from its input when it runs out, as roadmap item 419. A live query's
+rows now carry a `position`, its diffs list the rows that leave with their old positions
+and the rows that enter with their new ones, and `view:read` returns the window in order.
+Ordered live queries no longer merge diffs under `coalesceMs` and resume with a `reset`.
+The view compiler's version changed, so every existing view is built again once after the
+upgrade. The inner nodes of a view's property paths now take hidden names that no query
+variable can spell, so a query variable named `?__incr1` keeps its own binding (item 549).
+
+### The ontology editor's head no longer waits for the whole mapping
+
+`GET /$/ontology/{ds}?view=head` answers the summary's header, entity counts, graphs,
+imports and closure from index reads, without mapping the ontology into axioms, and the Rust
+JSON `summary` operation and Python's `summary()` take the same `view`. The ontology editor
+reads the head when it opens, and its Header tab and **Count the axioms** read the full
+summary. The head answers only when an allow-list shows that no other triple can change its
+answer, and otherwise opens the ontology, so its values always equal the full summary's. On
+`wally` its first call takes 9.6 ms on ChEBI lite and 25.1 ms on a taxonomy of 1 million
+classes, where the full summary takes 2.77 and 5.63 s, as roadmap item 735.
+
+### The matrix flags of batches 49 and 50 did not reproduce in a same-day run
+
+The forge matrices of b47b582b and 0779d666 ran `order-by-full` and `optional-chain` 1.3 to
+1.8 times as long as the matrix of 6dbf2a08 at 10.5M triples with 12 threads. A same-day
+run of all three matrix binaries in that cell, through the unmodified matrix harness in six
+invocations, ran `order-by-full` in 103 to 109 ms and `optional-chain` in 25 to 27 ms in
+every build. These times are below those of the 6dbf2a08 matrix, apart from streamed
+`optional-chain` at up to 1.010 times its time, so the flags did not reproduce in this run.
+Their cause is not known, and roadmap item 1267 holds the flags of the other cells. The
+same run finds small costs of item 1136 of 2.5% to 3.4% on `class-predicate-list` and
+`class-predicates` in both modes, which item 1255 records.
+
+### The classifier takes anonymous individuals
+
+The OWL classifier left out every axiom that held an anonymous individual, and dropped
+anonymous members of `SameIndividual` and `DifferentIndividuals` without a report. On the
+ORE 2015 DL development set that left out 2.8 million axioms in 55 files, most of them
+`oboInOwl` reifications. Each anonymous individual is now a fresh individual of the run,
+as OWL 2's semantics reads it and standard reasoners classify it, so consistency accounts
+for its assertions and no answer names it. A key does not bind it. Class assertions of a
+named class whose anonymous individual occurs nowhere else share one individual for each
+class. Thirty of the 55 files now leave nothing out, and the taxonomies of the 29 with a
+HermiT reference equal HermiT's. An ontology whose only individuals are anonymous now
+counts as having individuals, so a run that is not rooted leaves its disjunctive axioms
+out instead of its assertions. This is roadmap item 1281.
+
+### An inclusion in a top property keeps no ontology from the disjunctive rules
+
+`SubObjectPropertyOf(r owl:topObjectProperty)`, in any of its subproperty forms, and
+`SubDataPropertyOf(d owl:topDataProperty)` hold of every ontology. The classifier interned
+the top property for them, which closed the disjunctive rules and the rooted run, and
+in six files of the ORE 2015 DL development set it was one of the things that did. It now
+takes them as axioms that add nothing, as roadmap item 1282.
+
+### Rooted runs with keys left after their rewriting no longer panic
+
+A rooted classification whose only individuals were in axioms outside OWL 2 EL, with a key
+over object properties that item 805's rewriting declined, exited with an internal error
+in the disjunctive rules. The rewriting declines a key past its bound, beside data, the
+bottom property or a construct it cannot rewrite, and in an ontology with a name that has
+the prefix of its made-up names. Such a run is now not rooted and gives the answer of a run
+without the option, which leaves the axioms with individuals out and reports them. Rooted
+runs that completed before give the same answers, except that some now take axioms they
+used to leave out and derive the subsumptions those axioms give. Roadmap item 1265.
+
+### The disjunctive rules reduce their automata
+
+Roadmap item 712 reduces the automata by which the disjunctive rules unfold universal and
+negative existential restrictions on properties that chains or transitivity reach. Before
+the unfolding, the states that accept the same words become one, and a transition goes
+when another from the same state into the same state has a superproperty of its property,
+as the Horn rules already did. The rules apply a universal to every link under its
+property in both directions, so a state stands for the same restriction after either step.
+`Limits::dl_automata` and `SPARKLES_DL_AUTOMATA` select level 0 or 1 for a comparison. On
+`atlas` BioTop, `ore_ont_12141`, classifies in 31.0 against 56.2 ms on one thread, a
+median paired ratio of 0.552, and in 14.3 against 23.7 ms on four, 0.599, with half the
+work and about 40% fewer estimated bytes. The taxonomies are equal at both levels on
+the development and final files of the ORE 2015 DL sample and on 208 new fixtures checked
+against HermiT and Konclude. An earlier experiment had attributed BioTop's halved work to
+schedule noise, and the experiments page now records the correction.
+
+### The Horn rules leave out range universals that the links cover
+
+A range of a property that chains reach became a universal restriction on `owl:Thing`,
+which every context of a run with the Horn rules held and unfolded. Roadmap item 693 leaves
+it out when every path of the property ends with a link whose property or a property above
+it has the same range, since the ranges on the links then give it, as F24 argues. On
+`ore_ont_14817` and `ore_ont_9663` the rule leaves out 6 of 6 and 13 of 16 such universals,
+and on `atlas`, without the disjunctive attempt and against the same binary with every
+universal kept, the two files classify in a median over five paired rounds of 0.942 and
+0.955 times the time on one thread and 0.927 and 0.960 on four, with 8.2% and 7.2% fewer conclusions and about 60 and 50 MiB
+less memory. GO is unchanged. `ore_ont_7646` classifies within 8 GiB on one thread with the attempt bounded at 1, with
+219.2 million conclusions against 398.7 million. The index also gives the sources of the
+links of negative existential restrictions that an unfolding makes positive the ranges of
+their properties' inverses, which the argument needs. Those rules add conclusions on 27 of
+3,537 generated ontologies and on none of the 389 files of the sweep, and change no
+taxonomy. `Stats::horn_ranges_left_out` and the `hornRangesLeftOut` field of
+`el_classify` count the universals left out, and `SPARKLES_HORN_RANGES=keep` keeps them
+for a comparison.
+
+### Cold small scans at 1.05M measured again against Fluree
+
+Sparkles at b47b582b and Fluree 4.2.2 were measured cold in one run on forge at 1.05M
+triples, as roadmap item 1270. Sparkles leads all eight measured cold queries, including
+the five that the October run counted as losses to Fluree, with `count-all` at 2.1 against
+19.2 ms and `distinct-obj` at 1.8 against 19.3 ms. With a 1 s pause between readiness and
+the request, Fluree leads `count-all` at 2.8 against 10.1 ms. After the pause Sparkles' one
+vocabulary read takes about 8 ms, which is consistent with forge's NVMe drive waking from a
+low-power state, and item 572 now records it beside the 10.5M case. Fluree's first
+request is fast on the restarts where its readiness check answers 0.05 s or more after the
+start, as nearly every restart of the October run did, which is consistent with its October
+`count-all` and `distinct-obj` medians of 2.2 and 1.6 ms. Its October `contains` and
+`employee-docs` medians of 12.1 and 8.5 ms were not reproduced.
+### The EL index stage checks the profile without allocating
+
+Roadmap item 1269 removes allocations from the index stage of OWL 2 EL classification.
+The profile check of each axiom walks it without allocating and falls back to the full
+check, which copied each class and property IRI into a signature, only for an axiom the
+walk cannot accept, such as one that may break a rule or one with data restrictions or
+keys, which still allocate in that check, so the axioms left out keep their rules and messages. Normalization
+looks up an object property's role by its IRI in a table of role ids. On forge
+`ore_ont_13482` classifies on one thread in a median of 898 ms against 999 ms, and its paired rounds give a
+median ratio of 0.871 of the base's time, with its index stage at 0.625, and ChEBI lite takes 0.964 on one and 0.956 on four
+threads. GO's index stage is faster too, but its saturation moved with the code's layout
+and the whole classification takes 1.0% longer on one thread, which item 1288 holds.
+### The reasoner's random closure sessions run as three tests
+
+`random_sessions_derive_what_the_joins_derive` in sparkles-reasoner derived its six random
+sessions in one test, which took 340 s to 480 s on GitHub's four-CPU runners and passed
+nextest's limit of 600 s on 0779d666, beside other slow tests in its shard. The code was
+not slower, since on `wally` the test took 140 s at both 0779d666 and b47b582b. The six
+cases now run as three tests of two seeds each, `..._part_1_of_3` to `..._part_3_of_3`,
+with the same seeds, checks and `SPARKLES_CLOSURE_CASES` setting, as roadmap item 1275.
+
+### The Horn rules decide OWL 2 DL datatypes and data cardinalities
+
+The classifier took only the data restrictions of OWL 2 EL and left out the literals and
+ranges of `xsd:double`, `xsd:int`, `xsd:boolean` and the other datatypes outside the
+profile, with data cardinalities, universal data restrictions, facets and
+`DisjointDataProperties`. A datatype checker now decides these in the Horn rules, so two
+values of a functional `xsd:double` property, a value outside an `xsd:int` range and a
+string in an `xsd:boolean` range make an ontology inconsistent, as roadmap item 972. The
+checker takes positive and negative assertions about named and anonymous individuals.
+An ontology whose data stays within OWL 2 EL runs as before. Three answers change beside
+the new decisions. In a run with a checker component, a `DatatypeDefinition` outside OWL
+2 EL that the checker converts and a `DisjointDataProperties` axiom over the checker's
+properties are used and no longer reported as left out. A case analysis over data values
+that a context needs is reported as used in part, but not when the context, or the world
+of the class it was found in, turns out to have no instance. `Stats::tier` reads
+`Disjunctive` for a run whose only axioms outside the Horn rules are data unions,
+enumerations of several values, complements on the left or higher data cardinalities,
+which the Horn rules now decide. Keys over the checker's properties are reported as used
+in part, and universal or maximum data restrictions on the left are left out.
+
+### A kept EL classification over its memory budget starts again in full
+
+A kept OWL 2 EL run counts the contexts it keeps and its own new state against
+`max_memory` and the pool's grants, which a fresh run does not hold. Such a run that
+passed its budget returned a memory error where a fresh run under the same limit
+succeeded, and a repeated call failed the same way. It now starts again in full under the
+same limits, as kept runs with the Horn rules or Tier D do, and charges the pool first
+against what the kept attempt was granted, as roadmap item 1263. A run that a fresh run
+could not finish either still fails with the memory error.
+
+### A range that only a loop reaches is classified in full
+
+A context with a role loop, from a self restriction or the Horn rules, takes the role's
+range. The OWL 2 EL classifier registered a range as a positive
+occurrence only through a positive existential on the role, so the existentials of such a
+range had no successor contexts and its data restrictions no told subsumers. A full run
+could miss a subsumption or an unsatisfiable class while reporting itself complete, and a
+kept run could differ from a fresh one after an unrelated edit. The index now registers
+every range, as roadmap item 1262. The taxonomies of `ore_ont_13482` and `ore_ont_9499`
+are unchanged.
+
+### Kept EL runs keep what their contexts take from the index
+
+After an edit of class axioms, a classification kept by the EL rules no longer recomputes
+the negative existential restrictions and disjointness members of every kept context,
+which took about half of the invalidation's 105 ms on `ore_ont_13482` on `wally` for a
+few dozen cleared contexts. A kept context renumbers its disjointness sets only when the
+run's sets differ from the last run's, the invalidation's two reads of every context use
+bit sets, and its scratch counts against the memory budget, as roadmap item 1256 records.
+On `wally` with four threads an edit of `ore_ont_13482` takes 408.1 ms against 485.9 ms
+before, and an edit of `ore_ont_9499` 138.6 ms against 146.6 ms.
+`incremental_classify` also prints the resident bytes of the first edit's run. The
+reasoning guide states the higher peak of a kept run, whose contexts stay live beside the
+second build of the index, and roadmap item 1254 covers incremental normalization and
+indexing, which items 590 and 664 now wait for.
+
+### Incremental EL classification runs again after a change to a self restriction
+
+An incremental OWL 2 EL classification could miss entailments after an axiom with
+`ObjectHasSelf` was added, as roadmap item 1258 found. A negative self restriction gives
+its class to every context with a loop by the role or a subrole, and a kept context can
+have that loop from a self restriction on a subrole, a reflexive role or a chain without
+holding the restriction that the invalidation looks for. With `r ⊑ s` and
+`owl:Thing ⊑ ObjectHasSelf(r)` fixed, adding `ObjectHasSelf(s) ⊑ C` cleared no context and
+left out `owl:Thing ⊑ C`, and a reflexive `r` with an added `ObjectHasSelf(r) ⊑ C` did the
+same. A change to an axiom with a self restriction now saturates everything again, as a
+change to an axiom with an individual does. Kept runs with the Horn or disjunctive rules
+already started again after such a change, through the check of the tier when axioms
+outside OWL 2 EL are in play and the comparison of the two indexes' tables. A new
+differential sweep, `tests/incremental_sweep.rs`, compares kept runs with fresh ones on
+edits of class axioms beside fixed self restrictions, reflexive roles, chains, ranges,
+individuals and the top and bottom properties.
+
+### FILTER NOT EXISTS builds its mask in one pass again
+
+When the key set of a FILTER NOT EXISTS or FILTER EXISTS answers every row, the filter
+maps the probe's answers to its mask in one branch-free pass, as roadmap item 1249's
+repair. The probe and the mask were split in item 7's first phase, whose second loop
+took a branch per row and made `not-exists` 15 to 21% slower in execution on forge
+between bccc5f7b and 23626cdc. On `atlas`, a9a237b7 against 6dbf2a08, `not-exists`
+executes in 0.87 to 0.90 times the base's time in every cell, by default and streamed, and
+streamed `exists-join` in 0.95 to 0.99 times. Item 1252 bisects the eager `minus` and
+streamed `optional-chain` readings against cc94ac7f, and item 1253 holds the small
+costs that the counts and the timing found.
+
+### Index columns and builder runs share one delta coder, and test hooks need `failpoints`
+
+Storage consolidation Phase 5, roadmap item 832, gives the index's column frames and the
+builder's run blocks one zig-zag delta varint coder. The run reader decodes each column in place
+into the keys, which made the run decode about 4% faster on `atlas`. The on-disk bytes did not
+change. The store's test hooks, such as `Store::set_clock`, `Spill::inject_fault` and the
+vector and full-text pause hooks, now build only for tests or with the `failpoints` feature of
+`sparkles-core` and `sparkles`. `parse_source` and `parse_source_into` share their first rungs
+and one whole-slice parser. Before batch 46 two one-thread query cells read slower on `atlas`, while
+on batch 46 the instruction counts of every benchmark query stay within their noise floor, so
+roadmap item 1246 confirms the two cells on the matrix after the push.
+
+### Late existential restrictions take the clauses their successor already sent
+
+In a run that counts and in a rooted run, an existential restriction that reaches a
+successor after the successor sent its clauses over the predecessor, as a unit derived
+later or under eager expansion as a later edge into a shared successor, now takes Pred
+with those clauses, as roadmap item 1229's repair. Such a run could report itself complete
+and miss an entailed subsumption, and a rooted run that counted classified again without
+counting where it detected the case. The repair is adopted on a measured gate of
+generated and fixture ontologies without a proof, so item 1229 stays open, and the
+cautious and eager strategies give the same taxonomy on that gate wherever both answer in
+full. On the runs that answer in full with and without it, and where the run
+without it agrees with HermiT, the repair adds 0.29% to the
+derived conclusions of rooted runs that count, 0.47% to rooted runs without counting and
+0.90% to runs that count without the root, and three generated ontologies now exceed the
+bound on derived conclusions, which item 1232 follows. `SPARKLES_COUNTING_LATE_UNIT=1` keeps
+the earlier containment, which now also covers rooted runs without counting, and `=0`
+turns both off, for measurement.
+
+### Rooted runs withdraw answers that a ground fact under a class may leave incomplete
+
+With `Limits::rooted`, a run could report a complete answer that missed an entailment when
+a fact that holds only under the queried class concerns an individual reached from
+another individual. After its saturation a rooted run now looks for such a fact whose
+condition cannot reach a context registered for one of its individuals. When it finds
+one, it classifies again without the rooted rules, gives the default answer, which leaves
+the axioms outside OWL 2 EL out, and sets `Stats::dl_rooted_declined` and
+`Stats::dl_over_budget`. The `el_classify` report has `dlRootedDeclined`. The check
+exempts the predecessors of the context that holds the fact, the individual's own
+context, contexts that the root does not reach and the root's direct successors, and
+those exemptions are not proved, so this is partial containment and roadmap item 1231 stays open for the
+repair. On generated ontologies built around the loss, every miss is withdrawn. The check
+also withdraws answers that were complete, between 2 and 38 per generated corpus of several
+hundred to several thousand ontologies. `Limits::rooted_decline` set to false keeps the
+rooted answer, and `SPARKLES_ROOTED_MARKER_DECLINE` chooses the check's tier or `off` for
+measurements.
+
+### The selection of rooted runs is on again with selected partners
+
+With `Limits::rooted`, Hyper over `x` and Pred from a successor over a successor term of a
+constant take selected clauses as partners, and the selection of ground body literals is
+on again beside the Join exemption, as roadmap item 1220's repair. Generated ontologies
+built around the two losses find none with the repair in runs without counting, and
+every file that the run without the selection finished still finishes. With counting, one
+generated ontology loses subsumptions with or without the repair, which is item 1229. The repair is adopted on that measured
+gate without a proof of completeness, so item 1220 stays open. 48 of the 50 `shoi`
+fixtures are exact again. The generated ontology s2-g2-011 and a version of shoi-022 with
+its individuals merged, on four threads, pass the work bound where the run before item
+1220 finished, and they are items 1227 and 1228. `SPARKLES_ROOTED_SELECT_GROUND=0` and
+`SPARKLES_ROOTED_SEL_PARTNERS_X=0` turn the selection and the selected partners off for
+measurement.
+
+### The selection of rooted runs is off and Join is partly exempt from the ground restriction
+
+With `Limits::rooted`, the selection of ground body literals and the restriction of Join
+on ground inferences, two of the departures F24 records, could make a run that reported
+itself complete miss an entailed subsumption or an unsatisfiable class. Rooted runs now
+select no ground body literals, and a Join whose premise on the side of the head has no
+ground body literal is exempt from the restriction, until roadmap item 1220 repairs the
+selection. The completeness of the rooted run is
+still not proved. shoi-005 and shoi-027 now pass the work bound and give the default
+answer, with the axioms it leaves out and the fallback in its statistics, so 46 of the 50
+`shoi` fixtures finish against 48.
+
+### UTF-8 checks of key filters
+
+The key filters that answer CONTAINS, STRSTARTS, STRENDS, STRLEN, REGEX and LANGMATCHES
+on stored keys now check each key's UTF-8 through one helper. The helper accepts an ASCII
+key with a word-at-a-time scan and passes other keys to the standard validator, so an ASCII
+key no longer calls the standard library's validator, whose placement in the binary moved
+`lang-filter` by up to 10% between builds. Malformed keys are rejected as before. On
+stanley at 1.05M triples, `lang-filter` counts 0.75 of the instructions per request,
+`regex-iri` 0.86, `contains` 0.98 and `advisor-sparse` 0.98, and the other screen queries
+are unchanged. A key that is not ASCII pays one extra scan of its bytes before validation.
+When every name and title of the same data ends in a non-ASCII character, which is the worst
+case, `lang-filter` counts 1.026 of the instructions and `contains` 1.000.
+
+### Cheaper disjunctive attempts, and a width limit on one thread
+
+The pruning of the disjunctive rules' product lists compares sides by a signature and a
+sorted merge, and the Pred rule no longer copies its lists for a fixed premise. The attempts
+derive the same conclusions, and six of the largest classifications of the ORE 2015 DL
+development set take 0.80 to 0.91 times the instructions. On one thread an attempt also ends at a product
+of more than `Limits::dl_attempt_width` choices, 1,048,576 by default, so that
+`ore_ont_14817` and `ore_ont_9663` fall back to the Horn rules after 0.5 and 4 million
+conclusions instead of 22.4 million, in 25.6 and 51.1 G instructions against 584 and 700 G,
+with the same taxonomies (roadmap items 990 and 1011). `el_classify --dl-attempt-width N`
+sets the limit, and roadmap item 1225 follows why one thread makes such wide products.
+On one thread on forge the two files classify in 2.3 and 4.9 s against 57.4 and 74.3 s, and
+the other four in 0.86 to 0.91 times the base's time.
+
+The rule of the Horn rules for a new universal no longer searches the context's universals
+for a repeat, which a context never derives. On one thread on forge `ore_ont_14817` and
+`ore_ont_9663` classify 2.1% and 2.4% faster, and GO 0.6 ms slower in 303 ms, which roadmap
+item 1234 follows (item 693).
+
+### Cursor operators for searches, calls and counts
+
+The first part of roadmap item 829 runs text, hybrid, history, spatial and vector searches
+over their input, remote LATERAL loops, whole-input searches and algorithm calls, bounded
+leaves and `CountJoin` as cursor operators under explicit streaming, where they fell back
+to eager subtrees before. Automatic execution keeps its earlier choices for these kinds
+until a same-host A/B admits each one. A streamed count over a join that eager execution
+counts from its pairs holds one batch where eager holds every pair, and a count over a
+merge join on two or more variables still runs the eager kernel. The strict policy refuses
+the forms that remain without a resumable reader, which the second part of the item
+covers. On forge, the text, geo and vector scripts read within noise of the base except
+eager `q6-touching-counties` and `q-ef-64` with one thread, which item 1162 holds, and
+streamed `q9-star` with 12 threads, which a rerun against the tip's merge base put at
+0.966.
+
+### Closure operators in query-time reasoning
+
+Demand sessions now close the adorned copies of transitive rules and of `prp-trp` with
+closure operators seeded by their magic facts, the first half of roadmap item 521 and
+Phase 2 of spec F23. A copy whose demand binds the subject walks forward from the values it
+is asked for, one that binds the object walks backward, and one that binds neither closes
+the relation, each emitting the facts its joins would derive. On forge the OWL2Bench(1)
+queries q2, q7, q12 and q19 under `owl-rl` demand took 8.3 to 8.5 s instead of 113 to
+117 s, with the same rows and about half the peak RSS. A run that derives list cells its
+rules read starts again without the operators. `SPARKLES_DEMAND_CLOSURES=0` turns them off.
+Roadmap item 1222 covers pairs derived for values the query did not ask for.
+
+Within a run, an operator no longer walks a relation again for pairs other operators
+merged, or once a copy that binds neither end closed the whole relation and no other edge
+has arrived since, unless that closure left out the pairs from a value to itself and the
+operator does not. At OWL2Bench(1) q12, the walks that merged nothing read 1.3 million edges
+instead of 21 million, with the same rows. Roadmap item 1226 covers the scan of the closed
+relation that a later run of a session still makes.
+
+A demand session now sorts each chunk of derived facts it exports in predicate, object and
+subject order, the order in which joins mostly derive them, because a query that reads a
+cached table inserts its facts into the query's overlay and the operators' own order made
+that slower. A session checks its rules for operators at its first run, so a session served
+from the cache skips the check, and `Closures::detect` passes over adorned copies that
+cannot be transitive before taking them apart. On forge the reasoning latency gate then
+found no metric slower than before the operators in every round, where the first gate had
+found `owl-rl` demand-cached `q11` slower in every round.
+
 ### Targeted checks on a remote host
 
 `mise run check:remote --host <host> '<command>'` runs one command, such as `mbx check` or
@@ -34,6 +2158,35 @@ a message when it is missing. `SPARKLES_E2E_NO_WASM=1` skips that check. The len
 preferences draw. The outbound-policy test of ontology imports asks for a link-local
 address, which the test server's policy refuses before it connects, although it allows
 private addresses. This completes roadmap item 1131.
+
+### Registered property functions under RDFS on read and reasoning
+
+A query could abort the server process when RDFS on read was on and the schema declared
+a registered property function a subproperty of a predicate the query named. The
+rewrite added a call that the query had not been prepared for, the call panicked, and
+the stream's destructor panicked again while unwinding. A schema that gave the function
+a domain or range, or put a subproperty below it, could also add or change a call, and
+the seed queries of query-time reasoning ran a written call in the same unprepared way.
+The RDFS rewrite now derives nothing through a registered property. It keeps the
+query's own call and its list arguments as written, after the patterns that bind its
+inputs, and adds none, and a reasoning seed set that would need a call is derived from
+constants instead. RDFS on read had also refused a written call with a list argument,
+or one whose input came from a rewritten pattern, and both now run. A callback reached from an unprepared
+query now fails that query with an error, and the stream and accumulator destructors no
+longer panic. This completes roadmap item 1198.
+
+### DISTINCT on charged buffers
+
+A cursor DISTINCT keeps its set in `Charged` buffers, which take their memory charge from
+their own allocations at one growth site, so the set is admitted to the query's budget
+before it grows, which completes roadmap item 1183. A shared heap audit compares every
+cursor operator's heap with its ledger, and the operators it finds above their ledger
+have roadmap items of their own. Seven DISTINCT sweeps over a range of budgets fit every
+budget they fitted before the move with the same answers, and three of them now fit from
+smaller budgets, such as 40,960 bytes in place of 57,344 for a one-column spilled set. On
+forge at 1.05M quads, streamed DISTINCT of two columns of a join takes 1.008 times as long
+as before and a wider one 1.033 times, which roadmap item 1237 recovers, and the other
+DISTINCT queries take the same time or up to 3.5% less.
 
 ### Streamed answers through the engine buffer
 
@@ -221,6 +2374,16 @@ and roadmap item 1075 follows the disjunctive equalities of constants in shoi-04
 equivalent and only one of them equivalent to `owl:Thing` or unsatisfiable, and places
 both where the equivalence puts them.
 
+### Root scans read a shared block in place
+
+A cursor scan that shares its block with the batches it hands out keeps no weak handle on
+the block and reads it in place, and it takes the block back from the shared batch only
+when it switches to owned rows inside the block or a batch declines the shared path. This removes most of the cost that the
+uncharged scan of item 1039 added. On 100,000 people on atlas with one thread, `root-scan`,
+`export-500k` and `root-limit` are 1.6% to 3.5% faster in server time. Against the build
+before item 1039, `root-scan` still takes 2.4% longer under streaming and 1.1% under
+automatic execution, about 2 and 1 µs, and roadmap item 1063 stays open for that remainder.
+
 ### Keys and the universal property in rooted classification runs
 
 With `Limits::rooted`, the disjunctive rules take keys over object properties and the
@@ -372,6 +2535,37 @@ of 64 took 0.31 µs on the JVM against 0.97 µs for a single call, and 0.31 µs 
 Node against 0.84 µs. In Python a batch saves about a tenth, since the lookup is most
 of an `in`.
 
+### BIND reuse across cursor batches
+
+A cursor BIND keeps observing repetition after its first batch, through a sampled sketch
+of its input keys and the exact distinct count of each batch, and admits its map of
+results when one row in eight repeats, or half the rows of a parallel-capable expression's
+first batch on more than one worker. Before, a first batch without enough repetition
+ended reuse for the query, so an input whose keys repeated only after 65,536 rows
+evaluated every row. A map that stops paying is released, and the sketch and the map are
+charged to the query's memory budget, about 128 KiB and 6 MiB when full. A refused batch
+charge releases them and evaluates the batch the ordinary way. A refusal of memory that
+the evaluation of the map's misses meets beside the map, including the terms it interns on
+the way to its result, releases them too. The misses that finished keep their values and
+are not evaluated again, and the remaining keys are evaluated the ordinary way in row
+order. A finished miss's transient allocation, such as the decode of a long triple term,
+is therefore not met a second time after later rows' results are retained. A miss that had
+not finished is evaluated again, and on several workers a later miss can finish while an
+earlier one is refused, so the earlier row's work repeats beside the later result. Item
+1322 tracks the case where such a retried row repeats a large transient allocation beside
+an intermediate term that it had already interned. After such a refusal the miss gives up as it would after
+a query's memory failure, so it evaluates no `COALESCE`, `IF` or other arm that the
+ordinary evaluation skips. A BIND that ends its input releases
+them for the operators above it. Expressions that can construct a geometry never enter
+the map, because each geometry they build stays charged until the query ends. On more than one
+worker, weak repetition of a parallel-capable expression admits the map only when the
+measured evaluation rate says it pays. The map's misses and the ordinary evaluation share
+one split controller, which keeps a contended expression serial for a cooldown and then
+retries the pool, in place of disabling parallel evaluation for the rest of the query.
+Roadmap item 293 stays open for its confirmation on forge, items 1082, 1083 and 1319
+follow the remaining costs, and item 1320 follows the charges that stand above the map's
+heap.
+
 ### One plan in every execution mode
 
 A query has one plan whatever its execution mode (roadmap item 827), and EXPLAIN shows
@@ -426,6 +2620,10 @@ Claims without validity keep their record and payload digests. `ClaimInput` has 
 
 ### Format
 
+A combined guard writes the ordered guard list and both inline sources in
+`validation.json` format 4. A standalone ShEx guard with a graph and file schema also
+writes format 4. Standalone formats 1 through 3 remain readable.
+
 The first-release format cutoff of item 479 implements X16 Phase 1. `dataset.json` is written
 as `format` 2 with `minimumReader` 5 or more, and a `format` 1 file or one that requires a
 reader below 5 is refused with the dump-and-reload message. The generation index is
@@ -454,6 +2652,13 @@ backup feature `control/1`. `sparkles check` has a `control` check of the two lo
 ordering.
 
 ### OWL classification
+
+The Horn classifier skips R7 predecessor searches when the trigger cannot
+contribute a pair and checks the run's bounds during growing scans. It also
+omits a link covered by a retained subrole link to the same successor and a
+repeated core at the successor itself. Four assertion-heavy ORE 2015 DL files
+classify 9 to 12% faster on one thread and 18 to 23% faster on four by the
+median of paired Atlas rounds, with unchanged taxonomies.
 
 A property assertion `r(a, b)` over a property with a range links `a` to `b`'s own
 context, and the index tells `b` the range. Before, the index made a context of `b` with
@@ -650,6 +2855,18 @@ ChEBI lite classifies 8 to 14% faster and GO 1 to 3% faster, and the taxonomies 
 open-addressing table for large sets measured no faster and was reverted. The filter's
 remaining cost is item 956.
 
+A transitive role whose equivalent roles compose alike, and whose left partners compose
+again with a further link by it, now composes its chains left-linearly. A link of such a
+role that a chain composes from two links by its equivalents keeps no forward link at its
+source, so a middle context no longer derives the role's closure again, and the
+saturation stores the same backward links (roadmap item 956). On forge the saturation of
+`ore_ont_8737` takes 0.94 s on four threads instead of 8.22 s, 2.99 s on one instead of
+25.41 s and 0.70 s on twelve instead of 7.05 s, with a peak resident set of 2.3 instead
+of 6.3 GiB on four threads, and ChEBI lite classifies in 0.48 to 0.81 times the time.
+The taxonomies are unchanged. `ore_ont_13482` classifies 2.5% slower on four threads and
+`ore_ont_9855` 1.0% slower on one, which item 1224 follows. `SPARKLES_LINEAR_CHAINS=0`
+turns the composition off for measurements.
+
 ### Ask latency
 
 An ask whose question names an ambiguous mention now asks which one is meant before it
@@ -664,6 +2881,72 @@ item 318). `scripts/eval-ask --profile-stages` records the Ask stage diagnostics
 each evaluation child.
 
 ### Compatibility
+
+Combined configurations add the `combined` write-summary language with a `guards`
+array. Clients reading status for a dataset with both validators can read the
+configuration and status sections for each language. Standalone guards retain their
+existing response fields.
+
+- A stored query definition's `kind` can be `UPDATE` in reads. A PUT sends the new
+  `StoredQueryInput` schema, whose `kind` accepts `query` and `update` as well as the
+  SPARQL forms. `PUT` and `DELETE` on
+  `/$/queries/{ds}/{name}` are open to every reader of the dataset for private
+  definitions, while a dataset definition still needs a dataset admin. The `results`
+  member of `StoredQuery` and `StoredQueryInput` is typed as the format string it holds.
+  `POST /{ds}/queries/{name}` takes the write parameters of `/{ds}/update` and documents
+  its update reply beside the query results, and answers `409` when its form body names
+  a version of the other kind than the one it was admitted as.
+
+- The enabled full-text index status can include an optional `pendingConfig`
+  field during online configuration. Existing status fields and the disabled
+  response retain their previous shape.
+
+- `DlQueryRequest`, `KeptQuery` and `DlReasoningUsed` in `sparkles::handles::ontology`
+  add a public `el_only: bool` field for EL-only (ELK) classification and DL queries
+  (roadmap item 694). Callers using `DlQueryRequest::new` or `KeptQuery::default` keep
+  their existing defaults; downstream exhaustive struct literals or patterns must include
+  `el_only` or `..`. In the JVM bindings (`io.github.kclejeune.sparkles.jena`),
+  `DlQuery`, `ClassifyQuery` and `KeptClassificationQuery` add `elOnly: Boolean = false`
+  at the end of their primary constructors while preserving pre-694 JVM binary linkage
+  and Java `@JvmOverloads` constructors; Kotlin callers invoking untyped callable
+  references (`::DlQuery`, `q::copy`) without an expected function type and Java source
+  callers of `copy(...)` must pass `elOnly`. HTTP, CLI, Python and Node.js contracts
+  remain backwards compatible.
+- Layered dataset settings responses can return `evidence` as the `kind`.
+  Clients that exhaustively handle the former kinds can regenerate their types
+  from the updated OpenAPI document. Dataset administrators can declare and lock
+  evidence settings and reconcile drift through the layered routes (item 508).
+- A classification that omits `assertions` reads the assertions the store or the file
+  holds with the terminology (item 1279). This holds for `ClassifyRequest::default()`,
+  `POST /$/ontology/{ds}/classify`, the Python, Node.js, JVM and FFI bindings,
+  `sparkles ontology classify` and a chained `classify`. Such a run can now answer
+  `inconsistent`, be refused under `strict` or end the CLI with a failure status where it
+  answered before, and a run over assertions with logical content is not kept or reused.
+  A run with `target` that omits `assertions` refuses with `409` any commit between the
+  classification and the write. Every classification counts the triples of a SWRL rule
+  as unmapped, so an ontology with a rule answers incomplete even when the rule has no
+  atom list, whose triples already counted. Pass `assertions: false`,
+  `?assertions=false` or `--no-assertions` to classify the terminology alone as before.
+  Kotlin code compiled against the `ClassifyQuery` constructor from before `elOnly` that
+  omitted `assertions` reads the assertions too, as source compiled against the current
+  constructor does.
+
+The unreleased Rust snapshot, mask and access-control surface changed under roadmap item
+1307; HTTP and CLI wire contracts are unchanged:
+
+- `PreparedView::{snapshot, access}`, `BoundEvidenceView::{snapshot, shared_snapshot}`,
+  `Snapshot::{mask, counts}` and `access::triples::apply` are now crate-private. Migrate
+  to `BoundReadSource`, `BoundEvidenceView::prepare_view`,
+  `Reads::{from_prepared, from_evidence}`, and the non-escaping accessors on
+  `PreparedView` and `Snapshot` (`has_mask`, `mask_id`, `mask_key`, `hidden_quad_count`).
+- `GuardDecision::exempt_controlled` now takes `&GuardSnapshot<'_>` instead of
+  `&Arc<Snapshot>`. Migrate providers to `GuardSnapshot::{commit, content_key,
+  lookup_iri, scan, with_term}`.
+- `GraphGuard` now carries a crate-private `bound_to` stamp, breaking downstream struct
+  literals (including `..Default::default()`). Construct guards with `GraphGuard::new`,
+  `GraphGuard::with_decider`, `Graphs::guarded` or `Graphs::guarded_by`.
+- `WriteTxn::graphs` is removed. Use `WriteTxn::prepare_read_view`, which returns a
+  writer-scoped `PreparedTxnView` and `ScopedQueryResult`.
 
 The experimental Rust memory-admission API uses an opaque `ParentHandle` in place
 of `Arc<dyn MemoryParent>`. Parent leases, live credit, query contexts and reasoner
@@ -754,6 +3037,14 @@ captures the ledger at the captured commit, a restored dataset pauses its restor
 before it admits a claim and answers `jobs-recovering` while it does, and `POST
 /$/jobs/{ds}/recover` resumes selected paused runs. A clone starts with an empty ledger.
 The `hidden` visibility of the managed-graph registry stays reserved and refused.
+
+C26 Phase 2 adds the transactional application outbox and recurring jobs. Job
+publications can record signed webhook events atomically with their quads and
+checkpoint. The server rechecks destination and graph grants before each attempt
+and retains the event ID through retries and dead letters. Rust and HTTP expose
+recurring definitions with interval or UTC cron schedules, missed-slot policies
+and pause and resume. Restores hold pending deliveries and schedules for explicit
+operator recovery. Outbox settings and recurring records require dataset reader 12.
 
 `reasoning=auto` chooses per pattern between the materialized inferences and derivation
 on demand (item 19, spec F17 Phase 2). A fresh materialization with the query-time
@@ -3099,3 +5390,121 @@ DIR` before downgrade. A data directory owned by another user needs `--secrets-k
 SOURCE` or `--secrets-key none` until ownership is corrected. The format registry now
 records the existing sealed v1 envelope and raw generated key without changing their
 bytes or requiring a dataset migration. Unknown envelope versions are refused.
+
+## Earlier roadmap completion records
+
+The [prior roadmap ledger](https://github.com/kclejeune/sparkles/blob/de6141d347de586a7d62535957a071fab129fc7d/docs/ROADMAP.md#L1342-L1781)
+preserves the full completion inventory and its links to spec Outcomes and
+benchmark records. The entries below retain records that did not point to a
+spec Outcome or workload report in that ledger. References to retired systems
+and past measurements describe the state at delivery.
+
+- **1085.** Test servers bind kernel-assigned ports by default. Subprocess harnesses read the child’s bind record before connecting. Startup tests verify that overlapping launches serve their own datasets and that an occupied explicit port fails to bind. [DEVELOPMENT](docs/DEVELOPMENT.md#known-flaky-tests)
+
+- **654.** Memory estimate of a class and predicate lookup. The estimated plan for an ASK joining two graph unions now applies initial bindings before sizing its scans and join. On a fixture with unrelated quads, the bound and inlined forms have the same largest estimated table and similar charged execution peaks. [Query guide](docs/querying/README.md#planning-and-execution)
+
+- **1094.** The gate's JUnit check accepts a reused Rust test pass when its receipt names the source run and the original manifest and report verify. Missing or changed source evidence fails the receipt check. [DEVELOPMENT](docs/DEVELOPMENT.md#batch-gate)
+
+- **1265.** A rooted run with keys that item 805's rewriting declines no longer panics. When the only individuals were in axioms outside OWL 2 EL, the disjunctive rules took the run, the normalization made it rooted, and the keys marked the contexts real in rules that do not take those marks. Such a run is now not rooted and answers as a run without the option. Rooted runs that completed before give the same answers, except that some now take axioms they used to leave out. Regression tests cover each reason the rewriting declines a key, its bound, data, the bottom property, a construct without a reduction and a name with the prefix of the made-up names, and one more covers a run that now takes a minimum cardinality it used to leave out.
+
+- **1275.** The reasoner's random closure sessions run as three tests of two seeds each, so that none of them approaches nextest's 600 s limit on GitHub's four-CPU runners, where `random_sessions_derive_what_the_joins_derive` timed out as one test. Its seeds, checks and `SPARKLES_CLOSURE_CASES` setting are unchanged. Item 930 holds the other tests near the time limit.
+
+- **1248.** The script tests under `scripts/bench-tests` run Git without the host's settings. Every test module imports `git_isolation.py` first. The import removes every `GIT_*` variable, turns off the global and system configuration and gives new repositories an empty template directory and a fixed identity, so a `GIT_DIR` set by a hook or shell cannot make a fixture commit into another repository and no host hook, fsmonitor or signing setting runs. `test_git_isolation.py` runs three fixture tests, each alone, under a hostile `GIT_DIR`, global configuration and `GIT_CONFIG_*` settings and checks that the decoy repository is unchanged and no hook ran, and it checks that every test module imports the isolation first.
+
+- **1233.** The OWL 2 EL classification cell of FEATURES.md is three short sentences. The detail it held, such as the taxonomies that equal ELK's and Konclude's, the time of `ore_ont_8737`, the rooted run's nominal fixtures, the surfaces of a partial answer and item 661's DL queries over MCP and the CLI, is in the OWL 2 section of the reasoning guide, which also loses a broken sentence about the bound of rooted runs.
+
+- **1230.** The Node test of a lowered query limit no longer waits a fixed 200 ms for its two slow queries to take their permits. It probes with `noWait` queries at the original limit of two until one is refused with a `ConflictError`, which shows that both slow queries hold a permit, and fails with a message after 10 s. The engine's behaviour is unchanged. Under the old wait, a second slow query that took its permit after the first was cancelled let the next `noWait` query in, and batch 43's gate failed on that rejection that never came. The tests of the query limit, of the graph overview's wait for a permit and of existing cursors after reconfiguration share that probe in place of the same fixed wait, and their slow queries have a timeout longer than its deadline and are cancelled once the assertions are done. The file passed 20 runs in a row beside 40 busy loops on a 20-thread host.
+
+- **1132.** The unwaited process that the benchmark-script tests left on the GitHub runner came from `test_request_insn`, whose counter test killed its child without waiting for it when the host had no performance counters and the test skipped. The test now waits for the child, the interrupt test of `test_nsc_build_host`, which left its run behind when a wait failed under load, now reaps it, and `test_zz_process_leaks`, which sorts last in `scripts/bench-tests`, records where each `subprocess.Popen` was created and fails the suite with that stack for any process left unwaited, so a new leak is named where it starts rather than as a warning in a later test.
+
+- **1130.** `scripts/remote-ci.sh` and the gate apply a free-disk floor on ssh hosts as on Boat workers. Under the heavy lock a lane CI job needs 85 GiB free and a gate part 110 GiB, and an ssh host that is short runs `mbx gc` with `gc.min_free_size` raised to the floor before the job refuses with exit 4. On an ssh host a lane CI job also watches the free space while it runs and stops with exit 5 under 4 GiB, so the server's tests do not fail against their 1 GiB reserve, and its `TMPDIR` lives beside its worktree. The gate driver's own check only reads and warns. Both refusals write `disk-below-floor` to the job's outcome file, the driver and `remote-ci.sh` report it, and `gate.sh --hosts` shows each host against the floors.
+
+- **1131.** A local `mise run ui:e2e` builds the formatter's WebAssembly module before the UI. The Pattern pane, the plan's pattern and Apply to query in the facets of a query need it, and the setup stops with a message when the directory that `SPARKLES_UI_DIR` names, or else `ui/build` for the default debug binary, lacks it, unless `SPARKLES_E2E_NO_WASM=1` is set. The lens tests find unlabelled nodes under their full IRIs, as the rendering preferences draw them. The outbound-policy import test asks for a link-local address, which the open server's policy refuses before it connects, although it allows private addresses.
+
+- **775.** Each workflow that saves Boxington stores or rust-cache entries on `main` ends with a job that keeps the newest entry of each job kind and platform and deletes the superseded ones, so one push's set of about 7 GB stays under GitHub's 10 GB repository cache. The server candidate build no longer saves a store, and item 1078 looks for a smaller one. [DEVELOPMENT](docs/DEVELOPMENT.md#caches)
+
+- **805.** The rooted run takes keys over object properties and the universal object property. A key becomes class axioms that mark the values of each named individual with a universal restriction and make two named instances that share a named value for every property equal, and the universal property becomes a symmetric transitive property that links every element to a fresh hub individual. The made-up names never reach an answer. On 392 generated ontologies with keys or the universal property, every subsumption of a rooted run is HermiT's, and every rooted run that finished agreed with HermiT but one, whose gap item 823 records. The hand cases `key-disjunction`, `top-forall` and `top-forall-conditional` agree with HermiT. ore_ont_14924, ore_ont_15803 and part of the generated ontologies pass the run's bound and give their default answer, which item 1061 follows.
+
+- **822.** A rooted run names the individual of an existential restriction into a singleton, or into a class below one through told subsumers and conjunctions, in place of an anonymous successor term, which is F24's fifth recorded departure from the journal's rules. shoi-005, 027 and 032 of the nominal fixtures now finish within the bound with HermiT's taxonomy, 48 of the 50 in all, and 339 of 393 generated ontologies with keys or the universal property finish within the bound. Items 1061 and 1075 cover the two fixtures that still pass it.
+
+- **1070.** A rooted run gives the subsumptions of `owl:Thing` that follow from a nominal covering the domain, since the context of `owl:Thing` is a query context and rewrites its named-class atoms over a constant back over x.
+
+- **547.** `RuleProgram` on the fixed-point operator was measured against the reasoner's maintenance on LUBM with one and ten universities and the RDFS rules both run. Its changes and undos of 100 and 1,000 triples took 4 to 1,600 times as long, and it kept about 1,000 bytes per derived fact against the derived tier's 57 to 82, so item 837 moves the reasoner onto the operator as an exact program over its own tier.
+
+- **827.** A query has one plan whatever its execution mode. `spk:hasPredicate` reads the predicate patterns through a resumable cursor a block of subjects at a time, and the planner, not the cursor, deduplicates a DISTINCT below its ORDER BY when the query may spill and orients an ASK or a `LIMIT 1` over a keyed join or a filtered product. Every ASK and every LIMIT without ORDER BY pulls its input through cursor operators that stop at the rows it needs, in eager and automatic execution as in streaming, unless exact index counts show its input small enough that the planner runs it whole, and a UNION under such a limit reads its branch with the lowest estimated cost to the first rows first. The eager limited executor, the first-work estimator and the filtered ASK admission are gone, and the accounting mode is read in four places.
+
+- **701.** WatDiv `S4-2` and `S4-4` are slower under the node sets because their two candidate plans tie on estimated cost, not because the planner cannot tell spread keys from close ones. A perf profile puts the 704-key probe of `familyName` at 3 to 5 times what the galloping terms price, but the reader already reads a block whole when the keys ahead touch over a quarter of its segments, and pricing the probe honestly raises both plans alike and favours the all-merge plan, which runs 4 to 7 times slower than either. WatDiv's other probes, such as `C2-1`'s 825 keys over 123,572 rows, touch the blocks random spread predicts and still beat merges by 4 to 6 times, so no cost term was added. Item 874 follows the cause, the join estimate against a constant-object restriction.
+
+- **702.** On atlas, keeping each group's holdings table and star factors across the candidate plans measured no faster. Planning of WatDiv `F4-2`, `F4-3` and `F4-5` took 13 microseconds less, of `S1-2` 30 microseconds more and of the short queries 0.4 to 1.8 microseconds more, with no plan changed, so the change is reverted and the [experiment](docs/PERFORMANCE-EXPERIMENTS.md#query-execution) is recorded. Item 876 keeps the per-split cost.
+
+- **874.** A join against a pattern that a constant restricts is divided by the predicate's distinct subjects or objects at least, on the leaf and through the joins above it, behind the `domain_estimates` switch, on by default. WatDiv `S4-2` and `S4-4` take a third plan and run 0.37 and 0.34 times as long on atlas, the 32 changed WatDiv plans 0.825 by geometric mean and 2.30 ms against 2.65 ms in sum, with no query above 0.3 ms slower, and the median join q-error falls from 2.00 to 1.67 on WatDiv and holds on the synthetic store and DBpedia. The nine slower queries, 6 to 24 microseconds each, go to item 877, and the restriction's identity to item 875. The Namespace screen shows no query 10% or more slower after the rerun.
+
+- **479.** The first release's storage formats start at `dataset.json` format 2 and generation index format 5, which lists its features and requires `vocab.idx`. Every pre-release form, the unsegmented index, the optional vocabulary index, the headerless write-ahead log, delta vocabulary version 1, dataset readers below 5 and backup key slot format 1, is refused with a message that names `sparkles dump` from the release that wrote it and `sparkles load`, no `migrate` step is registered, and the readers of those forms and the legacy framing of the log are gone. A fixture written at the cutoff commit joins the two pre-release fixtures, whose refusal the format tests check.
+
+- **451, 667.** The tests that failed batch gates on a loaded host now hold on one. The family gate's cohort test enters under a deadline rather than with `no_wait`, since the waiter may hold the gate's mutex for a moment, and it holds that mutex itself to make the moment happen on every run. The schema-heavy demand differential skips a query only past the reasoner's limit of derived facts, not a deadline, and runs in three parts. The JSON-LD probe test counts the bytes it expands instead of timing them. The MCP plan-limit test, the all-classes justification test and the galloping index join test no longer depend on the host's speed, the last because it compares answers as interned term numbers. The cursor OPTIONAL plan test bypasses the result cache that a slow host had filled.
+
+- **692.** The Horn rules run on ontologies with individuals, functional data properties and top properties, in one saturation with the EL rules of individuals. A context with at most one instance is singular, R7 identifies two real predecessors that an at-most restriction of a singular context counts, R8 derives `owl:Nothing` from roles that clash through a singular context, a universal restriction on the top property held by a real context is a fact, and the worlds extend to the conjunction contexts with a table of their own. At-least restrictions above one initially stayed out beside individuals until item 867 enabled them. F24, "The Horn rules with individuals".
+
+- **728.** With counting, an exact or minimum cardinality in a negative position is the calculus's own at-most clause with the neighbours in its body and the definition's class and at-least conjunction in its head, in place of a clause of every context with a holder, an exact cardinality of one is `∃r.F ⊑ y ⊔ ≥2 r.F`, so that no context speculates about its predecessor's type, and a product derives each distinct conclusion once, with its record charged to the memory budget. A lazy clause over a non-simple role fails the simple-role check as an at-most clause does, and rooted runs keep their former translation. Ranking the at-least conjunction first diverges on `sriq-010` and was removed in item 1430, and the hypothetical successor keyed by its predecessor measured no faster and was not kept. The three files of the item still fall back, and counting stays off by default, which item 894 follows. F24, "Item 728's clauses for counting over definitions".
+
+- **894.** A counting run of the disjunctive rules without the root orders its number restrictions by entailment, using a fixed rule. Each minimum in a positive position gets a name, the run tells itself that `≥m r.F` entails `≥n s.G` when `m ≥ n`, `r ⊑ s` and `F ⊑ G` are told and that it contradicts `≤k s.G` when `m > k`, and a context that holds a minimum makes no witnesses for a minimum that it entails. With it ore_ont_6952 and ore_ont_10140 of the ORE 2015 DL sample classify with counting and give HermiT's and Konclude's taxonomies, 6.3 and 6.5 times faster than Konclude 0.7.0 on four threads on `atlas`, and the fixture `shq-041` finishes. The item's changes to the rules of the calculus, the cases of a union filler and the merge of successor terms, and two other changes to the clause set, shared names and named negative existential restrictions, made no file classify and are recorded in PERFORMANCE-EXPERIMENTS.md. ore_ont_6485 still passes the bound and its classification with counting requested takes 1.28 times as long with the order, 157 ms against 123 ms on one thread, which item 896 follows with the default of counting, and item 897 repairs a maximum over a compound qualifier. F24, "The order between number restrictions".
+
+- **897.** A counting run of the disjunctive rules gives the compound qualifier of a maximum cardinality of one or more, and of a minimum or exact cardinality of two or more in a negative position, a name of its own, `P ⊓ Q ⊑ N` for an intersection and `F ⊑ ∀s⁻.N` for `∃s.F`, or `∃s.F ⊑ N` in a rooted run, so that a neighbour derives the qualifier and is counted. The ORE 2015 DL development set keeps its taxonomies. Counting those neighbours costs work on ontologies with such qualifiers, and of the generated fixtures `shiq-038` derives 815,758 conclusions on one thread against 246,957 without the names, passes the default bound of 262,144 and classifies again without counting, which item 729 follows. A context that has processed 256 clauses gives way to the contexts it woke, which keeps a generated ontology whose successors have no model within the bound on one thread. F24, "Compound qualifiers of number restrictions".
+
+- **727.** A run of the disjunctive rules that has a bound on its derived conclusions proceeds in steps. Such a run is one that counts, the run without counting that follows it past the bound, or a rooted run. A step activates the waiting contexts on the workers and delivers their messages at its end in a fixed order, and the bound is compared between steps, so the run derives the same conclusions and answers in full or falls back in the same way on every number of threads, and it does not repeat a failed attempt on one thread. A run without the bound keeps the driver without steps, as does every run with the field set to false. On `atlas` on four threads the two ORE 2015 DL files that finish with counting take 4.0 and 4.9% longer in steps and the three whose attempt fails take 1.3 to 2.6 times less. On one thread the fallback of ore_ont_14817 takes 10 s in steps against 132 s without them. Item 950 follows the cost of the steps, and item 951 the one thread that rooted and eager runs take with them. F24, "Steps for a bound that every schedule shares".
+
+- **812.** A Boat worker's local Boxington store now lives in `~/.local/share/mbx-cache`, which the provider's stop snapshot keeps, and every job names it with `MBX_CACHE_DIR`. After a normal stop and a resume onto a new machine, the store came back unchanged with about 5 GiB of objects and a 5 GiB managed target, and a rebuild of the server at its stable path took 259 seconds with no misses and gave the same binary, against about 29 minutes for a cold build. Admission refuses a resumed worker until the provider reports its files restored, since a build that ran during the restore failed when its registry sources changed under the compiler. Keeping the saved files under the provider's restore limit is item 858. [Remote executors](docs/REMOTE-EXECUTORS.md)
+
+- **817.** On atlas, the small OWL 2 RL and RDFS steps of `lubm keep` on 100 universities ran within 0.98 to 1.08 of the build before item 798, inside their spread, with equal inferred counts at every step, so the bounded deletion adds no measurable cost to small updates.
+
+- **801.** On a warm Boat worker, a rebuild of an unchanged commit at its stable path takes about 2 minutes with no store misses and gives the same binary, and a repeated screen of two revisions with the worker's own binaries takes 280 seconds from start to results, against a 271-second instance lifetime for the same screen on Namespace. A one-file server rebuild takes about 17 minutes, and the first build after a resume starts from an empty store because the snapshot does not keep it (items 812 and 814). Local screen builds need the stable path too (item 813). [Remote executors](docs/REMOTE-EXECUTORS.md)
+
+- **788.** The metadata probe also accepts a stat-only status that has cleared before its own listing. The helper's status hash must equal that of ` M` lines of tracked symbolic links whose index entry and worktree target match HEAD, and a later observation must equal the recording or be stat-only by its own listing. Any other drift on a reread is refused. [Boat package](scripts/boat/README.md#refusal-records-and-the-diagnostic-hold)
+
+- **802.** A resume answered `accepted` with the status `running` counts as acknowledged when the worker was stopped just before it and its first running state shows the lifetime this resume requested. Any other running reply stays uncertain and the worker is stopped. [Boat package](scripts/boat/README.md#qualification-and-source-binding)
+
+- **46.** Notifications go to webhook, ntfy and email channels, each with its own queue, through routes from event types. Failed background backups, verifications and GCs and pending memory reviews raise events, and the server page manages channels and routes. The repository refresh event and the overdue rule for a policy that has never succeeded are item 785.
+
+- **789.** A remote build moves its source to a stable path named by the commit and its cargo flags while it holds the host's heavy lock, so a rebuild of an unchanged commit finds its own Boxington predictions. A rebuild at a new path would follow another revision's predictions, recompile about ten crates and give a different binary. A Boat screen reuses a cached binary only when the same worker built it, and a Boat write screen keys its entries by worker. [Remote executors](docs/REMOTE-EXECUTORS.md#source-results-and-cleanup)
+
+- **790.** A remote build runs detached in its named scope and survives a dropped connection. The caller polls it, every remote step is retried within bounds without starting a second build, a cancellation fences later starts, and the host enforces an absolute expiry that ends the build before the closure watch's lead. A Boat screen's units get the same expiry. [Remote executors](docs/REMOTE-EXECUTORS.md#source-results-and-cleanup)
+
+- **776.** The closure watch and `boat:finish` accept a guard unit that systemd collected after its clean exit, using the receipt the guard writes with its own invocation and boot as its last act, and still refuse a replaced, signalled or failed guard. [Boat package](scripts/boat/README.md#closure-and-normal-stop)
+
+- **777.** A resume's outcome keeps a bounded summary of the provider's reply, with its size, line count, parse form, known key names and the acknowledgement fields from fixed word sets, including a reply that times out. [Boat package](scripts/boat/README.md#qualification-and-source-binding)
+
+- **778.** A metadata source drift keeps up to 200 status lines with their kind, size and mode, and the size and mode of the index entries of the first 20 tracked paths among them. The intermittent status change on the startup checkout is the ` M` line of its only symbolic link, whose size differs from its index entry, and the probe accepts that case when the link's target matches HEAD. [Boat package](scripts/boat/README.md#refusal-records-and-the-diagnostic-hold)
+
+- **773.** The binding workflows and the server candidate build run Boxington in local mode with no remote cache and no OIDC token, as `ci.yml` does. The runner-built JVM natives and Node addon keep their dependencies in `Swatinem/rust-cache`, and the main-push jobs save Boxington's object store for each commit through `actions/cache`. Items 774 and 775 follow up on the Node addon's reuse and the cache budget. [DEVELOPMENT](docs/DEVELOPMENT.md#caches)
+
+- **760.** Normal CI and batch gates retain each selected nextest profile’s JUnit report and managed-target metadata under the original target lease. The retained manifest distinguishes test results from retention failures, and verification checks the retained bytes without compiler targets. [DEVELOPMENT](docs/DEVELOPMENT.md#batch-gate)
+
+- **758.** Server builds without ontology retain its registered HTTP routes with an explicit `501` response. GraphRAG authorization tests keep stored-answer visibility coverage without MCP, and the optional-feature test and lint sets include reasoning with authentication. [DEVELOPMENT](docs/DEVELOPMENT.md#feature-builds-and-cited-paths)
+
+- **633.** Web UI design review. Every page follows one layout, checked at large, medium and phone widths in both themes against the mock and a real server. A page has one row of tabs, a page head with its buttons level with the title and a More menu for those that do not fit, and counts as one row of chips. The rail separates Browse, the reader, from a Workbench group of editors, with Similar, Memory, Datasets and an Admin group. Browse term pages lead with every definition, comment and note under its predicate, show the frame in Manchester syntax in an Axioms card, and read in two balanced columns. Edit previews and history show change sets as blocks named by labels, the Prefixed and Full IRI switch applies everywhere, Memory shows facts as cards with their provenance and a timeline of replaced values, a dataset's communities draw as a treemap, and every screenshot in `docs/images` was regenerated. [Web UI](docs/visualization/README.md#web-ui)
+
+- **631.** Command palette. `Ctrl+K` or `Cmd+K` opens the top bar's search as a palette with recent picks, the open page's commands and the pages, and a query searches entities, commands, pages, datasets, branches and saved queries. The prefixes `>`, `@`, `#` and `?` and their chips show one kind, pages register commands with a shortcut and an `active` predicate through `useCommands`, and `/` focuses a page's own search where it has one. [Web UI](docs/visualization/README.md#app-shell)
+
+- **632.** Web UI shell and design system. Every page shares a top bar with the dataset switcher, an entity search that `Ctrl+K`, `Cmd+K` and `/` focus and that item 631 extends through `launcher.register`, and a rail that shows icons at medium width and becomes a drawer on a phone, where the search expands over the bar. Light and dark tokens meet WCAG AA contrast, the pages share panels, buttons, count badges, tables, form rows and equal-height list and detail panes, and the ontology editor's trees show labels on ontologies larger than its axiom listing. [Web UI](docs/visualization/README.md#app-shell)
+
+- **636.** `sparkles ontology materialize`. It asserts the direct superclasses `ObjectSomeValuesFrom(p C)` for the properties of `--term` and `--term-file`, or every property, with ROBOT 1.9.11's options, validation and exit statuses, from a file or a database and in chains with the other ROBOT-compatible commands. Its outputs equal ROBOT's on GO with part of and ChEBI lite with has role. [Reasoning](docs/reasoning/README.md#owl-2-ontologies)
+
+- **606.** HermiT on the benchmark host. HermiT 1.4.5.519 classifies GO in 29 s, ChEBI lite in 112 s and the largest ORE 2015 EL ontologies in 30 to 525 s on forge, with taxonomies equal to the classifier's except for the 7 GO edges that come from GO's inverse property, which Konclude gives too.
+
+- **604.** ROBOT workflow parity and more reference reasoners. ROBOT, ELK, HermiT, Whelk and Konclude are flake packages from checksum-pinned releases that `scripts/elk-compare/elk.sh` runs. Konclude agrees with the classifier on the 298 ORE ontologies and ChEBI lite, Whelk agrees on ChEBI lite and 296 of them, differs on one and exceeded its memory cap on another, ROBOT's reason, reduce, relax and materialize assert the classifier's hierarchy on GO and ChEBI lite, and on forge the classifier is ahead of Konclude everywhere and `sparkles ontology classify` runs 3.1 to 3.3 times as fast as `robot reason`.
+
+- **566.** Faster batch gates. The gate selects its checks from the batch's diff and runs them with the task cache, a nightly gate runs every check on `origin/main`, the conformance half goes to a second gate host when one is free, the compile jobs follow each host's memory, the W3C suite runs its tests in parallel, the binding checks key their cache on the crates the bindings compile, and seven more slow tests run in parallel parts. [DEVELOPMENT](docs/DEVELOPMENT.md#checks-a-batch-selects)
+
+- **562.** Faster test and gate iteration. The four longest tests run as one test per configuration, `mise run test:partitioned` runs the nextest suite in shares on several machines from one archive with a coverage check, `scripts/ci.sh --changed` narrows a lane's checks to the packages its change can affect, known flaky tests get visible retries, `scripts/premerge.sh` checks generated and copied files before a gate, `bench:nsc` reruns its flagged queries, and the gate driver checks free disk before it starts. [DEVELOPMENT](docs/DEVELOPMENT.md#partitioned-test-runs)
+
+- **553.** Concurrent `mise run bench:nsc` runs of one commit, which build in private source directories under a lock per cache entry, so the second run waits and reuses the first build. [BENCHMARKING](docs/BENCHMARKING.md)
+
+- **109.** `order-by-full` with one codegen unit for sparkles-core, which runs the same instructions and keeps the setting. [Benchmarking](docs/BENCHMARKING.md#release-build-settings)
+
+- **181.** Compiler provenance in the Namespace query screen. [Benchmarking](docs/BENCHMARKING.md#query-screens)
+
+- **182.** `subquery-agg` after the U02 forms, U11 Phase 3 and item 94 merges, which forge measured unchanged. [Benchmarking](docs/BENCHMARKING.md#query-screens)
+
+- **433.** A FILTER over two variables of different UNION branches keeps the rows that a later pattern of the group completes. [Querying](docs/querying/README.md#standards-conformance)
+
+- **434.** A FILTER on a variable that `VALUES … { UNDEF }` leaves unbound keeps the rows that a later property path binds. [Querying](docs/querying/README.md#standards-conformance)

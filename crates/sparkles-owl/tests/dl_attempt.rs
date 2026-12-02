@@ -2,9 +2,11 @@
 //! (roadmap item 990): a run that passes it ends and the Horn rules answer, as past the
 //! run's memory budget, a run that keeps the contexts of the last one (roadmap item 753)
 //! counts the conclusions of the runs since the last that started again and starts again
-//! in full past the bound, and the kept and the fresh run agree at every bound.
+//! in full past the bound, and the kept and the fresh run agree at every bound. On one
+//! thread a product of more choices than its limit ends the attempt too (roadmap item
+//! 1011).
 
-use sparkles_owl::classify::{Classification, Classifier, Excluded, Limits, Tier};
+use sparkles_owl::classify::{Classification, Classifier, Excluded, Expansion, Limits, Tier};
 use sparkles_owl::model::*;
 use sparkles_owl::ofn_read;
 
@@ -128,6 +130,119 @@ fn an_attempt_past_its_bound_takes_the_answer_of_the_horn_rules() {
         assert!(!out.stats.dl_attempt_over);
         assert!(out.taxonomy.is_subclass(&c("A"), &c("D")));
     }
+}
+
+/// Universals over inverses beside a union, from item 710's generator, whose case
+/// analysis on one thread makes a product of four choices.
+const WIDE: &str = "EquivalentClasses(:A3 ObjectSomeValuesFrom(:r1 ObjectSomeValuesFrom(:r0 :A0)))
+     SubClassOf(:A0 ObjectAllValuesFrom(:r2 :A3))
+     SubClassOf(ObjectIntersectionOf(:A6 :A3) :A3)
+     SubClassOf(ObjectIntersectionOf(:A2 :A1) :A4)
+     SubClassOf(:A7 :A7)
+     SubClassOf(ObjectSomeValuesFrom(ObjectInverseOf(:r1) ObjectSomeValuesFrom(:r1 :A5)) :A1)
+     SubClassOf(:A4 :A7)
+     SubClassOf(:A5 ObjectSomeValuesFrom(:r1 ObjectIntersectionOf(:A2 :A5)))
+     SubClassOf(:A3 :A1)
+     SubObjectPropertyOf(:r1 :r2)
+     SubClassOf(:Z ObjectUnionOf(:Z1 :Z2))";
+
+#[test]
+fn an_attempt_on_one_thread_past_its_width_takes_the_answer_of_the_horn_rules() {
+    let held = axioms(WIDE);
+    let run = |threads: usize, width: Option<usize>| {
+        let mut k = Classifier::of(&held);
+        let out = k
+            .classify(&Limits {
+                threads,
+                dl_attempt_width: width,
+                ..Limits::default()
+            })
+            .unwrap();
+        let a = answer(&out, &k);
+        (out, a)
+    };
+    let (full, whole) = run(1, None);
+    assert_eq!(full.stats.tier, Tier::Disjunctive);
+    assert!(!full.stats.dl_attempt_over && !full.stats.dl_over_budget);
+    // a product of more choices than the limit ends the attempt as its bound does, and
+    // the Horn rules answer
+    let (wide, horn) = run(1, Some(3));
+    assert!(wide.stats.dl_attempt_over && wide.stats.dl_over_budget);
+    assert!(!wide.stats.dl_counting_over && !wide.stats.dl_rooted_over);
+    let mut k = Classifier::of(&held);
+    let out = k.classify(&limits(1, Some(1))).unwrap();
+    assert!(out.stats.dl_attempt_over);
+    assert_eq!(answer(&out, &k), horn);
+    assert_ne!(horn, whole);
+    // a limit at the product's choices, and none, keep the whole answer
+    assert_eq!(run(1, Some(4)).1, whole);
+    assert_eq!(run(1, Some(0)).1, whole);
+    // without a bound on its conclusions the limit still ends the attempt, which would
+    // otherwise answer without the product's conclusions
+    let mut k = Classifier::of(&held);
+    let out = k
+        .classify(&Limits {
+            threads: 1,
+            dl_attempt_work: Some(0),
+            dl_attempt_width: Some(3),
+            ..Limits::default()
+        })
+        .unwrap();
+    assert!(out.stats.dl_attempt_over && out.stats.dl_over_budget);
+    assert_eq!(answer(&out, &k), horn);
+    // and a run that asks for a partial answer takes the answer it takes past its bound
+    let partial = |work: Option<usize>, width: Option<usize>| {
+        let mut k = Classifier::of(&held);
+        let out = k
+            .classify(&Limits {
+                threads: 1,
+                dl_attempt_work: work,
+                dl_attempt_width: width,
+                partial: true,
+                ..Limits::default()
+            })
+            .unwrap();
+        let a = answer(&out, &k);
+        (out.complete_for_taken, out.stats.dl_attempt_over, a)
+    };
+    let past = partial(Some(1), Some(0));
+    assert!(past.1);
+    assert_eq!(partial(Some(0), Some(3)), past);
+    assert_eq!(partial(None, Some(3)), past);
+    // on more threads, where the width of a product depends on the schedule, the run has
+    // no such limit
+    for threads in [4, 8] {
+        let (o, a) = run(threads, Some(3));
+        assert!(!o.stats.dl_attempt_over, "{threads} threads");
+        assert_eq!(a, whole, "{threads} threads");
+    }
+}
+
+#[test]
+fn a_kept_run_past_its_width_answers_as_a_run_that_starts_again() {
+    let width = |w: Option<usize>| Limits {
+        threads: 1,
+        dl_attempt_width: w,
+        ..Limits::default()
+    };
+    let mut k = Classifier::of(&axioms(UNIONS));
+    let out = k.classify(&width(Some(3))).unwrap();
+    assert!(!out.stats.dl_attempt_over);
+    // the edit brings the product of four choices, which the kept run makes too
+    k.add(&axioms(WIDE));
+    let out = k.classify(&width(Some(3))).unwrap();
+    assert!(out.stats.dl_attempt_over && out.stats.dl_over_budget);
+    let mut held = axioms(UNIONS);
+    held.extend(axioms(WIDE));
+    let mut f = Classifier::of(&held);
+    let want = f.classify(&width(Some(3))).unwrap();
+    assert!(want.stats.dl_attempt_over);
+    assert_eq!(answer(&out, &k), answer(&want, &f));
+    // without the edit's product the kept run answers in full again
+    k.remove(&axioms(WIDE));
+    let out = k.classify(&width(Some(3))).unwrap();
+    assert!(!out.stats.dl_attempt_over && !out.stats.dl_over_budget);
+    assert!(out.taxonomy.is_subclass(&c("A"), &c("D")));
 }
 
 /// A run over `held` that passes the memory budget of the disjunctive rules and gets the
@@ -317,4 +432,132 @@ fn kept_and_fresh_runs_agree_on_the_attempt_at_every_bound() {
         // both answers occur
         assert!(fell[0] > 0 && fell[1] > 0, "{fell:?}");
     }
+}
+
+/// Pure class axioms (no role axioms, so `must_restart` keeps prior Tier D state) whose
+/// `Pred` resolution in `:W` forms a 2×2 = 4-way product under `Expansion::Eager` on one
+/// thread: `:W` has `∃r.S` and two conditional `∀r.P1` and two conditional `∀r.P2`
+/// unions, so `:S` returns `P1(x) ∧ P2(x) → ⊥` and `Pred` multiplies 2×2 = 4 choices.
+const EAGER_WIDE: &str = "SubClassOf(:W ObjectSomeValuesFrom(:r :S))
+     SubClassOf(:W ObjectUnionOf(:Q1 ObjectAllValuesFrom(:r :P1)))
+     SubClassOf(:W ObjectUnionOf(:Q2 ObjectAllValuesFrom(:r :P1)))
+     SubClassOf(:W ObjectUnionOf(:R1 ObjectAllValuesFrom(:r :P2)))
+     SubClassOf(:W ObjectUnionOf(:R2 ObjectAllValuesFrom(:r :P2)))
+     SubClassOf(ObjectIntersectionOf(:P1 :P2) owl:Nothing)";
+
+#[test]
+fn eager_kept_run_past_attempt_work_and_width_starts_again_in_full() {
+    let eager = |bound: Option<usize>, width: Option<usize>| Limits {
+        threads: 1,
+        expansion: Expansion::Eager,
+        dl_attempt_work: bound,
+        dl_attempt_width: width,
+        ..Limits::default()
+    };
+    let unbounded = eager(Some(UNREACHED), None);
+    let mut k = Classifier::of(&axioms(UNIONS));
+    let first = k.classify(&unbounded).unwrap().stats.dl_work;
+    k.add(&axioms(EDIT));
+    let added = k.classify(&unbounded).unwrap();
+    assert!(added.stats.incremental);
+    k.remove(&axioms(EDIT));
+    k.add(&axioms(SWAP));
+    let swapped = k.classify(&unbounded).unwrap();
+    assert!(swapped.stats.incremental);
+    let (added, swapped) = (added.stats.dl_work, swapped.stats.dl_work);
+    let mut held = axioms(UNIONS);
+    held.extend(axioms(SWAP));
+    let fresh = Classifier::of(&held)
+        .classify(&unbounded)
+        .unwrap()
+        .stats
+        .dl_work;
+
+    let bound = (first + added).max(fresh);
+    assert!(
+        bound < first + added + swapped,
+        "{first} {added} {swapped} {fresh}"
+    );
+    let mut k = Classifier::of(&axioms(UNIONS));
+    let out = k.classify(&eager(Some(bound), None)).unwrap();
+    assert!(!out.stats.dl_attempt_over);
+    k.add(&axioms(EDIT));
+    let out = k.classify(&eager(Some(bound), None)).unwrap();
+    assert!(out.stats.incremental && !out.stats.dl_attempt_over);
+    assert!(out.taxonomy.is_subclass(&c("M"), &c("L")));
+    k.remove(&axioms(EDIT));
+    k.add(&axioms(SWAP));
+    let out = k.classify(&eager(Some(bound), None)).unwrap();
+    assert!(
+        !out.stats.incremental,
+        "eager kept run past work bound did not start again"
+    );
+    assert!(!out.stats.dl_attempt_over);
+    assert_eq!(out.stats.dl_work, fresh);
+    let mut f = Classifier::of(&held);
+    let want = f.classify(&eager(Some(bound), None)).unwrap();
+    assert_eq!(answer(&out, &k), answer(&want, &f));
+    assert_eq!(out.taxonomy, want.taxonomy);
+
+    // 1-thread width limit under Expansion::Eager on a kept run using pure class axioms
+    // (`EAGER_WIDE`) so `must_restart` enters kept saturation rather than discarding state.
+    let mut held_w = axioms(UNIONS);
+    held_w.extend(axioms(EAGER_WIDE));
+
+    // First establish that adding `EAGER_WIDE` runs incrementally at the exact width
+    // boundary (`Some(4)` allows the 2×2 = 4-way product) without restarting or falling back.
+    let mut k_at_4 = Classifier::of(&axioms(UNIONS));
+    let base_at_4 = k_at_4.classify(&eager(None, Some(4))).unwrap();
+    assert!(!base_at_4.stats.dl_attempt_over);
+    k_at_4.add(&axioms(EAGER_WIDE));
+    let inc_at_4 = k_at_4.classify(&eager(None, Some(4))).unwrap();
+    assert!(
+        inc_at_4.stats.incremental,
+        "EAGER_WIDE edit did not stay incremental at width limit 4"
+    );
+    assert!(!inc_at_4.stats.dl_attempt_over && !inc_at_4.stats.dl_over_budget);
+
+    // At width limit 3 (< 4), the kept Eager attempt enters saturation, stops on the width
+    // limit, retries fresh (which also stops on width), and falls back to Horn matching a
+    // fresh run. Because the kept attempt runs before the fresh retry on 1 thread, it
+    // deterministically executes more cancellation polls than a fresh run alone.
+    let count_polls = |k: &mut Classifier| {
+        let polls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let p = polls.clone();
+        let out = k
+            .classify(&Limits {
+                cancelled: Some(std::sync::Arc::new(move || {
+                    p.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    false
+                })),
+                ..eager(None, Some(3))
+            })
+            .unwrap();
+        (out, polls.load(std::sync::atomic::Ordering::Relaxed))
+    };
+    let mut kw = Classifier::of(&axioms(UNIONS));
+    let out = kw.classify(&eager(None, Some(3))).unwrap();
+    assert!(!out.stats.dl_attempt_over);
+    kw.add(&axioms(EAGER_WIDE));
+    let (out, kept_polls) = count_polls(&mut kw);
+    assert!(
+        out.stats.dl_attempt_over && out.stats.dl_over_budget,
+        "kept eager run did not report width stop"
+    );
+    assert!(!out.stats.incremental);
+    let mut fw = Classifier::of(&held_w);
+    let (want, fresh_polls) = count_polls(&mut fw);
+    assert!(
+        want.stats.dl_attempt_over && want.stats.dl_over_budget,
+        "fresh eager run did not report width stop"
+    );
+    assert!(
+        kept_polls > fresh_polls,
+        "kept attempt did not run before fresh retry (kept_polls={kept_polls}, fresh_polls={fresh_polls})"
+    );
+    assert_eq!(answer(&out, &kw), answer(&want, &fw));
+    kw.remove(&axioms(EAGER_WIDE));
+    let out = kw.classify(&eager(None, Some(3))).unwrap();
+    assert!(!out.stats.dl_attempt_over && !out.stats.dl_over_budget);
+    assert!(out.taxonomy.is_subclass(&c("A"), &c("D")));
 }

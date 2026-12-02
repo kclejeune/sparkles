@@ -47,7 +47,7 @@ mod tokens;
 
 pub use api::{
     PrincipalKeyer, cors_layer, flush, load, proxy_host_warning, public_url, render_metrics,
-    restrict, routes, server_json, spawn_reload_on_sighup, throttle,
+    restrict, routes, server_json, set_service_cache_mgmt, spawn_reload_on_sighup, throttle,
 };
 pub use contract::AuthorityFailure;
 pub use proxy::Peer;
@@ -258,6 +258,10 @@ pub struct Restricted {
     pub branches: Option<Vec<String>>,
     /// the `serverModels` permission of C18 §9.6
     pub server_models: bool,
+    /// the incremental views the grant names in its endpoints as `view:{name}`, each
+    /// declassified for the grantee (spec F13 §6.1). Naming a view opens no endpoint,
+    /// so a grant that names only views reaches its dataset through no endpoint.
+    pub views: Vec<String>,
 }
 
 impl Restricted {
@@ -266,9 +270,17 @@ impl Restricted {
         glob(&self.dataset, ds)
             && branch_covered(&self.branches, branch)
             && match (e, &self.endpoints) {
-                (_, None) | (None, Some(_)) => true,
+                (_, None) => true,
+                // a grant that names only views reaches the dataset through nothing
+                (None, Some(es)) => !es.is_empty(),
                 (Some(e), Some(es)) => es.iter().any(|x| x.covers(e)),
             }
+    }
+
+    /// Whether the grant names views and no endpoint: it declassifies those views and
+    /// grants no level, graph, protection lift or permission (spec F13 §6.1).
+    pub fn view_only(&self) -> bool {
+        self.endpoints.as_ref().is_some_and(|es| es.is_empty())
     }
 
     fn graphs(&self) -> sparkles::access::Graphs {
@@ -349,7 +361,7 @@ impl Grants {
         let restricted = self
             .restricted
             .iter()
-            .filter(|r| every_branch(&r.branches) && glob(&r.dataset, name))
+            .filter(|r| every_branch(&r.branches) && glob(&r.dataset, name) && !r.view_only())
             .map(|r| r.level);
         full.chain(restricted).max()
     }
@@ -380,6 +392,17 @@ impl Grants {
 
     pub fn has(&self, p: ServerPerm) -> bool {
         self.server.contains(&ServerPerm::ServerAdmin) || self.server.contains(&p)
+    }
+
+    /// The views of `ds` that grants name as `view:{name}`: those of every grant on
+    /// `ds` and its branch, whatever its endpoints, since a grant reads at least.
+    pub fn views(&self, ds: &str) -> Vec<String> {
+        let (name, branch) = split_branch(ds);
+        self.restricted
+            .iter()
+            .filter(|r| glob(&r.dataset, name) && branch_covered(&r.branches, branch))
+            .flat_map(|r| r.views.iter().cloned())
+            .collect()
     }
 
     /// Whether calls on `ds` may use the server's model providers where a tool makes
@@ -606,6 +629,15 @@ impl Access {
         Some(a)
     }
 
+    /// The views of `ds` that grants name (`view:{name}`), while every scope still
+    /// reaches `ds` at `read`.
+    pub fn views(&self, ds: &str) -> Vec<String> {
+        if self.scopes.iter().any(|s| s.level(ds).is_none()) {
+            return Vec::new();
+        }
+        self.grants.views(ds)
+    }
+
     pub fn has(&self, p: ServerPerm) -> bool {
         self.grants.has(p) && self.scopes.iter().all(|s| s.has(p))
     }
@@ -780,6 +812,9 @@ pub struct Principal {
     /// the server's access epoch read before this principal was authenticated, when the
     /// policy decides its views; a long-lived read ends once the epoch moves (C22 §6.3)
     epoch: Option<u64>,
+    /// the owner of this caller's private stored queries, its kind-qualified log name
+    /// (`user:bob`), set from `kind` and `name` when the principal is made
+    stored_owner: Option<Arc<str>>,
 }
 
 impl std::fmt::Debug for Principal {
@@ -808,11 +843,14 @@ impl Principal {
             hidden: None,
             guard: None,
             epoch: None,
+            stored_owner: None,
         });
         LOCAL.clone()
     }
 
     pub fn new(kind: Kind, name: &str, scheme: Scheme, access: Access) -> Principal {
+        let stored_owner = (!matches!(kind, Kind::Local | Kind::Anonymous) && !name.is_empty())
+            .then(|| format!("{}:{name}", kind.as_str()).into());
         Principal {
             kind,
             name: name.into(),
@@ -823,6 +861,7 @@ impl Principal {
             hidden: None,
             guard: None,
             epoch: None,
+            stored_owner,
         }
     }
 
@@ -877,6 +916,25 @@ impl Principal {
 
     pub fn is_anonymous(&self) -> bool {
         self.kind == Kind::Anonymous
+    }
+
+    /// The name that identifies this caller as the owner of private stored queries: its
+    /// kind-qualified log name (`user:bob`, `oidc:…`, `token:tok_…`, `token:cfg-NAME`),
+    /// so that callers of different kinds with one name never share an owner. `None` for
+    /// the anonymous and the local caller, which have no identity of their own.
+    pub fn identity(&self) -> Option<&str> {
+        self.stored_owner.as_deref()
+    }
+
+    /// This caller as the stored-query catalog sees it on dataset `ds`, naming the
+    /// private queries of `owner` when given.
+    pub fn viewer<'a>(&'a self, ds: &str, owner: Option<&'a str>) -> sparkles::stored::Viewer<'a> {
+        sparkles::stored::Viewer {
+            name: self.identity(),
+            admin: self.can(ds, Level::Admin),
+            owner,
+            trusted: false,
+        }
     }
 
     /// Session and proxy principals: the browser attaches their credential by itself.
@@ -963,15 +1021,39 @@ impl Principal {
         // reports graphs are readable only when the guard proves the view covers what
         // their builds read; an unrestricted view has nothing to prove
         let view = view.map(|v| crate::graphrag::guard::apply(v, self.guard.as_ref()));
-        let Some(hidden) = &self.hidden else {
-            return view.map(Arc::new);
+        let mut v = match &self.hidden {
+            None => view?,
+            Some(hidden) => {
+                let mut v = view.unwrap_or_else(sparkles::access::GraphAccess::all);
+                for p in hidden.iter() {
+                    v.read = v.read.without_pattern(p);
+                    v.write = v.write.without_pattern(p);
+                }
+                v
+            }
         };
-        let mut v = view.unwrap_or_else(sparkles::access::GraphAccess::all);
-        for p in hidden.iter() {
-            v.read = v.read.without_pattern(p);
-            v.write = v.write.without_pattern(p);
-        }
+        // the views that grants name (spec F13 §6.1), and the caller as audit records of
+        // view decisions name it; a principal whose reads hide graphs whatever its
+        // grants say reads no view by name
+        let names = match &self.hidden {
+            Some(_) => Vec::new(),
+            None => self.access.views(&qualified),
+        };
+        let id = self.id();
+        v.views = sparkles::access::ViewGrants::new(names, Some(id.as_str()));
         Some(Arc::new(v))
+    }
+
+    /// The grants that decide this principal's reads of the views of `ds` (spec F13
+    /// §6.1), or `None` when it may not query `ds` at all and so reads no view of it.
+    /// `Some(None)` reads every quad. [`view`](Self::view) gives `None` both to a
+    /// principal that reads every quad and, for some endpoints, to one without access,
+    /// and the view runtime's decision takes `None` as every quad, so a surface that
+    /// decides a view read for a request, such as an MCP tool or the web UI, asks
+    /// this instead and refuses on `None`.
+    pub fn view_reader(&self, ds: &str) -> Option<Option<Arc<sparkles::access::GraphAccess>>> {
+        self.can_at(ds, Endpoint::Query, Level::Read)
+            .then(|| self.view(ds, Endpoint::Query))
     }
 
     /// What a protection's pattern may know of this caller: its name (the owner's for
@@ -1118,6 +1200,32 @@ mod tests {
     use super::*;
 
     #[test]
+    fn stored_query_owners_carry_their_kind() {
+        let who = |kind, scheme| Principal::new(kind, "bob", scheme, Access::of(Grants::default()));
+        // a Basic-auth user and a UI session of the same user are one owner
+        assert_eq!(who(Kind::User, Scheme::Basic).identity(), Some("user:bob"));
+        assert_eq!(
+            who(Kind::User, Scheme::Session).identity(),
+            Some("user:bob")
+        );
+        // callers of other kinds with the same name are not
+        assert_eq!(
+            who(Kind::Oidc, Scheme::Session).identity(),
+            Some("oidc:bob")
+        );
+        assert_eq!(
+            who(Kind::Proxy, Scheme::Proxy).identity(),
+            Some("proxy:bob")
+        );
+        assert_eq!(
+            who(Kind::Token, Scheme::Bearer).identity(),
+            Some("token:bob")
+        );
+        assert_eq!(who(Kind::Anonymous, Scheme::None).identity(), None);
+        assert_eq!(Principal::local().identity(), None);
+    }
+
+    #[test]
     fn globs() {
         assert!(glob("*", "anything"));
         assert!(glob("*", ""));
@@ -1211,6 +1319,7 @@ mod every_branch_tests {
             lifts: Vec::new(),
             branches: branches.map(|b| b.iter().map(|s| s.to_string()).collect()),
             server_models: false,
+            views: Vec::new(),
         }
     }
 

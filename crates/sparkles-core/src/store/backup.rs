@@ -278,6 +278,13 @@ pub(super) struct ConfigurationCapture {
     original: CapturedOriginal,
 }
 
+#[cfg(test)]
+impl ConfigurationCapture {
+    pub(in crate::store) fn into_data(self) -> BackupCapture {
+        self.data
+    }
+}
+
 /// The closed primary members needed by the original framing proof. A member
 /// selects an already captured descriptor, never a new filesystem open.
 #[allow(
@@ -719,7 +726,7 @@ impl ConfigurationCapture {
                 .ok_or_else(bad)?;
             let extent = reader.extent();
             let bytes = budget.read_from(&mut reader, extent)?;
-            let decoded = crate::commit::decode_gen_commit_bytes_controlled(
+            let decoded = crate::commit::decode_gen_commit_bytes_with(
                 Path::new("captured-primary/commit.json"),
                 &bytes,
                 &mut budget,
@@ -1406,7 +1413,64 @@ const OPTIONAL_META: [&str; 16] = [
     "graphql.json",
 ];
 
+fn capture_source_manifests(
+    store: &Store,
+    root: &Path,
+    cut: u64,
+    control: &crate::guard::WriteOptions,
+) -> Result<Vec<CapturedFile>> {
+    use super::source_manifests::{DIRECTORY, file_seq, has_reference};
+    let entries = match std::fs::read_dir(root.join(DIRECTORY)) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(e.into()),
+    };
+    let first = store.catalog.lock().first().map_or(0, |commit| commit.seq);
+    let mut files = Vec::new();
+    for entry in entries {
+        control.check()?;
+        let entry = entry?;
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if file_seq(&name).is_none_or(|seq| {
+            seq < first || seq > cut || !store.annotation(seq).is_some_and(|a| has_reference(&a))
+        }) || !entry.file_type()?.is_file()
+        {
+            continue;
+        }
+        let file = File::open(entry.path())?;
+        files.push(CapturedFile {
+            path: format!("{DIRECTORY}/{name}"),
+            kind: FileKind::Immutable,
+            len: file.metadata()?.len(),
+            src: FileSource::File(file),
+        });
+    }
+    files.sort_unstable_by(|a, b| a.path.cmp(&b.path));
+    Ok(files)
+}
+
 impl Store {
+    /// Open the atomically replaced import journal at the WAL or snapshot cut.
+    /// The descriptor keeps that version readable throughout the upload.
+    #[doc(hidden)]
+    pub fn capture_import_journal(&self) -> Result<Option<CapturedFile>> {
+        let Some(root) = &self.root else {
+            return Ok(None);
+        };
+        let path = "reasoning-imports.json";
+        match File::open(root.join(path)) {
+            Ok(file) => Ok(Some(CapturedFile {
+                path: path.into(),
+                kind: FileKind::Meta,
+                len: file.metadata()?.len(),
+                src: FileSource::File(file),
+            })),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e.into()),
+        }
+    }
+
     /// Capture the current commit for a backup labelled `label` (the backup name, shown
     /// as `backup:<label>` in the history status while the lease is held).
     ///
@@ -1433,6 +1497,17 @@ impl Store {
         label: &str,
         control: &crate::guard::WriteOptions,
     ) -> Result<BackupCapture> {
+        self.backup_capture_with_metadata(label, control, &mut || self.capture_import_journal())
+    }
+
+    /// Sample facade metadata and take its optional journal file under the writer at each attempted WAL cut.
+    #[doc(hidden)]
+    pub fn backup_capture_with_metadata(
+        &self,
+        label: &str,
+        control: &crate::guard::WriteOptions,
+        capture_metadata: &mut dyn FnMut() -> Result<Option<CapturedFile>>,
+    ) -> Result<BackupCapture> {
         if self.root.is_none() || self.history.is_none() {
             return Err(Error::unsupported(
                 "backups of in-memory datasets are not supported",
@@ -1445,11 +1520,11 @@ impl Store {
                 "a linked branch needs a materialized backup capture",
             ));
         }
-        if let Some(c) = self.capture_once(label, control)? {
+        if let Some(c) = self.capture_once(label, control, capture_metadata)? {
             return Ok(c);
         }
         // a compaction or bulk commit switched CURRENT right after the lock: once more
-        match self.capture_once(label, control)? {
+        match self.capture_once(label, control, capture_metadata)? {
             Some(c) => Ok(c),
             None => Err(Error::Conflict(
                 "the database's generation changed twice during the backup capture; retry".into(),
@@ -1514,7 +1589,20 @@ impl Store {
         label: &str,
         o: &MemoryCaptureOptions,
     ) -> Result<BackupCapture> {
-        self.materialized_capture_prepared(label, o, None)
+        self.materialized_backup_capture_with_metadata(label, o, &mut || {
+            self.capture_import_journal()
+        })
+    }
+
+    /// Sample facade metadata and take its optional journal file under the writer at the materialized snapshot cut.
+    #[doc(hidden)]
+    pub fn materialized_backup_capture_with_metadata(
+        &self,
+        label: &str,
+        o: &MemoryCaptureOptions,
+        capture_metadata: &mut dyn FnMut() -> Result<Option<CapturedFile>>,
+    ) -> Result<BackupCapture> {
+        self.materialized_capture_prepared(label, o, None, capture_metadata)
             .map(|(capture, _)| capture)
     }
 
@@ -1529,7 +1617,10 @@ impl Store {
         preparation: &crate::access::Preparation,
     ) -> Result<ConfigurationCapture> {
         preparation.check()?;
-        let (data, original) = self.materialized_capture_prepared(label, o, Some(preparation))?;
+        let (data, original) =
+            self.materialized_capture_prepared(label, o, Some(preparation), &mut || {
+                self.capture_import_journal()
+            })?;
         let original =
             original.ok_or_else(|| Error::Corrupt("original capture metadata missing".into()))?;
         preparation.check()?;
@@ -1541,6 +1632,7 @@ impl Store {
         label: &str,
         o: &MemoryCaptureOptions,
         preparation: Option<&crate::access::Preparation>,
+        capture_metadata: &mut dyn FnMut() -> Result<Option<CapturedFile>>,
     ) -> Result<(BackupCapture, Option<CapturedOriginal>)> {
         let check_preparation = || preparation.map_or(Ok(()), |preparation| preparation.check());
         check_preparation()?;
@@ -1568,6 +1660,8 @@ impl Store {
             managed_state,
             binding,
             mut original,
+            branch_identities,
+            import_journal,
         ) = {
             let w = self.lock_writer(&control)?;
             check_preparation()?;
@@ -1582,8 +1676,9 @@ impl Store {
             } else {
                 self.managed_files_at(state.as_deref())?
             };
-            let binding = if history {
-                let preparation = super::managed_history::administrative_preparation_with(
+            let snap = self.snapshot().without_cache_fill();
+            let (binding, branch_capture) = if history {
+                let adm_prep = super::managed_history::administrative_preparation_with(
                     crate::task::Control {
                         cancel: control
                             .cancel
@@ -1594,9 +1689,42 @@ impl Store {
                         ..Default::default()
                     },
                 )?;
-                self.configuration_binding_at(w.head.seq, &preparation)?
+                let binding = self.configuration_binding_at(w.head.seq, &adm_prep)?;
+                let branch_capture = if preparation.is_none() && self.is_branch() {
+                    let identities = super::configuration_history::OriginalIdentities::capture(
+                        self, &w, &state, &adm_prep,
+                    )?;
+                    let source_generation = if self.root.is_some() {
+                        snap.generation.name.clone()
+                    } else {
+                        "gen-0001".to_owned()
+                    };
+                    let (source_dataset, source_current) = if let Some(broot) = &self.root {
+                        let ds = super::configuration_history::read_anchored_local_file(
+                            broot,
+                            "dataset.json",
+                            false,
+                            &adm_prep,
+                        )?;
+                        let cur = super::configuration_history::read_anchored_local_file(
+                            broot, "CURRENT", false, &adm_prep,
+                        )?;
+                        (ds, cur)
+                    } else {
+                        (None, None)
+                    };
+                    Some(super::configuration_history::BranchProvenanceCapture {
+                        identities,
+                        source_generation,
+                        source_dataset,
+                        source_current,
+                    })
+                } else {
+                    None
+                };
+                (binding, branch_capture)
             } else {
-                crate::history::ConfigurationBinding::LegacyUnbound
+                (crate::history::ConfigurationBinding::LegacyUnbound, None)
             };
             let original = preparation
                 .map(|preparation| CapturedOriginal::under_writer(self, &w, &state, preparation))
@@ -1609,8 +1737,9 @@ impl Store {
                     "configuration changed while capturing original binding".into(),
                 ));
             }
+            let import_journal = capture_metadata()?;
             (
-                self.snapshot().without_cache_fill(),
+                snap,
                 w.next_bnode,
                 w.head,
                 self.prefixes.lock().clone(),
@@ -1619,6 +1748,8 @@ impl Store {
                 state,
                 binding,
                 original,
+                branch_capture,
+                import_journal,
             )
         };
         let lock_hold = t0.elapsed();
@@ -1634,26 +1765,135 @@ impl Store {
             managed_state.as_deref(),
             self.managed_root().as_deref(),
         );
-        let history_files = match managed_state.as_deref() {
+        let generation = "gen-0001";
+        let (history_files, commit_binding) = match managed_state.as_deref() {
             Some(crate::managed::ManagedState::Installed(installed))
                 if installed.configuration_history.is_some() =>
             {
-                match self.managed_root() {
-                    Some(root) => super::managed_history::capture::files(
+                let adm_control = crate::task::Control {
+                    cancel: control
+                        .cancel
+                        .clone()
+                        .map(crate::task::Cancel::from_flag)
+                        .unwrap_or_default(),
+                    deadline: control.deadline,
+                    ..Default::default()
+                };
+                if preparation.is_none() && self.is_branch() {
+                    let adm_prep =
+                        super::managed_history::administrative_preparation_with(adm_control)?;
+                    let captured = branch_identities.as_ref().ok_or_else(|| {
+                        Error::Corrupt("captured branch has no identities".into())
+                    })?;
+                    let files = super::configuration_history::build_branch_standalone_provenance(
+                        dir,
+                        self.managed_root().as_deref(),
+                        &self.family,
+                        self.root.as_deref(),
+                        self.owner_dataset_id(),
+                        self.dataset_id,
+                        head.seq,
+                        generation,
+                        installed,
+                        captured,
+                        None,
+                        &adm_prep,
+                        &control,
+                    )?;
+                    let retagged = match binding {
+                        crate::history::ConfigurationBinding::Known { configuration } => {
+                            crate::history::ConfigurationBinding::ImportedUnbound {
+                                source: configuration,
+                            }
+                        }
+                        other => other,
+                    };
+                    (files, retagged)
+                } else if preparation.is_none()
+                    && !self.is_branch()
+                    && self.managed_root().is_some()
+                    && self.family.has_destination_origin()
+                {
+                    let root = self.managed_root().expect("checked");
+                    let adm_prep =
+                        super::managed_history::administrative_preparation_with(adm_control)?;
+                    let mut files = super::managed_history::capture::files_native_only(
                         &root,
                         self.owner_dataset_id(),
                         installed,
                         &control,
-                    )?,
-                    None => super::managed_history::capture::memory_files(
-                        dir,
-                        self.owner_dataset_id(),
-                        installed,
-                        &control,
-                    )?,
+                    )?;
+                    let imported =
+                        super::configuration_history::capture_materialized_imported_origin(
+                            &root,
+                            &self.family,
+                            dir,
+                            files.len(),
+                            &adm_prep,
+                            &control,
+                        )?;
+                    if files.len().saturating_add(imported.len())
+                        >= super::managed_history::capture::MAX_FILES
+                    {
+                        return Err(super::managed_history::unavailable(
+                            "configuration closure exceeds backup manifest limits",
+                        ));
+                    }
+                    files.extend(imported);
+                    (files, binding)
+                } else {
+                    let mut files = match self.managed_root() {
+                        Some(root) => super::managed_history::capture::files(
+                            &root,
+                            self.owner_dataset_id(),
+                            installed,
+                            &control,
+                        )?,
+                        None => super::managed_history::capture::memory_files(
+                            dir,
+                            self.owner_dataset_id(),
+                            installed,
+                            &control,
+                        )?,
+                    };
+                    if preparation.is_none()
+                        && self.managed_root().is_none()
+                        && let (Some(history), Some(memory)) = (
+                            installed.configuration_history.as_ref(),
+                            installed.history_memory.as_ref(),
+                        )
+                        && let Some(mem_origin) = memory.origin.as_ref()
+                    {
+                        let adm_prep =
+                            super::managed_history::administrative_preparation_with(adm_control)?;
+                        let genesis = crate::history::ConfigurationIdentity {
+                            dataset_id: self.owner_dataset_id(),
+                            lineage_id: history.lineage_id,
+                            generation: memory.coverage.value.activation_generation,
+                        };
+                        let origin_files = super::configuration_history::write_memory_clone_origin(
+                            dir,
+                            self.dataset_id,
+                            genesis,
+                            history.coverage,
+                            mem_origin,
+                            files.len(),
+                            &adm_prep,
+                            &control,
+                        )?;
+                        if files.len().saturating_add(origin_files.len())
+                            >= super::managed_history::capture::MAX_FILES
+                        {
+                            return Err(super::managed_history::unavailable(
+                                "configuration closure exceeds backup manifest limits",
+                            ));
+                        }
+                        files.extend(origin_files);
+                    }
+                    (files, binding)
                 }
             }
-            _ => Vec::new(),
+            _ => (Vec::new(), binding),
         };
         check_preparation()?;
         if !self.same_managed_state(&managed_state) {
@@ -1661,7 +1901,6 @@ impl Store {
                 "configuration changed while establishing a materialized capture; retry".into(),
             ));
         }
-        let generation = "gen-0001";
         let gdir = dir.join(generation);
         let total = snap.len().max(1);
         let mut seen = 0u64;
@@ -1710,7 +1949,7 @@ impl Store {
                 "memory",
                 &commit,
                 activated,
-                binding,
+                commit_binding,
             ),
         )?;
         super::wal::create(
@@ -1765,11 +2004,21 @@ impl Store {
             dataset = crate::commit::with_reader(&dataset, crate::managed::READER)?;
         }
         // the capture holds version 2 files of an activated store, which need its reader
-        if activated {
+        if history_files
+            .iter()
+            .any(|file| file.path == "evidence-history/origin.json")
+        {
+            dataset =
+                crate::commit::with_reader(&dataset, crate::commit::IMPORTED_DESTINATION_READER)?;
+        } else if activated {
             dataset = crate::commit::with_reader(&dataset, super::managed_history::READER)?;
         }
-        if control_state.is_some() {
-            dataset = crate::commit::with_reader(&dataset, crate::jobs::READER)?;
+        if let Some(state) = &control_state {
+            let jobs = managed
+                .iter()
+                .find_map(|(name, bytes)| (*name == crate::jobs::FILE).then_some(bytes.as_ref()));
+            dataset =
+                crate::commit::with_reader(&dataset, crate::jobs::capture_reader(jobs, state))?;
         }
         files.push(meta_file("dataset.json", dataset));
         for (name, bytes) in managed {
@@ -1780,6 +2029,12 @@ impl Store {
                 crate::control::CHECKPOINT_FILE,
                 super::control_store::capture_checkpoint(state, self.dataset_id, head.seq, label)?,
             ));
+        }
+        files.extend(import_journal);
+        if let Some(root) = self.root()
+            && self.branching.ident.is_none()
+        {
+            files.extend(capture_source_manifests(self, root, head.seq, &control)?);
         }
         files.extend(history_files);
         files.push(meta_file(
@@ -1873,8 +2128,9 @@ impl Store {
         &self,
         label: &str,
         control: &crate::guard::WriteOptions,
+        capture_metadata: &mut dyn FnMut() -> Result<Option<CapturedFile>>,
     ) -> Result<Option<BackupCapture>> {
-        self.capture_once_prepared(label, control, None)
+        self.capture_once_prepared(label, control, None, capture_metadata)
             .map(|capture| capture.map(|(data, _)| data))
     }
 
@@ -1896,7 +2152,9 @@ impl Store {
         }
         for _ in 0..2 {
             if let Some((data, original)) =
-                self.capture_once_prepared(label, control, Some(preparation))?
+                self.capture_once_prepared(label, control, Some(preparation), &mut || {
+                    self.capture_import_journal()
+                })?
             {
                 let original = original
                     .ok_or_else(|| Error::Corrupt("original capture metadata missing".into()))?;
@@ -1914,6 +2172,7 @@ impl Store {
         label: &str,
         control: &crate::guard::WriteOptions,
         preparation: Option<&crate::access::Preparation>,
+        capture_metadata: &mut dyn FnMut() -> Result<Option<CapturedFile>>,
     ) -> Result<Option<(BackupCapture, Option<CapturedOriginal>)>> {
         let check_preparation = || preparation.map_or(Ok(()), |preparation| preparation.check());
         check_preparation()?;
@@ -1984,17 +2243,59 @@ impl Store {
                 CapturedOriginal::under_writer(self, &w, &managed_state, preparation)
             })
             .transpose()?;
+        let branch_capture =
+            if preparation.is_none() && self.is_branch() && history_installed.is_some() {
+                let adm_prep = super::managed_history::administrative_preparation_with(
+                    crate::task::Control {
+                        cancel: control
+                            .cancel
+                            .clone()
+                            .map(crate::task::Cancel::from_flag)
+                            .unwrap_or_default(),
+                        deadline: control.deadline,
+                        ..Default::default()
+                    },
+                )?;
+                let identities = super::configuration_history::OriginalIdentities::capture(
+                    self,
+                    &w,
+                    &managed_state,
+                    &adm_prep,
+                )?;
+                let source_dataset = super::configuration_history::read_anchored_local_file(
+                    root,
+                    "dataset.json",
+                    false,
+                    &adm_prep,
+                )?;
+                let source_current = super::configuration_history::read_anchored_local_file(
+                    root, "CURRENT", false, &adm_prep,
+                )?;
+                Some(super::configuration_history::BranchProvenanceCapture {
+                    identities,
+                    source_generation: generation.clone(),
+                    source_dataset,
+                    source_current,
+                })
+            } else {
+                None
+            };
+        let import_journal = capture_metadata()?;
         self.failpoint("backup-capture-locked");
         check_preparation()?;
         let lease_id = hist.lock().lease(gen_no, label);
         drop(w);
         let lock_hold = t0.elapsed();
-        // from here on, dropping the guard releases the lease
+        // from here on, dropping the guard releases the lease (and any branch staging dir)
         let collector = self.collector();
+        let branch_staging: Arc<parking_lot::Mutex<Option<tempfile::TempDir>>> =
+            Arc::new(parking_lot::Mutex::new(None));
+        let branch_staging_drop = branch_staging.clone();
         let lease = LeaseGuard {
             generation: gen_no,
             label: label.to_string(),
             release: Some(Box::new(move || {
+                drop(branch_staging_drop.lock().take());
                 if let Some(c) = collector {
                     c.release(lease_id);
                 }
@@ -2035,31 +2336,109 @@ impl Store {
         if !self.same_managed_state(&managed_state) {
             return Ok(None);
         }
-        let history_files = match history_installed {
+        let (history_files, branch_retagged_commit, branch_base_seq) = match history_installed {
             Some(installed) => {
                 let family_root = self.managed_root().ok_or_else(|| {
                     Error::Corrupt("captured configuration has no family root".into())
                 })?;
-                let captured = super::managed_history::capture::files(
-                    &family_root,
-                    self.owner_dataset_id(),
-                    installed,
-                    control,
-                );
-                control.check()?;
-                check_preparation()?;
-                // Configure may replace settings names while descriptors open.
-                // Retry an unstable selection before interpreting its I/O result.
-                if !self.same_managed_state(&managed_state) {
-                    return Ok(None);
+                if preparation.is_none() && self.is_branch() {
+                    let adm_prep = super::managed_history::administrative_preparation_with(
+                        crate::task::Control {
+                            cancel: control
+                                .cancel
+                                .clone()
+                                .map(crate::task::Cancel::from_flag)
+                                .unwrap_or_default(),
+                            deadline: control.deadline,
+                            ..Default::default()
+                        },
+                    )?;
+                    let captured_branch = branch_capture.as_ref().ok_or_else(|| {
+                        Error::Corrupt("captured branch has no identities".into())
+                    })?;
+                    let orig_commit_bytes = super::configuration_history::read_anchored_local_file(
+                        root,
+                        &format!("{generation}/commit.json"),
+                        false,
+                        &adm_prep,
+                    )?
+                    .ok_or_else(|| {
+                        Error::Corrupt("captured branch generation commit is missing".into())
+                    })?;
+                    self.failpoint("backup-capture-branch-commit-read");
+                    let (base_seq, retagged) =
+                        crate::commit::reidentified_generation_bytes_with_base(
+                            &orig_commit_bytes.value,
+                            self.dataset_id,
+                            self.dataset_id,
+                            &adm_prep,
+                        )?;
+                    let staging = tempfile::Builder::new()
+                        .prefix("sparkles-branch-bak-")
+                        .tempdir()?;
+                    let captured = super::configuration_history::build_branch_standalone_provenance(
+                        staging.path(),
+                        Some(&family_root),
+                        &self.family,
+                        Some(root),
+                        self.owner_dataset_id(),
+                        self.dataset_id,
+                        head.seq,
+                        &generation,
+                        installed,
+                        captured_branch,
+                        Some(super::configuration_history::DirectBranchWalInput {
+                            gen_dir: &gdir,
+                            base_seq,
+                            wal_extent: wal_len,
+                            commit_bytes: orig_commit_bytes,
+                        }),
+                        &adm_prep,
+                        control,
+                    );
+                    control.check()?;
+                    check_preparation()?;
+                    let current_after = std::fs::read(root.join("CURRENT"))?;
+                    if String::from_utf8_lossy(&current_after).trim() != generation
+                        || !self.same_managed_state(&managed_state)
+                    {
+                        return Ok(None);
+                    }
+                    *branch_staging.lock() = Some(staging);
+                    (captured?, Some(retagged.value), Some(base_seq))
+                } else {
+                    let captured = super::managed_history::capture::files(
+                        &family_root,
+                        self.owner_dataset_id(),
+                        installed,
+                        control,
+                    );
+                    control.check()?;
+                    check_preparation()?;
+                    // Configure may replace settings names while descriptors open.
+                    // Retry an unstable selection before interpreting its I/O result.
+                    if !self.same_managed_state(&managed_state) {
+                        return Ok(None);
+                    }
+                    (captured?, None, None)
                 }
-                captured?
             }
-            None => Vec::new(),
+            None => (Vec::new(), None, None),
         };
         let mut files = Vec::with_capacity(gen_files.len() + 8);
         gen_files.sort_by(|a, b| a.0.cmp(&b.0));
         for (name, f, len) in gen_files {
+            if name == "commit.json"
+                && let Some(retagged) = branch_retagged_commit.as_ref()
+            {
+                files.push(CapturedFile {
+                    path: format!("{generation}/{name}"),
+                    kind: FileKind::Immutable,
+                    len: retagged.len() as u64,
+                    src: FileSource::Bytes(retagged.clone().into()),
+                });
+                continue;
+            }
             let kind = if APPEND_FILES.contains(&name.as_str()) {
                 FileKind::Append
             } else {
@@ -2077,7 +2456,7 @@ impl Store {
             });
         }
         let wal = files.iter().find(|f| f.path.ends_with("/wal.log"));
-        check_wal_prefix(wal, &gdir, &head)?;
+        check_wal_prefix(wal, &gdir, &head, branch_base_seq)?;
         let catalog = CapturedFile {
             path: "commits.bin".into(),
             kind: FileKind::Append,
@@ -2107,12 +2486,23 @@ impl Store {
             dataset
         } else if history_files.is_empty() {
             crate::commit::with_reader(&dataset, crate::managed::READER)?
+        } else if history_files
+            .iter()
+            .any(|file| file.path == "evidence-history/origin.json")
+        {
+            // an imported destination needs the imported-origin reader
+            crate::commit::with_reader(&dataset, crate::commit::IMPORTED_DESTINATION_READER)?
         } else {
             // an activated store's files need the configuration-history reader
             crate::commit::with_reader(&dataset, super::managed_history::READER)?
         };
         let dataset = match &control_state {
-            Some(_) => crate::commit::with_reader(&dataset, crate::jobs::READER)?,
+            Some(state) => {
+                let jobs = managed.iter().find_map(|(name, bytes)| {
+                    (*name == crate::jobs::FILE).then_some(bytes.as_ref())
+                });
+                crate::commit::with_reader(&dataset, crate::jobs::capture_reader(jobs, state))?
+            }
             None => dataset,
         };
         files.push(meta("dataset.json", dataset));
@@ -2124,6 +2514,10 @@ impl Store {
                 crate::control::CHECKPOINT_FILE,
                 super::control_store::capture_checkpoint(state, self.dataset_id, head.seq, label)?,
             ));
+        }
+        files.extend(import_journal);
+        if self.branching.ident.is_none() {
+            files.extend(capture_source_manifests(self, root, head.seq, control)?);
         }
         files.extend(history_files);
         files.push(meta(
@@ -2227,7 +2621,12 @@ impl Store {
 
 /// The WAL prefix must end with the head's commit record, or be empty when the head is
 /// the generation's base commit.
-fn check_wal_prefix(wal: Option<&CapturedFile>, gdir: &Path, head: &CommitInfo) -> Result<()> {
+fn check_wal_prefix(
+    wal: Option<&CapturedFile>,
+    gdir: &Path,
+    head: &CommitInfo,
+    anchored_base_seq: Option<u64>,
+) -> Result<()> {
     let len = wal.map_or(0, |f| f.len);
     let bad = |m: String| Err(Error::Corrupt(format!("{}: {m}", gdir.display())));
     // a log that holds only its header record has no commits either
@@ -2237,8 +2636,12 @@ fn check_wal_prefix(wal: Option<&CapturedFile>, gdir: &Path, head: &CommitInfo) 
         rec[0] == super::WAL_HEADER
     };
     if len == 0 || header_only {
-        return match crate::commit::read_gen_commit(gdir)? {
-            Some((_, base, _)) if base.seq == head.seq => Ok(()),
+        let base_seq = match anchored_base_seq {
+            Some(seq) => Some(seq),
+            None => crate::commit::read_gen_commit(gdir)?.map(|(_, base, _)| base.seq),
+        };
+        return match base_seq {
+            Some(seq) if seq == head.seq => Ok(()),
             _ => bad(format!(
                 "empty WAL, but the head {} is not its base",
                 head.seq
@@ -2836,6 +3239,7 @@ mod tests {
             "prefixes",
             "created",
             "patterns",
+            "reifiers",
             "features",
         ] {
             let mut changed: serde_json::Value = serde_json::from_slice(&original).unwrap();
@@ -2856,6 +3260,14 @@ mod tests {
                     changed[field] = serde_json::to_value(crate::patterns::PatternInfo::skipped(
                         "fingerprint-test-replacement",
                     ))
+                    .unwrap()
+                }
+                "reifiers" => {
+                    changed[field] = serde_json::to_value(crate::reifiers::ReifierInfo {
+                        format: crate::reifiers::VERSION,
+                        entries: 1,
+                        bytes: 88,
+                    })
                     .unwrap()
                 }
                 "features" => {
@@ -2900,6 +3312,53 @@ mod tests {
         );
         assert_eq!(leases(&store), 0);
         assert_eq!(preparation.room(), room);
+    }
+
+    #[test]
+    fn backup_and_restore_preserve_nonempty_reifier_index() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src = tmp.path().join("src");
+        let dst = tmp.path().join("dst");
+        let store = Store::open(&src, StoreOptions::default()).unwrap();
+        let reifies = crate::reifiers::RDF_REIFIES;
+        upd(
+            &store,
+            &format!(
+                "INSERT DATA {{ GRAPH <urn:g> {{\
+                 <urn:c1> <{reifies}> <<( <urn:e1> <urn:p> <urn:o1> )>> .\
+                 <urn:c2> <{reifies}> <<( <urn:e2> <urn:p> <urn:o2> )>> . }} }}"
+            ),
+        );
+        store.compact().unwrap();
+        assert!(store.snapshot().generation.reifiers.file.is_some());
+
+        let capture = store.backup_capture("reifiers-roundtrip").unwrap();
+        let gen_name = store.snapshot().generation.name.clone();
+        assert!(
+            capture
+                .file(&format!("{gen_name}/{}", crate::reifiers::FILE))
+                .is_some(),
+            "persistent backup capture should include reifiers.bin"
+        );
+        capture.write_to(&dst).unwrap();
+        drop(capture);
+
+        let restored = Store::open(&dst, StoreOptions::default()).unwrap();
+        let snap = restored.snapshot();
+        assert!(snap.generation.reifiers.file.is_some());
+        assert!(snap.generation.reifiers.is_indexed());
+        let prep = crate::access::Preparation::new(crate::task::Control::none(), 16 << 20).unwrap();
+        let mut reads = crate::evidence::write::Reads::new(&prep, &snap);
+        let mut held = prep.reserve(0).unwrap();
+        let wanted: std::collections::BTreeSet<String> = ["urn:e1".to_string()].into();
+        let (rows, more) = reads
+            .reifiers_about(reifies, "urn:g", &wanted, 10, &mut held)
+            .unwrap();
+        assert!(!more);
+        assert_eq!(
+            rows.iter().map(|n| n.as_str()).collect::<Vec<_>>(),
+            vec!["urn:c1"]
+        );
     }
 
     #[cfg(unix)]
@@ -3818,14 +4277,7 @@ mod tests {
         use std::io::{Read, Seek, SeekFrom};
         let root = temporary.path().join("source");
         drop(history_store(&root));
-        let store = Store::open(
-            &root,
-            StoreOptions {
-                group_commit_idle_direct: false,
-                ..Default::default()
-            },
-        )
-        .unwrap();
+        let store = Store::open(&root, StoreOptions::default()).unwrap();
         assert!(store.groups_commits());
         update(
             &store,
@@ -4262,7 +4714,7 @@ mod tests {
             let extent = reader.extent();
             let bytes = budget.read_from(&mut reader, extent).unwrap();
             let input_charge = budget.used();
-            let loaded = crate::commit::decode_gen_commit_bytes_controlled(
+            let loaded = crate::commit::decode_gen_commit_bytes_with(
                 Path::new("captured-diagnostic-only/commit.json"),
                 &bytes,
                 &mut budget,
@@ -5229,6 +5681,90 @@ mod tests {
             p.memory_backup_capture("b", &o),
             Err(Error::Invalid(_))
         ));
+    }
+
+    #[cfg(feature = "text")]
+    #[test]
+    fn backup_restores_rdf_pins_with_and_without_reidentifying_the_dataset() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = Store::open(&dir.path().join("db"), StoreOptions::default()).unwrap();
+        crate::sparql::update::update(
+            &s,
+            r#"INSERT DATA { <urn:old> <urn:label> "fox" }"#,
+            &Default::default(),
+        )
+        .unwrap();
+        s.enable_text(Default::default()).unwrap();
+        let pin = s
+            .create_snapshot_with_text("fox", &At::Head, &Default::default())
+            .unwrap()
+            .0;
+        ins(&s, 2);
+        let capture = s.backup_capture("snapshot-text").unwrap();
+        assert!(capture.file("history.json").is_none());
+        // Ordinary backups omit the pin catalog. Exercise restores that also
+        // carry its authenticated metadata, as native history captures do.
+        let pin_bytes = std::fs::read(s.root.as_ref().unwrap().join("history.json")).unwrap();
+        let preparation = capture_preparation();
+        crate::history::capture::validate_persistent(
+            Some(&pin_bytes),
+            s.dataset_id(),
+            &s.history.as_ref().unwrap().lock(),
+            &preparation,
+        )
+        .unwrap();
+        let transformed = crate::history::capture::reidentified(
+            &pin_bytes,
+            s.dataset_id(),
+            uuid::Uuid::new_v4(),
+            &preparation,
+        )
+        .unwrap();
+        let imported: serde_json::Value = serde_json::from_slice(&transformed.value).unwrap();
+        assert_eq!(imported["format"], 1);
+        assert!(imported["snapshots"][0].get("textIndex").is_none());
+        for reidentify in [false, true] {
+            let root = dir
+                .path()
+                .join(if reidentify { "new-id" } else { "same-id" });
+            capture.write_to(&root).unwrap();
+            std::fs::write(root.join("history.json"), &pin_bytes).unwrap();
+            if reidentify {
+                crate::commit::reidentify(
+                    &root,
+                    uuid::Uuid::new_v4(),
+                    crate::commit::ForkedFrom {
+                        id: capture.dataset_id,
+                        seq: capture.commit.seq,
+                    },
+                )
+                .unwrap();
+            }
+            let restored = Store::open(&root, StoreOptions::default()).unwrap();
+            assert_eq!(restored.dataset_id() == capture.dataset_id, !reidentify);
+            let named = restored.named_snapshot("fox").unwrap();
+            assert_eq!(named.seq, pin.seq);
+            assert_eq!(named.text_bytes, 0);
+            let (snapshot, _) = restored
+                .snapshot_at(&At::Snapshot("fox".into()), &Default::default())
+                .unwrap();
+            assert_eq!(snapshot.len(), 1);
+            let bytes = std::fs::read(root.join("history.json")).unwrap();
+            let history: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            if reidentify {
+                assert_eq!(history["format"], 1);
+                assert!(history["snapshots"][0].get("textIndex").is_none());
+            } else {
+                assert_eq!(history["format"], 3);
+                assert!(history["snapshots"][0]["textIndex"].is_string());
+                let answer = crate::sparql::query(
+                    snapshot,
+                    r#"SELECT ?s { ?s <http://jena.apache.org/text#query> "fox" }"#,
+                    &Default::default(),
+                );
+                assert!(matches!(answer, Err(Error::TextUnavailable(_))));
+            }
+        }
     }
 
     #[test]

@@ -1,6 +1,6 @@
 """Async facade over the existing native result and cancellation types."""
 
-from collections.abc import AsyncIterator, Iterable, Mapping
+from collections.abc import AsyncIterator, Iterable, Mapping, Sequence
 from typing import Any, final
 
 from ._sparkles import (
@@ -40,7 +40,7 @@ class Dataset:
         *,
         base_iri: str | None = None,
         prefixes: Mapping[str, str] | None = None,
-        bindings: Mapping[str | Variable, _Term] | None = None,
+        bindings: Mapping[str | Variable, _Term | Sequence[_Term]] | None = None,
         default_graph: Iterable[NamedNode | str] | None = None,
         named_graphs: Iterable[NamedNode | str] | None = None,
         include_inferred: bool = False,
@@ -59,7 +59,7 @@ class Dataset:
         *,
         base_iri: str | None = None,
         prefixes: Mapping[str, str] | None = None,
-        bindings: Mapping[str | Variable, _Term] | None = None,
+        bindings: Mapping[str | Variable, _Term | Sequence[_Term]] | None = None,
         default_graph: Iterable[NamedNode | str] | None = None,
         named_graphs: Iterable[NamedNode | str] | None = None,
         include_inferred: bool = False,
@@ -78,7 +78,7 @@ class Dataset:
         *,
         base_iri: str | None = None,
         prefixes: Mapping[str, str] | None = None,
-        bindings: Mapping[str | Variable, _Term] | None = None,
+        bindings: Mapping[str | Variable, _Term | Sequence[_Term]] | None = None,
         default_graph: Iterable[NamedNode | str] | None = None,
         named_graphs: Iterable[NamedNode | str] | None = None,
         include_inferred: bool = False,
@@ -110,7 +110,7 @@ class Dataset:
         *,
         base_iri: str | None = None,
         prefixes: Mapping[str, str] | None = None,
-        bindings: Mapping[str | Variable, _Term] | None = None,
+        bindings: Mapping[str | Variable, _Term | Sequence[_Term]] | None = None,
         default_graph: Iterable[NamedNode | str] | None = None,
         named_graphs: Iterable[NamedNode | str] | None = None,
         include_inferred: bool = False,
@@ -132,7 +132,7 @@ class Dataset:
         *,
         base_iri: str | None = None,
         prefixes: Mapping[str, str] | None = None,
-        bindings: Mapping[str | Variable, _Term] | None = None,
+        bindings: Mapping[str | Variable, _Term | Sequence[_Term]] | None = None,
         default_graph: Iterable[NamedNode | str] | None = None,
         named_graphs: Iterable[NamedNode | str] | None = None,
         include_inferred: bool = False,
@@ -200,7 +200,7 @@ class Transaction:
         *,
         base_iri: str | None = None,
         prefixes: Mapping[str, str] | None = None,
-        bindings: Mapping[str | Variable, _Term] | None = None,
+        bindings: Mapping[str | Variable, _Term | Sequence[_Term]] | None = None,
         default_graph: Iterable[NamedNode | str] | None = None,
         named_graphs: Iterable[NamedNode | str] | None = None,
         include_inferred: bool = False,

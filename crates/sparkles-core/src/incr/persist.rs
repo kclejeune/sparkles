@@ -27,8 +27,9 @@
 //! that older releases read. Each circuit reads only its own format: a file of the other
 //! is left for the next checkpoint to remove, and the view is built from the data.
 
+use super::budget::BudgetHandle;
 use super::terms::Terms;
-use super::zset::{Row, ZSet};
+use super::zset::{Row, ZSet, row_bytes};
 use crate::error::{Error, Result};
 use crate::id::Id;
 use crate::store::Snapshot;
@@ -115,25 +116,51 @@ pub struct Writer<'a> {
     index: FxHashMap<Id, u64>,
     keys: Vec<Vec<u8>>,
     body: Vec<u8>,
+    admission: super::budget::ScratchLease,
+    error: Option<Error>,
 }
 
 impl<'a> Writer<'a> {
     pub fn new(snap: &'a Snapshot, terms: &'a Terms) -> Writer<'a> {
+        Self::with_admission(snap, terms, Default::default())
+    }
+
+    pub(crate) fn with_admission(
+        snap: &'a Snapshot,
+        terms: &'a Terms,
+        admission: super::budget::ScratchLease,
+    ) -> Writer<'a> {
         Writer {
             snap,
             terms,
             index: FxHashMap::default(),
             keys: Vec::new(),
             body: Vec::new(),
+            admission,
+            error: None,
         }
     }
 
-    pub fn u64(&mut self, mut v: u64) {
-        while v >= 0x80 {
-            self.body.push((v as u8) | 0x80);
-            v >>= 7;
+    fn append(&mut self, bytes: &[u8]) {
+        if self.error.is_some() {
+            return;
         }
-        self.body.push(v as u8);
+        let old = self.body.capacity();
+        let cap = sparkles_budget::sizes::vec_grown(old, self.body.len(), bytes.len(), 1);
+        if cap > old {
+            if let Err(error) = self.admission.try_reserve(cap as u64) {
+                self.error = Some(error);
+                return;
+            }
+            self.body.reserve_exact(cap - self.body.len());
+            self.admission.release(old as u64);
+        }
+        self.body.extend_from_slice(bytes);
+    }
+
+    pub fn u64(&mut self, v: u64) {
+        let (bytes, len) = encode_u64(v);
+        self.append(&bytes[..len]);
     }
 
     pub fn i64(&mut self, v: i64) {
@@ -141,16 +168,19 @@ impl<'a> Writer<'a> {
     }
 
     pub fn i128(&mut self, v: i128) {
-        self.body.extend_from_slice(&v.to_le_bytes());
+        self.append(&v.to_le_bytes());
     }
 
     pub fn bytes(&mut self, b: &[u8]) {
         self.u64(b.len() as u64);
-        self.body.extend_from_slice(b);
+        self.append(b);
     }
 
     /// An id, as the number of its term in the table (0 for unbound).
     pub fn id(&mut self, id: Id) -> Result<()> {
+        if let Some(error) = self.error.take() {
+            return Err(error);
+        }
         if id.is_undef() {
             self.u64(0);
             return Ok(());
@@ -158,12 +188,16 @@ impl<'a> Writer<'a> {
         let n = match self.index.get(&id) {
             Some(&n) => n,
             None => {
-                let key = self.terms.key(self.snap, id).ok_or_else(|| {
-                    Error::Corrupt(format!(
-                        "a view's state holds an id with no term ({:#x})",
-                        id.0
-                    ))
-                })?;
+                self.admission.try_reserve(160)?;
+                let key = self
+                    .terms
+                    .key_budgeted(self.snap, id, &mut self.admission)?
+                    .ok_or_else(|| {
+                        Error::Corrupt(format!(
+                            "a view's state holds an id with no term ({:#x})",
+                            id.0
+                        ))
+                    })?;
                 self.keys.push(key);
                 let n = self.keys.len() as u64;
                 self.index.insert(id, n);
@@ -193,22 +227,46 @@ impl<'a> Writer<'a> {
 
     /// The term table followed by the body.
     pub fn finish(self) -> Vec<u8> {
-        let mut out = Vec::with_capacity(self.body.len() + self.keys.len() * 16 + 8);
-        let mut w = Writer {
-            snap: self.snap,
-            terms: self.terms,
-            index: FxHashMap::default(),
-            keys: Vec::new(),
-            body: Vec::new(),
-        };
-        w.u64(self.keys.len() as u64);
-        for k in &self.keys {
-            w.bytes(k);
-        }
-        out.extend_from_slice(&w.body);
-        out.extend_from_slice(&self.body);
-        out
+        self.finish_charged().unwrap().0
     }
+
+    pub(crate) fn finish_charged(mut self) -> Result<(Vec<u8>, super::budget::ScratchLease)> {
+        if let Some(error) = self.error.take() {
+            return Err(error);
+        }
+        let (count, count_len) = encode_u64(self.keys.len() as u64);
+        let bytes = self
+            .keys
+            .iter()
+            .fold(self.body.len().saturating_add(count_len), |n, key| {
+                n.saturating_add(encode_u64(key.len() as u64).1)
+                    .saturating_add(key.len())
+            });
+        let mut output = self.admission.sibling();
+        output.try_reserve(bytes as u64)?;
+        let mut out = Vec::with_capacity(bytes);
+        out.extend_from_slice(&count[..count_len]);
+        for key in &self.keys {
+            let (len, width) = encode_u64(key.len() as u64);
+            out.extend_from_slice(&len[..width]);
+            out.extend_from_slice(key);
+        }
+        out.extend_from_slice(&self.body);
+        drop(self);
+        Ok((out, output))
+    }
+}
+
+fn encode_u64(mut v: u64) -> ([u8; 10], usize) {
+    let mut out = [0; 10];
+    let mut len = 0;
+    while v >= 0x80 {
+        out[len] = (v as u8) | 0x80;
+        v >>= 7;
+        len += 1;
+    }
+    out[len] = v as u8;
+    (out, len + 1)
 }
 
 /// Decodes a state into the id space of a snapshot and a fresh set of local terms.
@@ -216,6 +274,8 @@ pub struct Reader<'a> {
     body: &'a [u8],
     at: usize,
     ids: Vec<Id>,
+    budget: Option<BudgetHandle>,
+    ids_lease: super::budget::ScratchLease,
 }
 
 fn short() -> Error {
@@ -224,17 +284,90 @@ fn short() -> Error {
 
 impl<'a> Reader<'a> {
     pub fn new(data: &'a [u8], snap: &Snapshot, terms: &mut Terms) -> Result<Reader<'a>> {
+        Self::with_budget(data, snap, terms, None)
+    }
+
+    pub(crate) fn with_budget(
+        data: &'a [u8],
+        snap: &Snapshot,
+        terms: &mut Terms,
+        budget: Option<BudgetHandle>,
+    ) -> Result<Reader<'a>> {
+        let ids_lease = super::budget::ScratchLease::new(budget.clone());
         let mut r = Reader {
             body: data,
             at: 0,
             ids: vec![Id::UNDEF],
+            budget,
+            ids_lease,
         };
         let n = r.u64()?;
         for _ in 0..n {
-            let k = r.bytes()?.to_vec();
-            r.ids.push(terms.intern_key(snap, &k));
+            let k = r.bytes()?;
+            // Pre-admit id table growth and any new local-term storage before inserting.
+            let next_ids_cap = sparkles_budget::sizes::vec_grown(
+                r.ids.capacity(),
+                r.ids.len(),
+                1,
+                std::mem::size_of::<Id>(),
+            );
+            let next_ids_bytes = (next_ids_cap as u64) * std::mem::size_of::<Id>() as u64;
+            if next_ids_bytes > r.ids_lease.bytes() {
+                r.ids_lease.try_set(next_ids_bytes)?;
+            }
+            let id = terms.intern_key_budgeted(snap, k, |delta| r.charge_state(delta))?;
+            r.ids.push(id);
         }
         Ok(r)
+    }
+
+    pub(crate) fn budget_handle(&self) -> Option<BudgetHandle> {
+        self.budget.clone()
+    }
+
+    /// Pre-admit decoded persistent state bytes against the circuit's budget during
+    /// checkpoint loading.
+    pub(crate) fn charge_state(&self, delta: u64) -> Result<()> {
+        if delta == 0 {
+            return Ok(());
+        }
+        if let Some(budget) = &self.budget {
+            budget.try_reserve_pass(delta)?;
+        }
+        Ok(())
+    }
+
+    /// Release excess pre-admitted persistent state bytes when an actual allocation is
+    /// smaller than its conservative preflight estimate.
+    pub(crate) fn release_state(&self, delta: u64) {
+        if delta == 0 {
+            return;
+        }
+        if let Some(budget) = &self.budget {
+            budget.release_pass(delta);
+        }
+    }
+
+    pub(crate) fn scratch_lease(&self) -> super::budget::ScratchLease {
+        super::budget::ScratchLease::new(self.budget.clone())
+    }
+
+    /// Atomically move `bytes` from `lease` into pass/state credit without releasing
+    /// or re-reserving against the upstream pool.
+    pub(crate) fn commit_scratch_to_state(
+        &self,
+        lease: &mut super::budget::ScratchLease,
+        bytes: u64,
+    ) {
+        if bytes == 0 {
+            return;
+        }
+        if let Some(budget) = &self.budget {
+            let moved = budget.move_scratch_to_pass(lease, bytes);
+            debug_assert_eq!(moved, bytes);
+        } else {
+            lease.release(bytes);
+        }
     }
 
     pub fn u64(&mut self) -> Result<u64> {
@@ -295,12 +428,41 @@ impl<'a> Reader<'a> {
         (0..n).map(|_| self.id()).collect()
     }
 
+    /// Decode a row whose encoded width must equal `expected`, pre-admitting
+    /// `expected * size_of::<Id>()` bytes into `lease` before allocating the row buffer.
+    pub(crate) fn row_exact_leased(
+        &mut self,
+        expected: usize,
+        lease: &mut super::budget::ScratchLease,
+    ) -> Result<Row> {
+        let n = self.u64()?;
+        if n != expected as u64 {
+            return Err(Error::Corrupt(format!(
+                "a view's state has a row of width {n}, expected {expected}"
+            )));
+        }
+        let row_bytes = (expected as u64).saturating_mul(std::mem::size_of::<Id>() as u64);
+        lease.try_reserve(row_bytes)?;
+        let mut out = Vec::with_capacity(expected);
+        for _ in 0..expected {
+            out.push(self.id()?);
+        }
+        Ok(out.into_boxed_slice())
+    }
+
     pub fn zset(&mut self) -> Result<ZSet> {
         let n = self.u64()?;
         let mut z = ZSet::new();
+        let mut charged = 0u64;
         for _ in 0..n {
             let r = self.row()?;
+            let width = r.len();
             let w = self.i64()?;
+            let next = (z.len() as u64 + 1).saturating_mul(row_bytes(width));
+            if next > charged {
+                self.charge_state(next - charged)?;
+                charged = next;
+            }
             z.add(r, w);
         }
         Ok(z)
@@ -333,15 +495,20 @@ pub fn encode(h: &Header, body: &[u8]) -> Vec<u8> {
 /// The bytes of a checkpoint file of `kind`.
 pub fn encode_as(kind: Kind, h: &Header, body: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(HEADER + body.len());
-    out.extend_from_slice(kind.magic);
-    out.extend_from_slice(&kind.format.to_le_bytes());
-    out.extend_from_slice(&0u32.to_le_bytes());
-    out.extend_from_slice(h.dataset.as_bytes());
-    out.extend_from_slice(&h.commit.to_le_bytes());
-    out.extend_from_slice(&h.fingerprint.to_le_bytes());
-    out.extend_from_slice(&(body.len() as u64).to_le_bytes());
-    out.extend_from_slice(&crc32(body).to_le_bytes());
+    out.extend_from_slice(&encoded_header(kind, h, body));
     out.extend_from_slice(body);
+    out
+}
+
+fn encoded_header(kind: Kind, h: &Header, body: &[u8]) -> [u8; HEADER] {
+    let mut out = [0; HEADER];
+    out[..8].copy_from_slice(kind.magic);
+    out[8..12].copy_from_slice(&kind.format.to_le_bytes());
+    out[16..32].copy_from_slice(h.dataset.as_bytes());
+    out[32..40].copy_from_slice(&h.commit.to_le_bytes());
+    out[40..48].copy_from_slice(&h.fingerprint.to_le_bytes());
+    out[48..56].copy_from_slice(&(body.len() as u64).to_le_bytes());
+    out[56..60].copy_from_slice(&crc32(body).to_le_bytes());
     out
 }
 
@@ -448,24 +615,33 @@ pub fn write_as(
     std::fs::create_dir_all(dir)?;
     let path = dir.join(file_name(h.commit));
     let tmp = path.with_extension("tmp");
-    let ours = |b: &[u8]| {
-        b.len() >= 12
-            && &b[..8] == kind.magic
+    let ours = |p: &Path| -> std::io::Result<bool> {
+        use std::io::Read;
+        let mut b = [0; 12];
+        let mut file = std::fs::File::open(p)?;
+        if file.read_exact(&mut b).is_err() {
+            return Ok(false);
+        }
+        Ok(&b[..8] == kind.magic
             && kind
                 .reads
-                .contains(&u32::from_le_bytes(b[8..12].try_into().expect("4 bytes")))
+                .contains(&u32::from_le_bytes(b[8..12].try_into().expect("4 bytes"))))
     };
     // a file of the same commit that another release wrote is left in place
-    if let Ok(existing) = std::fs::read(&path)
-        && !ours(&existing)
-    {
+    if let Ok(false) = ours(&path) {
         return Err(Error::Unsupported(format!(
             "{} holds a {} this release does not write over",
             path.display(),
             kind.what
         )));
     }
-    crate::store::write_synced(&tmp, &encode_as(kind, h, body))?;
+    {
+        use std::io::Write;
+        let mut file = std::fs::File::create(&tmp)?;
+        file.write_all(&encoded_header(kind, h, body))?;
+        file.write_all(body)?;
+        file.sync_all()?;
+    }
     before_rename();
     std::fs::rename(&tmp, &path)?;
     crate::store::sync_dir(dir)?;
@@ -482,7 +658,7 @@ pub fn write_as(
             continue;
         }
         // a file another release wrote is left alone
-        let known = std::fs::read(&p).ok().is_some_and(|b| ours(&b));
+        let known = ours(&p).unwrap_or(false);
         if known {
             let _ = std::fs::remove_file(p);
         }

@@ -401,6 +401,7 @@ fn count(
         grant,
 
         preparation: None,
+        stored_writes: None,
     };
     let t = Tools {
         server: &server,

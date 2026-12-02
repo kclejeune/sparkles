@@ -15,8 +15,8 @@ oxttl.workspace = true
 oxiri.workspace = true
 spargebra.workspace = true
 sparesults.workspace = true
+json-event-parser.workspace = true
 oxsdatatypes.workspace = true
-imbl.workspace = true
 arc-swap.workspace = true
 parking_lot.workspace = true
 rustc-hash.workspace = true
@@ -94,6 +94,9 @@ parquet = { version = "59.3", default-features = false, features = ["snap", "fla
 libc = "0.2"
 
 [dev-dependencies]
+# The engine's own integration tests use the test hooks of the `failpoints` feature, such
+# as `Store::set_clock`, whichever packages a test run selects.
+sparkles-core = { workspace = true, features = ["failpoints"] }
 # the server's allocator, for the examples that measure memory
 sparkles-alloc.workspace = true
 oxrdfio.workspace = true

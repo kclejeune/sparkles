@@ -360,18 +360,13 @@ mod enabled {
         let p = params(&st, &ds, &query, &headers)?;
         let at = super::super::history::at_param(&query)?;
         let guard = if p.guard {
-            match ds.validation.read().clone() {
-                Some(crate::write_validation::Validation::Shex(g)) => Some(g),
-                #[cfg(feature = "shacl")]
-                Some(crate::write_validation::Validation::Shacl(_)) => {
-                    return Err(err(
-                        StatusCode::BAD_REQUEST,
-                        format!(
+            match ds.validation.read().as_ref() {
+                Some(g) => Some(g.shex().cloned().ok_or_else(|| {
+                    err(StatusCode::BAD_REQUEST, format!(
                             "the write-time guard of /{} validates SHACL: use /{}/shacl?shapes=guard",
                             ds.name, ds.name
-                        ),
-                    ));
-                }
+                        ))
+                })?),
                 None => {
                     return Err(err(
                         StatusCode::NOT_FOUND,
@@ -386,7 +381,7 @@ mod enabled {
         // when the map is parsed, and the caller's permissions apply all the same)
         let selector_query = crate::http::CallerContext::for_caller(&st, &ds, &principal)
             .options(&query, crate::auth::Endpoint::Shex);
-        let has_inferred = ds.reasoning.read().is_some();
+        let has_inferred = ds.read_reasoning().is_some();
         // a client that disconnects stops the validation at its next check
         let (cancel, _cancel_on_drop) = cancel_on_drop();
         let max_bytes = st.limits.max_result_bytes;

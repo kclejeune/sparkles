@@ -1,0 +1,8 @@
+ore_ont_10951 t1 l6     median=    13.41 ratio=1.000 range=1.000..1.000 faster=0/10 min=     9.11 minratio=1.000 minfaster=0/10 concl=[116747]
+ore_ont_10951 t1 l7     median=    12.66 ratio=0.999 range=0.631..1.271 faster=5/10 min=     8.96 minratio=0.998 minfaster=5/10 concl=[113511]
+ore_ont_12901 t1 l6     median=   261.04 ratio=1.000 range=1.000..1.000 faster=0/10 min=   149.30 minratio=1.000 minfaster=0/10 concl=[1151555]
+ore_ont_12901 t1 l7     median=   243.41 ratio=0.962 range=0.809..1.071 faster=6/10 min=   138.29 minratio=0.883 minfaster=9/10 concl=[1121846]
+ore_ont_14375 t1 l6     median=    31.55 ratio=1.000 range=1.000..1.000 faster=0/10 min=    22.41 minratio=1.000 minfaster=0/10 concl=[241310]
+ore_ont_14375 t1 l7     median=    31.17 ratio=1.012 range=0.759..1.359 faster=5/10 min=    19.90 minratio=1.023 minfaster=4/10 concl=[236775]
+ore_ont_4510 t1 l6     median=   332.72 ratio=1.000 range=1.000..1.000 faster=0/10 min=   219.02 minratio=1.000 minfaster=0/10 concl=[1516341]
+ore_ont_4510 t1 l7     median=   323.06 ratio=0.985 range=0.899..1.196 faster=6/10 min=   204.69 minratio=0.994 minfaster=6/10 concl=[1478725]

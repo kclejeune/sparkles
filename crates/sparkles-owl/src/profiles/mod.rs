@@ -110,6 +110,75 @@ pub(crate) struct Broken {
     pub message: String,
 }
 
+/// Borrowed message representation for a single OWL 2 EL violation so callers can
+/// compute exact byte lengths and check memory admission before allocating owned strings.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum BrokenMsg<'a> {
+    Static(&'static str),
+    NotAllowed(&'static str),
+    ForbiddenDatatype(&'a str),
+}
+
+/// Borrowed, allocation-free representation of a single OWL 2 EL violation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct BrokenRef<'a> {
+    pub rule: &'static str,
+    pub msg: BrokenMsg<'a>,
+}
+
+impl BrokenRef<'_> {
+    pub(crate) const fn static_msg(rule: &'static str, msg: &'static str) -> Self {
+        Self {
+            rule,
+            msg: BrokenMsg::Static(msg),
+        }
+    }
+
+    pub(crate) fn rule_len(self) -> usize {
+        self.rule.len()
+    }
+
+    pub(crate) fn msg_len(self) -> usize {
+        match self.msg {
+            BrokenMsg::Static(s) => s.len(),
+            BrokenMsg::NotAllowed(name) => name.len() + " is not allowed".len(),
+            BrokenMsg::ForbiddenDatatype(iri) => {
+                "the datatype <".len() + iri.len() + "> is not allowed".len()
+            }
+        }
+    }
+
+    pub(crate) fn message_to_owned_exact(self) -> String {
+        let mut message = String::with_capacity(self.msg_len());
+        match self.msg {
+            BrokenMsg::Static(s) => message.push_str(s),
+            BrokenMsg::NotAllowed(name) => {
+                message.push_str(name);
+                message.push_str(" is not allowed");
+            }
+            BrokenMsg::ForbiddenDatatype(iri) => {
+                message.push_str("the datatype <");
+                message.push_str(iri);
+                message.push_str("> is not allowed");
+            }
+        }
+        message
+    }
+
+    pub(crate) fn to_owned_exact(self) -> (String, String) {
+        let mut rule = String::with_capacity(self.rule.len());
+        rule.push_str(self.rule);
+        (rule, self.message_to_owned_exact())
+    }
+
+    pub(crate) fn to_broken(self) -> Broken {
+        Broken {
+            rule: self.rule,
+            message: self.message_to_owned_exact(),
+        }
+    }
+}
+
 pub(crate) fn broken(rule: &'static str, message: impl Into<String>) -> Broken {
     Broken {
         rule,
@@ -118,9 +187,59 @@ pub(crate) fn broken(rule: &'static str, message: impl Into<String>) -> Broken {
 }
 
 /// The rules of OWL 2 EL that one axiom breaks, without the global restriction on the
-/// ranges of property chains.
-pub(crate) fn el_axiom(ax: &AxiomKind) -> Vec<Broken> {
-    el::axiom_kind(ax)
+/// ranges of property chains and without the rule against anonymous individuals, which
+/// the classifier takes as fresh individuals that no answer names (roadmap item 1281).
+#[cfg(test)]
+pub(crate) fn el_axiom_with_anonymous(ax: &AxiomKind) -> Vec<Broken> {
+    el::axiom_kind_with(ax, true)
+}
+
+/// The first rule of [`el::axiom_kind_with`] (with `anonymous = true`) that one axiom
+/// breaks, which allocates only for an axiom that the allocation-free check cannot pass,
+/// so that a classification checks its axioms without copying their names. That check
+/// passes no anonymous individual, so an axiom that holds one takes the full check.
+pub(crate) fn el_first(ax: &AxiomKind) -> Option<Broken> {
+    if el::certainly_el(ax) {
+        None
+    } else {
+        el::first_with_anonymous(ax)
+    }
+}
+
+/// The first rule of [`el::axiom_kind_with`] (with `anonymous = true`) that `ax` breaks,
+/// decided without heap allocation in a single pass that polls `poll` every `poll_step`
+/// AST nodes.
+pub(crate) fn el_first_polled<'a, E>(
+    ax: &'a AxiomKind,
+    poll_step: usize,
+    visited: &mut usize,
+    poll: &mut impl FnMut() -> Result<(), E>,
+) -> Result<Option<BrokenRef<'a>>, E> {
+    el::first_with_anonymous_polled(ax, poll_step, visited, poll)
+}
+
+/// Whether `ax` breaks any rule of [`el::axiom_kind_with`] (with `anonymous = true`),
+/// decided without allocating and polling `poll` every `poll_step` AST nodes.
+pub(crate) fn el_breaks_with_anonymous_polled<E>(
+    ax: &AxiomKind,
+    poll_step: usize,
+    poll: &mut impl FnMut() -> Result<(), E>,
+) -> Result<bool, E> {
+    el::breaks_with_anonymous_polled(ax, poll_step, poll)
+}
+
+pub(crate) use el::ElTopScan;
+
+/// Fused allocation-free, cooperatively polled EL profile check and item 805 rewrite
+/// trigger scan for one logical axiom (after excluding `top_inclusion`).
+pub(crate) fn el_breaks_and_top_with_anonymous_polled<E>(
+    ax: &AxiomKind,
+    allow_data_keys: bool,
+    poll_step: usize,
+    visited: &mut usize,
+    poll: &mut impl FnMut() -> Result<(), E>,
+) -> Result<ElTopScan, E> {
+    el::breaks_and_top_with_anonymous_polled(ax, allow_data_keys, poll_step, visited, poll)
 }
 
 /// Checks axioms one at a time against several profiles. The ontology given to
@@ -395,9 +514,8 @@ pub(crate) fn individuals(ax: &AxiomKind) -> Vec<&Individual> {
             ce(a, &mut out);
             ce(b, &mut out);
         }
-        K::EquivalentClasses(cs) | K::DisjointClasses(cs) | K::DisjointUnion(_, cs) => {
-            cs.iter().for_each(|c| ce(c, &mut out))
-        }
+        K::EquivalentClasses(cs) => cs.iter().for_each(|c| ce(c, &mut out)),
+        K::DisjointClasses(cs) | K::DisjointUnion(_, cs) => cs.iter().for_each(|c| ce(c, &mut out)),
         K::ObjectPropertyDomain(_, c)
         | K::ObjectPropertyRange(_, c)
         | K::DataPropertyDomain(_, c)
@@ -406,7 +524,8 @@ pub(crate) fn individuals(ax: &AxiomKind) -> Vec<&Individual> {
             ce(c, &mut out);
             out.push(i);
         }
-        K::SameIndividual(is) | K::DifferentIndividuals(is) => out.extend(is.iter()),
+        K::SameIndividual(is) => out.extend(is.iter()),
+        K::DifferentIndividuals(is) => out.extend(is.iter()),
         K::ObjectPropertyAssertion(_, a, b) | K::NegativeObjectPropertyAssertion(_, a, b) => {
             out.push(a);
             out.push(b);
@@ -436,4 +555,208 @@ pub(crate) fn datatypes(ax: &AxiomKind) -> Vec<String> {
         out.clear();
     }
     out
+}
+
+#[cfg(test)]
+mod el_first_tests {
+    use super::*;
+    use proptest::prelude::*;
+    use std::collections::BTreeSet;
+
+    const XSD: &str = "http://www.w3.org/2001/XMLSchema#";
+
+    fn ind() -> impl Strategy<Value = Individual> {
+        prop_oneof![
+            4 => (0..3u8).prop_map(|i| Individual::Named(NamedIndividual::new(format!("urn:i{i}")))),
+            1 => (0..2u8).prop_map(|i| Individual::anonymous(format!("b{i}"))),
+        ]
+    }
+
+    fn ope() -> impl Strategy<Value = ObjectPropertyExpression> {
+        prop_oneof![
+            4 => (0..3u8).prop_map(|p| ObjectPropertyExpression::Property(ObjectProperty::new(format!("urn:p{p}")))),
+            1 => (0..2u8).prop_map(|p| ObjectPropertyExpression::InverseOf(ObjectProperty::new(format!("urn:p{p}")))),
+        ]
+    }
+
+    fn datatype() -> impl Strategy<Value = Datatype> {
+        prop::sample::select(vec!["integer", "double", "string", "float", "dateTime"])
+            .prop_map(|d| Datatype::new(format!("{XSD}{d}")))
+    }
+
+    fn literal() -> impl Strategy<Value = Literal> {
+        prop_oneof![
+            Just(Literal::simple("a")),
+            Just(Literal::lang("a", "en").unwrap()),
+            prop::sample::select(vec!["integer", "double", "string", "float"])
+                .prop_map(|d| Literal::typed("1", &format!("{XSD}{d}"))),
+        ]
+    }
+
+    fn data_range() -> impl Strategy<Value = DataRange> {
+        let leaf = prop_oneof![
+            datatype().prop_map(DataRange::Datatype),
+            prop::collection::btree_set(literal(), 1..3).prop_map(DataRange::OneOf),
+        ];
+        leaf.prop_recursive(2, 6, 2, |inner| {
+            prop_oneof![
+                prop::collection::btree_set(inner.clone(), 1..3)
+                    .prop_map(DataRange::IntersectionOf),
+                prop::collection::btree_set(inner.clone(), 1..3).prop_map(DataRange::UnionOf),
+                inner.prop_map(|r| DataRange::ComplementOf(Box::new(r))),
+            ]
+        })
+    }
+
+    fn dp() -> impl Strategy<Value = DataProperty> {
+        (0..2u8).prop_map(|p| DataProperty::new(format!("urn:d{p}")))
+    }
+
+    fn class_expression() -> impl Strategy<Value = ClassExpression> {
+        use ClassExpression as C;
+        let leaf = prop_oneof![
+            4 => (0..4u8).prop_map(|c| C::Class(Class::new(format!("urn:c{c}")))),
+            1 => ope().prop_map(C::ObjectHasSelf),
+            1 => (ope(), ind()).prop_map(|(p, i)| C::ObjectHasValue(p, i)),
+            1 => prop::collection::btree_set(ind(), 1..3).prop_map(C::ObjectOneOf),
+            1 => (dp(), literal()).prop_map(|(p, l)| C::DataHasValue(p, l)),
+            1 => (dp(), data_range()).prop_map(|(p, r)| C::DataSomeValuesFrom(vec![p], r)),
+            1 => (0..3u32, dp(), prop::option::of(data_range()))
+                .prop_map(|(n, p, r)| C::DataMinCardinality(n, p, r)),
+        ];
+        leaf.prop_recursive(3, 16, 3, |inner| {
+            prop_oneof![
+                3 => prop::collection::btree_set(inner.clone(), 1..4).prop_map(C::ObjectIntersectionOf),
+                3 => (ope(), inner.clone()).prop_map(|(p, c)| C::ObjectSomeValuesFrom(p, Box::new(c))),
+                1 => prop::collection::btree_set(inner.clone(), 1..3).prop_map(C::ObjectUnionOf),
+                1 => inner.clone().prop_map(|c| C::ObjectComplementOf(Box::new(c))),
+                1 => (ope(), inner.clone()).prop_map(|(p, c)| C::ObjectAllValuesFrom(p, Box::new(c))),
+                1 => (0..3u32, ope(), prop::option::of(inner))
+                    .prop_map(|(n, p, c)| C::ObjectMinCardinality(n, p, c.map(Box::new))),
+            ]
+        })
+    }
+
+    fn axiom() -> impl Strategy<Value = AxiomKind> {
+        use AxiomKind as K;
+        let ces = || prop::collection::btree_set(class_expression(), 1..3);
+        let inds = || prop::collection::btree_set(ind(), 1..3);
+        prop_oneof![
+            4 => (class_expression(), class_expression()).prop_map(|(a, b)| K::SubClassOf(a, b)),
+            2 => ces().prop_map(K::EquivalentClasses),
+            1 => prop::collection::vec(class_expression(), 1..3)
+                .prop_map(|v| K::DisjointClasses(v.into())),
+            2 => (class_expression(), ind()).prop_map(|(c, i)| K::ClassAssertion(c, i)),
+            1 => (ope(), ind(), ind()).prop_map(|(p, a, b)| K::ObjectPropertyAssertion(p, a, b)),
+            1 => (ope(), ind(), ind()).prop_map(|(p, a, b)| K::NegativeObjectPropertyAssertion(p, a, b)),
+            1 => (ope(), ope()).prop_map(|(a, b)| K::SubObjectPropertyOf(SubObjectPropertyExpression::Expression(a), b)),
+            1 => (prop::collection::vec(ope(), 1..3), ope())
+                .prop_map(|(ps, b)| K::SubObjectPropertyOf(SubObjectPropertyExpression::Chain(ps), b)),
+            1 => prop::collection::btree_set(ope(), 1..3).prop_map(K::EquivalentObjectProperties),
+            1 => prop::collection::vec(ope(), 1..3)
+                .prop_map(|v| K::DisjointObjectProperties(v.into())),
+            1 => (ope(), class_expression()).prop_map(|(p, c)| K::ObjectPropertyDomain(p, c)),
+            1 => (ope(), class_expression()).prop_map(|(p, c)| K::ObjectPropertyRange(p, c)),
+            1 => ope().prop_map(K::TransitiveObjectProperty),
+            1 => ope().prop_map(K::ReflexiveObjectProperty),
+            1 => ope().prop_map(K::FunctionalObjectProperty),
+            1 => ope().prop_map(K::SymmetricObjectProperty),
+            1 => inds().prop_map(K::SameIndividual),
+            1 => prop::collection::vec(ind(), 1..3).prop_map(|v| K::DifferentIndividuals(v.into())),
+            1 => datatype().prop_map(|d| K::Declaration(Entity::Datatype(d))),
+            1 => (0..2u8).prop_map(|c| K::Declaration(Entity::Class(Class::new(format!("urn:c{c}"))))),
+            1 => (dp(), data_range()).prop_map(|(p, r)| K::DataPropertyRange(p, r)),
+            1 => (datatype(), data_range()).prop_map(|(d, r)| K::DatatypeDefinition(d, r)),
+            1 => (dp(), class_expression()).prop_map(|(p, c)| K::DataPropertyDomain(p, c)),
+            1 => (dp(), ind(), literal()).prop_map(|(p, a, l)| K::DataPropertyAssertion(p, a, l)),
+            1 => (dp(), ind(), literal()).prop_map(|(p, a, l)| K::NegativeDataPropertyAssertion(p, a, l)),
+            1 => literal().prop_map(|l| {
+                K::AnnotationAssertion(
+                    AnnotationProperty::new("urn:ap"),
+                    AnnotationSubject::Iri(Iri::new("urn:s").unwrap()),
+                    AnnotationValue::Literal(l),
+                )
+            }),
+            1 => (class_expression(), prop::collection::btree_set(ope(), 0..2))
+                .prop_map(|(c, ops)| K::HasKey(c, ops, BTreeSet::new())),
+        ]
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(4096))]
+        /// The allocation-free check passes only axioms that break no rule, even with
+        /// the rule against anonymous individuals, and the first rule broken is the first
+        /// of the full check without that rule, with its message.
+        #[test]
+        fn el_first_matches_el_axiom(k in axiom()) {
+            let strict = el::axiom_kind(&k);
+            if el::certainly_el(&k) {
+                prop_assert!(strict.is_empty(), "{k:?} passed but breaks {:?}", strict[0].message);
+            }
+            let all = el_axiom_with_anonymous(&k);
+            let first = el_first(&k);
+            let mut visited_first = 0usize;
+            let first_polled = el_first_polled(
+                &k,
+                1,
+                &mut visited_first,
+                &mut || Ok::<(), ()>(()),
+            )
+            .unwrap();
+            let breaks = el_breaks_with_anonymous_polled(&k, 1, &mut || Ok::<(), ()>(())).unwrap();
+            let mut visited = 0usize;
+            let fused = el_breaks_and_top_with_anonymous_polled(
+                &k,
+                false,
+                1,
+                &mut visited,
+                &mut || Ok::<(), ()>(()),
+            )
+            .unwrap();
+            prop_assert!(visited_first > 0);
+            prop_assert_eq!(breaks, !all.is_empty());
+            if fused != ElTopScan::RewriteTrigger {
+                prop_assert_eq!(fused == ElTopScan::OutsideEl, breaks);
+            }
+            let expected = all.into_iter().next().map(|b| (b.rule, b.message));
+            prop_assert_eq!(
+                first.map(|b| (b.rule, b.message)),
+                expected.clone()
+            );
+            if let Some(bref) = first_polled {
+                let (rule, msg) = bref.to_owned_exact();
+                prop_assert_eq!(bref.rule_len(), rule.len());
+                prop_assert_eq!(bref.msg_len(), msg.len());
+                prop_assert_eq!(Some((bref.rule, msg)), expected);
+            } else {
+                prop_assert_eq!(None, expected);
+            }
+        }
+    }
+
+    /// The axioms of an ontology in OWL 2 EL pass the allocation-free check, so that a
+    /// classification does not fall back to the full one for them.
+    #[test]
+    fn el_axioms_pass_without_allocating() {
+        use ClassExpression as C;
+        let c = |n: &str| C::Class(Class::new(format!("urn:{n}")));
+        let p = ObjectPropertyExpression::Property(ObjectProperty::new("urn:p"));
+        let a = Individual::Named(NamedIndividual::new("urn:a"));
+        let ks = [
+            AxiomKind::SubClassOf(
+                c("a"),
+                C::ObjectIntersectionOf(BTreeSet::from([
+                    c("b"),
+                    C::ObjectSomeValuesFrom(p.clone(), Box::new(c("c"))),
+                ])),
+            ),
+            AxiomKind::ClassAssertion(c("a"), a.clone()),
+            AxiomKind::ObjectPropertyAssertion(p.clone(), a.clone(), a),
+            AxiomKind::Declaration(Entity::Class(Class::new("urn:a"))),
+            AxiomKind::TransitiveObjectProperty(p),
+        ];
+        for k in &ks {
+            assert!(el::certainly_el(k), "{k:?}");
+        }
+    }
 }

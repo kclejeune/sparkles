@@ -1,30 +1,127 @@
-//! `sparkles geo-index`: build, rebuild or inspect the spatial index of a database
-//! directory through the dataset's spatial index handle.
+//! Build, rebuild or inspect a local spatial index through the dataset's index handle.
 
 use anyhow::{Context, Result};
+use clap::{Args, Subcommand};
 use serde_json::Value as J;
 use sparkles::store::StoreOptions;
+use std::path::PathBuf;
 
-/// The options of `sparkles geo-index`.
+#[derive(Args)]
+#[group(skip)]
 pub struct IndexArgs {
-    pub predicate: Vec<String>,
-    pub feature_link: Vec<String>,
-    pub exclude_graph: Vec<String>,
-    pub distance: Option<String>,
-    pub wgs84: bool,
-    pub rebuild: bool,
-    pub status: bool,
-    pub disable: bool,
+    #[arg(long)]
+    loc: PathBuf,
+    #[command(flatten)]
+    config: GeoConfigArgs,
+    /// rebuild even if the index is current
+    #[arg(long, conflicts_with_all = ["status", "disable"])]
+    rebuild: bool,
+    /// print the status as JSON
+    ///
+    /// Opening can create a missing database and recover index state, which can
+    /// promote pending text settings.
+    #[arg(long, conflicts_with = "disable")]
+    status: bool,
+    /// turn the spatial index off
+    #[arg(long)]
+    disable: bool,
+}
+
+#[derive(Args, Default)]
+#[group(skip)]
+struct GeoConfigArgs {
+    /// index the geometry literals of these predicates (default: geo:asWKT,
+    /// geo:asGeoJSON, geo:asGML, geo:asKML, geo:hasSerialization)
+    #[arg(long)]
+    predicate: Vec<String>,
+    /// feature → geometry links of the spatial: functions (default:
+    /// geo:hasDefaultGeometry, geo:hasGeometry)
+    #[arg(long)]
+    feature_link: Vec<String>,
+    /// do not index these graphs (IRIs; urn:x-arq:DefaultGraph for the default graph)
+    #[arg(long)]
+    exclude_graph: Vec<String>,
+    /// distances on geographic coordinates: geodesic (default) or haversine
+    #[arg(long)]
+    distance: Option<String>,
+    /// also index W3C Basic Geo (wgs84_pos:lat / wgs84_pos:long) pairs as points
+    #[arg(long)]
+    wgs84: bool,
+}
+
+#[derive(Args)]
+pub struct GeoBuildArgs {
+    /// Database directory
+    #[arg(long)]
+    loc: PathBuf,
+    #[command(flatten)]
+    config: GeoConfigArgs,
+}
+
+#[derive(Subcommand)]
+pub enum GeoCmd {
+    /// Enable, reconfigure, or open the spatial index and report its status
+    Build(GeoBuildArgs),
+    /// Force a spatial rebuild using the saved settings
+    ///
+    /// A missing index is enabled with defaults. Configuration flags have the
+    /// same effect as on build.
+    Rebuild(GeoBuildArgs),
+    /// Open the database, wait for the spatial index, and print its status as JSON
+    ///
+    /// Opening can create a missing database and recover index state, which can
+    /// promote pending text settings.
+    Status {
+        /// Database directory
+        #[arg(long)]
+        loc: PathBuf,
+    },
+    /// Turn the spatial index off and remove its saved settings and index files
+    Disable {
+        /// Database directory
+        #[arg(long)]
+        loc: PathBuf,
+    },
+}
+
+impl From<GeoCmd> for IndexArgs {
+    fn from(cmd: GeoCmd) -> Self {
+        let rebuild = matches!(&cmd, GeoCmd::Rebuild(_));
+        let status = matches!(&cmd, GeoCmd::Status { .. });
+        let disable = matches!(&cmd, GeoCmd::Disable { .. });
+        let (loc, config) = match cmd {
+            GeoCmd::Build(args) | GeoCmd::Rebuild(args) => (args.loc, args.config),
+            GeoCmd::Status { loc } | GeoCmd::Disable { loc } => (loc, GeoConfigArgs::default()),
+        };
+        Self {
+            loc,
+            config,
+            rebuild,
+            status,
+            disable,
+        }
+    }
 }
 
 /// Enable the index (with the defaults, if needed), build it and print the status.
-/// `--status` prints it as JSON and changes nothing.
-pub fn run(loc: &std::path::Path, opts: StoreOptions, a: IndexArgs) -> Result<()> {
+/// `--status` waits for the index after opening the store and prints its status as JSON.
+pub fn run(a: IndexArgs, opts: StoreOptions) -> Result<()> {
     if !cfg!(feature = "geo") {
         eprintln!("built without GeoSPARQL (cargo feature \"geo\")");
         std::process::exit(2)
     }
-    let geo = sparkles::Dataset::open_with(loc, opts)?.indexes().geo();
+    let distance = if a.disable || a.status {
+        None
+    } else {
+        a.config
+            .distance
+            .map(|d| {
+                serde_json::from_value(J::String(d.clone()))
+                    .with_context(|| format!("--distance {d}: geodesic or haversine"))
+            })
+            .transpose()?
+    };
+    let geo = sparkles::Dataset::open_with(&a.loc, opts)?.indexes().geo();
     if a.disable {
         geo.disable()?;
         eprintln!("spatial index disabled");
@@ -43,31 +140,30 @@ pub fn run(loc: &std::path::Path, opts: StoreOptions, a: IndexArgs) -> Result<()
         return Ok(());
     }
     let t = std::time::Instant::now();
-    let configured = !a.predicate.is_empty()
-        || !a.feature_link.is_empty()
-        || !a.exclude_graph.is_empty()
-        || a.distance.is_some()
-        || a.wgs84;
+    let configured = !a.config.predicate.is_empty()
+        || !a.config.feature_link.is_empty()
+        || !a.config.exclude_graph.is_empty()
+        || distance.is_some()
+        || a.config.wgs84;
     let s = match current {
         Some(_) if !configured && a.rebuild => geo.rebuild()?,
         Some(s) if !configured => s,
         current => {
             let mut cfg = current.map(|s| s.config).unwrap_or_default();
-            if !a.predicate.is_empty() {
-                cfg.predicates = a.predicate;
+            if !a.config.predicate.is_empty() {
+                cfg.predicates = a.config.predicate;
             }
-            if !a.feature_link.is_empty() {
-                cfg.feature_links = a.feature_link;
+            if !a.config.feature_link.is_empty() {
+                cfg.feature_links = a.config.feature_link;
             }
-            if !a.exclude_graph.is_empty() {
-                cfg.graphs.exclude = a.exclude_graph;
+            if !a.config.exclude_graph.is_empty() {
+                cfg.graphs.exclude = a.config.exclude_graph;
             }
-            if a.wgs84 {
+            if a.config.wgs84 {
                 cfg.wgs84 = true;
             }
-            if let Some(d) = a.distance {
-                cfg.distance = serde_json::from_value(J::String(d.clone()))
-                    .with_context(|| format!("--distance {d}: geodesic or haversine"))?;
+            if let Some(distance) = distance {
+                cfg.distance = distance;
             }
             geo.enable(cfg)?
         }

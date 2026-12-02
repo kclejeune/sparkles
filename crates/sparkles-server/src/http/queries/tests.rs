@@ -189,7 +189,7 @@ async fn values_are_checked_and_never_change_the_query() {
         ("minAge=old", "parameter 'minAge'"),
         ("minAge=1.5", "parameter 'minAge'"),
         ("nope=1", "unknown parameter 'nope'"),
-        ("minAge=1&%24minAge=2", "more than once"),
+        ("minAge=1&%24minAge=2", "list"),
     ] {
         let r = get(&s.app, &format!("/t/queries/adults?{q}"), "*/*").await;
         assert_eq!(r.status, StatusCode::BAD_REQUEST, "{q}: {}", r.body);
@@ -370,4 +370,91 @@ async fn clones_keep_the_queries() {
         .unwrap();
     let copy = sparkles::stored::Catalog::open(Some(&dir)).unwrap();
     assert_eq!(copy.list()[0].0, "adults");
+}
+
+#[test]
+fn the_preview_controls_of_an_update_are_reserved() {
+    use crate::http::dry_run::{ANALYSIS_JSON_CONTROLS, ANALYSIS_TEXT_CONTROLS};
+    use sparkles::stored::{RESERVED, RESERVED_UPDATE};
+    for k in ANALYSIS_TEXT_CONTROLS.iter().chain(ANALYSIS_JSON_CONTROLS) {
+        assert!(
+            RESERVED.contains(k) || RESERVED_UPDATE.contains(k),
+            "{k} is read by a stored update's run but may name a parameter"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_stored_run_reads_its_body_under_the_limit_of_its_kind() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut st =
+        AppState::new(dir.path(), StoreOptions::default(), Duration::from_secs(30)).unwrap();
+    st.limits.max_query_body_bytes = Some(256);
+    st.limits.max_update_body_bytes = Some(1 << 20);
+    let state = Arc::new(st);
+    let ds = state.create("t", DbType::Persistent).unwrap();
+    ds.store
+        .load(&[Source::from_bytes(
+            DATA.as_bytes().to_vec(),
+            oxrdfio::RdfFormat::Turtle,
+            None,
+        )])
+        .unwrap();
+    let app = router(state.clone());
+    let who = json!({ "who": { "type": "iri", "list": true } });
+    let r = put(
+        &app,
+        "rename",
+        json!({
+            "kind": "update",
+            "query": "PREFIX ex: <http://ex.org/>\nDELETE { ?who ex:name ?n } WHERE { ?who ex:name ?n }",
+            "parameters": who,
+        }),
+        &[],
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::CREATED, "{}", r.body);
+    let r = put(
+        &app,
+        "names",
+        json!({
+            "query": "PREFIX ex: <http://ex.org/>\nSELECT ?n WHERE { ?who ex:name ?n }",
+            "parameters": who,
+        }),
+        &[],
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::CREATED, "{}", r.body);
+    // a body past the query limit and within the update limit
+    let mut values: Vec<String> = (0..20)
+        .map(|i| format!("<http://ex.org/none{i}>"))
+        .collect();
+    values.push("<http://ex.org/a>".into());
+    let body = json!({ "who": values }).to_string();
+    assert!(body.len() > 256);
+    let run = |name: &str, query: &str| {
+        Request::post(format!("/t/queries/{name}{query}"))
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(body.clone()))
+            .unwrap()
+    };
+    let r = send(&app, run("names", "")).await;
+    assert_eq!(r.status, StatusCode::PAYLOAD_TOO_LARGE, "{}", r.body);
+    // a preview with an analysis control reads it as a control, not a parameter
+    let named = || async {
+        get(
+            &app,
+            "/t/sparql?query=ASK%7B%3Chttp%3A%2F%2Fex.org%2Fa%3E%20%3Chttp%3A%2F%2Fex.org%2Fname%3E%20%3Fn%7D",
+            "application/sparql-results+json",
+        )
+        .await
+        .json()["boolean"]
+            .clone()
+    };
+    let r = send(&app, run("rename", "?dryRun=true&profile=rdfs")).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    assert_eq!(named().await, true);
+    let r = send(&app, run("rename", "")).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    assert_eq!(named().await, false);
 }

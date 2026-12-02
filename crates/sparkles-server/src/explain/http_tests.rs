@@ -350,6 +350,7 @@ fn principal(name: &str, server_models: bool, graphs: Option<Vec<String>>) -> Pr
             lifts: Vec::new(),
             branches: None,
             server_models,
+            views: Vec::new(),
         }],
         ..Default::default()
     });
@@ -367,6 +368,7 @@ fn call(p: Principal) -> Call {
         grant: None,
 
         preparation: None,
+        stored_writes: None,
     }
 }
 
@@ -385,6 +387,7 @@ fn tool(
     match server.run_now("explain_query", m, &mut call(p))? {
         Outcome::Structured(v) => Ok(v),
         Outcome::Text(t) => panic!("{t}"),
+        Outcome::Retained(p) => panic!("{}", p.as_str()),
     }
 }
 

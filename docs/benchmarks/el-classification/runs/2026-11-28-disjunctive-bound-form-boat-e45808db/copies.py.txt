@@ -1,0 +1,11 @@
+#!/usr/bin/env python3
+"""copies.py IN K OUT: K disjoint copies of a generated ontology (prefix http://e/), each
+with its own names :cI_X, in one file, so every copy classifies as the original does."""
+import re, sys
+src, k, out = sys.argv[1], int(sys.argv[2]), sys.argv[3]
+text = open(src).read()
+body = text[text.index("Ontology(<http://e/o>") + len("Ontology(<http://e/o>"):text.rindex(")")]
+tok = re.compile(r"(?<![\w>]):([A-Za-z]\w*)")
+parts = [tok.sub(lambda m: f":c{i}_{m.group(1)}", body) for i in range(k)]
+with open(out, "w") as f:
+    f.write("Prefix(:=<http://e/>)\nOntology(<http://e/o>\n" + "\n".join(p.strip() for p in parts) + "\n)\n")

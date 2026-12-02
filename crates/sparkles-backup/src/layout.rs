@@ -19,8 +19,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value as J;
 use uuid::Uuid;
 
-/// Repository format written and read by this build.
-pub const FORMAT: u32 = sparkles_core::formats::BACKUP_LAYOUT.writes;
+/// The default repository and manifest format.
+pub const FORMAT: u32 = 1;
+const CONFIGURED_FORMAT: u32 = sparkles_core::formats::BACKUP_LAYOUT.writes;
 /// `kind` of the marker.
 pub const MARKER_KIND: &str = "sparkles-backup-repository";
 /// `kind` of a manifest.
@@ -117,7 +118,7 @@ pub fn valid_blob_id(s: &str) -> bool {
 }
 
 /// Files at the database root that a backup may hold.
-pub const ROOT_FILES: [&str; 25] = [
+pub const ROOT_FILES: [&str; 26] = [
     "CURRENT",
     "dataset.json",
     "commits.bin",
@@ -130,6 +131,7 @@ pub const ROOT_FILES: [&str; 25] = [
     "geo.json",
     "vector.json",
     "reasoning.json",
+    "reasoning-imports.json",
     "origin.json",
     "validation.json",
     "validation-shapes.ttl",
@@ -145,11 +147,13 @@ pub const ROOT_FILES: [&str; 25] = [
     "control.bin",
 ];
 
-/// A manifest file path: one of [`ROOT_FILES`], or `gen-NNNN/<file>` with 4 to 8 digits
+/// A manifest path can name a root file, a configuration history file, a source
+/// manifest, or `gen-NNNN/<file>` with 4 to 8 digits
 /// and a file name of `[A-Za-z0-9._-]{1,64}` other than `.` and `..`. Anything else
 /// (absolute paths, `..`, more levels) is refused before a path is joined.
 pub fn valid_backup_path(p: &str) -> bool {
-    if ROOT_FILES.contains(&p) || configuration_history_path(p) {
+    if ROOT_FILES.contains(&p) || configuration_history_path(p) || source_manifest_seq(p).is_some()
+    {
         return true;
     }
     let Some((dir, file)) = p.split_once('/') else {
@@ -165,9 +169,19 @@ pub fn valid_backup_path(p: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'_' | b'-'))
 }
 
+/// The commit of a source manifest at its canonical backup path.
+pub(crate) fn source_manifest_seq(path: &str) -> Option<u64> {
+    use sparkles_core::store::source_manifests::{DIRECTORY, file_seq};
+    let (dir, file) = path.split_once('/')?;
+    (dir == DIRECTORY).then(|| file_seq(file)).flatten()
+}
+
 /// Primary configuration history has a closed path grammar. In particular, a
 /// required feature never grants access to arbitrary nested dataset files.
 pub fn configuration_history_path(path: &str) -> bool {
+    if imported_configuration_history_path(path) {
+        return true;
+    }
     let canonical_uuid = |value: &str| {
         Uuid::parse_str(value).is_ok_and(|id| !id.is_nil() && id.to_string() == value)
     };
@@ -178,9 +192,6 @@ pub fn configuration_history_path(path: &str) -> bool {
     let Some(lineage) = parts.next() else {
         return false;
     };
-    if lineage == "origin.json" {
-        return parts.next().is_none();
-    }
     if !canonical_uuid(lineage) {
         return false;
     }
@@ -191,6 +202,79 @@ pub fn configuration_history_path(path: &str) -> bool {
         }
         _ => false,
     }
+}
+
+/// Closed path grammar for imported provenance closures carried by backups of
+/// cloned or new-identity-restored activated stores (`evidence-configuration-history/2`).
+pub fn imported_configuration_history_path(path: &str) -> bool {
+    if path == "evidence-history/origin.json" {
+        return true;
+    }
+    let Some(rest) = path.strip_prefix("evidence-history/imports/") else {
+        return false;
+    };
+    let Some((digest, member)) = rest.split_once('/') else {
+        return false;
+    };
+    if !valid_blob_id(digest) {
+        return false;
+    }
+    if member == "origin.json" {
+        return true;
+    }
+    let Some(source_rel) = member.strip_prefix("source/") else {
+        return false;
+    };
+    imported_source_member_path(source_rel)
+}
+
+fn imported_source_member_path(path: &str) -> bool {
+    let canonical_uuid = |value: &str| {
+        Uuid::parse_str(value).is_ok_and(|id| !id.is_nil() && id.to_string() == value)
+    };
+    let primary_meta = |p: &str| {
+        p.split_once('/').is_some_and(|(dir, file)| {
+            valid_generation(dir) && matches!(file, "commit.json" | "meta.json")
+        })
+    };
+    if let Some(rest) = path.strip_prefix("branches/") {
+        let Some((id, member)) = rest.split_once('/') else {
+            return false;
+        };
+        return canonical_uuid(id)
+            && (matches!(
+                member,
+                "CURRENT" | "dataset.json" | "branch.json" | "history.json" | "origin.json"
+            ) || primary_meta(member));
+    }
+    if let Some(rest) = path.strip_prefix("evidence-history/") {
+        if rest == "origin.json" {
+            return true;
+        }
+        let Some((lineage, member)) = rest.split_once('/') else {
+            return false;
+        };
+        return canonical_uuid(lineage)
+            && (member == "coverage.json"
+                || member
+                    .strip_prefix("generations/")
+                    .and_then(|file| file.strip_suffix(".json"))
+                    .is_some_and(valid_blob_id));
+    }
+    matches!(
+        path,
+        "CURRENT"
+            | "dataset.json"
+            | "family-dataset.json"
+            | "managed.json"
+            | "branches.json"
+            | "branch.json"
+            | "history.json"
+            | "origin.json"
+            | "prefixes.json"
+            | "evidence.json"
+            | "jobs.json"
+    ) || primary_meta(path)
 }
 
 /// A generation directory name: `gen-` and 4 to 8 digits.
@@ -230,8 +314,7 @@ pub fn default_backup_name(dataset: &str, t: chrono::DateTime<chrono::Utc>) -> S
 
 // ----------------------------------------------------------------------- marker ------
 
-/// `sparkles-repo.json`: written once at initialization. Unknown fields are ignored, so
-/// additive changes stay format 1.
+/// `sparkles-repo.json`: the repository identity and required layout settings.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Marker {
@@ -247,6 +330,12 @@ pub struct Marker {
     /// Optional client encryption descriptor; plaintext repositories store `null`.
     #[serde(default)]
     pub encryption: Option<J>,
+    /// Repository-wide parameters for vocabulary chunking.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chunking: Option<crate::chunking::Chunking>,
+    /// S3 placement and retention settings for immutable objects.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub s3_policy: Option<crate::S3WritePolicy>,
 }
 
 impl Marker {
@@ -261,6 +350,8 @@ impl Marker {
             hash: "sha256".to_string(),
             piece_bytes: PIECE_BYTES,
             encryption: None,
+            chunking: None,
+            s3_policy: None,
         }
     }
 
@@ -285,11 +376,27 @@ impl Marker {
                 self.kind
             ));
         }
-        if self.format > FORMAT {
+        let formats = sparkles_core::formats::BACKUP_LAYOUT.reads;
+        if !formats.contains(&self.format) {
             return bad(format!(
-                "repository format {} is newer than this build reads ({FORMAT})",
+                "repository format {} is unsupported; this build reads {formats:?}",
                 self.format
             ));
+        }
+        if (self.format == CONFIGURED_FORMAT)
+            != (self.chunking.is_some() || self.s3_policy.is_some())
+        {
+            return bad("repository format and layout settings disagree".into());
+        }
+        if self
+            .chunking
+            .as_ref()
+            .is_some_and(|c| *c != crate::chunking::V1 || self.piece_bytes < 16 << 20)
+        {
+            return bad("unsupported repository chunking settings".into());
+        }
+        if self.s3_policy.as_ref().is_some_and(|p| !p.valid()) {
+            return bad("invalid S3 storage policy".into());
         }
         if self.encryption.as_ref().is_some_and(|e| !e.is_null()) {
             #[cfg(feature = "encryption")]
@@ -297,8 +404,7 @@ impl Marker {
                 crate::crypto::slots::Descriptor::parse(
                     self.encryption.as_ref().expect("checked"),
                 )?;
-                if self.format != 1
-                    || self.id.is_nil()
+                if self.id.is_nil()
                     || chrono::DateTime::parse_from_rfc3339(&self.created).is_err()
                     || self.hash != "hmac-sha256"
                     || self.piece_bytes == 0
@@ -318,6 +424,17 @@ impl Marker {
             return bad(format!("invalid pieceBytes {}", self.piece_bytes));
         }
         Ok(())
+    }
+
+    pub(crate) fn configure(&mut self, options: &crate::RepositoryOptions) {
+        if options.content_defined_chunking {
+            self.format = CONFIGURED_FORMAT;
+            self.chunking = Some(crate::chunking::V1);
+        }
+        if let Some(policy) = &options.s3_policy {
+            self.format = CONFIGURED_FORMAT;
+            self.s3_policy = Some(policy.clone());
+        }
     }
 
     pub fn to_bytes(&self) -> Vec<u8> {

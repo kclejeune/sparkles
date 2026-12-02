@@ -1,0 +1,8 @@
+#!/usr/bin/env bash
+D=$HOME/lanes/wc-1025; cd $D/wt
+O=$D/out/rebuild.log; : > $O
+git checkout -q --detach e45808db99339ea7df368648b85d13d391d3002b && bash $D/build.sh base-r >> $O 2>&1
+git checkout -q --detach a0bd90da3c94cca0ed45e4a0645cffbb71fc12da && bash $D/build.sh head-r >> $O 2>&1
+sha256sum $D/bin/base $D/bin/base-r $D/bin/fix-head $D/bin/head-r >> $O; ls -l $D/bin/base $D/bin/base-r $D/bin/fix-head $D/bin/head-r >> $O
+git rev-parse HEAD >> $O; git status --porcelain | wc -l >> $O
+echo REBUILD-DONE >> $O

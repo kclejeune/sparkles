@@ -1,0 +1,12 @@
+{"arms": {
+  "base": {"bin": "bin/r2-base"},
+  "copy": {"bin": "bin/r2-copy"},
+  "cand": {"bin": "bin/r2-cand"},
+  "cand-p1": {"bin": "bin/r2-cand-p1"},
+  "cand-p3": {"bin": "bin/r2-cand-p3"},
+  "cand-q1": {"bin": "bin/r2-cand-q1"},
+  "cand-q3": {"bin": "bin/r2-cand-q3"},
+  "cand-w1": {"bin": "bin/r2-cand-w1"}
+},
+ "cells": [["go.ofn",1,5],["chebi_lite.ofn",1,3],["ore_ont_3836.owl",1,5],["ore_ont_13482.owl",1,5],["ore_ont_7914.owl",1,5],["ore_ont_9855.owl",1,5],["ore_ont_13482.owl",4,5]],
+ "rounds": 9}

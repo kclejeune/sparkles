@@ -24,8 +24,9 @@ use sparkles::owl::{self, Axiom, ofn::Renderer, profiles::Profile};
 use sparkles_reasoner::inputs::{GraphRef, ImportMode};
 
 pub(crate) use onto::wire::{
-    AxiomQuery, ClassifyQuery, DEFAULT_LIMIT, MAX_LIMIT, axiom_page, check_body, classify_body,
-    diff_body, diff_lines, edit_body, expansion_of, mentioned, page_body, summary_body,
+    AxiomQuery, ClassifyQuery, DEFAULT_LIMIT, MAX_LIMIT, SummaryView, axiom_page, check_body,
+    classify_body, diff_body, diff_lines, edit_body, edit_body_bounded, expansion_of, head_body,
+    mentioned, page_body, summary_body,
 };
 
 fn bad(m: impl Into<String>) -> ApiError {
@@ -49,9 +50,60 @@ fn mode_of(v: &str) -> ApiResult<owl::Mode> {
 }
 
 mod imports;
+pub(crate) use imports::targets as import_targets;
 pub(super) use imports::{
     catalog as imports_catalog, fetch as imports_fetch, get_map as imports_get,
     patch_map as imports_patch,
+};
+
+/// Resolve an entity or `about` argument: an explicitly angle-bracketed `<IRI>` is
+/// preserved verbatim after stripping `<` and `>`, while a bare `prefix:local` token
+/// (without `://`) is expanded against `prefixes` when the prefix is defined.
+pub(crate) fn expand_iri_arg(
+    raw: &str,
+    prefixes: &std::collections::BTreeMap<String, String>,
+) -> String {
+    if let Some(inner) = raw.strip_prefix('<').and_then(|s| s.strip_suffix('>')) {
+        return inner.to_string();
+    }
+    raw.split_once(':')
+        .and_then(|(p, l)| prefixes.get(p).map(|ns| format!("{ns}{l}")))
+        .filter(|_| !raw.contains("://"))
+        .unwrap_or_else(|| raw.to_string())
+}
+
+/// Format an [`onto::Inferences`] option for the `Sparkles-Inferences` header on
+/// non-JSON ontology document responses when `inferences=true` was requested.
+fn inferences_header_value(inf: Option<&onto::Inferences>) -> String {
+    let Some(i) = inf else {
+        return "none".to_string();
+    };
+    let status = match i.stale {
+        Some(false) => "fresh",
+        Some(true) => "stale",
+        None => "unknown",
+    };
+    let mut s = format!("{status}; profile={}", i.profile);
+    if i.stale == Some(true)
+        && let Some(n) = i.commits_since
+    {
+        s.push_str(&format!("; commits-since={n}"));
+    }
+    if let Some(r) = i.reason.as_deref().filter(|r| !r.is_empty()) {
+        let clean: String = r
+            .chars()
+            .map(|c| if c.is_control() { ' ' } else { c })
+            .collect();
+        s.push_str(&format!("; reason={clean}"));
+    }
+    s
+}
+mod patterns;
+pub(super) use patterns::{apply as patterns_apply, preview as patterns_preview};
+pub(crate) mod coedit;
+pub(super) use coedit::{
+    presence_delete as coedit_presence_delete, presence_get as coedit_presence_get,
+    presence_post as coedit_presence_post, stream as coedit_stream,
 };
 
 /// The ontology the query parameters name, with the import map and the vocabulary
@@ -199,7 +251,8 @@ fn ontology_error(e: Error) -> ApiError {
 }
 
 /// `GET /$/ontology/{ds}`: the header, the counts of entities and axioms, the graphs
-/// read and the unmapped triples.
+/// read and the unmapped triples. `view=head` answers the header, the entity counts, the
+/// graphs and the imports alone, from bounded reads (roadmap item 735).
 pub(super) async fn summary(
     State(st): St,
     Path(name): Path<String>,
@@ -215,6 +268,10 @@ pub(super) async fn summary(
         Some("true") => true,
         Some(_) => return Err(bad("metrics must be true or false")),
     };
+    let view = onto::wire::summary_view(params.get("view")).map_err(ontology_error)?;
+    if view == SummaryView::Head && metrics {
+        return Err(bad("metrics needs the full view"));
+    }
     let opts = CallerContext::for_caller(&st, &ds, &p).options(&params, Endpoint::Query);
     blocking(move || {
         // one deadline for the read and everything after it
@@ -223,6 +280,23 @@ pub(super) async fn summary(
             .ontology()
             .anchored(&opts)
             .map_err(ontology_error)?;
+        if view == SummaryView::Head {
+            let h = ds
+                .dataset
+                .ontology()
+                .head(&req, &opts)
+                .map_err(ontology_error)?;
+            let j = head_body(&ds.name, &h, &req, &renderer(&ds));
+            let seq = h.commit;
+            let tag = conditional::etag(ds.store.dataset_id(), seq, &tag_format("owl-head", &req));
+            let resp = match conditional::check_read(&headers, ds.store.dataset_id(), seq, &tag)? {
+                conditional::ReadOutcome::NotModified => conditional::not_modified(&tag),
+                conditional::ReadOutcome::Send => {
+                    conditional::with_etag(Json(j).into_response(), &tag, false)
+                }
+            };
+            return Ok(with_commit(resp, &ds, seq));
+        }
         let o = ds
             .dataset
             .ontology()
@@ -254,14 +328,55 @@ pub(super) async fn summary(
 /// `about`, one page at a time (`limit`, `offset`), as JSON or as a functional-style
 /// document (`format=ofn`). `assertions=true` adds the assertions the store holds.
 pub(super) async fn axioms(
+    st: St,
+    name: Path<String>,
+    p: Extension<Principal>,
+    uri: Uri,
+    headers: HeaderMap,
+) -> ApiResult {
+    let kept = kept_requested(&uri);
+    let answer = axioms_read(st, name, p, uri, headers).await;
+    if kept { no_store(answer) } else { answer }
+}
+
+async fn axioms_read(
     State(st): St,
     Path(name): Path<String>,
     Extension(p): Extension<Principal>,
     uri: Uri,
+    headers: HeaderMap,
 ) -> ApiResult {
     let ds = dataset(&st, &name)?;
     let params = Params::from_query(&uri);
     let req = request_of(&st, &ds, &params)?;
+    if let Some(a) = kept_args(&params, &headers, &["type", "about", "limit", "offset"])? {
+        if params.get("format").is_some_and(|f| f != "json") {
+            return Err(bad("classification=kept answers JSON: leave out 'format'"));
+        }
+        let query = onto::wire::kept_axiom_query_of(&a).map_err(ontology_error)?;
+        query.validate(&req).map_err(ontology_error)?;
+        // the server admits this read to the query memory pool, whose grant the
+        // page's rows are charged to
+        let mut opts = CallerContext::for_caller(&st, &ds, &p).options(&params, Endpoint::Query);
+        let (cancel, _guard) = cancel_on_drop();
+        opts.cancel = Some(cancel);
+        return blocking(move || {
+            let handle = ds.dataset.ontology();
+            // one deadline for the scan, the rendering and the serialization, each of
+            // which polls the request's controls
+            let opts = handle.anchored(&opts).map_err(ontology_error)?;
+            let found = handle
+                .kept_axioms(&req, &query, &opts)
+                .map_err(ontology_error)?;
+            let body = onto::wire::kept_axioms_body(&ds.name, &found, &renderer(&ds), &opts)
+                .map_err(ontology_error)?;
+            let bytes = onto::wire::json_bytes_controlled(&body, &opts).map_err(ontology_error)?;
+            drop(body);
+            let resp = ([(header::CONTENT_TYPE, "application/json")], bytes).into_response();
+            Ok(with_commit(resp, &ds, found.read.commit))
+        })
+        .await;
+    }
     let types = match params.get("type") {
         None => None,
         Some(t) => Some(onto::parse_axiom_types(t).map_err(|e| bad(e.to_string()))?),
@@ -325,11 +440,19 @@ pub(super) async fn axioms(
         let seq = o.snapshot.commit;
         if ofn {
             let doc = owl::ofn::document(&r, &o.ontology.header, page.items.iter().map(|(a, _)| a));
-            let resp = (
+            let mut resp = (
                 [(header::CONTENT_TYPE, "text/owl-functional; charset=utf-8")],
                 doc,
             )
                 .into_response();
+            if req.inferences
+                && let Ok(v) = axum::http::HeaderValue::from_str(&inferences_header_value(
+                    o.inferences.as_ref(),
+                ))
+            {
+                resp.headers_mut()
+                    .insert(crate::reasoning::SPARKLES_INFERENCES, v);
+            }
             return Ok(with_commit(resp, &ds, seq));
         }
         let j = page_body(&ds.name, &o, &req, &r, &page);
@@ -389,14 +512,28 @@ pub(super) async fn entities(
 /// instances of a class and the types and property assertions of an individual from the
 /// store, at most `limit` of each.
 pub(super) async fn entity(
+    st: St,
+    name: Path<String>,
+    p: Extension<Principal>,
+    uri: Uri,
+    headers: HeaderMap,
+) -> ApiResult {
+    let kept = kept_requested(&uri);
+    let answer = entity_read(st, name, p, uri, headers).await;
+    if kept { no_store(answer) } else { answer }
+}
+
+async fn entity_read(
     State(st): St,
     Path(name): Path<String>,
     Extension(p): Extension<Principal>,
     uri: Uri,
+    headers: HeaderMap,
 ) -> ApiResult {
     let ds = dataset(&st, &name)?;
     let params = Params::from_query(&uri);
     let req = request_of(&st, &ds, &params)?;
+    let kept_args = kept_args(&params, &headers, &[])?;
     let iri = params
         .get("iri")
         .ok_or_else(|| bad("iri names the entity"))?
@@ -418,16 +555,103 @@ pub(super) async fn entity(
         assertions: params.get("assertions").is_some_and(truthy),
         limit: number_param(&params, "limit", DEFAULT_LIMIT, 1, MAX_LIMIT)?,
     };
-    let opts = CallerContext::for_caller(&st, &ds, &p).options(&params, Endpoint::Query);
+    let kept = match &kept_args {
+        Some(a) => {
+            let k = onto::wire::kept_entity_query_of(a, &q)
+                .map_err(ontology_error)?
+                .expect("classification=kept");
+            k.validate(&req).map_err(ontology_error)?;
+            Some(k)
+        }
+        None => None,
+    };
+    let mut opts = CallerContext::for_caller(&st, &ds, &p).options(&params, Endpoint::Query);
+    // a kept read stops when its client goes away
+    let _guard = kept.is_some().then(|| {
+        let (cancel, guard) = cancel_on_drop();
+        opts.cancel = Some(cancel);
+        guard
+    });
     blocking(move || {
         let handle = ds.dataset.ontology();
         let opts = handle.anchored(&opts).map_err(ontology_error)?;
         let o = handle.open(&req, &opts).map_err(ontology_error)?;
-        let j = onto::wire::entity_body(&ds.name, &o, &req, &renderer(&ds), &q, &opts)
+        let mut j = onto::wire::entity_body(&ds.name, &o, &req, &renderer(&ds), &q, &opts)
             .map_err(ontology_error)?;
+        if let Some(k) = &kept {
+            let found = handle
+                .kept_entity_at_opened(&req, &o, k, &opts)
+                .map_err(ontology_error)?;
+            j["classification"] = onto::wire::kept_entity_json(&found).map_err(ontology_error)?;
+        }
         Ok(with_commit(Json(j).into_response(), &ds, o.snapshot.commit))
     })
     .await
+}
+
+/// Whether a request names the kept classification with `classification`, whatever
+/// its value, so that every answer to it, a refusal included, is never cached.
+fn kept_requested(uri: &Uri) -> bool {
+    Params::from_query(uri).get("classification").is_some()
+}
+
+/// The selectors of a read of the kept classification through `GET .../axioms` or
+/// `GET .../entity` (`classification=kept`, roadmap item 588), as the library's wire
+/// arguments, with `keys` of the route's own members, or `None` when the read does not
+/// select it. `elOnly` and `resultId` need `classification=kept`, and `inferences` does
+/// not go with it.
+fn kept_args(
+    params: &Params,
+    headers: &HeaderMap,
+    keys: &[&str],
+) -> ApiResult<Option<serde_json::Map<String, serde_json::Value>>> {
+    for key in ["classification", "elOnly", "resultId"] {
+        if params.all(key).len() > 1 {
+            return Err(bad(format!("duplicate selector '{key}'")));
+        }
+    }
+    if let Some(value) = params.get("elOnly")
+        && !matches!(value, "true" | "false")
+    {
+        return Err(bad("elOnly: true or false"));
+    }
+    let mut a = browse_args(
+        params,
+        headers,
+        &[&["classification", "resultId"], keys].concat(),
+        &["elOnly", "assertions"],
+    );
+    if let Some(v) = params.get("inferences") {
+        a.insert("inferences".into(), json!(truthy(v)));
+    }
+    if !onto::wire::kept_selected(&a).map_err(ontology_error)? {
+        return Ok(None);
+    }
+    // a kept read takes each selector once, `graph` apart, and booleans as written
+    for (key, _) in &params.0 {
+        if key != "graph" && params.all(key).len() > 1 {
+            return Err(bad(format!("duplicate selector '{key}'")));
+        }
+    }
+    for key in ["inferences", "assertions"] {
+        if let Some(value) = params.get(key)
+            && !matches!(value, "true" | "false")
+        {
+            return Err(bad(format!("{key}: true or false")));
+        }
+    }
+    numbers(&mut a, &["offset", "limit"])?;
+    Ok(Some(a))
+}
+
+/// A read of kept state is never cached: availability changes without a data commit.
+fn no_store(answer: ApiResult) -> ApiResult {
+    let mut response = answer.into_response();
+    response.headers_mut().insert(
+        header::CACHE_CONTROL,
+        axum::http::HeaderValue::from_static("no-store"),
+    );
+    Ok(response)
 }
 
 /// `POST /$/ontology/{ds}/check`: one report per profile in `profiles` (`dl` when
@@ -603,6 +827,7 @@ pub(super) async fn dl_query(
             "expression",
             "syntax",
             "reasoning",
+            "elOnly",
             "answers",
             "limit",
             "threads",
@@ -623,7 +848,7 @@ pub(super) async fn dl_query(
         let q = onto::wire::dl_expression(&handle, &opened, &o, q, &prefixes, &opts)
             .map_err(ontology_error)?;
         let out = handle
-            .dl_query_opened(opened, &req, &q, &opts)
+            .dl_query_opened_admitted(opened, &req, &q, &opts)
             .map_err(ontology_error)?;
         let seq = out.opened.snapshot.commit;
         let body = onto::wire::dl_query_body(
@@ -665,6 +890,26 @@ fn axiom_list(
     }
 }
 
+/// The graphs an edit changes: those it names (the default graph when it names none),
+/// each once, and the target of its additions.
+fn coedit_scope(named: &[GraphRef], target: Option<&GraphRef>) -> Vec<GraphRef> {
+    let mut out: Vec<GraphRef> = Vec::new();
+    for g in named {
+        if !out.contains(g) {
+            out.push(g.clone());
+        }
+    }
+    if out.is_empty() {
+        out.push(GraphRef::Default);
+    }
+    if let Some(t) = target
+        && !out.contains(t)
+    {
+        out.push(t.clone());
+    }
+    out
+}
+
 /// `POST /$/ontology/{ds}/axioms`: add and remove axioms in one commit. Takes the
 /// write parameters of the other write routes (`dryRun`, `receipt`, the commit
 /// message header) and `If-Match` with the summary's tag.
@@ -685,10 +930,41 @@ pub(super) async fn edit(
     let o = body_object(
         &bytes,
         &[
-            "graph", "imports", "mode", "add", "remove", "declare", "target", "message",
+            "graph", "imports", "mode", "add", "remove", "declare", "target", "message", "ifHead",
+            "merge", "entity",
         ],
     )?;
     let req = request_body(&o, request_of(&st, &ds, &params)?)?;
+    let merge = match o.get("merge") {
+        None | Some(J::Null) => false,
+        Some(J::Bool(b)) => *b,
+        Some(_) => return Err(bad("merge: true or false")),
+    };
+    let if_head = match o.get("ifHead") {
+        None | Some(J::Null) => None,
+        Some(J::Number(n)) => Some(
+            n.as_u64()
+                .ok_or_else(|| bad("ifHead: non-negative integer commit number"))?,
+        ),
+        Some(_) => return Err(bad("ifHead: non-negative integer commit number")),
+    };
+    let entity_hint = match o.get("entity") {
+        None | Some(J::Null) => None,
+        Some(J::String(s)) => {
+            let iri = s.trim().trim_start_matches('<').trim_end_matches('>');
+            oxrdf::NamedNode::new(iri)
+                .map_err(|e| bad(format!("entity: invalid IRI {s:?}: {e}")))?;
+            Some(iri.to_string())
+        }
+        Some(_) => return Err(bad("entity: an IRI string")),
+    };
+    let merge_base = if merge {
+        let base =
+            if_head.or_else(|| conditional::if_match_commit(&headers, ds.store.dataset_id()));
+        Some(base.ok_or_else(|| bad("merge requires ifHead or a single commit If-Match header"))?)
+    } else {
+        None
+    };
     let prefixes: Vec<(String, String)> = ds.dataset.prefixes().into_iter().collect();
     let edit = EditRequest {
         add: axiom_list(&o, "add", &prefixes)?,
@@ -705,7 +981,9 @@ pub(super) async fn edit(
         },
         message: match o.get("message") {
             None | Some(J::Null) => None,
-            Some(J::String(m)) => Some(m.clone()),
+            Some(J::String(m)) => {
+                sparkles::annotations::validate_user_message(m)?.map(|message| message.to_string())
+            }
             Some(_) => return Err(bad("message: a string")),
         },
     };
@@ -717,7 +995,7 @@ pub(super) async fn edit(
     let wanted = receipt_wanted(&params, &headers);
     let (mut wopts, _cancel_on_drop) = body_write_options(&st, &params, &headers, Some(&p))?;
     wopts.opts.graphs = opts.graphs.clone();
-    if wopts.opts.precondition.is_none() {
+    if merge_base.is_none() && wopts.opts.precondition.is_none() {
         wopts.opts.precondition =
             conditional::write_precondition(&headers, ds.store.dataset_id(), &Target::Dataset);
     }
@@ -744,14 +1022,129 @@ pub(super) async fn edit(
     opts.deadline = wopts.deadline;
     opts.timeout = None;
     opts.write = wopts;
+    // the graphs the write changes: the named graphs and the target of its additions
+    let scope = coedit_scope(&req.graphs, edit.graph.as_ref());
+    // the merge reply shows remote changes only as the caller's diff view does
+    let can_diff = p.kind == crate::auth::Kind::Local
+        || p.can_at(&ds.name, Endpoint::Diff, crate::auth::Level::Read);
+    let show_opts = (merge_base.is_some() && can_diff).then(|| {
+        let mut o = CallerContext::for_caller(&st, &ds, &p).options(&params, Endpoint::Diff);
+        o.cancel = opts.cancel.clone();
+        o.deadline = opts.deadline;
+        o.timeout = None;
+        o
+    });
+    let max_axioms = st.coedit.limits().max_delta_axioms;
+    let st_for_broadcast = Arc::clone(&st);
+    let p_for_broadcast = p.clone();
     blocking(move || {
-        let r = ds.dataset.ontology().edit(&req, &edit, &opts);
-        let e = match (r, dry) {
-            (Err(Error::DryRun(preview)), Some(d)) => return Ok(d.respond(&ds, &preview)),
-            (Err(e @ Error::Invalid(_)), _) => return Err(ontology_error(e)),
-            (r, _) => r.map_err(|e| write_error(e, restricted))?,
+        let (e, merge_outcome) = if let Some(base_commit) = merge_base {
+            let mut diff_opts = opts.clone();
+            diff_opts.write = Default::default();
+            const MAX_MERGE_ATTEMPTS: usize = 5;
+            let mut attempt = 0usize;
+            loop {
+                attempt += 1;
+                let (checked_head, mo) = coedit::plan_concurrent_merge(
+                    &ds,
+                    &req,
+                    &scope,
+                    &edit,
+                    base_commit,
+                    entity_hint.as_deref(),
+                    &diff_opts,
+                    show_opts.as_ref(),
+                    max_axioms,
+                )
+                .map_err(|e| e.into_api_error(&ds))?;
+                let r = ds.dataset.ontology().edit_from_head(
+                    &req,
+                    edit.graph.as_ref(),
+                    edit.message.as_deref(),
+                    &opts,
+                    |_head, _r| {},
+                    |opened| {
+                        if opened.snapshot.commit != checked_head {
+                            return Err(opened.snapshot.commit);
+                        }
+                        Ok((edit.clone(), ()))
+                    },
+                );
+                match (r, &dry) {
+                    (
+                        Err(sparkles::handles::ontology::EditFromHeadError::Store(Error::DryRun(
+                            preview,
+                        ))),
+                        Some(d),
+                    ) => return Ok(d.respond(&ds, &preview)),
+                    (
+                        Err(sparkles::handles::ontology::EditFromHeadError::Build(actual_head)),
+                        _,
+                    ) => {
+                        if attempt < MAX_MERGE_ATTEMPTS {
+                            coedit::await_published(&ds, actual_head, &diff_opts);
+                            continue;
+                        }
+                        return Err(coedit::MergePlanError::HeadRaced {
+                            base: base_commit,
+                            head: actual_head,
+                        }
+                        .into_api_error(&ds));
+                    }
+                    (
+                        Err(sparkles::handles::ontology::EditFromHeadError::Store(
+                            e @ Error::Invalid(_),
+                        )),
+                        _,
+                    ) => {
+                        return Err(ontology_error(e));
+                    }
+                    (Err(sparkles::handles::ontology::EditFromHeadError::Store(e)), _) => {
+                        return Err(write_error(e, restricted));
+                    }
+                    (Ok((e, ())), _) => break (e, Some(mo)),
+                }
+            }
+        } else {
+            let r = ds.dataset.ontology().edit(&req, &edit, &opts);
+            let e = match (r, dry) {
+                (Err(Error::DryRun(preview)), Some(d)) => return Ok(d.respond(&ds, &preview)),
+                (Err(e @ Error::Invalid(_)), _) => return Err(ontology_error(e)),
+                (r, _) => r.map_err(|e| write_error(e, restricted))?,
+            };
+            (e, None)
         };
-        let body = edit_body(&e, &renderer(&ds));
+        st_for_broadcast.coedit.broadcast_commit(
+            &ds,
+            &scope,
+            &p_for_broadcast,
+            &e,
+            entity_hint.as_deref(),
+        );
+        let r = renderer(&ds);
+        let mut body = edit_body(&e, &r);
+        if let Some(mo) = merge_outcome
+            && let Some(map) = body.as_object_mut()
+        {
+            let list = |axioms: &[Axiom]| {
+                json!(
+                    axioms
+                        .iter()
+                        .map(|a| json!({
+                            "axiom": onto::wire::axiom_json(a, None, &r),
+                            "ofn": r.axiom(a),
+                        }))
+                        .collect::<Vec<_>>()
+                )
+            };
+            map.insert("merged".into(), json!(mo.merged));
+            map.insert("baseCommit".into(), json!(mo.base_commit));
+            if mo.merged {
+                map.insert("remoteAdded".into(), list(&mo.remote_added));
+                map.insert("remoteRemoved".into(), list(&mo.remote_removed));
+                map.insert("remoteTruncated".into(), json!(mo.remote_truncated));
+            }
+        }
         Ok(write_response(
             &ds,
             StatusCode::OK,
@@ -804,7 +1197,7 @@ pub(super) async fn remove_entity(
     let (mut wopts, _cancel_on_drop) = body_write_options(&st, &params, &headers, Some(&p))?;
     wopts.opts.graphs = opts.graphs.clone();
     if let Some(m) = params.get("message") {
-        wopts.opts.message = Some(std::sync::Arc::from(m));
+        wopts.opts.message = sparkles::annotations::validate_user_message(m)?;
     }
     if wopts.opts.precondition.is_none() {
         wopts.opts.precondition =
@@ -833,6 +1226,9 @@ pub(super) async fn remove_entity(
     opts.deadline = wopts.deadline;
     opts.timeout = None;
     opts.write = wopts;
+    let scope = coedit_scope(&req.graphs, None);
+    let st_for_broadcast = Arc::clone(&st);
+    let p_for_broadcast = p.clone();
     blocking(move || {
         let r = ds.dataset.ontology().remove_entity(&req, &iri, &opts);
         let e = match (r, dry) {
@@ -840,6 +1236,9 @@ pub(super) async fn remove_entity(
             (Err(e @ Error::Invalid(_)), _) => return Err(ontology_error(e)),
             (r, _) => r.map_err(|e| write_error(e, restricted))?,
         };
+        st_for_broadcast
+            .coedit
+            .broadcast_commit(&ds, &scope, &p_for_broadcast, &e, Some(&iri));
         let body = edit_body(&e, &renderer(&ds));
         Ok(write_response(
             &ds,
@@ -1293,8 +1692,20 @@ pub(super) async fn kept_classification(
         let ds = dataset(&st, &name)?;
         let params = Params::from_query(&uri);
         let allowed = [
-            "graph", "imports", "mode", "at", "part", "about", "offset", "limit", "resultId",
-            "lang", "timeout", "branch",
+            "graph",
+            "imports",
+            "mode",
+            "at",
+            "part",
+            "about",
+            "offset",
+            "limit",
+            "resultId",
+            "lang",
+            "timeout",
+            "branch",
+            "assertions",
+            "elOnly",
         ];
         for (key, _) in &params.0 {
             if !allowed.contains(&key.as_str()) {
@@ -1304,12 +1715,19 @@ pub(super) async fn kept_classification(
                 return Err(bad(format!("duplicate selector '{key}'")));
             }
         }
+        for key in ["assertions", "elOnly"] {
+            if let Some(value) = params.get(key)
+                && !matches!(value, "true" | "false")
+            {
+                return Err(bad(format!("{key}: true or false")));
+            }
+        }
         let req = request_of(&st, &ds, &params)?;
         let mut a = browse_args(
             &params,
             &headers,
             &["part", "about", "offset", "limit", "resultId"],
-            &[],
+            &["assertions", "elOnly"],
         );
         numbers(&mut a, &["offset", "limit"])?;
         let query = onto::wire::kept_query_of(&a).map_err(ontology_error)?;
@@ -1487,7 +1905,8 @@ async fn term_read(
 mod tests;
 
 /// `POST /$/ontology/{ds}/classify`: the OWL 2 EL classification of the ontology (spec
-/// F24), with the members of the ontology read and `assertions`, `about`, `nodes`,
+/// F24), with the members of the ontology read and `assertions` (true by default),
+/// `about`, `nodes`,
 /// `limit`, `offset`, `threads`, `partial` and `expansion`. `target` writes the taxonomy
 /// to that named graph in one commit, as an edit does, with `message`, a dry run and
 /// `If-Match`. `format=ofn` answers the taxonomy as a functional-style document.
@@ -1510,6 +1929,7 @@ pub(super) async fn classify(
             "mode",
             "inferences",
             "assertions",
+            "elOnly",
             "target",
             "message",
             "about",
@@ -1518,19 +1938,21 @@ pub(super) async fn classify(
             "offset",
             "threads",
             "partial",
+            "strict",
             "expansion",
             "projection",
             "lang",
         ],
     )?;
     let req = request_body(&o, request_of(&st, &ds, &params)?)?;
-    let flag = |k: &str| -> ApiResult<bool> {
+    let flag_or = |k: &str, default: bool| -> ApiResult<bool> {
         match o.get(k) {
-            None | Some(J::Null) => Ok(params.get(k).is_some_and(truthy)),
+            None | Some(J::Null) => Ok(params.get(k).map_or(default, truthy)),
             Some(J::Bool(b)) => Ok(*b),
             Some(_) => Err(bad(format!("{k}: true or false"))),
         }
     };
+    let flag = |k: &str| flag_or(k, false);
     let number = |k: &str, default: usize, min: usize, max: usize| -> ApiResult<usize> {
         let v = match o.get(k) {
             None | Some(J::Null) => match params.get(k) {
@@ -1550,15 +1972,34 @@ pub(super) async fn classify(
             Some(_) => Err(bad(format!("{k}: a string"))),
         }
     };
+    if params.all("elOnly").len() > 1 {
+        return Err(bad("duplicate selector 'elOnly'"));
+    }
+    if params.has("elOnly") && o.get("elOnly").is_some_and(|v| !v.is_null()) {
+        return Err(bad("'elOnly' appears in both query and body"));
+    }
+    if let Some(value) = params.get("elOnly")
+        && !matches!(value, "true" | "false")
+    {
+        return Err(bad("elOnly: true or false"));
+    }
     let about = text("about")?.map(|a| a.trim_start_matches('<').trim_end_matches('>').to_string());
     let c = ClassifyRequest {
-        assertions: flag("assertions")?,
+        // the whole ontology by default, the terminology alone with `assertions=false`
+        assertions: flag_or("assertions", true)?,
         threads: number("threads", 0, 0, 1024)?,
         target: text("target")?.map(|g| graph_ref(&g)).transpose()?,
-        message: text("message")?,
+        message: text("message")?
+            .as_deref()
+            .map(sparkles::annotations::validate_user_message)
+            .transpose()?
+            .flatten()
+            .map(|message| message.to_string()),
         about: about.clone(),
-        el_only: false,
+        el_only: flag("elOnly")?,
         partial: flag("partial")?,
+        strict: flag("strict")?,
+        skip_coverage: false,
         expansion: expansion_of(text("expansion")?.as_deref()).map_err(ontology_error)?,
     };
     let projection =
@@ -1572,6 +2013,7 @@ pub(super) async fn classify(
             "offset",
             "threads",
             "partial",
+            "strict",
             "expansion",
             "target",
             "message",
@@ -1582,6 +2024,7 @@ pub(super) async fn classify(
             "mode",
             "inferences",
             "assertions",
+            "elOnly",
             "at",
             "timeout",
             "branch",
@@ -1597,7 +2040,14 @@ pub(super) async fn classify(
                 return Err(bad(format!("'{key}' appears in both query and body")));
             }
         }
-        for key in ["inferences", "assertions", "nodes", "partial"] {
+        for key in [
+            "inferences",
+            "assertions",
+            "elOnly",
+            "nodes",
+            "partial",
+            "strict",
+        ] {
             if params
                 .get(key)
                 .is_some_and(|value| !matches!(value, "true" | "false"))

@@ -47,6 +47,10 @@ impl From<Store> for Db {
 }
 
 impl Db {
+    pub(crate) fn main_store(&self) -> &Store {
+        &self.main
+    }
+
     /// The library's dataset of the chosen branch, with the state its directory
     /// configures, and the database's main store, which a branch's dataset needs open
     /// while it is used.
@@ -931,6 +935,15 @@ fn conflicts_json(c: &ConflictReport) -> J {
 
 fn local_merge(loc: &Path, a: &MergeArgs, res: Option<&J>, opts: StoreOptions) -> Result<Out> {
     let s = Store::open(loc, opts)?;
+    // The merge gate reads the dataset's stored queries, which live at the owner's root
+    // whatever the target, as on a server. Core prefers the gate of the store the merge
+    // runs on, so the gate goes there, with the catalog opened before the merge takes a
+    // writer. It goes first, so that the write validation of main keeps it and opens
+    // the catalog no second time.
+    sparkles::gate::merge::install_with_catalog(
+        &s,
+        std::sync::Arc::new(sparkles::stored::Catalog::open_or_broken(s.root())),
+    );
     // the target's write-time validation, as for any write
     if a.into == MAIN {
         crate::write_validation::install(&s)?;
@@ -961,7 +974,7 @@ fn local_merge(loc: &Path, a: &MergeArgs, res: Option<&J>, opts: StoreOptions) -
         ..Default::default()
     };
     if let Some(m) = &a.message {
-        o.write.message = sparkles::annotations::validate_message(m)?;
+        o.write.message = sparkles::annotations::validate_user_message(m)?;
     }
     if let Some(rs) = res {
         for r in rs
@@ -1339,7 +1352,7 @@ fn pick_options(a: &PickArgs, res: Option<&J>) -> Result<MergeOptions> {
         ..Default::default()
     };
     if let Some(m) = &a.message {
-        o.write.message = sparkles::annotations::validate_message(m)?;
+        o.write.message = sparkles::annotations::validate_user_message(m)?;
     }
     if let Some(rs) = res {
         for r in rs

@@ -177,6 +177,48 @@ instruction sequence in both binaries after addresses are normalized. Checks of 
 intermediate builds did not isolate a single responsible change. Item 306 remains open
 for a measurement confined to execution and its plan bookkeeping.
 
+### Unified result writers and exact row accounting
+
+Unifying result serialization into one columnar writer per format with engine-owned SPARQL
+JSON, XML, CSV and TSV encoders, streamed SPARQL Results Thrift, `RowLedger` row-end
+accounting, a 16-entry bounded stream channel and reduced stream idle-timer wakeups
+([X14](../../specs/X14-unified-executor/SPEC.md#one-writer-per-format-and-exact-row-accounting-items-828-and-243))
+was measured on quiet `atlas` with matched release binaries built on `wally` (`rustc
+1.99.1`, `LLD 23.1.1`, `GCC 15.3.0`). Every timed comparison ran order-corrected A,B,B,A
+rounds in both arm orders with identical answer fingerprints across A and B.
+
+The 12-thread native streaming confirmation compared `fd47b7ae` with `a6814599` at 10.5M
+triples (`people1m`, 12 Rayon threads on CPUs 0 to 11, client on CPU 12, 8 rounds of 10
+requests in each order). All four queries improved with 0 of 16 rounds slower. The
+row-storage charge hoist included in `a6814599` was later reverted so row-storage credit
+releases between batches, keeping the idle-timer wakeup reduction and the 16-entry stream
+channel.
+
+| Query | Base (`fd47b7ae`) | Tip (`a6814599`) | Tip against base | 95% interval | Added time |
+|---|--:|--:|--:|---|--:|
+| `export-500k` | 676.68 ms | 250.94 ms | 0.3710 | 0.3703 to 0.3716 | −425.13 ms |
+| `optional-chain` | 224.86 ms | 211.72 ms | 0.9420 | 0.9327 to 0.9481 | −13.06 ms |
+| `order-by-full` | 1,018.84 ms | 794.14 ms | 0.7782 | 0.7759 to 0.7817 | −226.45 ms |
+| `star-join` | 63.35 ms | 53.87 ms | 0.8508 | 0.8348 to 0.8580 | −9.52 ms |
+
+*Wall times were measured on quiet `atlas` (`Intel Core i5-13500`, kernel 7.3.3) for
+release builds of `fd47b7ae` and `a6814599` made on `wally`. They are not comparable with
+`forge`'s figures.*
+
+The full 34-pair `atlas` matrix comparing `fd47b7ae` with `726563ad` under the same
+`wally` toolchain measured the engine-owned format encoders across 1-thread workload
+(`people1m`, 8 rounds of 10 requests in each order) and literal (`literals`, 8 rounds in
+each order) cells with identical answer fingerprints. On 1-thread `optional-chain`, SPARQL
+JSON ran at 0.4381× streamed and 0.5658× eager, XML at 0.5691× streamed and 0.7154× eager,
+TSV at 0.9078× streamed and CSV at 0.8979× streamed. On `literals`, `long-literal` ran at
+0.4234× streamed and 0.4447× eager in SPARQL JSON, 0.7580× eager and 0.8632× streamed in
+CSV and 0.8381× streamed in TSV. The streamed Thrift probe produced matching HTTP chunked
+framing and identical body SHA-256 digests across base eager, tip eager and tip streaming.
+Three small costs confirmed in that matrix that passed the gate are tracked in roadmap
+item 1195: 1-thread native eager `order-by-full` at 1.0029× (+2.43 ms, 13/16), 1-thread
+TSV eager `escape-straddle` at 1.0017× (+3.76 µs, 14/16) and 1-thread native streaming
+`predicate-counts` at 1.0010× (+2.00 µs, 23/24).
+
 ### The cost of the query memory pool
 
 The query memory pool of [X08](../../specs/X08-disk-spill-and-server-memory.md#gates) is on by
@@ -205,6 +247,33 @@ plain query can hold up to 64 KiB of the pool beyond its estimate.
 Every query passes. Repeated runs of the same comparison differed by up to 4% on queries
 under 15 µs, and `path-plus` reads faster with the pool on, so ratios of these queries
 below 1.05 are within the run-to-run spread.
+
+### The cost of a root scan that shares its block
+
+A cursor whose root is a scan hands out an index block's rows without copying them, and
+the scan reads the block through the handle that those batches share. Two builds were
+compared on atlas with 100,000 people and one Rayon worker, in 12 rounds of A,B,B,A in both
+arm orders, combined to cancel the bias of the second position. The base is `9acd6d74`,
+the build before the scan stopped charging its block between reads, and the current build
+is `4e9185f1`.
+
+| Query | Mode | Base | Current against base | 95% interval | Added time |
+|---|---|--:|--:|---|--:|
+| `root-limit` | streaming | 3.6 µs | 1.039 | 1.004 to 1.075 | 0.14 µs |
+| `root-limit` | automatic | 11.5 µs | 1.040 | 1.011 to 1.088 | 0.46 µs |
+| `root-scan` | streaming | 82.4 µs | 1.024 | 1.021 to 1.027 | 1.98 µs |
+| `root-scan` | automatic | 83.9 µs | 1.011 | 1.007 to 1.014 | 0.89 µs |
+| `export-500k` | streaming | 391.3 µs | 1.005 | 1.003 to 1.008 | 1.95 µs |
+| `export-500k` | automatic | 409.0 µs | 1.003 | 0.999 to 1.006 | 1.07 µs |
+
+*Measured on atlas.*
+
+`root-scan` under streaming takes 2 µs longer than the base and fails the Intel rule. It
+and the smaller costs of automatic `root-scan` and streaming `export-500k`, whose intervals
+lie above 1.0, are the remainder that roadmap item 1063 holds. The current build is
+1.6% to 3.5% faster than the build before item 1063 on each of these cells. The
+[run record](runs/2026-11-19-shared-scan-atlas/README.md) has the method, the controls and
+a cycle profile of the scan.
 
 ### Planning large basic graph patterns
 
@@ -507,23 +576,26 @@ A change that a gate covers compares its own gate record with them using
 ### W3C suites under streaming execution
 
 `mise run test:w3c:streaming` ran the query evaluation suites with `execution=streaming`
-at commit fcff390a, whose engine code is that of 04d49b57. The suites came from the
-Apache Jena checkout that the tests read by default. Every suite passed with no new
-failures, and the debug test binary took 23 seconds on a busy development laptop.
+at commit 9df856f3, with `SPARKLES_W3C_FALLBACKS=1` so that the log names the operator of
+each fallback. The suites came from the Apache Jena checkout that `SPARKLES_W3C_DIR`
+named. Every suite passed with no new failures, and the debug test binary took 26 seconds
+on the development laptop.
 
 | Suite | Passed | Failed | Skipped | Queries with eager fallback |
 |---|--:|--:|--:|--:|
 | SPARQL 1.0 and 1.1 query | 508 | 0 | 103 | 0 |
 | SPARQL 1.2 | 63 | 0 | 206 | 0 |
-| Jena's CDT, FOLD and UNFOLD tests | 655 | 0 | 0 | 30 |
+| Jena's CDT, FOLD and UNFOLD tests | 655 | 0 | 0 | 0 |
 | ARQ property functions | 48 | 0 | 0 | 24 |
 
 The skipped tests are syntax and update tests, which do not depend on the execution mode
 and run in the default pass. The fallback counts are the queries whose plans hold an
 operator that the cursors do not stream, which then runs eagerly on first demand. These
-counts are the measure that the executor merge drives to zero. The
-[run record](runs/2026-11-01-w3c-streaming-stanley/record.json) and its
-[log](runs/2026-11-01-w3c-streaming-stanley/output.log) hold the counts. `mise run test`
+counts are the measure that the executor merge drives to zero. The 24 fallbacks of the
+property-function suite are calls over constant arguments, which the strict policy
+refuses until they get a reader of their own. The
+[run record](runs/2026-11-18-w3c-streaming-stanley/record.json) and its
+[log](runs/2026-11-18-w3c-streaming-stanley/output.log) hold the counts. `mise run test`
 runs the same tests in CI with Oxigraph's GeoSPARQL tests added. A separate run with the
 `geo` feature gave 37 passes and the 7 listed failures of those tests in both modes, with
 no eager fallback. The streaming tests

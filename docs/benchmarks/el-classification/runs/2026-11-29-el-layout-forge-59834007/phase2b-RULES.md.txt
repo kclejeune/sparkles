@@ -1,0 +1,24 @@
+# wc-722 phase 2B rules (written before any result)
+
+Purpose. Confirm on forge that the page-aligned hot section layout (`.text.sparkles_sat`
+and `.text.sparkles_idx`, `pin_page_layout()` with `.p2align 12, , 1`) combined with
+4-element SIMD `has()` (`as_chunks::<4>()`) holds one-thread classification times stable
+against both disjunctive-worker (`p1`, `p3`) and `dl_rules::drain` (`q1`, `q3`) cold-code
+perturbations, and recovers or improves every cell against `base` (9390dcc5).
+
+Builds. Boat worker bx_her43qgt (rustc 1.99.1, mbx 1.29.1,
+`mbx build --release -p sparkles-owl --example el_classify`), hashes in SHA256SUMS.
+- base: 9390dcc5. copy: identical binary under another name (A/A control).
+- sec-c4: 9390dcc5 with `Rules::run_worker` separating `worker_sat` (`.text.sparkles_sat`)
+  from `worker_disj` (`.text`), hot saturation functions in `.text.sparkles_sat`, hot index
+  functions in `.text.sparkles_idx`, `pin_page_layout()` on `worker_sat` and `Index::build`,
+  and `has()` using `as_chunks::<4>()`.
+- sec-c4-p1, sec-c4-p3: sec-c4 plus phase 1's p1 and p3 cold perturbations in `worker_disj`.
+- sec-c4-q1, sec-c4-q3: sec-c4 plus phase 2's q1 and q3 cold perturbations in `dl_rules::drain`.
+  All 19 pinned saturation and index functions keep bit-for-bit identical virtual addresses
+  across sec-c4, sec-c4-p1, sec-c4-p3, sec-c4-q1 and sec-c4-q3.
+
+Host, cells, rounds (9), order, perf counters and taxonomy check are as in phase 1.
+
+Metric. Per cell, median over rounds of per-round ratios with 95% bootstrap intervals
+(4000 resamples, seed 722), analyzed both against `base` and against `sec-c4`.

@@ -156,6 +156,7 @@ fn claim_batch(source: &str, occ: &str, validity: Option<ValidityInput>) -> Evid
             metadata: Default::default(),
             times: Default::default(),
             lineage: Default::default(),
+            was_revision_of: None,
         }],
         claims: vec![ClaimInput {
             version: RecordVersion::V1,
@@ -676,9 +677,8 @@ fn active_grants_uniform_policy_hiding_bounded_refusal_and_combined_fallback_par
     let mut prepared = prepare_read_contract(&unact, &unact, &both_req).expect("combined fallback");
     assert!(
         !prepared
-            .access()
-            .read
-            .allows_iri(sparkles::access::triples::INFERRED_GRAPH)
+            .prepared_view()
+            .allows_read_iri(sparkles::access::triples::INFERRED_GRAPH)
     );
     prepared.mark_partial(
         PartialReason::MembersTruncated,
@@ -2540,7 +2540,7 @@ fn read_contract_releases_authority_hold_before_caller_callbacks() {
         }
         fn exempt_controlled(
             &self,
-            _snap: &Arc<Snapshot>,
+            _snap: &sparkles::access::GuardSnapshot<'_>,
             preparation: &Preparation,
         ) -> sparkles::Result<sparkles::access::Exemptions> {
             let _rev = self.registry.begin_revocation();

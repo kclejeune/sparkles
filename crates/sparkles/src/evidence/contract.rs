@@ -29,8 +29,9 @@ use super::propose::{
 };
 use super::resolve::MEMORY_BYTES;
 use super::review::claims::{
-    ClaimOccurrence, PolicyClaims, check_matching_policy_in_settings, recorded_settings_controlled,
-    unknown_matching_policy, unknown_policy, with_policy_claims_prepared,
+    ClaimOccurrence, PolicyClaims, check_matching_policy_in_settings_prepared,
+    recorded_settings_controlled, unknown_matching_policy, unknown_policy,
+    with_policy_claims_prepared,
 };
 use super::review::{self, Options as ReviewOptions, Reviewed, Withdrawn, policy_iri};
 use crate::access::{
@@ -38,7 +39,7 @@ use crate::access::{
 };
 use crate::history::{At, ConfigurationIdentity};
 use crate::managed::{ManagedError, ManagedErrorKind, OwnerKind};
-use crate::store::{BoundEvidenceView, Snapshot};
+use crate::store::BoundEvidenceView;
 use crate::task::Control;
 use crate::{Catalog, Dataset, Error, Result};
 use oxrdf::{Literal, NamedNode, Term};
@@ -268,17 +269,6 @@ impl PreparedReadContract {
         self.evidence_view.as_ref()
     }
 
-    /// The bounded, masked physical snapshot. Callers must still enforce
-    /// [`access`](Self::access) for graph restrictions (spec C29).
-    pub fn snapshot(&self) -> &Snapshot {
-        self.prepared_view.snapshot()
-    }
-
-    /// The snapshot-bound effective graph and triple access policy.
-    pub fn access(&self) -> &GraphAccess {
-        self.prepared_view.access()
-    }
-
     /// Re-verify the caller's live authority fence (epoch, expiry, revocation).
     pub fn verify_authority(&self) -> Result<Option<Box<dyn std::any::Any>>> {
         self.authority.as_ref().map(|a| a.enter()).transpose()
@@ -377,7 +367,7 @@ impl PreparedReadContract {
                 .commit_time_ms
                 .is_some_and(|commit_ms| self.metadata.first_available_cutoff_ms < commit_ms);
         let check_valid_time = self.metadata.bitemporal.valid_time != ValidTimeSelection::Any;
-        let mut masked_reads = Reads::new(&self.preparation, self.prepared_view.snapshot());
+        let mut masked_reads = Reads::from_prepared(&self.preparation, &self.prepared_view);
         let mut out = Vec::with_capacity(raw.len());
         let mut retained_unknown = false;
 
@@ -390,7 +380,7 @@ impl PreparedReadContract {
             let first_available_ms = read_occurrence_first_available(
                 view,
                 &mut masked_reads,
-                self.prepared_view.access(),
+                &self.prepared_view,
                 settings,
                 &occ,
             )?;
@@ -607,7 +597,7 @@ fn verify_authenticated_receipt_time(
 fn read_occurrence_first_available(
     view: &BoundEvidenceView,
     reads: &mut Reads<'_>,
-    access: &GraphAccess,
+    prepared_view: &PreparedView,
     settings: &Settings,
     occ: &ClaimOccurrence,
 ) -> Result<Option<i64>> {
@@ -617,7 +607,7 @@ fn read_occurrence_first_available(
             .filter(|e| e.graphs.iter().any(|x| x == g))
             .and_then(|e| e.protections.get(g).copied())
     };
-    if !can_read_graph(access, occ.graph.as_str()) {
+    if !can_read_graph(prepared_view, occ.graph.as_str()) {
         return Ok(None);
     }
     let Some(claim_time_ms) = verify_authenticated_receipt_time(
@@ -657,7 +647,7 @@ fn read_occurrence_first_available(
     let rev_type_term = Term::NamedNode(NamedNode::new_unchecked(rev_type_iri.as_str()));
     let mut rev_graph: Option<&str> = None;
     for sg in &settings.source_records {
-        if !can_read_graph(access, sg) {
+        if !can_read_graph(prepared_view, sg) {
             continue;
         }
         if reads.contains(rev.as_str(), RDF_TYPE, &rev_type_term, sg)? {
@@ -884,15 +874,15 @@ fn check_branch_pin(
     Ok(())
 }
 
-fn can_read_graph(access: &GraphAccess, iri: &str) -> bool {
+fn can_read_graph(view: &PreparedView, iri: &str) -> bool {
     let term = Term::NamedNode(NamedNode::new_unchecked(iri));
-    access.readable(Some(&term))
+    view.readable(Some(&term))
 }
 
 fn resolve_review_policy(
     settings: &Settings,
     target: &PolicyTarget,
-    access: &GraphAccess,
+    prepared_view: &PreparedView,
 ) -> Result<ResolvedPolicyRef> {
     let Some(p) = settings
         .policies
@@ -902,7 +892,7 @@ fn resolve_review_policy(
         return Err(unknown_policy(&target.name));
     };
     for g in [&p.decisions, &p.supports, &p.output] {
-        if !can_read_graph(access, g) {
+        if !can_read_graph(prepared_view, g) {
             return Err(unknown_policy(&target.name));
         }
     }
@@ -931,9 +921,10 @@ fn resolve_review_policy(
 fn resolve_matching_policy(
     settings: &Settings,
     target: &PolicyTarget,
-    access: &Arc<GraphAccess>,
+    prepared_view: &PreparedView,
 ) -> Result<ResolvedPolicyRef> {
-    let version = check_matching_policy_in_settings(settings, &target.name, Some(access))?;
+    let version =
+        check_matching_policy_in_settings_prepared(settings, &target.name, prepared_view)?;
     if let Some(expected) = target.expected_version
         && version != expected
     {
@@ -1013,7 +1004,7 @@ pub fn prepare_read_contract(
     let (
         evidence_view,
         snapshot_reservation,
-        snapshot,
+        fallback_snapshot,
         coordinates,
         commit_time_ms,
         configuration,
@@ -1025,12 +1016,11 @@ pub fn prepare_read_contract(
         Ok(view) => {
             let coords = PinnedCoordinates::from_bound_view(&view);
             let commit_ts = view.commit().timestamp_ms;
-            let snap = view.shared_snapshot().clone();
             let config = view.configuration();
             (
                 Some(view),
                 None,
-                snap,
+                None,
                 coords,
                 commit_ts,
                 Some(config),
@@ -1059,7 +1049,7 @@ pub fn prepare_read_contract(
                 FallbackKind::UnactivatedEvidenceProfile,
                 "configuration history is inactive; read bound to physical snapshot without evidence configuration binding",
             );
-            (None, Some(held), snap, coords, commit_ts, None, false)
+            (None, Some(held), Some(snap), coords, commit_ts, None, false)
         }
         Err(e) => return Err(e),
     };
@@ -1087,23 +1077,28 @@ pub fn prepare_read_contract(
         req.grants.clone()
     };
 
-    let prepared_view = effective_grants.prepare_controlled(&snapshot, &preparation)?;
+    let prepared_view = match (&evidence_view, &fallback_snapshot) {
+        (Some(ev_view), _) => {
+            ev_view.prepare_read_only_view(Arc::clone(&effective_grants.access), &preparation)?
+        }
+        (None, Some(snap)) => effective_grants.prepare_controlled(snap, &preparation)?,
+        (None, None) => unreachable!("either evidence_view or fallback_snapshot is present"),
+    };
 
     let (recorded_settings, settings_reservation, review_policy, matching_policy) =
         if let Some(ev_view) = &evidence_view {
             let (settings, held_settings) = recorded_settings_controlled(ev_view, &preparation)?;
-            let bound_access = Arc::new(prepared_view.access().clone());
             let review = req
                 .policies
                 .review_policy
                 .as_ref()
-                .map(|target| resolve_review_policy(&settings, target, &bound_access))
+                .map(|target| resolve_review_policy(&settings, target, &prepared_view))
                 .transpose()?;
             let matching = req
                 .policies
                 .matching_policy
                 .as_ref()
-                .map(|target| resolve_matching_policy(&settings, target, &bound_access))
+                .map(|target| resolve_matching_policy(&settings, target, &prepared_view))
                 .transpose()?;
             (Some(settings), Some(held_settings), review, matching)
         } else {

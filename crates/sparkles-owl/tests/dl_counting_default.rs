@@ -1,0 +1,125 @@
+//! The standard classifier applies counting and keeps its bounded fallback.
+
+use sparkles_owl::classify::{Classifier, Limits, Tier};
+use sparkles_owl::model::*;
+use sparkles_owl::ofn_read;
+
+const EX: &str = "http://ex.org/";
+
+fn c(s: &str) -> Class {
+    Class::new(format!("{EX}{s}"))
+}
+
+fn axioms(body: &str) -> Vec<Axiom> {
+    ofn_read::parse(&format!(
+        "Prefix(:=<{EX}>)\nPrefix(owl:=<http://www.w3.org/2002/07/owl#>)\nOntology(\n{body}\n)"
+    ))
+    .unwrap()
+    .axioms
+}
+
+/// A minimum of three and a maximum of two over the same filler, which only a run that
+/// counts finds unsatisfiable. The Horn rules take a maximum of one, so the pair needs a
+/// maximum above one.
+const CLASH: &str = "SubClassOf(:A ObjectMinCardinality(3 :r :B))\n\
+     SubClassOf(:A ObjectMaxCardinality(2 :r :B))\n\
+     SubClassOf(:C ObjectMinCardinality(3 :r :B))";
+
+#[test]
+fn the_default_counts() {
+    let ax = axioms(CLASH);
+    let mut k = Classifier::of(&ax);
+    let out = k
+        .classify(&Limits {
+            threads: 1,
+            ..Limits::default()
+        })
+        .unwrap();
+    assert!(k.excluded().is_empty(), "{:#?}", k.excluded());
+    assert!(out.complete);
+    assert_eq!(out.stats.tier, Tier::Disjunctive);
+    assert!(!out.stats.dl_counting_over);
+    assert!(out.taxonomy.is_subclass(&c("A"), &Class::nothing()));
+    assert!(!out.taxonomy.is_subclass(&c("C"), &Class::nothing()));
+}
+
+/// A counting attempt that passes its bound retries and reports its excluded axioms.
+#[test]
+fn a_counting_attempt_past_its_bound_reports_the_excluded_axioms() {
+    let ax = axioms(CLASH);
+    let mut k = Classifier::of(&ax);
+    let out = k
+        .classify(&Limits {
+            threads: 1,
+            dl_work: Some(1),
+            ..Limits::default()
+        })
+        .unwrap();
+    assert!(out.stats.dl_counting_over);
+    assert!(!out.complete);
+    assert!(!k.excluded().is_empty());
+    for a in ["A", "C"] {
+        assert!(!out.taxonomy.is_subclass(&c(a), &Class::nothing()));
+    }
+}
+
+#[test]
+fn counting_does_not_run_without_number_restrictions() {
+    for (body, tier) in [
+        (
+            "SubClassOf(:A ObjectSomeValuesFrom(:r :B))
+         SubClassOf(ObjectSomeValuesFrom(:r :B) :D)",
+            Tier::El,
+        ),
+        (
+            "SubClassOf(:A ObjectUnionOf(:B :C))
+         SubClassOf(:B :D)
+         SubClassOf(:C :D)",
+            Tier::Disjunctive,
+        ),
+    ] {
+        let ax = axioms(body);
+        let mut classifier = Classifier::of(&ax);
+        let out = classifier
+            .classify(&Limits {
+                threads: 1,
+                dl_work: Some(1),
+                ..Limits::default()
+            })
+            .unwrap();
+        assert!(!out.stats.dl_counting_over);
+        assert_eq!(out.stats.tier, tier);
+        assert!(out.complete);
+        assert!(out.taxonomy.is_subclass(&c("A"), &c("D")));
+    }
+}
+
+#[test]
+fn the_default_classifier_keeps_eligible_tier_d_contexts_across_an_edit() {
+    let mut held = axioms(
+        "SubClassOf(:A ObjectUnionOf(:B :C))
+         SubClassOf(:B :D)
+         SubClassOf(:C :D)
+         SubClassOf(:K :L)",
+    );
+    let limits = Limits {
+        threads: 1,
+        ..Limits::default()
+    };
+    let mut classifier = Classifier::of(&held);
+    let before = classifier.classify(&limits).unwrap();
+    assert_eq!(before.stats.tier, Tier::Disjunctive);
+    assert!(before.taxonomy.is_subclass(&c("A"), &c("D")));
+
+    let added = axioms("SubClassOf(:M :K)");
+    classifier.add(&added);
+    held.extend(added);
+    let after = classifier.classify(&limits).unwrap();
+    assert!(after.stats.incremental);
+    assert!(after.complete);
+    assert!(after.taxonomy.is_subclass(&c("M"), &c("L")));
+    assert_eq!(
+        after.taxonomy,
+        Classifier::of(&held).classify(&limits).unwrap().taxonomy
+    );
+}

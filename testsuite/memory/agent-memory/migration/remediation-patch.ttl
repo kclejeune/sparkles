@@ -1,0 +1,25 @@
+@prefix ops: <urn:x-sparkles:demo:agent-memory:vocab#> .
+@prefix ex: <urn:x-sparkles:demo:agent-memory:data:> .
+@prefix xsd: <http://www.w3.org/2001/XMLSchema#> .
+
+# Remediation patch applied on branch ontology-v2-migration before merge into main:
+# adds ops:escalationChannel to all v1 teams and promotes tier-0 services to ops:TierZeroService.
+
+ex:team-platform
+    a ops:PrimaryOwner ;
+    ops:escalationChannel "pagerduty:platform-core" .
+
+ex:team-payments
+    a ops:PrimaryOwner ;
+    ops:escalationChannel "pagerduty:payments-ops" .
+
+ex:team-security
+    a ops:PrimaryOwner ;
+    ops:escalationChannel "pagerduty:security-ir" .
+
+ex:svc-ledger
+    a ops:TierZeroService ;
+    ops:retentionDays 365 .
+
+ex:svc-billing-api
+    ops:retentionDays 180 .

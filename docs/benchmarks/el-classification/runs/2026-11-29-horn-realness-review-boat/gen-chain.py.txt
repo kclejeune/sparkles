@@ -1,0 +1,77 @@
+#!/usr/bin/env python3
+"""Writes small Horn ontologies for roadmap item 1025's composed-link family: a chain
+composes a link from b to the individual a whose result an at-most restriction of a
+counts, here through an inclusion of the top property under the restriction's role, while
+the realness of b reaches a along another link, by a role that may or may not be counted.
+A second predecessor c of a by a counted role makes R7 identify b and c, which a
+difference or a nominal class shows. The family varies the chain's length and direction,
+the carrier of b's realness, the form of c's link, the observation, a role that keeps the
+chains composed, and some unrelated axioms.
+
+Usage: gen-chain.py DIR [COUNT] [SEED]
+"""
+import random
+import sys
+
+d = sys.argv[1]
+count = int(sys.argv[2]) if len(sys.argv) > 2 else 300
+seed = int(sys.argv[3]) if len(sys.argv) > 3 else 1025
+r = random.Random(f"{seed}:horn-chain")
+
+
+def case(n):
+    ax = []
+    top = r.random() < 0.8
+    if top:
+        ax.append("SubObjectPropertyOf(owl:topObjectProperty :s)")
+    length = r.choice([2, 2, 3])
+    ops = ["p", "q", "o"][:length]
+    inverse = r.random() < 0.6
+    result = "ObjectInverseOf(:t)" if inverse else ":t"
+    ax.append(f"SubObjectPropertyOf(ObjectPropertyChain({' '.join(':' + o for o in ops)}) {result})")
+    filler = r.choice(["owl:Thing", ":F"])
+    ax.append(f"SubClassOf(ObjectOneOf(:a) ObjectMaxCardinality(1 :s {filler}))".replace(" owl:Thing)", ")"))
+    if filler == ":F":
+        ax += ["ClassAssertion(:F :b)", "ClassAssertion(:F :c)"]
+    # the chain from b to a, or from a to b when the result is not inverted
+    path = ["b", "x", "y"][:length] + ["a"]
+    if not inverse:
+        path = list(reversed(path))
+    for o, (s1, s2) in zip(ops, zip(path, path[1:])):
+        ax.append(f"ObjectPropertyAssertion(:{o} :{s1} :{s2})")
+    carrier = r.choice(["u", "u", "u", "uinv", "none", "counted"])
+    if carrier == "u":
+        ax.append("ObjectPropertyAssertion(:u :b :a)")
+    elif carrier == "uinv":
+        ax.append("SubClassOf(ObjectOneOf(:b) ObjectSomeValuesFrom(:u ObjectOneOf(:a)))")
+    elif carrier == "counted":
+        ax.append("SubObjectPropertyOf(ObjectInverseOf(:v) :s)")
+        ax.append("ObjectPropertyAssertion(:v :b :a)")
+    second = r.choice(["exist", "assert", "exist"])
+    if second == "exist":
+        ax.append("SubClassOf(ObjectOneOf(:c) ObjectSomeValuesFrom(ObjectInverseOf(:k) ObjectOneOf(:a)))")
+    else:
+        ax.append("ObjectPropertyAssertion(:k :a :c)")
+    if not top:
+        ax.append("SubObjectPropertyOf(:k :s)")
+    if r.random() < 0.5:
+        ax.append("DifferentIndividuals(:b :c)")
+    else:
+        ax += ["EquivalentClasses(:C ObjectOneOf(:c))", "ClassAssertion(:B :b)", "SubClassOf(:B :G)"]
+    if r.random() < 0.75:
+        ax += ["DisjointObjectProperties(:l :m)", "SubObjectPropertyOf(:unused :l)",
+               "SubObjectPropertyOf(:unused :m)"]
+    for _ in range(r.randint(0, 3)):
+        a, b = r.sample(["A", "B", "C", "D", "E", "G"], 2)
+        ax.append(r.choice([f"SubClassOf(:{a} :{b})",
+                            f"SubClassOf(:{a} ObjectSomeValuesFrom(:w :{b}))",
+                            f"ClassAssertion(:{a} :{r.choice('abcxy')})"]))
+    r.shuffle(ax)
+    body = "\n".join("  " + x for x in ax)
+    return ("Prefix(:=<http://ex.org/>)\nPrefix(owl:=<http://www.w3.org/2002/07/owl#>)\n"
+            f"Ontology(<http://ex.org/horn-chain-{n:03}>\n{body}\n)\n")
+
+
+for n in range(count):
+    with open(f"{d}/horn-chain-{n:03}.ofn", "w") as f:
+        f.write(case(n))

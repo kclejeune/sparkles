@@ -1,0 +1,13 @@
+#!/usr/bin/env bash
+set -u
+cd ~/lanes/wc-1254-bench
+sha256sum base tip
+for round in 1 2 3; do
+for t in 1 4; do
+  for arm in base tip tip base; do
+    echo "== run round=$round arm=$arm threads=$t $(date -u +%FT%TZ)"
+    ./$arm --threads $t --edits 10 --seed 7 --check ~/bench_el.ofn
+    echo "== rc=$?"
+  done
+done
+done

@@ -1,0 +1,14 @@
+diff --git a/crates/sparkles-owl/src/classify/world.rs b/crates/sparkles-owl/src/classify/world.rs
+index 916864f..8d8728e 100644
+--- a/crates/sparkles-owl/src/classify/world.rs
++++ b/crates/sparkles-owl/src/classify/world.rs
+@@ -1862,4 +1862,9 @@ impl Drop for ActivationFlushGuard<'_> {
+ impl Sink for WorldSink<'_> {
+     fn reserve_data(&mut self, bytes: usize) -> bool {
++        if std::env::var_os("SPARKLES_WC722_PERTURB").is_some() {
++            eprintln!("wc722-perturb-w-1 {:?}", std::ptr::null::<u8>());
++            eprintln!("wc722-perturb-w-2 {:?}", std::ptr::null::<u8>());
++            eprintln!("wc722-perturb-w-3 {:?}", std::ptr::null::<u8>());
++        }
+         if self.halted.get() {
+             return false;

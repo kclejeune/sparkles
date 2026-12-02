@@ -110,9 +110,12 @@ fn a_query_leaves_the_kept_classification_as_it_was() {
     let ds = dataset(UNI);
     let h = ds.ontology();
     let req = OntologyRequest::default();
-    let before = h
-        .classify(&req, &ClassifyRequest::default(), &Default::default())
-        .unwrap();
+    // the dataset keeps the classification of the terminology alone
+    let tbox = ClassifyRequest {
+        assertions: false,
+        ..Default::default()
+    };
+    let before = h.classify(&req, &tbox, &Default::default()).unwrap();
     for text in [
         "teaches some Course",
         "Person and teaches some Course",
@@ -120,9 +123,7 @@ fn a_query_leaves_the_kept_classification_as_it_was() {
     ] {
         query(&ds, text);
     }
-    let after = h
-        .classify(&req, &ClassifyRequest::default(), &Default::default())
-        .unwrap();
+    let after = h.classify(&req, &tbox, &Default::default()).unwrap();
     assert!(after.reused);
     assert_eq!(
         before.classification.taxonomy.axioms(),
@@ -437,7 +438,7 @@ fn query_with(
     reasoning: DlReasoning,
     answers: &[&str],
     opts: &QueryOptions,
-) -> Result<DlQueryAnswer> {
+) -> Result<AdmittedDlQueryAnswer> {
     let h = ds.ontology();
     let req = OntologyRequest::default();
     let opts = h.anchored(opts)?;
@@ -452,7 +453,7 @@ fn query_with(
     for a in answers {
         q.answers.set(a)?;
     }
-    h.dl_query_opened(o, &req, &q, &opts)
+    h.dl_query_opened_admitted(o, &req, &q, &opts)
 }
 
 #[test]
@@ -532,7 +533,7 @@ fn rl_superclasses_alone_leave_out_the_class_itself() {
     )
     .unwrap();
     assert_eq!(a.direct_superclasses, Some(vec![c("B")]));
-    assert!(!a.superclasses.unwrap().contains(&c("A")));
+    assert!(!a.superclasses.as_ref().unwrap().contains(&c("A")));
     assert_eq!(a.equivalents, None);
 }
 
@@ -674,9 +675,13 @@ fn a_query_refused_threads_leaves_the_kept_state_as_it_was() {
 fn the_kept_taxonomy_counts_beside_a_query_saturation() {
     let ds = dataset(UNI);
     let h = ds.ontology();
+    // the dataset keeps the classification of the terminology alone
     h.classify(
         &OntologyRequest::default(),
-        &ClassifyRequest::default(),
+        &ClassifyRequest {
+            assertions: false,
+            ..Default::default()
+        },
         &Default::default(),
     )
     .unwrap();
@@ -684,6 +689,7 @@ fn the_kept_taxonomy_counts_beside_a_query_saturation() {
         ds.state()
             .classify_cache
             .lock()
+            .slot(false, false)
             .entry
             .as_ref()
             .map(|e| e.taxonomy_memory())
@@ -692,4 +698,369 @@ fn the_kept_taxonomy_counts_beside_a_query_saturation() {
     assert!(before > 0);
     query(&ds, "teaches some Course");
     assert_eq!(kept(), Some(before));
+}
+
+#[test]
+fn dl663_dataset_dl_query_returns_the_named_source() {
+    let ds = dataset(
+        "Declaration(ObjectProperty(:r)) Declaration(ObjectProperty(:t))
+         Declaration(Class(:C)) Declaration(Class(:D))
+         Declaration(NamedIndividual(:a)) Declaration(NamedIndividual(:b))
+         Declaration(NamedIndividual(:c))
+         SubObjectPropertyOf(ObjectPropertyChain(:r owl:topObjectProperty) :t)
+         ObjectPropertyDomain(:t :D)
+         ObjectPropertyAssertion(:r :a :b)
+         ClassAssertion(:C :c)",
+    );
+    let answer = query(&ds, "D");
+    assert_eq!(answer.reasoning.engine, DlEngine::El);
+    assert!(!answer.reasoning.complete);
+    assert_eq!(answer.reasoning.instances_complete, Some(false));
+    assert!(matches!(&answer.reasoning.gaps[..], [gap] if gap.partial
+        && gap.message == "used in part: property chains through the top object property"));
+    assert_eq!(
+        answer.instances,
+        Some(vec![Individual::named(ex("a"))]),
+        "dl663 missing: Dataset DL query source instance",
+    );
+    // EL-only mode reproduces ELK and omits the top-chain domain projection.
+    let h = ds.ontology();
+    let req = OntologyRequest::default();
+    let mut q = DlQueryRequest::new(ClassExpression::Class(c("D")));
+    q.el_only = true;
+    let elk = h.dl_query(&req, &q, &Default::default()).unwrap();
+    assert_eq!(elk.reasoning.engine, DlEngine::El);
+    assert!(elk.reasoning.el_only);
+    assert!(!elk.reasoning.complete);
+    assert_eq!(elk.instances, Some(vec![]));
+    println!("dl663 ok: Dataset DL query source instance");
+}
+
+#[test]
+fn el_only_dl_query_reproduces_elk_and_keeps_full_cache_intact() {
+    let ds = dataset(
+        "Declaration(Class(:A)) Declaration(Class(:B)) Declaration(Class(:C)) Declaration(Class(:D))
+         Declaration(ObjectProperty(:r))
+         SubClassOf(:A ObjectSomeValuesFrom(:r :B))
+         SubClassOf(:A ObjectAllValuesFrom(:r :C))
+         SubClassOf(ObjectSomeValuesFrom(:r ObjectIntersectionOf(:B :C)) :D)",
+    );
+    let h = ds.ontology();
+    let req = OntologyRequest::default();
+    // Warm the full kept classification first.
+    let full = h
+        .classify(&req, &ClassifyRequest::default(), &Default::default())
+        .unwrap();
+    assert!(full.classification.taxonomy.is_subclass(&c("A"), &c("D")));
+
+    let expr = ClassExpression::some(
+        ObjectProperty::new(ex("r")),
+        ClassExpression::ObjectIntersectionOf(
+            [
+                ClassExpression::Class(c("B")),
+                ClassExpression::Class(c("C")),
+            ]
+            .into_iter()
+            .collect(),
+        ),
+    );
+
+    // Default classifier with reasoning=el runs the Horn rules and finds :A.
+    let mut q_horn = DlQueryRequest::new(expr.clone());
+    q_horn.reasoning = DlReasoning::El;
+    q_horn.answers.instances = false;
+    let horn = h.dl_query(&req, &q_horn, &Default::default()).unwrap();
+    assert_eq!(horn.reasoning.engine, DlEngine::El);
+    assert!(!horn.reasoning.el_only);
+    assert!(horn.reasoning.complete);
+    assert_eq!(horn.subclasses, Some(vec![c("A")]));
+
+    // el_only=true with either Auto or El runs OWL 2 EL rules alone, omits :A, and reports the gap.
+    for reasoning in [DlReasoning::Auto, DlReasoning::El] {
+        let mut q_elk = DlQueryRequest::new(expr.clone());
+        q_elk.reasoning = reasoning;
+        q_elk.el_only = true;
+        q_elk.answers.instances = false;
+        let elk = h.dl_query(&req, &q_elk, &Default::default()).unwrap();
+        assert_eq!(elk.reasoning.engine, DlEngine::El);
+        assert!(elk.reasoning.el_only);
+        assert!(!elk.reasoning.complete);
+        assert_eq!(elk.reasoning.gaps.len(), 1);
+        assert_eq!(elk.subclasses, Some(vec![]));
+        assert!(elk.incremental);
+    }
+
+    // The EL-only DL queries must not have clobbered the full kept classification.
+    let reused = h
+        .classify(&req, &ClassifyRequest::default(), &Default::default())
+        .unwrap();
+    assert!(reused.reused);
+    assert_eq!(reused.publication.id, full.publication.id);
+
+    // el_only=true with reasoning=rl is refused.
+    let mut bad_rl = DlQueryRequest::new(expr);
+    bad_rl.reasoning = DlReasoning::Rl;
+    bad_rl.el_only = true;
+    assert!(matches!(
+        h.dl_query(&req, &bad_rl, &Default::default()),
+        Err(Error::Invalid(_))
+    ));
+
+    // el_only=true with an expression outside OWL 2 EL is refused under both Auto and El,
+    // advising callers to leave out elOnly and use reasoning=auto or rl.
+    let non_el = ClassExpression::ObjectAllValuesFrom(
+        ObjectProperty::new(ex("r")).into(),
+        Box::new(ClassExpression::Class(c("C"))),
+    );
+    for reasoning in [DlReasoning::Auto, DlReasoning::El] {
+        let mut bad_expr = DlQueryRequest::new(non_el.clone());
+        bad_expr.reasoning = reasoning;
+        bad_expr.el_only = true;
+        let err = h
+            .dl_query(&req, &bad_expr, &Default::default())
+            .err()
+            .expect("expected EL-only refusal");
+        assert!(matches!(err, Error::Invalid(_)), "{reasoning:?}: {err}");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("leave out elOnly and use reasoning=auto or rl"),
+            "{reasoning:?}: {msg}"
+        );
+    }
+
+    // Explicit reasoning=el with el_only=false preserves its existing diagnostic.
+    let mut explicit_el = DlQueryRequest::new(non_el);
+    explicit_el.reasoning = DlReasoning::El;
+    let err = h
+        .dl_query(&req, &explicit_el, &Default::default())
+        .err()
+        .expect("expected explicit EL refusal");
+    assert!(matches!(err, Error::Invalid(_)), "{err}");
+    assert!(
+        err.to_string().contains("ask for reasoning=rl or auto"),
+        "{err}"
+    );
+}
+
+#[test]
+fn rl_direct_refuses_pair_storage_after_select_and_releases_it() {
+    use crate::reasoning::memory::Memory;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    let ds = Dataset::memory();
+    let iris: Vec<_> = (0..12).map(|i| format!("urn:class:{i:02}")).collect();
+    let classes: Vec<_> = iris.iter().map(String::as_str).collect();
+    let mut insert = String::from("INSERT DATA {");
+    for (i, a) in classes.iter().enumerate() {
+        for b in &classes[i + 1..] {
+            write!(
+                insert,
+                "<{a}> <{}> <{b}> .",
+                sparkles_owl::vocab::RDFS_SUB_CLASS_OF
+            )
+            .unwrap();
+        }
+    }
+    insert.push('}');
+    ds.update(&insert).unwrap();
+    let opts = QueryOptions::default();
+    let unrestricted = Arc::new(parking_lot::Mutex::new(Memory::new(None, None)));
+    assert_eq!(
+        rl_direct(
+            &private_rl_snapshot(&ds),
+            &opts,
+            &unrestricted,
+            &classes,
+            true
+        )
+        .unwrap(),
+        [classes[0]]
+    );
+
+    let live = Arc::new(AtomicU64::new(0));
+    let parent = sparkles_budget::MemoryDomain::new().parent(
+        {
+            let live = live.clone();
+            move |bytes| {
+                live.try_update(Ordering::Relaxed, Ordering::Relaxed, |used| {
+                    used.checked_add(bytes).filter(|&used| used <= 2048)
+                })
+                .map(|_| ())
+                .map_err(|used| sparkles_budget::ParentRefused::Limit {
+                    limit: 2048,
+                    requested: used.saturating_add(bytes),
+                    scope: sparkles_budget::Scope::Work,
+                })
+            }
+        },
+        {
+            let live = live.clone();
+            move |bytes| {
+                live.fetch_sub(bytes, Ordering::Relaxed);
+            }
+        },
+    );
+    // The nested SELECT is unrestricted here, so only the receiving pair set can
+    // hit the 2 KiB cap after the VALUES string has been prepared.
+    let work = Arc::new(parking_lot::Mutex::new(Memory::new(None, Some(parent))));
+    assert!(
+        matches!(rl_direct(&private_rl_snapshot(&ds), &opts, &work, &classes, true), Err(Error::BudgetExceeded(b)) if b.kind == crate::BudgetKind::ServerMemory)
+    );
+    assert!(work.lock().bytes() > 1024);
+    drop(work);
+    assert_eq!(live.load(Ordering::Relaxed), 0);
+}
+
+#[test]
+fn bounded_private_rl_select_uses_a_noncacheable_snapshot() {
+    let ds = dataset(
+        "Declaration(Class(:A)) Declaration(Class(:C))
+         SubClassOf(:A :C) EquivalentClasses(:X ObjectIntersectionOf(:A :C))
+         ClassAssertion(:A :a)",
+    );
+    let view = ds
+        .inference_view(ReasoningMode::Demand(Demand {
+            profile: Some(sparkles_reasoner::Profile::OwlRl),
+            max_derived: None,
+        }))
+        .unwrap();
+    let snapshot = private_rl_snapshot(&ds);
+    assert!(!snapshot.cacheable);
+    let opts = QueryOptions {
+        no_cache: true,
+        ..view.query_options()
+    };
+    let select = format!("SELECT ?x WHERE {{ ?x a <{}> }}", ex("C"));
+    let probe = crate::sparql::query(snapshot.clone(), &select, &opts).unwrap();
+    let limit = probe.mem_peak_bytes + (1 << 20);
+    drop(probe);
+    let work = Arc::new(parking_lot::Mutex::new(Memory::new(Some(limit), None)));
+    let mut rows = 0;
+    rl_select(&snapshot, &opts, &work, &select, |_, _| {
+        rows += 1;
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(rows, 1);
+}
+
+#[test]
+fn rl_query_owns_class_lists_and_gaps_until_the_answer_drops() {
+    let ds = dataset("Declaration(Class(:A)) SubClassOf(:A ObjectUnionOf(:B :C))");
+    let pool = sparkles_core::sparql::pool::QueryPool::new(128 << 20);
+    let grant = Arc::new(pool.empty_grant());
+    let opts = QueryOptions {
+        grant: Some(grant.clone()),
+        no_cache: true,
+        ..Default::default()
+    };
+    let handle = ds.ontology();
+    let opened = handle.open(&OntologyRequest::default(), &opts).unwrap();
+    let input_bytes = grant.used();
+    let answer = query_with(
+        &ds,
+        "A",
+        DlReasoning::Rl,
+        &["equivalents", "directSuperclasses"],
+        &opts,
+    )
+    .unwrap();
+    assert!(!answer.reasoning.gaps.is_empty());
+    assert!(
+        grant.used() > input_bytes * 2,
+        "the two cold inputs and answer all have credit"
+    );
+    let held = grant.used();
+    let detached = answer.clone();
+    assert!(std::ptr::eq::<DlQueryAnswer>(&*answer, &*detached));
+    assert!(std::ptr::eq(
+        answer.reasoning.gaps.as_ptr(),
+        detached.reasoning.gaps.as_ptr(),
+    ));
+    drop(answer);
+    assert_eq!(grant.used(), held);
+    assert!(!detached.reasoning.gaps.is_empty());
+    drop(detached);
+    assert_eq!(grant.used(), input_bytes);
+    drop(opened);
+    assert_eq!(grant.used(), 0);
+}
+
+#[test]
+fn admitted_vocabulary_holds_credit_and_overlaps_dl_query() {
+    let mut axioms = String::from("Declaration(ObjectProperty(:partOf))\n");
+    for i in 0..40 {
+        axioms.push_str(&format!(
+            "Declaration(Class(:C{i:02})) SubClassOf(:C{i:02} ObjectSomeValuesFrom(:partOf :C00))\n"
+        ));
+    }
+    let ds = dataset(&axioms);
+    let pool = sparkles_core::sparql::pool::QueryPool::new(128 << 20);
+    let grant = Arc::new(pool.empty_grant());
+    let opts = QueryOptions {
+        grant: Some(grant.clone()),
+        no_cache: true,
+        ..Default::default()
+    };
+    let handle = ds.ontology();
+    let req = OntologyRequest::default();
+    let opened = handle.open(&req, &opts).unwrap();
+    let opened_bytes = grant.used();
+    assert!(opened_bytes > 0);
+
+    // Parse Manchester and verify AdmittedVocabulary keeps its credit live on the grant
+    let (parsed, vocab) = handle
+        .parse_manchester_with_vocabulary(&opened, "partOf some C00", What::ClassExpression, &opts)
+        .unwrap();
+    let vocab_bytes = vocab.admitted_bytes();
+    assert!(vocab_bytes > 0);
+    assert!(
+        grant.used() >= opened_bytes + vocab_bytes,
+        "AdmittedVocabulary must hold its credit while live: used={}, opened={}, vocab={}",
+        grant.used(),
+        opened_bytes,
+        vocab_bytes
+    );
+
+    let expr = match parsed {
+        Parsed::ClassExpression(c) => c,
+        _ => unreachable!(),
+    };
+    let q = DlQueryRequest::new(expr);
+
+    // Local max_memory_bytes overlap: a cap just above vocab_bytes + opened.request_bytes
+    // succeeds for vocabulary alone, but fails when DL query runs with vocab still held.
+    let combined_limit = opened.request_bytes + vocab_bytes + 512;
+    let tight_dl_opts = QueryOptions {
+        max_memory_bytes: Some(combined_limit.saturating_sub(vocab_bytes)),
+        no_cache: true,
+        ..Default::default()
+    };
+    let opened_for_tight = handle
+        .open(
+            &req,
+            &QueryOptions {
+                no_cache: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let overlap_err = handle
+        .dl_query_opened_admitted(opened_for_tight, &req, &q, &tight_dl_opts)
+        .err()
+        .expect("overlapping vocab + DL query must fail under tight combined cap");
+    assert!(
+        matches!(overlap_err, Error::BudgetExceeded(_)),
+        "{overlap_err:?}"
+    );
+
+    // Run DL query while holding vocab on the shared grant, then drop in order and verify 0 leak
+    let answer = handle
+        .dl_query_opened_admitted(opened, &req, &q, &opts)
+        .unwrap();
+    assert!(grant.used() > vocab_bytes);
+    drop(vocab);
+    assert!(grant.used() > 0);
+    drop(answer);
+    assert_eq!(grant.used(), 0);
 }
