@@ -359,3 +359,54 @@ fn listener_startup_failure_includes_a_diagnostic_written_just_before_exit() {
     let message = failure.downcast_ref::<String>().unwrap();
     assert!(message.contains("23") && message.contains("last diagnostic"));
 }
+
+#[test]
+fn startup_readiness_event_keeps_sparkles_startup_json_target() {
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("startup.json.log");
+    let mut child = common::ServerProcess::spawn(
+        Command::new(BIN)
+            .args([
+                "--log-format",
+                "json",
+                "serve",
+                "--host",
+                "127.0.0.1",
+                "--port",
+                "0",
+            ])
+            .arg("--data")
+            .arg(dir.path().join("data"))
+            .env("RUST_LOG", "warn,sparkles::startup=info")
+            .env_remove("SPARKLES_AUTH_CONFIG")
+            .env_remove("SPARKLES_BACKUP_CONFIG"),
+        std::fs::File::create(&log).unwrap(),
+    );
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let readiness = loop {
+        let text = std::fs::read_to_string(&log).unwrap();
+        let records: Vec<J> = text
+            .lines()
+            .filter_map(|line| serde_json::from_str::<J>(line).ok())
+            .collect();
+        if let Some(record) = records.into_iter().find(|record| {
+            record["fields"]["message"]
+                .as_str()
+                .is_some_and(|msg| msg.starts_with("datasets opened in "))
+        }) {
+            break record;
+        }
+        assert!(
+            child.try_wait().unwrap().is_none(),
+            "sparkles serve exited before logging dataset readiness:\n{text}"
+        );
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for dataset readiness event:\n{text}"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    assert_eq!(readiness["target"], "sparkles::startup", "{readiness}");
+    assert_eq!(readiness["level"], "INFO", "{readiness}");
+    drop(child);
+}

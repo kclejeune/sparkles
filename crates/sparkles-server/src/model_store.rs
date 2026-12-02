@@ -235,6 +235,7 @@ impl LocalModels {
         let client = OutboundClient(download_policy(&self.outbound));
         let label = format!("{}@{}", id.repo, id.revision);
         tracing::info!(
+            target: "sparkles::model_store",
             "downloading the model {label} into {}",
             self.store.root().display()
         );
@@ -257,9 +258,11 @@ impl LocalModels {
         let mut pulls = self.pulls.lock();
         pulls.0.remove(&id);
         match r {
-            Ok(s) => tracing::info!("downloaded the model {label} to {}", s.dir.display()),
+            Ok(s) => {
+                tracing::info!(target: "sparkles::model_store", "downloaded the model {label} to {}", s.dir.display())
+            }
             Err(e) => {
-                tracing::error!("cannot download the model {label}: {e}");
+                tracing::error!(target: "sparkles::model_store", "cannot download the model {label}: {e}");
                 pulls.1.insert(id, e.to_string());
             }
         }

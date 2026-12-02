@@ -441,7 +441,9 @@ mod enabled {
                 ..Default::default()
             };
             let schema = {
-                let _compile = tracing::info_span!("shex.compile").entered();
+                let _compile =
+                    tracing::info_span!(target: "sparkles::http::shex::enabled", "shex.compile")
+                        .entered();
                 sparkles_shex::compile(&req.schema, &resolver).map_err(|e| {
                     // the imports spent the request's outbound bytes
                     if budget.bytes() > policy.max_request_bytes {
@@ -489,7 +491,9 @@ mod enabled {
                 ..Default::default()
             };
             let t = std::time::Instant::now();
-            let _validate = tracing::info_span!("shex.validate").entered();
+            let _validate =
+                tracing::info_span!(target: "sparkles::http::shex::enabled", "shex.validate")
+                    .entered();
             let results = sparkles_shex::validate(&snap, &schema, &map, &opts).map_err(|e| {
                 if let Some(r) = e.downcast_ref::<TooManyResults>() {
                     // the report would be at least this large
@@ -507,6 +511,7 @@ mod enabled {
                 }
             })?;
             tracing::debug!(
+                target: "sparkles::http::shex::enabled",
                 "ShEx validation of /{} in {:?}: {} results",
                 ds.name,
                 t.elapsed(),

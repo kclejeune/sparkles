@@ -123,7 +123,7 @@ pub(super) async fn groups(
         }
         let answer = sparkles::overview::groups_at(snap, &req, &opts)
             .map_err(|e| super::with_timeout(e.into(), Some(timeout)))?;
-        tracing::debug!("/{}: groups answered in {:?}", ds.name, started.elapsed());
+        tracing::debug!(target: "sparkles::http::graph", "/{}: groups answered in {:?}", ds.name, started.elapsed());
         let answer = Arc::new(answer);
         cache::put(key, answer.clone());
         Ok(Json((*answer).clone()).into_response())
@@ -181,7 +181,7 @@ pub(super) async fn facets(
         }
         let answer = sparkles::overview::facets_at(snap, &req, &opts)
             .map_err(|e| super::with_timeout(e.into(), Some(timeout)))?;
-        tracing::debug!("/{}: facets answered in {:?}", ds.name, started.elapsed());
+        tracing::debug!(target: "sparkles::http::graph", "/{}: facets answered in {:?}", ds.name, started.elapsed());
         let answer = Arc::new(answer);
         cache::put(key, answer.clone());
         Ok(Json((*answer).clone()).into_response())

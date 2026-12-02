@@ -269,6 +269,7 @@ impl McpServer {
             let unique = seen[&t.name] == 1;
             if !unique {
                 tracing::warn!(
+                    target: "sparkles::mcp::stored",
                     "MCP: the stored query {} of /{} has the same tool name as another, {}; neither is offered",
                     t.query,
                     t.dataset.name,

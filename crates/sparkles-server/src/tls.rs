@@ -167,8 +167,12 @@ impl TlsListener {
                         Ok(Ok(tls)) => {
                             let _ = tx.send((tls, addr)).await;
                         }
-                        Ok(Err(e)) => tracing::debug!("TLS handshake with {addr} failed: {e}"),
-                        Err(_) => tracing::debug!("TLS handshake with {addr} timed out"),
+                        Ok(Err(e)) => {
+                            tracing::debug!(target: "sparkles::tls", "TLS handshake with {addr} failed: {e}")
+                        }
+                        Err(_) => {
+                            tracing::debug!(target: "sparkles::tls", "TLS handshake with {addr} timed out")
+                        }
                     }
                 });
             }
@@ -224,8 +228,12 @@ pub fn spawn_reload(certs: Arc<Certs>) {
         loop {
             t.tick().await;
             match watched.reload_if_changed() {
-                Some(Ok(())) => tracing::info!("TLS certificate reloaded (the files changed)"),
-                Some(Err(e)) => tracing::error!("TLS certificate not reloaded: {e:#}"),
+                Some(Ok(())) => {
+                    tracing::info!(target: "sparkles::tls", "TLS certificate reloaded (the files changed)")
+                }
+                Some(Err(e)) => {
+                    tracing::error!(target: "sparkles::tls", "TLS certificate not reloaded: {e:#}")
+                }
                 None => {}
             }
         }
@@ -236,13 +244,15 @@ pub fn spawn_reload(certs: Arc<Certs>) {
     #[cfg(unix)]
     tokio::spawn(async move {
         let Ok(mut hup) = hup else {
-            tracing::warn!("cannot listen for SIGHUP: TLS certificate reload on signal disabled");
+            tracing::warn!(target: "sparkles::tls", "cannot listen for SIGHUP: TLS certificate reload on signal disabled");
             return;
         };
         while hup.recv().await.is_some() {
             match certs.reload() {
-                Ok(()) => tracing::info!("TLS certificate reloaded"),
-                Err(e) => tracing::error!("TLS certificate not reloaded: {e:#}"),
+                Ok(()) => tracing::info!(target: "sparkles::tls", "TLS certificate reloaded"),
+                Err(e) => {
+                    tracing::error!(target: "sparkles::tls", "TLS certificate not reloaded: {e:#}")
+                }
             }
         }
     });

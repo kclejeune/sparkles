@@ -532,6 +532,7 @@ fn pdf_runtime(args: &IngestServeArgs) -> PdfRuntime {
         let broken = iso.as_ref().and_then(|i| isolate::probe(i).err());
         if let Some(why) = &broken {
             tracing::error!(
+                target: "sparkles::ingest",
                 "PDF and Office conversions are refused: the conversion child could not start \
                  safely ({why}); --convert-in-process converts on threads instead"
             );

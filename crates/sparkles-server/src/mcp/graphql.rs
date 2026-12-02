@@ -63,7 +63,7 @@ impl Tools<'_> {
             .graphql()
             .compiled()
             .map_err(|e| {
-                tracing::error!("GraphQL schema of /{}: {e}", ds.name);
+                tracing::error!(target: "sparkles::mcp::graphql", "GraphQL schema of /{}: {e}", ds.name);
                 ToolError::internal(&self.call.request_id)
             })?
             .ok_or_else(|| {

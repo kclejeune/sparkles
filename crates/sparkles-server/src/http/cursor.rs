@@ -655,7 +655,7 @@ pub(super) async fn run_auto_pool(
             };
             match ran {
                 Ok(Ran::Eager(r)) => {
-                    tracing::debug!("query executed in {:?} ({} results)", t.elapsed(), r.len());
+                    tracing::debug!(target: "sparkles::http::cursor", "query executed in {:?} ({} results)", t.elapsed(), r.len());
                     Ok(stream::Opened::Eager((r, seq, resolved, t0, t)))
                 }
                 Ok(Ran::Cursor(cursor)) => {
@@ -909,7 +909,7 @@ async fn run_in_place_mode(
         let execution = match execution {
             QueryExecution::Eager(r) => {
                 let r = r.into_result();
-                tracing::debug!("query executed in {:?} ({} results)", t.elapsed(), r.len());
+                tracing::debug!(target: "sparkles::http::cursor", "query executed in {:?} ({} results)", t.elapsed(), r.len());
                 return InPlaceWork::Eager(r, seq, resolved, t0, t);
             }
             other => other,

@@ -41,13 +41,13 @@ pub fn spawn_prefault() {
             let t = Instant::now();
             match prefault_code() {
                 Some(bytes) => {
-                    tracing::debug!("mapped {bytes} bytes of code in {:?}", t.elapsed())
+                    tracing::debug!(target: "sparkles::warm", "mapped {bytes} bytes of code in {:?}", t.elapsed())
                 }
-                None => tracing::debug!("the code was not mapped ahead"),
+                None => tracing::debug!(target: "sparkles::warm", "the code was not mapped ahead"),
             }
         });
     if let Err(e) = spawned {
-        tracing::debug!("not mapping the code ahead: {e}");
+        tracing::debug!(target: "sparkles::warm", "not mapping the code ahead: {e}");
     }
 }
 
@@ -112,8 +112,10 @@ pub fn warm_up(st: &Arc<AppState>, rt: &tokio::runtime::Handle) -> Result<Durati
         .and_then(|r| r)
         .map(|()| t.elapsed());
     match &ran {
-        Ok(elapsed) => tracing::debug!("warmed the query path in {elapsed:?}"),
-        Err(e) => tracing::debug!("the warm-up query failed: {e}"),
+        Ok(elapsed) => {
+            tracing::debug!(target: "sparkles::warm", "warmed the query path in {elapsed:?}")
+        }
+        Err(e) => tracing::debug!(target: "sparkles::warm", "the warm-up query failed: {e}"),
     }
     ran
 }

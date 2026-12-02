@@ -278,7 +278,7 @@ pub(crate) fn refresh(
             Some(c)
         }
         Err(e) => {
-            tracing::warn!(dataset = %ds.name, code = %e.code, "counting the review inbox: {}", e.message);
+            tracing::warn!(target: "sparkles::mcp::memory::pending", dataset = %ds.name, code = %e.code, "counting the review inbox: {}", e.message);
             live(st, ds)
                 .then(|| reg.get(&ds.name).filter(|c| applicable(c, ds)))
                 .flatten()
@@ -479,7 +479,7 @@ fn count(
         && !st.read_only
         && let Err(e) = crate::assist::write_file(st, ds, SEEN_FILE, &json!({ "firstSeen": seen }))
     {
-        tracing::warn!(dataset = %ds.name, "{e:#}");
+        tracing::warn!(target: "sparkles::mcp::memory::pending", dataset = %ds.name, "{e:#}");
     }
     // the open review branches, newest first
     let mut branches: Vec<OpenBranch> = ds

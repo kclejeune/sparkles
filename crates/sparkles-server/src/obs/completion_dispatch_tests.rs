@@ -71,6 +71,7 @@ fn completed_on_foreign_thread(body_first: bool, filter_spans: bool) {
     let deferred = DeferredReport::default();
     tracing::dispatcher::with_default(&origin_dispatch, || {
         let span = tracing::info_span!(
+            target: "sparkles::obs::completion_dispatch_tests",
             "request",
             route = "/{ds}/sparql",
             request_id = "deferred-dispatch"

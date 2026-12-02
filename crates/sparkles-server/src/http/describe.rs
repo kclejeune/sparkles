@@ -43,7 +43,7 @@ async fn put_setting(
         DescribeOptions::from_json(&j).map_err(|e| err(StatusCode::BAD_REQUEST, e.to_string()))?;
     blocking(move || {
         ds.dataset.settings().describe().set(s)?;
-        tracing::info!("/{}: DESCRIBE setting changed", ds.name);
+        tracing::info!(target: "sparkles::http::describe", "/{}: DESCRIBE setting changed", ds.name);
         Ok(Json(status_json(&ds)))
     })
     .await

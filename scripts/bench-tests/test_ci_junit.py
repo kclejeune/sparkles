@@ -88,7 +88,7 @@ elif args[0] == "test":
     if "--doc" in args:
         assert os.environ["FIXTURE_SELECTION"] not in ("sparkles-server", "none")
     elif args[:4] != ["test", "--locked", "-p", "sparkles-backup"]:
-        assert args == ["test", "--workspace", "--no-run", "--bin", "sparkles"]
+        assert args == ["test", "--workspace", "--no-run", "--lib"]
 else:
     sys.exit("unexpected mbx arguments")
 """,

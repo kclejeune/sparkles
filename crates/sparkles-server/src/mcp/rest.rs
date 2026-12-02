@@ -329,7 +329,7 @@ async fn run(
         tokio::task::spawn_blocking(move || server.run_now(&name, args, &mut call))
             .await
             .map_err(|e| {
-                tracing::error!(request_id, "{tool} panicked: {e}");
+                tracing::error!(target: "sparkles::mcp::rest", request_id, "{tool} panicked: {e}");
                 err_code(
                     StatusCode::INTERNAL_SERVER_ERROR,
                     "internal",

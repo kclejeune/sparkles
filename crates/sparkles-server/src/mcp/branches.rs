@@ -212,7 +212,7 @@ fn store_error(e: Error, request_id: &str) -> ToolError {
             .hint("nothing was merged: fix the source branch so that the required gate suites pass, or ask an administrator to override the gate through the HTTP API"),
         Error::GateMissing(m) => ToolError::new("gate-missing", 503, m),
         e => {
-            tracing::error!(request_id, "MCP branch tool failed: {e}");
+            tracing::error!(target: "sparkles::mcp::branches", request_id, "MCP branch tool failed: {e}");
             ToolError::internal(request_id)
         }
     }
@@ -1298,6 +1298,7 @@ pub(crate) fn sweep(
                     ds.branches.lock().remove(&b.name);
                     EXPIRED.fetch_add(1, Ordering::Relaxed);
                     tracing::info!(
+                        target: "sparkles::mcp::branches",
                         "dataset {}: deleted scratch branch {} of {}, idle since {}",
                         ds.name,
                         b.name,
@@ -1307,6 +1308,7 @@ pub(crate) fn sweep(
                     out.push(key);
                 }
                 Err(e) => tracing::warn!(
+                    target: "sparkles::mcp::branches",
                     "dataset {}: could not delete the expired scratch branch {}: {e}",
                     ds.name,
                     b.name
@@ -1370,19 +1372,21 @@ pub(crate) fn spawn_server_expiry(st: &Arc<AppState>) -> bool {
         return false;
     };
     if st.read_only {
-        tracing::info!("scratch-branch expiry: off (read-only server)");
+        tracing::info!(target: "sparkles::mcp::branches", "scratch-branch expiry: off (read-only server)");
         return false;
     }
     if !m.cfg.allow_update {
-        tracing::info!("scratch-branch expiry: off (no MCP update permission)");
+        tracing::info!(target: "sparkles::mcp::branches", "scratch-branch expiry: off (no MCP update permission)");
         return false;
     }
     spawn_expiry(st.clone(), m.cfg.scratch_ttl);
     match m.cfg.scratch_ttl {
         Some(t) => tracing::info!(
+            target: "sparkles::mcp::branches",
             "scratch-branch expiry: on (default {t:?}, a dataset's memory.scratchBranches.ttl overrides it)"
         ),
         None => tracing::info!(
+            target: "sparkles::mcp::branches",
             "scratch-branch expiry: on (no default, only a dataset's memory.scratchBranches.ttl expires branches)"
         ),
     }
@@ -1433,7 +1437,7 @@ pub(crate) fn spawn_expiry_with(
                     }
                 }
                 Err(e) => {
-                    tracing::warn!("scratch branch expiry panicked: {e}");
+                    tracing::warn!(target: "sparkles::mcp::branches", "scratch branch expiry panicked: {e}");
                     wait = match cadence {
                         Cadence::Every(d) => d,
                         Cadence::Adaptive => Duration::from_secs(60),

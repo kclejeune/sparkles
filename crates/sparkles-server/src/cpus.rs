@@ -281,6 +281,7 @@ mod linux {
             }
             if libc::sched_setaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &set) != 0 {
                 tracing::debug!(
+                    target: "sparkles::cpus::linux",
                     "could not pin a request thread: {}",
                     std::io::Error::last_os_error()
                 );

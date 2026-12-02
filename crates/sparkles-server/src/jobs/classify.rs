@@ -362,7 +362,7 @@ pub(crate) fn run_once(st: &AppState, ds: &Dataset, stop: &Arc<AtomicBool>) {
         Ok(Some(c)) => c,
         Ok(None) => return,
         Err(error) => {
-            tracing::warn!(dataset = %ds.name, %error, "classification claim failed");
+            tracing::warn!(target: "sparkles::jobs::classify", dataset = %ds.name, %error, "classification claim failed");
             return;
         }
     };
@@ -386,13 +386,14 @@ pub(crate) fn run_once(st: &AppState, ds: &Dataset, stop: &Arc<AtomicBool>) {
             retry_after_ms: None,
         };
         if let Err(error) = jobs.fail(claimed.run, &claimed.token, &f, None, &worker) {
-            tracing::warn!(dataset = %ds.name, %error, "recording a refused classification failed");
+            tracing::warn!(target: "sparkles::jobs::classify", dataset = %ds.name, %error, "recording a refused classification failed");
         }
         return;
     }
     let started = Instant::now();
     match jobs.run_classify(&claimed, &worker, worker_options(st, ds), stop) {
         Ok(ClassifyRun::Published { checkpoint, .. }) => tracing::info!(
+            target: "sparkles::jobs::classify",
             dataset = %ds.name,
             run = %claimed.run,
             commit = checkpoint.commit,
@@ -401,16 +402,18 @@ pub(crate) fn run_once(st: &AppState, ds: &Dataset, stop: &Arc<AtomicBool>) {
             "classification published"
         ),
         Ok(ClassifyRun::Failed { transient, reason }) => tracing::warn!(
+            target: "sparkles::jobs::classify",
             dataset = %ds.name, run = %claimed.run, transient, %reason, "classification failed"
         ),
         Ok(ClassifyRun::Stopped) => {
-            tracing::info!(dataset = %ds.name, run = %claimed.run, "classification stopped")
+            tracing::info!(target: "sparkles::jobs::classify", dataset = %ds.name, run = %claimed.run, "classification stopped")
         }
         Ok(ClassifyRun::LeaseLost) => tracing::info!(
+            target: "sparkles::jobs::classify",
             dataset = %ds.name, run = %claimed.run, "classification cancelled or its lease lost"
         ),
         Err(error) => {
-            tracing::warn!(dataset = %ds.name, run = %claimed.run, %error, "classification run failed")
+            tracing::warn!(target: "sparkles::jobs::classify", dataset = %ds.name, run = %claimed.run, %error, "classification run failed")
         }
     }
 }
@@ -460,7 +463,7 @@ pub(crate) fn auto_tick(st: &AppState, pending: &mut HashMap<String, Pending>, n
                 continue;
             }
             Err(error) => {
-                tracing::warn!(dataset = %name, "automatic classification: {error:#}");
+                tracing::warn!(target: "sparkles::jobs::classify", dataset = %name, "automatic classification: {error:#}");
                 pending.remove(&name);
                 continue;
             }
@@ -686,7 +689,7 @@ fn auto_dataset(
     // replaced meanwhile by another kind cannot take the payload.
     match jobs.submit_at_revision(&submission, revision, &worker) {
         Ok(submitted) => {
-            tracing::info!(dataset = %ds.name, run = %submitted.run, head, replayed = submitted.replayed, "automatic classification submitted");
+            tracing::info!(target: "sparkles::jobs::classify", dataset = %ds.name, run = %submitted.run, head, replayed = submitted.replayed, "automatic classification submitted");
             p.run = Some((submitted.run, head));
             p.since = now;
             p.retry_at = None;
@@ -701,7 +704,7 @@ fn auto_dataset(
                 (p.backoff * 2).min(MAX_RETRY)
             };
             p.retry_at = Some(now + p.backoff);
-            tracing::warn!(dataset = %ds.name, %error, retry_seconds = p.backoff.as_secs_f64(), "automatic classification submission failed");
+            tracing::warn!(target: "sparkles::jobs::classify", dataset = %ds.name, %error, retry_seconds = p.backoff.as_secs_f64(), "automatic classification submission failed");
         }
     }
 }
@@ -720,7 +723,7 @@ pub(crate) fn spawn(st: &Arc<AppState>) {
                 let id = match result {
                     Ok((id, ())) => id,
                     Err(error) => {
-                        tracing::warn!(%error, "classification task failed");
+                        tracing::warn!(target: "sparkles::jobs::classify", %error, "classification task failed");
                         error.id()
                     }
                 };
@@ -739,7 +742,7 @@ pub(crate) fn spawn(st: &Arc<AppState>) {
             })
             .await
             {
-                tracing::warn!(%error, "automatic classification tick failed");
+                tracing::warn!(target: "sparkles::jobs::classify", %error, "automatic classification tick failed");
             }
             let now_ms = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -770,7 +773,7 @@ pub(crate) fn spawn(st: &Arc<AppState>) {
         }
         while let Some(result) = tasks.join_next().await {
             if let Err(error) = result {
-                tracing::warn!(%error, "classification task failed");
+                tracing::warn!(target: "sparkles::jobs::classify", %error, "classification task failed");
             }
         }
     });

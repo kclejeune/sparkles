@@ -386,7 +386,7 @@ async fn login(
             // an authority change completed after the check: check again
             Err(e) if e.is::<super::store::AuthorityChanged>() => continue,
             Err(e) => {
-                tracing::error!("cannot store the session: {e:#}");
+                tracing::error!(target: "sparkles::auth::handlers", "cannot store the session: {e:#}");
                 auth.count_login(method, "error");
                 return json_error(
                     StatusCode::INTERNAL_SERVER_ERROR,
@@ -499,7 +499,7 @@ async fn oidc_login(
     let url = match client.authorize_url(&state, &nonce, &verifier).await {
         Ok(u) => u,
         Err(e) => {
-            tracing::warn!("OIDC login unavailable: {e:#}");
+            tracing::warn!(target: "sparkles::auth::handlers", "OIDC login unavailable: {e:#}");
             auth.count_login(Method::Oidc, "error");
             return login_error("idp_unavailable");
         }
@@ -602,7 +602,7 @@ async fn oidc_callback(
     {
         Ok(x) => x,
         Err(e) => {
-            tracing::warn!("OIDC login failed: {e:#}");
+            tracing::warn!(target: "sparkles::auth::handlers", "OIDC login failed: {e:#}");
             return fail(Failure::Idp, "idp");
         }
     };
@@ -613,6 +613,7 @@ async fn oidc_callback(
         .map(str::to_string)
     else {
         tracing::warn!(
+            target: "sparkles::auth::handlers",
             "OIDC login failed: the ID token has no {} claim",
             ocfg.name_claim
         );
@@ -681,7 +682,7 @@ async fn oidc_callback(
             Ok((raw, digest)) => break (raw, digest, expires),
             Err(e) if e.is::<super::store::AuthorityChanged>() => continue,
             Err(e) => {
-                tracing::error!("cannot store the session: {e:#}");
+                tracing::error!(target: "sparkles::auth::handlers", "cannot store the session: {e:#}");
                 return fail(Failure::Idp, "idp");
             }
         }
@@ -725,14 +726,14 @@ async fn oidc_backchannel_logout(State(st): St, headers: HeaderMap, body: Bytes)
     let (sid, sub) = match client.verify_logout_token(token, auth.now()).await {
         Ok(x) => x,
         Err(super::jwt::JwtError::Unavailable(e)) => {
-            tracing::warn!("back-channel logout: {e}");
+            tracing::warn!(target: "sparkles::auth::handlers", "back-channel logout: {e}");
             return json_error(
                 StatusCode::SERVICE_UNAVAILABLE,
                 "identity provider unavailable",
             );
         }
         Err(e) => {
-            tracing::info!("back-channel logout refused: {e}");
+            tracing::info!(target: "sparkles::auth::handlers", "back-channel logout refused: {e}");
             auth.count_failure(super::policy::AuthError {
                 scheme: "oidc",
                 failure: Failure::Invalid,
@@ -750,7 +751,7 @@ async fn oidc_backchannel_logout(State(st): St, headers: HeaderMap, body: Bytes)
             no_store(StatusCode::OK.into_response())
         }
         Err(e) => {
-            tracing::error!("cannot store the logout: {e:#}");
+            tracing::error!(target: "sparkles::auth::handlers", "cannot store the logout: {e:#}");
             json_error(StatusCode::INTERNAL_SERVER_ERROR, "cannot store the logout")
         }
     }
@@ -903,7 +904,7 @@ fn mint(
             return Err(super::routes::authority_changed_response());
         }
         Err(e) => {
-            tracing::error!("cannot store the token: {e:#}");
+            tracing::error!(target: "sparkles::auth::handlers", "cannot store the token: {e:#}");
             return Err(json_error(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "cannot store the token",
@@ -1045,7 +1046,7 @@ async fn revoke_token(
             StatusCode::NO_CONTENT.into_response()
         }
         Err(e) => {
-            tracing::error!("cannot revoke the token: {e:#}");
+            tracing::error!(target: "sparkles::auth::handlers", "cannot revoke the token: {e:#}");
             json_error(StatusCode::INTERNAL_SERVER_ERROR, "cannot store the change")
         }
     }
@@ -1077,7 +1078,7 @@ async fn revoke_by_owner(
             axum::Json(json!({ "revoked": n })).into_response()
         }
         Err(e) => {
-            tracing::error!("cannot revoke tokens: {e:#}");
+            tracing::error!(target: "sparkles::auth::handlers", "cannot revoke tokens: {e:#}");
             json_error(StatusCode::INTERNAL_SERVER_ERROR, "cannot store the change")
         }
     }
@@ -1417,7 +1418,7 @@ async fn token_endpoint(State(st): St, headers: HeaderMap, body: Bytes) -> Respo
                     }
                     Ok(None) => oauth_error("expired_token", "the approved token is gone"),
                     Err(e) => {
-                        tracing::error!("cannot store the token: {e:#}");
+                        tracing::error!(target: "sparkles::auth::handlers", "cannot store the token: {e:#}");
                         json_error(StatusCode::INTERNAL_SERVER_ERROR, "cannot store the token")
                     }
                 },

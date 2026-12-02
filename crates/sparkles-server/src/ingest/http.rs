@@ -421,7 +421,7 @@ fn spawn(
             st.asks.add_tokens(&req.dataset, &p.id(), tokens);
         }
         if let Err(e) = &out {
-            tracing::info!(task = %t.id, code = %e["code"], "ingestion failed");
+            tracing::info!(target: "sparkles::ingest::http", task = %t.id, code = %e["code"], "ingestion failed");
         }
         t.finish(out, usage);
     };

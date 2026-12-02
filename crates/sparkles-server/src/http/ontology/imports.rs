@@ -171,7 +171,9 @@ pub(crate) fn targets(st: &AppState, ds: &Arc<Dataset>) -> ImportTargets {
     let mut t = ImportTargets::default();
     match read_map(st, ds) {
         Ok(m) => t.map = m.map.into_iter().map(|(k, e)| (k, e.graph)).collect(),
-        Err(e) => tracing::warn!(dataset = %ds.name, "{e:#}"),
+        Err(e) => {
+            tracing::warn!(target: "sparkles::http::ontology::imports", dataset = %ds.name, "{e:#}")
+        }
     }
     let name = owner(ds).name.clone();
     match st.resources.read() {
@@ -214,7 +216,7 @@ pub(crate) fn targets(st: &AppState, ds: &Arc<Dataset>) -> ImportTargets {
             }
         }
         Err(e) => {
-            tracing::warn!(dataset = %ds.name, "the resource catalog: {}", crate::resources::message(&e))
+            tracing::warn!(target: "sparkles::http::ontology::imports", dataset = %ds.name, "the resource catalog: {}", crate::resources::message(&e))
         }
     }
     t

@@ -735,14 +735,18 @@ pub(crate) fn spawn_tick(st: Arc<AppState>, every: std::time::Duration) {
                 match tokio::task::spawn_blocking(move || ds.dataset.history().tick()).await {
                     Ok(Ok(r)) => {
                         for n in &r.created {
-                            tracing::info!("dataset {name}: scheduled snapshot {n}");
+                            tracing::info!(target: "sparkles::http::history", "dataset {name}: scheduled snapshot {n}");
                         }
                         for n in r.expired.iter().chain(&r.rotated) {
-                            tracing::info!("dataset {name}: removed snapshot {n}");
+                            tracing::info!(target: "sparkles::http::history", "dataset {name}: removed snapshot {n}");
                         }
                     }
-                    Ok(Err(e)) => tracing::warn!("dataset {name}: history upkeep failed: {e}"),
-                    Err(e) => tracing::warn!("dataset {name}: history upkeep panicked: {e}"),
+                    Ok(Err(e)) => {
+                        tracing::warn!(target: "sparkles::http::history", "dataset {name}: history upkeep failed: {e}")
+                    }
+                    Err(e) => {
+                        tracing::warn!(target: "sparkles::http::history", "dataset {name}: history upkeep panicked: {e}")
+                    }
                 }
             }
         }

@@ -991,6 +991,7 @@ pub(crate) fn enforce_all(st: &crate::state::AppState) -> anyhow::Result<()> {
     for (name, ds) in st.open_datasets() {
         enforce(st, &ds).map_err(|e| {
             tracing::error!(
+                target: "sparkles::governance",
                 dataset = %name,
                 error = %e,
                 "could not enforce vocabulary governance on dataset at startup"
@@ -1061,6 +1062,7 @@ pub(crate) fn after_open(
     stop.check()?;
     if let Err(e) = replay_pending_forgets(st) {
         tracing::warn!(
+            target: "sparkles::governance",
             error = %e,
             "skipping governance pending-cleanup replay at startup"
         );

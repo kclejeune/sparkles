@@ -604,7 +604,7 @@ fn stdin_reader(compression: Option<Codec>) -> Result<Box<dyn Read + Send>> {
     }
     let (codec, warning) = Codec::detect(compression, &head[..n], None)?;
     if let Some(w) = warning {
-        tracing::warn!("{w}");
+        tracing::warn!(target: "sparkles::tools::convert", "{w}");
     }
     if !codec.supported() {
         bail!("stdin: built without {codec}");

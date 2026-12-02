@@ -79,7 +79,7 @@ impl McpServer {
         })
         .await
         .unwrap_or_else(|e| {
-            tracing::error!(request_id, "MCP completion panicked: {e}");
+            tracing::error!(target: "sparkles::mcp::complete", request_id, "MCP completion panicked: {e}");
             Err(ContextError::Tool(super::errors::ToolError::internal(
                 &request_id,
             )))

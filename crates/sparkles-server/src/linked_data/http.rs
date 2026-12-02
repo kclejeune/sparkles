@@ -330,7 +330,7 @@ async fn handle_lookup(
     );
     let rendered = blocking(move || {
         let catalog = st_c.resources.read().map_err(|e| {
-            tracing::warn!("linked-data catalog read failed: {e:?}");
+            tracing::warn!(target: "sparkles::linked_data::http", "linked-data catalog read failed: {e:?}");
             err_code(
                 StatusCode::SERVICE_UNAVAILABLE,
                 "catalog-unreadable",

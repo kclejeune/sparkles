@@ -265,7 +265,7 @@ pub fn for_serve(path: &Path, data_dir: &Path, own_auth: bool) -> Result<ServeAd
     }
     for line in report.text().lines() {
         if !line.is_empty() {
-            tracing::info!("fuseki-config: {line}");
+            tracing::info!(target: "sparkles::fuseki_config", "fuseki-config: {line}");
         }
     }
     if report.has_unsupported() {
@@ -304,6 +304,7 @@ pub fn for_serve(path: &Path, data_dir: &Path, own_auth: bool) -> Result<ServeAd
             ));
             if let Some(t) = &ds.tdb {
                 tracing::warn!(
+                    target: "sparkles::fuseki_config",
                     "fuseki-config: /{} starts empty; export Fuseki's database at {} with \
                      tdb2.tdbdump and load it with sparkles load or POST /{}/data",
                     ds.name,
@@ -395,7 +396,7 @@ pub fn start(
                 .aggregate_errors()
                 .set(*m)
                 .with_context(|| format!("--fuseki-config: the aggregate errors of /{name}"))?;
-            tracing::info!("fuseki-config: /{name} reads aggregate errors as {m}");
+            tracing::info!(target: "sparkles::fuseki_config", "fuseki-config: /{name} reads aggregate errors as {m}");
         }
     }
     for (name, path, graph) in &add.data {
@@ -412,7 +413,7 @@ pub fn start(
                 &sparkles::guard::WriteOptions::default(),
             )
             .with_context(|| format!("--fuseki-config: loading {} into /{name}", path.display()))?;
-        tracing::info!("fuseki-config: loaded {} into /{name}", path.display());
+        tracing::info!(target: "sparkles::fuseki_config", "fuseki-config: loaded {} into /{name}", path.display());
         #[cfg(test)]
         crate::startup::step_hook(name);
     }
@@ -436,7 +437,7 @@ pub fn start(
             ds.dataset
                 .set_query_reasoning(Some(setting))
                 .with_context(|| format!("--fuseki-config: the query-time reasoning of /{name}"))?;
-            tracing::info!("fuseki-config: /{name} answers queries with reasoning={mode}");
+            tracing::info!(target: "sparkles::fuseki_config", "fuseki-config: /{name} answers queries with reasoning={mode}");
         }
         if r.demand_only || ds.read_reasoning().is_some() {
             continue;
@@ -478,6 +479,7 @@ pub fn start(
             None,
         );
         tracing::info!(
+            target: "sparkles::fuseki_config",
             "fuseki-config: materializing the inferences of /{name} (task {})",
             task.id
         );

@@ -1164,7 +1164,7 @@ impl Auth {
                         Some(Peer::Unix) => "the Unix socket".into(),
                         None => "an unknown peer".into(),
                     };
-                    tracing::warn!("ignored proxy identity headers from untrusted {from}");
+                    tracing::warn!(target: "sparkles::auth::policy", "ignored proxy identity headers from untrusted {from}");
                 }
             }
         }
@@ -1358,7 +1358,7 @@ impl Auth {
             (Err(e), _) | (_, Err(e)) => {
                 // retried at the next request that asserts the groups
                 self.refreshed.lock().remove(&key);
-                tracing::error!("cannot record the groups of {key}: {e:#}");
+                tracing::error!(target: "sparkles::auth::policy", "cannot record the groups of {key}: {e:#}");
             }
         }
     }
@@ -1381,7 +1381,7 @@ impl Auth {
         let verified = match oidc.verify_access_token(token, resource).await {
             Ok(c) => c,
             Err(e) => {
-                tracing::debug!("access token refused: {e}");
+                tracing::debug!(target: "sparkles::auth::policy", "access token refused: {e}");
                 return Err(err(jwt_failure(&e)));
             }
         };
@@ -1393,6 +1393,7 @@ impl Auth {
         };
         let Some(name) = jwt::name_claim(&claims, cfg.api_name_claim()) else {
             tracing::debug!(
+                target: "sparkles::auth::policy",
                 "access token refused: it has no {} claim",
                 cfg.api_name_claim()
             );
@@ -1455,7 +1456,7 @@ impl Auth {
         let claims = match cf.verify(token.trim()).await {
             Ok(c) => c,
             Err(e) => {
-                tracing::debug!("Cloudflare Access assertion refused: {e}");
+                tracing::debug!(target: "sparkles::auth::policy", "Cloudflare Access assertion refused: {e}");
                 return Err(err(jwt_failure(&e)));
             }
         };

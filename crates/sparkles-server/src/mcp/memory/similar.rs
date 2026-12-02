@@ -148,6 +148,7 @@ impl Tools<'_> {
                 }
                 (Err(e), _) | (_, Err(e)) => {
                     tracing::info!(
+                        target: "sparkles::mcp::memory::similar",
                         dataset = ds.name,
                         "similar_queries ranks by text alone: the embedding failed: {e}"
                     );

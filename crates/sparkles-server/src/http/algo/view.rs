@@ -1009,6 +1009,7 @@ pub(crate) async fn run(
                 .map_err(|e| super::super::with_timeout(e.into(), timeout))?,
         );
         tracing::debug!(
+            target: "sparkles::http::algo::view",
             "/{}: view-only {} run in {:?}",
             ds.name,
             req.algorithm,
@@ -1048,7 +1049,7 @@ fn keep_answered(
         return true;
     }
     if held.settle(bytes).is_err() {
-        tracing::debug!("a view-only result the cache refused could not be charged again");
+        tracing::debug!(target: "sparkles::http::algo::view", "a view-only result the cache refused could not be charged again");
     }
     false
 }

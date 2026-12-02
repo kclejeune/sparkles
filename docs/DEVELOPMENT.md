@@ -299,13 +299,16 @@ For reasoner debugging with unoptimized code and full variable information, run:
 CARGO_PROFILE_DEV_DEBUG=true mbx test -p sparkles-reasoner --config 'profile.dev.package.sparkles-reasoner.opt-level=0'
 ```
 
-The server crate has no library target, so its unit-test binary and the binary that its
-integration tests run each compile the whole crate. In a debug build each of those rustc
-processes peaks at about 10 GB, mostly while it collects monomorphized items, and a
-build that runs both at once needs about 20 GB. `mise run test` therefore first runs
-`mbx test --workspace --no-run --bin sparkles` to build the unit-test binary on its own,
-and only then runs nextest. That keeps the peak near 10 GB and costs a few minutes of build
-time, because the two server compiles do not overlap.
+The server crate keeps its implementation in the `sparkles_server` library at `src/lib.rs`,
+and `src/main.rs` is a thin `sparkles` executable with `test = false` that links that
+ordinary library. A debug test build still performs two heavy compiles of the server
+implementation, one for the `cfg(test)` library unit-test harness and one for the ordinary
+library linked by the `sparkles` binary. Each rustc process peaks at about 10 GB of memory,
+mostly while collecting monomorphized items, so running both at once needs about 20 GB.
+`mise run test` and CI therefore schedule the two server compiles in separate steps,
+running `mbx test --workspace --no-run --lib` to build the library unit-test harnesses
+first and running nextest afterwards. That keeps peak memory near 10 GB and avoids
+overlapping the two server compiles.
 
 No single test should dominate a run, since nextest ends only when its slowest test does.
 A test that loops over independent configurations, such as the crash images of each
@@ -1348,10 +1351,11 @@ manual **compatibility-features** input.
 | Jena clients | Jena's own HTTP clients against the debug server binary (`mise run test:jena-clients`). |
 | Features | A manual run with **compatibility-features** checked runs six jobs through `scripts/test-features.sh`, with the default features off and one feature set each. They build apart from the archive and restore the test build's cache. |
 
-The Build tests job compiles the server's binary and its unit tests in single compiler
-processes of about 7 GiB and 11 GiB on four CPUs. Built together they leave a 16 GB
-runner unresponsive, so the job builds the server's unit tests alone first with
-`mbx test --no-run --workspace --bin sparkles`. The archive commands that follow select
+The Build tests job compiles the server's non-test library (linked by the thin `sparkles`
+binary) and its `cfg(test)` library unit tests in single compiler processes of about 7 GiB
+and 11 GiB on four CPUs. Built together they leave a 16 GB runner unresponsive, so the job
+builds the workspace's library unit tests first with
+`mbx test --locked --workspace --lib --no-run`. The archive commands that follow select
 the same packages, features and profile, so they find those tests fresh and the second
 large compile starts after the first has ended. The job adds only 2 GiB of swap, where the
 Doctests job adds 16 GiB, because a large swap lets overlapping compiles thrash for the

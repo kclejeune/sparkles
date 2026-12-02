@@ -103,6 +103,7 @@ pub fn spawn(
             if st.mark_ready() {
                 let (status, ready) = crate::obs::server_status(&st);
                 tracing::info!(
+                    target: "sparkles::startup",
                     "datasets opened in {:.1?}: status {status}, ready {ready}",
                     t0.elapsed()
                 );
@@ -249,7 +250,7 @@ impl Startup {
         self.stop.store(true, Ordering::SeqCst);
         if let Some(h) = self.handle.take() {
             if !h.is_finished() {
-                tracing::info!("waiting for the datasets that are opening");
+                tracing::info!(target: "sparkles::startup", "waiting for the datasets that are opening");
             }
             let _ = h.join();
         }
@@ -299,6 +300,7 @@ fn open_all(
                                 // the first request does not make it
                                 let _ = st.get(&name);
                                 tracing::info!(
+                                    target: "sparkles::startup",
                                     "  dataset /{name} opened in {:.1?}  →  /{name}/sparql  /{name}/update  /{name}/data",
                                     t0.elapsed()
                                 );

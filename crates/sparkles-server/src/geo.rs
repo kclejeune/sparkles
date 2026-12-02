@@ -487,12 +487,12 @@ pub fn register_crs_file(path: &std::path::Path) -> Result<()> {
         .with_context(|| format!("--geo-crs: reading {}", path.display()))?;
     let n = sparkles::geo::crs::register_file(&text)
         .with_context(|| format!("--geo-crs: {}", path.display()))?;
-    tracing::info!("GeoSPARQL: {n} CRSs registered from {}", path.display());
+    tracing::info!(target: "sparkles::geo", "GeoSPARQL: {n} CRSs registered from {}", path.display());
     // the definitions whose datum shift is approximate (queries warn about them too)
     use sparkles::geo::crs;
     for (iri, _, _) in crs::registered() {
         if let Some(why) = crs::lookup(&iri).and_then(crs::approximation) {
-            tracing::warn!("--geo-crs: {why}");
+            tracing::warn!(target: "sparkles::geo", "--geo-crs: {why}");
         }
     }
     Ok(())
@@ -520,6 +520,7 @@ pub fn enable_for(st: &AppState, spec: &str) -> Result<()> {
         .with_context(|| format!("--geo: no dataset {name}"))?;
     let s = ds.dataset.indexes().geo().enable(cfg)?;
     tracing::info!(
+        target: "sparkles::geo",
         "spatial index on /{name}: {}, {} rows",
         s.state,
         s.rows.base + s.rows.overlay + s.rows.tail

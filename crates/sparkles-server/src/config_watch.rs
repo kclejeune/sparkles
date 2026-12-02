@@ -159,23 +159,26 @@ pub fn start(paths: Vec<PathBuf>) -> anyhow::Result<()> {
     paths.dedup();
     if paths.is_empty() {
         tracing::warn!(
+            target: "sparkles::config_watch",
             "--watch-config has nothing to watch: none of --settings, --model-config, \
              --auth-config, --backup-config or --rate-limit-config is given"
         );
         return Ok(());
     }
     for p in &paths {
-        tracing::info!("watching {} for changes", p.display());
+        tracing::info!(target: "sparkles::config_watch", "watching {} for changes", p.display());
     }
     let w = spawn(paths, Timing::default(), |changed| {
         let names: Vec<String> = changed.iter().map(|p| p.display().to_string()).collect();
         tracing::info!(
+            target: "sparkles::config_watch",
             "configuration changed ({}): reloading as on SIGHUP",
             names.join(", ")
         );
         // SAFETY: kill(2) with this process's own id and a signal that has a handler
         if unsafe { libc::kill(libc::getpid(), libc::SIGHUP) } != 0 {
             tracing::error!(
+                target: "sparkles::config_watch",
                 "cannot raise SIGHUP for the reload: {}",
                 std::io::Error::last_os_error()
             );

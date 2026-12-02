@@ -43,11 +43,11 @@ for s in "${sets[@]}"; do
   log="$logs/${s//,/+}.log"
   echo "==> ${runner[*]} sparkles-server [${features:-no features}]" >&2
   start=$SECONDS
-  # --bins and --tests build the unit-test binary and every integration test, and the
+  # --lib and --tests build the unit-test binary and every integration test, and the
   # integration tests run the server binary built with the same features. Doctests are
-  # left to the ordinary run, since the server has no library target.
+  # disabled on sparkles-server (`doctest = false`).
   if "${runner[@]}" -p sparkles-server --no-default-features --features "$features" \
-    --bins --tests 2>&1 | tee "$log" >&2; then
+    --lib --tests 2>&1 | tee "$log" >&2; then
     status=pass
   else
     status=FAIL

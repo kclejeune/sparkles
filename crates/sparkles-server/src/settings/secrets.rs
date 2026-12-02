@@ -473,6 +473,7 @@ impl Sealing {
         }
         let s = sealer::generate(path)?;
         tracing::info!(
+            target: "sparkles::settings::secrets",
             "generated the secrets key {}; it seals the runtime secrets of this data directory",
             path.display()
         );
@@ -609,7 +610,7 @@ impl Sealing {
             }
         }
         if migrated > 0 {
-            tracing::info!("sealed {migrated} plaintext runtime secret(s) with the secrets key");
+            tracing::info!(target: "sparkles::settings::secrets", "sealed {migrated} plaintext runtime secret(s) with the secrets key");
         }
         Ok(())
     }
@@ -915,6 +916,7 @@ fn remove_stale_temps(dir: &FsPath, matches: impl Fn(&str) -> bool) {
     }
     if removed > 0 {
         tracing::info!(
+            target: "sparkles::settings::secrets",
             "removed {removed} stale temporary file(s) of an interrupted write in {}",
             dir.display()
         );
@@ -1225,7 +1227,7 @@ async fn put_secret(
             .map_err(|e| internal(&name, e))?;
         drop(value);
         if let Err(e) = super::server::apply_with(&st, &d) {
-            tracing::error!("model configuration not rebuilt after storing secret {name}: {e}");
+            tracing::error!(target: "sparkles::settings::secrets", "model configuration not rebuilt after storing secret {name}: {e}");
         }
         tracing::info!(
             target: "sparkles::audit",
@@ -1262,6 +1264,7 @@ async fn delete_secret(
         if removed {
             if let Err(e) = super::server::apply(&st) {
                 tracing::error!(
+                    target: "sparkles::settings::secrets",
                     "model configuration not rebuilt after removing secret {name}: {e}"
                 );
             }

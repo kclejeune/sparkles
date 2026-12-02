@@ -208,9 +208,10 @@ main() {
     cp "$reuse/list.json" "$out/list.json"
     note "reusing the archive and test list of $reuse"
   else
-    # As in `mise run test`, the server's unit-test binary builds alone first, because it
-    # and the server binary each need about 10 GB of rustc memory.
-    mbx test --workspace --no-run --bin sparkles > "$out/build.log" 2>&1 || fail_log "the server test build failed" "$out/build.log"
+    # As in `mise run test`, the library unit-test binaries build before nextest builds
+    # the non-test server library and binary, because compiling both server targets at once
+    # peaks near 18-20 GB of rustc memory.
+    mbx test --workspace --no-run --lib > "$out/build.log" 2>&1 || fail_log "the server test build failed" "$out/build.log"
     # The tests an unpartitioned run selects, for the coverage check at the end. The archive
     # comes after the listing, which builds the binaries, since an archive build followed by
     # a listing built some of them again.

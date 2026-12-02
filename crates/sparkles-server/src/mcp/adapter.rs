@@ -338,7 +338,7 @@ impl ServerHandler for Adapter {
         };
         let Some(p) = principal else { return };
         let Ok(permit) = self.server.shared.subscriptions.clone().try_acquire_owned() else {
-            tracing::warn!("MCP: too many subscriptions; a session gets no change notifications");
+            tracing::warn!(target: "sparkles::mcp::adapter", "MCP: too many subscriptions; a session gets no change notifications");
             return;
         };
         let watch = Watch {
@@ -989,7 +989,7 @@ impl ServerHandler for Adapter {
                 }
                 Ok(TaskOutcome::Fallback(r)) => r.into(),
                 Err(e) => {
-                    tracing::error!("MCP tool call failed: {e}");
+                    tracing::error!(target: "sparkles::mcp::adapter", "MCP tool call failed: {e}");
                     fallback_result(Err(ToolError::internal(&ctx.id.to_string())), modern).into()
                 }
             }
@@ -2555,7 +2555,7 @@ where
                     Ok(0) => return None,
                     Ok(_) => {}
                     Err(e) => {
-                        tracing::error!("Error reading from MCP stdio stream: {e}");
+                        tracing::error!(target: "sparkles::mcp::adapter", "Error reading from MCP stdio stream: {e}");
                         return None;
                     }
                 }
@@ -2610,10 +2610,10 @@ where
                 Ok(None) => continue,
                 Err(e) => match e.classify() {
                     serde_json::error::Category::Syntax | serde_json::error::Category::Eof => {
-                        tracing::debug!("Ignoring unparsable incoming MCP message: {e}");
+                        tracing::debug!(target: "sparkles::mcp::adapter", "Ignoring unparsable incoming MCP message: {e}");
                     }
                     serde_json::error::Category::Data | serde_json::error::Category::Io => {
-                        tracing::debug!("Protocol error on incoming MCP message: {e}");
+                        tracing::debug!(target: "sparkles::mcp::adapter", "Protocol error on incoming MCP message: {e}");
                         let err_msg = ServerJsonRpcMessage::error(
                             McpError::invalid_request("Invalid request", None),
                             None,
@@ -2676,7 +2676,7 @@ where
         match adapter.clone().serve(transport).await {
             Ok(running) => {
                 let reason = running.waiting().await?;
-                tracing::debug!("MCP session ended: {reason:?}");
+                tracing::debug!(target: "sparkles::mcp::adapter", "MCP session ended: {reason:?}");
                 writer_guard.drain(STDIO_EOF_DRAIN_TIMEOUT).await;
                 return Ok(());
             }
@@ -2684,7 +2684,7 @@ where
                 writer_guard.drain(STDIO_EOF_DRAIN_TIMEOUT).await;
                 return Ok(());
             }
-            Err(e) => tracing::warn!("MCP: {e}"),
+            Err(e) => tracing::warn!(target: "sparkles::mcp::adapter", "MCP: {e}"),
         }
     }
 }

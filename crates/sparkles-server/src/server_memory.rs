@@ -159,6 +159,7 @@ pub fn pool_capacity(
     }
     let Some(avail) = available_memory() else {
         tracing::warn!(
+            target: "sparkles::server_memory",
             "the memory available to the process is unknown, so the query memory pool is off; set --total-query-memory-mb"
         );
         return None;
@@ -168,6 +169,7 @@ pub fn pool_capacity(
     let half = avail.saturating_sub(caches) / 2;
     if half < MIN_POOL {
         tracing::warn!(
+            target: "sparkles::server_memory",
             "the query memory pool defaults to {} MiB, because the host has {} MiB for the process and the caches take {} MiB",
             MIN_POOL >> 20,
             avail >> 20,

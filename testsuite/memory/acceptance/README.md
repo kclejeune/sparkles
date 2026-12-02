@@ -26,7 +26,7 @@ escaped data in the text response.
 Run the corpus from the repository root with:
 
 ```sh
-mbx test -p sparkles-server --bin sparkles memory_acceptance -- --nocapture
+mbx test -p sparkles-server --lib memory_acceptance -- --nocapture
 ```
 
 The module requires the `mcp`, `auth` and `shacl` features, which are enabled in the

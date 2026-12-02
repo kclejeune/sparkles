@@ -1057,6 +1057,7 @@ impl CreditedSessionWorker {
                 // without a request-wise replay TTL.
                 if let Some(staged) = staged {
                     tracing::warn!(
+                        target: "sparkles::mcp::session",
                         id = %staged.id(),
                         "dropping orphaned staged response routed to common SSE stream"
                     );
