@@ -1,7 +1,7 @@
 # Atlas timing invocation summaries and build configuration (item 793)
 
-The verbatim systemd scope commands and resource totals are retained in
-`atlas-scope-journal.txt`. The entries below summarize the build and run steps.
+The journaled default build command and timing scope resource totals are retained
+in `atlas-scope-journal.txt`. The entries below summarize the build and run steps.
 
 ## 1. Default timing binary build (atlas)
 Source: commit 1c2b1bd0f1a81cb875ac58a7673c4f49c3a2bb3c (tree 39be323095b28e468849a6831c85015b814ec2a6)
