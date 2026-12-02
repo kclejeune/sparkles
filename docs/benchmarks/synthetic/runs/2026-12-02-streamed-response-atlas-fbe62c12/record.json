@@ -1,0 +1,858 @@
+{
+  "suite": "synthetic",
+  "scale": "1.05m",
+  "kind": "manual isolated A/B with route probe and instruction counts",
+  "scope": "roadmap item 534, isolated streamed response hand-off confirmation",
+  "host": {
+    "name": "atlas",
+    "cpu": "Intel Core i5-13500",
+    "kernel": "7.3.3",
+    "role": "quiet Intel benchmark worker",
+    "locks": [
+      "~/lanes/.bench.lock",
+      "~/lanes/.heavy.lock"
+    ],
+    "memory_max": "12G",
+    "units": [
+      "wd-x14-534-p1-1t (timing-p1-1t.sh, 2026-12-02T04:23:24Z to 2026-12-02T05:58:51Z)",
+      "wd-x14-534-confirm (timing-confirm.sh, 2026-12-02T06:01:53Z to 2026-12-02T14:49:50Z)",
+      "wd-x14-534-p3 (timing-p3.sh, 2026-12-02T14:51:21Z to 2026-12-02T15:38:30Z)",
+      "wd-x14-534-insn.service (run-insn.sh, 2026-12-02T16:01:52Z to 2026-12-02T16:07:56Z)"
+    ]
+  },
+  "source": {
+    "base": {
+      "commit": "5369883f3fc54763ee0852932b177e037d59c2d1",
+      "tree": "8bd93d85c64623e47caf374af0d7ad173ccc9206",
+      "note": "first parent of fbe62c12, immediately before item 534 merged into batch 59"
+    },
+    "tip": {
+      "commit": "fbe62c12fcd214369de8fae1b762bcee343b3679",
+      "tree": "6e99b9c8fd2850ec70af35a6ed96443a8971c90e",
+      "note": "merge commit of lane/handoff-534 into batch/59 (8 commits including merge)"
+    },
+    "commits_between": 8
+  },
+  "native_sha256": {
+    "sparkles-base": "3bc2f682db2626939e4e0a4c90a7da8c86e7fb4a569dbf801e6e5a3e2762166b",
+    "sparkles-tip": "2f2e6ad607df6de8c72c2949e93e62449c8aa67f79fc55f613ff73c4286bbb28"
+  },
+  "native_compiler": [
+    "rustc version 1.99.1 (58cf8f9c3 2026-10-13)",
+    "Linker: LLD 23.1.1",
+    "GCC: (GNU) 16.2.0",
+    "clang version 21.1.8"
+  ],
+  "provenance": {
+    "data": {
+      "file": "people-100000.nt.zst",
+      "triples": 1052807,
+      "sha256": "befe6b2d417c379b1abf871abe95b8e8712637ad02f479c2aeffa735b188f4d3"
+    },
+    "harness": {
+      "nsc_bench_remote_sha256": "f5ead3f30a309d88fc61cbc948e4d708bc8a798f8815373673d0860ea1c28959",
+      "nsc_bench_summary_sha256": "68d81bc64df927bec7205b1680d7c20e330fd5e732599449f930699b7a26361d",
+      "probe_script_sha256": "a58bb99021b1877abdb4e7258c00dc23510bb7e7f3fcfbb5e67208c078c6b176"
+    }
+  },
+  "method": {
+    "format": "application/x-sparkles+json",
+    "client": "curl for timing cells; Python http.client for route probe and request-insn.py",
+    "real_cost_classification": "repository real-cost classification: slower when the lower end of the 95% bootstrap interval of the median per-round ratio is above 1 and more than 0.5 us is added",
+    "x14_sub300us_intel_gate": "X14 sub-0.3 ms Intel gate (PLAN.md, BENCHMARKING.md): scripts/x08-gates/latency.sh, at least 12 rounds of 200 to 300 requests, both orders with scripts/x08-gates/combine.py position-bias cancellation, same-binary control and matched build configurations, passing at upper 95% CI <= 1.02 or median added time <= 0.5 us; gate remains open (1t-sub300us-streaming is shorter diagnostic evidence)",
+    "validity_rule": "nsc-bench-summary.py: same-binary spread at most 3% over queries >= 0.3 ms and every server process within 5% of the median process speed",
+    "route_probe": "separate probe-routes-and-streaming.py run classifies cold, 3 warm-up and 10 steady default (auto) requests per query at 1t and 12t using JSON access logs (cursor_status) and HTTP framing, and tests explicit execution=streaming early chunked commit and client-disconnect cleanup on export-500k (polling /metrics within a 10 s deadline without recording disconnect-to-cancellation latency)",
+    "instruction_counts": "scripts/request-insn.py on atlas, 4 rounds of A,B,B,A x 30 requests (5 warm-up, max window 1500 ms), 20 queries x 3 modes (streaming, auto, eager), server CPU 2, client CPU 4, 1 Rayon thread, spinners on, kernel instructions unavailable (perf_event_paranoid 2); ran under ~/lanes/.bench.lock and ~/lanes/.heavy.lock with load recorded before and after (no separate 15 s preflight report)"
+  },
+  "measurement": {
+    "cells": {
+      "1t-streaming": {
+        "rounds": 10,
+        "reps": 12,
+        "warmup": 3,
+        "rayon_threads": 1,
+        "server_cpu": "2",
+        "client_cpu": "4",
+        "spinners": true,
+        "spin_loop": "user",
+        "execution": "streaming,streaming",
+        "orders": [
+          "A B B A",
+          "B A A B"
+        ],
+        "queries": [
+          "class-predicate-list",
+          "class-predicates",
+          "contains",
+          "count-all",
+          "distinct-join",
+          "distinct-obj",
+          "employee-docs",
+          "exists-join",
+          "export-500k",
+          "expr-agg-arg",
+          "expr-bind-group",
+          "expr-order-key",
+          "group-avg",
+          "knows-reach",
+          "lang-filter",
+          "minus",
+          "not-exists",
+          "optional-chain",
+          "optional-count",
+          "order-by-full",
+          "path-plus",
+          "predicate-counts",
+          "predicate-subjects",
+          "range-topk",
+          "regex-iri",
+          "star-join",
+          "star-lookup",
+          "subquery-agg",
+          "two-hop-count",
+          "types-grouped",
+          "values-star"
+        ],
+        "pairs": {
+          "A-B": {
+            "validity": {
+              "spread": 0.023384254863101472,
+              "queries": 20,
+              "unjudged": 0,
+              "speed_min": 0.9887091049382921,
+              "speed_max": 1.0169876445359134,
+              "max_spread": 0.03,
+              "max_drift": 0.05,
+              "valid": true
+            },
+            "answers_not_same": {},
+            "errors": {},
+            "missing": []
+          }
+        }
+      },
+      "1t-auto-r2": {
+        "rounds": 10,
+        "reps": 14,
+        "warmup": 3,
+        "rayon_threads": 1,
+        "server_cpu": "2",
+        "client_cpu": "4",
+        "spinners": true,
+        "spin_loop": "user",
+        "execution": ",",
+        "orders": [
+          "A B B A",
+          "B A A B"
+        ],
+        "queries": [
+          "class-predicate-list",
+          "class-predicates",
+          "contains",
+          "count-all",
+          "distinct-join",
+          "distinct-obj",
+          "employee-docs",
+          "exists-join",
+          "export-500k",
+          "expr-agg-arg",
+          "expr-bind-group",
+          "expr-order-key",
+          "group-avg",
+          "knows-reach",
+          "lang-filter",
+          "minus",
+          "not-exists",
+          "optional-chain",
+          "optional-count",
+          "order-by-full",
+          "path-plus",
+          "predicate-counts",
+          "predicate-subjects",
+          "range-topk",
+          "regex-iri",
+          "star-join",
+          "star-lookup",
+          "subquery-agg",
+          "two-hop-count",
+          "types-grouped",
+          "values-star"
+        ],
+        "pairs": {
+          "A-B": {
+            "validity": {
+              "spread": 0.026412029271919102,
+              "queries": 20,
+              "unjudged": 0,
+              "speed_min": 0.9899737152618195,
+              "speed_max": 1.0408897674576871,
+              "max_spread": 0.03,
+              "max_drift": 0.05,
+              "valid": true
+            },
+            "answers_not_same": {},
+            "errors": {},
+            "missing": []
+          }
+        }
+      },
+      "1t-eager": {
+        "rounds": 10,
+        "reps": 12,
+        "warmup": 3,
+        "rayon_threads": 1,
+        "server_cpu": "2",
+        "client_cpu": "4",
+        "spinners": true,
+        "spin_loop": "user",
+        "execution": "eager,eager",
+        "orders": [
+          "A B B A",
+          "B A A B"
+        ],
+        "queries": [
+          "class-predicate-list",
+          "class-predicates",
+          "contains",
+          "count-all",
+          "distinct-join",
+          "distinct-obj",
+          "employee-docs",
+          "exists-join",
+          "export-500k",
+          "expr-agg-arg",
+          "expr-bind-group",
+          "expr-order-key",
+          "group-avg",
+          "knows-reach",
+          "lang-filter",
+          "minus",
+          "not-exists",
+          "optional-chain",
+          "optional-count",
+          "order-by-full",
+          "path-plus",
+          "predicate-counts",
+          "predicate-subjects",
+          "range-topk",
+          "regex-iri",
+          "star-join",
+          "star-lookup",
+          "subquery-agg",
+          "two-hop-count",
+          "types-grouped",
+          "values-star"
+        ],
+        "pairs": {
+          "A-B": {
+            "validity": {
+              "spread": 0.027668129524567542,
+              "queries": 21,
+              "unjudged": 0,
+              "speed_min": 0.9880948694377252,
+              "speed_max": 1.0124338510577746,
+              "max_spread": 0.03,
+              "max_drift": 0.05,
+              "valid": true
+            },
+            "answers_not_same": {},
+            "errors": {},
+            "missing": []
+          }
+        }
+      },
+      "1t-sub300us-streaming": {
+        "rounds": 12,
+        "reps": 50,
+        "warmup": 3,
+        "rayon_threads": 1,
+        "server_cpu": "2",
+        "client_cpu": "4",
+        "spinners": true,
+        "spin_loop": "user",
+        "execution": "streaming,streaming",
+        "orders": [
+          "A B B A",
+          "B A A B"
+        ],
+        "queries": [
+          "count-all",
+          "distinct-obj",
+          "employee-docs",
+          "minus",
+          "path-plus",
+          "predicate-counts",
+          "star-lookup",
+          "subquery-agg",
+          "types-grouped",
+          "values-star"
+        ],
+        "pairs": {
+          "A-B": {
+            "validity": null,
+            "answers_not_same": {},
+            "errors": {},
+            "missing": []
+          }
+        }
+      },
+      "12t": {
+        "rounds": 10,
+        "reps": 10,
+        "warmup": 3,
+        "rayon_threads": 12,
+        "server_cpu": "0-11",
+        "client_cpu": "12",
+        "spinners": false,
+        "spin_loop": null,
+        "execution": "streaming,streaming,,,eager,eager",
+        "orders": [
+          "A B C D E F F E D C B A",
+          "B A D C F E E F C D A B"
+        ],
+        "queries": [
+          "class-predicate-list",
+          "class-predicates",
+          "contains",
+          "count-all",
+          "distinct-join",
+          "distinct-obj",
+          "employee-docs",
+          "exists-join",
+          "export-500k",
+          "expr-agg-arg",
+          "expr-bind-group",
+          "expr-order-key",
+          "group-avg",
+          "knows-reach",
+          "lang-filter",
+          "minus",
+          "not-exists",
+          "optional-chain",
+          "optional-count",
+          "order-by-full",
+          "path-plus",
+          "predicate-counts",
+          "predicate-subjects",
+          "range-topk",
+          "regex-iri",
+          "star-join",
+          "star-lookup",
+          "subquery-agg",
+          "two-hop-count",
+          "types-grouped",
+          "values-star"
+        ],
+        "pairs": {
+          "A-B": {
+            "validity": {
+              "spread": 0.12477689463622454,
+              "queries": 20,
+              "unjudged": 0,
+              "speed_min": 0.9006289429727915,
+              "speed_max": 1.0448101393824376,
+              "max_spread": 0.03,
+              "max_drift": 0.05,
+              "valid": false
+            },
+            "answers_not_same": {},
+            "errors": {},
+            "missing": []
+          },
+          "C-D": {
+            "validity": {
+              "spread": 0.14332696787083776,
+              "queries": 21,
+              "unjudged": 0,
+              "speed_min": 0.9722138366050896,
+              "speed_max": 1.0300505241376072,
+              "max_spread": 0.03,
+              "max_drift": 0.05,
+              "valid": false
+            },
+            "answers_not_same": {},
+            "errors": {},
+            "missing": []
+          },
+          "E-F": {
+            "validity": {
+              "spread": 0.12448095222679334,
+              "queries": 21,
+              "unjudged": 0,
+              "speed_min": 0.9723909195655709,
+              "speed_max": 1.0274983546657916,
+              "max_spread": 0.03,
+              "max_drift": 0.05,
+              "valid": false
+            },
+            "answers_not_same": {},
+            "errors": {},
+            "missing": []
+          },
+          "E-A": {
+            "validity": {
+              "spread": 0.16832546319635444,
+              "queries": 21,
+              "unjudged": 0,
+              "speed_min": 0.902223001758451,
+              "speed_max": 1.0466593901699275,
+              "max_spread": 0.03,
+              "max_drift": 0.05,
+              "valid": false
+            },
+            "answers_not_same": {},
+            "errors": {},
+            "missing": []
+          },
+          "F-B": {
+            "validity": {
+              "spread": 0.1133616558348367,
+              "queries": 21,
+              "unjudged": 0,
+              "speed_min": 0.9270259950275471,
+              "speed_max": 1.0153073193387714,
+              "max_spread": 0.03,
+              "max_drift": 0.05,
+              "valid": false
+            },
+            "answers_not_same": {},
+            "errors": {},
+            "missing": []
+          },
+          "F-D": {
+            "validity": {
+              "spread": 0.1280549998855125,
+              "queries": 21,
+              "unjudged": 0,
+              "speed_min": 0.972747771244758,
+              "speed_max": 1.030616222376758,
+              "max_spread": 0.03,
+              "max_drift": 0.05,
+              "valid": false
+            },
+            "answers_not_same": {},
+            "errors": {},
+            "missing": []
+          }
+        }
+      },
+      "12t-rerun": {
+        "rounds": 12,
+        "reps": 20,
+        "warmup": 3,
+        "rayon_threads": 12,
+        "server_cpu": "0-11",
+        "client_cpu": "12",
+        "spinners": false,
+        "spin_loop": null,
+        "execution": "streaming,streaming,,,eager,eager",
+        "orders": [
+          "A B C D E F F E D C B A",
+          "B A D C F E E F C D A B"
+        ],
+        "queries": [
+          "class-predicate-list",
+          "class-predicates",
+          "export-500k",
+          "expr-agg-arg",
+          "group-avg",
+          "optional-chain",
+          "order-by-full",
+          "star-join",
+          "subquery-agg",
+          "two-hop-count"
+        ],
+        "pairs": {
+          "A-B": {
+            "validity": {
+              "spread": 0.08747896376722042,
+              "queries": 9,
+              "unjudged": 0,
+              "speed_min": 0.9558797006116875,
+              "speed_max": 1.0661278353181871,
+              "max_spread": 0.03,
+              "max_drift": 0.05,
+              "valid": false
+            },
+            "answers_not_same": {},
+            "errors": {},
+            "missing": []
+          },
+          "C-D": {
+            "validity": {
+              "spread": 0.10807428315505518,
+              "queries": 9,
+              "unjudged": 0,
+              "speed_min": 0.9720260799868126,
+              "speed_max": 1.0294380330281467,
+              "max_spread": 0.03,
+              "max_drift": 0.05,
+              "valid": false
+            },
+            "answers_not_same": {},
+            "errors": {},
+            "missing": []
+          },
+          "E-F": {
+            "validity": {
+              "spread": 0.10081678795481697,
+              "queries": 9,
+              "unjudged": 0,
+              "speed_min": 0.9629620564345204,
+              "speed_max": 1.029877856966191,
+              "max_spread": 0.03,
+              "max_drift": 0.05,
+              "valid": false
+            },
+            "answers_not_same": {},
+            "errors": {},
+            "missing": []
+          },
+          "E-A": {
+            "validity": {
+              "spread": 0.10081678795481697,
+              "queries": 9,
+              "unjudged": 0,
+              "speed_min": 0.9532859047056692,
+              "speed_max": 1.0632348792142226,
+              "max_spread": 0.03,
+              "max_drift": 0.05,
+              "valid": false
+            },
+            "answers_not_same": {},
+            "errors": {},
+            "missing": []
+          },
+          "F-B": {
+            "validity": {
+              "spread": 0.08934398866338267,
+              "queries": 9,
+              "unjudged": 0,
+              "speed_min": 0.9654924686208425,
+              "speed_max": 1.0325841063581345,
+              "max_spread": 0.03,
+              "max_drift": 0.05,
+              "valid": false
+            },
+            "answers_not_same": {},
+            "errors": {},
+            "missing": []
+          },
+          "F-D": {
+            "validity": {
+              "spread": 0.11368535842580374,
+              "queries": 9,
+              "unjudged": 0,
+              "speed_min": 0.9627802934825905,
+              "speed_max": 1.0296834633884187,
+              "max_spread": 0.03,
+              "max_drift": 0.05,
+              "valid": false
+            },
+            "answers_not_same": {},
+            "errors": {},
+            "missing": []
+          }
+        }
+      },
+      "1t-auto": {
+        "rounds": 10,
+        "reps": 12,
+        "warmup": 3,
+        "rayon_threads": 1,
+        "server_cpu": "2",
+        "client_cpu": "4",
+        "spinners": true,
+        "spin_loop": "user",
+        "execution": ",",
+        "orders": [
+          "A B B A",
+          "B A A B"
+        ],
+        "queries": [
+          "class-predicate-list",
+          "class-predicates",
+          "contains",
+          "count-all",
+          "distinct-join",
+          "distinct-obj",
+          "employee-docs",
+          "exists-join",
+          "export-500k",
+          "expr-agg-arg",
+          "expr-bind-group",
+          "expr-order-key",
+          "group-avg",
+          "knows-reach",
+          "lang-filter",
+          "minus",
+          "not-exists",
+          "optional-chain",
+          "optional-count",
+          "order-by-full",
+          "path-plus",
+          "predicate-counts",
+          "predicate-subjects",
+          "range-topk",
+          "regex-iri",
+          "star-join",
+          "star-lookup",
+          "subquery-agg",
+          "two-hop-count",
+          "types-grouped",
+          "values-star"
+        ],
+        "pairs": {
+          "A-B": {
+            "validity": {
+              "spread": 0.031053275942904413,
+              "queries": 20,
+              "unjudged": 0,
+              "speed_min": 0.9873356529698152,
+              "speed_max": 1.011502943414219,
+              "max_spread": 0.03,
+              "max_drift": 0.05,
+              "valid": false
+            },
+            "answers_not_same": {},
+            "errors": {},
+            "missing": []
+          }
+        }
+      },
+      "1t-syscall-streaming": {
+        "rounds": 10,
+        "reps": 10,
+        "warmup": 3,
+        "rayon_threads": 1,
+        "server_cpu": "2",
+        "client_cpu": "4",
+        "spinners": true,
+        "spin_loop": "syscall",
+        "execution": "streaming,streaming",
+        "orders": [
+          "A B B A",
+          "B A A B"
+        ],
+        "queries": [
+          "class-predicate-list",
+          "class-predicates",
+          "contains",
+          "count-all",
+          "distinct-join",
+          "distinct-obj",
+          "employee-docs",
+          "exists-join",
+          "export-500k",
+          "expr-agg-arg",
+          "expr-bind-group",
+          "expr-order-key",
+          "group-avg",
+          "knows-reach",
+          "lang-filter",
+          "minus",
+          "not-exists",
+          "optional-chain",
+          "optional-count",
+          "order-by-full",
+          "path-plus",
+          "predicate-counts",
+          "predicate-subjects",
+          "range-topk",
+          "regex-iri",
+          "star-join",
+          "star-lookup",
+          "subquery-agg",
+          "two-hop-count",
+          "types-grouped",
+          "values-star"
+        ],
+        "pairs": {
+          "A-B": {
+            "validity": {
+              "spread": 0.05074519109228659,
+              "queries": 20,
+              "unjudged": 0,
+              "speed_min": 0.9873100559142017,
+              "speed_max": 1.0203721414297704,
+              "max_spread": 0.03,
+              "max_drift": 0.05,
+              "valid": false
+            },
+            "answers_not_same": {},
+            "errors": {},
+            "missing": []
+          }
+        }
+      },
+      "1t-syscall-auto": {
+        "rounds": 10,
+        "reps": 10,
+        "warmup": 3,
+        "rayon_threads": 1,
+        "server_cpu": "2",
+        "client_cpu": "4",
+        "spinners": true,
+        "spin_loop": "syscall",
+        "execution": ",",
+        "orders": [
+          "A B B A",
+          "B A A B"
+        ],
+        "queries": [
+          "class-predicate-list",
+          "class-predicates",
+          "contains",
+          "count-all",
+          "distinct-join",
+          "distinct-obj",
+          "employee-docs",
+          "exists-join",
+          "export-500k",
+          "expr-agg-arg",
+          "expr-bind-group",
+          "expr-order-key",
+          "group-avg",
+          "knows-reach",
+          "lang-filter",
+          "minus",
+          "not-exists",
+          "optional-chain",
+          "optional-count",
+          "order-by-full",
+          "path-plus",
+          "predicate-counts",
+          "predicate-subjects",
+          "range-topk",
+          "regex-iri",
+          "star-join",
+          "star-lookup",
+          "subquery-agg",
+          "two-hop-count",
+          "types-grouped",
+          "values-star"
+        ],
+        "pairs": {
+          "A-B": {
+            "validity": {
+              "spread": 0.05187796954306312,
+              "queries": 20,
+              "unjudged": 0,
+              "speed_min": 0.9812692289063706,
+              "speed_max": 1.0214854913058946,
+              "max_spread": 0.03,
+              "max_drift": 0.05,
+              "valid": false
+            },
+            "answers_not_same": {},
+            "errors": {},
+            "missing": []
+          }
+        }
+      },
+      "1t-syscall-eager": {
+        "rounds": 10,
+        "reps": 10,
+        "warmup": 3,
+        "rayon_threads": 1,
+        "server_cpu": "2",
+        "client_cpu": "4",
+        "spinners": true,
+        "spin_loop": "syscall",
+        "execution": "eager,eager",
+        "orders": [
+          "A B B A",
+          "B A A B"
+        ],
+        "queries": [
+          "class-predicate-list",
+          "class-predicates",
+          "contains",
+          "count-all",
+          "distinct-join",
+          "distinct-obj",
+          "employee-docs",
+          "exists-join",
+          "export-500k",
+          "expr-agg-arg",
+          "expr-bind-group",
+          "expr-order-key",
+          "group-avg",
+          "knows-reach",
+          "lang-filter",
+          "minus",
+          "not-exists",
+          "optional-chain",
+          "optional-count",
+          "order-by-full",
+          "path-plus",
+          "predicate-counts",
+          "predicate-subjects",
+          "range-topk",
+          "regex-iri",
+          "star-join",
+          "star-lookup",
+          "subquery-agg",
+          "two-hop-count",
+          "types-grouped",
+          "values-star"
+        ],
+        "pairs": {
+          "A-B": {
+            "validity": {
+              "spread": 0.0594232157875787,
+              "queries": 21,
+              "unjudged": 0,
+              "speed_min": 0.9796153171576719,
+              "speed_max": 1.0465690975516033,
+              "max_spread": 0.03,
+              "max_drift": 0.05,
+              "valid": false
+            },
+            "answers_not_same": {},
+            "errors": {},
+            "missing": []
+          }
+        }
+      }
+    },
+    "answers": "Every arm in every cell returned identical sorted TSV answers, row counts and ORDER BY digests across the queries exercised in that cell (all 31 queries in full-matrix cells 1t-streaming, 1t-auto-r2, 1t-eager, 12t, 1t-auto and 1t-syscall-*; 10 exercised queries in 1t-sub300us-streaming and 12t-rerun).",
+    "validity_authority": "per-cell pairs.<pair>.validity",
+    "valid_1t_modes": [
+      "1t-streaming",
+      "1t-auto-r2",
+      "1t-eager"
+    ],
+    "primary_1t_modes_valid": true,
+    "all_cells_valid": false,
+    "valid_note": "Primary 1-thread cells 1t-streaming, 1t-auto-r2 and 1t-eager passed nsc-bench-summary.py validity (spreads 2.3%, 2.6%, 2.8% <= 3%; process speeds within 5%). Cell 1t-sub300us-streaming is shorter diagnostic evidence (12 rounds x 50 reps, streaming only, omits predicate-subjects, validity null) and does not satisfy X14's sub-0.3 ms Intel gate. Both 12-thread SPIN=0 passes (spreads 12.4%-14.3% pass 1, 8.7%-10.8% rerun; streaming pair process speeds outside 5% in both passes), 1t-auto (spread 3.1%) and the 1t-syscall-* cells (spreads 5.1%-5.9%) failed validity and remain diagnostic observations.",
+    "instruction_attribution": {
+      "queries": 20,
+      "modes": [
+        "streaming",
+        "auto",
+        "eager"
+      ],
+      "rayon_threads": 1,
+      "kernel_instructions_available": false,
+      "total_cells": 60,
+      "increase_flags": 0,
+      "unflagged_small_increases_within_noise_band": [
+        "count-all auto (1.0009x, 95% CI 1.0000-1.0024)",
+        "count-all eager (1.0013x, 95% CI 1.0005-1.0024)"
+      ],
+      "unambiguous_decrease_flags": [
+        "distinct-obj streaming (0.9782x, ctx-sw 7.00->5.00)",
+        "predicate-subjects streaming (0.9798x, ctx-sw 7.00->5.00)",
+        "minus auto (0.9955x, ctx-sw 5.07->3.70)",
+        "minus streaming (0.9963x, ctx-sw 7.00->5.00)",
+        "optional-chain streaming (0.9976x, ctx-sw 18.62->17.82)"
+      ],
+      "bimodal_decrease_flags": [
+        "count-all streaming (0.9740x, 95% CI 0.9702-0.9810, bimodal B, inconclusive pending rerun; ctx-sw 7.22->5.05)"
+      ],
+      "context_switch_note": "Single-batch streaming samples typically dropped about two context switches per request (7.00 to 5.00), and the four default queries that moved predominantly to in-place draining dropped 0.50 to 1.50 context switches per request; multi-batch and larger queries varied."
+    }
+  },
+  "assessment_version": 1
+}

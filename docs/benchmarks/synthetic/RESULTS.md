@@ -1523,3 +1523,152 @@ of `group-avg` read 1.048, `path-plus` 1.049, `contains` 1.035, `regex-iri` 1.03
 12 threads the server execution time of `expr-agg-arg` read 1.051 streamed and 1.061 in
 default execution, while its eager execution time read 0.984. Roadmap item 1680
 investigates these observations.
+
+#### Isolated confirmation of fbe62c12 against 5369883f
+
+A second quiet atlas run isolated item 534 by timing `fbe62c12` against its first parent
+`5369883f` (an eight-commit range touching only cursor writers, result encoders, HTTP
+hand-off and streaming observability) at 1.05M triples in native JSON. Every arm in every
+cell returned identical sorted TSV answers, row counts and ORDER BY digests across the
+queries exercised in that cell: all 31 queries in each full-matrix cell, and the 10
+exercised queries in `1t-sub300us-streaming` and `12t-rerun`. The
+[isolated run record](runs/2026-12-02-streamed-response-atlas-fbe62c12/README.md) retains
+all samples, timing preflight checks, route logs and hardware-counter measurements.
+
+All three primary one-thread cells (`1t-streaming`, `1t-auto-r2` and `1t-eager`, pinned to
+CPU 2 with curl on CPU 4 and user-space idle spinners, ten rounds of 12 to 14 requests)
+passed `scripts/nsc-bench-summary.py`'s validity diagnostic with same-binary spreads of
+2.3%, 2.6% and 2.8% against the 3% limit and server-process speeds of 0.989 to 1.017,
+0.990 to 1.041 and 0.988 to 1.012 against the 5% limit. Their geometric mean ratios were
+0.990 execution and 1.002 wall time in streaming, 0.999 execution and 1.002 wall time in
+default execution, and 1.000 execution and 0.994 wall time in eager execution. Under the
+repository's real-cost classification (lower 95% confidence bound above 1.0 and more than
+0.5 µs added), these valid one-thread cells record 28 slower observations across 13 queries
+(listed per query under item 1680), plus an initial `subquery-agg` streaming execution
+increase and two spinner-floor short wall-time shifts.
+
+The repository's real-cost classification differs from X14's sub-0.3 ms Intel gate, which
+requires `scripts/x08-gates/latency.sh`, at least twelve rounds of 200 to 300 requests in
+both orders combined through `scripts/x08-gates/combine.py` to cancel position bias, a
+same-binary control and matched build configurations, passing when the upper 95% confidence
+bound is at most 1.02 or median added time is at most 0.5 µs. Reapplying those numerical
+thresholds to the archived one-thread execution intervals gives one miss in primary
+`1t-streaming`: `subquery-agg` added 5.5 µs with an upper bound of 1.0468 (`1.0335`,
+interval `1.0144 to 1.0468`). As shorter diagnostic evidence, cell `1t-sub300us-streaming`
+re-timed ten sub-0.3 ms queries under streaming over twelve rounds of 50 requests
+(omitting `predicate-subjects` and carrying `validity: null` because none of its queries
+reaches the 0.3 ms spread floor); in that diagnostic sample, `subquery-agg` met the
+numerical thresholds (`0.9950`, 95% interval `0.9839 to 1.0079`, −0.8 µs) and the other
+nine focused queries ran faster in server execution time (`0.8835 to 0.9889`).
+`predicate-subjects` (`0.9549`, upper bound `0.9792`, −0.4 µs in `1t-streaming`) and the
+sub-0.3 ms queries in `1t-auto-r2` and `1t-eager` also met the numerical thresholds in the
+available samples. Because this archive lacks `latency.sh`'s 200 to 300-request rounds,
+position-bias cancellation, same-binary control and paired build-configuration files, the
+X14 sub-0.3 ms Intel gate remains open. As in the earlier one-thread run, short one-thread
+curl wall times sit on the 2 ms user-spinner floor, producing artificial wall-time shifts
+on `count-all` and `predicate-subjects` in `1t-streaming` and on `distinct-obj` and
+`path-plus` in `1t-sub300us-streaming`. The `1t-syscall-streaming` cell without that floor
+failed the 3% spread diagnostic at 5.1% spread and is therefore invalid; as invalid
+diagnostic observations, its short-query wall-time point estimates are 1.1% to 3.4% lower
+(`0.9657` to `0.9892`) with varying interval support, including `count-all`, whose 95%
+interval reaches 1.0 (`0.9650 to 1.0000`, point estimate 2.35% lower, noise).
+
+As in the `dcdf4726` run, both 12-thread passes without spinners (`12t` over ten rounds of
+ten requests across all 31 queries and `12t-rerun` over twelve rounds of twenty requests
+across ten selected queries) failed `nsc-bench-summary.py` validity in every mode.
+Same-binary spreads read 12.4% to 14.3% in `12t` and 8.7% to 10.8% in `12t-rerun`, and the
+streaming pair also failed the 5% server-process speed bound in both passes (`0.9006`
+minimum in `12t`, `1.0661` maximum in `12t-rerun`). Every 12-thread ratio below is
+therefore an inconclusive observation from an invalid cell rather than a confirmed latency
+saving. Substituting `12t-rerun` for its ten rerun queries (matching `analysis.txt`) gives
+invalid-cell 12-thread wall-time geometric means of 0.9414 (−5.9%, 21 faster and zero
+slower) in streaming, 0.9875 (−1.3%) in default execution and 1.0005 (+0.05%) in eager
+execution; the corresponding pure pass-1 geometric means across all 31 queries are 0.9407
+(21 faster and zero slower) in streaming, 0.9873 in default execution and 1.0001 in eager
+execution. In these invalid 12-thread streaming observations, the nine queries under 1 ms
+had point-estimate differences of 36.5 to 111.0 µs lower in pass 1 (eight of nine with
+intervals below 1.0, saving 40.5 to 111.0 µs; `employee-docs` 36.5 µs noise; `subquery-agg`
+40.5 µs in pass 1 and 60.5 µs in `12t-rerun`) and `star-lookup` was 108.0 µs lower, with
+pass-1 streamed-over-eager gaps moving from 0.17–0.31 ms to 0.12–0.21 ms (`0.146` to
+`0.070` ms for `subquery-agg` in `12t-rerun`).
+
+| query | base streamed ms | tip streamed ms | ratio | 95% interval | base gap to eager ms | tip gap to eager ms | source |
+|---|--:|--:|--:|---|--:|--:|---|
+| `count-all` | 0.692 | 0.584 | 0.844 | 0.700 to 0.961 | 0.250 | 0.139 | pass1 |
+| `distinct-obj` | 0.685 | 0.596 | 0.869 | 0.754 to 0.966 | 0.234 | 0.140 | pass1 |
+| `employee-docs` | 0.820 | 0.783 | 0.956 | 0.797 to 1.029 | 0.174 | 0.127 | pass1 |
+| `path-plus` | 0.717 | 0.631 | 0.879 | 0.801 to 0.963 | 0.218 | 0.142 | pass1 |
+| `predicate-counts` | 0.739 | 0.661 | 0.895 | 0.839 to 0.931 | 0.277 | 0.206 | pass1 |
+| `predicate-subjects` | 0.724 | 0.613 | 0.847 | 0.786 to 0.882 | 0.314 | 0.211 | pass1 |
+| `subquery-agg` | 0.955 | 0.914 | 0.958 | 0.901 to 0.992 | 0.168 | 0.125 | pass1 |
+| `subquery-agg` | 0.934 | 0.873 | 0.935 | 0.897 to 0.959 | 0.146 | 0.070 | rerun |
+| `types-grouped` | 0.764 | 0.675 | 0.883 | 0.811 to 0.962 | 0.240 | 0.143 | pass1 |
+| `values-star` | 0.836 | 0.767 | 0.917 | 0.836 to 0.962 | 0.189 | 0.125 | pass1 |
+| `star-lookup` | 1.008 | 0.900 | 0.893 | 0.852 to 0.954 | 0.238 | 0.131 | pass1 |
+
+A separate JSON access-log and HTTP framing probe ran three warm-up and ten steady default
+(`execution=auto`) requests per query at one and twelve threads to classify steady-state
+routes independently of the timing passes. Because the timing passes did not emit per-request
+route tags, the probe documents steady-state route distributions rather than attributing a
+specific route to an individual timed request. On both builds at both thread counts, 24
+queries ran `eager-whole` in all 10 steady requests (including all nine sub-1 ms queries
+and `star-lookup`), two (`optional-chain` and `order-by-full`) ran `eager-streamed` in all
+10 steady requests, and `export-500k` ran `cursor-streamed-or-handoff` in all 10 steady
+requests. Four queries predominantly moved to `cursor-in-place-whole` on `fbe62c12`, with
+mixed steady-state routes in three of them: `minus` ran 10/10 `cursor-in-place-whole` at
+both thread counts (from 10/10 `cursor-pool-whole` on `5369883f`), `expr-agg-arg` ran 9/10
+`cursor-in-place-whole` and 1/10 `eager-whole` at both thread counts (from 10/10
+`cursor-pool-whole`), `group-avg` ran 8/10 `cursor-in-place-whole` and 2/10
+`cursor-pool-whole` at 12 threads (from 10/10 `eager-whole`) and 10/10
+`cursor-in-place-whole` at one thread (from 10/10 `cursor-pool-whole`), and
+`expr-bind-group` ran 10/10 `cursor-in-place-whole` at 12 threads and 9/10
+`cursor-in-place-whole` with 1/10 `eager-whole` at one thread (from 9/10
+`cursor-pool-whole` and 1/10 `eager-whole` on `5369883f` at both thread counts). In the
+invalid 12-thread default timing cells, the selected pass-1-plus-rerun observations for
+these four queries read 91.5 to 157.0 µs lower in wall time (`expr-agg-arg` `3.011` to
+`2.867 ms`, `0.952`, −144.0 µs in `12t-rerun`; `expr-bind-group` `1.248` to `1.091 ms`,
+`0.874`, −157.0 µs in pass 1; `group-avg` `4.278` to `4.142 ms`, `0.968`, −135.5 µs in
+`12t-rerun` against −172.5 µs in pass 1; `minus` `1.052` to `0.961 ms`, `0.913`, −91.5 µs
+in pass 1), which remains inconclusive until a valid 12-thread comparison runs. The
+explicit `execution=streaming` probe verified early chunked
+commit (65,537-byte first chunk in 1.34 ms on `fbe62c12` on `export-500k`) and cleanup
+after a client TCP RST: polling `/metrics` at 50 ms intervals within a 10-second deadline
+observed the cancelled-query counter increment (`0.0` to `1.0`), zero active queries, HTTP
+499 with `outcome=cancelled` in the access log (`2,587` rows sent on `fbe62c12`), and a
+successful follow-up request; no disconnect-to-cancellation latency was recorded.
+
+For the three streamed leads from the earlier `dcdf4726` run, the valid one-thread
+streaming cell (`1t-streaming`) detected no wall-time cost on `optional-chain` (`1.0059`
+wall noise, `0.9969` execution noise), `order-by-full` (`1.0023` wall noise, `1.0043`
+execution noise) or `expr-agg-arg` (`1.0014` wall noise), though `1t-streaming` recorded a
+real execution-time increase on `expr-agg-arg` (`1.0058`, `+11.1 µs`, tracked under item
+1680). In the invalid `12t-rerun` cell, `optional-chain` read `1.0052` wall time (noise)
+and `0.9876` execution time (faster), `order-by-full` read `1.0044` wall time and `1.0106`
+execution time (both noise), and `expr-agg-arg` read `0.9619` wall time (−115.0 µs,
+faster) and `0.9965` execution time (noise); because both 12-thread passes failed validity,
+the 12-thread retest of those three leads remains inconclusive and open under item 534.
+
+Per-request hardware counter counts (`scripts/request-insn.py` on atlas across 20 queries
+in streaming, default and eager execution, four `A,B,B,A` rounds of 30 requests on one
+Rayon thread, with kernel instructions unavailable at `perf_event_paranoid 2`) recorded
+zero instruction-increase flags across all 60 cells; `count-all` had small unflagged
+user-space instruction increases inside the 1% counter noise band (`1.0009` in default and
+`1.0013` in eager, interval `1.0005 to 1.0024`). Five cells triggered unambiguous decrease
+flags (`distinct-obj` streaming `0.9782`, `predicate-subjects` streaming `0.9798`, `minus`
+default `0.9955` and streaming `0.9963`, and `optional-chain` streaming `0.9976`), and one
+cell (`count-all` streaming `0.9740`, interval `0.9702 to 0.9810`) triggered a bimodal
+(`B`) downward flag that the counter summary's own rule marks inconclusive pending a rerun.
+Single-batch streaming samples typically dropped about two context switches per request
+(`7.00` to `5.00`), while multi-batch and larger streaming queries varied, and the four
+default queries that moved predominantly to in-place draining dropped 0.50 to 1.50 context
+switches per request (`5.00` to `3.53` on `expr-agg-arg`, `5.00` to `3.50` on
+`expr-bind-group`, `5.07` to `3.70` on `minus` and `5.02` to `4.52` on `group-avg`). These
+one-thread user-space counts support a thread-handoff explanation without proving the cause
+of the timing shifts. Item 534 remains open for valid isolated 12-thread timing
+confirmation, an adherent X14 sub-0.3 ms Intel gate run, and resolution or acceptance of
+the 28 confirmed one-thread slower observations across 13 queries (`class-predicate-list`,
+`class-predicates`, `distinct-join`, `group-avg`, `lang-filter`, `two-hop-count`,
+`export-500k`, `expr-order-key`, `expr-agg-arg`, `optional-count`, `range-topk`,
+`star-join` and `order-by-full`), all of which had zero instruction-increase flags and are
+tracked per query alongside unresolved diagnostic and `5369883f..dcdf4726` observations in
+[item 1680's ledger](../../ROADMAP.md#query-costs-and-observations-in-item-1680).

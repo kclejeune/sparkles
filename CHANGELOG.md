@@ -2,6 +2,48 @@
 
 ## Unreleased
 
+### Isolated atlas evidence for the streamed response hand-off (item 534)
+
+An isolated quiet `atlas` comparison of `fbe62c12` against its first parent `5369883f` at
+1.05M triples in native JSON archived valid one-thread timing, separate default-route and
+explicit-streaming probes, and one-thread user-space hardware instruction counts, while
+leaving roadmap item 534 open for valid twelve-thread timing confirmation, an adherent X14
+sub-0.3 ms Intel gate run, and resolution or acceptance of the confirmed one-thread costs
+in item 1680. All three primary one-thread cells passed the 3% same-binary spread
+diagnostic (2.3%, 2.6% and 2.8%) and returned identical sorted TSV answers across all 31
+queries (and across all 10 exercised queries in the focused and rerun cells), while
+recording 28 slower observations across 13 queries under the repository's real-cost
+classification (including streamed `expr-agg-arg` execution at `+11.1 µs`, with no
+detected wall-time cost on the three earlier `dcdf4726` streamed leads). A shorter
+diagnostic 12-round × 50-request streaming rerun (`1t-sub300us-streaming`, omitting
+`predicate-subjects`, `validity: null`) met X14's numerical thresholds on `subquery-agg`
+(`0.9950`, upper 95% bound `1.0079`, −0.8 µs) and ran the other nine tested queries faster
+in execution time, but does not satisfy the specified X14 sub-0.3 ms Intel gate. Both
+twelve-thread passes failed validity (same-binary spreads 12.4% to 14.3% in pass 1 and
+8.7% to 10.8% in the rerun, with streaming process speeds also outside 5%), leaving the
+twelve-thread streamed wall-time ratios (combined pass-1-plus-rerun geomean 0.9414; pure
+pass 1 0.9407), default-mode differences (91.5 to 157.0 µs lower across the selected
+pass-1-plus-rerun values on the four predominantly in-place queries, with pass-1
+`group-avg` at 172.5 µs) and twelve-thread streamed-lead retests inconclusive.
+Separate default-route probes recorded 24 steady `eager-whole` queries, two
+`eager-streamed`, `export-500k` `cursor-streamed-or-handoff`, and four queries moving
+predominantly to `cursor-in-place-whole` (`minus` 10/10, `expr-agg-arg` 9/10 in-place and
+1/10 eager, `group-avg` 8/10 in-place and 2/10 pool at 12 threads and 10/10 in-place at one
+thread, and `expr-bind-group` 10/10 in-place at 12 threads and 9/10 in-place and 1/10
+eager at one thread), while the explicit `execution=streaming` probe verified early chunked
+commit and disconnect cleanup polled within a 10-second deadline (no disconnect-to-cancellation
+latency recorded). One-thread hardware instruction counts across 20 queries in all three
+modes (kernel instructions unavailable) showed zero instruction-increase flags, five
+unambiguous decrease flags, one bimodal (`B`) downward flag on `count-all` streaming
+(inconclusive pending rerun), a typical two-context-switch decrease on single-batch
+streaming samples (`7.00` to `5.00`), and 0.50 to 1.50 fewer context switches on the four
+predominantly in-place default queries. The confirmed one-thread costs, unresolved
+diagnostic points, and earlier `5369883f..dcdf4726` observations (with `fbe62c12..dcdf4726`
+as an unmeasured candidate range) stay under item 1680. See the
+[synthetic results](docs/benchmarks/synthetic/RESULTS.md#isolated-confirmation-of-fbe62c12-against-5369883f)
+and the
+[isolated run record](docs/benchmarks/synthetic/runs/2026-12-02-streamed-response-atlas-fbe62c12/README.md).
+
 ### Replication and high-availability design specification
 
 [F10 §13](docs/specs/F10-replication.md#13-replication-and-high-availability-design) resolves

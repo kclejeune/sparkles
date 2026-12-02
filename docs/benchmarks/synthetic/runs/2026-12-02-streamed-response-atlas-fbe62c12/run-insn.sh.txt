@@ -1,0 +1,31 @@
+#!/usr/bin/env bash
+set -euo pipefail
+lane="$HOME/lanes/wd-x14-534-atlas"
+exec >"$lane/insn.log" 2>&1
+finish() {
+    code=$?
+    printf "%s\n" "$code" > "$lane/insn.exit.tmp"
+    mv "$lane/insn.exit.tmp" "$lane/insn.exit"
+}
+trap finish EXIT
+cd "$lane"
+exec 9>"$HOME/lanes/.bench.lock"
+flock 9
+exec 8>"$HOME/lanes/.heavy.lock"
+flock 8
+export PATH="/run/current-system/sw/bin:/etc/profiles/per-user/kclejeune/bin:$HOME/.nix-profile/bin:/run/wrappers/bin:$PATH"
+sha256sum -c binaries.sha256 data.sha256
+rm -rf "$lane/insn"
+python3 "$lane/scripts/request-insn.py" run \
+    --a "$lane/sparkles-base" --label-a 5369883f \
+    --b "$lane/sparkles-tip" --label-b fbe62c12 \
+    --data "$lane/data.nt.zst" \
+    --queries "$lane/queries" \
+    --only "class-predicate-list,class-predicates,distinct-join,group-avg,lang-filter,two-hop-count,expr-order-key,expr-agg-arg,expr-bind-group,minus,optional-count,range-topk,star-join,export-500k,optional-chain,order-by-full,count-all,distinct-obj,predicate-subjects,subquery-agg" \
+    --execution "streaming,auto,eager" \
+    --rounds 4 --reps 30 --warmup 5 --max-window-ms 1500 \
+    --server-cpu 2 --client-cpu 4 --rayon-threads 1 --port 31534 \
+    --out "$lane/insn" || true
+python3 "$lane/scripts/request-insn.py" summarize "$lane/insn" > "$lane/insn/summary.md" || true
+rm -rf "$lane/insn/store-A" "$lane/insn/store-B"
+printf "insn done at %s\n" "$(date -u +%FT%TZ)"

@@ -1,0 +1,312 @@
+#!/usr/bin/env python3
+"""Item 534 isolated atlas confirmation analysis: 5369883f (base) vs fbe62c12 (tip).
+
+usage: analyze.py LANE_DIR > analysis.txt
+"""
+import json
+import math
+import random
+import statistics
+import sys
+from pathlib import Path
+
+PAIRS_6 = {"A-B": "streaming", "C-D": "default (auto)", "E-F": "eager"}
+GAPS_6 = {
+    "E-A": "base streaming / base eager",
+    "F-B": "tip streaming / tip eager",
+    "F-D": "tip default / tip eager",
+}
+FAST_1MS = [
+    "count-all",
+    "distinct-obj",
+    "employee-docs",
+    "path-plus",
+    "predicate-counts",
+    "predicate-subjects",
+    "subquery-agg",
+    "types-grouped",
+    "values-star",
+    "star-lookup",
+]
+SUB300US = [
+    "count-all",
+    "distinct-obj",
+    "employee-docs",
+    "minus",
+    "path-plus",
+    "predicate-counts",
+    "predicate-subjects",
+    "star-lookup",
+    "subquery-agg",
+    "types-grouped",
+    "values-star",
+]
+IN_PLACE_AUTO = ["expr-agg-arg", "expr-bind-group", "group-avg", "minus"]
+NOV28_LEADS = ["optional-chain", "order-by-full", "expr-agg-arg"]
+
+
+def interval(ratios, n=10000):
+    if len(ratios) < 2:
+        return float("nan"), float("nan")
+    rng = random.Random(42)
+    boots = sorted(statistics.median(rng.choices(ratios, k=len(ratios))) for _ in range(n))
+    return boots[int(0.025 * n)], boots[int(0.975 * n) - 1]
+
+
+def load(cell_dir, pair="A-B"):
+    p = cell_dir / f"summary-{pair}.json"
+    return json.loads(p.read_text()) if p.exists() else None
+
+
+def klass(m):
+    lo, hi = interval(m["rounds"])
+    added_us = (m["b"] - m["a"]) * 1000.0
+    if lo > 1.0 and added_us > 0.5:
+        c = "slower"
+    elif hi < 1.0:
+        c = "faster"
+    else:
+        c = "noise"
+    return lo, hi, added_us, c
+
+
+def emit_table(w, title, data, metric, rerun=None):
+    w(f"\n### {title} ({metric})\n")
+    w("| query | base ms | tip ms | ratio | 95% interval | added us | class | source |")
+    w("|---|--:|--:|--:|---|--:|---|---|")
+    logs = []
+    slower, faster = [], []
+    for q in sorted(data["queries"]):
+        src = "pass1"
+        m = data["queries"][q].get(metric)
+        if rerun and q in rerun["queries"] and rerun["queries"][q].get(metric):
+            m = rerun["queries"][q][metric]
+            src = "rerun"
+        if not m:
+            continue
+        lo, hi, added, cl = klass(m)
+        logs.append(math.log(m["ratio"]))
+        w(
+            f"| {q} | {m['a']:.4f} | {m['b']:.4f} | {m['ratio']:.4f} "
+            f"| {lo:.4f} to {hi:.4f} | {added:+.1f} | {cl} | {src} |"
+        )
+        if cl == "slower":
+            slower.append((q, m["ratio"], lo, hi, added, src))
+        elif cl == "faster":
+            faster.append((q, m["ratio"], lo, hi, added, src))
+    gm = math.exp(sum(logs) / len(logs)) if logs else float("nan")
+    w(f"| **geomean** | | | {gm:.4f} | | | | |")
+    return gm, slower, faster
+
+
+def main():
+    root = Path(sys.argv[1])
+    cells = root / "cells"
+    out = []
+    w = out.append
+
+    w("# Item 534 isolated atlas confirmation: 5369883f (base) against fbe62c12 (tip)\n")
+    w("Dataset: people-100000.nt.zst (1,052,807 triples). Format: application/x-sparkles+json. Client: curl.\n")
+
+    w("\n## Cell validity and answer inventory\n")
+    cell_order = [
+        ("1t-streaming", ["A-B"]),
+        ("1t-auto-r2", ["A-B"]),
+        ("1t-eager", ["A-B"]),
+        ("1t-sub300us-streaming", ["A-B"]),
+        ("12t", ["A-B", "C-D", "E-F", "E-A", "F-B", "F-D"]),
+        ("12t-rerun", ["A-B", "C-D", "E-F", "E-A", "F-B", "F-D"]),
+        ("1t-auto", ["A-B"]),
+        ("1t-syscall-streaming", ["A-B"]),
+        ("1t-syscall-auto", ["A-B"]),
+        ("1t-syscall-eager", ["A-B"]),
+    ]
+    for cname, pairs in cell_order:
+        cdir = cells / cname
+        if not cdir.is_dir():
+            continue
+        w(f"\n### Cell `{cname}`\n")
+        for pair in pairs:
+            s = load(cdir, pair)
+            if not s:
+                continue
+            v = s.get("validity")
+            ans = s.get("answers", {})
+            bad = {q: st for q, st in ans.items() if st != "same"} if isinstance(ans, dict) else ans
+            w(
+                f"- pair `{pair}`: validity={json.dumps(v, sort_keys=True)}; "
+                f"answers_not_same={bad or 'none'}; errors={s.get('errors') or 'none'}; "
+                f"missing={s.get('missing') or 'none'}"
+            )
+
+    w("\n## Valid 1-thread cells (SPIN=1, SPIN_LOOP=user)\n")
+    for cname, label in [
+        ("1t-streaming", "1t streaming (10 rounds x 12 reps, VALID)"),
+        ("1t-auto-r2", "1t default/auto (10 rounds x 14 reps, VALID)"),
+        ("1t-eager", "1t eager (10 rounds x 12 reps, VALID)"),
+    ]:
+        s = load(cells / cname, "A-B")
+        if not s:
+            continue
+        for metric in ("exec_ms", "wall_ms"):
+            emit_table(w, label, s, metric)
+
+    s_sub = load(cells / "1t-sub300us-streaming", "A-B")
+    if s_sub:
+        w("\n## Diagnostic 1-thread sub-0.3 ms streaming cell (unjudged, validity: null)\n")
+        w(
+            "Shorter diagnostic evidence (12 rounds x 50 reps, streaming only, omits "
+            "predicate-subjects, validity null because no query reaches the 0.3 ms spread "
+            "floor); does not satisfy X14's adherent sub-0.3 ms Intel gate.\n"
+        )
+        for metric in ("exec_ms", "wall_ms"):
+            emit_table(
+                w,
+                "1t sub-0.3ms streaming focus (12 rounds x 50 reps, diagnostic/unjudged)",
+                s_sub,
+                metric,
+            )
+
+    w("\n## Diagnostic 1-thread syscall-spinner cells (SPIN=1, SPIN_LOOP=syscall, no 2 ms floor)\n")
+    for cname, label in [
+        ("1t-syscall-streaming", "1t syscall streaming (10 rounds x 10 reps, spread 5.1%)"),
+        ("1t-syscall-auto", "1t syscall default/auto (10 rounds x 10 reps, spread 5.2%)"),
+        ("1t-syscall-eager", "1t syscall eager (10 rounds x 10 reps, spread 5.9%)"),
+    ]:
+        s = load(cells / cname, "A-B")
+        if not s:
+            continue
+        for metric in ("wall_ms", "exec_ms"):
+            emit_table(w, label, s, metric)
+
+    w("\n## 12-thread 6-arm cells (SPIN=0, 12t pass1 + 12t-rerun, INVALID)\n")
+    w(
+        "Caveat: both 12t (spreads 12.4%-14.3%) and 12t-rerun (spreads 8.7%-10.8%) failed "
+        "nsc-bench-summary.py validity in every mode, and the streaming pair also exceeded "
+        "the 5% server-process speed bound in both passes. All 12-thread figures below are "
+        "inconclusive observations from invalid cells rather than confirmed latency savings.\n"
+    )
+    c12 = cells / "12t"
+    c12r = cells / "12t-rerun"
+    for pair, label in PAIRS_6.items():
+        s = load(c12, pair)
+        r = load(c12r, pair) if c12r.is_dir() else None
+        if not s:
+            continue
+        for metric in ("wall_ms", "exec_ms"):
+            emit_table(w, f"12t {label} ({pair})", s, metric, rerun=r)
+
+    for pair, label in GAPS_6.items():
+        s = load(c12, pair)
+        if not s:
+            continue
+        w(f"\n### 12t pass1 gap {label} ({pair}, wall_ms)\n")
+        w("| query | eager-side ms | other ms | ratio | gap ms |")
+        w("|---|--:|--:|--:|--:|")
+        for q in sorted(s["queries"]):
+            m = s["queries"][q].get("wall_ms")
+            if m:
+                w(f"| {q} | {m['a']:.4f} | {m['b']:.4f} | {m['ratio']:.4f} | {m['b'] - m['a']:+.4f} |")
+
+    # Summary sections
+    w("\n## Key check 1: 12t streaming wall-time observations on queries under 1 ms plus star-lookup (INVALID 12t cells)\n")
+    w(
+        "Caveat: both 12t and 12t-rerun failed nsc-bench-summary.py validity (spreads "
+        "12.4%-14.3% in pass 1, 8.7%-10.8% in rerun; streaming process speeds outside 5% "
+        "in both passes). All rows below are inconclusive observations from invalid cells, "
+        "not confirmed savings. Eager gaps are loaded from the same pass as the selected "
+        "streaming medians.\n"
+    )
+    s_ab = load(c12, "A-B")
+    r_ab = load(c12r, "A-B") if c12r.is_dir() else None
+    s_ea = load(c12, "E-A")
+    s_fb = load(c12, "F-B")
+    r_ea = load(c12r, "E-A") if c12r.is_dir() else None
+    r_fb = load(c12r, "F-B") if c12r.is_dir() else None
+    w("| query | base streamed ms | tip streamed ms | ratio | 95% interval | base-tip us | base gap to eager ms | tip gap to eager ms | source |")
+    w("|---|--:|--:|--:|---|--:|--:|--:|---|")
+    for q in FAST_1MS:
+        src = "pass1"
+        m = s_ab["queries"][q]["wall_ms"]
+        ea_src, fb_src = s_ea, s_fb
+        if r_ab and q in r_ab["queries"]:
+            m = r_ab["queries"][q]["wall_ms"]
+            src = "rerun"
+            if r_ea and q in r_ea["queries"] and r_fb and q in r_fb["queries"]:
+                ea_src, fb_src = r_ea, r_fb
+        lo, hi, added, cl = klass(m)
+        bg = ea_src["queries"][q]["wall_ms"]["b"] - ea_src["queries"][q]["wall_ms"]["a"]
+        tg = fb_src["queries"][q]["wall_ms"]["b"] - fb_src["queries"][q]["wall_ms"]["a"]
+        w(f"| {q} | {m['a']:.4f} | {m['b']:.4f} | {m['ratio']:.4f} | {lo:.4f} to {hi:.4f} | {-added:+.1f} | {bg:.4f} | {tg:.4f} | {src} |")
+
+    w("\n## Key check 2: 12t default (auto) wall-time observations on the 4 in-place-drain queries (INVALID 12t cells)\n")
+    w(
+        "Caveat: both 12t and 12t-rerun failed validity, so these differences are "
+        "inconclusive observations from invalid cells, not confirmed savings. Selected "
+        "pass-1-plus-rerun rows below span 91.5 to 157.0 us (pass-1 group-avg is 172.5 us).\n"
+    )
+    s_cd = load(c12, "C-D")
+    r_cd = load(c12r, "C-D") if c12r.is_dir() else None
+    w("| query | base auto ms | tip auto ms | ratio | 95% interval | base-tip us | source |")
+    w("|---|--:|--:|--:|---|--:|---|")
+    for q in IN_PLACE_AUTO:
+        src = "pass1"
+        m = s_cd["queries"][q]["wall_ms"]
+        if r_cd and q in r_cd["queries"]:
+            m = r_cd["queries"][q]["wall_ms"]
+            src = "rerun"
+        lo, hi, added, cl = klass(m)
+        w(f"| {q} | {m['a']:.4f} | {m['b']:.4f} | {m['ratio']:.4f} | {lo:.4f} to {hi:.4f} | {-added:+.1f} | {src} |")
+
+    w("\n## Key check 3: Nov 28 streamed leads (optional-chain, order-by-full, expr-agg-arg)\n")
+    w(
+        "Caveat: 12t-rerun values below come from an invalid cell and remain inconclusive; "
+        "1t-streaming values come from a valid one-thread cell.\n"
+    )
+    s1_str = load(cells / "1t-streaming", "A-B")
+    for q in NOV28_LEADS:
+        m12 = r_ab["queries"][q]["wall_ms"]
+        lo12, hi12, add12, cl12 = klass(m12)
+        m12e = r_ab["queries"][q]["exec_ms"]
+        lo12e, hi12e, add12e, cl12e = klass(m12e)
+        m1 = s1_str["queries"][q]["wall_ms"]
+        lo1, hi1, add1, cl1 = klass(m1)
+        m1e = s1_str["queries"][q]["exec_ms"]
+        lo1e, hi1e, add1e, cl1e = klass(m1e)
+        w(
+            f"- {q}: 12t-rerun wall {m12['a']:.3f} -> {m12['b']:.3f} ms ({m12['ratio']:.4f}, {lo12:.4f}..{hi12:.4f}, {add12:+.1f} us, {cl12}); "
+            f"12t-rerun exec {m12e['ratio']:.4f} ({cl12e}); "
+            f"1t-streaming wall {m1['a']:.3f} -> {m1['b']:.3f} ms ({m1['ratio']:.4f}, {lo1:.4f}..{hi1:.4f}, {cl1}); "
+            f"1t-streaming exec {m1e['ratio']:.4f} ({lo1e:.4f}..{hi1e:.4f}, {add1e:+.1f} us, {cl1e})"
+        )
+
+    probe_path = root / "probe/routes-and-streaming.json"
+    if probe_path.exists():
+        probe = json.loads(probe_path.read_text())
+        w("\n## Key check 4: Default-route probe and explicit streaming probe\n")
+        for threads in ("12t", "1t"):
+            w(f"\n### Default routes ({threads}, 3 warm-up + 10 steady requests)\n")
+            w("| query | base cold | base steady | tip cold | tip steady | changed |")
+            w("|---|---|---|---|---|---|")
+            b = probe["default_routes"]["base"][threads]
+            t = probe["default_routes"]["tip"][threads]
+            for q in sorted(b):
+                bq, tq = b[q], t[q]
+                ch = "yes" if (bq["cold_route"] != tq["cold_route"] or bq["steady_route_counts"] != tq["steady_route_counts"]) else "no"
+                w(f"| {q} | {bq['cold_route']} | {bq['steady_route_counts']} | {tq['cold_route']} | {tq['steady_route_counts']} | {ch} |")
+        w("\n### Explicit streaming early commit and disconnect cancellation\n")
+        for arm in ("base", "tip"):
+            ec = probe["explicit_streaming"][arm]["export_500k_early_commit_and_disconnect"]
+            w(
+                f"- {arm}: status={ec['status_line']}, transfer_encoding={ec['transfer_encoding']}, "
+                f"first_chunk={ec['first_chunk_size_bytes']} B, ttfb={ec['time_to_headers_ms']:.3f} ms, "
+                f"ttfc={ec['time_to_first_chunk_ms']:.3f} ms, cancelled_metric={ec['cancelled_metric_before']}->{ec['cancelled_metric_after']}, "
+                f"active_after={ec['active_queries_after']}, log_status={ec['access_log']['status']}, "
+                f"log_outcome={ec['access_log']['outcome']}, rows_sent={ec['access_log']['rows']}, ok={ec['ok']}"
+            )
+
+    print("\n".join(out))
+
+
+if __name__ == "__main__":
+    main()

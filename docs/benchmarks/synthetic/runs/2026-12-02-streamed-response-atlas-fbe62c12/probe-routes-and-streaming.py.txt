@@ -1,0 +1,459 @@
+#!/usr/bin/env python3
+"""Verify default-route traces and explicit streaming behavior on base vs tip binaries.
+
+Runs against the unmodified release binaries (`sparkles-base` and `sparkles-tip`)
+serving the 1.05M-triple synthetic dataset.
+
+Part A (default-route traces):
+  For each binary (base, tip) and thread count (1, 12):
+  - Starts the server with JSON access logging enabled (`--log-format json`),
+    `--result-cache-mb 0`, `--timeout 600`.
+  - For each of the 31 queries in `queries/*.rq`, sends 3 warm-up + 10 timed
+    requests with NO `execution` parameter (default `auto`), matching the
+    timing harness request sequence.
+  - Records HTTP framing (`Content-Length` vs `Transfer-Encoding: chunked`)
+    and matches each request to its `sparkles::access` JSON log record
+    (`cursor_status`, `response_bytes`, `rows`, `exec_ms`, `serialize_ms`,
+    `transport_wait_ms`, `outcome`).
+  - Classifies each request unambiguously:
+      * eager-whole:              no cursor_status, Content-Length present
+      * eager-streamed:           no cursor_status, Transfer-Encoding: chunked
+      * cursor-in-place-whole:    cursor_status present, Content-Length present
+      * cursor-pool-or-handoff:   cursor_status present, Transfer-Encoding: chunked
+        (further split as <= 1 MiB pool-routed vs > 1 MiB streamed/handoff)
+
+Part B (explicit `execution=streaming` early commit & disconnect cancellation):
+  For each binary (base, tip):
+  - Checks `count-all` with `execution=streaming`: must commit with
+    `Transfer-Encoding: chunked` (no `Content-Length`) and `cursor_status=complete`.
+  - Checks `export-500k` with `execution=streaming`:
+    1. Full read: records full response bytes, row count, and chunked framing.
+    2. Early-commit + disconnect cancellation: opens a raw TCP socket, sends
+       `execution=streaming` `export-500k`, reads HTTP 200 headers + first chunk
+       (verifying chunked early commit well before full body), records the first
+       chunk's byte length and time-to-first-chunk, then immediately closes the
+       socket (RST/FIN) without reading the remaining ~40 MiB.
+    3. Polls `/$/metrics` until `sparkles_requests_active{operation="query"}`
+       returns to 0 (timeout 5 s), verifies `outcome="cancelled"` incremented in
+       `sparkles_requests_total`, verifies access log records `status=499`,
+       `outcome=cancelled`, `response_bytes < full_bytes`, `rows < 500000`, and
+       verifies a follow-up `count-all` succeeds with HTTP 200.
+"""
+import argparse
+import http.client
+import json
+import os
+import re
+import socket
+import struct
+import subprocess
+import sys
+import time
+import urllib.parse
+from pathlib import Path
+
+
+STREAM_AFTER = 1 << 20  # 1 MiB
+
+
+def wait_ready(port: int, proc: subprocess.Popen, timeout: float = 30.0) -> None:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if proc.poll() is not None:
+            raise RuntimeError(f"server exited early with code {proc.returncode}")
+        try:
+            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=2.0)
+            conn.request("GET", "/$/ready")
+            r = conn.getresponse()
+            r.read()
+            conn.close()
+            if r.status == 200:
+                return
+        except OSError:
+            pass
+        time.sleep(0.1)
+    raise RuntimeError(f"server on port {port} did not become ready within {timeout}s")
+
+
+def start_server(binary: Path, store: Path, srv_dir: Path, port: int, threads: int,
+                 server_cpu: str, log_path: Path) -> subprocess.Popen:
+    if srv_dir.exists():
+        subprocess.run(["rm", "-rf", str(srv_dir)], check=True)
+    srv_dir.mkdir(parents=True, exist_ok=True)
+    env = os.environ.copy()
+    env["RAYON_NUM_THREADS"] = str(threads)
+    env["RUST_LOG"] = "info"
+    cmd = [
+        "taskset", "-c", server_cpu,
+        str(binary.resolve()), "--result-cache-mb", "0", "--log-format", "json",
+        "serve", "--data", str(srv_dir.resolve()), "--loc", f"bench={store.resolve()}",
+        "--port", str(port), "--timeout", "600",
+    ]
+    log_f = open(log_path, "wb")
+    proc = subprocess.Popen(cmd, stdout=log_f, stderr=subprocess.STDOUT, env=env)
+    proc._log_f = log_f  # type: ignore[attr-defined]
+    wait_ready(port, proc)
+    return proc
+
+
+def stop_server(proc: subprocess.Popen) -> None:
+    if proc.poll() is None:
+        proc.terminate()
+        try:
+            proc.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait(timeout=5)
+    log_f = getattr(proc, "_log_f", None)
+    if log_f is not None:
+        log_f.close()
+
+
+def parse_access_logs(log_path: Path) -> list[dict]:
+    records = []
+    for line in log_path.read_text(errors="replace").splitlines():
+        line = line.strip()
+        if not line.startswith("{"):
+            continue
+        try:
+            obj = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if obj.get("target") != "sparkles::access":
+            continue
+        fields = obj.get("fields", obj)
+        if fields.get("operation") == "query":
+            records.append(fields)
+    return records
+
+
+def classify_route(framing: str, cursor_status, response_bytes: int) -> str:
+    if not cursor_status:
+        return "eager-whole" if framing == "content-length" else "eager-streamed"
+    if framing == "content-length":
+        return "cursor-in-place-whole"
+    if response_bytes <= STREAM_AFTER:
+        return "cursor-pool-whole"
+    return "cursor-streamed-or-handoff"
+
+
+def send_query(port: int, query_text: str, execution: str | None) -> dict:
+    body = "query=" + urllib.parse.quote_plus(query_text, safe="")
+    if execution:
+        body += "&execution=" + urllib.parse.quote_plus(execution, safe="")
+    raw_body = body.encode("utf-8")
+    headers = {
+        "Accept": "application/x-sparkles+json",
+        "Content-Type": "application/x-www-form-urlencoded",
+    }
+    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=120.0)
+    t0 = time.perf_counter()
+    conn.request("POST", "/bench/sparql", raw_body, headers)
+    resp = conn.getresponse()
+    data = resp.read()
+    wall_ms = (time.perf_counter() - t0) * 1000.0
+    cl = resp.getheader("Content-Length")
+    te = resp.getheader("Transfer-Encoding")
+    conn.close()
+    framing = "chunked" if (te and "chunked" in te.lower()) else ("content-length" if cl is not None else "other")
+    return {
+        "status": resp.status,
+        "framing": framing,
+        "content_length": int(cl) if cl is not None else None,
+        "transfer_encoding": te,
+        "body_bytes": len(data),
+        "wall_ms": wall_ms,
+    }
+
+
+def fetch_metrics(port: int) -> str:
+    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=10.0)
+    conn.request("GET", "/$/metrics")
+    r = conn.getresponse()
+    text = r.read().decode("utf-8", errors="replace")
+    conn.close()
+    return text
+
+
+def metric_value(text: str, pattern: str) -> float:
+    total = 0.0
+    for line in text.splitlines():
+        if line.startswith("#"):
+            continue
+        if re.match(pattern, line):
+            parts = line.split()
+            if len(parts) >= 2:
+                total += float(parts[-1])
+    return total
+
+
+def trace_default_routes(binary: Path, store: Path, work_dir: Path, queries_dir: Path,
+                         port: int, threads: int, server_cpu: str,
+                         warmup: int = 3, reps: int = 10) -> dict:
+    log_path = work_dir / f"route-trace-{threads}t.log"
+    srv_dir = work_dir / f"srv-trace-{threads}t"
+    proc = start_server(binary, store, srv_dir, port, threads, server_cpu, log_path)
+    per_query = {}
+    sent = []
+    try:
+        for qpath in sorted(queries_dir.glob("*.rq")):
+            qname = qpath.stem
+            qtext = qpath.read_text(encoding="utf-8")
+            reqs = []
+            for idx in range(1, warmup + reps + 1):
+                res = send_query(port, qtext, None)
+                reqs.append(res)
+                sent.append((qname, idx, res))
+            per_query[qname] = reqs
+    finally:
+        stop_server(proc)
+
+    logs = parse_access_logs(log_path)
+    if len(logs) != len(sent):
+        raise RuntimeError(f"access log count mismatch: {len(logs)} logs for {len(sent)} requests")
+
+    summary = {}
+    for (qname, idx, res), logrec in zip(sent, logs):
+        cstatus = logrec.get("cursor_status")
+        rbytes = int(logrec.get("response_bytes", res["body_bytes"]))
+        route = classify_route(res["framing"], cstatus, rbytes)
+        entry = summary.setdefault(qname, {
+            "requests": [],
+            "cold_route": None,
+            "warmup_routes": [],
+            "steady_routes": [],
+            "steady_framing": set(),
+            "steady_cursor_status": set(),
+            "response_bytes": rbytes,
+            "rows": logrec.get("rows"),
+        })
+        rec = {
+            "req": idx,
+            "status": res["status"],
+            "framing": res["framing"],
+            "cursor_status": cstatus,
+            "route": route,
+            "response_bytes": rbytes,
+            "rows": logrec.get("rows"),
+            "exec_ms": logrec.get("exec_ms"),
+            "serialize_ms": logrec.get("serialize_ms"),
+            "transport_wait_ms": logrec.get("transport_wait_ms"),
+        }
+        entry["requests"].append(rec)
+        if idx == 1:
+            entry["cold_route"] = route
+        if idx <= warmup:
+            entry["warmup_routes"].append(route)
+        else:
+            entry["steady_routes"].append(route)
+            entry["steady_framing"].add(res["framing"])
+            entry["steady_cursor_status"].add(str(cstatus))
+
+    out = {}
+    for qname, entry in sorted(summary.items()):
+        steady_counts = {}
+        for r in entry["steady_routes"]:
+            steady_counts[r] = steady_counts.get(r, 0) + 1
+        out[qname] = {
+            "cold_route": entry["cold_route"],
+            "warmup_routes": entry["warmup_routes"],
+            "steady_route_counts": steady_counts,
+            "steady_framing": sorted(entry["steady_framing"]),
+            "steady_cursor_status": sorted(entry["steady_cursor_status"]),
+            "response_bytes": entry["response_bytes"],
+            "rows": entry["rows"],
+            "requests": entry["requests"],
+        }
+    return out
+
+
+def probe_explicit_streaming(binary: Path, store: Path, work_dir: Path, queries_dir: Path,
+                             port: int, server_cpu: str) -> dict:
+    log_path = work_dir / "streaming-probe.log"
+    srv_dir = work_dir / "srv-streaming-probe"
+    proc = start_server(binary, store, srv_dir, port, 12, server_cpu, log_path)
+    try:
+        count_q = (queries_dir / "count-all.rq").read_text(encoding="utf-8")
+        export_q = (queries_dir / "export-500k.rq").read_text(encoding="utf-8")
+
+        # 1. Explicit streaming count-all: must be chunked, not Content-Length.
+        count_res = send_query(port, count_q, "streaming")
+
+        # 2. Explicit streaming export-500k full response baseline.
+        full_res = send_query(port, export_q, "streaming")
+
+        # 3. Metrics before disconnect test.
+        m_before = fetch_metrics(port)
+        cancelled_before = metric_value(
+            m_before, r'^sparkles_requests_total\{[^}]*operation="query"[^}]*outcome="cancelled"[^}]*\}'
+        )
+
+        # 4. Raw TCP socket for early-commit + disconnect cancellation.
+        form_body = ("query=" + urllib.parse.quote_plus(export_q, safe="") + "&execution=streaming").encode("utf-8")
+        req_bytes = (
+            f"POST /bench/sparql HTTP/1.1\r\n"
+            f"Host: 127.0.0.1:{port}\r\n"
+            f"Accept: application/x-sparkles+json\r\n"
+            f"Content-Type: application/x-www-form-urlencoded\r\n"
+            f"Content-Length: {len(form_body)}\r\n"
+            f"Connection: close\r\n"
+            f"\r\n"
+        ).encode("ascii") + form_body
+
+        sock = socket.create_connection(("127.0.0.1", port), timeout=30.0)
+        # Keep TCP receive buffer modest so backpressure engages promptly.
+        try:
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 32768)
+        except OSError:
+            pass
+        t0 = time.perf_counter()
+        sock.sendall(req_bytes)
+
+        buf = b""
+        while b"\r\n\r\n" not in buf:
+            chunk = sock.recv(4096)
+            if not chunk:
+                raise RuntimeError("EOF before response headers")
+            buf += chunk
+        t_headers_ms = (time.perf_counter() - t0) * 1000.0
+        hdr_raw, rest = buf.split(b"\r\n\r\n", 1)
+        hdr_text = hdr_raw.decode("latin1")
+        status_line = hdr_text.splitlines()[0]
+        hdr_map = {}
+        for line in hdr_text.splitlines()[1:]:
+            if ":" in line:
+                k, v = line.split(":", 1)
+                hdr_map[k.strip().lower()] = v.strip()
+
+        # Read first chunk header (hex size + \r\n) and at least part of the first chunk payload.
+        while b"\r\n" not in rest:
+            chunk = sock.recv(4096)
+            if not chunk:
+                raise RuntimeError("EOF before first chunk size")
+            rest += chunk
+        size_line, after_size = rest.split(b"\r\n", 1)
+        first_chunk_size = int(size_line.split(b";", 1)[0].strip(), 16)
+        while len(after_size) < min(first_chunk_size, 1024):
+            chunk = sock.recv(4096)
+            if not chunk:
+                break
+            after_size += chunk
+        t_first_chunk_ms = (time.perf_counter() - t0) * 1000.0
+
+        # Immediately send TCP RST (SO_LINGER 1,0) so the server detects disconnect promptly.
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+        sock.close()
+
+        # Wait for server to observe disconnect and finish cleanup.
+        deadline = time.monotonic() + 10.0
+        active_after = -1.0
+        cancelled_after = cancelled_before
+        while time.monotonic() < deadline:
+            m_now = fetch_metrics(port)
+            active_after = metric_value(m_now, r'^sparkles_requests_active\{operation="query"\}')
+            cancelled_after = metric_value(
+                m_now, r'^sparkles_requests_total\{[^}]*operation="query"[^}]*outcome="cancelled"[^}]*\}'
+            )
+            if active_after == 0.0 and cancelled_after > cancelled_before:
+                break
+            time.sleep(0.05)
+
+        # Follow-up request to confirm permits and pool are healthy.
+        followup_res = send_query(port, count_q, "streaming")
+    finally:
+        stop_server(proc)
+
+    logs = parse_access_logs(log_path)
+    # Expected 4 query access log entries: count-all, export-500k full, export-500k disconnected, followup count-all
+    disconnect_log = logs[2] if len(logs) >= 3 else {}
+    return {
+        "count_all_streaming": {
+            "status": count_res["status"],
+            "framing": count_res["framing"],
+            "body_bytes": count_res["body_bytes"],
+            "access_log": logs[0] if len(logs) >= 1 else None,
+        },
+        "export_500k_full_streaming": {
+            "status": full_res["status"],
+            "framing": full_res["framing"],
+            "body_bytes": full_res["body_bytes"],
+            "wall_ms": full_res["wall_ms"],
+            "access_log": logs[1] if len(logs) >= 2 else None,
+        },
+        "export_500k_early_commit_and_disconnect": {
+            "status_line": status_line,
+            "transfer_encoding": hdr_map.get("transfer-encoding"),
+            "content_length": hdr_map.get("content-length"),
+            "first_chunk_size_bytes": first_chunk_size,
+            "time_to_headers_ms": round(t_headers_ms, 3),
+            "time_to_first_chunk_ms": round(t_first_chunk_ms, 3),
+            "cancelled_metric_before": cancelled_before,
+            "cancelled_metric_after": cancelled_after,
+            "active_queries_after": active_after,
+            "access_log": disconnect_log,
+            "ok": (
+                count_res["framing"] == "chunked"
+                and full_res["framing"] == "chunked"
+                and hdr_map.get("transfer-encoding", "").lower() == "chunked"
+                and "content-length" not in hdr_map
+                and first_chunk_size > 0
+                and first_chunk_size <= 131072
+                and active_after == 0.0
+                and cancelled_after == cancelled_before + 1.0
+                and disconnect_log.get("status") == 499
+                and disconnect_log.get("outcome") == "cancelled"
+                and int(disconnect_log.get("response_bytes", full_res["body_bytes"])) < full_res["body_bytes"]
+                and int(disconnect_log.get("rows", 500000)) < 500000
+                and followup_res["status"] == 200
+            ),
+        },
+        "followup_count_all": {
+            "status": followup_res["status"],
+            "framing": followup_res["framing"],
+            "access_log": logs[3] if len(logs) >= 4 else None,
+        },
+    }
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--base", type=Path, required=True)
+    ap.add_argument("--tip", type=Path, required=True)
+    ap.add_argument("--store-base", type=Path, required=True)
+    ap.add_argument("--store-tip", type=Path, required=True)
+    ap.add_argument("--queries", type=Path, required=True)
+    ap.add_argument("--work-dir", type=Path, required=True)
+    ap.add_argument("--port", type=int, default=31535)
+    ap.add_argument("--out", type=Path, required=True)
+    args = ap.parse_args()
+
+    args.work_dir.mkdir(parents=True, exist_ok=True)
+    report = {"default_routes": {}, "explicit_streaming": {}}
+
+    for label, binary, store in (
+        ("base", args.base, args.store_base),
+        ("tip", args.tip, args.store_tip),
+    ):
+        report["default_routes"][label] = {}
+        for threads, cpu in ((1, "2"), (12, "0-11")):
+            w = args.work_dir / f"{label}-{threads}t"
+            w.mkdir(parents=True, exist_ok=True)
+            report["default_routes"][label][f"{threads}t"] = trace_default_routes(
+                binary, store, w, args.queries, args.port, threads, cpu
+            )
+        w = args.work_dir / f"{label}-stream"
+        w.mkdir(parents=True, exist_ok=True)
+        report["explicit_streaming"][label] = probe_explicit_streaming(
+            binary, store, w, args.queries, args.port, "0-11"
+        )
+
+    args.out.write_text(json.dumps(report, indent=2) + "\n")
+    for label in ("base", "tip"):
+        ok = report["explicit_streaming"][label]["export_500k_early_commit_and_disconnect"]["ok"]
+        print(f"explicit_streaming {label}: ok={ok}")
+        if not ok:
+            sys.exit(f"explicit streaming check failed for {label}")
+
+
+if __name__ == "__main__":
+    main()

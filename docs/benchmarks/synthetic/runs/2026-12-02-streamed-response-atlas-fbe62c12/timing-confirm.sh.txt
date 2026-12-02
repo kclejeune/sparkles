@@ -1,0 +1,193 @@
+#!/usr/bin/env bash
+# Item 534 isolated atlas confirmation: 5369883f (base) against fbe62c12 (tip).
+# Runs under both ~/lanes/.bench.lock and ~/lanes/.heavy.lock.
+#
+# Cells:
+#   1. 1t-streaming (2 arms A,B; RAYON_THREADS=1, CPU 2/4, SPIN=1 user, 10 rounds x 12 reps)
+#   2. 1t-auto      (2 arms A,B; RAYON_THREADS=1, CPU 2/4, SPIN=1 user, 10 rounds x 12 reps)
+#   3. 1t-eager     (2 arms A,B; RAYON_THREADS=1, CPU 2/4, SPIN=1 user, 10 rounds x 12 reps)
+#   4. 12t          (6 arms A..F; RAYON_THREADS=12, CPU 0-11/12, SPIN=0, 10 rounds x 10 reps)
+#   5. 12t-rerun    (6 arms A..F; flagged + leads + sub-1ms focus, 12 rounds x 20 reps)
+# Every cell skips cleanly if its results/done already reads ok.
+set -euo pipefail
+lane="$HOME/lanes/wd-x14-534-atlas"
+exec >>"$lane/timing-confirm.log" 2>&1
+finish() {
+    code=$?
+    printf '%s\n' "$code" > "$lane/timing-confirm.exit.tmp"
+    mv "$lane/timing-confirm.exit.tmp" "$lane/timing-confirm.exit"
+}
+trap finish EXIT
+cd "$lane"
+exec 9>"$HOME/lanes/.bench.lock"
+flock 9
+exec 8>"$HOME/lanes/.heavy.lock"
+flock 8
+printf 'Holding bench and heavy locks at %s\n' "$(date -u +%FT%TZ)"
+export PATH="/run/current-system/sw/bin:/etc/profiles/per-user/kclejeune/bin:$HOME/.nix-profile/bin:/run/wrappers/bin:$PATH"
+sha256sum -c binaries.sha256 data.sha256 harness.sha256
+PORT=31534
+
+preflight() {
+    python3 - "$1" "$PORT" <<'PY'
+import json, os, subprocess, sys, time
+from pathlib import Path
+name, port = sys.argv[1], sys.argv[2]
+def cpu():
+    return list(map(int, Path("/proc/stat").read_text().splitlines()[0].split()[1:9]))
+def cmd(*a):
+    return subprocess.run(a, text=True, capture_output=True).stdout.strip()
+for attempt in range(1, 31):
+    first = cpu(); time.sleep(15); d = [r - l for l, r in zip(first, cpu())]
+    busy = [p for p in ("rustc", "cargo", "mbx", "java", "qlever-server", "oxigraph", "sparkles")
+            if cmd("pgrep", "-x", p)]
+    report = {"attempt": attempt, "host": os.uname().nodename, "uptime": cmd("uptime"),
+              "idle_pct": 100 * d[3] / sum(d), "steal_pct": 100 * d[7] / sum(d),
+              "listening": cmd("ss", "-Hltn", f"sport = :{port}"), "competing": busy,
+              "memory": cmd("free", "-h"), "space": cmd("df", "-h", "."),
+              "units": cmd("systemctl", "--user", "list-units", "--state=running", "--no-legend"),
+              "top": cmd("ps", "-eo", "pid,user,comm,%cpu,%mem", "--sort=-%cpu").splitlines()[:15]}
+    ok = (report["host"] == "atlas" and not report["listening"] and not busy
+          and report["idle_pct"] >= 97 and report["steal_pct"] == 0)
+    report["ok"] = ok
+    Path(f"preflight-{name}.json").write_text(json.dumps(report, indent=2) + "\n")
+    print(f"preflight {name} attempt {attempt}: idle {report['idle_pct']:.2f}% steal {report['steal_pct']:.2f}% "
+          f"competing {busy} ok {ok}", flush=True)
+    if ok:
+        sys.exit(0)
+    time.sleep(45)
+sys.exit(f"atlas failed preflight for {name}")
+PY
+}
+
+run_1t_cell() {
+    local cell=$1 exec_spec=$2 rounds=$3 reps=$4
+    local d="$lane/cells/$cell"
+    if [ -f "$d/results/done" ] && grep -q '^ok' "$d/results/done"; then
+        echo "$cell already done"
+        return 0
+    fi
+    rm -rf "$d"
+    mkdir -p "$d/queries"
+    cp queries/*.rq "$d/queries/"
+    cp scripts/nsc-bench-remote.sh "$d/"
+    ln -s "$lane/data.nt.zst" "$d/data.nt.zst"
+    ln -s "$lane/sparkles-base" "$d/bin-A"
+    ln -s "$lane/sparkles-tip" "$d/bin-B"
+    cat > "$d/run.env" <<ENV
+DYNAMIC_A=0
+DYNAMIC_B=0
+ROUNDS=$rounds
+REPS=$reps
+WARMUP=3
+RAYON_THREADS=1
+SERVER_CPU=2
+CLIENT_CPU=4
+SPIN=1
+SPIN_LOOP=user
+PORT=$PORT
+VARIANTS="A B"
+ORDERS="A B B A;B A A B"
+EXECUTION=$exec_spec
+REQUEST_CLIENT=curl
+ORDER_DIGEST="python3 $lane/scripts/bench-gate.py order-digest --data data.nt"
+ENV
+    {
+        printf 'cell: %s\nhost: %s\nstarted: %s\nload: %s\n' "$cell" "$(hostname)" "$(date -u +%FT%TZ)" "$(cat /proc/loadavg)"
+        printf 'A base (5369883f), B tip (fbe62c12), EXECUTION=%s\n' "$exec_spec"
+        cat binaries.sha256 data.sha256
+        readelf -p .comment sparkles-base sparkles-tip
+    } > "$d/manifest.txt"
+    preflight "$cell"
+    printf '%s start %s rounds=%s reps=%s threads=1\n' "$cell" "$(date -u +%FT%TZ)" "$rounds" "$reps"
+    env -i PATH="$PATH" HOME="$HOME" TMPDIR="${TMPDIR:-/tmp}" LANG="C.UTF-8" \
+        bash "$d/nsc-bench-remote.sh" > "$d/remote.log" 2>&1
+    grep -q '^ok' "$d/results/done"
+    rm -rf "$d/stores" "$d/srv" "$d/data.nt" "$d/A" "$d/B" "$d/resp.json" "$d/ans.tsv"
+    python3 scripts/nsc-bench-summary.py "$d" > "$d/summary-A-B.md"
+    cp "$d/summary.json" "$d/summary-A-B.json"
+    printf '%s done %s load %s\n' "$cell" "$(date -u +%FT%TZ)" "$(cat /proc/loadavg)"
+    grep -E '^Validity:|^A and B|^Answers|^\| \*\*geometric mean\*\*' "$d/summary-A-B.md" || true
+}
+
+run_12t_6arm() {
+    local cell=$1 rounds=$2 reps=$3 only=$4
+    local d="$lane/cells/$cell"
+    if [ -f "$d/results/done" ] && grep -q '^ok' "$d/results/done"; then
+        echo "$cell already done"
+        return 0
+    fi
+    rm -rf "$d"
+    mkdir -p "$d/queries"
+    if [ "$only" = all ]; then
+        cp queries/*.rq "$d/queries/"
+    else
+        for q in $only; do cp "queries/$q.rq" "$d/queries/"; done
+    fi
+    cp scripts/nsc-bench-remote.sh "$d/"
+    ln -s "$lane/data.nt.zst" "$d/data.nt.zst"
+    ln -s "$lane/sparkles-base" "$d/bin-A"
+    ln -s "$lane/sparkles-tip" "$d/bin-B"
+    cat > "$d/run.env" <<ENV
+DYNAMIC_A=0
+DYNAMIC_B=0
+ROUNDS=$rounds
+REPS=$reps
+WARMUP=3
+RAYON_THREADS=12
+SERVER_CPU=0-11
+CLIENT_CPU=12
+SPIN=0
+PORT=$PORT
+VARIANTS="A B C D E F"
+ORDERS="A B C D E F F E D C B A;B A D C F E E F C D A B"
+EXECUTION=streaming,streaming,,,eager,eager
+BINARY_OF_C=A
+BINARY_OF_E=A
+BINARY_OF_D=B
+BINARY_OF_F=B
+REQUEST_CLIENT=curl
+ORDER_DIGEST="python3 $lane/scripts/bench-gate.py order-digest --data data.nt"
+ENV
+    {
+        printf 'cell: %s\nhost: %s\nstarted: %s\nload: %s\n' "$cell" "$(hostname)" "$(date -u +%FT%TZ)" "$(cat /proc/loadavg)"
+        printf 'A base-streaming, B tip-streaming, C base-default, D tip-default, E base-eager, F tip-eager\n'
+        cat binaries.sha256 data.sha256
+        readelf -p .comment sparkles-base sparkles-tip
+    } > "$d/manifest.txt"
+    preflight "$cell"
+    printf '%s start %s rounds=%s reps=%s threads=12\n' "$cell" "$(date -u +%FT%TZ)" "$rounds" "$reps"
+    env -i PATH="$PATH" HOME="$HOME" TMPDIR="${TMPDIR:-/tmp}" LANG="C.UTF-8" \
+        bash "$d/nsc-bench-remote.sh" > "$d/remote.log" 2>&1
+    grep -q '^ok' "$d/results/done"
+    rm -rf "$d/stores" "$d/srv" "$d/data.nt" "$d/A" "$d/B" "$d/resp.json" "$d/ans.tsv"
+    for pair in A,B C,D E,F E,A F,B F,D; do
+        python3 scripts/nsc-bench-summary.py --pair "$pair" "$d" > "$d/summary-${pair/,/-}.md"
+    done
+    printf '%s done %s load %s\n' "$cell" "$(date -u +%FT%TZ)" "$(cat /proc/loadavg)"
+    for pair in A-B C-D E-F; do
+        printf '  %s: ' "$pair"
+        grep -E '^Validity:' "$d/summary-$pair.md" || true
+    done
+}
+
+run_1t_cell 1t-streaming "streaming,streaming" 10 12
+run_1t_cell 1t-auto "," 10 12
+run_1t_cell 1t-eager "eager,eager" 10 12
+run_12t_6arm 12t 10 10 all
+flagged=$(python3 select-rerun.py cells/12t)
+# Always include the three Nov 28 leads in the 12t rerun if any query is rerun or explicitly check them.
+rerun_qs=$(python3 - "$flagged" <<'PY'
+import sys
+base = sys.argv[1].split()
+must = ["optional-chain", "order-by-full", "expr-agg-arg", "export-500k"]
+out = []
+for q in must + base:
+    if q not in out:
+        out.append(q)
+print(" ".join(out[:12]))
+PY
+)
+printf '12t rerun queries: %s\n' "$rerun_qs"
+run_12t_6arm 12t-rerun 12 20 "$rerun_qs"
+printf 'Confirmation finished at %s\n' "$(date -u +%FT%TZ)"

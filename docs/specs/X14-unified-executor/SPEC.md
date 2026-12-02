@@ -122,7 +122,7 @@ The maintainer settled these questions for stage 4.
 
 ### Stage 6: the executor merge
 
-**Single morsel-driven executor with eager as a consumption policy.** Replace the eager columnar executor and the pull-cursor executor with one morsel-driven pull engine in which every operator serves demand over column batches, `collect()` requests unbounded demand with whole-input morsels and Rayon across them, and exchange operators, partitioned hash builds and parallel merge joins give pipeline parallelism. The remaining fallback kinds get native leaf cursors, so the 840-line admission layer, `State::Fallback` and the eager memory retry go. Two complete executors exist (about 8,800 and 11,650 non-test lines) with 17 entry-point rules. Eager's remaining wins at 12 threads come from whole-table parallelism inside operators. It depends on items 7, 243, 293 and 534. Items 93, 240 and 512 have shipped. Once the eager executor is gone the differential tests have no second executor, so item 512's reference evaluator remains their oracle, with the answer fingerprints of the forge matrix and the W3C suites.
+**Single morsel-driven executor with eager as a consumption policy.** Replace the eager columnar executor and the pull-cursor executor with one morsel-driven pull engine in which every operator serves demand over column batches, `collect()` requests unbounded demand with whole-input morsels and Rayon across them, and exchange operators, partitioned hash builds and parallel merge joins give pipeline parallelism. The remaining fallback kinds get native leaf cursors, so the 840-line admission layer, `State::Fallback` and the eager memory retry go. Two complete executors exist (about 8,800 and 11,650 non-test lines) with 17 entry-point rules. Eager's remaining wins at 12 threads come from whole-table parallelism inside operators. It depends on items 7, 243, 293 and 534. Items 93, 240 and 512 have shipped; item 534's hand-off implementation has shipped while its timing confirmation remains open. Once the eager executor is gone the differential tests have no second executor, so item 512's reference evaluator remains their oracle, with the answer fingerprints of the forge matrix and the W3C suites.
 
 **Eager LIMIT and ASK through pull demand.** Route every ASK and unordered LIMIT through the cursor's pull demand, move UNION branch ordering for ASK into the planner's cost model, and delete `run_limited`'s geometric prefix replay and the unionpush first-work estimator. Eager LIMIT replays growing prefixes and unionpush keeps a duplicate cost model. `ask_streaming` exists, so this can land before the executor merge. It depends on item 7.
 
@@ -2198,13 +2198,61 @@ hop, from eager execution.
 faster than both the tip's streamed and eager requests, which fits the drain. Streamed
 `optional-chain`, `order-by-full` and `expr-agg-arg` took 1.009, 1.018 and 1.017 times as
 long at the tip while their eager wall times were lower, and the first two still finish
-sooner streamed than eager. Item 534 stays open for a valid comparison that isolates the
-hand-off and checks every query in all three modes, and item 1680 investigates the slower
-observations in the other modes across the range. The
-[synthetic results](../../benchmarks/synthetic/RESULTS.md#streamed-response-hand-off-on-atlas)
+sooner streamed than eager. An isolated quiet `atlas` comparison then timed `fbe62c12`
+against its first parent `5369883f` in native JSON with identical sorted TSV answers
+across the queries exercised in each cell (all 31 queries in each full-matrix cell, and
+the 10 exercised queries in `1t-sub300us-streaming` and `12t-rerun`). All three primary
+one-thread cells (`1t-streaming`, `1t-auto-r2` and `1t-eager`, ten rounds of 12 to 14
+requests) passed `scripts/nsc-bench-summary.py`'s validity diagnostic (same-binary spreads
+2.3%, 2.6% and 2.8% against the 3% limit; process speeds within 5%), recording 28 slower
+observations across 13 queries under the repository's real-cost classification plus an
+initial `subquery-agg` streaming execution miss (`1.0335`, upper 95% bound `1.0468`,
+`+5.5 µs`) and two spinner-floor short wall-time shifts. As shorter diagnostic evidence,
+cell `1t-sub300us-streaming` (twelve rounds of 50 requests, streaming only, omitting
+`predicate-subjects`, `validity: null`) met X14's numerical thresholds on `subquery-agg`
+(`0.9950`, upper 95% bound `1.0079`, −0.8 µs) and ran the other nine tested queries faster
+in server execution time, while the specified X14 sub-0.3 ms Intel gate
+(`scripts/x08-gates/latency.sh`, at least twelve rounds of 200 to 300 requests, both
+orders with `combine.py` position-bias cancellation, same-binary control and paired build
+configurations) remains open. Both twelve-thread passes without spinners failed validity
+(same-binary spreads 12.4% to 14.3% in pass 1 and 8.7% to 10.8% in the rerun; streaming
+process speeds also outside 5% in both passes), leaving their wall-time ratios
+inconclusive observations: pass-1-plus-rerun geomeans read 0.9414 streaming (pure pass 1
+0.9407; 21 faster, zero slower; pass-1 point estimates 36.5 to 111.0 µs lower on the nine
+queries under 1 ms and 108.0 µs lower on `star-lookup`, with `subquery-agg` 40.5 µs lower
+in pass 1 and 60.5 µs lower in `12t-rerun`), 0.9875 default (pure pass 1 0.9873) and
+1.0005 eager (pure pass 1 1.0001). Separate access-log and framing probes classified
+steady-state default routes independently of the timing runs, showing 24 steady
+`eager-whole` queries, two `eager-streamed`, `export-500k` `cursor-streamed-or-handoff`,
+and four queries moving predominantly to `cursor-in-place-whole` (`minus` 10/10 at both
+thread counts, `expr-agg-arg` 9/10 in-place and 1/10 eager at both thread counts,
+`group-avg` 8/10 in-place and 2/10 pool at 12 threads and 10/10 in-place at one thread,
+and `expr-bind-group` 10/10 in-place at 12 threads and 9/10 in-place and 1/10 eager at one
+thread, with selected pass-1-plus-rerun invalid 12-thread default wall observations 91.5 to
+157.0 µs lower while pass-1 `group-avg` read 172.5 µs lower). The
+explicit `execution=streaming` probe verified early chunked commit and disconnect cleanup
+polled within a 10-second deadline (HTTP 499, `outcome=cancelled`, cancelled counter
+incremented, zero active queries, successful follow-up; no disconnect-to-cancellation
+latency recorded). For the three streamed leads from `dcdf4726` (`optional-chain`,
+`order-by-full` and `expr-agg-arg`), valid `1t-streaming` showed no wall-time cost
+(though `expr-agg-arg` execution rose `+11.1 µs`), while the invalid 12-thread retest
+remains inconclusive. One-thread hardware instruction counts (`scripts/request-insn.py`
+on `atlas`, 20 queries × 3 modes, kernel instructions unavailable) recorded zero
+instruction-increase flags (`count-all` `auto` `1.0009` and `eager` `1.0013` stay inside
+the 1% noise band), five unambiguous decrease flags, one bimodal (`B`) downward flag on
+`count-all` streaming (inconclusive pending rerun), a typical two-context-switch drop on
+single-batch streaming samples (`7.00` to `5.00`), and 0.50 to 1.50 fewer context
+switches on the four predominantly in-place default queries. The hand-off implementation
+has shipped, while item 534 remains open for valid isolated twelve-thread timing
+confirmation, an adherent X14 sub-0.3 ms Intel gate run, and resolution or explicit
+acceptance of the confirmed one-thread costs in item 1680 (which also retains unresolved
+diagnostic points and earlier `5369883f..dcdf4726` observations, with `fbe62c12..dcdf4726`
+as an unmeasured candidate range). The
+[synthetic results](../../benchmarks/synthetic/RESULTS.md#isolated-confirmation-of-fbe62c12-against-5369883f)
 give every ratio and the
-[run record](../../benchmarks/synthetic/runs/2026-11-28-streamed-response-atlas-dcdf4726/README.md)
-holds the samples.
+[isolated run record](../../benchmarks/synthetic/runs/2026-12-02-streamed-response-atlas-fbe62c12/README.md)
+holds the samples alongside the earlier
+[dcdf4726 run record](../../benchmarks/synthetic/runs/2026-11-28-streamed-response-atlas-dcdf4726/README.md).
 
 ### One writer per format and exact row accounting (items 828 and 243)
 
@@ -2218,8 +2266,7 @@ result-size budgets. SPARQL Results Thrift moved from `sparkles-server` into
 eager answer and no longer returns `501`. The result buffer records row ends in a
 `RowLedger` rather than checking the row count on every write, and a streamed HTTP
 response credits a row once the transport has handed over the bytes up to its end, so a
-failed final send excludes the unsent chunk's rows. The in-place cursor hand-off remains
-under item 534, graph response shape unification remains under item 1111, and the
+failed final send excludes the unsent chunk's rows. The in-place cursor hand-off shipped under item 534, where valid twelve-thread and sub-0.3 ms timing confirmation remain open, graph response shape unification remains under item 1111, and the
 per-row cost of whole-row output remains under item 1195.
 
 Initial quiet `atlas` timing of `fd47b7ae` against `726563ad` confirmed a 1.1919×

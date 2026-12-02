@@ -1078,7 +1078,7 @@ spec sections.
 | 1252 | **Eager `minus` and streamed `optional-chain` against cc94ac7f.** On forge, 23626cdc against cc94ac7f runs eager `minus` 1.17 to 1.20 times as long in execution in all four cells, 0.31 to 3.9 ms, and streamed `optional-chain` 1.10 to 1.35 times as long. Against bccc5f7b eager `minus` is flat in every cell, so its change lies between cc94ac7f and bccc5f7b. Count both queries merge by merge in that range with `mise run bench:request-insn`, time the culprit on one Intel host if the counts are flat, and fix it or record it by 2026-12-04. | [X14](specs/X14-unified-executor/SPEC.md#acceptance-gates), [matrix](benchmarks/synthetic/RESULTS.md#eager-against-cursor-matrix) | S |
 | 1267 | **Matrix flags at batches 49 and 50 outside the 10.5M, 12-thread cell.** The forge matrices of b47b582b and 0779d666 flag `order-by-full`, `export-500k` and other queries at 1.06 to 1.80 against 6dbf2a08 in three cells that have no same-day run. If the next forge matrix still flags them, run the same-day checks that the results describe. | [Synthetic results](benchmarks/synthetic/RESULTS.md#matrix-flags-at-batches-49-and-50) | S |
 | 1253 | **Small costs between bccc5f7b and 23626cdc.** This item holds one line per query. On wally at 1.05M triples with one thread, the instruction counts of 23626cdc against bccc5f7b rise 0.8% eager and 1.4% streamed for `expr-agg-arg`, 0.5% and 0.7% for `group-avg`, 0.5% for eager `optional-count` and 0.4% for eager `subquery-agg`, and each count flag books a timing run of the pair on one Intel host. On atlas, a9a237b7 against 6dbf2a08, streamed `minus` at 10.5M with 12 threads takes 1.015 times as long, 39 µs more, with a 95% interval of 1.008 to 1.027 from resampling the medians of the server processes. On atlas, a9a237b7 against 6dbf2a08, streamed `minus` at 1.05M with one thread takes 1.008 times as long, 2 µs more, with an interval of 1.002 to 1.015. On atlas, a9a237b7 against 6dbf2a08, streamed `group-avg` at 1.05M with one thread takes 1.006 times as long, 21 µs more, with an interval of 1.003 to 1.010. On atlas, a9a237b7 against 6dbf2a08, streamed `export-500k` at 1.05M with 12 threads takes 1.017 times as long, 6 µs more, with an interval of 1.004 to 1.033. The atlas pair differs only in the EXISTS key-set mask, which none of these queries runs, so their recovery is a timed pair built with aligned functions that attributes them to code layout or finds their cause. Bisect the counted queries merge by merge and time the culprits, and recover or attribute every line by 2026-12-04. | [X14](specs/X14-unified-executor/SPEC.md#acceptance-gates), [matrix](benchmarks/synthetic/RESULTS.md#eager-against-cursor-matrix) | S |
-| 1680 | **Observations between 5369883f and dcdf4726 outside streamed wall time.** This item investigates one line per query from item 534's `atlas` run at 1.05M triples. The run's cells failed the same-binary spread diagnostic and the range holds item 534's shared writer changes as well as its other commits, so each line is an observation whose cause is open. With 12 threads, the eager wall time of `group-avg` reads 1.048, `path-plus` 1.049, `contains` 1.035, `regex-iri` 1.034, `subquery-agg` 1.031, `types-grouped` 1.030, `distinct-join` 1.018, `minus` 1.017, `employee-docs` 1.016, `class-predicates` 1.014, `class-predicate-list` 1.012, `lang-filter` 1.012 and `range-topk` 1.005. The default wall time of `path-plus` reads 1.043 while its streamed wall time reads 0.893. The server execution time of `expr-agg-arg` reads 1.051 streamed and 1.061 in default execution while its eager execution time reads 0.984. With one thread, the eager wall time of `contains` reads 1.055, `regex-iri` 1.052, `expr-agg-arg` 1.037 and `group-avg` 1.032. Item 1084's ARQ precision for AVG changes the values of `group-avg` and is one candidate for its line. Use item 534's isolated comparison to separate the hand-off's share, count instructions at the range's merges for the rest, time each candidate as an interleaved pair on one Intel host, and recover or attribute every line by 2026-12-13. | [Synthetic results](benchmarks/synthetic/RESULTS.md#streamed-response-hand-off-on-atlas) | S |
+| 1680 | **Small costs and observations across `5369883f..fbe62c12` and `5369883f..dcdf4726`.** Tracks the 28 valid one-thread slower observations across 13 queries on `atlas` (`5369883f` against `fbe62c12`, zero instruction-increase flags), the unresolved diagnostic `subquery-agg` and spinner-floor one-thread observations, and all unresolved observations from the earlier invalid-spread `5369883f..dcdf4726` run, where `fbe62c12..dcdf4726` is an unmeasured candidate range. Time an aligned-function pair on `atlas` for the `5369883f..fbe62c12` lines, count instructions across `fbe62c12..dcdf4726` and time each candidate as an interleaved pair on one Intel host, and recover or attribute every line in the [item 1680 ledger](#query-costs-and-observations-in-item-1680) by 2026-12-13. | [Synthetic results](benchmarks/synthetic/RESULTS.md#isolated-confirmation-of-fbe62c12-against-5369883f) | S |
 | 585 | **`predicate-counts` after the parallel reads of changed blocks.** A Namespace screen and its rerun gave this 11 µs query a ratio of 1.10 after the change, and `atlas` showed no difference at its 10 µs resolution. Time it on the benchmark host and fix any slowdown that it confirms. | [X06](specs/X06-benchmark-coverage.md#changed-store-reads-and-the-write-rows) | S |
 | 747 | **Track `regex-iri`, `exists-join` and `lang-filter` between `ae8a6cd5` and `5b0acdf9`.** The regex ratio weakens from 1.062 to 1.015, `exists-join` remains 1.024, and the initial `lang-filter` ratio of 1.0036 is not established by the later candidate's interval. Reproduce the relevant conditions on current main, establish attribution and recover confirmed costs without giving up faster joins or correct answers. | [X06](specs/X06-benchmark-coverage.md#query-layout-after-the-classification-batch) | S |
 | 750 | **Query costs after Individuals and metrics.** Recheck the unconfirmed execution and complete-request increases from `d248f277` to `87a139e2` with pinned, compiler-matched benchmark-host runs on one and twelve threads. Attribute and recover confirmed costs while preserving the features and correct answers, and record a disposition for every lead listed in X06, including short queries and code-generation effects. | [X06](specs/X06-benchmark-coverage.md#query-costs-after-individuals-and-metrics) | S |
@@ -1152,7 +1152,7 @@ spec sections.
 | 796 | **Justification cost against the OWL API explanation tools.** Item 18's minimal justifications have no outside comparison. Compare the justifications found and the time per entailment with the OWL API's explanation module over HermiT on GO, ChEBI lite and a sample of ORE 2015 entailments, after F24's justifications are available for classification. | [X06](specs/X06-benchmark-coverage.md#benchmark-gates-and-competitive-coverage-workstream), [F24](specs/F24-owl-classification/SPEC.md#outcome) | S |
 | 532 | **Per-query cost of OWL RL demand on LUBM.** The latency gate measured about two seconds for every LUBM query under OWL RL derivation on demand at 10 universities on forge, including `q1`, which derives nothing, against 2.5 ms in F17's earlier measurement. Its tables also overflow the 256 MiB cache, so cached queries save little. Find where the time goes, bisect from d80c0ce7, and decide the cache's default size. | [F17](specs/F17-query-time-reasoning.md#outcome), [Reasoning results](benchmarks/reasoning/RESULTS.md#query-time-reasoning-latency) | M |
 | 533 | **Equality-stage fixtures in the reasoning latency gate.** Add the soundness fixture, the selective OWL RL views with and without `owl:sameAs`, the schema-heavy view and the tiny feedback view of item 190's local measurements to `bench:reasoning-latency`, so that the equality table and rule index have a gate on forge. | [F17](specs/F17-query-time-reasoning.md#local-measurements-of-the-equality-table-and-rule-index) | S |
-| 534 | **Streamed response cost.** Pool-routed cursors open and serialize in one blocking task, eligible `execution=auto` cursors drain in place up to 1 MiB before handing off to a streaming producer, and explicit `execution=streaming` keeps the pool route with disconnect cancellation. On `atlas`, dcdf4726 against 5369883f saved 61 to 89 µs of streamed wall time on the nine queries under 1 ms with 12 threads, but every cell failed the same-binary spread diagnostic, default execution matched eager execution on those warm queries in both builds, with no saving against the base and a route that the timings cannot tell, and streamed `optional-chain`, `order-by-full` and `expr-agg-arg` read 1.009, 1.018 and 1.017 while their eager wall times were lower. In a valid `atlas` comparison of fbe62c12 against 5369883f, which isolates the hand-off, confirm the saving, check that no query is slower in streaming, default or eager execution under the Intel rule, recheck those three streamed leads, and record the route that each default request takes. | [X14 plan](specs/X14-unified-executor/PLAN.md#the-hand-off-of-a-streamed-response-item-534), [X14 outcome](specs/X14-unified-executor/SPEC.md#the-streamed-response-cost), [Synthetic results](benchmarks/synthetic/RESULTS.md#streamed-response-hand-off-on-atlas) | M |
+| 534 | **Streamed response cost.** The hand-off implementation has shipped, so pool-routed cursors open and serialize in one blocking task, eligible `execution=auto` cursors drain in place up to 1 MiB before handing off to a streaming producer, and explicit `execution=streaming` keeps the pool route with disconnect cancellation. The isolated `atlas` run of `fbe62c12` against `5369883f` archived valid one-thread timing, separate default-route and explicit-streaming probes, and one-thread user-space hardware instruction counts, while both twelve-thread passes failed validity. In a valid isolated twelve-thread `atlas` comparison of `fbe62c12` against `5369883f`, confirm the streamed wall-time savings, verify that no query is slower in streaming, default or eager execution under the Intel rule, and recheck the three `dcdf4726` streamed leads. Also pass a separate adherent X14 sub-0.3 ms Intel gate run (`scripts/x08-gates/latency.sh` with paired build configurations) and resolve or decide the confirmed one-thread costs in item 1680, keeping any exception subject to a recorded maintainer decision. | [X14 plan](specs/X14-unified-executor/PLAN.md#the-hand-off-of-a-streamed-response-item-534), [X14 outcome](specs/X14-unified-executor/SPEC.md#the-streamed-response-cost), [Synthetic results](benchmarks/synthetic/RESULTS.md#isolated-confirmation-of-fbe62c12-against-5369883f) | M |
 | 572 | **First query after an idle start.** A first query that arrives a while after readiness is slower, as X07 records for `path-plus` at 10.5M. At 1.05M the added time of cold `count-all` is in its one vocabulary read, consistent with the NVMe drive waking. Find where the 10.5M time goes, and decide whether plan-time lookups such as `rdf:type` should be resolved at open, which X07's rule against reads before readiness must allow. | [X07](specs/X07-cold-sparse-reads.md#first-request-after-a-start) | S |
 | 573 | **Dense export reads at 1.01B.** Cold `export-1m` on the 1.01B store in format 3 takes 1,293 ms, 4% above the 1,239 ms that X07 §9 took from a format 2 store, and 22,118 ms with `SPARKLES_IO_HINTS=off`, where on format 2 the export without hints took 1,231 to 1,239 ms and was the faster of the two. Find whether the export reads more pages in format 3 and why the reads without hints are 17 times slower, before item 513 makes the switch test-only. | [X07](specs/X07-cold-sparse-reads.md#dense-reads-at-101b) | S |
 | 574 | **Warm `regex-iri` and `lang-filter` in the build with the startup warm-up.** On forge at 10.5M the build that added the warm-up and the code mapping runs warm `regex-iri` 8.1% and `lang-filter` 5.3% slower than main in each of eight rounds, and the same binary with both steps turned off runs them as fast as with them on. Count instructions and cycles per request to tell added work from code placement, and fix the placement if it is placement. | [X07](specs/X07-cold-sparse-reads.md#first-request-after-a-start) | S |
@@ -1301,6 +1301,130 @@ taxonomies and for a slowdown under the paired round and Intel rules in the
   and adds a median 0.056 ms. The paired index increase is 0.032 ms and
   saturation adds 0.021 ms. Compare the EL-only stages in clean builds and
   remove the generated-code or layout change they identify.
+
+#### Query costs and observations in item 1680
+
+Confirmed one-thread slower observations from the valid `atlas` cells (`5369883f` against
+`fbe62c12`, 1.05M triples, native JSON; 28 observations across 13 queries under the
+repository's real-cost classification, all with zero user-space instruction-increase flags
+at one thread, kernel instructions unavailable). Recovery: time an aligned-function pair
+on `atlas` and recover or attribute every line by 2026-12-13.
+
+- `class-predicate-list` on `atlas` (`5369883f` against `fbe62c12`, 1t): execution reads
+  `1.0240` streaming (`+21.5 µs`, `1.0200 to 1.0285`), `1.0274` default (`+24.5 µs`,
+  `1.0226 to 1.0312`) and `1.0302` eager (`+26.9 µs`, `1.0276 to 1.0329`), at `0.9994` to
+  `1.0000` user-space instructions.
+- `class-predicates` on `atlas` (`5369883f` against `fbe62c12`, 1t): execution reads
+  `1.0228` streaming (`+20.8 µs`, `1.0206 to 1.0269`), `1.0261` default (`+23.7 µs`,
+  `1.0211 to 1.0322`) and `1.0238` eager (`+21.7 µs`, `1.0190 to 1.0294`), at `0.9995` to
+  `1.0000` user-space instructions.
+- `distinct-join` on `atlas` (`5369883f` against `fbe62c12`, 1t): execution reads
+  `1.0128` default (`+44.9 µs`, `1.0094 to 1.0169`) and `1.0144` eager (`+50.6 µs`,
+  `1.0083 to 1.0175`), while streaming is faster (`0.9951`), at `0.9993` to `0.9996`
+  user-space instructions.
+- `group-avg` on `atlas` (`5369883f` against `fbe62c12`, 1t): execution reads `1.0104`
+  streaming (`+32.6 µs`, `1.0074 to 1.0121`), `1.0073` default (`+23.1 µs`,
+  `1.0060 to 1.0094`) and `1.0112` eager (`+39.3 µs`, `1.0063 to 1.0157`; eager wall
+  `1.0072`, `+35.0 µs`, `1.0005 to 1.0197`), at `0.9996` to `0.9998` user-space
+  instructions.
+- `lang-filter` on `atlas` (`5369883f` against `fbe62c12`, 1t): execution reads `1.0065`
+  streaming (`+8.4 µs`, `1.0056 to 1.0080`), `1.0059` default (`+7.7 µs`,
+  `1.0042 to 1.0069`) and `1.0046` eager (`+6.0 µs`, `1.0038 to 1.0057`), at `0.9998` to
+  `1.0000` user-space instructions.
+- `two-hop-count` on `atlas` (`5369883f` against `fbe62c12`, 1t): execution reads
+  `1.0116` streaming (`+30.7 µs`, `1.0085 to 1.0165`), `1.0121` default (`+32.1 µs`,
+  `1.0082 to 1.0153`) and `1.0102` eager (`+26.9 µs`, `1.0085 to 1.0122`; eager wall
+  `1.0077`, `+30.0 µs`, `1.0035 to 1.0170`), at `0.9992` to `1.0000` user-space
+  instructions.
+- `export-500k` on `atlas` (`5369883f` against `fbe62c12`, 1t): streaming reads `1.0020`
+  wall (`+336.5 µs`, `1.0014 to 1.0054`) and `1.0120` execution (`+5.0 µs`,
+  `1.0026 to 1.0155`), and default reads `1.0047` wall (`+805.0 µs`, `1.0023 to 1.0052`),
+  while one-thread eager wall is faster (`0.9847`) and user-space instructions are
+  `0.9979` to `0.9989`.
+- `expr-order-key` on `atlas` (`5369883f` against `fbe62c12`, 1t streaming): execution
+  reads `1.0334` (`+36.8 µs`, `1.0314 to 1.0351`; default and eager faster; cpu-time
+  `0.994`, user-space instructions `0.9998`).
+- `expr-agg-arg` on `atlas` (`5369883f` against `fbe62c12`, 1t streaming): execution
+  reads `1.0058` (`+11.1 µs`, `1.0043 to 1.0070`; wall noise `1.0014`; user-space
+  instructions `0.9996`).
+- `optional-count` on `atlas` (`5369883f` against `fbe62c12`, 1t streaming): execution
+  reads `1.0105` (`+5.8 µs`, `1.0072 to 1.0144`; user-space instructions `0.9978`).
+- `range-topk` on `atlas` (`5369883f` against `fbe62c12`, 1t streaming): execution reads
+  `1.0080` (`+4.3 µs`, `1.0068 to 1.0096`; user-space instructions `0.9990`).
+- `star-join` on `atlas` (`5369883f` against `fbe62c12`, 1t streaming): execution reads
+  `1.0077` (`+11.2 µs`, `1.0029 to 1.0127`; user-space instructions `0.9996`).
+- `order-by-full` on `atlas` (`5369883f` against `fbe62c12`, 1t default): execution reads
+  `1.0048` (`+196.4 µs`, `1.0004 to 1.0108`; wall faster `0.9982`; user-space
+  instructions `0.9992`).
+
+Unresolved diagnostic one-thread observations on `atlas` (`5369883f` against `fbe62c12`),
+pending an adherent X14 sub-0.3 ms Intel gate run and valid wall-time checks without the
+2 ms user-spinner floor, by 2026-12-13.
+
+- `subquery-agg` on `atlas` (`5369883f` against `fbe62c12`, 1t streaming): primary
+  `1t-streaming` execution reads `1.0335` (`+5.5 µs`, `1.0144 to 1.0468`, missing X14's
+  numerical threshold); the shorter diagnostic `1t-sub300us-streaming` rerun reads
+  `0.9950` (`−0.8 µs`, `0.9839 to 1.0079`), unresolved pending an adherent `latency.sh`
+  gate run.
+- `count-all` on `atlas` (`5369883f` against `fbe62c12`, 1t streaming): primary wall time
+  reads `1.3369` (`+486.0 µs`, `1.0171 to 1.6751`) on the 2 ms user-spinner floor while
+  execution is faster (`0.9355`).
+- `predicate-subjects` on `atlas` (`5369883f` against `fbe62c12`, 1t streaming): primary
+  wall time reads `1.0454` (`+86.0 µs`, `1.0033 to 1.4842`) on the 2 ms user-spinner
+  floor while execution is faster (`0.9549`).
+- `distinct-obj` on `atlas` (`5369883f` against `fbe62c12`, `1t-sub300us-streaming`):
+  diagnostic wall time reads `1.0170` (`+33.0 µs`, `1.0041 to 1.2418`) on the 2 ms
+  user-spinner floor while execution is faster (`0.9122`).
+- `path-plus` on `atlas` (`5369883f` against `fbe62c12`, `1t-sub300us-streaming`):
+  diagnostic wall time reads `1.0145` (`+28.0 µs`, `1.0059 to 1.0239`) on the 2 ms
+  user-spinner floor while execution is faster (`0.9184`).
+
+Unresolved observations from the earlier invalid-spread `atlas` run (`5369883f` against
+`dcdf4726`, 1.05M triples). Because twelve-thread runs failed validity on both
+`5369883f..dcdf4726` and `5369883f..fbe62c12` and `fbe62c12..dcdf4726` has not been
+timed, `fbe62c12..dcdf4726` is an unmeasured candidate range rather than a localized cause.
+Count instructions across `fbe62c12..dcdf4726`, time each candidate as an interleaved pair
+on one Intel host without pooling across hosts, and recover or attribute every line by
+2026-12-13.
+
+- `group-avg` on `atlas` (`5369883f` against `dcdf4726`): 12t eager wall reads `1.048`
+  and 1t eager wall reads `1.032` (item 1084's ARQ AVG precision is one candidate;
+  invalid isolated `12t-rerun` eager wall on `5369883f..fbe62c12` also read `1.0123`,
+  `1.0051 to 1.0185`).
+- `path-plus` on `atlas` (`5369883f` against `dcdf4726`): 12t eager wall reads `1.049`
+  and 12t default wall reads `1.043` while streamed wall reads `0.893`.
+- `contains` on `atlas` (`5369883f` against `dcdf4726`): 12t eager wall reads `1.035` and
+  1t eager wall reads `1.055`.
+- `regex-iri` on `atlas` (`5369883f` against `dcdf4726`): 12t eager wall reads `1.034`
+  and 1t eager wall reads `1.052`.
+- `subquery-agg` on `atlas` (`5369883f` against `dcdf4726`): 12t eager wall reads
+  `1.031`.
+- `types-grouped` on `atlas` (`5369883f` against `dcdf4726`): 12t eager wall reads
+  `1.030`.
+- `distinct-join` on `atlas` (`5369883f` against `dcdf4726`): 12t eager wall reads
+  `1.018` (retained alongside the confirmed 1t default/eager execution lines above).
+- `minus` on `atlas` (`5369883f` against `dcdf4726`): 12t eager wall reads `1.017`.
+- `employee-docs` on `atlas` (`5369883f` against `dcdf4726`): 12t eager wall reads
+  `1.016`.
+- `class-predicates` on `atlas` (`5369883f` against `dcdf4726`): 12t eager wall reads
+  `1.014` (invalid isolated `12t-rerun` eager wall on `5369883f..fbe62c12` also read
+  `1.0148`, `1.0066 to 1.0249`).
+- `class-predicate-list` on `atlas` (`5369883f` against `dcdf4726`): 12t eager wall reads
+  `1.012` (invalid isolated `12t-rerun` eager wall on `5369883f..fbe62c12` also read
+  `1.0170`, `1.0110 to 1.0257`).
+- `lang-filter` on `atlas` (`5369883f` against `dcdf4726`): 12t eager wall reads `1.012`
+  (retained alongside the confirmed 1t execution lines above).
+- `range-topk` on `atlas` (`5369883f` against `dcdf4726`): 12t eager wall reads `1.005`.
+- `expr-agg-arg` on `atlas` (`5369883f` against `dcdf4726`): 12t streamed wall reads
+  `1.017`, 12t server execution reads `1.051` streamed and `1.061` default (eager
+  `0.984`), and 1t eager wall reads `1.037`.
+- `optional-chain` on `atlas` (`5369883f` against `dcdf4726`): 12t streamed wall reads
+  `1.009`.
+- `order-by-full` on `atlas` (`5369883f` against `dcdf4726`): 12t streamed wall reads
+  `1.018`.
+- `two-hop-count` on `atlas` (`5369883f` against `fbe62c12`, invalid isolated
+  `12t-rerun`): 12t eager wall reads `1.0167` (`1.0011 to 1.0298`) and 12t default wall
+  reads `1.0113` (`1.0032 to 1.0173`), tracked alongside the confirmed 1t lines above.
 
 ### Graph-interaction UI
 
