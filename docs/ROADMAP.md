@@ -104,7 +104,7 @@ first, and these items take only capacity that the waves leave free. Published a
 binaries and container images of item 59 and the PyPI, Maven Central and npm packages of
 item 58, both after the format cutoff. The later encryption phases of item 65, security and audit in item 466, the developer ecosystem of
 items 468 and 47, notifications in item 46, the per-crate Nix builds of item 92 and the
-replication refresh of item 280 follow the first release.
+replication implementation of item 66 follow the first release.
 
 <a id="wave-a-engine-quality"></a>
 <a id="wave-a2-engine-rewrites"></a>
@@ -339,8 +339,7 @@ flowchart LR
     CA --> FR["458 · X18 fragment composition"]
     SC --> FR
     I71 --> PB
-    I280["280 · Replication decisions"] --> GR["460 · F25 git remotes"]
-    I66["66 · Replication"] --> GR
+    I66["66 · Replication"] --> GR["460 · F25 git remotes"]
     I81["81 · Shared evidence"] --> AP["462 · C33 agent platform controls"]
     I341["341 · Valid time"] --> AP
     I396["396 · Shared entities"] --> AP
@@ -361,8 +360,7 @@ flowchart LR
     P222["222 · View access by grant containment"] --> L11["424 · MCP"]
     P222 --> L13["426 · UI"]
     P223["223 · Parallel view passes"] --> L14["427 · Per-branch views and keepCommits"]
-    B["280 · Replication decisions"] --> D["66 · Replicas and recovery"]
-    D --> S["66 · Synchronous replication and fenced failover"]
+    D["66 · Replicas and recovery"] --> S["66 · Synchronous replication and fenced failover"]
 ```
 
 Item 226 comes before item 12 moves its refresh onto an internal circuit, because every
@@ -413,7 +411,7 @@ and deferrals. Any accepted slowdown keeps its named follow-up under the enginee
 | [F06](specs/F06-snapshots-and-point-in-time.md#outcome) | 23, 52, 395 | Complete pin rebasing, per-quad periods, graph feeds, expired-state reconstruction and settings history, with full-text reads at pins supplied by 23. Compare historical answers and diffs with fresh reconstruction through compaction and retention boundaries. Add bounded replay and permission preparation through item 395. |
 | [F07](specs/F07-path-search.md#outcome) | 275, 276 | Add length-bounded weighted search with the reference path/cost tests. Resolve or explicitly disposition the measured control costs without weakening visit budgets or zero-weight semantics. |
 | [F09](specs/F09-branches-and-merges.md#outcome) | 45 | Finish relink from the remote CLI and remote/archive cloning. Compare relink identities and clone contents with offline operations, including chosen commits, lineage, cancellation and corrupt-transfer refusal. |
-| [F10](specs/F10-replication.md#outcome) | 74, 280, 66 | Settle the replication contract before implementing replicas, bootstrap, archives, promotion, synchronous acknowledgement and fenced failover. Test exact primary identities, stream gaps, restart and declared data-loss guarantees, and separately complete multi-transaction patch and blank-node semantics. |
+| [F10](specs/F10-replication.md#13-replication-and-high-availability-design) | 74, 66 | Implement the finalized replication and high-availability contract covering replicas, verified bootstrap, branches, continuous archives, authority-fresh reads, auxiliary indexes, promotion, strict synchronous acknowledgement and dual-fenced failover, passing verification gates V1 through V7. Separately complete multi-transaction patch, blank-node mapping and patch-log semantics under item 74. |
 | [F11](specs/F11-encryption-at-rest.md#outcome) | 61, 65, 58, 59 | Finish key workflows and recovery, Phase 2 chunking and write-only age-recipient repositories, then live-file and derived-index encryption. Pass the remaining phase acceptance for provider outages, read-authority separation, rotation, locked states and format compatibility. Standard builds include repository encryption with protected keys on Linux and macOS; later phases remain open. |
 | [F13](specs/F13-incremental-views-and-provenance.md#outcome) | 17, 419–430, 528, 530, 531, 221, 222, 223, 224, 225, 226, 227, 265 | Complete graph and branch views, commit-time maintenance, transports, provenance and recursion, plus the named access, worker, guard and server-limit gaps. Differential, crash and subscriber/load tests must cover inferred data and measured commit costs. |
 | [F14](specs/F14-graph-algorithms.md#outcome) | 8 | Finish Graphalytics acceptance, completion, background progress and the remaining algorithm surfaces. The C23 writer is item 36 and openCypher procedures are item 20, and each belongs to its own capability. Items 79 and 80 extend weighted betweenness as optional work, and the exact refusal boundaries stand until a broader domain is defined and independently validated. |
@@ -685,7 +683,7 @@ and shared capability work above. Each phase keeps its declared prerequisites an
 | 525 | **Licence gates on export and publication.** The resource catalog reports a licence verdict, but the dump, Graph Store downloads, backups to shared repositories, git export of item 460 and publication of item 461 do not consult it. Each surface warns by default and refuses under `--license-policy enforce`. | [C30](specs/C30-resource-catalog/SPEC.md#licences) | S–M | Medium |
 | 526 | **Croissant export of the resource catalog.** ML consumers read dataset metadata as MLCommons Croissant, and the catalog describes itself only in DCAT 3. | [C30](specs/C30-resource-catalog/SPEC.md#description-in-dcat-3-prov-o-spdx-vann-and-void) | S | Low |
 | 459 | **Checks and protected merges.** Protected branches check only the write guard. Gate suites defined in RDF, required checks on merge candidates, breaking-change analysis for vocabularies, per-commit check records and review workflows add continuous integration inside the server. | [C31](specs/C31-checks-and-protected-merges/README.md) | L | Medium–high |
-| 460 | **Git sync and remotes.** Vocabularies kept in git cannot round-trip through Sparkles, and no operation moves divergent history between servers. A canonical serialization, git export and import, and remotes with fetch, push and pull add both, with remotes after items 280 and 66. | [F25](specs/F25-git-sync-and-remotes/README.md) | L | Medium |
+| 460 | **Git sync and remotes.** Vocabularies kept in git cannot round-trip through Sparkles, and no operation moves divergent history between servers. A canonical serialization, git export and import, and remotes with fetch, push and pull add both, with remotes after item 66. | [F25](specs/F25-git-sync-and-remotes/README.md), [F10 §13.2](specs/F10-replication.md#132-bootstrap-continuous-archiving-and-shared-replay-contract) | L | Medium |
 | 461 | **Linked-data publishing.** Hosted vocabularies have no resolvable IRIs, term pages or cross-catalog search. Content negotiation, term and ontology pages with generated documentation, term search and an OLS API subset publish one server's resources, while hub features wait for a reason to host a public hub. | [C32](specs/C32-linked-data-publishing/README.md) | M–L | Medium |
 
 ## Tier 4: worth doing, not urgent
@@ -1067,7 +1065,7 @@ These items are smaller or narrower. Each has a design sketch in the linked spec
 | 54 | **ShEx.** Combined SHACL and ShEx guards, schemas from a graph plus a file, and CLI outbound controls. | [G02](specs/G02-shex/OUTCOME.md#roadmap-follow-ups-2026-10-12) | M |
 | 55 | **Completions and OpenAPI.** Dynamic and Nushell completions, and an OpenAPI "try it" page with named schemas. This follow-up is outside the completion of formatting, linting and command-line tools. | [X03](specs/X03-openapi-and-completions.md#roadmap-follow-ups-2026-10-12) | S–M |
 | 56 | **Legacy MCP resource subscriptions.** | [C11](specs/C11-mcp-server.md#roadmap-follow-ups-2026-10-12) | S |
-| 74 | **RDF Patch.** Patches with several transactions applied as several commits, blank-node identity across datasets, and patch logs. | [F10](specs/F10-replication.md#roadmap-follow-ups-2026-10-12) | M |
+| 74 | **RDF Patch.** Patches with several transactions applied as several commits, blank-node identity across datasets, and patch logs. | [F10](specs/F10-replication.md#roadmap-follow-ups-2026-10-12), [F10 §13.2](specs/F10-replication.md#132-bootstrap-continuous-archiving-and-shared-replay-contract) | M |
 | 75 | **Access control.** Validation endpoints for callers whose grants cover part of a dataset, the change feed for data-dependent protections, and hiding IRIs that visible triples mention. | [C12](specs/C12-graph-access-control.md#roadmap-follow-ups-2026-10-12), [C12b](specs/C12b-triple-access-control.md#roadmap-follow-ups-2026-10-12) | M–L |
 | 76 | **Jena integration completion.** Complete assembler bodies, direct Graph Store naming per dataset, JVM metrics and batched fallback graph patterns. Expand the standalone HTTP harness to its full accepted cases, and record decisions for optional JVM module, allocator and transaction extensions. | [G08](specs/G08-fuseki-configuration.md#roadmap-follow-ups-2026-10-12), [P04](specs/P04-jvm-bindings/OUTCOME.md#remaining-integration-contract) | M |
 | 77 | **Assistant ingestion.** The Ingest panel should say when it stores uploads without extracting facts because server ingestion is off, and server-side document ingestion needs redaction. | [C18](specs/C18-natural-language-questions-and-ingest/OUTCOME.md#roadmap-follow-ups-2026-10-12), [C19](specs/C19-layered-settings.md#roadmap-follow-ups-2026-10-12) | S–M |
@@ -1134,9 +1132,8 @@ does not waive a required phase or delay an independent accepted capability.
 | # | Item | Spec | Size |
 |---|---|---|---|
 | 63 | **Authentication additions.** Mutual TLS, OCSP, opaque-token introspection, front-channel logout and Cloudflare group lookup. | [C09](specs/C09-dataset-access-control.md#roadmap-follow-ups-2026-10-12) | M |
-| 280 | **Replication spec refresh.** Answer F10's open questions 15 to 23 before Phase 2 starts. They cover derived state on replicas, branches, encryption, the fencing and data-loss guarantees of lease-based failover, Kubernetes, scope, the estimate, how a peer joins and exchanges credentials, and one account of high availability with recovery targets and client routing. | [F10](specs/F10-replication.md#11-open-questions) | S |
 | 402 | **Startup degraded datasets and replay progress.** A dataset whose full-text, vector or spatial index is unavailable opens without that index and reports a `degraded` state with the reason, and an opening dataset reports the progress of its log replay in `/$/ready`. The bind-before-open states, policies and access rules stay as they are. A one-dataset store measured about 8 ms (6%) slower to become ready on a loaded laptop, and a quiet Intel host should confirm or remove that cost. | [C01](specs/C01-observability-and-budgets.md#roadmap-follow-ups-2026-10-12) | M |
-| 66 | **Replication.** Read replicas, preserved primary IDs, promotion, failover, synchronous replication, and a patch log or continuous archive. | [F10](specs/F10-replication.md#roadmap-follow-ups-2026-10-12) | XL |
+| 66 | **Replication.** Implement F10 Phases 2a, 2b and 3 covering asynchronous and strict synchronous read replicas, preserved primary and branch identities, verified capture and backup bootstrap, continuous archiving, authority-fresh reads, derived-index and paused-job follower handling, dual-fenced lease failover, Kubernetes HA and verification gates V1 through V7. | [F10 §13](specs/F10-replication.md#13-replication-and-high-availability-design), [gates](specs/F10-replication.md#138-verification-and-failure-injection-gates) | XL |
 
 ## Tier 7: compatibility leftovers
 
@@ -1149,6 +1146,8 @@ for them.
 | 70 | **Jena-compatible GeoSPARQL mode.** Not adopted. Sparkles keeps the answers that [COMPARISON.md](COMPARISON.md#geosparql) describes, and the number stays listed so that it is not reused. | [G01](specs/G01-geosparql/OUTCOME.md#roadmap-follow-ups-2026-10-12) | M |
 
 ## Completed
+
+- **280.** Replication and high-availability design specification. Settled F10 open questions 15 through 23 in [F10 §13](specs/F10-replication.md#13-replication-and-high-availability-design), defining single-writer cluster topology with horizontal sharding kept out of scope, mutual TLS peer enrollment with a replicated internal cluster-state dataset, verified capture and F05 backup bootstrap plus continuous archiving on the shared `(datasetId, lineage, branchId, seq)` replay contract, F09 persistent-branch replication, asynchronous and strict-default synchronous quorum acknowledgement with dual-sided epoch fencing, opt-in failsafe mode and a full failure-mode RPO and RTO matrix, authority-epoch freshness and C25/C29 commit-pinned read routing, follower lifecycle rules for full-text, vector, spatial, kept OWL classification slots, views, F11 encrypted captures and paused C26 jobs under C01/402 degraded readiness, Kubernetes StatefulSet and Lease deployment, revised Phases 2a, 2b and 3 estimates, and mandatory verification and fault-injection gates V1 through V7 for item 66. [F10 §13](specs/F10-replication.md#13-replication-and-high-availability-design)
 
 - **1069.** A per-query floor cache for string comparisons. The query's context keeps the lexicographic floors of the strings that `string_order_mask` compares in one charged table that every worker of a mask shares without a lock and that lasts the query, so the batches of a cursor share floors as the rows of an eager table do, and cursor batches of at least 4,096 rows now compare two string columns through the floors. The cache holds at most 64 MiB or a sixteenth of the query's memory budget, charged inside the spill threshold, and a refused growth leaves the floors to be computed each time. The bounded-reads test's bound is seven. On forge at 1.05M triples with one thread, streaming `str-pair-names` takes 0.517 of the time of the build before the item and `str-pair-lt` 0.815, and eager execution reads 0.512 and 0.778 of the direct comparison, with the same answers. Streaming `str-pair-colleague`, whose names rarely repeat, takes 4.2% longer with one thread and 6.5% longer with 12, which item 1088 recovers, and item 1140 follows the cost of the table's growth. [X14](specs/X14-unified-executor/SPEC.md#charged-query-state-and-chunked-live-reservations)
 - **678.** Decoding twins of cursors. The string floors of `string_order_mask` read their keys inside the decoding envelope, and a refused read fails the comparison with its refusal. `decode_for` decodes its columns through the one sorted pre-decode of top k and the numeric FILTER, and item 1069 lets cursor batches use the floors. The bounded-reads test counts every read of the accounting mode. [X14](specs/X14-unified-executor/SPEC.md#charged-query-state-and-chunked-live-reservations)

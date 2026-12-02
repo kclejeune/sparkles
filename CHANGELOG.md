@@ -2,6 +2,22 @@
 
 ## Unreleased
 
+### Replication and high-availability design specification
+
+The F10 replication and high-availability specification now resolves open questions 15
+through 23 in [F10 §13](docs/specs/F10-replication.md#13-replication-and-high-availability-design),
+completing roadmap item 280 while implementation remains tracked under roadmap item 66.
+The finalized design defines single-writer cluster topology with horizontal sharding out
+of scope, mutual TLS peer enrollment and a replicated internal cluster-state dataset,
+verified capture and F05 backup bootstrap with continuous archiving on the shared
+retained-position replay contract, F09 branch replication, asynchronous and strict-default
+synchronous quorum acknowledgement with dual-sided epoch fencing, opt-in failsafe mode and
+a failure-mode RPO and RTO matrix, authority-epoch freshness and C25 and C29
+commit-pinned read routing, follower lifecycle rules for auxiliary indexes, kept OWL
+classification slots, F11 encrypted captures and paused C26 durable jobs under C01 and
+item 402 degraded readiness, Kubernetes deployment, revised Phase 2a, 2b and 3 phasing,
+and verification and fault-injection gates V1 through V7.
+
 ### Targeted checks on a remote host
 
 `mise run check:remote --host <host> '<command>'` runs one command, such as `mbx check` or

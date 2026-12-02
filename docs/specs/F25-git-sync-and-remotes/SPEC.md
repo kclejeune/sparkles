@@ -37,7 +37,7 @@ branches as RDF Patch streams over the change feed, with commit identity preserv
 
 ## Dependencies
 
-* Items 280 and 66 settle the replication contract and replicas that remotes build on.
+* Item 66 implements the finalized [F10 replication design](../F10-replication.md#13-replication-and-high-availability-design) that remotes build on.
 * Item 45 supplies cross-server cloning, item 74 multi-transaction RDF Patch, and item 339
   the durable jobs that run imports from webhooks.
 

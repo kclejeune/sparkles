@@ -1,21 +1,26 @@
 # F10: Applying RDF Patch, replication and read replicas
 
-> **Status:** implemented in part (Phase 1). Phases 2 and 3 are deferred.
+> **Status:** implemented in part (Phase 1). Phases 2 and 3 are fully specified in
+> [§13](#13-replication-and-high-availability-design) and remain unimplemented under
+> roadmap item 66.
 >
 > **Phases:** Phase 1 applies RDF Patch to a dataset, as Fuseki's `patch` operation does,
 > in the text and binary forms, with `H prev` as an optimistic concurrency check. It is
-> built. Phase 2 adds read replicas that follow a primary over HTTP, keep its commit ids,
-> bootstrap from a copy of a generation or from a backup, and can be promoted by hand.
-> Phase 3 covers continuous archiving to a backup repository, synchronous replication,
-> write forwarding and automated failover. Both wait until the rest of the planned work
-> is done.
+> built. Phase 2 adds asynchronous read replicas that follow a primary over mutual TLS,
+> keep its commit ids, replicate branches and managed metadata, bootstrap from a verified
+> capture or backup, and are promoted by hand. Phase 3 adds continuous archiving to a
+> backup repository, replicated cluster authority state, strict synchronous quorum
+> acknowledgement, lease-fenced failover, optional write forwarding and Kubernetes high
+> availability.
 >
 > **User docs:** [Applying RDF Patch](../API.md#applying-rdf-patch) in the API reference,
 > and `sparkles patch` and `sparkles rdfpatch` in
 > [the usage guide](../USAGE.md#command-line-tools).
 >
-> This is the design as written before implementation. The [Outcome](#outcome) section at
-> the end records how it landed.
+> Sections 1 through 10 preserve the original design as written before Phase 1. Section 13
+> completes the replication and high-availability design and resolves open questions 15
+> through 23. The [Outcome](#outcome) section at the end records how Phase 1 landed and
+> what remains for implementation.
 
 This spec was written from the RDF Patch and RDF Delta documentation,
 the Apache Jena sources of the patch reader and of Fuseki's patch service, the PostgreSQL
@@ -1311,9 +1316,12 @@ less time on the replica than making them took on the primary. The numbers go to
 14. **Graph terms on prefix rows.** Accepted and not narrowing, as in Jena. Should Sparkles
     refuse them instead, since it cannot honour them?
 
-The questions below came after the spec, as later features added derived state and
-deployment options that it does not cover. Roadmap item 280 answers them in this spec
-before Phase 2 starts.
+The questions below came after the original spec, as later features added derived state
+and deployment options that §§1–10 did not cover. All of questions 15 through 23,
+together with the open choices on cluster state, synchronous defaults and failsafe mode,
+are resolved in [§13](#13-replication-and-high-availability-design) (completing roadmap
+item 280). The original question list and preliminary directions are preserved below as
+historical context.
 
 15. **Derived state on a replica.** For each kind of derived state, does a replica follow
     the primary's result or rebuild it locally? This covers incremental views
@@ -1589,6 +1597,650 @@ each and asks before Phase 3 is designed in full.
   on cluster sizes; PostgreSQL's `pg_promote`, timelines and `pg_rewind`; RFC 9110,
   RFC 9530, RFC 9651 and RFC 6648.
 
+## 13. Replication and high availability design
+
+This section settles open questions 15 through 23 of §11 and defines the complete
+replication and high-availability contract for Phases 2, 2b and 3 before implementation
+begins under roadmap item 66. It integrates branch history ([F09](F09-branches-and-merges.md)),
+snapshot repositories ([F05](F05-snapshot-repositories/README.md)), encryption at rest
+([F11](F11-encryption-at-rest.md)), managed evidence history
+([C25](C25-evidence-and-assessments.md)), durable jobs
+([C26](C26-durable-jobs-and-delivery.md)), bounded view preparation
+([C29](C29-bounded-view-preparation/README.md)), access control and revocation
+([C09](C09-dataset-access-control.md), [C12](C12-graph-access-control.md),
+[C12b](C12b-triple-access-control.md)) and degraded startup readiness
+([C01](C01-observability-and-budgets.md)).
+
+### 13.1 Topology, roles, scope and peer enrollment
+
+Sparkles replication provides read scaling and single-writer high availability for datasets
+whose writes and storage fit on one primary server. Horizontal write sharding and
+multi-primary active-active writes are explicitly out of scope for F10. Partitioning one
+dataset across independent writers would require a separate distributed storage and query
+design.
+
+#### Leadership scope and cluster sizing
+
+In Phase 2, roles are configured statically per dataset as `primary`, `replica` or
+`demoted`, allowing one server to follow datasets from one or more primaries and allowing
+cascading replicas. In Phase 3, high availability uses one cluster-wide leader lease so
+that one primary server accepts writes for every replicated dataset in the cluster.
+Cluster-wide leadership avoids multiplying leases, fencing tokens and client routing rules
+across datasets.
+
+A production high-availability cluster consists of three Sparkles nodes paired with an
+external consensus lease store that holds its own quorum. The three Sparkles nodes run as
+one primary, one synchronous replica and one asynchronous replica. The external lease store
+is the Kubernetes API, a three-member etcd cluster or a three-member Consul cluster, kept
+separate from the Sparkles nodes. Two Sparkles nodes with an external lease store cannot
+keep both zero acknowledged data loss and write availability across a single node failure.
+
+#### Peer identity and enrollment
+
+Peers authenticate every replication and cluster-control connection with mutual TLS built
+on the client-certificate support of [C09](C09-dataset-access-control.md) (roadmap item
+63). Mutual TLS replaces static replication bearer tokens between cluster peers, though
+bearer tokens remain supported for static Phase 2 deployments that have not enabled peer
+certificates. Each node generates its own private key locally and never exports that key
+across the network.
+
+Three provisioning methods produce the same peer certificate and mutual TLS identity.
+
+* Operators who manage configuration from Git or NixOS supply static CA, node certificate
+  and private key files that the server reloads without a restart when they change. This
+  method ships in Phase 2.
+* Clusters using the built-in cluster CA enroll peers with single-use join tokens created
+  by `sparkles cluster token create --ttl 1h --role replica|promotable`. The token carries
+  a random secret and the SHA-256 hash of the cluster CA certificate. A joining node
+  verifies that the seed server's TLS chain terminates at the pinned CA hash, generates
+  its key pair locally, and submits a certificate signing request authenticated by an HMAC
+  over the request and the RFC 9266 TLS exporter value of that connection. The server
+  stores only a hash of the token secret, spends the token on first use, emits an audit
+  event, and returns a short-lived certificate valid for 24 hours. Nodes renew their own
+  certificates automatically over mutual TLS before half their validity elapses, and a
+  short revocation list covers removed peers for the hours their last certificate remains
+  valid. Optional manual approval holds joins until an administrator accepts them. This
+  method ships in Phase 2b.
+* Kubernetes deployments authenticate joining pods with projected ServiceAccount tokens
+  verified through the Kubernetes `TokenReview` API against a platform CA bundle, or mount
+  certificates issued directly by cert-manager, Vault or SPIFFE. This method ships in
+  Phase 3.
+
+When the built-in cluster CA is used, its signing key is wrapped only to peers with the
+`promotable` role and never reaches read-only replicas that cannot become primary.
+Deployments that prefer no Sparkles node to hold a CA signing key use an external CA such
+as cert-manager or Vault.
+
+#### Cluster state store
+
+Cluster metadata consists of the member list, node roles and promotability flags, node
+public keys, peer revocation entries, wrapped dataset encryption keys, shared dataset
+catalog records and replicated authentication authority state. This state lives in a
+dedicated internal system dataset replicated over the same mutual TLS logical commit
+stream rather than in the external lease store.
+
+Keeping cluster state in a replicated system dataset separates high-frequency leadership
+leases from authentication, membership and key metadata. The external lease store holds
+only the leader lease and its monotonic fencing epoch, so token revocations, user grants
+and wrapped keys never contend with etcd or Kubernetes API object-size limits. A joining
+node discovers all cluster members from this replicated state after contacting one seed
+address, so no gossip protocol is required.
+
+### 13.2 Bootstrap, continuous archiving and shared replay contract
+
+Replicas establish their initial state through verified generation transfers and stay
+current through a deterministic logical commit stream anchored on Sparkles' retained
+history and change-log contracts.
+
+#### Verified bootstrap from captures and backup archives
+
+A follower bootstraps either from a live primary capture
+(`POST /$/replication/{ds}/captures`) or from an [F05](F05-snapshot-repositories/README.md)
+backup repository configured with `bootstrap = { repository, backup }`, including
+multi-dataset and whole-server backup runs completed under roadmap item 61. Both paths
+obey the same verification and atomic publication rules.
+
+1. Before writing any file, the follower validates the manifest's `indexFormat`,
+   `requires` features, definition kinds and `minimumReader` against its local format
+   registry ([X12](X12-release-engineering.md)). Unknown required features or newer reader
+   versions fail immediately with `422 incompatible-format`.
+2. Every transferred piece is verified against its `Content-Digest` SHA-256 header or
+   repository blob hash, and every staged file is verified against its manifest digest.
+   Downloads resume piece by piece on transient network errors while the capture or
+   repository lease holds.
+3. For a repository bootstrap, the follower restores with identity `keep` so that the
+   primary's dataset UUID, branch UUIDs, managed-graph nonces and retained configuration
+   history remain intact. When the backup includes optional retained generations and pins
+   from roadmap item 61, the follower restores those generations and pins consistently
+   with the backup's head.
+4. Before publishing, the follower runs `sparkles::check` in quick mode over the staged
+   directory, opens the staged store, verifies that the recovered head commit, branch
+   heads and quad counts match the manifest, and verifies that required C25
+   `evidence-history` closures and C26 `control.bin` checkpoints are complete.
+5. Bootstrap publishes atomically into `databases/<ds>`, while in-place catch-up for bulk
+   commits or history gaps installs through `Store::adopt_generation` without moving
+   `Sparkles-Commit` backwards. Any incomplete `.seed-<id>` staging directory left by a
+   crash is removed at open and never served.
+
+#### Continuous archiving and rotation
+
+In Phase 3, a primary configured with an F05 archive repository appends each committed
+logical patch, rendered identically to the replication commit stream, into archive
+segments stored at `archive/<dataset-id>/<lineage>/<branch-id>/<first>-<last>.rdfp`. When
+the repository is encrypted under [F11](F11-encryption-at-rest.md), each segment is sealed
+under the repository master key like a backup blob. A segment closes and uploads once it
+reaches 64 MiB or 60 seconds after its first unuploaded commit, whichever comes first,
+bounding archive-only recovery point loss to 60 seconds.
+
+Segment rotation deletes a segment only after every retained backup onto which that
+segment could replay has aged past the archive retention window, using F05's two-phase
+garbage-collection grace period and honouring S3 Object Lock and WORM boundaries from
+roadmap item 61. A new or replacement replica can bootstrap from the newest repository
+backup and replay subsequent archive segments directly from object storage before
+connecting to the primary for the live tail, and `sparkles backup restore --at COMMIT`
+recovers any commit covered by a backup plus continuous archive segments.
+
+#### Shared retained-position and replay contract
+
+Replication streams, retained history queries (roadmap item 52), extended RDF Patch logs
+(roadmap item 74) and external change-delivery connectors (roadmap item 467) share one
+logical position contract identified by `(datasetId, lineage, branchId, seq)` with an
+optional chained SHA-256 change digest.
+
+When a primary serves `GET /$/replication/{ds}/commits?after=N`, it resolves the requested
+range from two local sources in order.
+
+1. Retained generation write-ahead logs serve commits that still belong to a kept
+   generation, held by `Hold::Replica(name)` within `--replication-hold-ttl` and
+   `--history-max-generations`.
+2. When compaction has retired the generation holding `N + 1`, the primary falls back to
+   complete commit records stored in [F06](F06-snapshots-and-point-in-time.md)'s change
+   log (`ChangeLog::commits` and the replay rules of roadmap item 52). A page ends at the
+   boundary between sources without skipping or splitting a commit.
+3. Only when neither retained WALs nor complete change-log records cover `N + 1`, or when
+   `N + 1` is a bulk commit whose change log holds a counts-only summary under
+   `bulk = "copy"`, does the primary return `410 history-gone` or `H transfer "copy"` to
+   trigger a verified generation copy.
+
+When a dataset uses `bnodes=mapped` from roadmap item 74, its persistent per-sender
+blank-node maps (`patch-bnodes/<sender>.map`) are captured in replication captures and
+replicated through commit metadata so a promoted replica continues resolving cross-dataset
+blank-node labels identically. Operational streaming connectors under roadmap item 467
+read from the same durable commit-position cursors without mutating replica state or
+introducing a second wire representation.
+
+#### Branch replication
+
+Because [F09](F09-branches-and-merges.md) gives each branch its own UUID, ordinal and
+commit line, replication follows branches explicitly rather than collapsing them onto
+`main`.
+
+* By default a replica follows `main` only (`branches = ["main"]`). Operators may
+  configure `branches = "all"` to follow every persistent branch, or an allowlist of glob
+  patterns such as `branches = ["main", "release/*"]`, with `main` always included.
+* In-memory branches and ephemeral scratch branches (such as C17 agent scratchpads) are
+  excluded unless explicitly matched by a pattern, preventing short-lived scratch edits
+  from amplifying cluster replication traffic.
+* The replication stream and capture manifests include branch metadata records carrying
+  `branchId`, `branchName`, `ordinal`, `forkedFrom`, `upstream`, `protected` and
+  `mergedFrom`, as well as branch lifecycle events (`branch-create`, `branch-rename`,
+  `branch-delete`, `branch-relink`) emitted in causal order before any commit referencing
+  that branch.
+* Each branch commit carries its branch commit IRI `urn:uuid:<branchId>#commit:<seq>` in
+  `H id` and `H prev`, preserving identical blank-node ordinals, entity tags and merge
+  provenance across all replicas.
+* Promotion operates on the dataset family atomically. Promoting a replica writes a new
+  dataset UUID and a lineage entry for `main` and each followed branch so that a stale
+  primary cannot append commits under an earlier branch UUID.
+
+### 13.3 Durability, acknowledgement, lag and fencing semantics
+
+Replication starts with asynchronous delivery in Phase 2 and adds strict synchronous
+acknowledgement and dual-sided epoch fencing in Phase 3. Every mode defines exact
+preconditions so durability guarantees never depend on informal operator assumptions.
+
+#### Asynchronous acknowledgement and lag reporting
+
+In Phase 2, and whenever `--sync-replicas` is unset in Phase 3, replication is
+asynchronous. The primary acknowledges each write once its local WAL fsync completes, so
+followers add no network round trip to the primary commit path. A follower batches up to
+`apply_batch` commits (default 256) or 64 MiB of changes per local WAL fsync, verifies
+sequence continuity, net-change preconditions (`D` present, `A` absent), quad counts and
+chained digests, and reports its newest durable `applied` sequence on its next stream
+request.
+
+Lag is reported on both sides. Replicas report `applied`, `primaryHead`, `lagCommits`,
+`lagMs`, `lastContact` and `Sparkles-Replication` response headers. `lagMs` is computed
+exclusively on the replica's monotonic clock as the elapsed time since the replica first
+observed a primary head greater than its durable `applied` sequence, returning `0` once
+caught up. Using the local monotonic clock keeps lag reporting immune to cross-host wall
+clock skew.
+
+#### Synchronous acknowledgement and strict default
+
+In Phase 3, `--sync-replicas N` enables synchronous quorum acknowledgement over eligible
+healthy replicas. In the recommended three-node cluster, `--sync-replicas 1` requires
+`ANY 1` of the two replicas to confirm durable application, allowing one replica to fail
+or restart without blocking writes and without risking acknowledged data loss.
+
+When `--sync-replicas` is at least 1, strict mode (`sync_mode = "strict"`) is the default.
+In strict mode, the primary writes and fsyncs the commit locally, streams it under the
+current fencing epoch, and withholds the HTTP success response until at least `N` eligible
+replicas report `applied >= seq` for that exact epoch. If fewer than `N` replicas confirm
+before `--sync-timeout` expires, the primary does not acknowledge the write as committed;
+it answers `504` (or `503 replication-sync-timeout`) with a structured body stating that
+the write outcome is uncertain on the primary and emits an audit event. Clients resolve
+uncertain writes through idempotency keys (C25, C26 or item 74 `H id`) or by inspecting
+commit receipts.
+
+An operator who chooses write availability over zero data loss during a multi-replica
+outage may opt into `sync_mode = "degraded"`. In degraded mode, a commit whose sync wait
+exceeds `--sync-timeout` returns success with `Sparkles-Replication: degraded`, warning
+the client that a failover before replica catch-up can lose that commit.
+
+#### Fencing epochs and dual-sided fencing
+
+Automated failover relies on a strictly monotonic `fencingEpoch` assigned by the external
+lease store whenever leadership changes (such as the etcd Raft revision, Kubernetes Lease
+transition revision or Consul `ModifyIndex`). The primary persists its active epoch in
+`replication.json`, writes the epoch into every WAL commit header, and transmits it in the
+`Sparkles-Replication-Epoch` stream header. Enabling epoch-fenced replication raises
+`minimumReader` through the central format registry so builds that do not understand
+fenced WAL headers refuse to open the dataset.
+
+Two independent fencing barriers prevent a stale primary from ever producing an
+acknowledged split-brain write.
+
+* Replicas enforce receiver-side epoch fencing. Every replica persists the highest
+  `fencingEpoch` it has ever observed in `replication.json`. It immediately rejects any
+  stream page or commit carrying a lower epoch and reports `applied` acknowledgements only
+  for commits carrying its highest observed epoch. Once a new primary acquires a higher
+  epoch and notifies replicas, a paused or partitioned former primary cannot gather
+  synchronous acknowledgements regardless of wall clock skew or process freezes.
+* The primary enforces local monotonic self-fencing. Under the default 10-second lease TTL,
+  the primary renews every 3 seconds and arms a monotonic-clock watchdog at 7 seconds. If
+  a renewal does not succeed before the 7-second deadline, the primary takes its writer
+  gate, refuses all new writes with `503 primary-fenced`, switches `/$/health/primary` to
+  `503`, and transitions to read-only before the lease TTL can expire in the lease store.
+  Self-fencing relies only on bounded clock rate drift between hosts, never on synchronized
+  wall clocks.
+
+#### Candidate eligibility, planned switchover and rejoin
+
+When the cluster lease expires, a replica may contend for leadership only if it is
+healthy, marked `promotable`, not tagged `nofailover`, and within `failover_max_lag`
+commits and bytes of the last recorded primary position. Candidate priority prefers a
+synchronous replica first, then the highest durable `applied` commit, and then an explicit
+configured priority weight. After acquiring the lease at the new `fencingEpoch`, the
+winner applies any remaining buffered commits from the prior epoch, atomically promotes
+every followed dataset family to a new lineage, runs C26 boot-epoch fencing, and only then
+opens write admission and `/$/health/primary`.
+
+Planned switchover (`sparkles cluster switchover --to NODE`) stops new writes on the
+current primary, waits until the target replica confirms `applied == head` across every
+replicated dataset, and hands off the lease under the next epoch. Planned switchover loses
+zero commits and pauses writes for under 5 seconds, which also enables zero-downtime
+rolling upgrades because the logical stream allows replicas to run a newer Sparkles
+version than the primary before switchover.
+
+When a former primary restarts or reconnects and observes a higher `fencingEpoch`, it
+immediately becomes a replica and stops accepting writes. If its local head sits after the
+new primary's fork commit, recovery depends on the mode that produced those commits. In
+strict synchronous mode, commits after the fork were never acknowledged to clients, so the
+former primary re-seeds automatically from the new primary while preserving its old
+directory under `databases/.replaced-<ds>-<time>` for operator inspection. In asynchronous
+or degraded mode, those commits may have been acknowledged, so the node stops in state
+`diverged` and waits for an operator to salvage diffs with `sparkles diff` and run
+`reseed`.
+
+#### Failsafe mode when the lease store is lost
+
+`failsafe_mode` is off by default. If the external lease store loses quorum or becomes
+unreachable, the primary fails to renew before its 7-second self-fence deadline, stops
+accepting writes, and marks `/$/health/primary` unhealthy while every node continues
+serving reads. Stopping writes rather than guessing leadership prevents split-brain when
+the consensus store is unavailable.
+
+Operators running an external lease store known to be less available than the Sparkles
+nodes may explicitly enable `failsafe_mode = true`. Under failsafe mode, a primary whose
+lease renewal fails queries every other cluster member recorded in the current cluster
+state over mutual TLS. Writes continue only while every known member responds within the
+renewal interval and records a local promise not to acquire the lease or follow another
+primary until lease-store connectivity returns. If any known member fails to answer, the
+primary immediately self-fences as if failsafe mode were off.
+
+#### Failure-mode, RPO and RTO matrix
+
+Under the default 10-second lease TTL, 3-second renewal interval and 7-second self-fence
+deadline, automatic failover targets an RTO of 10 to 20 seconds and planned switchover
+targets an RTO under 5 seconds. The table below defines the exact guarantees across
+failure scenarios.
+
+| Failure scenario | Strict sync (`--sync-replicas 1`, default) | Asynchronous mode | Fencing and recovery rule |
+|---|---|---|---|
+| Primary crash (`kill -9` or host loss) | RPO = 0. RTO 10–20 s. Reads stay available on replicas. | RPO ≤ promoted replica lag. RTO 10–20 s (auto) or operator time (manual). | Lease expires at 10 s; eligible replica acquires higher epoch, applies buffered commits and opens writes. |
+| Primary partitioned from lease store and replicas | RPO = 0. Old primary self-fences within 7 s. RTO 10–20 s on surviving majority. | Old primary self-fences within 7 s; unshipped commits in window may be lost. | Monotonic self-fence stops writes before lease expiry; replicas reject lower epoch. |
+| Primary partitioned from replicas only (reaches lease store) | RPO = 0. Writes block and fail at `--sync-timeout` with uncertain status; no split-brain. | Primary keeps writing; replicas serve stale reads until `max_lag_*` drains them. | Primary holds lease so no failover occurs; strict mode refuses to acknowledge unconfirmed writes. |
+| Primary process paused (`SIGSTOP` or VM freeze) past lease TTL | RPO = 0. RTO 10–20 s. Woken primary cannot get any write acknowledged. | Woken primary may attempt local write before fence check; rejected on rejoin as `diverged`. | Replica-side epoch rejection blocks strict sync acknowledgement even if local clock froze during pause. |
+| Wall clock jump or bounded clock rate drift | RPO = 0. Wall clocks do not govern leases or lag. | Same; commit timestamps are clamped on primary and `lagMs` uses replica monotonic clock. | Monotonic clocks govern self-fencing; extreme rate drift past 30% safety margin is still caught by replica epoch fencing. |
+| Single replica crash in 3-node cluster | RPO = 0. RTO = 0 s (no write pause). Second replica satisfies `ANY 1`. | RPO and writes unaffected. | Surviving replica maintains quorum; replacement node bootstraps from backup plus archive or capture. |
+| Both replicas down in 3-node cluster | RPO = 0. Writes fail at `--sync-timeout` until one replica returns (`sync_mode = "degraded"` opts into writes). | Primary keeps writing; no replica redundancy. | Strict mode prioritizes zero data loss over single-node write availability. |
+| Lease store quorum loss (`failsafe_mode = false`, default) | RPO = 0. Primary self-fences within 7 s; writes stop until lease store returns; reads continue. | Primary self-fences within 7 s; reads continue. | Fail-closed against split-brain. Opt-in `failsafe_mode = true` keeps writes only while all known peers confirm over mTLS. |
+| Former primary restarts with unshipped post-fork commits | Auto-demotes to replica, saves old dir to `.replaced-*`, and re-seeds automatically. | Auto-demotes to replica and stops in `diverged` for operator salvage and `reseed`. | New lineage UUID distinguishes superseded commits so clients receive `409 commit-not-in-lineage`. |
+
+### 13.4 Authorized read routing, authority freshness and commit-pinned reads
+
+Scaling reads onto followers must never weaken [C09](C09-dataset-access-control.md),
+[C12](C12-graph-access-control.md), [C12b](C12b-triple-access-control.md),
+[C25](C25-evidence-and-assessments.md) or [C29](C29-bounded-view-preparation/README.md).
+A follower must enforce current grants, reject revoked credentials promptly, and separate
+historical data semantics from current caller authorization.
+
+#### Authority epoch and revocation replication
+
+In Phase 3, the internal cluster-state dataset replicates authentication policy rules,
+role and grant mappings, stored user group memberships, API token hashes, session
+verifiers and credential revocation tombstones (explicit token revocations, user logouts,
+OIDC back-channel and front-channel logout `sid` entries, session evictions and disabled
+accounts). Plaintext passwords, raw API tokens and session cookie secrets are never stored
+in or replicated through the cluster state.
+
+Every policy reload, grant change, stored group update or credential revocation advances
+a cluster-wide strictly monotonic `authorityEpoch`, generalizing C09's local
+`AuthorityRegistry` generation across all peers. Revocation commits wake follower
+long-poll streams immediately instead of waiting for normal batch delays.
+
+#### Enforcing authority freshness on followers
+
+Each follower maintains its local `AuthorityRegistry` from the cluster-state stream and
+tracks both its `appliedAuthorityEpoch` and the monotonic elapsed time since its last
+verified authority contact (`authorityAgeMs`). Before serving any authenticated read, a
+follower enforces two freshness rules.
+
+1. If `authorityAgeMs` exceeds `max_auth_staleness` (default 5 seconds, configurable down
+   to `0` for deployments that require synchronous primary confirmation on every
+   authenticated read), the follower fails closed for revocable credentials (API tokens,
+   browser sessions and OIDC sessions) with `503 authority-stale` and `Retry-After: 1`.
+   A partitioned follower therefore refuses to honour credentials that may have been revoked
+   on the primary while disconnected.
+2. Authentication-mutating routes (login, logout, token creation, token revocation and
+   policy reload) and primary write responses may return `Sparkles-Authority-Epoch`. When
+   a client or routing proxy passes `Sparkles-Min-Authority-Epoch: E` on a follower read,
+   the follower waits up to `minCommitWait` for `appliedAuthorityEpoch >= E` and answers
+   `503 authority-stale` if the wait expires.
+
+Long-lived reads on a follower (change feeds, SSE and WebSocket live queries, and long
+polls) enforce C09's 1-second revocation and expiry check against the follower's
+`AuthorityRegistry`. Revoking a token or session on the primary terminates affected open
+streams on every follower with `access-changed` within `max_auth_staleness` plus one
+second.
+
+In Phase 2, before the replicated cluster-state store exists, each replica authenticates
+callers against its own `--auth-config` file and local `AuthorityRegistry`. Primary and
+replica status responses expose a canonical `authPolicyDigest` (the SHA-256 of normalized
+policy grants, excluding secret hashes) so operators and monitoring detect configuration
+drift between nodes. Phase 2 deployments requiring immediate cross-node session or token
+revocation route those authenticated reads to the primary until Phase 3 cluster authority
+replication is enabled.
+
+#### Commit-pinned read contracts and bounded preparation
+
+A follower serving a read with `minCommit=N` or `at=commit:N` waits up to `minCommitWait`
+for its durable `applied` head on the target branch to reach `N`, answering
+`503 commit-not-visible` on timeout. When the caller also sends `Sparkles-Dataset-Id` (or
+`Sparkles-Branch-Id`), the follower checks it against the dataset's `lineage`; an earlier
+lineage at or below its fork commit is served immediately, an earlier lineage past its
+fork commit answers `409 commit-not-in-lineage`, and any unknown id answers
+`409 dataset-id-mismatch`.
+
+Once commit `N` is visible, the follower prepares the read view under the exact contracts
+of C29 and C25.
+
+* Historical snapshots are resolved through C29's bounded `snapshot_at_limited` and
+  `snapshot_at_with_branch_limited`, and caller graph and triple protections are prepared
+  through `GraphAccess::masked_controlled` under one shared `Preparation` allowance.
+* Followers replicate `managed.json` (including per-graph `protections` nonces),
+  `evidence.json` and immutable `evidence-history` generations atomically with the commits
+  that reference them. Pinned evidence reads (`POST /{ds}/claims/resolve`, `recall`,
+  `ask` and GraphRAG disclosure guards) therefore authenticate record receipts, digests
+  and historical evidence configurations on followers identically to the primary.
+* Historical configuration supplies record semantics only, never historical access rights.
+  A follower reading a past commit `N` always evaluates the caller's current grants and
+  protections at the follower's fresh `authorityEpoch` and keeps the returned
+  `PreparedView` alive through the final emitted response byte. If the caller's credential
+  is revoked or expires while a streamed follower response runs, the follower stops the
+  stream with `access-changed`.
+
+#### Client routing and optional write forwarding
+
+Cluster health routes give load balancers and service meshes unambiguous routing signals.
+
+| Route | Returns `200` when | Typical consumer |
+|---|---|---|
+| `GET /$/health/primary` | Node holds the active cluster lease (or static `primary` role in Phase 2) and is not fenced or draining. | Write pool load balancer (HAProxy, Envoy, NGINX). |
+| `GET /$/health/replica` | Node is a healthy `replica` within `max_lag_commits`, `max_lag_seconds` and `max_auth_staleness`. | Read-only replica pool load balancer. |
+| `GET /$/health/read` | Node is either an active primary or an eligible healthy replica within lag and authority freshness bounds. | Combined read pool load balancer. |
+
+Optional write forwarding from a replica to the primary (Phase 3, disabled by default)
+relays the client's request over peer mutual TLS together with the caller's presented
+credential and request headers. The primary always re-authenticates the caller, checks
+current grants and C25's `AuthorityRegistry` fence, and validates preconditions under its
+own writer lock. A primary never trusts a follower's cached authorization decision when
+committing a write.
+
+### 13.5 Multi-dataset replication, auxiliary indexes and degraded readiness
+
+Later Sparkles capabilities add per-dataset derived indexes, incremental views, kept
+classifications, durable job ledgers and encryption at rest. Followers handle each
+subsystem according to whether its state is authoritative dataset content or node-local
+derived state.
+
+#### Multi-dataset coordination
+
+Phase 2 replicates explicitly listed datasets via `--replicate` or `[[replica]]`. Phase 3
+adds cluster-wide dataset following (`follow_all = true` or `datasets = ["prod-*"]`)
+driven by the replicated cluster-state catalog, propagating dataset creation, rename and
+deletion in causal order. When a follower deletes or replaces a dataset during lineage
+re-seed or catalog sync, it acquires C25's reversible runtime close proof before touching
+filesystem directories so active queries never race directory replacement.
+
+#### Derived state and auxiliary index behavior on followers
+
+The table below settles open question 15 for every derived artifact and background writer
+in Sparkles.
+
+| Subsystem | What replicates from primary | Follower runtime behavior | Behavior on promotion |
+|---|---|---|---|
+| Base quads, prefixes, catalog, annotations, `managed.json`, `evidence-history` | Replicated authoritatively via commit stream and captures. | Applied through `apply_replicated` and followed settings; writes refused with `403 read-replica`. | New lineage UUID minted across family; writes open under new epoch. |
+| Full-text index ([F03](F03-full-text-search/README.md)) and custom analyzer dictionaries | `text.json` and custom dictionary references follow primary settings. | Updated locally on each replicated commit; rebuilt locally in background after bootstrap or copy (Phase 3 captures may optionally copy matching Tantivy segments). Reports `stale` while rebuilding. | Continues from current local index state without interruption. |
+| Vector indexes ([F04](F04-vector-search.md)) and embeddings on write ([F08](F08-embeddings-on-write.md), [F12](F12-local-embeddings.md)) | `vector.json` follows primary; computed `spk:vector` quads arrive via the commit stream. | Local HNSW indexes update from replicated `spk:vector` quads and rebuild after compaction or copy. Background embedding writers stay strictly dormant so followers never spend external API quota or write quads. Query-time text embedding runs read-only if a provider is configured. | Background embedding writers activate from the promoted head. |
+| Spatial index ([G01](G01-geosparql/README.md)) | `geo.json` follows primary settings. | Updated locally from replicated commit deltas; rebuilt locally after bootstrap or copy. | Continues from current local index state. |
+| Kept OWL classification slots ([F24](F24-owl-classification/README.md)) | Never replicated as raw internal saturation contexts. | Populated lazily on read (or pre-warmed asynchronously when configured), keyed by `(branchId, commitSeq, options)` and maintained incrementally when replicated commits edit ontology axioms. Taxonomy write-back is refused (`403 read-replica`). Cold or over-budget slots use F24's exact fallback without failing base queries. | Kept slots remain valid for unchanged commits; write-back operations open. |
+| Materialized inference ([C08](C08-inference-freshness.md), [F16](F16-materialization-at-scale.md), [F23](F23-reasoner-core/README.md)) | `reasoning.json` follows primary. Under `storage = "graph"`, `urn:x-sparkles:inferred` quads replicate via the commit stream. | Auto-reasoning loops stay dormant on followers. Under F16 Phase 2 `storage = "layer"`, followers maintain or rebuild their local derived tier from replicated commits (or adopt matching capture snapshots) and refuse `POST /$/reason/{ds}`. | Auto-reasoning and manual reasoning endpoints activate. |
+| Query-time reasoning ([F17](F17-query-time-reasoning.md)) | Query-time reasoning settings follow primary. | Demand derivation and OWL 2 QL rewriting run locally within each follower's `--derived-table-cache-mb` budget, reusing tables across replicated commits that do not touch rule inputs. | Unchanged; local cache continues serving. |
+| Incremental views and live queries ([F13](F13-incremental-views-and-provenance.md)) | View definitions (`views/{name}/view.json`) follow primary at the F05 capture boundary and settings sync; graph-view output quads and declassification marks replicate via the commit stream. | Table views maintain locally against replicated commits (or remain paused under `replica_views = "paused"`, answering `503 view-suspended`). Live queries (SSE and WebSocket) run natively on followers under local authority checks. Graph views remain dormant (`paused` with reason `replica-dormant`) so followers never write output graphs locally. | Table views continue; dormant graph views verify principal and declassification marks before resuming. |
+| Graph algorithms and projections ([F14](F14-graph-algorithms.md), [U11](U11-linked-views.md)) | Algorithm write-back graphs replicate as ordinary quads. | Write-back algorithm tasks are refused (`403 read-replica`). Read-only `SERVICE algo:...` queries and view-only lenses execute locally within follower budgets. | Write-back tasks activate. |
+| Mappings and virtual graphs ([F19](F19-mappings-and-virtual-graphs/README.md)) | Stored mapping and virtual-graph definitions follow primary settings. | Materialized mapping import runs are refused (`403 read-replica`). Phase 2 read-only virtual graphs execute locally using the follower's outbound policy and local credential references. | Import runs activate. |
+| Durable jobs and outbox ([C26](C26-durable-jobs-and-delivery.md)) | The control keyspace (`control.bin`, WAL control frames and `control.log`) replicates in captures, backups and commit/control frames. | All job dispatch, worker claims, renewals, publications and outbox deliveries stay strictly paused on followers. Authorized read-only inspection is allowed; mutations answer `403 read-replica`. | Promotion runs C26 recovery before admitting claims, installing a fresh boot epoch that invalidates prior worker lease tokens. Manual promotion leaves replicated external deliveries `awaiting-decision`; automated failover resumes only jobs marked failover-safe idempotent under operator policy. |
+
+#### Degraded readiness under C01 and item 402
+
+Follower readiness integrates directly with [C01](C01-observability-and-budgets.md) and
+roadmap item 402's per-dataset state machine (`opening`, `open`, `degraded`, `failed`).
+
+* While a follower dataset is replaying its WAL (`opening`) or downloading and verifying
+  a capture or backup (`bootstrapping`), `/$/ready/{ds}` answers `503` (`ready: false`)
+  and reports structured progress (`replayedCommits`, `totalWalBytes`,
+  `bootstrapBytesCopied`, `bootstrapTotalBytes`).
+* A follower dataset in replication state `diverged`, or exceeding `max_lag_commits`,
+  `max_lag_seconds` or `max_auth_staleness`, answers `503` (`ready: false`) on
+  `/$/ready/{ds}` and `/$/health/replica`.
+* When the base store is open and streaming within lag and authority bounds, but an
+  auxiliary derived index (full-text, vector or spatial) is still rebuilding after
+  bootstrap or copy or is unavailable locally, `/$/ready/{ds}` reports dataset state
+  `degraded` together with structured `degradedReasons` (such as `text-index-rebuilding`,
+  `vector-index-unavailable` or `spatial-index-rebuilding`).
+* By default (`require_aux_indexes_ready = false`), a `degraded` follower dataset keeps
+  `ready: true` so base SPARQL reads continue immediately while affected search routes
+  report their existing stale or unavailable status, matching item 402's degraded-open
+  contract. Deployments dedicated to full-text, vector or spatial search set
+  `require_aux_indexes_ready = true` so load balancers drain a follower until every
+  configured auxiliary index finishes catching up.
+
+#### Encryption at rest on replicas
+
+All replication connections require mutual TLS (or explicit `allow_http` only for local
+tests). Both the commit stream and captures of [F11](F11-encryption-at-rest.md) encrypted
+datasets transmit logical plaintext over mutual TLS rather than raw ciphertext disk
+blocks. A follower writing an encrypted dataset re-encrypts every file locally using the
+dataset's data key with fresh random per-file salts and fresh append-session keys.
+Re-encrypting on ingest preserves F11's AES-256-GCM nonce-uniqueness invariant across
+every replica and keeps logical rolling upgrades independent of on-disk encryption layout.
+
+Dataset key distribution follows F11's envelope model.
+
+* When an external KMS or Vault Transit backend (roadmap item 65) wraps data keys, each
+  cluster node authenticates to the KMS with its own workload identity and unwraps the
+  DEKs recorded in replicated `keys.json`. Sparkles moves no raw key material between
+  nodes.
+* In clusters using the built-in key management without an external KMS, the primary wraps
+  each dataset DEK with HPKE (RFC 9180) to the public key of every authorized cluster node
+  and stores the wrapped copies in the replicated cluster state. Approving a node's join
+  adds its wrapped copies, and removing a node deletes them and supports online DEK
+  rotation through background compaction so the removed node cannot decrypt future
+  generations.
+* Continuous archive segments uploaded to an encrypted F05 repository are sealed under the
+  repository master key using the same authenticated blob format as backups.
+
+### 13.6 Kubernetes deployment
+
+The Helm chart in `deploy/helm/sparkles` extends from a single-replica `StatefulSet` to a
+replicated cluster without changing single-node defaults.
+
+* A high-availability release sets `replicaCount: 3`, one `PersistentVolumeClaim` per pod
+  and a headless `Service` providing stable DNS names (`<pod>.<release>-headless`) for
+  peer mutual TLS.
+* Leadership uses a Kubernetes `coordination.k8s.io/v1` `Lease` object in the release
+  namespace, with the lease transition counter or `resourceVersion` serving as the
+  monotonic `fencingEpoch`. The pod's `ServiceAccount` receives narrow RBAC limited to
+  `get`, `list`, `watch` and `update` on that single `Lease` and `patch` on its own pod
+  labels.
+* The active primary labels its pod `sparkles.io/role=primary` and removes the label on
+  self-fence or demotion; followers set `sparkles.io/role=replica`. Two client Services
+  route traffic cleanly: `<release>-primary` selects `sparkles.io/role=primary` for
+  writes, and `<release>-read` selects all ready pods (or `sparkles.io/role=replica` for
+  dedicated read pools).
+* Probe assignments follow C01 and item 402: `startupProbe` and `livenessProbe` hit
+  `/$/ping`, `readinessProbe` hits `/$/ready` (or `/$/health/read`), and a
+  `PodDisruptionBudget` enforces `minAvailable: 2` on three-node strict synchronous
+  clusters.
+* Peer certificates are issued via cert-manager, SPIFFE or projected ServiceAccount tokens
+  verified through `TokenReview`. Replacement pods bootstrap from an S3 F05 backup
+  repository and continuous archive segments so node replacement does not load the primary.
+
+### 13.7 Revised phasing and effort estimate
+
+Because replication now covers branches (F09), managed evidence configuration history
+(C25), paused durable job ledgers (C26), encryption at rest (F11), degraded readiness
+(C01/402), mutual TLS peer enrollment and Jepsen-style fault injection, the original
+two-week Phase 2 estimate in §8 is superseded by three concrete delivery stages under
+roadmap item 66.
+
+| Stage | Estimated effort | Delivered scope |
+|---|---|---|
+| Phase 2a | 3 to 4 weeks | Single-dataset asynchronous read replicas on `main`, `Role`, `apply_replicated`, verified primary capture and F05 backup bootstrap, `adopt_generation`, `lineage`, `minCommit`, static file mutual TLS, manual promotion/demotion/reseed, lag metrics, C01/402 degraded readiness and acceptance suite R1–R18. |
+| Phase 2b | 3 to 4 weeks | Branch replication (F09), multi-dataset replication, C25 `managed.json`/`evidence-history` and C26 paused control-keyspace replication, F11 logical-plaintext capture re-encryption, derived index/view/classification follower lifecycle rules, built-in CA with single-use join tokens and auto-renewal, and acceptance cases R19–R24. |
+| Phase 3 | 4 to 6 weeks | Continuous archiving to F05 repositories with rotation, replicated cluster state and `authorityEpoch` freshness enforcement, strict synchronous quorum (`--sync-replicas`), external lease fencing (Kubernetes/etcd/Consul) with planned switchover and optional failsafe mode, optional write forwarding, HA Helm chart, and fault-injection gates F1–F8. |
+
+### 13.8 Verification and failure-injection gates
+
+No stage of roadmap item 66 may land until it passes the verification gates below in
+addition to the repository's standard CI, conformance and performance gates.
+
+#### Acknowledged-write durability and prefix equivalence
+
+Gate V1 requires a multi-node client harness that executes concurrent SPARQL updates,
+Graph Store writes, RDF Patches, branch merges and C25 and C26 typed writes while
+injecting primary crashes (`kill -9`), replica crashes and restarts, recording every
+submitted and acknowledged receipt. An independent checker verifies that every
+acknowledged write survives failover in strict synchronous mode with zero lost commits,
+that any unacknowledged commit lost in asynchronous mode is surfaced by lineage checks
+with `409 commit-not-in-lineage`, and that canonical dumps, commit catalogs, blank-node
+ids and chained SHA-256 digests match identically across all nodes for every
+`(datasetId, branchId, seq)`.
+
+#### Lag bounds, backpressure and monotonic reads
+
+Gate V2 exercises sustained write load across update-heavy transactions, multi-branch
+edits and bulk loads crossing `bulk_threshold`. A follower must keep p99 `lagMs` under 1
+second on matched local hardware and apply 50,000 single-quad commits faster than the
+primary committed them. Pausing a follower must confirm that primary history holds stay
+bounded by `--replication-hold-ttl` and `--history-max-generations` without exhausting
+disk, that catching up across a `410 history-gone` gap or bulk copy through
+`adopt_generation` never causes concurrent readers to observe an error or a decreasing
+`Sparkles-Commit`, and that `minCommit` queries past `minCommitWait` fail cleanly with
+`503 commit-not-visible`.
+
+#### Stale primary and stale promotion refusal
+
+Gate V3 runs eight adversarial NixOS VM fault-injection scenarios covering fencing,
+clock skew, failover eligibility, rejoin and authority partitions.
+
+| Fault | Injected scenario | Required invariant |
+|---|---|---|
+| F1 | Partition the primary from both the lease store and replicas. | The primary self-fences with `503 primary-fenced` within 7 seconds, before the 10-second lease expires, and zero writes succeed on the isolated primary after failover. |
+| F2 | Pause the primary with `SIGSTOP` past the lease TTL while clients write, promote a replica at a higher `fencingEpoch`, then resume the old primary with `SIGCONT`. | Every replica rejects lower-epoch stream pages, and the woken primary cannot obtain a strict synchronous write acknowledgement. |
+| F3 | Skew wall clocks across nodes by several minutes and inject bounded monotonic delay. | Replica `lagMs` remains accurate on the local monotonic clock, and no two primaries accept acknowledged writes in the same epoch. |
+| F4 | Partition the primary from replicas while keeping its lease-store connection alive. | Strict synchronous writes time out without acknowledging, and reconnecting restores progress without split-brain. |
+| F5 | Trigger failover while one replica is marked `nofailover` and another lags past `failover_max_lag`. | Both replicas refuse to acquire the lease rather than promoting stale state. |
+| F6 | Stop the external lease store quorum with `failsafe_mode = false`, then repeat with `failsafe_mode = true`. | With failsafe off, the primary self-fences and refuses writes while reads continue. With failsafe on, writes continue only while every known member confirms over mutual TLS and halt immediately once one member becomes unreachable. |
+| F7 | Restart a former primary holding unshipped post-fork commits after a failover in strict synchronous mode and again in asynchronous mode. | In strict synchronous mode, the former primary auto-demotes, preserves `.replaced-*` for salvage and re-seeds automatically. In asynchronous mode, it stops in `diverged` until an operator runs `reseed`. |
+| F8 | Partition a follower from the replicated cluster authority stream past `max_auth_staleness` while revoking a token on the primary. | The partitioned follower fails closed with `503 authority-stale` on revocable credentials and terminates affected streams with `access-changed` once reconnected. |
+
+#### Bootstrap and continuous-archive integrity
+
+Gate V4 injects corrupted piece `Content-Digest` values, truncated files, incompatible
+`indexFormat` and `minimumReader` headers, missing C25 `evidence-history` or C26
+`control.bin` dependencies, and mid-download crashes during both primary captures and F05
+repository bootstraps. Every fault must leave no published dataset and remove staging
+directories on reopen. Additional tests verify that bootstrapping from an F05 backup plus
+continuous archive segments yields the exact state and digests of a live capture, that
+archive rotation honours F05 retention and WORM locks, and that bootstrapping an F11
+encrypted dataset produces distinct per-file salts and nonces on primary and replica.
+
+#### Authorized read routing and authority freshness
+
+Gate V5 covers extended acceptance cases R19 through R22. Revoking an API token, ending an
+OIDC session or narrowing a C12 or C12b grant on the primary must refuse subsequent
+follower reads and terminate open change feeds and live queries with `access-changed`
+within `max_auth_staleness` plus 1 second. Historical `at=` reads and C25 `claims/resolve`
+calls on followers must enforce current caller grants alongside commit-pinned historical
+configuration under C29's bounded `Preparation` budget without disclosing hidden graphs or
+triples. When write forwarding is enabled, revoking the caller's token mid-flight must be
+caught by the primary's authority fence before commit.
+
+#### Multi-dataset, auxiliary index and paused-work safety
+
+Gate V6 covers extended acceptance cases R23 through R28 across multiple replicated
+datasets and persistent branches with full-text, vector, spatial, F08 embeddings, F13
+table and graph views, F24 kept classification slots and C26 durable jobs active.
+Followers must report `degraded` under C01 and item 402 while rebuilding auxiliary indexes
+after bootstrap and honour `require_aux_indexes_ready`. Followers must make zero outbound
+embedding calls and execute zero C26 job claims or outbox deliveries. F24 kept
+classification slots must invalidate cleanly on replicated ontology edits, and promoting a
+follower must install a new C26 boot epoch rejecting all prior primary worker lease tokens
+while holding restored external deliveries paused until authorized.
+
+#### Recovery targets and primary write-path reporting
+
+Gate V7 requires every Phase 3 fault-injection run to emit a structured RPO and RTO report
+alongside its VM receipts. Strict synchronous failover must report RPO = 0, asynchronous
+failover must report RPO bounded by measured replica lag, automatic failover RTO must stay
+between 10 and 20 seconds under default lease settings, and planned switchover RTO must
+stay under 5 seconds. Benchmark and instruction-count gates on the primary must confirm
+that asynchronous replication adds no synchronous I/O to primary commits and that the
+query path meets the repository's standard performance regression rules.
+
 ## Provenance
 
 This record preserves design sources, licensing and adoption decisions at the
@@ -1611,6 +2263,22 @@ capabilities and remaining work are described by the spec status and Outcome.
     behaviour;
   - Litestream's design, the Raft paper and the etcd documentation, PostgreSQL timelines
     and RFCs 9110, 9530, 9651 and 6648, cited from general knowledge.
+- **Replication and HA design refresh (§13, item 280):** Completed from the Sparkles
+  specifications ([C01](C01-observability-and-budgets.md),
+  [C09](C09-dataset-access-control.md), [C12](C12-graph-access-control.md),
+  [C12b](C12b-triple-access-control.md), [C25](C25-evidence-and-assessments.md),
+  [C26](C26-durable-jobs-and-delivery.md), [C29](C29-bounded-view-preparation/README.md),
+  [F03](F03-full-text-search/README.md), [F04](F04-vector-search.md),
+  [F05](F05-snapshot-repositories/README.md), [F06](F06-snapshots-and-point-in-time.md),
+  [F08](F08-embeddings-on-write.md), [F09](F09-branches-and-merges.md),
+  [F11](F11-encryption-at-rest.md), [F13](F13-incremental-views-and-provenance.md),
+  [F14](F14-graph-algorithms.md), [F16](F16-materialization-at-scale.md),
+  [F17](F17-query-time-reasoning.md), [F19](F19-mappings-and-virtual-graphs/README.md),
+  [F24](F24-owl-classification/README.md), [G01](G01-geosparql/README.md) and
+  [X12](X12-release-engineering.md)) and published protocol standards (RFC 9180 HPKE,
+  RFC 9266 TLS channel bindings and exporter values, Patroni and PostgreSQL synchronous
+  quorum and failsafe semantics, Kubernetes `coordination.k8s.io/v1` Lease and
+  `TokenReview` APIs). No external code was copied.
 - **Implementation:** Phase 1 from the spec plus Sparkles code only (2026-10-02), with no
   new dependency. The patch reader was written from the row grammar and the RDF Thrift
   schema (`BinaryRDF.thrift`), not from Jena's reader. The tests port the patches of
@@ -1745,7 +2413,14 @@ designed defaults.
 
 **Read replicas, preserved primary commit ids, bootstrap and promotion, failover,
 synchronous replication, and rotation of a patch log or continuous archive** (item 66,
-Tier 6, [ROADMAP](../ROADMAP.md)). §2.3 to §4.8 and §8 hold the design.
+Tier 6, [ROADMAP](../ROADMAP.md)). Sections [§2.3 to §4.8](#23-replication-endpoints-on-the-primary-phase-2)
+and the finalized design in [§13](#13-replication-and-high-availability-design) hold the
+contract, and [§13.8](#138-verification-and-failure-injection-gates) defines the mandatory
+verification and fault-injection gates. Section 13 supersedes the earlier Phase 2 and
+Phase 3 summary below where they differ, notably making `sync_mode = "strict"` the default
+whenever `--sync-replicas` is enabled, placing cluster authority state in a dedicated
+replicated system dataset, keeping `failsafe_mode` off by default, and splitting delivery
+into Phases 2a, 2b and 3 ([§13.7](#137-revised-phasing-and-effort-estimate)).
 
 * **What is missing today.** Only Phase 1 exists. No `/$/replication` route is in
   `docs/openapi.json`, and the engine has no role, no `apply_replicated` and no lineage.
