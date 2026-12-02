@@ -2234,7 +2234,7 @@ pipeline through the `ask` tool in `crates/sparkles-server/src/mcp/ask.rs`.
   history visibility, and keeps usage and retry state in memory without writing
   `asks.json` in read-only mode.
 - **Tests.** Offline tests in `crates/sparkles-server/src/mcp/ask_tests.rs` and
-  `crates/sparkles-server/tests/mcp_stdio.rs` drive mock providers to verify dynamic
+  `crates/sparkles-server/tests/integration/mcp_stdio.rs` drive mock providers to verify dynamic
   discovery, JSON schemas, `list_datasets` flags, profile and `--tools ask` gating,
   persisted allowlist enforcement, self-repair, citation filtering, local and global
   preview behavior, `send: "schema"` and schema-only override non-fallback, `tryHarder`,

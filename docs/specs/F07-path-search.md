@@ -1002,7 +1002,7 @@ both the eager engine and the streaming cursor reader.
   Weighted `path:allShortest` with `path:maxLength` continues to run Yen's algorithm with
   length-bounded spurs and therefore still requires both ends bound.
 * **Tests.** `pathsearch.rs` adds unit tests for Pareto frontier pruning and lower-bound
-  arithmetic. In `crates/sparkles-core/tests/path_search.rs`,
+  arithmetic. In `crates/sparkles-core/tests/integration/path_search.rs`,
   `weighted_shortest_under_max_length_skips_many_cheap_long_paths` verifies that 262,144
   cheap length-7 paths beside dearer short paths stay under `path:maxVisited 500`.
   `weighted_bounded_edge_cases` covers `maxLength` 0 and 1, equal costs at different

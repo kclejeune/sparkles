@@ -2547,7 +2547,7 @@ followed. With `transitive: true`, dependent reports enter the search queue so h
 reports whose activity used a dependent child report appear at `depth + 1`. Responses keep
 the existing `dependents` assessment array unchanged and add a sibling `reports` array of
 `{report, community, graph, on, dependence, depth}` entries sorted by depth and IRI. Unit
-tests in `crates/sparkles/tests/evidence_dependents.rs` and router tests in
+tests in `crates/sparkles/tests/integration/evidence_dependents.rs` and router tests in
 `crates/sparkles-server/src/http/router_tests/auth/graphrag_evidence.rs` cover direct and
 transitive claim, decision and source-revision lookups, `gr:editOf` chains, excluded
 unrelated and unguarded reports, C22 §6 footprint coverage, missing report graph grants,

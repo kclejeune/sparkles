@@ -546,7 +546,7 @@ cross-dataset SERVICE.
 - Clones and backups carry neither the directory nor `service-cache.json`, so a clone
   starts with an empty cache and the default setting.
 
-**Tests.** `crates/sparkles-core/tests/service_enhancer.rs` adds thirty-five tests against the
+**Tests.** `crates/sparkles-core/tests/integration/service_enhancer.rs` adds thirty-five tests against the
 in-process endpoint. They cover slices answered inside an entry and sent past it, an
 endpoint that caps its responses without saying so, a LIMIT pushed into a plain SERVICE
 in both execution modes with request-count assertions, `se:cacheLs` and `se:cacheRm` across two scopes with and
