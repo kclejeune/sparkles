@@ -1297,16 +1297,44 @@ pub(crate) fn materialize_contract(
     })
 }
 
+pub(crate) fn materialize_with_exec(
+    exec: &pool::Exec,
+    store: &Store,
+    profile: &Profile,
+    extras: &Extras,
+    opts: &ReasonOptions,
+) -> anyhow::Result<ReasonReport> {
+    extras.validate()?;
+    opts.inputs.validate()?;
+    refuse_query_only(profile)?;
+    let t0 = Instant::now();
+    materialize_admitted(
+        exec,
+        store,
+        profile,
+        extras,
+        Incremental::default(),
+        opts,
+        &contract::ContractControls::default(),
+        t0,
+    )
+    .map(|o| o.report)
+}
+
 /// Telemetry from an incremental closure update surfaced to [`contract::MaterializeOutcome`].
 #[derive(Default)]
 struct UpdateTelemetry {
+    base_added: u64,
+    base_removed: u64,
     base_moved: u64,
+    checked_facts: u64,
     deletion_visits: u64,
     deletion_visit_limit: Option<u64>,
     deletion_peak_held_bytes: u64,
     deletion_held_limit_bytes: Option<u64>,
     delete_micros: u64,
     insert_micros: u64,
+    peak_bytes: u64,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1328,9 +1356,37 @@ fn materialize_admitted(
         },
         _ => inc,
     };
-    let (mut txn, raw, resolved) = lock_with_changes(store, inc_for_lock, &opts.inputs, &mut laps);
+    let (mut txn, raw, resolved, pre_lock_touches) = lock_with_changes(
+        store,
+        inc_for_lock,
+        &opts.inputs,
+        controls.prior_state.as_ref(),
+        &mut laps,
+    );
     let snap = txn.base().clone();
-    let target_epoch = contract::DerivationEpoch::from_snapshot(&snap);
+    let touches_footprint = match pre_lock_touches {
+        Some(t) => Some(t),
+        None => controls.prior_state.as_ref().and_then(|prev| {
+            if snap.dataset_id != prev.epoch.dataset_id
+                || store.branch_id() != prev.epoch.branch_id
+                || snap.commit < prev.epoch.commit
+                || snap.union_default_graph != prev.epoch.union_default_graph
+                || snap.generation.uid != prev.epoch.generation_uid
+            {
+                return None;
+            }
+            if snap.commit == prev.epoch.commit {
+                return Some(false);
+            }
+            if prev.program.also_read.is_empty()
+                && prev.program.inputs == resolved.graph_set()
+                && let Some(Ok(r)) = &raw
+            {
+                return Some(r.base_added() > 0 || r.base_removed() > 0 || r.base_moved() > 0);
+            }
+            None
+        }),
+    };
     let delta_source = match &raw {
         Some(Ok(r)) => r.source(),
         Some(Err(reason)) => contract::DeltaSource::Unavailable {
@@ -1338,6 +1394,22 @@ fn materialize_admitted(
         },
         None => contract::DeltaSource::None,
     };
+    let raw_base_added = raw
+        .as_ref()
+        .and_then(|r| r.as_ref().ok())
+        .map_or(0, |r| r.base_added() as u64);
+    let raw_base_removed = raw
+        .as_ref()
+        .and_then(|r| r.as_ref().ok())
+        .map_or(0, |r| r.base_removed() as u64);
+    let raw_base_moved = raw
+        .as_ref()
+        .and_then(|r| r.as_ref().ok())
+        .map_or(0, |r| r.base_moved() as u64);
+    let capture_parity = controls
+        .parity
+        .as_ref()
+        .is_some_and(|p| p.mode == contract::ParityMode::CompareAgainstBoundedFull);
     let inspected = match &opts.inspect {
         Some(f) => {
             // the first progress report says the run holds the lock, so that a waiting
@@ -1349,6 +1421,7 @@ fn materialize_admitted(
     };
     let digest = rules_digest(profile, extras);
     let mut fallback_reason: Option<contract::FallbackReason> = None;
+    let mut attempted_telemetry = UpdateTelemetry::default();
     if let Profile::ShaclAf(cfg) = profile {
         let shacl_reason = || contract::FallbackReason::UnsupportedProfile {
             profile: "shacl-af".into(),
@@ -1386,7 +1459,7 @@ fn materialize_admitted(
                     "the shacl-af profile keeps no witnesses of its inferences"
                 ))?;
             }
-            let w = write_full(&mut txn, &snap, &d, opts)?;
+            let w = write_full(&mut txn, &snap, &d, opts, capture_parity)?;
             laps.lap("write");
             Ok((d, groups, warnings, w))
         })();
@@ -1427,24 +1500,34 @@ fn materialize_admitted(
             method: Method::Full,
             fallback: fallback_reason.as_ref().map(ToString::to_string),
             changes: None,
+            prior_receipt: None,
         };
-        let report = finish(
-            store, txn, &snap, profile, digest, &resolved, inc, opts, t0, done, laps,
+        let finished = finish(
+            exec, store, txn, &snap, profile, extras, digest, &resolved, inc, opts, controls, t0,
+            done, laps,
         )?;
         return Ok(contract::MaterializeOutcome {
-            report,
-            target_epoch,
+            report: finished.report,
+            committed_epoch: finished.committed_epoch,
             fallback_reason,
             delta_source,
-            base_moved: 0,
+            touches_footprint,
+            base_added: raw_base_added,
+            base_removed: raw_base_removed,
+            base_moved: raw_base_moved,
+            checked_facts: 0,
             deletion_visits: 0,
             deletion_visit_limit: None,
             deletion_peak_held_bytes: 0,
             deletion_held_limit_bytes: None,
             delete_micros: 0,
             insert_micros: 0,
+            attempted_peak_bytes: 0,
+            parity: finished.parity,
+            zset_unavailable_reason: finished.zset_unavailable_reason,
         });
     }
+    let mut prior_receipt_for_fallback: Option<maintain::PriorCacheReceipt> = None;
     match controls.mode {
         contract::MaintenanceMode::PinnedFullRecompute => {
             fallback_reason = Some(contract::FallbackReason::ForcedFullRecompute);
@@ -1454,55 +1537,129 @@ fn materialize_admitted(
         }
         _ => {
             if let (Some(since), Some(raw)) = (inc.since, raw) {
+                let mut attempted = incremental::AttemptedWork::default();
+                let mut fallback_receipt: Option<maintain::PriorCacheReceipt> = None;
                 match update_closure(
-                    exec, store, &mut txn, &snap, profile, extras, since, digest, &resolved, inc,
-                    raw, opts, controls, &mut laps,
+                    exec,
+                    store,
+                    &mut txn,
+                    &snap,
+                    profile,
+                    extras,
+                    since,
+                    digest,
+                    &resolved,
+                    inc,
+                    raw,
+                    opts,
+                    controls,
+                    &mut laps,
+                    &mut attempted,
+                    &mut fallback_receipt,
                 ) {
                     Ok((mut done, telemetry)) => {
                         done.warnings.extend_borrowed(&inspected)?;
-                        let report = finish(
-                            store, txn, &snap, profile, digest, &resolved, inc, opts, t0, done,
-                            laps,
+                        let finished = finish(
+                            exec, store, txn, &snap, profile, extras, digest, &resolved, inc, opts,
+                            controls, t0, done, laps,
                         )?;
                         return Ok(contract::MaterializeOutcome {
-                            report,
-                            target_epoch,
+                            report: finished.report,
+                            committed_epoch: finished.committed_epoch,
                             fallback_reason: None,
                             delta_source,
+                            touches_footprint,
+                            base_added: telemetry.base_added,
+                            base_removed: telemetry.base_removed,
                             base_moved: telemetry.base_moved,
+                            checked_facts: telemetry.checked_facts,
                             deletion_visits: telemetry.deletion_visits,
                             deletion_visit_limit: telemetry.deletion_visit_limit,
                             deletion_peak_held_bytes: telemetry.deletion_peak_held_bytes,
                             deletion_held_limit_bytes: telemetry.deletion_held_limit_bytes,
                             delete_micros: telemetry.delete_micros,
                             insert_micros: telemetry.insert_micros,
+                            attempted_peak_bytes: telemetry.peak_bytes,
+                            parity: finished.parity,
+                            zset_unavailable_reason: finished.zset_unavailable_reason,
                         });
                     }
                     Err(e) => {
-                        let f = e.downcast::<Fallback>()?;
+                        let reason = match e.downcast::<Fallback>() {
+                            Ok(f) => f.0,
+                            Err(other) => {
+                                if controls.handle_memory_fallback
+                                    && let Some(me) = other.downcast_ref::<budget::MemoryExceeded>()
+                                {
+                                    contract::FallbackReason::MemoryBoundExceeded {
+                                        held_bytes: (attempted.peak_bytes as usize)
+                                            .max(me.limit.saturating_add(1)),
+                                        limit_bytes: me.limit,
+                                    }
+                                } else {
+                                    if let Some(r) = fallback_receipt.take() {
+                                        maintain::restore_prior(inc.cache, r);
+                                    }
+                                    return Err(other);
+                                }
+                            }
+                        };
                         if controls.mode == contract::MaintenanceMode::IncrementalOnly {
-                            return Err(contract::FallbackRefused(f.0).into());
+                            if let Some(r) = fallback_receipt.take() {
+                                maintain::restore_prior(inc.cache, r);
+                            }
+                            return Err(contract::FallbackRefused(reason).into());
                         }
-                        tracing::info!(reason = %f.0, code = f.0.code(), "materializing in full");
-                        fallback_reason = Some(f.0);
+                        tracing::info!(reason = %reason, code = reason.code(), "materializing in full");
+                        fallback_reason = Some(reason);
+                        prior_receipt_for_fallback = fallback_receipt;
+                        attempted_telemetry = UpdateTelemetry {
+                            base_added: raw_base_added,
+                            base_removed: raw_base_removed,
+                            base_moved: raw_base_moved,
+                            checked_facts: attempted.checked,
+                            deletion_visits: attempted.visited,
+                            deletion_visit_limit: attempted.max_visits,
+                            deletion_peak_held_bytes: attempted.held_beside as u64,
+                            deletion_held_limit_bytes: attempted.max_held.map(|b| b as u64),
+                            delete_micros: attempted.delete_micros,
+                            insert_micros: 0,
+                            peak_bytes: attempted.peak_bytes,
+                        };
                     }
                 }
             }
         }
     }
-    let d = derive(
+    let d = match derive(
         exec,
         snap.clone(),
         profile,
         extras,
         &resolved.ids(&snap),
         opts,
-    )?;
+    ) {
+        Ok(d) => d,
+        Err(e) => {
+            if let Some(r) = prior_receipt_for_fallback.take() {
+                maintain::restore_prior(inc.cache, r);
+            }
+            return Err(e);
+        }
+    };
     laps.lap("derive");
     progress(opts, 0.8, "writing inferred graph");
     let mut warnings = WorkingWarnings::try_clone_from(d.warnings.as_slice(), &d.budget)?;
     warnings.extend_borrowed(&inspected)?;
-    let w = write_full(&mut txn, &snap, &d, opts)?;
+    let w = match write_full(&mut txn, &snap, &d, opts, capture_parity) {
+        Ok(w) => w,
+        Err(e) => {
+            if let Some(r) = prior_receipt_for_fallback.take() {
+                maintain::restore_prior(inc.cache, r);
+            }
+            return Err(e);
+        }
+    };
     laps.lap("write");
     if w.generalized > 0 {
         warnings.push_fmt(format_args!(
@@ -1543,22 +1700,31 @@ fn materialize_admitted(
         method: Method::Full,
         fallback: fallback_reason.as_ref().map(ToString::to_string),
         changes: None,
+        prior_receipt: prior_receipt_for_fallback,
     };
-    let report = finish(
-        store, txn, &snap, profile, digest, &resolved, inc, opts, t0, done, laps,
+    let finished = finish(
+        exec, store, txn, &snap, profile, extras, digest, &resolved, inc, opts, controls, t0, done,
+        laps,
     )?;
     Ok(contract::MaterializeOutcome {
-        report,
-        target_epoch,
+        report: finished.report,
+        committed_epoch: finished.committed_epoch,
         fallback_reason,
         delta_source,
-        base_moved: 0,
-        deletion_visits: 0,
-        deletion_visit_limit: None,
-        deletion_peak_held_bytes: 0,
-        deletion_held_limit_bytes: None,
-        delete_micros: 0,
-        insert_micros: 0,
+        touches_footprint,
+        base_added: attempted_telemetry.base_added,
+        base_removed: attempted_telemetry.base_removed,
+        base_moved: attempted_telemetry.base_moved,
+        checked_facts: attempted_telemetry.checked_facts,
+        deletion_visits: attempted_telemetry.deletion_visits,
+        deletion_visit_limit: attempted_telemetry.deletion_visit_limit,
+        deletion_peak_held_bytes: attempted_telemetry.deletion_peak_held_bytes,
+        deletion_held_limit_bytes: attempted_telemetry.deletion_held_limit_bytes,
+        delete_micros: attempted_telemetry.delete_micros,
+        insert_micros: attempted_telemetry.insert_micros,
+        attempted_peak_bytes: attempted_telemetry.peak_bytes,
+        parity: finished.parity,
+        zset_unavailable_reason: finished.zset_unavailable_reason,
     })
 }
 
@@ -1575,11 +1741,13 @@ fn lock_with_changes<'s>(
     store: &'s Store,
     inc: Incremental<'_>,
     inputs: &Inputs,
+    prior_state: Option<&contract::DerivationStateId>,
     laps: &mut Laps,
 ) -> (
     sparkles_core::store::WriteTxn<'s>,
     Option<Result<maintain::RawChanges, String>>,
     Resolved,
+    Option<bool>,
 ) {
     let locked = |txn: sparkles_core::store::WriteTxn<'s>| {
         let r = inputs::resolve(txn.base(), inputs);
@@ -1588,27 +1756,34 @@ fn lock_with_changes<'s>(
     let Some(since) = inc.since else {
         let (txn, r) = locked(store.write_as(sparkles_core::commit::CommitKind::Reason));
         laps.lap("lock");
-        return (txn, None, r);
+        return (txn, None, r, None);
     };
     for _ in 0..3 {
         let live = store.snapshot();
         let graphs = inputs::resolve(&live, inputs).graph_set();
         let raw = maintain::changes(store, since, &live, inc.cache, &graphs);
+        let touches = prior_state
+            .and_then(|prev| contract::evaluate_footprint_intersection(store, prev, &live));
         laps.lap("changes");
         let (txn, r) = locked(store.write_as(sparkles_core::commit::CommitKind::Reason));
         laps.lap("lock");
-        let raw = if r.graph_set() != graphs {
-            Err("the input graphs changed while the changes were read".into())
-        } else if txn.base().commit == live.commit {
-            raw
+        let (raw, touches) = if r.graph_set() != graphs {
+            (
+                Err("the input graphs changed while the changes were read".into()),
+                None,
+            )
+        } else if txn.base().commit == live.commit
+            && Arc::ptr_eq(&txn.base().generation, &live.generation)
+        {
+            (raw, touches)
         } else if let Some(raw) =
             maintain::kept_changes(store, since, txn.base(), inc.cache, &graphs)
         {
-            raw
+            (raw, None)
         } else {
             continue;
         };
-        return (txn, Some(raw), r);
+        return (txn, Some(raw), r, touches);
     }
     let (txn, r) = locked(store.write_as(sparkles_core::commit::CommitKind::Reason));
     laps.lap("lock");
@@ -1618,6 +1793,7 @@ fn lock_with_changes<'s>(
             "commits kept arriving while the changes were read".into()
         )),
         r,
+        None,
     )
 }
 
@@ -1712,6 +1888,8 @@ struct Done {
     method: Method,
     fallback: Option<String>,
     changes: Option<Changes>,
+    /// receipt to restore the prior in-memory cache entry if pre-commit checks fail
+    prior_receipt: Option<maintain::PriorCacheReceipt>,
 }
 
 /// What a run wrote to the inferred graph.
@@ -1728,27 +1906,66 @@ struct Written {
     /// the change written, when the run reports it ([`ReasonOptions::inferred_change`]),
     /// with its charge
     change: Option<(InferredChange, Held)>,
+    /// decoded triples staged for a full write, captured only when pre-commit parity runs
+    staged_triples: Option<Vec<Triple>>,
+    /// decoded signed triple deltas for an incremental write, captured for pre-commit
+    /// parity and post-commit generation-change Z-set translation
+    change_triples: Option<Vec<(Triple, i64)>>,
 }
 
 /// A change of [`INFERRED_GRAPH`]: triples with weights `+1` and `-1`.
 type InferredChange = Vec<([Id; 3], i64)>;
 
+/// Result of [`finish`], pinning the exact committed epoch and pre-commit parity report.
+struct FinishOutcome {
+    report: ReasonReport,
+    committed_epoch: contract::DerivationEpoch,
+    parity: Option<contract::ParityReport>,
+    zset_unavailable_reason: Option<String>,
+}
+
+/// Decode a triple of store/transaction IDs using `snap` with uncommitted `dvocab` visible.
+fn decode_txn_triple(decode_snap: &Snapshot, ids: [Id; 3]) -> anyhow::Result<Triple> {
+    let s = decode_snap.term(ids[0]).ok_or_else(|| {
+        anyhow::anyhow!("staged subject id {:?} missing from transaction", ids[0])
+    })?;
+    let p = decode_snap.term(ids[1]).ok_or_else(|| {
+        anyhow::anyhow!("staged predicate id {:?} missing from transaction", ids[1])
+    })?;
+    let o = decode_snap
+        .term(ids[2])
+        .ok_or_else(|| anyhow::anyhow!("staged object id {:?} missing from transaction", ids[2]))?;
+    let s = match s {
+        Term::NamedNode(n) => oxrdf::NamedOrBlankNode::NamedNode(n),
+        Term::BlankNode(b) => oxrdf::NamedOrBlankNode::BlankNode(b),
+        other => anyhow::bail!("staged triple has non-subject term {other}"),
+    };
+    let Term::NamedNode(p) = p else {
+        anyhow::bail!("staged triple has non-IRI predicate {p}");
+    };
+    Ok(Triple::new(s, p, o))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn finish(
+    exec: &pool::Exec,
     store: &Store,
     txn: sparkles_core::store::WriteTxn<'_>,
     snap: &Arc<Snapshot>,
     profile: &Profile,
+    extras: &Extras,
     digest: u64,
     resolved: &Resolved,
     inc: Incremental<'_>,
     opts: &ReasonOptions,
+    controls: &contract::ContractControls,
     t0: Instant,
-    done: Done,
+    mut done: Done,
     mut laps: Laps,
-) -> anyhow::Result<ReasonReport> {
+) -> anyhow::Result<FinishOutcome> {
     let mut txn = txn;
-    let checked = (|| -> anyhow::Result<WorkingWarnings> {
+    let prior_receipt = done.prior_receipt.take();
+    let checked = (|| -> anyhow::Result<(WorkingWarnings, Option<contract::ParityReport>)> {
         if opts
             .cancel
             .as_ref()
@@ -1774,10 +1991,43 @@ fn finish(
         let mut warnings = WorkingWarnings::try_clone_from(&resolved.warnings, &done.budget)?;
         warnings.extend_borrowed(done.warnings.as_slice())?;
         done.budget.check_peak()?;
-        Ok(warnings)
+
+        // Atomic pre-commit parity verification: runs while holding the writer lock
+        // against the exact locked `snap` and the exact staged output, so any mismatch,
+        // reference budget error, or observer error aborts before `txn.commit()`.
+        let parity = if let Some(parity_cfg) = &controls.parity
+            && parity_cfg.mode == contract::ParityMode::CompareAgainstBoundedFull
+        {
+            let report = contract::verify_precommit_parity(
+                exec,
+                store,
+                snap,
+                profile,
+                extras,
+                &opts.inputs,
+                done.written.inferred,
+                done.method,
+                done.written.staged_triples.as_deref(),
+                done.written.change_triples.as_deref(),
+                parity_cfg,
+            )?;
+            if let Some(hook) = &parity_cfg.hook {
+                hook(&report)?;
+            }
+            if parity_cfg.fail_on_mismatch && !report.passed {
+                return Err(contract::ParityViolation {
+                    report: Box::new(report),
+                }
+                .into());
+            }
+            Some(report)
+        } else {
+            None
+        };
+        Ok((warnings, parity))
     })();
-    let warnings = match checked {
-        Ok(w) => w,
+    let (warnings, parity) = match checked {
+        Ok(ok) => ok,
         Err(e) => {
             // a shacl-af run interned the terms its rules computed: nothing commits them
             if !done.rule_groups.is_empty()
@@ -1785,13 +2035,76 @@ fn finish(
             {
                 tracing::error!("a failed shacl-af run could not remove its terms: {r}");
             }
+            if let Some(r) = prior_receipt {
+                maintain::restore_prior(inc.cache, r);
+            }
             return Err(e);
         }
     };
     laps.lap("checks");
     let receipt = txn.commit()?;
     laps.lap("commit");
-    progress(opts, 1.0, "done");
+    // Pin the exact committed snapshot BEFORE firing the post-commit progress callback so
+    // a concurrent writer triggered by the callback cannot skew the epoch or cache.
+    let committed_snap = if receipt.committed {
+        let live = store.snapshot();
+        if live.commit == receipt.commit.seq {
+            live
+        } else {
+            store
+                .snapshot_at(
+                    &sparkles_core::history::At::Commit(receipt.commit.seq),
+                    &sparkles_core::history::HistoryOptions::default(),
+                )
+                .map(|(s, _)| s)
+                .unwrap_or(live)
+        }
+    } else {
+        snap.clone()
+    };
+    let committed_epoch = contract::DerivationEpoch::from_store(store, &committed_snap);
+    // If a bulk insert rebuilt the storage generation on commit, translate emitted Z-set
+    // IDs into the new generation (or report unavailability if removed terms disappeared).
+    let mut zset_unavailable_reason: Option<String> = None;
+    let inferred_change = if let Some((orig, _held)) = done.written.change {
+        if committed_snap.generation.uid == snap.generation.uid {
+            Some(orig)
+        } else if let Some(change_triples) = &done.written.change_triples {
+            let mut translated = Vec::with_capacity(change_triples.len());
+            let mut ok = true;
+            for (t, w) in change_triples {
+                let s_term: Term = t.subject.clone().into();
+                let p_term: Term = t.predicate.clone().into();
+                if let (Some(s), Some(p), Some(o)) = (
+                    committed_snap.lookup_term(&s_term),
+                    committed_snap.lookup_term(&p_term),
+                    committed_snap.lookup_term(&t.object),
+                ) {
+                    translated.push(([s, p, o], *w));
+                } else {
+                    ok = false;
+                    break;
+                }
+            }
+            if ok {
+                Some(translated)
+            } else {
+                zset_unavailable_reason = Some(
+                    "storage generation rebuilt during commit; one or more removed terms are absent from the new generation vocabulary".into(),
+                );
+                None
+            }
+        } else {
+            zset_unavailable_reason = Some(
+                "storage generation rebuilt during commit; pre-commit IDs could not be translated"
+                    .into(),
+            );
+            None
+        }
+    } else {
+        None
+    };
+
     let graphs = resolved.graph_set();
     let mut kept = false;
     let witness_report = done.witnesses.as_ref().map(|w| w.report.clone());
@@ -1820,6 +2133,7 @@ fn finish(
                 inc.cache,
                 &receipt,
                 snap,
+                &committed_snap,
                 digest,
                 &graphs,
                 closure,
@@ -1837,6 +2151,7 @@ fn finish(
         c.clear();
     }
     laps.lap("keep");
+    progress(opts, 1.0, "done");
     let report = ReasonReport {
         profile: profile.name().to_string(),
         rules: done.rules,
@@ -1850,7 +2165,7 @@ fn finish(
         changes: done.changes,
         inferred_added: done.written.added,
         inferred_removed: done.written.removed,
-        inferred_change: done.written.change.map(|(c, _)| c),
+        inferred_change,
         inputs: Some(resolved.clone()),
         peak_bytes: done.budget.peak() as u64,
         base_scans: done.base_scans,
@@ -1880,7 +2195,12 @@ fn finish(
         phases = %laps,
         "run phases"
     );
-    Ok(report)
+    Ok(FinishOutcome {
+        report,
+        committed_epoch,
+        parity,
+        zset_unavailable_reason,
+    })
 }
 
 /// Map a derived triple's local ids to store ids, interning the terms.
@@ -1921,6 +2241,7 @@ fn write_full(
     snap: &Snapshot,
     d: &Derivation,
     opts: &ReasonOptions,
+    capture_staged: bool,
 ) -> anyhow::Result<Written> {
     let mut w = Written::default();
     let fact = size_of::<[Id; 3]>();
@@ -1998,6 +2319,15 @@ fn write_full(
         txn.insert_bulk(added)?;
     }
     w.inferred = new_set.len() as u64;
+    if capture_staged {
+        let mut decode_snap = snap.clone();
+        decode_snap.dvocab_len = u64::MAX;
+        let mut staged = Vec::with_capacity(new_set.len());
+        for ids in &new_set {
+            staged.push(decode_txn_triple(&decode_snap, *ids)?);
+        }
+        w.staged_triples = Some(staged);
+    }
     drop(held);
     Ok(w)
 }
@@ -2020,6 +2350,8 @@ fn update_closure(
     opts: &ReasonOptions,
     controls: &contract::ContractControls,
     laps: &mut Laps,
+    attempted_out: &mut incremental::AttemptedWork,
+    prior_receipt_out: &mut Option<maintain::PriorCacheReceipt>,
 ) -> anyhow::Result<(Done, UpdateTelemetry)> {
     if since > snap.commit {
         return Err(Fallback(contract::FallbackReason::EpochMovedBackwards {
@@ -2057,11 +2389,28 @@ fn update_closure(
     // that called, so its parallel work must not go to that pool
     let run_ids = resolved.ids(snap);
     let wanted = wanted_witnesses(opts)?;
-    let prev = exec.install(|| {
+    let preserve_cache = controls.handle_memory_fallback
+        || controls.mode == contract::MaintenanceMode::IncrementalOnly
+        || controls
+            .parity
+            .as_ref()
+            .is_some_and(|p| p.mode != contract::ParityMode::Off || p.hook.is_some());
+    let mut prev = exec.install(|| {
         maintain::previous(
-            store, snap, since, digest, &graphs, &run_ids, inc.cache, raw, &budget, wanted,
+            store,
+            snap,
+            since,
+            digest,
+            &graphs,
+            &run_ids,
+            inc.cache,
+            raw,
+            &budget,
+            wanted,
+            preserve_cache,
         )
     })?;
+    *prior_receipt_out = prev.prior_receipt.take();
     laps.lap("closure");
     let mut closure = prev.closure;
     let mut ch = prev.changes;
@@ -2124,6 +2473,7 @@ fn update_closure(
             rebuild,
             controls.max_deletion_visits,
             controls.max_deletion_held_bytes,
+            Some(attempted_out),
         );
         (up, rayon::current_num_threads())
     });
@@ -2202,6 +2552,10 @@ fn update_closure(
         .chain(&ch.inferred_added)
         .chain(&ch.inferred_removed)
         .chain(&touched);
+    let capture_parity = controls
+        .parity
+        .as_ref()
+        .is_some_and(|p| p.mode == contract::ParityMode::CompareAgainstBoundedFull);
     let written = write_changes(
         exec,
         txn,
@@ -2210,7 +2564,15 @@ fn update_closure(
         candidates,
         &budget,
         opts.inferred_change,
+        opts.inferred_change || capture_parity,
     )?;
+    if written.inferred as usize > opts.max_inferred {
+        anyhow::bail!(
+            "inferred triple limit ({}) exceeded ({} inferred)",
+            opts.max_inferred,
+            written.inferred
+        );
+    }
     laps.lap("write");
     let changes = Changes {
         base_added: ch.base_added.len() as u64,
@@ -2233,13 +2595,17 @@ fn update_closure(
         ))?;
     }
     let telemetry = UpdateTelemetry {
+        base_added: ch.base_added.len() as u64,
+        base_removed: ch.base_removed.len() as u64,
         base_moved: ch.base_moved.len() as u64,
+        checked_facts: up.checked,
         deletion_visits: up.visited,
         deletion_visit_limit: up.max_visits,
         deletion_peak_held_bytes: up.held_beside as u64,
         deletion_held_limit_bytes: up.max_held.map(|b| b as u64),
         delete_micros: up.delete_micros,
         insert_micros: up.insert_micros,
+        peak_bytes: budget.peak() as u64,
     };
     Ok((
         Done {
@@ -2258,6 +2624,7 @@ fn update_closure(
             method: Method::Incremental,
             fallback: None,
             changes: Some(changes),
+            prior_receipt: prior_receipt_out.take(),
         },
         telemetry,
     ))
@@ -2273,6 +2640,7 @@ const PAR_PROBES: usize = 256;
 /// Whether the inferred graph holds each candidate is read from the snapshot on the
 /// run's threads while the transaction has written nothing, since the transaction then
 /// reads the snapshot, and one candidate at a time otherwise.
+#[allow(clippy::too_many_arguments)]
 fn write_changes<'a>(
     exec: &pool::Exec,
     txn: &mut sparkles_core::store::WriteTxn<'_>,
@@ -2281,6 +2649,7 @@ fn write_changes<'a>(
     candidates: impl Iterator<Item = &'a [u64; 3]>,
     budget: &Arc<Budget>,
     report_change: bool,
+    capture_change_triples: bool,
 ) -> anyhow::Result<Written> {
     let mut w = Written::default();
     let defaults = c.defaults.as_ref();
@@ -2355,8 +2724,9 @@ fn write_changes<'a>(
     };
     let mut insert: Vec<[u64; 3]> = Vec::new();
     // the change, charged before each growth of its buffer
+    let collect_change = report_change || capture_change_triples;
     let mut change: Option<(InferredChange, Held)> =
-        report_change.then(|| (Vec::new(), Held::new(budget)));
+        collect_change.then(|| (Vec::new(), Held::new(budget)));
     let mut note = |t: [Id; 3], weight: i64| -> anyhow::Result<()> {
         if let Some((v, h)) = change.as_mut() {
             if v.len() == v.capacity() {
@@ -2414,7 +2784,16 @@ fn write_changes<'a>(
         txn.insert_bulk(quads)?;
     }
     w.inferred = before + w.added - w.removed;
-    w.change = change;
+    if capture_change_triples && let Some((entries, _)) = &change {
+        let mut decode_snap = snap.clone();
+        decode_snap.dvocab_len = u64::MAX;
+        let mut decoded = Vec::with_capacity(entries.len());
+        for &(ids, weight) in entries {
+            decoded.push((decode_txn_triple(&decode_snap, ids)?, weight));
+        }
+        w.change_triples = Some(decoded);
+    }
+    w.change = if report_change { change } else { None };
     Ok(w)
 }
 
@@ -2532,6 +2911,18 @@ pub(crate) fn infer_with_extras(
     extras: &Extras,
     opts: &ReasonOptions,
 ) -> anyhow::Result<(Vec<Triple>, ReasonReport)> {
+    admitted(opts, |exec| {
+        infer_with_exec(exec, snap, profile, extras, opts)
+    })
+}
+
+pub(crate) fn infer_with_exec(
+    exec: &pool::Exec,
+    snap: Arc<Snapshot>,
+    profile: &Profile,
+    extras: &Extras,
+    opts: &ReasonOptions,
+) -> anyhow::Result<(Vec<Triple>, ReasonReport)> {
     let t0 = Instant::now();
     refuse_query_only(profile)?;
     if let Profile::ShaclAf(_) = profile {
@@ -2543,7 +2934,7 @@ pub(crate) fn infer_with_extras(
     opts.inputs.validate()?;
     let resolved = inputs::resolve(&snap, &opts.inputs);
     let ids = resolved.ids(&snap);
-    let d = admitted(opts, |exec| derive(exec, snap, profile, extras, &ids, opts))?;
+    let d = derive(exec, snap, profile, extras, &ids, opts)?;
     let mut out = Vec::new();
     for t in d.derived() {
         if !d.valid(&t) {

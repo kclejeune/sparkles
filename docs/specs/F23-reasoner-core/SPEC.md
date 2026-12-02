@@ -683,20 +683,26 @@ the measurements.
 `crates/sparkles-reasoner/src/contract.rs` defines the unified maintained derivation
 contract shared across incremental rule materialization, record-based fixed-point
 programs, SHACL-AF rules, demand tables and pinned full-recomputation analyses. A
-derivation state is identified by `DerivationEpoch`, `ProgramIdentity` and F13's shared
-`Footprint`, so generation switches, program changes and watched-graph edits are detected
-explicitly and freshness separates `Current`, `Stale` and `Unknown` states without
-advancing across history gaps. `MaintenanceMode` selects incremental maintenance with
-bounded full-recomputation fallback, pinned full recomputation for [F22](../F22-analysis-lifecycle.md)
-Phase 1, or strict incremental-only execution that refuses fallback with `FallbackRefused`.
-Every fallback carries a typed `FallbackReason` with a stable code and preserves the
-existing `ReasonReport::fallback` text, while `BudgetReport` records peak memory,
-deletion visit and scratch-memory bounds, checked facts, scans and stage timings.
-`ParityConfig` provides an exact parity-verification hook that compares maintained output
-and optional signed Z-set transitions against an independent bounded full recomputation at
-the same committed snapshot. `ReasonerMaintainer` wires this contract directly into the
-exact-mode `FixedPoint<TierProgram>` materialization path without changing existing
-public APIs, and `RuleProgramMaintainer` provides the matching adapter over record-based
-`FixedPoint<RuleProgram>`. OWL classification in [F24](../F24-owl-classification/README.md)
-remains decoupled from this rule core through the [F21](../F21-ontology-api.md) axiom
-model.
+derivation state is identified by `DerivationEpoch` (dataset, branch, commit, generation,
+delta vocabulary and default-graph union policy), `ProgramIdentity` and F13's shared
+`Footprint`, so sibling branches, generation switches, program changes and watched-graph
+edits are detected explicitly and freshness separates `Current`, `Stale` and `Unknown`
+states without advancing across history gaps or generation boundaries. `MaintenanceMode`
+selects incremental maintenance with bounded full-recomputation fallback, pinned full
+recomputation for [F22](../F22-analysis-lifecycle.md) Phase 1, or strict incremental-only
+execution that refuses fallback with `FallbackRefused` while leaving prior cache and
+record state usable. Every fallback carries a typed `FallbackReason` with a stable code
+and preserves the existing `ReasonReport::fallback` text, while `BudgetReport` records
+peak memory, deletion visit and scratch-memory bounds, checked facts, scans and stage
+timings across incremental updates and fallbacks. `ParityConfig` provides an atomic
+pre-commit parity-verification hook that compares maintained derived output (preserving
+input blank-node identity and comparing freshly generated blank nodes up to graph
+isomorphism) and strict non-duplicate signed Z-set transitions against an independent
+bounded full recomputation at the locked snapshot. `ReasonerMaintainer` wires this
+contract directly into the exact-mode `FixedPoint<TierProgram>` materialization path
+without changing existing public APIs, translating Z-set IDs across generation-rebuilding
+bulk commits or reporting unavailability explicitly, and `RuleProgramMaintainer` provides
+a staged, rollback-safe adapter over record-based `FixedPoint<RuleProgram>` with a
+derived-only output relation. OWL classification in
+[F24](../F24-owl-classification/README.md) remains decoupled from this rule core through
+the [F21](../F21-ontology-api.md) axiom model.

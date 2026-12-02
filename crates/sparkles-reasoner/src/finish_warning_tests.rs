@@ -97,20 +97,26 @@ fn invoke_finish(
         method: Method::Full,
         fallback: None,
         changes: None,
+        prior_receipt: None,
     };
+    let exec = pool::Exec::admit(Some(1), None, None)?;
     finish(
+        &exec,
         store,
         txn,
         &snap,
         &Profile::RdfsSimple,
+        &Extras::default(),
         0,
         &resolved,
         Incremental { since: None, cache },
         opts,
+        &contract::ContractControls::default(),
         Instant::now(),
         done,
         Laps::new(Instant::now()),
     )
+    .map(|o| o.report)
 }
 
 fn assert_unpublished(

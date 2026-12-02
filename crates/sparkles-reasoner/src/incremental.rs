@@ -685,7 +685,20 @@ pub(crate) fn update_with<'a>(
         rebuild,
         None,
         None,
+        None,
     )
+}
+
+/// Telemetry from an attempted incremental pass that fell back or failed mid-way.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct AttemptedWork {
+    pub checked: u64,
+    pub visited: u64,
+    pub max_visits: Option<u64>,
+    pub held_beside: usize,
+    pub max_held: Option<usize>,
+    pub delete_micros: u64,
+    pub peak_bytes: u64,
 }
 
 /// [`update_with`] with optional overrides of the deletion visit and scratch memory bounds
@@ -701,6 +714,7 @@ pub(crate) fn update_with_bounds<'a>(
     rebuild: Option<&'a crate::ir::Program>,
     max_deletion_visits: Option<u64>,
     max_deletion_held_bytes: Option<usize>,
+    attempted_out: Option<&mut AttemptedWork>,
 ) -> anyhow::Result<Update> {
     let budget = &limits.budget;
     let mut cx = TierCx {
@@ -718,7 +732,34 @@ pub(crate) fn update_with_bounds<'a>(
     let changes = {
         let store = TierStore::new(c, budget);
         let mut fp = FixedPoint::with_store(TierProgram::default(), store);
-        fp.advance(&mut cx, None)?
+        match fp.advance(&mut cx, None) {
+            Ok(ch) => ch,
+            Err(e) => {
+                if let Some(work) = attempted_out {
+                    work.checked = cx.out.checked;
+                    work.visited = cx.out.visited;
+                    work.max_visits = cx.out.max_visits;
+                    work.held_beside = cx.out.held_beside;
+                    work.max_held = cx.out.max_held;
+                    work.delete_micros = if cx.out.delete_micros > 0 {
+                        cx.out.delete_micros
+                    } else {
+                        cx.started.elapsed().as_micros() as u64
+                    };
+                    if let Some(d) = &fp.program.del {
+                        work.checked = work.checked.max(d.search.checked);
+                        if let Some(b) = &d.bound {
+                            work.visited = work.visited.max(b.visits());
+                            work.max_visits = Some(b.max_visits());
+                            work.held_beside = work.held_beside.max(b.peak_held());
+                            work.max_held = Some(b.max_held());
+                        }
+                    }
+                    work.peak_bytes = budget.peak() as u64;
+                }
+                return Err(e);
+            }
+        }
     };
     let mut out = cx.out;
     // the operator released its charge of the changes with the pass, and they stay
@@ -1279,8 +1320,16 @@ impl<'a> Program for TierProgram<'a> {
         Ok(())
     }
 
-    fn pass_end(&mut self, _cx: &mut TierCx<'_>) -> anyhow::Result<()> {
-        self.del = None;
+    fn pass_end(&mut self, cx: &mut TierCx<'_>) -> anyhow::Result<()> {
+        if let Some(d) = self.del.take() {
+            cx.out.checked = cx.out.checked.max(d.search.checked);
+            if let Some(b) = &d.bound {
+                cx.out.visited = cx.out.visited.max(b.visits());
+                cx.out.max_visits = Some(b.max_visits());
+                cx.out.held_beside = cx.out.held_beside.max(b.peak_held());
+                cx.out.max_held = Some(b.max_held());
+            }
+        }
         Ok(())
     }
 

@@ -8,7 +8,10 @@
 //! - exact parity verification hook (including Z-set transition verification and deliberate
 //!   divergence detection).
 
-use oxrdf::{GraphName, NamedNode, Quad, Triple};
+use oxrdf::{GraphName, NamedNode, NamedOrBlankNode, Quad, Term, Triple};
+use sparkles_core::branch::BranchOptions;
+use sparkles_core::id::Id;
+use sparkles_core::index::Perm;
 use sparkles_core::io::{RdfFormat, Source};
 use sparkles_core::store::{Store, StoreOptions};
 use sparkles_reasoner::contract::{
@@ -16,9 +19,10 @@ use sparkles_reasoner::contract::{
     FallbackReason, FallbackRefused, MaintainedDerivation, MaintenanceMode, MaintenanceRequest,
     ParityConfig, ParityLimits, ParityReport, ParityViolation, ProgramIdentity, ProvenanceMode,
     ReasonerMaintainer, RuleProgramMaintainer, TermTripleDelta, read_inferred_triples,
-    verify_store_parity, verify_zset_transition,
+    read_inferred_triples_typed, verify_store_parity, verify_zset_transition,
 };
 use sparkles_reasoner::{Extras, GraphRef, INFERRED_GRAPH, Inputs, Method, Profile, shacl_af};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 const EX: &str = "http://ex.org/";
@@ -762,7 +766,7 @@ fn rule_program_maintainer_record_mode_satisfies_contract_and_parity() {
 
     // Verify DerivationStateId fields on the resulting state.
     let state: &DerivationStateId = m.state().unwrap();
-    assert_eq!(state.epoch, DerivationEpoch::from_snapshot(&snap));
+    assert_eq!(state.epoch, DerivationEpoch::from_store(&store, &snap));
     assert_eq!(state.program.kind, DerivationKind::ViewCircuit);
     let _ = ProgramIdentity {
         kind: state.program.kind,
@@ -772,4 +776,765 @@ fn rule_program_maintainer_record_mode_satisfies_contract_and_parity() {
         inputs: state.program.inputs.clone(),
         also_read: state.program.also_read.clone(),
     };
+}
+
+// =========================================================================
+// Review regression tests (P1 #1 - #7 and P2 #1 - #5)
+// =========================================================================
+
+#[test]
+fn p1_1_concurrent_writer_in_post_commit_progress_callback_does_not_skew_parity_or_epoch() {
+    let store = Arc::new(Store::in_memory(StoreOptions::default()));
+    load_ttl(&store, "ex:B rdfs:subClassOf ex:A . ex:x a ex:B .");
+
+    let mut m = ReasonerMaintainer::new(Profile::RdfsSimple, Extras::default(), Inputs::default());
+    let first = m.maintain(&store, &parity_request()).unwrap();
+    assert_eq!(first.executed_method, Method::Full);
+    assert!(first.parity.as_ref().expect("parity").passed);
+
+    // Queue an edit, then fire a concurrent writer inside the post-commit "done" progress callback.
+    TermTripleDelta {
+        added: vec![triple(
+            &format!("{EX}y"),
+            &format!("{RDF}type"),
+            &format!("{EX}B"),
+        )],
+        removed: vec![],
+    }
+    .apply_to_graph(&store, &GraphRef::Default)
+    .unwrap();
+
+    let writer_ran = Arc::new(AtomicBool::new(false));
+    let writer_ran_cb = writer_ran.clone();
+    let store_cb = store.clone();
+    let mut req = parity_request();
+    req.progress = Some(Arc::new(move |frac: f32, stage: &str| {
+        if stage == "done" && frac >= 1.0 && !writer_ran_cb.swap(true, Ordering::SeqCst) {
+            TermTripleDelta {
+                added: vec![triple(
+                    &format!("{EX}concurrent"),
+                    &format!("{RDF}type"),
+                    &format!("{EX}B"),
+                )],
+                removed: vec![],
+            }
+            .apply_to_graph(&store_cb, &GraphRef::Default)
+            .unwrap();
+        }
+    }));
+
+    let rep = m.maintain(&store, &req).unwrap();
+    assert!(writer_ran.load(Ordering::SeqCst));
+    assert_eq!(rep.executed_method, Method::Incremental);
+    assert!(rep.parity.as_ref().expect("parity").passed);
+    let receipt_seq = rep
+        .reason_report
+        .as_ref()
+        .unwrap()
+        .receipt
+        .as_ref()
+        .unwrap()
+        .commit
+        .seq;
+    // Reported epoch is pinned to THIS step's committed receipt, not the concurrent writer's later commit.
+    assert_eq!(rep.current_state.epoch.commit, receipt_seq);
+    assert!(store.snapshot().commit > receipt_seq);
+    // Freshness immediately sees the concurrent writer's commit as Stale.
+    assert_eq!(
+        m.freshness(&store, &store.snapshot()),
+        DerivationFreshness::Stale
+    );
+
+    // Next incremental step cleanly incorporates the concurrent writer's triple and passes parity.
+    let next = m.maintain(&store, &parity_request()).unwrap();
+    assert_eq!(next.executed_method, Method::Incremental);
+    assert!(next.parity.as_ref().expect("parity").passed);
+}
+
+#[test]
+fn p1_2_compaction_generation_switch_and_bulk_insert_zset_translation() {
+    // 1. Real compaction generation switch at the same commit on a persistent store.
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(&dir.path().join("compact_db"), StoreOptions::default()).unwrap();
+    load_ttl(&store, "ex:B rdfs:subClassOf ex:A . ex:x a ex:B .");
+
+    let mut m = ReasonerMaintainer::new(Profile::RdfsSimple, Extras::default(), Inputs::default());
+    let first = m.maintain(&store, &parity_request()).unwrap();
+    let gen_before = first.current_state.epoch.generation_uid;
+
+    // Compact to force a real storage generation switch at the exact same commit.
+    store.compact().unwrap();
+    let compacted_snap = store.snapshot();
+    assert_eq!(compacted_snap.commit, first.current_state.epoch.commit);
+    assert_ne!(compacted_snap.generation.uid, gen_before);
+    // Same-commit generation switch must report Unknown, never silently Current.
+    assert_eq!(
+        m.freshness(&store, &compacted_snap),
+        DerivationFreshness::Unknown
+    );
+
+    // Subsequent edit after compaction still maintains cleanly and passes parity.
+    TermTripleDelta {
+        added: vec![triple(
+            &format!("{EX}y"),
+            &format!("{RDF}type"),
+            &format!("{EX}B"),
+        )],
+        removed: vec![],
+    }
+    .apply_to_graph(&store, &GraphRef::Default)
+    .unwrap();
+    let after_compact = m.maintain(&store, &parity_request()).unwrap();
+    assert!(after_compact.parity.as_ref().expect("parity").passed);
+
+    // 2. Low bulk_threshold incremental insertion that triggers a generation rebuild in write_changes.
+    let dir2 = tempfile::tempdir().unwrap();
+    let bulk_opts = StoreOptions {
+        bulk_threshold: 2,
+        ..StoreOptions::default()
+    };
+    let bulk_store = Store::open(&dir2.path().join("bulk_db"), bulk_opts).unwrap();
+    load_ttl(
+        &bulk_store,
+        "ex:C0 rdfs:subClassOf ex:C1 .
+         ex:C1 rdfs:subClassOf ex:C2 .
+         ex:C2 rdfs:subClassOf ex:C3 .
+         ex:C3 rdfs:subClassOf ex:C4 .
+         ex:seed a ex:C0 .",
+    );
+    let mut bm = ReasonerMaintainer::new(Profile::RdfsSimple, Extras::default(), Inputs::default());
+    let b1 = bm.maintain(&bulk_store, &parity_request()).unwrap();
+    let pre_inferred = read_inferred_triples(&bulk_store.snapshot()).unwrap();
+
+    // Insert one explicit fact whose derived fan-out (> 2 triples) crosses bulk_threshold.
+    TermTripleDelta {
+        added: vec![triple(
+            &format!("{EX}trigger"),
+            &format!("{RDF}type"),
+            &format!("{EX}C0"),
+        )],
+        removed: vec![],
+    }
+    .apply_to_graph(&bulk_store, &GraphRef::Default)
+    .unwrap();
+    let pre_gen = bulk_store.snapshot().generation.uid;
+
+    let b2 = bm.maintain(&bulk_store, &parity_request()).unwrap();
+    assert_eq!(b2.executed_method, Method::Incremental);
+    assert!(b2.parity.as_ref().expect("parity").passed);
+    let post_snap = bulk_store.snapshot();
+    assert_ne!(
+        post_snap.generation.uid, pre_gen,
+        "bulk insert should have rebuilt the storage generation"
+    );
+    assert_eq!(
+        b2.current_state.epoch.generation_uid,
+        post_snap.generation.uid
+    );
+    // Every emitted Z-set ID must decode in the NEW generation and satisfy verify_zset_transition.
+    let post_inferred = read_inferred_triples(&post_snap).unwrap();
+    if let Some(zset) = b2.inferred_zset.as_deref() {
+        let zerr = verify_zset_transition(&post_snap, &pre_inferred, &post_inferred, zset).unwrap();
+        assert!(zerr.is_none(), "translated zset failed: {zerr:?}");
+    } else {
+        assert!(b2.zset_unavailable_reason.is_some());
+    }
+    let _ = b1;
+}
+
+#[test]
+fn p1_3_atomic_parity_observer_failure_and_strict_refusal_preserve_usable_cache() {
+    let store = Store::in_memory(StoreOptions::default());
+    load_ttl(
+        &store,
+        "ex:B rdfs:subClassOf ex:A .
+         ex:A rdfs:subClassOf ex:Top .
+         ex:x a ex:B .",
+    );
+    let mut m = ReasonerMaintainer::new(Profile::RdfsSimple, Extras::default(), Inputs::default());
+    let init = m.maintain(&store, &parity_request()).unwrap();
+    let init_commit = init.current_state.epoch.commit;
+    let inferred_before = read_inferred_triples(&store.snapshot()).unwrap();
+
+    // Edit input so a nonempty inferred update is produced.
+    TermTripleDelta {
+        added: vec![triple(
+            &format!("{EX}y"),
+            &format!("{RDF}type"),
+            &format!("{EX}B"),
+        )],
+        removed: vec![],
+    }
+    .apply_to_graph(&store, &GraphRef::Default)
+    .unwrap();
+
+    // 1. Failing parity observer aborts BEFORE commit: store, state, and cache stay coherent.
+    let mut fail_req = parity_request();
+    fail_req.parity.hook = Some(Arc::new(|_| anyhow::bail!("observer rejected update")));
+    let err = m.maintain(&store, &fail_req).unwrap_err();
+    assert!(err.to_string().contains("observer rejected update"));
+    assert_eq!(m.state().unwrap().epoch.commit, init_commit);
+    assert_eq!(
+        read_inferred_triples(&store.snapshot()).unwrap(),
+        inferred_before,
+        "failed pre-commit observer must not publish INFERRED_GRAPH changes"
+    );
+
+    // 2. Strict IncrementalOnly retry after removing the failing observer succeeds using preserved cache!
+    let mut inc_only = parity_request();
+    inc_only.mode = MaintenanceMode::IncrementalOnly;
+    let ok = m.maintain(&store, &inc_only).unwrap();
+    assert_eq!(ok.executed_method, Method::Incremental);
+    assert!(ok.parity.as_ref().expect("parity").passed);
+
+    // 3. Strict profile mismatch refusal preserves prior cache for subsequent strict retry.
+    m.set_profile(Profile::Rdfs);
+    let err = m.maintain(&store, &inc_only).unwrap_err();
+    assert_eq!(
+        err.downcast_ref::<FallbackRefused>(),
+        Some(&FallbackRefused(FallbackReason::ProgramChanged))
+    );
+    m.set_profile(Profile::RdfsSimple);
+    TermTripleDelta {
+        added: vec![triple(
+            &format!("{EX}z"),
+            &format!("{RDF}type"),
+            &format!("{EX}B"),
+        )],
+        removed: vec![],
+    }
+    .apply_to_graph(&store, &GraphRef::Default)
+    .unwrap();
+    let ok2 = m.maintain(&store, &inc_only).unwrap();
+    assert_eq!(ok2.executed_method, Method::Incremental);
+    assert!(ok2.parity.as_ref().expect("parity").passed);
+}
+
+#[test]
+fn p1_4_rule_program_maintainer_stages_updates_atomically_on_rebase_and_observer_error() {
+    let store = Store::in_memory(StoreOptions::default());
+    load_ttl(&store, "ex:a a ex:Seed .");
+    // ex:FreshPred is NOT in the store initially, so RuleProgram assigns it a local ID.
+    let rules = "[r: (?x rdf:type <http://ex.org/Seed>) -> (?x <http://ex.org/FreshPred> <http://ex.org/Tag>)]";
+    let mut m = RuleProgramMaintainer::new(rules).unwrap();
+    let r1 = m.maintain(&store, &parity_request()).unwrap();
+    assert_eq!(r1.inferred_total, 1);
+
+    // 1. Introduce ex:FreshPred into a named graph so it enters the store vocabulary (triggering rebase).
+    insert_named(
+        &store,
+        &format!("{EX}other"),
+        &[triple(
+            &format!("{EX}u"),
+            &format!("{EX}FreshPred"),
+            &format!("{EX}v"),
+        )],
+    );
+    let mut inc_only = parity_request();
+    inc_only.mode = MaintenanceMode::IncrementalOnly;
+
+    // First strict call must refuse with VocabularyRebased.
+    let err1 = m.maintain(&store, &inc_only).unwrap_err();
+    assert_eq!(
+        err1.downcast_ref::<FallbackRefused>(),
+        Some(&FallbackRefused(FallbackReason::VocabularyRebased))
+    );
+    // Second strict call MUST STILL refuse with VocabularyRebased (program was NOT mutated in place!).
+    let err2 = m.maintain(&store, &inc_only).unwrap_err();
+    assert_eq!(
+        err2.downcast_ref::<FallbackRefused>(),
+        Some(&FallbackRefused(FallbackReason::VocabularyRebased))
+    );
+
+    // Fallback mode rebuilds cleanly and passes parity.
+    let rebuilt = m.maintain(&store, &parity_request()).unwrap();
+    assert_eq!(rebuilt.executed_method, Method::Full);
+    assert_eq!(
+        rebuilt.fallback_reason,
+        Some(FallbackReason::VocabularyRebased)
+    );
+    assert!(rebuilt.parity.as_ref().expect("parity").passed);
+
+    // 2. Observer error after incremental update leaves self.fp and self.state completely unchanged.
+    let commit_before = m.state().unwrap().epoch.commit;
+    let snap_before = store.snapshot();
+    let facts_before = m.render_inferred_triples(&snap_before).unwrap();
+
+    TermTripleDelta {
+        added: vec![triple(
+            &format!("{EX}b"),
+            &format!("{RDF}type"),
+            &format!("{EX}Seed"),
+        )],
+        removed: vec![],
+    }
+    .apply_to_graph(&store, &GraphRef::Default)
+    .unwrap();
+
+    let mut fail_req = inc_only.clone();
+    fail_req.parity.hook = Some(Arc::new(|_| anyhow::bail!("record observer boom")));
+    let err = m.maintain(&store, &fail_req).unwrap_err();
+    assert!(err.to_string().contains("record observer boom"));
+    assert_eq!(m.state().unwrap().epoch.commit, commit_before);
+    assert_eq!(
+        m.render_inferred_triples(&snap_before).unwrap(),
+        facts_before
+    );
+
+    // Retry without failing hook succeeds incrementally and passes parity.
+    let ok = m.maintain(&store, &inc_only).unwrap();
+    assert_eq!(ok.executed_method, Method::Incremental);
+    assert_eq!(ok.inferred_total, 2);
+    assert!(ok.parity.as_ref().expect("parity").passed);
+}
+
+#[test]
+fn p1_5_sibling_branch_triggers_dataset_mismatch_in_both_maintainers() {
+    let dir = tempfile::tempdir().unwrap();
+    let main_store = Store::open(&dir.path().join("branch_db"), StoreOptions::default()).unwrap();
+    load_ttl(&main_store, "ex:B rdfs:subClassOf ex:A . ex:x a ex:B .");
+    main_store
+        .create_branch("sibling", &BranchOptions::default())
+        .unwrap();
+    let sibling = main_store.branch("sibling").unwrap();
+    assert_eq!(
+        main_store.snapshot().dataset_id,
+        sibling.snapshot().dataset_id
+    );
+    assert_ne!(main_store.branch_id(), sibling.branch_id());
+
+    // Advance sibling with an edit so it has a commit number >= main's commit.
+    TermTripleDelta {
+        added: vec![triple(
+            &format!("{EX}sib"),
+            &format!("{RDF}type"),
+            &format!("{EX}B"),
+        )],
+        removed: vec![],
+    }
+    .apply_to_graph(&sibling, &GraphRef::Default)
+    .unwrap();
+
+    // 1. ReasonerMaintainer detects sibling branch mismatch under both IncrementalOnly and fallback.
+    let mut rm = ReasonerMaintainer::new(Profile::RdfsSimple, Extras::default(), Inputs::default());
+    rm.maintain(&main_store, &parity_request()).unwrap();
+    assert_eq!(
+        rm.freshness(&sibling, &sibling.snapshot()),
+        DerivationFreshness::Stale
+    );
+    let mut inc_only = parity_request();
+    inc_only.mode = MaintenanceMode::IncrementalOnly;
+    let err = rm.maintain(&sibling, &inc_only).unwrap_err();
+    assert_eq!(
+        err.downcast_ref::<FallbackRefused>(),
+        Some(&FallbackRefused(FallbackReason::DatasetMismatch))
+    );
+    let fb = rm.maintain(&sibling, &parity_request()).unwrap();
+    assert_eq!(fb.executed_method, Method::Full);
+    assert_eq!(fb.fallback_reason, Some(FallbackReason::DatasetMismatch));
+    assert_eq!(fb.delta.touches_footprint, None);
+    assert_eq!(fb.current_state.epoch.branch_id, sibling.branch_id());
+    assert!(fb.parity.as_ref().expect("parity").passed);
+
+    // 2. RuleProgramMaintainer detects sibling branch mismatch as DatasetMismatch (not generation change).
+    let mut rp = RuleProgramMaintainer::new(
+        "[sc: (?x rdf:type ?c) (?c rdfs:subClassOf ?d) -> (?x rdf:type ?d)]",
+    )
+    .unwrap();
+    rp.maintain(&main_store, &parity_request()).unwrap();
+    let err = rp.maintain(&sibling, &inc_only).unwrap_err();
+    assert_eq!(
+        err.downcast_ref::<FallbackRefused>(),
+        Some(&FallbackRefused(FallbackReason::DatasetMismatch))
+    );
+    let fb2 = rp.maintain(&sibling, &parity_request()).unwrap();
+    assert_eq!(fb2.fallback_reason, Some(FallbackReason::DatasetMismatch));
+    assert_eq!(fb2.current_state.epoch.branch_id, sibling.branch_id());
+    assert!(fb2.parity.as_ref().expect("parity").passed);
+}
+
+#[test]
+fn p1_6_exact_parity_handles_make_temp_and_shacl_af_input_bnode_focus() {
+    // 1. Rule with makeTemp(?b) produces fresh blank nodes (store b<N> vs local r0): isomorphism passes.
+    let store = Store::in_memory(StoreOptions::default());
+    load_ttl(&store, "ex:box1 a ex:Box . ex:box2 a ex:Box .");
+    let rules = Profile::Rules(
+        "@prefix ex: <http://ex.org/> .
+         [mk: (?x rdf:type ex:Box), makeTemp(?b) -> (?x ex:has ?b), (?b rdf:type ex:Slot)]"
+            .into(),
+    );
+    let mut m = ReasonerMaintainer::new(rules, Extras::default(), Inputs::default());
+    let rep = m.maintain(&store, &parity_request()).unwrap();
+    assert!(rep.inferred_total >= 3);
+    assert!(rep.parity.as_ref().expect("parity").passed);
+
+    // 2. Rule with makeSkolem(?b, ?x) produces distinct fresh blank nodes per ?x (4 triples): isomorphism passes.
+    let skolem_store = Store::in_memory(StoreOptions::default());
+    load_ttl(&skolem_store, "ex:box1 a ex:Box . ex:box2 a ex:Box .");
+    let skolem_rules = Profile::Rules(
+        "@prefix ex: <http://ex.org/> .
+         [sk: (?x rdf:type ex:Box), makeSkolem(?b, ?x) -> (?x ex:has ?b), (?b rdf:type ex:Slot)]"
+            .into(),
+    );
+    let mut skm = ReasonerMaintainer::new(skolem_rules, Extras::default(), Inputs::default());
+    let skrep = skm.maintain(&skolem_store, &parity_request()).unwrap();
+    assert_eq!(skrep.inferred_total, 4);
+    assert!(skrep.parity.as_ref().expect("parity").passed);
+
+    // 3. SHACL-AF deriving a triple about an existing input blank-node focus node passes parity.
+    let shacl_store = Store::in_memory(StoreOptions::default());
+    load_ttl(
+        &shacl_store,
+        "ex:PersonShape a sh:NodeShape ;
+            sh:targetClass ex:Person ;
+            sh:rule [
+                a sh:TripleRule ;
+                sh:subject sh:this ;
+                sh:predicate rdf:type ;
+                sh:object ex:Agent
+            ] .
+         _:blank_focus a ex:Person .",
+    );
+    let mut sm = ReasonerMaintainer::new(
+        Profile::ShaclAf(shacl_af::ShaclAf::default()),
+        Extras::default(),
+        Inputs::default(),
+    );
+    let srep = sm.maintain(&shacl_store, &parity_request()).unwrap();
+    assert_eq!(srep.inferred_total, 1);
+    assert!(srep.parity.as_ref().expect("parity").passed);
+}
+
+#[test]
+fn p1_7_enforces_work_and_memory_bounds_across_maintainers_and_parity() {
+    let store = Store::in_memory(StoreOptions::default());
+    load_ttl(
+        &store,
+        "ex:n0 ex:p ex:n1 .
+         ex:n1 ex:p ex:n2 .
+         ex:n2 ex:p ex:n3 .
+         ex:n3 ex:p ex:n4 .",
+    );
+    let rules =
+        "[tr: (?a <http://ex.org/p> ?b) (?b <http://ex.org/p> ?c) -> (?a <http://ex.org/p> ?c)]";
+
+    // 1. RuleProgramMaintainer: max_inferred = 0 stops nonempty derivation.
+    let mut rp = RuleProgramMaintainer::new(rules).unwrap();
+    let mut req0 = MaintenanceRequest::default();
+    req0.limits.max_inferred = 0;
+    assert!(rp.maintain(&store, &req0).is_err());
+    assert!(rp.state().is_none());
+
+    // 2. RuleProgramMaintainer: max_iterations = 0 stops nonempty derivation.
+    let mut req_iter = MaintenanceRequest::default();
+    req_iter.limits.max_iterations = 0;
+    assert!(rp.maintain(&store, &req_iter).is_err());
+
+    // 3. RuleProgramMaintainer: max_deletion_visits triggers VisitBoundExceeded and carries telemetry.
+    rp.maintain(&store, &parity_request()).unwrap();
+    TermTripleDelta {
+        added: vec![],
+        removed: vec![triple(
+            &format!("{EX}n1"),
+            &format!("{EX}p"),
+            &format!("{EX}n2"),
+        )],
+    }
+    .apply_to_graph(&store, &GraphRef::Default)
+    .unwrap();
+    let mut visit_strict = parity_request();
+    visit_strict.mode = MaintenanceMode::IncrementalOnly;
+    visit_strict.limits.max_deletion_visits = Some(1);
+    let err = rp.maintain(&store, &visit_strict).unwrap_err();
+    assert!(matches!(
+        err.downcast_ref::<FallbackRefused>(),
+        Some(FallbackRefused(FallbackReason::VisitBoundExceeded {
+            limit: 1,
+            ..
+        }))
+    ));
+    let mut visit_fb = parity_request();
+    visit_fb.limits.max_deletion_visits = Some(1);
+    let fb = rp.maintain(&store, &visit_fb).unwrap();
+    assert_eq!(fb.executed_method, Method::Full);
+    assert!(matches!(
+        fb.fallback_reason,
+        Some(FallbackReason::VisitBoundExceeded { limit: 1, .. })
+    ));
+    assert!(fb.budget.deletion_visits > 1);
+    assert_eq!(fb.budget.deletion_visit_limit, Some(1));
+    assert_eq!(fb.delta.base_removed, 1);
+    assert!(fb.parity.as_ref().expect("parity").passed);
+
+    // 4. ReasonerMaintainer: lowered max_inferred = 0 fails even on an incremental no-op.
+    let rstore = Store::in_memory(StoreOptions::default());
+    load_ttl(&rstore, "ex:B rdfs:subClassOf ex:A . ex:x a ex:B .");
+    let mut rm = ReasonerMaintainer::new(Profile::RdfsSimple, Extras::default(), Inputs::default());
+    rm.maintain(&rstore, &MaintenanceRequest::default())
+        .unwrap();
+    let mut lowered = MaintenanceRequest::default();
+    lowered.limits.max_inferred = 0;
+    assert!(rm.maintain(&rstore, &lowered).is_err());
+
+    // 5. ReasonerMaintainer: hard memory admission error under IncrementalOnly yields FallbackRefused(MemoryBoundExceeded).
+    let tiny_mem = MaintenanceRequest {
+        mode: MaintenanceMode::IncrementalOnly,
+        limits: DerivationLimits {
+            max_memory_bytes: Some(1),
+            ..DerivationLimits::default()
+        },
+        ..MaintenanceRequest::default()
+    };
+    let err = rm.maintain(&rstore, &tiny_mem).unwrap_err();
+    assert!(matches!(
+        err.downcast_ref::<FallbackRefused>(),
+        Some(FallbackRefused(FallbackReason::MemoryBoundExceeded {
+            limit_bytes: 1,
+            ..
+        }))
+    ));
+
+    // 6. Parity reference bounds (max_inferred = 0 and max_memory_bytes = Some(1)) abort before commit.
+    let mut p_inferred = parity_request();
+    p_inferred.parity.limits.max_inferred = 0;
+    assert!(rm.maintain(&rstore, &p_inferred).is_err());
+
+    let mut p_mem = parity_request();
+    p_mem.parity.limits.max_memory_bytes = Some(1);
+    assert!(rm.maintain(&rstore, &p_mem).is_err());
+}
+
+#[test]
+fn p2_1_freshness_checks_configured_program_and_rejects_unsupported_provenance() {
+    let store = Store::in_memory(StoreOptions::default());
+    load_ttl(&store, "ex:B rdfs:subClassOf ex:A . ex:x a ex:B .");
+
+    // 1. Freshness becomes Stale immediately when profile, extras, or inputs change at the same snapshot.
+    let mut m = ReasonerMaintainer::new(Profile::RdfsSimple, Extras::default(), Inputs::default());
+    m.maintain(&store, &MaintenanceRequest::default()).unwrap();
+    let snap = store.snapshot();
+    assert_eq!(m.freshness(&store, &snap), DerivationFreshness::Current);
+
+    m.set_profile(Profile::Rdfs);
+    assert_eq!(m.freshness(&store, &snap), DerivationFreshness::Stale);
+    m.set_profile(Profile::RdfsSimple);
+    assert_eq!(m.freshness(&store, &snap), DerivationFreshness::Current);
+
+    m.set_extras(Extras {
+        geo_default_geometry: true,
+        ..Extras::default()
+    });
+    assert_eq!(m.freshness(&store, &snap), DerivationFreshness::Stale);
+    m.set_extras(Extras::default());
+    assert_eq!(m.freshness(&store, &snap), DerivationFreshness::Current);
+
+    m.set_inputs(Inputs {
+        data_graphs: vec![GraphRef::Named(format!("{EX}other"))],
+        ..Inputs::default()
+    });
+    assert_eq!(m.freshness(&store, &snap), DerivationFreshness::Stale);
+
+    // 2. Unsupported ProvenanceMode requests are rejected cleanly without mutating the store.
+    let mut bad_rec =
+        ReasonerMaintainer::new(Profile::RdfsSimple, Extras::default(), Inputs::default())
+            .with_provenance(ProvenanceMode::DerivationRecord);
+    assert!(
+        bad_rec
+            .maintain(&store, &MaintenanceRequest::default())
+            .is_err()
+    );
+
+    let mut bad_shacl = ReasonerMaintainer::new(
+        Profile::ShaclAf(shacl_af::ShaclAf::default()),
+        Extras::default(),
+        Inputs::default(),
+    )
+    .with_provenance(ProvenanceMode::BoundedWitnesses { max_witnesses: 4 });
+    assert!(
+        bad_shacl
+            .maintain(&store, &MaintenanceRequest::default())
+            .is_err()
+    );
+}
+
+#[test]
+fn p2_2_zset_verifier_rejects_opposing_duplicates_missing_deletion_and_undecodable_id() {
+    let store = Store::in_memory(StoreOptions::default());
+    load_ttl(&store, "ex:s ex:p ex:o .");
+    let snap = store.snapshot();
+    let s = snap.lookup_iri(&format!("{EX}s")).unwrap();
+    let p = snap.lookup_iri(&format!("{EX}p")).unwrap();
+    let o = snap.lookup_iri(&format!("{EX}o")).unwrap();
+    let empty = std::collections::BTreeSet::new();
+
+    // Opposing cancelling duplicate [(t, +1), (t, -1)] must be rejected.
+    let dup =
+        verify_zset_transition(&snap, &empty, &empty, &[([s, p, o], 1), ([s, p, o], -1)]).unwrap();
+    assert!(dup.as_deref().is_some_and(|m| m.contains("duplicate")));
+
+    // Missing deletion must be rejected.
+    let del = verify_zset_transition(&snap, &empty, &empty, &[([s, p, o], -1)]).unwrap();
+    assert!(del.as_deref().is_some_and(|m| m.contains("absent")));
+
+    // Undecodable term ID must fail closed with Err.
+    let bogus = Id::vocab(9_999_999);
+    assert!(verify_zset_transition(&snap, &empty, &empty, &[([bogus, p, o], 1)]).is_err());
+}
+
+#[test]
+fn p2_3_rule_program_derived_only_output_and_local_constant_id_space() {
+    let store = Store::in_memory(StoreOptions::default());
+    load_ttl(&store, "ex:x a ex:Seed .");
+
+    // 1. Empty rule program over 1 explicit triple must report 0 inferred facts!
+    let mut empty_m = RuleProgramMaintainer::new("").unwrap();
+    let r = empty_m.maintain(&store, &parity_request()).unwrap();
+    assert_eq!(r.inferred_total, 0);
+    assert_eq!(r.delta.derived_added, 0);
+    assert!(r.parity.as_ref().expect("parity").passed);
+
+    // 2. Rule with a constant absent from the store reports derived facts cleanly and does not
+    //    export unresolvable local IDs in inferred_zset.
+    let rules = "[r: (?x rdf:type <http://ex.org/Seed>) -> (?x <http://ex.org/OnlyInRule> <http://ex.org/Val>)]";
+    let mut lm = RuleProgramMaintainer::new(rules).unwrap();
+    let r1 = lm.maintain(&store, &parity_request()).unwrap();
+    assert_eq!(r1.inferred_total, 1);
+    assert!(r1.parity.as_ref().expect("parity").passed);
+
+    TermTripleDelta {
+        added: vec![triple(
+            &format!("{EX}y"),
+            &format!("{RDF}type"),
+            &format!("{EX}Seed"),
+        )],
+        removed: vec![],
+    }
+    .apply_to_graph(&store, &GraphRef::Default)
+    .unwrap();
+    let r2 = lm.maintain(&store, &parity_request()).unwrap();
+    assert_eq!(r2.executed_method, Method::Incremental);
+    assert_eq!(r2.inferred_total, 2);
+    assert_eq!(r2.delta.derived_added, 1);
+    assert!(r2.inferred_zset.is_none());
+    assert!(r2.zset_unavailable_reason.is_some());
+    assert!(r2.parity.as_ref().expect("parity").passed);
+    let decoded = lm.render_inferred_triples(&store.snapshot()).unwrap();
+    assert_eq!(decoded.len(), 2);
+}
+
+#[test]
+fn p2_4_term_triple_delta_deletes_and_replaces_existing_blank_node_triple() {
+    let store = Store::in_memory(StoreOptions::default());
+    load_ttl(&store, "_:node ex:p ex:old .");
+
+    // Read the stored blank node back from the default graph.
+    let snap = store.snapshot();
+    let mut stored_bnode = None;
+    for k in snap.scan_keys(Perm::Gspo, &[Id::DEFAULT_GRAPH.0]).unwrap() {
+        let q = snap.quad_to_terms(&Perm::Gspo.to_quad(&k)).unwrap();
+        if let NamedOrBlankNode::BlankNode(b) = q.subject {
+            stored_bnode = Some(b);
+        }
+    }
+    let b = stored_bnode.expect("stored blank node");
+
+    // Apply a remove-and-replace edit sharing the existing blank node.
+    TermTripleDelta {
+        removed: vec![Triple::new(
+            b.clone(),
+            iri(&format!("{EX}p")),
+            Term::NamedNode(iri(&format!("{EX}old"))),
+        )],
+        added: vec![Triple::new(
+            b.clone(),
+            iri(&format!("{EX}p")),
+            Term::NamedNode(iri(&format!("{EX}new"))),
+        )],
+    }
+    .apply_to_graph(&store, &GraphRef::Default)
+    .unwrap();
+
+    // Verify ex:old is gone and ex:new uses the EXACT same stored blank node.
+    let snap2 = store.snapshot();
+    let mut remaining = Vec::new();
+    for k in snap2.scan_keys(Perm::Gspo, &[Id::DEFAULT_GRAPH.0]).unwrap() {
+        let q = snap2.quad_to_terms(&Perm::Gspo.to_quad(&k)).unwrap();
+        remaining.push(Triple::new(q.subject, q.predicate, q.object));
+    }
+    assert_eq!(remaining.len(), 1);
+    assert_eq!(
+        remaining[0],
+        Triple::new(
+            b,
+            iri(&format!("{EX}p")),
+            Term::NamedNode(iri(&format!("{EX}new"))),
+        )
+    );
+    let _ = read_inferred_triples_typed(&snap2).unwrap();
+}
+
+#[test]
+fn p2_5_honest_fallback_and_mismatch_telemetry() {
+    // 1. DatasetMismatch and EpochMovedBackwards report touches_footprint == None (never Some(true)).
+    let s1 = Store::in_memory(StoreOptions::default());
+    let s2 = Store::in_memory(StoreOptions::default());
+    load_ttl(&s1, "ex:B rdfs:subClassOf ex:A . ex:x a ex:B .");
+    load_ttl(&s2, "ex:B rdfs:subClassOf ex:A . ex:y a ex:B .");
+    let mut m = ReasonerMaintainer::new(Profile::RdfsSimple, Extras::default(), Inputs::default());
+    m.maintain(&s1, &MaintenanceRequest::default()).unwrap();
+
+    let mismatch_rep = m.maintain(&s2, &MaintenanceRequest::default()).unwrap();
+    assert_eq!(
+        mismatch_rep.fallback_reason,
+        Some(FallbackReason::DatasetMismatch)
+    );
+    assert_eq!(mismatch_rep.delta.touches_footprint, None);
+
+    let mut back = mismatch_rep.current_state;
+    back.epoch.commit += 50;
+    m.set_prior_state(Some(back));
+    let back_rep = m.maintain(&s2, &MaintenanceRequest::default()).unwrap();
+    assert!(matches!(
+        back_rep.fallback_reason,
+        Some(FallbackReason::EpochMovedBackwards { .. })
+    ));
+    assert_eq!(back_rep.delta.touches_footprint, None);
+
+    // 2. VisitBoundExceeded fallback carries actual base_removed and deletion visit telemetry.
+    let chain = Store::in_memory(StoreOptions::default());
+    let rules = Profile::Rules(
+        "@prefix ex: <http://ex.org/> .
+         [tr: (?a ex:p ?b), (?b ex:p ?c) -> (?a ex:p ?c)]
+         [q: (?a ex:p ?b) -> (?a ex:reach ?b)]"
+            .into(),
+    );
+    let mut ttl = String::new();
+    for i in 0..8 {
+        ttl.push_str(&format!("ex:n{i} ex:p ex:n{} .\n", i + 1));
+    }
+    load_ttl(&chain, &ttl);
+    let mut cm = ReasonerMaintainer::new(rules, Extras::default(), Inputs::default());
+    cm.maintain(&chain, &MaintenanceRequest::default()).unwrap();
+    TermTripleDelta {
+        added: vec![],
+        removed: vec![triple(
+            &format!("{EX}n3"),
+            &format!("{EX}p"),
+            &format!("{EX}n4"),
+        )],
+    }
+    .apply_to_graph(&chain, &GraphRef::Default)
+    .unwrap();
+    let mut req = parity_request();
+    req.limits.max_deletion_visits = Some(1);
+    let fb = cm.maintain(&chain, &req).unwrap();
+    assert_eq!(fb.executed_method, Method::Full);
+    assert!(matches!(
+        fb.fallback_reason,
+        Some(FallbackReason::VisitBoundExceeded { limit: 1, .. })
+    ));
+    assert_eq!(fb.delta.base_removed, 1);
+    assert!(fb.budget.deletion_visits > 1);
+    assert_eq!(fb.budget.deletion_visit_limit, Some(1));
+    assert!(fb.budget.peak_memory_bytes > 0);
 }
