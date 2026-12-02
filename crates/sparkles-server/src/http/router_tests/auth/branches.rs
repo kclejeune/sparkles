@@ -378,6 +378,7 @@ async fn a16_grants_limited_to_branches() {
             Some(sparkles::branch::Scratch {
                 creator: "user:devs".into(),
                 keep: false,
+                shared_with: Vec::new(),
             }),
         )
         .unwrap();
@@ -396,6 +397,7 @@ async fn a16_grants_limited_to_branches() {
             Some(sparkles::branch::Scratch {
                 creator: "user:graphy".into(),
                 keep: false,
+                shared_with: Vec::new(),
             }),
         )
         .unwrap();

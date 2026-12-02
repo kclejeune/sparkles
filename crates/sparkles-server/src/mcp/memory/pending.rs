@@ -144,10 +144,16 @@ fn hash<T: Hash>(t: &T) -> u64 {
     h.finish()
 }
 
-/// Whether the dataset has memory settings that make an inbox: agent graphs or a
-/// consolidated graph.
+/// Whether the dataset has memory settings that make an inbox: agent graphs, a
+/// consolidated graph, or any agent with a review policy for facts or SPARQL updates.
 fn configured(m: &crate::assist::MemorySettings) -> bool {
-    !m.agent_graphs.is_empty() || m.consolidated_graph.is_some()
+    use crate::assist::ConversationFacts;
+    !m.agent_graphs.is_empty()
+        || m.consolidated_graph.is_some()
+        || m.agents.values().any(|a| {
+            a.conversation_facts == ConversationFacts::Review
+                || a.sparql_updates == ConversationFacts::Review
+        })
 }
 
 /// What a count of `ds` reads: the dataset, its head, its branches and its settings.

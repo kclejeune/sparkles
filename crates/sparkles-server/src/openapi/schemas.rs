@@ -750,8 +750,12 @@ pub(super) fn schemas() -> Map<String, J> {
                 "created": { "type": "string" },
                 "scratch": {
                     "type": ["object", "null"],
-                    "description": "Set on a scratch branch that the MCP tool create_branch made (C17 §5.7): the principal that created it, and `keep` when the branch never expires.",
-                    "properties": { "creator": { "type": "string" }, "keep": { "type": "boolean" } },
+                    "description": "Set on a scratch branch that the MCP tool create_branch made (C17 §5.7, C33): the principal that created it, `keep` when the branch never expires, and `sharedWith` when handed off to reviewer principals.",
+                    "properties": {
+                        "creator": { "type": "string" },
+                        "keep": { "type": "boolean" },
+                        "sharedWith": { "type": "array", "items": { "type": "string" } },
+                    },
                 },
                 "storage": {
                     "type": "object",
@@ -888,6 +892,7 @@ pub(super) fn schemas() -> Map<String, J> {
                 "protected": { "type": "boolean" },
                 "note": { "type": ["string", "null"] },
                 "scratch": { "type": "boolean", "enum": [false], "description": "`false` clears the scratch mark, so the branch becomes an ordinary branch that never expires and that only grants without graph restrictions merge or delete. Needs `admin` on the branch." },
+                "sharedWith": { "type": "array", "items": { "type": "string" }, "description": "Principal IDs to hand a scratch branch off to for review (C33). Creator or branch `admin` only; cannot be combined with `scratch: false`." },
             }),
         ),
     );

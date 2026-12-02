@@ -3664,13 +3664,19 @@
             "type": "boolean"
           },
           "scratch": {
-            "description": "Set on a scratch branch that the MCP tool create_branch made (C17 §5.7): the principal that created it, and `keep` when the branch never expires.",
+            "description": "Set on a scratch branch that the MCP tool create_branch made (C17 §5.7, C33): the principal that created it, `keep` when the branch never expires, and `sharedWith` when handed off to reviewer principals.",
             "properties": {
               "creator": {
                 "type": "string"
               },
               "keep": {
                 "type": "boolean"
+              },
+              "sharedWith": {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
               }
             },
             "type": [
@@ -3787,6 +3793,13 @@
               false
             ],
             "type": "boolean"
+          },
+          "sharedWith": {
+            "description": "Principal IDs to hand a scratch branch off to for review (C33). Creator or branch `admin` only; cannot be combined with `scratch: false`.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
           }
         },
         "type": "object"
@@ -18525,6 +18538,14 @@
               "additionalProperties": false,
               "properties": {
                 "conversationFacts": {
+                  "enum": [
+                    "immediate",
+                    "review"
+                  ],
+                  "type": "string"
+                },
+                "sparqlUpdates": {
+                  "description": "When `review`, MCP `sparql_update` calls on `main` are redirected to review branch `proposals.{agent}.updates` instead of committing to `main`. Written as `format` 5 of `memory.json`.",
                   "enum": [
                     "immediate",
                     "review"

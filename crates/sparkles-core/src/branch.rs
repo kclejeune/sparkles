@@ -154,10 +154,11 @@ pub struct BranchInfo {
     pub scratch: Option<Scratch>,
 }
 
-/// The mark of a scratch branch (spec C17 §5.7): a branch that an agent created through
-/// the MCP server's `create_branch` tool. Its creator may merge and delete it even with
-/// grants limited to some graphs, and the server may delete it once it has been idle
-/// for longer than the operator allows.
+/// The mark of a scratch branch (spec C17 §5.7, C33): a branch that an agent created
+/// through the MCP server's `create_branch` tool. Its creator — and any principal it was
+/// handed off to in `shared_with` — may merge and delete it even with grants limited to
+/// some graphs (still bounded by the caller's own grants), and the server may delete it
+/// once it has been idle for longer than the operator allows.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Scratch {
@@ -167,6 +168,43 @@ pub struct Scratch {
     /// holds a kept branch is format 3 of `branches.json`
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub keep: bool,
+    /// principals this scratch branch has been handed off to for review (C33); a table
+    /// with any non-empty `shared_with` is format 7 of `branches.json`
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub shared_with: Vec<String>,
+}
+
+/// Most principals a single scratch branch may be handed off to (C33).
+pub const MAX_HANDOFF_RECIPIENTS: usize = 16;
+
+impl Scratch {
+    /// Whether `principal_id` is the branch's creator or an explicit handoff recipient.
+    pub fn allows_participant(&self, principal_id: &str) -> bool {
+        self.creator == principal_id || self.shared_with.iter().any(|p| p == principal_id)
+    }
+
+    /// Validate and canonicalize a scratch-branch handoff recipient list.
+    pub fn validate_shared_with(raw: &[String]) -> std::result::Result<Vec<String>, String> {
+        if raw.len() > MAX_HANDOFF_RECIPIENTS {
+            return Err(format!(
+                "at most {MAX_HANDOFF_RECIPIENTS} handoff recipients per scratch branch"
+            ));
+        }
+        let mut out = Vec::with_capacity(raw.len());
+        for entry in raw {
+            let trimmed = entry.trim();
+            if trimmed.is_empty() || trimmed.len() > 200 || trimmed.chars().any(|c| c.is_control())
+            {
+                return Err(format!(
+                    "invalid principal id {entry:?}: must be 1 to 200 non-control characters"
+                ));
+            }
+            out.push(trimmed.to_string());
+        }
+        out.sort();
+        out.dedup();
+        Ok(out)
+    }
 }
 
 /// Options of [`Store::create_branch`](crate::store::Store::create_branch).

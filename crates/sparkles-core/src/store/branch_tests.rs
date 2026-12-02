@@ -2192,6 +2192,7 @@ fn scratch_marks_persist() {
     let mark = crate::branch::Scratch {
         creator: "user:agent-7".into(),
         keep: false,
+        shared_with: Vec::new(),
     };
     let info = s.set_branch_scratch("try", Some(mark.clone())).unwrap();
     assert_eq!(info.scratch.as_ref().unwrap().creator, "user:agent-7");
@@ -2267,6 +2268,7 @@ fn kept_scratch_marks_need_table_format_three() {
     let mark = |keep| crate::branch::Scratch {
         creator: "user:agent-7".into(),
         keep,
+        shared_with: Vec::new(),
     };
     s.set_branch_scratch("try", Some(mark(false))).unwrap();
     assert_eq!(table()["format"], 1, "a scratch mark alone is format 1");
@@ -2277,17 +2279,41 @@ fn kept_scratch_marks_need_table_format_three() {
     assert_eq!(t["format"], 3, "{t}");
     assert_eq!(t["branches"][0]["scratch"]["keep"], true, "{t}");
     // a release that reads format 2 refuses the table instead of expiring the branch,
-    // and this one refuses a format past its own (6, for change requests)
+    // and this one refuses a format past its own (7, for scratch handoffs)
     crate::formats::check_settings(BRANCHES_FILE, &t).unwrap();
     let mut newer = t.clone();
-    newer["format"] = 7.into();
+    newer["format"] = 8.into();
     assert!(matches!(
         crate::formats::check_settings(BRANCHES_FILE, &newer),
         Err(Error::Unsupported(_))
     ));
+    // handing off a scratch branch stamps format 7 and persists across reopen
+    let handoff = crate::branch::Scratch {
+        creator: "user:agent-7".into(),
+        keep: true,
+        shared_with: vec!["user:reviewer".into()],
+    };
+    let info = s.set_branch_scratch("try", Some(handoff)).unwrap();
+    assert_eq!(
+        info.scratch.as_ref().unwrap().shared_with,
+        vec!["user:reviewer"]
+    );
+    let t7 = table();
+    assert_eq!(t7["format"], 7, "{t7}");
+    assert_eq!(
+        t7["branches"][0]["scratch"]["sharedWith"],
+        serde_json::json!(["user:reviewer"]),
+        "{t7}"
+    );
+    crate::formats::check_settings(BRANCHES_FILE, &t7).unwrap();
     drop(s);
     let s = Store::open(&dir.path().join("ds"), StoreOptions::default()).unwrap();
-    assert!(s.branch_info("try").unwrap().scratch.unwrap().keep);
+    let persisted = s.branch_info("try").unwrap().scratch.unwrap();
+    assert!(persisted.keep);
+    assert_eq!(persisted.shared_with, vec!["user:reviewer"]);
+    assert!(persisted.allows_participant("user:agent-7"));
+    assert!(persisted.allows_participant("user:reviewer"));
+    assert!(!persisted.allows_participant("user:other"));
     // clearing the mark returns the table to format 1
     s.set_branch_scratch("try", None).unwrap();
     assert_eq!(table()["format"], 1);

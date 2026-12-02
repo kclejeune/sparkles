@@ -99,6 +99,7 @@ pub const PROFILES: &[Profile] = &[
             "sparql_update",
             "list_branches",
             "create_branch",
+            "handoff_branch",
             "merge_branch",
             "delete_branch",
             "catalog_sources",

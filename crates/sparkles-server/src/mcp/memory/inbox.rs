@@ -907,6 +907,9 @@ impl Tools<'_> {
             }
             if let Some(s) = &b.scratch {
                 j["creator"] = s.creator.clone().into();
+                if !s.shared_with.is_empty() {
+                    j["sharedWith"] = json!(s.shared_with);
+                }
             }
             if Instant::now() < deadline
                 && let Ok((proposed, retracts)) = self.branch_counts(ds, &b.name, deadline, ctx)
@@ -1223,6 +1226,9 @@ impl Tools<'_> {
             }
             if let Some(s) = &i.scratch {
                 out["creator"] = s.creator.clone().into();
+                if !s.shared_with.is_empty() {
+                    out["sharedWith"] = json!(s.shared_with);
+                }
             }
         }
         Ok(out)

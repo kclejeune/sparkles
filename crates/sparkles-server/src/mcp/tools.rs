@@ -42,21 +42,24 @@ pub fn run(
     };
     let on_branch = super::branches::branch_call(server, as_tool, &mut args, call)?;
     let call = on_branch.as_ref().unwrap_or(call);
-    // C18 §8.8: an agent whose conversation facts wait for review writes on its branch
+    // C18 §8.8 & C33: an agent whose conversation facts or SPARQL updates wait for review
+    // writes on its review branch instead of main
     let held = match name {
         "assert_facts" => super::memory::policy::redirect(server, &args, call)?,
+        "sparql_update" => super::memory::policy::redirect_update(server, &args, call)?,
         _ => None,
     };
-    let (call, notice) = match &held {
-        Some((c, n)) => (c, Some(n.as_str())),
-        None => (call, None),
+    let call = match &held {
+        Some(r) => &r.call,
+        None => call,
     };
     let t = Tools { server, call };
     if call.cancel.load(Ordering::Relaxed) {
         return Err(t.ctx(&[], 0.0).engine(Error::Cancelled));
     }
-    // the tools that change a review inbox count it again when they succeed
-    let inbox = INBOX_TOOLS.contains(&name).then(|| {
+    // the tools that change a review inbox count it again when they succeed (never on dryRun)
+    let dry_run = args.get("dryRun") == Some(&Value::Bool(true));
+    let inbox = (!dry_run && INBOX_TOOLS.contains(&name)).then(|| {
         args.get("dataset")
             .and_then(Value::as_str)
             .map(str::to_string)
@@ -72,8 +75,8 @@ pub fn run(
             super::memory::pending::touch(&server.state, &ds);
         }
     }
-    let out = match notice {
-        Some(n) => super::memory::policy::with_notice(out, n),
+    let out = match &held {
+        Some(r) => super::memory::policy::apply_redirect(out, r),
         None => out,
     };
     let out = super::branches::name_branch(out, call)?;
@@ -216,6 +219,7 @@ fn dispatch(t: &Tools, name: &str, args: Map<String, Value>) -> Result<Outcome, 
         "ingest_profile" => t.ingest_profile(args),
         "list_branches" => t.list_branches(args),
         "create_branch" => t.create_branch(args),
+        "handoff_branch" => t.handoff_branch(args),
         "merge_branch" => t.merge_branch(args),
         "delete_branch" => t.delete_branch(args),
         // `POST /{ds}/memory/brief`, never offered as a tool

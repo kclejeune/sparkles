@@ -706,6 +706,9 @@ pub(crate) fn branch_json(b: &BranchInfo) -> J {
             if s.keep {
                 j["keep"] = true.into();
             }
+            if !s.shared_with.is_empty() {
+                j["sharedWith"] = json!(s.shared_with);
+            }
             j
         }),
     })
@@ -1187,13 +1190,15 @@ pub(crate) async fn patch_branch(
     let obj = v
         .as_object()
         .ok_or_else(|| invalid("invalid-branch", "the body is a JSON object"))?;
-    if let Some(k) = obj
-        .keys()
-        .find(|k| !matches!(k.as_str(), "protected" | "note" | "name" | "scratch"))
-    {
+    if let Some(k) = obj.keys().find(|k| {
+        !matches!(
+            k.as_str(),
+            "protected" | "note" | "name" | "scratch" | "sharedWith"
+        )
+    }) {
         return Err(invalid(
             "invalid-branch",
-            format!("unknown field {k}: name, protected, note and scratch can change"),
+            format!("unknown field {k}: name, protected, note, scratch and sharedWith can change"),
         ));
     }
     let unscratch = match obj.get("scratch") {
@@ -1206,6 +1211,37 @@ pub(crate) async fn patch_branch(
             ));
         }
     };
+    let shared_with = match obj.get("sharedWith") {
+        None => None,
+        Some(J::Array(items)) => {
+            let mut raw = Vec::with_capacity(items.len());
+            for item in items {
+                let Some(s) = item.as_str() else {
+                    return Err(invalid(
+                        "invalid-branch",
+                        "sharedWith: an array of principal id strings",
+                    ));
+                };
+                raw.push(s.to_string());
+            }
+            Some(
+                sparkles::branch::Scratch::validate_shared_with(&raw)
+                    .map_err(|m| invalid("invalid-branch", m))?,
+            )
+        }
+        Some(_) => {
+            return Err(invalid(
+                "invalid-branch",
+                "sharedWith: an array of principal id strings",
+            ));
+        }
+    };
+    if unscratch && shared_with.is_some() {
+        return Err(invalid(
+            "invalid-branch",
+            "cannot combine scratch: false with sharedWith",
+        ));
+    }
     let rename = match obj.get("name") {
         None => None,
         Some(J::String(n)) if *n == branch => None,
@@ -1227,6 +1263,30 @@ pub(crate) async fn patch_branch(
         check(&p, &name, &branch, Level::Admin, None)?;
     } else {
         check(&p, &name, &branch, Level::Write, Some(Endpoint::Branches))?;
+    }
+    if shared_with.is_some() {
+        if branch == MAIN {
+            return Err(invalid(
+                "invalid-branch",
+                "main is not a scratch branch and cannot be handed off",
+            ));
+        }
+        let info = ds.store.branch_info(&branch)?;
+        let Some(s) = info.scratch else {
+            return Err(invalid(
+                "invalid-branch",
+                format!("branch {branch} is not a scratch branch"),
+            ));
+        };
+        let is_admin = p
+            .level(&on_branch(&name, &branch))
+            .is_some_and(|l| l >= Level::Admin);
+        if s.creator != p.id() && !is_admin {
+            return Err(forbidden(format!(
+                "only creator {} or an admin may update sharedWith on scratch branch {branch}",
+                s.creator
+            )));
+        }
     }
     if let Some(new) = &rename {
         // a rename moves the branch out of the grants of its old name and into those of
@@ -1275,6 +1335,16 @@ pub(crate) async fn patch_branch(
         }
         if unscratch && b != sparkles::branch::MAIN {
             d.store.set_branch_scratch(&b, None)?;
+        }
+        if let Some(recipients) = shared_with {
+            let mut scratch = d.store.branch_info(&b)?.scratch.ok_or_else(|| {
+                invalid(
+                    "invalid-branch",
+                    format!("branch {b} is not a scratch branch"),
+                )
+            })?;
+            scratch.shared_with = recipients;
+            d.store.set_branch_scratch(&b, Some(scratch))?;
         }
         Ok(d.store.branch_info(&b)?)
     })
@@ -1353,11 +1423,11 @@ async fn delete_branch_inner(
         if info.as_ref().is_some_and(|i| i.protected) {
             check(&p, &name, &branch, Level::Admin, None)?;
         }
-        // the rule of creation and merges, relaxed as in C17 §5.7: grants limited to
-        // some graphs delete only the scratch branches their holder created
+        // the rule of creation and merges, relaxed as in C17 §5.7 & C33: grants limited to
+        // some graphs delete only scratch branches their holder created or was handed off to
         let own = info
             .and_then(|i| i.scratch)
-            .is_some_and(|s| s.creator == p.id());
+            .is_some_and(|s| s.allows_participant(&p.id()));
         if !own {
             whole(&p, &name, &branch)?;
         }

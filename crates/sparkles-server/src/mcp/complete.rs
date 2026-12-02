@@ -117,9 +117,15 @@ impl Tools<'_> {
                 _ => return Err(unknown(&format!("prompt: {name}"))),
             },
             Target::Template(uri) => {
-                let template = uri.replace("{dataset}", "d").replace("{query}", "q");
+                let template = uri
+                    .replace("{dataset}", "d")
+                    .replace("{query}", "q")
+                    .replace("{graph}", "default")
+                    .replace("{iri}", "urn%3Aexample%3Aentity");
                 match parse_uri(&template) {
-                    Some((_, Kind::Query, _)) => (true, &["dataset", "query"]),
+                    Some((_, Kind::Query | Kind::QueryResults, _)) => (true, &["dataset", "query"]),
+                    Some((_, Kind::Graph, _)) => (false, &["dataset", "graph"]),
+                    Some((_, Kind::Entity, _)) => (false, &["dataset", "iri"]),
                     Some(_) => (false, &["dataset"]),
                     None => return Err(unknown(&format!("resource template: {uri}"))),
                 }

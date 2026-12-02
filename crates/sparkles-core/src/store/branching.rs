@@ -209,9 +209,10 @@ pub(crate) struct TableFile {
     /// format 1 would remove, 3 while a scratch branch is kept from expiry, which an
     /// older build that reads format 2 would expire, 4 while a branch requires gate
     /// suites, which an older build would not enforce, 5 while a `git/<remote>/<ref>`
-    /// tracking branch exists, whose name older builds refuse, and 6 while a branch
-    /// takes merges only through approved change requests, which an older build would
-    /// not enforce either (see [`TableFile::stamped_format`])
+    /// tracking branch exists, whose name older builds refuse, 6 while a branch takes
+    /// merges only through approved change requests, which an older build would not
+    /// enforce either, and 7 while any scratch branch carries a `sharedWith` handoff
+    /// list (C33) (see [`TableFile::stamped_format`])
     pub format: u32,
     pub dataset_id: uuid::Uuid,
     pub next_ordinal: u32,
@@ -256,7 +257,14 @@ impl TableFile {
             .any(|e| e.scratch.as_ref().is_some_and(|s| s.keep));
         let has_requests =
             self.main.change_requests || self.branches.iter().any(|e| e.change_requests);
-        if has_requests {
+        let has_handoff = self.branches.iter().any(|e| {
+            e.scratch
+                .as_ref()
+                .is_some_and(|s| !s.shared_with.is_empty())
+        });
+        if has_handoff {
+            7
+        } else if has_requests {
             6
         } else if tracking {
             5
@@ -3194,6 +3202,10 @@ impl Store {
             }
         };
         let build = start.segments.len() > self.opts.max_branch_depth;
+        // Serialize with `open_store`: the entry enters the table before its directory is
+        // renamed into place so `refresh_holds` protects upstream generations immediately,
+        // and a concurrent reader must not open (or create) `branches/<id>` in that window.
+        let opening = set.opening.lock();
         let entry = {
             let mut t = set.table.lock();
             if t.by_name(name).is_some() {
@@ -3266,6 +3278,7 @@ impl Store {
             let _ = std::fs::remove_dir_all(set.branch_root(id));
             return Err(e);
         }
+        drop(opening);
         self.failpoint("branch-create-committed");
         self.branching
             .next_ordinal

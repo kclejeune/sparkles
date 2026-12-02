@@ -42,7 +42,7 @@ pub mod http;
 #[cfg(feature = "reasoning")]
 mod infer;
 pub(crate) mod memory;
-mod notify;
+pub(crate) mod notify;
 #[cfg(feature = "ontology")]
 mod ontology;
 mod paths;
@@ -684,8 +684,11 @@ impl McpServer {
         let request_id = call.request_id.clone();
         // These lifecycle operations emit after their actual mutation. Carry the
         // original tracing context into their blocking worker as well as Call.
-        let audit = matches!(name.as_str(), "create_branch" | "delete_branch")
-            .then(|| crate::audit::Actor::tool(&call.principal, &call.request_id));
+        let audit = matches!(
+            name.as_str(),
+            "create_branch" | "delete_branch" | "handoff_branch"
+        )
+        .then(|| crate::audit::Actor::tool(&call.principal, &call.request_id));
         let joined = tokio::task::spawn_blocking(move || {
             // the slot, and the request's rate-limit permits in `call.held`, are held
             // until the work itself ends, even if the caller is gone

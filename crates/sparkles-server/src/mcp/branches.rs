@@ -37,7 +37,7 @@ use std::time::{Duration, Instant};
 /// The tools that write: offered only with `--mcp-allow-update` (`--allow-update` over
 /// stdio), never on a read-only server, and listed only for a caller who may write to
 /// some dataset.
-pub(crate) const WRITE_TOOLS: [&str; 13] = [
+pub(crate) const WRITE_TOOLS: [&str; 14] = [
     "propose_claims",
     "review_claims",
     "withdraw_claims",
@@ -49,6 +49,7 @@ pub(crate) const WRITE_TOOLS: [&str; 13] = [
     "assert_facts",
     "register_source",
     "create_branch",
+    "handoff_branch",
     "merge_branch",
     "delete_branch",
 ];
@@ -72,22 +73,32 @@ pub(crate) fn call_writes(name: &str, args: Option<&serde_json::Value>) -> bool 
 }
 
 /// The tools listed after `sparql_update`, in `tools/list` order.
-pub(super) const TOOLS_AFTER_UPDATE: [&str; 6] = [
+pub(super) const TOOLS_AFTER_UPDATE: [&str; 7] = [
     "assert_facts",
     "register_source",
     "list_branches",
     "create_branch",
+    "handoff_branch",
     "merge_branch",
     "delete_branch",
 ];
 
 /// The branch tools, which name branches themselves and take no `branch`.
-const BRANCH_TOOLS: [&str; 4] = [
+const BRANCH_TOOLS: [&str; 5] = [
     "list_branches",
     "create_branch",
+    "handoff_branch",
     "merge_branch",
     "delete_branch",
 ];
+
+/// Most principals a single scratch branch may be handed off to (C33).
+pub(crate) const MAX_HANDOFF_RECIPIENTS: usize = sparkles::branch::MAX_HANDOFF_RECIPIENTS;
+
+/// Validate and canonicalize a scratch-branch handoff recipient list.
+pub(crate) fn validate_handoff_recipients(raw: &[String]) -> Result<Vec<String>, String> {
+    sparkles::branch::Scratch::validate_shared_with(raw)
+}
 
 /// Write tools that a retry with the same arguments does not repeat.
 pub(super) const IDEMPOTENT: [&str; 2] = ["assert_facts", "register_source"];
@@ -322,6 +333,16 @@ struct DeleteArgs {
     force: Option<bool>,
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct HandoffArgs {
+    dataset: Option<String>,
+    name: String,
+    to: Vec<String>,
+    note: Option<String>,
+    keep: Option<bool>,
+}
+
 /// When a branch last changed: its last own commit, or its creation when it has none.
 fn last_activity_ms(b: &BranchInfo) -> i64 {
     let own = match (&b.head, &b.from) {
@@ -376,6 +397,9 @@ impl Tools<'_> {
                     j["creator"] = s.creator.clone().into();
                     if s.keep {
                         j["keep"] = true.into();
+                    }
+                    if !s.shared_with.is_empty() {
+                        j["sharedWith"] = json!(s.shared_with);
                     }
                     if let Some(at) = expires_ms(b, ttl) {
                         j["expires"] = sparkles::commit::rfc3339_ms(at).into();
@@ -490,6 +514,7 @@ impl Tools<'_> {
             Some(Scratch {
                 creator: p.id(),
                 keep,
+                shared_with: Vec::new(),
             }),
         );
         let info = match marked {
@@ -609,14 +634,19 @@ impl Tools<'_> {
                     ds.name
                 )));
             }
-            // C17 §5.7: only its own scratch branches, and only into graphs it may write
+            // C17 §5.7 & C33: only its own or handed-off scratch branches, and only into
+            // graphs it may write
             let info = ds
                 .store
                 .branch_info(&source)
                 .map_err(|e| store_error(e, rid))?;
-            if info.scratch.as_ref().is_none_or(|s| s.creator != p.id()) {
+            if info
+                .scratch
+                .as_ref()
+                .is_none_or(|s| !s.allows_participant(&p.id()))
+            {
                 return Err(forbidden(format!(
-                    "your access to dataset {} is limited to some graphs or triples: you may merge only the scratch branches you created",
+                    "your access to dataset {} is limited to some graphs or triples: you may merge only scratch branches you created or that were handed off to you",
                     ds.name
                 )));
             }
@@ -793,9 +823,14 @@ impl Tools<'_> {
                 "branch {name} is protected: admin access required"
             )));
         }
-        if p.restricted(&q) && info.scratch.as_ref().is_none_or(|s| s.creator != p.id()) {
+        if p.restricted(&q)
+            && info
+                .scratch
+                .as_ref()
+                .is_none_or(|s| !s.allows_participant(&p.id()))
+        {
             return Err(forbidden(format!(
-                "your access to dataset {} is limited to some graphs or triples: you may delete only the scratch branches you created",
+                "your access to dataset {} is limited to some graphs or triples: you may delete only scratch branches you created or that were handed off to you",
                 ds.name
             )));
         }
@@ -829,6 +864,95 @@ impl Tools<'_> {
             "deleted": name,
         })))
     }
+
+    /// Hand off a scratch branch to one or more reviewer principals (C33). Only the
+    /// branch's creator or an admin on the branch may hand it off, and handoff never
+    /// widens a recipient's grants.
+    pub(super) fn handoff_branch(&self, args: Map<String, Value>) -> Result<Outcome, ToolError> {
+        let a: HandoffArgs = parse(args)?;
+        let p = self.caller();
+        let ds = self.server.main_dataset(&p, a.dataset.as_deref())?;
+        let name = a.name.trim().to_string();
+        if name == MAIN || !sparkles::branch::valid_name(&name) {
+            return Err(ToolError::new(
+                "invalid-branch",
+                400,
+                format!("branch '{name}' cannot be handed off; only scratch branches can"),
+            ));
+        }
+        let recipients = validate_handoff_recipients(&a.to).map_err(ToolError::bad_argument)?;
+        let q = on_branch(&ds.name, &name);
+        if p.level(&q).is_none() {
+            return Err(no_such_branch(&name));
+        }
+        if p.level_at(&q, Endpoint::Branches)
+            .is_none_or(|l| l < Level::Write)
+        {
+            return Err(forbidden(format!(
+                "write access to branch {name} of dataset {} required",
+                ds.name
+            )));
+        }
+        let rid = &self.call.request_id;
+        let actor = crate::audit::Actor::tool(&p, rid);
+        let info = ds
+            .store
+            .branch_info(&name)
+            .map_err(|e| store_error(e, rid))?;
+        let Some(mut scratch) = info.scratch else {
+            return Err(ToolError::new(
+                "invalid-branch",
+                400,
+                format!("branch {name} is not a scratch branch"),
+            ));
+        };
+        let is_admin = p.level(&q).is_some_and(|l| l >= Level::Admin);
+        if scratch.creator != p.id() && !is_admin {
+            return Err(forbidden(format!(
+                "only creator {} or an admin may hand off scratch branch {name} of dataset {}",
+                scratch.creator, ds.name
+            )));
+        }
+        scratch.shared_with = recipients;
+        if let Some(keep) = a.keep {
+            scratch.keep = keep;
+        }
+        let updated = {
+            let _marks = crate::assist::SCRATCH_MARKS.lock();
+            if let Some(note) = a.note {
+                let note = note.trim().to_string();
+                ds.store
+                    .set_branch_note(&name, (!note.is_empty()).then_some(note))
+                    .map_err(|e| store_error(e, rid))?;
+            }
+            ds.store
+                .set_branch_scratch(&name, Some(scratch.clone()))
+                .map_err(|e| store_error(e, rid))?
+        };
+        crate::audit::dataset(
+            "branch_handoff",
+            Some(&ds.name),
+            Some(ds.store.dataset_id()),
+            &actor,
+            crate::audit::Fields {
+                branch: Some(&updated.name),
+                branch_id: Some(updated.id),
+                ..Default::default()
+            },
+        );
+        let mut j = json!({
+            "dataset": ds.name,
+            "name": updated.name,
+            "head": updated.head.as_ref().map(|h| h.seq),
+            "creator": scratch.creator,
+            "sharedWith": scratch.shared_with,
+            "keep": scratch.keep,
+        });
+        if let Some(n) = &updated.note {
+            j["note"] = crate::mcp::render::label_text(n).into();
+        }
+        Ok(Outcome::Structured(j))
+    }
 }
 
 /// Whether `p` may write at least one graph of the dataset on branch `q`
@@ -854,7 +978,7 @@ pub(super) fn tool_defs(cfg: &McpConfig) -> Vec<ToolDef> {
         "from":{"type":"object","properties":{"branch":{"type":["string","null"]},"commit":{"type":"integer"}}},
         "ahead":{"type":"integer"},"behind":{"type":"integer"},
         "protected":{"type":"boolean"},"scratch":{"type":"boolean"},
-        "creator":{"type":"string"},"keep":{"type":"boolean"},"expires":{"type":"string"},
+        "creator":{"type":"string"},"sharedWith":strings(),"keep":{"type":"boolean"},"expires":{"type":"string"},
         "expiresSoon":{"type":"boolean"},"note":{"type":"string"}}});
     vec![
         ToolDef {
@@ -888,6 +1012,26 @@ pub(super) fn tool_defs(cfg: &McpConfig) -> Vec<ToolDef> {
                 "dataset":{"type":"string"},"name":{"type":"string"},"head":{"type":["integer","null"]},
                 "created":{"type":"string"},"scratch":{"type":"boolean"},"creator":{"type":"string"},"keep":{"type":"boolean"},
                 "from":{"type":"object"},"expires":{"type":"string"}}}),
+            ),
+            read_only: false,
+            open_world: false,
+            destructive: false,
+        },
+        ToolDef {
+            name: "handoff_branch",
+            title: "Hand off a scratch branch",
+            description: "Share a scratch branch with one or more reviewer principals (such as `user:reviewer-claire`) so they see it in `sparkles://{ds}/branches` and may review, merge, or delete it within their own grants. Only the branch's creator or a branch admin may hand it off, and handoff never widens any principal's grants.",
+            input: json!({"type":"object","additionalProperties":false,"required":["name","to"],"properties":{
+                "dataset": ds(),
+                "name": {"type":"string","description":"The scratch branch to hand off"},
+                "to": {"type":"array","maxItems":MAX_HANDOFF_RECIPIENTS,"items":{"type":"string","minLength":1,"maxLength":200},"description":"Principal IDs to share the scratch branch with (replaces the current handoff list)"},
+                "note": {"type":"string","maxLength":1024,"description":"Optional handoff note recorded on the branch"},
+                "keep": {"type":"boolean","description":"Optional keep flag to protect the branch from scratch expiry while awaiting review"}}}),
+            output: Some(
+                json!({"type":"object","required":["dataset","name","creator","sharedWith","keep"],"properties":{
+                "dataset":{"type":"string"},"name":{"type":"string"},"head":{"type":["integer","null"]},
+                "creator":{"type":"string"},"sharedWith":strings(),"keep":{"type":"boolean"},
+                "note":{"type":"string"}}}),
             ),
             read_only: false,
             open_world: false,
@@ -1059,8 +1203,8 @@ pub(crate) fn expiring(
     out
 }
 
-/// The scratch branches of `ds` that `p` created and may see, with what the branches
-/// resource shows of each at `now_ms`.
+/// The scratch branches of `ds` that `p` created or was handed off to and may see, with
+/// what the branches resource shows of each at `now_ms`.
 fn own_branches(
     st: &AppState,
     ds: &Dataset,
@@ -1076,7 +1220,11 @@ fn own_branches(
     Some(
         infos
             .into_iter()
-            .filter(|b| b.scratch.as_ref().is_some_and(|s| s.creator == me))
+            .filter(|b| {
+                b.scratch
+                    .as_ref()
+                    .is_some_and(|s| s.allows_participant(&me))
+            })
             .filter(|b| p.level(&on_branch(&ds.name, &b.name)).is_some())
             .map(|b| {
                 let at = expires_ms(&b, ttl);
@@ -1089,9 +1237,9 @@ fn own_branches(
     )
 }
 
-/// The `sparkles://{ds}/branches` resource for `p`: the scratch branches it created, each
-/// with its expiry, and the names of those that expire within the dataset's
-/// `notifyBefore` window.
+/// The `sparkles://{ds}/branches` resource for `p`: the scratch branches it created or
+/// was handed off to, each with its expiry, and the names of those that expire within the
+/// dataset's `notifyBefore` window.
 pub(crate) fn own_branches_json(
     st: &AppState,
     ds: &Dataset,
@@ -1099,6 +1247,7 @@ pub(crate) fn own_branches_json(
     default: Option<Duration>,
 ) -> Option<Value> {
     let now = now_ms();
+    let me = p.clone().on_branch(None).id();
     let own = own_branches(st, ds, p, default, now)?;
     let mut expiring = Vec::new();
     let branches: Vec<Value> = own
@@ -1111,8 +1260,17 @@ pub(crate) fn own_branches_json(
                 "lastChange": sparkles::commit::rfc3339_ms(last_activity_ms(b)),
                 "ahead": b.ahead,
             });
-            if b.scratch.as_ref().is_some_and(|s| s.keep) {
-                j["keep"] = true.into();
+            if let Some(s) = &b.scratch {
+                if s.keep {
+                    j["keep"] = true.into();
+                }
+                if !s.shared_with.is_empty() {
+                    j["sharedWith"] = json!(s.shared_with);
+                }
+                if s.creator != me {
+                    j["creator"] = s.creator.clone().into();
+                    j["handedOff"] = true.into();
+                }
             }
             if let Some(at) = at {
                 j["expires"] = sparkles::commit::rfc3339_ms(*at).into();
@@ -1187,11 +1345,20 @@ pub(crate) fn brief_lines(v: &Value, budget: usize) -> String {
 }
 
 /// What the branches resource's state hashes of one branch: its name, head, own
-/// commits, whether it is kept, its expiry and whether that is within the window.
-pub(crate) type BranchState = (String, Option<u64>, u64, bool, Option<i64>, bool);
+/// commits, whether it is kept, its expiry, whether that is within the window, and its
+/// handoff recipients.
+pub(crate) type BranchState = (
+    String,
+    Option<u64>,
+    u64,
+    bool,
+    Option<i64>,
+    bool,
+    Vec<String>,
+);
 
 /// The state of the branches resource for `p`, which changes when one of its scratch
-/// branches is created, deleted, written, kept or enters the warning window.
+/// branches is created, deleted, written, kept, handed off or enters the warning window.
 pub(crate) fn own_branches_state(
     st: &AppState,
     ds: &Dataset,
@@ -1206,7 +1373,20 @@ pub(crate) fn own_branches_state(
         .into_iter()
         .map(|(b, at, soon)| {
             let keep = b.scratch.as_ref().is_some_and(|s| s.keep);
-            (b.name, b.head.map(|h| h.seq), b.ahead, keep, at, soon)
+            let shared = b
+                .scratch
+                .as_ref()
+                .map(|s| s.shared_with.clone())
+                .unwrap_or_default();
+            (
+                b.name,
+                b.head.map(|h| h.seq),
+                b.ahead,
+                keep,
+                at,
+                soon,
+                shared,
+            )
         })
         .collect();
     (notify_before, branches)

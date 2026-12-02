@@ -36,7 +36,7 @@ type St = State<Arc<AppState>>;
 #[derive(Default)]
 pub struct Volatile(Mutex<HashMap<(uuid::Uuid, &'static str), Value>>);
 
-/// How an agent's conversation facts are written (§8.8).
+/// How an agent's conversation facts or SPARQL updates are written (C18 §8.8, C33).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ConversationFacts {
@@ -45,11 +45,21 @@ pub enum ConversationFacts {
     Review,
 }
 
+impl ConversationFacts {
+    pub(crate) fn is_immediate(&self) -> bool {
+        matches!(self, ConversationFacts::Immediate)
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct AgentPolicy {
     #[serde(default)]
     pub conversation_facts: ConversationFacts,
+    /// When `review`, `sparql_update` calls on `main` are redirected to a review branch
+    /// (`proposals.{agent}.updates`) instead of committing to `main` (C33 approval queue).
+    #[serde(default, skip_serializing_if = "ConversationFacts::is_immediate")]
+    pub sparql_updates: ConversationFacts,
 }
 
 /// `memory.json` (§8.8).
@@ -1008,6 +1018,7 @@ mod tests {
             json!({"agentGraphs": [], "unknown": 1}),
             json!({"agentGraphs": ["https://x.example/*"], "consolidatedGraph": "https://x.example/c"}),
             json!({"agents": {"a": {"conversationFacts": "later"}}}),
+            json!({"agents": {"a": {"sparqlUpdates": "later"}}}),
             json!({"redaction": {"personal": ["ssn"]}}),
             json!({"redaction": {"entropy": {"minLength": 4}}}),
             json!({"redaction": {"entropy": {"minLength": 1025}}}),
@@ -1046,6 +1057,18 @@ mod tests {
         )
         .unwrap();
         assert_eq!(disk["format"], 4, "{disk}");
+        // With `sparqlUpdates: "review"`, memory.json stamps format 5.
+        let with_review_updates = json!({
+            "agents": {"agent-7": {"sparqlUpdates": "review"}}
+        });
+        let (s, v) = send(&app, json_req("PUT", "/$/memory/org", with_review_updates)).await;
+        assert_eq!(s, StatusCode::OK, "{v}");
+        assert_eq!(v["agents"]["agent-7"]["sparqlUpdates"], "review", "{v}");
+        let disk: Value = serde_json::from_slice(
+            &std::fs::read(ds.store.root().unwrap().join(MEMORY_FILE)).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(disk["format"], 5, "{disk}");
         for entropy in [
             json!({"minLength": 8, "minBitsPerChar": 8.0}),
             json!({"minLength": 1024, "minBitsPerChar": 0.0}),
