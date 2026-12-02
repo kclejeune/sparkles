@@ -113,62 +113,78 @@ fn bounds(total: usize) -> Vec<usize> {
     bounds
 }
 
-#[test]
-fn rooted_counting_dispatch_matches_the_scan_on_completed_and_bounded_runs() {
-    // Generated at-most and qualified inputs of items 1229 and 1232 (`genat.py` and
-    // `genatq.py` of the rooted at-most agreement run), each with one maximum row.
-    let cases = [
-        "dl_rooted_count/a1000000.ofn",
-        "dl_rooted_count/q2000000.ofn",
-        "dl_rooted_count/q2000001.ofn",
-    ];
+fn check_rooted_counting_dispatch(name: &str, expansion: Expansion) {
     let below = 48;
     assert!(below + 1 < ROOTED_DISPATCH_ROWS);
-    let (mut indexed, mut skipped, mut bounded, mut stops) = (0, 0, 0, 0);
-    for name in cases {
-        for decoys in [0, below, ROOTED_DISPATCH_ROWS] {
-            let text = with_decoys(&fixture(name), decoys);
-            let ax = crate::ofn_read::parse(&text)
-                .unwrap_or_else(|e| panic!("parsing {name}: {e:?}"))
-                .axioms;
-            let long = decoys >= ROOTED_DISPATCH_ROWS;
-            for expansion in [Expansion::Cautious, Expansion::Eager] {
-                let case = format!("{name} decoys {decoys} {expansion:?}");
-                let base = run(&ax, true, expansion, None);
-                assert_eq!(
-                    dispatch_probe::take()[0],
-                    0,
-                    "{case}: the scan arm used a table"
-                );
-                let tip = run(&ax, false, expansion, None);
-                let [lookups, rows, _] = dispatch_probe::take();
-                assert_eq!(base, tip, "{case}");
-                if !long {
-                    assert_eq!(
-                        (lookups, rows),
-                        (0, 0),
-                        "{case}: a short table used an index"
-                    );
-                    continue;
+    for decoys in [0, below, ROOTED_DISPATCH_ROWS] {
+        let text = with_decoys(&fixture(name), decoys);
+        let ax = crate::ofn_read::parse(&text)
+            .unwrap_or_else(|e| panic!("parsing {name}: {e:?}"))
+            .axioms;
+        let long = decoys >= ROOTED_DISPATCH_ROWS;
+        let case = format!("{name} decoys {decoys} {expansion:?}");
+        let base = run(&ax, true, expansion, None);
+        assert_eq!(
+            dispatch_probe::take()[0],
+            0,
+            "{case}: the scan arm used a table"
+        );
+        let tip = run(&ax, false, expansion, None);
+        let [lookups, rows, _] = dispatch_probe::take();
+        assert_eq!(base, tip, "{case}");
+        if !long {
+            assert_eq!(
+                (lookups, rows),
+                (0, 0),
+                "{case}: a short table used an index"
+            );
+            continue;
+        }
+        assert!(lookups > 0, "{case}: no rooted lookup used a table");
+        let (mut bounded, mut stops) = (0, 0);
+        for work in bounds(base.dl_work + base.dl_rooted_spent) {
+            let base = run(&ax, true, expansion, Some(work));
+            dispatch_probe::take();
+            let tip = run(&ax, false, expansion, Some(work));
+            stops += dispatch_probe::take()[2];
+            bounded += usize::from(!base.complete_for_taken || base.dl_rooted_over);
+            assert_eq!(base, tip, "{case} work {work}");
+        }
+        // Require witnesses that the dispatch skipped rows, that some bounded runs
+        // stopped short, and that some stopped while reading a skipped row.
+        assert!(rows > 0, "{case}: no rooted row was skipped");
+        assert!(bounded > 0, "{case}: no bounded run stopped");
+        assert!(
+            stops > 0,
+            "{case}: no bounded run stopped inside skipped rows"
+        );
+    }
+}
+
+macro_rules! dispatch_shards {
+    ($($case:ident => $name:literal),+ $(,)?) => {
+        $(
+            mod $case {
+                use super::{Expansion, check_rooted_counting_dispatch};
+
+                #[test]
+                fn rooted_counting_dispatch_matches_the_scan_on_completed_and_bounded_runs_cautious() {
+                    check_rooted_counting_dispatch($name, Expansion::Cautious);
                 }
-                assert!(lookups > 0, "{case}: no rooted lookup used a table");
-                indexed += lookups;
-                skipped += rows;
-                for work in bounds(base.dl_work + base.dl_rooted_spent) {
-                    let base = run(&ax, true, expansion, Some(work));
-                    dispatch_probe::take();
-                    let tip = run(&ax, false, expansion, Some(work));
-                    stops += dispatch_probe::take()[2];
-                    bounded += usize::from(!base.complete_for_taken || base.dl_rooted_over);
-                    assert_eq!(base, tip, "{case} work {work}");
+
+                #[test]
+                fn rooted_counting_dispatch_matches_the_scan_on_completed_and_bounded_runs_eager() {
+                    check_rooted_counting_dispatch($name, Expansion::Eager);
                 }
             }
-        }
-    }
-    // The comparison is not vacuous. The dispatch skipped rows, some bounded runs
-    // stopped short, and some stopped on the read of a skipped row rather than of a
-    // candidate.
-    assert!(indexed > 0 && skipped > 0, "no rooted row was skipped");
-    assert!(bounded > 0, "no bounded run stopped");
-    assert!(stops > 0, "no bounded run stopped inside skipped rows");
+        )+
+    };
 }
+
+// Generated at-most and qualified inputs of items 1229 and 1232 (`genat.py` and
+// `genatq.py` of the rooted at-most agreement run), each with one maximum row.
+dispatch_shards!(
+    a1000000 => "dl_rooted_count/a1000000.ofn",
+    q2000000 => "dl_rooted_count/q2000000.ofn",
+    q2000001 => "dl_rooted_count/q2000001.ofn",
+);

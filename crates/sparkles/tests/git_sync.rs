@@ -3008,7 +3008,13 @@ fn noop_branch_switch_refuses_custom_mapping_aliasing_old_tracked_file() {
         &["config", "user.email", "t@example.org"][..],
         &["checkout", "-q", "-b", "other"][..],
         &["add", "shared-map.json"][..],
-        &["commit", "-q", "-m", "track custom mapping on other"][..],
+        &[
+            "commit",
+            "--no-gpg-sign",
+            "-q",
+            "-m",
+            "track custom mapping on other",
+        ][..],
     ] {
         assert!(
             Command::new("git")

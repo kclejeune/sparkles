@@ -281,10 +281,10 @@ through `assistant.json`, the ask request and the command line.
 
 #### Ask across providers
 
-Six models answered the same three sets with the baseline build and the final build:
-Claude Haiku 5.5, Sonnet 5.5 and Opus 5.5, and OpenAI GPT-6 Luna, GPT-6.1 Terra and
-GPT-6.1 Sol. The baseline is commit `2d43aa5a`, before the grounding changes above, and
-the final build is commit `dfc799dc` with the exploration on and the other repair
+The baseline and final builds used Claude Haiku 5.5, Sonnet 5.5 and Opus 5.5, and
+OpenAI GPT-6 Luna, GPT-6.1 Terra and GPT-6.1 Sol. The baseline is commit `2d43aa5a`,
+before the grounding changes above, and the final build is commit `dfc799dc` with
+exploration on and the other repair
 options off. The OpenAI builds add the OpenAI request support and the follow-up form of
 repairs, which repeats the first draft's message so that OpenAI's prompt cache serves
 the repair, and they make no other change. Unseen is 150 QALD-9-plus training questions
@@ -299,12 +299,29 @@ measure. QALD and db25 shaped the changes, so they are checks.
 | Cost | $51.72 for the Anthropic runs and $33.95 for the OpenAI runs in the tables |
 | Not run | Opus on unseen with the baseline build, deferred for budget |
 
-The strict projected score is the headline. Guarded is the secondary
+Strict uses `rdf-term-set-projected-columns-v2`. Guarded is the secondary
 `rdf-term-set-projected-guarded-lenient-v3` score over the questions its gold rules
 keep. Opus answered unseen in three blocks of 50 questions, because the harness admits a
 block only when the 90th-percentile case cost of the model times the block's questions
 fits what the cap leaves. The blocks use the same build, settings and questions, and
 their reports combine into one.
+
+Gemini 4 Hydrogen and Neon used build `d51f1c0d` on stanley on 2026-11-30, through
+Google AI Studio at `generativelanguage.googleapis.com/v1beta/openai/chat/completions`.
+The evaluation reloaded the same 38 DBpedia 2022.12.01 source files into a format-2 store.
+The quad, vocabulary and text document counts match the earlier store. The run used
+the same question files, medium effort, a 200,000-token context, answered clarifications,
+and up to six concurrent questions. Exploration was on, with one initial draft and
+the other repair options off. The completion limit was 16,384 tokens, as in the
+OpenAI final runs. [Gemini run record](runs/2026-11-30-ask-gemini-paid/record.json)
+
+Both Gemini models completed unseen first. Neon recorded 13 provider-response
+timeouts and one Ask deadline, which count as incorrect. The run's local ledger
+settled $28.519195500 of its $40 cap. That includes $0.013405500 for preflights and
+$2.226132000 held at the reservation bounds for five timed-out Neon requests.
+The projected costs for the complete Neon QALD and db25 blocks exceeded the
+available balance at admission. The per-question and per-correct figures use only
+the ledger charges attributable to scored cases.
 
 QALD-9-plus test, 107 questions
 
@@ -322,6 +339,8 @@ QALD-9-plus test, 107 questions
 | GPT-6.1 Terra | Final | 52 (49%) | 54 of 102 | 43 | 0.58 | $0.0183 | $0.0376 |
 | GPT-6.1 Sol | Baseline | 33 (31%) | 30 of 102 | 27 | 0.35 | $0.0312 | $0.1013 |
 | GPT-6.1 Sol | Final | 52 (49%) | 53 of 102 | 44 | 0.58 | $0.0345 | $0.0711 |
+| Gemini 4 Hydrogen | `d51f1c0d` | 50 (47%) | 52 of 102 | 40 | 0.54 | $0.0473 | $0.1012 |
+| Gemini 4 Neon | `d51f1c0d` | Deferred for budget | | | | | |
 
 Text2SPARQL'25 db25, 74 questions
 
@@ -339,6 +358,8 @@ Text2SPARQL'25 db25, 74 questions
 | GPT-6.1 Terra | Final | 43 (58%) | 45 of 73 | 32 | 0.67 | $0.0171 | $0.0295 |
 | GPT-6.1 Sol | Baseline | 28 (38%) | 30 of 73 | 22 | 0.41 | $0.0302 | $0.0798 |
 | GPT-6.1 Sol | Final | 42 (57%) | 44 of 73 | 31 | 0.66 | $0.0325 | $0.0572 |
+| Gemini 4 Hydrogen | `d51f1c0d` | 43 (58%) | 45 of 73 | 31 | 0.66 | $0.0393 | $0.0677 |
+| Gemini 4 Neon | `d51f1c0d` | Deferred for budget | | | | | |
 
 Unseen, 150 QALD-9-plus training questions
 
@@ -356,8 +377,10 @@ Unseen, 150 QALD-9-plus training questions
 | GPT-6.1 Terra | Final | 108 (72%) | 109 of 150 | 92 | 0.77 | $0.0170 | $0.0237 |
 | GPT-6.1 Sol | Baseline | 44 (29%) | 44 of 150 | 36 | 0.32 | $0.0313 | $0.1068 |
 | GPT-6.1 Sol | Final | 113 (75%) | 114 of 150 | 96 | 0.79 | $0.0329 | $0.0437 |
+| Gemini 4 Hydrogen | `d51f1c0d` | 102 (68%) | 103 of 150 | 84 | 0.72 | $0.0423 | $0.0622 |
+| Gemini 4 Neon | `d51f1c0d` | 105 (70%) | 106 of 150 | 85 | 0.73 | $0.0946 | $0.1351 |
 
-The final build gains 12 to 69 questions over the baseline for every model and set.
+The Anthropic and OpenAI final builds gain 12 to 69 questions over their baselines.
 Luna rises from 41 to 106 on unseen and Haiku from 41 to 95. The OpenAI baselines score
 lower than the Claude baselines of a similar price, and the final build closes that gap.
 With the follow-up form, an OpenAI repair reads the first draft's prompt from the cache,
@@ -365,7 +388,8 @@ and a final run costs 1 to 28% more per question than its baseline.
 
 ##### The default model
 
-The default is the cheapest model per correct answer on unseen whose score is within
+The preset comparison uses the six Anthropic and OpenAI models. The default is the
+cheapest model per correct answer on unseen whose score is within
 the noise of the best model's. Within the noise means that the paired bootstrap 95%
 interval of the difference between the best model and the candidate, over the 150
 questions with 10,000 resamples, contains zero. Sol scores best with 113, and Opus scores

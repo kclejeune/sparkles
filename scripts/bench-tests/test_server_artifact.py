@@ -797,7 +797,7 @@ esac
         options = re.search(r"^      options: (.+)$", workflow, re.M).group(1)
         self.assertIn("|| '--cpus 4 --memory 14g --memory-swap 14g --pids-limit 2048' }}", options)
         self.assertIn("vars.SPARKLES_RUNNER_LARGE && '--memory 30g --memory-swap 34g --pids-limit 2048'", options)
-        self.assertIn("vars.SPARKLES_RUNNER_LARGE && 'default' || '2' }}", workflow)
+        self.assertIn("vars.SPARKLES_RUNNER_LARGE && 'default' || '1' }}", workflow)
         self.assertEqual(re.findall(r"timeout-minutes: (\d+)", workflow), ["90", "10"])
         self.assertLess(workflow.index("# BEGIN SERVER ARTIFACT PREFLIGHT"),
                         workflow.index("actions-rust-lang/setup-rust-toolchain"))

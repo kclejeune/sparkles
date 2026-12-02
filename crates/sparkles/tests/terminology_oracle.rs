@@ -325,20 +325,27 @@ fn has_assertions(doc: &ofn_read::Document) -> bool {
     })
 }
 
+const TERMINOLOGY_SHARDS: usize = 8;
+
 /// On every case of the fixture suites of items 603 and 587 that holds assertions, the
 /// classification of the terminology alone and the one with the assertions agree with
 /// HermiT's classification of the whole case wherever they claim an answer, and the
 /// first names an assertion it did not read exactly when the file streams one.
-#[test]
-fn every_run_answers_as_hermit_does_for_the_whole_case() {
+fn check_terminology_shard(shard: usize) {
     let mut n = Counts::default();
     let mut failures = Vec::new();
     let mut taken = 0usize;
+    let mut eligible = 0;
     for dir in ["dl603", "el587"] {
         for case in cases(dir) {
             let text = std::fs::read_to_string(&case).unwrap();
             let doc = ofn_read::parse(&text).unwrap();
             if !has_assertions(&doc) {
+                continue;
+            }
+            let part = eligible % TERMINOLOGY_SHARDS;
+            eligible += 1;
+            if part != shard {
                 continue;
             }
             taken += 1;
@@ -393,10 +400,38 @@ fn every_run_answers_as_hermit_does_for_the_whole_case() {
     }
     eprintln!("{taken} cases, {n:?}");
     assert!(failures.is_empty(), "{}", failures.join("\n"));
-    assert!(taken > 500, "{taken}");
+    assert!(eligible > 500, "{eligible}");
+    assert_eq!(
+        taken,
+        eligible / TERMINOLOGY_SHARDS + usize::from(shard < eligible % TERMINOLOGY_SHARDS)
+    );
     assert!(n.witness > 0 && n.known_drop > 0, "{n:?}");
     assert!(n.decided_whole > 0 && n.inconsistent_whole > 0, "{n:?}");
 }
+
+macro_rules! terminology_shards {
+    ($($part:ident => $shard:literal),+ $(,)?) => {
+        $(
+            mod $part {
+                #[test]
+                fn every_run_answers_as_hermit_does_for_the_whole_case() {
+                    super::check_terminology_shard($shard);
+                }
+            }
+        )+
+    };
+}
+
+terminology_shards!(
+    part_1 => 0,
+    part_2 => 1,
+    part_3 => 2,
+    part_4 => 3,
+    part_5 => 4,
+    part_6 => 5,
+    part_7 => 6,
+    part_8 => 7,
+);
 
 /// A hand-written case: a terminology, the assertions that change its answer, and one
 /// subsumption of the whole ontology that the terminology alone does not entail, or

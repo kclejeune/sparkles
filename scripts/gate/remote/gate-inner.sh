@@ -108,6 +108,8 @@ fi
 export PATH="$G/py-venv/bin:$HOME/.local/bin:$PATH"
 export CARGO_BUILD_JOBS=${GATE_CARGO_JOBS:-4}
 export CARGO_INCREMENTAL=0
+# The server test binary can exhaust linker memory with full debug info.
+export CARGO_PROFILE_TEST_DEBUG=${CARGO_PROFILE_TEST_DEBUG:-0}
 # py:test fails, and does not skip, the stub test on the oldest supported Python without uv.
 export SPARKLES_PY_OLDEST=required
 set -a
