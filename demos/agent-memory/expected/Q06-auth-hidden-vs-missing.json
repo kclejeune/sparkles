@@ -1,7 +1,7 @@
 {
   "schemaVersion": 1,
   "query": "queries/Q06-auth-hidden-vs-missing.rq",
-  "description": "Role-scoped visibility and hidden-vs-missing authorization equivalence between role:security-reviewer and role:public-agent.",
+  "description": "Role-scoped graph visibility and hidden-vs-missing authorization equivalence between role:security-reviewer and role:public-agent.",
   "vars": [
     "graph",
     "claim",
@@ -81,25 +81,41 @@
   },
   "hiddenVsMissingEquivalence": {
     "callerRole": "role:public-agent",
+    "authorizedRole": "role:security-reviewer",
     "hiddenClaimIri": "urn:x-sparkles:demo:agent-memory:data:claim-security-billing-escalation",
     "missingClaimIri": "urn:uuid:00000000-2100-4a10-8000-999999999999",
-    "sparqlRowsForHidden": [],
-    "sparqlRowsForMissing": [],
-    "resolveResponseForHidden": {
-      "status": 422,
-      "body": {
-        "code": "evidence-unavailable",
-        "reference": "probe",
-        "error": "evidence reference is unavailable"
-      }
+    "offlineGraphViewModel": {
+      "publicSparqlRowsForHidden": [],
+      "publicSparqlRowsForMissing": [],
+      "authorizedSparqlRowCountForHidden": 1,
+      "authorizedSparqlRowCountForMissing": 0
     },
-    "resolveResponseForMissing": {
-      "status": 422,
-      "body": {
-        "code": "evidence-unavailable",
-        "reference": "probe",
-        "error": "evidence reference is unavailable"
-      }
+    "liveResolveContract": {
+      "requiresTypedWriterSetup": true,
+      "setupScenarioId": "auth-hidden-vs-missing-equivalence",
+      "normalizeFields": ["requestId"],
+      "authorizedPositiveControl": {
+        "callerRole": "role:security-reviewer",
+        "status": 200,
+        "resolvedKey": "probe"
+      },
+      "resolveResponseForHidden": {
+        "status": 422,
+        "body": {
+          "code": "evidence-unavailable",
+          "reference": "probe",
+          "error": "evidence reference `probe` is unavailable"
+        }
+      },
+      "resolveResponseForMissing": {
+        "status": 422,
+        "body": {
+          "code": "evidence-unavailable",
+          "reference": "probe",
+          "error": "evidence reference `probe` is unavailable"
+        }
+      },
+      "note": "HTTP responses also include a per-request requestId field. Strip normalizeFields before comparing the hidden and missing 422 JSON envelopes. Static RDF loaded directly lacks server-minted ev:Operation receipts, so live resolve equivalence runs against a claim created through POST /{ds}/claims."
     }
   }
 }

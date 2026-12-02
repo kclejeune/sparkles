@@ -1,10 +1,20 @@
 # Q03: Half-open valid-time interval overlap query over [?validFrom, ?validTo)
-# following C27 temporal-overlapping-claims.rq semantics.
-# Bind ?asOf, ?validFrom, ?validTo (explicit-offset xsd:dateTime), and ?policy.
+# following C27 temporal-overlapping-claims.rq semantics with an offline ?asOf cutoff.
+#
+# Portable invocation: prepend an outer VALUES clause inside WHERE, for example:
+#   VALUES (?asOf ?validFrom ?validTo ?policy) {
+#     ("2026-03-05T00:00:00Z"^^xsd:dateTime
+#      "2026-02-01T00:00:00Z"^^xsd:dateTime
+#      "2026-03-01T00:00:00Z"^^xsd:dateTime
+#      "all")
+#   }
+# Note: Static ev:firstAvailableAt filtering is an offline fixture model. Live C27
+# as-known execution selects a retained commit and authenticates availability there.
 PREFIX ev: <urn:x-sparkles:evidence:>
 PREFIX vt: <urn:x-sparkles:valid-time:>
 PREFIX g: <urn:x-sparkles:demo:agent-memory:graph:>
 PREFIX prov: <http://www.w3.org/ns/prov#>
+PREFIX xsd: <http://www.w3.org/2001/XMLSchema#>
 
 SELECT ?claim ?revision ?verdict ?normalizationStatus
 WHERE {
@@ -15,8 +25,8 @@ WHERE {
   GRAPH g:sources-public {
     ?revision a ev:SourceRevision ;
       ev:firstAvailableAt ?firstAvailableAt .
-    FILTER(?firstAvailableAt <= ?asOf)
   }
+  FILTER(?firstAvailableAt <= ?asOf)
   GRAPH g:proposals-public {
     ?claim a ev:Claim ;
       prov:wasDerivedFrom ?revision .

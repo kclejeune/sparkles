@@ -13,6 +13,19 @@
     dcterms:title "Northwind Platform Operations Memory Ontology (v2)"@en ;
     rdfs:comment "Reviewed ontology evolution introducing TierZeroService, PrimaryOwner, structured escalationChannel, and stricter critical-service retention."@en .
 
+# Annotation properties
+
+dcterms:title
+    a owl:AnnotationProperty .
+
+dcterms:isReplacedBy
+    a owl:AnnotationProperty .
+
+ops:lifecycleStatus
+    a owl:AnnotationProperty ;
+    rdfs:label "lifecycle status"@en ;
+    rdfs:comment "OWL 2 EL compatible string lifecycle marker (such as deprecated) avoiding xsd:boolean."@en .
+
 # Classes
 
 ops:Service
@@ -66,13 +79,6 @@ ops:ownedBy
     rdfs:range ops:Team ;
     rdfs:label "owned by"@en ;
     rdfs:comment "Identifies the engineering team accountable for a service."@en .
-
-ops:ownsService
-    a owl:ObjectProperty ;
-    owl:inverseOf ops:ownedBy ;
-    rdfs:domain ops:Team ;
-    rdfs:range ops:Service ;
-    rdfs:label "owns service"@en .
 
 ops:onCallTeam
     a owl:ObjectProperty ;
@@ -133,12 +139,12 @@ ops:retentionDays
 
 ops:escalationEmail
     a owl:DatatypeProperty ;
-    owl:deprecated true ;
+    ops:lifecycleStatus "deprecated" ;
     dcterms:isReplacedBy ops:escalationChannel ;
     rdfs:domain ops:Team ;
     rdfs:range xsd:string ;
     rdfs:label "escalation email (deprecated)"@en ;
-    rdfs:comment "Deprecated in v2.0.0; migrate to ops:escalationChannel URI."@en .
+    rdfs:comment "Deprecated in v2.0.0; migrate to ops:escalationChannel handle."@en .
 
 ops:escalationChannel
     a owl:DatatypeProperty ;

@@ -12,6 +12,11 @@
     dcterms:title "Northwind Platform Operations Memory Ontology (v1)"@en ;
     rdfs:comment "OWL 2 EL and RL compatible domain vocabulary for the Flagship Demo 2.1 agent-memory fixture pack."@en .
 
+# Annotation properties
+
+dcterms:title
+    a owl:AnnotationProperty .
+
 # Classes
 
 ops:Service
@@ -53,13 +58,6 @@ ops:ownedBy
     rdfs:range ops:Team ;
     rdfs:label "owned by"@en ;
     rdfs:comment "Identifies the engineering team accountable for a service."@en .
-
-ops:ownsService
-    a owl:ObjectProperty ;
-    owl:inverseOf ops:ownedBy ;
-    rdfs:domain ops:Team ;
-    rdfs:range ops:Service ;
-    rdfs:label "owns service"@en .
 
 ops:onCallTeam
     a owl:ObjectProperty ;

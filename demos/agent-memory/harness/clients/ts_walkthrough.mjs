@@ -6,7 +6,7 @@
  * replay semantics, and `@sparkles-rdf/client` error hierarchy (`ConflictError`,
  * `WriteRejectedError`, `PermissionDeniedError`, `NotFoundError`).
  *
- * Run offline (no server or build required):
+ * Run offline metadata and error-mapping checks (no server or build required):
  *   node demos/agent-memory/harness/clients/ts_walkthrough.mjs --dry-run
  */
 
@@ -54,8 +54,8 @@ function main() {
     ['runnable-today', `SparklesClient.request('/${shared.datasetName}/claims', { method: 'POST', ... }) with idempotencyKey replay`],
     ['runnable-today', `SparklesClient.request('/${shared.datasetName}/claims/resolve', ...) verifying 422 WriteRejectedError (evidence-unavailable)`],
     ['runnable-today', `SparklesClient.commits() pinning historical reads for rollback audit (commit 12 vs 15)`],
-    ['item-509/462', 'Typed evidence & Vercel AI SDK / LangChain.js adapters over @sparkles-rdf/client (items 509, 462)'],
-    ['item-341/395', 'C27 temporal projection helper & C29 bounded permission preparation (items 341, 395)'],
+    ['items-509/462', 'Typed evidence & Vercel AI SDK / LangChain.js adapters over @sparkles-rdf/client (items 509, 462)'],
+    ['items-341/395', 'C27 temporal projection helper & C29 bounded permission preparation (items 341, 395)'],
   ];
 
   if (!args.has('--dry-run') && args.size > 0) {
@@ -63,7 +63,7 @@ function main() {
   }
 
   console.log(
-    `TypeScript walkthrough dry-run OK (dataset=${shared.datasetName}, scenarios=${replay.scenarios.length})`,
+    `TypeScript offline metadata check OK (dataset=${shared.datasetName}, scenarios=${replay.scenarios.length})`,
   );
   for (const [tag, detail] of steps) {
     console.log(`  [${tag}] ${detail}`);

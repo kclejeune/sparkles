@@ -6,17 +6,15 @@
   "roadmapItem": 462,
   "status": "pre-release-fixture-pack",
   "dependencies": {
-    "waveDTrackB": [
+    "waveB": [
       81,
       341,
-      395
-    ],
-    "ontologyGovernance": [
-      459
-    ],
-    "agentPlatform": [
+      395,
       462,
       509
+    ],
+    "waveC": [
+      459
     ]
   },
   "sharedIds": {
@@ -164,7 +162,7 @@
       "httpStatus": 422,
       "pythonException": "WriteRejectedError",
       "tsErrorClass": "WriteRejectedError",
-      "meaning": "Reference is missing, unretained, outside the policy boundary, or hidden by caller grants."
+      "meaning": "Reference is missing, unretained, outside the policy boundary, or hidden by caller grants; message follows `evidence reference `<key>` is unavailable`."
     },
     "incomplete-evidence": {
       "httpStatus": 422,
@@ -211,17 +209,33 @@
   },
   "replaySemantics": {
     "headerOrField": "idempotencyKey",
-    "identicalPayload": {
+    "proposals": {
+      "endpoint": "POST /{ds}/claims",
       "httpStatus": 200,
+      "committed": false,
       "replayed": true,
-      "changedEmpty": true,
       "sameOperationIri": true,
-      "sameCommit": true
+      "sameCommit": true,
+      "hasChangedField": false
+    },
+    "reviewsAndWithdrawals": {
+      "endpoints": [
+        "POST /{ds}/claims/review",
+        "POST /{ds}/claims/withdraw"
+      ],
+      "httpStatus": 200,
+      "committed": false,
+      "replayed": true,
+      "sameOperationIri": true,
+      "sameCommit": true,
+      "hasChangedField": true,
+      "changedEmpty": true
     },
     "divergentPayload": {
       "httpStatus": 409,
       "code": "idempotency-conflict",
-      "writesCommitted": 0
+      "writesCommitted": 0,
+      "headUnchanged": true
     },
     "existingRecord": {
       "existing": true,
@@ -231,13 +245,13 @@
   "files": [
     {
       "path": "README.md",
-      "bytes": 11320,
-      "sha256": "sha256:915d4207317c6cdf8f6454db78a46eda3f33cf6b1adf106c9dcdac370b6f1f89"
+      "bytes": 15092,
+      "sha256": "sha256:abb7d7193caf640ed17f0b1612091e6e6b8a613fa017ddfca582d9119cd46a8e"
     },
     {
       "path": "data/claims-dataset.trig",
-      "bytes": 30466,
-      "sha256": "sha256:e54f8d2af010d83aa86123e706017224273adb35fb0337c142d7dab864abefff"
+      "bytes": 31093,
+      "sha256": "sha256:dae8c7d4c8f0caed8d943b401f104288b13a96ca236998a19fdbc73f6e8532be"
     },
     {
       "path": "data/claims-invalid-overlays/missing-timezone.ttl",
@@ -261,8 +275,8 @@
     },
     {
       "path": "data/replay-fixture.json",
-      "bytes": 7405,
-      "sha256": "sha256:0cce7cb82c3cf9ac696e2c9bbe2f31c8a33c7b12b34d2cb9c58270e7e1552cac"
+      "bytes": 13488,
+      "sha256": "sha256:9571a2941c2a65761c019f413a5e3ea8ffd6862b8e5635b65bcb3ba4c2df4aae"
     },
     {
       "path": "data/sources/handover-2026-01.txt",
@@ -306,8 +320,8 @@
     },
     {
       "path": "expected/Q04-citation-and-lineage-accuracy.json",
-      "bytes": 7743,
-      "sha256": "sha256:fbcad2f3d36dbf3f54bad6d21187279f533314fa2a4ca2aa38c8f19f1cd5c0ea"
+      "bytes": 8673,
+      "sha256": "sha256:8e5854b7c2ad4a646d2a36b138434bbf53df937afeaf4f8d270ff8b28cbb6631"
     },
     {
       "path": "expected/Q05-conflict-and-lifecycle-audit.json",
@@ -316,28 +330,28 @@
     },
     {
       "path": "expected/Q06-auth-hidden-vs-missing.json",
-      "bytes": 4667,
-      "sha256": "sha256:00d17a37c3c0bcad8095467ae7283140c052f5e96d34c17027ce4cc653f99092"
+      "bytes": 5553,
+      "sha256": "sha256:65dcd77c48fe639b3c25e6c65beb9abc3c0a4551a848c89da89f11bcd14dd265"
     },
     {
       "path": "harness/clients/python_walkthrough.py",
-      "bytes": 4815,
-      "sha256": "sha256:b7d626170018e0c593c6921efc48dc1758df22347bc343a5292edb7417b27d63"
+      "bytes": 5375,
+      "sha256": "sha256:5575bb05a8ea8f43658b9ff4ddfa4704e7d84263cccf5384196d5211011b2ac5"
     },
     {
       "path": "harness/clients/ts_walkthrough.mjs",
-      "bytes": 3427,
-      "sha256": "sha256:06cd63536dbe840a4c33b2b6aa13f3bf5a0f55d8fbc3a7cbc6efe1552031b512"
+      "bytes": 3466,
+      "sha256": "sha256:57477a846900fc7bd15408875d1cc74fe47ac12d17e6386cde4d8e0b3d4128d1"
     },
     {
       "path": "harness/verify_fixtures.py",
-      "bytes": 51442,
-      "sha256": "sha256:6f48c3d889df13f432caa8c471144e48d26b25cd6d63519cb6fb296fbb65e74a"
+      "bytes": 64198,
+      "sha256": "sha256:922e20905157ed260e814814258e3f2394291149a92dc1f8e663f32a10ed0561"
     },
     {
       "path": "harness/walkthrough.sh",
-      "bytes": 7142,
-      "sha256": "sha256:a5f12bb9d8e4a65d5c5f20b909028e55afc427f0fc58d8a41295436559aeb15b"
+      "bytes": 13596,
+      "sha256": "sha256:c29ea33306f328ccd9747ed377827d27db6e797b3e4fe68cafc68474db58f333"
     },
     {
       "path": "migration/failing-candidate.ttl",
@@ -346,8 +360,8 @@
     },
     {
       "path": "migration/proposal.json",
-      "bytes": 4466,
-      "sha256": "sha256:3f1555fe3f4435bd8e4f22527ecdd3ed3ea0c12609dca19d3107072a826bb1c6"
+      "bytes": 4950,
+      "sha256": "sha256:44267c7d83ae003f0747ca26f1de79c04b97731a42a3b2351fc0a37c6145f59c"
     },
     {
       "path": "migration/remediation-patch.ttl",
@@ -356,18 +370,18 @@
     },
     {
       "path": "migration/review-receipt.json",
-      "bytes": 1865,
-      "sha256": "sha256:c6f26ee94aa57ef8f388abac1c5fee52d4ad5044694d9f5d1be8bcbf9676b37e"
+      "bytes": 1904,
+      "sha256": "sha256:3cbb953126a0165e8f5dba27ee299ee5d259468ec6385f25f071f29ecfd3fafa"
     },
     {
       "path": "migration/rollback.json",
-      "bytes": 2292,
-      "sha256": "sha256:2bd018b3e4532c8e6ab6b191d19d433ce2ec0ec1d6851d896d260ac0ccfcef5f"
+      "bytes": 2497,
+      "sha256": "sha256:32733389aa6d4ea55cbdf4ff26c6f56d3738b53414063c2f8f26badd09893d66"
     },
     {
       "path": "ontology/v1/ops-memory.ttl",
-      "bytes": 3879,
-      "sha256": "sha256:695c16c1f938148f712f8af69e501c0b8ba7209e0c604ad51b44b05ac07f7389"
+      "bytes": 3783,
+      "sha256": "sha256:7ee69cb65399d1a2ccd233fd0b1f806ee9281af3e69b47c90e6b4c4fe570785a"
     },
     {
       "path": "ontology/v1/shapes.ttl",
@@ -376,8 +390,8 @@
     },
     {
       "path": "ontology/v2/ops-memory.ttl",
-      "bytes": 4852,
-      "sha256": "sha256:ea6ab0d84dc21dd490db39bda2131ede0f7bc17b28360884f608cd4cdb1d8599"
+      "bytes": 5027,
+      "sha256": "sha256:ae826f5f2e1b951b34dc4cb4af33c44e2378780058e12a2095403d73c9234ee3"
     },
     {
       "path": "ontology/v2/shapes.ttl",
@@ -391,18 +405,18 @@
     },
     {
       "path": "queries/Q02-temporal-point-in-time.rq",
-      "bytes": 2159,
-      "sha256": "sha256:df6f799a9ff15b6fede357fc8f1c87a270ea7d316a037e26fb205da5958ec8e6"
+      "bytes": 2612,
+      "sha256": "sha256:4f91ff7a8c618e48b476a9b2ac5e915b41f3541f389e9cde4ba3e6b85a4216e1"
     },
     {
       "path": "queries/Q03-temporal-interval-overlap.rq",
-      "bytes": 2156,
-      "sha256": "sha256:ba8a056462a1a8ab262f4ab88a35549e57d3b9cbad67059304d91506dc259a2d"
+      "bytes": 2603,
+      "sha256": "sha256:15a0745a32666b6aca497d0773fe20066cccc7a64e269a644f3e667e4739cc1b"
     },
     {
       "path": "queries/Q04-citation-and-lineage-accuracy.rq",
-      "bytes": 1337,
-      "sha256": "sha256:a7f94b3f071683e6b84b5db8832a28cccf1ea53c29af4bd8dba953aef224df14"
+      "bytes": 1585,
+      "sha256": "sha256:abf4f4257cb44696e35ff104c9870a462c2b3b7f942c149eea53916b3e058882"
     },
     {
       "path": "queries/Q05-conflict-and-lifecycle-audit.rq",

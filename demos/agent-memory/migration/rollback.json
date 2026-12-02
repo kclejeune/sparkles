@@ -16,7 +16,7 @@
     "ontologyVersion": "1.0.0",
     "ontologyIri": "urn:x-sparkles:demo:agent-memory:ontology:v1",
     "ontologyPath": "ontology/v1/ops-memory.ttl",
-    "ontologyDigest": "sha256:695c16c1f938148f712f8af69e501c0b8ba7209e0c604ad51b44b05ac07f7389",
+    "ontologyDigest": "sha256:7ee69cb65399d1a2ccd233fd0b1f806ee9281af3e69b47c90e6b4c4fe570785a",
     "shapesPath": "ontology/v1/shapes.ttl",
     "shapesDigest": "sha256:99f880dfa41b78d3875558cd0a0a54afbd628372d2b8998320e3ca821dc37662"
   },
@@ -30,7 +30,10 @@
       "urn:x-sparkles:demo:agent-memory:graph:proposals-restricted",
       "urn:x-sparkles:demo:agent-memory:graph:decisions",
       "urn:x-sparkles:demo:agent-memory:graph:supports",
-      "urn:x-sparkles:demo:agent-memory:graph:accepted"
+      "urn:x-sparkles:demo:agent-memory:graph:accepted",
+      "urn:x-sparkles:demo:agent-memory:graph:decisions-restricted",
+      "urn:x-sparkles:demo:agent-memory:graph:supports-restricted",
+      "urn:x-sparkles:demo:agent-memory:graph:accepted-restricted"
     ],
     "postRollbackQueriesMatchExpected": [
       "queries/Q01-memory-accepted-retrieval.rq",
@@ -41,6 +44,6 @@
       "queries/Q06-auth-hidden-vs-missing.rq"
     ]
   },
-  "cliPreviewCommand": "sparkles diff --loc db --from commit:12 --to commit:15 --format rdf-patch",
-  "rollbackMechanism": "Apply inverse RDF Patch of commit 15 to the ontology, shapes, and entities graphs in a single atomic commit with ifHead=15, leaving append-only commit history and C25 evidence graphs intact."
+  "cliPreviewCommand": "sparkles diff --loc db commit:12 commit:15 --format patch",
+  "rollbackMechanism": "Apply inverse RDF Patch of commit 15 to the ontology, shapes, and entities graphs in a single atomic commit with ifHead=15, leaving append-only commit history and all ten managed C25 evidence graphs intact."
 }

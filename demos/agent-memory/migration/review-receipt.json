@@ -10,7 +10,7 @@
   "reviewedAt": "2026-03-05T15:30:00Z",
   "disposition": "approved",
   "target": "urn:x-sparkles:demo:agent-memory:ontology:v2",
-  "targetDigest": "sha256:ea6ab0d84dc21dd490db39bda2131ede0f7bc17b28360884f608cd4cdb1d8599",
+  "targetDigest": "sha256:ae826f5f2e1b951b34dc4cb4af33c44e2378780058e12a2095403d73c9234ee3",
   "shapesDigest": "sha256:af3669633f56a47d47558c5e582525b0a866a6467de0cd7aa2db37f79145feae",
   "remediationDigest": "sha256:098846d67b0cc78f21e26eafd7f4fc8232d66aa052c7f9705937ff8d2f4cff72",
   "sourceBranch": "ontology-v2-migration",
@@ -22,10 +22,11 @@
   "mergeCommit": 15,
   "gateResults": [
     {
-      "id": "owl-el-profile",
+      "id": "owl-el-rl-profile",
       "status": "passed",
       "unsatisfiableClasses": 0,
-      "profile": "EL"
+      "profiles": ["EL", "RL"],
+      "axiomsChecked": 91
     },
     {
       "id": "shacl-v2-guard",

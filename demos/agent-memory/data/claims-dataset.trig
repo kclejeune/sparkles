@@ -401,6 +401,20 @@ GRAPH g:proposals-public {
         prov:wasGeneratedBy ex:op-ingest-004 ;
         prov:wasAttributedTo ex:agent-auditor .
 
+    ex:ref-audit-retention a ev:EvidenceRef ;
+        ev:sourceRevision ex:rev-runbook-audit-2026-03 ;
+        ev:jsonPointer "/services/ledger~1core/retention~0days" ;
+        ev:valueDigest "sha256:4e47eb5525df25f94da777993dafa41d9ab2bfa80a89e28f76d42cd46ab082e7" ;
+        ev:method ex:method-json-value-utf8 ;
+        ev:methodVersion "1" .
+
+    ex:link-runbook-audit-retention a ev:EvidenceLink ;
+        ev:target ex:claim-ledger-runbook-audit ;
+        ev:evidence ex:ref-audit-retention ;
+        ev:relation ev:Mentions ;
+        prov:wasGeneratedBy ex:op-ingest-004 ;
+        prov:wasAttributedTo ex:agent-auditor .
+
     # Claim 7: Hypothesis with uncertain polarity and unknown valid-time bounds
 
     ex:int-hypothesis-unknown a vt:Interval ;

@@ -1,11 +1,19 @@
-# Q02: Bitemporal point-in-time retrieval combining knowledge cutoff (?asOf on
-# ev:firstAvailableAt) with C27 half-open valid-time evaluation (?validAt).
-# Bind ?asOf, ?validAt (explicit-offset xsd:dateTime), and ?policy ("all",
-# "definiteOnly", "possibleOrDefinite", "outsideOnly", "unknownOnly").
+# Q02: Bitemporal point-in-time retrieval combining an offline knowledge cutoff
+# (?asOf on ev:firstAvailableAt) with C27 half-open valid-time evaluation (?validAt).
+#
+# Portable invocation: prepend an outer VALUES clause inside WHERE, for example:
+#   VALUES (?asOf ?validAt ?policy) {
+#     ("2026-01-20T00:00:00Z"^^xsd:dateTime "2026-01-20T00:00:00Z"^^xsd:dateTime "all")
+#   }
+# Note: Static ev:firstAvailableAt filtering is an offline fixture model. Live C27
+# as-known execution selects a retained commit (at=commit:N / at=time:...) and
+# authenticates availability there, because a source revision's first availability
+# alone cannot exclude a later claim proposed over an already-available revision.
 PREFIX ev: <urn:x-sparkles:evidence:>
 PREFIX vt: <urn:x-sparkles:valid-time:>
 PREFIX g: <urn:x-sparkles:demo:agent-memory:graph:>
 PREFIX prov: <http://www.w3.org/ns/prov#>
+PREFIX xsd: <http://www.w3.org/2001/XMLSchema#>
 
 SELECT ?claim ?revision ?firstAvailableAt ?verdict ?normalizationStatus
 WHERE {
@@ -14,8 +22,8 @@ WHERE {
   GRAPH g:sources-public {
     ?revision a ev:SourceRevision ;
       ev:firstAvailableAt ?firstAvailableAt .
-    FILTER(?firstAvailableAt <= ?asOf)
   }
+  FILTER(?firstAvailableAt <= ?asOf)
   GRAPH g:proposals-public {
     ?claim a ev:Claim ;
       prov:wasDerivedFrom ?revision .

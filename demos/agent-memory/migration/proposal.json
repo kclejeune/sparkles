@@ -26,7 +26,7 @@
     "version": "1.0.0",
     "ontologyIri": "urn:x-sparkles:demo:agent-memory:ontology:v1",
     "ontologyPath": "ontology/v1/ops-memory.ttl",
-    "ontologyDigest": "sha256:695c16c1f938148f712f8af69e501c0b8ba7209e0c604ad51b44b05ac07f7389",
+    "ontologyDigest": "sha256:7ee69cb65399d1a2ccd233fd0b1f806ee9281af3e69b47c90e6b4c4fe570785a",
     "shapesPath": "ontology/v1/shapes.ttl",
     "shapesDigest": "sha256:99f880dfa41b78d3875558cd0a0a54afbd628372d2b8998320e3ca821dc37662"
   },
@@ -34,7 +34,7 @@
     "version": "2.0.0",
     "ontologyIri": "urn:x-sparkles:demo:agent-memory:ontology:v2",
     "ontologyPath": "ontology/v2/ops-memory.ttl",
-    "ontologyDigest": "sha256:ea6ab0d84dc21dd490db39bda2131ede0f7bc17b28360884f608cd4cdb1d8599",
+    "ontologyDigest": "sha256:ae826f5f2e1b951b34dc4cb4af33c44e2378780058e12a2095403d73c9234ee3",
     "shapesPath": "ontology/v2/shapes.ttl",
     "shapesDigest": "sha256:af3669633f56a47d47558c5e582525b0a866a6467de0cd7aa2db37f79145feae"
   },
@@ -44,6 +44,8 @@
   },
   "axiomChanges": {
     "added": [
+      "Declaration(AnnotationProperty(<http://purl.org/dc/terms/isReplacedBy>))",
+      "Declaration(AnnotationProperty(<urn:x-sparkles:demo:agent-memory:vocab#lifecycleStatus>))",
       "Declaration(Class(<urn:x-sparkles:demo:agent-memory:vocab#TierZeroService>))",
       "SubClassOf(<urn:x-sparkles:demo:agent-memory:vocab#TierZeroService> <urn:x-sparkles:demo:agent-memory:vocab#CriticalService>)",
       "Declaration(Class(<urn:x-sparkles:demo:agent-memory:vocab#PrimaryOwner>))",
@@ -51,22 +53,24 @@
       "Declaration(DataProperty(<urn:x-sparkles:demo:agent-memory:vocab#escalationChannel>))",
       "DataPropertyDomain(<urn:x-sparkles:demo:agent-memory:vocab#escalationChannel> <urn:x-sparkles:demo:agent-memory:vocab#Team>)",
       "DataPropertyRange(<urn:x-sparkles:demo:agent-memory:vocab#escalationChannel> xsd:string)",
-      "AnnotationAssertion(owl:deprecated <urn:x-sparkles:demo:agent-memory:vocab#escalationEmail> \"true\"^^xsd:boolean)"
+      "AnnotationAssertion(<urn:x-sparkles:demo:agent-memory:vocab#lifecycleStatus> <urn:x-sparkles:demo:agent-memory:vocab#escalationEmail> \"deprecated\")",
+      "AnnotationAssertion(<http://purl.org/dc/terms/isReplacedBy> <urn:x-sparkles:demo:agent-memory:vocab#escalationEmail> <urn:x-sparkles:demo:agent-memory:vocab#escalationChannel>)"
     ],
     "removed": [],
     "changeClass": "major"
   },
   "requiredChecks": [
     {
-      "id": "owl-el-profile",
+      "id": "owl-el-rl-profile",
       "kind": "owl-check",
-      "profile": "el",
+      "profiles": ["el", "rl"],
       "severity": "error",
       "expectedOutcome": "pass"
     },
     {
       "id": "shacl-v2-guard",
       "kind": "shacl",
+      "dataGraph": "urn:x-sparkles:demo:agent-memory:graph:entities",
       "shapesGraph": "urn:x-sparkles:demo:agent-memory:graph:shapes",
       "severity": "error",
       "expectedOutcomeBeforeRemediation": "fail",

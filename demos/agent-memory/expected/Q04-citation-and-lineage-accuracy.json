@@ -1,7 +1,7 @@
 {
   "schemaVersion": 1,
   "query": "queries/Q04-citation-and-lineage-accuracy.rq",
-  "description": "Exact public citation links, Unicode code-point passage selectors, RFC 6901 JSON Pointer citations, and mirror lineage.",
+  "description": "Exact public citation links, Unicode code-point passage selectors, RFC 6901 JSON Pointer citations (both ~1 and ~0 escapes), and mirror lineage.",
   "vars": [
     "claim",
     "link",
@@ -155,6 +155,23 @@
       "textDigest": null,
       "jsonPointer": "/services/ledger~1core/runbook",
       "valueDigest": "sha256:5fdfcfc7766a80333a1d73b9bf40f1a9a6fbe7882c24357336a1a5bb7d7f3990"
+    },
+    {
+      "claim": "urn:x-sparkles:demo:agent-memory:data:claim-ledger-runbook-audit",
+      "link": "urn:x-sparkles:demo:agent-memory:data:link-runbook-audit-retention",
+      "relation": "urn:x-sparkles:evidence:Mentions",
+      "ref": "urn:x-sparkles:demo:agent-memory:data:ref-audit-retention",
+      "revision": "urn:x-sparkles:demo:agent-memory:data:rev-runbook-audit-2026-03",
+      "sourceKey": "runbook-audit/2026-03",
+      "contentDigest": "sha256:c69acd7a813e6d2c46f8724e603f73b28c757d5d0d0142269391aa0084a8259b",
+      "upstreamSource": null,
+      "sourceFamily": "urn:x-sparkles:demo:agent-memory:data:family-compliance-audit",
+      "spanStart": null,
+      "spanEnd": null,
+      "exact": null,
+      "textDigest": null,
+      "jsonPointer": "/services/ledger~1core/retention~0days",
+      "valueDigest": "sha256:4e47eb5525df25f94da777993dafa41d9ab2bfa80a89e28f76d42cd46ab082e7"
     }
   ]
 }

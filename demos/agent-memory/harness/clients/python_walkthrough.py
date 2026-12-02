@@ -5,11 +5,11 @@ Demonstrates how embedded Python bindings (`sparkles`: Dataset, Ontologies,
 Validation, Branches, Snapshots, History) share dataset/branch/graph IDs,
 error semantics, and fixture assets with the HTTP/MCP evidence APIs.
 
-Run offline without compiling or installing the native extension:
-  python3 demos/agent-memory/harness/clients/python_walkthrough.py --dry-run
+Run offline metadata and error-mapping checks without installing the native wheel:
+  python3 -B demos/agent-memory/harness/clients/python_walkthrough.py --dry-run
 
 Run embedded local checks when `sparkles` is installed in the environment:
-  python3 demos/agent-memory/harness/clients/python_walkthrough.py --embedded
+  python3 -B demos/agent-memory/harness/clients/python_walkthrough.py --embedded
 """
 
 from __future__ import annotations
@@ -50,15 +50,15 @@ def run_dry(manifest: dict[str, Any]) -> None:
             assert spec["pythonException"] == py_exc, f"Python exception mismatch for {code}"
 
     steps = [
-        ("runnable-today", "Dataset() -> ds.load(v1 ontology, shapes, entities, claims-dataset.trig)"),
-        ("runnable-today", "ds.validation().shacl(shapes_v1) -> conforms=True on base entities"),
-        ("runnable-today", "ds.ontologies().check(profile='el') -> valid OWL 2 EL on v1 and v2"),
-        ("runnable-today", "ds.branches().create('ontology-v2-migration') -> stage remediation & validate v2 shapes"),
-        ("runnable-today", "ds.query(Q01..Q05) -> verify accepted projections, temporal verdicts, citations, conflicts"),
-        ("item-509/462", "Typed evidence settings/propose/review/withdraw/resolve handles in sparkles-py (items 509, 462)"),
-        ("item-341/395", "C27 temporal projection helper & C29 bounded permission masks for Q06 (items 341, 395)"),
+        ("runnable-today", "Dataset() -> ds.load(..., to_graph=...) for v1 ontology, shapes, entities, and claims-dataset.trig"),
+        ("runnable-today", "ds.validation.shacl(shapes_v1, data_graph=graphs['entities']) -> conforms=True on base entities"),
+        ("runnable-today", "ds.ontology.check(graphs['ontology'], profiles=['el', 'rl']) -> valid OWL 2 EL and RL on v1 and v2"),
+        ("runnable-today", "ds.branches.create('ontology-v2-migration') -> stage remediation & validate v2 shapes on entities graph"),
+        ("runnable-today", "ds.query(Q01..Q05) -> verify accepted projections, outer-VALUES temporal verdicts, citations, conflicts"),
+        ("items-509/462", "Typed evidence settings/propose/review/withdraw/resolve handles in sparkles-py (items 509, 462)"),
+        ("items-341/395", "C27 temporal projection helper & C29 bounded permission masks for Q06 (items 341, 395)"),
     ]
-    print(f"Python walkthrough dry-run OK (dataset={shared['datasetName']}, datasetId={shared['datasetId']})")
+    print(f"Python offline metadata check OK (dataset={shared['datasetName']}, datasetId={shared['datasetId']})")
     for status_tag, desc in steps:
         print(f"  [{status_tag}] {desc}")
 
@@ -74,21 +74,28 @@ def run_embedded(manifest: dict[str, Any]) -> None:
 
     ds = Dataset()
     graphs = manifest["sharedIds"]["graphs"]
-    ds.load((DEMO_DIR / "ontology/v1/ops-memory.ttl").read_text(encoding="utf-8"), "ttl", graph=graphs["ontology"])
-    ds.load((DEMO_DIR / "ontology/v1/shapes.ttl").read_text(encoding="utf-8"), "ttl", graph=graphs["shapes"])
-    ds.load((DEMO_DIR / "data/entities.ttl").read_text(encoding="utf-8"), "ttl", graph=graphs["entities"])
+    v1_shapes = (DEMO_DIR / "ontology/v1/shapes.ttl").read_text(encoding="utf-8")
+    ds.load((DEMO_DIR / "ontology/v1/ops-memory.ttl").read_text(encoding="utf-8"), "ttl", to_graph=graphs["ontology"])
+    ds.load(v1_shapes, "ttl", to_graph=graphs["shapes"])
+    ds.load((DEMO_DIR / "data/entities.ttl").read_text(encoding="utf-8"), "ttl", to_graph=graphs["entities"])
     ds.load((DEMO_DIR / "data/claims-dataset.trig").read_text(encoding="utf-8"), "trig")
+
+    report = ds.validation.shacl(v1_shapes, data_graph=graphs["entities"])
+    assert report.conforms, f"Expected v1 entity SHACL conformance, got {report}"
+
+    profile_check = ds.ontology.check(graphs["ontology"], profiles=["el", "rl"])
+    assert profile_check, f"Expected v1 ontology profile check result, got {profile_check}"
 
     q01_sql = (DEMO_DIR / "queries/Q01-memory-accepted-retrieval.rq").read_text(encoding="utf-8")
     rows = list(ds.query(q01_sql))
     expected = json.loads((DEMO_DIR / "expected/Q01-memory-accepted-retrieval.json").read_text(encoding="utf-8"))
     assert len(rows) == len(expected["rows"]), f"Q01 row count mismatch: {len(rows)} != {len(expected['rows'])}"
-    print(f"Python embedded walkthrough OK: Q01 returned {len(rows)} accepted memory rows.")
+    print(f"Python embedded walkthrough OK: SHACL conforms, ontology checked, Q01 returned {len(rows)} accepted memory rows.")
 
 
 def main(argv: list[str]) -> int:
     parser = argparse.ArgumentParser(description="Demo 2.1 Python walkthrough")
-    parser.add_argument("--dry-run", action="store_true", help="Validate contract metadata offline without sparkles wheel.")
+    parser.add_argument("--dry-run", action="store_true", help="Run offline metadata and error-mapping checks without the sparkles wheel.")
     parser.add_argument("--embedded", action="store_true", help="Run against an installed sparkles Python binding.")
     args = parser.parse_args(argv)
 
