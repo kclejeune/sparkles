@@ -309,8 +309,6 @@ pub mod pool {
 pub mod graph {
     use super::{Control, Par, memory};
     use crate::error::Result;
-    use std::ops::Deref;
-    use std::sync::Arc;
 
     pub use sparkles_graph::graph::{Aggregate, Csr, Incoming, RawEdges};
 
@@ -318,55 +316,52 @@ pub mod graph {
     /// an algorithm asks for them.
     #[derive(Debug)]
     pub struct Graph {
-        inner: Arc<sparkles_graph::Graph>,
-    }
-
-    impl Deref for Graph {
-        type Target = sparkles_graph::Graph;
-
-        #[inline]
-        fn deref(&self) -> &Self::Target {
-            &self.inner
-        }
+        /// the store ids of the nodes, in index order
+        pub ids: Vec<u64>,
+        pub out: Csr,
+        /// every edge is present in both directions
+        pub symmetric: bool,
+        inn: sparkles_graph::graph::IncomingCache,
     }
 
     impl Graph {
         #[inline]
-        pub(crate) fn as_inner(&self) -> &sparkles_graph::Graph {
-            &self.inner
+        pub(crate) fn as_view(&self) -> sparkles_graph::graph::GraphView<'_> {
+            sparkles_graph::graph::GraphView::new(&self.ids, &self.out, self.symmetric, &self.inn)
         }
 
         #[inline]
-        pub(crate) fn from_arc(inner: Arc<sparkles_graph::Graph>) -> Self {
-            Self { inner }
-        }
-
-        #[inline]
-        pub(crate) fn clone_inner_arc(&self) -> Arc<sparkles_graph::Graph> {
-            self.inner.clone()
+        fn from_inner(inner: sparkles_graph::Graph) -> Self {
+            let (ids, out, symmetric, inn) = inner.into_parts();
+            Self {
+                ids,
+                out,
+                symmetric,
+                inn,
+            }
         }
 
         #[inline]
         pub fn n(&self) -> usize {
-            self.inner.n()
+            self.ids.len()
         }
 
         #[inline]
         pub fn m(&self) -> usize {
-            self.inner.m()
+            self.out.nnz()
         }
 
         #[inline]
         pub fn weighted(&self) -> bool {
-            self.inner.weighted()
+            self.out.w.is_some()
         }
 
         pub fn inn(&self, ctl: &Control) -> Result<Incoming<'_>> {
-            Ok(self.inner.inn(ctl.as_inner())?)
+            Ok(self.as_view().inn(ctl.as_inner())?)
         }
 
         pub fn bytes(&self) -> u64 {
-            self.inner.bytes()
+            self.as_view().bytes()
         }
 
         pub fn estimate(n: u64, m: u64, weighted: bool) -> u64 {
@@ -374,14 +369,12 @@ pub mod graph {
         }
 
         pub fn build(raw: RawEdges, agg: Aggregate, par: &Par, ctl: &Control) -> Result<Graph> {
-            Ok(Graph {
-                inner: Arc::new(sparkles_graph::Graph::build(
-                    raw,
-                    agg,
-                    par.as_inner(),
-                    ctl.as_inner(),
-                )?),
-            })
+            Ok(Self::from_inner(sparkles_graph::Graph::build(
+                raw,
+                agg,
+                par.as_inner(),
+                ctl.as_inner(),
+            )?))
         }
 
         pub(crate) fn build_owned(
@@ -397,31 +390,28 @@ pub mod graph {
                 w: raw.w.map(memory::Buffer::into_inner),
                 symmetric: raw.symmetric,
             };
-            Ok(Graph {
-                inner: Arc::new(sparkles_graph::Graph::build_owned(
-                    owned,
-                    agg,
-                    par.as_inner(),
-                    ctl.as_inner(),
-                )?),
-            })
+            Ok(Self::from_inner(sparkles_graph::Graph::build_owned(
+                owned,
+                agg,
+                par.as_inner(),
+                ctl.as_inner(),
+            )?))
         }
 
         pub fn simple(&self, ctl: &Control) -> Result<Csr> {
-            Ok(self.inner.simple(ctl.as_inner())?)
+            Ok(self.as_view().simple(ctl.as_inner())?)
         }
 
         pub fn weighted_sym(&self, ctl: &Control) -> Result<Csr> {
-            Ok(self.inner.weighted_sym(ctl.as_inner())?)
+            Ok(self.as_view().weighted_sym(ctl.as_inner())?)
         }
 
         pub(crate) fn base_bytes(&self) -> Result<u64> {
-            Ok(self.inner.base_bytes()?)
+            Ok(self.as_view().base_bytes(self.ids.capacity())?)
         }
 
-        #[allow(dead_code)]
         pub(crate) fn cache_bytes(&self) -> Result<u64> {
-            Ok(self.inner.cache_bytes()?)
+            Ok(self.as_view().cache_bytes(self.ids.capacity())?)
         }
     }
 
@@ -443,13 +433,14 @@ pub mod cache {
     /// The cached projection under `key`.
     pub fn get(key: &str) -> Option<Arc<Graph>> {
         sparkles_graph::cache::get_owner::<Graph>(key)
-            .or_else(|| sparkles_graph::cache::get(key).map(|g| Arc::new(Graph::from_arc(g))))
     }
 
     /// Keep `graph` under `key`, evicting the least recently used projections to make room.
     pub fn put(key: String, graph: Arc<Graph>) {
-        let inner = graph.clone_inner_arc();
-        sparkles_graph::cache::put_with_owner(key, inner, graph);
+        let Ok(bytes) = graph.cache_bytes() else {
+            return;
+        };
+        sparkles_graph::cache::put_owner(key, bytes, graph);
     }
 }
 
@@ -460,8 +451,8 @@ pub mod betweenness {
     pub use sparkles_graph::betweenness::Params;
 
     pub fn run(g: &Graph, p: &Params, par: &Par, ctl: &Control) -> Result<Vec<f64>> {
-        Ok(sparkles_graph::betweenness::run(
-            g.as_inner(),
+        Ok(sparkles_graph::betweenness::run_view(
+            g.as_view(),
             p,
             par.as_inner(),
             ctl.as_inner(),
@@ -476,8 +467,8 @@ pub mod community {
     pub use sparkles_graph::community::{Output, Params};
 
     pub fn run(g: &Graph, p: &Params, ctl: &Control) -> Result<Output> {
-        Ok(sparkles_graph::community::run(
-            g.as_inner(),
+        Ok(sparkles_graph::community::run_view(
+            g.as_view(),
             p,
             ctl.as_inner(),
         )?)
@@ -491,16 +482,16 @@ pub mod components {
     pub use sparkles_graph::components::Components;
 
     pub fn wcc(g: &Graph, par: &Par, ctl: &Control) -> Result<Components> {
-        Ok(sparkles_graph::components::wcc(
-            g.as_inner(),
+        Ok(sparkles_graph::components::wcc_view(
+            g.as_view(),
             par.as_inner(),
             ctl.as_inner(),
         )?)
     }
 
     pub fn scc(g: &Graph, ctl: &Control) -> Result<Components> {
-        Ok(sparkles_graph::components::scc(
-            g.as_inner(),
+        Ok(sparkles_graph::components::scc_view(
+            g.as_view(),
             ctl.as_inner(),
         )?)
     }
@@ -513,8 +504,8 @@ pub mod fastrp {
     pub use sparkles_graph::fastrp::Params;
 
     pub fn run(g: &Graph, p: &Params, par: &Par, ctl: &Control) -> Result<Vec<f32>> {
-        Ok(sparkles_graph::fastrp::run(
-            g.as_inner(),
+        Ok(sparkles_graph::fastrp::run_view(
+            g.as_view(),
             p,
             par.as_inner(),
             ctl.as_inner(),
@@ -527,7 +518,10 @@ pub mod kcore {
     use crate::error::Result;
 
     pub fn run(g: &Graph, ctl: &Control) -> Result<Vec<u32>> {
-        Ok(sparkles_graph::kcore::run(g.as_inner(), ctl.as_inner())?)
+        Ok(sparkles_graph::kcore::run_view(
+            g.as_view(),
+            ctl.as_inner(),
+        )?)
     }
 }
 
@@ -538,8 +532,8 @@ pub mod labelprop {
     pub use sparkles_graph::labelprop::Output;
 
     pub fn run(g: &Graph, max_iterations: u32, par: &Par, ctl: &Control) -> Result<Output> {
-        Ok(sparkles_graph::labelprop::run(
-            g.as_inner(),
+        Ok(sparkles_graph::labelprop::run_view(
+            g.as_view(),
             max_iterations,
             par.as_inner(),
             ctl.as_inner(),
@@ -554,8 +548,8 @@ pub mod node2vec {
     pub use sparkles_graph::node2vec::Params;
 
     pub fn run(g: &Graph, p: &Params, ctl: &Control) -> Result<Vec<f32>> {
-        Ok(sparkles_graph::node2vec::run(
-            g.as_inner(),
+        Ok(sparkles_graph::node2vec::run_view(
+            g.as_view(),
             p,
             ctl.as_inner(),
         )?)
@@ -569,8 +563,8 @@ pub mod pagerank {
     pub use sparkles_graph::pagerank::{Output, Params};
 
     pub fn run(g: &Graph, p: &Params, par: &Par, ctl: &Control) -> Result<Output> {
-        Ok(sparkles_graph::pagerank::run(
-            g.as_inner(),
+        Ok(sparkles_graph::pagerank::run_view(
+            g.as_view(),
             p,
             par.as_inner(),
             ctl.as_inner(),
@@ -585,8 +579,8 @@ pub mod similarity {
     pub use sparkles_graph::similarity::{Metric, Params};
 
     pub fn run(g: &Graph, p: &Params, par: &Par, ctl: &Control) -> Result<Vec<(u32, u32, f64)>> {
-        Ok(sparkles_graph::similarity::run(
-            g.as_inner(),
+        Ok(sparkles_graph::similarity::run_view(
+            g.as_view(),
             p,
             par.as_inner(),
             ctl.as_inner(),
@@ -601,8 +595,8 @@ pub mod traverse {
     pub use sparkles_graph::traverse::UNREACHED;
 
     pub fn bfs(g: &Graph, sources: &[u32], par: &Par, ctl: &Control) -> Result<Vec<u32>> {
-        Ok(sparkles_graph::traverse::bfs(
-            g.as_inner(),
+        Ok(sparkles_graph::traverse::bfs_view(
+            g.as_view(),
             sources,
             par.as_inner(),
             ctl.as_inner(),
@@ -610,8 +604,8 @@ pub mod traverse {
     }
 
     pub fn sssp(g: &Graph, sources: &[u32], par: &Par, ctl: &Control) -> Result<Vec<f64>> {
-        Ok(sparkles_graph::traverse::sssp(
-            g.as_inner(),
+        Ok(sparkles_graph::traverse::sssp_view(
+            g.as_view(),
             sources,
             par.as_inner(),
             ctl.as_inner(),
@@ -626,24 +620,24 @@ pub mod triangles {
     pub use sparkles_graph::triangles::Clustering;
 
     pub fn count(g: &Graph, par: &Par, ctl: &Control) -> Result<Vec<u32>> {
-        Ok(sparkles_graph::triangles::count(
-            g.as_inner(),
+        Ok(sparkles_graph::triangles::count_view(
+            g.as_view(),
             par.as_inner(),
             ctl.as_inner(),
         )?)
     }
 
     pub fn clustering(g: &Graph, par: &Par, ctl: &Control) -> Result<Clustering> {
-        Ok(sparkles_graph::triangles::clustering(
-            g.as_inner(),
+        Ok(sparkles_graph::triangles::clustering_view(
+            g.as_view(),
             par.as_inner(),
             ctl.as_inner(),
         )?)
     }
 
     pub fn clustering_graphalytics(g: &Graph, par: &Par, ctl: &Control) -> Result<Vec<f64>> {
-        Ok(sparkles_graph::triangles::clustering_graphalytics(
-            g.as_inner(),
+        Ok(sparkles_graph::triangles::clustering_graphalytics_view(
+            g.as_view(),
             par.as_inner(),
             ctl.as_inner(),
         )?)

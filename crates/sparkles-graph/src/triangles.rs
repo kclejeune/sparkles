@@ -5,6 +5,7 @@
 //! the arboricity of the graph. Each triangle is found once and counted for its three
 //! nodes with atomic adds, which do not depend on the order.
 
+use super::graph::GraphView;
 use super::memory::{Buffer, Growing, Work};
 use super::{BLOCK, CHECK_EVERY, Control, Csr, Graph, Par};
 use crate::Result;
@@ -12,6 +13,11 @@ use std::sync::atomic::{AtomicU32, Ordering};
 
 /// The number of triangles each node is on.
 pub fn count(g: &Graph, par: &Par, ctl: &Control) -> Result<Vec<u32>> {
+    count_view(g.as_view(), par, ctl)
+}
+
+#[doc(hidden)]
+pub fn count_view(g: GraphView<'_>, par: &Par, ctl: &Control) -> Result<Vec<u32>> {
     let s = g.simple(ctl)?;
     count_in(&s, par, ctl)
 }
@@ -144,6 +150,11 @@ pub struct Clustering {
 /// The local clustering coefficient of each node: the triangles on it over the pairs of
 /// its neighbours.
 pub fn clustering(g: &Graph, par: &Par, ctl: &Control) -> Result<Clustering> {
+    clustering_view(g.as_view(), par, ctl)
+}
+
+#[doc(hidden)]
+pub fn clustering_view(g: GraphView<'_>, par: &Par, ctl: &Control) -> Result<Clustering> {
     let s = g.simple(ctl)?;
     let triangles = count_in(&s, par, ctl)?;
     let mut coefficient = Buffer::new("clustering-output", s.n(), ctl)?;
@@ -167,6 +178,15 @@ pub fn clustering(g: &Graph, par: &Par, ctl: &Control) -> Result<Clustering> {
 /// a node is its in- and out-neighbours, and the coefficient is the number of directed
 /// edges among them over the number of ordered pairs of them.
 pub fn clustering_graphalytics(g: &Graph, par: &Par, ctl: &Control) -> Result<Vec<f64>> {
+    clustering_graphalytics_view(g.as_view(), par, ctl)
+}
+
+#[doc(hidden)]
+pub fn clustering_graphalytics_view(
+    g: GraphView<'_>,
+    par: &Par,
+    ctl: &Control,
+) -> Result<Vec<f64>> {
     let n = g.n();
     let mut out = Buffer::<f64>::zeroed("clustering-output", n, ctl)?;
     let incoming = g.inn(ctl)?;

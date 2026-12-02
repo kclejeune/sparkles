@@ -361,6 +361,16 @@ fn worker(
 /// Similar pairs in ascending source order, each source's best scores first.
 /// Scratch is bounded by admitted logical workspaces, including sequential fallback.
 pub fn run(g: &Graph, p: &Params, par: &Par, ctl: &Control) -> Result<Vec<(u32, u32, f64)>> {
+    run_view(g.as_view(), p, par, ctl)
+}
+
+#[doc(hidden)]
+pub fn run_view(
+    g: super::graph::GraphView<'_>,
+    p: &Params,
+    par: &Par,
+    ctl: &Control,
+) -> Result<Vec<(u32, u32, f64)>> {
     if p.top_k == 0 {
         return Err(bad("nodeSimilarity", "topK must be above 0"));
     }
@@ -368,8 +378,8 @@ pub fn run(g: &Graph, p: &Params, par: &Par, ctl: &Control) -> Result<Vec<(u32, 
     let _relay = probe::relay(ctl);
     let n = g.n();
     dimension(n)?;
-    let owned = distinct(&g.out, ctl)?;
-    let out = owned.as_deref().unwrap_or(&g.out);
+    let owned = distinct(g.out, ctl)?;
+    let out = owned.as_deref().unwrap_or(g.out);
     let local;
     let shared;
     let inn: &Csr = if g.symmetric {

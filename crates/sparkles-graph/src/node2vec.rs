@@ -237,7 +237,7 @@ impl<T> std::ops::DerefMut for Buffer<'_, T> {
 
 /// One step of a walk from `cur`, which it reached from `prev` (`None` at the start).
 fn step(
-    g: &Graph,
+    g: super::graph::GraphView<'_>,
     p: &Params,
     prev: Option<u32>,
     cur: u32,
@@ -277,6 +277,11 @@ fn step(
 
 /// The embeddings, `dimension` values for each node, in node order.
 pub fn run(g: &Graph, p: &Params, ctl: &Control) -> Result<Vec<f32>> {
+    run_view(g.as_view(), p, ctl)
+}
+
+#[doc(hidden)]
+pub fn run_view(g: super::graph::GraphView<'_>, p: &Params, ctl: &Control) -> Result<Vec<f32>> {
     let d = p.dimension;
     if d == 0 {
         return Err(bad("node2vec", "dimension must be above 0"));

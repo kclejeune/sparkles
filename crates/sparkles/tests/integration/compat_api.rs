@@ -3,8 +3,8 @@
 //! and untyped `None` cancellation arguments.
 
 use sparkles::algo::{
-    Aggregate, Control, Graph, Par, RawEdges, betweenness, cache, community, components, fastrp,
-    kcore, labelprop, node2vec, pagerank, similarity, traverse, triangles,
+    Aggregate, Control, Csr, Graph, Par, RawEdges, betweenness, cache, community, components,
+    fastrp, kcore, labelprop, node2vec, pagerank, similarity, traverse, triangles,
 };
 use sparkles::{Error, Result};
 use std::sync::Arc;
@@ -12,6 +12,18 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 fn build_graph(raw: RawEdges, ctl: &Control) -> Result<Graph> {
     Graph::build(raw, Aggregate::None, &Par::single(), ctl)
+}
+
+fn take_ids(g: Graph) -> Vec<u64> {
+    g.ids
+}
+
+fn take_out(g: Graph) -> Csr {
+    g.out
+}
+
+fn set_symmetric(g: &mut Graph) {
+    g.symmetric = true;
 }
 
 fn run_pagerank(g: &Graph, ctl: &Control) -> Result<pagerank::Output> {
@@ -105,6 +117,36 @@ fn algo_compat_preserves_core_result_error_variants_and_untyped_none() {
     let hit = cache::get("compat-api-test").unwrap();
     assert!(Arc::ptr_eq(&hit, &g));
     cache::clear();
+
+    // Direct field ownership and mutable access on `Graph`.
+    let mut mutable = build_graph(
+        RawEdges {
+            nodes: vec![1, 2],
+            src: vec![1],
+            dst: vec![2],
+            w: None,
+            symmetric: false,
+        },
+        &Control::unlimited(),
+    )
+    .unwrap();
+    set_symmetric(&mut mutable);
+    assert!(mutable.symmetric);
+    mutable.ids.push(3);
+    assert_eq!(take_ids(mutable), vec![1, 2, 3]);
+
+    let owned_for_out = build_graph(
+        RawEdges {
+            nodes: vec![1, 2],
+            src: vec![1],
+            dst: vec![2],
+            w: None,
+            symmetric: false,
+        },
+        &Control::unlimited(),
+    )
+    .unwrap();
+    assert_eq!(take_out(owned_for_out).nnz(), 1);
 }
 
 #[cfg(feature = "text-cjk-dict")]
@@ -147,4 +189,16 @@ fn text_dict_compat_preserves_core_result_and_error_variants() {
         install_dict("ja-dict", &bytes),
         Err(Error::Invalid(_))
     ));
+
+    // Loading an unchanged installed dictionary must share the same cached `Arc<Dictionary>`.
+    let prev_dir = dict::dir();
+    let dicts = tmp.path().join("dicts");
+    dict::set_dir(&dicts);
+    let installed_sha = install_dict("zh-dict", &bytes).unwrap();
+    assert_eq!(installed_sha, decoded.sha256);
+    let first = load_dict("zh-dict").unwrap();
+    let second = load_dict("zh-dict").unwrap();
+    dict::set_dir(prev_dir);
+    assert!(Arc::ptr_eq(&first, &second));
+    assert_eq!(first.sha256, installed_sha);
 }

@@ -7,6 +7,11 @@ use crate::Result;
 
 /// The core number of each node.
 pub fn run(g: &Graph, ctl: &Control) -> Result<Vec<u32>> {
+    run_view(g.as_view(), ctl)
+}
+
+#[doc(hidden)]
+pub fn run_view(g: super::graph::GraphView<'_>, ctl: &Control) -> Result<Vec<u32>> {
     let s = g.simple(ctl)?;
     let n = s.n();
     let mut work = Work::new(ctl)?;

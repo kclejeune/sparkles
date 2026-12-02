@@ -201,6 +201,247 @@ pub struct RawEdges {
     pub symmetric: bool,
 }
 
+/// Lazy incoming-edge cache shared by `Graph` and compatibility wrappers.
+#[doc(hidden)]
+#[derive(Debug, Default)]
+pub struct IncomingCache {
+    inn: OnceLock<Csr>,
+    inn_init: parking_lot::Mutex<()>,
+}
+
+impl IncomingCache {
+    #[inline]
+    pub(crate) fn get(&self) -> Option<&Csr> {
+        self.inn.get()
+    }
+}
+
+/// Borrowed view of a graph projection for running algorithms without cloning.
+#[doc(hidden)]
+#[derive(Clone, Copy)]
+pub struct GraphView<'a> {
+    pub ids: &'a [u64],
+    pub out: &'a Csr,
+    pub symmetric: bool,
+    inn: &'a IncomingCache,
+}
+
+impl<'a> GraphView<'a> {
+    #[inline]
+    pub fn new(ids: &'a [u64], out: &'a Csr, symmetric: bool, inn: &'a IncomingCache) -> Self {
+        Self {
+            ids,
+            out,
+            symmetric,
+            inn,
+        }
+    }
+
+    #[inline]
+    pub fn n(&self) -> usize {
+        self.ids.len()
+    }
+
+    #[inline]
+    pub fn m(&self) -> usize {
+        self.out.nnz()
+    }
+
+    #[inline]
+    pub fn weighted(&self) -> bool {
+        self.out.w.is_some()
+    }
+
+    pub fn inn(&self, ctl: &Control) -> Result<Incoming<'a>> {
+        ctl.check()?;
+        if self.symmetric {
+            return Ok(Incoming {
+                csr: self.out,
+                _reservation: None,
+            });
+        }
+        let reservation = Reservation::new(ctl, self.out.transpose_bytes()?)?;
+        if let Some(csr) = self.inn.inn.get() {
+            return Ok(Incoming {
+                csr,
+                _reservation: Some(reservation),
+            });
+        }
+        let guard = loop {
+            ctl.check()?;
+            if let Some(guard) = self
+                .inn
+                .inn_init
+                .try_lock_for(std::time::Duration::from_millis(10))
+            {
+                break guard;
+            }
+            #[cfg(test)]
+            memory::probe::at(memory::probe::Point::Waiting);
+        };
+        ctl.check()?;
+        if self.inn.inn.get().is_none() {
+            #[cfg(test)]
+            memory::probe::at(memory::probe::Point::Initializing);
+            let owner = self.out.transpose_reserved(ctl, reservation)?;
+            #[cfg(test)]
+            memory::probe::at(memory::probe::Point::Publishing);
+            ctl.check()?;
+            // The initializer mutex excludes competing publishers. A complete CSR is
+            // retained by Graph; only the current call's charge lives in the handle.
+            let OwnedCsr { csr, reservation } = owner;
+            let _ = self.inn.inn.set(csr);
+            drop(guard);
+            return Ok(Incoming {
+                csr: self.inn.inn.get().unwrap(),
+                _reservation: Some(reservation),
+            });
+        }
+        drop(guard);
+        Ok(Incoming {
+            csr: self.inn.inn.get().unwrap(),
+            _reservation: Some(reservation),
+        })
+    }
+
+    pub fn base_bytes(&self, ids_capacity: usize) -> Result<u64> {
+        memory::sum(&[
+            memory::bytes::<u64>(ids_capacity)?,
+            self.out.retained_bytes()?,
+        ])
+    }
+
+    pub fn cache_bytes(&self, ids_capacity: usize) -> Result<u64> {
+        memory::sum(&[
+            self.base_bytes(ids_capacity)?,
+            if self.symmetric {
+                0
+            } else {
+                self.out.transpose_bytes()?
+            },
+        ])
+    }
+
+    pub fn bytes(&self) -> u64 {
+        self.ids.len() as u64 * 8 + self.out.bytes() + self.inn.get().map_or(0, |i| i.bytes())
+    }
+
+    pub fn simple(&self, ctl: &Control) -> Result<Csr> {
+        let n = self.n();
+        let incoming = self.inn(ctl)?;
+        let inn = &*incoming;
+        let cap = self
+            .out
+            .nnz()
+            .checked_mul(if self.symmetric { 1 } else { 2 })
+            .ok_or_else(|| super::bad("projection", "edge count overflows"))?;
+        let mut off = Buffer::<u64>::zeroed("simple-offsets", n + 1, ctl)?;
+        let mut adj = Buffer::<u32>::new("simple-edges", cap, ctl)?;
+        let mut work = Work::new(ctl)?;
+        let mut counted = false;
+        for u in 0..n as u32 {
+            // The rows of a block of a symmetric graph are counted at once while they
+            // stay within an interval. Other rows are counted one by one.
+            if (u as usize).is_multiple_of(super::BLOCK) {
+                let (lo, hi) = (u as usize, (u as usize + super::BLOCK).min(n));
+                counted = self.symmetric && work.rows(&self.out.off, lo, hi, "simple-rows")?;
+            }
+            if !counted {
+                let units = self.out.deg(u) + if self.symmetric { 0 } else { inn.deg(u) };
+                work.tick_n(units + 1, "simple-rows")?;
+            }
+            let start = adj.len();
+            if self.symmetric {
+                for &v in self.out.row(u) {
+                    if v != u {
+                        adj.push(v)?;
+                    }
+                }
+            } else {
+                merge_rows(self.out.row(u), inn.row(u), &mut adj)?;
+                // the merge may hold u itself
+                let mut w = start;
+                for r in start..adj.len() {
+                    if adj[r] != u {
+                        adj[w] = adj[r];
+                        w += 1;
+                    }
+                }
+                adj.truncate(w);
+            }
+            // sorted rows: drop repeats
+            let mut last = u32::MAX;
+            let mut w = start;
+            for r in start..adj.len() {
+                if adj[r] != last {
+                    last = adj[r];
+                    adj[w] = last;
+                    w += 1;
+                }
+            }
+            adj.truncate(w);
+            off[u as usize + 1] = adj.len() as u64;
+        }
+        Ok(Csr {
+            off: off.into_output(),
+            adj: adj.into_output(),
+            w: None,
+        })
+    }
+
+    pub fn weighted_sym(&self, ctl: &Control) -> Result<Csr> {
+        let n = self.n();
+        let incoming = self.inn(ctl)?;
+        let inn = &*incoming;
+        let cap = self
+            .out
+            .nnz()
+            .checked_mul(if self.symmetric { 1 } else { 2 })
+            .ok_or_else(|| super::bad("projection", "edge count overflows"))?;
+        let mut off = Buffer::<u64>::zeroed("weighted-offsets", n + 1, ctl)?;
+        let mut adj = Buffer::<u32>::new("weighted-edges", cap, ctl)?;
+        let mut ws = Buffer::<f32>::new("weighted-weights", cap, ctl)?;
+        let mut tmp: Growing<(u32, f32)> = Growing::new("weighted-row", ctl)?;
+        let mut work = Work::new(ctl)?;
+        for u in 0..n as u32 {
+            tmp.clear();
+            let rows: &[&Csr] = if self.symmetric {
+                &[self.out]
+            } else {
+                &[self.out, inn]
+            };
+            for csr in rows {
+                let (r, w) = (csr.row(u), csr.wrow(u));
+                work.tick_n(r.len() + 1, "weighted-rows")?;
+                tmp.reserve(r.len())?;
+                for (i, &v) in r.iter().enumerate() {
+                    if v != u {
+                        tmp.push((v, w.map_or(1.0, |w| w[i])))?;
+                    }
+                }
+            }
+            tmp.sort_unstable_by(|a, b| a.0.cmp(&b.0).then(a.1.to_bits().cmp(&b.1.to_bits())));
+            let mut i = 0;
+            while i < tmp.len() {
+                let v = tmp[i].0;
+                let mut s = 0f32;
+                while i < tmp.len() && tmp[i].0 == v {
+                    s += tmp[i].1;
+                    i += 1;
+                }
+                adj.push(v)?;
+                ws.push(s)?;
+            }
+            off[u as usize + 1] = adj.len() as u64;
+        }
+        Ok(Csr {
+            off: off.into_output(),
+            adj: adj.into_output(),
+            w: Some(ws.into_output()),
+        })
+    }
+}
+
 /// A projection: the nodes and the rows of their out-edges, with the in-edges built when
 /// an algorithm asks for them.
 #[derive(Debug)]
@@ -210,8 +451,7 @@ pub struct Graph {
     pub out: Csr,
     /// every edge is present in both directions
     pub symmetric: bool,
-    inn: OnceLock<Csr>,
-    inn_init: parking_lot::Mutex<()>,
+    inn: IncomingCache,
 }
 
 /// Raw collection owners retain all capacities under one call, without readmission.
@@ -250,6 +490,18 @@ impl OwnedRawEdges {
 }
 
 impl Graph {
+    #[doc(hidden)]
+    #[inline]
+    pub fn as_view(&self) -> GraphView<'_> {
+        GraphView::new(&self.ids, &self.out, self.symmetric, &self.inn)
+    }
+
+    #[doc(hidden)]
+    #[inline]
+    pub fn into_parts(self) -> (Vec<u64>, Csr, bool, IncomingCache) {
+        (self.ids, self.out, self.symmetric, self.inn)
+    }
+
     /// The number of nodes.
     #[inline]
     pub fn n(&self) -> usize {
@@ -270,80 +522,23 @@ impl Graph {
     /// budget. Native callers migrate from `g.inn()` to `let incoming = g.inn(ctl)?;`
     /// and borrow `&*incoming` while workers run. Failed initialization can be retried.
     pub fn inn(&self, ctl: &Control) -> Result<Incoming<'_>> {
-        ctl.check()?;
-        if self.symmetric {
-            return Ok(Incoming {
-                csr: &self.out,
-                _reservation: None,
-            });
-        }
-        let reservation = Reservation::new(ctl, self.out.transpose_bytes()?)?;
-        if let Some(csr) = self.inn.get() {
-            return Ok(Incoming {
-                csr,
-                _reservation: Some(reservation),
-            });
-        }
-        let guard = loop {
-            ctl.check()?;
-            if let Some(guard) = self
-                .inn_init
-                .try_lock_for(std::time::Duration::from_millis(10))
-            {
-                break guard;
-            }
-            #[cfg(test)]
-            memory::probe::at(memory::probe::Point::Waiting);
-        };
-        ctl.check()?;
-        if self.inn.get().is_none() {
-            #[cfg(test)]
-            memory::probe::at(memory::probe::Point::Initializing);
-            let owner = self.out.transpose_reserved(ctl, reservation)?;
-            #[cfg(test)]
-            memory::probe::at(memory::probe::Point::Publishing);
-            ctl.check()?;
-            // The initializer mutex excludes competing publishers. A complete CSR is
-            // retained by Graph; only the current call's charge lives in the handle.
-            let OwnedCsr { csr, reservation } = owner;
-            let _ = self.inn.set(csr);
-            drop(guard);
-            return Ok(Incoming {
-                csr: self.inn.get().unwrap(),
-                _reservation: Some(reservation),
-            });
-        }
-        drop(guard);
-        Ok(Incoming {
-            csr: self.inn.get().unwrap(),
-            _reservation: Some(reservation),
-        })
+        self.as_view().inn(ctl)
     }
 
     /// Immutable base projection storage, independent of lazy incoming initialization.
     #[doc(hidden)]
     pub fn base_bytes(&self) -> Result<u64> {
-        memory::sum(&[
-            memory::bytes::<u64>(self.ids.capacity())?,
-            self.out.retained_bytes()?,
-        ])
+        self.as_view().base_bytes(self.ids.capacity())
     }
 
     #[doc(hidden)]
     pub fn cache_bytes(&self) -> Result<u64> {
-        memory::sum(&[
-            self.base_bytes()?,
-            if self.symmetric {
-                0
-            } else {
-                self.out.transpose_bytes()?
-            },
-        ])
+        self.as_view().cache_bytes(self.ids.capacity())
     }
 
     /// Bytes the graph takes now.
     pub fn bytes(&self) -> u64 {
-        self.ids.len() as u64 * 8 + self.out.bytes() + self.inn.get().map_or(0, |i| i.bytes())
+        self.as_view().bytes()
     }
 
     /// Advisory size estimate for compatibility. Construction admits each actual
@@ -494,8 +689,7 @@ impl Graph {
                 w: weights.map(Buffer::into_output),
             },
             symmetric: raw.symmetric,
-            inn: OnceLock::new(),
-            inn_init: parking_lot::Mutex::new(()),
+            inn: IncomingCache::default(),
         })
     }
 
@@ -503,121 +697,14 @@ impl Graph {
     /// self-loops, holding an edge in both rows. The rows are charged to the call for
     /// the whole call.
     pub fn simple(&self, ctl: &Control) -> Result<Csr> {
-        let n = self.n();
-        let incoming = self.inn(ctl)?;
-        let inn = &*incoming;
-        let cap = self
-            .out
-            .nnz()
-            .checked_mul(if self.symmetric { 1 } else { 2 })
-            .ok_or_else(|| super::bad("projection", "edge count overflows"))?;
-        let mut off = Buffer::<u64>::zeroed("simple-offsets", n + 1, ctl)?;
-        let mut adj = Buffer::<u32>::new("simple-edges", cap, ctl)?;
-        let mut work = Work::new(ctl)?;
-        let mut counted = false;
-        for u in 0..n as u32 {
-            // The rows of a block of a symmetric graph are counted at once while they
-            // stay within an interval. Other rows are counted one by one.
-            if (u as usize).is_multiple_of(super::BLOCK) {
-                let (lo, hi) = (u as usize, (u as usize + super::BLOCK).min(n));
-                counted = self.symmetric && work.rows(&self.out.off, lo, hi, "simple-rows")?;
-            }
-            if !counted {
-                let units = self.out.deg(u) + if self.symmetric { 0 } else { inn.deg(u) };
-                work.tick_n(units + 1, "simple-rows")?;
-            }
-            let start = adj.len();
-            if self.symmetric {
-                for &v in self.out.row(u) {
-                    if v != u {
-                        adj.push(v)?;
-                    }
-                }
-            } else {
-                merge_rows(self.out.row(u), inn.row(u), &mut adj)?;
-                // the merge may hold u itself
-                let mut w = start;
-                for r in start..adj.len() {
-                    if adj[r] != u {
-                        adj[w] = adj[r];
-                        w += 1;
-                    }
-                }
-                adj.truncate(w);
-            }
-            // sorted rows: drop repeats
-            let mut last = u32::MAX;
-            let mut w = start;
-            for r in start..adj.len() {
-                if adj[r] != last {
-                    last = adj[r];
-                    adj[w] = last;
-                    w += 1;
-                }
-            }
-            adj.truncate(w);
-            off[u as usize + 1] = adj.len() as u64;
-        }
-        Ok(Csr {
-            off: off.into_output(),
-            adj: adj.into_output(),
-            w: None,
-        })
+        self.as_view().simple(ctl)
     }
 
     /// The graph read as undirected and weighted: rows without self-loops, parallel edges
     /// merged by summing their weights (1 for an edge without one). An edge of a directed
     /// graph is held in both rows. The rows are charged to the call for the whole call.
     pub fn weighted_sym(&self, ctl: &Control) -> Result<Csr> {
-        let n = self.n();
-        let incoming = self.inn(ctl)?;
-        let inn = &*incoming;
-        let cap = self
-            .out
-            .nnz()
-            .checked_mul(if self.symmetric { 1 } else { 2 })
-            .ok_or_else(|| super::bad("projection", "edge count overflows"))?;
-        let mut off = Buffer::<u64>::zeroed("weighted-offsets", n + 1, ctl)?;
-        let mut adj = Buffer::<u32>::new("weighted-edges", cap, ctl)?;
-        let mut ws = Buffer::<f32>::new("weighted-weights", cap, ctl)?;
-        let mut tmp: Growing<(u32, f32)> = Growing::new("weighted-row", ctl)?;
-        let mut work = Work::new(ctl)?;
-        for u in 0..n as u32 {
-            tmp.clear();
-            let rows: &[&Csr] = if self.symmetric {
-                &[&self.out]
-            } else {
-                &[&self.out, inn]
-            };
-            for csr in rows {
-                let (r, w) = (csr.row(u), csr.wrow(u));
-                work.tick_n(r.len() + 1, "weighted-rows")?;
-                tmp.reserve(r.len())?;
-                for (i, &v) in r.iter().enumerate() {
-                    if v != u {
-                        tmp.push((v, w.map_or(1.0, |w| w[i])))?;
-                    }
-                }
-            }
-            tmp.sort_unstable_by(|a, b| a.0.cmp(&b.0).then(a.1.to_bits().cmp(&b.1.to_bits())));
-            let mut i = 0;
-            while i < tmp.len() {
-                let v = tmp[i].0;
-                let mut s = 0f32;
-                while i < tmp.len() && tmp[i].0 == v {
-                    s += tmp[i].1;
-                    i += 1;
-                }
-                adj.push(v)?;
-                ws.push(s)?;
-            }
-            off[u as usize + 1] = adj.len() as u64;
-        }
-        Ok(Csr {
-            off: off.into_output(),
-            adj: adj.into_output(),
-            w: Some(ws.into_output()),
-        })
+        self.as_view().weighted_sym(ctl)
     }
 }
 

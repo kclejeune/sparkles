@@ -201,12 +201,12 @@ mod observed {
             early.clone(),
         );
         set_check_observer(Some(Arc::new(move |file, _, event, _| {
-            let node = file.ends_with("/algo/node2vec.rs");
+            let node = file.ends_with("sparkles-graph/src/node2vec.rs");
             if node && event == CheckOutcome::Passed {
                 e.store(true, Ordering::SeqCst);
             }
             let boundary = if slot {
-                file.ends_with("/algo/pool.rs")
+                file.ends_with("sparkles-graph/src/pool.rs")
                     && event == CheckOutcome::Before
                     && checks.fetch_add(1, Ordering::SeqCst) == 2
             } else {

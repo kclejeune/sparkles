@@ -40,6 +40,16 @@ pub struct Output {
 }
 
 pub fn run(g: &Graph, p: &Params, par: &Par, ctl: &Control) -> Result<Output> {
+    run_view(g.as_view(), p, par, ctl)
+}
+
+#[doc(hidden)]
+pub fn run_view(
+    g: super::graph::GraphView<'_>,
+    p: &Params,
+    par: &Par,
+    ctl: &Control,
+) -> Result<Output> {
     if !(0.0..1.0).contains(&p.damping) {
         return Err(bad("pageRank", "dampingFactor must be in [0, 1)"));
     }
@@ -55,7 +65,7 @@ pub fn run(g: &Graph, p: &Params, par: &Par, ctl: &Control) -> Result<Output> {
     }
     let incoming = g.inn(ctl)?;
     let inn = &*incoming;
-    let out = &g.out;
+    let out = g.out;
     let weighted = out.w.is_some();
     let mut work = Work::new(ctl)?;
     let mut outw = Buffer::new("pagerank-out-weights", n, ctl)?;

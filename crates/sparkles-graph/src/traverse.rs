@@ -1,5 +1,6 @@
 //! Breadth-first depths and single-source shortest paths (spec F14 §4).
 
+use super::graph::GraphView;
 use super::memory::{Buffer, Growing, Heap, Work};
 use super::{BLOCK, CHECK_EVERY, Control, Graph, Par, bad};
 use crate::Result;
@@ -11,6 +12,11 @@ pub const UNREACHED: u32 = u32::MAX;
 /// The depth of each node from the nearest source (`UNREACHED` when no source reaches it).
 /// Levels are expanded in parallel, and the depths do not depend on the order within one.
 pub fn bfs(g: &Graph, sources: &[u32], par: &Par, ctl: &Control) -> Result<Vec<u32>> {
+    bfs_view(g.as_view(), sources, par, ctl)
+}
+
+#[doc(hidden)]
+pub fn bfs_view(g: GraphView<'_>, sources: &[u32], par: &Par, ctl: &Control) -> Result<Vec<u32>> {
     let n = g.n();
     let depth = Buffer::collect(
         "bfs-depth",
@@ -88,9 +94,14 @@ pub fn bfs(g: &Graph, sources: &[u32], par: &Par, ctl: &Control) -> Result<Vec<u
 /// infinity. A negative weight fails the call. The heap holds one entry per improved
 /// distance, up to one per edge, and its capacity is charged to the call as it grows.
 pub fn sssp(g: &Graph, sources: &[u32], par: &Par, ctl: &Control) -> Result<Vec<f64>> {
+    sssp_view(g.as_view(), sources, par, ctl)
+}
+
+#[doc(hidden)]
+pub fn sssp_view(g: GraphView<'_>, sources: &[u32], par: &Par, ctl: &Control) -> Result<Vec<f64>> {
     let n = g.n();
     let Some(w) = &g.out.w else {
-        let depth = bfs(g, sources, par, ctl)?;
+        let depth = bfs_view(g, sources, par, ctl)?;
         let mut work = Work::new(ctl)?;
         let mut out = Buffer::new("sssp-output", n, ctl)?;
         for d in depth {

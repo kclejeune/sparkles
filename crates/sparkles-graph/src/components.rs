@@ -3,6 +3,7 @@
 //! Components are numbered from 0 in the order of their smallest node, so the numbers
 //! are stable for a commit and a projection.
 
+use super::graph::GraphView;
 use super::memory::{Buffer, Growing, Work};
 use super::{BLOCK, CHECK_EVERY, Control, Graph, Par};
 use crate::Result;
@@ -44,6 +45,11 @@ fn number(n: usize, mut root: impl FnMut(usize) -> u32, ctl: &Control) -> Result
 /// larger root always links under the smaller one, so a component's root is its smallest
 /// node whatever the order of the unions.
 pub fn wcc(g: &Graph, par: &Par, ctl: &Control) -> Result<Components> {
+    wcc_view(g.as_view(), par, ctl)
+}
+
+#[doc(hidden)]
+pub fn wcc_view(g: GraphView<'_>, par: &Par, ctl: &Control) -> Result<Components> {
     let n = g.n();
     let parent_buffer = Buffer::collect("wcc-parent", n, (0..n as u32).map(AtomicU32::new), ctl)?;
     // the hot loops index a plain slice
@@ -96,6 +102,11 @@ pub fn wcc(g: &Graph, par: &Par, ctl: &Control) -> Result<Components> {
 
 /// Strongly connected components: Tarjan's algorithm with an explicit stack.
 pub fn scc(g: &Graph, ctl: &Control) -> Result<Components> {
+    scc_view(g.as_view(), ctl)
+}
+
+#[doc(hidden)]
+pub fn scc_view(g: GraphView<'_>, ctl: &Control) -> Result<Components> {
     let n = g.n();
     const UNSEEN: u32 = u32::MAX;
     let mut index = Buffer::splat("scc-index", n, UNSEEN, ctl)?;

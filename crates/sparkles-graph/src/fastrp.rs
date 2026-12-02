@@ -52,6 +52,16 @@ fn normalize(v: &mut [f32]) {
 
 /// The embeddings, `dimension` values for each node, in node order.
 pub fn run(g: &Graph, p: &Params, par: &Par, ctl: &Control) -> Result<Vec<f32>> {
+    run_view(g.as_view(), p, par, ctl)
+}
+
+#[doc(hidden)]
+pub fn run_view(
+    g: super::graph::GraphView<'_>,
+    p: &Params,
+    par: &Par,
+    ctl: &Control,
+) -> Result<Vec<f32>> {
     let d = p.dimension;
     if d == 0 {
         return Err(bad("fastRP", "dimension must be above 0"));

@@ -17,6 +17,16 @@ pub struct Output {
 }
 
 pub fn run(g: &Graph, max_iterations: u32, par: &Par, ctl: &Control) -> Result<Output> {
+    run_view(g.as_view(), max_iterations, par, ctl)
+}
+
+#[doc(hidden)]
+pub fn run_view(
+    g: super::graph::GraphView<'_>,
+    max_iterations: u32,
+    par: &Par,
+    ctl: &Control,
+) -> Result<Output> {
     let n = g.n();
     let mut label = Buffer::collect("labelprop-label", n, 0..n as u32, ctl)?;
     let mut next = Buffer::<u32>::zeroed("labelprop-next", n, ctl)?;
@@ -31,11 +41,7 @@ pub fn run(g: &Graph, max_iterations: u32, par: &Par, ctl: &Control) -> Result<O
             let mut work = Work::new(ctl)?;
             // the labels around one node, charged as the largest row needs
             let mut seen: Growing<(u32, f64)> = Growing::new("labelprop-seen", ctl)?;
-            let sides: &[&super::Csr] = if g.symmetric {
-                &[&g.out]
-            } else {
-                &[&g.out, inn]
-            };
+            let sides: &[&super::Csr] = if g.symmetric { &[g.out] } else { &[g.out, inn] };
             // the rows of the chunk are counted at once while they stay within an interval
             let hi = lo + chunk.len();
             let mut counted = [true; 2];

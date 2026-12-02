@@ -10,6 +10,7 @@
 //! additions that cannot retain a strict increase in f64 arithmetic.
 
 use super::Rng;
+use super::graph::GraphView;
 use super::memory::{Buffer, Heap, Work};
 use super::traverse::OrdF64;
 use super::{CHECK_EVERY, Control, Graph, Par, bad};
@@ -24,6 +25,11 @@ pub struct Params {
 }
 
 pub fn run(g: &Graph, p: &Params, par: &Par, ctl: &Control) -> Result<Vec<f64>> {
+    run_view(g.as_view(), p, par, ctl)
+}
+
+#[doc(hidden)]
+pub fn run_view(g: GraphView<'_>, p: &Params, par: &Par, ctl: &Control) -> Result<Vec<f64>> {
     let n = g.n();
     let weighted = g.out.w.is_some();
     if let Some(w) = &g.out.w {
@@ -133,7 +139,7 @@ impl Search {
         Ok(())
     }
 
-    fn bfs(&mut self, g: &Graph, s: u32, work: &mut Work<'_>) -> Result<()> {
+    fn bfs(&mut self, g: GraphView<'_>, s: u32, work: &mut Work<'_>) -> Result<()> {
         self.reset(work)?;
         self.dist[s as usize] = 0.0;
         self.sigma[s as usize] = 1.0;
@@ -158,7 +164,7 @@ impl Search {
         Ok(())
     }
 
-    fn dijkstra(&mut self, g: &Graph, s: u32, work: &mut Work<'_>) -> Result<()> {
+    fn dijkstra(&mut self, g: GraphView<'_>, s: u32, work: &mut Work<'_>) -> Result<()> {
         self.reset(work)?;
         self.dist[s as usize] = 0.0;
         self.sigma[s as usize] = 1.0;

@@ -53,6 +53,8 @@ pub mod dict {
 
     pub use sparkles_text::dict::{FORMAT_VERSION, Layout, dir, path_of, set_dir};
 
+    static LOADED: parking_lot::Mutex<Vec<Arc<Dictionary>>> = parking_lot::Mutex::new(Vec::new());
+
     /// A compiled dictionary in memory.
     pub struct Dictionary {
         inner: Arc<sparkles_text::dict::Dictionary>,
@@ -93,7 +95,26 @@ pub mod dict {
     /// The installed dictionary of an analyzer (`ja-dict`, …), read once per file version.
     pub fn load(name: &str) -> Result<Arc<Dictionary>> {
         let inner = sparkles_text::dict::load(name)?;
-        Ok(Arc::new(Dictionary::from_arc(inner)))
+        let mut stale = Vec::new();
+        let d = {
+            let mut loaded = LOADED.lock();
+            if let Some(d) = loaded.iter().find(|d| Arc::ptr_eq(&d.inner, &inner)) {
+                return Ok(d.clone());
+            }
+            let mut i = 0;
+            while i < loaded.len() {
+                if Arc::strong_count(&loaded[i].inner) <= 1 {
+                    stale.push(loaded.swap_remove(i));
+                } else {
+                    i += 1;
+                }
+            }
+            let d = Arc::new(Dictionary::from_arc(inner));
+            loaded.push(d.clone());
+            d
+        };
+        drop(stale);
+        Ok(d)
     }
 
     /// Writes a compiled dictionary as an analyzer's installed one, replacing any, and

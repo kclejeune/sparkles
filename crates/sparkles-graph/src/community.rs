@@ -453,6 +453,11 @@ fn split_connected(g: &Csr, labels: &[u32], ctl: &Control) -> Result<Buffer<u32>
 }
 
 pub fn run(g: &Graph, p: &Params, ctl: &Control) -> Result<Output> {
+    run_view(g.as_view(), p, ctl)
+}
+
+#[doc(hidden)]
+pub fn run_view(g: super::graph::GraphView<'_>, p: &Params, ctl: &Control) -> Result<Output> {
     if p.resolution <= 0.0 {
         return Err(bad("louvain", "resolution must be above 0"));
     }

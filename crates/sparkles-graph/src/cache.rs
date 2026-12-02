@@ -20,13 +20,15 @@ static LIMIT: AtomicU64 = AtomicU64::new(256 << 20);
 /// cache off.
 pub fn set_limit(bytes: u64) {
     LIMIT.store(bytes, Ordering::Relaxed);
-    let mut c = CACHE.lock();
-    c.shrink(bytes);
+    let evicted = {
+        let mut c = CACHE.lock();
+        c.shrink(bytes)
+    };
+    drop(evicted);
 }
 
 struct Entry {
-    graph: Arc<Graph>,
-    owner: Option<Arc<dyn Any + Send + Sync>>,
+    value: Arc<dyn Any + Send + Sync>,
     bytes: u64,
     used: u64,
 }
@@ -39,7 +41,8 @@ struct Cache {
 }
 
 impl Cache {
-    fn shrink(&mut self, limit: u64) {
+    fn shrink(&mut self, limit: u64) -> Vec<Entry> {
+        let mut evicted = Vec::new();
         while self.bytes > limit {
             let Some(k) = self
                 .map
@@ -51,8 +54,10 @@ impl Cache {
             };
             if let Some(e) = self.map.remove(&k) {
                 self.bytes -= e.bytes;
+                evicted.push(e);
             }
         }
+        evicted
     }
 }
 
@@ -61,63 +66,63 @@ static CACHE: std::sync::LazyLock<Mutex<Cache>> =
 
 /// The cached projection under `key`.
 pub fn get(key: &str) -> Option<Arc<Graph>> {
-    let mut c = CACHE.lock();
-    c.tick += 1;
-    let tick = c.tick;
-    c.map.get_mut(key).map(|e| {
-        e.used = tick;
-        e.graph.clone()
-    })
+    get_owner::<Graph>(key)
 }
 
 #[doc(hidden)]
 pub fn get_owner<T: Send + Sync + 'static>(key: &str) -> Option<Arc<T>> {
     let mut c = CACHE.lock();
-    c.tick += 1;
-    let tick = c.tick;
-    let entry = c.map.get_mut(key)?;
-    entry.used = tick;
-    entry
-        .owner
-        .as_ref()
-        .and_then(|o| Arc::downcast::<T>(o.clone()).ok())
+    let cache = &mut *c;
+    let entry = cache.map.get_mut(key)?;
+    if !entry.value.as_ref().is::<T>() {
+        return None;
+    }
+    let value = Arc::downcast::<T>(entry.value.clone()).ok()?;
+    cache.tick += 1;
+    entry.used = cache.tick;
+    Some(value)
 }
 
 /// Keep `graph` under `key`, evicting the least recently used projections to make room.
 pub fn put(key: String, graph: Arc<Graph>) {
-    put_entry(key, graph, None);
-}
-
-#[doc(hidden)]
-pub fn put_with_owner<T: Send + Sync + 'static>(key: String, graph: Arc<Graph>, owner: Arc<T>) {
-    put_entry(key, graph, Some(owner));
-}
-
-fn put_entry(key: String, graph: Arc<Graph>, owner: Option<Arc<dyn Any + Send + Sync>>) {
-    let limit = LIMIT.load(Ordering::Relaxed);
     // Fixed future retention, whether or not incoming rows are already initialized.
     let Ok(bytes) = graph.cache_bytes() else {
         return;
     };
+    put_entry(key, bytes, graph);
+}
+
+#[doc(hidden)]
+pub fn put_owner<T: Send + Sync + 'static>(key: String, bytes: u64, owner: Arc<T>) {
+    put_entry(key, bytes, owner);
+}
+
+fn put_entry(key: String, bytes: u64, value: Arc<dyn Any + Send + Sync>) {
+    let limit = LIMIT.load(Ordering::Relaxed);
     if bytes > limit {
         return;
     }
-    let mut c = CACHE.lock();
-    c.tick += 1;
-    let tick = c.tick;
-    if let Some(old) = c.map.insert(
-        key,
-        Entry {
-            graph,
-            owner,
-            bytes,
-            used: tick,
-        },
-    ) {
-        c.bytes -= old.bytes;
-    }
-    c.bytes += bytes;
-    c.shrink(limit);
+    let (replaced, evicted) = {
+        let mut c = CACHE.lock();
+        c.tick += 1;
+        let tick = c.tick;
+        let replaced = c.map.insert(
+            key,
+            Entry {
+                value,
+                bytes,
+                used: tick,
+            },
+        );
+        if let Some(old) = &replaced {
+            c.bytes -= old.bytes;
+        }
+        c.bytes += bytes;
+        let evicted = c.shrink(limit);
+        (replaced, evicted)
+    };
+    drop(replaced);
+    drop(evicted);
 }
 
 /// The bytes and the number of projections the cache holds.
@@ -128,9 +133,12 @@ pub fn stats() -> (u64, usize) {
 
 /// Drop every cached projection.
 pub fn clear() {
-    let mut c = CACHE.lock();
-    c.map.clear();
-    c.bytes = 0;
+    let entries = {
+        let mut c = CACHE.lock();
+        c.bytes = 0;
+        std::mem::take(&mut c.map)
+    };
+    drop(entries);
 }
 
 #[cfg(test)]
@@ -139,8 +147,20 @@ mod tests {
     use super::super::{Aggregate, Control, Par, RawEdges};
     use super::*;
 
+    static TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    struct CacheReset;
+    impl Drop for CacheReset {
+        fn drop(&mut self) {
+            set_limit(256 << 20);
+            clear();
+        }
+    }
+
     #[test]
     fn evicts_the_least_recently_used() {
+        let _lock = TEST_LOCK.lock();
+        let _reset = CacheReset;
         clear();
         let g = Arc::new(digraph(100, &[(0, 1)]));
         let one = g.bytes() + g.out.bytes();
@@ -152,8 +172,6 @@ mod tests {
         assert!(get("a").is_some());
         assert!(get("b").is_none(), "b was the least recently used");
 
-        // The sole cache test also checks the retained Sum weights and the capacity
-        // reserved for their later transpose, without another global-cache test.
         clear();
         let g = Arc::new(
             Graph::build(
@@ -197,8 +215,60 @@ mod tests {
         assert!(get("already-transposed").is_some());
         assert_eq!(stats(), (before, 1));
         assert_eq!(before, 120);
+    }
 
-        set_limit(256 << 20);
+    #[test]
+    fn drops_owners_outside_cache_lock() {
+        let _lock = TEST_LOCK.lock();
+        let _reset = CacheReset;
         clear();
+        set_limit(1024);
+
+        type DropLog = Arc<Mutex<Vec<(&'static str, (u64, usize))>>>;
+
+        struct ReentrantDrop {
+            label: &'static str,
+            observed: DropLog,
+        }
+
+        impl Drop for ReentrantDrop {
+            fn drop(&mut self) {
+                let s = stats();
+                self.observed.lock().push((self.label, s));
+            }
+        }
+
+        let observed = Arc::new(Mutex::new(Vec::new()));
+        let owner = |label| {
+            Arc::new(ReentrantDrop {
+                label,
+                observed: observed.clone(),
+            })
+        };
+
+        // 1. clear() must release owners after releasing the cache lock.
+        put_owner("clear".into(), 100, owner("clear"));
+        clear();
+
+        // 2. Replacing an existing key must drop the previous owner outside the lock.
+        put_owner("key".into(), 100, owner("replaced"));
+        put_owner("key".into(), 200, owner("replacement"));
+
+        // 3. LRU eviction during put_owner must drop evicted owners outside the lock.
+        set_limit(250);
+        put_owner("other".into(), 150, owner("evicted-by-put"));
+
+        // 4. Shrinking via set_limit must drop evicted owners outside the lock.
+        set_limit(50);
+
+        assert_eq!(
+            *observed.lock(),
+            vec![
+                ("clear", (0, 0)),
+                ("replaced", (200, 1)),
+                ("replacement", (150, 1)),
+                ("evicted-by-put", (0, 0)),
+            ]
+        );
     }
 }
