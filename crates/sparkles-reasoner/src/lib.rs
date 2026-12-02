@@ -496,7 +496,20 @@ fn derive(
     graphs: &[Id],
     opts: &ReasonOptions,
 ) -> anyhow::Result<Derivation> {
-    exec.install(|| derive_here(snap, profile, extras, graphs, opts))
+    let budget = Budget::new(opts.max_memory);
+    derive_with_budget(exec, snap, profile, extras, graphs, opts, budget)
+}
+
+fn derive_with_budget(
+    exec: &pool::Exec,
+    snap: Arc<Snapshot>,
+    profile: &Profile,
+    extras: &Extras,
+    graphs: &[Id],
+    opts: &ReasonOptions,
+    budget: Arc<Budget>,
+) -> anyhow::Result<Derivation> {
+    exec.install(|| derive_here(snap, profile, extras, graphs, opts, budget))
 }
 
 fn derive_here(
@@ -505,10 +518,10 @@ fn derive_here(
     extras: &Extras,
     graphs: &[Id],
     opts: &ReasonOptions,
+    budget: Arc<Budget>,
 ) -> anyhow::Result<Derivation> {
     let rules = profile_rules(profile, extras)?;
     progress(opts, 0.0, "reading the input graphs");
-    let budget = Budget::new(opts.max_memory);
     let base = Arc::new(facts::Base::new(snap.clone(), graphs)?);
     let mut g = graph::Graph::with_base(base.clone());
     g.set_budget(&budget)?;
@@ -1493,6 +1506,7 @@ fn materialize_admitted(
             generalized_saved: None,
             written: w,
             warnings,
+            final_warnings: None,
             method: Method::Full,
             fallback: fallback_reason.as_ref().map(ToString::to_string),
             changes: None,
@@ -1684,6 +1698,7 @@ fn materialize_admitted(
         generalized_saved: None,
         written: w,
         warnings,
+        final_warnings: None,
         method: Method::Full,
         fallback: fallback_reason.as_ref().map(ToString::to_string),
         changes: None,
@@ -1912,6 +1927,9 @@ struct Done {
     rules: usize,
     iterations: usize,
     warnings: WorkingWarnings,
+    /// Pre-admitted final report warnings (`resolved.warnings` + `warnings`) when already
+    /// admitted inside the incremental pass before mutating `txn`.
+    final_warnings: Option<WorkingWarnings>,
     method: Method,
     fallback: Option<String>,
     changes: Option<Changes>,
@@ -1932,8 +1950,41 @@ struct Written {
     /// with its charge
     change: Option<(InferredChange, Held)>,
     /// decoded signed triple deltas for an incremental write, captured for pre-commit
-    /// parity and post-commit generation-change Z-set translation
-    change_triples: Option<Vec<(Triple, i64)>>,
+    /// parity and post-commit generation-change Z-set translation, with its charge
+    change_triples: Option<(Vec<(Triple, i64)>, Held)>,
+}
+
+/// Fault modes for post-translation published Z-set ID validation tests.
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TestPostTranslationZSetFault {
+    /// Corrupt the first emitted Z-set entry's subject ID after publication so validation
+    /// detects a mismatch.
+    CorruptId,
+    /// Inject a simulated storage probe error during post-publication validation.
+    StorageError,
+}
+
+thread_local! {
+    static TEST_POST_COMMIT_HOOK: std::cell::RefCell<Option<Arc<dyn Fn() + Send + Sync>>> =
+        const { std::cell::RefCell::new(None) };
+    static TEST_POST_TRANSLATION_ZSET_FAULT: std::cell::Cell<Option<TestPostTranslationZSetFault>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// Install a thread-local callback invoked immediately after `commit_with_snapshot()` and
+/// before post-commit epoch capture. For deterministic concurrency tests.
+#[doc(hidden)]
+pub fn test_set_post_commit_hook(hook: Option<Arc<dyn Fn() + Send + Sync>>) {
+    TEST_POST_COMMIT_HOOK.with(|slot| {
+        *slot.borrow_mut() = hook;
+    });
+}
+
+/// Install a thread-local post-translation Z-set validation fault. For tests.
+#[doc(hidden)]
+pub fn test_set_post_translation_zset_fault(fault: Option<TestPostTranslationZSetFault>) {
+    TEST_POST_TRANSLATION_ZSET_FAULT.with(|slot| slot.set(fault));
 }
 
 /// A change of [`INFERRED_GRAPH`]: triples with weights `+1` and `-1`.
@@ -2011,9 +2062,19 @@ fn finish(
         }
         // Required report storage must be admitted while the transaction can still
         // roll back. Keep the complete warning owner alive through commit/transfer.
-        let mut warnings = WorkingWarnings::try_clone_from(&resolved.warnings, &done.budget)?;
-        warnings.extend_borrowed(done.warnings.as_slice())?;
-        done.budget.check_peak()?;
+        let warnings = match done.final_warnings {
+            Some(pre_admitted) => {
+                done.budget.check_peak()?;
+                pre_admitted
+            }
+            None => {
+                let mut warnings =
+                    WorkingWarnings::try_clone_from(&resolved.warnings, &done.budget)?;
+                warnings.extend_borrowed(done.warnings.as_slice())?;
+                done.budget.check_peak()?;
+                warnings
+            }
+        };
 
         // Atomic pre-commit parity verification: runs while holding the writer lock
         // against the exact locked `snap` and the independently read staged `txn` graph
@@ -2032,7 +2093,10 @@ fn finish(
                 &opts.inputs,
                 done.written.inferred,
                 done.method,
-                done.written.change_triples.as_deref(),
+                done.written
+                    .change_triples
+                    .as_ref()
+                    .map(|(v, _)| v.as_slice()),
                 done.written.change.as_ref().map(|(c, _)| c.as_slice()),
                 parity_cfg,
             )?;
@@ -2051,7 +2115,7 @@ fn finish(
         };
         Ok((warnings, parity))
     })();
-    let (warnings, mut parity) = match checked {
+    let (warnings, parity) = match checked {
         Ok(ok) => ok,
         Err(e) => {
             // a shacl-af run interned the terms its rules computed: nothing commits them
@@ -2069,15 +2133,18 @@ fn finish(
     if let Some(guard) = cache_guard {
         guard.disarm();
     }
+    if let Some(hook) = TEST_POST_COMMIT_HOOK.with(|slot| slot.borrow().clone()) {
+        hook();
+    }
     laps.lap("commit");
     let committed_epoch = contract::DerivationEpoch::from_store(store, &committed_snap);
     // If a bulk insert rebuilt the storage generation on commit, translate emitted Z-set
     // IDs into the new generation (or report unavailability if removed terms disappeared).
     let mut zset_unavailable_reason: Option<String> = None;
-    let inferred_change = if let Some((orig, _held)) = done.written.change {
+    let mut inferred_change = if let Some((orig, _held)) = done.written.change {
         if committed_snap.generation.uid == snap.generation.uid {
             Some(orig)
-        } else if let Some(change_triples) = &done.written.change_triples {
+        } else if let Some((change_triples, _)) = &done.written.change_triples {
             let mut translated = Vec::with_capacity(change_triples.len());
             let mut ok = true;
             for (t, w) in change_triples {
@@ -2114,37 +2181,50 @@ fn finish(
     };
 
     // Validate emitted Z-set IDs directly against the published generation `committed_snap`.
+    // The graph is already durably committed, so any post-publication ID mismatch or probe
+    // error MUST withhold the offending Z-set with an explicit `zset_unavailable_reason`
+    // and preserve the committed outcome rather than turning a durable commit into an
+    // apparent atomic refusal.
     if let Some(parity_cfg) = &controls.parity
         && parity_cfg.mode == contract::ParityMode::CompareAgainstBoundedFull
         && parity_cfg.verify_zset
-        && let Some(zset) = inferred_change.as_deref()
-        && let Some(change_triples) = done.written.change_triples.as_deref()
-        && let Some(err_msg) =
-            contract::validate_emitted_zset_in_snapshot(&committed_snap, zset, change_triples)?
-        && let Some(ref mut rep) = parity
+        && let Some(mut zset) = inferred_change.take()
     {
-        rep.passed = false;
-        match &mut rep.mismatch {
-            Some(m) => m.zset_mismatch = Some(err_msg),
-            None => {
-                rep.mismatch = Some(contract::ParityMismatch {
-                    extra_in_maintained: Vec::new(),
-                    missing_from_maintained: Vec::new(),
-                    extra_count: 0,
-                    missing_count: 0,
-                    maintained_count: done.written.inferred,
-                    reference_count: done.written.inferred,
-                    reported_count: done.written.inferred,
-                    count_mismatch: false,
-                    zset_mismatch: Some(err_msg),
-                });
-            }
+        let fault = TEST_POST_TRANSLATION_ZSET_FAULT.with(|slot| slot.get());
+        if matches!(fault, Some(TestPostTranslationZSetFault::CorruptId))
+            && let Some((ids, _)) = zset.first_mut()
+        {
+            ids[0] = Id::UNDEF;
         }
-        if parity_cfg.fail_on_mismatch {
-            return Err(contract::ParityViolation {
-                report: Box::new(rep.clone()),
+        let validation = if matches!(fault, Some(TestPostTranslationZSetFault::StorageError)) {
+            Err(anyhow::anyhow!(
+                "injected post-publication membership probe storage error"
+            ))
+        } else if let Some((change_triples, _)) = &done.written.change_triples {
+            let post_budget = Budget::new(parity_cfg.limits.max_memory_bytes);
+            contract::validate_emitted_zset_in_snapshot_budgeted(
+                &committed_snap,
+                &zset,
+                change_triples,
+                Some(&post_budget),
+            )
+        } else {
+            Ok(None)
+        };
+        match validation {
+            Ok(None) => {
+                inferred_change = Some(zset);
             }
-            .into());
+            Ok(Some(err_msg)) => {
+                zset_unavailable_reason = Some(format!(
+                    "post-publication emitted Z-set ID validation failed: {err_msg}"
+                ));
+            }
+            Err(err) => {
+                zset_unavailable_reason = Some(format!(
+                    "post-publication emitted Z-set ID validation errored: {err:#}"
+                ));
+            }
         }
     }
 
@@ -2595,7 +2675,7 @@ fn update_closure(
             base_scans = base_scans.max(b.scans());
         }
         laps.lap("witnesses");
-        progress(opts, 0.8, "writing inferred graph");
+        progress(opts, 0.8, "writing inferred graph (incremental)");
         let candidates = up
             .deleted
             .iter()
@@ -2609,23 +2689,33 @@ fn update_closure(
             .parity
             .as_ref()
             .is_some_and(|p| p.mode == contract::ParityMode::CompareAgainstBoundedFull);
-        let written = write_changes(
+        // Prepare and admit all write buffers, decoded delta triples, `max_inferred`,
+        // and final report warnings BEFORE mutating `txn`, so any memory refusal or
+        // limit failure leaves `txn` completely clean for bounded full fallback while
+        // preserving attempted incremental telemetry.
+        let prepared = prepare_changes(
             exec,
             txn,
             snap,
             &closure,
             candidates,
             &budget,
+            opts.max_inferred,
             opts.inferred_change,
             opts.inferred_change || capture_parity,
         )?;
-        if written.inferred as usize > opts.max_inferred {
-            return Err(InferredLimitExceeded {
-                limit: opts.max_inferred,
-                context: format!(" ({} inferred after incremental update)", written.inferred),
-            }
-            .into());
+        if !generalized.is_empty() {
+            warnings.push_fmt(format_args!(
+                "{} derived generalized triples (literal subjects or non-IRI predicates) were not written",
+                generalized.len()
+            ))?;
         }
+        warnings.extend_borrowed(inspected)?;
+        let mut final_warnings = WorkingWarnings::try_clone_from(&resolved.warnings, &budget)?;
+        final_warnings.extend_borrowed(warnings.as_slice())?;
+        budget.check_peak()?;
+
+        let written = apply_changes(txn, snap, &closure, prepared)?;
         laps.lap("write");
         let changes = Changes {
             base_added: ch.base_added.len() as u64,
@@ -2641,13 +2731,6 @@ fn update_closure(
             held_beside = up.held_beside,
             "incremental update"
         );
-        if !generalized.is_empty() {
-            warnings.push_fmt(format_args!(
-                "{} derived generalized triples (literal subjects or non-IRI predicates) were not written",
-                generalized.len()
-            ))?;
-        }
-        warnings.extend_borrowed(inspected)?;
         let telemetry = UpdateTelemetry {
             base_added: ch.base_added.len() as u64,
             base_removed: ch.base_removed.len() as u64,
@@ -2675,6 +2758,7 @@ fn update_closure(
                 rules: compiled.len(),
                 iterations: up.iterations,
                 warnings,
+                final_warnings: Some(final_warnings),
                 method: Method::Incremental,
                 fallback: None,
                 changes: Some(changes),
@@ -2686,28 +2770,38 @@ fn update_closure(
     post_advance
 }
 
-/// Candidates of [`write_changes`] from which their probes of the inferred graph run in
+/// Candidates of [`prepare_changes`] from which their probes of the inferred graph run in
 /// parallel.
 const PAR_PROBES: usize = 256;
 
-/// Bring the inferred graph in line with the closure for the triples that may have
-/// changed: a triple belongs there when it is live, derived (not explicit) and valid RDF.
-///
-/// Whether the inferred graph holds each candidate is read from the snapshot on the
-/// run's threads while the transaction has written nothing, since the transaction then
-/// reads the snapshot, and one candidate at a time otherwise.
+/// Prepared, fully memory-admitted write plan for [`INFERRED_GRAPH`], computed without
+/// mutating `txn` so any budget refusal before [`apply_changes`] leaves `txn` clean.
+struct PreparedChanges {
+    graph: Option<Id>,
+    before: u64,
+    insert: Vec<[u64; 3]>,
+    delete: Vec<[u64; 3]>,
+    report_change: bool,
+    capture_change_triples: bool,
+    _held: Held,
+    change_held: Option<Held>,
+    change_triples_held: Option<Held>,
+}
+
+/// Prepare the incremental changes to [`INFERRED_GRAPH`] and admit all required write,
+/// Z-set, and decoded-delta buffers under `budget` without mutating `txn`.
 #[allow(clippy::too_many_arguments)]
-fn write_changes<'a>(
+fn prepare_changes<'a>(
     exec: &pool::Exec,
-    txn: &mut sparkles_core::store::WriteTxn<'_>,
+    txn: &sparkles_core::store::WriteTxn<'_>,
     snap: &Snapshot,
     c: &incremental::Closure,
     candidates: impl Iterator<Item = &'a [u64; 3]>,
     budget: &Arc<Budget>,
+    max_inferred: usize,
     report_change: bool,
     capture_change_triples: bool,
-) -> anyhow::Result<Written> {
-    let mut w = Written::default();
+) -> anyhow::Result<PreparedChanges> {
     let defaults = c.defaults.as_ref();
     let graph = snap.lookup_iri(INFERRED_GRAPH);
     let fact = size_of::<[u64; 3]>();
@@ -2779,30 +2873,10 @@ fn write_changes<'a>(
         }
     };
     let mut insert: Vec<[u64; 3]> = Vec::new();
-    // the change, charged before each growth of its buffer
-    let collect_change = report_change || capture_change_triples;
-    let mut change: Option<(InferredChange, Held)> =
-        collect_change.then(|| (Vec::new(), Held::new(budget)));
-    let mut note = |t: [Id; 3], weight: i64| -> anyhow::Result<()> {
-        if let Some((v, h)) = change.as_mut() {
-            if v.len() == v.capacity() {
-                let elem = size_of::<([Id; 3], i64)>();
-                let old = v.capacity();
-                let new = (old * 2).max(4);
-                h.try_grow(new * elem)
-                    .map_err(|e| e.with_context(context()))?;
-                v.reserve_exact(new - v.len());
-                h.shrink(old * elem);
-            }
-            v.push((t, weight));
-        }
-        Ok(())
-    };
+    let mut delete: Vec<[u64; 3]> = Vec::new();
     for ((t, want), have) in cands.iter().zip(have) {
         if *want && !have {
             if insert.len() == insert.capacity() {
-                // the new buffer is charged before it is allocated, and the old one is
-                // released once it holds the facts
                 let old = insert.capacity();
                 let new = (old * 2).max(4);
                 held.try_grow(new * fact)
@@ -2812,10 +2886,15 @@ fn write_changes<'a>(
             }
             insert.push(*t);
         } else if !want && have {
-            let g = graph.expect("present");
-            txn.delete(quad(t, g))?;
-            w.removed += 1;
-            note([Id(t[0]), Id(t[1]), Id(t[2])], -1)?;
+            if delete.len() == delete.capacity() {
+                let old = delete.capacity();
+                let new = (old * 2).max(4);
+                held.try_grow(new * fact)
+                    .map_err(|e| e.with_context(context()))?;
+                delete.reserve_exact(new - delete.len());
+                held.shrink(old * fact);
+            }
+            delete.push(*t);
         }
     }
     drop(cands);
@@ -2823,31 +2902,130 @@ fn write_changes<'a>(
         Some(g) => snap.count(Perm::Gspo, &[g.0])?,
         None => 0,
     };
+    let inferred = before + insert.len() as u64 - delete.len() as u64;
+    if inferred as usize > max_inferred {
+        return Err(InferredLimitExceeded {
+            limit: max_inferred,
+            context: format!(" ({inferred} inferred after incremental update)"),
+        }
+        .into());
+    }
+    if !insert.is_empty() {
+        let quads_bytes = insert
+            .len()
+            .checked_mul(size_of::<[Id; 4]>())
+            .ok_or_else(|| anyhow::anyhow!("quad buffer allocation overflow"))?;
+        held.try_grow(quads_bytes)
+            .map_err(|e| e.with_context(context()))?;
+    }
+    let total_changes = insert.len().saturating_add(delete.len());
+    let collect_change = report_change || capture_change_triples;
+    let change_held = if collect_change {
+        let bytes = total_changes
+            .checked_mul(size_of::<([Id; 3], i64)>())
+            .ok_or_else(|| anyhow::anyhow!("inferred change buffer overflow"))?;
+        Some(Held::try_new(budget, bytes).map_err(|e| e.with_context(context()))?)
+    } else {
+        None
+    };
+    let change_triples_held = if capture_change_triples {
+        let mut ct_held = Held::try_new(
+            budget,
+            total_changes
+                .checked_mul(size_of::<(Triple, i64)>())
+                .ok_or_else(|| anyhow::anyhow!("decoded change buffer overflow"))?,
+        )
+        .map_err(|e| e.with_context(context()))?;
+        for t in delete.iter().chain(&insert) {
+            if let (Some(s), Some(Term::NamedNode(p)), Some(o)) =
+                (c.terms.term(t[0]), c.terms.term(t[1]), c.terms.term(t[2]))
+            {
+                let s = match s {
+                    Term::NamedNode(n) => oxrdf::NamedOrBlankNode::NamedNode(n),
+                    Term::BlankNode(b) => oxrdf::NamedOrBlankNode::BlankNode(b),
+                    other => anyhow::bail!("staged triple has non-subject term {other}"),
+                };
+                let triple = Triple::new(s, p, o);
+                ct_held
+                    .try_grow(contract::triple_approx_bytes(&triple))
+                    .map_err(|e| e.with_context(context()))?;
+            }
+        }
+        Some(ct_held)
+    } else {
+        None
+    };
+    Ok(PreparedChanges {
+        graph,
+        before,
+        insert,
+        delete,
+        report_change,
+        capture_change_triples,
+        _held: held,
+        change_held,
+        change_triples_held,
+    })
+}
+
+/// Apply an already memory-admitted [`PreparedChanges`] plan to `txn`.
+fn apply_changes(
+    txn: &mut sparkles_core::store::WriteTxn<'_>,
+    snap: &Snapshot,
+    c: &incremental::Closure,
+    prepared: PreparedChanges,
+) -> anyhow::Result<Written> {
+    let PreparedChanges {
+        graph,
+        before,
+        insert,
+        delete,
+        report_change,
+        capture_change_triples,
+        _held,
+        change_held,
+        change_triples_held,
+    } = prepared;
+    let mut w = Written::default();
+    let total_changes = insert.len() + delete.len();
+    let mut change: Option<(InferredChange, Held)> =
+        change_held.map(|h| (Vec::with_capacity(total_changes), h));
+    for t in &delete {
+        let g = graph.expect("present");
+        txn.delete([Id(t[0]), Id(t[1]), Id(t[2]), g])?;
+        w.removed += 1;
+        if let Some((v, _)) = change.as_mut() {
+            v.push(([Id(t[0]), Id(t[1]), Id(t[2])], -1));
+        }
+    }
     if !insert.is_empty() {
         let g = match graph {
             Some(g) => g,
             None => txn.intern(&Term::NamedNode(NamedNode::new_unchecked(INFERRED_GRAPH)))?,
         };
-        held.try_grow(insert.len() * size_of::<[Id; 4]>())
-            .map_err(|e| e.with_context(context()))?;
         let mut quads = Vec::with_capacity(insert.len());
         for t in &insert {
             let ids = store_ids(txn, &c.terms, &mut w.stored, t)?;
-            note(ids, 1)?;
+            if let Some((v, _)) = change.as_mut() {
+                v.push((ids, 1));
+            }
             quads.push([ids[0], ids[1], ids[2], g]);
         }
         w.added = quads.len() as u64;
         txn.insert_bulk(quads)?;
     }
     w.inferred = before + w.added - w.removed;
-    if capture_change_triples && let Some((entries, _)) = &change {
+    if capture_change_triples
+        && let Some((entries, _)) = &change
+        && let Some(ct_held) = change_triples_held
+    {
         let mut decode_snap = snap.clone();
         decode_snap.dvocab_len = u64::MAX;
         let mut decoded = Vec::with_capacity(entries.len());
         for &(ids, weight) in entries {
             decoded.push((decode_txn_triple(&decode_snap, ids)?, weight));
         }
-        w.change_triples = Some(decoded);
+        w.change_triples = Some((decoded, ct_held));
     }
     w.change = if report_change { change } else { None };
     Ok(w)
@@ -2992,6 +3170,7 @@ pub(crate) fn infer_with_exec(
     let ids = resolved.ids(&snap);
     let d = derive(exec, snap, profile, extras, &ids, opts)?;
     let mut out = Vec::new();
+    let mut out_held = Held::new(&d.budget);
     for t in d.derived() {
         if !d.valid(&t) {
             continue;
@@ -3006,8 +3185,18 @@ pub(crate) fn infer_with_exec(
             Term::BlankNode(b) => NamedOrBlankNode::BlankNode(b),
             Term::Literal(_) | Term::Triple(_) => continue,
         };
-        out.push(Triple::new(s, p, o));
+        let triple = Triple::new(s, p, o);
+        if out.len() == out.capacity() {
+            let old = out.capacity();
+            let new = (old * 2).max(4);
+            out_held.try_grow(new * size_of::<Triple>())?;
+            out.reserve_exact(new - out.len());
+            out_held.shrink(old * size_of::<Triple>());
+        }
+        out_held.try_grow(contract::triple_approx_bytes(&triple))?;
+        out.push(triple);
     }
+    d.budget.check_peak()?;
     let report = ReasonReport {
         profile: profile.name().to_string(),
         rules: d.rules,
@@ -3022,7 +3211,97 @@ pub(crate) fn infer_with_exec(
         threads: d.threads,
         ..Default::default()
     };
+    drop(out_held);
     Ok((out, report))
+}
+
+pub(crate) fn infer_set_with_extras(
+    snap: Arc<Snapshot>,
+    profile: &Profile,
+    extras: &Extras,
+    opts: &ReasonOptions,
+    budget: &Arc<Budget>,
+) -> anyhow::Result<(std::collections::HashSet<Triple>, Held, ReasonReport)> {
+    admitted(opts, |exec| {
+        infer_set_with_exec(exec, snap, profile, extras, opts, budget)
+    })
+}
+
+/// Run the rules over `snap` under a shared `budget`, streaming decoded valid triples
+/// directly into a budgeted [`HashSet<Triple>`] while the derivation closure is live and
+/// returning the [`Held`] guard so the set stays charged after the closure drops.
+pub(crate) fn infer_set_with_exec(
+    exec: &pool::Exec,
+    snap: Arc<Snapshot>,
+    profile: &Profile,
+    extras: &Extras,
+    opts: &ReasonOptions,
+    budget: &Arc<Budget>,
+) -> anyhow::Result<(std::collections::HashSet<Triple>, Held, ReasonReport)> {
+    let t0 = Instant::now();
+    refuse_query_only(profile)?;
+    if let Profile::ShaclAf(_) = profile {
+        anyhow::bail!(
+            "the shacl-af profile runs only in a materialization, whose write transaction \
+             holds the terms its rules compute"
+        );
+    }
+    opts.inputs.validate()?;
+    let resolved = inputs::resolve(&snap, &opts.inputs);
+    let ids = resolved.ids(&snap);
+    let d = derive_with_budget(exec, snap, profile, extras, &ids, opts, budget.clone())?;
+    let mut out = std::collections::HashSet::new();
+    let mut set_held = Held::new(budget);
+    for t in d.derived() {
+        if !d.valid(&t) {
+            continue;
+        }
+        let (Some(s), Some(Term::NamedNode(p)), Some(o)) =
+            (d.terms.term(t[0]), d.terms.term(t[1]), d.terms.term(t[2]))
+        else {
+            continue;
+        };
+        let s = match s {
+            Term::NamedNode(n) => NamedOrBlankNode::NamedNode(n),
+            Term::BlankNode(b) => NamedOrBlankNode::BlankNode(b),
+            Term::Literal(_) | Term::Triple(_) => continue,
+        };
+        let triple = Triple::new(s, p, o);
+        if !out.contains(&triple) {
+            room_for_key(
+                &mut set_held,
+                out.capacity(),
+                out.len(),
+                size_of::<Triple>(),
+            )?;
+            set_held.try_grow(contract::triple_approx_bytes(&triple))?;
+            out.insert(triple);
+        }
+    }
+    budget.check_peak()?;
+    let Derivation {
+        rules,
+        iterations,
+        warnings,
+        base_scans,
+        threads,
+        ..
+    } = d;
+    let report = ReasonReport {
+        profile: profile.name().to_string(),
+        rules,
+        iterations,
+        inferred: out.len() as u64,
+        millis: t0.elapsed().as_millis() as u64,
+        warnings: warnings.into_legacy_report(),
+        receipt: None,
+        inputs: Some(resolved),
+        peak_bytes: budget.peak() as u64,
+        base_scans,
+        threads,
+        ..Default::default()
+    };
+    Ok((out, set_held, report))
 }
 
 /// The rule plans of this process that took an order from sampled bindings

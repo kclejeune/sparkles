@@ -372,6 +372,7 @@ impl RuleRunGuard {
 
     fn record_derivation(
         &mut self,
+        cx: &RuleCx,
         store: &IndexedStore,
         held: &dyn Fn(&Triple) -> bool,
         premise: &Triple,
@@ -382,6 +383,16 @@ impl RuleRunGuard {
             store.for_each(&mut |f, r| {
                 if err.is_some() || r.is_explicit() || !held(f) {
                     return;
+                }
+                if !f.iter().any(|id| id.tag() == sparkles_core::id::Tag::Local) {
+                    match RuleProgram::explicit(cx, Which::New, f) {
+                        Ok(true) => return,
+                        Ok(false) => {}
+                        Err(e) => {
+                            err = Some(e);
+                            return;
+                        }
+                    }
                 }
                 if !self.live_derived.contains(f) {
                     if let Err(e) = self.charge_guard(size_of::<Triple>() + 8) {
@@ -885,6 +896,70 @@ impl RuleProgram {
         self.run_guard = guard;
     }
 
+    /// Approximate heap bytes owned by this compiled program (rules, resolved patterns,
+    /// constant terms, local term table, and resolved constant IDs) that a deep clone
+    /// allocates alongside the fact store.
+    pub(crate) fn heap_bytes(&self) -> usize {
+        let mut bytes = size_of::<RuleProgram>()
+            .saturating_add(self.rules.capacity().saturating_mul(size_of::<CRule>()))
+            .saturating_add(
+                self.resolved
+                    .capacity()
+                    .saturating_mul(size_of::<Resolved>()),
+            )
+            .saturating_add(self.consts.capacity().saturating_mul(size_of::<Id>()))
+            .saturating_add(usize::try_from(self.terms.bytes()).unwrap_or(usize::MAX));
+        for rule in &self.rules {
+            bytes = bytes.saturating_add(
+                rule.body
+                    .capacity()
+                    .saturating_add(rule.head.capacity())
+                    .saturating_mul(size_of::<[Pos; 3]>()),
+            );
+            for pat in rule.body.iter().chain(&rule.head) {
+                for pos in pat {
+                    if let Pos::Const(term) = pos {
+                        bytes = bytes.saturating_add(crate::contract::term_approx_bytes(term));
+                    }
+                }
+            }
+        }
+        for (body, head) in &self.resolved {
+            bytes = bytes.saturating_add(
+                body.capacity()
+                    .saturating_add(head.capacity())
+                    .saturating_mul(size_of::<[R; 3]>()),
+            );
+        }
+        bytes
+    }
+
+    /// Lower-bound heap estimate for compiling and resolving `rules` into a fresh
+    /// [`RuleProgram`], used to admit program memory before allocation.
+    pub(crate) fn estimated_rules_bytes(rules: &[Rule]) -> usize {
+        let mut bytes = size_of::<RuleProgram>().saturating_add(
+            rules
+                .len()
+                .saturating_mul(size_of::<CRule>().saturating_add(size_of::<Resolved>())),
+        );
+        for rule in rules {
+            for clause in rule.body.iter().chain(&rule.head) {
+                if let Clause::Triple(t) = clause {
+                    bytes = bytes
+                        .saturating_add(size_of::<[Pos; 3]>().saturating_add(size_of::<[R; 3]>()));
+                    for node in [&t.subject, &t.predicate, &t.object] {
+                        if let Node::Const(term) = node {
+                            bytes = bytes
+                                .saturating_add(crate::contract::term_approx_bytes(term))
+                                .saturating_add(size_of::<Id>());
+                        }
+                    }
+                }
+            }
+        }
+        bytes
+    }
+
     /// The instances of the rules that use `f` as a premise, with their other premises
     /// held, into `out`.
     fn instances_of(
@@ -958,7 +1033,7 @@ impl RuleProgram {
                                 && (t.iter().any(|id| id.tag() == sparkles_core::id::Tag::Local)
                                     || !Self::explicit(cx, Which::New, &t)?)
                             {
-                                guard.lock().record_derivation(store, held, f, &t)?;
+                                guard.lock().record_derivation(cx, store, held, f, &t)?;
                             }
                             out.push((t, rec))?;
                         }

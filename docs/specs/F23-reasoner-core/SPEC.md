@@ -701,8 +701,11 @@ independently from the transaction (including buffered bulk inserts), compares i
 an independent bounded full recomputation under one shared memory budget (preserving input
 blank-node identity, placing freshly generated reference blank nodes in a disjoint
 namespace and comparing them up to depth- and step-bounded graph isomorphism) and
-validates strict non-duplicate signed Z-set transitions both pre-commit and against the
-published snapshot returned atomically by `WriteTxn::commit_with_snapshot`.
+validates strict non-duplicate signed Z-set transitions both pre-commit (including
+buffered bulk quads) and against the published snapshot returned atomically by
+`WriteTxn::commit_with_snapshot`, withholding the offending Z-set with an explicit
+unavailability reason if post-publication ID validation fails so a durable commit is never
+reported as an atomic refusal.
 `ReasonerMaintainer` wires this contract directly into exact-mode
 `FixedPoint<TierProgram>` materialization and SHACL-AF (enforcing total iteration ceilings
 in both maintenance and parity passes) without changing existing public APIs, translating

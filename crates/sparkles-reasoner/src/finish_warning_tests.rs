@@ -94,6 +94,7 @@ fn invoke_finish(
         rules: 1,
         iterations: 1,
         warnings,
+        final_warnings: None,
         method: Method::Full,
         fallback: None,
         changes: None,

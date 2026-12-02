@@ -307,14 +307,15 @@ pub(crate) struct PriorCacheReceipt {
     inputs: Vec<GraphRef>,
     snap: Arc<Snapshot>,
     generalized_keys: Vec<[Vec<u8>; 3]>,
-    defaults: Option<crate::incremental::Defaults>,
     witnesses: Option<Witnesses>,
     saved: Option<SavedMeta>,
 }
 
 /// Restore a prior in-memory cache entry at `receipt.snap` after an aborted update or
 /// pre-commit verification failure so a subsequent strict retry stays usable, preserving
-/// witnesses and GeoSPARQL defaults and marking internal relation facts for rebuild.
+/// witnesses, marking internal relation facts for rebuild, and leaving `closure.defaults`
+/// as `None` so `default_geometry_changes` reconstructs both synthetic GeoSPARQL defaults
+/// and their explicit flags on the next incremental run.
 pub(crate) fn restore_prior(cache: Option<&Cache>, mut receipt: PriorCacheReceipt) {
     let Some(cache) = cache else {
         return;
@@ -345,7 +346,6 @@ pub(crate) fn restore_prior(cache: Option<&Cache>, mut receipt: PriorCacheReceip
     ) else {
         return;
     };
-    closure.defaults = receipt.defaults;
     if closure.settle().is_err() {
         return;
     }
@@ -595,7 +595,6 @@ pub(crate) fn previous(
                 inputs: kept_inputs,
                 snap: kept_snap,
                 generalized_keys,
-                defaults: closure.defaults.clone(),
                 witnesses: cloned_witnesses,
                 saved: saved.clone(),
             }

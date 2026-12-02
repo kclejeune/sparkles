@@ -23,9 +23,11 @@ use sparkles_reasoner::contract::{
     verify_staged_txn_parity, verify_store_parity, verify_zset_transition,
 };
 use sparkles_reasoner::{
-    Extras, GraphRef, INFERRED_GRAPH, InferredLimitExceeded, Inputs, Method, Profile, shacl_af,
+    Extras, GraphRef, INFERRED_GRAPH, InferredLimitExceeded, Inputs, MemoryLimitExceeded, Method,
+    Profile, TestPostTranslationZSetFault, shacl_af, test_set_post_commit_hook,
+    test_set_post_translation_zset_fault,
 };
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 const EX: &str = "http://ex.org/";
@@ -1546,11 +1548,73 @@ fn p2_5_honest_fallback_and_mismatch_telemetry() {
 // Round 2 review regression tests (R2 P1 #1 - #7 and R2 P2 #1 - #3)
 // =========================================================================
 
+struct PostCommitHookGuard;
+
+impl PostCommitHookGuard {
+    fn install(hook: impl Fn() + Send + Sync + 'static) -> Self {
+        test_set_post_commit_hook(Some(Arc::new(hook)));
+        Self
+    }
+}
+
+impl Drop for PostCommitHookGuard {
+    fn drop(&mut self) {
+        test_set_post_commit_hook(None);
+    }
+}
+
+struct PostTranslationFaultGuard;
+
+impl PostTranslationFaultGuard {
+    fn install(fault: TestPostTranslationZSetFault) -> Self {
+        test_set_post_translation_zset_fault(Some(fault));
+        Self
+    }
+}
+
+impl Drop for PostTranslationFaultGuard {
+    fn drop(&mut self) {
+        test_set_post_translation_zset_fault(None);
+    }
+}
+
 #[test]
 fn r2_p1_1_commit_with_snapshot_pins_exact_epoch_across_short_history_and_compaction() {
-    // 1. Short in-memory history retention + queued writer thread blocking on writer lock
-    //    right before commit, then committing 4 times immediately upon lock release so the
-    //    reasoner's commit is evicted from history before post-commit code runs.
+    // 0. Direct `WriteTxn::commit_with_snapshot()` arc identity check: with no concurrent
+    //    writer, the returned `Arc<Snapshot>` is the exact published snapshot arc.
+    let direct = Store::in_memory(StoreOptions {
+        memory_commit_ring: 1,
+        history_cache_bytes: 0,
+        ..StoreOptions::default()
+    });
+    {
+        let mut txn = direct.write();
+        let mut labels = std::collections::HashMap::new();
+        let q = txn
+            .encode_quad(
+                &Quad::new(
+                    iri(&format!("{EX}direct_s")),
+                    iri(&format!("{EX}direct_p")),
+                    Term::NamedNode(iri(&format!("{EX}direct_o"))),
+                    GraphName::DefaultGraph,
+                ),
+                &mut labels,
+            )
+            .unwrap();
+        txn.insert(q).unwrap();
+        let (receipt, committed_snap) = txn.commit_with_snapshot().unwrap();
+        let published_snap = direct.snapshot();
+        assert!(
+            Arc::ptr_eq(&committed_snap, &published_snap),
+            "commit_with_snapshot must return the exact published Arc<Snapshot>"
+        );
+        assert_eq!(committed_snap.commit, receipt.commit.seq);
+    }
+
+    // 1. Short in-memory history retention: a deterministic post-commit barrier fires
+    //    immediately after `txn.commit_with_snapshot()` and BEFORE `finish()` reads
+    //    `committed_epoch`, unblocking a competing writer thread via channels to commit
+    //    4 times and evict the reasoner's commit from `memory_commit_ring = 1`.
     let store = Arc::new(Store::in_memory(StoreOptions {
         memory_commit_ring: 1,
         history_cache_bytes: 0,
@@ -1571,43 +1635,45 @@ fn r2_p1_1_commit_with_snapshot_pins_exact_epoch_across_short_history_and_compac
     .apply_to_graph(&store, &GraphRef::Default)
     .unwrap();
 
-    let writer_handle: Arc<Mutex<Option<std::thread::JoinHandle<()>>>> = Arc::new(Mutex::new(None));
-    let writer_handle_cb = writer_handle.clone();
-    let store_cb = store.clone();
-    let spawned = Arc::new(AtomicBool::new(false));
-    let spawned_cb = spawned.clone();
-    let mut req = parity_request();
-    req.progress = Some(Arc::new(move |_, stage: &str| {
-        if stage == "writing inferred graph" && !spawned_cb.swap(true, Ordering::SeqCst) {
-            let s = store_cb.clone();
-            let (tx, rx) = std::sync::mpsc::channel();
-            let h = std::thread::spawn(move || {
-                // Signal that we are about to queue on the writer lock right before commit.
-                let _ = tx.send(());
-                for i in 0..4 {
-                    TermTripleDelta {
-                        added: vec![triple(
-                            &format!("{EX}race{i}"),
-                            &format!("{RDF}type"),
-                            &format!("{EX}B"),
-                        )],
-                        removed: vec![],
-                    }
-                    .apply_to_graph(&s, &GraphRef::Default)
-                    .unwrap();
-                }
-            });
-            let _ = rx.recv();
-            std::thread::sleep(std::time::Duration::from_millis(15));
-            *writer_handle_cb.lock().unwrap() = Some(h);
+    let (go_tx, go_rx) = std::sync::mpsc::channel::<()>();
+    let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
+    let store_bg = store.clone();
+    let writer_handle = std::thread::spawn(move || {
+        go_rx.recv().unwrap();
+        for i in 0..4 {
+            TermTripleDelta {
+                added: vec![triple(
+                    &format!("{EX}race{i}"),
+                    &format!("{RDF}type"),
+                    &format!("{EX}B"),
+                )],
+                removed: vec![],
+            }
+            .apply_to_graph(&store_bg, &GraphRef::Default)
+            .unwrap();
         }
-    }));
+        let _ = done_tx.send(());
+    });
 
-    let rep = m.maintain(&store, &req).unwrap();
-    if let Some(h) = writer_handle.lock().unwrap().take() {
-        h.join().unwrap();
-    }
-    assert!(spawned.load(Ordering::SeqCst));
+    let hook_ran = Arc::new(AtomicBool::new(false));
+    let hook_ran_cb = hook_ran.clone();
+    let go_tx = Mutex::new(Some(go_tx));
+    let done_rx = Mutex::new(Some(done_rx));
+    let rep = {
+        let _guard = PostCommitHookGuard::install(move || {
+            if !hook_ran_cb.swap(true, Ordering::SeqCst) {
+                if let Some(tx) = go_tx.lock().unwrap().take() {
+                    let _ = tx.send(());
+                }
+                if let Some(rx) = done_rx.lock().unwrap().take() {
+                    rx.recv().unwrap();
+                }
+            }
+        });
+        m.maintain(&store, &parity_request()).unwrap()
+    };
+    writer_handle.join().unwrap();
+    assert!(hook_ran.load(Ordering::SeqCst));
     let receipt_seq = rep
         .reason_report
         .as_ref()
@@ -1617,7 +1683,8 @@ fn r2_p1_1_commit_with_snapshot_pins_exact_epoch_across_short_history_and_compac
         .unwrap()
         .commit
         .seq;
-    // Reported epoch MUST equal the exact committed receipt seq even though history evicted it.
+    // Reported epoch MUST equal the exact committed receipt seq even though history evicted
+    // it before `finish()` read `committed_epoch`.
     assert_eq!(rep.current_state.epoch.commit, receipt_seq);
     assert!(store.snapshot().commit >= receipt_seq + 4);
     assert_eq!(
@@ -1625,8 +1692,9 @@ fn r2_p1_1_commit_with_snapshot_pins_exact_epoch_across_short_history_and_compac
         DerivationFreshness::Stale
     );
 
-    // 2. Persistent store: compaction racing immediately after publication changes generation
-    //    at the SAME commit sequence; reported epoch must retain the exact published generation.
+    // 2. Persistent store: compaction runs deterministically RIGHT AFTER `commit_with_snapshot()`
+    //    and BEFORE `finish()` captures `committed_epoch`, changing the generation at the
+    //    SAME commit sequence; reported epoch must retain the exact published generation.
     let dir = tempfile::tempdir().unwrap();
     let pstore = Arc::new(
         Store::open(&dir.path().join("r2_p1_1_compact"), StoreOptions::default()).unwrap(),
@@ -1650,13 +1718,14 @@ fn r2_p1_1_commit_with_snapshot_pins_exact_epoch_across_short_history_and_compac
     let compact_ran = Arc::new(AtomicBool::new(false));
     let compact_ran_cb = compact_ran.clone();
     let pstore_cb = pstore.clone();
-    let mut creq = parity_request();
-    creq.progress = Some(Arc::new(move |frac: f32, stage: &str| {
-        if stage == "done" && frac >= 1.0 && !compact_ran_cb.swap(true, Ordering::SeqCst) {
-            pstore_cb.compact().unwrap();
-        }
-    }));
-    let crep = pm.maintain(&pstore, &creq).unwrap();
+    let crep = {
+        let _guard = PostCommitHookGuard::install(move || {
+            if !compact_ran_cb.swap(true, Ordering::SeqCst) {
+                pstore_cb.compact().unwrap();
+            }
+        });
+        pm.maintain(&pstore, &parity_request()).unwrap()
+    };
     assert!(compact_ran.load(Ordering::SeqCst));
     let post_compact_snap = pstore.snapshot();
     assert_eq!(crep.current_state.epoch.commit, post_compact_snap.commit);
@@ -2457,14 +2526,17 @@ fn r2_p2_3_post_advance_write_phase_memory_fallback_retains_deletion_telemetry()
     assert!(probe.budget.checked_facts > 0);
     let peak = probe.budget.peak_memory_bytes as usize;
 
-    // Step slightly below `peak` and assert that `"writing inferred graph"` is reached
-    // (proving `advance` completed 100%) before `write_changes` trips `MemoryBoundExceeded`.
+    // Step slightly below `peak` and assert that the distinct incremental write marker
+    // `"writing inferred graph (incremental)"` is reached BEFORE full fallback starts
+    // (`"reading the input graphs"` / `"writing inferred graph"`), proving `advance`
+    // completed and the refusal occurred inside the incremental write phase.
     let mut hit = None;
+    let mut hit_cap = 0usize;
     for pct in [98usize, 95, 92, 88, 84, 80, 75, 70] {
         let cap = peak * pct / 100;
         let (store, mut m) = build_fixture();
-        let reached_write = Arc::new(AtomicBool::new(false));
-        let reached_write_cb = reached_write.clone();
+        let stages: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let stages_cb = stages.clone();
         let req = MaintenanceRequest {
             mode: MaintenanceMode::IncrementalWithBoundedFallback,
             emit_zset: true,
@@ -2473,29 +2545,775 @@ fn r2_p2_3_post_advance_write_phase_memory_fallback_retains_deletion_telemetry()
                 ..DerivationLimits::default()
             },
             progress: Some(Arc::new(move |_, stage: &str| {
-                if stage == "writing inferred graph" {
-                    reached_write_cb.store(true, Ordering::SeqCst);
-                }
+                stages_cb.lock().unwrap().push(stage.to_string());
             })),
             ..MaintenanceRequest::default()
         };
-        if let Ok(rep) = m.maintain(&store, &req)
-            && reached_write.load(Ordering::SeqCst)
-            && rep.executed_method == Method::Full
-            && matches!(
-                rep.fallback_reason,
-                Some(FallbackReason::MemoryBoundExceeded { .. })
-            )
-        {
-            hit = Some(rep);
-            break;
+        if let Ok(rep) = m.maintain(&store, &req) {
+            let seq = stages.lock().unwrap().clone();
+            let inc_write_pos = seq
+                .iter()
+                .position(|s| s == "writing inferred graph (incremental)");
+            let full_read_pos = seq.iter().position(|s| s == "reading the input graphs");
+            let full_write_pos = seq.iter().position(|s| s == "writing inferred graph");
+            if let (Some(iw), Some(fr), Some(fw)) = (inc_write_pos, full_read_pos, full_write_pos)
+                && iw < fr
+                && fr < fw
+                && rep.executed_method == Method::Full
+                && matches!(
+                    rep.fallback_reason,
+                    Some(FallbackReason::MemoryBoundExceeded { .. })
+                )
+            {
+                hit = Some(rep);
+                hit_cap = cap;
+                break;
+            }
         }
     }
     let fb = hit.expect(
-        "expected write-phase MemoryBoundExceeded fallback after reaching 'writing inferred graph'",
+        "expected write-phase MemoryBoundExceeded fallback after reaching 'writing inferred graph (incremental)' before full fallback",
     );
     assert_eq!(fb.inferred_total, 0);
     assert_eq!(fb.budget.deletion_visits, probe.budget.deletion_visits);
     assert_eq!(fb.budget.checked_facts, probe.budget.checked_facts);
     assert!(fb.budget.peak_memory_bytes > 0);
+
+    // Cross-check the exact same `hit_cap` in strict `IncrementalOnly` mode: it must emit
+    // `"writing inferred graph (incremental)"`, NEVER emit full-pass stages, and refuse with
+    // typed `FallbackRefused(MemoryBoundExceeded)`.
+    let (strict_store, mut strict_m) = build_fixture();
+    let strict_stages: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let strict_stages_cb = strict_stages.clone();
+    let strict_req = MaintenanceRequest {
+        mode: MaintenanceMode::IncrementalOnly,
+        emit_zset: true,
+        limits: DerivationLimits {
+            max_memory_bytes: Some(hit_cap),
+            ..DerivationLimits::default()
+        },
+        progress: Some(Arc::new(move |_, stage: &str| {
+            strict_stages_cb.lock().unwrap().push(stage.to_string());
+        })),
+        ..MaintenanceRequest::default()
+    };
+    let strict_err = strict_m.maintain(&strict_store, &strict_req).unwrap_err();
+    assert!(
+        matches!(
+            strict_err.downcast_ref::<FallbackRefused>(),
+            Some(FallbackRefused(FallbackReason::MemoryBoundExceeded { .. }))
+        ),
+        "expected FallbackRefused(MemoryBoundExceeded) at incremental write phase, got: {strict_err:#}"
+    );
+    let sseq = strict_stages.lock().unwrap();
+    assert!(
+        sseq.iter()
+            .any(|s| s == "writing inferred graph (incremental)")
+    );
+    assert!(!sseq.iter().any(|s| s == "writing inferred graph"));
+    assert!(!sseq.iter().any(|s| s == "reading the input graphs"));
+}
+
+// =========================================================================
+// Round 3 review regression tests (R3 P1 #1 - #5 and R3 P2 #1)
+// =========================================================================
+
+#[test]
+fn r3_p1_1_post_publication_zset_id_failure_withholds_zset_and_preserves_commit() {
+    for (fail_on_mismatch, fault) in [
+        (true, TestPostTranslationZSetFault::CorruptId),
+        (false, TestPostTranslationZSetFault::CorruptId),
+        (true, TestPostTranslationZSetFault::StorageError),
+        (false, TestPostTranslationZSetFault::StorageError),
+    ] {
+        let store = Store::in_memory(StoreOptions::default());
+        load_ttl(&store, "ex:B rdfs:subClassOf ex:A . ex:x a ex:B .");
+        let mut m =
+            ReasonerMaintainer::new(Profile::RdfsSimple, Extras::default(), Inputs::default());
+        m.maintain(&store, &parity_request()).unwrap();
+
+        TermTripleDelta {
+            added: vec![triple(
+                &format!("{EX}y"),
+                &format!("{RDF}type"),
+                &format!("{EX}B"),
+            )],
+            removed: vec![],
+        }
+        .apply_to_graph(&store, &GraphRef::Default)
+        .unwrap();
+
+        let hook_calls = Arc::new(AtomicUsize::new(0));
+        let hook_passed = Arc::new(Mutex::new(Vec::<bool>::new()));
+        let hc = hook_calls.clone();
+        let hp = hook_passed.clone();
+
+        let mut req = parity_request();
+        req.parity.fail_on_mismatch = fail_on_mismatch;
+        req.parity.hook = Some(Arc::new(move |rep: &ParityReport| {
+            hc.fetch_add(1, Ordering::SeqCst);
+            hp.lock().unwrap().push(rep.passed);
+            Ok(())
+        }));
+
+        let rep = {
+            let _fault_guard = PostTranslationFaultGuard::install(fault);
+            m.maintain(&store, &req).unwrap_or_else(|e| {
+                panic!(
+                    "post-publication Z-set validation failure ({fault:?}, fail_on_mismatch={fail_on_mismatch}) must preserve durable commit instead of returning Err: {e:#}"
+                )
+            })
+        };
+
+        // 1. Durable commit preserved in INFERRED_GRAPH.
+        let inferred = read_inferred_triples(&store.snapshot()).unwrap();
+        assert_eq!(inferred.len(), 2);
+        assert!(inferred.contains(&format!("<{EX}y> <{RDF}type> <{EX}A>")));
+
+        // 2. Maintainer state advanced to committed epoch and is Current.
+        assert_eq!(m.state().unwrap().epoch, rep.current_state.epoch);
+        assert_eq!(m.state().unwrap().program, rep.current_state.program);
+        assert_eq!(rep.current_state.epoch.commit, store.snapshot().commit);
+        assert_eq!(
+            m.freshness(&store, &store.snapshot()),
+            DerivationFreshness::Current
+        );
+
+        // 3. Pre-commit observer ran exactly once with `passed == true`, consistent with `rep.parity`.
+        assert_eq!(hook_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(*hook_passed.lock().unwrap(), vec![true]);
+        assert!(rep.parity.as_ref().expect("parity report").passed);
+
+        // 4. Offending Z-set is withheld on both MaintenanceReport and ReasonReport with an explicit reason.
+        assert!(
+            rep.inferred_zset.is_none(),
+            "offending Z-set must be withheld when fail_on_mismatch={fail_on_mismatch} ({fault:?})"
+        );
+        assert!(
+            rep.reason_report
+                .as_ref()
+                .unwrap()
+                .inferred_change
+                .is_none()
+        );
+        assert!(
+            rep.zset_unavailable_reason
+                .as_deref()
+                .is_some_and(|r| r.contains("post-publication emitted Z-set ID validation")),
+            "expected explicit post-publication unavailability reason, got: {:?}",
+            rep.zset_unavailable_reason
+        );
+
+        // 5. Subsequent strict incremental update works cleanly on the advanced state and kept cache.
+        TermTripleDelta {
+            added: vec![triple(
+                &format!("{EX}z"),
+                &format!("{RDF}type"),
+                &format!("{EX}B"),
+            )],
+            removed: vec![],
+        }
+        .apply_to_graph(&store, &GraphRef::Default)
+        .unwrap();
+        let mut next_req = parity_request();
+        next_req.mode = MaintenanceMode::IncrementalOnly;
+        let next = m.maintain(&store, &next_req).unwrap();
+        assert_eq!(next.executed_method, Method::Incremental);
+        assert_eq!(next.inferred_total, 3);
+        assert!(next.inferred_zset.is_some());
+        assert!(next.zset_unavailable_reason.is_none());
+        assert!(next.parity.as_ref().expect("parity").passed);
+    }
+
+    // Also exercise a generation-rebuilding bulk commit (`bulk_threshold: 2`) under
+    // post-translation ID corruption: pre-commit original-ID validation runs against
+    // `txn.view()` + `staged_bulk_quads()`, commit publishes the new generation, and
+    // post-translation ID failure withholds the offending Z-set while preserving the commit.
+    let bstore = Store::in_memory(StoreOptions {
+        bulk_threshold: 2,
+        ..StoreOptions::default()
+    });
+    load_ttl(&bstore, "ex:B rdfs:subClassOf ex:A . ex:x0 a ex:B .");
+    let mut bm = ReasonerMaintainer::new(Profile::RdfsSimple, Extras::default(), Inputs::default());
+    bm.maintain(&bstore, &parity_request()).unwrap();
+
+    TermTripleDelta {
+        added: vec![
+            triple(&format!("{EX}b1"), &format!("{RDF}type"), &format!("{EX}B")),
+            triple(&format!("{EX}b2"), &format!("{RDF}type"), &format!("{EX}B")),
+            triple(&format!("{EX}b3"), &format!("{RDF}type"), &format!("{EX}B")),
+        ],
+        removed: vec![],
+    }
+    .apply_to_graph(&bstore, &GraphRef::Default)
+    .unwrap();
+    let pre_gen = bstore.snapshot().generation.uid;
+
+    let brep = {
+        let _fault_guard =
+            PostTranslationFaultGuard::install(TestPostTranslationZSetFault::CorruptId);
+        bm.maintain(&bstore, &parity_request()).unwrap()
+    };
+    assert_eq!(brep.executed_method, Method::Incremental);
+    assert_eq!(brep.inferred_total, 4);
+    assert_ne!(brep.current_state.epoch.generation_uid, pre_gen);
+    assert_eq!(bm.state().unwrap().epoch, brep.current_state.epoch);
+    assert!(brep.inferred_zset.is_none());
+    assert!(
+        brep.zset_unavailable_reason
+            .as_deref()
+            .is_some_and(|r| r.contains("post-publication emitted Z-set ID validation"))
+    );
+    assert!(brep.parity.as_ref().expect("parity").passed);
+}
+
+#[test]
+fn r3_p1_2_cache_restoration_preserves_geosparql_default_explicit_flags() {
+    const GEO: &str = "http://www.opengis.net/ont/geosparql#";
+    let rules = Profile::Rules(format!(
+        "@prefix ex: <{EX}> .\n\
+         @prefix geo: <{GEO}> .\n\
+         [from_p: (?f ex:p ?g) -> (?f ex:h ?g)]\n\
+         [from_default: (?f geo:hasDefaultGeometry ?g) -> (?f ex:h ?g)]"
+    ));
+    let extras = Extras {
+        geo_default_geometry: true,
+        ..Extras::default()
+    };
+    let store = Store::in_memory(StoreOptions::default());
+    load_ttl(
+        &store,
+        &format!(
+            "@prefix geo: <{GEO}> .\n\
+             ex:f geo:hasGeometry ex:g .\n\
+             ex:f ex:p ex:g ."
+        ),
+    );
+    let mut m = ReasonerMaintainer::new(rules, extras, Inputs::default());
+    let init = m.maintain(&store, &parity_request()).unwrap();
+    // Synthetic `ex:f geo:hasDefaultGeometry ex:g` + derived `ex:f ex:h ex:g`.
+    assert_eq!(init.inferred_total, 2);
+    let derived_h = format!("<{EX}f> <{EX}h> <{EX}g>");
+    let synth_default = format!("<{EX}f> <{GEO}hasDefaultGeometry> <{EX}g>");
+    let inferred_init = read_inferred_triples(&store.snapshot()).unwrap();
+    assert!(inferred_init.contains(&derived_h));
+    assert!(inferred_init.contains(&synth_default));
+
+    // Delete only `ex:f ex:p ex:g`; the synthetic `geo:hasDefaultGeometry` still supports `ex:h`.
+    TermTripleDelta {
+        added: vec![],
+        removed: vec![triple(
+            &format!("{EX}f"),
+            &format!("{EX}p"),
+            &format!("{EX}g"),
+        )],
+    }
+    .apply_to_graph(&store, &GraphRef::Default)
+    .unwrap();
+
+    // First incremental run is rejected by the parity observer, triggering `restore_prior`.
+    let mut reject_req = parity_request();
+    reject_req.parity.hook = Some(Arc::new(|_| {
+        anyhow::bail!("observer rejected geo default delete")
+    }));
+    let err = m.maintain(&store, &reject_req).unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("observer rejected geo default delete")
+    );
+
+    // Repeat in strict `IncrementalOnly` mode: the restored closure MUST flag the synthetic
+    // default explicit so backward proof search keeps `ex:f ex:h ex:g` alive.
+    let mut strict_req = parity_request();
+    strict_req.mode = MaintenanceMode::IncrementalOnly;
+    let retry = m.maintain(&store, &strict_req).unwrap();
+    assert_eq!(retry.executed_method, Method::Incremental);
+    assert_eq!(retry.inferred_total, 2);
+    assert!(retry.parity.as_ref().expect("parity").passed);
+    let inferred_after = read_inferred_triples(&store.snapshot()).unwrap();
+    assert!(
+        inferred_after.contains(&derived_h),
+        "surviving synthetic geo:hasDefaultGeometry must keep ex:h proved on strict retry"
+    );
+    assert!(inferred_after.contains(&synth_default));
+}
+
+#[test]
+fn r3_p1_3_hard_memory_ceilings_stream_scans_nested_terms_and_program_clone() {
+    // 1. Large ground input graph (2,000 ground triples = 64 KiB of raw keys if `scan_keys`
+    //    allocated upfront) with a tiny inferred graph: streaming `collect_input_bnodes_budgeted`
+    //    and `read_staged_inferred_triples_budgeted` avoid allocating a `Vec<Key>` before charging.
+    let gstore = Store::in_memory(StoreOptions::default());
+    let mut gttl = String::from("ex:B rdfs:subClassOf ex:A . ex:x a ex:B .\n");
+    for i in 0..2_000 {
+        gttl.push_str(&format!("ex:g{i} ex:groundPred ex:val{i} .\n"));
+    }
+    load_ttl(&gstore, &gttl);
+    let mut gm = ReasonerMaintainer::new(Profile::RdfsSimple, Extras::default(), Inputs::default());
+    let mut ground_req = parity_request();
+    // Large enough for the 1-triple inferred graph + RDFS-simple derivation, well below
+    // allocating multiple 64 KiB key vectors alongside the derivation.
+    ground_req.parity.limits.max_memory_bytes = Some(256 << 10);
+    let grep = gm.maintain(&gstore, &ground_req).unwrap();
+    assert_eq!(grep.inferred_total, 1);
+    assert!(grep.parity.as_ref().expect("parity").passed);
+
+    // 2. Large nested RDF 1.2 triple term: a single triple carrying a 32 KiB literal inside
+    //    `Term::Triple` must be charged its full nested byte size (not flat 64 bytes) and be
+    //    rejected under a 16 KiB parity memory cap.
+    let nstore = Store::in_memory(StoreOptions::default());
+    {
+        let mut txn = nstore.write();
+        let mut labels = std::collections::HashMap::new();
+        let big_payload = "x".repeat(32 << 10);
+        let inner = Triple::new(
+            NamedOrBlankNode::NamedNode(iri(&format!("{EX}inner_s"))),
+            iri(&format!("{EX}inner_p")),
+            Term::Literal(oxrdf::Literal::new_simple_literal(big_payload)),
+        );
+        let nested = Triple::new(
+            NamedOrBlankNode::NamedNode(iri(&format!("{EX}outer_s"))),
+            iri(&format!("{EX}wrap")),
+            Term::Triple(Box::new(inner)),
+        );
+        let q = Quad::new(
+            nested.subject,
+            nested.predicate,
+            nested.object,
+            GraphName::DefaultGraph,
+        );
+        let enc = txn.encode_quad(&q, &mut labels).unwrap();
+        txn.insert(enc).unwrap();
+        txn.commit().unwrap();
+    }
+    let nested_rules = Profile::Rules(
+        "@prefix ex: <http://ex.org/> . [r: (?s ex:wrap ?o) -> (?s ex:derived ?o)]".into(),
+    );
+    let mut nm = ReasonerMaintainer::new(nested_rules, Extras::default(), Inputs::default());
+    let mut nested_req = parity_request();
+    nested_req.parity.limits.max_memory_bytes = Some(16 << 10);
+    let nerr = nm.maintain(&nstore, &nested_req).unwrap_err();
+    assert!(
+        nerr.downcast_ref::<MemoryLimitExceeded>().is_some(),
+        "large nested RDF 1.2 triple term must trip MemoryLimitExceeded under 16 KiB cap, got: {nerr:#}"
+    );
+    assert!(
+        read_inferred_triples(&nstore.snapshot())
+            .unwrap()
+            .is_empty()
+    );
+
+    // 3. Record clone whose `RuleProgram` dominates its fact store: 200 rules with ~512-byte
+    //    IRI constants (>100 KiB of `RuleProgram` heap) and only 1 fact in the store
+    //    (`FixedPoint::bytes()` < 1 KiB). Cloning under a 32 KiB cap must refuse BEFORE cloning.
+    let mut big_rules = String::from("@prefix ex: <http://ex.org/> .\n");
+    for i in 0..200 {
+        let pad = "a".repeat(256);
+        big_rules.push_str(&format!(
+            "[r{i}: (?x ex:p{i}_{pad} ?y) -> (?x ex:q{i}_{pad} ?y)]\n"
+        ));
+    }
+    let pstore = Store::in_memory(StoreOptions::default());
+    let pad0 = "a".repeat(256);
+    load_ttl(&pstore, &format!("ex:s1 ex:p0_{pad0} ex:o1 ."));
+    let mut rp = RuleProgramMaintainer::new(&big_rules).unwrap();
+    let r1 = rp
+        .maintain(&pstore, &MaintenanceRequest::default())
+        .unwrap();
+    assert_eq!(r1.inferred_total, 1);
+    assert!(
+        rp.fixed_point().unwrap().bytes() < 4_096,
+        "fact store itself must stay tiny so RuleProgram dominates the clone"
+    );
+
+    TermTripleDelta {
+        added: vec![triple(
+            &format!("{EX}s2"),
+            &format!("{EX}p0_{pad0}"),
+            &format!("{EX}o2"),
+        )],
+        removed: vec![],
+    }
+    .apply_to_graph(&pstore, &GraphRef::Default)
+    .unwrap();
+
+    let prog_tight_req = MaintenanceRequest {
+        mode: MaintenanceMode::IncrementalOnly,
+        limits: DerivationLimits {
+            max_memory_bytes: Some(32 << 10),
+            ..DerivationLimits::default()
+        },
+        ..MaintenanceRequest::default()
+    };
+    let perr = rp.maintain(&pstore, &prog_tight_req).unwrap_err();
+    assert!(
+        matches!(
+            perr.downcast_ref::<FallbackRefused>(),
+            Some(FallbackRefused(FallbackReason::MemoryBoundExceeded { .. }))
+        ),
+        "program-dominated record clone must refuse with MemoryBoundExceeded under 32 KiB cap, got: {perr:#}"
+    );
+    assert_eq!(
+        rp.state().unwrap().epoch.commit,
+        r1.current_state.epoch.commit
+    );
+}
+
+#[test]
+fn r3_p1_4_record_mode_inferred_limit_excludes_derived_fact_promoted_to_explicit() {
+    let store = Store::in_memory(StoreOptions::default());
+    // Pre-intern `ex:q` with an unrelated explicit triple so asserting `ex:a ex:q ex:b`
+    // later stays in the same vocabulary without triggering a rebase.
+    load_ttl(&store, "ex:a ex:p ex:b . ex:seed ex:q ex:seed .");
+    let mut rp = RuleProgramMaintainer::new(
+        "@prefix ex: <http://ex.org/> . [r: (?x ex:p ?y) -> (?x ex:q ?y)]",
+    )
+    .unwrap();
+    let r1 = rp.maintain(&store, &parity_request()).unwrap();
+    assert_eq!(r1.inferred_total, 1);
+
+    // In one commit: promote the previously derived `ex:a ex:q ex:b` to explicit AND add
+    // `ex:c ex:p ex:d`. Only `ex:c ex:q ex:d` is derived-only in the target snapshot.
+    TermTripleDelta {
+        added: vec![
+            triple(&format!("{EX}a"), &format!("{EX}q"), &format!("{EX}b")),
+            triple(&format!("{EX}c"), &format!("{EX}p"), &format!("{EX}d")),
+        ],
+        removed: vec![],
+    }
+    .apply_to_graph(&store, &GraphRef::Default)
+    .unwrap();
+
+    let mut req = parity_request();
+    req.mode = MaintenanceMode::IncrementalOnly;
+    req.limits.max_inferred = 1;
+    let r2 = rp.maintain(&store, &req).unwrap();
+    assert_eq!(r2.executed_method, Method::Incremental);
+    assert_eq!(r2.inferred_total, 1);
+    assert!(r2.parity.as_ref().expect("parity").passed);
+    let facts = rp.render_facts(&store.snapshot()).unwrap();
+    assert_eq!(facts.len(), 1);
+    assert!(facts.contains(&format!("<{EX}c> <{EX}q> <{EX}d>")));
+}
+
+#[test]
+fn r3_p1_5_post_advance_memory_refusals_obey_bounded_fallback_and_strict_refusal() {
+    // 1. Record mode: limit crossed ONLY while constructing post-advance output/delta/Z-set.
+    //    Deleting all 80 premises with ~300-byte IRIs lets `advance` complete cleanly on the
+    //    shrinking store, then post-advance `term_delta` + `emitted_zset` crosses the cap.
+    //    Falling back to `Method::Full` on the empty target fits easily while preserving
+    //    attempted deletion telemetry.
+    let pad = "p".repeat(250);
+    let build_record_fixture = || {
+        let store = Store::in_memory(StoreOptions::default());
+        let mut ttl = String::new();
+        let mut removed = Vec::with_capacity(80);
+        for i in 0..80 {
+            let s = format!("{EX}rec_s_{i}_{pad}");
+            let o = format!("{EX}rec_o_{i}_{pad}");
+            ttl.push_str(&format!("<{s}> ex:p <{o}> .\n"));
+            removed.push(triple(&s, &format!("{EX}p"), &o));
+        }
+        load_ttl(&store, &ttl);
+        let mut rp = RuleProgramMaintainer::new(
+            "@prefix ex: <http://ex.org/> . [r: (?x ex:p ?y) -> (?x ex:q ?y)]",
+        )
+        .unwrap();
+        let r1 = rp.maintain(&store, &MaintenanceRequest::default()).unwrap();
+        assert_eq!(r1.inferred_total, 80);
+        TermTripleDelta {
+            added: vec![],
+            removed,
+        }
+        .apply_to_graph(&store, &GraphRef::Default)
+        .unwrap();
+        (store, rp, r1)
+    };
+
+    let (probe_store, mut probe_rp, _) = build_record_fixture();
+    let probe = probe_rp
+        .maintain(
+            &probe_store,
+            &MaintenanceRequest {
+                emit_zset: true,
+                ..MaintenanceRequest::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(probe.executed_method, Method::Incremental);
+    assert_eq!(probe.inferred_total, 0);
+    assert_eq!(probe.delta.derived_removed, 80);
+    assert!(probe.budget.checked_facts > 0);
+    let rec_peak = probe.budget.peak_memory_bytes as usize;
+
+    // Step below `rec_peak` to find a cap where `advance` completes (matching `checked_facts`)
+    // and post-advance output/delta/Z-set triggers `MemoryBoundExceeded` fallback to Full.
+    let mut rec_fb = None;
+    let mut rec_cap = 0usize;
+    for pct in [98usize, 95, 92, 88, 84, 80, 75, 70, 65] {
+        let cap = rec_peak * pct / 100;
+        let (store, mut rp, _) = build_record_fixture();
+        let req = MaintenanceRequest {
+            mode: MaintenanceMode::IncrementalWithBoundedFallback,
+            emit_zset: true,
+            limits: DerivationLimits {
+                max_memory_bytes: Some(cap),
+                ..DerivationLimits::default()
+            },
+            ..MaintenanceRequest::default()
+        };
+        if let Ok(rep) = rp.maintain(&store, &req)
+            && rep.executed_method == Method::Full
+            && matches!(
+                rep.fallback_reason,
+                Some(FallbackReason::MemoryBoundExceeded { .. })
+            )
+            && rep.budget.checked_facts == probe.budget.checked_facts
+        {
+            rec_fb = Some(rep);
+            rec_cap = cap;
+            break;
+        }
+    }
+    let rec_fb = rec_fb.expect(
+        "expected record post-advance MemoryBoundExceeded bounded fallback preserving checked_facts",
+    );
+    assert_eq!(rec_fb.inferred_total, 0);
+    assert_eq!(rec_fb.delta.derived_removed, 80);
+    assert_eq!(rec_fb.budget.deletion_visits, probe.budget.deletion_visits);
+
+    // Same cap in strict `IncrementalOnly` must return typed `FallbackRefused(MemoryBoundExceeded)`.
+    let (s_store, mut s_rp, s_r1) = build_record_fixture();
+    let s_err = s_rp
+        .maintain(
+            &s_store,
+            &MaintenanceRequest {
+                mode: MaintenanceMode::IncrementalOnly,
+                emit_zset: true,
+                limits: DerivationLimits {
+                    max_memory_bytes: Some(rec_cap),
+                    ..DerivationLimits::default()
+                },
+                ..MaintenanceRequest::default()
+            },
+        )
+        .unwrap_err();
+    assert!(
+        matches!(
+            s_err.downcast_ref::<FallbackRefused>(),
+            Some(FallbackRefused(FallbackReason::MemoryBoundExceeded { .. }))
+        ),
+        "record post-advance refusal in strict mode must return FallbackRefused(MemoryBoundExceeded), got: {s_err:#}"
+    );
+    assert_eq!(
+        s_rp.state().unwrap().epoch.commit,
+        s_r1.current_state.epoch.commit
+    );
+
+    // 2. Tier adapter: limit crossed ONLY during final warning admission (where
+    //    `warnings.extend_borrowed(inspected)` fits `closure + W`, while the second live
+    //    copy in final warning admission `closure + 2*W` exceeds `max_memory_bytes`, and
+    //    falling back to `Method::Full` on the empty target fits `empty_closure + 2*W`).
+    let build_tier_fixture = || {
+        let store = Store::in_memory(StoreOptions::default());
+        let rules = Profile::Rules(
+            "@prefix ex: <http://ex.org/> .\n\
+             [r: (?x ex:p ?y) -> (?x ex:q ?y)]"
+                .into(),
+        );
+        let mut ttl = String::new();
+        let mut removed = Vec::with_capacity(2_500);
+        for i in 0..2_500 {
+            let s = format!("{EX}tw_s_{i}");
+            let o = format!("{EX}tw_o_{i}");
+            ttl.push_str(&format!("<{s}> ex:p <{o}> .\n"));
+            removed.push(triple(&s, &format!("{EX}p"), &o));
+        }
+        load_ttl(&store, &ttl);
+        let mut m = ReasonerMaintainer::new(rules, Extras::default(), Inputs::default());
+        m.maintain(&store, &MaintenanceRequest::default()).unwrap();
+        TermTripleDelta {
+            added: vec![],
+            removed,
+        }
+        .apply_to_graph(&store, &GraphRef::Default)
+        .unwrap();
+        (store, m)
+    };
+
+    let warn_size = 2usize << 20;
+    let (tw_probe_store, mut tw_probe_m) = build_tier_fixture();
+    let tw_probe = tw_probe_m
+        .maintain(
+            &tw_probe_store,
+            &MaintenanceRequest {
+                inspect: Some(Arc::new(move |_| Ok(vec!["w".repeat(warn_size)]))),
+                parity: ParityConfig::compare_against_full(),
+                ..MaintenanceRequest::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(tw_probe.executed_method, Method::Incremental);
+    let tw_inc_peak = tw_probe.budget.peak_memory_bytes as usize;
+    assert!(
+        tw_inc_peak > 2 * warn_size,
+        "unconstrained incremental peak with 2 MiB inspect warning should exceed 4 MiB"
+    );
+
+    // Pick a cap just below `tw_inc_peak` and safely above `2 * warn_size` (~4 MiB) so:
+    // - `closure + 1 * warn_size` (~3.5 MiB) succeeds during `warnings.extend_borrowed`,
+    // - `closure + 2 * warn_size` (> cap) fails during final warning admission,
+    // - bounded `Method::Full` on the empty graph (`empty + 2 * warn_size`) succeeds!
+    let mut tier_fb = None;
+    let mut tier_cap = 0usize;
+    for delta in [32usize << 10, 64 << 10, 128 << 10, 256 << 10, 384 << 10] {
+        let cap = tw_inc_peak.saturating_sub(delta);
+        if cap <= 2 * warn_size + (16 << 10) {
+            continue;
+        }
+        let (store, mut m) = build_tier_fixture();
+        let req = MaintenanceRequest {
+            mode: MaintenanceMode::IncrementalWithBoundedFallback,
+            limits: DerivationLimits {
+                max_memory_bytes: Some(cap),
+                ..DerivationLimits::default()
+            },
+            inspect: Some(Arc::new(move |_| Ok(vec!["w".repeat(warn_size)]))),
+            parity: ParityConfig::compare_against_full(),
+            ..MaintenanceRequest::default()
+        };
+        if let Ok(rep) = m.maintain(&store, &req)
+            && rep.executed_method == Method::Full
+            && matches!(
+                rep.fallback_reason,
+                Some(FallbackReason::MemoryBoundExceeded { .. })
+            )
+            && rep.budget.checked_facts == tw_probe.budget.checked_facts
+        {
+            tier_fb = Some(rep);
+            tier_cap = cap;
+            break;
+        }
+    }
+    let tier_fb = tier_fb.expect(
+        "expected tier final-warning MemoryBoundExceeded fallback preserving checked_facts and passing parity",
+    );
+    assert!(
+        tier_cap > tw_inc_peak - warn_size,
+        "cap {tier_cap} must be well above the first warning copy so only final warning admission trips it"
+    );
+    assert_eq!(tier_fb.inferred_total, 0);
+    assert!(tier_fb.parity.as_ref().expect("parity").passed);
+    assert_eq!(
+        tier_fb.budget.deletion_visits,
+        tw_probe.budget.deletion_visits
+    );
+
+    // Same cap in strict `IncrementalOnly` must return typed `FallbackRefused(MemoryBoundExceeded)`,
+    // leave `INFERRED_GRAPH` untouched, and restore cache for a subsequent strict retry.
+    let (ts_store, mut ts_m) = build_tier_fixture();
+    let ts_err = ts_m
+        .maintain(
+            &ts_store,
+            &MaintenanceRequest {
+                mode: MaintenanceMode::IncrementalOnly,
+                limits: DerivationLimits {
+                    max_memory_bytes: Some(tier_cap),
+                    ..DerivationLimits::default()
+                },
+                inspect: Some(Arc::new(move |_| Ok(vec!["w".repeat(warn_size)]))),
+                parity: ParityConfig::compare_against_full(),
+                ..MaintenanceRequest::default()
+            },
+        )
+        .unwrap_err();
+    assert!(
+        matches!(
+            ts_err.downcast_ref::<FallbackRefused>(),
+            Some(FallbackRefused(FallbackReason::MemoryBoundExceeded { .. }))
+        ),
+        "tier final-warning refusal in strict mode must return FallbackRefused(MemoryBoundExceeded), got: {ts_err:#}"
+    );
+    assert_eq!(
+        read_inferred_triples(&ts_store.snapshot()).unwrap().len(),
+        2_500
+    );
+    // Strict retry without the giant warning succeeds incrementally via the restored cache.
+    let ts_ok = ts_m
+        .maintain(
+            &ts_store,
+            &MaintenanceRequest {
+                mode: MaintenanceMode::IncrementalOnly,
+                ..MaintenanceRequest::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(ts_ok.executed_method, Method::Incremental);
+    assert_eq!(ts_ok.inferred_total, 0);
+
+    // Independent parity budget failure stays on the verification path (never falls back).
+    let (tp_store, mut tp_m) = build_tier_fixture();
+    let mut tp_req = parity_request();
+    tp_req.mode = MaintenanceMode::IncrementalWithBoundedFallback;
+    tp_req.parity.limits.max_memory_bytes = Some(16);
+    // Re-add one triple so parity has work to charge.
+    TermTripleDelta {
+        added: vec![triple(
+            &format!("{EX}keep_s"),
+            &format!("{EX}p"),
+            &format!("{EX}keep_o"),
+        )],
+        removed: vec![],
+    }
+    .apply_to_graph(&tp_store, &GraphRef::Default)
+    .unwrap();
+    let tp_err = tp_m.maintain(&tp_store, &tp_req).unwrap_err();
+    assert!(
+        tp_err.downcast_ref::<MemoryLimitExceeded>().is_some(),
+        "parity budget failure must remain on verification path as MemoryLimitExceeded, got: {tp_err:#}"
+    );
+}
+
+#[test]
+fn r3_p2_1_memory_bounded_record_rebuild_propagates_prior_set_admission_failure() {
+    let store = Store::in_memory(StoreOptions::default());
+    load_ttl(&store, "ex:a ex:p ex:b .");
+    let mut rp = RuleProgramMaintainer::new(
+        "@prefix ex: <http://ex.org/> . [c: (?x ex:p ?y) -> (?x ex:q ?y)]",
+    )
+    .unwrap();
+    let r1 = rp.maintain(&store, &parity_request()).unwrap();
+    assert_eq!(r1.inferred_total, 1);
+
+    // Delete the sole premise so the target rebuild produces 0 triples, then force a full
+    // rebuild with `max_memory_bytes` below the cost of decoding 1 prior derived triple.
+    TermTripleDelta {
+        removed: vec![triple(
+            &format!("{EX}a"),
+            &format!("{EX}p"),
+            &format!("{EX}b"),
+        )],
+        added: vec![],
+    }
+    .apply_to_graph(&store, &GraphRef::Default)
+    .unwrap();
+
+    let tight_rebuild = MaintenanceRequest {
+        mode: MaintenanceMode::PinnedFullRecompute,
+        limits: DerivationLimits {
+            max_memory_bytes: Some(64),
+            ..DerivationLimits::default()
+        },
+        ..MaintenanceRequest::default()
+    };
+    let err = rp.maintain(&store, &tight_rebuild).unwrap_err();
+    assert!(
+        err.downcast_ref::<MemoryLimitExceeded>().is_some(),
+        "prior-set admission failure during bounded full rebuild must propagate MemoryLimitExceeded instead of fabricating derived_removed = 0, got: {err:#}"
+    );
+    assert_eq!(
+        rp.state().unwrap().epoch.commit,
+        r1.current_state.epoch.commit
+    );
+    assert_eq!(rp.render_facts(&store.snapshot()).unwrap().len(), 1);
 }
