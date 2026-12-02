@@ -1805,24 +1805,27 @@ their own `nix.conf`.
 
 ### How the Rust build is layered
 
-crane builds `sparkles` and `sparkles-cli` in four derivations chained through incremental
-zstd `target.tar.zst` archives (`nix/package.nix`, using shared `lib.fileset` helpers from
-`nix/sources.nix`). The first derivation (`sparkles-deps`, `passthru.deps3p`) compiles only
-third-party crates from `Cargo.lock`, workspace manifests and target-discovery entrypoints
-(`src/lib.rs`, `src/main.rs` and `src/bin`), with every workspace crate and vendored
-`spargebra` stubbed, so it rebuilds only when a `Cargo.toml` or `Cargo.lock` changes. The
-second derivation (`sparkles-deps-foundation`, `passthru.depsFoundation`) overlays and
-compiles `vendor/spargebra` together with the upstream and independent workspace crates that
-do not depend on `sparkles-core` (`sparkles-budget`, `sparkles-alloc`, `sparkles-shaclc`,
-`sparkles-owl`, `sparkles-fmt`, `sparkles-modelstore`, `sparkles-embed`, `sparkles-office`,
-`sparkles-memory-import` and `sparkles-client`). The third derivation
-(`sparkles-deps-engine`, `passthru.depsEngine`) overlays and compiles `sparkles-core`, its
-satellite crates (`sparkles-backup`, `sparkles-graphql`, `sparkles-shacl`, `sparkles-shex`,
-`sparkles-reasoner`) and the `sparkles` facade while keeping `sparkles-server` stubbed. The
-fourth derivation (`sparkles-cli`) overlays `crates/sparkles-server`, compiles only
-`sparkles-server` and links the binary. Editing `crates/sparkles-server` therefore reuses
-the first three layers, and editing `sparkles-core` or a satellite reuses the third-party
-and foundation layers (including `sparkles-owl`).
+crane builds `sparkles` and `sparkles-cli` in four derivations chained through zstd
+`target.tar.zst` archives (`nix/package.nix`, using shared `lib.fileset` helpers from
+`nix/sources.nix`). On Linux the pinned crane hook writes incremental delta archives, while
+on Darwin it writes full archives. The first derivation (`sparkles-deps`, `passthru.deps3p`)
+compiles only third-party crates from `Cargo.lock`, workspace manifests and target-discovery
+entrypoints (`src/lib.rs`, `src/main.rs` and `src/bin`), with every workspace crate and
+vendored `spargebra` stubbed, so it rebuilds only when a `Cargo.toml`, `Cargo.lock` or
+discovered target entrypoint changes. The second derivation (`sparkles-deps-foundation`,
+`passthru.depsFoundation`) overlays and compiles `vendor/spargebra` together with the
+upstream and independent workspace crates that do not depend on `sparkles-core`
+(`sparkles-budget`, `sparkles-alloc`, `sparkles-shaclc`, `sparkles-owl`, `sparkles-fmt`,
+`sparkles-modelstore`, `sparkles-embed`, `sparkles-office`, `sparkles-memory-import` and
+`sparkles-client`). The third derivation (`sparkles-deps-engine`, `passthru.depsEngine`)
+overlays and compiles `sparkles-core`, its satellite crates (`sparkles-backup`,
+`sparkles-graphql`, `sparkles-shacl`, `sparkles-shex`, `sparkles-reasoner`) and the
+`sparkles` facade while keeping `sparkles-server` stubbed. The fourth derivation
+(`sparkles-cli`) overlays `crates/sparkles-server`, compiles only `sparkles-server` and
+links the binary. Source-content edits inside `crates/sparkles-server` that preserve
+workspace metadata therefore reuse the first three layers, and source-content edits inside
+`sparkles-core` or a satellite reuse the third-party and foundation layers (including
+`sparkles-owl`).
 
 `sparkles` and `sparkles-cli` share one binary and all intermediate layers. The Nix build
 embeds no UI in the binary, and `sparkles` is a small wrapper that sets `SPARKLES_UI_DIR`
@@ -1832,9 +1835,9 @@ therefore rebuilds the UI and the wrapper, and no Rust code. Builds outside Nix,
 check uses its own `sparkles-tests-deps` layer on top of `sparkles-deps` (for the
 dev-dependencies and default-feature build of `cargo test -p sparkles-core -p sparkles
 --lib`) and a scoped fileset containing `crates/sparkles-core/tests` and
-`testsuite/{trix,evidence}` without `sparkles-server`. Edits to tests, examples,
-benchmarks, documentation or unrelated crates therefore never invalidate `sparkles-cli` or
-any lower layer.
+`testsuite/{trix,evidence}` without `sparkles-server`. Source-content edits to tests,
+examples, benchmarks, documentation or unrelated crates that do not change workspace
+manifests or discovered targets therefore leave `sparkles-cli` and lower layers unchanged.
 
 The JVM native library (`nix/jvm.nix`, `sparkles-ffi`) and the Node-API addon
 (`nix/node.nix`, `sparkles-node-native`) are each built in two crane layers from their own

@@ -74,17 +74,19 @@ layer for `checks.sparkles-tests`, and two-layer Crane builds for `sparkles-ffi`
 `sparkles-node-native` alongside strict `binding-deps` filesets for all three language
 bindings.
 
-On `wally` (`x86_64-linux`, `-j 1 --cores 8`), an end-to-end build confirmed zero lower-layer
-recompilation across the four CLI layers: `sparkles-deps` built third-party dependencies in
-237 s (929 MiB `target.tar.zst`), `sparkles-deps-foundation` compiled the 10 foundation
-crates and vendored `spargebra` in 78 s (68 MiB incremental delta), `sparkles-deps-engine`
-compiled `sparkles-core`, the five satellite crates and `sparkles` in 323 s (243 MiB delta),
-and `sparkles-cli` compiled only `sparkles-server` and linked the binary in 584 s. Editing
-`crates/sparkles-server` keeps the first three layers, the unit tests and all language
-bindings unchanged; editing `crates/sparkles-core` keeps `sparkles-deps`,
-`sparkles-deps-foundation` (including `sparkles-owl`) and the bindings' third-party layers
-unchanged; editing documentation, UI, JavaScript or tests leaves unrelated Rust derivations
-unchanged.
+On `wally` (`x86_64-linux`, `-j 1 --cores 8`, revision `83a16238c`), an end-to-end build
+confirmed zero lower-layer recompilation across the four CLI layers. `sparkles-deps` built
+third-party dependencies in 237 s with a 929 MiB `target.tar.zst` archive.
+`sparkles-deps-foundation` compiled the 10 foundation crates and vendored `spargebra` in
+78 s with a 68 MiB Linux incremental delta. `sparkles-deps-engine` compiled `sparkles-core`,
+the five satellite crates and `sparkles` in 323 s with a 243 MiB delta. `sparkles-cli`
+compiled only `sparkles-server` and linked the binary in 584 s. On Darwin the pinned crane
+hook writes full archives instead of incremental deltas. For source-content edits that
+preserve workspace manifests and target layout, editing `crates/sparkles-server` keeps the
+first three layers, the unit tests and all language bindings unchanged, editing
+`crates/sparkles-core` keeps `sparkles-deps`, `sparkles-deps-foundation` and the bindings'
+third-party layers unchanged, and editing documentation, UI, JavaScript or tests leaves
+unrelated Rust derivations unchanged.
 
 Full per-crate crate2nix evaluation remains deferred unless future measurements show that
 the bounded incremental Crane deltas or `sparkles-deps-engine` rebuild times exceed budget.
