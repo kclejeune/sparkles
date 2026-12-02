@@ -10927,6 +10927,24 @@ ALCHIQ rebuilds spend 10.3–11.4% longer in classification than matched fresh
 removals. The [Atlas report](../../benchmarks/el-classification/RESULTS.md#atlas-confirmation)
 records first-edit results, process resident memory and observed round ranges.
 
+Item 793 qualifies OWL 2 EL incremental classification against ELK 0.6.0 across
+all 300 pinned cases (298 ORE 2015 EL files, GO 2026-07-26 and ChEBI lite 256).
+All 5,400 strict comparisons across kept Sparkles, fresh Sparkles, kept ELK and
+fresh ELK passed with zero issues, with 600 of 600 Sparkles edit and restore
+phases staying incremental and 600 of 600 ELK phases observing incremental
+taxonomy cleaning. On quiet Atlas across ten roster cases and ten-edit GO and
+ChEBI lite series at one and four P-cores, Sparkles leads ELK on cold and fresh
+classification on every ontology (1.9× to 81×), leads on both synthetic
+insertion ORE cases (1.9× to 8.6×) and avoids ELK's 20.1 s one-thread removal
+spike on `ore_ont_3524`, while ELK leads on warm kept edits of large ontologies
+(1.5× to 6.6× on large ORE restores and 1.86–8.07× on `--no-coverage` GO and
+ChEBI lite edits) because Sparkles still pays full index and taxonomy work and
+recomputes STAR-module coverage (~776 ms on GO and ~1,016 ms on ChEBI lite) on
+each edit when `coverage` is enabled. The
+[ELK incremental report](../../benchmarks/el-classification/RESULTS.md#incremental-classification-against-elk-item-793)
+records the full matrix and memory figures, and items 954, 955 and 1365 track
+the remaining index, taxonomy, first-edit and coverage costs.
+
 Earlier laptop
 development measurements on ORE 2015 DL files, Gene Ontology and ChEBI lite
 follow below.

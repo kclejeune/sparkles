@@ -160,7 +160,7 @@
      },
      "ended": "2026-11-02T20:50:54Z",
      "lock_note": "Each process took the bench lock and the heavy lock for itself. env.txt gives the time and load average when each took them. Another lane's benchmark jobs ran between the processes and never beside them.",
-     "reference": "ELK 0.6.0 with OWL API 5.1.20, the harness of commit 3d8fd876 (ElkClassify.java sha256 036a7224…, pins.tsv sha256 4d470f93…), Temurin 17.0.20+8",
+     "reference": "ELK 0.6.0 with OWL API 5.1.20, the harness of commit 3d8fd876 (ElkClassify.java sha256 036a7224\u2026, pins.tsv sha256 4d470f93\u2026), Temurin 17.0.20+8",
      "started": "2026-11-02T17:11:55Z"
     },
     "settings": {
@@ -262,7 +262,7 @@
      "binary": "crates/sparkles-owl/examples/el_classify.rs",
      "binary_sha256": "21ea154f772d48d70c60026e67bd5c8db20845f73d3cb3ee9472634efc7c7c06",
      "build": "MBX_LEARNED_INCREMENTAL=false mbx build --release -p sparkles-owl --example el_classify on wally, copied to the benchmark host",
-     "reference": "ELK 0.6.0 with OWL API 5.1.20 through scripts/elk-compare/elk.sh (ElkClassify.java sha256 8bc9178d…, pins.tsv sha256 4d470f93…), openjdk version \"17.0.20\" 2026-07-21 OpenJDK Runtime Environment Temurin-17.0.20+8 (build 17.0.20+8) OpenJDK 64-Bit Server VM Temurin-17.0.20+8 (build 17.0.20+8, mixed mode, sharing)",
+     "reference": "ELK 0.6.0 with OWL API 5.1.20 through scripts/elk-compare/elk.sh (ElkClassify.java sha256 8bc9178d\u2026, pins.tsv sha256 4d470f93\u2026), openjdk version \"17.0.20\" 2026-07-21 OpenJDK Runtime Environment Temurin-17.0.20+8 (build 17.0.20+8) OpenJDK 64-Bit Server VM Temurin-17.0.20+8 (build 17.0.20+8, mixed mode, sharing)",
      "data": {
       "chebi_lite": {
        "sha256": "be39711a4cfe44c245f5a5406445ad7f8284d7df1cb80d0c67a4450057a7c3f4"
@@ -2453,6 +2453,110 @@
     }
    },
    "metadata_note": "Native Atlas confirmation of item 753's incremental classifier and same-tier rebuild controls."
+  },
+  {
+   "run_id": "sha256-d696721927ee842e3af569f2c28db08655fbe08fa264abcfeac97e8daf032761",
+   "path": "runs/2026-12-01-incremental-elk-atlas-1c2b1bd0/record.json",
+   "sha256": "d696721927ee842e3af569f2c28db08655fbe08fa264abcfeac97e8daf032761",
+   "format": "legacy-assessment",
+   "context": {
+    "suite": "el-classification",
+    "scale": "300-case ORE 2015 EL, GO and ChEBI lite incremental parity gate and Atlas timing against ELK 0.6.0",
+    "manifest": {
+     "commit": "1c2b1bd0f1a81cb875ac58a7673c4f49c3a2bb3c",
+     "tree": "39be323095b28e468849a6831c85015b814ec2a6",
+     "parity_overlay_sha256": "be8dacf03d4aac0beca54ffa3d0daf33915ef090d6ffd14988e1ce20c32e4b9b",
+     "parity_binaries_sha256": {
+      "el_classify": "01bab5ef8d9f915cd2d6ddfbcc1e1904c2cc066160ed229c66499fab9027f19c",
+      "wc793_kept": "84982192aadea224e9386032fa0bd44dc5022acc0b0b36ed863dd88b5ab0fb7e"
+     },
+     "timing_binaries_sha256": {
+      "wc793_bench": "d0e8e94f0f6c41ef0699d014d2abc7cbf1838471e526678777392d2f4b7f8bdd",
+      "wc793_bench_nocov": "eabd2ea12da8848f47acce3a5eebf6b44bc2110b478ca53d28f60deaa4b22331",
+      "ElkEditBench.class": "394deb8cfdda927dc4a89b395790682c36bdb325cbe569625609abec7219d561"
+     },
+     "elk": {
+      "version": "ELK 0.6.0 with OWL API 5.1.20 (67 pinned jars matching nix/reasoners/elk.tsv)",
+      "java": "Temurin 17.0.20+8",
+      "java_sha256": "6dce8306ebf735a85decdc801d84431f6e84525b60adc885624df05edeffb481",
+      "heap": "4g"
+     },
+     "compiler": "Rust 1.99.1 (58cf8f9c3), LLVM 23.1.1, Boxington 1.31.0 (atlas timing build) / 1.29.1 (parity build)",
+     "packet_manifest_sha256": "77ba279c94827e375afe9457955923f1b1909e24eaaa00c97bdda71213fbd16d",
+     "roster_sha256": "10985c88a55b4cf6fb1299abb25cbc231b507410867e5961e0d5060f4dac2a9b",
+     "oracle_sha256": "3de919bd5fc88b11a7f2915f4b49e3677c2992c2fc633bb6e96b547b5b67e06a",
+     "workloads_sha256": {
+      "chebi_lite": "be39711a4cfe44c245f5a5406445ad7f8284d7df1cb80d0c67a4450057a7c3f4",
+      "go": "fd3f1a9962e4693bd3d62c8e2a4c8f0fadbdae0d8fd4be583ee813e77c68a375",
+      "ore": "775064eb6dfee404d8f0b0e8500974eb420006b656f5cf413e05a9b33c2252e7"
+     }
+    },
+    "settings": {
+     "parity": {
+      "cases": 300,
+      "threads": 1,
+      "elk_heap": "4g",
+      "timeout_seconds": 900,
+      "sparkles_limits": "Limits { el_only: true, threads: 1, ..Limits::default() }"
+     },
+     "timing": {
+      "host": "atlas",
+      "threads": [
+       1,
+       4
+      ],
+      "affinity": {
+       "1": [
+        2
+       ],
+       "4": [
+        2,
+        4,
+        6,
+        8
+       ]
+      },
+      "elk_heap": "4g",
+      "elk_logging": "error (stage trace disabled)",
+      "abba_cases": [
+       "go",
+       "chebi_lite",
+       "ore_ont_14499",
+       "ore_ont_2129"
+      ],
+      "large_ore_cases": [
+       "ore_ont_13482",
+       "ore_ont_868",
+       "ore_ont_1559",
+       "ore_ont_15059",
+       "ore_ont_3524",
+       "ore_ont_3836"
+      ],
+      "multi10_cases": [
+       "go",
+       "chebi_lite"
+      ],
+      "rounds": 3,
+      "isolated_by": [
+       "benchmark lock",
+       "heavy-work lock"
+      ],
+      "memory_cap": "MemoryMax=12G, MemorySwapMax=2G, OOMPolicy=continue"
+     }
+    },
+    "durability_classes": [],
+    "legacy_metadata": {
+     "host": {
+      "name": "atlas",
+      "cpu": "13th Gen Intel(R) Core(TM) i5-13500",
+      "kernel": "Linux atlas 7.3.3 #1-NixOS SMP PREEMPT_DYNAMIC @1793989110 x86_64",
+      "parity_first_80_host": "stanley (Linux 7.3.5 x86_64)"
+     },
+     "method": "Strict 300-case parity across 298 ORE 2015 EL files, GO 2026-07-26 and ChEBI lite 256 (0:80 on stanley, 80:300 on atlas) comparing kept and fresh Sparkles against kept and fresh ELK 0.6.0 across initial, changed and restored phases (18 checks per case). Matched-host timing on quiet atlas with separate processes per interleaved round, parse and output outside classification timers, covering default coverage:true across 10 roster cases plus 10-edit GO/ChEBI series and a separate --no-coverage confirmation for GO and ChEBI lite.",
+     "kind": "measurement"
+    }
+   },
+   "metadata_note": "Item 793 300-case incremental EL parity gate and quiet Atlas timing comparison against ELK 0.6.0."
   }
  ]
 }
