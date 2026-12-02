@@ -2,7 +2,7 @@
 //! `serve --fuseki-config` as the real binary
 //! (spec G08), on Apache Jena's example configurations in `testsuite/fuseki/jena`.
 
-mod common;
+use crate::common;
 
 use std::io::{Read as _, Write as _};
 use std::path::{Path, PathBuf};

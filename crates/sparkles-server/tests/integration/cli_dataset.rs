@@ -1,6 +1,6 @@
 //! The actual dataset CLI against a stopped catalog and a running server.
 #[cfg(feature = "auth")]
-mod common;
+use crate::common;
 
 use serde_json::Value as J;
 use std::path::Path;

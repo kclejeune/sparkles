@@ -2,7 +2,7 @@
 //! patch files to a local database and through a server, and printing their rows.
 
 #[cfg(feature = "auth")]
-mod common;
+use crate::common;
 
 use std::path::Path;
 use std::process::{Command, Output};

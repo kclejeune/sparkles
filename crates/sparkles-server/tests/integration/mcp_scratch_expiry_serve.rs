@@ -3,7 +3,7 @@
 //! MCP updates, whether the duration comes from `--mcp-scratch-branch-ttl` or from a
 //! dataset's `memory.scratchBranches.ttl`.
 
-mod common;
+use crate::common;
 
 use serde_json::{Value, json};
 use std::io::{Read, Write};

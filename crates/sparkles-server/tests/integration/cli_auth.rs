@@ -2,7 +2,7 @@
 //! helpers, `auth login` (device and browser), status, tokens, logout, and the remote
 //! `query`, `update` and `load`.
 
-mod common;
+use crate::common;
 
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};

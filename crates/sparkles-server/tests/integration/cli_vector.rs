@@ -2,7 +2,7 @@
 //! real binary against a local database and against a server.
 
 #[cfg(feature = "auth")]
-mod common;
+use crate::common;
 
 use serde_json::Value as J;
 use std::path::Path;

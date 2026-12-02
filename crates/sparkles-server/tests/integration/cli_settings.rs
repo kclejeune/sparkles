@@ -1,7 +1,7 @@
 //! Layered dataset settings (spec C19) with a server process: `serve --settings`, a
 //! reload on SIGHUP, a dataset of `--loc`, and `sparkles settings check`.
 
-mod common;
+use crate::common;
 
 use serde_json::{Value as J, json};
 use std::io::{Read, Write};

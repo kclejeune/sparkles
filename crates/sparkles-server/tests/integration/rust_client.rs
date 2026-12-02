@@ -2,7 +2,7 @@
 //! acceptance examples of spec P02 through the async API, and through the blocking facade
 //! against a server with authentication.
 
-mod common;
+use crate::common;
 
 use oxrdf::{Literal, NamedNode, Quad, Term, Triple};
 use sparkles_client::{

@@ -3,7 +3,7 @@
 //! `rupdate` against a running server. Exit statuses are part of each command's contract.
 
 #[cfg(feature = "auth")]
-mod common;
+use crate::common;
 
 use std::io::Write as _;
 use std::path::Path;

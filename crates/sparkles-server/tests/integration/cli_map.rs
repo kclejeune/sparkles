@@ -6,7 +6,7 @@
 //! the store and an ambient `SPARKLES_SERVER` untouched.
 
 #[cfg(feature = "auth")]
-mod common;
+use crate::common;
 
 use std::path::Path;
 use std::process::{Command, Output};

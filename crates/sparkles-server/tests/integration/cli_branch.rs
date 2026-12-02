@@ -2,7 +2,7 @@
 //! (spec F09, A22): branches of a local database, merges with and without conflicts,
 //! and the branch listing of a database a server holds.
 
-mod common;
+use crate::common;
 
 use std::path::Path;
 use std::process::{Command, Output};

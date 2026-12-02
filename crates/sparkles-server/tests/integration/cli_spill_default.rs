@@ -3,7 +3,7 @@
 //! `--spill on` or `--spill encrypted` given, the same directory fails the start, and
 //! `--spill off` turns spill off and leaves the directory unopened.
 
-mod common;
+use crate::common;
 
 use serde_json::Value as J;
 use std::io::{Read, Write};

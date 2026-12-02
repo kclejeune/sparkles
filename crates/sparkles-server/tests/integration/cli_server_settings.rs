@@ -5,7 +5,7 @@
 //! sealed by default with a key the server generates, which `sparkles secrets unseal`
 //! undoes offline.
 
-mod common;
+use crate::common;
 
 use serde_json::{Value as J, json};
 use std::io::{BufRead, BufReader, Read, Write};
