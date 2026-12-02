@@ -1,7 +1,12 @@
 # Native Node-API addon, distributable TypeScript packages and installed-package smoke.
+#
+# The native addon is built in two Crane layers from crates/sparkles-node/Cargo.lock
+# (`nativeDeps` for third-party crates, then `native` for the binding's transitive
+# `binding-deps` workspace closure) with its own fileset separate from `js/`, so edits to
+# TypeScript sources or unrelated crates never rebuild the Rust addon.
 {
   lib,
-  rustPlatform,
+  craneLib,
   nodejs_24,
   pnpm_10,
   fetchPnpmDeps,
@@ -11,52 +16,69 @@
 }:
 let
   version = (lib.importTOML ../crates/sparkles-node/Cargo.toml).package.version;
-  src = lib.fileset.toSource {
-    root = ../.;
-    fileset =
-      lib.fileset.difference
-        (lib.fileset.unions [
-          ../Cargo.toml
-          ../LICENSE
-          ../crates
-          ../vendor
-          ../js
-          ../scripts/node-native.sh
-        ])
-        (
-          lib.fileset.unions [
-            ../crates/sparkles-ffi
-            (lib.fileset.maybeMissing ../crates/sparkles-node/target)
-            ../crates/sparkles-py
-            (lib.fileset.maybeMissing ../js/node_modules)
-            (lib.fileset.maybeMissing ../js/engine/native)
-            (lib.fileset.fileFilter (file: file.hasExt "node") ../js/engine/npm)
-            (lib.fileset.maybeMissing ../js/common/dist)
-            (lib.fileset.maybeMissing ../js/client/dist)
-            (lib.fileset.maybeMissing ../js/engine/dist)
-          ]
-        );
-  };
-  native = rustPlatform.buildRustPackage {
+  sources = import ./sources.nix { inherit lib craneLib; };
+
+  nativeCommonArgs = {
     pname = "sparkles-node-native";
-    inherit version src;
-    cargoRoot = "crates/sparkles-node";
-    buildAndTestSubdir = "crates/sparkles-node";
-    cargoLock.lockFile = ../crates/sparkles-node/Cargo.lock;
-    doCheck = false;
-    installPhase = ''
-      mkdir -p $out/lib
-      find target -type f \( -name 'libsparkles_node.so' -o -name 'libsparkles_node.dylib' \) -exec cp {} $out/lib/ \;
-    '';
-    meta = {
-      description = "Sparkles Node-API addon";
-      license = lib.licenses.asl20;
-      platforms = lib.platforms.unix;
-    };
+    inherit version;
+    strictDeps = true;
+    sourceRoot = "source/crates/sparkles-node";
+    cargoVendorDir = craneLib.vendorCargoDeps { cargoLock = ../crates/sparkles-node/Cargo.lock; };
   };
+
+  nativeDeps = craneLib.buildDepsOnly (
+    nativeCommonArgs
+    // {
+      dummySrc = sources.mkBindingDummySrc {
+        bindingCrate = "sparkles-node";
+        cargoLock = ../crates/sparkles-node/Cargo.lock;
+      };
+      buildPhaseCargoCommand = "cargoWithProfile build --locked";
+      doCheck = false;
+    }
+  );
+
+  nativeSrc = sources.mkBindingSrc {
+    bindingCrate = "sparkles-node";
+    cargoLock = ../crates/sparkles-node/Cargo.lock;
+  };
+
+  native = craneLib.buildPackage (
+    nativeCommonArgs
+    // {
+      src = nativeSrc;
+      cargoArtifacts = nativeDeps;
+      cargoExtraArgs = "--locked";
+      doCheck = false;
+      passthru = {
+        cargoArtifacts = nativeDeps;
+      };
+      meta = {
+        description = "Sparkles Node-API addon";
+        license = lib.licenses.asl20;
+        platforms = lib.platforms.unix;
+      };
+    }
+  );
+
+  jsSrc = lib.fileset.toSource {
+    root = ../.;
+    fileset = lib.fileset.difference ../js (
+      lib.fileset.unions [
+        (lib.fileset.maybeMissing ../js/node_modules)
+        (lib.fileset.maybeMissing ../js/engine/native)
+        (lib.fileset.fileFilter (file: file.hasExt "node") ../js/engine/npm)
+        (lib.fileset.maybeMissing ../js/common/dist)
+        (lib.fileset.maybeMissing ../js/client/dist)
+        (lib.fileset.maybeMissing ../js/engine/dist)
+      ]
+    );
+  };
+
   packages = stdenvNoCC.mkDerivation (final: {
     pname = "sparkles-js-packages";
-    inherit version src;
+    inherit version;
+    src = jsSrc;
     nativeBuildInputs = [
       nodejs_24
       pnpm_10
@@ -64,8 +86,8 @@ let
     ];
     pnpmRoot = "js";
     pnpmDeps = fetchPnpmDeps {
-      inherit src;
-      sourceRoot = "${src.name}/js";
+      src = jsSrc;
+      sourceRoot = "${jsSrc.name}/js";
       pname = final.pname;
       inherit version;
       pnpm = pnpm_10;
@@ -88,7 +110,6 @@ let
       export npm_config_cache=$TMPDIR/npm-cache
       node scripts/pack-runtime.mjs $out
       cp scripts/packed-smoke.mjs scripts/packed-types.mts $out/
-
     '';
     meta = {
       description = "Sparkles JavaScript package archives";

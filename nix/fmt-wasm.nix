@@ -8,7 +8,7 @@
 # alone, then the script, which compiles the workspace crates and runs wasm-bindgen. The
 # script's source has every workspace crate stubbed but the formatter, its WebAssembly
 # crate, the SHACLC parser it calls and the vendored spargebra, so an edit to another
-# crate changes neither layer.
+# crate, tests, or fuzz targets changes neither layer.
 {
   lib,
   craneLib,
@@ -19,6 +19,7 @@
 }:
 let
   version = (lib.importTOML ../Cargo.toml).workspace.package.version;
+  sources = import ./sources.nix { inherit lib craneLib; };
   # the wasm-bindgen CLI must be the version of the wasm-bindgen crate in Cargo.lock
   locked =
     (lib.findFirst (p: p.name == "wasm-bindgen") null (lib.importTOML ../Cargo.lock).package).version;
@@ -46,51 +47,26 @@ let
     doCheck = false;
   };
 
-  # the manifests, Cargo.lock and the targets of every crate, which crane stubs
-  manifests = lib.fileset.toSource {
-    root = ../.;
-    fileset = lib.fileset.unions [
-      ../Cargo.toml
-      ../Cargo.lock
-      (craneLib.fileset.commonCargoSources ../crates)
-      (craneLib.fileset.commonCargoSources ../vendor)
-    ];
-  };
-
   cargoArtifacts = craneLib.buildDepsOnly (
     commonArgs
     // {
-      src = manifests;
+      dummySrc = sources.workspaceDummySrc;
       buildPhaseCargoCommand = "cargoWithProfile build --locked -p sparkles-fmt-wasm";
     }
   );
 
-  # what the script compiles, besides the stubs
-  real = lib.fileset.toSource {
-    root = ../.;
-    fileset = lib.fileset.unions [
-      ../Cargo.toml
-      ../rust-toolchain.toml
-      ../crates/sparkles-fmt
-      ../crates/sparkles-fmt-wasm
-      ../crates/sparkles-shaclc
-      ../vendor
-      ../scripts/build-fmt-wasm.sh
+  # The workspace with every crate stubbed except the formatter, its WebAssembly crate,
+  # the SHACLC parser, and vendored spargebra (excluding tests and fuzz targets).
+  src = sources.mkWorkspaceLayerSrc {
+    crates = [
+      "sparkles-fmt"
+      "sparkles-fmt-wasm"
+      "sparkles-shaclc"
     ];
-  };
-
-  # The workspace with the other crates stubbed, and the real formatter crates in place.
-  src = craneLib.mkDummySrc {
-    src = manifests;
-    cargoLock = ../Cargo.lock;
-    extraDummyScript = ''
-      chmod -R u+w $out
-      rm -rf $out/Cargo.toml $out/crates/sparkles-fmt $out/crates/sparkles-fmt-wasm $out/crates/sparkles-shaclc $out/vendor
-      cp -r --no-preserve=mode ${real}/crates/sparkles-fmt ${real}/crates/sparkles-fmt-wasm ${real}/crates/sparkles-shaclc $out/crates/
-      cp -r --no-preserve=mode ${real}/vendor $out/vendor
-      mkdir -p $out/scripts
-      cp --no-preserve=mode ${real}/Cargo.toml ${real}/rust-toolchain.toml $out/
-      cp --no-preserve=mode ${real}/scripts/build-fmt-wasm.sh $out/scripts/
+    extraFilesets = [ ../scripts/build-fmt-wasm.sh ];
+    extraCopyScript = real: ''
+      mkdir -p "$out/scripts"
+      cp --no-preserve=mode "${real}/scripts/build-fmt-wasm.sh" "$out/scripts/"
     '';
   };
 in

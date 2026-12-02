@@ -2,14 +2,30 @@
 # stats, infer, shacl) and the Fuseki-compatible server (`sparkles serve`).
 # With `ui = null` the web UI is not built (no Node.js) and /ui shows a placeholder.
 #
-# The build is in two layers (crane). `cargoArtifacts` compiles the dependencies from the
-# manifests and Cargo.lock alone, with every workspace source replaced by a stub, so it is
-# rebuilt only when a Cargo.toml or Cargo.lock changes. The binary and the unit tests
-# (`passthru.tests`, the flake's `sparkles-tests` check) start from its target directory
-# and compile only the workspace crates. The binary embeds no UI. With `ui`, the package
-# wraps it so that the server reads the UI from the UI's store path at run time
-# (`SPARKLES_UI_DIR`), so a UI change rebuilds only the wrapper, and `sparkles` and
-# `sparkles-cli` share the binary.
+# The build is layered in four Crane derivations using incremental zstd artifacts
+# (`target.tar.zst` + `.prev` chains on Linux):
+#   0. `deps3p` (`sparkles-3p-deps`): third-party crates from Cargo.lock and manifests
+#      alone, with every workspace crate and `vendor/spargebra` stubbed.
+#   1. `depsFoundation` (`sparkles-deps-foundation`): builds on `deps3p` and compiles
+#      `vendor/spargebra` plus all upstream and independent workspace crates that do not
+#      depend on `sparkles-core` (`sparkles-owl`, `sparkles-fmt`, `sparkles-embed`,
+#      `sparkles-office`, etc.). Editing `sparkles-core`, satellites, `sparkles`, or
+#      `sparkles-server` hits Layers 0 and 1 in the cache.
+#   2. `depsEngine` (`sparkles-deps-engine`): builds on `depsFoundation` and compiles
+#      `sparkles-core`, its satellites (`reasoner`, `shacl`, `shex`, `graphql`, `backup`),
+#      and the `sparkles` facade, keeping `sparkles-server` stubbed. Editing
+#      `sparkles-server` hits Layers 0, 1, and 2 in the cache.
+#   3. `sparkles-cli` (`bin`): builds on `depsEngine`, compiling only `sparkles-server`
+#      and linking the final binary.
+#
+# The unit tests (`passthru.tests`, the flake's `sparkles-tests` check) use their own
+# `testsDeps` layer on top of `deps3p` and a scoped test fileset, so test/fixture edits
+# never invalidate the release CLI layers and server edits never invalidate the unit
+# tests.
+#
+# The binary embeds no UI. With `ui`, the package wraps it so that the server reads the
+# UI from the UI's store path at run time (`SPARKLES_UI_DIR`), so a UI change rebuilds
+# only the wrapper, and `sparkles` and `sparkles-cli` share the binary and all layers.
 {
   lib,
   stdenv,
@@ -27,35 +43,10 @@ let
     features != [ ]
   ) " --features ${lib.concatStringsSep "," features}";
   version = (lib.importTOML ../Cargo.toml).workspace.package.version;
+  sources = import ./sources.nix { inherit lib craneLib; };
 
-  # what the dependency layer is computed from: the manifests, Cargo.lock and the Rust
-  # files (crane reads which targets each crate has, then stubs them)
-  depsSrc = lib.fileset.toSource {
-    root = ../.;
-    fileset = lib.fileset.unions [
-      ../Cargo.toml
-      ../Cargo.lock
-      (craneLib.fileset.commonCargoSources ../crates)
-      (craneLib.fileset.commonCargoSources ../vendor)
-    ];
-  };
-
-  src = lib.fileset.toSource {
-    root = ../.;
-    fileset = lib.fileset.unions [
-      ../Cargo.toml
-      ../Cargo.lock
-      ../rust-toolchain.toml
-      ../crates
-      ../vendor
-      ../THIRD_PARTY_LICENSES.md
-      # Vendored fixtures read by engine and facade tests.
-      ../testsuite/trix
-      ../testsuite/evidence
-    ];
-  };
-
-  # the same for both variants, so that they share the dependency layer and the tests
+  # Shared across every layer and variant so `sparkles` and `sparkles-cli` share all
+  # intermediate derivations and the unwrapped binary.
   commonArgs = {
     pname = "sparkles";
     inherit version;
@@ -63,24 +54,97 @@ let
     cargoVendorDir = craneLib.vendorCargoDeps { cargoLock = ../Cargo.lock; };
   };
 
-  # The server's dependencies, and those of the unit tests of the engine and the facade,
-  # which are built with the engine's own features and so are different builds of some
-  # crates.
-  cargoArtifacts = craneLib.buildDepsOnly (
+  # Layer 0: third-party crates for `-p sparkles-server` (rebuilt only on Cargo.lock or
+  # manifest changes). Test-only dev-dependencies live in `testsDeps` below.
+  deps3p = craneLib.buildDepsOnly (
     commonArgs
     // {
-      src = depsSrc;
+      pname = "sparkles-3p";
+      dummySrc = sources.workspaceDummySrc;
       buildPhaseCargoCommand = "cargoWithProfile build --locked -p sparkles-server${featureArgs}";
-      checkPhaseCargoCommand = "cargoWithProfile test --locked -p sparkles-core -p sparkles --lib --no-run";
+      doCheck = false;
     }
   );
+
+  # Layer 1: foundation crates (vendor/spargebra + workspace crates independent of
+  # sparkles-core, including sparkles-owl). Running the exact `-p sparkles-server` command
+  # keeps Cargo feature unification identical across all four layers while stubbed upper
+  # crates compile in fractions of a second.
+  foundationSrc = sources.mkWorkspaceLayerSrc {
+    crates = sources.foundationCrates;
+  };
+
+  depsFoundation = craneLib.mkCargoDerivation (
+    commonArgs
+    // {
+      pname = "sparkles-deps-foundation";
+      src = foundationSrc;
+      cargoArtifacts = deps3p;
+      buildPhaseCargoCommand = "cargoWithProfile build --locked -p sparkles-server${featureArgs}";
+      doCheck = false;
+      doInstallCargoArtifacts = true;
+    }
+  );
+
+  # Layer 2: engine, satellites, and the `sparkles` facade (`sparkles-server` stays stubbed).
+  engineSrc = sources.mkWorkspaceLayerSrc {
+    crates = sources.foundationCrates ++ sources.engineCrates;
+  };
+
+  depsEngine = craneLib.mkCargoDerivation (
+    commonArgs
+    // {
+      pname = "sparkles-deps-engine";
+      src = engineSrc;
+      cargoArtifacts = depsFoundation;
+      buildPhaseCargoCommand = "cargoWithProfile build --locked -p sparkles-server${featureArgs}";
+      doCheck = false;
+      doInstallCargoArtifacts = true;
+    }
+  );
+
+  # Decoupled dependency layer for the engine and facade unit tests (`checks.sparkles-tests`),
+  # inheriting `deps3p` so shared third-party crates are not compiled twice.
+  testsDeps = craneLib.mkCargoDerivation (
+    commonArgs
+    // {
+      pname = "sparkles-tests-deps";
+      src = sources.workspaceDummySrc;
+      cargoArtifacts = deps3p;
+      buildPhaseCargoCommand = "cargoWithProfile test --locked -p sparkles-core -p sparkles --lib --no-run";
+      doCheck = false;
+      doInstallCargoArtifacts = true;
+    }
+  );
+
+  testSrc = sources.mkWorkspaceLayerSrc {
+    crates = [
+      "sparkles-alloc"
+      "sparkles-budget"
+      "sparkles-owl"
+      "sparkles-core"
+      "sparkles"
+    ];
+    extraFilesets = [
+      ../crates/sparkles-core/tests
+      ../testsuite/trix
+      ../testsuite/evidence
+    ];
+    extraCopyScript = real: ''
+      rm -rf "$out/crates/sparkles-core/tests"
+      cp -r --no-preserve=mode "${real}/crates/sparkles-core/tests" "$out/crates/sparkles-core/tests"
+      mkdir -p "$out/testsuite"
+      cp -r --no-preserve=mode "${real}/testsuite/trix" "${real}/testsuite/evidence" "$out/testsuite/"
+    '';
+  };
 
   # The unit tests of the engine and the facade (the W3C suites need a Jena checkout and
   # are not run here).
   tests = craneLib.cargoTest (
     commonArgs
     // {
-      inherit src cargoArtifacts;
+      src = testSrc;
+      cargoArtifacts = testsDeps;
       cargoTestExtraArgs = "-p sparkles-core -p sparkles --lib";
       doInstallCargoArtifacts = false;
     }
@@ -94,13 +158,18 @@ let
     platforms = lib.platforms.unix;
   };
 
-  # The binary, without the UI (build.rs embeds a placeholder page). It is the same
-  # derivation for `sparkles` and `sparkles-cli`.
+  # Layer 3: the binary, without the UI (build.rs embeds a placeholder page). It is the
+  # same derivation for `sparkles` and `sparkles-cli`.
+  serverSrc = sources.mkWorkspaceLayerSrc {
+    crates = sources.foundationCrates ++ sources.engineCrates ++ sources.serverCrates;
+  };
+
   bin = craneLib.buildPackage (
     commonArgs
     // {
       pname = "sparkles-cli";
-      inherit src cargoArtifacts;
+      src = serverSrc;
+      cargoArtifacts = depsEngine;
 
       cargoExtraArgs = "--locked -p sparkles-server${featureArgs}";
       # the unit tests are their own derivation (`tests`)
@@ -112,7 +181,7 @@ let
       # the licenses and notices of the linked crates (Apache-2.0 asks for NOTICE files to
       # travel with the binary); `mise run licenses` regenerates the file
       postInstall = ''
-        install -Dm644 THIRD_PARTY_LICENSES.md $out/share/doc/sparkles/THIRD_PARTY_LICENSES.md
+        install -Dm644 ${../THIRD_PARTY_LICENSES.md} $out/share/doc/sparkles/THIRD_PARTY_LICENSES.md
       ''
       # completions, man pages and the OpenAPI description come from the binary itself, so
       # only a build that can run it installs them
@@ -126,7 +195,16 @@ let
         $out/bin/sparkles openapi > $out/share/doc/sparkles/openapi.json
       '';
 
-      passthru = { inherit cargoArtifacts tests; };
+      passthru = {
+        inherit
+          deps3p
+          depsFoundation
+          depsEngine
+          testsDeps
+          tests
+          ;
+        cargoArtifacts = deps3p;
+      };
 
       inherit meta;
     }
@@ -150,7 +228,15 @@ else
       install -Dm644 ${ui}/licenses.txt $out/share/doc/sparkles/THIRD_PARTY_LICENSES-UI.md
     '';
     passthru = {
-      inherit cargoArtifacts tests ui;
+      inherit
+        deps3p
+        depsFoundation
+        depsEngine
+        testsDeps
+        tests
+        ui
+        ;
+      cargoArtifacts = deps3p;
       unwrapped = bin;
     };
     inherit meta;
