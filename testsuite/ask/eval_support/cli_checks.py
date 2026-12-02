@@ -55,8 +55,7 @@ FAKE_CHAT_USAGE = {"prompt_tokens": 100, "completion_tokens": 40}
 
 
 class FakeAnthropic:
-    """A counted loopback stand-in for the Messages API, or with `api="openai"` for
-    the Chat Completions API.
+    """A counted loopback stand-in for Messages and Chat Completions APIs.
 
     `mode` picks the behavior. `framing` picks how a 200 reply is delimited.
     """
@@ -109,7 +108,7 @@ class FakeAnthropic:
             def do_POST(self):
                 size = int(self.headers.get("content-length", "0"))
                 raw = self.rfile.read(size)
-                chat = owner.api is px.OPENAI
+                chat = owner.api is not px.ANTHROPIC
                 need(owner.api.child_token(self.headers) == FAKE_KEY, "upstream key")
                 if self.path == "/v1/messages/count_tokens" and not chat:
                     return self.send_json(200, b'{"input_tokens": 8}')
@@ -207,7 +206,11 @@ class FakeAnthropic:
                                     "finish_reason": "stop",
                                 }
                             ],
-                            "usage": FAKE_CHAT_USAGE,
+                            "usage": (
+                                dict(FAKE_CHAT_USAGE, total_tokens=140)
+                                if owner.api is px.GEMINI
+                                else FAKE_CHAT_USAGE
+                            ),
                             "service_tier": "default",
                         }
                     ).encode()

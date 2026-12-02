@@ -1,8 +1,11 @@
-# Ontology workbench
+# U12: Ontology workbench
+
+> **Status:** implemented in part
 
 This spec covers ontology and thesaurus editors, a DL Query tab, a visual SHACL shape
-editor and an editable schema diagram. The ontology, thesaurus, DL Query and visual
-SHACL phases are built. The diagram remains planned, and
+editor and an editable schema diagram. Ontology and thesaurus editing, inferred
+browsing, DL Query, visual SHACL editing, vocabulary governance and branch
+co-editing are available. The diagram remains planned, and
 [roadmap item 457](../../ROADMAP.md) holds the wider work. The
 [Outcome](SPEC.md#outcome) describes the delivered behavior and remaining dependencies.
 

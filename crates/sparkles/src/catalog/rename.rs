@@ -1,6 +1,8 @@
 //! Recover alias renames before opening any registered store. The durable registry
 //! selects the committed alias; the intent identifies the directory's dataset.
-use super::{DatasetKind, check_name, read_registry, sync_dir, write_file_atomic};
+#[cfg(test)]
+use super::read_registry;
+use super::{DatasetKind, check_name, sync_dir, write_file_atomic};
 use crate::{Error, Result};
 use serde::{Deserialize, Serialize};
 use std::path::Path;
@@ -21,7 +23,8 @@ pub(super) fn check_prepare(dir: &Path, from: &str) -> Result<()> {
             "an unfinished dataset rename needs recovery".into(),
         ));
     }
-    if !read_registry(dir)?
+    if !super::read_registry_identities(&super::RecoveryDir::open(dir)?)?
+        .unwrap_or_default()
         .datasets
         .iter()
         .any(|e| e.name == from && e.kind == DatasetKind::Persistent)
@@ -63,7 +66,7 @@ pub(super) fn recover(dir: &Path) -> Result<()> {
     if intent.from == intent.to {
         return Err(Error::Corrupt("rename aliases are identical".into()));
     }
-    let reg = read_registry(dir)?;
+    let reg = super::read_registry_identities(&super::RecoveryDir::open(dir)?)?.unwrap_or_default();
     let aliases: Vec<_> = reg
         .datasets
         .iter()
@@ -104,9 +107,21 @@ pub(super) fn recover(dir: &Path) -> Result<()> {
     finish(dir)
 }
 
+pub(super) fn sync_registry(dir: &Path) -> Result<()> {
+    #[cfg(feature = "failpoints")]
+    if super::FAIL_NEXT_RENAME_REGISTRY_SYNC.replace(false) {
+        return Err(std::io::Error::other("injected rename registry sync failure").into());
+    }
+    sync_dir(dir)
+}
+
 #[cfg(test)]
 thread_local! {
     static CRASH_AFTER: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(any(test, feature = "failpoints"))]
+thread_local! {
     pub(super) static FAIL_AT: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
 }
 
@@ -117,14 +132,19 @@ pub(super) const FAIL_ROLLBACK_REOPEN: u8 = 2;
 /// Refuse intent publication after a successful actual ownership close.
 pub(super) const FAIL_PREPARE_WRITE: u8 = 3;
 
-/// Fail like an I/O error would at `_point` in tests. Unlike [`crash_point`], the
-/// rename handles the error as it handles a real one.
+/// Fail once like an I/O error would at `_point`. Unlike [`crash_point`], the rename
+/// handles the error as it handles a real one.
 pub(super) fn fail_point(_point: u8) -> Result<()> {
-    #[cfg(test)]
-    if FAIL_AT.get() & (1 << _point) != 0 {
-        return Err(Error::Io(std::io::Error::other(format!(
-            "injected failure {_point}"
-        ))));
+    #[cfg(any(test, feature = "failpoints"))]
+    {
+        let mask = 1 << _point;
+        let pending = FAIL_AT.get();
+        if pending & mask != 0 {
+            FAIL_AT.set(pending & !mask);
+            return Err(Error::Io(std::io::Error::other(format!(
+                "injected failure {_point}"
+            ))));
+        }
     }
     Ok(())
 }
@@ -161,6 +181,11 @@ mod tests {
             CRASH_AFTER.set(stage);
             assert!(cat.rename("before", "after").is_err());
             CRASH_AFTER.set(0);
+            if stage < 3 {
+                assert_eq!(cat.closed(), ["before"]);
+            } else {
+                assert!(cat.closed().is_empty());
+            }
             drop(cat);
             let cat = Catalog::open(dir.path(), Default::default()).unwrap();
             let (kept, absent) = if stage == 3 {

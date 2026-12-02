@@ -1,0 +1,1072 @@
+//! The local problem: whether data restrictions can hold of one element together.
+//!
+//! The checker counts values by type. A type is a cell, a nonempty intersection of each
+//! range involved or its complement, with an upward-closed set of the data properties
+//! involved, the properties that relate the element to the values of that type. Each
+//! type has an unknown count of distinct values. A minimum or maximum bounds the sum of
+//! the types whose cell is within its range and whose set holds its property, a range
+//! of a property and a disjointness forbid types, and the types of one cell sum to at
+//! most the cell's size. The counts assume nothing about which witnesses are the same
+//! value, so the answer is exact when the search finishes within its bound.
+
+use super::range::{Ranges, Rid};
+use super::sets::CAP;
+use rustc_hash::FxHashMap;
+
+/// A data property of the problem: the indices of its superproperties, which need not
+/// be closed, and its ranges.
+#[derive(Clone, Debug, Default)]
+pub struct Prop {
+    pub supers: Vec<usize>,
+    pub ranges: Vec<Rid>,
+}
+
+/// A data restriction on the element, over one property of the problem.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Atom {
+    /// `≥ n d.R`: an existential is `≥ 1`, a value `≥ 1` of its point range
+    AtLeast(usize, u64, Rid),
+    /// `≤ n d.R`: a universal `∀d.R` is `≤ 0 d.¬R`
+    AtMost(usize, u64, Rid),
+}
+
+impl Atom {
+    /// The negation of the atom, which the at-least and at-most kinds are closed under.
+    /// The negation of `≥ 0 d.R`, which always holds, is `≥ 1 d.∅`, which never does.
+    /// The negation of `≤ u64::MAX d.R` is past the counts an atom holds, so it is `None`.
+    pub fn negate(self) -> Option<Atom> {
+        Some(match self {
+            Atom::AtLeast(d, 0, _) => Atom::AtLeast(d, 1, Ranges::EMPTY),
+            Atom::AtLeast(d, n, r) => Atom::AtMost(d, n - 1, r),
+            Atom::AtMost(d, n, r) => Atom::AtLeast(d, n.checked_add(1)?, r),
+        })
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct Problem {
+    pub props: Vec<Prop>,
+    pub disjoint: Vec<(usize, usize)>,
+    pub atoms: Vec<Atom>,
+}
+
+/// Why the checker gave no answer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Why {
+    /// the search passed its bound on types or nodes
+    Bound,
+    /// the answer turns on the size of a cell the checker has not counted exactly
+    Uncounted,
+    /// the caller's stop flag was set: its deadline, cancellation or memory budget
+    Stopped,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Answer {
+    Sat,
+    Unsat,
+    Unknown(Why),
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct Bounds {
+    /// the most properties a problem may involve, since sets of them are enumerated
+    pub props: usize,
+    /// the most types
+    pub types: usize,
+    /// the most search nodes for one solve
+    pub nodes: u64,
+}
+
+impl Default for Bounds {
+    fn default() -> Bounds {
+        Bounds {
+            props: 12,
+            types: 4096,
+            nodes: 100_000,
+        }
+    }
+}
+
+/// A constraint on a sum of counts: at least or at most `n`.
+#[derive(Clone, Debug)]
+struct Lin {
+    vars: Vec<usize>,
+    at_least: bool,
+    n: u128,
+}
+
+enum Run {
+    Sat,
+    Unsat,
+    Bound,
+    Stopped,
+}
+
+/// How many visits to search nodes, pairs, constraints and their counts pass between
+/// polls, including comparisons inside membership tests.
+const SEARCH_POLL: usize = 1024;
+
+/// How many index comparisons pass between polls while the solver relates its counts
+/// to its constraints before the search.
+const SCAN_POLL: usize = 1 << 16;
+
+struct Scan<'a> {
+    stop: &'a dyn Fn() -> bool,
+    interval: usize,
+    remaining: usize,
+}
+
+impl<'a> Scan<'a> {
+    fn new(stop: &'a dyn Fn() -> bool, interval: usize) -> Self {
+        Self {
+            stop,
+            interval,
+            remaining: interval,
+        }
+    }
+
+    /// Charges up to the remaining work before the next poll.
+    fn step(&mut self, n: usize) -> bool {
+        self.remaining -= n;
+        if self.remaining != 0 {
+            return false;
+        }
+        self.remaining = self.interval;
+        (self.stop)()
+    }
+
+    /// Whether `v` is among `vars`, or `None` once the flag is set.
+    fn has(&mut self, mut vars: &[usize], v: usize) -> Option<bool> {
+        while !vars.is_empty() {
+            // Limit even a single membership test to the work left before the next poll.
+            let (chunk, rest) = vars.split_at(vars.len().min(self.remaining));
+            let found = chunk.contains(&v);
+            if self.step(chunk.len()) {
+                return None;
+            }
+            if found {
+                return Some(true);
+            }
+            vars = rest;
+        }
+        Some(false)
+    }
+
+    /// Whether every count of `a` is among those of `b`, or `None` once the flag is set.
+    fn within(&mut self, a: &Lin, b: &Lin) -> Option<bool> {
+        if self.step(1) {
+            return None;
+        }
+        for &v in &a.vars {
+            if !self.has(&b.vars, v)? {
+                return Some(false);
+            }
+        }
+        Some(true)
+    }
+}
+
+/// Scoped temporary-memory reservation over a signed admission callback (`+n` reserves,
+/// `-n` releases). Releases all bytes it reserved when dropped.
+pub(super) struct MemScope<'a> {
+    mem: &'a dyn Fn(isize) -> bool,
+    held: usize,
+}
+
+impl<'a> MemScope<'a> {
+    pub(super) fn new(mem: &'a dyn Fn(isize) -> bool) -> Self {
+        Self { mem, held: 0 }
+    }
+
+    pub(super) fn take(&mut self, bytes: usize) -> bool {
+        if bytes == 0 {
+            return true;
+        }
+        let Ok(delta) = isize::try_from(bytes) else {
+            return false;
+        };
+        if !(self.mem)(delta) {
+            return false;
+        }
+        self.held = self.held.saturating_add(bytes);
+        true
+    }
+}
+
+impl Drop for MemScope<'_> {
+    fn drop(&mut self) {
+        if self.held != 0 {
+            (self.mem)(-(self.held as isize));
+            self.held = 0;
+        }
+    }
+}
+
+/// Whether the integer program has a solution, by preprocessing and a bounded search.
+fn solve(
+    nvars: usize,
+    mut cons: Vec<Lin>,
+    nodes: u64,
+    stop: &dyn Fn() -> bool,
+    mem: &dyn Fn(isize) -> bool,
+) -> Run {
+    const INF: u128 = u128::MAX;
+    let mut scope = MemScope::new(mem);
+    // the buffers of the counts that live together: the bounds `ub` and the values
+    // `val`, the live counts `vars`, and the flags `live`, `in_min`, `free` and
+    // `assigned`
+    let prep_bytes = nvars
+        .saturating_mul(
+            std::mem::size_of::<u128>() * 2
+                + std::mem::size_of::<usize>()
+                + std::mem::size_of::<bool>() * 4,
+        )
+        .saturating_add(64);
+    if !scope.take(prep_bytes) {
+        return Run::Stopped;
+    }
+    // a count fixed at zero by a maximum of zero
+    let mut ub = vec![INF; nvars];
+    for c in &cons {
+        if !c.at_least {
+            for &v in &c.vars {
+                ub[v] = ub[v].min(c.n);
+            }
+        }
+    }
+    // a count that no maximum bounds can be as large as any minimum needs
+    let mut live = vec![true; nvars];
+    loop {
+        let mut changed = false;
+        let mut in_min = vec![false; nvars];
+        for c in &cons {
+            if c.at_least {
+                for &v in &c.vars {
+                    in_min[v] = true;
+                }
+            }
+        }
+        for v in 0..nvars {
+            if live[v] && (!in_min[v] || ub[v] == 0) {
+                live[v] = false;
+                changed = true;
+            }
+        }
+        let free: Vec<bool> = (0..nvars).map(|v| live[v] && ub[v] == INF).collect();
+        let before = cons.len();
+        cons.retain(|c| !(c.at_least && c.vars.iter().any(|&v| free[v])));
+        for v in 0..nvars {
+            if free[v] {
+                live[v] = false;
+            }
+        }
+        changed |= cons.len() != before;
+        for c in &mut cons {
+            let n = c.vars.len();
+            c.vars.retain(|&v| live[v]);
+            changed |= c.vars.len() != n;
+        }
+        cons.retain(|c| !(c.at_least && c.n == 0) && !(!c.at_least && c.vars.is_empty()));
+        if cons.iter().any(|c| c.at_least && c.vars.is_empty()) {
+            return Run::Unsat;
+        }
+        if !changed {
+            break;
+        }
+    }
+    let mut vars: Vec<usize> = Vec::with_capacity(live.iter().filter(|&&l| l).count());
+    vars.extend((0..nvars).filter(|&v| live[v]));
+    // the membership tests below read the stop flag at intervals of their comparisons,
+    // since the search's polling starts only after them
+    let mut scan = Scan::new(stop, SCAN_POLL);
+    for &v in &vars {
+        let mut most = 0;
+        for c in cons.iter().filter(|c| c.at_least) {
+            match scan.has(&c.vars, v) {
+                None => return Run::Stopped,
+                Some(true) => most = most.max(c.n),
+                Some(false) => {}
+            }
+        }
+        ub[v] = ub[v].min(most);
+    }
+    // each minimum whose counts are all among those of a maximum, counted first so that
+    // the list is admitted and made at its size
+    let mut n_pairs = 0usize;
+    for ca in cons.iter().filter(|c| c.at_least) {
+        for cb in cons.iter().filter(|c| !c.at_least) {
+            let Some(w) = scan.within(ca, cb) else {
+                return Run::Stopped;
+            };
+            n_pairs += usize::from(w);
+        }
+    }
+    if !scope.take(n_pairs.saturating_mul(std::mem::size_of::<(usize, usize)>())) {
+        return Run::Stopped;
+    }
+    let mut pairs = Vec::with_capacity(n_pairs);
+    for (a, ca) in cons.iter().enumerate().filter(|(_, c)| c.at_least) {
+        for (b, cb) in cons.iter().enumerate().filter(|(_, c)| !c.at_least) {
+            match scan.within(ca, cb) {
+                None => return Run::Stopped,
+                Some(true) => pairs.push((a, b)),
+                Some(false) => {}
+            }
+        }
+    }
+    let mut val = vec![0u128; nvars];
+    let mut assigned = vec![false; nvars];
+    if nodes != 0 && stop() {
+        return Run::Stopped;
+    }
+    let mut budget = nodes;
+    search(
+        &vars,
+        0,
+        &cons,
+        &pairs,
+        &ub,
+        &mut val,
+        &mut assigned,
+        &mut budget,
+        &mut Scan::new(stop, SEARCH_POLL),
+    )
+}
+
+/// Whether a partial assignment can still satisfy every constraint, each alone and each
+/// minimum together with a maximum over a superset of its counts. A stop gives `None`.
+fn feasible(
+    cons: &[Lin],
+    pairs: &[(usize, usize)],
+    ub: &[u128],
+    val: &[u128],
+    assigned: &[bool],
+    scan: &mut Scan<'_>,
+) -> Option<bool> {
+    // a minimum `a` within a maximum `b`: `a`'s sum is at most `b`'s bound less the
+    // assigned counts of `b` outside `a`
+    for &(a, b) in pairs {
+        if scan.step(1) {
+            return None;
+        }
+        let mut outside = 0;
+        for &v in &cons[b].vars {
+            if scan.step(1) {
+                return None;
+            }
+            if assigned[v] && !scan.has(&cons[a].vars, v)? {
+                outside += val[v];
+            }
+        }
+        if cons[a].n > cons[b].n.saturating_sub(outside) {
+            return Some(false);
+        }
+    }
+    for c in cons {
+        if scan.step(1) {
+            return None;
+        }
+        let mut sum: u128 = 0;
+        let mut most: u128 = 0;
+        for &v in &c.vars {
+            if scan.step(1) {
+                return None;
+            }
+            if assigned[v] {
+                sum += val[v];
+                most += val[v];
+            } else {
+                most = most.saturating_add(ub[v]);
+            }
+        }
+        let satisfies = if c.at_least { most >= c.n } else { sum <= c.n };
+        if !satisfies {
+            return Some(false);
+        }
+    }
+    Some(true)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn search(
+    vars: &[usize],
+    i: usize,
+    cons: &[Lin],
+    pairs: &[(usize, usize)],
+    ub: &[u128],
+    val: &mut [u128],
+    assigned: &mut [bool],
+    budget: &mut u64,
+    scan: &mut Scan<'_>,
+) -> Run {
+    if *budget == 0 {
+        return Run::Bound;
+    }
+    if scan.step(1) {
+        return Run::Stopped;
+    }
+    *budget -= 1;
+    match feasible(cons, pairs, ub, val, assigned, scan) {
+        Some(true) => {}
+        Some(false) => return Run::Unsat,
+        None => return Run::Stopped,
+    }
+    let Some(&v) = vars.get(i) else {
+        return Run::Sat;
+    };
+    // the counts of `v` that the constraints allow given the others: at most what each
+    // maximum has left, and at least what each minimum still needs beyond the most the
+    // other unassigned counts give
+    let mut hi = ub[v];
+    let mut lo: u128 = 0;
+    for c in cons {
+        if scan.step(1) {
+            return Run::Stopped;
+        }
+        match scan.has(&c.vars, v) {
+            Some(true) => {}
+            Some(false) => continue,
+            None => return Run::Stopped,
+        }
+        let mut sum: u128 = 0;
+        let mut rest: u128 = 0;
+        for &w in &c.vars {
+            if scan.step(1) {
+                return Run::Stopped;
+            }
+            if w == v {
+                continue;
+            }
+            if assigned[w] {
+                sum += val[w];
+            } else {
+                rest = rest.saturating_add(ub[w]);
+            }
+        }
+        if c.at_least {
+            lo = lo.max(c.n.saturating_sub(sum.saturating_add(rest)));
+        } else {
+            hi = hi.min(c.n.saturating_sub(sum));
+        }
+    }
+    let last = i + 1 == vars.len();
+    assigned[v] = true;
+    let mut out = Run::Unsat;
+    let mut x = hi;
+    while x >= lo && hi >= lo {
+        val[v] = x;
+        out = search(vars, i + 1, cons, pairs, ub, val, assigned, budget, scan);
+        // with every other count fixed, the bounds above are exact, so one value decides
+        if !matches!(out, Run::Unsat) || last || x == 0 {
+            break;
+        }
+        x -= 1;
+    }
+    assigned[v] = false;
+    val[v] = 0;
+    out
+}
+
+/// Decides the problem.
+pub fn check(r: &mut Ranges, p: &Problem, b: &Bounds) -> Answer {
+    check_stopping(r, p, b, &|| false)
+}
+
+/// Decides the problem, answering [`Why::Stopped`] once `stop` returns true. The flag is
+/// read between cells and at intervals of [`SEARCH_POLL`] visits during search.
+pub fn check_stopping(r: &mut Ranges, p: &Problem, b: &Bounds, stop: &dyn Fn() -> bool) -> Answer {
+    check_bounded(r, p, b, stop, &|_| true, &|_| true)
+}
+
+#[cfg(test)]
+thread_local! {
+    static LAST_BOUND_CAPS: std::cell::Cell<(usize, usize, usize, usize)> =
+        const { std::cell::Cell::new((0, 0, 0, 0)) };
+}
+
+/// Test-only observation of `(next.len(), next.capacity(), types.len(), types.capacity())`
+/// recorded immediately before returning `Answer::Unknown(Why::Bound)`.
+#[cfg(test)]
+pub(crate) fn last_bound_caps() -> (usize, usize, usize, usize) {
+    LAST_BOUND_CAPS.with(|c| c.get())
+}
+
+/// [`check_stopping`], also calling `admit_ranges(bytes)` before growing `r` and
+/// `mem(+/-bytes)` around scoped temporary solver allocations, returning
+/// [`Why::Stopped`] on refusal.
+pub fn check_bounded(
+    r: &mut Ranges,
+    p: &Problem,
+    b: &Bounds,
+    stop: &dyn Fn() -> bool,
+    admit_ranges: &dyn Fn(usize) -> bool,
+    mem: &dyn Fn(isize) -> bool,
+) -> Answer {
+    if stop() {
+        return Answer::Unknown(Why::Stopped);
+    }
+    let np = p.props.len();
+    // sets of properties are bit sets of a u64
+    if np > b.props.min(63) {
+        return Answer::Unknown(Why::Bound);
+    }
+    // Sizes saturate at 2^63, which is exact only while the counts asked for stay below
+    // it. The model's cardinalities are 32-bit, so only a caller's own numbers reach it.
+    let demand: u128 = p
+        .atoms
+        .iter()
+        .map(|a| match *a {
+            Atom::AtLeast(_, n, _) | Atom::AtMost(_, n, _) => u128::from(n) + 1,
+        })
+        .sum();
+    if demand >= CAP {
+        return Answer::Unknown(Why::Uncounted);
+    }
+    let mut scope = MemScope::new(mem);
+    let total_range_refs: usize = p
+        .props
+        .iter()
+        .map(|q| q.ranges.len())
+        .sum::<usize>()
+        .saturating_add(p.atoms.len());
+    let map_buckets = super::range::map_buckets_for(total_range_refs);
+    let index_backing = if map_buckets == 0 {
+        0
+    } else {
+        map_buckets
+            .saturating_mul(std::mem::size_of::<(Rid, usize)>() + 1)
+            .saturating_add(16)
+    };
+    let init_est = np
+        .saturating_mul(std::mem::size_of::<u64>())
+        .saturating_add(total_range_refs.saturating_mul(std::mem::size_of::<Rid>()))
+        .saturating_add(index_backing)
+        .saturating_add(std::mem::size_of::<(Rid, Vec<bool>)>())
+        .saturating_add(64);
+    if !scope.take(init_est) {
+        return Answer::Unknown(Why::Stopped);
+    }
+    // upward closure of the hierarchy
+    let mut up: Vec<u64> = (0..np).map(|i| 1u64 << i).collect();
+    loop {
+        let mut changed = false;
+        for i in 0..np {
+            let mut m = up[i];
+            for &s in &p.props[i].supers {
+                m |= up[s];
+            }
+            if m != up[i] {
+                up[i] = m;
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    // the distinct ranges involved, by index; preallocated to the admitted capacities
+    let mut ranges: Vec<Rid> = Vec::with_capacity(total_range_refs);
+    let mut index: FxHashMap<Rid, usize> =
+        FxHashMap::with_capacity_and_hasher(total_range_refs, Default::default());
+    let atom_ranges = p.atoms.iter().map(|a| {
+        let (Atom::AtLeast(_, _, x) | Atom::AtMost(_, _, x)) = *a;
+        x
+    });
+    for x in p
+        .props
+        .iter()
+        .flat_map(|q| q.ranges.iter().copied())
+        .chain(atom_ranges)
+    {
+        index.entry(x).or_insert_with(|| {
+            ranges.push(x);
+            ranges.len() - 1
+        });
+    }
+    // The cells, each with the side of every range it lies on, which its construction
+    // decides: whether a cell is within a range never rests on comparing ids. Cells of
+    // different parents are disjoint, so no two are the same set.
+    let mut cells: Vec<(Rid, Vec<bool>)> = vec![(Ranges::FULL, Vec::new())];
+    let mut cells_scope = MemScope::new(mem);
+    for (step, &x) in ranges.iter().enumerate() {
+        if stop() {
+            return Answer::Unknown(Why::Stopped);
+        }
+        let Ok(nx) = r.not_bounded(x, admit_ranges) else {
+            return Answer::Unknown(Why::Stopped);
+        };
+        let next_cap = cells.len().saturating_mul(2).min(b.types);
+        let next_est = next_cap
+            .saturating_mul(std::mem::size_of::<(Rid, Vec<bool>)>() + step.saturating_add(1));
+        let mut next_scope = MemScope::new(mem);
+        if !next_scope.take(next_est) {
+            return Answer::Unknown(Why::Stopped);
+        }
+        let mut next = Vec::with_capacity(next_cap);
+        for (c, sides) in &cells {
+            let Ok(p_in) = r.meet_bounded(*c, x, admit_ranges) else {
+                return Answer::Unknown(Why::Stopped);
+            };
+            let Ok(p_out) = r.meet_bounded(*c, nx, admit_ranges) else {
+                return Answer::Unknown(Why::Stopped);
+            };
+            for (part, inside) in [(p_in, true), (p_out, false)] {
+                let Ok(empty) = r.is_empty_bounded(part, admit_ranges) else {
+                    return Answer::Unknown(Why::Stopped);
+                };
+                if empty != Some(true) {
+                    if next.len() == b.types {
+                        #[cfg(test)]
+                        LAST_BOUND_CAPS.with(|c| c.set((next.len(), next.capacity(), 0, 0)));
+                        return Answer::Unknown(Why::Bound);
+                    }
+                    let mut s = Vec::with_capacity(step + 1);
+                    s.extend_from_slice(sides);
+                    s.push(inside);
+                    next.push((part, s));
+                }
+            }
+        }
+        cells = next;
+        cells_scope = next_scope;
+    }
+    let within = |ci: usize, x: Rid| cells[ci].1[index[&x]];
+    // the upward-closed sets of properties without a disjoint pair
+    let sets_cap = 1usize.checked_shl(np as u32).unwrap_or(usize::MAX);
+    let sets_est = sets_cap.saturating_mul(std::mem::size_of::<u64>());
+    if !scope.take(sets_est) {
+        return Answer::Unknown(Why::Stopped);
+    }
+    let mut sets = Vec::with_capacity(sets_cap);
+    for s in 1u64..(1 << np) {
+        let closed = (0..np).all(|i| s & (1 << i) == 0 || s & up[i] == up[i]);
+        let apart = p
+            .disjoint
+            .iter()
+            .all(|&(x, y)| s & (1 << x) == 0 || s & (1 << y) == 0);
+        if closed && apart {
+            sets.push(s);
+        }
+    }
+    if cells.len().saturating_mul(sets.len()) > b.types.saturating_mul(64) {
+        return Answer::Unknown(Why::Bound);
+    }
+    let types_cap = cells.len().saturating_mul(sets.len()).min(b.types);
+    let types_est = types_cap.saturating_mul(std::mem::size_of::<(usize, u64)>());
+    if !scope.take(types_est) {
+        return Answer::Unknown(Why::Stopped);
+    }
+    let mut types = Vec::with_capacity(types_cap);
+    for ci in 0..cells.len() {
+        for &s in &sets {
+            let ok = (0..np)
+                .filter(|i| s & (1 << i) != 0)
+                .all(|i| p.props[i].ranges.iter().all(|&x| within(ci, x)));
+            if ok {
+                if types.len() == b.types {
+                    #[cfg(test)]
+                    LAST_BOUND_CAPS.with(|c| c.set((0, 0, types.len(), types.capacity())));
+                    return Answer::Unknown(Why::Bound);
+                }
+                types.push((ci, s));
+            }
+        }
+    }
+    let cons_est = p
+        .atoms
+        .len()
+        .saturating_add(cells.len())
+        .saturating_mul(
+            std::mem::size_of::<Lin>() + types.len().saturating_mul(std::mem::size_of::<usize>()),
+        )
+        .saturating_add(cells.len().saturating_mul(
+            std::mem::size_of::<Rid>()
+                + std::mem::size_of::<super::sets::Size>()
+                + std::mem::size_of::<usize>(),
+        ));
+    if !scope.take(cons_est) {
+        return Answer::Unknown(Why::Stopped);
+    }
+    let mut cons = Vec::with_capacity(p.atoms.len());
+    for a in &p.atoms {
+        let (Atom::AtLeast(d, n, x) | Atom::AtMost(d, n, x)) = *a;
+        let nvars = types
+            .iter()
+            .filter(|&&(ci, s)| s & (1 << d) != 0 && within(ci, x))
+            .count();
+        let mut vars = Vec::with_capacity(nvars);
+        for (t, &(ci, s)) in types.iter().enumerate() {
+            if s & (1 << d) != 0 && within(ci, x) {
+                vars.push(t);
+            }
+        }
+        cons.push(Lin {
+            vars,
+            at_least: matches!(a, Atom::AtLeast(..)),
+            n: u128::from(n),
+        });
+    }
+    let mut cell_counts = vec![0usize; cells.len()];
+    for &(ci, _) in &types {
+        cell_counts[ci] += 1;
+    }
+    let mut by_cell: Vec<Vec<usize>> = cell_counts.into_iter().map(Vec::with_capacity).collect();
+    for (t, (ci, _)) in types.iter().enumerate() {
+        by_cell[*ci].push(t);
+    }
+    let cells: Vec<Rid> = cells.into_iter().map(|(c, _)| c).collect();
+    drop(cells_scope);
+    let mut sizes = Vec::with_capacity(cells.len());
+    for &c in &cells {
+        let Ok(s) = r.size_bounded(c, admit_ranges) else {
+            return Answer::Unknown(Why::Stopped);
+        };
+        sizes.push(s);
+    }
+    let exact = sizes.iter().all(|s| s.is_exact());
+    let cons_clone_bytes: usize = cons
+        .iter()
+        .map(|c| std::mem::size_of::<Lin>() + c.vars.len() * std::mem::size_of::<usize>())
+        .sum::<usize>()
+        .saturating_add(
+            by_cell
+                .iter()
+                .map(|v| std::mem::size_of::<Lin>() + v.len() * std::mem::size_of::<usize>())
+                .sum(),
+        );
+    let with_caps = |cap: &dyn Fn(usize) -> Option<u128>| {
+        let mut cap_scope = MemScope::new(mem);
+        if !cap_scope.take(cons_clone_bytes) {
+            return Run::Stopped;
+        }
+        let mut all = Vec::with_capacity(cons.len() + by_cell.len());
+        all.extend(cons.iter().cloned());
+        for (ci, vars) in by_cell.iter().enumerate() {
+            if let Some(n) = cap(ci) {
+                all.push(Lin {
+                    vars: vars.clone(),
+                    at_least: false,
+                    n,
+                });
+            }
+        }
+        solve(types.len(), all, b.nodes, stop, mem)
+    };
+    // at most the upper bound of each cell: unsatisfiable here is unsatisfiable
+    let opt = with_caps(&|ci| sizes[ci].hi);
+    match opt {
+        Run::Unsat => return Answer::Unsat,
+        Run::Stopped => return Answer::Unknown(Why::Stopped),
+        _ => {}
+    }
+    if exact {
+        return match opt {
+            Run::Sat => Answer::Sat,
+            _ => Answer::Unknown(Why::Bound),
+        };
+    }
+    // at most the lower bound: satisfiable here is satisfiable
+    let pes = with_caps(&|ci| (sizes[ci].lo < CAP).then_some(sizes[ci].lo));
+    match (opt, pes) {
+        (_, Run::Sat) => Answer::Sat,
+        (_, Run::Stopped) => Answer::Unknown(Why::Stopped),
+        (Run::Bound, _) | (_, Run::Bound) => Answer::Unknown(Why::Bound),
+        _ => Answer::Unknown(Why::Uncounted),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Lin, Run, SEARCH_POLL, Scan, solve};
+    use proptest::prelude::*;
+
+    fn brute(nvars: usize, cons: &[Lin], most: u128) -> bool {
+        let mut x = vec![0u128; nvars];
+        loop {
+            let ok = cons.iter().all(|c| {
+                let s: u128 = c.vars.iter().map(|&v| x[v]).sum();
+                if c.at_least { s >= c.n } else { s <= c.n }
+            });
+            if ok {
+                return true;
+            }
+            let mut i = 0;
+            loop {
+                if i == nvars {
+                    return false;
+                }
+                if x[i] < most {
+                    x[i] += 1;
+                    break;
+                }
+                x[i] = 0;
+                i += 1;
+            }
+        }
+    }
+
+    fn arb_lin(nvars: usize) -> impl Strategy<Value = Lin> {
+        (
+            proptest::collection::btree_set(0..nvars, 0..=nvars),
+            any::<bool>(),
+            0u128..=6,
+        )
+            .prop_map(|(vars, at_least, n)| Lin {
+                vars: vars.into_iter().collect(),
+                at_least,
+                n,
+            })
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(2000))]
+
+        /// The search with its pruning against enumeration. A solution, if any, has one
+        /// whose counts are each at most the largest minimum, since lowering a count that
+        /// no tight minimum needs keeps every constraint.
+        #[test]
+        fn solve_matches_enumeration(
+            (nvars, cons) in (1usize..=4).prop_flat_map(|n| (Just(n), proptest::collection::vec(arb_lin(n), 0..=5)))
+        ) {
+            let most = cons.iter().filter(|c| c.at_least).map(|c| c.n).max().unwrap_or(0);
+            let want = brute(nvars, &cons, most);
+            let got = match solve(nvars, cons.clone(), 1_000_000, &|| false, &|_| true) {
+                Run::Sat => true,
+                Run::Unsat => false,
+                Run::Bound | Run::Stopped => panic!("bound on a small system"),
+            };
+            prop_assert_eq!(got, want);
+        }
+    }
+
+    const WIDE: usize = 2 * 1024 - 1;
+
+    fn stop_during_feasibility(
+        cons: &[Lin],
+        pairs: &[(usize, usize)],
+        limits: &crate::classify::Limits,
+        stop_at: usize,
+        trip: impl Fn(),
+        expected: crate::classify::Error,
+    ) {
+        use crate::classify::poll;
+        use std::cell::Cell;
+
+        let polls = Cell::new(0);
+        let error = Cell::new(None);
+        let stop = || {
+            let result = poll(limits);
+            let count = polls.get() + 1;
+            polls.set(count);
+            if count + 1 == stop_at {
+                assert_eq!(result, Ok(()));
+                trip();
+            }
+            let stopped = result.is_err();
+            error.set(result.err());
+            stopped
+        };
+
+        let mut val = vec![0; WIDE + 1];
+        let mut assigned = vec![false; WIDE + 1];
+        // This assigned count is the last term of the maximum in the paired fixture.
+        val[WIDE] = 1;
+        assigned[WIDE] = true;
+        let mut budget = 1;
+        let result = super::search(
+            &[],
+            0,
+            cons,
+            pairs,
+            &vec![1; WIDE + 1],
+            &mut val,
+            &mut assigned,
+            &mut budget,
+            &mut Scan::new(&stop, SEARCH_POLL),
+        );
+        assert!(
+            matches!(result, Run::Stopped),
+            "the feasibility scan must stop the search"
+        );
+        assert_eq!(budget, 0, "the stop occurs inside the only search node");
+        assert_eq!(
+            polls.get(),
+            stop_at,
+            "the search stops at the requested poll"
+        );
+        assert_eq!(error.into_inner(), Some(expected));
+    }
+
+    #[test]
+    fn feasibility_polls_cancellation_inside_one_membership_scan() {
+        use crate::classify::{Error, Limits};
+        use std::sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        };
+
+        let flag = Arc::new(AtomicBool::new(false));
+        let reader = flag.clone();
+        let limits = Limits {
+            cancelled: Some(Arc::new(move || reader.load(Ordering::Relaxed))),
+            ..Limits::default()
+        };
+        let cons = [
+            Lin {
+                vars: (0..WIDE).collect(),
+                at_least: true,
+                n: 2,
+            },
+            Lin {
+                vars: (0..=WIDE).collect(),
+                at_least: false,
+                n: 2,
+            },
+        ];
+        // Two polls occur while visiting the maximum's counts. Two more must occur
+        // inside the last count's membership test before the pair can fail feasibility.
+        stop_during_feasibility(
+            &cons,
+            &[(0, 1)],
+            &limits,
+            4,
+            || flag.store(true, Ordering::Relaxed),
+            Error::Cancelled,
+        );
+    }
+
+    #[test]
+    fn feasibility_polls_deadline_inside_one_constraint_scan() {
+        use crate::classify::{Error, Limits, admission_test::TestDeadline};
+
+        let clock = TestDeadline::future();
+        let limits = Limits {
+            deadline: Some(clock.instant()),
+            ..Limits::default()
+        };
+        // The node, constraint and its counts give exactly 2,048 visits. The second
+        // poll must observe the expiry before the constraint can pass.
+        let cons = [Lin {
+            vars: (0..WIDE - 1).collect(),
+            at_least: true,
+            n: 1,
+        }];
+        stop_during_feasibility(&cons, &[], &limits, 2, || clock.expire(), Error::Timeout);
+    }
+
+    /// The solver admits every buffer it makes before it makes it: a minimum and a
+    /// maximum over the same 64 counts, and three of each over nested sets, whose pairs
+    /// fill the pair list.
+    #[test]
+    fn the_solver_admits_its_scratch_before_it_makes_it() {
+        use crate::classify::numeric::tests::{admit_add, admit_begin, admit_end, measure};
+        let all: Vec<usize> = (0..64).collect();
+        let cases = [
+            vec![
+                Lin {
+                    vars: all.clone(),
+                    at_least: true,
+                    n: 1,
+                },
+                Lin {
+                    vars: all.clone(),
+                    at_least: false,
+                    n: 5,
+                },
+            ],
+            (0..6)
+                .map(|i| Lin {
+                    vars: (0..64 - i).collect(),
+                    at_least: i % 2 == 0,
+                    n: 3,
+                })
+                .collect(),
+        ];
+        for cons in cases {
+            let mem = |d: isize| {
+                admit_add(d);
+                true
+            };
+            admit_begin();
+            let (run, _) = measure(|| solve(64, cons, 1_000_000, &|| false, &mem));
+            let (admitted, over) = admit_end();
+            assert!(matches!(run, Run::Sat), "a satisfiable system");
+            assert!(admitted > 0);
+            assert_eq!(over, 0, "{over} live bytes past the {admitted} admitted");
+        }
+    }
+
+    /// The solver reads the stop flag while it counts its pairs and while it fills them,
+    /// before the search polls. Four minimums and 64 maximums over the same 64 counts
+    /// leave the bounding of the counts under one interval of the flag, about 16,000
+    /// comparisons, and charge each pair pass about a million. A budget of zero nodes
+    /// keeps the search from reading the flag, and the pair list's admission tells the count
+    /// from the fill, so the polls before it are the count's and those after it the
+    /// fill's. The two passes test the same pairs and poll about as often.
+    #[test]
+    fn the_solver_polls_while_it_pairs_its_constraints() {
+        use std::cell::Cell;
+        const N: usize = 64;
+        let mut cons: Vec<Lin> = (0..4)
+            .map(|_| Lin {
+                vars: (0..N).collect(),
+                at_least: true,
+                n: 2,
+            })
+            .collect();
+        cons.extend((0..64).map(|_| Lin {
+            vars: (0..N).collect(),
+            at_least: false,
+            n: 1_000_000,
+        }));
+        // the number of reservations made at each poll of a run that never stops
+        let takes = Cell::new(0usize);
+        let at_poll = std::cell::RefCell::new(Vec::new());
+        let never = || {
+            at_poll.borrow_mut().push(takes.get());
+            false
+        };
+        let mem = |d: isize| {
+            if d > 0 {
+                takes.set(takes.get() + 1);
+            }
+            true
+        };
+        let run = solve(N, cons.clone(), 0, &never, &mem);
+        assert!(matches!(run, Run::Bound), "zero nodes bound the search");
+        let at_poll = at_poll.into_inner();
+        // before the pair list's reservation the scratch is the only one, after it two
+        let before = at_poll.iter().filter(|&&t| t == 1).count();
+        let fill = at_poll.iter().filter(|&&t| t == 2).count();
+        assert_eq!(before + fill, at_poll.len());
+        assert!(
+            before >= 2 && fill >= 2 && before.abs_diff(fill) <= 1,
+            "polls {before} in the count and {fill} in the fill"
+        );
+        // the first and last polls of the count and of the fill
+        for at in [1, before, before + 1, at_poll.len()] {
+            let calls = Cell::new(0usize);
+            let stop = || {
+                calls.set(calls.get() + 1);
+                calls.get() >= at
+            };
+            let held = Cell::new(0isize);
+            let mem = |d: isize| {
+                held.set(held.get() + d);
+                true
+            };
+            let run = solve(N, cons.clone(), 0, &stop, &mem);
+            assert!(
+                matches!(run, Run::Stopped),
+                "a stop at poll {at} propagates"
+            );
+            assert_eq!(
+                calls.get(),
+                at,
+                "the solver returns at the poll that stops it"
+            );
+            assert_eq!(held.get(), 0, "the reservations are released");
+        }
+    }
+}

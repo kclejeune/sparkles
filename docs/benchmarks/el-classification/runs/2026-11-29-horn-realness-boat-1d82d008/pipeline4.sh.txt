@@ -1,0 +1,7 @@
+#!/usr/bin/env bash
+# pipeline4.sh: after pipeline3.sh, ten rounds of the two control files that were slower in every round of timeG.
+D=$HOME/lanes/wc-1025
+until [ -f $D/out/pipeline3.done ]; do sleep 30; done
+REPEAT=11 bash $D/timing.sh timeH 10 "ore_ont_9855 ore_ont_4755" "base=base:- fin=fin:-"
+python3 $D/summ.py $D/out/timeH base > $D/out/timeH.summ.txt; python3 $D/sat.py $D/out/timeH > $D/out/timeH.sat.txt
+echo PIPELINE4-DONE > $D/out/pipeline4.done

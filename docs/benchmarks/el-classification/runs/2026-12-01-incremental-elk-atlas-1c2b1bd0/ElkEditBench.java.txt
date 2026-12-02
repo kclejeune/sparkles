@@ -1,0 +1,192 @@
+import java.io.File;
+import java.nio.file.Files;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Locale;
+import java.util.Set;
+
+import org.semanticweb.elk.owlapi.ElkReasoner;
+import org.semanticweb.owlapi.apibinding.OWLManager;
+import org.semanticweb.owlapi.formats.FunctionalSyntaxDocumentFormat;
+import org.semanticweb.owlapi.io.FileDocumentSource;
+import org.semanticweb.owlapi.model.MissingImportHandlingStrategy;
+import org.semanticweb.owlapi.model.OWLAxiom;
+import org.semanticweb.owlapi.model.OWLOntology;
+import org.semanticweb.owlapi.model.OWLOntologyManager;
+import org.semanticweb.owlapi.model.parameters.Imports;
+import org.semanticweb.owlapi.reasoner.BufferingMode;
+import org.semanticweb.owlapi.reasoner.InconsistentOntologyException;
+import org.semanticweb.owlapi.reasoner.InferenceType;
+
+public final class ElkEditBench {
+    static OWLOntology load(OWLOntologyManager manager, File file) throws Exception {
+        manager.setOntologyLoaderConfiguration(manager.getOntologyLoaderConfiguration()
+            .setMissingImportHandlingStrategy(MissingImportHandlingStrategy.SILENT));
+        OWLOntology ontology = manager.loadOntologyFromOntologyDocument(
+            new FileDocumentSource(file, new FunctionalSyntaxDocumentFormat()));
+        if (!ontology.getImportsDeclarations().isEmpty()) {
+            throw new IllegalStateException("imports outside scope");
+        }
+        return ontology;
+    }
+
+    static boolean classifyOnce(OWLOntology ontology, ElkReasoner reasoner) {
+        try {
+            reasoner.precomputeInferences(InferenceType.CLASS_HIERARCHY);
+            return reasoner.isConsistent() && !reasoner.getUnsatisfiableClasses()
+                .contains(ontology.getOWLOntologyManager().getOWLDataFactory().getOWLThing());
+        } catch (InconsistentOntologyException e) {
+            return false;
+        }
+    }
+
+    static long readProcStatusKib(String prefix) {
+        try {
+            for (String line : Files.readAllLines(new File("/proc/self/status").toPath())) {
+                if (line.startsWith(prefix)) {
+                    return Long.parseLong(line.replaceAll("[^0-9]", ""));
+                }
+            }
+        } catch (Exception e) {
+        }
+        return -1;
+    }
+
+    static String fmt(double x) {
+        return String.format(Locale.ROOT, "%.3f", x);
+    }
+
+    public static void main(String[] args) throws Exception {
+        if (args.length < 3) {
+            throw new IllegalArgumentException("usage: ElkEditBench kept|fresh ...");
+        }
+        String mode = args[0];
+        if (mode.equals("fresh")) {
+            if (args.length != 3) {
+                throw new IllegalArgumentException("usage: ElkEditBench fresh SNAPSHOT.ofn THREADS");
+            }
+            File input = new File(args[1]);
+            int threads = Integer.parseInt(args[2]);
+            long tLoad0 = System.nanoTime();
+            OWLOntology ontology = load(OWLManager.createOWLOntologyManager(), input);
+            double loadMs = (System.nanoTime() - tLoad0) / 1e6;
+
+            long t0 = System.nanoTime();
+            ElkReasoner reasoner = (ElkReasoner) ElkClassify.elk(ontology, threads);
+            long t1 = System.nanoTime();
+            boolean consistent = classifyOnce(ontology, reasoner);
+            long t2 = System.nanoTime();
+            double constructMs = (t1 - t0) / 1e6;
+            double classifyMs = (t2 - t1) / 1e6;
+            double totalMs = (t2 - t0) / 1e6;
+            long hwmKib = readProcStatusKib("VmHWM:");
+            long rssKib = readProcStatusKib("VmRSS:");
+            System.gc();
+            Runtime rt = Runtime.getRuntime();
+            double retainedMib = (rt.totalMemory() - rt.freeMemory()) / 1048576.0;
+            int classes = ontology.getClassesInSignature(Imports.INCLUDED).size();
+            int logical = ontology.getLogicalAxiomCount(Imports.INCLUDED);
+            reasoner.dispose();
+
+            System.out.printf(Locale.ROOT,
+                "{\"engine\":\"elk\",\"mode\":\"fresh\",\"threads\":%d,\"classes\":%d,\"logical_axioms\":%d,"
+                + "\"consistent\":%s,\"load_ms\":%s,\"construct_ms\":%s,\"classify_ms\":%s,\"total_ms\":%s,"
+                + "\"retained_heap_mib\":%s,\"rss_kib\":%d,\"hwm_kib\":%d}%n",
+                threads, classes, logical, consistent,
+                fmt(loadMs), fmt(constructMs), fmt(classifyMs), fmt(totalMs),
+                fmt(retainedMib), rssKib, hwmKib);
+        } else if (mode.equals("kept")) {
+            if (args.length < 5) {
+                throw new IllegalArgumentException(
+                    "usage: ElkEditBench kept INITIAL.ofn THREADS remove|add AXIOM1.ofn [...]");
+            }
+            File input = new File(args[1]);
+            int threads = Integer.parseInt(args[2]);
+            boolean firstAdd = args[3].equals("add");
+            if (!firstAdd && !args[3].equals("remove")) {
+                throw new IllegalArgumentException("op must be add or remove");
+            }
+            long tLoad0 = System.nanoTime();
+            OWLOntologyManager manager = OWLManager.createOWLOntologyManager();
+            OWLOntology ontology = load(manager, input);
+            List<OWLAxiom> axioms = new ArrayList<>();
+            for (int i = 4; i < args.length; i++) {
+                OWLOntology delta = load(OWLManager.createOWLOntologyManager(), new File(args[i]));
+                Set<OWLAxiom> set = delta.getAxioms();
+                if (set.size() != 1) {
+                    throw new IllegalStateException("expected 1 axiom in " + args[i]);
+                }
+                axioms.add(set.iterator().next());
+            }
+            double loadMs = (System.nanoTime() - tLoad0) / 1e6;
+
+            long t0 = System.nanoTime();
+            ElkReasoner reasoner = (ElkReasoner) ElkClassify.elk(ontology, threads);
+            if (reasoner.getBufferingMode() != BufferingMode.BUFFERING) {
+                throw new IllegalStateException("expected buffering");
+            }
+            reasoner.getInternalReasoner().setAllowIncrementalMode(true);
+            long t1 = System.nanoTime();
+            boolean coldConsistent = classifyOnce(ontology, reasoner);
+            long t2 = System.nanoTime();
+            double constructMs = (t1 - t0) / 1e6;
+            double coldClassifyMs = (t2 - t1) / 1e6;
+            double coldTotalMs = (t2 - t0) / 1e6;
+            long coldHwmKib = readProcStatusKib("VmHWM:");
+            int classes = ontology.getClassesInSignature(Imports.INCLUDED).size();
+            int logical = ontology.getLogicalAxiomCount(Imports.INCLUDED);
+
+            StringBuilder edits = new StringBuilder("[");
+            for (int i = 0; i < axioms.size(); i++) {
+                OWLAxiom ax = axioms.get(i);
+                for (int step = 0; step < 2; step++) {
+                    boolean add = (step == 0) ? firstAdd : !firstAdd;
+                    String phase = (step == 0) ? "changed" : "restored";
+                    String op = add ? "add" : "remove";
+                    int before = ontology.getAxiomCount();
+                    long tm0 = System.nanoTime();
+                    if (add) {
+                        manager.addAxiom(ontology, ax);
+                    } else {
+                        manager.removeAxiom(ontology, ax);
+                    }
+                    reasoner.flush();
+                    long tm1 = System.nanoTime();
+                    boolean consistent = classifyOnce(ontology, reasoner);
+                    long tc1 = System.nanoTime();
+                    if (ontology.getAxiomCount() != before + (add ? 1 : -1)) {
+                        throw new IllegalStateException("edit did not change axiom count by 1");
+                    }
+                    boolean incMode = reasoner.getInternalReasoner().isIncrementalMode();
+                    double mutMs = (tm1 - tm0) / 1e6;
+                    double clsMs = (tc1 - tm1) / 1e6;
+                    double totMs = (tc1 - tm0) / 1e6;
+                    if (edits.length() > 1) edits.append(',');
+                    edits.append(String.format(Locale.ROOT,
+                        "{\"edit_idx\":%d,\"phase\":\"%s\",\"op\":\"%s\",\"mutate_ms\":%s,"
+                        + "\"classify_ms\":%s,\"total_ms\":%s,\"incremental\":%s,\"consistent\":%s}",
+                        i, phase, op, fmt(mutMs), fmt(clsMs), fmt(totMs), incMode, consistent));
+                }
+            }
+            edits.append(']');
+
+            long finalHwmKib = readProcStatusKib("VmHWM:");
+            long finalRssKib = readProcStatusKib("VmRSS:");
+            System.gc();
+            Runtime rt = Runtime.getRuntime();
+            double retainedMib = (rt.totalMemory() - rt.freeMemory()) / 1048576.0;
+            reasoner.dispose();
+
+            System.out.printf(Locale.ROOT,
+                "{\"engine\":\"elk\",\"mode\":\"kept\",\"threads\":%d,\"classes\":%d,\"logical_axioms\":%d,"
+                + "\"load_ms\":%s,\"cold\":{\"construct_ms\":%s,\"classify_ms\":%s,\"total_ms\":%s,"
+                + "\"consistent\":%s,\"hwm_kib\":%d},\"edits\":%s,\"retained_heap_mib\":%s,"
+                + "\"rss_kib\":%d,\"hwm_kib\":%d}%n",
+                threads, classes, logical, fmt(loadMs),
+                fmt(constructMs), fmt(coldClassifyMs), fmt(coldTotalMs), coldConsistent, coldHwmKib,
+                edits, fmt(retainedMib), finalRssKib, finalHwmKib);
+        } else {
+            throw new IllegalArgumentException("unknown mode: " + mode);
+        }
+    }
+}

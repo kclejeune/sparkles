@@ -1,0 +1,52 @@
+# Q02: Bitemporal point-in-time retrieval combining an offline knowledge cutoff
+# (?asOf on ev:firstAvailableAt) with C27 half-open valid-time evaluation (?validAt).
+#
+# Portable invocation: prepend an outer VALUES clause inside WHERE, for example:
+#   VALUES (?asOf ?validAt ?policy) {
+#     ("2026-01-20T00:00:00Z"^^xsd:dateTime "2026-01-20T00:00:00Z"^^xsd:dateTime "all")
+#   }
+# Note: Static ev:firstAvailableAt filtering is an offline fixture model. Live C27
+# as-known execution selects a retained commit (at=commit:N / at=time:...) and
+# authenticates availability there, because a source revision's first availability
+# alone cannot exclude a later claim proposed over an already-available revision.
+PREFIX ev: <urn:x-sparkles:evidence:>
+PREFIX vt: <urn:x-sparkles:valid-time:>
+PREFIX g: <urn:x-sparkles:demo:agent-memory:graph:>
+PREFIX prov: <http://www.w3.org/ns/prov#>
+PREFIX xsd: <http://www.w3.org/2001/XMLSchema#>
+
+SELECT ?claim ?revision ?firstAvailableAt ?verdict ?normalizationStatus
+WHERE {
+  FILTER(REGEX(STR(?asOf), "(Z|[+-][0-9]{2}:[0-9]{2})$"))
+  FILTER(REGEX(STR(?validAt), "(Z|[+-][0-9]{2}:[0-9]{2})$"))
+  GRAPH g:sources-public {
+    ?revision a ev:SourceRevision ;
+      ev:firstAvailableAt ?firstAvailableAt .
+  }
+  FILTER(?firstAvailableAt <= ?asOf)
+  GRAPH g:proposals-public {
+    ?claim a ev:Claim ;
+      prov:wasDerivedFrom ?revision .
+    OPTIONAL {
+      ?claim vt:validDuring ?interval .
+      OPTIONAL { ?interval vt:normalization/vt:status ?status }
+      OPTIONAL { ?interval vt:start/vt:kind ?sk }
+      OPTIONAL { ?interval vt:end/vt:kind ?ek }
+      OPTIONAL { ?interval vt:start/vt:earliest ?s0 }
+      OPTIONAL { ?interval vt:start/vt:latest ?s1 }
+      OPTIONAL { ?interval vt:end/vt:earliest ?e0 }
+      OPTIONAL { ?interval vt:end/vt:latest ?e1 }
+    }
+  }
+  BIND(COALESCE(?status, vt:Missing) AS ?normalizationStatus)
+  BIND(IF(?normalizationStatus != vt:Normalized, "unknown",
+    IF(COALESCE((?sk = vt:Known && ?validAt < ?s0) || (?ek = vt:Known && ?validAt >= ?e1), false), "outside",
+      IF(!BOUND(?sk) || !BOUND(?ek) || ?sk = vt:Unknown || ?ek = vt:Unknown, "unknown",
+        IF(COALESCE((?sk = vt:Unbounded || (?sk = vt:Known && ?s1 <= ?validAt)) && (?ek = vt:Unbounded || (?ek = vt:Known && ?validAt < ?e0)), false), "definite", "possible")))) AS ?verdict)
+  FILTER(?policy = "all" ||
+    (?policy = "definiteOnly" && ?verdict = "definite") ||
+    (?policy = "possibleOrDefinite" && ?verdict IN ("possible", "definite")) ||
+    (?policy = "outsideOnly" && ?verdict = "outside") ||
+    (?policy = "unknownOnly" && ?verdict = "unknown"))
+}
+ORDER BY ?claim

@@ -18,14 +18,16 @@
 //! The options are IRIs with a scheme that is neither `http` nor `https`, so no query
 //! that could reach an endpoint before means something else now.
 
-use super::ctx::Ctx;
+use super::ctx::{Charge, Ctx, TermKind};
 use super::exec::{join_tables, left_join};
 use super::lateral::LateralSpec;
 use super::plan::{ActiveGraph, Kind, Node, Planner, collect_pattern_vars};
+use super::query_memory::QueryMemoryLease;
 use super::svccache::{self, Rows};
 use super::table::{Table, VarId};
 use crate::error::{Error, Result};
 use crate::id::Id;
+use crate::outbound::RequestBudget;
 use oxrdf::{Literal, NamedNode, Term, Variable};
 use rustc_hash::{FxHashMap, FxHashSet};
 use spargebra::algebra::{AggregateExpression, Expression, GraphPattern, OrderExpression};
@@ -71,6 +73,9 @@ pub struct Options {
     /// `None` without `bulk`, `Some(None)` for `bulk` and `Some(Some(n))` for `bulk+n`
     pub bulk: Option<Option<usize>>,
     pub cache: CacheMode,
+    /// `None` without `parallel`, `Some(None)` for `parallel` and `Some(Some(n))` for
+    /// `parallel+n`: the requests of a remote loop in flight at once
+    pub parallel: Option<Option<usize>>,
 }
 
 /// Where a SERVICE with options runs.
@@ -89,7 +94,7 @@ pub struct Effective<'a> {
     pub silent: bool,
 }
 
-const KNOWN: [&str; 4] = ["loop", "bulk", "cache", "optimize"];
+const KNOWN: [&str; 5] = ["loop", "bulk", "cache", "optimize", "parallel"];
 
 /// The options at the front of `iri` and the rest of it.
 pub fn parse_options(iri: &str) -> (Vec<(&str, Option<&str>)>, &str) {
@@ -145,6 +150,18 @@ fn apply(
                         Some(n.parse::<usize>().ok().filter(|n| *n > 0).ok_or_else(|| {
                             Error::invalid(format!(
                                 "SERVICE option bulk+{n}: not a positive number"
+                            ))
+                        })?)
+                    }
+                })
+            }
+            "parallel" => {
+                o.parallel = Some(match v {
+                    None => None,
+                    Some(n) => {
+                        Some(n.parse::<usize>().ok().filter(|n| *n > 0).ok_or_else(|| {
+                            Error::invalid(format!(
+                                "SERVICE option parallel+{n}: not a positive number"
                             ))
                         })?)
                     }
@@ -812,6 +829,25 @@ fn sub_gp(gp: &GraphPattern, m: &FxHashMap<String, Term>, h: &FxHashSet<String>)
 
 // ------------------------------------------------------------- requests ------
 
+/// `gp` without its outermost slice, and that slice, which the cache of remote results
+/// keeps as the bound of an entry rather than in its key (roadmap item 38).
+pub(super) fn outer_slice(gp: &GraphPattern) -> (&GraphPattern, svccache::Slice) {
+    match gp {
+        GraphPattern::Slice {
+            inner,
+            start,
+            length,
+        } => (
+            inner,
+            svccache::Slice {
+                offset: *start,
+                limit: *length,
+            },
+        ),
+        _ => (gp, svccache::Slice::ALL),
+    }
+}
+
 /// The query sent for one input: `SELECT * WHERE { R }`, with the input's values in `R`.
 pub(super) fn single_request(inner: &GraphPattern) -> String {
     format!("SELECT * WHERE {{ {inner} }}")
@@ -921,6 +957,8 @@ pub struct RemoteLoop {
     pub values: bool,
     /// the name of the input index in bulk requests
     pub idx: String,
+    /// the requests in flight at once (`parallel+n`)
+    pub parallel: usize,
 }
 
 /// The plan of `left` joined (or, with `optional`, left-joined) with the SERVICE
@@ -969,10 +1007,16 @@ pub(super) fn plan_loop(
         Some(Some(n)) => n,
     }
     .clamp(1, policy.service_bulk_max.max(1));
+    let parallel = match e.opts.parallel {
+        None => 1,
+        Some(None) => policy.service_parallel_max,
+        Some(Some(n)) => n,
+    }
+    .clamp(1, policy.service_parallel_max.max(1));
     let values = values_form(ctx, e.inner, &keys);
     let idx = fresh_var(e.inner, "__idx__");
     let est = left.est.max(1.0);
-    let requests = (est / bulk as f64).ceil().max(1.0);
+    let requests = (est / bulk as f64).ceil().max(1.0) / parallel as f64;
     let cost = left.cost + requests * 100_000.0 + est;
     let dist = vars
         .iter()
@@ -998,7 +1042,11 @@ pub(super) fn plan_loop(
             CacheMode::Clear => ", cache cleared",
             _ => "",
         }
-    );
+    ) + &if parallel > 1 {
+        format!(", {parallel} requests at a time")
+    } else {
+        String::new()
+    };
     let mut outer: Vec<(VarId, Id)> = p.subst.iter().map(|(v, id)| (*v, *id)).collect();
     outer.sort_unstable_by_key(|(v, _)| *v);
     let mut outer_scoped: Vec<VarId> = p.scoped.iter().copied().collect();
@@ -1019,6 +1067,7 @@ pub(super) fn plan_loop(
             cache: e.opts.cache,
             values,
             idx,
+            parallel,
         })),
     };
     Ok(Node {
@@ -1035,16 +1084,21 @@ pub(super) fn plan_loop(
 }
 
 /// The substitutions of the planner's constants (initial bindings, the row of an
-/// enclosing `EXISTS` or `LATERAL`) into a SERVICE pattern.
-pub(super) fn planner_subst(p: &Planner<'_>, inner: &GraphPattern) -> Subst {
+/// enclosing `EXISTS` or `LATERAL`) into a SERVICE pattern, together with the decode
+/// credit that must stay alive until the returned map is dropped.
+pub(super) fn planner_subst<'a>(
+    p: &Planner<'a>,
+    inner: &GraphPattern,
+) -> Result<(Subst, Charge<'a>)> {
+    let decode = p.ctx.charge(0)?;
     let mut s = Subst::default();
     if p.subst.is_empty() {
-        return s;
+        return Ok((s, decode));
     }
     for n in all_vars(inner) {
         let v = p.ctx.var(&n);
         if let Some(id) = p.subst.get(&v)
-            && let Some(t) = p.ctx.term(*id)
+            && let Some(t) = p.ctx.term_checked_into(*id, &decode)?
         {
             if p.scoped.contains(&v) {
                 s.hidden.insert(n.clone());
@@ -1052,7 +1106,7 @@ pub(super) fn planner_subst(p: &Planner<'_>, inner: &GraphPattern) -> Subst {
             s.add(&n, t);
         }
     }
-    s
+    Ok((s, decode))
 }
 
 // ------------------------------------------------------------- execution ------
@@ -1068,6 +1122,34 @@ pub(super) struct LoopStats {
     pub solutions: usize,
 }
 
+impl LoopStats {
+    /// The note of the loop's plan node.
+    pub(super) fn note(&self) -> String {
+        format!(
+            "[{} inputs, {} requests, {} from the cache{}]",
+            self.inputs,
+            self.requests,
+            self.cache_hits,
+            if self.retried > 0 {
+                format!(", {} bulk requests cut short and sent again", self.retried)
+            } else {
+                String::new()
+            }
+        )
+    }
+
+    /// The counters of the loop's plan node.
+    pub(super) fn counters(&self) -> serde_json::Map<String, serde_json::Value> {
+        let mut c = serde_json::Map::new();
+        c.insert("serviceInputs".into(), self.inputs.into());
+        c.insert("serviceRequests".into(), self.requests.into());
+        c.insert("serviceCacheHits".into(), self.cache_hits.into());
+        c.insert("serviceRetried".into(), self.retried.into());
+        c.insert("serviceSolutions".into(), self.solutions.into());
+        c
+    }
+}
+
 /// Fail unless the request may call remote services.
 pub(super) fn check_allowed(ctx: &Ctx) -> Result<()> {
     if !ctx.allow_service {
@@ -1081,13 +1163,49 @@ pub(super) fn check_allowed(ctx: &Ctx) -> Result<()> {
     Ok(())
 }
 
-/// The solutions of one response, as terms by variable name.
-pub(super) fn fetch_rows(ctx: &Ctx, url: &NamedNode, query: &str) -> Result<Rows> {
+/// The solutions of one response, as terms by variable name, with each solution
+/// admitted on `charge` before it is kept, for the eager SERVICE without `loop`, which
+/// holds the rows on `charge` until it has made its table of them.
+pub(super) fn fetch_rows_charged(
+    ctx: &Ctx,
+    url: &NamedNode,
+    query: &str,
+    charge: &Charge<'_>,
+) -> Result<Rows> {
+    fetch_rows_within(ctx, url, query, None, Some(charge))
+}
+
+/// [`fetch_rows_charged`] drawing on `share` in place of the request's outbound budget,
+/// with what each solution adds admitted on `charge` before it is copied: the variable
+/// names with the first one, the row with its terms, and the growth of the rows'
+/// vector. The query's cancellation and deadline are polled before each copy.
+fn fetch_rows_within(
+    ctx: &Ctx,
+    url: &NamedNode,
+    query: &str,
+    share: Option<&Arc<RequestBudget>>,
+    charge: Option<&Charge<'_>>,
+) -> Result<Rows> {
     let mut vars: Vec<String> = Vec::new();
-    let mut rows = Vec::new();
-    super::exec::fetch(ctx, url, query, &mut |sol| {
+    let mut rows: Vec<Vec<Option<Term>>> = Vec::new();
+    let admit = |n: u64| charge.map_or(Ok(()), |c| c.add(n));
+    super::exec::fetch_within(ctx, url, query, share, &mut |sol| {
+        ctx.check()?;
         if vars.is_empty() && sol.variables().len() != 0 {
+            let names = sol.variables().len() * size_of::<String>()
+                + sol.variables().map(str::len).sum::<usize>();
+            admit(names as u64)?;
             vars = sol.variables().map(str::to_owned).collect();
+        }
+        let terms = vars.iter().filter_map(|v| sol.get(v.as_str()));
+        let mut bytes = Rows::retained_slots_bytes(vars.len(), terms);
+        if rows.len() == rows.capacity() {
+            let grown = rows.capacity().max(4);
+            bytes = bytes.saturating_add((grown * size_of::<Vec<Option<Term>>>()) as u64);
+            admit(bytes)?;
+            rows.reserve_exact(grown);
+        } else {
+            admit(bytes)?;
         }
         rows.push(
             vars.iter()
@@ -1097,6 +1215,86 @@ pub(super) fn fetch_rows(ctx: &Ctx, url: &NamedNode, query: &str) -> Result<Rows
         ctx.check()
     })?;
     Ok(Rows { vars, rows })
+}
+
+/// One answer of [`fetch_all`]: the rows, with the charge that admitted them, which the
+/// caller holds until it has admitted them itself.
+type Fetched<'c> = Result<(Rows, Charge<'c>)>;
+
+/// The answers to `queries`, sent to `url` at once, in the order of `queries`. Each
+/// request reserves an equal share of the time the request's outbound budget has left
+/// before any is sent ([`RequestBudget::share`]), so the requests in flight together,
+/// and any other request of the query that draws on the budget meanwhile, cannot take
+/// more than the budget, which counts every request's own time. A request whose share
+/// cannot be reserved is not sent and fails. The budget's bytes are counted as
+/// responses arrive, so they bound the requests in flight together as they bound one.
+/// Each solution is admitted on its request's charge before it is kept, and every
+/// solution checks for cancellation and the deadline, as does every dispatch. Each
+/// request runs in the caller's span.
+///
+/// The time a wave cannot reserve is the outbound budget's, spent: when the time left
+/// does not give every request of the wave a share, or when a request fails once its
+/// share's time is spent, `fetch_all` fails as a whole, so SILENT does not hide it and
+/// no later wave goes out, as one request out of the budget's time fails the query.
+/// A wave of one request draws on the budget directly, as every other outbound request
+/// of the query does.
+fn fetch_all<'c>(ctx: &'c Ctx, url: &NamedNode, queries: &[String]) -> Result<Vec<Fetched<'c>>> {
+    let one = |q: &str, share: Option<&Arc<RequestBudget>>| -> Fetched<'c> {
+        // the last poll before the request is built and sent
+        ctx.check()?;
+        let charge = ctx.charge(0)?;
+        let rows = fetch_rows_within(ctx, url, q, share, Some(&charge))?;
+        Ok((rows, charge))
+    };
+    if queries.len() <= 1 {
+        return Ok(queries.iter().map(|q| one(q, None)).collect());
+    }
+    let spent = || {
+        Error::Service(format!(
+            "<{}>: the outbound requests of this request have no time left",
+            url.as_str()
+        ))
+    };
+    let n = u32::try_from(queries.len()).unwrap_or(u32::MAX);
+    let each = ctx.outbound_budget.remaining_time() / n;
+    if each.is_zero() {
+        return Err(spent());
+    }
+    let mut shares = Vec::with_capacity(queries.len());
+    for _ in queries {
+        ctx.check()?;
+        shares.push(ctx.outbound_budget.share(each).ok_or_else(spent)?);
+    }
+    let span = tracing::Span::current();
+    let answers: Vec<(Fetched<'c>, bool)> = std::thread::scope(|scope| {
+        let handles: Vec<_> = queries
+            .iter()
+            .zip(shares)
+            .map(|(q, share)| {
+                let span = span.clone();
+                let one = &one;
+                scope.spawn(move || -> (Fetched<'c>, bool) {
+                    let _entered = span.enter();
+                    let answer = one(q, Some(&share));
+                    // a failure once the share's time is spent is the budget's
+                    let out = answer.is_err() && share.remaining_time().is_zero();
+                    (answer, out)
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .map(|h| h.join().unwrap_or_else(|p| std::panic::resume_unwind(p)))
+            .collect()
+    });
+    let mut out = Vec::with_capacity(answers.len());
+    for (answer, spent_share) in answers {
+        if spent_share {
+            return Err(answer.err().unwrap_or_else(spent));
+        }
+        out.push(answer);
+    }
+    Ok(out)
 }
 
 /// The rows of one input, as a table of `vars`, leaving out the variables in `skip`
@@ -1141,128 +1339,327 @@ pub(super) fn run_remote(
     l: &Table,
     vars: &[VarId],
 ) -> Result<(Table, LoopStats)> {
-    check_allowed(ctx)?;
-    let mut stats = LoopStats::default();
-    let names: Vec<String> = spec.keys.iter().map(|k| ctx.var_name(*k)).collect();
-    // the constants in force where the loop was planned
-    let mut outer = Subst::default();
-    for (v, id) in &spec.outer {
-        if spec.keys.contains(v) {
-            continue;
-        }
-        let n = ctx.var_name(*v);
-        if let Some(t) = ctx.term(*id) {
-            if spec.outer_scoped.contains(v) {
-                outer.hidden.insert(n.clone());
+    let mut run = RemoteRun::new(ctx, spec, rl)?;
+    run.add(ctx, spec, rl, l)?;
+    // The eager loop admits its answers as they arrive and holds them on one charge
+    // until it has joined them.
+    let held = ctx.charge(0)?;
+    run.send(ctx, spec, rl, true, &mut |bytes| held.resize(bytes))?;
+    let t = run.join(ctx, spec, l, vars)?;
+    drop(held);
+    Ok((t, run.stats))
+}
+
+/// A loop over a remote endpoint that takes its left rows in parts. It keeps the
+/// distinct inputs it has seen with their answers, and sends a bulk request only once
+/// it holds a full request of unanswered inputs or the left side has ended, so its
+/// requests are the ones one call over all of the rows sends.
+pub(super) struct RemoteRun {
+    names: Vec<String>,
+    /// the constants in force where the loop was planned
+    outer: Subst,
+    pattern: GraphPattern,
+    /// the pattern without its outermost slice, which the cache keys
+    text: String,
+    /// the outermost slice of the pattern, which bounds the cache's entries
+    slice: svccache::Slice,
+    /// the parts of every input's cache key before its values
+    parts: svccache::Parts,
+    caching: bool,
+    inputs: Vec<Input>,
+    by_values: FxHashMap<Vec<Option<Term>>, usize>,
+    /// the input of each distinct key of the left rows, and whether its solutions have
+    /// been counted
+    by_key: FxHashMap<Vec<Id>, (usize, bool)>,
+    /// the inputs that the cache did not have and no request has answered, in the order
+    /// they first appeared
+    missing: Vec<usize>,
+    /// the bytes of the answers the inputs hold, summed as they arrive
+    held: u64,
+    pub stats: LoopStats,
+    /// retained credit for decoded outer constants and substituted pattern, dropped after
+    /// `outer` and `pattern`
+    _outer_lease: Option<QueryMemoryLease>,
+    /// retained credit for distinct keys, inputs and cache keys, reconciled continuously
+    /// from each row's decode charge and dropped after `inputs`, `by_values` and `by_key`
+    kept_lease: Option<QueryMemoryLease>,
+}
+
+/// The bytes one distinct key of `width` identifiers holds in `by_key`: the key, its
+/// vector header and value, and the hash table's slot and control byte.
+fn key_bytes(width: usize) -> u64 {
+    (width * size_of::<Id>() + size_of::<(Vec<Id>, (usize, bool))>() + 1) as u64
+}
+
+/// The bytes one distinct input holds: its values in `inputs` and again as the key of
+/// `by_values`, the slot of each, its place in `missing` and its cache key.
+fn input_bytes(input: &Input) -> u64 {
+    let values = input.values.len() * size_of::<Option<Term>>();
+    let terms: u64 = input
+        .values
+        .iter()
+        .flatten()
+        .map(|t| super::output::term_bytes(t).unwrap_or(u64::MAX / 4))
+        .sum();
+    let slots = size_of::<Input>() + size_of::<(Vec<Option<Term>>, usize)>() + 1;
+    let cache_key = input.key.as_ref().map_or(0, String::capacity);
+    (2 * values + slots + size_of::<usize>() + cache_key) as u64 + 2 * terms
+}
+
+impl RemoteRun {
+    pub(super) fn new(ctx: &Ctx, spec: &LateralSpec, rl: &RemoteLoop) -> Result<Self> {
+        check_allowed(ctx)?;
+        let names: Vec<String> = spec.keys.iter().map(|k| ctx.var_name(*k)).collect();
+        let decode = ctx.charge(0)?;
+        let mut outer = Subst::default();
+        for (v, id) in &spec.outer {
+            if spec.keys.contains(v) {
+                continue;
             }
-            outer.add(&n, t);
+            let n = ctx.var_name(*v);
+            if let Some(t) = ctx.term_checked_into(*id, &decode)? {
+                if spec.outer_scoped.contains(v) {
+                    outer.hidden.insert(n.clone());
+                }
+                outer.add(&n, t);
+            }
         }
+        let pattern = substitute(&spec.pattern, &outer);
+        let _outer_lease = if decode.bytes() > 0 {
+            Some(decode.output_lease(decode.bytes())?)
+        } else {
+            None
+        };
+        let (base, slice) = outer_slice(&spec.pattern);
+        let text = base.to_string();
+        let parts = svccache::Parts::of(&ctx.service_scope, rl.endpoint.as_str(), &text);
+        let cache = &ctx.snap.results.service;
+        let caching = rl.cache != CacheMode::None
+            && rl.cache != CacheMode::Off
+            && ctx.use_cache
+            && cache.enabled()
+            && !super::exec::is_local(ctx, rl.endpoint.as_str());
+        Ok(Self {
+            names,
+            outer,
+            pattern,
+            text,
+            slice,
+            parts,
+            caching,
+            inputs: Vec::new(),
+            by_values: FxHashMap::default(),
+            by_key: FxHashMap::default(),
+            missing: Vec::new(),
+            held: 0,
+            stats: LoopStats::default(),
+            _outer_lease,
+            kept_lease: None,
+        })
     }
-    let pattern = substitute(&spec.pattern, &outer);
-    let text = spec.pattern.to_string();
-    // the left rows by their values of the keys, and the distinct inputs they give
-    let cols: Vec<Option<usize>> = spec.keys.iter().map(|k| l.col_of(*k)).collect();
-    let mut groups: FxHashMap<Vec<Id>, (usize, Vec<usize>)> = FxHashMap::default();
-    let mut order: Vec<Vec<Id>> = Vec::new();
-    let mut inputs: Vec<Input> = Vec::new();
-    let mut by_values: FxHashMap<Vec<Option<Term>>, usize> = FxHashMap::default();
-    for i in 0..l.len() {
-        let key: Vec<Id> = cols
+
+    /// The values of the keys in row `i` of `l`.
+    fn key(spec: &LateralSpec, l: &Table, i: usize) -> Vec<Id> {
+        spec.keys
             .iter()
-            .map(|c| c.map_or(Id::UNDEF, |c| l.cols[c][i]))
-            .collect();
-        if let Some(g) = groups.get_mut(&key) {
-            g.1.push(i);
-            continue;
-        }
-        let values: Vec<Option<Term>> = key
-            .iter()
-            .map(|id| {
-                (!id.is_undef())
-                    .then(|| ctx.term(*id))
-                    .flatten()
-                    .filter(|t| matches!(t, Term::NamedNode(_) | Term::Literal(_)))
-            })
-            .collect();
-        let n = inputs.len();
-        let input = *by_values.entry(values.clone()).or_insert_with(|| {
-            inputs.push(Input {
+            .map(|k| l.col_of(*k).map_or(Id::UNDEF, |c| l.cols[c][i]))
+            .collect()
+    }
+
+    /// Take the left rows `l`: their new distinct inputs, answered from the cache where
+    /// it has them. Reconciles each row's transient decode charge continuously into
+    /// `kept_lease`, releasing credit for filtered or deduplicated terms immediately.
+    pub(super) fn add(
+        &mut self,
+        ctx: &Ctx,
+        spec: &LateralSpec,
+        rl: &RemoteLoop,
+        l: &Table,
+    ) -> Result<()> {
+        let cache = &ctx.snap.results.service;
+        for i in 0..l.len() {
+            let key = Self::key(spec, l, i);
+            if self.by_key.contains_key(&key) {
+                continue;
+            }
+            ctx.check()?;
+            let row_decode = ctx.charge(0)?;
+            let mut values = Vec::with_capacity(key.len());
+            for id in &key {
+                let term = if id.is_undef() {
+                    None
+                } else {
+                    ctx.check()?;
+                    match ctx.kind(*id) {
+                        TermKind::Iri | TermKind::Literal => {
+                            let prev = row_decode.bytes();
+                            match ctx.term_checked_into(*id, &row_decode)? {
+                                Some(t) if matches!(t, Term::NamedNode(_) | Term::Literal(_)) => {
+                                    Some(t)
+                                }
+                                discarded => {
+                                    drop(discarded);
+                                    row_decode.resize(prev)?;
+                                    None
+                                }
+                            }
+                        }
+                        _ => None,
+                    }
+                };
+                values.push(term);
+            }
+            let key_cost = key_bytes(key.len());
+            if let Some(&existing) = self.by_values.get(&values) {
+                // Duplicate values (including filtered terms that collapsed to an existing
+                // entry): drop the decoded terms and settle credit down to the key alone.
+                drop(values);
+                let mut lease = Some(row_decode.output_lease(key_cost)?);
+                match &mut self.kept_lease {
+                    Some(held) => held.merge(&mut lease)?,
+                    None => self.kept_lease = lease,
+                }
+                self.by_key.insert(key, (existing, false));
+                continue;
+            }
+            let mut input = Input {
                 values,
                 key: None,
                 rows: None,
-            });
-            n
-        });
-        order.push(key.clone());
-        groups.insert(key, (input, vec![i]));
+            };
+            let base_kept = key_cost.saturating_add(input_bytes(&input));
+            if self.caching {
+                let mut kv: Vec<(&str, &Term)> = self
+                    .outer
+                    .map
+                    .iter()
+                    .map(|(k, v)| (k.as_str(), v))
+                    .collect();
+                for (n, t) in self.names.iter().zip(&input.values) {
+                    if let Some(t) = t {
+                        kv.push((n.as_str(), t));
+                    }
+                }
+                input.key = Some(svccache::try_key(
+                    &ctx.service_scope,
+                    rl.endpoint.as_str(),
+                    &self.text,
+                    &kv,
+                    |cap| -> Result<()> {
+                        let needed = base_kept.saturating_add(cap as u64);
+                        if needed > row_decode.bytes() {
+                            row_decode.add(needed - row_decode.bytes())?;
+                        }
+                        Ok(())
+                    },
+                )?);
+            }
+            let kept_cost =
+                base_kept.saturating_add(input.key.as_ref().map_or(0, |k| k.capacity() as u64));
+            // Admit any growth above the transient decode charge before cloning `values`
+            // into `by_values` or mutating state, then settle continuously into `kept_lease`.
+            if kept_cost > row_decode.bytes() {
+                row_decode.add(kept_cost - row_decode.bytes())?;
+            }
+            let mut kept_cost = kept_cost;
+            if let Some(k) = &input.key {
+                if rl.cache.reads() {
+                    // what the lookup allocates is admitted before it is, on the
+                    // charge that settles into the kept lease below, which keeps the
+                    // answer charged for as long as the input holds it
+                    input.rows = cache.get_admitted(k, self.slice, &|n| row_decode.add(n))?;
+                    if let Some(rows) = &input.rows {
+                        self.stats.cache_hits += 1;
+                        kept_cost = kept_cost.saturating_add(rows.retained_bytes());
+                        if kept_cost > row_decode.bytes() {
+                            row_decode.add(kept_cost - row_decode.bytes())?;
+                        }
+                    }
+                } else {
+                    cache.remove(k);
+                }
+            }
+            let n = self.inputs.len();
+            self.by_values.insert(input.values.clone(), n);
+            if input.rows.is_none() {
+                self.missing.push(n);
+            }
+            self.inputs.push(input);
+            self.by_key.insert(key, (n, false));
+            let mut lease = Some(row_decode.output_lease(kept_cost)?);
+            match &mut self.kept_lease {
+                Some(held) => held.merge(&mut lease)?,
+                None => self.kept_lease = lease,
+            }
+        }
+        self.stats.inputs = self.inputs.len();
+        Ok(())
     }
-    stats.inputs = inputs.len();
-    // the cache
-    let cache = &ctx.snap.results.service;
-    let caching = rl.cache != CacheMode::None
-        && rl.cache != CacheMode::Off
-        && ctx.use_cache
-        && cache.enabled()
-        && !super::exec::is_local(ctx, rl.endpoint.as_str());
-    if caching {
-        for input in &mut inputs {
-            let mut kv: Vec<(&str, &Term)> =
-                outer.map.iter().map(|(k, v)| (k.as_str(), v)).collect();
+
+    /// Send the requests for the unanswered inputs: the full bulk requests among them,
+    /// and with `all` the last partial one too. After each request it passes `admit` the
+    /// answer bytes the loop then holds ([`RemoteRun::answer_bytes`]), so a caller that
+    /// charges them refuses the loop before it sends the next request. Keys and inputs
+    /// are already covered by `self.kept_lease`.
+    pub(super) fn send(
+        &mut self,
+        ctx: &Ctx,
+        spec: &LateralSpec,
+        rl: &RemoteLoop,
+        all: bool,
+        admit: &mut dyn FnMut(u64) -> Result<()>,
+    ) -> Result<()> {
+        let bulk = rl.bulk.max(1);
+        let ready = match all {
+            true => self.missing.len(),
+            false => self.missing.len() / bulk * bulk,
+        };
+        if ready == 0 {
+            return Ok(());
+        }
+        let missing: Vec<usize> = self.missing.drain(..ready).collect();
+        let mut held = self.held;
+        let (names, outer, pattern) = (&self.names, &self.outer, &self.pattern);
+        let (key_parts, slice) = (self.parts, self.slice);
+        let (inputs, stats) = (&mut self.inputs, &mut self.stats);
+        let unit = || {
+            Arc::new(Rows {
+                vars: Vec::new(),
+                rows: vec![Vec::new()],
+            })
+        };
+        // the request of one input alone
+        let single = |input: &Input| -> String {
+            let mut s = Subst {
+                hidden: outer.hidden.clone(),
+                ..Subst::default()
+            };
             for (n, t) in names.iter().zip(&input.values) {
                 if let Some(t) = t {
-                    kv.push((n.as_str(), t));
+                    s.add(n, t.clone());
                 }
             }
-            let k = svccache::key(&ctx.service_scope, rl.endpoint.as_str(), &text, &kv);
-            if rl.cache.reads() {
-                input.rows = cache.get(&k);
-                if input.rows.is_some() {
-                    stats.cache_hits += 1;
-                }
-            } else {
-                cache.remove(&k);
-            }
-            input.key = Some(k);
-        }
-    }
-    // the requests for the inputs the cache did not have
-    let missing: Vec<usize> = (0..inputs.len())
-        .filter(|i| inputs[*i].rows.is_none())
-        .collect();
-    let unit = || {
-        Arc::new(Rows {
-            vars: Vec::new(),
-            rows: vec![Vec::new()],
-        })
-    };
-    let one = |ctx: &Ctx, input: &Input, stats: &mut LoopStats| -> Result<Rows> {
-        let mut s = Subst {
-            hidden: outer.hidden.clone(),
-            ..Subst::default()
+            s.map
+                .extend(outer.map.iter().map(|(k, v)| (k.clone(), v.clone())));
+            single_request(&substitute(&spec.pattern, &s))
         };
-        for (n, t) in names.iter().zip(&input.values) {
-            if let Some(t) = t {
-                s.add(n, t.clone());
+        // one input's request, its solutions admitted as they arrive on a charge that
+        // the caller drops once it has admitted them itself
+        let one = |input: &Input, stats: &mut LoopStats| {
+            stats.requests += 1;
+            let charge = ctx.charge(0)?;
+            let rows = fetch_rows_within(ctx, &rl.endpoint, &single(input), None, Some(&charge))?;
+            Ok::<_, Error>((rows, charge))
+        };
+        // the request of a chunk of inputs: one input's alone, or a bulk request
+        let request = |chunk: &[usize], inputs: &[Input]| -> String {
+            if chunk.len() == 1 {
+                return single(&inputs[chunk[0]]);
             }
-        }
-        s.map
-            .extend(outer.map.iter().map(|(k, v)| (k.clone(), v.clone())));
-        stats.requests += 1;
-        fetch_rows(
-            ctx,
-            &rl.endpoint,
-            &single_request(&substitute(&spec.pattern, &s)),
-        )
-    };
-    for chunk in missing.chunks(rl.bulk) {
-        ctx.check()?;
-        let fetched: Result<Vec<(usize, Rows, bool)>> = if chunk.len() == 1 {
-            one(ctx, &inputs[chunk[0]], &mut stats).map(|r| vec![(chunk[0], r, true)])
-        } else {
-            let query = if rl.values {
+            if rl.values {
                 let tuples: Vec<&[Option<Term>]> =
                     chunk.iter().map(|i| &inputs[*i].values[..]).collect();
-                values_request(&pattern, &names, &tuples, &rl.idx)
+                values_request(pattern, names, &tuples, &rl.idx)
             } else {
                 let members: Vec<GraphPattern> = chunk
                     .iter()
@@ -1273,104 +1670,223 @@ pub(super) fn run_remote(
                                 s.add(n, t.clone());
                             }
                         }
-                        substitute(&pattern, &s)
+                        substitute(pattern, &s)
                     })
                     .collect();
                 union_request(&members, &rl.idx)
-            };
-            stats.requests += 1;
-            match fetch_rows(ctx, &rl.endpoint, &query) {
-                Ok(r) => match split(&r, &rl.idx, chunk.len()) {
-                    Some(parts) => Ok(chunk
-                        .iter()
-                        .copied()
-                        .zip(parts)
-                        .map(|(i, p)| (i, p, true))
-                        .collect()),
-                    None => {
-                        // cut short: one request per input
-                        stats.retried += 1;
-                        let mut out = Vec::new();
-                        let mut err = None;
-                        for i in chunk {
-                            match ctx.check().and_then(|()| one(ctx, &inputs[*i], &mut stats)) {
-                                Ok(r) => out.push((*i, r, true)),
-                                Err(e) => {
-                                    err = Some(e);
-                                    break;
+            }
+        };
+        let cache = &ctx.snap.results.service;
+        let chunks: Vec<&[usize]> = missing.chunks(bulk).collect();
+        // an in-process endpoint answers one request at a time
+        let width = if super::exec::is_local(ctx, rl.endpoint.as_str()) {
+            1
+        } else {
+            rl.parallel.max(1)
+        };
+        // Up to `width` requests go out at once. Their answers are taken in the order of
+        // the inputs, so neither the answer nor the requests that follow depend on
+        // which response came first, and no wave starts after a failure.
+        let arc_counters = (2 * std::mem::size_of::<usize>()) as u64;
+        let answer_slot = std::mem::size_of::<(usize, Arc<Rows>, bool)>() as u64;
+        let per_answer_overhead = arc_counters + answer_slot;
+        for wave in chunks.chunks(width) {
+            ctx.check()?;
+            let queries: Vec<String> = wave.iter().map(|c| request(c, inputs)).collect();
+            stats.requests += queries.len();
+            let answers = fetch_all(ctx, &rl.endpoint, &queries)?;
+            for (chunk, answer) in wave.iter().copied().zip(answers) {
+                // the charges that admitted the answers, held until `admit` has them
+                let mut charges = Vec::new();
+                let fetched: Result<Vec<(usize, Arc<Rows>, bool)>> = if chunk.len() == 1 {
+                    answer.and_then(|(r, c)| {
+                        c.add(per_answer_overhead)?;
+                        charges.push(c);
+                        Ok(vec![(chunk[0], Arc::new(r), true)])
+                    })
+                } else {
+                    match answer {
+                        Ok((r, c)) => {
+                            let has_marker = has_end_marker(&r, &rl.idx);
+                            if !has_marker {
+                                drop(r);
+                                drop(c);
+                                stats.retried += 1;
+                                let mut out = Vec::new();
+                                let mut err = None;
+                                let mut retried = held;
+                                for i in chunk {
+                                    match ctx
+                                        .check()
+                                        .and_then(|()| one(&inputs[*i], stats))
+                                        .and_then(|(r, c)| {
+                                            drop(c);
+                                            retried = retried
+                                                .saturating_add(r.retained_bytes())
+                                                .saturating_add(per_answer_overhead);
+                                            admit(retried).map(|()| r)
+                                        }) {
+                                        Ok(r) => out.push((*i, Arc::new(r), true)),
+                                        Err(e) => {
+                                            err = Some(e);
+                                            break;
+                                        }
+                                    }
+                                }
+                                match err {
+                                    Some(e) => Err(e),
+                                    None => Ok(out),
+                                }
+                            } else {
+                                let arc_inner = (std::mem::size_of::<Rows>()
+                                    + 2 * std::mem::size_of::<usize>())
+                                    as u64;
+                                let schema_bytes: u64 = r
+                                    .vars
+                                    .iter()
+                                    .filter(|v| *v != rl.idx.as_str())
+                                    .map(|v| (v.len() + std::mem::size_of::<String>()) as u64)
+                                    .sum();
+                                let per_part = schema_bytes + arc_inner + answer_slot;
+                                let counts_overhead = std::mem::size_of_val(chunk) as u64;
+                                let split_overhead =
+                                    chunk.len() as u64 * per_part + counts_overhead;
+                                let admitted = c
+                                    .add(r.retained_bytes().saturating_add(split_overhead))
+                                    .map(|()| {
+                                        charges.push(c);
+                                        split_arc(&r, &rl.idx, chunk)
+                                    });
+                                match admitted {
+                                    Err(e) => Err(e),
+                                    Ok(parts) => Ok(parts),
                                 }
                             }
                         }
-                        match err {
-                            Some(e) => Err(e),
-                            None => Ok(out),
+                        Err(e) => Err(e),
+                    }
+                };
+                match fetched {
+                    Ok(answered) => {
+                        for (i, rows, complete) in answered {
+                            if self.caching
+                                && complete
+                                && rl.cache.writes()
+                                && let Some(k) = &inputs[i].key
+                            {
+                                cache.put(k.clone(), key_parts, slice, rows.clone());
+                            }
+                            inputs[i].rows = Some(rows);
                         }
                     }
-                },
-                Err(e) => Err(e),
-            }
-        };
-        match fetched {
-            Ok(parts) => {
-                for (i, rows, complete) in parts {
-                    let rows = Arc::new(rows);
-                    if caching
-                        && complete
-                        && rl.cache.writes()
-                        && let Some(k) = &inputs[i].key
-                    {
-                        cache.put(k.clone(), rows.clone());
-                    }
-                    inputs[i].rows = Some(rows);
+                    Err(e) => failed(ctx, e, rl, chunk, inputs, unit)?,
                 }
+                // release the per-fetch charges before admitting the held total, so
+                // the same rows are not counted twice against the budget
+                drop(charges);
+                let answered: u64 = chunk
+                    .iter()
+                    .filter_map(|&i| inputs[i].rows.as_ref())
+                    .map(|rows| rows.retained_bytes().saturating_add(per_answer_overhead))
+                    .sum();
+                held = held.saturating_add(answered);
+                self.held = held;
+                admit(held)?;
             }
-            Err(e) => failed(e, rl, chunk, &mut inputs, unit)?,
         }
+        Ok(())
     }
-    // join each group of left rows with its input's solutions
-    let mut rvars: Vec<VarId> = vars
-        .iter()
-        .copied()
-        .filter(|v| l.col_of(*v).is_none() || spec.keys.contains(v))
-        .collect();
-    rvars.dedup();
-    let expr = match &spec.optional {
-        Some(Some(e)) => Some(Planner::new(ctx).compile(e, &spec.graph)),
-        _ => None,
-    };
-    let mut out = Table::new(vars.to_vec());
-    for key in &order {
-        ctx.check()?;
-        let (input, idx) = &groups[key];
-        let input = &inputs[*input];
-        let Some(rows) = &input.rows else { continue };
-        let skip: FxHashSet<VarId> = spec
-            .keys
-            .iter()
-            .zip(&input.values)
-            .filter(|(_, v)| v.is_some())
-            .map(|(k, _)| *k)
-            .collect();
-        let r = to_table(ctx, rows, &rvars, &skip);
-        stats.solutions += r.len();
-        let left_rows = l.take_rows(idx);
-        let joined = match &spec.optional {
-            Some(_) => {
-                let mut note = None;
-                left_join(ctx, &left_rows, &r, expr.as_ref(), &mut note)?
+
+    /// How many of the first rows of `l` have answered inputs. The unanswered inputs are
+    /// the last to appear, so every row before the first unanswered one is answered.
+    pub(super) fn answered(&self, spec: &LateralSpec, l: &Table) -> usize {
+        (0..l.len())
+            .find(|&i| {
+                self.by_key
+                    .get(&Self::key(spec, l, i))
+                    .is_none_or(|(input, _)| self.inputs[*input].rows.is_none())
+            })
+            .unwrap_or(l.len())
+    }
+
+    /// The bytes of the fetched answers the loop holds. Answers from the cache, with the
+    /// distinct keys and inputs, are charged separately on `self.kept_lease`.
+    pub(super) fn answer_bytes(&self) -> u64 {
+        self.held
+    }
+
+    /// Join the left rows `l`, whose inputs all have answers, with their solutions.
+    pub(super) fn join(
+        &mut self,
+        ctx: &Ctx,
+        spec: &LateralSpec,
+        l: &Table,
+        vars: &[VarId],
+    ) -> Result<Table> {
+        // the left rows by their values of the keys, in the order they first appear
+        let mut groups: FxHashMap<Vec<Id>, Vec<usize>> = FxHashMap::default();
+        let mut order: Vec<Vec<Id>> = Vec::new();
+        for i in 0..l.len() {
+            let key = Self::key(spec, l, i);
+            if let Some(g) = groups.get_mut(&key) {
+                g.push(i);
+                continue;
             }
-            None if r.is_empty() => continue,
-            None => join_tables(ctx, &left_rows, &r, &[], false)?,
+            order.push(key.clone());
+            groups.insert(key, vec![i]);
+        }
+        let mut rvars: Vec<VarId> = vars
+            .iter()
+            .copied()
+            .filter(|v| l.col_of(*v).is_none() || spec.keys.contains(v))
+            .collect();
+        rvars.dedup();
+        let expr = match &spec.optional {
+            Some(Some(e)) => Some(Planner::new(ctx).compile(e, &spec.graph)?),
+            _ => None,
         };
-        ctx.check_output(out.len() + joined.len(), vars.len())?;
-        out.append(joined.project(vars));
+        let mut out = Table::new(vars.to_vec());
+        for key in &order {
+            ctx.check()?;
+            let idx = &groups[key];
+            let Some((input, counted)) = self.by_key.get_mut(key) else {
+                return Err(Error::invalid("a remote loop row has no input"));
+            };
+            let input = &self.inputs[*input];
+            let Some(rows) = &input.rows else { continue };
+            let skip: FxHashSet<VarId> = spec
+                .keys
+                .iter()
+                .zip(&input.values)
+                .filter(|(_, v)| v.is_some())
+                .map(|(k, _)| *k)
+                .collect();
+            let r = to_table(ctx, rows, &rvars, &skip);
+            // one eager call counts the solutions of each key once
+            if !std::mem::replace(counted, true) {
+                self.stats.solutions += r.len();
+            }
+            let left_rows = l.take_rows(idx);
+            let joined = match &spec.optional {
+                Some(_) => {
+                    let mut note = None;
+                    left_join(ctx, &left_rows, &r, expr.as_ref(), &mut note)?
+                }
+                None if r.is_empty() => continue,
+                None => join_tables(ctx, &left_rows, &r, &[], false)?,
+            };
+            ctx.check_output(out.len() + joined.len(), vars.len())?;
+            out.append(joined.project(vars));
+        }
+        Ok(out)
     }
-    Ok((out, stats))
 }
 
-/// A failed request: a refusal and a spent budget always fail the query; with SILENT,
-/// any other failure gives each of the chunk's inputs one empty solution.
+/// A failed request: a refusal and a spent budget always fail the query, and so does a
+/// failure once the request's outbound time is spent; with SILENT, any other failure
+/// gives each of the chunk's inputs one empty solution.
 fn failed(
+    ctx: &Ctx,
     e: Error,
     rl: &RemoteLoop,
     chunk: &[usize],
@@ -1382,6 +1898,7 @@ fn failed(
         | Error::BudgetExceeded(_)
         | Error::Timeout
         | Error::Cancelled) => Err(e),
+        e if ctx.outbound_budget.remaining_time().is_zero() => Err(e),
         _ if rl.silent => {
             for i in chunk {
                 inputs[*i].rows = Some(unit());
@@ -1392,17 +1909,23 @@ fn failed(
     }
 }
 
-/// The rows of a bulk response by input, or `None` when the end marker is missing.
-fn split(r: &Rows, idx: &str, n: usize) -> Option<Vec<Rows>> {
-    let ic = r.vars.iter().position(|v| v == idx)?;
+/// Whether the bulk response contains the end marker row.
+fn has_end_marker(r: &Rows, idx: &str) -> bool {
+    let Some(ic) = r.vars.iter().position(|v| v == idx) else {
+        return false;
+    };
+    r.rows.iter().any(|row| {
+        matches!(&row[ic], Some(Term::Literal(i)) if i.value().parse::<i64>().ok() == Some(END_MARKER))
+    })
+}
+
+/// Split a bulk response into per-input `Arc<Rows>`, paired with the chunk index and a
+/// completeness flag. The caller has already verified the end marker is present.
+fn split_arc(r: &Rows, idx: &str, chunk: &[usize]) -> Vec<(usize, Arc<Rows>, bool)> {
+    let n = chunk.len();
+    let ic = r.vars.iter().position(|v| v == idx).expect("index column");
     let vars: Vec<String> = r.vars.iter().filter(|v| *v != idx).cloned().collect();
-    let mut parts: Vec<Rows> = (0..n)
-        .map(|_| Rows {
-            vars: vars.clone(),
-            rows: Vec::new(),
-        })
-        .collect();
-    let mut marker = false;
+    let mut counts = vec![0usize; n];
     for row in &r.rows {
         let Some(Term::Literal(i)) = &row[ic] else {
             continue;
@@ -1411,13 +1934,41 @@ fn split(r: &Rows, idx: &str, n: usize) -> Option<Vec<Rows>> {
             continue;
         };
         if i == END_MARKER {
-            marker = true;
             continue;
         }
-        let Some(p) = usize::try_from(i).ok().and_then(|i| parts.get_mut(i)) else {
+        if let Some(c) = usize::try_from(i).ok().and_then(|i| counts.get_mut(i)) {
+            *c += 1;
+        }
+    }
+    let mut out: Vec<(usize, Arc<Rows>, bool)> = chunk
+        .iter()
+        .copied()
+        .zip(&counts)
+        .map(|(i, &c)| {
+            (
+                i,
+                Arc::new(Rows {
+                    vars: vars.clone(),
+                    rows: Vec::with_capacity(c),
+                }),
+                true,
+            )
+        })
+        .collect();
+    for row in &r.rows {
+        let Some(Term::Literal(i)) = &row[ic] else {
             continue;
         };
-        p.rows.push(
+        let Ok(i) = i.value().parse::<i64>() else {
+            continue;
+        };
+        if i == END_MARKER {
+            continue;
+        }
+        let Some(p) = usize::try_from(i).ok().and_then(|i| out.get_mut(i)) else {
+            continue;
+        };
+        Arc::get_mut(&mut p.1).unwrap().rows.push(
             row.iter()
                 .enumerate()
                 .filter(|(c, _)| *c != ic)
@@ -1425,7 +1976,7 @@ fn split(r: &Rows, idx: &str, n: usize) -> Option<Vec<Rows>> {
                 .collect(),
         );
     }
-    marker.then_some(parts)
+    out
 }
 
 #[cfg(test)]
@@ -1530,6 +2081,52 @@ mod tests {
         );
         assert!(eff("SELECT * { SERVICE <bulk+x:http://e/s> { ?s ?p ?o } }").is_err());
         assert!(eff("SELECT * { SERVICE <cache+maybe:http://e/s> { ?s ?p ?o } }").is_err());
+        // parallel, with and without a count
+        let (o, _) = eff("SELECT * { SERVICE <loop:parallel+3:http://e/s> { ?s ?p ?o } }")
+            .unwrap()
+            .unwrap();
+        assert_eq!(o.parallel, Some(Some(3)));
+        let (o, _) = eff("SELECT * { SERVICE <parallel:loop:http://e/s> { ?s ?p ?o } }")
+            .unwrap()
+            .unwrap();
+        assert_eq!((o.parallel, o.looped), (Some(None), true));
+        assert!(eff("SELECT * { SERVICE <parallel+0:http://e/s> { ?s ?p ?o } }").is_err());
+    }
+
+    /// The outermost slice of a pattern is split off for the cache's key, and a pattern
+    /// without one has every solution.
+    #[test]
+    fn outer_slices() {
+        let q = |s: &str| pattern(&format!("SELECT * {{ SERVICE <http://e/s> {{ {s} }} }}"));
+        let inner = |gp: &GraphPattern| -> GraphPattern {
+            let mut found = None;
+            let _ = super::super::walk::visit_graph_patterns(gp, |p| {
+                if let GraphPattern::Service { inner, .. } = p {
+                    found.get_or_insert_with(|| (**inner).clone());
+                }
+                Ok::<(), ()>(())
+            });
+            found.expect("a SERVICE")
+        };
+        let gp = inner(&q("SELECT ?p { ?s ?p ?o } ORDER BY ?p OFFSET 2 LIMIT 3"));
+        let (base, slice) = outer_slice(&gp);
+        assert_eq!(
+            slice,
+            svccache::Slice {
+                offset: 2,
+                limit: Some(3)
+            }
+        );
+        assert!(!matches!(base, GraphPattern::Slice { .. }));
+        let gp = inner(&q("?s ?p ?o"));
+        assert_eq!(outer_slice(&gp).1, svccache::Slice::ALL);
+        assert_eq!(
+            svccache::Slice::ALL.limited(4).limited(9),
+            svccache::Slice {
+                offset: 0,
+                limit: Some(4)
+            }
+        );
     }
 
     fn pattern(q: &str) -> GraphPattern {
@@ -1616,16 +2213,21 @@ mod tests {
                 vec![None, lit(END_MARKER)],
             ],
         };
-        let parts = split(&r, "__idx__", 3).unwrap();
+        assert!(has_end_marker(&r, "__idx__"));
+        let chunk = [0, 1, 2];
+        let parts = split_arc(&r, "__idx__", &chunk);
         assert_eq!(
-            parts.iter().map(|p| p.rows.len()).collect::<Vec<_>>(),
+            parts
+                .iter()
+                .map(|(_, p, _)| p.rows.len())
+                .collect::<Vec<_>>(),
             [1, 2, 0]
         );
-        assert_eq!(parts[0].vars, ["o"]);
+        assert_eq!(parts[0].1.vars, ["o"]);
         let cut = Rows {
             vars: r.vars.clone(),
             rows: r.rows[..2].to_vec(),
         };
-        assert!(split(&cut, "__idx__", 3).is_none());
+        assert!(!has_end_marker(&cut, "__idx__"));
     }
 }

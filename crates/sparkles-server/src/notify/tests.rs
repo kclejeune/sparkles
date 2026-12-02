@@ -102,6 +102,15 @@ fn fixture(settings: Option<Value>, allow_private: bool) -> Fixture {
 
 /// [`fixture`] with an outbound policy that also trusts the PEM roots `roots`.
 fn fixture_with(settings: Option<Value>, allow_private: bool, roots: Option<&[u8]>) -> Fixture {
+    fixture_configure(settings, allow_private, roots, |_, _| {})
+}
+
+fn fixture_configure(
+    settings: Option<Value>,
+    allow_private: bool,
+    roots: Option<&[u8]>,
+    configure: impl FnOnce(&mut AppState, &std::path::Path),
+) -> Fixture {
     let dir = tempfile::tempdir().unwrap();
     let mut st = AppState::new(
         &dir.path().join("data"),
@@ -117,6 +126,7 @@ fn fixture_with(settings: Option<Value>, allow_private: bool, roots: Option<&[u8
         f
     });
     crate::settings::server::start(&mut st, file.as_deref(), &Default::default()).unwrap();
+    configure(&mut st, dir.path());
     let st = Arc::new(st);
     st.set_phase(crate::obs::Phase::Ready);
     let app = crate::http::router(st.clone());
@@ -1922,4 +1932,434 @@ async fn concurrent_verifications_keep_the_repository_condition_consistent() {
         Utc::now(),
     );
     assert!(active_keys(&f.st).iter().all(|k| !k.starts_with(key)));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn jobs_outbox_reuses_the_signed_id_after_a_lost_acknowledgement() {
+    use sparkles::jobs::{
+        Caller, DELIVERY_PROFILE, Definition, DeliveryInput, DeliveryOutcome, DeliveryState,
+        Destination, Publication, Settings, Submission,
+    };
+
+    let rx = Receiver::start(vec![]);
+    let f = fixture(None, true);
+    let secret = "test-signing-key-for-durable-jobs";
+    f.secret("application-signing", secret);
+    let (status, _) = f.patch(json!({
+        "channels": {"hook": {"type": "webhook", "url": rx.url(), "signingSecret": {"secret": "application-signing"}}}
+    })).await;
+    assert_eq!(status, StatusCode::OK);
+    let db = f._dir.path().join("durable");
+    let ds = sparkles::Dataset::open(&db).unwrap();
+    let jobs = ds.jobs();
+    let admin = Caller::admin(oxrdf::NamedNode::new_unchecked("urn:admin"));
+    let mut settings = Settings {
+        enabled: true,
+        profile: DELIVERY_PROFILE,
+        ..Settings::default()
+    };
+    settings
+        .definitions
+        .insert("collect".into(), Definition::quads(vec!["urn:g".into()]));
+    settings.destinations.insert(
+        "sink".into(),
+        Destination {
+            channel: "hook".into(),
+            recipient: "urn:recipient".into(),
+            definitions: vec!["collect".into()],
+        },
+    );
+    jobs.configure(&settings).unwrap();
+    let run = jobs
+        .submit(&Submission::new("collect", Value::Null, "setup"), &admin)
+        .unwrap();
+    let lease = jobs.claim(&[], &admin).unwrap().unwrap();
+    let mut publication = Publication::new(uuid::Uuid::new_v4());
+    publication.deliveries.push(DeliveryInput {
+        destination: "sink".into(),
+        event_type: "collection.changed".into(),
+        schema_version: 1,
+        payload: json!({"record": 42}),
+        stream: None,
+    });
+    jobs.publish(run.run, &lease.token, &publication, &admin)
+        .unwrap();
+    let first = jobs.claim_delivery(&admin).unwrap().unwrap();
+    let event = jobs.delivery_event(&first, &admin).unwrap().unwrap();
+    let event_id = event.delivery.id.to_string();
+    let st = f.st.clone();
+    assert!(matches!(
+        tokio::task::spawn_blocking(move || durable_webhook(
+            &st,
+            "durable",
+            &event,
+            st.access_epoch()
+        ))
+        .await
+        .unwrap(),
+        DeliveryOutcome::Delivered
+    ));
+    drop((jobs, ds));
+
+    let jobs = sparkles::Dataset::open(&db).unwrap().jobs();
+    assert!(
+        jobs.finish_delivery(&first, &admin, DeliveryOutcome::Delivered)
+            .is_err()
+    );
+    assert!(jobs.claim_delivery(&admin).unwrap().is_none());
+    let row = &jobs.deliveries(None, 1, &admin).unwrap()[0];
+    assert_eq!(row.state, DeliveryState::RetryWait);
+    let wait = (row.next_eligible_ms - Utc::now().timestamp_millis()).max(0) as u64;
+    tokio::time::sleep(Duration::from_millis(wait + 10)).await;
+    let second = jobs.claim_delivery(&admin).unwrap().unwrap();
+    let event = jobs.delivery_event(&second, &admin).unwrap().unwrap();
+    let st = f.st.clone();
+    let outcome = tokio::task::spawn_blocking(move || {
+        durable_webhook(&st, "durable", &event, st.access_epoch())
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        jobs.finish_delivery(&second, &admin, outcome)
+            .unwrap()
+            .state,
+        DeliveryState::Delivered
+    );
+
+    let got = rx.got();
+    assert_eq!(got.len(), 2);
+    for attempt in &got {
+        assert_eq!(attempt.headers["webhook-id"], event_id);
+        verify(attempt, &sign::key_of(secret));
+    }
+    let deduplicated: std::collections::BTreeSet<_> =
+        got.iter().map(|got| &got.headers["webhook-id"]).collect();
+    assert_eq!(deduplicated.len(), 1);
+}
+
+fn stage_outbox(
+    st: &AppState,
+    dataset: &str,
+    channel: &str,
+    sender: &str,
+    recipient: &str,
+    events: usize,
+) -> (sparkles::jobs::Jobs, sparkles::jobs::Caller) {
+    use sparkles::jobs::{
+        Caller, DELIVERY_PROFILE, Definition, DeliveryInput, Destination, Publication, Settings,
+        Submission,
+    };
+
+    st.attach(dataset, DbType::Persistent, None).unwrap();
+    let jobs = st.get(dataset).unwrap().dataset.jobs();
+    let sender = Caller::admin(oxrdf::NamedNode::new_unchecked(sender));
+    let mut settings = Settings {
+        enabled: true,
+        profile: DELIVERY_PROFILE,
+        ..Settings::default()
+    };
+    settings
+        .definitions
+        .insert("collect".into(), Definition::quads(vec!["urn:g".into()]));
+    settings.destinations.insert(
+        "sink".into(),
+        Destination {
+            channel: channel.into(),
+            recipient: recipient.into(),
+            definitions: vec!["collect".into()],
+        },
+    );
+    jobs.configure(&settings).unwrap();
+    let run = jobs
+        .submit(&Submission::new("collect", Value::Null, "setup"), &sender)
+        .unwrap();
+    let lease = jobs.claim(&[], &sender).unwrap().unwrap();
+    let mut publication = Publication::new(uuid::Uuid::new_v4());
+    publication.deliveries = (0..events)
+        .map(|_| DeliveryInput {
+            destination: "sink".into(),
+            event_type: "collector.changed".into(),
+            schema_version: 1,
+            payload: json!({"small": 1.151091206325409e-292_f64}),
+            stream: Some("ordered".into()),
+        })
+        .collect();
+    jobs.publish(run.run, &lease.token, &publication, &sender)
+        .unwrap();
+    (jobs, sender)
+}
+
+#[cfg(feature = "auth")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn jobs_outbox_pauses_only_after_recipient_grant_is_revoked() {
+    use sparkles::jobs::{DeliveryOutcome, DeliveryState};
+
+    let receiver = Receiver::start(vec![]);
+    let hash = crate::auth::hash_password_with("pass", 8, 1, 1).unwrap();
+    let config = |recipient_grant: &str| {
+        format!(
+            "version = 1\n[[users]]\nname = \"sender\"\npassword = \"{hash}\"\ndatasets = {{ d = \"admin\" }}\n[[users]]\nname = \"recipient\"\npassword = \"{hash}\"\n{recipient_grant}\n"
+        )
+    };
+    let key = "outbox-signed-config";
+    let f = fixture_configure(
+        Some(json!({"server": {"notifications": {
+            "channels": {"hook": {"type": "webhook", "url": receiver.url(), "signingSecret": {"secret": key}}}
+        }}})),
+        true,
+        None,
+        |st, root| {
+            let path = root.join("auth.toml");
+            std::fs::write(&path, config("datasets = { d = \"read\" }")).unwrap();
+            st.auth = Some(Arc::new(crate::auth::Auth::open(&path, root).unwrap().0));
+        },
+    );
+    f.secret(key, "signed-key");
+    let (jobs, sender) = stage_outbox(
+        &f.st,
+        "d",
+        "hook",
+        "urn:x-sparkles:principal:user:sender",
+        "urn:x-sparkles:principal:user:recipient",
+        1,
+    );
+    let auth = f.st.auth.as_ref().unwrap();
+    let path = f._dir.path().join("auth.toml");
+    let claim = jobs.claim_delivery(&sender).unwrap().unwrap();
+    let event = jobs.delivery_event(&claim, &sender).unwrap().unwrap();
+
+    f.st.set_phase(crate::obs::Phase::Draining);
+    let draining = crate::jobs::delivery_outcome(&f.st, "d", &event, f.st.access_epoch());
+    assert!(matches!(draining, DeliveryOutcome::Release));
+    assert_eq!(
+        jobs.finish_delivery(&claim, &sender, draining)
+            .unwrap()
+            .state,
+        DeliveryState::Pending
+    );
+
+    f.st.set_phase(crate::obs::Phase::Ready);
+    let claim = jobs.claim_delivery(&sender).unwrap().unwrap();
+    let event = jobs.delivery_event(&claim, &sender).unwrap().unwrap();
+    let old_epoch = f.st.access_epoch();
+    auth.reload().unwrap();
+    assert_ne!(f.st.access_epoch(), old_epoch);
+    let reloaded = crate::jobs::delivery_outcome(&f.st, "d", &event, old_epoch);
+    assert!(matches!(reloaded, DeliveryOutcome::Release));
+    assert_eq!(
+        jobs.finish_delivery(&claim, &sender, reloaded)
+            .unwrap()
+            .state,
+        DeliveryState::Pending
+    );
+
+    std::fs::write(&path, config("")).unwrap();
+    auth.reload().unwrap();
+    crate::jobs::dispatch_delivery(&f.st, "d", &jobs).unwrap();
+    let paused = &jobs.deliveries(None, 1, &sender).unwrap()[0];
+    assert_eq!(paused.state, DeliveryState::Paused);
+    assert!(receiver.got().is_empty());
+
+    // The same signed receiver accepts the same event once its grant is restored.
+    std::fs::write(&path, config("datasets = { d = \"read\" }")).unwrap();
+    auth.reload().unwrap();
+    jobs.resolve_delivery(paused.id, false, &sender).unwrap();
+    let st = f.st.clone();
+    let dispatch = jobs.clone();
+    tokio::task::spawn_blocking(move || crate::jobs::dispatch_delivery(&st, "d", &dispatch))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        jobs.deliveries(None, 1, &sender).unwrap()[0].state,
+        DeliveryState::Delivered
+    );
+    let received = receiver.got();
+    assert_eq!(received.len(), 1);
+    verify(&received[0], &sign::key_of("signed-key"));
+    assert!(
+        std::str::from_utf8(&received[0].body)
+            .unwrap()
+            .contains("1.151091206325409e-292")
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn jobs_outbox_drains_other_datasets_and_schedules_while_a_webhook_stalls() {
+    use sparkles::jobs::{DeliveryState, ListFilter, Overlap, RecurringDefinition, Schedule};
+
+    let stalled = Stalled::start();
+    let fast = Receiver::start(vec![]);
+    let f = fixture(None, true);
+    let key = "outbox-signed";
+    f.secret(key, "test-key");
+    let (status, _) = f
+        .patch(json!({
+            "delivery": {"timeoutSecs": 15},
+            "channels": {
+                "a": {"type": "webhook", "url": stalled.url(), "signingSecret": {"secret": key}},
+                "b": {"type": "webhook", "url": fast.url(), "signingSecret": {"secret": key}}
+            }
+        }))
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    let local = "urn:x-sparkles:principal:local";
+    let (slow, admin) = stage_outbox(&f.st, "a", "a", local, local, 1);
+    crate::jobs::spawn(&f.st);
+    let (quick, _) = stage_outbox(&f.st, "b", "b", local, local, 5);
+    slow.put_recurring(
+        "scheduled",
+        &RecurringDefinition {
+            definition: "collect".into(),
+            principal: admin.principal.clone(),
+            schedule: Schedule::Interval { every_ms: 1000 },
+            payload: Value::Null,
+            catch_up: 1,
+            overlap: Overlap::Skip,
+        },
+        &admin,
+    )
+    .unwrap();
+
+    let progress = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            if stalled.accepted.load(Ordering::SeqCst) > 0
+                && quick
+                    .deliveries(None, 5, &admin)
+                    .unwrap()
+                    .iter()
+                    .filter(|row| row.state == DeliveryState::Delivered)
+                    .count()
+                    == 5
+                && slow
+                    .list(
+                        &ListFilter {
+                            state: Some(sparkles::jobs::State::Queued),
+                            ..Default::default()
+                        },
+                        &admin,
+                    )
+                    .unwrap()
+                    .len()
+                    == 1
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await;
+    f.st.set_phase(crate::obs::Phase::Draining);
+    assert!(
+        progress.is_ok(),
+        "fast webhook or recurring schedule stalled behind the slow receiver"
+    );
+    assert_eq!(fast.got().len(), 5);
+}
+
+#[tokio::test]
+async fn jobs_outbox_pauses_unreadable_secrets_and_releases_before_send() {
+    use sparkles::jobs::{DeliveryOutcome, DeliveryState};
+
+    let rx = Receiver::start(vec![]);
+    let f = fixture(None, true);
+    f.secret("present", "test-key");
+    let local = "urn:x-sparkles:principal:local";
+    let (status, _) = f.patch(json!({
+        "channels": {
+            "key-missing": {"type": "webhook", "url": rx.url(), "signingSecret": {"secret": "missing"}},
+            "url-missing": {"type": "webhook", "urlSecret": {"secret": "missing"}, "signingSecret": {"secret": "present"}},
+            "working": {"type": "webhook", "url": rx.url(), "signingSecret": {"secret": "present"}}
+        }
+    })).await;
+    assert_eq!(status, StatusCode::OK);
+    for channel in ["key-missing", "url-missing"] {
+        let (jobs, admin) = stage_outbox(&f.st, channel, channel, local, local, 1);
+        crate::jobs::dispatch_delivery(&f.st, channel, &jobs).unwrap();
+        assert_eq!(
+            jobs.deliveries(None, 1, &admin).unwrap()[0].state,
+            DeliveryState::Paused
+        );
+    }
+    let (jobs, admin) = stage_outbox(&f.st, "working", "working", local, local, 1);
+    let claim = jobs.claim_delivery(&admin).unwrap().unwrap();
+    let event = jobs.delivery_event(&claim, &admin).unwrap().unwrap();
+    f.st.set_phase(crate::obs::Phase::Draining);
+    assert!(matches!(
+        durable_webhook(&f.st, "working", &event, f.st.access_epoch()),
+        DeliveryOutcome::Release
+    ));
+    assert!(rx.got().is_empty());
+}
+
+#[tokio::test]
+async fn jobs_outbox_pre_send_timeout_backs_off_and_allows_another_destination() {
+    use sparkles::jobs::{DeliveryInput, DeliveryState, Publication, Submission};
+    use sparkles::outbound::Resolver;
+    use std::net::{IpAddr, Ipv4Addr};
+    use std::sync::atomic::AtomicBool;
+
+    struct SlowDns(AtomicBool);
+    impl Resolver for SlowDns {
+        fn resolve(&self, host: &str) -> std::io::Result<Vec<IpAddr>> {
+            assert_eq!(host, "slow.test");
+            self.0.store(true, Ordering::SeqCst);
+            std::thread::sleep(Duration::from_millis(1250));
+            Ok(vec![Ipv4Addr::LOCALHOST.into()])
+        }
+    }
+
+    let rx = Receiver::start(vec![]);
+    let resolver = Arc::new(SlowDns(AtomicBool::new(false)));
+    let f = fixture_configure(None, true, None, |st, _| {
+        st.outbound.resolver = resolver.clone();
+    });
+    f.secret("present", "test-key");
+    let (status, body) = f.patch(json!({
+        "delivery": {"timeoutSecs": 1},
+        "channels": {
+            "slow": {"type": "webhook", "url": rx.url().replace("127.0.0.1", "slow.test"), "signingSecret": {"secret": "present"}},
+            "fast": {"type": "webhook", "url": rx.url(), "signingSecret": {"secret": "present"}}
+        }
+    })).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let local = "urn:x-sparkles:principal:local";
+    let (jobs, admin) = stage_outbox(&f.st, "d", "slow", local, local, 1);
+    let mut settings = jobs.settings().unwrap().settings;
+    let mut fast = settings.destinations["sink"].clone();
+    fast.channel = "fast".into();
+    settings.destinations.insert("fast".into(), fast);
+    jobs.configure(&settings).unwrap();
+    let run = jobs
+        .submit(&Submission::new("collect", Value::Null, "younger"), &admin)
+        .unwrap();
+    let lease = jobs.claim(&[], &admin).unwrap().unwrap();
+    let mut publication = Publication::new(uuid::Uuid::new_v4());
+    publication.deliveries.push(DeliveryInput {
+        destination: "fast".into(),
+        event_type: "collector.changed".into(),
+        schema_version: 1,
+        payload: Value::Null,
+        stream: None,
+    });
+    jobs.publish(run.run, &lease.token, &publication, &admin)
+        .unwrap();
+
+    tokio::task::spawn_blocking(move || {
+        assert!(crate::jobs::dispatch_delivery(&f.st, "d", &jobs).unwrap());
+        assert!(resolver.0.load(Ordering::SeqCst));
+        assert!(rx.got().is_empty());
+        let rows = jobs.deliveries(None, 2, &admin).unwrap();
+        let slow = rows.iter().find(|row| row.destination == "sink").unwrap();
+        assert_eq!(slow.state, DeliveryState::RetryWait);
+        assert_eq!(slow.attempts, 1);
+        assert!(slow.next_eligible_ms > Utc::now().timestamp_millis());
+        assert!(crate::jobs::dispatch_delivery(&f.st, "d", &jobs).unwrap());
+        let rows = jobs.deliveries(None, 2, &admin).unwrap();
+        let fast = rows.iter().find(|row| row.destination == "fast").unwrap();
+        assert_eq!(fast.state, DeliveryState::Delivered);
+        assert_eq!(rx.got().len(), 1);
+    })
+    .await
+    .unwrap();
 }

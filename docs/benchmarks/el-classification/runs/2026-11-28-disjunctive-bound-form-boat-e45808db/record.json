@@ -1,0 +1,75 @@
+{
+  "suite": "el-classification",
+  "kind": "exploratory-measurement",
+  "scale": "The 207 ORE 2015 DL development files and the 187 files of the final set, of which the 82 with an axiom outside the Horn fragment by the scan of ore-dl.py ran first and the other 105 in a later triage, with 32 files in all reaching a disjunctive attempt, and disjoint copies of item 969's generated ontologies g02304, g00740 and g01228. The held-out set was not read.",
+  "host": {
+    "name": "boat:bx_ddthxzdc",
+    "role": "Boat worker sparkles-dev-overflow-w14, 8 vCPU and 16 GiB. Each step ran as one job under the heavy lock. Within a job the triages and the drop-share matrix ran two classifications at a time, and the unbounded eight-thread run, the base checks, the copies and the extra ore_ont_2738 runs ran one at a time.",
+    "toolchain": "rustc 1.99.1, mbx 1.29.1"
+  },
+  "status": "Counts of conclusions, outcomes, taxonomy hashes and drop shares are the evidence. Times come from a Boat worker and are approximate, and no Intel timing ran, since nothing in the classifier changed.",
+  "manifest": {
+    "base": "e45808db (tree 1d02cc9b), el_classify built with mbx build --release -p sparkles-owl --example el_classify",
+    "diag": "e45808db with diag.patch.txt, whose SPARKLES_DL_DIAG counters print at 65,536 conclusions and at every power of two and every point halfway between two powers after it, and at the end of an attempt or when it passes its bound, never committed; its blank context lines are stored empty",
+    "binaries": "binaries.sha256"
+  },
+  "settings": {
+    "threads": "one in the triage; eight in the unbounded run; one, four and eight, three runs each, in the drop-share matrix; two, four and eight, ten runs each, for ore_ont_2738; one and four in the paired base checks of ore_ont_1603 and ore_ont_2738 and in the copies; eight in the base check of ore_ont_3215",
+    "scope": "each classification in a systemd user scope of 6, 8 or 12 GiB without swap, with a timeout of 120 s for the extra ore_ont_2738 runs, 300 s for the triages and the matrix's capped runs, 600 s for the copies, 900 s for the unbounded runs, 1,800 s in a 12 GiB scope for the paired base checks of ore_ont_1603 and ore_ont_2738, and 900 s in a 12 GiB scope for the eight-thread base check of ore_ont_3215",
+    "commands": "el_classify --threads N [--dl-attempt-work 0|8388608|2400000] [--dl-attempt-width 0] [--taxonomy FILE] INPUT"
+  },
+  "results": {
+    "triage.tsv": "tsum.py over the base with default limits on one thread: classes, tier, dlWork, the default bound, contexts, stored clauses and the outcome flags of every file",
+    "unbounded-t8-trajectories.txt": "dsum.py --all over the diag build with the bound and the width limit off on eight threads: the outcome of the 32 attempts and their counters at every checkpoint",
+    "drop-share.tsv": "share.py over the matrix: the drop share and the live clauses at the first logged checkpoint at or past 2^21 and 2^22 conclusions of each run. The six files labelled as passing their memory budget by the unbounded eight-thread run ran with a bound of 8,388,608, at which 52 of their 54 runs ended and two at their memory budget. The twelve labelled as finishing ran unbounded.",
+    "drop-share-2738.tsv": "share.py over ten runs of ore_ont_2738 on two, four and eight threads with a bound of 2,400,000, at which every run ended",
+    "base-checks.txt": "ore_ont_1603 and ore_ont_2738 with the base on one and four threads, by default and with the work bound off and the default width limit, with taxonomy hashes, complete, dlAttemptOver, dlOverBudget, dlWork and the axioms left out, and ore_ont_3215 with the work bound off on eight threads",
+    "copies.txt": "the copies with the base on one and four threads, default and with the bound off: classes, dlWork, dlAttemptOver, dlOverBudget, complete, the axioms left out and the classification time",
+    "triage-final-horn.tsv": "tsum.py over the base with default limits on one thread for the other 105 final files: 55 classify with the EL rules, 49 with the Horn rules, and the reader refuses ore_ont_16542"
+  },
+  "summary": {
+    "finish_past_the_bound": {
+      "ore_ont_2738": "45,619 classes, default bound 17,517,696. 39,437,397 conclusions in the unbounded eight-thread run, 39.4 to 40.2 million across every run with the bound off. Same taxonomy as the default run, 13 axioms left out to 0",
+      "ore_ont_1603": "349 classes, floor 2,097,152. 9,003,225 conclusions in the unbounded eight-thread run, 9.0 to 12.1 million across every run with the bound off. Same taxonomy as the default run, 86 axioms left out to 14"
+    },
+    "copies": "g02304 finishes after 535,722 conclusions on one thread; four copies finish after 2,142,888 unbounded and pass the floor with the default; on four threads three copies pass it",
+    "memory_budget_with_the_bound_off_t8": {
+      "ore_ont_9663": "between the checkpoints at 8,388,608 and 12,582,912",
+      "ore_ont_14817": "between 12,582,912 and 16,777,216",
+      "ore_ont_5162": "between 12,582,912 and 16,777,216",
+      "ore_ont_11695": "between 6,291,456 and 8,388,608, after its default bound of 4,525,824",
+      "ore_ont_4669": "between 12,582,912 and 16,777,216",
+      "ore_ont_3215": "after the checkpoint at 50,331,648, and after 122 s with the base",
+      "ore_ont_541": "after the checkpoint at 268,435,456, in 598 s"
+    },
+    "unknown": {
+      "ore_ont_11554": "last checkpoint at 201,326,592 conclusions about 644 s after its first, then the 900 s timeout without a final count"
+    },
+    "drop_share_at_2M": {
+      "cohorts": "files whose default bound is above the floor, labelled by the unbounded eight-thread run: finishing 13103, 16680, 2738; passing the memory budget 14817, 9663, 3215, 5162, 11695, 4669",
+      "one_thread": "3 runs per file: finish 0.638 to 0.709, memory budget 0.000 to 0.469",
+      "two_threads": "10 runs of ore_ont_2738 only: 0.524 to 0.724",
+      "four_threads": "3 runs per file and 10 more of ore_ont_2738: finish 0.409 to 0.696, memory budget 0.000 to 0.319",
+      "eight_threads": "3 runs per file and 10 more of ore_ont_2738: finish 0.390 to 0.678, memory budget 0.000 to 0.287"
+    },
+    "verdict": "Within the measured samples the drop share separates the above-floor cohorts that finish and that pass their memory budget within one, four and eight threads, but no one share separates them on every number of threads; on the same cohorts the largest store, the work per store and the growth of the live clauses overlap, and the bound keeps its form"
+  },
+  "files": {
+    "base-checks.txt": "03c222d757cf60647f73d9fa6b5dcb553d4a1b23ff53a2715d0c7300b7790640",
+    "binaries.sha256": "c9173682cb7f5220fbd6b8fc3705065fd70a29eb7d82c12c3c032f0a32397842",
+    "copies.py.txt": "5ff5dfc1b5d6bbfedf3117fb38663eed8e2a6b07536b64b9e5132e69e996dc6e",
+    "copies.txt": "654973ca00f82795708a8fd6189c718047b35a1d3300f355fa11e6a5c20ec205",
+    "diag.patch.txt": "f6d32b75dd386a0ea4ce4b379a905b020dc1b854742ad8400a47ec6e584bf411",
+    "drop-share-2738.tsv": "5b538337ae5da543d9d89e9090b5c8e317ed42674fe378d0b3729b1317431bba",
+    "drop-share.tsv": "186c7e789b26191c7301fe910c16b2dba315597401787c661f5d9423e83ed8c2",
+    "dsum.py.txt": "fe8184cf8703023948938e23b8e162aacf1dba9cd97b4d95aeb5f3ff51f486e7",
+    "r2.sh.txt": "0c1a41bb0ab9025b79f3fcbd4bf024d0fe1668c2acbc4929f987e6623db5a4f4",
+    "r4.sh.txt": "35e6570de9d14f16efa4450b03393a06fe95d598110c087a00dce0151fdd2962",
+    "share.py.txt": "a350b1954961d6ccd864d1667d9a10386784e50e1abb567675a455bd89a0cc31",
+    "sweep.sh.txt": "abefddaaf6f0b3ad0d326e9d05849d7227a63bd20764ed45aa8018ceebe02e4b",
+    "triage-final-horn.tsv": "089f8243fa14cb0e62a655279ecc9e1ae4de5cb623b4f002f8b245124fe22920",
+    "triage.tsv": "d93eb6dc27f1f9ead7c086dff7740a1658c1dddf7ae422112347227de738ea10",
+    "tsum.py.txt": "ffd01ca5e2ce4d6141dd2648f447439611b88e8c5520e26d703da7e734cc1fe6",
+    "unbounded-t8-trajectories.txt": "7e4774ea4fef8a5ce8f7f0eeadd286e0ce27aa637f0fda5702b7074d85b373f5"
+  }
+}

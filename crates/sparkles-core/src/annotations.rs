@@ -14,16 +14,13 @@
 //! | +2, +n | message length (u16 LE) and UTF-8 bytes (when flagged) |
 //! | +4 | CRC-32 of the bytes before it |
 //!
-//! An ordinary commit appends its record durably *before* the commit point (the WAL
-//! write, or the `CURRENT` switch of a bulk commit), so a durable commit always has its
-//! annotation. When the sync of an ordinary commit's WAL records fails, the commit may
-//! still come back at the next open, so its record is not taken back. The writer refuses
-//! further commits, and the next open drops the record if the commit did not survive. A
-//! commit of a group (see `store/group.rs`) only queues its record. The leader of its
-//! fence writes the records of the whole prefix at the file's written end, at the same
-//! time as the prefix's WAL records and terms, and acknowledges the commits only after all
-//! three writes are durable. An acknowledged commit therefore has its annotation too, but
-//! a commit that was not acknowledged can reach the disk without it. Its commit record
+//! A bulk commit appends its record durably *before* the `CURRENT` switch, so a durable
+//! bulk commit always has its annotation. Every persistent WAL commit (see
+//! `store/group.rs`, X16 Phase 6) queues its record. The leader of its fence writes the
+//! records of the whole prefix at the file's written end, at the same time as the
+//! prefix's WAL records and terms, and acknowledges the commits only after all three
+//! writes are durable. An acknowledged commit therefore has its annotation too, but a
+//! commit that was not acknowledged can reach the disk without it. Its commit record
 //! carries the `WAL_FLAG_ANNOTATED` bit, and the next open truncates the log from the
 //! first such commit whose record is missing, when no later commit shows it was durable.
 //!
@@ -43,7 +40,7 @@
 use crate::commit::{CommitInfo, rfc3339_ms};
 use crate::error::{Error, Result};
 use crate::store::wal::{self, Direct, DirectLog};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -109,6 +106,21 @@ pub fn validate_message(m: &str) -> Result<Option<Arc<str>>> {
     Ok(Some(Arc::from(m)))
 }
 
+/// Validate a message supplied by a client. The source loader reserves its
+/// annotation prefix to bind an immutable provenance file to publication.
+pub fn validate_user_message(m: &str) -> Result<Option<Arc<str>>> {
+    let message = validate_message(m)?;
+    if message
+        .as_deref()
+        .is_some_and(|m| m.starts_with(crate::store::source_manifests::ANNOTATION))
+    {
+        return Err(Error::invalid(
+            "the source manifest commit message prefix is reserved",
+        ));
+    }
+    Ok(message)
+}
+
 /// The annotations of one store: every annotated commit, in memory, backed by
 /// `annotations.bin` for persistent stores.
 pub(crate) struct Annotations {
@@ -119,6 +131,8 @@ pub(crate) struct Annotations {
     /// for a group commit fence
     len: u64,
     map: BTreeMap<u64, Annotation>,
+    source_manifests: BTreeSet<u64>,
+    saw_source_manifest: bool,
     /// compute change digests for new commits
     digests: bool,
     /// write records that fit in preallocated space through `O_DIRECT | O_DSYNC`
@@ -140,6 +154,8 @@ impl Annotations {
             tail: None,
             len: 0,
             map: BTreeMap::new(),
+            source_manifests: BTreeSet::new(),
+            saw_source_manifest: false,
             digests,
             direct: false,
             retired: 0,
@@ -225,11 +241,18 @@ impl Annotations {
             len = good as u64;
             tail = Some(Tail::new(f, &path, direct, len));
         }
+        let source_manifests: BTreeSet<u64> = map
+            .iter()
+            .filter(|(_, a)| crate::store::source_manifests::has_reference(a))
+            .map(|(&seq, _)| seq)
+            .collect();
         Ok(Annotations {
             path: Some(path),
             tail,
             len,
             map,
+            saw_source_manifest: !source_manifests.is_empty(),
+            source_manifests,
             digests,
             direct,
             retired: 0,
@@ -245,6 +268,33 @@ impl Annotations {
 
     pub fn get(&self, seq: u64) -> Option<&Annotation> {
         self.map.get(&seq)
+    }
+
+    pub(crate) fn has_source_manifest(&self, through: u64) -> bool {
+        self.source_manifests
+            .first()
+            .is_some_and(|&seq| seq <= through)
+    }
+
+    pub(crate) fn source_manifest_commits(&self, through: u64, limit: usize) -> Vec<u64> {
+        self.source_manifests
+            .range(..=through)
+            .rev()
+            .copied()
+            .take(limit)
+            .collect()
+    }
+
+    pub(crate) fn saw_source_manifest(&self) -> bool {
+        self.saw_source_manifest
+    }
+
+    fn remember(&mut self, seq: u64, annotation: Annotation) {
+        if crate::store::source_manifests::has_reference(&annotation) {
+            self.saw_source_manifest = true;
+            self.source_manifests.insert(seq);
+        }
+        self.map.insert(seq, annotation);
     }
 
     /// Record `a` for commit `seq` (the next commit, not yet durable) and, for a
@@ -263,7 +313,7 @@ impl Annotations {
             return Ok(None);
         }
         let Some(tail) = self.ensure_file(dataset_id)? else {
-            self.map.insert(seq, a);
+            self.remember(seq, a);
             return Ok(None);
         };
         let rec = encode_record(seq, &a);
@@ -271,7 +321,7 @@ impl Annotations {
         match tail.write(at, &rec, prealloc) {
             Ok(w) => {
                 self.len += rec.len() as u64;
-                self.map.insert(seq, a);
+                self.remember(seq, a);
                 Ok(Some(w))
             }
             Err(e) => {
@@ -304,7 +354,7 @@ impl Annotations {
             self.len += data.len() as u64;
             Queued { tail, at, data }
         });
-        self.map.insert(seq, a);
+        self.remember(seq, a);
         Ok(queued)
     }
 
@@ -352,6 +402,23 @@ impl Annotations {
         (was + std::mem::take(&mut self.retired), now)
     }
 
+    /// The annotations file's written end and allocated length.
+    pub(crate) fn file_lengths(&self) -> (u64, u64) {
+        self.tail.as_ref().map_or((0, 0), |tail| {
+            let io = tail.io.lock();
+            (io.end, io.alloc)
+        })
+    }
+
+    /// The header the next annotation will write if it creates the file.
+    pub(crate) fn pending_header(&self) -> u64 {
+        if self.path.is_some() && self.tail.is_none() {
+            HEADER as u64
+        } else {
+            0
+        }
+    }
+
     /// Cut the zeros preallocated after the records, before the store closes: a file that
     /// is no longer written ends at its last record (an open cuts them as well). The
     /// writer takes no more commits, so no fence writes after this.
@@ -370,6 +437,7 @@ impl Annotations {
         let Some(a) = self.map.remove(&seq) else {
             return Ok(());
         };
+        self.source_manifests.remove(&seq);
         if let Some(tail) = &self.tail {
             let n = encode_record(seq, &a).len() as u64;
             self.len -= n;
@@ -391,6 +459,7 @@ impl Annotations {
             ));
         }
         self.map = self.map.split_off(&cutoff);
+        self.source_manifests = self.source_manifests.split_off(&cutoff);
         let Some(path) = &self.path else {
             return Ok(());
         };
@@ -435,6 +504,7 @@ impl Annotations {
     pub fn forget_before(&mut self, seq: u64) {
         if self.path.is_none() {
             self.map = self.map.split_off(&seq);
+            self.source_manifests = self.source_manifests.split_off(&seq);
         }
     }
 }

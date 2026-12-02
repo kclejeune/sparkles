@@ -4,23 +4,27 @@
 //! never enter the catalog namespace. A catalog is cheap to clone and shares its
 //! stores, reservations and lock with every clone.
 
+use self::delete_fs::RecoveryDir;
 use crate::store::caches::{CacheSizes, SharedCaches};
 use crate::store::{ProcessLock, Store, StoreOptions};
 use crate::{Dataset, DatasetOptions, Error, Result};
 use parking_lot::{Mutex, RwLock};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
+use std::ffi::OsStr;
 use std::fs::{File, OpenOptions};
-use std::io::{Read, Write};
+use std::io::{BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use uuid::Uuid;
 
+mod delete;
+mod delete_fs;
 mod gate;
 #[cfg(test)]
 mod lifecycle_tests;
+mod registry_io;
 mod rename;
-#[cfg(feature = "backup")]
 mod restore;
 #[cfg(test)]
 mod source_tests;
@@ -160,29 +164,83 @@ struct Entry {
     dataset: Dataset,
     kind: DatasetKind,
     attached: bool,
+    revision: Option<Uuid>,
 }
 /// The catalog's registry of datasets in the data directory. Its `format` member
 /// ([`sparkles_core::formats::CATALOG`]) is added on write and checked on read.
 pub const CONFIG_FILE: &str = "config.json";
 
 #[derive(Serialize, Deserialize, Default)]
-struct Registry {
-    datasets: Vec<RegistryEntry>,
+struct Registry<R = crate::reasoning::ReasoningRecord> {
+    datasets: Vec<RegistryEntry<R>>,
 }
 #[derive(Serialize, Deserialize)]
-struct RegistryEntry {
+struct RegistryEntry<R = crate::reasoning::ReasoningRecord> {
     name: String,
     #[serde(rename = "type")]
     kind: DatasetKind,
-    #[serde(default)]
-    reasoning: Option<crate::reasoning::ReasoningRecord>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    id: Option<Uuid>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    revision: Option<Uuid>,
+    reasoning: Option<R>,
 }
 
 /// What `config.json` keeps for a persistent dataset whose store is closed while the
 /// catalog works on its directory, so that saves made meanwhile keep it registered.
 struct Detached {
     id: Option<Uuid>,
-    reasoning: Option<crate::reasoning::ReasoningRecord>,
+    revision: Option<Uuid>,
+    reasoning: DetachedReasoning,
+}
+
+/// A row left closed by deferred startup already has a durable record in the
+/// registry. Keep only its location until a legacy root needs that fallback.
+#[derive(Clone)]
+enum DetachedReasoning {
+    Registry(RegistryRecord),
+    Current(Option<Arc<crate::reasoning::ReasoningRecord>>),
+}
+
+/// A slice of the registry file opened at startup. Atomic saves can replace
+/// its directory entry while a deferred dataset still needs the original bytes.
+#[derive(Clone)]
+struct RegistryRecord {
+    file: Arc<Mutex<File>>,
+    offset: u64,
+    len: u64,
+}
+
+#[cfg(test)]
+thread_local! { static SPAN_DECODE_BYTES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) }; }
+
+enum SavedRecord {
+    Open(Arc<crate::dataset::RecordedReasoning>),
+    Closed(DetachedReasoning),
+}
+
+impl DetachedReasoning {
+    fn read(&self) -> Result<Option<crate::reasoning::ReasoningRecord>> {
+        match self {
+            Self::Current(record) => Ok(record.as_deref().cloned()),
+            Self::Registry(record) => {
+                #[cfg(test)]
+                SPAN_DECODE_BYTES.set(SPAN_DECODE_BYTES.get() + record.len);
+                let mut file = record.file.lock();
+                file.seek(SeekFrom::Start(record.offset))?;
+                let reader = BufReader::new((&mut *file).take(record.len));
+                serde_json::from_reader(reader)
+                    .map(Some)
+                    .map_err(|e| Error::Corrupt(format!("{CONFIG_FILE}: {e}")))
+            }
+        }
+    }
+}
+
+impl From<Option<crate::reasoning::ReasoningRecord>> for DetachedReasoning {
+    fn from(record: Option<crate::reasoning::ReasoningRecord>) -> Self {
+        Self::Current(record.map(Arc::new))
+    }
 }
 
 /// Why a registered dataset is closed: the message, which names paths, and a stable
@@ -207,14 +265,19 @@ fn failure_kind(e: &Error) -> &'static str {
     }
 }
 
+type IndexSettingsSources = Arc<dyn Fn(&str) -> crate::store::IndexSettingsSource + Send + Sync>;
+
 pub(crate) struct Inner {
     dir: Option<PathBuf>,
+    /// Keep the startup-verified database parent open for managed deletes.
+    databases: Option<RecoveryDir>,
     options: RwLock<CatalogOptions>,
+    index_settings_sources: RwLock<Option<IndexSettingsSources>>,
     /// the caches every dataset opened by this catalog reads through
     caches: Option<SharedCaches>,
     /// the pool its datasets' queries take grants from
     pool: Option<Arc<crate::sparql::pool::QueryPool>>,
-    entries: RwLock<BTreeMap<String, Entry>>,
+    entries: Arc<RwLock<BTreeMap<String, Entry>>>,
     reservations: Mutex<BTreeMap<String, (ReservationKind, String)>>,
     /// Persistent datasets taken out of `entries` for an in-place restore, or left
     /// closed by a rename whose rollback could not reopen them.
@@ -232,8 +295,18 @@ pub(crate) struct Inner {
     expected: Mutex<BTreeSet<String>>,
     /// Serializes management calls (see the `gate` module).
     manage: gate::ManageGate,
+    /// Serializes reads and writes of `delete.json` (leaf lock, also taken by post-delete
+    /// cleanup after `manage` is released).
+    delete_intents: Mutex<()>,
+    /// The registry replacement was visible but its parent sync failed. No
+    /// operation may reuse those aliases while this catalog is open.
+    pending_registry_commits: Mutex<BTreeSet<String>>,
+    /// Recovery refusals reported through the normal deferred startup path.
+    startup_delete_refusals: BTreeMap<String, Refusal>,
     #[cfg(feature = "backup")]
     pub(crate) repositories: Mutex<Option<crate::backup::Repositories>>,
+    #[cfg(feature = "failpoints")]
+    fail_next_restore_registry_sync: std::sync::atomic::AtomicBool,
     // Drop the lock only after the stores have closed.
     _lock: Option<ProcessLock>,
 }
@@ -241,6 +314,73 @@ pub(crate) struct Inner {
 #[derive(Clone)]
 pub struct Catalog {
     pub(crate) inner: Arc<Inner>,
+}
+
+#[cfg(feature = "failpoints")]
+thread_local! {
+    static FAIL_NEXT_RENAME_REGISTRY_SYNC: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
+}
+
+/// Lifecycle notifications used by the server to reconcile store metrics.
+#[doc(hidden)]
+pub enum RenameEvent<'a> {
+    Closed(u64, &'a crate::store::Store),
+    Publishing(u64),
+    DestinationDetached,
+}
+
+pub(crate) struct CatalogIdentities(
+    parking_lot::ArcRwLockReadGuard<parking_lot::RawRwLock, BTreeMap<String, Entry>>,
+);
+
+impl CatalogIdentities {
+    pub(crate) fn matches(&self, dataset: &Dataset) -> bool {
+        Catalog::unique_entry(&self.0, dataset.dataset_id()).is_some_and(|entry| {
+            dataset.name() == entry.dataset.name()
+                && std::ptr::eq(dataset.store(), entry.dataset.store())
+        })
+    }
+}
+
+/// Keeps open and closed registrations stable through a hold's durable release.
+pub(crate) struct ReconcileCatalogIdentities<'a> {
+    open: CatalogIdentities,
+    closed: parking_lot::MutexGuard<'a, BTreeMap<String, Detached>>,
+    _management: parking_lot::MutexGuard<'a, ()>,
+}
+
+/// Snapshot of open dataset identities while catalog management transitions are held out,
+/// used by server-level governance cleanup replay.
+#[doc(hidden)]
+pub struct PinnedDatasetIdentities<'a> {
+    live_ids: std::collections::HashSet<Uuid>,
+    all_accounted: bool,
+    _management: gate::ManageGuard<'a>,
+}
+
+impl PinnedDatasetIdentities<'_> {
+    /// Whether `id` belongs to an open dataset that is not reserved for an in-place
+    /// restore.
+    pub fn is_live(&self, id: Uuid) -> bool {
+        self.live_ids.contains(&id)
+    }
+
+    /// Whether every registered dataset is open and accounted for (no opening, expected,
+    /// detached, refused, indeterminate-registry, or restore-reserved datasets).
+    pub fn all_accounted(&self) -> bool {
+        self.all_accounted
+    }
+}
+
+impl ReconcileCatalogIdentities<'_> {
+    pub(crate) fn matches(&self, dataset: &Dataset) -> bool {
+        self.open.matches(dataset)
+            && self
+                .closed
+                .values()
+                .all(|entry| entry.id.is_some_and(|id| id != dataset.dataset_id()))
+    }
 }
 
 /// A reservation releases its name on drop, including cancellation or failure.
@@ -271,16 +411,17 @@ pub struct CloneRequest {
 
 impl Catalog {
     /// Open the catalog in `dir` and every dataset it registers. A persistent dataset in
-    /// a format this release does not read, or whose directory or CURRENT file is
-    /// missing, is left closed and registered, and [`refused`](Self::refused) lists it.
+    /// a format this release does not read, with a missing directory or CURRENT,
+    /// or awaiting delete recovery stays closed and registered. [`refused`](Self::refused)
+    /// lists such datasets.
     /// Any other failure to open a dataset fails the whole open.
     pub fn open(dir: impl AsRef<Path>, options: CatalogOptions) -> Result<Self> {
         let (catalog, pending) = Self::open_deferred(dir, options)?;
         for name in pending {
             if let Err(e) = catalog.open_registered(&name) {
-                let refused_alone = catalog
-                    .refusal(&name)
-                    .is_some_and(|r| matches!(r.kind, "unsupported-format" | "missing"));
+                let refused_alone = catalog.refusal(&name).is_some_and(|r| {
+                    matches!(r.kind, "unsupported-format" | "missing" | "recovery")
+                });
                 if !refused_alone {
                     return Err(e);
                 }
@@ -302,56 +443,89 @@ impl Catalog {
         let dir = std::path::absolute(dir)?;
         std::fs::create_dir_all(&dir)?;
         let lock = lock_dir(&dir)?;
-        std::fs::create_dir_all(dir.join("databases"))?;
+        let catalog_dir = RecoveryDir::open(&dir)?;
+        let intents = delete::read_intents_at(&catalog_dir)?;
+        let mut records = BTreeMap::new();
+        let registry = match read_registry_with_locations(&catalog_dir, Some(&mut records))? {
+            Some(registry) => registry,
+            None => {
+                let staged_swaps =
+                    match delete::child_if_present(&catalog_dir, OsStr::new("databases"))? {
+                        Some(existing_databases) => restore::has_staged_swaps(&existing_databases),
+                        None => Ok(false),
+                    };
+                if let Err(error @ Error::Unsupported(_)) = staged_swaps {
+                    return Err(error);
+                }
+                if intents.iter().any(|intent| intent.state.is_prepared()) {
+                    return Err(Error::Corrupt(format!(
+                        "{CONFIG_FILE} is missing while a prepared delete requires recovery"
+                    )));
+                }
+                if staged_swaps? {
+                    return Err(Error::Corrupt(format!(
+                        "{CONFIG_FILE} is missing while a staged restore swap requires recovery"
+                    )));
+                }
+                Registry::default()
+            }
+        };
+        let databases = delete::open_databases(&catalog_dir)?;
         rename::recover(&dir)?;
-        #[cfg(feature = "backup")]
-        restore::recover(&dir).map_err(component)?;
-        for e in std::fs::read_dir(dir.join("databases"))? {
+        let restore_conflicts = delete::restore_conflicts(&databases, &registry, &intents)?;
+        restore::recover(&catalog_dir, &databases, &registry, &restore_conflicts)?;
+        let delete_refusals = delete::recover(
+            &catalog_dir,
+            &databases,
+            &registry,
+            intents,
+            &restore_conflicts,
+        )?;
+        for e in std::fs::read_dir(databases.path())? {
             let e = e?;
-            let name = e.file_name().to_string_lossy().into_owned();
-            if name.starts_with(".clone-") || name.starts_with(TRASH_PREFIX) {
+            if e.file_name().to_string_lossy().starts_with(".clone-") {
                 std::fs::remove_dir_all(e.path())?;
             }
         }
         let catalog = Self {
             inner: Arc::new(Inner {
                 dir: Some(dir.clone()),
+                databases: Some(databases),
                 caches: options.shared_caches(),
                 pool: options
                     .memory
                     .pool_bytes
                     .map(crate::sparql::pool::QueryPool::new),
                 options: RwLock::new(options),
-                entries: RwLock::new(BTreeMap::new()),
+                index_settings_sources: Default::default(),
+                entries: Arc::new(RwLock::new(BTreeMap::new())),
                 reservations: Mutex::new(BTreeMap::new()),
                 detached: Mutex::new(BTreeMap::new()),
                 refused: Mutex::new(BTreeMap::new()),
                 opening: Mutex::new(BTreeSet::new()),
                 expected: Mutex::new(BTreeSet::new()),
                 manage: gate::ManageGate::new(),
+                delete_intents: Mutex::new(()),
+                pending_registry_commits: Mutex::new(BTreeSet::new()),
+                startup_delete_refusals: delete_refusals,
                 #[cfg(feature = "backup")]
                 repositories: Mutex::new(None),
+                #[cfg(feature = "failpoints")]
+                fail_next_restore_registry_sync: std::sync::atomic::AtomicBool::new(false),
                 _lock: Some(lock),
             }),
         };
-        let reg = read_registry(&dir)?;
         let mut pending = Vec::new();
-        for e in reg.datasets {
-            check_name(&e.name)?;
-            if catalog.inner.entries.read().contains_key(&e.name)
-                || catalog.inner.detached.lock().contains_key(&e.name)
-            {
-                return Err(Error::Corrupt(format!(
-                    "duplicate dataset '{}' in config.json",
-                    e.name
-                )));
-            }
+        for e in registry.datasets {
             if e.kind == DatasetKind::Persistent {
                 catalog.inner.detached.lock().insert(
                     e.name.clone(),
                     Detached {
-                        id: None,
-                        reasoning: e.reasoning,
+                        id: e.id,
+                        revision: e.revision,
+                        reasoning: records
+                            .remove(&e.name)
+                            .map_or_else(|| None.into(), DetachedReasoning::Registry),
                     },
                 );
                 catalog.inner.opening.lock().insert(e.name.clone());
@@ -360,7 +534,7 @@ impl Catalog {
             }
             let ds = catalog.open_dataset(&e.name, e.kind, None)?;
             if ds.reasoning_record().is_none() {
-                *ds.state().reasoning.write() = e.reasoning;
+                ds.state().restore_reasoning(e.reasoning)?;
             }
             catalog.inner.entries.write().insert(
                 e.name,
@@ -368,6 +542,7 @@ impl Catalog {
                     dataset: ds,
                     kind: e.kind,
                     attached: false,
+                    revision: None,
                 },
             );
         }
@@ -379,6 +554,17 @@ impl Catalog {
     /// that fails to open, or panics while opening, stays registered and closed, and
     /// [`refusal`](Self::refusal) gives the reason. The error is returned as well.
     pub fn open_registered(&self, name: &str) -> Result<()> {
+        self.open_registered_with(name, |_| Ok(()))
+    }
+
+    /// Like [`open_registered`](Self::open_registered), running `prepare` on the opened
+    /// dataset before it is published to readers and writers. If `prepare` fails, the
+    /// dataset is not published and stays refused under [`refusal`](Self::refusal).
+    pub fn open_registered_with(
+        &self,
+        name: &str,
+        prepare: impl FnOnce(&Dataset) -> Result<()>,
+    ) -> Result<()> {
         // A call from a close callback of this catalog is refused before anything
         // changes, so the name stays opening for the opener that owns it.
         self.check_manageable()?;
@@ -389,24 +575,39 @@ impl Catalog {
         }
         // A registered root that lost its directory or CURRENT is refused alone, so
         // that nothing recreates it.
-        let opened = match self.missing_registered_root(name) {
-            Ok(None) => std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                // only a missing root is reported as `NotFound` below
-                self.open_existing_dataset(name, None).map_err(|e| match e {
-                    Error::NotFound(m) => Error::Corrupt(m),
-                    e => e,
-                })
-            }))
-            .unwrap_or_else(|panic| {
-                let what = panic
-                    .downcast_ref::<&str>()
-                    .map(|s| s.to_string())
-                    .or_else(|| panic.downcast_ref::<String>().cloned())
-                    .unwrap_or_else(|| "unknown panic".into());
-                Err(Error::Corrupt(format!("opening panicked: {what}")))
-            }),
-            Ok(Some(message)) => Err(Error::NotFound(message)),
-            Err(e) => Err(e),
+        let recovery = self.inner.startup_delete_refusals.get(name).cloned();
+        let expected = self
+            .inner
+            .detached
+            .lock()
+            .get(name)
+            .and_then(|detached| detached.id);
+        let opened = if let Some(refusal) = &recovery {
+            Err(Error::Corrupt(refusal.message.clone()))
+        } else {
+            match self.missing_registered_root(name) {
+                Ok(None) => std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    // only a missing root is reported as `NotFound` below
+                    let ds = self
+                        .open_existing_dataset(name, expected)
+                        .map_err(|e| match e {
+                            Error::NotFound(m) => Error::Corrupt(m),
+                            e => e,
+                        })?;
+                    prepare(&ds)?;
+                    Ok(ds)
+                }))
+                .unwrap_or_else(|panic| {
+                    let what = panic
+                        .downcast_ref::<&str>()
+                        .map(|s| s.to_string())
+                        .or_else(|| panic.downcast_ref::<String>().cloned())
+                        .unwrap_or_else(|| "unknown panic".into());
+                    Err(Error::Corrupt(format!("opening panicked: {what}")))
+                }),
+                Ok(Some(message)) => Err(Error::NotFound(message)),
+                Err(e) => Err(e),
+            }
         };
         // Under the registry lock, so that a save in between sees the dataset either
         // detached or published. The dataset enters its final state (published or
@@ -414,39 +615,48 @@ impl Catalog {
         // them. The check above makes this lock infallible, so the dataset always
         // reaches its final state.
         let _g = self.manage_internal();
-        let result = match opened {
-            Ok(ds) => {
-                let reasoning = self
+        let opened = opened.and_then(|ds| {
+            if ds.state().read_reasoning().is_none() {
+                let fallback = self
                     .inner
                     .detached
                     .lock()
                     .get(name)
-                    .and_then(|d| d.reasoning.clone());
-                if ds.reasoning_record().is_none() {
-                    *ds.state().reasoning.write() = reasoning;
-                }
+                    .map(|entry| entry.reasoning.read())
+                    .transpose()?
+                    .flatten();
+                ds.state().restore_reasoning(fallback)?;
+            }
+            Ok(ds)
+        });
+        let result = match opened {
+            Ok(ds) => {
                 self.publish_reattached(name, ds);
                 Ok(())
             }
             Err(err) => {
-                let (message, kind) = match &err {
-                    Error::NotFound(message) => (message.clone(), "missing"),
-                    // A dataset in a format this release does not read names the
-                    // command that lists its formats.
-                    Error::Unsupported(msg) => (
-                        format!(
-                            "dataset \"{name}\" is not served: {msg} (`sparkles migrate --data {} --dataset {name} --check` lists its formats)",
-                            self.dir()
-                                .map(Path::display)
-                                .map(|d| d.to_string())
-                                .unwrap_or_default(),
+                let (message, kind) = if let Some(refusal) = recovery {
+                    (refusal.message, refusal.kind)
+                } else {
+                    match &err {
+                        Error::NotFound(message) => (message.clone(), "missing"),
+                        // A dataset in a format this release does not read names the
+                        // command that lists its formats.
+                        Error::Unsupported(msg) => (
+                            format!(
+                                "dataset \"{name}\" is not served: {msg} (`sparkles migrate --data {} --dataset {name} --check` lists its formats)",
+                                self.dir()
+                                    .map(Path::display)
+                                    .map(|d| d.to_string())
+                                    .unwrap_or_default(),
+                            ),
+                            failure_kind(&err),
                         ),
-                        failure_kind(&err),
-                    ),
-                    other => (
-                        format!("dataset \"{name}\" is not served: {other}"),
-                        failure_kind(other),
-                    ),
+                        other => (
+                            format!("dataset \"{name}\" is not served: {other}"),
+                            failure_kind(other),
+                        ),
+                    }
                 };
                 tracing::error!(target: "sparkles::catalog", "{message}");
                 self.inner
@@ -505,21 +715,28 @@ impl Catalog {
         Self {
             inner: Arc::new(Inner {
                 dir: None,
+                databases: None,
                 caches: options.shared_caches(),
                 pool: options
                     .memory
                     .pool_bytes
                     .map(crate::sparql::pool::QueryPool::new),
                 options: RwLock::new(options),
-                entries: RwLock::new(BTreeMap::new()),
+                index_settings_sources: Default::default(),
+                entries: Arc::new(RwLock::new(BTreeMap::new())),
                 reservations: Mutex::new(BTreeMap::new()),
                 detached: Mutex::new(BTreeMap::new()),
                 refused: Mutex::new(BTreeMap::new()),
                 opening: Mutex::new(BTreeSet::new()),
                 expected: Mutex::new(BTreeSet::new()),
                 manage: gate::ManageGate::new(),
+                delete_intents: Mutex::new(()),
+                pending_registry_commits: Mutex::new(BTreeSet::new()),
+                startup_delete_refusals: BTreeMap::new(),
                 #[cfg(feature = "backup")]
                 repositories: Mutex::new(None),
+                #[cfg(feature = "failpoints")]
+                fail_next_restore_registry_sync: std::sync::atomic::AtomicBool::new(false),
                 _lock: None,
             }),
         }
@@ -536,6 +753,21 @@ impl Catalog {
     /// Datasets that are already open keep their options.
     pub fn set_defaults(&self, dataset: DatasetOptions) {
         self.inner.options.write().dataset = dataset;
+    }
+    /// Supply the server's declared index settings to the catalog's stores.
+    #[doc(hidden)]
+    pub fn set_index_settings_sources(
+        &self,
+        source: impl Fn(&str) -> crate::store::IndexSettingsSource + Send + Sync + 'static,
+    ) {
+        let source = Arc::new(source);
+        *self.inner.index_settings_sources.write() = Some(source.clone());
+        for (name, entry) in self.inner.entries.read().iter() {
+            entry
+                .dataset
+                .store()
+                .set_index_settings_source(source(name));
+        }
     }
     pub fn dir(&self) -> Option<&Path> {
         self.inner.dir.as_deref()
@@ -669,7 +901,118 @@ impl Catalog {
             .map(|e| e.dataset.clone())
     }
 
-    /// Clone an already registered dataset by exact identity with controlled waiting.
+    /// Pin the exact registered names and handles through acquisition or publication.
+    /// A busy registry is retryable, unlike an absent or ambiguous identity.
+    pub(crate) fn pin_dataset_identities<'a>(
+        &self,
+        datasets: impl IntoIterator<Item = &'a Dataset>,
+        control: &crate::task::Control,
+        no_wait: bool,
+    ) -> Result<Option<CatalogIdentities>> {
+        let entries = loop {
+            control.check()?;
+            let entries = if no_wait {
+                self.inner.entries.try_read_arc()
+            } else {
+                self.inner
+                    .entries
+                    .try_read_arc_for(std::time::Duration::from_millis(10))
+            };
+            if let Some(entries) = entries {
+                break CatalogIdentities(entries);
+            }
+            if no_wait {
+                return Err(Error::WriterBusy);
+            }
+        };
+        Ok(datasets
+            .into_iter()
+            .all(|ds| entries.matches(ds))
+            .then_some(entries))
+    }
+
+    /// Pin catalog management transitions and snapshot live dataset identities for
+    /// governance cleanup replay. Holds the catalog management lock until the returned
+    /// guard drops so renames, deletes, opens and restore publications cannot interleave
+    /// with the retirement decision or governance file update.
+    #[doc(hidden)]
+    pub fn pin_identities_for_cleanup(&self) -> Result<PinnedDatasetIdentities<'_>> {
+        let management = self.manage()?;
+        let restore_reserved: std::collections::HashSet<String> = self
+            .inner
+            .reservations
+            .lock()
+            .iter()
+            .filter(|(_, (kind, _))| *kind == ReservationKind::Restore)
+            .map(|(name, _)| name.clone())
+            .collect();
+        let live_ids: std::collections::HashSet<Uuid> = self
+            .inner
+            .entries
+            .read()
+            .iter()
+            .filter(|(name, _)| !restore_reserved.contains(name.as_str()))
+            .map(|(_, entry)| entry.dataset.dataset_id())
+            .collect();
+        let all_accounted = restore_reserved.is_empty()
+            && self.inner.detached.lock().is_empty()
+            && self.inner.opening.lock().is_empty()
+            && self.inner.expected.lock().is_empty()
+            && self.inner.refused.lock().is_empty()
+            && self.inner.pending_registry_commits.lock().is_empty();
+        Ok(PinnedDatasetIdentities {
+            live_ids,
+            all_accounted,
+            _management: management,
+        })
+    }
+
+    /// Fail the directory sync after the next in-place restore replaces the registry on
+    /// this catalog instance (testing indeterminate registry commit recovery).
+    #[cfg(feature = "failpoints")]
+    #[doc(hidden)]
+    pub fn fail_next_restore_registry_sync(&self) {
+        self.inner
+            .fail_next_restore_registry_sync
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// The open registry alone cannot prove uniqueness while a registered dataset
+    /// is closed, an expected startup attachment has not been attached yet, or a
+    /// management operation is changing registrations.
+    pub(crate) fn try_pin_reconciliation(
+        &self,
+        target: &Dataset,
+        control: &crate::task::Control,
+    ) -> Result<Option<ReconcileCatalogIdentities<'_>>> {
+        control.check()?;
+        let management = self.try_pin_management().ok_or(Error::WriterBusy)?;
+        let Some(open) = self.pin_dataset_identities([target], control, true)? else {
+            return Ok(None);
+        };
+        let closed = self.inner.detached.try_lock().ok_or(Error::WriterBusy)?;
+        let expected = self.inner.expected.try_lock().ok_or(Error::WriterBusy)?;
+        if !expected.is_empty() {
+            return Ok(None);
+        }
+        drop(expected);
+        let pin = ReconcileCatalogIdentities {
+            open,
+            closed,
+            _management: management,
+        };
+        Ok(pin.matches(target).then_some(pin))
+    }
+
+    fn unique_entry(entries: &BTreeMap<String, Entry>, id: Uuid) -> Option<&Entry> {
+        let mut matches = entries
+            .values()
+            .filter(|entry| entry.dataset.dataset_id() == id);
+        let entry = matches.next()?;
+        matches.next().is_none().then_some(entry)
+    }
+
+    /// Clone the unique registered dataset by exact identity with controlled waiting.
     /// This never opens a dataset and grants no permission to read it.
     pub fn try_get_by_id(
         &self,
@@ -691,8 +1034,10 @@ impl Catalog {
                 for entry in entries.values() {
                     options.check()?;
                     if entry.dataset.dataset_id() == id {
+                        if dataset.is_some() {
+                            return Ok(None);
+                        }
                         dataset = Some(entry.dataset.clone());
-                        break;
                     }
                 }
                 options.check()?;
@@ -717,23 +1062,41 @@ impl Catalog {
             ..self.inner.options.read().dataset.clone()
         }
     }
+    fn index_settings_source(&self, name: &str) -> Option<crate::store::IndexSettingsSource> {
+        self.inner
+            .index_settings_sources
+            .read()
+            .as_ref()
+            .map(|source| source(name))
+    }
+    fn apply_index_settings_source(&self, name: &str, store: &Store) {
+        if let Some(source) = self.index_settings_source(name) {
+            store.set_index_settings_source(source);
+        }
+    }
     fn open_dataset(&self, name: &str, kind: DatasetKind, loc: Option<&Path>) -> Result<Dataset> {
         let mut opts = self.dataset_options(name);
         if let Some(c) = &self.inner.caches {
             opts.store.shared = Some(c.scope());
         }
         match kind {
-            DatasetKind::Memory => Ok(Dataset::from_store_with(
-                Store::in_memory(opts.store.clone()),
-                opts,
-            )),
-            DatasetKind::Persistent => Dataset::open_with(
-                match loc {
+            DatasetKind::Memory => {
+                let store = Store::in_memory(opts.store.clone());
+                self.apply_index_settings_source(name, &store);
+                Ok(Dataset::from_store_with(store, opts))
+            }
+            DatasetKind::Persistent => {
+                let root = match loc {
                     Some(p) => p.to_path_buf(),
                     None => self.database_dir(name)?,
-                },
-                opts,
-            ),
+                };
+                let store = Store::open_with_index_settings(
+                    &root,
+                    opts.store.clone(),
+                    self.index_settings_source(name),
+                )?;
+                Dataset::try_from_store_with(store, opts)
+            }
         }
     }
     /// Why a registered persistent dataset cannot be opened in place, when its root
@@ -764,9 +1127,20 @@ impl Catalog {
             opts.store.shared = Some(caches.scope());
         }
         let store = Store::open_existing(&self.database_dir(name)?, opts.store.clone(), expected)?;
-        Ok(Dataset::from_store_with(store, opts))
+        self.apply_index_settings_source(name, &store);
+        Dataset::try_from_store_with(store, opts)
     }
+    fn require_determinate_registry(&self, name: &str) -> Result<()> {
+        if self.inner.pending_registry_commits.lock().contains(name) {
+            return Err(Error::Conflict(format!(
+                "the registry commit for /{name} is indeterminate. Reopen the catalog to recover it"
+            )));
+        }
+        Ok(())
+    }
+
     fn available(&self, name: &str, check_directory: bool) -> Result<()> {
+        self.require_determinate_registry(name)?;
         check_name(name)?;
         if self.get(name).is_some() {
             return Err(Error::Conflict(format!("dataset '{name}' already exists")));
@@ -809,6 +1183,7 @@ impl Catalog {
                     dataset: ds.clone(),
                     kind: req.kind,
                     attached: false,
+                    revision: (req.kind == DatasetKind::Persistent).then(Uuid::new_v4),
                 },
             );
             self.save_locked()
@@ -841,6 +1216,7 @@ impl Catalog {
                 dataset: ds.clone(),
                 kind,
                 attached: true,
+                revision: None,
             },
         );
         Ok(ds)
@@ -854,8 +1230,20 @@ impl Catalog {
     /// while the registry is locked and removed after the lock is released, so deleting
     /// a large dataset does not hold up other catalog operations.
     pub fn delete(&self, name: &str) -> Result<bool> {
+        self.delete_observed(name, |_, _| {})
+    }
+
+    /// Notify the server when a managed opening has committed to close, before
+    /// registry changes or rollback. The observer may read the drained store.
+    #[doc(hidden)]
+    pub fn delete_observed(
+        &self,
+        name: &str,
+        on_closed: impl FnOnce(u64, &crate::store::Store),
+    ) -> Result<bool> {
         let trash = {
             let _g = self.manage()?;
+            self.require_determinate_registry(name)?;
             if self.is_opening(name) || self.inner.expected.lock().contains(name) {
                 return Err(Error::Conflict(format!("dataset /{name} is opening")));
             }
@@ -876,6 +1264,14 @@ impl Catalog {
                     "dataset /{name} still has live handles"
                 )));
             }
+            let databases = self.inner.databases.as_ref();
+            if managed {
+                let dir = self.dir().expect("persistent catalog");
+                self.verify_delete_parent()?;
+                let _intent_lock = self.inner.delete_intents.lock();
+                delete::check_prepare(dir)?;
+                delete::bind_registry_identity(dir, name, entry.dataset.dataset_id())?;
+            }
             #[cfg(test)]
             lifecycle_tests::before_close_hook();
             let entry = map
@@ -884,12 +1280,15 @@ impl Catalog {
                 .remove(name)
                 .expect("checked");
             if managed {
-                let root = entry.dataset.store().root().map(Path::to_path_buf);
+                let databases = databases.expect("persistent catalog");
                 let id = entry.dataset.dataset_id();
-                self.hold_closing_locked(name, &entry.dataset);
+                let revision = entry.revision;
+                self.hold_closing_locked(name, &entry.dataset, revision);
                 let closed = {
                     let _disposing = self.disposal_scope();
-                    entry.dataset.close_for_disposal(|| drop(map.take()))
+                    entry
+                        .dataset
+                        .close_for_disposal(|| drop(map.take()), on_closed)
                 };
                 drop(paused);
                 // A committed close that unwinds out of this call leaves the dataset
@@ -907,6 +1306,7 @@ impl Catalog {
                                     dataset,
                                     kind: entry.kind,
                                     attached: entry.attached,
+                                    revision,
                                 },
                             );
                         drop(map.take());
@@ -918,19 +1318,107 @@ impl Catalog {
                         )));
                     }
                 };
-                if let Err(error) = self.save_locked() {
-                    return Err(self.reopen_closed_locked(name, id, reasoning, error));
+                let dir = self.dir().expect("persistent catalog");
+                let intent = delete::DeleteIntent {
+                    name: name.into(),
+                    id,
+                    token: Uuid::new_v4(),
+                    state: delete::IntentState::Prepared,
+                };
+                let recorded = {
+                    let _intent_lock = self.inner.delete_intents.lock();
+                    delete::record(dir, &intent)
+                };
+                if let Err(error) = recorded {
+                    return Err(self.reopen_registered_delete(name, id, revision, reasoning, error));
                 }
-                match root.map(|root| move_to_trash(&root)).transpose() {
-                    Ok(trash) => trash,
-                    Err(failure) => {
-                        return Err(if failure.reopen {
-                            self.reopen_closed_locked(name, id, reasoning, failure.error)
+                delete::crash_point(delete::CRASH_AFTER_INTENT)?;
+
+                let kept = databases.path().join(intent.kept_name());
+                let mut staged = match stage_delete(databases, &intent) {
+                    Ok(staged) => staged,
+                    #[cfg(test)]
+                    Err(MoveError::Crash(error)) => return Err(error),
+                    Err(MoveError::Rollback(failure)) => {
+                        let error = if failure.reopen {
+                            self.retire_delete_rollback(dir, databases, intent.token);
+                            self.reopen_registered_delete(
+                                name,
+                                id,
+                                revision,
+                                reasoning,
+                                failure.error,
+                            )
                         } else {
-                            self.keep_closed_locked(name, id, reasoning, failure.error)
-                        });
+                            self.keep_closed_locked(name, id, revision, reasoning, failure.error)
+                        };
+                        return Err(error);
+                    }
+                };
+                #[cfg(test)]
+                delete::crash_point(delete::CRASH_AFTER_KEPT_RENAME)?;
+
+                #[cfg(test)]
+                DELETE_STAGE_HOOK.with_borrow_mut(|hook| {
+                    if let Some(hook) = hook {
+                        hook();
+                    }
+                });
+
+                if let Err(error) = self.verify_delete_parent() {
+                    return Err(self.keep_closed_locked(name, id, revision, reasoning, error));
+                }
+                match self.commit_delete_registry(dir) {
+                    Ok(()) => {}
+                    Err(RegistryCommitError::BeforeReplace(error)) => {
+                        #[cfg(test)]
+                        delete::crash_point(delete::CRASH_BEFORE_REGISTRY_REPLACE)?;
+                        let restored = restore_delete_root(databases, &intent, &mut staged);
+                        drop(staged);
+                        let error = match restored {
+                            Ok(()) => {
+                                self.retire_delete_rollback(dir, databases, intent.token);
+                                self.reopen_registered_delete(name, id, revision, reasoning, error)
+                            }
+                            Err(restore) => self.keep_closed_locked(
+                                name,
+                                id,
+                                revision,
+                                reasoning,
+                                Error::Corrupt(format!(
+                                    "{error}; restoring {} failed: {restore}",
+                                    kept.display()
+                                )),
+                            ),
+                        };
+                        return Err(error);
+                    }
+                    Err(RegistryCommitError::Indeterminate(error)) => {
+                        self.inner
+                            .pending_registry_commits
+                            .lock()
+                            .insert(name.into());
+                        return Err(Error::Corrupt(format!(
+                            "the delete of /{name} has an indeterminate commit: {error}; {} is retained until the catalog reopens",
+                            kept.display()
+                        )));
                     }
                 }
+                delete::crash_point(delete::CRASH_AFTER_SAVE)?;
+
+                let moved = move_delete_to_trash(databases, &intent, staged);
+                if moved.synchronized_as_trash {
+                    let _intent_lock = self.inner.delete_intents.lock();
+                    if let Err(error) = delete::clear(dir, intent.token) {
+                        tracing::warn!(
+                            target: "sparkles::catalog",
+                            path = %dir.join(delete::INTENT_FILE).display(),
+                            %error,
+                            "could not clear delete intent after trash rename; next startup will clean it up"
+                        );
+                    }
+                }
+                Some((databases, moved, intent))
             } else {
                 drop(map);
                 if let Err(error) = self.save_locked() {
@@ -941,11 +1429,45 @@ impl Catalog {
             }
         };
         delete_hook();
-        if let Some(trash) = trash
-            && let Err(error) = std::fs::remove_dir_all(&trash)
-        {
-            tracing::warn!(path=%trash.display(), %error,
-                "deleted dataset cleanup failed; trash is retried on catalog open and retained paths require operator recovery");
+        if let Some((databases, moved, intent)) = trash {
+            let path = moved.staged.path().to_path_buf();
+            match moved.staged.remove(databases, intent.id) {
+                Ok(()) => {
+                    if !moved.synchronized_as_trash {
+                        let dir = self.dir().expect("persistent catalog");
+                        let synced = databases.sync().and_then(|()| self.verify_delete_parent());
+                        match synced {
+                            Ok(()) => {
+                                let _intent_lock = self.inner.delete_intents.lock();
+                                if let Err(error) = delete::clear(dir, intent.token) {
+                                    tracing::warn!(
+                                        target: "sparkles::catalog",
+                                        path = %dir.join(delete::INTENT_FILE).display(),
+                                        %error,
+                                        "could not clear delete intent after removing retained cleanup path"
+                                    );
+                                }
+                            }
+                            Err(error) => {
+                                tracing::warn!(
+                                    target: "sparkles::catalog",
+                                    path = %path.display(),
+                                    %error,
+                                    "deleted dataset removal was not synchronized; keeping delete intent"
+                                );
+                            }
+                        }
+                    }
+                }
+                Err(error) => {
+                    tracing::warn!(
+                        target: "sparkles::catalog",
+                        path = %path.display(),
+                        %error,
+                        "deleted dataset cleanup failed; next catalog open will retry recorded delete cleanup"
+                    );
+                }
+            }
         }
         Ok(true)
     }
@@ -954,43 +1476,65 @@ impl Catalog {
     /// restore does. If a close callback panics after the close commits, the unwind
     /// leaves this record, so later saves keep the dataset in `config.json` and the
     /// name stays unavailable until the next [`Catalog::open`] reopens it.
-    fn hold_closing_locked(&self, name: &str, dataset: &Dataset) {
+    fn hold_closing_locked(&self, name: &str, dataset: &Dataset, revision: Option<Uuid>) {
         self.inner.detached.lock().insert(
             name.into(),
             Detached {
                 id: Some(dataset.dataset_id()),
-                reasoning: dataset.reasoning_record(),
+                revision,
+                reasoning: dataset.reasoning_record().into(),
             },
         );
     }
 
-    /// An irrevocably closed state is never revived on later I/O refusal.
-    fn reopen_closed_locked(
+    fn verify_delete_parent(&self) -> Result<()> {
+        let dir = self.dir().expect("persistent catalog");
+        let databases = self.inner.databases.as_ref().expect("persistent catalog");
+        RecoveryDir::open(dir)?
+            .verify_child(OsStr::new("databases"), databases)
+            .map_err(|error| {
+                Error::Corrupt(format!(
+                    "database directory {} changed during delete: {error}",
+                    databases.path().display()
+                ))
+            })
+    }
+
+    fn retire_delete_rollback(&self, dir: &Path, databases: &RecoveryDir, token: Uuid) {
+        let _intent_lock = self.inner.delete_intents.lock();
+        if let Err(error) = self
+            .verify_delete_parent()
+            .and_then(|()| databases.sync())
+            .and_then(|()| delete::clear(dir, token))
+        {
+            tracing::warn!(
+                target: "sparkles::catalog",
+                path = %dir.join(delete::INTENT_FILE).display(),
+                %error,
+                "could not clear delete intent after delete rollback"
+            );
+        }
+    }
+
+    /// The original registry row and root are durable before reattaching.
+    fn reopen_registered_delete(
         &self,
         name: &str,
         id: Uuid,
+        revision: Option<Uuid>,
         reasoning: Option<crate::reasoning::ReasoningRecord>,
         error: Error,
     ) -> Error {
-        let retained_reasoning = reasoning.clone();
-        self.inner.detached.lock().insert(
-            name.into(),
-            Detached {
-                id: Some(id),
-                reasoning,
-            },
-        );
-        match self.reattach_locked(name, Some(id)) {
-            Ok(()) => match self.save_locked() {
-                Ok(()) => error,
-                Err(save) => Error::Corrupt(format!(
-                    "{error}; reopening /{name} succeeded but restoring its registry failed: {save}"
-                )),
-            },
+        match self
+            .verify_delete_parent()
+            .and_then(|()| self.reattach_locked_with_revision(name, Some(id), revision, |_| {}))
+        {
+            Ok(()) => error,
             Err(reopen) => self.keep_closed_locked(
                 name,
                 id,
-                retained_reasoning,
+                revision,
+                reasoning,
                 Error::Corrupt(format!(
                     "{error}; reopening /{name} after close failed: {reopen}"
                 )),
@@ -1004,6 +1548,7 @@ impl Catalog {
         &self,
         name: &str,
         id: Uuid,
+        revision: Option<Uuid>,
         reasoning: Option<crate::reasoning::ReasoningRecord>,
         error: Error,
     ) -> Error {
@@ -1013,7 +1558,8 @@ impl Catalog {
             name.into(),
             Detached {
                 id: Some(id),
-                reasoning,
+                revision,
+                reasoning: reasoning.into(),
             },
         );
         self.inner.refused.lock().insert(
@@ -1023,19 +1569,45 @@ impl Catalog {
                 kind: "recovery",
             },
         );
-        match self.save_locked() {
-            Ok(()) => Error::Corrupt(message),
-            Err(save) => Error::Corrupt(format!(
-                "{message}; retaining its registry entry also failed: {save}"
-            )),
-        }
+        Error::Corrupt(message)
+    }
+
+    /// Fail the directory sync after the next persistent rename replaces the registry
+    /// on this thread.
+    #[cfg(feature = "failpoints")]
+    #[doc(hidden)]
+    pub fn fail_next_rename_registry_sync() {
+        FAIL_NEXT_RENAME_REGISTRY_SYNC.set(true);
+    }
+
+    /// Fail to reopen the store during the next persistent rename recovery on this thread.
+    #[cfg(feature = "failpoints")]
+    #[doc(hidden)]
+    pub fn fail_next_rename_recovery_reopen() {
+        rename::FAIL_AT.set(1 << rename::FAIL_ROLLBACK_REOPEN);
     }
 
     /// Rename an alias, retaining its UUID. Persistent datasets must have no live
     /// handles, including branch handles, so that the old store can be closed. As in
     /// [`delete`](Self::delete), the dataset's own views workers do not count.
     pub fn rename(&self, from: &str, to: &str) -> Result<Dataset> {
+        self.rename_observed(from, to, |_| {})
+    }
+
+    /// Notify the server at the same managed close boundary as
+    /// [`Self::delete_observed`] and just before the destination becomes visible,
+    /// including when recovery publishes it after an I/O error. Recovery also reports
+    /// when the registry names the destination but leaves it closed. In-memory renames
+    /// preserve their opening and only notify before publication.
+    #[doc(hidden)]
+    pub fn rename_observed(
+        &self,
+        from: &str,
+        to: &str,
+        mut observe: impl FnMut(RenameEvent<'_>),
+    ) -> Result<Dataset> {
         let _g = self.manage()?;
+        self.require_determinate_registry(from)?;
         self.available(to, true)?;
         if self.is_opening(from) || self.inner.expected.lock().contains(from) {
             return Err(Error::Conflict(format!("dataset /{from} is opening")));
@@ -1070,29 +1642,53 @@ impl Catalog {
         };
         if entry.kind == DatasetKind::Memory {
             drop(map);
-            entry.dataset.alias = Some(Arc::from(to));
-            self.inner.entries.write().insert(to.into(), entry);
-            if let Err(e) = self.save_locked() {
-                let mut entry = self.inner.entries.write().remove(to).expect("inserted");
-                entry.dataset.alias = Some(Arc::from(from));
-                self.inner.entries.write().insert(from.into(), entry);
-                return Err(e);
+            if let Some(dir) = self.dir() {
+                let mut registry = self.registry_locked();
+                let index = registry
+                    .datasets
+                    .partition_point(|row| row.name.as_str() < to);
+                registry.datasets.insert(
+                    index,
+                    RegistryEntry {
+                        name: to.into(),
+                        kind: DatasetKind::Memory,
+                        id: None,
+                        revision: None,
+                        reasoning: Some(SavedRecord::Open(
+                            entry.dataset.state().recorded_reasoning(),
+                        )),
+                    },
+                );
+                if let Err(e) = self
+                    .replace_registry_locked(dir, &registry)
+                    .and_then(|()| sync_dir(dir))
+                {
+                    self.inner.entries.write().insert(from.into(), entry);
+                    return Err(e);
+                }
             }
+            entry.dataset.alias = Some(Arc::from(to));
+            self.apply_index_settings_source(to, entry.dataset.store());
+            observe(RenameEvent::Publishing(entry.dataset.state().open_id));
+            self.inner.entries.write().insert(to.into(), entry);
             return Ok(self.get(to).expect("renamed"));
         }
         let dir = self.dir().expect("persistent catalog");
         let id = entry.dataset.dataset_id();
-        self.hold_closing_locked(from, &entry.dataset);
+        let revision = entry.revision;
+        self.hold_closing_locked(from, &entry.dataset, revision);
         let closed = {
             let _disposing = self.disposal_scope();
-            entry.dataset.close_for_disposal(|| drop(map.take()))
+            entry.dataset.close_for_disposal(
+                || drop(map.take()),
+                |id, store| observe(RenameEvent::Closed(id, store)),
+            )
         };
         drop(paused);
-        // As in delete, only an unwinding committed close keeps this record.
-        self.inner.detached.lock().remove(from);
         let reasoning = match closed {
             Ok(reasoning) => reasoning,
             Err(refused) => {
+                self.inner.detached.lock().remove(from);
                 let dataset = refused.dataset;
                 map.as_mut()
                     .expect("refusal retains entries exclusion")
@@ -1102,6 +1698,7 @@ impl Catalog {
                             dataset,
                             kind: entry.kind,
                             attached: entry.attached,
+                            revision,
                         },
                     );
                 drop(map.take());
@@ -1113,8 +1710,13 @@ impl Catalog {
                 )));
             }
         };
+        let original = Detached {
+            id: Some(id),
+            revision,
+            reasoning: reasoning.into(),
+        };
         if let Err(error) = rename::prepare(dir, from, to, id) {
-            return Err(self.roll_back_rename(from, to, id, reasoning, error));
+            return Err(self.roll_back_rename(from, to, original, error, &mut observe));
         }
         let old = self.database_dir(from)?;
         let new = self.database_dir(to)?;
@@ -1128,28 +1730,26 @@ impl Catalog {
             rename::fail_point(rename::FAIL_AFTER_MOVE)?;
             // Publish the reopened store only once the registry names it.
             let ds = self.open_existing_dataset(to, Some(id))?;
-            self.inner.detached.lock().insert(
-                to.into(),
-                Detached {
-                    id: Some(id),
-                    reasoning: ds.reasoning_record(),
-                },
-            );
-            let saved = self.save_locked();
-            self.inner.detached.lock().remove(to);
-            saved?;
-            self.inner.entries.write().insert(
-                to.into(),
-                Entry {
-                    dataset: ds,
-                    kind: DatasetKind::Persistent,
-                    attached: false,
-                },
-            );
+            {
+                let mut detached = self.inner.detached.lock();
+                detached.remove(from);
+                detached.insert(
+                    to.into(),
+                    Detached {
+                        id: Some(id),
+                        revision,
+                        reasoning: ds.reasoning_record().into(),
+                    },
+                );
+            }
+            self.replace_registry_locked(dir, &self.registry_locked())?;
+            rename::sync_registry(dir)?;
+            observe(RenameEvent::Publishing(ds.state().open_id));
+            self.publish_reattached_with_revision(to, ds, revision);
             Ok(())
         });
         if let Err(e) = result {
-            return Err(self.roll_back_rename(from, to, id, reasoning, e));
+            return Err(self.roll_back_rename(from, to, original, e, &mut observe));
         }
         rename::crash_point(3)?;
         rename::finish(dir)?;
@@ -1162,9 +1762,9 @@ impl Catalog {
         &self,
         from: &str,
         to: &str,
-        id: Uuid,
-        reasoning: Option<crate::reasoning::ReasoningRecord>,
+        original: Detached,
         err: Error,
+        observe: &mut impl FnMut(RenameEvent<'_>),
     ) -> Error {
         let dir = self.dir().expect("persistent catalog");
         let registered = read_registry(dir).ok().and_then(|r| {
@@ -1174,27 +1774,40 @@ impl Catalog {
         });
         let reopened = (|| {
             rename::recover(dir)?;
-            let name = registered
+            let registration = registered
                 .as_ref()
-                .map(|r| r.name.clone())
                 .ok_or_else(|| Error::Corrupt("renamed dataset is unregistered".into()))?;
+            let name = &registration.name;
+            let rev = registration.revision.or(original.revision);
             rename::fail_point(rename::FAIL_ROLLBACK_REOPEN)?;
-            self.reattach_locked(&name, Some(id))
+            self.reattach_locked_with_revision(name, original.id, rev, |ds| {
+                if name == to {
+                    observe(RenameEvent::Publishing(ds.state().open_id));
+                }
+            })
         })();
+        let mut detached = self.inner.detached.lock();
+        detached.remove(from);
+        detached.remove(to);
         match reopened {
             Ok(()) => err,
             Err(again) => {
-                let (name, reasoning) = match registered {
-                    Some(r) => (r.name, r.reasoning),
-                    None => (from.to_string(), reasoning),
+                let (name, registration) = match registered {
+                    Some(r) => (
+                        r.name,
+                        Detached {
+                            id: original.id,
+                            revision: r.revision.or(original.revision),
+                            reasoning: r.reasoning.into(),
+                        },
+                    ),
+                    None => (from.to_string(), original),
                 };
-                self.inner.detached.lock().insert(
-                    name.clone(),
-                    Detached {
-                        id: Some(id),
-                        reasoning,
-                    },
-                );
+                detached.insert(name.clone(), registration);
+                drop(detached);
+                if name == to {
+                    observe(RenameEvent::DestinationDetached);
+                }
                 Error::Corrupt(format!(
                     "renaming /{from} to /{to} failed: {err}; reopening the dataset failed too: \
                      {again}. config.json still registers it as /{name}, and opening the \
@@ -1256,24 +1869,20 @@ impl Catalog {
         let _g = self.manage()?;
         self.check_reservation(&reservation)?;
         let name = reservation.name();
-        let ds = self.open_existing_dataset(name, None);
-        let result = ds.and_then(|ds| {
-            self.inner.entries.write().insert(
-                name.into(),
-                Entry {
-                    dataset: ds.clone(),
-                    kind: DatasetKind::Persistent,
-                    attached: false,
-                },
-            );
-            self.save_locked()?;
-            Ok(ds)
-        });
-        if result.is_err() {
-            self.inner.entries.write().remove(name);
-            let _ = std::fs::remove_dir_all(self.database_dir(name)?);
+        let result = self
+            .open_existing_dataset(name, None)
+            .map_err(RegistryCommitError::BeforeReplace)
+            .and_then(|dataset| {
+                self.commit_staged_dataset_locked(name, dataset, Some(Uuid::new_v4()))
+            });
+        match result {
+            Ok(dataset) => Ok(dataset),
+            Err(RegistryCommitError::BeforeReplace(error)) => {
+                let _ = std::fs::remove_dir_all(self.database_dir(name)?);
+                Err(error)
+            }
+            Err(RegistryCommitError::Indeterminate(error)) => Err(error),
         }
-        result
     }
     pub(crate) fn adopt_memory(
         &self,
@@ -1289,14 +1898,16 @@ impl Catalog {
             origin: Some(origin),
             ..self.dataset_options(name)
         };
+        self.apply_index_settings_source(name, &store);
         let ds = Dataset::from_store_with(store, opts);
-        *ds.state().reasoning.write() = reasoning;
+        ds.state().restore_reasoning(reasoning)?;
         self.inner.entries.write().insert(
             name.into(),
             Entry {
                 dataset: ds.clone(),
                 kind: DatasetKind::Memory,
                 attached: false,
+                revision: None,
             },
         );
         if let Err(e) = self.save_locked() {
@@ -1438,9 +2049,8 @@ impl Catalog {
         let _g = self.manage()?;
         self.save_locked()
     }
-    fn save_locked(&self) -> Result<()> {
-        let Some(dir) = self.dir() else { return Ok(()) };
-        let mut datasets: Vec<RegistryEntry> = self
+    fn registry_locked(&self) -> Registry<SavedRecord> {
+        let mut datasets: Vec<_> = self
             .inner
             .entries
             .read()
@@ -1449,7 +2059,11 @@ impl Catalog {
             .map(|(name, e)| RegistryEntry {
                 name: name.clone(),
                 kind: e.kind,
-                reasoning: e.dataset.reasoning_record(),
+                id: (e.kind == DatasetKind::Persistent).then(|| e.dataset.dataset_id()),
+                revision: (e.kind == DatasetKind::Persistent)
+                    .then_some(e.revision)
+                    .flatten(),
+                reasoning: Some(SavedRecord::Open(e.dataset.state().recorded_reasoning())),
             })
             .collect();
         // A dataset closed for a swap or after a failed rename is still registered.
@@ -1458,17 +2072,101 @@ impl Catalog {
                 datasets.push(RegistryEntry {
                     name: name.clone(),
                     kind: DatasetKind::Persistent,
-                    reasoning: d.reasoning.clone(),
+                    id: d.id,
+                    revision: d.revision,
+                    reasoning: Some(SavedRecord::Closed(d.reasoning.clone())),
                 });
             }
         }
         datasets.sort_by(|a, b| a.name.cmp(&b.name));
-        let reg = Registry { datasets };
-        write_file_atomic(
-            &dir.join(CONFIG_FILE),
-            &sparkles_core::formats::settings_to_vec(CONFIG_FILE, &reg)?,
-        )
+        Registry { datasets }
     }
+    fn replace_registry_locked(&self, dir: &Path, registry: &Registry<SavedRecord>) -> Result<()> {
+        #[cfg(test)]
+        if FAIL_REGISTRY_REPLACE.get() > 0 {
+            FAIL_REGISTRY_REPLACE.set(FAIL_REGISTRY_REPLACE.get() - 1);
+            return Err(std::io::Error::other("injected registry replace failure").into());
+        }
+        let _intent_lock = self.inner.delete_intents.lock();
+        delete::settle_reused_identities(dir, registry)?;
+        Ok(registry.replace(dir)?)
+    }
+
+    fn save_locked(&self) -> Result<()> {
+        let Some(dir) = self.dir() else { return Ok(()) };
+        self.replace_registry_locked(dir, &self.registry_locked())?;
+        sync_dir(dir)
+    }
+
+    fn commit_delete_registry(&self, dir: &Path) -> std::result::Result<(), RegistryCommitError> {
+        delete_fail_point(DELETE_SAVE_BEFORE_REPLACE)
+            .and_then(|()| self.replace_registry_locked(dir, &self.registry_locked()))
+            .map_err(RegistryCommitError::BeforeReplace)?;
+        delete_fail_point(DELETE_SAVE_SYNC)
+            .and_then(|()| sync_dir(dir))
+            .map_err(RegistryCommitError::Indeterminate)
+    }
+
+    // The management gate keeps the new store invisible until its registry row
+    // is durable. If the replacement became visible, preserve the store bytes.
+    fn commit_staged_dataset_locked(
+        &self,
+        name: &str,
+        dataset: Dataset,
+        revision: Option<Uuid>,
+    ) -> std::result::Result<Dataset, RegistryCommitError> {
+        let dir = self.dir().expect("persistent catalog");
+        let mut registry = self.registry_locked();
+        let entry = RegistryEntry {
+            name: name.into(),
+            kind: DatasetKind::Persistent,
+            id: Some(dataset.dataset_id()),
+            revision,
+            reasoning: Some(SavedRecord::Open(dataset.state().recorded_reasoning())),
+        };
+        match registry
+            .datasets
+            .binary_search_by(|row| row.name.as_str().cmp(name))
+        {
+            Ok(index) => registry.datasets[index] = entry,
+            Err(index) => registry.datasets.insert(index, entry),
+        }
+        self.replace_registry_locked(dir, &registry)
+            .map_err(RegistryCommitError::BeforeReplace)?;
+        let sync_res = {
+            #[cfg(feature = "failpoints")]
+            let fail = self
+                .inner
+                .fail_next_restore_registry_sync
+                .swap(false, std::sync::atomic::Ordering::SeqCst);
+            #[cfg(not(feature = "failpoints"))]
+            let fail = false;
+            if fail {
+                Err(std::io::Error::other("injected restore registry sync failure").into())
+            } else {
+                sync_restored_registry(dir)
+            }
+        };
+        if let Err(error) = sync_res {
+            let message = format!("the registry commit for /{name} is indeterminate: {error}");
+            self.hold_closing_locked(name, &dataset, revision);
+            self.inner
+                .pending_registry_commits
+                .lock()
+                .insert(name.into());
+            self.inner.refused.lock().insert(
+                name.into(),
+                Refusal {
+                    message: message.clone(),
+                    kind: "recovery",
+                },
+            );
+            return Err(RegistryCommitError::Indeterminate(Error::Corrupt(message)));
+        }
+        self.publish_reattached_with_revision(name, dataset.clone(), revision);
+        Ok(dataset)
+    }
+
     /// Take a managed persistent dataset out of the lookup map for an in-place
     /// restore. It stays registered in what [`save`](Self::save) writes until it is
     /// reinserted or reattached.
@@ -1482,17 +2180,73 @@ impl Catalog {
         {
             return Ok(None);
         }
-        let Some(ds) = map.remove(name).map(|e| e.dataset) else {
+        let Some(entry) = map.remove(name) else {
             return Ok(None);
         };
+        let ds = entry.dataset;
         self.inner.detached.lock().insert(
             name.into(),
             Detached {
                 id: Some(ds.dataset_id()),
-                reasoning: ds.reasoning_record(),
+                revision: entry.revision,
+                reasoning: ds.reasoning_record().into(),
             },
         );
         Ok(Some(ds))
+    }
+    /// Ensure the detached predecessor has a durable identity and revision in
+    /// `config.json` before an in-place swap renames its directories.
+    #[cfg(feature = "backup")]
+    pub(crate) fn bind_swap_revision(&self, name: &str, id: Uuid) -> Result<Uuid> {
+        let _g = self.manage()?;
+        self.require_determinate_registry(name)?;
+        let (revision, needs_save) = {
+            let detached = self.inner.detached.lock();
+            let entry = detached.get(name).ok_or_else(|| {
+                Error::Corrupt(format!("dataset /{name} is not detached for swap"))
+            })?;
+            let needs_save = entry.id != Some(id) || entry.revision.is_none();
+            let revision = entry.revision.unwrap_or_else(Uuid::new_v4);
+            (revision, needs_save)
+        };
+        if let Some(dir) = self.dir() {
+            if needs_save {
+                let mut registry = self.registry_locked();
+                let row = registry
+                    .datasets
+                    .iter_mut()
+                    .find(|row| row.name == name && row.kind == DatasetKind::Persistent)
+                    .ok_or_else(|| {
+                        Error::Corrupt(format!("dataset /{name} has no persistent registry row"))
+                    })?;
+                row.id = Some(id);
+                row.revision = Some(revision);
+                self.replace_registry_locked(dir, &registry)?;
+                sync_dir(dir)?;
+            } else {
+                // Ensure a previously visible revision is durable before rename 1.
+                sync_dir(dir)?;
+            }
+        }
+        let mut detached = self.inner.detached.lock();
+        if let Some(entry) = detached.get_mut(name) {
+            entry.id = Some(id);
+            entry.revision = Some(revision);
+        }
+        Ok(revision)
+    }
+    /// Record a recovery refusal when live rollback after a pre-replacement swap
+    /// error cannot move the directories back, keeping the predecessor detached.
+    #[cfg(feature = "backup")]
+    pub(crate) fn mark_swap_rollback_failed(&self, name: &str, message: String) {
+        let _g = self.manage_internal();
+        self.inner.refused.lock().insert(
+            name.into(),
+            Refusal {
+                message,
+                kind: "recovery",
+            },
+        );
     }
     /// Put back a dataset taken out by [`detach_for_swap`](Self::detach_for_swap).
     /// Only swap recovery calls it, outside any disposal and without the lock, so it
@@ -1500,15 +2254,21 @@ impl Catalog {
     #[cfg_attr(not(feature = "backup"), allow(dead_code))]
     pub(crate) fn reinsert(&self, name: &str, ds: Dataset) {
         let _g = self.manage_internal();
+        let revision = self
+            .inner
+            .detached
+            .lock()
+            .remove(name)
+            .and_then(|d| d.revision);
         self.inner.entries.write().insert(
             name.into(),
             Entry {
                 dataset: ds,
                 kind: DatasetKind::Persistent,
                 attached: false,
+                revision,
             },
         );
-        self.inner.detached.lock().remove(name);
     }
     #[cfg_attr(not(feature = "backup"), allow(dead_code))]
     pub(crate) fn reattach(&self, name: &str) -> Result<Dataset> {
@@ -1517,18 +2277,47 @@ impl Catalog {
         Ok(self.get(name).expect("reattached"))
     }
     #[cfg(feature = "backup")]
-    fn reattach_expected(&self, name: &str, expected: Option<Uuid>) -> Result<Dataset> {
-        let _g = self.manage()?;
+    fn commit_restored_dataset(
+        &self,
+        name: &str,
+        expected: Option<Uuid>,
+        revision: Uuid,
+    ) -> std::result::Result<Dataset, RegistryCommitError> {
+        let _g = self.manage().map_err(RegistryCommitError::BeforeReplace)?;
+        self.require_determinate_registry(name)
+            .map_err(RegistryCommitError::BeforeReplace)?;
         if self.get(name).is_some() {
-            return Err(Error::Conflict(format!("dataset '{name}' already exists")));
+            return Err(RegistryCommitError::BeforeReplace(Error::Conflict(
+                format!("dataset '{name}' already exists"),
+            )));
         }
-        // This is an intentional restore, so None means a genuine legacy
-        // restored root, never a fallback to the replaced dataset's identity.
-        let dataset = self.open_existing_dataset(name, expected)?;
-        self.publish_reattached(name, dataset);
-        Ok(self.get(name).expect("reattached"))
+        // None allows a genuine legacy restored root to supply its own identity.
+        let dataset = self
+            .open_existing_dataset(name, expected)
+            .map_err(|error| {
+                RegistryCommitError::BeforeReplace(Error::Corrupt(format!(
+                    "the restored /{name} does not open: {error:#}"
+                )))
+            })?;
+        self.commit_staged_dataset_locked(name, dataset, Some(revision))
     }
     fn reattach_locked(&self, name: &str, expected: Option<Uuid>) -> Result<()> {
+        let revision = self
+            .inner
+            .detached
+            .lock()
+            .get(name)
+            .and_then(|detached| detached.revision);
+        self.reattach_locked_with_revision(name, expected, revision, |_| {})
+    }
+    fn reattach_locked_with_revision(
+        &self,
+        name: &str,
+        expected: Option<Uuid>,
+        revision: Option<Uuid>,
+        before_publish: impl FnOnce(&Dataset),
+    ) -> Result<()> {
+        self.require_determinate_registry(name)?;
         if self.get(name).is_some() {
             return Err(Error::Conflict(format!("dataset '{name}' already exists")));
         }
@@ -1540,16 +2329,27 @@ impl Catalog {
                 .and_then(|detached| detached.id)
         });
         let ds = self.open_existing_dataset(name, expected)?;
-        self.publish_reattached(name, ds);
+        before_publish(&ds);
+        self.publish_reattached_with_revision(name, ds, revision);
         Ok(())
     }
     fn publish_reattached(&self, name: &str, ds: Dataset) {
+        let revision = self
+            .inner
+            .detached
+            .lock()
+            .get(name)
+            .and_then(|detached| detached.revision);
+        self.publish_reattached_with_revision(name, ds, revision);
+    }
+    fn publish_reattached_with_revision(&self, name: &str, ds: Dataset, revision: Option<Uuid>) {
         self.inner.entries.write().insert(
             name.into(),
             Entry {
                 dataset: ds,
                 kind: DatasetKind::Persistent,
                 attached: false,
+                revision,
             },
         );
         self.inner.detached.lock().remove(name);
@@ -1582,13 +2382,147 @@ fn check_name(name: &str) -> Result<()> {
     }
 }
 fn read_registry(dir: &Path) -> Result<Registry> {
-    match std::fs::read(dir.join(CONFIG_FILE)) {
-        // `format` is absent in catalogs written before it existed, which reads as 1
-        Ok(b) => sparkles_core::formats::settings_from_slice(CONFIG_FILE, &b),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Registry::default()),
-        Err(e) => Err(e.into()),
+    Ok(read_registry_at(&RecoveryDir::open(dir)?)?.unwrap_or_default())
+}
+
+fn read_registry_at(dir: &RecoveryDir) -> Result<Option<Registry>> {
+    read_registry_with_locations(dir, None)
+}
+
+/// Identity checks during a save or delete only need the row headers. Serde
+/// skips each reasoning value directly from the buffered registry descriptor.
+fn read_registry_identities(dir: &RecoveryDir) -> Result<Option<Registry<serde::de::IgnoredAny>>> {
+    open_registry(dir)?
+        .map(|file| registry_identities(&file))
+        .transpose()
+}
+
+fn registry_identities(file: &File) -> Result<Registry<serde::de::IgnoredAny>> {
+    #[derive(Deserialize)]
+    struct Index {
+        format: Option<serde_json::Value>,
+        datasets: Vec<RegistryEntry<serde::de::IgnoredAny>>,
+    }
+    let mut input = BufReader::new(file);
+    let index: Index = match serde_json::from_reader(&mut input) {
+        Ok(index) => index,
+        Err(error) => {
+            // A newer format may have changed the row shape as well.
+            input.rewind()?;
+            if let Ok(header) = serde_json::from_reader::<_, RegistryHeader>(input) {
+                header.version()?;
+            }
+            return Err(Error::Corrupt(format!("{CONFIG_FILE}: {error}")));
+        }
+    };
+    let registry = Registry {
+        datasets: index.datasets,
+    };
+    validate_registry(
+        RegistryHeader {
+            format: index.format,
+        }
+        .version()?,
+        &registry,
+    )?;
+    Ok(registry)
+}
+
+fn open_registry(dir: &RecoveryDir) -> Result<Option<File>> {
+    match dir.open_file(OsStr::new(CONFIG_FILE), false) {
+        Ok(file) => Ok(Some(file)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) if error.kind() == std::io::ErrorKind::InvalidData => {
+            Err(Error::Corrupt(format!("{CONFIG_FILE}: {error}")))
+        }
+        Err(error) => Err(error.into()),
     }
 }
+
+fn read_registry_with_locations(
+    dir: &RecoveryDir,
+    locations: Option<&mut BTreeMap<String, RegistryRecord>>,
+) -> Result<Option<Registry>> {
+    let Some(mut file) = open_registry(dir)? else {
+        return Ok(None);
+    };
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes)?;
+    let corrupt = |error| Error::Corrupt(format!("{CONFIG_FILE}: {error}"));
+    let header: RegistryHeader = serde_json::from_slice(&bytes).map_err(corrupt)?;
+    let format = header.version()?;
+    let registry: Registry = serde_json::from_slice(&bytes).map_err(corrupt)?;
+    validate_registry(format, &registry)?;
+    if let Some(locations) = locations
+        && registry
+            .datasets
+            .iter()
+            .any(|e| e.kind == DatasetKind::Persistent && e.reasoning.is_some())
+    {
+        // Borrow the raw JSON values to locate the validated records in the
+        // same immutable file. Nothing from the input buffer escapes this call.
+        #[derive(Deserialize)]
+        struct Spans<'a> {
+            #[serde(borrow)]
+            datasets: Vec<Row<'a>>,
+        }
+        #[derive(Deserialize)]
+        struct Row<'a> {
+            #[serde(borrow)]
+            reasoning: Option<&'a serde_json::value::RawValue>,
+        }
+        let spans: Spans<'_> = serde_json::from_slice(&bytes).map_err(corrupt)?;
+        let file = Arc::new(Mutex::new(file));
+        for (row, span) in registry.datasets.iter().zip(spans.datasets) {
+            if row.kind == DatasetKind::Persistent
+                && let Some(raw) = span.reasoning
+            {
+                let value = raw.get();
+                locations.insert(
+                    row.name.clone(),
+                    RegistryRecord {
+                        file: file.clone(),
+                        offset: (value.as_ptr().addr() - bytes.as_ptr().addr()) as u64,
+                        len: value.len() as u64,
+                    },
+                );
+            }
+        }
+    }
+    Ok(Some(registry))
+}
+#[derive(Deserialize)]
+struct RegistryHeader {
+    format: Option<serde_json::Value>,
+}
+
+impl RegistryHeader {
+    fn version(self) -> Result<u32> {
+        // Older catalog registries omit the version and persistent identities.
+        crate::formats::check_settings(CONFIG_FILE, &serde_json::json!({ "format": self.format }))
+    }
+}
+
+fn validate_registry<R>(format: u32, registry: &Registry<R>) -> Result<()> {
+    let mut names = BTreeSet::new();
+    for entry in &registry.datasets {
+        check_name(&entry.name)?;
+        if format < 3 && entry.revision.is_some() {
+            return Err(Error::Corrupt(format!(
+                "{CONFIG_FILE}: swap revision for '{}' requires format 3",
+                entry.name,
+            )));
+        }
+        if !names.insert(&entry.name) {
+            return Err(Error::Corrupt(format!(
+                "duplicate dataset '{}' in {CONFIG_FILE}",
+                entry.name,
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// Take the catalog lock of a data directory without opening its datasets, for offline
 /// commands on a stopped server. The lock is held until the returned guard is dropped.
 /// A running server holds it, so this fails with [`Error::Locked`] while one runs.
@@ -1630,22 +2564,43 @@ pub(crate) fn lock_dir(dir: &Path) -> Result<ProcessLock> {
 const TRASH_PREFIX: &str = ".deleted-";
 // Existing retained-restore convention: unresolved moves are never trash.
 pub(super) const KEPT_PREFIX: &str = ".kept-";
+enum RegistryCommitError {
+    BeforeReplace(Error),
+    Indeterminate(Error),
+}
+
 struct DeleteMoveError {
     error: Error,
     reopen: bool,
+}
+
+enum MoveError {
+    Rollback(DeleteMoveError),
+    #[cfg(test)]
+    Crash(Error),
+}
+
+struct MovedToTrash {
+    staged: delete::LockedDeleteDir,
+    /// The trash name was synchronized, so startup can clean it without the journal.
+    synchronized_as_trash: bool,
 }
 
 const DELETE_BEFORE_MOVE: u8 = 1;
 const DELETE_STAGE_SYNC: u8 = 2;
 const DELETE_ROLLBACK_MOVE: u8 = 3;
 const DELETE_ROLLBACK_SYNC: u8 = 4;
+const DELETE_TRASH_RENAME: u8 = 5;
+const DELETE_TRASH_SYNC: u8 = 6;
+const DELETE_SAVE_SYNC: u8 = 7;
+const DELETE_SAVE_BEFORE_REPLACE: u8 = 8;
 #[cfg(test)]
 thread_local! {
-    static DELETE_FAIL: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
+    static DELETE_FAIL: std::cell::Cell<u16> = const { std::cell::Cell::new(0) };
 }
 fn delete_fail_point(point: u8) -> Result<()> {
     #[cfg(test)]
-    if DELETE_FAIL.get() & (1 << point) != 0 {
+    if DELETE_FAIL.get() & (1u16 << point) != 0 {
         return Err(std::io::Error::other(format!("injected delete stage {point}")).into());
     }
     #[cfg(not(test))]
@@ -1653,70 +2608,100 @@ fn delete_fail_point(point: u8) -> Result<()> {
     Ok(())
 }
 
-/// Keep the actual moved source across uncertain directory synchronization.
-/// Only synchronized original-name removal may become disposable trash.
-fn move_to_trash(root: &Path) -> std::result::Result<PathBuf, DeleteMoveError> {
-    let parent = root.parent().expect("database parent");
-    let token = Uuid::new_v4();
-    // The dataset name lets an operator match retained bytes to a refused entry.
-    let name = root
-        .file_name()
-        .expect("dataset directory")
-        .to_string_lossy();
-    let kept = parent.join(format!("{KEPT_PREFIX}{name}-{token}"));
-    delete_fail_point(DELETE_BEFORE_MOVE).map_err(|error| DeleteMoveError {
-        error,
-        reopen: true,
-    })?;
-    std::fs::rename(root, &kept).map_err(|error| DeleteMoveError {
-        error: error.into(),
-        reopen: true,
-    })?;
-    let synchronized = delete_fail_point(DELETE_STAGE_SYNC).and_then(|()| sync_dir(parent));
-    if let Err(error) = synchronized {
-        let restored = delete_fail_point(DELETE_ROLLBACK_MOVE)
-            .and_then(|()| std::fs::rename(&kept, root).map_err(Error::from));
-        if let Err(rollback) = restored {
-            return Err(DeleteMoveError {
-                error: Error::Corrupt(format!(
-                    "deletion could not synchronize: {error}; restoring {} failed: {rollback}; original bytes remain at {}",
-                    root.display(),
-                    kept.display()
-                )),
-                reopen: false,
-            });
+fn restore_delete_root(
+    databases: &RecoveryDir,
+    intent: &delete::DeleteIntent,
+    staged: &mut delete::LockedDeleteDir,
+) -> Result<()> {
+    delete_fail_point(DELETE_ROLLBACK_MOVE)?;
+    staged.ensure_locked(intent.id)?;
+    staged.rename(databases, &intent.name)?;
+    delete_fail_point(DELETE_ROLLBACK_SYNC)?;
+    databases.sync()
+}
+
+/// Stage the source while the old registry row still determines recovery.
+fn stage_delete(
+    databases: &RecoveryDir,
+    intent: &delete::DeleteIntent,
+) -> std::result::Result<delete::LockedDeleteDir, MoveError> {
+    let kept = intent.kept_name();
+    let mut staged = match delete_fail_point(DELETE_BEFORE_MOVE)
+        .and_then(|()| delete::move_verified(databases, &intent.name, &kept, intent.id))
+    {
+        Ok(staged) => staged,
+        Err(error) => {
+            #[cfg(test)]
+            delete::crash_point(delete::CRASH_AFTER_FAILED_FORWARD_MOVE)
+                .map_err(MoveError::Crash)?;
+            return Err(MoveError::Rollback(DeleteMoveError {
+                error,
+                reopen: true,
+            }));
         }
-        if let Err(rollback) =
-            delete_fail_point(DELETE_ROLLBACK_SYNC).and_then(|()| sync_dir(parent))
+    };
+    if let Err(error) = staged
+        .ensure_locked(intent.id)
+        .and_then(|()| delete_fail_point(DELETE_STAGE_SYNC))
+        .and_then(|()| databases.sync())
+    {
+        let restored = restore_delete_root(databases, intent, &mut staged);
+        #[cfg(test)]
         {
-            return Err(DeleteMoveError {
+            let stage = if restored.is_ok() {
+                delete::CRASH_AFTER_ROLLBACK_MOVE_SYNC
+            } else {
+                delete::CRASH_AFTER_FAILED_ROLLBACK
+            };
+            delete::crash_point(stage).map_err(MoveError::Crash)?;
+        }
+        return Err(MoveError::Rollback(match restored {
+            Ok(()) => DeleteMoveError {
+                error,
+                reopen: true,
+            },
+            Err(restore) => DeleteMoveError {
                 error: Error::Corrupt(format!(
-                    "deletion could not synchronize: {error}; original bytes returned to {} but rollback sync failed: {rollback}",
-                    root.display()
+                    "deletion could not synchronize: {error}; restoring /{} from {} failed: {restore}",
+                    intent.name,
+                    databases.path().join(kept).display()
                 )),
                 reopen: false,
-            });
+            },
+        }));
+    }
+    Ok(staged)
+}
+
+fn move_delete_to_trash(
+    databases: &RecoveryDir,
+    intent: &delete::DeleteIntent,
+    mut staged: delete::LockedDeleteDir,
+) -> MovedToTrash {
+    // The registry and removal of the original name are durable.
+    let synchronized_as_trash = match delete_fail_point(DELETE_TRASH_RENAME)
+        .and_then(|()| staged.rename(databases, &intent.trash_name()))
+        .and_then(|()| delete_fail_point(DELETE_TRASH_SYNC))
+        .and_then(|()| databases.sync())
+    {
+        Ok(()) => true,
+        Err(error) => {
+            tracing::warn!(path = %staged.path().display(), %error,
+                "deleted dataset remains at its cleanup path");
+            false
         }
-        return Err(DeleteMoveError {
-            error,
-            reopen: true,
-        });
+    };
+    MovedToTrash {
+        staged,
+        synchronized_as_trash,
     }
-    // Registry removal and original-name removal are durable. Remaining names
-    // concern cleanup, not the acknowledged dataset identity.
-    let trash = parent.join(format!("{TRASH_PREFIX}{token}"));
-    if let Err(error) = std::fs::rename(&kept, &trash) {
-        tracing::warn!(path=%kept.display(), %error, "deleted dataset remains at its retained cleanup path");
-        return Ok(kept);
-    }
-    if let Err(error) = sync_dir(parent) {
-        tracing::warn!(path=%trash.display(), %error, "deleted dataset cleanup rename was not synchronized");
-    }
-    Ok(trash)
 }
 
 #[cfg(test)]
 thread_local! {
+    /// Runs after the kept rename is synced and before the registry commit.
+    static DELETE_STAGE_HOOK: std::cell::RefCell<Option<Box<dyn FnMut()>>> =
+        const { std::cell::RefCell::new(None) };
     /// Runs after a delete released the registry lock, before it removes the files.
     static DELETE_HOOK: std::cell::RefCell<Option<Box<dyn FnMut()>>> =
         const { std::cell::RefCell::new(None) };
@@ -1737,12 +2722,65 @@ pub(crate) fn component(e: anyhow::Error) -> Error {
         Err(e) => Error::invalid(format!("{e:#}")),
     }
 }
+#[cfg(test)]
+thread_local! {
+    static FAIL_RESTORE_REGISTRY_SYNC: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static FAIL_REGISTRY_REPLACE: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
+    static FAIL_NEXT_DIR_SYNC: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
+}
+fn sync_restored_registry(dir: &Path) -> Result<()> {
+    #[cfg(test)]
+    if FAIL_RESTORE_REGISTRY_SYNC.replace(false) {
+        return Err(std::io::Error::other("injected restore registry sync failure").into());
+    }
+    sync_dir(dir)
+}
+
 pub(crate) fn write_file_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
     let tmp = path.with_extension(format!("tmp-{}", Uuid::new_v4()));
-    Ok(sparkles_core::fsutil::write_atomic_via(path, &tmp, bytes)?)
+    sparkles_core::fsutil::replace_via(path, &tmp, bytes)?;
+    sync_dir(path.parent().unwrap_or(Path::new(".")))
+}
+#[cfg(test)]
+pub(super) fn check_dir_sync_fail(dir: &Path) -> Result<()> {
+    if FAIL_NEXT_DIR_SYNC.with_borrow_mut(|target| {
+        if target.as_deref() == Some(dir) {
+            *target = None;
+            true
+        } else {
+            false
+        }
+    }) {
+        return Err(std::io::Error::other("injected dir sync failure").into());
+    }
+    Ok(())
 }
 pub(crate) fn sync_dir(dir: &Path) -> Result<()> {
-    Ok(sparkles_core::fsutil::sync_dir(dir)?)
+    #[cfg(test)]
+    check_dir_sync_fail(dir)?;
+    sparkles_core::fsutil::sync_dir(dir)?;
+    #[cfg(test)]
+    record_dir_sync(dir);
+    Ok(())
+}
+#[cfg(test)]
+thread_local! {
+    static CATALOG_DIR_SYNCS: std::cell::RefCell<Vec<PathBuf>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+#[cfg(test)]
+pub(super) fn record_dir_sync(dir: &Path) {
+    CATALOG_DIR_SYNCS.with(|s| s.borrow_mut().push(dir.to_path_buf()));
+}
+#[cfg(test)]
+pub(super) fn take_catalog_dir_syncs() -> Vec<PathBuf> {
+    CATALOG_DIR_SYNCS.with(|s| std::mem::take(&mut *s.borrow_mut()))
+}
+#[cfg(test)]
+fn write_registry(dir: &Path, reg: &Registry) -> Result<()> {
+    write_file_atomic(
+        &dir.join(CONFIG_FILE),
+        &sparkles_core::formats::settings_to_vec(CONFIG_FILE, reg)?,
+    )
 }
 
 #[cfg(test)]
@@ -1795,6 +2833,93 @@ mod tests {
     }
 
     #[test]
+    fn refused_deferred_record_stays_on_disk_and_survives_a_save() {
+        let dir = tempfile::tempdir().unwrap();
+        let warning = "x".repeat(64 << 10);
+        let cat = Catalog::open(dir.path(), Default::default()).unwrap();
+        for name in ["modern", "legacy"] {
+            let ds = cat.create(name, &Default::default()).unwrap();
+            ds.state()
+                .set_reasoning(Some(crate::reasoning::ReasoningRecord {
+                    warnings: vec![warning.clone()],
+                    ..Default::default()
+                }))
+                .unwrap();
+        }
+        cat.save().unwrap();
+        drop(cat);
+        let config = dir.path().join(CONFIG_FILE);
+        let mut registry: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&config).unwrap()).unwrap();
+        for row in registry["datasets"].as_array_mut().unwrap() {
+            row["reasoning"]["extension"] = "preserve the original JSON".into();
+        }
+        std::fs::write(&config, serde_json::to_vec(&registry).unwrap()).unwrap();
+        std::fs::remove_file(dir.path().join("databases/legacy/reasoning.json")).unwrap();
+        let (cat, pending) = Catalog::open_deferred(
+            dir.path(),
+            CatalogOptions {
+                memory: MemoryOptions {
+                    pool_bytes: Some(1024),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        for name in &pending {
+            assert!(matches!(
+                cat.open_registered(name),
+                Err(Error::BudgetExceeded(_))
+            ));
+        }
+        assert_eq!(cat.closed(), ["legacy", "modern"]);
+        assert_eq!(cat.pool().unwrap().domain_stats().work_reserved, 0);
+        assert!(
+            cat.inner
+                .detached
+                .lock()
+                .values()
+                .all(|entry| matches!(entry.reasoning, DetachedReasoning::Registry(_))),
+            "a refused record is still resident in the detached catalog"
+        );
+        SPAN_DECODE_BYTES.set(0);
+        let unrelated = cat.create("unrelated", &Default::default()).unwrap();
+        let id = unrelated.dataset_id();
+        drop(unrelated);
+        cat.save().unwrap();
+        // Bind a pre-identity row while the other records are refused. Its
+        // replacement must preserve the exact durable payload of each other row.
+        let mut legacy: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&config).unwrap()).unwrap();
+        legacy["datasets"][2].as_object_mut().unwrap().remove("id");
+        std::fs::write(&config, serde_json::to_vec_pretty(&legacy).unwrap()).unwrap();
+        delete::bind_registry_identity(dir.path(), "unrelated", id).unwrap();
+        let bound: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&config).unwrap()).unwrap();
+        assert_eq!(bound["datasets"][2]["id"], id.to_string());
+        assert_eq!(
+            &bound["datasets"].as_array().unwrap()[..2],
+            registry["datasets"].as_array().unwrap()
+        );
+        assert!(cat.delete("unrelated").unwrap());
+        let saved: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&config).unwrap()).unwrap();
+        assert_eq!(saved["datasets"], registry["datasets"]);
+        assert_eq!(
+            SPAN_DECODE_BYTES.get(),
+            0,
+            "save decoded refused record bytes"
+        );
+        drop(cat);
+        let cat = Catalog::open(dir.path(), Default::default()).unwrap();
+        for name in pending {
+            let ds = cat.get(&name).unwrap();
+            assert_eq!(ds.reasoning_record().unwrap().warnings, [warning.as_str()]);
+        }
+    }
+
+    #[test]
     fn an_expected_name_is_taken_until_its_attach() {
         let dir = tempfile::tempdir().unwrap();
         let cat = Catalog::open(dir.path(), Default::default()).unwrap();
@@ -1838,9 +2963,15 @@ mod tests {
             // would deadlock if the delete still held the registry lock
             drop(other.create("big", &Default::default()).unwrap());
             for e in std::fs::read_dir(&databases).unwrap() {
-                inside
-                    .borrow_mut()
-                    .push(e.unwrap().file_name().to_string_lossy().into_owned());
+                let entry = e.unwrap();
+                let name = entry.file_name().to_string_lossy().into_owned();
+                if name.starts_with(TRASH_PREFIX) {
+                    assert!(matches!(
+                        Store::open_existing(&entry.path(), Default::default(), None),
+                        Err(Error::Locked { .. })
+                    ));
+                }
+                inside.borrow_mut().push(name);
             }
         })));
         let deleted = cat.delete("big");

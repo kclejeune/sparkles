@@ -1,0 +1,23 @@
+@prefix vt: <urn:x-sparkles:valid-time:> .
+@prefix xsd: <http://www.w3.org/2001/XMLSchema#> .
+@prefix ex: <urn:x-sparkles:demo:agent-memory:data:> .
+
+# Negative control: start latest (2026-03-01) >= end earliest (2026-02-01), which vt:IntervalShape refuses.
+ex:int-invalid-reversed a vt:Interval ;
+    vt:start ex:b-invalid-start ;
+    vt:end ex:b-invalid-end ;
+    vt:normalization ex:norm-iso-explicit .
+
+ex:b-invalid-start a vt:Boundary ;
+    vt:kind vt:Known ;
+    vt:earliest "2026-03-01T00:00:00Z"^^xsd:dateTime ;
+    vt:latest "2026-03-01T00:00:00Z"^^xsd:dateTime ;
+    vt:sourceValue "2026-03-01T00:00:00Z" ;
+    vt:precision vt:Day .
+
+ex:b-invalid-end a vt:Boundary ;
+    vt:kind vt:Known ;
+    vt:earliest "2026-02-01T00:00:00Z"^^xsd:dateTime ;
+    vt:latest "2026-02-01T00:00:00Z"^^xsd:dateTime ;
+    vt:sourceValue "2026-02-01T00:00:00Z" ;
+    vt:precision vt:Day .

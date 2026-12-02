@@ -8,6 +8,7 @@
   // handed to the page as an operation, which previews it and commits it.
   import {
     annotationAssertion,
+    annotationKey,
     buildFrame,
     characteristicsOf,
     diffAxioms,
@@ -34,6 +35,15 @@
   } from '$lib/ontology';
   import type { NameOption } from '$lib/manchester-complete';
   import type { PrefixMap } from '$lib/rdf';
+  import {
+    canEditFrameSlot,
+    classifyRemoteEntityUpdate,
+    collectDraftSlots,
+    hasAssertionDraft,
+    nextRetainedMissingSlots,
+    retainDraftRows,
+    stableRowKeys,
+  } from '$lib/coedit';
   import AnnotationRows from './AnnotationRows.svelte';
   import Icon from './Icon.svelte';
   import ManchesterEditor from './ManchesterEditor.svelte';
@@ -41,6 +51,7 @@
 
   let {
     kind,
+    entityMissing = false,
     iri,
     items,
     name,
@@ -55,8 +66,11 @@
     parse,
     onedit,
     onopen,
+    ondraftchange,
   }: {
     kind: EntityKind;
+    /** Whether the current frame read found that the entity is gone (404). */
+    entityMissing?: boolean;
     iri: string;
     items: AxiomItem[];
     name: (iri: string) => string;
@@ -77,16 +91,76 @@
       text: string,
       as: ParseAs,
     ) => Promise<{ ok: true; parsed: Parsed } | { ok: false; problem: ManchesterProblem }>;
-    onedit: (op: Op, label: string, source: string) => void;
+    /** Return `false` if the parent rejected the edit so the frame keeps its open draft. */
+    onedit: (
+      op: Op,
+      label: string,
+      source: string,
+      mergeBase?: number | null,
+      keptDraft?: boolean,
+    ) => boolean | void;
     onopen: (iri: string) => void;
+    /** Notify parent when local unsaved draft state changes (for co-editing presence). */
+    ondraftchange?: (drafting: boolean) => void;
   } = $props();
 
   let acceptedSource = $state(untrack(() => source));
   let acceptedCommit = $state(untrack(() => commit));
+  let acceptedKind = $state(untrack(() => kind));
   let acceptedItems = $state(untrack(() => items));
-  let annotationDrafts = $state(new Set<string>());
-  const frame = $derived(buildFrame(kind, iri, acceptedItems));
-  const readonly = $derived(parentReadonly || source !== acceptedSource);
+  /** Whether acceptedItems/acceptedKind/acceptedCommit currently retain pre-conflict state for an open draft. */
+  let retainedDraft = $state(false);
+  /**
+   * Input slots captured when the user first kept drafts across a remote entity deletion,
+   * or `null` when missing-frame recovery has not captured slots (even if `retainedDraft`
+   * is already true from an earlier conflict while the entity still existed).
+   */
+  let retainedMissingSlots = $state<Set<string> | null>(null);
+  /** Incremented only on explicit discard, so live merges never unmount unsaved inputs. */
+  let draftResetTick = $state(0);
+  /** Maps draft slot id -> OFN string of the existing axiom being edited (or null for new). */
+  let annotationDrafts = $state<Map<string, string | null>>(new Map());
+  let mergedNotice = $state<string | null>(null);
+  let remoteConflict = $state<{
+    fromCommit: number | null;
+    toCommit: number | null;
+    conflictingOfns: string[];
+    remoteAdded: AxiomItem[];
+    remoteRemoved: AxiomItem[];
+    entityRemoved: boolean;
+    kindChanged: boolean;
+  } | null>(null);
+  const frame = $derived(buildFrame(acceptedKind, iri, acceptedItems));
+  /** Fresh edits (additions, removals, characteristics) are always locked on a missing entity. */
+  const freshEditsLocked = $derived(
+    parentReadonly || remoteConflict !== null || source !== acceptedSource || entityMissing,
+  );
+  /** Only inputs captured in `retainedMissingSlots` remain actionable when recovering across deletion. */
+  const draftRecoveryAllowed = $derived(
+    !parentReadonly &&
+      remoteConflict === null &&
+      source === acceptedSource &&
+      entityMissing &&
+      retainedDraft &&
+      retainedMissingSlots !== null,
+  );
+  function canEditSlot(slot: string | null): boolean {
+    return canEditFrameSlot({
+      parentReadonly,
+      hasConflict: remoteConflict !== null,
+      sourceSynced: source === acceptedSource,
+      entityMissing,
+      retainedDraft,
+      retainedSlots: retainedMissingSlots,
+      slot,
+    });
+  }
+  function consumeRetainedSlot(slot: string) {
+    if (!retainedMissingSlots?.has(slot)) return;
+    const next = new Set(retainedMissingSlots);
+    next.delete(slot);
+    retainedMissingSlots = next;
+  }
   const label = $derived(name(iri));
   const chars = $derived(characteristicsOf(iri, acceptedItems));
   /** The axiom rows whose annotations are open, by section and row. */
@@ -101,49 +175,212 @@
   let assertProp = $state('');
   let assertValue = $state('');
   let assertLang = $state('');
+  /** True when `assertProp` (and `assertCarriedLang`) is only carried forward from an earlier submitted assertion. */
+  let assertPropCarried = $state(false);
+  /** Language tag carried forward from that earlier submission. */
+  let assertCarriedLang = $state('');
   const uid = Math.random().toString(36).slice(2, 8);
   let alive = true;
   let parsing = 0;
+  const assertionDraft = $derived(
+    hasAssertionDraft({
+      assertProp,
+      assertValue,
+      assertLang,
+      assertPropCarried,
+      assertCarriedLang,
+    }),
+  );
   const drafting = $derived(
     annotationDrafts.size > 0 ||
       Object.values(adding).some((s) => !!s.trim()) ||
-      !!assertProp.trim() ||
-      !!assertValue.trim() ||
+      assertionDraft ||
       busy !== null,
   );
+  const activeDraftOfns = $derived.by(() => {
+    const out = new Set<string>();
+    for (const ofn of annotationDrafts.values()) {
+      if (ofn) out.add(ofn);
+    }
+    return out;
+  });
   $effect(() => {
-    if (source === acceptedSource || !drafting) {
+    ondraftchange?.(drafting);
+  });
+  $effect(() => {
+    if (!drafting && (retainedDraft || retainedMissingSlots !== null)) {
+      retainedDraft = false;
+      retainedMissingSlots = null;
+      if (entityMissing) {
+        assertProp = '';
+        assertValue = '';
+        assertLang = '';
+        assertPropCarried = false;
+        assertCarriedLang = '';
+      }
       acceptedItems = items;
+      acceptedKind = kind;
       acceptedSource = source;
       acceptedCommit = commit;
+    }
+  });
+  $effect(() => {
+    if (source === acceptedSource) return;
+    if (!drafting) {
+      const switchedKind = acceptedKind !== kind;
+      retainedDraft = false;
+      retainedMissingSlots = null;
+      if (entityMissing || switchedKind) {
+        assertProp = '';
+        assertValue = '';
+        assertLang = '';
+        assertPropCarried = false;
+        assertCarriedLang = '';
+      }
+      acceptedItems = items;
+      acceptedKind = kind;
+      acceptedSource = source;
+      acceptedCommit = commit;
+      remoteConflict = null;
+      if (switchedKind) {
+        openAnn = new Set();
+        problems = {};
+        mergedNotice = null;
+      }
+      return;
+    }
+    const res = classifyRemoteEntityUpdate(acceptedItems, items, activeDraftOfns, {
+      entityMissing,
+      kindChanged: acceptedKind !== kind,
+    });
+    if (res.status !== 'conflict') {
+      retainedDraft = false;
+      retainedMissingSlots = null;
+      acceptedItems = items;
+      acceptedKind = kind;
+      acceptedSource = source;
+      acceptedCommit = commit;
+      remoteConflict = null;
+      if (res.status === 'merged') {
+        const parts: string[] = [];
+        if (res.remoteAdded.length) parts.push(`${res.remoteAdded.length} added`);
+        if (res.remoteRemoved.length) parts.push(`${res.remoteRemoved.length} removed`);
+        mergedNotice = `Merged live update (commit ${commit ?? '?'}): ${parts.join(', ')}. Your unsaved edits were preserved.`;
+      }
+    } else {
+      remoteConflict = {
+        fromCommit: acceptedCommit,
+        toCommit: commit,
+        conflictingOfns: res.conflictingOfns,
+        remoteAdded: res.remoteAdded,
+        remoteRemoved: res.remoteRemoved,
+        entityRemoved: res.entityRemoved,
+        kindChanged: res.kindChanged,
+      };
     }
   });
   onDestroy(() => {
     alive = false;
     parsing++;
+    ondraftchange?.(false);
   });
-  function annotationDraft(id: string, active: boolean) {
-    if (annotationDrafts.has(id) === active) return;
-    const next = new Set(annotationDrafts);
-    if (active) next.add(id);
-    else next.delete(id);
+  function annotationDraft(id: string, active: boolean, ofn: string | null = null) {
+    const has = annotationDrafts.has(id);
+    if (!active && !has) return;
+    if (active && has && annotationDrafts.get(id) === ofn) return;
+    const next = new Map(annotationDrafts);
+    if (active) next.set(id, ofn);
+    else {
+      next.delete(id);
+      consumeRetainedSlot(`ann:${id}`);
+    }
     annotationDrafts = next;
+  }
+  function entityAnnotationOfn(targetKey: string | null | undefined): string | null {
+    if (!targetKey) return null;
+    const hit = frame.annotations.find(
+      (a) =>
+        annotationKey({
+          property: String(a.axiom.property),
+          value: a.axiom.value as Annotation['value'],
+          ...(a.axiom.annotations ? { annotations: a.axiom.annotations } : {}),
+        }) === targetKey,
+    );
+    return hit?.ofn ?? null;
+  }
+  function rebaseDraftOnLatest() {
+    const nextItems = retainDraftRows(acceptedItems, items, activeDraftOfns);
+    const hasOlderBase = acceptedCommit != null && commit != null && acceptedCommit < commit;
+    const nextRetained =
+      nextItems.length > items.length ||
+      (entityMissing && hasOlderBase) ||
+      acceptedKind !== kind ||
+      acceptedCommit !== commit;
+    const activeSlots = collectDraftSlots({
+      annotationIds: annotationDrafts.keys(),
+      adding,
+      assertProp,
+      assertValue,
+      assertLang,
+      assertPropCarried,
+      assertCarriedLang,
+      busy,
+    });
+    retainedMissingSlots = nextRetainedMissingSlots(retainedMissingSlots, activeSlots, {
+      entityMissing,
+      nextRetained,
+    });
+    if (entityMissing && !activeSlots.has('assert')) {
+      assertProp = '';
+      assertLang = '';
+      assertPropCarried = false;
+      assertCarriedLang = '';
+    }
+    retainedDraft = nextRetained;
+    acceptedItems = nextItems;
+    acceptedSource = source;
+    remoteConflict = null;
+    mergedNotice = `Keeping your local draft against commit ${commit ?? '?'}. Preview will check conflicts against commit ${acceptedCommit ?? '?'}.`;
   }
   function discardDraft() {
     parsing++;
     adding = {};
     problems = {};
     assertProp = assertValue = assertLang = '';
-    annotationDrafts = new Set();
+    assertPropCarried = false;
+    assertCarriedLang = '';
+    annotationDrafts = new Map();
     openAnn = new Set();
     busy = null;
+    remoteConflict = null;
+    mergedNotice = null;
+    retainedDraft = false;
+    retainedMissingSlots = null;
     acceptedItems = items;
+    acceptedKind = kind;
     acceptedSource = source;
     acceptedCommit = commit;
+    draftResetTick++;
   }
-  function dispatch(op: Op, title: string, origin = acceptedSource) {
-    if (!alive || readonly || origin !== source || origin !== acceptedSource) return;
-    onedit(op, title, origin);
+  function dispatch(
+    op: Op,
+    title: string,
+    slot: string | null = null,
+    origin = acceptedSource,
+  ): boolean {
+    if (!alive || !canEditSlot(slot) || origin !== source || origin !== acceptedSource)
+      return false;
+    const recoveredSlot =
+      entityMissing && retainedDraft && slot !== null && Boolean(retainedMissingSlots?.has(slot));
+    return (
+      onedit(
+        op,
+        title,
+        origin,
+        acceptedCommit,
+        retainedDraft && (!entityMissing || recoveredSlot),
+      ) !== false
+    );
   }
 
   const show = (x: unknown) => manchester(x, name, prefixes);
@@ -155,7 +392,7 @@
     openAnn = s;
   }
 
-  function entityAnnotations(next: Annotation[], what: string) {
+  function entityAnnotations(next: Annotation[], what: string): boolean {
     const before = frame.annotations.map((a) => a.axiom);
     const after = next.map((n) => ({
       ...annotationAssertion(n.property, iri, n.value),
@@ -163,11 +400,21 @@
     }));
     const d = diffAxioms(before, after);
     if (d.add.length || d.remove.length)
-      dispatch({ kind: 'axioms', add: d.add, remove: d.remove }, what);
+      return dispatch({ kind: 'axioms', add: d.add, remove: d.remove }, what, 'ann:entity');
+    return true;
   }
 
-  function axiomAnnotations(a: AxiomJson, next: Annotation[], what: string) {
-    dispatch({ kind: 'axioms', remove: [a], add: [withAnnotations(a, next)] }, what);
+  function axiomAnnotations(
+    slotId: string,
+    a: AxiomJson,
+    next: Annotation[],
+    what: string,
+  ): boolean {
+    return dispatch(
+      { kind: 'axioms', remove: [a], add: [withAnnotations(a, next)] },
+      what,
+      `ann:${slotId}`,
+    );
   }
 
   function removeAxiom(it: AxiomItem, what: string) {
@@ -201,13 +448,14 @@
     target === 'Class' ? 'classExpression' : target === 'Datatype' ? 'dataRange' : null;
 
   async function addTo(section: string, title: string) {
-    if (readonly || !alive) return;
+    const slot = `add:${section}`;
+    if (!canEditSlot(slot) || !alive) return;
     const origin = acceptedSource;
     const generation = ++parsing;
     // the server reads the text as it is in the field, so a problem's span fits it
     const raw = adding[section] ?? '';
     const text = raw.trim();
-    const target = sectionTarget(kind, section);
+    const target = sectionTarget(acceptedKind, section);
     if (!text) return;
     // a name or an IRI, then functional-style syntax, then Manchester syntax
     let value: unknown =
@@ -220,7 +468,7 @@
       try {
         const r = await parse(raw, as);
         if (!alive || generation !== parsing) return;
-        if (readonly || source !== origin || acceptedSource !== origin)
+        if (!canEditSlot(slot) || source !== origin || acceptedSource !== origin)
           return problem(
             section,
             'The frame source changed. The draft was preserved; discard it to load the current frame.',
@@ -237,7 +485,7 @@
     if (
       !alive ||
       generation !== parsing ||
-      readonly ||
+      !canEditSlot(slot) ||
       source !== origin ||
       acceptedSource !== origin
     )
@@ -245,16 +493,21 @@
         section,
         'The frame source changed. The draft was preserved; discard it to load the current frame.',
       );
-    const ax = sectionAxiom(kind, section, iri, value as string);
+    const ax = sectionAxiom(acceptedKind, section, iri, value as string);
     if (!ax) return problem(section, 'This section takes a named entity, not an expression.');
     problem(section, null);
-    adding = { ...adding, [section]: '' };
-    dispatch({ kind: 'axioms', add: [ax], remove: [] }, `${title}: add ${text} to ${label}`);
+    if (
+      dispatch({ kind: 'axioms', add: [ax], remove: [] }, `${title}: add ${text} to ${label}`, slot)
+    ) {
+      adding = { ...adding, [section]: '' };
+      consumeRetainedSlot(slot);
+    }
   }
 
   /** An axiom in Manchester or functional-style syntax, added as it is. */
   async function addAxiom() {
-    if (readonly || !alive) return;
+    const slot = 'add:axiom';
+    if (!canEditSlot(slot) || !alive) return;
     const origin = acceptedSource;
     const generation = ++parsing;
     const raw = adding.axiom ?? '';
@@ -266,7 +519,7 @@
       try {
         const r = await parse(raw, 'axiom');
         if (!alive || generation !== parsing) return;
-        if (readonly || source !== origin || acceptedSource !== origin)
+        if (!canEditSlot(slot) || source !== origin || acceptedSource !== origin)
           return problem(
             'axiom',
             'The frame source changed. The draft was preserved; discard it to load the current frame.',
@@ -283,7 +536,7 @@
     if (
       !alive ||
       generation !== parsing ||
-      readonly ||
+      !canEditSlot(slot) ||
       source !== origin ||
       acceptedSource !== origin
     )
@@ -292,15 +545,19 @@
         'The frame source changed. The draft was preserved; discard it to load the current frame.',
       );
     problem('axiom', null);
-    adding = { ...adding, axiom: '' };
-    dispatch({ kind: 'axioms', add: [ax as AxiomJson | string], remove: [] }, `Add ${text}`);
+    if (
+      dispatch({ kind: 'axioms', add: [ax as AxiomJson | string], remove: [] }, `Add ${text}`, slot)
+    ) {
+      adding = { ...adding, axiom: '' };
+      consumeRetainedSlot(slot);
+    }
   }
 
   const objectProps = $derived(options('ObjectProperty'));
   const dataProps = $derived(options('DataProperty'));
 
   function addAssertion() {
-    if (readonly || !alive) return;
+    if (!canEditSlot('assert') || !alive) return;
     const p = assertProp.trim();
     const op = objectProps.find((o) => o.name === p || o.iri === p);
     const dp = dataProps.find((o) => o.name === p || o.iri === p);
@@ -320,23 +577,62 @@
       );
     }
     problem('assert', null);
-    assertValue = '';
-    dispatch({ kind: 'axioms', add: [ax], remove: [] }, `Assert ${p} of ${label}`);
+    if (dispatch({ kind: 'axioms', add: [ax], remove: [] }, `Assert ${p} of ${label}`, 'assert')) {
+      assertValue = '';
+      if (entityMissing && retainedDraft) {
+        assertProp = '';
+        assertLang = '';
+        assertPropCarried = false;
+        assertCarriedLang = '';
+        consumeRetainedSlot('assert');
+      } else {
+        assertPropCarried = true;
+        assertCarriedLang = assertLang;
+      }
+    }
   }
 
   /** The kinds of the entity a frame row's single shown value is, for its link. */
   const linkable = (x: unknown) => typeof x === 'string' && !x.startsWith('_:');
   const characteristicList = $derived(
-    kind === 'ObjectProperty'
+    acceptedKind === 'ObjectProperty'
       ? OBJECT_CHARACTERISTICS
-      : kind === 'DataProperty'
+      : acceptedKind === 'DataProperty'
         ? ([['FunctionalDataProperty', 'Functional']] as [string, string][])
         : [],
   );
 </script>
 
 <div class="frame" data-iri={iri}>
-  {#if source !== acceptedSource}
+  {#if remoteConflict}
+    <div class="conflict-box" role="alert" data-coedit-conflict>
+      <p>
+        <strong>Concurrent edit conflict</strong> (commit {remoteConflict.fromCommit} → commit {remoteConflict.toCommit}):
+        {#if remoteConflict.entityRemoved}
+          another editor removed this entity while you have an unsaved draft.
+        {:else if remoteConflict.kindChanged}
+          the entity kind changed while you have an unsaved draft.
+        {:else}
+          another editor modified or removed an axiom you are editing locally.
+        {/if}
+      </p>
+      {#if remoteConflict.conflictingOfns.length}
+        <ul class="conflict-list">
+          {#each remoteConflict.conflictingOfns as ofn (ofn)}
+            <li class="mono small">{ofn}</li>
+          {/each}
+        </ul>
+      {/if}
+      <div class="conflict-acts">
+        <button class="btn sm primary" disabled={parentReadonly} onclick={rebaseDraftOnLatest}
+          >Keep my draft on commit {commit}</button
+        >
+        <button class="btn sm" disabled={parentReadonly} onclick={discardDraft}
+          >Accept remote and discard draft</button
+        >
+      </div>
+    </div>
+  {:else if source !== acceptedSource}
     <p class="faint" role="status">
       Draft based on commit {acceptedCommit}; current frame commit {commit}. Draft text is preserved
       until you discard it.
@@ -344,8 +640,13 @@
     <button class="btn sm" disabled={parentReadonly} onclick={discardDraft}
       >Discard draft and load current frame</button
     >
+  {:else if mergedNotice}
+    <div class="merged-notice" role="status" data-coedit-merged>
+      <span>{mergedNotice}</span>
+      <button class="btn ghost sm" onclick={() => (mergedNotice = null)}>Dismiss</button>
+    </div>
   {/if}
-  {#key acceptedSource}
+  {#key draftResetTick}
     <section class="block" aria-labelledby="ann-{uid}">
       <h3 id="ann-{uid}">Annotations</h3>
       <AnnotationRows
@@ -357,10 +658,12 @@
         {name}
         {prefixes}
         properties={annotationProperties}
-        {readonly}
+        readonly={!canEditSlot('ann:entity')}
+        draftOnly={draftRecoveryAllowed && Boolean(retainedMissingSlots?.has('ann:entity'))}
         {label}
         onchange={entityAnnotations}
-        ondraft={(active) => annotationDraft('entity', active)}
+        ondraft={(active, targetKey) =>
+          annotationDraft('entity', active, active ? entityAnnotationOfn(targetKey) : null)}
       />
     </section>
 
@@ -373,7 +676,7 @@
               <input
                 type="checkbox"
                 checked={chars.has(type)}
-                disabled={readonly}
+                disabled={freshEditsLocked}
                 onchange={(e) => toggleCharacteristic(type, e.currentTarget.checked)}
               />
               {word}
@@ -384,9 +687,11 @@
     {/if}
 
     {#each frame.sections as s (s.id)}
-      {@const target = sectionTarget(kind, s.id)}
+      {@const target = sectionTarget(acceptedKind, s.id)}
+      {@const canAdd = canEditSlot(`add:${s.id}`)}
+      {@const canAssert = canEditSlot('assert')}
       {@const addable =
-        (!readonly || !!adding[s.id]?.trim()) &&
+        (canAdd || !!adding[s.id]?.trim()) &&
         ![
           'superOf',
           'subProperties',
@@ -397,15 +702,16 @@
           'objectAssertions',
           'dataAssertions',
         ].includes(s.id)}
-      {#if s.rows.length || addable || (kind === 'NamedIndividual' && s.id === 'objectAssertions' && !readonly)}
+      {#if s.rows.length || addable || (acceptedKind === 'NamedIndividual' && s.id === 'objectAssertions' && (canAssert || assertionDraft))}
         <section class="block" aria-labelledby="sec-{s.id}-{uid}" data-section={s.id}>
           <h3 id="sec-{s.id}-{uid}">
             {s.title} <span class="faint count">{s.rows.length || ''}</span>
           </h3>
           {#if s.rows.length}
+            {@const rowKeys = stableRowKeys(s.id, s.rows)}
             <ul class="rows">
-              {#each s.rows as r, i (r.item.ofn + i)}
-                {@const id = `${s.id}:${i}`}
+              {#each s.rows as r, i (rowKeys[i])}
+                {@const id = rowKeys[i]}
                 {@const anns = r.item.axiom.annotations ?? []}
                 <li class="axiom">
                   <div class="line">
@@ -436,7 +742,7 @@
                         onclick={() => toggleAnn(id)}
                         ><Icon name="info" size={12} />{anns.length || ''}</button
                       >
-                      {#if !readonly}
+                      {#if !freshEditsLocked}
                         <button
                           class="btn ghost icon sm"
                           aria-label="Remove {r.item.ofn}"
@@ -456,10 +762,13 @@
                         {name}
                         {prefixes}
                         properties={annotationProperties}
-                        {readonly}
+                        readonly={!canEditSlot(`ann:${id}`)}
+                        draftOnly={draftRecoveryAllowed &&
+                          Boolean(retainedMissingSlots?.has(`ann:${id}`))}
                         label={r.item.ofn}
-                        onchange={(next, what) => axiomAnnotations(r.item.axiom, next, what)}
-                        ondraft={(active) => annotationDraft(`${id}:${r.item.ofn}`, active)}
+                        onchange={(next, what) => axiomAnnotations(id, r.item.axiom, next, what)}
+                        ondraft={(active) =>
+                          annotationDraft(id, active, active ? r.item.ofn : null)}
                       />
                     </div>
                   {/if}
@@ -504,12 +813,12 @@
               <button
                 class="btn sm"
                 type="submit"
-                disabled={readonly || !(adding[s.id] ?? '').trim() || busy === s.id}>Add</button
+                disabled={!canAdd || !(adding[s.id] ?? '').trim() || busy === s.id}>Add</button
               >
               {#if p}{@render problemText(p)}{/if}
             </form>
           {/if}
-          {#if kind === 'NamedIndividual' && s.id === 'objectAssertions' && (!readonly || !!assertProp.trim() || !!assertValue.trim())}
+          {#if acceptedKind === 'NamedIndividual' && s.id === 'objectAssertions' && (canAssert || assertionDraft)}
             <form
               class="add"
               aria-label="Add a property assertion"
@@ -523,7 +832,12 @@
                 list="opts-props-{uid}"
                 placeholder="Property"
                 aria-label="Property"
-                bind:value={assertProp}
+                value={assertProp}
+                oninput={(e) => {
+                  assertProp = e.currentTarget.value;
+                  assertPropCarried = false;
+                  assertCarriedLang = '';
+                }}
               />
               <input
                 class="input"
@@ -539,14 +853,19 @@
                   class="input lang"
                   placeholder="lang"
                   aria-label="Language"
-                  bind:value={assertLang}
+                  value={assertLang}
+                  oninput={(e) => {
+                    assertLang = e.currentTarget.value;
+                    assertPropCarried = false;
+                    assertCarriedLang = '';
+                  }}
                   size="5"
                 />
               {/if}
               <button
                 class="btn sm"
                 type="submit"
-                disabled={readonly || !assertProp.trim() || !assertValue.trim()}>Add</button
+                disabled={!canAssert || !assertProp.trim() || !assertValue.trim()}>Add</button
               >
               {#if problems.assert}{@render problemText(problems.assert)}{/if}
             </form>
@@ -563,7 +882,7 @@
             <li class="axiom">
               <div class="line">
                 <span class="expr mono small">{it.ofn}</span>
-                {#if !readonly && it.type !== 'Declaration'}
+                {#if !freshEditsLocked && it.type !== 'Declaration'}
                   <span class="acts">
                     <button
                       class="btn ghost icon sm"
@@ -580,7 +899,8 @@
       </section>
     {/if}
 
-    {#if !readonly || !!adding.axiom?.trim()}
+    {#if canEditSlot('add:axiom') || !!adding.axiom?.trim()}
+      {@const canAddAxiom = canEditSlot('add:axiom')}
       <section class="block" aria-labelledby="axiom-{uid}">
         <h3 id="axiom-{uid}">Add an axiom</h3>
         <form
@@ -610,7 +930,7 @@
           <button
             class="btn sm"
             type="submit"
-            disabled={readonly || !(adding.axiom ?? '').trim() || busy === 'axiom'}>Add</button
+            disabled={!canAddAxiom || !(adding.axiom ?? '').trim() || busy === 'axiom'}>Add</button
           >
           {#if problems.axiom}{@render problemText(problems.axiom)}{/if}
         </form>
@@ -762,5 +1082,35 @@
     color: var(--text-2);
     font-size: var(--fs-xs);
     overflow-wrap: anywhere;
+  }
+  .conflict-box {
+    border: 1px solid var(--danger);
+    border-radius: var(--r-sm);
+    padding: 10px 12px;
+    display: grid;
+    gap: 8px;
+    background: color-mix(in srgb, var(--danger) 8%, transparent);
+  }
+  .conflict-list {
+    margin: 0;
+    padding-left: 18px;
+    display: grid;
+    gap: 2px;
+  }
+  .conflict-acts {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+  }
+  .merged-notice {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding: 6px 10px;
+    border-radius: var(--r-sm);
+    border: 1px solid var(--border);
+    font-size: var(--fs-sm);
+    color: var(--text-2);
   }
 </style>

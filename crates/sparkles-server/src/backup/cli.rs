@@ -1,5 +1,6 @@
-//! `sparkles repo …` and `sparkles backup <subcommand>`: backup repositories without a
-//! server. `--repo` takes a repository name from the backup config file
+//! `sparkles backup <subcommand>` and the top-level `sparkles repo` spelling for
+//! `sparkles backup repo` work on backup repositories without a server.
+//! `--repo` takes a repository name from the backup config file
 //! (`--backup-config FILE`, `$SPARKLES_BACKUP_CONFIG`, default
 //! `$XDG_CONFIG_HOME/sparkles/backup.toml`) or a URL (`file:///abs/dir`,
 //! `s3://bucket/prefix?region=…&endpoint=…&path_style=true&allow_http=true`,
@@ -372,6 +373,8 @@ pub enum BackupCmd {
         config: ConfigArg,
         #[command(flatten)]
         out: OutputArg,
+        #[command(flatten)]
+        license: crate::resources::export::LocalArgs,
     },
     /// List a repository's backups, newest first
     List {
@@ -465,6 +468,11 @@ pub enum BackupCmd {
         #[command(flatten)]
         out: OutputArg,
     },
+    /// Manage backup repositories
+    Repo {
+        #[command(subcommand)]
+        cmd: RepoCmd,
+    },
 }
 
 #[derive(Subcommand, Debug)]
@@ -479,6 +487,9 @@ pub enum PolicyCmd {
         /// Data directory of a stopped server
         #[arg(long, alias = "data-dir", value_name = "DIR")]
         data: PathBuf,
+        /// What to do when catalog data cannot be cleared for redistribution
+        #[arg(long, value_enum, default_value_t = crate::resources::license::Policy::Warn)]
+        license_policy: crate::resources::license::Policy,
     },
     /// A policy's backups in its repository, by run, with the retention verdicts
     History { policy: String },
@@ -916,7 +927,7 @@ fn status_str(s: VerifyStatus) -> &'static str {
 
 // ---------------------------------------------------------------- sparkles repo ------
 
-/// Run `sparkles repo <cmd>`.
+/// Run a repository management command from either CLI spelling.
 pub fn run_repo(cmd: RepoCmd) -> Result<()> {
     match cmd {
         RepoCmd::Add {
@@ -1545,7 +1556,8 @@ pub fn run_backup(cmd: BackupCmd, opts: StoreOptions) -> Result<()> {
             dataset,
             config,
             out,
-        } => create(&loc, &repo, name, note, dataset, &config, &out),
+            license,
+        } => create(&loc, &repo, name, note, dataset, &config, &out, &license),
         BackupCmd::List {
             repo,
             dataset,
@@ -1736,6 +1748,7 @@ pub fn run_backup(cmd: BackupCmd, opts: StoreOptions) -> Result<()> {
             Ok(())
         }
         BackupCmd::Policy { cmd, config, out } => run_policy(cmd, &config, &out),
+        BackupCmd::Repo { cmd } => run_repo(cmd),
     }
 }
 
@@ -1781,6 +1794,7 @@ fn reasoning_file(root: &Path, seq: u64) -> Option<(String, Vec<u8>)> {
     ))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn create(
     loc: &Path,
     repo: &str,
@@ -1789,7 +1803,11 @@ fn create(
     dataset: Option<String>,
     config: &ConfigArg,
     out: &OutputArg,
+    license: &crate::resources::export::LocalArgs,
 ) -> Result<()> {
+    use crate::resources::export::{self, DatasetCut, Versions};
+    let (resources, catalog_name) = license.catalog(loc)?;
+    let catalog = export::read(&resources);
     let dataset = match dataset {
         Some(d) => d,
         None => std::path::absolute(loc)?
@@ -1810,16 +1828,34 @@ fn create(
     }
     let cfg = resolve(repo, config)?;
     let cli = Cli::new()?;
-    let r = cli.open_forbidden(&cfg, true, &[loc.to_path_buf()])?;
     // opens the database (the "in use by another process" error while a server has it)
-    let src = Source::from_closed_branch(
+    let src = Source::from_closed_branch_checked(
         loc,
         crate::branch_cmd::branch().unwrap_or("main"),
         &sparkles::store::MemoryCaptureOptions {
             cancel: Some(cli.ctl().cancel.clone()),
             ..Default::default()
         },
+        |main, selected, commit| {
+            let cut = DatasetCut {
+                name: &catalog_name,
+                main,
+                selected,
+                commit,
+                versions: Versions::Historical,
+            };
+            let blocked = cut.backup(&resources, catalog.as_deref())?;
+            if blocked && license.license_policy == crate::resources::license::Policy::Enforce {
+                return Err(sparkles_backup::BackupError::new(
+                    sparkles_backup::Code::LicensePolicyRefused,
+                    format!("{}: {}", export::REFUSED_CODE, export::MESSAGE),
+                ));
+            }
+            license.check(blocked)?;
+            Ok(())
+        },
     )?;
+    let r = cli.open_forbidden(&cfg, true, &[loc.to_path_buf()])?;
     let branch_root = src
         .branch
         .as_ref()
@@ -2059,7 +2095,12 @@ fn run_policy(cmd: PolicyCmd, c: &ConfigArg, out: &OutputArg) -> Result<()> {
             }
             Ok(())
         }
-        PolicyCmd::Run { policy: name, data } => {
+        PolicyCmd::Run {
+            policy: name,
+            data,
+            license_policy,
+        } => {
+            use crate::resources::{Resources, export, license::Policy};
             if c.keys()?.is_some() {
                 bail!(
                     "repository key overrides are unavailable for policy run; use offline repository commands"
@@ -2179,7 +2220,42 @@ fn run_policy(cmd: PolicyCmd, c: &ConfigArg, out: &OutputArg) -> Result<()> {
                         ))
                     })?);
                     ctl.check()?;
-                    Ok(catalog.run_policy_in(&p, repository, &ctl)?)
+                    let resources = Resources::at_dir(&data);
+                    let license_catalog = export::read(&resources);
+                    let announced = AtomicBool::new(false);
+                    Ok(catalog.run_policy_in_checked(
+                        &p,
+                        repository,
+                        &ctl,
+                        |dataset, store, commit| {
+                            let cut = export::DatasetCut {
+                                name: dataset,
+                                main: store,
+                                selected: store,
+                                commit,
+                                versions: export::Versions::Historical,
+                            };
+                            if !cut.backup(&resources, license_catalog.as_deref())? {
+                                return Ok(());
+                            }
+                            if license_policy == Policy::Enforce {
+                                if !announced.swap(true, Ordering::Relaxed) {
+                                    eprintln!(
+                                        "error [{}]: {}",
+                                        export::REFUSED_CODE,
+                                        export::MESSAGE
+                                    );
+                                }
+                                return Err(sparkles::backup::error(
+                                    sparkles_backup::BackupError::new(
+                                        sparkles_backup::Code::LicensePolicyRefused,
+                                        format!("{}: {}", export::REFUSED_CODE, export::MESSAGE),
+                                    ),
+                                ));
+                            }
+                            export::cli(license_policy, !announced.swap(true, Ordering::Relaxed))
+                        },
+                    )?)
                 })();
                 let _ = send.send(result);
             });
@@ -2420,6 +2496,78 @@ fn policy_json(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use clap::{Parser, error::ErrorKind};
+
+    #[test]
+    fn backup_repo_parser_parity() {
+        std::thread::Builder::new()
+            .stack_size(crate::THREAD_STACK)
+            .spawn(|| {
+                for prefix in [&["sparkles", "repo"][..], &["sparkles", "backup", "repo"]] {
+                    let parse = |args: &[&str]| {
+                        crate::Cli::try_parse_from(prefix.iter().chain(args).copied())
+                    };
+                    let cli = parse(&[
+                        "key",
+                        "--backup-config",
+                        "backup.toml",
+                        "list",
+                        "--repo",
+                        "local",
+                        "--repository-key-env",
+                        "BACKUP_KEY",
+                        "--json",
+                    ])
+                    .unwrap();
+                    let cmd = match cli.cmd {
+                        crate::Cmd::Repo { cmd }
+                        | crate::Cmd::Backup {
+                            cmd: Some(BackupCmd::Repo { cmd }),
+                            ..
+                        } => cmd,
+                        _ => panic!("expected a repository command for {prefix:?}"),
+                    };
+                    let RepoCmd::Key {
+                        command: RepoKeyCmd::List { repo },
+                        config,
+                        out,
+                    } = cmd
+                    else {
+                        panic!("expected a key list command for {prefix:?}");
+                    };
+                    assert_eq!(repo, "local");
+                    assert_eq!(
+                        config.backup_config.as_deref(),
+                        Some(Path::new("backup.toml"))
+                    );
+                    assert_eq!(config.repository_key_env, ["BACKUP_KEY"]);
+                    assert!(out.json);
+
+                    for (args, kind) in [
+                        (&["add", "local"][..], ErrorKind::MissingRequiredArgument),
+                        (
+                            &["add", "local", "--path", "repo", "--s3", "bucket"],
+                            ErrorKind::ArgumentConflict,
+                        ),
+                    ] {
+                        assert_eq!(
+                            parse(args).err().unwrap().kind(),
+                            kind,
+                            "{prefix:?} {args:?}"
+                        );
+                    }
+                }
+                assert!(
+                    crate::Cli::try_parse_from([
+                        "sparkles", "backup", "--loc", "db", "repo", "list"
+                    ])
+                    .is_err()
+                );
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
 
     #[test]
     fn named_credential_sources_are_defined_once_and_then_named() {

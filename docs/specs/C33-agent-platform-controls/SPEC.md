@@ -1,6 +1,6 @@
 # C33: Agent platform controls
 
-> **Status:** implemented in part. The tool profiles phase is built.
+> **Status:** implemented in part. Tool profiles and the `ask` MCP tool are built.
 >
 > **Roadmap:** [item 462](../../ROADMAP.md) holds this work. Each candidate phase below gets
 > its own numbered roadmap item when it is ready to start, and the items already numbered
@@ -109,4 +109,18 @@ also accepts the `--mcp-` spellings.
 * Tests cover the stdio command, the HTTP endpoint's flags, the capability, a tool
   outside the set and the refusals.
 
-The other phases are not built, and [item 462](../../ROADMAP.md) tracks them.
+### `ask` MCP tool (item 488, 2026-11-26)
+
+The `ask` tool exposes the server's checked, self-repairing question-to-SPARQL pipeline
+over MCP within the `explore` profile, dynamically listed when models are configured and
+a visible dataset enables asking. It enforces caller grants, graph visibility, branch
+isolation, MCP deadlines and cancellation, Ask token budgets, and `serverModels`-gated
+provider and model overrides. [C18 Outcome](../C18-natural-language-questions-and-ingest/OUTCOME.md#an-ask-mcp-tool-item-488)
+records the implementation and offline test coverage.
+
+The other phases are not built, and [item 462](../../ROADMAP.md) tracks them. A
+pre-release deterministic fixture pack and offline contract harness for Agent Memory and
+Reviewed Ontology Evolution lives under
+[testsuite/memory/agent-memory](../../../testsuite/memory/agent-memory/README.md) to fix shared IDs, error
+codes, replay semantics, competency queries and ontology-migration expectations ahead of
+cross-surface integration.

@@ -1701,3 +1701,61 @@ endpoints = ["query", "update", "gsp-rw", "info", "branches"]
         assert_eq!(r["isError"], false, "{r}");
     }
 }
+
+/// A gated `merge_branch` dry run publishes the merge fields and the heads to expect of
+/// the candidate its gate verdict judged. A source that moves between the verdict and the
+/// preview of the merge fields is refused with `head-moved`, not paired with the
+/// verdict (C31).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_gated_dry_run_merge_pins_its_preview_to_the_judged_source() {
+    const SUITE: &str = "urn:example:mcp-release";
+    let s = mem_server(&["--mcp-allow-update"]);
+    let ds = s.state.get("mem").unwrap();
+    ds.dataset
+        .update(&format!(
+            "PREFIX chk: <urn:x-sparkles:checks#>
+             INSERT DATA {{ GRAPH <{SUITE}> {{
+               <{SUITE}> a chk:Suite ; chk:check <{SUITE}#no-bad> .
+               <{SUITE}#no-bad> a chk:QueryCheck ; chk:query \"SELECT ?s WHERE {{ ?s a <urn:Bad> }}\" .
+             }} }}"
+        ))
+        .unwrap();
+    ds.dataset.set_branch_protected("main", true).unwrap();
+    sparkles::gate::merge::require(&ds.store, "main", &[SUITE.to_string()]).unwrap();
+    ds.dataset
+        .create_branch("race", &Default::default())
+        .unwrap();
+    ds.dataset
+        .branch("race")
+        .unwrap()
+        .update("INSERT DATA { <urn:judged> <urn:p> <urn:o> }")
+        .unwrap();
+    // between the gated dry run and the preview of its merge fields, the source moves
+    let moved = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let hook = {
+        let (ds, moved) = (ds.clone(), moved.clone());
+        move |_: &sparkles::store::Store| {
+            if !moved.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                ds.dataset
+                    .branch("race")
+                    .unwrap()
+                    .update("INSERT DATA { <urn:unjudged> <urn:p> <urn:o> }")
+                    .unwrap();
+            }
+        }
+    };
+    ds.store
+        .set_failpoint("merge-preview", Some(Arc::new(hook)));
+    let r = tokio::time::timeout(
+        Duration::from_secs(60),
+        tool(&s.app, "merge_branch", json!({"source": "race"}), &[]),
+    )
+    .await
+    .expect("the dry run finished");
+    ds.store.set_failpoint("merge-preview", None);
+    assert!(
+        moved.load(std::sync::atomic::Ordering::SeqCst),
+        "the hook ran"
+    );
+    assert_eq!(tool_error(&r), "head-moved", "{r}");
+}

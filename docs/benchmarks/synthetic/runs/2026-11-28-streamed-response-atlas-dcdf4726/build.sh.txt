@@ -1,0 +1,48 @@
+#!/usr/bin/env bash
+set -euo pipefail
+lane="$HOME/lanes/wa-534-stream-atlas"
+exec >"$lane/build.log" 2>&1
+finish() {
+    code=$?
+    printf '%s\n' "$code" > "$lane/build.exit.tmp"
+    mv "$lane/build.exit.tmp" "$lane/build.exit"
+}
+trap finish EXIT
+cd "$lane"
+export PATH="$(cat ssh-path):$lane/bin"
+export CARGO_BUILD_JOBS=8
+export MBX_LEARNED_INCREMENTAL=false
+unset CARGO_TARGET_DIR MBX_CACHE_DIR
+printf 'Waiting for the heavy lock on %s at %s\n' "$(hostname)" "$(date -u +%FT%TZ)"
+exec 9>"$HOME/lanes/.heavy.lock"
+flock 9
+printf 'Acquired the heavy lock at %s\n' "$(date -u +%FT%TZ)"
+{
+    printf 'Build host: %s\n' "$(hostname)"
+    mbx --version
+    printf 'mbx: %s\n' "$(readlink -f "$(command -v mbx)")"
+    printf 'cargo shim: %s\n' "$(readlink -f "$(command -v cargo)")"
+    shim_mbx=$(cat "$(dirname "$(command -v cargo)")/mbx-target")
+    test "$(readlink -f "$shim_mbx")" = "$(readlink -f "$(command -v mbx)")"
+    printf 'profile: release, default features, --locked, MBX_LEARNED_INCREMENTAL=false\n'
+    env | LC_ALL=C sort | awk -F= '$1 ~ /^(RUSTFLAGS|CARGO_ENCODED_RUSTFLAGS|RUSTUP_TOOLCHAIN|CARGO_BUILD_TARGET|RUSTC|RUSTC_WRAPPER|RUSTC_WORKSPACE_WRAPPER|CARGO_PROFILE_RELEASE_.*|CARGO_BUILD_RUSTFLAGS)$/'
+} > build.manifest
+for arm in base tip; do
+    (
+        cd "$lane/$arm"
+        printf 'Building %s at %s\n' "$arm" "$(date -u +%FT%TZ)"
+        rustc -vV > "$lane/$arm.rustc"
+        cargo -V > "$lane/$arm.cargo"
+        # Include the exact checked-out release profile with the build evidence.
+        sed -n '/^\[profile.release\]/,/^\[profile.distribution\]/{ /^\[profile.distribution\]/d; p; }' Cargo.toml > "$lane/$arm.profile"
+        bash "$lane/bin/nsc-build.sh" "$lane/sparkles-$arm" --locked
+        readelf -p .comment "$lane/sparkles-$arm" > "$lane/$arm.elf-comment"
+        if test -L target; then mbx clean; fi
+    )
+done
+cmp base.rustc tip.rustc
+cmp base.cargo tip.cargo
+cmp base.elf-comment tip.elf-comment
+sha256sum sparkles-base sparkles-tip > binaries.sha256
+mbx gc --max-size 20G > gc.log 2>&1
+printf 'Finished at %s\n' "$(date -u +%FT%TZ)"

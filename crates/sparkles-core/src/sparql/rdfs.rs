@@ -30,9 +30,16 @@
 //! pattern. The rewrite is graph-agnostic, so it applies in every graph the pattern is
 //! matched in, and each graph is closed on its own, as in Jena, where every graph of the
 //! dataset is wrapped with the schema.
+//!
+//! A property registered as a property function (see [`super::extensions`]) is a call,
+//! not stored data. The rewrite leaves a triple pattern that names one as the query
+//! wrote it and never adds one as a branch, as a subproperty, as the property of a
+//! domain or range, or as the predicate of a superproperty pair. A schema that mentions
+//! a registered property therefore changes no answer through it and calls nothing the
+//! query does not call.
 
 mod explain;
-pub use explain::{AssertedResolver, SchemaLeaves};
+pub use explain::{AssertedResolver, SchemaLeaves, WorkspaceResolver};
 
 use super::ctx::Ctx;
 use crate::error::Result;
@@ -290,6 +297,54 @@ impl RdfsOnRead {
         snap: &Snapshot,
         check: &mut dyn FnMut() -> Result<()>,
     ) -> Result<Arc<RdfsSchema>> {
+        self.schema_controlled_with_memory(snap, None, check)
+    }
+
+    /// Read or build this snapshot's schema within the request's controls and an
+    /// optional explanation answer memory limit (bounded via [`ExplainWorkspace`]).
+    pub fn schema_controlled_with_memory(
+        &self,
+        snap: &Snapshot,
+        max_memory: Option<usize>,
+        check: &mut dyn FnMut() -> Result<()>,
+    ) -> Result<Arc<RdfsSchema>> {
+        let workspace = ExplainWorkspace::for_answer_limit(max_memory);
+        self.schema_controlled_with_workspace(snap, &workspace, check)
+    }
+
+    /// Read or build this snapshot's schema within the request's controls and a shared
+    /// [`ExplainWorkspace`], releasing the temporary build triples once the schema is built.
+    pub(crate) fn schema_controlled_with_workspace(
+        &self,
+        snap: &Snapshot,
+        workspace: &ExplainWorkspace,
+        check: &mut dyn FnMut() -> Result<()>,
+    ) -> Result<Arc<RdfsSchema>> {
+        let mut hold = workspace.hold(0)?;
+        self.schema_with(snap, check, &mut |id, check| {
+            let term = workspace.decode_term(snap, id, check)?;
+            if let Some(t) = &term {
+                hold.add(crate::explain::term_bytes(t))?;
+            }
+            Ok(term)
+        })
+    }
+
+    /// Read or build this query's schema under its context's controls and decode budget.
+    pub(crate) fn schema_in_ctx(&self, ctx: &Ctx) -> Result<Arc<RdfsSchema>> {
+        let decoded = ctx.charge(0)?;
+        self.schema_with(&ctx.snap, &mut || ctx.check(), &mut |id, check| {
+            check()?;
+            ctx.term_checked_into(id, &decoded)
+        })
+    }
+
+    fn schema_with(
+        &self,
+        snap: &Snapshot,
+        check: &mut dyn FnMut() -> Result<()>,
+        decode: &mut TermDecode<'_>,
+    ) -> Result<Arc<RdfsSchema>> {
         check()?;
         let graph = match &self.source {
             SchemaSource::Fixed(s) => return Ok(s.clone()),
@@ -306,10 +361,235 @@ impl RdfsOnRead {
         {
             return Ok(s.clone());
         }
-        let s = Arc::new(schema_of_graph_controlled(snap, graph.as_deref(), check)?);
+        let s = Arc::new(schema_of_graph_with(snap, graph.as_deref(), check, decode)?);
         *self.last.lock() = Some((key, s.clone()));
         Ok(s)
     }
+}
+
+/// Explicit workspace accounting for vocabulary reconstruction and decoded terms
+/// during an explanation request.
+///
+/// When the caller sets an answer memory limit (`ExplainLimits::max_memory`), the
+/// answer itself stays checked against that exact limit (`Derivation::heap_bytes`),
+/// while the transient decode workspace is bounded to `2 * answer_limit + 256` bytes.
+/// That bound allows any term that fits the answer limit to be reconstructed while
+/// old and new scratch buffers or scratch and decoded output coexist, while refusing
+/// oversized keys and accumulated proof-search or schema decodes before allocating.
+pub struct ExplainWorkspace {
+    limit: Option<usize>,
+    retained: Cell<usize>,
+    scratch: Cell<usize>,
+    memory: std::cell::RefCell<Option<sparkles_budget::MemoryLease>>,
+}
+
+/// Scoped hold of retained decoded bytes on an [`ExplainWorkspace`], automatically
+/// released when dropped.
+pub(crate) struct WorkspaceHold<'a> {
+    workspace: &'a ExplainWorkspace,
+    bytes: usize,
+}
+
+impl<'a> WorkspaceHold<'a> {
+    pub(crate) fn add(&mut self, bytes: usize) -> Result<()> {
+        if bytes == 0 {
+            return Ok(());
+        }
+        let next = self.workspace.retained.get().saturating_add(bytes);
+        self.workspace.check_total(
+            next.saturating_add(self.workspace.scratch.get()),
+            "retaining decoded explanation terms",
+        )?;
+        self.workspace.retained.set(next);
+        self.bytes = self.bytes.saturating_add(bytes);
+        Ok(())
+    }
+
+    pub(crate) fn release(&mut self, bytes: usize) {
+        let drop_bytes = bytes.min(self.bytes);
+        if drop_bytes == 0 {
+            return;
+        }
+        self.bytes -= drop_bytes;
+        self.workspace
+            .retained
+            .set(self.workspace.retained.get().saturating_sub(drop_bytes));
+    }
+
+    pub(crate) fn resize(&mut self, bytes: usize) -> Result<()> {
+        if bytes > self.bytes {
+            self.add(bytes - self.bytes)
+        } else {
+            self.release(self.bytes - bytes);
+            Ok(())
+        }
+    }
+
+    pub(crate) fn absorb(&mut self, mut other: WorkspaceHold<'a>) {
+        debug_assert!(std::ptr::eq(self.workspace, other.workspace));
+        self.bytes = self.bytes.saturating_add(other.bytes);
+        other.bytes = 0;
+    }
+
+    pub(crate) fn split(&mut self, bytes: usize) -> WorkspaceHold<'a> {
+        let moved = bytes.min(self.bytes);
+        self.bytes -= moved;
+        WorkspaceHold {
+            workspace: self.workspace,
+            bytes: moved,
+        }
+    }
+}
+
+impl Drop for WorkspaceHold<'_> {
+    fn drop(&mut self) {
+        if self.bytes > 0 {
+            self.workspace
+                .retained
+                .set(self.workspace.retained.get().saturating_sub(self.bytes));
+        }
+    }
+}
+
+impl ExplainWorkspace {
+    pub fn for_answer_limit(max_memory: Option<usize>) -> Self {
+        Self::with_memory_parent(max_memory, None)
+    }
+
+    fn with_memory_parent(
+        max_memory: Option<usize>,
+        parent: Option<sparkles_budget::ParentHandle>,
+    ) -> Self {
+        Self {
+            limit: max_memory.map(|limit| limit.saturating_mul(2).saturating_add(256)),
+            retained: Cell::new(0),
+            scratch: Cell::new(0),
+            memory: std::cell::RefCell::new(
+                parent.map(|p| p.reserve(0).expect("zero reservation")),
+            ),
+        }
+    }
+
+    /// Bytes currently retained in this workspace by live proof-search state.
+    pub fn retained(&self) -> usize {
+        self.retained.get()
+    }
+
+    fn check_total(&self, total: usize, what: &str) -> Result<()> {
+        if let Some(limit) = self.limit
+            && total > limit
+        {
+            return Err(explain::budget(format!(
+                "{what} needs {total} bytes, over its workspace memory limit of {limit}"
+            )));
+        }
+        if let Some(memory) = &mut *self.memory.borrow_mut() {
+            memory
+                .try_grow((total as u64).saturating_sub(memory.bytes()))
+                .map_err(crate::access::preparation::parent_error)?;
+        }
+        Ok(())
+    }
+
+    /// Hold `bytes` of retained decoded state in this workspace until the returned guard drops.
+    pub(crate) fn hold(&self, bytes: usize) -> Result<WorkspaceHold<'_>> {
+        let mut guard = WorkspaceHold {
+            workspace: self,
+            bytes: 0,
+        };
+        guard.add(bytes)?;
+        Ok(guard)
+    }
+
+    /// Decode a graph id's display name within this workspace and request controls.
+    pub fn graph_name(
+        &self,
+        snap: &Snapshot,
+        graph: Id,
+        check: &mut dyn FnMut() -> Result<()>,
+    ) -> Result<Option<String>> {
+        check()?;
+        if graph == Id::DEFAULT_GRAPH {
+            self.check_total(
+                self.retained.get().saturating_add("default".len()),
+                "decoding an explanation graph name",
+            )?;
+            return Ok(Some("default".to_string()));
+        }
+        Ok(match self.decode_term(snap, graph, check)? {
+            Some(Term::NamedNode(name)) => Some(name.into_string()),
+            _ => None,
+        })
+    }
+
+    /// Build an asserted leaf derivation from a borrowed triple, decoding the graph name
+    /// first and admitting the output copy together with the graph name before cloning
+    /// `triple`.
+    pub fn asserted_leaf(
+        &self,
+        snap: &Snapshot,
+        graph: Id,
+        triple: &[Term; 3],
+        check: &mut dyn FnMut() -> Result<()>,
+    ) -> Result<crate::explain::Derivation> {
+        let graph_name = self.graph_name(snap, graph, check)?;
+        let copy_bytes = triple
+            .iter()
+            .map(crate::explain::term_bytes)
+            .fold(0usize, usize::saturating_add)
+            .saturating_add(graph_name.as_ref().map_or(0, String::len));
+        let _copy_hold = self.hold(copy_bytes)?;
+        Ok(crate::explain::Derivation::asserted(
+            triple.clone(),
+            graph_name,
+        ))
+    }
+
+    /// Decode one stored term while accounting for coexisting old/new scratch buffers,
+    /// coexisting scratch and decoded output, and already-retained bytes.
+    pub(crate) fn decode_term(
+        &self,
+        snap: &Snapshot,
+        id: Id,
+        check: &mut dyn FnMut() -> Result<()>,
+    ) -> Result<Option<Term>> {
+        snap.term_controlled_owned(
+            id,
+            &mut |old_cap, new_cap| {
+                let peak = self
+                    .retained
+                    .get()
+                    .saturating_add(old_cap)
+                    .saturating_add(new_cap);
+                self.check_total(peak, "reconstructing an explanation vocabulary key")
+            },
+            &mut |cap| {
+                self.scratch.set(cap);
+                Ok(())
+            },
+            &mut |scratch_cap, key_len| {
+                let output_est = key_len.saturating_add(std::mem::size_of::<Term>());
+                let peak = self
+                    .retained
+                    .get()
+                    .saturating_add(scratch_cap)
+                    .saturating_add(output_est);
+                self.check_total(peak, "decoding an explanation term")
+            },
+            check,
+        )
+    }
+}
+
+/// Decode a graph id's display name for an explanation leaf under request controls and
+/// workspace memory accounting.
+pub fn explain_graph_name_controlled(
+    snap: &Snapshot,
+    graph: Id,
+    max_memory: Option<usize>,
+    check: &mut dyn FnMut() -> Result<()>,
+) -> Result<Option<String>> {
+    ExplainWorkspace::for_answer_limit(max_memory).graph_name(snap, graph, check)
 }
 
 /// The schema in graph `graph` (`None`: the default graph) of a snapshot.
@@ -321,6 +601,19 @@ fn schema_of_graph_controlled(
     snap: &Snapshot,
     graph: Option<&str>,
     check: &mut dyn FnMut() -> Result<()>,
+) -> Result<RdfsSchema> {
+    schema_of_graph_with(snap, graph, check, &mut |id, check| {
+        snap.term_controlled(id, &mut |_| Ok(()), check)
+    })
+}
+
+type TermDecode<'a> = dyn FnMut(Id, &mut dyn FnMut() -> Result<()>) -> Result<Option<Term>> + 'a;
+
+fn schema_of_graph_with(
+    snap: &Snapshot,
+    graph: Option<&str>,
+    check: &mut dyn FnMut() -> Result<()>,
+    decode: &mut TermDecode<'_>,
 ) -> Result<RdfsSchema> {
     check()?;
     let g = match graph {
@@ -346,7 +639,7 @@ fn schema_of_graph_controlled(
             if q[3] != g {
                 return Ok(());
             }
-            let (Some(s), Some(o)) = (snap.term(q[0]), snap.term(q[2])) else {
+            let (Some(s), Some(o)) = (decode(q[0], check)?, decode(q[2], check)?) else {
                 return Ok(());
             };
             let s = match s {
@@ -375,13 +668,23 @@ fn schema_of_graph_controlled(
 /// The query pattern with RDFS on read applied, when the context has a schema.
 pub(crate) fn apply<'a>(ctx: &Ctx, gp: &'a GraphPattern) -> Cow<'a, GraphPattern> {
     match ctx.rdfs.as_deref() {
-        Some(s) if !s.is_empty() => Cow::Owned(rewrite(gp, s)),
+        Some(s) if !s.is_empty() => Cow::Owned(rewrite_calls(gp, s, ctx.extensions.as_deref())),
         _ => Cow::Borrowed(gp),
     }
 }
 
 /// `gp` over stored triples, answering as RDFS on read with `schema` answers.
 pub fn rewrite(gp: &GraphPattern, schema: &RdfsSchema) -> GraphPattern {
+    rewrite_calls(gp, schema, None)
+}
+
+/// [`rewrite`], leaving the properties that `calls` registers out of every pattern the
+/// rewrite adds and their own patterns as written.
+fn rewrite_calls(
+    gp: &GraphPattern,
+    schema: &RdfsSchema,
+    calls: Option<&super::extensions::ExtensionRegistry>,
+) -> GraphPattern {
     let mut g = gp.clone();
     if schema.is_empty() {
         return g;
@@ -389,6 +692,7 @@ pub fn rewrite(gp: &GraphPattern, schema: &RdfsSchema) -> GraphPattern {
     let rw = Rewriter {
         s: schema,
         n: Cell::new(0),
+        calls: calls.filter(|r| !r.is_empty()),
     };
     // Blank nodes of the patterns become variables, so that the parts a pattern is split
     // into still share them. Labels are scoped to one basic graph pattern, and the
@@ -407,6 +711,8 @@ const MAX_UNION: usize = 16;
 struct Rewriter<'a> {
     s: &'a RdfsSchema,
     n: Cell<u32>,
+    /// the registered property functions, which the rewrite never adds
+    calls: Option<&'a super::extensions::ExtensionRegistry>,
 }
 
 /// A table of schema terms joined with a pattern.
@@ -419,6 +725,24 @@ enum Table {
 }
 
 impl Rewriter<'_> {
+    /// Whether `p` is a registered property function, a call rather than stored data.
+    fn call(&self, p: &NamedNode) -> bool {
+        self.calls.is_some_and(|r| r.property(p.as_str()).is_some())
+    }
+
+    /// Whether `p` has a subproperty that is not a registered property.
+    fn has_subproperties(&self, p: &NamedNode) -> bool {
+        RdfsSchema::get(&self.s.sub_prop, p.as_ref())
+            .is_some_and(|subs| subs.iter().any(|q| !self.call(q)))
+    }
+
+    /// The pairs of a property and a superproperty, without registered properties.
+    fn property_pairs(&self) -> Vec<[NamedNode; 2]> {
+        let mut pairs = self.s.property_pairs();
+        pairs.retain(|[a, b]| !self.call(a) && !self.call(b));
+        pairs
+    }
+
     fn fresh(&self) -> Variable {
         let n = self.n.get();
         self.n.set(n + 1);
@@ -559,9 +883,15 @@ impl Rewriter<'_> {
     /// A basic graph pattern with its changed patterns replaced, or `None` when none
     /// changes.
     fn bgp(&self, patterns: &[TriplePattern]) -> Option<GraphPattern> {
+        let group = call_group(self.calls, patterns);
         let mut kept = Vec::new();
         let mut parts = Vec::new();
-        for t in patterns {
+        let mut called = Vec::new();
+        for (t, in_group) in patterns.iter().zip(group) {
+            if in_group {
+                called.push(t.clone());
+                continue;
+            }
             match self.triple(&t.subject, &t.predicate, &t.object) {
                 Some(p) => parts.push(p),
                 None => kept.push(t.clone()),
@@ -571,7 +901,10 @@ impl Rewriter<'_> {
             return None;
         }
         let mut out = (!kept.is_empty()).then_some(GraphPattern::Bgp { patterns: kept });
-        for p in parts {
+        // the calls and their list cells, as written, after the patterns that bind
+        // their inputs
+        let called = (!called.is_empty()).then_some(GraphPattern::Bgp { patterns: called });
+        for p in parts.into_iter().chain(called) {
             out = Some(match out {
                 None => p,
                 Some(l) => join(l, p),
@@ -588,15 +921,15 @@ impl Rewriter<'_> {
         o: &TermPattern,
     ) -> Option<GraphPattern> {
         let changes = match p {
+            // a call is answered by its function, as the query wrote it
+            NamedNodePattern::NamedNode(p) if self.call(p) => false,
             NamedNodePattern::NamedNode(p) if p.as_ref() == TYPE => !self.s.only_properties(),
             NamedNodePattern::NamedNode(p)
                 if p.as_ref() == rdfs::SUB_CLASS_OF || p.as_ref() == rdfs::SUB_PROPERTY_OF =>
             {
                 false
             }
-            NamedNodePattern::NamedNode(p) => {
-                RdfsSchema::get(&self.s.sub_prop, p.as_ref()).is_some()
-            }
+            NamedNodePattern::NamedNode(p) => self.has_subproperties(p),
             NamedNodePattern::Variable(_) => true,
         };
         if !changes {
@@ -645,6 +978,7 @@ impl Rewriter<'_> {
                 for q in RdfsSchema::get(&self.s.sub_prop, pn.as_ref())
                     .into_iter()
                     .flatten()
+                    .filter(|q| !self.call(q))
                 {
                     b.push(tp(&s, q, &o));
                 }
@@ -732,7 +1066,7 @@ impl Rewriter<'_> {
             _ => {}
         }
         // domains: s p ?y
-        for (p, classes) in &self.s.domain {
+        for (p, classes) in self.s.domain.iter().filter(|(p, _)| !self.call(p)) {
             let y = TermPattern::Variable(self.fresh());
             let k = self.s.closed(classes);
             if let Some(g) = with_table(tp(s, p, &y), &[o], k.into_iter().map(|c| vec![c])) {
@@ -742,7 +1076,7 @@ impl Rewriter<'_> {
         // ranges: ?y p s
         let literal_s = matches!(s, TermPattern::Literal(_));
         if literal_range || !literal_s {
-            for (p, classes) in &self.s.range {
+            for (p, classes) in self.s.range.iter().filter(|(p, _)| !self.call(p)) {
                 let y = TermPattern::Variable(self.fresh());
                 let k = self.s.closed(classes);
                 let mut pat = tp(&y, p, s);
@@ -762,7 +1096,7 @@ impl Rewriter<'_> {
         }
         if subproperties && self.s.has_classes() {
             for (q, sups) in &self.s.sup_prop {
-                if sups.contains(&ty) {
+                if sups.contains(&ty) && !self.call(q) {
                     b.push(tp(s, q, o));
                 }
             }
@@ -793,7 +1127,7 @@ impl Rewriter<'_> {
                     object: o.clone(),
                 }],
             };
-            let rows = self.s.property_pairs();
+            let rows = self.property_pairs();
             if let Some(g) = with_table(
                 pat,
                 &[&TermPattern::Variable(q), &p],
@@ -811,13 +1145,19 @@ impl Rewriter<'_> {
         } else {
             (true, false)
         };
-        let types = self.types(s, o, false, literal_range, subproperties);
+        // a registered `rdf:type` is a call, which no type branch may add
+        let types = if self.call(&TYPE.into_owned()) {
+            Vec::new()
+        } else {
+            self.types(s, o, false, literal_range, subproperties)
+        };
         let mut preds = vec![TYPE.into_owned()];
         if !subject_bound {
             preds.extend(
                 RdfsSchema::get(&self.s.sup_prop, TYPE)
                     .into_iter()
                     .flatten()
+                    .filter(|q| !self.call(q))
                     .cloned(),
             );
         }
@@ -845,12 +1185,15 @@ impl Rewriter<'_> {
         use PropertyPathExpression as P;
         match path {
             P::NamedNode(p) => {
-                if p.as_ref() == rdfs::SUB_CLASS_OF || p.as_ref() == rdfs::SUB_PROPERTY_OF {
+                if self.call(p)
+                    || p.as_ref() == rdfs::SUB_CLASS_OF
+                    || p.as_ref() == rdfs::SUB_PROPERTY_OF
+                {
                     false
                 } else if p.as_ref() == TYPE {
                     top && !self.s.only_properties()
                 } else {
-                    RdfsSchema::get(&self.s.sub_prop, p.as_ref()).is_some()
+                    self.has_subproperties(p)
                 }
             }
             P::NegatedPropertySet(_) => top,
@@ -882,6 +1225,13 @@ impl Rewriter<'_> {
     ) -> GraphPattern {
         use PropertyPathExpression as P;
         match path {
+            // a path link reads stored triples, also of a registered property, which
+            // as a triple pattern would be a call
+            P::NamedNode(p) if self.call(p) => GraphPattern::Path {
+                subject: s.clone(),
+                path: path.clone(),
+                object: o.clone(),
+            },
             P::NamedNode(p) => {
                 let pred = NamedNodePattern::NamedNode(p.clone());
                 self.triple(s, &pred, o).unwrap_or_else(|| tp(s, p, o))
@@ -994,10 +1344,12 @@ impl Rewriter<'_> {
                 if p.as_ref() != TYPE
                     && p.as_ref() != rdfs::SUB_CLASS_OF
                     && p.as_ref() != rdfs::SUB_PROPERTY_OF
+                    && !self.call(p)
                 {
                     for q in RdfsSchema::get(&self.s.sub_prop, p.as_ref())
                         .into_iter()
                         .flatten()
+                        .filter(|q| !self.call(q))
                     {
                         out = P::Alternative(Box::new(out), Box::new(P::NamedNode(q.clone())));
                     }
@@ -1166,7 +1518,7 @@ fn blank_to_var(gp: &mut GraphPattern) {
         match t {
             TermPattern::BlankNode(b) => {
                 *t = TermPattern::Variable(Variable::new_unchecked(format!(
-                    "__rdfsb_{}",
+                    "{BLANK_PREFIX}{}",
                     b.as_str()
                 )));
             }
@@ -1267,6 +1619,80 @@ fn blank_to_var(gp: &mut GraphPattern) {
         | G::OrderBy { inner, .. }
         | G::Group { inner, .. } => blank_to_var(inner),
         G::Service { .. } | G::Values { .. } => {}
+    }
+}
+
+/// The prefix of the variables that stand for the query's blank nodes after the rewrite.
+/// SPARQL variable names cannot contain `-`, so no query can write one.
+const BLANK_PREFIX: &str = "__rdfs-b_";
+
+/// The label of a blank node of the query, written or renamed by the rewrite, so that a
+/// registered call's list argument is still read as the list the query wrote.
+pub(crate) fn list_node(t: &TermPattern) -> Option<&str> {
+    match t {
+        TermPattern::BlankNode(b) => Some(b.as_str()),
+        TermPattern::Variable(v) => v.as_str().strip_prefix(BLANK_PREFIX),
+        _ => None,
+    }
+}
+
+/// Which patterns of a basic graph pattern are registered calls or the cells of their
+/// list arguments: the `rdf:first` and `rdf:rest` patterns of the blank nodes reached
+/// from a list-shaped argument through `rdf:rest`.
+fn call_group(
+    calls: Option<&super::extensions::ExtensionRegistry>,
+    patterns: &[TriplePattern],
+) -> Vec<bool> {
+    use super::extensions::ArgumentShape;
+    let mut group = vec![false; patterns.len()];
+    let Some(r) = calls else {
+        return group;
+    };
+    let mut heads: Vec<&str> = Vec::new();
+    for (t, g) in patterns.iter().zip(group.iter_mut()) {
+        let NamedNodePattern::NamedNode(p) = &t.predicate else {
+            continue;
+        };
+        let Some(d) = r.property(p.as_str()) else {
+            continue;
+        };
+        *g = true;
+        for (x, shape) in [(&t.subject, &d.subject), (&t.object, &d.object)] {
+            if matches!(shape, ArgumentShape::List(_))
+                && let Some(head) = list_node(x)
+            {
+                heads.push(head);
+            }
+        }
+    }
+    if heads.is_empty() {
+        return group;
+    }
+    // A cell may itself be a call when `rdf:first` or `rdf:rest` is registered, so the
+    // walk tracks the cells it has visited apart from the group.
+    let mut visited = vec![false; patterns.len()];
+    loop {
+        let mut grew = false;
+        for (i, t) in patterns.iter().enumerate() {
+            let NamedNodePattern::NamedNode(p) = &t.predicate else {
+                continue;
+            };
+            let (first, rest) = (p.as_ref() == rdf::FIRST, p.as_ref() == rdf::REST);
+            if visited[i] || !(first || rest) {
+                continue;
+            }
+            if list_node(&t.subject).is_some_and(|b| heads.contains(&b)) {
+                visited[i] = true;
+                group[i] = true;
+                grew = true;
+                if rest && let Some(next) = list_node(&t.object) {
+                    heads.push(next);
+                }
+            }
+        }
+        if !grew {
+            return group;
+        }
     }
 }
 

@@ -1,0 +1,93 @@
+{
+ "suite": "el-classification",
+ "scale": "Three item 753 generated DL workloads on Atlas",
+ "kind": "measurement",
+ "host": {
+  "name": "atlas",
+  "cpu": "Intel Core i5-13500",
+  "kernel": "Linux atlas 7.3.3 #1-NixOS SMP PREEMPT_DYNAMIC @1793989110 x86_64 "
+ },
+ "manifest": {
+  "commit": "65308d5e4dd550d69588033b7acbb64fba290d17",
+  "tree": "e9af5feb7aae49929aaa340b10c8e0971f27f01b",
+  "crates_tree": "a06229f80518710634d1a4686284ac3a502ee6c0",
+  "binary_sha256": "21c818dd4ccc5fbf3fe178e03c99befe96f87d50e546baf3b665e3b46395ea41",
+  "overlay_sha256": "a43d3ec8db3be4d90c7f80e8bfbb00b2bf5ecebb1ca067f783466fbe7a9ad0e6",
+  "build": "MBX_LEARNED_INCREMENTAL=false mbx build --locked --release -p sparkles-owl --example wc1725_incremental_bench",
+  "build_host": "wally",
+  "compiler": "Rust 1.99.1 (58cf8f9c3), LLVM 23.1.1, Boxington 1.29.1",
+  "started": "2026-11-30T14:16:49Z",
+  "ended": "2026-11-30T14:30:18Z",
+  "workloads_sha256": {
+   "horn_indiv_keys_univ_data.ofn": "0deb95d3a081060f85933e0eb64b691a4de485bb5165025d135c85ad54c52836",
+   "counting_alchiq.ofn": "16998d75cc05183c298a45576dcda1d0826707e8ba5480edc1c9c3d4b624ec48",
+   "tierd_data_disj.ofn": "e8248fb5623b2d0c71b2e35ce8e58712f5318e31cbb997cfd8dd9c0f2ad102d4"
+  },
+  "raw_archive_sha256": "53fe175e57baa56832bf7430d2e1c405888e205fc7d189a2d513f49ec4e8a783",
+  "raw_results_manifest_sha256": "8729d5fd5ab5e09f2356a7683501391286d66c00ef2629640d4d0719056bc6bf"
+ },
+ "settings": {
+  "limits": "Production defaults with one or four threads and explicit cautious or eager counting modes as applicable.",
+  "seed": 7,
+  "seeded_edits": 10,
+  "explicit_rebuild_edits": 3,
+  "order": [
+   "kept",
+   "fresh",
+   "fresh",
+   "kept"
+  ],
+  "horn_rounds": 3,
+  "counting_rounds": 5,
+  "affinity": {
+   "1": [
+    2
+   ],
+   "4": [
+    2,
+    4,
+    6,
+    8
+   ]
+  },
+  "isolated_by": [
+   "benchmark lock",
+   "heavy-work lock"
+  ],
+  "load_samples": "Endpoints only."
+ },
+ "method": "One process per ABBA position. The timer covers classification through taxonomy completion. Kept removals match fresh removals of the same axiom. Kept returns restore the initial ontology. Report medians and observed whole-round ratios. The receiver summaries in the archive preserve their original process-bootstrap intervals.",
+ "verification": {
+  "primary_cells": 12,
+  "same_tier_rebuild_cells": 10,
+  "parity_processes": 22,
+  "matched_removals": 150,
+  "matched_returns": 150,
+  "parity_fields": [
+   "taxonomy",
+   "consistent",
+   "consistency",
+   "complete",
+   "complete_for_taken",
+   "incomplete",
+   "excluded",
+   "required_tier",
+   "actual_tier",
+   "tier_fallbacks"
+  ],
+  "timed_processes": 392,
+  "whole_rounds": 98,
+  "verified_manifest_entries": 420,
+  "primary_reused_operations": 232,
+  "primary_operations": 240
+ },
+ "evidence": {
+  "archive": "receipts.tar.gz",
+  "archive_results_manifest": "results.SHA256SUMS",
+  "package_manifest": "SHA256SUMS",
+  "build": "wally-build.txt",
+  "receiver_command": "run-on-atlas.sh.txt",
+  "receiver_launch": "atlas-launch.txt",
+  "method": "../../RESULTS.md#atlas-confirmation"
+ }
+}

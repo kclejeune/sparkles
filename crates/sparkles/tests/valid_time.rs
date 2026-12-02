@@ -26,7 +26,10 @@ fn definition(query: usize) -> Definition {
 fn options(query: usize, mut given: BTreeMap<String, Value>) -> QueryOptions {
     given.insert("claimGraph".into(), json!(GRAPH));
     QueryOptions {
-        initial_bindings: definition(query).bind(&given, &BTreeMap::new()).unwrap(),
+        initial_bindings: definition(query)
+            .bind(&given, &BTreeMap::new())
+            .unwrap()
+            .initial,
         ..Default::default()
     }
 }
@@ -632,6 +635,7 @@ mod availability {
                     reported_available_at: None,
                 },
                 lineage: Default::default(),
+                was_revision_of: None,
             }],
             claims: vec![ClaimInput {
                 version: RecordVersion::V1,
@@ -700,7 +704,10 @@ mod availability {
             serde_json::from_value(json!({"validAt": PUBLISHED, "policy": "all"})).unwrap();
         given.insert("claimGraph".into(), json!(CLAIMS));
         let opts = QueryOptions {
-            initial_bindings: definition(0).bind(&given, &BTreeMap::new()).unwrap(),
+            initial_bindings: definition(0)
+                .bind(&given, &BTreeMap::new())
+                .unwrap()
+                .initial,
             ..Default::default()
         };
         verdicts(sparkles::sparql::query(snap, resource.query, &opts).unwrap())

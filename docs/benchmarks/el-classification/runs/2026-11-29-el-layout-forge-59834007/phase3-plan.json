@@ -1,0 +1,14 @@
+{"arms": {
+  "5f3f69c2-o": {"bin": "bin/5f3f69c2-o"},
+  "0134cd85-o": {"bin": "bin/0134cd85-o"},
+  "0134cd85-nochain": {"bin": "bin/0134cd85-o", "env": {"SPARKLES_LINEAR_CHAINS": "0"}},
+  "5f3f69c2-pin": {"bin": "bin/5f3f69c2-pin"},
+  "0134cd85-pin": {"bin": "bin/0134cd85-pin"},
+  "b47b582b-o": {"bin": "bin/b47b582b-o"},
+  "89deb60f-o": {"bin": "bin/89deb60f-o"},
+  "b47b582b-pin": {"bin": "bin/b47b582b-pin"},
+  "89deb60f-pin": {"bin": "bin/89deb60f-pin"},
+  "sec-c4": {"bin": "bin/sec-c4"}
+},
+ "cells": [["go.ofn",1,5],["ore_ont_9855.owl",1,5],["ore_ont_13482.owl",4,5]],
+ "rounds": 9}

@@ -343,6 +343,14 @@ pub fn configuration_history(
     crate::store::configuration_history::validate_copy(root, required, &preparation)
 }
 
+/// Like [`configuration_history`], additionally requiring an authenticated
+/// format 2 imported origin closure (`evidence-configuration-history/2`).
+pub fn imported_configuration_history(root: &Path, control: &crate::task::Control) -> Result<()> {
+    let preparation =
+        crate::store::managed_history::administrative_preparation_with(control.clone())?;
+    crate::store::configuration_history::validate_copy_imported(root, &preparation)
+}
+
 /// Check the database at `root` without modifying it. Fails only when `root` is not a
 /// readable directory; everything else is reported in the [`CheckReport`].
 pub fn check(root: &Path, opts: &CheckOptions) -> Result<CheckReport> {
@@ -388,6 +396,7 @@ pub fn check(root: &Path, opts: &CheckOptions) -> Result<CheckReport> {
         done.millis = vocab.millis;
         c.checks.push(done);
         c.patterns(&dir, &gen_name);
+        c.reifiers(&dir, &gen_name);
         // the catalog lags the WAL, so it is read first; the full-text index too
         let catalog = std::fs::read(root.join("commits.bin"));
         let t_text = Instant::now();
@@ -397,6 +406,17 @@ pub fn check(root: &Path, opts: &CheckOptions) -> Result<CheckReport> {
         c.control_keyspace();
         c.catalog(catalog);
         c.text(text);
+        if let Some(id) = c.dataset_id {
+            let warnings = crate::store::text_pins::probe(root, id, c.full);
+            if !warnings.is_empty() {
+                let mut pins = Run::new("snapshot-text");
+                for (file, message) in warnings {
+                    pins.add(Issue::warning(message).file(file));
+                }
+                c.checks
+                    .push(pins.done("snapshot text indexes need attention"));
+            }
+        }
         if let Some(t) = c.checks.iter_mut().find(|x| x.name == "text") {
             t.millis += text_ms;
         }
@@ -743,6 +763,9 @@ impl Checker<'_> {
                 .file("prefixes.json"),
             );
         }
+        if let Err(e) = crate::store::read_index_settings(root) {
+            run.add(Issue::error(e.to_string()).file(crate::store::INDEX_SETTINGS_FILE));
+        }
         // leftovers of interrupted operations
         let cur_no = self.current.as_deref().map(commit::generation_number);
         let mut names: Vec<(String, bool)> = std::fs::read_dir(root)
@@ -781,7 +804,7 @@ impl Checker<'_> {
                     "a generation above CURRENT that open set aside instead of removing; inspect it, then rename it back and point CURRENT at it, or delete it"
                         .to_string(),
                 )
-            } else if n == "text.new" || n == "text.old" {
+            } else if matches!(n.as_str(), "text.new" | "text.old" | "text.configure") {
                 Some("left by an interrupted full-text rebuild; removed on open".to_string())
             } else if n.ends_with(".deleting") {
                 Some("left by an interrupted deletion; safe to remove".to_string())
@@ -1261,6 +1284,67 @@ impl Checker<'_> {
                     "unreadable".to_string()
                 }
             },
+        };
+        self.checks.push(run.done(summary));
+    }
+
+    /// The reifier proposition-term index (`reifiers.bin`): its layout, and in a full
+    /// check its checksum, order and exact entries against POS. A version this build
+    /// does not read is a warning, since claim lookups fall back to scanning.
+    fn reifiers(&mut self, dir: &Path, name: &str) {
+        let mut run = Run::new("reifiers");
+        let file = format!("{name}/{}", crate::reifiers::FILE);
+        let recorded = self.meta.as_ref().and_then(|m| m.reifiers.clone());
+        let fsst = self
+            .meta
+            .as_ref()
+            .is_some_and(|m| m.has_feature(crate::builder::FEATURE_FSST_VOCAB));
+        let summary = match crate::reifiers::ReifierFile::open(dir) {
+            Ok(None) => {
+                if recorded
+                    .as_ref()
+                    .is_some_and(|r| r.entries > 0 || r.bytes > 0)
+                {
+                    run.add(
+                        Issue::warning(
+                            "meta.json records a reifier index but the file is missing: claim lookups fall back to scanning",
+                        )
+                        .file(&file),
+                    );
+                }
+                "none".to_string()
+            }
+            Err(e @ Error::Unsupported(_)) => {
+                run.add(Issue::warning(e.to_string()).file(&file));
+                "not used".to_string()
+            }
+            Err(e) => {
+                run.add(Issue::error(e.to_string()).file(&file));
+                "unreadable".to_string()
+            }
+            Ok(Some(f)) => {
+                if let Some(mismatch) =
+                    crate::reifiers::metadata_mismatch(dir, &f, recorded.as_ref())
+                {
+                    run.add(Issue::error(mismatch).file(&file));
+                }
+                if !self.full {
+                    format!("{} entries, {} bytes", f.entries(), f.bytes())
+                } else {
+                    match crate::reifiers::verify(dir, fsst, MAX_ISSUES) {
+                        Ok((problems, summary)) => {
+                            for p in problems {
+                                run.add(Issue::error(p).file(&file));
+                            }
+                            summary
+                        }
+                        Err(e) => {
+                            run.add(Issue::error(e.to_string()).file(&file));
+                            "unreadable".to_string()
+                        }
+                    }
+                }
+            }
         };
         self.checks.push(run.done(summary));
     }
@@ -2095,6 +2179,20 @@ impl Checker<'_> {
             return;
         }
         let mut run = Run::new("text");
+        if let Some(e) = p.pending_error {
+            run.add(Issue::error(format!("{e}: open fails")).file("text.pending.json"));
+            self.checks
+                .push(run.done("unreadable pending configuration"));
+            return;
+        }
+        if p.pending {
+            let message = if p.pending_installed {
+                "the index matches the pending full-text configuration, which is promoted on open"
+            } else {
+                "an online full-text configuration is pending"
+            };
+            run.add(Issue::warning(message).file("text.pending.json"));
+        }
         if let Some(e) = p.config_error {
             run.add(Issue::error(format!("{e}: open fails")).file("text.json"));
             self.checks.push(run.done("unreadable configuration"));

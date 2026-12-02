@@ -46,7 +46,7 @@ fn selection(ds: &Dataset) -> Value {
 #[test]
 fn inferred_browse_kept_roots_and_children_read_only_pinned_pages() {
     let ds = fixture();
-    call(&ds, "classify", json!({"threads":1})).unwrap();
+    call(&ds, "classify", json!({"threads":1, "assertions":false})).unwrap();
     let head = ds.head_commit().seq;
     let roots = call(
         &ds,
@@ -460,7 +460,7 @@ fn inferred_browse_kept_roots_report_empty_bottom_inconsistent_and_incomplete_ou
         if !data.is_empty() {
             ds.update(&format!("INSERT DATA {{ {data} }}")).unwrap();
         }
-        call(&ds, "classify", json!({"threads":1})).unwrap();
+        call(&ds, "classify", json!({"assertions": false, "threads": 1})).unwrap();
         let page = call(
             &ds,
             "keptClassification",
@@ -484,4 +484,57 @@ fn inferred_browse_kept_roots_report_empty_bottom_inconsistent_and_incomplete_ou
             assert!(page["outcome"]["excludedCount"].as_u64().unwrap() > 0);
         }
     }
+}
+
+#[test]
+fn inferred_browse_at_a_pinned_snapshot_reads_its_own_commit_without_naming_at() {
+    let ds = fixture();
+    materialize(&ds);
+    let snap = ds.store().snapshot();
+    let mut args = json!({"inferences":true, "kind":"objectProperty", "iri":"urn:r"});
+    // the live handle needs an exact commit, which the pinned snapshot names itself
+    assert!(call(&ds, "hierarchy", args.clone()).is_err());
+    let pinned = wire::call_at(
+        &ds,
+        snap.clone(),
+        "hierarchy",
+        &args,
+        &QueryOptions::default(),
+    )
+    .unwrap();
+    args["at"] = json!(format!("commit:{}", snap.commit));
+    let named = call(&ds, "hierarchy", args.clone()).unwrap();
+    assert_eq!(pinned["children"], named["children"]);
+    assert_eq!(pinned["children"][0]["iri"], "urn:q");
+    // the pin's own commit is accepted, and another state is refused
+    assert!(
+        wire::call_at(
+            &ds,
+            snap.clone(),
+            "hierarchy",
+            &args,
+            &QueryOptions::default()
+        )
+        .is_ok()
+    );
+    args["at"] = json!(format!("commit:{}", snap.commit + 1));
+    assert!(
+        wire::call_at(
+            &ds,
+            snap.clone(),
+            "hierarchy",
+            &args,
+            &QueryOptions::default()
+        )
+        .is_err()
+    );
+    let term = wire::call_at(
+        &ds,
+        snap,
+        "term",
+        &json!({"inferences":true, "iri":"urn:i"}),
+        &QueryOptions::default(),
+    )
+    .unwrap();
+    assert_eq!(term["commit"], named["commit"], "{term}");
 }

@@ -1,0 +1,43 @@
+# Q04: Citation accuracy and source lineage audit across passage and JSON Pointer
+# evidence references, distinguishing mirrors (ev:upstreamSource) from primary sources.
+# Structured JSON Pointer references have no ev:passage binding, so their passage
+# columns stay unbound rather than cross-joining unrelated passages.
+PREFIX ev: <urn:x-sparkles:evidence:>
+PREFIX g: <urn:x-sparkles:demo:agent-memory:graph:>
+PREFIX oa: <http://www.w3.org/ns/oa#>
+PREFIX prov: <http://www.w3.org/ns/prov#>
+
+SELECT ?claim ?link ?relation ?ref ?revision ?sourceKey ?contentDigest ?upstreamSource ?sourceFamily ?spanStart ?spanEnd ?exact ?textDigest ?jsonPointer ?valueDigest
+WHERE {
+  GRAPH g:proposals-public {
+    ?link a ev:EvidenceLink ;
+      ev:target ?claim ;
+      ev:evidence ?ref ;
+      ev:relation ?relation .
+    ?ref a ev:EvidenceRef ;
+      ev:sourceRevision ?revision .
+    OPTIONAL { ?ref ev:jsonPointer ?jsonPointer ; ev:valueDigest ?valueDigest }
+  }
+  GRAPH g:sources-public {
+    ?revision a ev:SourceRevision ;
+      ev:sourceKey ?sourceKey ;
+      ev:contentDigest ?contentDigest .
+    OPTIONAL { ?revision ev:upstreamSource ?upstreamSource }
+    OPTIONAL { ?revision ev:sourceFamily ?sourceFamily }
+  }
+  OPTIONAL {
+    GRAPH g:proposals-public {
+      ?ref ev:passage ?passage .
+    }
+    GRAPH g:sources-public {
+      ?passage a ev:Passage ;
+        ev:sourceRevision ?revision ;
+        oa:hasSelector ?selector ;
+        oa:exact ?exact ;
+        ev:textDigest ?textDigest .
+      ?selector oa:start ?spanStart ;
+        oa:end ?spanEnd .
+    }
+  }
+}
+ORDER BY ?claim ?link

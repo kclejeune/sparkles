@@ -1,0 +1,108 @@
+#!/usr/bin/env python3
+"""Interleaved Intel timing of el_classify arms for lane wc-722-el-layout, on forge.
+
+Run from the lane directory inside the unit that holds the bench and heavy locks. The plan
+is plan.json: {"arms": {name: {"bin": path, "env": {...}}}, "cells": [[file, threads, repeat]],
+"rounds": N}. In round r the arms run in the plan's order rotated by r, for every cell.
+One process runs at a time, pinned to cpu 2 on one thread and cpus 2,4,6,8 on four (P-cores
+of separate physical cores), in a 12 GiB scope without swap, under `perf stat` counting
+user-mode P-core events. Each record goes to out/runs.jsonl with the process's JSON line,
+wall time, exit status and counters. After the rounds, one untimed run per file and arm at
+the cell's first thread count writes the taxonomy, and every arm's sorted SHA-256 must agree.
+"""
+import hashlib, json, os, subprocess, sys, time
+
+D = os.path.dirname(os.path.abspath(__file__))
+PERF = "/nix/store/zb9nh6cpjsjbhagci1nmff09fbv4rkaq-perf-linux-7.3.5/bin/perf"
+EVENTS = ",".join(f"cpu_core/{e}/u" for e in (
+    "instructions", "cycles", "idq.dsb_uops", "idq.mite_uops", "frontend_retired.dsb_miss",
+    "icache_data.stalls", "br_misp_retired.all_branches", "baclears.any"))
+plan = json.load(open(os.path.join(D, "plan.json")))
+ARMS = list(plan["arms"])
+OUT = os.path.join(D, "out")
+os.makedirs(OUT, exist_ok=True)
+if os.path.exists(os.path.join(OUT, "runs.jsonl")):
+    sys.exit(f"{OUT}/runs.jsonl exists; a run needs a fresh output directory")
+runs = open(os.path.join(OUT, "runs.jsonl"), "x")
+log = open(os.path.join(OUT, "log.txt"), "a")
+failures = 0
+
+
+def say(msg):
+    log.write(f"{time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())} {msg}\n")
+    log.flush()
+
+
+def run(arm, args, threads, rec, perf=True):
+    global failures
+    a = plan["arms"][arm]
+    cpus = "2" if threads == 1 else "2,4,6,8"
+    csv = os.path.join(OUT, "cur.perf.csv")
+    cmd = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=12G", "-p", "MemorySwapMax=0",
+           "-p", "OOMPolicy=continue", "env", *[f"{k}={v}" for k, v in a.get("env", {}).items()],
+           "timeout", "1800"]
+    if perf:
+        cmd += [PERF, "stat", "-x,", "-e", EVENTS, "-o", csv, "--"]
+    cmd += ["taskset", "-c", cpus, os.path.join(D, a["bin"]), "--threads", str(threads), *args]
+    t0 = time.perf_counter()
+    p = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    wall = time.perf_counter() - t0
+    rec.update(arm=arm, threads=threads, args=args, status=p.returncode, wallS=wall)
+    try:
+        rec["out"] = json.loads(p.stdout.decode().strip().splitlines()[-1])
+    except Exception:
+        rec["out"] = None
+    if perf:
+        c = {}
+        try:
+            for line in open(csv):
+                f = line.strip().split(",")
+                if len(f) > 2 and f[2].startswith("cpu_core/"):
+                    c[f[2][9:].split("/")[0]] = int(f[0]) if f[0].isdigit() else None
+        except OSError:
+            pass
+        rec["perf"] = c
+    if p.returncode != 0 or rec["out"] is None:
+        failures += 1
+        rec["stderr"] = p.stderr.decode(errors="replace")[-2000:]
+    runs.write(json.dumps(rec) + "\n")
+    runs.flush()
+    return rec
+
+
+def main():
+    say(f"start host={os.uname().nodename} arms={','.join(ARMS)} rounds={plan['rounds']}")
+    for rnd in range(1, plan["rounds"] + 1):
+        k = rnd % len(ARMS)
+        order = ARMS[k:] + ARMS[:k]
+        t0 = time.time()
+        for f, t, rep in plan["cells"]:
+            for arm in order:
+                run(arm, ["--repeat", str(rep), os.path.join(D, "files", f)], t,
+                    dict(kind="warm", round=rnd, file=f, repeat=rep))
+        say(f"round {rnd}/{plan['rounds']} order={','.join(order)} seconds={time.time() - t0:.0f} failures={failures}")
+    same = True
+    done = set()
+    for f, t, _ in plan["cells"]:
+        if f in done:
+            continue
+        done.add(f)
+        h = {}
+        for arm in ARMS:
+            tax = os.path.join(OUT, "cur.tax")
+            run(arm, ["--repeat", "1", "--taxonomy", tax, os.path.join(D, "files", f)], t,
+                dict(kind="taxonomy", round=0, file=f, repeat=1), perf=False)
+            try:
+                h[arm] = hashlib.sha256(b"".join(sorted(open(tax, "rb").readlines()))).hexdigest()[:16]
+                os.remove(tax)
+            except OSError:
+                h[arm] = None
+        ok = None not in h.values() and len(set(h.values())) == 1
+        same &= ok
+        say(f"taxonomy {f} {'same' if ok else 'DIFFERENT'} {json.dumps(h)}")
+    say(f"end failures={failures} taxonomies={'same' if same else 'DIFFERENT'}")
+    return 0 if failures == 0 and same else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

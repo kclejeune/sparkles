@@ -1,0 +1,26 @@
+#!/usr/bin/env bash
+# Builds incremental_classify at base 9621fb27 and tip (the exact commit in ~/lanes/wc-1254-r1),
+# then runs the bench4 recipe: 3 rounds, threads 1 and 4, arms base,tip,tip,base, --check.
+set -u
+export PATH=$HOME/.local/share/mise/installs/mr-boxington/1.29.1:$HOME/.local/share/mise/shims:/usr/local/cargo/bin:$PATH
+export MBX_REMOTE_URL=
+out=~/lanes/wc-1254-bench-r1; mkdir -p $out
+for arm in base tip; do
+  dir=~/lanes/wc-1254-r1; [ $arm = base ] && dir=~/lanes/wc-1254-base
+  (cd $dir && echo "== $arm $(git rev-parse HEAD) tree $(git rev-parse HEAD^{tree}) changed $(git status --short | wc -l)" &&
+   systemd-run --user --scope -q -p MemoryMax=12G -p MemorySwapMax=0 -- mbx build --release -p sparkles-owl --example incremental_classify) || exit 1
+  cp $dir/target/release/examples/incremental_classify $out/$arm
+done
+cd $out
+sha256sum base tip ~/bench_el.ofn
+echo "== host $(hostname) nproc $(nproc) load $(cut -d' ' -f1-3 /proc/loadavg)"
+for round in 1 2 3; do
+for t in 1 4; do
+  for arm in base tip tip base; do
+    echo "== run round=$round arm=$arm threads=$t $(date -u +%FT%TZ)"
+    ./$arm --threads $t --edits 10 --seed 7 --check ~/bench_el.ofn
+    echo "== rc=$?"
+  done
+done
+done
+echo "== done $(date -u +%FT%TZ)"

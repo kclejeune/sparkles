@@ -548,3 +548,66 @@ fn rename_response_uses_a_media_type_and_preserves_its_wire_members() {
     assert_eq!(schema["properties"]["name"]["type"], "string");
     assert_eq!(schema["properties"]["renamedFrom"]["type"], "string");
 }
+
+#[test]
+fn durable_work_openapi_describes_authorization_and_event_payloads() {
+    let doc = doc();
+    let paths = &doc["paths"];
+    for (route, method) in [
+        ("/$/jobs/{ds}/deliveries", "get"),
+        ("/$/jobs/{ds}/deliveries/{id}", "post"),
+        ("/$/jobs/{ds}/recurring", "get"),
+        ("/$/jobs/{ds}/recurring/{name}", "put"),
+        ("/$/jobs/{ds}/recurring/{name}", "post"),
+        ("/$/jobs/{ds}/recurring/{name}", "delete"),
+    ] {
+        assert_eq!(
+            paths[route][method]["x-sparkles-permission"], "admin",
+            "{route} {method}"
+        );
+    }
+    let schemas = &doc["components"]["schemas"];
+    assert_eq!(
+        schemas["JobPublish"]["properties"]["deliveries"]["maxItems"],
+        16
+    );
+    assert!(
+        schemas["JobDelivery"]["properties"]
+            .get("payload")
+            .is_none()
+    );
+}
+
+/// A stored update runs through the executor of `/{ds}/update`, so the stored POST run
+/// declares every query parameter that `/{ds}/update` declares.
+#[test]
+fn the_stored_post_run_takes_the_update_parameters() {
+    let doc = doc();
+    let names = |path: &str| -> BTreeSet<String> {
+        doc["paths"][path]["post"]["parameters"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|p| match p.get("$ref") {
+                Some(r) => resolve(&doc, r.as_str().unwrap()).unwrap(),
+                None => p,
+            })
+            .filter(|p| p["in"] == "query")
+            .map(|p| p["name"].as_str().unwrap().to_string())
+            .collect()
+    };
+    let update = names("/{ds}/update");
+    let stored = names("/{ds}/queries/{name}");
+    let missing: Vec<_> = update.difference(&stored).collect();
+    assert!(missing.is_empty(), "the stored POST run lacks {missing:?}");
+}
+
+#[test]
+fn change_request_merge_dry_run_is_nullable_boolean() {
+    let built = doc();
+    let schema = &built["components"]["schemas"]["ChangeRequestMerge"];
+    assert_eq!(
+        schema["properties"]["dryRun"]["type"],
+        json!(["boolean", "null"])
+    );
+}

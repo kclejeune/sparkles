@@ -2,7 +2,7 @@
 //! query memory pool with its admission queue (spec X08 §2 to §4).
 
 use crate::Cli;
-use crate::ratelimit::{Class, classify};
+use crate::ratelimit::Class;
 use crate::state::AppState;
 use axum::extract::{MatchedPath, Request, State};
 use axum::middleware::Next;
@@ -267,7 +267,7 @@ pub fn current_grant() -> Option<Arc<PoolGrant>> {
 /// queue.
 pub async fn admit(State(st): State<Arc<AppState>>, req: Request, next: Next) -> Response {
     let route = req.extensions().get::<MatchedPath>().map(|m| m.as_str());
-    let class = classify(route, req.method(), req.uri(), req.headers());
+    let class = crate::ratelimit::classify_request(route, &req);
     let limit = match class {
         Some(Class::Query) => st.limits.max_query_body_bytes,
         Some(Class::Update) => st.limits.max_update_body_bytes,
@@ -309,7 +309,15 @@ fn data_write(
         return false;
     }
     match route {
-        Some("/{ds}/upload" | "/{ds}/patch" | "/{ds}/data" | "/{ds}/{*graph}") => true,
+        Some(
+            "/{ds}/upload"
+            | "/{ds}/patch"
+            | "/{ds}/data"
+            | "/{ds}/{*graph}"
+            | "/$/sources/{ds}/load"
+            | "/$/sources/{ds}/manifests/{commit}/reload"
+            | "/$/resources/{id}/versions/{version}/bundle/{ds}",
+        ) => true,
         Some("/{ds}") => {
             let has = |k: &str| {
                 form_urlencoded::parse(uri.query().unwrap_or("").as_bytes()).any(|(a, _)| a == k)

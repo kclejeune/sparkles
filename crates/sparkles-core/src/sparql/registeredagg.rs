@@ -21,7 +21,7 @@ fn dispatch<T>(
     ctx.check().inspect_err(|error| {
         ctx.fail_extension(ScalarError::from_engine(error));
     })?;
-    let _owner = CallbackGuard::enter(ctx);
+    let _owner = CallbackGuard::enter(ctx)?;
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(call))
         .unwrap_or_else(|_| Err(ScalarError::Execution("aggregate callback panicked".into())));
     if let Err(error) = &result {
@@ -49,14 +49,11 @@ impl Drop for OwnedAccumulator<'_> {
     fn drop(&mut self) {
         // Drop must run even when check() already fails. It must also remain
         // guarded: application destructors may otherwise reenter the writer.
-        let _owner = CallbackGuard::enter(self.ctx);
-        if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(self.inner.take())))
-            .is_err()
-        {
-            self.ctx.fail_extension(ScalarError::Execution(
-                "aggregate accumulator destructor panicked".into(),
-            ));
-        }
+        CallbackGuard::drop_owned(
+            self.ctx,
+            self.inner.take(),
+            "aggregate accumulator destructor panicked",
+        );
     }
 }
 
@@ -183,7 +180,8 @@ fn aggregate_inner(
             distinct_charge.add(32)?;
             seen.insert(id);
         }
-        let Some(term) = ctx.term(id) else {
+        let decode = ctx.charge(0)?;
+        let Some(term) = ctx.term_checked_into(id, &decode)? else {
             domain_error = true;
             continue;
         };
@@ -192,6 +190,7 @@ fn aggregate_inner(
             error.engine()
         })?;
         let _input = ctx.charge(bytes)?;
+        drop(decode);
         remember_blank_nodes(ctx, &term, &mut blanks, &blank_charge)?;
         let context = AggregateContext {
             scalar: ScalarContext { ctx },

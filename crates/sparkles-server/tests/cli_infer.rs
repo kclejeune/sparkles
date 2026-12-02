@@ -8,7 +8,12 @@ const BIN: &str = env!("CARGO_BIN_EXE_sparkles");
 
 #[track_caller]
 fn expect(args: &[&str], code: i32) -> Output {
-    let o = Command::new(BIN).args(args).output().unwrap();
+    let o = Command::new(BIN)
+        .args(args)
+        .env_remove("RUST_BACKTRACE")
+        .env_remove("RUST_LIB_BACKTRACE")
+        .output()
+        .unwrap();
     assert_eq!(
         o.status.code(),
         Some(code),
@@ -47,7 +52,10 @@ fn infer_runs_incrementally() {
         ],
         0,
     );
-    let o = expect(&["infer", "--loc", &db, "--profile", "rdfs-simple"], 0);
+    let o = expect(
+        &["infer", "run", "--loc", &db, "--profile", "rdfs-simple"],
+        0,
+    );
     let e = stderr(&o);
     assert!(
         e.contains("incremental: 1 explicit triples added, 1 removed") && e.contains("-2"),
@@ -88,6 +96,70 @@ fn infer_runs_incrementally() {
         "{}",
         stderr(&o)
     );
+}
+
+#[test]
+fn infer_run_materializes_before_checking_with_the_default_profile() {
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path().join("data.ttl");
+    std::fs::write(
+        &data,
+        "@prefix ex: <http://ex.org/> .
+         @prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .
+         @prefix owl: <http://www.w3.org/2002/07/owl#> .
+         ex:Cat owl:disjointWith ex:Dog . ex:Kitten rdfs:subClassOf ex:Cat .
+         ex:tom a ex:Kitten, ex:Dog .",
+    )
+    .unwrap();
+    let db = dir.path().join("db");
+    let args = [
+        "--loc",
+        db.to_str().unwrap(),
+        "--check",
+        "--checks",
+        "disjoint-classes",
+        "--closure",
+        "none",
+        "--format",
+        "json",
+    ];
+    expect(&["load", "--loc", args[1], data.to_str().unwrap()], 0);
+
+    let legacy = expect(&[&["infer"][..], &args].concat(), 0);
+    let report: serde_json::Value = serde_json::from_slice(&legacy.stdout).unwrap();
+    assert_eq!(report["status"], "none-found", "{report}");
+    assert!(!db.join("reasoning.json").exists());
+
+    let log = ["log", "--loc", args[1], "--format", "json"];
+    let before = expect(&log, 0).stdout;
+    let invalid = expect(
+        &[&["infer", "run"][..], &args, &["--timeout", "NaN"]].concat(),
+        2,
+    );
+    assert!(invalid.stdout.is_empty());
+    assert!(
+        stderr(&invalid).contains("--timeout"),
+        "{}",
+        stderr(&invalid)
+    );
+    assert_eq!(expect(&log, 0).stdout, before);
+    assert!(!db.join("reasoning.json").exists());
+
+    let run = expect(&[&["infer", "run"][..], &args].concat(), 1);
+    let report: serde_json::Value = serde_json::from_slice(&run.stdout).unwrap();
+    assert_eq!(report["status"], "violations-found", "{report}");
+    assert_eq!(
+        report["findings"][0]["basis"], "uses-inferences",
+        "{report}"
+    );
+    assert!(
+        stderr(&run).contains("inferred triples"),
+        "{}",
+        stderr(&run)
+    );
+    let record: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(db.join("reasoning.json")).unwrap()).unwrap();
+    assert_eq!(record["profile"], "rdfs", "{record}");
 }
 
 /// `--max-inferred` sets the limit of a run, a run past it fails with the limit and how to

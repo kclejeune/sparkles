@@ -1,0 +1,33 @@
+#!/usr/bin/env bash
+# Part 6 final A/B, TBox (bench_el.ofn) and ABox (bench_abox.ofn, --abox) inputs; A/B of kept EL edits: base e45808db (~/lanes/wc-1365/base) against the tip in ~/lanes/wc-1365/wt,
+# incremental_classify --edits 10 --seed 7 --check, 3 rounds, threads 1 and 4, arms base,tip,tip,base.
+set -u
+export PATH=$HOME/.local/share/mise/installs/mr-boxington/1.29.1:$HOME/.local/share/mise/shims:/usr/local/cargo/bin:$PATH
+export MBX_REMOTE_URL=
+exec 8>/tmp/sparkles-boat.lock 9>~/lanes/.heavy.lock
+flock 8; flock 9
+out=~/lanes/wc-1365/bench; mkdir -p $out
+[ -d ~/lanes/wc-1365/base ] || git -C ~/sparkles worktree add -q --detach ~/lanes/wc-1365/base wc-1365-base
+for arm in base tip; do
+  dir=~/lanes/wc-1365/wt; [ $arm = base ] && dir=~/lanes/wc-1365/base
+  (cd $dir && echo "== $arm $(git rev-parse HEAD) tree $(git rev-parse HEAD^{tree}) write-tree $(git add -A && git write-tree) changed $(git status --short | wc -l)" &&
+   systemd-run --user --scope -q -p MemoryMax=12G -p MemorySwapMax=0 -- mbx build --release -p sparkles-owl --example incremental_classify 2>&1 | grep -v Compiling | tail -2) || exit 1
+  cp $dir/target/release/examples/incremental_classify $out/$arm
+done
+cd $out
+sha256sum base tip ~/bench_el.ofn ~/bench_abox.ofn
+echo "== host $(hostname) nproc $(nproc) load $(cut -d' ' -f1-3 /proc/loadavg)"
+for input in tbox abox; do
+  file=~/bench_el.ofn; flag=; [ $input = abox ] && { file=~/bench_abox.ofn; flag=--abox; }
+  exec > ~/lanes/wc-1365/bench-p6-$input.log 2>&1
+  for round in 1 2 3; do
+  for t in 1 4; do
+    for arm in base tip tip base; do
+      echo "== run round=$round arm=$arm threads=$t $(date -u +%FT%TZ)"
+      ./$arm --threads $t --edits 10 --seed 7 --check $flag $file
+      echo "== rc=$?"
+    done
+  done
+  done
+  echo "== done $(date -u +%FT%TZ)"
+done

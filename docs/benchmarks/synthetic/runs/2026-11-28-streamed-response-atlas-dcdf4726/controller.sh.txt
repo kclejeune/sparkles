@@ -1,0 +1,181 @@
+#!/usr/bin/env bash
+# Item 534 atlas confirmation controller. Runs on stanley as the systemd user unit
+# wa-534-stream-atlas-controller. It waits for wally's named build, verifies and fetches
+# both binaries, retires wally's scratch, stages atlas, queues the atlas timing unit,
+# waits for it, archives the results, retires atlas's scratch and writes the analysis.
+# Every step is skipped on a rerun once its receipt exists, so a restart resumes.
+set -euo pipefail
+lane=$(cd "$(dirname "$0")" && pwd)
+cd "$lane"
+exec >> controller.log 2>&1
+finish() {
+    code=$?
+    printf 'CONTROLLER-DONE %s at %s\n' "$code" "$(date -u +%FT%TZ)"
+    printf '%s\n' "$code" > controller.exit.tmp
+    mv controller.exit.tmp controller.exit
+}
+trap finish EXIT
+trap 'exit 143' TERM
+rm -f controller.exit
+worktree=/home/kclejeune/repositories/github.com/kclejeune/sparkles/.artifacts/worktrees/wa-534-stream-atlas
+data=/home/kclejeune/.cache/sparkles-nsc/data/people-100000.nt.zst
+data_sha=befe6b2d417c379b1abf871abe95b8e8712637ad02f479c2aeffa735b188f4d3
+unit=wa-534-stream-atlas-timing
+remote=/home/kclejeune/lanes/wa-534-stream-atlas
+ssh_cmd=(ssh -o BatchMode=yes -o ConnectTimeout=20 -o ServerAliveInterval=30 -o ServerAliveCountMax=6)
+log() { printf '%s %s\n' "$(date -u +%FT%TZ)" "$*"; }
+log "controller start"
+
+# ---- 1. wally build
+if [ ! -f build/binaries.sha256 ]; then
+    log "waiting for wally build unit wa-534-stream-atlas-build"
+    rc=255
+    for attempt in $(seq 1 120); do
+        set +e
+        "${ssh_cmd[@]}" wally 'bash -s' <<'WAIT'
+set -eu
+lane="$HOME/lanes/wa-534-stream-atlas"
+while [ ! -f "$lane/build.exit" ]; do
+    pid=$(systemctl --user show wa-534-stream-atlas-build.service -p MainPID --value 2>/dev/null || echo 0)
+    if [ "${pid:-0}" -gt 0 ]; then
+        tail --pid="$pid" -f /dev/null
+    else
+        sleep 5
+        [ -f "$lane/build.exit" ] || { echo "wally build unit has no main process and no exit receipt"; exit 7; }
+    fi
+done
+WAIT
+        rc=$?
+        set -e
+        [ "$rc" -eq 255 ] || break
+        log "wally ssh dropped (attempt $attempt); retrying in 60 s"
+        sleep 60
+    done
+    [ "$rc" -eq 0 ] || { log "wally wait failed with $rc"; exit "$rc"; }
+    rm -rf build
+    mkdir -p build
+    "${ssh_cmd[@]}" wally 'cd ~/lanes/wa-534-stream-atlas && exec tar -cf - \
+        build.exit build.log build.manifest \
+        base.rustc tip.rustc base.cargo tip.cargo base.profile tip.profile \
+        base.elf-comment tip.elf-comment binaries.sha256 gc.log' | tar -x -C build
+    test "$(cat build/build.exit)" = 0
+    cmp build/base.profile build/tip.profile
+    cmp build/base.rustc build/tip.rustc
+    cmp build/base.cargo build/tip.cargo
+    cmp build/base.elf-comment build/tip.elf-comment
+    for arm in base tip; do
+        "${ssh_cmd[@]}" wally "cd ~/lanes/wa-534-stream-atlas/$arm && export PATH=\"\$(cat ../ssh-path):\$HOME/lanes/wa-534-stream-atlas/bin\" CARGO_BUILD_JOBS=8 MBX_LEARNED_INCREMENTAL=false && unset CARGO_TARGET_DIR MBX_CACHE_DIR && python3 scripts/bench-gate.py build-config release --cargo 'build --release -p sparkles-server --locked'" > "build/$arm.build-config"
+    done
+    log "wally build verified"
+fi
+if [ ! -f bins/sparkles-tip ] || ! (cd bins && sha256sum --status -c ../build/binaries.sha256); then
+    mkdir -p bins
+    scp -q wally:lanes/wa-534-stream-atlas/sparkles-base wally:lanes/wa-534-stream-atlas/sparkles-tip bins/
+    (cd bins && sha256sum -c ../build/binaries.sha256)
+    log "binaries fetched and verified"
+fi
+
+# ---- 2. stage atlas
+if [ ! -f atlas-staged ]; then
+    if "${ssh_cmd[@]}" atlas "test -e $remote || systemctl --user cat $unit.service >/dev/null 2>&1"; then
+        log "atlas already has $remote or $unit; reconcile by hand before staging again"
+        exit 8
+    fi
+    echo "$data_sha  $data" | sha256sum -c
+    rm -rf stage
+    mkdir -p stage/queries stage/scripts
+    P=$(sed -n "s/^P='\(.*\)'$/\1/p" "$worktree/scripts/bench.sh")
+    while IFS=$'\t' read -r n q; do
+        printf '%s%s' "$P" "$q" > "stage/queries/$n.rq"
+    done < <(sed -n "s/^add \([a-z0-9-]*\) '\(.*\)'$/\1\t\2/p" "$worktree/scripts/bench.sh")
+    test "$(find stage/queries -name '*.rq' | wc -l)" = 31
+    cp "$worktree"/scripts/{nsc-bench-remote.sh,nsc-bench-summary.py,bench-gate.py,bench-answers.py,mbx-policy-key.py} stage/scripts/
+    # Tip (dcdf4726) rejects symlink store paths with ENOTDIR; open the real STORE_OF directory.
+    sed -i 's|--loc bench="stores/\$1"|--loc bench="stores/${STORE_OF[$1]}"|' stage/scripts/nsc-bench-remote.sh
+    grep -qF -- '--loc bench="stores/${STORE_OF[$1]}"' stage/scripts/nsc-bench-remote.sh
+    cp timing.sh select-rerun.py stage/
+    ln bins/sparkles-base stage/sparkles-base
+    ln bins/sparkles-tip stage/sparkles-tip
+    cp build/binaries.sha256 stage/binaries.sha256
+    ln "$data" stage/data.nt.zst
+    echo "$data_sha  data.nt.zst" > stage/data.sha256
+    (cd stage && sha256sum queries/*.rq scripts/* timing.sh select-rerun.py) > stage/harness.sha256
+    "${ssh_cmd[@]}" atlas "mkdir -p $remote"
+    tar -C stage -chf - . | zstd -q -T2 -1 |
+        "${ssh_cmd[@]}" atlas "flock -w 28800 \$HOME/lanes/.bench.lock nice -n 19 sh -c 'zstd -qdc | tar -x -C $remote'"
+    "${ssh_cmd[@]}" atlas "cd $remote && sha256sum -c --quiet binaries.sha256 data.sha256 harness.sha256 && echo staged"
+    date -u +%FT%TZ > atlas-staged
+    log "atlas staged"
+fi
+if [ ! -f wally-closure.txt ]; then
+    "${ssh_cmd[@]}" wally 'set -eu
+        if systemctl --user is-active --quiet wa-534-stream-atlas-build.service; then exit 1; fi
+        rm -rf "$HOME/lanes/wa-534-stream-atlas"
+        test ! -e "$HOME/lanes/wa-534-stream-atlas"
+        PATH="$HOME/.nix-profile/bin:/etc/profiles/per-user/kclejeune/bin:/run/current-system/sw/bin:$PATH" mbx gc --max-size 20G || true
+        echo "Wally build unit inactive; lane scratch removed and mbx gc run at $(date -u +%FT%TZ)"
+        df -h / | tail -1' | tee wally-closure.txt
+fi
+if [ ! -f atlas-launched ]; then
+    "${ssh_cmd[@]}" atlas "test ! -e $remote/timing.log && ! systemctl --user cat $unit.service >/dev/null 2>&1 && systemd-run --user --unit=$unit -p MemoryMax=12G -p MemorySwapMax=2G -p OOMPolicy=continue -p RuntimeMaxSec=9h --setenv=MBX_REMOTE_URL= bash $remote/timing.sh"
+    date -u +%FT%TZ > atlas-launched
+    log "atlas unit $unit queued"
+fi
+
+# ---- 3. wait for atlas
+rc=255
+for attempt in $(seq 1 240); do
+    set +e
+    "${ssh_cmd[@]}" atlas "bash -s" <<WAIT
+set -eu
+while [ ! -f $remote/timing.exit ]; do
+    pid=\$(systemctl --user show $unit.service -p MainPID --value 2>/dev/null || echo 0)
+    if [ "\${pid:-0}" -gt 0 ]; then
+        tail --pid="\$pid" -f /dev/null
+    else
+        sleep 5
+        [ -f $remote/timing.exit ] || { echo "atlas unit has no main process and no exit receipt"; exit 7; }
+    fi
+done
+WAIT
+    rc=$?
+    set -e
+    [ "$rc" -eq 255 ] || break
+    log "atlas ssh dropped (attempt $attempt); retrying in 60 s"
+    sleep 60
+done
+[ "$rc" -eq 0 ] || { log "atlas wait failed with $rc"; exit "$rc"; }
+log "atlas unit finished"
+
+# ---- 4. archive and retire
+archive=atlas-run.tar.zst
+if [ ! -f "$archive.sha256" ]; then
+    "${ssh_cmd[@]}" atlas "set -euo pipefail
+        if systemctl --user is-active --quiet $unit.service; then exit 1; fi
+        tar -C $remote --exclude=./sparkles-base --exclude=./sparkles-tip --exclude=./data.nt.zst \
+            --exclude='cells/*/data.nt.zst' --exclude='cells/*/data.nt' --exclude='cells/*/stores' \
+            --exclude='cells/*/srv' --exclude='cells/*/bin-*' --exclude='cells/*/A' --exclude='cells/*/B' --exclude=__pycache__ -cf - ." | zstd -q -T2 -o "$archive.tmp"
+    zstd -qt "$archive.tmp"
+    mv "$archive.tmp" "$archive"
+    sha256sum "$archive" > "$archive.sha256"
+    rm -rf atlas
+    mkdir -p atlas
+    zstd -qd -c "$archive" | tar -x -C atlas
+    log "atlas results archived"
+fi
+if [ ! -f atlas-closure.txt ]; then
+    "${ssh_cmd[@]}" atlas "set -eu
+        if systemctl --user is-active --quiet $unit.service; then exit 1; fi
+        test -z \"\$(ss -Hltn 'sport = :31534')\"
+        rm -rf $remote
+        test ! -e $remote
+        echo \"Atlas timing unit inactive; port 31534 has no listener; lane scratch removed at \$(date -u +%FT%TZ)\"" | tee atlas-closure.txt
+fi
+rm -rf stage
+
+# ---- 5. analysis
+if [ -f analyze.py ]; then
+    python3 analyze.py atlas > analysis.md 2> analysis.err || log "analysis failed; see analysis.err"
+    log "analysis written"
+fi
+test "$(cat atlas/timing.exit)" = 0

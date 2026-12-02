@@ -1,0 +1,107 @@
+{
+  "suite": "rooted-atmost-agreement",
+  "scale": "130 at-most and 218 qualified at-most residual configurations, 150 sampled complete configurations of each set, and 5,263 complete one-thread configurations and 12 f1 fixture configurations timed",
+  "host": "Boat bx_7ghn4kdv",
+  "source": {
+    "commit": "ae227098c1b6402a3104dfe51dae2551ef17b6f2",
+    "tree": "1612d0922c2b508edc59b58f5cc31a8d45965878",
+    "binary_sha256": "b45540d2f6a1db0c4d1f3d6b03bb5aa3b01f96a2355afd9bd212a36c29f97bbc",
+    "sources_sha256": {
+      "crates/sparkles-owl/src/classify/dl_rules.rs": "a0cb416abd2362b69be8dbdad45f53aab29a0379b9c978f8e784e31c9f47f5f8",
+      "crates/sparkles-owl/src/classify/dl_root.rs": "3a52c65cbbfdfbb25e5d4937473052a4b0f1d7e31ca3da41a6047f0b36fe301a"
+    },
+    "compared_with": "runs/2026-11-28-counting-products-boat/record.json, tip 9d7d4a853b1c0129ffdd53c6523886e493abf371"
+  },
+  "method": "Rust 1.99.1, Mr. Boxington 1.29.1, mbx build --release -j 8 -p sparkles-owl --example el_classify at the commit on the worker, which ran no other work. The inputs were regenerated with the item 1229 generators beside their HermiT 1.4.5.519 references. harness/keyhunt.py runs hunt.py's classification and HermiT check on exact (file, configuration) keys with --rooted --counting and default bounds, four at a time. B1 ran the residual keys of the earlier record, the configurations that item 1229's baseline 05e2278e completed correctly and 9d7d4a85 did not, and 150 complete configurations of each set sampled with seed 1232, and compared each row with the earlier record's tip rows. B2 ran the residual keys with SPARKLES_ROOTED_ATMOST=0, SPARKLES_ROOTED_SHARED_FACTS=1, SPARKLES_ROOTED_MERGE=1 and SPARKLES_ROOTED_EQ_KNOWN=1. B3 ran harness/timeab.py, one run at a time, with SPARKLES_ROOTED_GROUND_PRUNE unset (A) and =0 (B) in the order A, B, B, A per case: one round over the 5,263 configurations on one thread with cautious expansion that the earlier record's tip completed, and ten rounds over the three f1 fixtures with --rooted --counting and --rooted on one thread with both strategies. Wall time comes from the parent and maximum resident memory from wait4. Boat timings are approximate and are not compared with any other host.",
+  "raw_sha256": "e28a6ac30fb8c456a611e7cd0946c85fa7f603aaf1df05093b63e21da4c08476",
+  "results": {
+    "b1": {
+      "residual": {
+        "at": 130,
+        "atq": 218,
+        "same_claim_dlwork_conclusions": {
+          "at": 130,
+          "atq": 218
+        }
+      },
+      "sampled_complete": {
+        "at": 150,
+        "atq": 150,
+        "same_claim_dlwork_conclusions": {
+          "at": 150,
+          "atq": 150
+        },
+        "checked": {
+          "at": 150,
+          "atq": 150
+        },
+        "hits": 0
+      },
+      "note": "B1 compares claim, dlWork and conclusions with the earlier tip rows; the sampled complete rows were also checked against HermiT"
+    },
+    "b2_residual_finish": {
+      "SPARKLES_ROOTED_ATMOST=0": {
+        "at": 130,
+        "atq": 214,
+        "checked": {
+          "at": 130,
+          "atq": 214
+        },
+        "hits": 0,
+        "not_finished_note": "q2001212 on 1e and 4e and q2002464 on 1 and 4 give the same row as with the rule on: dlOverBudget and one axiom outside"
+      },
+      "SPARKLES_ROOTED_SHARED_FACTS=1": {
+        "at": 10,
+        "atq": 80,
+        "checked": {
+          "at": 10,
+          "atq": 80
+        },
+        "hits": 0
+      },
+      "SPARKLES_ROOTED_MERGE=1": {
+        "at": 0,
+        "atq": 0
+      },
+      "SPARKLES_ROOTED_EQ_KNOWN=1": {
+        "at": 0,
+        "atq": 0
+      }
+    },
+    "b3_ground_prune_ab": {
+      "generated_complete_cfg1": {
+        "cases": 5263,
+        "median_wall_sum_s": {
+          "prune": 39.352,
+          "no_prune": 39.308
+        },
+        "prune_arm_round_sums_s": [
+          39.489,
+          39.216
+        ],
+        "no_prune_arm_round_sums_s": [
+          39.334,
+          39.282
+        ],
+        "max_rss_sum_ratio": 1.0002,
+        "both_arms_complete": 5263,
+        "taxonomy_checked": false
+      },
+      "generated_dlwork_changed": {
+        "cases": 233,
+        "dlwork_ratio": 0.9819,
+        "median_wall_sum_s": {
+          "prune": 6.702,
+          "no_prune": 6.71
+        }
+      },
+      "f1": {
+        "cases": 12,
+        "rounds": 10,
+        "completed_wall_ratio": 1.0008,
+        "same_completion_and_dlwork": 12,
+        "all_cases_wall_sum_ratio": 1.0001
+      }
+    }
+  }
+}

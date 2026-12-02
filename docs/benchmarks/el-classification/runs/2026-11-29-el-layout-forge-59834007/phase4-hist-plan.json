@@ -1,0 +1,7 @@
+{"arms": {
+  "5f3f69c2-o": {"bin": "bin/5f3f69c2-o"},
+  "b47b582b-o": {"bin": "bin/b47b582b-o"},
+  "cand": {"bin": "bin/r2-cand"}
+},
+ "cells": [["go.ofn",1,5],["ore_ont_9855.owl",1,5],["ore_ont_13482.owl",4,5]],
+ "rounds": 9}

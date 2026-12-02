@@ -1,0 +1,111 @@
+@prefix ops: <urn:x-sparkles:demo:agent-memory:vocab#> .
+@prefix ev: <urn:x-sparkles:evidence:> .
+@prefix sh: <http://www.w3.org/ns/shacl#> .
+@prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .
+@prefix xsd: <http://www.w3.org/2001/XMLSchema#> .
+
+<urn:x-sparkles:demo:agent-memory:shapes:v2>
+    rdfs:label "Northwind Platform Operations Memory Shapes (v2)"@en ;
+    rdfs:comment "SHACL Core validation constraints paired with ops-memory ontology v2.0.0."@en .
+
+ops:ServiceShape
+    a sh:NodeShape ;
+    sh:targetClass ops:Service ;
+    sh:nodeKind sh:IRI ;
+    sh:property [
+        sh:path rdfs:label ;
+        sh:minCount 1 ;
+        sh:message "Every service must carry at least one rdfs:label." ;
+    ] ;
+    sh:property [
+        sh:path ops:ownedBy ;
+        sh:class ops:Team ;
+        sh:nodeKind sh:IRI ;
+        sh:minCount 1 ;
+        sh:maxCount 1 ;
+        sh:message "Every service must name exactly one owning ops:Team." ;
+    ] ;
+    sh:property [
+        sh:path ops:serviceTier ;
+        sh:datatype xsd:string ;
+        sh:in ( "tier-0" "tier-1" "tier-2" ) ;
+        sh:minCount 1 ;
+        sh:maxCount 1 ;
+        sh:message "ops:serviceTier must be one of tier-0, tier-1, or tier-2." ;
+    ] ;
+    sh:property [
+        sh:path ops:retentionDays ;
+        sh:datatype xsd:integer ;
+        sh:minInclusive 1 ;
+        sh:maxInclusive 3650 ;
+        sh:maxCount 1 ;
+        sh:message "ops:retentionDays must be an integer between 1 and 3650." ;
+    ] .
+
+ops:CriticalServiceShape
+    a sh:NodeShape ;
+    sh:targetClass ops:CriticalService ;
+    sh:nodeKind sh:IRI ;
+    sh:property [
+        sh:path ops:retentionDays ;
+        sh:datatype xsd:integer ;
+        sh:minInclusive 90 ;
+        sh:minCount 1 ;
+        sh:maxCount 1 ;
+        sh:message "Critical services under v2 require ops:retentionDays >= 90." ;
+    ] .
+
+ops:TeamShape
+    a sh:NodeShape ;
+    sh:targetClass ops:Team ;
+    sh:nodeKind sh:IRI ;
+    sh:property [
+        sh:path rdfs:label ;
+        sh:minCount 1 ;
+        sh:message "Every team must carry at least one rdfs:label." ;
+    ] ;
+    sh:property [
+        sh:path ops:escalationChannel ;
+        sh:datatype xsd:string ;
+        sh:pattern "^(pagerduty|opsgenie|slack):[a-z0-9][a-z0-9_-]{1,63}$" ;
+        sh:minCount 1 ;
+        sh:maxCount 1 ;
+        sh:message "Every team in v2 must specify a canonical ops:escalationChannel." ;
+    ] .
+
+ops:IncidentShape
+    a sh:NodeShape ;
+    sh:targetClass ops:Incident ;
+    sh:nodeKind sh:IRI ;
+    sh:property [
+        sh:path rdfs:label ;
+        sh:minCount 1 ;
+        sh:message "Every incident must carry an rdfs:label." ;
+    ] ;
+    sh:property [
+        sh:path ops:affectsService ;
+        sh:class ops:Service ;
+        sh:nodeKind sh:IRI ;
+        sh:minCount 1 ;
+        sh:message "Every incident must identify at least one affected ops:Service." ;
+    ] ;
+    sh:property [
+        sh:path ops:incidentSeverity ;
+        sh:datatype xsd:string ;
+        sh:in ( "sev-1" "sev-2" "sev-3" ) ;
+        sh:minCount 1 ;
+        sh:maxCount 1 ;
+        sh:message "ops:incidentSeverity must be sev-1, sev-2, or sev-3." ;
+    ] .
+
+ops:ScopedClaimShape
+    a sh:NodeShape ;
+    sh:targetClass ev:Claim ;
+    sh:nodeKind sh:IRI ;
+    sh:property [
+        sh:path ops:domainScope ;
+        sh:nodeKind sh:IRI ;
+        sh:minCount 1 ;
+        sh:maxCount 1 ;
+        sh:message "Claims submitted under the ops-memory policy must declare exactly one ops:domainScope IRI." ;
+    ] .

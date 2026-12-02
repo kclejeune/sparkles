@@ -1,108 +1,102 @@
 # Usage
 
-Start with [getting started and operations](GETTING-STARTED.md) for a first query,
-deployment and security guidance. This guide covers running and operating Sparkles in
-detail. Its sections are grouped by task. The
-first group covers the server, the command-line tools, maintenance, backups and outbound
-requests. The next ones cover branches, path search, graph algorithms and embeddings,
-then the web UI, then the MCP server, agent memory and the model-backed features. The
-last two groups cover embedding the library, the Python, JVM, JavaScript and Rust
-clients, and deployment with Docker, Kubernetes, NixOS and Home Manager.
-[API.md](API.md) specifies the HTTP API, and [DEVELOPMENT.md](DEVELOPMENT.md) covers
-building from source and testing.
+This is the operational reference for running Sparkles as a server, using its CLI tools,
+embedding its libraries, connecting AI agents, and deploying to production. Start with
+[GETTING-STARTED.md](GETTING-STARTED.md) for a five-minute quick start, evaluation and
+security checklist. See [API.md](API.md) for exact HTTP contracts,
+[ARCHITECTURE.md](ARCHITECTURE.md) for engine internals, and
+[DEVELOPMENT.md](DEVELOPMENT.md) for building from source and testing.
 
 Sparkles is experimental. The on-disk format, HTTP API and CLI may change between commits
 without a migration path, so keep backups of anything you cannot regenerate.
 
+## Quick navigation
+
+| Area | Start here | Key topics |
+|---|---|---|
+| **Server & security** | [Running the server](#running-the-server) | [Network exposure](#network-exposure), [TLS](#tls), [Endpoints](#endpoints-and-operations), [Write previews](#previewing-a-write), [Fuseki & Jena clients](#fuseki-and-jena-clients), [Migrating from Fuseki](#migrating-from-fuseki), [Graph & triple access](#restricting-users-to-some-graphs), [`serve` options](#serve-options), [Memory & caches](#memory-and-caches) |
+| **CLI & data tools** | [Command-line tools](#command-line-tools) | [File tools (`convert`, `qparse`)](#file-tools), [SHACL & ShEx](#validating-with-shacl-and-shex), [Stored queries](#stored-queries), [Incremental views](#incremental-views), [GraphQL](#graphql), [CSV/TSV](#loading-csv-and-tsv), [R2RML/RML/YARRRML](#mappings-r2rml-rml-and-yarrrml), [Formatting](#formatting), [Linting](#linting) |
+| **Versioning, branches & analytics** | [Branches and merges](#branches-and-merges) | [Branches, relink, merge & revert](#branches-and-merges), [Path search](#finding-paths), [Graph algorithms](#graph-algorithms), [Embeddings on write](#embeddings-computed-on-write), [Local embedding models](#local-embedding-models) |
+| **Backups & maintenance** | [Backup repositories](#backup-repositories) | [Automatic compaction](#automatic-compaction), [Encrypted repositories](#encrypted-repositories), [Checking a database](#checking-a-database), [Upgrading databases](#upgrading-databases), [Outbound SERVICE/LOAD](#outbound-requests-service-and-load), [Notifications](#sending-notifications), [Durable jobs](#running-durable-jobs) |
+| **Web UI** | [The Explore overview](#the-explore-overview) | [Arcs on the map](#arcs-on-the-map), [Facets](#facets-and-use-in-query), [Embedding map](#the-embedding-map), [Pattern pane](#the-pattern-pane), [Lenses](#lenses-on-the-graph), [Validation overlay](#the-validation-overlay), [Editing forms](#editing-forms), [Time slider](#the-time-slider) |
+| **MCP & AI agents** | [MCP server (LLM agents)](#mcp-server-llm-agents) | [MCP over HTTP](#over-http), [OAuth](#connecting-with-oauth), [Agent memory](#agent-memory), [Session transcripts](#session-transcripts), [Document ingestion](#ingesting-documents-in-the-server), [Asking questions with a model](#asking-questions-with-a-model), [Community reports (GraphRAG)](#community-reports-graphrag) |
+| **Embeddings & bindings** | [Embedding the library](#embedding-the-library) | [Rust library](#embedding-the-library), [Python](#python), [JVM (Apache Jena)](#jvm-apache-jena), [JavaScript & TypeScript](#javascript-and-typescript), [Rust HTTP client](#rust-client) |
+| **Deployment** | [Docker](#docker) | [Docker & Compose](#docker), [Kubernetes (Helm)](#kubernetes-helm), [NixOS](#deploying-on-nixos), [Home Manager](#home-manager) |
+
+### Full section index
+
 **Running and operating the server**
 
 * [Running the server](#running-the-server)
-  * [Network exposure](#network-exposure)
-  * [TLS](#tls)
-  * [Endpoints and operations](#endpoints-and-operations)
-  * [Previewing a write](#previewing-a-write)
-  * [Fuseki and Jena clients](#fuseki-and-jena-clients)
-  * [Migrating from Fuseki](#migrating-from-fuseki)
-  * [Restricting users to some graphs](#restricting-users-to-some-graphs)
-  * [Hiding some triples from some users](#hiding-some-triples-from-some-users)
-  * [`serve` options](#serve-options)
+  * [Publishing linked data](#publishing-linked-data)
+  * [Network exposure](#network-exposure) · [Limits that are off by default](#limits-that-are-off-by-default) · [TLS](#tls)
+  * [Endpoints and operations](#endpoints-and-operations) · [Previewing a write](#previewing-a-write)
+  * [Fuseki and Jena clients](#fuseki-and-jena-clients) · [Migrating from Fuseki](#migrating-from-fuseki)
+  * [Restricting users to some graphs](#restricting-users-to-some-graphs) · [Hiding some triples from some users](#hiding-some-triples-from-some-users)
+  * [`serve` options](#serve-options) · [Threads on hybrid processors](#threads-on-hybrid-processors) · [Memory and caches](#memory-and-caches)
 * [Command-line tools](#command-line-tools)
-  * [Shell completions and man pages](#shell-completions-and-man-pages)
-  * [Constraints next to the counts](#constraints-next-to-the-counts)
-  * [What each class uses, and what changed](#what-each-class-uses-and-what-changed)
-  * [File tools](#file-tools)
-  * [Validating with SHACL and ShEx](#validating-with-shacl-and-shex)
-  * [Authoring SHACL shapes](#authoring-shacl-shapes)
-  * [Drafting shapes from the data](#drafting-shapes-from-the-data)
-  * [Stored queries](#stored-queries)
-  * [DESCRIBE modes](#describe-modes)
-  * [GraphQL](#graphql)
-  * [Loading CSV and TSV](#loading-csv-and-tsv)
-* [Formatting](#formatting)
-* [Linting](#linting)
+  * [Shell completions and man pages](#shell-completions-and-man-pages) · [Constraints next to the counts](#constraints-next-to-the-counts) · [What each class uses, and what changed](#what-each-class-uses-and-what-changed)
+  * [File tools](#file-tools) · [Validating with SHACL and ShEx](#validating-with-shacl-and-shex) · [Authoring SHACL shapes](#authoring-shacl-shapes) · [Drafting shapes from the data](#drafting-shapes-from-the-data)
+  * [Stored queries](#stored-queries) · [Incremental views](#incremental-views) · [DESCRIBE modes](#describe-modes) · [Aggregate errors](#aggregate-errors)
+  * [GraphQL](#graphql) · [Loading CSV and TSV](#loading-csv-and-tsv) · [Mappings (R2RML, RML and YARRRML)](#mappings-r2rml-rml-and-yarrrml)
+* [Formatting](#formatting) · [Linting](#linting)
 * [Automatic compaction](#automatic-compaction)
 * [Backup repositories](#backup-repositories)
-* [Checking a database](#checking-a-database)
-* [Upgrading databases](#upgrading-databases)
+  * [Encrypted repositories](#encrypted-repositories) · [Encrypted repositories in the server](#encrypted-repositories-in-the-server)
+* [Checking a database](#checking-a-database) · [Upgrading databases](#upgrading-databases)
 * [Outbound requests (SERVICE and LOAD)](#outbound-requests-service-and-load)
   * [Correlated, bulk and cached SERVICE](#correlated-bulk-and-cached-service)
 * [Sending notifications](#sending-notifications)
 
-**Working with the data**
+**Versioning, branches, analytics and embeddings**
 
 * [Branches and merges](#branches-and-merges)
 * [Finding paths](#finding-paths)
+  * [Finding paths in Explore](#finding-paths-in-explore) · [Finding paths on the query page](#finding-paths-on-the-query-page)
 * [Graph algorithms](#graph-algorithms)
-* [Embeddings computed on write](#embeddings-computed-on-write)
-* [Local embedding models](#local-embedding-models)
+* [Embeddings computed on write](#embeddings-computed-on-write) · [Local embedding models](#local-embedding-models)
 
 **The web UI**
 
-* [The Explore overview](#the-explore-overview)
-* [Arcs on the map](#arcs-on-the-map)
-* [Facets and Use in query](#facets-and-use-in-query)
-* [The embedding map](#the-embedding-map)
-* [The Pattern pane](#the-pattern-pane)
-* [Lenses on the graph](#lenses-on-the-graph)
-  * [Algorithm lenses](#algorithm-lenses)
-* [The validation overlay](#the-validation-overlay)
-* [Editing forms](#editing-forms)
-* [The time slider](#the-time-slider)
+* [The Explore overview](#the-explore-overview) · [Arcs on the map](#arcs-on-the-map) · [Facets and Use in query](#facets-and-use-in-query) · [The embedding map](#the-embedding-map)
+* [The Pattern pane](#the-pattern-pane) ([The plan on the pattern](#the-plan-on-the-pattern))
+* [Lenses on the graph](#lenses-on-the-graph) ([Algorithm lenses](#algorithm-lenses) · [Why is this inferred?](#why-is-this-inferred))
+* [The validation overlay](#the-validation-overlay) · [Editing forms](#editing-forms)
+* [The time slider](#the-time-slider) ([Commit diffs on the graph](#commit-diffs-on-the-graph))
 
 **Agents and models**
 
 * [MCP server (LLM agents)](#mcp-server-llm-agents)
-  * [Connecting with OAuth](#connecting-with-oauth)
-  * [Handing a query to the web UI](#handing-a-query-to-the-web-ui)
-  * [Agent memory grants](#agent-memory-grants)
+  * [Over HTTP](#over-http) · [Connecting with OAuth](#connecting-with-oauth) · [Handing a query to the web UI](#handing-a-query-to-the-web-ui) · [Agent memory grants](#agent-memory-grants)
 * [Agent memory](#agent-memory)
+  * [Session transcripts](#session-transcripts) · [Reviewing imported memory in the terminal](#reviewing-imported-memory-in-the-terminal) · [Exporting memory](#exporting-memory) · [Local use and output](#local-use-and-output)
+  * [Ingesting documents and reviewing memory](#ingesting-documents-and-reviewing-memory) · [Ingesting documents in the server](#ingesting-documents-in-the-server) · [Maintaining agent memory](#maintaining-agent-memory)
 * [Asking questions with a model](#asking-questions-with-a-model)
-  * [The Settings tab](#the-settings-tab)
-  * [Escalation](#escalation)
-  * [The Ask bar](#the-ask-bar)
-  * [Measuring models](#measuring-models)
+  * [Turning on the assistant in the server](#turning-on-the-assistant-in-the-server) · [Changing dataset settings from the command line](#changing-dataset-settings-from-the-command-line) · [The Settings tab](#the-settings-tab) · [Declared prefixes](#declared-prefixes)
+  * [Changing models and keys at runtime](#changing-models-and-keys-at-runtime) · [Provider presets](#provider-presets) · [Internal certificates and TLS options](#internal-certificates-and-tls-options) · [Prompt caching](#prompt-caching)
+  * [Escalation](#escalation) · [The Ask bar](#the-ask-bar) · [Measuring models](#measuring-models) · [Explaining a query](#explaining-a-query)
 * [Community reports (GraphRAG)](#community-reports-graphrag)
 
 **Libraries and clients**
 
 * [Embedding the library](#embedding-the-library)
+  * [Incremental query execution](#incremental-query-execution) · [Registered scalar functions](#registered-scalar-functions) · [Registered aggregates](#registered-aggregates) · [Registered property functions](#registered-property-functions) · [Dataset administration](#dataset-administration) · [Library errors](#library-errors)
 * [Python](#python)
+  * [Async datasets and cursors](#async-datasets-and-cursors) · [Datasets, loading and queries](#datasets-loading-and-queries) · [Terms](#terms) · [Quads and transactions](#quads-and-transactions) · [Catalog and administration handles](#catalog-and-administration-handles) · [History, snapshots and clones](#history-snapshots-and-clones) · [Search indexes and write-time validation](#search-indexes-and-write-time-validation) · [Query builder](#query-builder) · [rdflib](#rdflib) · [Errors and threads](#errors-and-threads)
 * [JVM (Apache Jena)](#jvm-apache-jena)
-  * [Opening a Jena dataset](#opening-a-jena-dataset)
-  * [Jena transactions](#jena-transactions)
-  * [Jena queries and updates](#jena-queries-and-updates)
-  * [Loads, receipts and the TDB2 import](#loads-receipts-and-the-tdb2-import)
-  * [Blank node labels](#blank-node-labels)
-  * [Jena exceptions](#jena-exceptions)
-  * [Differences from TDB2](#differences-from-tdb2)
+  * [Reading a kept classification on the JVM](#reading-a-kept-classification-on-the-jvm) · [Opening a Jena dataset](#opening-a-jena-dataset) · [Jena transactions](#jena-transactions) · [Jena queries and updates](#jena-queries-and-updates) · [Loads, receipts and the TDB2 import](#loads-receipts-and-the-tdb2-import) · [Catalog, history and administration](#catalog-history-and-administration) · [Fuseki assembler](#fuseki-assembler) · [Blank node labels](#blank-node-labels) · [Jena exceptions](#jena-exceptions) · [Differences from TDB2](#differences-from-tdb2)
 * [JavaScript and TypeScript](#javascript-and-typescript)
 * [Rust client](#rust-client)
+  * [Queries and updates](#queries-and-updates) · [Graph Store, uploads and the admin API](#graph-store-uploads-and-the-admin-api) · [Other SPARQL servers](#other-sparql-servers) · [Credentials, retries and deadlines](#credentials-retries-and-deadlines) · [Blocking](#blocking)
 
 **Deployment**
 
 * [Docker](#docker)
+  * [Images and variants](#images-and-variants) · [Compose profiles](#compose-profiles) · [Network exposure in a container](#network-exposure-in-a-container) · [Authentication in a container](#authentication-in-a-container) · [Configuring the container](#configuring-the-container) · [Upgrading the container](#upgrading-the-container) · [Backing up the container's data](#backing-up-the-containers-data)
 * [Kubernetes (Helm)](#kubernetes-helm)
+  * [Installing the chart](#installing-the-chart) · [Settings, models and secrets](#settings-models-and-secrets) · [Configuration reload](#configuration-reload) · [Local models](#local-models) · [OCR in Kubernetes](#ocr-in-kubernetes) · [Upgrades and backups](#upgrades-and-backups) · [Resources](#resources)
 * [Deploying on NixOS](#deploying-on-nixos)
+  * [Model providers and credentials](#model-providers-and-credentials) · [Local embedding models on NixOS](#local-embedding-models-on-nixos) · [Declarative dataset settings](#declarative-dataset-settings) · [Shutdown](#shutdown)
 * [Home Manager](#home-manager)
 
 ## Running the server
@@ -117,6 +111,10 @@ out.
 ```sh
 sparkles serve --data ./data --port 3030   # UI at http://localhost:3030/ui/
 ```
+
+Set `--port 0` to let the operating system choose the TCP port. The server logs the
+bound address on stderr during startup when INFO logging is enabled. Use `/$/ready` to check when the
+datasets are open.
 
 The server and CLI use [mimalloc](https://github.com/microsoft/mimalloc) as their
 allocator. It comes from the `mimalloc` cargo feature of `sparkles-server`, which is on
@@ -533,7 +531,11 @@ happens to materialized inferences, and the limits.
 | `--outbound-request-timeout S` | 4 × `--outbound-timeout` (`240`) | Time that all the SERVICE calls and LOADs of one query or update may take, summed. |
 | `--service-bulk-size N` | `10` | Inputs per request of `SERVICE <loop:bulk:…>` (see [Correlated and cached SERVICE](#correlated-bulk-and-cached-service)). |
 | `--service-bulk-max N` | `100` | The most inputs per request of any bulk SERVICE. `bulk+n` is capped to it. |
+| `--service-parallel-max N` | `4` | The most requests of one `SERVICE <loop:parallel+n:…>` in flight at once. `parallel+n` is capped to it. |
 | `--service-cache-mb N` | `64` (`small`: `16`) | The cache of remote results that `SERVICE <cache:…>` uses, for the whole server. `0` turns it off. A global flag. |
+| `--service-cache-ttl S` | `3600` | Seconds a cached remote result answers after it was stored, unless the dataset's `service-cache.json` sets another. `0` keeps entries until they are evicted. A global flag. |
+| `--service-cache-disk-mb N` | `256` | The disk a persistent dataset's SERVICE cache may take when its `service-cache.json` sets `disk` without `diskMb`. A global flag. |
+| `--service-cache-mgmt` | off | Let callers with `admin` on a dataset remove their entries of its SERVICE cache with `se:cacheRm`. A global flag. |
 | `--cache-mb N` | `1024` (`small`: `256`) | The block cache, for the whole server. A global flag. |
 | `--no-warm-up` | | Skip the query that `serve` runs before it reports ready. That query reads no data, runs on a scratch in-memory dataset and is neither logged nor counted, and it builds the state the query path builds once, so that the first request after a start does not wait for it. See [Memory and caches](#memory-and-caches). |
 | `--no-code-prefault` | | Do not map the executable's code into memory at start. Without the flag, a background thread maps it so that the first requests do not fault it in, which adds about 100 MB of shared file pages to the resident set. The kernel can reclaim those pages under memory pressure. |
@@ -547,13 +549,14 @@ happens to materialized inferences, and the limits.
 | `--shex-max-import-mb N` | `16` | Most schema text that the imports of one ShEx schema may read, from files and the network together. `shex validate` and `validation` take it too. |
 | `--shex-import-timeout S` | `10` | Time that one http(s) import may take. The import is also held to `--outbound-timeout` and the request's budget. |
 | `--load-dir DIR` | | Let `LOAD <file:…>` read the regular files under `DIR`, with symbolic links resolved and nothing outside it. Without this flag, the server refuses file loads. |
+| `--git-sync-root DIR` | | Let datasets sync from the Git repositories under `DIR`, each named relative to it in the dataset's `git-sync.json`. Without this flag, the server refuses Git sync remotes. |
 | `--embedding-secret NAME=SOURCE` | | A secret that vector indexes may name as their embedding API key: `NAME=env:VARIABLE` or `NAME=file:PATH`, read when a request is made. Repeatable. See [Embeddings computed on write](#embeddings-computed-on-write). |
 | `--no-embedding` | | Compute no embeddings. No worker sends text to a provider, and searches cannot pass text. The configurations are kept. |
 | `--wal-prealloc-kb N` | `4096` | The most a write-ahead log grows ahead of its commits at once, as zero bytes written and synced in advance; `0` means each commit appends to the file. A commit that overwrites preallocated bytes syncs them without a file-system journal commit, which on ext4 and XFS is faster and no longer waits behind other files' writeback. On Linux, a commit of up to 64 KiB that lands inside preallocated space is written with `O_DIRECT` and `O_DSYNC`, which the device can complete as a forced-unit-access write instead of a full cache flush. The update vocabulary `delta.vocab` grows the same way, by up to 1 MiB at a time, and a commit that adds terms writes them as one checksummed chunk with `O_DIRECT` and `O_DSYNC` at the same time as its log records, so it no longer waits for a journal commit either. Commit messages and digests in `annotations.bin` grow the same way, by up to 256 KiB at a time, and a record that fits is written with `O_DIRECT` and `O_DSYNC`, by an ordinary commit before its log records and by a group commit fence at the same time as its records. A file system that refuses direct I/O falls back to buffered writes and `fdatasync`. The log ends at its last commit and the vocabulary at its last chunk for readers, backups and the quota, and the annotations end at their last record for readers and the quota, while a backup of a running store copies their zeros too. A close trims the zeros. A global flag. |
 | `--no-group-commit` | | Give every commit its own synchronization. By default concurrent commits of a persistent dataset share one, and each is acknowledged only once it is durable. Datasets with a full-text, spatial or embedding index group their commits too, except while a full-text index recovers or rebuilds, or while a spatial index builds or after its build failed. Grouping holds up to 64 commits or 4 MiB of log records per dataset in memory, plus the speculative snapshots of the commits in flight. `SPARKLES_GROUP_COMMIT=off`, `false`, `no` or `0` does the same, and an unrecognised value logs a warning and is ignored. Node takes `groupCommit: false` and Python `group_commit=False`. The JVM library has no option and always groups a persistent dataset. A global flag. |
-| `--no-patterns` | | Build no predicate patterns (`patterns.bin`) when a bulk load or a compaction writes a generation. Predicate listings and `spk:hasPredicate` then read the permutations. A global flag. |
+| `--no-patterns` | | This global flag skips predicate patterns unless dataset index settings enable them. Predicate listings read the permutations when the tables are absent. |
 | `--pattern-memory-mb N` | `1024` | Memory for the distinct predicate patterns while a bulk load or a compaction builds them. A generation that needs more is built without patterns, the reason is logged and kept in its `meta.json`, and queries read the permutations. A global flag. |
-| `--vocab-codec front\|fsst` | | How a bulk load or a full compaction stores the vocabulary. `front` front-codes the keys. `fsst` also compresses each key's suffix with FSST when that makes it shorter, with symbol tables in `vocab.fsst`, which makes the generation index format 4. Releases that read only format 3 cannot open it. Without the flag, a new database is front-coded and a compaction keeps the codec of the generation it replaces. A compaction asked for another codec rebuilds the generation in full. A global flag. |
+| `--vocab-codec front\|fsst` | | This global flag sets the default vocabulary codec for each build. Both codecs use index format 5, and a rebuild with no configured codec inherits its current codec. A codec switch requires a full compaction. |
 | `--max-prefixes N` | `1000` | Prefixes per dataset; `0` means unlimited. A global flag. A new prefix past the limit is refused with `400`, and loaded data stops adding its prefixes. Declared prefixes count toward the limit, and well-known ones do not. |
 | `--reason-cache-triples N` | `10000000` | The largest closure of a materialization that a dataset keeps in memory, so that the next re-run or automatic run updates it incrementally. The limit counts the closure's derived triples, which take about 40 bytes each, and the input graphs are read from the store's indexes. With `0`, a run reads the closure back from a persistent dataset, and an in-memory dataset runs in full. |
 | `--reason-threads N` | half the cores | The threads that materializations evaluate rules on. All runs share this pool, so a run leaves the other cores to queries and writes. A request's `threads` field can ask for fewer. Runs are admitted in arrival order while their threads fit the pool, so a run that asks for fewer threads waits until they are free, and runs that use the whole pool run together. With `0`, runs use the pool that queries also use. |
@@ -597,8 +600,8 @@ does not change it. The first run in each mode is slower than the later ones, so
 whose runs in both modes are quick settles only once the slower mode has run twice, and
 until then its next run goes to the mode that lost with one run. A text therefore runs
 at most twice in its slower mode. The remembered times do not age. The server remembers up to 4,096
-texts and forgets all of them at once when a new text arrives after that, and roadmap
-item 577 covers aging. On forge, DBpedia's
+texts and forgets all of them at once when a new text arrives after that ([ROADMAP.md](ROADMAP.md),
+item 577). In local measurements on an Intel Core i5-13500, DBpedia's
 `births-by-decade` at 50M triples takes 3.2 ms as a cursor and 1.8 ms eagerly, and it
 runs eagerly after its first run. An eager trial that outgrows its memory budget runs
 again with automatic execution within the same deadline and budgets, and the text keeps
@@ -614,17 +617,16 @@ On Linux, the kernel lists the two kinds of core of an Intel hybrid processor in
 `/sys/devices/cpu_core/cpus` and `/sys/devices/cpu_atom/cpus`. When both lists exist
 and the server may run on cores of both kinds, `--request-cpus auto` runs request work
 on the performance cores, and the query pool leaves one CPU free for every four
-efficiency cores, or part of four. The pool's threads run on every CPU. On forge, an
-Intel Core i5-13500 with six performance cores of two logical CPUs each and eight
-efficiency cores, the pool has 18 threads. The third instance of BSBM BI `q3` at 10M
-then takes 23 to 24 ms in every server process, against 37 to 44 ms with
-`--request-cpus all`.
+efficiency cores, or part of four. The pool's threads run on every CPU. On a 14-core
+Intel Core i5-13500 (six performance cores of two logical CPUs each and eight
+efficiency cores), the pool has 18 threads, and the third instance of BSBM BI `q3` at 10M
+takes 23 to 24 ms in every server process against 37 to 44 ms with `--request-cpus all`.
 
 The performance cores hold only so many requests at once. Request work runs there while
 at most one request per physical performance core is in flight, counting the request
 itself and every response still being sent, and runs on every CPU when more are. A
 thread moves when it starts a request's work, and only when the load asks for the other
-placement. On a host with forge's processor, four readers and a writer get 1,019 reads a
+placement. On that hybrid processor, four readers and a writer get 1,019 reads a
 second against 977 with `--request-cpus all`, and sixteen readers get as many reads and
 writes as with every CPU. The [hybrid placement
 run](benchmarks/writes/runs/2026-11-02-hybrid-mixed-atlas/README.md) records the
@@ -649,9 +651,11 @@ SERVICE entries of one dataset only.
 
 Demand reasoning has a separate process-wide cache of derived tables, set by
 `--derived-table-cache-mb`. Its default is 256 MiB in either profile, and zero disables
-retention. This limit bounds the retained-table estimate, which counts a shared chunk
-for each cached table holding it and is not RSS. Queries may keep tables alive after
-eviction. Operators with the metrics permission see its configured capacity, estimated
+retention. This limit bounds the calibrated retained-table estimate across deduplicated
+shared tables and chunks, spare vector capacity, cache-key strings, hash-table capacity,
+and allocator metadata, and is not RSS. Queries may keep tables alive after eviction,
+which reduces the cache's eviction allowance until those queries finish. Operators with
+the metrics permission see its configured capacity, estimated
 bytes, table count, hits and misses in `/$/stats` and `/$/server/memory`. Other dataset
 readers do not receive those process-wide counters. The host-derived query pool leaves
 out this configured cache beside the storage caches.
@@ -673,10 +677,10 @@ in the page cache. The next start with `--prewarm` becomes ready as fast as with
 then reads the list on one background thread at a lower CPU priority, and logs `prewarm
 of /NAME finished` with what it read and how long it took. It stops when the block
 cache is full or the server shuts down, and it ignores a list that a compaction made
-stale. On forge at 10.5M, with the list of a warm pass, a cold `star-lookup` took 3.3 ms
-instead of 11.4 ms after a background read of 15 ms, and the time to ready stayed at
-52 ms. The prewarm reads data that the next queries may never touch, so it is off by
-default.
+stale. In local measurements at 10.5M triples with the list from a warm pass, a cold
+`star-lookup` took 3.3 ms instead of 11.4 ms after a 15 ms background read, and time to
+ready stayed at 52 ms. Because prewarm reads data that upcoming queries may never touch,
+it is off by default.
 
 Two steps that `serve` takes by default shorten the first request after a start without
 reading any data. Before the server reports ready, it runs one query that reads nothing
@@ -720,7 +724,37 @@ disk, is passed over with a warning and the server runs without spill. A sort th
 on eight, holding about 50 MB where an in-memory sort holds 580 MB. The details are in
 [API.md](API.md#disk-spill).
 
+## Publishing linked data
+
+Register a vocabulary with a namespace and the datasets and graphs that hold its
+terms. Serve IRI lookups through `/$/ld` or `/$/ld/ns/{prefix}`. The
+[resource catalog API](API.md#resource-catalog) manages the registration.
+
+Open `/$/ld/resources/{id}/doc` to browse a registered vocabulary or dataset, or
+`/$/ontology/{ds}/doc` to document the asserted ontology of a server dataset.
+Use `download=true` to save a standalone HTML file. Exporting with an administrator's
+session includes all data that session can query, so use a caller with the intended
+reader's permissions when preparing a restricted export.
+
+```sh
+curl -o anatomy.html 'http://localhost:3030/$/ld/resources/anatomy/doc?download=true'
+curl 'http://localhost:3030/$/ld/search?q=cardiac&ontology=anatomy&mode=prefix'
+```
+
+Point OLS clients at `http://localhost:3030/ols4/api` for search, autocomplete,
+ontology metadata and term hierarchy. Supply the same credentials the client would
+use for a dataset query. The [publishing API](API.md#linked-data-publishing) lists
+the routes and their parameters.
+
 ## Command-line tools
+
+Run `sparkles --help` to find commands by task. Use `sparkles help COMMAND` for a
+command's arguments, or `sparkles serve --help` for server options grouped by purpose.
+
+Ontology classification includes assertions unless you pass `--no-assertions`.
+See [default rule selection](reasoning/README.md#owl-2-classification),
+[pinned kept reads](API.md#reading-a-kept-classification) and
+[automatic classification after restart](API.md#automatic-classification).
 
 The equivalents of Jena's `tdb2.*` and `arq` tools work on a database directory
 directly. A running server locks the databases it holds, so use the HTTP API instead, or
@@ -746,6 +780,9 @@ sparkles dump    --loc db --out dump.trig.gz  # syntax from the extension too, o
 sparkles dump    --loc db --format ttl --merge   # every graph as one Turtle graph
 sparkles dump    --loc db --format nt --graph http://ex.org/g   # one graph's triples
 sparkles dump    --server URL --dataset ds --out ds.rt   # a server's dataset, in RDF Thrift
+sparkles git write-tree --loc db --out tree/  # canonical per-graph Turtle/N-Quads tree (--branch, --at, --syntax)
+sparkles git verify     --dir tree/           # stream-verify manifest, layout, checksums and RDF (--no-checksums)
+sparkles git export     --loc db --out repo/  # export branch history to Git (--branch, --git-branch, --mode commits|squash)
 sparkles backup  --loc db --out backups/      # zstd; --compress gzip --level 9, --threads 8
 sparkles clone   --loc db --to sandbox        # independent copy (same blank nodes, new dataset id)
 sparkles clone   --loc db --to part --graph default --graph 'http://ex.org/g/*'   # some graphs only
@@ -753,49 +790,53 @@ sparkles stats   --loc db                     # --patterns adds the predicate pa
 sparkles log     --loc db                     # commit history (works next to a running server)
 sparkles diff    --loc db 41 42               # what commit 42 changed, as + and - N-Quads lines
 sparkles check   --loc db                     # verify the files, read-only (--quick, --format json)
-sparkles infer   --loc db --profile owl-rl    # materialize inferences, updating the last run when it can
-sparkles infer   --loc db --profile owl-rl --full   # materialize in full
+sparkles infer run --loc db --profile owl-rl    # materialize inferences, updating the last run when it can
+sparkles infer run --loc db --profile owl-rl --full   # materialize in full
+sparkles infer run --loc db --profile owl-rl --check  # materialize, then check
 sparkles infer   --loc db --status            # are the inferences up to date?
-sparkles infer   --loc db --check             # OWL 2 RL inconsistency checks (exit 1 on violations)
+sparkles infer   --loc db --check             # check the current data (exit 1 on violations)
 sparkles infer   --loc db --why 'ex:tom a ex:Animal'   # derivation trees of an inferred triple (exit 1 on none)
-sparkles infer   --loc db --profile owl-rl --threads 8   # evaluate the rules on 8 threads
-sparkles infer   --loc db --profile rdfs --max-inferred 200000000   # allow 200 million derived triples
-sparkles infer   --loc db --vocab geosparql --geo-default-geometry   # + GeoSPARQL axioms, default geometries
-sparkles infer   --loc db --ontology-graph http://ex.org/onto --imports fetch   # input graphs and owl:imports
-sparkles ontology summary --loc db             # OWL 2 header, axiom and entity counts, unmapped triples
-sparkles ontology axioms  --loc db --type SubClassOf --about http://ex.org/Person   # functional-style syntax (--format json)
-sparkles ontology check   --loc db --profile el,rl   # OWL 2 profile checks (exit 1 when outside one)
+sparkles infer run --loc db --profile owl-rl --threads 8   # evaluate the rules on 8 threads
+sparkles infer run --loc db --profile rdfs --max-inferred 200000000   # allow 200 million derived triples
+sparkles infer run --loc db --vocab geosparql --geo-default-geometry   # + GeoSPARQL axioms, default geometries
+sparkles infer run --loc db --ontology-graph http://ex.org/onto --imports fetch   # input graphs and owl:imports
+sparkles ontology summary  --loc db --inferences   # OWL 2 header, axiom and entity counts, unmapped triples, inference freshness
+sparkles ontology axioms   --loc db --type SubClassOf --about http://ex.org/Person   # functional-style syntax (--format json|owx|omn|obo|obographs, --inferences)
+sparkles ontology entities --loc db --kind Class --inferences   # list declared or inferred entities (--format text|json)
+sparkles ontology entity   ex:Professor --loc db --assertions --inferences   # entity report by IRI or prefixed name (--format text|json)
+sparkles ontology check    --loc db --profile el,rl --inferences   # OWL 2 profile checks (exit 1 when outside one)
 sparkles ontology check   onto.ttl --profile all     # check a file without a database
 sparkles ontology edit    --loc db --add new.json --remove old.json   # JSON axioms, in one commit
-sparkles ontology classify --loc db --format text   # OWL 2 EL taxonomy (exit 1 when unsatisfiable)
-sparkles ontology classify go.ofn > go-taxonomy.ofn  # classify a file without a database
+sparkles ontology classify --loc db --format text   # OWL 2 taxonomy (exit 1 when unsatisfiable)
+sparkles ontology classify --loc db --no-assertions   # the terminology alone, without the assertions
+sparkles ontology classify go.ofn > go-taxonomy.ofn  # classify a file without a database (--format ofn|owx|omn|obo|obographs)
+sparkles ontology classify go.ofn --el-only --format text   # OWL 2 EL rules alone: ELK's taxonomy
 sparkles ontology classify --loc db --target http://ex.org/taxonomy   # write the taxonomy to a graph
 sparkles ontology classify dl.ofn --timeout 10 --partial --format json   # what 10 s proved (exit 2 when partial)
-sparkles ontology reason --input go.owl --output go-reasoned.ofn   # robot reason: the ontology with its inferred axioms
-sparkles ontology reason --input go.owl --reasoner ELK --output go-elk.ofn   # OWL 2 EL rules alone: ROBOT's output with ELK
-sparkles ontology reduce --input x.owl --output y.ofn   # robot reduce: without the entailed subclass axioms
-sparkles ontology relax  --input x.owl --output y.owl   # robot relax: subclass axioms from equivalences
-sparkles ontology reason --input x.owl relax reduce --output y.owl   # a chain in one process, as ROBOT runs it
+sparkles ontology dl-query "partOf some Cell" --loc db                   # DL query in Manchester syntax (--syntax functional|json, --file, --server)
+sparkles ontology parse "partOf some Cell" --loc db --format ofn         # parse Manchester syntax (--as axiom|dataRange|individual|literal)
+sparkles ontology reason --input go.owl --output go-reasoned.ofn   # robot reason: writes .ofn, .owx, .omn, .obo, .json, .owl, .ttl or .nt (optional .gz)
+sparkles ontology reason --input go.owl --reasoner ELK --output go-elk.obo   # OWL 2 EL rules alone, writing OBO 1.4
+sparkles ontology reduce --input x.owl --output y.json   # robot reduce: without the entailed subclass axioms, writing OBO Graphs JSON
+sparkles ontology relax  --input x.owl --output y.owx    # robot relax: subclass axioms from equivalences, writing OWL/XML
+sparkles ontology reason --input x.owl relax reduce --output y.omn   # a chain in one process, writing Manchester OWL syntax
 sparkles ontology materialize --input go.owl --term BFO:0000050 --output y.ofn   # robot materialize: direct part-of superclasses
 sparkles ontology materialize --input x.owl --term-file terms.txt reduce --output y.ofn   # properties from a file, then reduce
-sparkles text-index --loc db                  # full-text index: --predicate, --exclude-graph, --language en|all,
-                                              #   --language fr=french-light (a tag with an analyzer),
-                                              #   --rebuild, --status, --disable, --text-dicts DIR
-sparkles text-dict fetch ja-dict              # dictionary of ja-dict, zh-dict or ko-dict: download, verify,
-                                              #   compile and install (--dir DIR or --data DATA)
-sparkles text-dict install zh-dict --from dict.txt --license LICENSE   # from a local source
-sparkles text-dict list                       # the installed dictionaries, checked (--json)
-sparkles geo-index  --loc db                  # spatial index: --predicate, --feature-link, --exclude-graph, --wgs84,
-                                              #   --distance geodesic|haversine, --rebuild, --status (JSON), --disable
-sparkles vector create --loc db --name emb --predicate http://example.org/emb --dim 384
-                                              # vector index with an HNSW graph: --metric, --m, --ef-construction,
-                                              #   --ef-search, --exact-threshold, --no-hnsw
-sparkles vector list|status|rebuild|drop --loc db [--name emb]   # or --server URL --dataset NAME
-sparkles vector create --loc db --name docs --predicate http://example.org/emb --dim 768 \
+sparkles index text build --loc db --predicate http://www.w3.org/2000/01/rdf-schema#label --language en
+sparkles index text status --loc db
+sparkles index geo build --loc db --wgs84
+sparkles index geo rebuild --loc db
+sparkles index dict fetch ja-dict
+sparkles index dict install zh-dict --from dict.txt --license LICENSE
+sparkles index dict list --json
+sparkles index vector create --loc db --name emb --predicate http://example.org/emb --dim 384
+sparkles index vector list --loc db
+sparkles index vector status --server URL --dataset NAME --name emb
+sparkles index vector create --loc db --name docs --predicate http://example.org/emb --dim 768 \
     --embed-url http://127.0.0.1:11434/v1/embeddings --embed-model nomic-embed-text \
-    --embed-from http://www.w3.org/2000/01/rdf-schema#label   # an index that computes its vectors
-sparkles vector embed   --loc db              # embed the text that waits, then exit
-sparkles vector reembed --loc db --name docs  # embed every text again (a new model behind the name)
+    --embed-from http://www.w3.org/2000/01/rdf-schema#label
+sparkles index vector embed --loc db
+sparkles index vector reembed --loc db --name docs
 sparkles quota   --loc db --max-mb 10240      # storage quota; --default removes it, no flag prints it
 sparkles quota   --server URL --dataset db --max-mb 0   # on a server, as server-admin; 0 is unlimited
 sparkles compaction --loc db --set deltaRatio=0.02     # automatic compaction settings; --default removes them
@@ -804,6 +845,13 @@ sparkles algo run --loc db pageRank --predicate http://ex.org/knows   # graph al
 sparkles algo projections put --loc db people --predicate http://ex.org/knows   # a named projection
 sparkles ping    127.0.0.1:3030               # GET /$/ready over HTTP, then HTTPS; exit 0 on 200 (health checks)
 ```
+
+`sparkles infer run --check` materializes before running the inconsistency checks.
+For `infer run` and `shacl validate`, put global flags before the command family
+or after the subcommand.
+It uses the RDFS profile if no profile or rules file is given. The original
+`sparkles infer --loc DB` form and its mode flags remain available. With no profile,
+rules or vocabulary extras, `sparkles infer --loc DB --check` checks the current data.
 
 Every RDF syntax can be parsed incrementally from a reader. Loading reads `.xz` and
 `.bz2` files as well as gzip, zstd, brotli and LZ4. The default `--parse-mode auto`
@@ -846,29 +894,47 @@ way, and leaves the inferred graph out. `--max-derived` caps the facts it derive
 `--reasoning demand`. `--reasoning false` reads the
 asserted data alone.
 
+`sparkles index --help` lists the available index families. For text and spatial
+indexes, `build --loc DB` enables a missing index with default settings and saves
+the configuration. Configuration flags enable or reconfigure the index and build
+it before the command returns. Without configuration flags, `rebuild --loc DB`
+forces a rebuild using the saved configuration, or enables the index with defaults
+if it is missing. With configuration flags, `rebuild` follows the same configuration
+path as `build`. The build and rebuild summaries go to stderr. The `status` operation
+opens the database and prints JSON to stdout. Opening can create a missing database
+and recover pending index state, including promoting pending text settings to
+`text.json`. Spatial status waits for the spatial index before reporting. The
+`disable` operation removes the saved settings and the derived index files.
+
 When a persistent dataset opens and its configured text index is missing or damaged,
 Sparkles rebuilds the index in the background. RDF queries and writes keep working,
 and text queries return `503` until the rebuilt index is ready. The index reports the
 state `rebuilding` or `failed` meanwhile. A disabled index still answers `400`.
-`sparkles text-index --loc DB` with no other flags waits for a pending rebuild, or
-retries a failed one, before it exits. `--rebuild` asks for a rebuild even when the
-index is ready. Enabling the index or changing its configuration builds it before the
-command returns. Closing the dataset, disabling text search or changing its
-configuration cancels the background rebuild and waits for its cleanup. If the rebuild
-has already started publishing the new index files, that step finishes before the
-cancellation returns. Cancelling the HTTP rebuild task behaves as it did before, and
-the native rebuild stops synchronously ([API](API.md#full-text-search)).
+`sparkles index text build --loc DB` without configuration flags completes a pending
+rebuild or retries a failed one. Closing the dataset, disabling text search or changing
+its configuration cancels the background rebuild and waits for its cleanup. If the
+rebuild has already started publishing the new index files, that step finishes before
+the cancellation returns. The native rebuild stops synchronously when cancelled. See
+[Full-text search](API.md#full-text-search).
+
+The legacy `text-index` and `geo-index` commands still accept their flags in the same
+places. A call without a mode flag corresponds to `build`, and `--status`, `--rebuild`
+and `--disable` correspond to the named operations. When combined on `text-index`,
+`--disable` takes precedence over `--status`, which takes precedence over `--rebuild`.
+The `geo-index` command rejects combined mode flags.
 
 The `ja-dict`, `zh-dict` and `ko-dict` analyzers read dictionaries that
-`sparkles text-dict` installs. `fetch` downloads a pinned source, checks its SHA-256,
-compiles it and installs it with its license. `ja-dict` uses IPADIC 2.7.0 with the entry
+`sparkles index dict` installs. It requires the `text-cjk-dict` build feature.
+`fetch` downloads a pinned source, checks its SHA-256, compiles it and installs it with
+its license. `ja-dict` uses IPADIC 2.7.0 with the entry
 for `令和` that Lucene adds, `ko-dict` uses mecab-ko-dic 2.0.3, the version that Lucene's
 Nori is built from, and `zh-dict` uses jieba's word list. `install` compiles a local
 source instead, a MeCab dictionary directory for `ja-dict` and `ko-dict` or a word list
 of `word frequency` lines for `zh-dict`. Both write `NAME.sdict`, `NAME.license.txt` and
 `NAME.json` to `--dir`, to `--data DATA` as `DATA/text-dicts`, or to
 `$SPARKLES_TEXT_DICTS`. `serve` reads them from `--text-dicts`, `DATA/text-dicts` by
-default, and `text-index` from `--text-dicts` or `$SPARKLES_TEXT_DICTS`. Other commands
+default, and `index text` from `--text-dicts` or `$SPARKLES_TEXT_DICTS`. The
+`text-dict` spelling still accepts the same operations and flags. Other commands
 that open a dataset whose index uses a dictionary read `$SPARKLES_TEXT_DICTS`. The
 compiled dictionaries take 12 MiB for `zh-dict`, 18 MiB for `ja-dict` and 58 MiB for
 `ko-dict`, and a server keeps each one it uses in memory. A store whose installed
@@ -884,9 +950,23 @@ default graph. `--graph IRI`, which can be repeated, limits the dump to some gra
 `--graph default` names the default graph. In a triple syntax the graphs it names are
 written as one graph. `--at` dumps a past state. With `--server URL --dataset NAME` the
 dump comes from the server's Graph Store endpoint in the syntax asked for. When the
-endpoint cannot give that subset in that syntax, such as two graphs or `--merge`, the
-dump is read as N-Quads and converted locally. The `--out` file is written to a temporary
-file in its directory and replaces an existing file only when the dump completes.
+endpoint cannot give that subset in that syntax, the command reads selected graphs
+from one commit as N-Triples or reads the entire dataset as N-Quads, and converts locally.
+For separate graph requests, the pinned commit must remain readable until the dump
+finishes. Concurrent writes can expire it when history retention is short, and the
+server then returns `410 Gone`. The `--out` file is written to a temporary file in its
+directory and replaces an existing file only when the dump completes.
+
+Dumps, backup creation, `sparkles git export` and `sparkles git write-tree` accept
+`--license-policy warn|enforce`. Warn is the default and writes a warning to standard
+error for data whose catalog licence blocks redistribution. Enforce refuses the
+export. These commands find `resources.json` in the server data directory for
+databases under `DATA/databases/NAME`. For an attached database, give
+`--license-catalog DATA` and, if its name differs from the directory name,
+`--license-dataset NAME`. Offline `sparkles backup policy run` reads the catalog
+from its `--data` directory and applies the policy to each backup it creates.
+A remote dump uses the server's policy and can request
+enforcement from a Sparkles version that supports the licence policy header.
 
 `sparkles infer` updates the materialization that `reasoning.json` records when its
 rules are the same and monotonic and the commit diff still reaches its commit. It reads
@@ -903,10 +983,14 @@ FILE` reads a Jena location-mapping file, and `--refresh-imports` loads the fetc
 imports again. A run without these options reads the graphs the recorded status names
 ([API.md](API.md#input-graphs-and-imports)).
 
-`sparkles vector create` writes the index to `vector.json`, builds it, and waits for the
-build. Later openings of the database map the built index from its file. Every
-`sparkles vector` command also works against a server with `--server URL --dataset NAME`
-in place of `--loc` ([API](API.md#vector-indexes)).
+`sparkles index vector create` saves a named index in `vector.json`, builds it, and waits
+for the build. A later store open maps the built index from its file. The `rebuild`
+operation rebuilds a named index from RDF, and `drop` removes the named configuration
+and its index files. The `list` operation prints a table, and `status` prints JSON.
+With the `auth` build feature, `create`, `rebuild`, `drop`, `list`, `status` and `reembed`
+accept `--server URL --dataset NAME` in place of `--loc`. The `embed` operation runs
+only on a local database. The `vector` spelling still accepts the same operations and
+flags. See [Vector indexes](API.md#vector-indexes).
 
 The web UI manages the same indexes. The dataset page has a card for each index, and an
 admin of the dataset can create, edit, rebuild and drop indexes there. Anyone who can
@@ -995,17 +1079,17 @@ The global flag `--commit-digests` makes a command record a change digest with e
 commit of the databases it opens. A database keeps the setting once it is on, so later
 commands and servers record digests too. See [API: Commits](API.md#commits).
 
-`sparkles geo-index` enables the spatial index if it is off, with the defaults or the
-given options. It then builds the index and prints its status to stderr. When the index
-is already enabled, opening the database starts the build, and the command reports the
-status after it. The command exits 2 when the binary was built without the `geo`
-feature. Give it the same `--geo-crs` file as the server, or literals in those CRSs are
-left out of the index and the server rebuilds it when it opens the database.
+`sparkles index geo build` reports the existing spatial index after opening the database
+when it is already enabled and no configuration flags are given. Give it the same
+`--geo-crs` file as the server, or literals in those CRSs are left out of the index and
+the server rebuilds it when it opens the database. The `index geo` and `geo-index` operations
+exit 2 in builds without `geo`. The `index text` and `text-index` operations likewise exit 2
+in builds without `text`.
 
 The other commands are:
 
 * `schema` ([below](#constraints-next-to-the-counts));
-* `shacl`, `shacl parse`, `shex validate|parse` and `validation`, for validation on request and
+* `shacl validate`, `shacl parse`, `shex validate|parse` and `validation`, for validation on request and
   write-time validation ([below](#validating-with-shacl-and-shex));
 * `queries`, for stored queries ([below](#stored-queries));
 * `describe-settings`, for a dataset's DESCRIBE mode ([below](#describe-modes));
@@ -1021,7 +1105,7 @@ The other commands are:
 * `quota`, for the storage quota of a dataset, locally or on a `--server`;
 * `compaction`, for a dataset's automatic compaction settings, locally or on a `--server`
   ([below](#automatic-compaction));
-* `repo` and `backup create|list|show|restore|verify|delete|policy`
+* `backup repo` and `backup create|list|show|restore|verify|delete|policy`
   ([below](#backup-repositories));
 * `auth`, for password hashes, tokens, and `auth login` for remote `query`, `update` and
   `load --server`;
@@ -1064,16 +1148,13 @@ pages, so `man sparkles-serve` works after `nix profile install`.
 `--format yaml` prints it as YAML. A running server serves the same document at
 `/$/openapi.json` ([API.md](API.md#openapi-description)).
 
-Three environment variables change cold-read paths for comparisons.
 `SPARKLES_IO_HINTS=off` maps the index and vocabulary files without access hints, so
-that a page fault reads the device's whole read-ahead window and blocks are not read
-ahead. `SPARKLES_SPARSE_VOCAB=off` looks terms up without `vocab.idx`.
-`SPARKLES_READ_WINDOW_KB` sets the target compressed bytes requested ahead by one scan,
-4096 KiB by default. A refill includes existing unconsumed advice and coalesced gaps in
-that budget. Whole-block progress can extend it through one next block and its bridged
-gap, which is at most 64 KiB. It bounds requested coverage rather than physical I/O in
-flight. Zero restores per-block hints. Cached columns that are evicted before consumption
-receive fallback advice at the block they need. An index build sends its permutation and
+a page fault uses the device's normal read-ahead policy. With hints enabled, each
+scan targets 4 MiB of compressed bytes requested ahead. A refill counts existing
+unconsumed advice and coalesced gaps in that budget. Whole-block progress can
+extend it through one next block and its bridged gap of at most 64 KiB. The target
+measures requested coverage. Cached columns evicted before consumption receive
+fallback advice at the block they need. An index build sends its permutation and
 vocabulary files to the device as it writes them.
 
 `SPARKLES_UI_DIR=DIR` makes the server read the web UI from a UI build directory, such as
@@ -1131,6 +1212,29 @@ server offers the same as `GET /$/schema/{ds}/profiles` and `GET /$/schema/{ds}/
 and the UI's schema browser shows the profile of the selected class and has a
 **Compare** dialog ([API](API.md#class-profiles)).
 
+### CLI exit status
+
+An exit status of `0` means the command completed successfully. A successful SPARQL ASK
+query returns `true` or `false` in its result and exits `0` in either case. The meaning
+of a nonzero status depends on the command.
+
+| Command | Status | Meaning |
+| --- | --- | --- |
+| Commands parsed by the CLI | `2` | The invocation has an unknown option or another usage error. |
+| `check` | `1`, `2` | Errors or a failed check use `1`. A check that found only warnings uses `2`. |
+| `shacl validate`, `shex validate`, `infer run --check` | `1` | The reported data do not conform or have a finding. Inference checks use `2` for an incomplete check. These statuses also apply to the legacy spellings. |
+| `compare` | `1`, `2` | Different RDF graphs use `1`. A comparison error uses `2`. |
+| `fmt --check`, `lint` | `1`, `2` | A formatting change or lint finding uses `1`. A tool error uses `2`. |
+| `merge`, `revert`, `cherry-pick` | `2` | Conflicts prevent the operation from completing. |
+| Local `update` or `load` rejected by the validation guard | `3` | The guard refused the write. See the findings on standard error. |
+| Remote `update`, `load`, or `patch` rejected by the server | `1` | The HTTP refusal is a command error. See the returned status and message on standard error. |
+| `memory` | `3`, `75` | A partial operation uses `3`. An unreachable server uses `75`. |
+| Backup and branch operations with interrupt handling | `130` | The operation was interrupted. |
+
+Use a command's documented result format for scripts. `query --results json` emits a
+SPARQL results document, and `check --format json` emits an integrity report. Some
+commands use the same nonzero status for an operational error and a negative result.
+
 ### File tools
 
 These commands work on files and endpoints rather than databases. They match Jena's
@@ -1166,50 +1270,40 @@ sparkles rset results.srj --results text      # JSON, XML or TSV results to anot
 sparkles rdfpatch changes.rdfp                # the rows of RDF Patch files, and their counts
 ```
 
-`convert` reads files, or standard input when no file is given or a file is `-`. It takes
-the syntax from `--syntax`, then from the file extension. When neither decides, it looks
-at the first 8 KiB of the content after decompression. XML is RDF/XML or TriX by its root
-element. JSON is RDF/JSON when its top level maps subjects to objects of predicates, and
-JSON-LD otherwise. Binary content is RDF Thrift or RDF Protobuf when its first row has
-the shape Jena writes. Text whose statements are each one line of terms is N-Quads or
-N-Triples, other Turtle-like text is TriG when it has a `GRAPH` keyword or a `{` block and
-Turtle otherwise, and lines with the same number of tabs or commas are TSV or CSV.
-Content that fits two syntaxes, such as `{}`, is an error that names both. Standard
-input that matches nothing is read as N-Quads, as before. An extension or `--syntax`
-always wins over the content. Besides the W3C syntaxes `convert` reads and writes Jena's
-TriX (`trix`), RDF Thrift (`rt`), RDF Protobuf (`rpb`) and RDF/JSON (`rj`). `load` takes them as well, and
-`query --results trix` (or `rt`, `rpb`, `rj`) writes CONSTRUCT and DESCRIBE results in
-them. Compressed inputs are detected as `load` detects them. The output
-streams, so a file larger than memory converts in bounded memory. Turtle, TriG and
-RDF/XML output declare the prefixes that the input declared before its first statement.
-A quad in a named graph cannot be written in a triple syntax, so `convert` drops it with
-a warning, or with `--merge` writes it into the default graph.
+`convert` reads files or standard input (when no file or `-` is given), resolving syntax
+from `--syntax`, then file extension, and finally sniffing the first 8 KiB after
+decompression: XML becomes RDF/XML or TriX by root element; JSON becomes RDF/JSON when
+its top level maps subjects to predicate-object maps and JSON-LD otherwise; binary data
+matches RDF Thrift or RDF Protobuf; single-line statement text matches N-Quads or
+N-Triples; Turtle-like text with `GRAPH` or `{` matches TriG and Turtle otherwise; and
+uniformly delimited lines match TSV or CSV. Ambiguous content (such as `{}`) errors and
+names both candidates, while unmatched stdin defaults to N-Quads.
+
+Besides the W3C syntaxes, `convert`, `load` and `query --results` support Jena's TriX
+(`trix`), RDF Thrift (`rt`), RDF Protobuf (`rpb`) and RDF/JSON (`rj`). Compressed inputs
+are auto-detected as in `load`. Conversion streams in bounded memory, preserving input
+prefix declarations for Turtle, TriG and RDF/XML output. Quads in named graphs cannot be
+written to triple syntaxes, so `convert` drops them with a warning unless `--merge` folds
+them into the default graph.
 
 A directory is read with `--recursive` (`-r`), file by file in path order. `--include`
-and `--exclude` take globs, which can be repeated. A glob without `/` matches the file
-name, and one with `/` matches the path below the directory, where `*` stays within one
-directory and `**` crosses them. A file in a directory whose syntax cannot be told is
-skipped with a warning. CSV and TSV files are converted with the mapping options of
-`load` (`--mapping`, `--template`, `--key`), and `--base` gives the default mapping's
-namespace. A `-metadata.json` file next to a table is read with it rather than converted.
+and `--exclude` take repeatable globs (patterns without `/` match file names; patterns
+with `/` match paths below the directory, with `**` crossing directories). Files whose
+syntax cannot be detected are skipped with a warning. CSV and TSV inputs honor `load`'s
+mapping flags (`--mapping`, `--template`, `--key`, `--base`), and sibling
+`-metadata.json` files are read alongside their table rather than converted separately.
 
-The output goes to standard output, or to `--output-file` (`-o`), whose extension picks
-the syntax and the compression unless `--output` and `--compress` name them. `--out` and
-`--format` are aliases of `--output`, so the file needs its own flag. The output file is
-written to a temporary file in its directory, which replaces it only when every input
-converted without errors. A failed conversion leaves an existing output file as it was.
-An output file that is also one of the inputs is refused before anything is written,
-whether it is named by the same path, a symbolic link or a hard link. To convert a file
-in place, write to another file and rename it. `--out-dir DIR`
-writes one file per input instead, at the input's path below the directory it was found
-in, with the output syntax's extension in place of the input's. `--compress` adds its
-extension. The files are converted in parallel, `--jobs` (`-j`) at a time, by default
-one per CPU up to 8. A file that exists is replaced only with `--overwrite`, and a file
-that fails to convert leaves nothing behind. An input is never its own output there
-either. With directories or `--out-dir`, `convert`
-prints the statements of each file and a summary with the number of files, the total
-and the time. Errors give the file, line and column, and the exit status is 1 when any
-file failed.
+Output goes to stdout or to `--output-file` (`-o`), whose extension selects syntax and
+compression unless `--output` (`--out`, `--format`) or `--compress` overrides them.
+Single-file output writes to a sibling temporary file and swaps atomically on success,
+leaving existing files untouched on error and refusing any output path (including symlinks
+or hard links) that matches an input.
+
+`--out-dir DIR` writes one output file per input under the relative path, running `--jobs`
+(`-j`) files in parallel (default: one per CPU, up to 8). Existing files are replaced only
+with `--overwrite`, failed conversions leave no partial files, and inputs can never
+overwrite themselves. Directory and `--out-dir` runs print per-file statement counts plus
+a summary; syntax errors report file, line and column and exit 1.
 
 `--count`, `--sink` and `--validate` write no data. Files are then parsed in parallel, as
 `load` parses them. When a file has a syntax error, it is parsed again in order so that
@@ -1265,19 +1359,23 @@ error exits with status 1 and names the line and column, or the row of a binary 
 
 ### Validating with SHACL and ShEx
 
-`sparkles shacl` and `sparkles shex validate` validate a database or data files on
-request, and exit with status 1 when the data does not conform. `sparkles validation`
-installs a guard that validates every later write to a database before it commits
-([API](API.md#write-time-validation)):
+`sparkles shacl validate` and `sparkles shex validate` validate a database or data files
+on request and exit with status 1 when the data does not conform. The original
+`sparkles shacl --shapes FILE` spelling also validates. Use `sparkles validation`
+to install a guard that validates every later write before it commits.
+See the [write-time validation API](API.md#write-time-validation).
 
 ```sh
-sparkles shacl --loc db --shapes shapes.ttl                  # a Turtle report; --format json|text
-sparkles shacl --data data.ttl --shapes shapes.shaclc --graph union
+sparkles shacl validate --loc db --shapes shapes.ttl                  # a Turtle report; --format json|text
+sparkles shacl validate --data data.ttl --shapes shapes.shaclc --graph union
 sparkles shex validate --loc db --schema people.shex --shape-map '{FOCUS a ex:Person}@ex:PersonShape'
 sparkles shacl parse shapes.ttl > shapes.shaclc              # Turtle to SHACLC; --out turtle|nt|jsonld|rdfxml
 sparkles shex parse people.shex --out shexr > people.ttl     # ShExC to ShExR, ShExJ or ShExC
 sparkles validation --loc db --mode reject --shapes shapes.ttl
 sparkles validation --loc db --mode warn --schema people.shex --shape-map '{FOCUS a ex:Person}@ex:PersonShape'
+sparkles validation --loc db --mode reject --lang combined --shapes shapes.ttl \
+  --schema people.shex --schema-graph urn:schemas:shared \
+  --shape-map 'PREFIX ex: <http://example.org/> {FOCUS a ex:Person}@ex:PersonShape'
 sparkles validation --loc db --status                        # the configuration and its counts
 sparkles validation --loc db --off
 ```
@@ -1286,7 +1384,19 @@ Both commands read the default graph unless `--graph` names another, and include
 materialized inferences unless `--no-inferences` is given. `shex validate` also takes a
 shape map file (`--map`) or a single node (`--node`), and Jena's flag names as aliases.
 `--shex-max-imports` and `--shex-max-import-mb` bound what a schema's imports may read,
-64 schemas and 16 MiB by default, as on the server.
+64 schemas and 16 MiB by default, as on the server. Both `shex validate` and
+`validation` accept the [outbound flags](#outbound-requests-service-and-load) for HTTP
+imports. The local commands allow private destinations by default. Use
+`--outbound-block-private` for the server's private-address policy, and repeat
+`--outbound-allow` to restrict destinations. `shex parse` prints schemas without
+resolving their imports.
+
+`validation --lang combined` uses one mode and baseline policy for both guards. Use
+a [format 4 configuration](API.md#write-time-validation) with `serve --validate
+NAME=CONFIG.json` or `PUT /$/validation/{ds}` to set these independently. Local SHACL
+shapes files supplied to `validation` or a startup configuration can be up to 16 MiB.
+`--schema-graph` may accompany `--schema` or supply the whole ShEx schema. Load the
+named graph as ShExR before enabling the guard.
 `validation --grandfather` blocks only the results a write introduces, so a guard in
 `reject` mode can be installed on data that does not conform.
 
@@ -1356,11 +1466,15 @@ sparkles queries versions --loc db adults
 ```
 
 `sparkles queries run` runs the query with the database's DESCRIBE setting and RDFS on
-read, as the server does. `list`, `get` and `versions` read the stored queries without
-locking the database, so they also work while a server has it open. `put`, `delete`
-and `run` need the database to themselves.
+read, as the server does. A repeated `--set` gives a list parameter its values, and a
+stored update runs through the update engine and prints its counts and commit. `list`,
+`get` and `versions` read the stored queries without locking the database, so they also
+work while a server has it open. `put`, `delete` and `run` need the database to
+themselves. The command works on the dataset-visible queries, and private queries are
+reached through the server.
 
-On a server, `PUT /$/queries/{ds}/{name}` stores a definition (it needs `admin`), and
+On a server, `PUT /$/queries/{ds}/{name}` stores a definition, which needs `admin`
+unless it is a private query of the caller's own, and
 `GET /{ds}/queries/{name}?minAge=40` runs it with the caller's permissions, budgets and
 rate limits:
 
@@ -1371,10 +1485,26 @@ curl -X PUT localhost:3030/$/queries/books/adults -H 'Content-Type: application/
 curl 'localhost:3030/books/queries/adults?minAge=40' -H 'Accept: text/csv'
 ```
 
+A definition with `kind: "update"` stores a SPARQL Update, which a `POST` runs through
+the write path of `/{ds}/update` with the caller's write grant:
+
+```sh
+curl -X PUT localhost:3030/$/queries/books/finish -H 'Content-Type: application/json' \
+  -d '{"kind": "update",
+       "query": "PREFIX ex: <http://ex.org/> DELETE { ?b ex:status ?s } INSERT { ?b ex:status \"done\" } WHERE { ?b ex:status ?s FILTER(?b = ?book) }",
+       "parameters": {"book": {"type": "iri"}}}'
+curl -X POST 'localhost:3030/books/queries/finish?dryRun=true' --data-urlencode 'book=<http://ex.org/b1>'
+```
+
+A parameter with `list: true` takes several values, as `?city=a&city=b` or a JSON array,
+and an empty list matches nothing. A definition with `visibility: "private"` belongs to
+the caller that stores it and is shown to nobody else but the dataset's admins.
+
 Each change is a new version with its time, author and message. The MCP server offers
-every stored query as a tool named `<dataset>__<query>`, and the UI's query page lists
-them with a form for their parameters. [API.md](API.md#stored-queries) describes the
-definitions, the parameter types and the versions.
+every stored query as a tool named `<dataset>__<query>`, and stored updates as tools
+when updates are enabled. The UI's query page lists the stored queries with a form for
+their parameters. [API.md](API.md#stored-queries) describes the definitions, the
+parameter types, stored updates, private queries and the versions.
 
 ### Incremental views
 
@@ -1647,11 +1777,16 @@ mappings:
 ```
 
 ```sh
-sparkles map check people.yml            # triples maps, sources, joins, missing columns
-sparkles map run people.yml -o people.nq # the quads, without loading them
+sparkles map check people.yml               # triples maps, sources, joins, missing columns
+sparkles map render people.yml -o people.nq # the quads, without loading them
 sparkles load --loc db --mapping people.yml
-sparkles map convert people.yml          # the same mapping as RML-Core Turtle
+sparkles map convert people.yml             # the same mapping as RML-Core Turtle
 ```
+
+`map render FILE` takes `--format nq|nt|ttl`, `--output FILE` or `-o FILE`, and the
+input options. It reads mapping sources, including read-only SQLite connections,
+without opening a Sparkles store. It refuses `--loc`, `--server`, `--dataset`,
+`--insecure-http`, `--mode`, `--dry-run` and `--message` with usage status `2`.
 
 A file source resolves against the mapping file's directory, and `--source NAME=PATH`
 gives the path of a source by the name the mapping uses. Each source is read once, row by
@@ -1697,14 +1832,55 @@ changes nothing:
 ```sh
 sparkles map put people people.yml --loc db --description "People and cities"
 sparkles map list --loc db
-sparkles map run people --loc db --mode replace --dry-run
-sparkles map run people --loc db --mode replace
+sparkles map apply people --loc db --mode replace --dry-run
+sparkles map apply people --loc db --mode replace
 ```
 
 With `--server URL --dataset ds` instead of `--loc`, `put`, `get`, `list`, `delete` and
-`run` act on a server, and `run` sends the `--source` files. On a server, uploads take
-mappings as a part or by name, and the Graph Store protocol takes CSV bodies
+`apply` act on a server. Server targets require a build with the `auth` feature.
+`apply` sends the `--source` files. On a server, uploads take mappings as a part or by
+name, and the Graph Store protocol takes CSV bodies
 ([API](API.md#stored-mappings)).
+
+`map apply NAME` needs exactly one stored target, either `--loc DIR` or `--server URL` with
+`--dataset NAME`. A missing, partial or second target, and the file options `-o`,
+`--output`, `--format` and `--mapping-kind`, are usage errors with status `2`, and the
+command stops before it opens a database or sends a request. No `map` command reads
+`SPARKLES_SERVER` or the saved login default to choose a server, so a variable set in the
+environment never turns a render into a write. Use `--connection` and `--max-json-mb`
+with `--loc`, and `--insecure-http` with `--server`. `map apply --dry-run` requires
+`--loc`. It reports generated rows and quads without submitting a write for validation
+or quota checks. Its counts describe the generated RDF, so some quads may already
+exist in the store. A remote dry run exits with status `2` before sending a request.
+
+`map run` keeps its earlier behaviour for existing scripts. It renders a mapping file when
+neither `--loc` nor `--server` is given, and runs the stored mapping of that name into the
+target when one is given. It accepts the options of both actions and ignores `--format`
+and `-o` on a stored run. When both spellings accept an invocation, `map render` and
+`map apply` give the same output and status as the matching `map run` invocation.
+
+### Resource catalog commands
+
+Use `sparkles source` with a running Sparkles server. Set `SPARKLES_SERVER` or pass
+`--server` to select it. Use `source add` to register a catalog document, `source list`
+to inspect source versions, and `source harvest` to preview records from a metadata
+file. See the [example catalog records](examples/resource-catalog/README.md) for
+registered distributions and a recipe.
+
+```sh
+sparkles source recipe w3c-vocabularies 1 > recipe.json
+sparkles source plan recipe.json
+sparkles source load my-dataset recipe.json
+sparkles source manifest my-dataset 12
+sparkles source reload my-dataset 12
+```
+
+Replace `12` with the commit sequence returned by the load. The recipe declares
+which named graphs to replace on main. The server checks the registered SHA-256
+digests before replacing any graph. The same command group provides `lock` and
+`check-lock` for pinned imports, `bundle` for vocabulary graphs and prefixes,
+and `mint` for IRI reservations. See the [source manager API](API.md#source-manager)
+for permissions and request details.
 
 ## Formatting
 
@@ -1837,27 +2013,21 @@ a JSON literal counts as a context or a term, and a term's own scoped context ap
 its value. A JSON-LD fix is offered only when the document with that edit expands to the same dataset, so a
 document that names a context by URL gets no fixes and keeps its text.
 
-In a Turtle, TriG or JSON-LD document, the plain string objects of `sh:select`, `sh:ask`,
-`sh:construct` and `sh:update` are linted as SPARQL, with every rule above, and a finding
-is placed inside the literal, whatever escapes or line breaks come before it. The query
-sees the prefixes of `sh:prefixes` and `sh:declare`, with the `owl:imports` closure, and
-those of the document itself. Each query sees the declarations and parameters of the node
-that holds it, in its graph. A literal is linted only when that node is certain: a subject
-the source names, or else the only node that holds the query when no other string of the
-document repeats its text. An ambiguous literal, such as the same query on two blank
-nodes, is skipped rather than given another node's findings. In JSON-LD the expansion
-decides which values are queries and who holds them, so a document that names a context
-by URL, or one over 8 MiB, gets no query findings. Each query is confirmed by expanding the
-document again, within a budget of four times its size (at least 1 MiB, at most 64 MiB)
-for all queries and fixes together, so a large document with many queries lints only
-some of them. A document prefix that a query uses counts as used, so
-`--fix` keeps it. SHACL binds `$this`, `$shapesGraph`, `$currentShape`,
-`$value` and `$PATH` before it runs a query, and the validators of a constraint component
-also see its parameters, so the variable rules count them as bound. A fix is offered only
-in a long string (`"""` or `'''`) without escapes, and only when the edited query means
-what it meant. The SHACL-SPARQL engine resolves only the `sh:declare` prefixes of a query,
-so a query that works only through the document's own prefixes lints clean here and
-fails when validation runs it. SHACLC has no syntax for these properties.
+In a Turtle, TriG or JSON-LD document, plain string objects of `sh:select`, `sh:ask`,
+`sh:construct` and `sh:update` are linted as SPARQL under all rules above, with diagnostic
+positions mapped back into the literal despite escapes or line breaks. Each query sees the
+prefixes of `sh:prefixes` and `sh:declare` (including `owl:imports` closure) plus document
+prefixes, as well as the holding node's parameters; ambiguous literals (such as identical
+query strings on two blank nodes) are skipped rather than misattributed. JSON-LD documents
+with remote URL contexts or exceeding 8 MiB receive no embedded query findings, and
+verification expansion is bounded at four times document size (1 MiB to 64 MiB).
+
+SHACL pre-bound variables (`$this`, `$shapesGraph`, `$currentShape`, `$value`, `$PATH`)
+and constraint component parameters count as bound, and document prefixes used by embedded
+queries count as used for `--fix`. Safe fixes apply only inside escape-free long strings
+(`"""` or `'''`) when semantics remain unchanged. Because the SHACL-SPARQL engine resolves
+only `sh:declare` prefixes at validation time, a query relying solely on document prefixes
+lints clean here but fails during validation. SHACLC has no syntax for these properties.
 
 The SPARQL rules look at variables in their scope. A subquery's variables are its own,
 and `MINUS` and `EXISTS` patterns bind nothing outside themselves. A variable whose name
@@ -1949,6 +2119,10 @@ Backup repositories (see [API.md](API.md#backup-repositories)) also work offline
 stopped database. A server's own datasets are backed up through its HTTP API or UI, or by
 its policies.
 
+Use `sparkles backup repo` to manage repositories. The top-level `sparkles repo` spelling
+supports the same subcommands, options, and output. Both require the `backup` build
+feature, which is enabled by default.
+
 In-memory datasets (`--mem`, or `dbType=mem`) are backed up by the server too. They have
 no files on disk, so each backup first writes the dataset's current state to a temporary
 index generation in `<data>/tmp`. That needs about as much free disk space as the
@@ -1965,26 +2139,28 @@ such datasets should therefore set `expire_after` with `min_count = 0` (see
 `s3://bucket/prefix?region=…&endpoint=…&path_style=true&allow_http=true` or `memory://`.
 Credentials never go in URLs. They come from the environment or a credentials file.
 
-Only `repo add` and `backup create` initialize an empty location. The other commands
+Only `backup repo add` and `backup create` initialize an empty location. The other commands
 attach to an existing repository. Manifests are cached in
 `$XDG_CACHE_HOME/sparkles/backup/`, and progress goes to stderr. Ctrl-C cancels, and a
 second Ctrl-C quits. The commands that print a result take `--format json` (or
 `--json`). The exit code is 0 on success, 1 on errors, and 2 on warnings only, such as
-orphaned blobs in `repo verify`.
+orphaned blobs in `backup repo verify`.
 
 ```sh
-sparkles repo add local --path /srv/backups/r    # edits the config file (mode 0600), initializes, tests
-sparkles repo add s3 --s3 kg-backups --prefix prod --region eu-central-1 --credentials env
+sparkles backup repo add local --path /srv/backups/r    # edits the config file (mode 0600), initializes, tests
+sparkles backup repo add s3 --s3 kg-backups --prefix prod --region eu-central-1 --credentials env
 #   --endpoint URL --path-style --allow-http (MinIO, R2, …); --credentials default | env |
 #   env:KEY_VAR,SECRET_VAR[,TOKEN_VAR] | file:PATH; --readonly; --no-init (attach only)
-sparkles repo add lab --s3 lab --endpoint http://127.0.0.1:9000 --path-style --allow-http \
+sparkles backup repo add lab --s3 lab --endpoint http://127.0.0.1:9000 --path-style --allow-http \
   --credentials-name minio --credentials env:MINIO_ACCESS_KEY,MINIO_SECRET_KEY
 #   keeps the source as [credentials.minio], which the repository names (without
 #   --credentials: uses the one defined); a server reading the file can then name it too
-sparkles repo list | show local | test local | remove local   # remove leaves the contents alone
-sparkles repo verify local --level data          # every backup, plus orphaned blobs
-sparkles repo gc local --dry-run --grace 24h     # delete blobs no backup references
-sparkles repo locks local [--break ID]
+sparkles backup repo list
+sparkles backup repo show local
+sparkles backup repo test local
+sparkles backup repo verify local --level data    # every backup, plus orphaned blobs
+sparkles backup repo gc local --dry-run --grace 24h # report unreferenced blobs
+sparkles backup repo locks local [--break ID]
 sparkles backup create  --loc db --repo local [--name N] [--note T] [--dataset NAME]  # refused while a server has db open
 sparkles backup create  --loc db --branch dev --repo local  # standalone capture of dev
 sparkles backup list    --repo file:///srv/backups/r [--dataset ds | --dataset-id UUID] [--policy P]
@@ -1997,6 +2173,9 @@ sparkles backup policy list | show P | history P # policies of the config file
 sparkles backup policy run P --data /srv/sparkles --backup-config backup.toml [--json]
 sparkles backup policy preview '30 2 * * *' --tz Europe/Berlin [--count 5]
 ```
+
+`sparkles backup repo remove local` removes the entry from the backup config file and
+leaves the repository contents alone.
 
 `restore --identity auto|new|keep` picks the dataset id. `auto` keeps the id unless a
 dataset in the target data directory already has it. `--check quick|full|none` picks the
@@ -2047,8 +2226,8 @@ fs_roots = ["/srv/backups"]
 
 To register an S3 repository through the API, first define its credential source in the
 file. Write it by hand, or run
-`sparkles repo add … --credentials-name minio --credentials …` on the same file. Start the
-server with the file, or send it SIGHUP. Then `POST /$/repositories` with
+`sparkles backup repo add … --credentials-name minio --credentials …` on the same file.
+Start the server with the file, or send it SIGHUP. Then `POST /$/repositories` with
 `"credentials": {"source": "named", "name": "minio"}`.
 
 ### Encrypted repositories
@@ -2077,28 +2256,28 @@ written, so a final newline is part of the passphrase. Provider output is limite
 4096 bytes. Configuration and flags hold references to keys, never the keys themselves.
 
 ```sh
-sparkles repo add secure --path /srv/backups/secure --encrypt \
+sparkles backup repo add secure --path /srv/backups/secure --encrypt \
   --key-file /run/keys/backup-online --key-file /run/keys/backup-recovery
 sparkles backup create --loc db --repo secure --name b1
-sparkles repo key list --repo secure --json
-sparkles repo key add --repo secure --passphrase-file /run/keys/recovery-phrase --key-label offline
-sparkles repo key rotate-master --repo secure
-sparkles repo key remove --repo secure --slot UUID
-sparkles repo key retire --repo secure --epoch 1
+sparkles backup repo key list --repo secure --json
+sparkles backup repo key add --repo secure --passphrase-file /run/keys/recovery-phrase --key-label offline
+sparkles backup repo key rotate-master --repo secure
+sparkles backup repo key remove --repo secure --slot UUID
+sparkles backup repo key retire --repo secure --epoch 1
 ```
 
 Creating an encrypted repository requires two independent keys unless
-`--single-key-ok` accepts one. Keep a recovery key offline. `repo key add` wraps a key
-into every readable epoch without adding its reference to the online configuration,
+`--single-key-ok` accepts one. Keep a recovery key offline. `backup repo key add` wraps
+a key into every readable epoch without adding its reference to the online configuration,
 and it requires `--key-label`. Running the same addition again with the same label and
-key finishes an interrupted addition without creating a duplicate. `repo key remove`
+key finishes an interrupted addition without creating a duplicate. `backup repo key remove`
 refuses to remove the last available wrap of an epoch. Rotation starts a new
 master-key epoch for new backups, and older backups stay readable. An epoch can be
 retired only when no remaining manifest or blob refers to it, so delete obsolete
 backups and run garbage collection first. Once that check succeeds, retirement goes
 ahead even when offline recovery keys are not available.
 
-Creation and `repo key add` also accept `--key-env VARIABLE`, `--key-credential NAME`
+Creation and `backup repo key add` also accept `--key-env VARIABLE`, `--key-credential NAME`
 (from `$CREDENTIALS_DIRECTORY`), or
 `--key-command-argv '["/absolute/provider","argument"]'`. Sparkles runs the command's
 argv as given, without a shell. The timeout is 10 seconds by default and
@@ -2120,11 +2299,11 @@ the newest epoch it has seen for each repository, in memory and in
 writer who holds the old key cannot make Sparkles seal new backups with it again. If a
 whole repository is deliberately restored from an older copy of its bucket, delete that
 file and restart before opening it. Repositories created by earlier builds keep
-opening, and their marker gains the authentication tag on the next `repo key
-rotate-master` or `repo key retire`. Earlier builds cannot open a repository after that
-step or after `repo key add`, because new key slots use a newer format. Rollback of
-individual backups is not detected: a bucket writer can put back an older backup under
-its name.
+opening, and their marker gains the authentication tag on the next
+`backup repo key rotate-master` or `backup repo key retire`. Earlier builds cannot open a
+repository after that step or after `backup repo key add`, because new key slots use a
+newer format. A bucket writer can put back an older backup under its name without Sparkles
+detecting the rollback.
 
 A local key can move between file, environment, credential and command providers
 without changing its bytes or adding a slot. The slot still records the original
@@ -2154,9 +2333,9 @@ The Rust TOML API keeps key references in `ConfiguredRepository`, which
 `RepoToml::configured` and `ConfigFile::configured_repositories` return.
 `RepoToml::to_config` and `ConfigFile::repository_configs` return `Result` and
 refuse encrypted tables, so an encrypted repository cannot be turned into a plaintext
-one by accident. `repo list` and `repo show` print key references and the public
-metadata of key slots, never resolved keys or passphrases. Sparkles has no support for
-cloud KMS, Vault or encrypting the database directory.
+one by accident. `backup repo list` and `backup repo show` print key references and the
+public metadata of key slots, never resolved keys or passphrases. Sparkles has no support
+for cloud KMS, Vault or encrypting the database directory.
 
 ### Encrypted repositories in the server
 
@@ -2216,6 +2395,7 @@ and 2 when there are warnings only.
 | `text` | `text.json` parses. The index opens read-only, and every committed segment file exists and matches its checksum. The index's commit is compared with the WAL. An index that is behind is a warning, because open catches it up or rebuilds it. |
 | `geo` | `geo.json` parses and is a valid configuration. The current generation's index files (`geo/rtree.spkg`, `geo/column.spkg`) have a valid header and footer, belong to this generation and configuration, and match their index checksums. In full mode, the data checksums are checked too. A damaged file is a warning, because open rebuilds it. |
 | `patterns` | `patterns.bin` has a valid layout, and in full mode its checksum matches and every subject's pattern, the subjects of each pattern and the predicate totals match SPO. A pattern file of a version this release does not read is a warning, because queries then read the permutations. A missing file that `meta.json` records is a warning too. |
+| `reifiers` | `reifiers.bin` has a valid layout, and in full mode its checksum matches, its keys strictly increase and its entries match POS. A reifier index of a version this release does not read is a warning, because claim lookups then fall back to scanning until the next compaction. A missing file that `meta.json` records is a warning too. |
 | `reasoning` | `reasoning.json` parses and names an existing commit. |
 
 Errors are states that `Store::open` refuses, that lose acknowledged data or history, or
@@ -2474,11 +2654,42 @@ every film gets the same label. With `loop:` and no `bulk`, it gets one request 
 With `bulk+50`, 1,000 films take 20 requests, and with `cache:` a second run takes none.
 The requests follow the outbound policy and its budgets like any SERVICE call.
 
+`parallel+4:` keeps four of those requests in flight at once, which cuts the wall time
+of a loop over a slow endpoint by about as much, with the same answer.
+
 The cache is shared by the datasets, holds `--service-cache-mb` (64) in all, and keeps each
-caller's entries apart. `cache+clear:` refreshes the entries a query reads, and
-`POST /$/cache/clear/{ds}` drops them all. `SERVICE <loop:> { … }` and
+caller's entries apart. An entry answers for an hour (`--service-cache-ttl`), and a
+request whose LIMIT and OFFSET lie inside an entry's solutions is answered from it.
+`cache+clear:` refreshes the entries a query reads, and `POST /$/cache/clear/{ds}` drops
+them all. A persistent dataset can keep its entries on disk across restarts, and
+`se:cacheLs` and `se:cacheRm` list and remove a caller's entries. `SERVICE <loop:> { … }` and
 `SERVICE <urn:x-arq:self> { … }` read the dataset itself without a request. The options
 and the request shapes are in [API.md](API.md#service-options-loop-bulk-and-cache).
+
+## Running durable jobs
+
+An external worker runs a registered `quads` definition. A dataset administrator
+enables jobs through `PUT /$/jobs/{ds}/settings`. The worker claims a run and publishes
+its changes and checkpoint under the lease. A worker retries an interrupted
+publication with the same UUID. A committed publication returns its original receipt.
+[Durable jobs API](API.md#durable-jobs)
+
+A profile 2 jobs destination references a signed webhook channel from
+[Notifications](#sending-notifications). Its recipient needs query access to the
+definition's graphs. An event in the worker's publication commits with the data
+and reaches receivers with a stable signed webhook ID for deduplication.
+Dataset administrators inspect retry and dead-letter status at
+`GET /$/jobs/{ds}/deliveries`.
+
+A recurring job names a registered definition and effective principal. Its interval
+or UTC cron cursor survives restart. The default policy coalesces missed intervals
+and skips a slot while an earlier occurrence is active. The recurring API reports
+the next slot and skipped count.
+[Recurring jobs API](API.md#recurring-jobs)
+
+A restored backup holds runs, deliveries and schedules for dataset administrators
+to review before resuming them. A clone accepts new work under the copied registered
+definitions and starts with no scheduled occurrences or deliveries.
 
 ## Sending notifications
 
@@ -2665,23 +2876,19 @@ CONFLICT  <http://ex.org/a> <http://ex.org/age>  (default graph)
 1 conflict, nothing merged. Resolve with --on-conflict or --resolve FILE.
 ```
 
-A conflict is a cell, a subject and a predicate in a graph, that both sides changed in
-different ways. `--on-conflict ours`, `theirs` or `union` resolves every conflict one way,
-and `--resolve FILE.json` reads a JSON array of resolutions for single graphs, subjects or
-cells, such as `[{"graph": null, "subject": "<http://ex.org/a>", "predicate":
-"<http://ex.org/age>", "take": "objects", "objects": ["33"]}]`. `--expect-source N` and
-`--expect-target N` refuse the merge when either head moved since the report was read.
-`--exempt IRI`, once per predicate,
-keeps both sides' changes to that predicate instead of reporting a conflict, and `branch
-exempt --loc db IRI…` sets the dataset's own list of such predicates (`--clear` empties
-it). `--conflicts subject` treats a whole subject as one value, and `--conflicts quad` never
-reports a conflict. `--replay` makes a fast-forward
-that replays the source's commits one by one, each with its kind, message and author.
-`--squash` applies the changes as one commit that records no second
-parent, so the source stays ahead of the target and keeps its own history to itself.
-`--dry-run` shows what the merge would do. The exit status is 0 after
-a merge or when the target is already up to date, 2 when conflicts stopped the merge,
-and 1 on any other error.
+A conflict is a cell — a subject and predicate in a graph — that both sides changed
+differently. `--on-conflict ours`, `theirs` or `union` resolves every conflict uniformly,
+while `--resolve FILE.json` supplies per-graph, per-subject or per-cell resolutions (such
+as `[{"graph": null, "subject": "<http://ex.org/a>", "predicate": "<http://ex.org/age>",
+"take": "objects", "objects": ["33"]}]`). `--expect-source N` and `--expect-target N`
+guard against concurrent head movement, `--exempt IRI` (or dataset-wide `branch exempt
+--loc db IRI…`, cleared with `--clear`) keeps both sides' changes to a predicate, and
+`--conflicts subject` or `--conflicts quad` changes conflict granularity.
+
+`--replay` fast-forwards by replaying source commits individually with their kind, message
+and author, while `--squash` applies changes as one commit without a second parent so the
+source retains independent history. `--dry-run` previews the merge without committing.
+Exit status is 0 on merge or already up-to-date, 2 on conflicts, and 1 on other errors.
 
 When two branches have merged into each other, they can have several best common
 ancestors. If those ancestors' changes combine without conflicts, the merge combines
@@ -2931,27 +3138,19 @@ in the output graph with the commit it computed at, so a reader knows which stat
 numbers describe. It commits in batches so that a large result does not hold the writer
 lock for long.
 
-A write-back run is an update, so the server's query timeout does not apply to it. It has
-no deadline unless the request has a `timeout` or the server runs with
-`--update-timeout`. Without a deadline, a run that waits for `--algo-threads` waits until
-a thread is free or the run is cancelled. Thread admission has no queue order, so a run
-that asks for several threads can wait while one-thread calls keep taking the free slots.
-On a server with a query memory pool, the task holds its initial grant of the pool while
-it waits for threads, because it takes the grant when it starts. A dataset has at most
-one write-back task at a time, so the grants held this way add up to one initial grant
-for each dataset. The wait has no deadline, so those grants stay held until the threads
-are free or the task is cancelled, and queries can answer `503` meanwhile if the pool is
-otherwise full.
-The run keeps the algorithm's result as term identifiers and decodes the terms of one
-batch at a time, so the decoded terms of a large result never sit in memory together.
-The identifiers of the whole result stay in memory until the run ends, up to
-`--max-rows` rows. The plan of the write-back also keeps an index of the rows that have a
-node, ordered by node, which takes 8 bytes for each row. A run under a memory pool charges
-that index to its grant before it builds it, and gives it back when the run ends. The
-index is the price of writing each node's rows together without decoding the result up
-front. On a server with a query memory pool, a run takes its initial grant
-when its task starts and waits for it up to `--query-admission-wait`, as a request
-does.
+A write-back run is an update, so `--update-timeout` (or a per-request `timeout`) governs
+it rather than the query timeout. Without a deadline, a run waiting for `--algo-threads`
+blocks until slots free up or it is cancelled (admission is unordered, so single-thread
+calls can slip ahead of multi-thread requests). On a server with a query memory pool, a
+write-back task claims its initial pool grant at startup (waiting up to
+`--query-admission-wait`) and holds it while waiting for threads; at most one write-back
+runs per dataset, so queued write-backs can hold up to one initial grant per dataset and
+cause `503` responses if the pool is tight.
+
+During write-back, the run keeps result term identifiers in memory (up to `--max-rows`)
+and decodes one batch of terms at a time, plus an 8-byte-per-row node-ordered index
+charged to the memory pool so each node's rows write together without full up-front term
+decoding.
 
 Query and task cancellation both reach computation, result preparation and writer
 admission. A supplied timeout and task deadline share the earlier absolute bound from
@@ -3057,7 +3256,7 @@ is made, so a rotated key takes effect without a restart.
 After that, writes are embedded in the background. A write commits at once and its
 vectors follow in a commit of kind `embed`. The index's card on the dataset page shows
 the worker's state, the backlog and the last error, and has a "Re-embed" action.
-`sparkles vector status` prints the same as JSON. A search can pass text instead of a
+`sparkles index vector status` prints the same as JSON. A search can pass text instead of a
 vector:
 
 ```sparql
@@ -3072,8 +3271,8 @@ object. `--no-embedding` stops all of it on a server. Search texts are sent by a
 caller who may read the dataset, which a `queryText: false` index refuses.
 
 **Local commands.** `sparkles update --loc` and the other local commands do not embed.
-The next server start, or `sparkles vector embed --loc db`, catches their writes up, and
-sends nothing for text that was already embedded. The local commands use the local
+The next server start, or `sparkles index vector embed --loc db`, catches up on those
+writes and sends nothing for text that was already embedded. The local commands use the local
 outbound policy, which allows private addresses, and take `--embedding-secret` for keys
 named by a secret. The Python package does the same with
 `Dataset.indexes.vector.embed_until_idle()`.
@@ -3661,22 +3860,19 @@ path, the value and the messages. `V` opens the results of the selected node, an
 edge of the result's path and the value, and marks them. At 390 px the results open as a
 sheet at the bottom of the screen.
 
-**Suggest fix** writes a SPARQL Update for the common constraints: `sh:minCount`,
-`sh:maxCount`, `sh:datatype`, `sh:class`, `sh:in`, `sh:hasValue` and `sh:closed`, and the
-ShEx cardinality, datatype, value set and closed failures. The update holds the result's
-terms, and what the result does not say is a placeholder such as `?value`, which must be
-filled in before **Preview** runs. When the guard's data graph is one named graph, the
-update writes that graph. When it is several graphs, or the default graph of a server
-started with `--union-default-graph`, the update holds `GRAPH ?graph` for the graph that
-holds the triple. A shapes graph or the Validate panel's shapes validate the default
-graph, so on such a server their updates hold `GRAPH ?graph` too. Preview is a dry run of the update
-([C15](specs/C15-write-previews.md)). It lists the changes and says whether the guard
-would still report the result, or that the guard's answer does not tell, as when it
-validated only some of the shapes and the state still has results it did not list. **Run** commits the update only after a preview of the same
-text, and the overlay then validates the drawn nodes again, so a fixed badge goes away.
-**Open in Query** takes the update to the query editor instead. Constraints that are not
-on one predicate, `sh:pattern`, `sh:sparql`, `sh:node` and qualified shapes get no
-suggestion.
+**Suggest fix** drafts a SPARQL Update for common single-predicate constraints
+(`sh:minCount`, `sh:maxCount`, `sh:datatype`, `sh:class`, `sh:in`, `sh:hasValue`,
+`sh:closed`, and the ShEx cardinality, datatype, value-set and closed failures). Missing
+terms appear as placeholders such as `?value` that must be filled in before **Preview**.
+When the guard covers one named graph, the update targets it; for multi-graph guards or
+`--union-default-graph` servers, it wraps triples in `GRAPH ?graph`.
+
+**Preview** runs a dry run ([C15](specs/C15-write-previews.md)), listing changes and
+whether the guard still flags the issue (or noting when partial validation leaves other
+results unchecked). **Run** commits only after previewing the same update text and
+re-validates the drawn nodes; **Open in Query** sends the draft to the query editor
+instead. Complex paths, `sh:pattern`, `sh:sparql`, `sh:node` and qualified shapes receive
+no suggestion.
 
 With the graph's **History** open, the overlay validates the state the slider shows, and it
 pauses while the history plays. It validates the drawn nodes as focus nodes, so a
@@ -3697,22 +3893,19 @@ write-time SHACL guard by default ([Write-time validation](API.md#write-time-val
 and the dataset's `forms` setting can name shapes graphs instead or draft shapes from the
 data. Forms from drafted shapes say that the shapes are not enforced.
 
-The form merges the property shapes of every node shape that applies, groups the fields by
-`sh:group`, orders them by `sh:order` and labels them by `sh:name`, with `sh:description`
-as help. A required field says so in words. Each field's input follows its constraints:
-radio buttons or a select for `sh:in`, a checkbox or a three-way select for booleans, date
-inputs, number inputs with the type's step and the shape's bounds, a text input with a
-language for `rdf:langString`, a text area for long strings, an entity picker for
-`sh:class` and IRIs, and a term input for a field without constraints. A known
-`dash:editor` such as `dash:TextAreaEditor` replaces the choice, and a known `dash:viewer`
-such as `dash:LabelViewer` or `dash:URIViewer` chooses how a read-only value is shown. The
-entity picker searches the instances of the field's `sh:class` by label, through the
-full-text index when the dataset has one. Triples of the resource that no shape describes
-are listed under **Other properties**, read-only. A field the caller's grants hide is
-absent, and one marked `dash:readOnly`, protected from the caller's writes or with a
-complex path is read-only with the reason beside it. A value stored in a graph the caller
-cannot write is shown read-only inside an editable field. Date-time values keep their
-timezone when edited, and a new `xsd:dateTimeStamp` takes the browser's offset.
+The form merges property shapes from every applicable node shape, groups fields by
+`sh:group`, orders them by `sh:order` and labels them by `sh:name` with `sh:description`
+help text. Inputs adapt to constraints (radio buttons or selects for `sh:in`, checkboxes
+or three-way selects for booleans, date/number inputs with type steps and bounds,
+language-tagged text for `rdf:langString`, text areas for long strings, full-text-backed
+entity pickers for `sh:class` and IRIs, and generic term inputs otherwise), and honor
+known `dash:editor` and `dash:viewer` overrides.
+
+Unshaped triples appear read-only under **Other properties**. Hidden fields are omitted,
+and `dash:readOnly`, write-protected or complex-path fields are shown read-only with the
+reason beside them (values in unwritable graphs stay read-only inside editable fields).
+Date-time values preserve their timezone on edit, and new `xsd:dateTimeStamp` values take
+the browser's offset.
 
 A field whose property shape names `sh:node` shows each blank-node value as a nested form
 of that shape, so a SKOS-XL label or an address is edited in place under its resource.
@@ -3735,22 +3928,17 @@ empty form at `/ui/datasets/{name}/edit?class=…`. The first save mints the res
 from the `forms` setting's `newIri`, a `urn:uuid:` IRI by default, writes its `rdf:type`
 with the values, and opens the form of the new resource.
 
-The browser checks values as they are typed: XSD lexical forms, patterns with their flags,
-lengths, numeric and date ranges, allowed values, counts, `sh:languageIn` and
-`sh:uniqueLang`. A problem shows under its field, and the bar at the bottom counts problems
-and changes. **Preview** sends the change to the server, which runs it as a dry run and
-validates the touched resources against every constraint of the shapes, including
-`sh:class`, `sh:node` and SHACL-SPARQL. Its results appear under their fields, and the
-preview lists the triples the save would remove and add. Checks follow the shapes beyond
-a fixed graph radius. If complete discovery exceeds its allowance, the preview refuses
-rather than presenting partial conformance. A refused recheck invalidates earlier
-approval of the same changes. **Save** commits the change as one
-commit with the message typed beside it. With a guard in `reject` mode, Save checks first
-and writes nothing when the guard would reject the change. Otherwise a save with problems
-asks once more with **Save with problems**. After a failed save, an error summary at the
-top of the form lists every problem, and each entry moves the focus to its field. The
-fields are disabled while a save and the reload after it run, so nothing typed meanwhile
-is lost.
+The browser validates values live as you type (XSD lexical forms, patterns, lengths,
+numeric and date ranges, allowed values, counts, `sh:languageIn` and `sh:uniqueLang`),
+reporting issues inline and totaling problems and changes in the footer bar. **Preview**
+runs a server dry run covering all constraints — including `sh:class`, `sh:node` and
+SHACL-SPARQL — following shapes beyond a fixed radius and refusing if full discovery
+exceeds its allowance (invalidating any earlier approval).
+
+**Save** writes one commit with the entered message. Under a `reject` guard, Save checks
+first and blocks failing writes; otherwise a save with problems asks to confirm via
+**Save with problems**. Failed saves show a clickable error summary at the top of the
+form, and fields lock during save and reload so in-progress edits are not lost.
 
 Saves go to `main` when the caller may write it and it is not protected. When `main` is
 protected, or the `forms` setting's `saveTo` is `branch`, the first save creates the
@@ -3876,8 +4064,17 @@ an MCP host such as Claude Desktop, Claude Code or an IDE agent:
 ```sh
 sparkles mcp --loc /data/books                 # a database directory (name: books)
 sparkles mcp --loc books=/data/books --loc films=/data/films
+sparkles mcp --loc /data/books --model-config models.json --model-secret openai=env:OPENAI_API_KEY
 sparkles mcp --data a.ttl b.nt --name demo     # files, in one in-memory dataset
 ```
+
+To enable the `ask` tool in a standalone stdio session, open a persistent database with
+`--loc` whose `assistant.json` sets `"enabled": true`, and pass `--model-config` (with
+any `--model-secret` sources its providers name). An in-memory `--data` dataset starts
+with its assistant disabled, and `--url` refuses `--model-config` and `--model-secret`
+because a bridged server uses its own model configuration. Without `--allow-update`, the
+session runs read-only and keeps Ask usage and retry state in memory without writing
+`asks.json`.
 
 Configure the host in `claude_desktop_config.json`, or in a project's `.mcp.json` for
 Claude Code. For Claude Code, `claude mcp add sparkles -- sparkles mcp --loc /data/books`
@@ -3943,6 +4140,11 @@ The tools are read-only unless the operator turns on the write tool:
   citation names the fact's graph and, when a reifier records it, the source, time,
   author, confidence and quote. Superseded facts are listed on request, and facts that
   two graphs disagree on are marked.
+* `ask` answers a plain-language question using the server's checked, self-repairing
+  question-to-SPARQL pipeline over the caller's view. It is listed only while model
+  providers are configured and a visible dataset has an enabled assistant with an allowed
+  draft pair, and carries `openWorldHint: true` because prompts go to configured model
+  providers.
 * `validate_shacl` and `validate_shex` check a shapes graph, or a ShEx schema with a
   shape map, against a snapshot. They return counts and the first 20 results with node,
   shape and reason. They do not follow imports. `validate_shacl` takes the shapes in
@@ -4012,7 +4214,7 @@ with the list of valid names.
 | `all` | Every tool. This is the default. |
 | `explore` | Discovery, schema, querying, search, paths, algorithms, history and query diagnostics, with no write tool. |
 | `memory` | Agent memory, which is `recall`, `link_entities`, `assert_facts`, the search tools, document sources and the claim proposal tools. |
-| `admin` | Updates, branches, validation, formatting, ontology axioms, reviews and history. |
+| `admin` | Updates, branches, validation, formatting, ontology axioms, reviews, history and [resource catalog tools](API.md#tool-profiles). |
 
 A profile only narrows the tools. Write tools still need `--allow-update`, a read-only
 server offers none, `--disable-tool` removes a tool from any profile, and every caller
@@ -4334,11 +4536,32 @@ the facts that cite the old text to the place their quote now occurs. A fact who
 quote is gone is retracted. A moved file changes only its path, and a deleted file's
 facts are retracted while its source keeps its text and the time it went. A file
 renamed with its body unchanged gets a new graph that `dcterms:replaces` the old one,
-and the facts an agent extracted from it move along. Secrets that the built-in
-patterns, the dataset's `secretPatterns` or `--redact-patterns FILE` recognize are
-replaced by `[redacted:NAME]` before anything leaves the machine, and the server
-refuses a text under the import base in which it still finds one (`secret-detected`).
-Redaction is pattern matching and cannot find every secret.
+and the facts an agent extracted from it move along. The import replaces matches with
+`[redacted:NAME]` in source text, titles and file paths before sending them. Built-in
+patterns and the dataset's `memory.redaction.patterns` always apply, including legacy
+`imports.secretPatterns`. Local patterns come from `--redact-patterns FILE` or
+`memory.toml`. The dataset can also enable entropy and personal data detectors and
+allow specific matches. See [Memory redaction](API.md#memory-redaction) for the settings.
+
+By default the CLI also matches exact values of local environment variables whose
+names contain `KEY`, `SECRET`, `TOKEN` or `PASSWORD`. Set `redaction.knownValues` to
+false in the dataset settings to turn off environment matching. To add local values
+explicitly, pass `--redact-known-values FILE` or set
+`known-values = ["path/to/values.txt"]` in `memory.toml`. Each file holds one value per
+line. Blank lines, comments beginning with `#` and values shorter than eight characters
+are skipped. Directory selectors include sources published under either the original or the
+redacted project key, including imports that used a per-run flag. Status and export
+use the caller's own imports. Status matches each source to its stored file path. It
+reports `ambiguous` when several files could own the source or the stored path cannot
+establish ownership. A redaction refusal can also leave ownership uncertain when the
+scanner cannot read a file or follow its instruction imports. If two sources export to the same path, select one
+with its explicit project key. When a file exceeds the redaction budget, sync keeps
+existing sources whose ownership or absence it cannot establish. The next complete
+sync checks the server again before recording deletions.
+
+A direct registration under the import base, or in any graph when
+`redaction.everywhere` is true, fails with `secret-detected` when the server detects a
+match. Redaction coverage depends on the configured detectors.
 
 The prose of a memory becomes facts when an agent extracts them. `sparkles memory
 sources --needs-extraction` lists the files whose current text no extraction has cited
@@ -4392,27 +4615,21 @@ is less than 10 minutes old unless the session's end hook named it. `status` war
 Claude Code transcripts that its `cleanupPeriodDays` will delete soon. `setup
 --transcripts` adds `--transcripts` to the session end hook.
 
-Besides Claude Code and Codex, the import finds the transcripts of Gemini CLI
-(`~/.gemini/tmp/<project hash>/chats`), Cursor
-(`~/.cursor/projects/<project>/agent-transcripts`), the GitHub Copilot CLI
-(`~/.copilot/session-state/<session>/events.jsonl`, for sessions that ran in the
-project) and Aider (`.aider.chat.history.md` in the project). `GEMINI_CLI_HOME` and
-`COPILOT_HOME` move the first and the last of those directories, and
-`AIDER_CHAT_HISTORY_FILE` names Aider's file. The adapter names `gemini-cli`, `cursor`,
-`copilot` and `aider` select them, and a sync without a name reads all of them. Their
-instruction files are the generic adapter's. Gemini CLI, Cursor and Copilot do not
-document their log formats, so a version that writes something new may leave turns out.
-Aider's file does not say which lines are the person's and which are the model's. A reply
-that contains a level-4 Markdown heading is read as a turn of the person, and a reply line
-that starts with `> ` is read as one of Aider's notices and dropped. Cursor's text form
-starts a new turn at any line that begins with `A:` or `user:`, which can also happen
-inside an answer. Aider's log has no session id, so the session is named after the file
-and a short hash of its path below the repository, and the histories in a project's
-directory and in its root are two sessions.
-`--transcript FILE` imports one file, wherever it is. A file that none of these
-adapters recognizes is read by the generic adapter, which understands JSON lines or a
-JSON value of messages with a speaker and a text, Markdown with `## User` and
-`## Assistant` headings, and text with `User:` and `Assistant:` lines.
+Besides Claude Code and Codex, transcript import discovers Gemini CLI
+(`~/.gemini/tmp/<project hash>/chats`, override `GEMINI_CLI_HOME`), Cursor
+(`~/.cursor/projects/<project>/agent-transcripts`), GitHub Copilot CLI
+(`~/.copilot/session-state/<session>/events.jsonl`, override `COPILOT_HOME`) and Aider
+(`.aider.chat.history.md`, override `AIDER_CHAT_HISTORY_FILE`). Adapter names
+`gemini-cli`, `cursor`, `copilot` and `aider` select individual harnesses; running without
+a name reads all of them, while their instruction files use the generic adapter.
+
+Because Gemini CLI, Cursor and Copilot do not document their log formats, newer releases
+may omit turns. Aider's markdown log lacks explicit speaker tags, so level-4 headings mark
+user turns, `> ` lines are dropped as notices, and session IDs hash the file path below
+the repository. Cursor's text format splits turns on lines starting with `A:` or `user:`.
+`--transcript FILE` imports a single file from anywhere; unrecognized files fall back to
+the generic adapter (JSONL/JSON speaker-text messages, `## User` / `## Assistant`
+Markdown, or `User:` / `Assistant:` text).
 
 ### Reviewing imported memory in the terminal
 
@@ -4529,10 +4746,12 @@ rows go to the `summarize` providers for summaries, and the output says so. An o
 who wants no document text to leave the server locks `assistant.send` in the settings
 file, and `memory init` then reports the lock. On NixOS,
 [`services.sparkles.settings`](#declarative-dataset-settings) declares the settings
-file. In the web UI, a dataset admin turns them on in the dataset page's **Settings**
-tab, which [The Settings tab](#the-settings-tab) describes. The UI's **Ingest** section
-uploads documents and configures source retention and ingest profiles, but it does not
-turn on the assistant.
+file. In the web UI, the dataset's **Ingest** panel and the memory page's ingest
+settings show the active document recipients. A dataset admin can turn on ingestion
+after confirming the proposed changes and recipients. A changed proposal requires
+another confirmation. A setting from server config or a prior runtime change can
+block enablement, in which case the panel links to that field in **Settings**.
+Turning ingestion off changes only the `ingest` field.
 
 The server keeps the fields changed at runtime in `assistant.json` in a persistent
 dataset's database directory. With the
@@ -4565,8 +4784,20 @@ end the review branch, such as `ingest.standup-1`, with the number of facts prop
 of entities linked and created. The review page of that branch shows each fact next to
 its passage. A task whose estimate is above the dataset's `confirmTokens` waits for
 `POST /$/ingest/org/{task}/confirm`, and `mode=preview` holds the facts in the task
-until `POST /$/ingest/org/{task}/approve`. Without a model, or with `extract=false`, the
-task registers the text on the branch and proposes no facts.
+until `POST /$/ingest/org/{task}/approve`. When ingestion is off, the panel asks before
+sending `extract: false`. The selected mode still controls where the source is written.
+Branch mode writes to the review branch. Preview requires approval to write to main.
+Automatic mode merges the source into main when the merge checks pass.
+
+The server applies `memory.redaction.serverIngest` to converted text before it
+stores a source or contacts an extraction provider. The default `redact` replaces
+matches and reports counts by detector. `refuse` stops on a match and `off` passes
+the text through. Exact matching against the server's secret inventory applies to
+server-wide administrators and the local operator. Dataset principals use the
+configured patterns and other detectors. A stored rendition that needs redaction
+must be replaced before it can be used for extraction. Table mapping drafts report
+counts for the model's sample. The mapping preview and the subsequent table upload
+operate on the original rows.
 
 On the dataset page of the web UI, the **Ingest** section uploads a document with the
 same options, shows the task's progress, asks for the confirmation or the approval when
@@ -4582,43 +4813,30 @@ directory of `--pdf-ocr-models`. It loads PDFium from `--pdfium-lib` and ONNX Ru
 from `--onnxruntime-lib`, or from their usual library paths, and never downloads a model.
 `--pdf-workers` (2 by default) limits the conversions that run at once.
 
-On Linux the server converts each PDF and Office file in a child process of its own,
-started from the same `sparkles` binary. The child runs under an address-space limit of
-`--convert-memory` MiB, 2048 by default and at least 256, a CPU-time limit and, without
-OCR, a file-size limit of zero. The server kills it when the task's deadline passes, so
-a file that makes a converter loop or allocate without end fails with
-`conversion-timeout` or `conversion-failed` and frees its worker slot. The child gets a
-cleared environment without the server's keys and tokens, but it runs as the server's
-user, so this limits resources and is not a sandbox. The child parses with at most four
-threads and lets glibc's malloc keep at most two arenas, so the threads fit under the
-limit whatever the host's core count. When a child ends without a result, the error
-quotes the end of what it wrote to its standard error, such as a panic's message.
-Starting the child adds about 10 ms to each document. The server starts one child when it starts. If that child cannot set
-its limits, for example under a system call filter that forbids them, the server logs
-the reason and refuses PDF and Office files with status 500 until it is restarted with
-`--convert-in-process`. That flag converts on threads of the server instead, where a
-conversion that overruns its deadline keeps its worker slot until it ends and its memory
-is bounded only by the converters' own limits. On macOS and other platforms, which do
-not enforce the address-space limit, conversions always run on threads. With OCR, give
-`--convert-memory` at least 4096, because PDFium and ONNX Runtime map their libraries
-and models into the child's address space. OCR in a child has not been measured.
+On Linux, each PDF and Office conversion runs in a dedicated child process spawned from
+`sparkles` (~10 ms startup overhead) under an address-space cap (`--convert-memory`,
+default 2,048 MiB, minimum 256 MiB; raise to at least 4,096 MiB for OCR), a CPU-time limit
+and (without OCR) a zero file-size limit. The child inherits a cleared environment without
+server secrets, caps parsing at four threads and two glibc malloc arenas, and is killed on
+task deadline (`conversion-timeout` or `conversion-failed`, quoting stderr tail on crash).
+It runs as the server user, so this provides resource bounds rather than a security
+sandbox.
 
-Word, PowerPoint and OpenDocument files (`.docx`, `.pptx`, `.odt`, `.odp`) need a build
-with the `office` feature, which is on by default. The server converts them to Markdown
-with their headings, lists, tables and footnotes. Each slide of a presentation starts
-with a `<!-- Page N -->` marker and a `# Slide N: Title` heading, so the review page
-shows the slide of each fact, and the speaker notes follow the slide's text. A file
-that is encrypted or in an old binary format (`.doc`, `.ppt`, `.xls`) is refused. An
-Excel or OpenDocument spreadsheet (`.xlsx`, `.ods`) gets a mapping draft for each
-visible sheet, up to 20 sheets, with the sheet as CSV to upload with its mapping. Without
-a `base`, the rows of each sheet get their own namespace that includes the sheet's
-position, so two sheets never share one. A hyperlink whose target is longer than 2,048
-bytes keeps its text and loses its URL. Hidden sheets, hidden
-slides and hidden Word text are left out, while the hidden rows and columns of a visible
-sheet are read, because they are data. These conversions share
-the `--pdf-workers` limit and the child processes with PDF conversion. A conversion
-holds at most 128 MiB of output besides the file and its XML trees, so a small file
-cannot ask for more memory, and a file that would is refused with `too-large`.
+At startup the server probes one child process; if the environment blocks resource limits
+(for example under a strict seccomp filter), PDF and Office uploads return `500` until
+restarted with `--convert-in-process` (also used on macOS and other platforms without
+address-space enforcement). In-process conversions run on server threads where deadline
+overruns hold worker slots until completion. OCR in a child process has not been measured.
+
+Word, PowerPoint and OpenDocument files (`.docx`, `.pptx`, `.odt`, `.odp`) require the
+`office` feature (on by default) and convert to Markdown with headings, lists, tables and
+footnotes; slides add `<!-- Page N -->` markers, `# Slide N: Title` headings and speaker
+notes. Encrypted or legacy binary formats (`.doc`, `.ppt`, `.xls`) are refused. Excel and
+OpenDocument spreadsheets (`.xlsx`, `.ods`) generate per-sheet CSVW mapping drafts for up
+to 20 visible sheets, each with a distinct default namespace. Hidden sheets, slides and
+Word text are omitted while hidden rows/columns of visible sheets are preserved; hyperlinks
+over 2,048 bytes keep only their text. Office conversions share `--pdf-workers` and child
+processes with PDF, capping output at 128 MiB (`too-large` above that).
 
 When the model drafts a mapping that maps a column to IRIs of a class the dataset has,
 the draft links that column's values to the existing entities. The most frequent values
@@ -4812,6 +5030,23 @@ summary and the usage of each model call, and `--events` prints each step as a J
 as it happens. `--no-run` stops after the check, and `--no-summary` leaves the summary
 out.
 
+`--review-policy POLICY` and `--matching-policy POLICY` pass evidence claim policies to
+the asking pipeline, with the same checks and JSON output as `POST /{ds}/ask`
+([C25](specs/C25-evidence-and-assessments.md#recall-and-ask-with-claims)). Both options
+require a database whose configuration history is activated and refuse `--mode global`,
+unknown policies or wrong policy kinds before any model call. For policy-bearing
+questions, the summary step enforces the dataset's `send`, `sendByProvider` and
+`rowsForSummary` settings even when `--pair summarize=...` is given. With
+`--review-policy`, the summary step sees claim occurrences about the linked entities and
+may cite them as `[c1]`, and the human output prints a `# claims` section below the
+summary. With `--matching-policy`, linked entities expand across the policy's resolution
+map and the human output prints a `# resolution` line. When those human sections use
+compacted IRIs, a `# prefixes` line follows them with the matching namespace bindings. In
+`--json` and `--questions`, `--review-policy` adds `claims` (and `summary.claimCitations`
+when a summary runs) and `--matching-policy` adds `resolution`. In `--events`, those
+members appear on the `summary` event when a summary runs or on a terminal `policy` event
+when no summary runs.
+
 `--questions FILE` asks every question of a JSON-lines file in place of the question
 argument, or of standard input with `-`. Each line is `{"id", "question",
 "clarification"?, "tryHarder"?, "modelSecrets"?}`, and the command prints one JSON
@@ -4987,6 +5222,11 @@ settings file can lock a field. A patch that the server refuses, for example bec
 server's settings file locks the field, is reported, the other datasets are still
 patched, and the exit status is 1. Datasets created later do not get the values, which
 is what the settings file of `--settings` is for.
+
+For the `index` kind, `sparkles settings diff` compares overrides with the server's
+resolved base, including the invocation flags and the current generation's codec.
+Standalone `load --loc` and `compact` report when saved index settings override an
+invocation flag.
 
 ### The Settings tab
 
@@ -5572,9 +5812,7 @@ opposite. `sparkles ask --mode global` and `"mode": "global"` in `POST /{ds}/ask
 same from the command line and the API. A caller who may not read the reports gets an
 answer from the data and a note that the summaries are unavailable.
 
-Agents read the reports with the MCP tool `community_reports`, and `recall` with
-`"communities": true` adds the report of each seed's community after its facts. A
-project brief lists the best rated reports of the coarsest level.
+Agents read the reports with the MCP tool `community_reports`, which also accepts `reviewPolicy` to restrict selection to reports built under that policy and `matchingPolicy` to resolve identities referenced by their findings. Global `POST /{ds}/ask` accepts the same two options. `recall` with `"communities": true` adds the report of each seed's community after its facts. A project brief lists the best rated reports of the coarsest level.
 
 ## Embedding the library
 
@@ -5791,25 +6029,21 @@ that serves answers to its own consumers can describe each one as a
 `sparkles::sparql::Consumer` and let `sparkles::sparql::choose_execution` pick the mode,
 as the server, the CLI and the bindings do.
 
-Python has `Dataset.select_cursor` and `Dataset.graph_cursor`. A Python cursor can be
-iterated, closed with `close()`, used as a context manager, asked for stats and
-serialized directly. When a Python cursor fails, during iteration or in `serialize()`,
-its status becomes `failed` and every later `next()` raises `InvalidInputError`, so a
-loop cannot mistake it for a complete answer. `serialize()` responds to Ctrl-C as a
-query does. Iteration decodes ahead of the row it returns, up to 255 further rows and
-until they pass one mebibyte of text. It holds those rows, about one mebibyte and one
-row at most, outside the query's memory budget until they are read. `Dataset.query` and `Dataset.select` still run eagerly, because their
-results are collected values whose iteration cannot fail. Node runs `query`, `select`,
-`construct` and `queryToStream` in automatic mode by default and accepts
-`execution: 'eager' | 'streaming' | 'auto'` in its query options. A streamed Node result
-has no `size` and can reject while it is read. Queries in a Node transaction run eagerly.
-JVM queries also run in automatic mode by default, and Jena reads a streamed SELECT in
-batches through its usual result sets and graph adapters. Setting the context symbol
-`Sparkles.STREAMING_EXECUTION` to false runs every query eagerly, and true streams every
-SELECT. A streamed result can throw `QueryCancelledException` or another query error from
-`hasNext()` partway through, as any ARQ result set can. Queries in a write transaction run
-eagerly, and reading a result after its transaction has ended throws
-`JenaTransactionException`. Close result sets and iterators when stopping early.
+* **Python:** `Dataset.select_cursor` and `Dataset.graph_cursor` return cursors that
+  support iteration, `close()`, context managers, stats and direct `serialize()` (which
+  responds to Ctrl-C). Iteration decodes up to 255 rows ahead (capped at ~1 MiB of text
+  outside the query budget). If a cursor fails during iteration or serialization, its
+  status becomes `failed` and later `next()` calls raise `InvalidInputError`.
+  `Dataset.query` and `Dataset.select` stay eager because they return collected values.
+* **Node.js:** `query`, `select`, `construct` and `queryToStream` default to automatic
+  mode and accept `execution: 'eager' | 'streaming' | 'auto'`. Streamed results omit
+  `size` and can reject during consumption; queries inside a transaction run eagerly.
+* **JVM (Jena):** Queries default to automatic mode and stream SELECT batches through
+  standard Jena result sets and graph adapters (`Sparkles.STREAMING_EXECUTION` forces
+  `false` for eager or `true` to stream every SELECT). Streamed results can throw
+  `QueryCancelledException` or another query error from `hasNext()`. Queries in write
+  transactions run eagerly, and reading after a transaction ends throws
+  `JenaTransactionException`. Close result sets and iterators when stopping early.
 
 ### Registered scalar functions
 
@@ -5855,7 +6089,11 @@ other error aborts the query. Such a failure also keeps a write transaction that
 query belongs to from committing, even if the application catches the query error. A
 callback cannot run nested queries or writes on the same dataset or its branches.
 Callbacks are trusted application code and must check for cancellation during their
-own long-running work.
+own long-running work. A callback sees the rows of its own calls, and the engine
+promises nothing about how the query divides its other work into batches. A callback
+that reads state another part of the query also touches, such as a SERVICE target in
+the same process, its `work` hook or its cancellation checks, can see batch lengths
+change between releases and optimizer settings.
 
 The default volatility is `Volatile`. Queries that call registered functions skip the
 result cache. The batch interface receives one row of arguments per call. Registered
@@ -6029,6 +6267,13 @@ temporary application buffers, and call `context.retain(bytes)` before the callb
 keeps more state. Callbacks must still check for cancellation inside their own long
 work. Parsing a composite literal also counts a conservative memory estimate, so a
 literal below the byte ceiling can still exceed a finite query memory budget.
+
+RDFS on read calls a registered function only where the query writes it
+([API.md](API.md#rdfs-on-read)). A schema that declares the predicate a subproperty of
+another, or gives it a domain or range, adds no call, and the seeds of query-time
+reasoning are not read through one. An OWL 2 QL ontology that relates the predicate to
+another property can still add a call ([ROADMAP.md](ROADMAP.md), item 1205). A callback
+reached from a query that was not prepared for it fails that query with an error.
 
 The default volatility is `Volatile`. Queries that call registered callbacks skip the
 result cache and any optimization that would move a callback to another place in the
@@ -6280,7 +6525,7 @@ update or commit has already succeeded, its successful result is returned even i
 cancellation races its acknowledgement. Other native errors keep their existing classes
 and fields.
 
-Further async administration and bulk entry points remain under roadmap item 58.
+Further async administration and bulk entry points remain under [ROADMAP.md](ROADMAP.md) (item 58).
 
 ### Datasets, loading and queries
 
@@ -6524,7 +6769,8 @@ schedule, and `sparkles.preview_schedule` previews one.
 A history diff iterates over `(op, Quad)` pairs, where `op` is `"+"` or `"-"`.
 `history.changes(after)` returns a fixed page of commit changes, and each commit change
 iterates over the same pairs. Snapshots, commits and backup records are immutable.
-`settings` holds the compaction, DESCRIBE, quota, retention and change-log settings.
+`branches.update(name, note=None)` clears an existing branch note, whereas omitting `note`
+leaves it unchanged. `settings` holds the compaction, DESCRIBE, quota, retention and change-log settings.
 `reasoning` holds materialization, its status and diagnostics, and the RDFS
 configuration. `validation` holds SHACL, ShEx and the write guard, and `indexes.geo`
 controls spatial indexing. These handles replace the earlier flat administration
@@ -6761,11 +7007,21 @@ uses its exact graphs, imports and mapping mode. An explicit
 `classify(read, ClassifyQuery(about = iri, projection = "frame"))` computes bounded
 frame clauses when the caller chooses to classify.
 
-These two new conveniences throw `JenaTransactionException` on a dataset returned by
-`at()` or during an active read or write transaction. The guard runs before native work
-or flushing buffered writes. For retained committed history, call them on the live
-dataset with `OntologyRead.at` instead. They do not read uncommitted changes. Wrapper-source
-integration remains in roadmap item 588; existing ontology methods retain their behavior.
+`dsg.ontology().keptAxioms(read, KeptAxiomQuery(about = iri))` pages the axioms that the
+kept classification infers, and `dsg.ontology().keptEntity(iri, read)` adds a
+`classification` member to the entity's report with its direct parents, children and
+equivalents. Both answer null pages on a miss rather than classifying.
+
+These reads, the frame projection and the materialized hierarchy, individual and term
+reads answer a dataset returned by `at()` and an active read transaction at their own
+commit, so a read transaction opened before a later commit keeps reading that commit. The
+pin fixes the commit and not the dataset's shared classification, which a classification
+of a later commit can replace, after which a kept read of the pinned commit reports
+`mismatch` or `unavailable`. A strict materialized read still needs a recorded
+materialization that matches its commit. The live dataset outside a transaction reads the head or `OntologyRead.at`.
+They throw `JenaTransactionException` in a write transaction before native work or
+flushing buffered writes, since they never read uncommitted changes. Other ontology
+methods keep their existing behavior.
 See the [ontology API](API.md#ontology) for read states, provenance and paging contracts.
 
 ### Opening a Jena dataset
@@ -8154,7 +8410,7 @@ these files:
 | Option | File | Read by |
 | --- | --- | --- |
 | `memory.server`, `memory.dataset`, `memory.settings` | `$XDG_CONFIG_HOME/sparkles/memory.toml` | `sparkles memory` |
-| `backup.settings` | `$XDG_CONFIG_HOME/sparkles/backup.toml` | `sparkles repo`, `sparkles backup` |
+| `backup.settings` | `$XDG_CONFIG_HOME/sparkles/backup.toml` | `sparkles backup`, including `backup repo` |
 | `fmt.settings` | `~/.sparklesfmt.toml` | `sparkles fmt`, `lint` and `lsp` |
 
 `memory.toml` is written only when `memory.dataset` or `memory.settings` is set.
@@ -8175,8 +8431,8 @@ programs.sparkles.memory.settings = {
 `backup.settings` has the format of the [backup config file](API.md#backup-repositories).
 The generated file lands in the world-readable Nix store, so it may name environment
 variables and files that hold credentials but never the credentials themselves. The file
-is read-only, so `sparkles repo add` and `repo remove` cannot edit it. The CLI warns that
-the file is readable by others, which is expected for a file in the store.
+is read-only, so `sparkles backup repo add` and `sparkles backup repo remove` cannot edit it.
+The CLI warns that the file is readable by others, which is expected for a file in the store.
 
 `fmt.settings` writes the formatter options and the `[lint]` table to
 `~/.sparklesfmt.toml`. The CLI uses the nearest config file above each input, so this

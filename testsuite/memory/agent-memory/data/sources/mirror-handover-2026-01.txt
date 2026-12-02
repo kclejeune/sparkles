@@ -1,0 +1,1 @@
+Handover note (Zürich cluster): ledger-svc is owned by Platform Core for Q1 2026, with billing-api on-call handled by Payments Ops.

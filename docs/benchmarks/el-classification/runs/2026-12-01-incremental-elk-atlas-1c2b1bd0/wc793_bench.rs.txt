@@ -1,0 +1,254 @@
+//! Item 793 matched-host timing driver for Sparkles OWL 2 EL incremental classification.
+//!
+//! Usage:
+//!   wc793_bench kept INITIAL.ofn THREADS remove|add AXIOM1.ofn [AXIOM2.ofn ...]
+//!   wc793_bench fresh SNAPSHOT.ofn THREADS
+
+#![recursion_limit = "256"]
+
+use serde_json::json;
+use sparkles_owl::classify::{Classifier, Limits};
+use sparkles_owl::{Axiom, ofn_read};
+use std::time::{Duration, Instant};
+
+#[global_allocator]
+static GLOBAL: sparkles_alloc::Mimalloc = sparkles_alloc::Mimalloc;
+
+fn ms(d: Duration) -> f64 {
+    d.as_secs_f64() * 1e3
+}
+
+fn resident() -> (u64, u64) {
+    let status = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
+    let field = |name: &str| {
+        status
+            .lines()
+            .find_map(|l| l.strip_prefix(name))
+            .and_then(|v| v.trim().trim_end_matches("kB").trim().parse::<u64>().ok())
+            .map_or(0, |kb| kb * 1024)
+    };
+    (field("VmRSS:"), field("VmHWM:"))
+}
+
+fn reset_peak() {
+    let _ = std::fs::write("/proc/self/clear_refs", "5");
+}
+
+#[derive(Clone, Copy)]
+enum Edit {
+    Add,
+    Remove,
+}
+
+impl Edit {
+    fn inverse(self) -> Self {
+        match self {
+            Self::Add => Self::Remove,
+            Self::Remove => Self::Add,
+        }
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::Add => "add",
+            Self::Remove => "remove",
+        }
+    }
+
+    fn apply(self, classifier: &mut Classifier, axiom: &Axiom) {
+        let before = classifier.len();
+        let expected = match self {
+            Self::Add => {
+                classifier.add([axiom]);
+                before + 1
+            }
+            Self::Remove => {
+                classifier.remove([axiom]);
+                before - 1
+            }
+        };
+        assert_eq!(classifier.len(), expected, "expected one distinct axiom edit");
+    }
+}
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.len() < 3 {
+        return Err("usage: wc793_bench kept|fresh ...".into());
+    }
+    match args[0].as_str() {
+        "fresh" => {
+            if args.len() != 3 {
+                return Err("usage: wc793_bench fresh SNAPSHOT.ofn THREADS".into());
+            }
+            let input = &args[1];
+            let threads: usize = args[2].parse()?;
+            assert!(threads > 0);
+            let limits = Limits {
+                threads,
+                el_only: true,
+                ..Limits::default()
+            };
+            let t_load = Instant::now();
+            let text = std::fs::read_to_string(input)?;
+            let doc = ofn_read::parse_with(&text, ofn_read::Options { skip_rules: true })
+                .unwrap_or_else(|e| panic!("{input}: {e}"));
+            let load_ms = ms(t_load.elapsed());
+            let parsed_axioms = doc.axioms.len();
+
+            reset_peak();
+            let rss_before = resident().0;
+            let t_ctor = Instant::now();
+            let mut k = Classifier::of(&doc.axioms);
+            let construct_ms = ms(t_ctor.elapsed());
+            let held_axioms = k.len();
+            drop(doc);
+            drop(text);
+
+            let t_cls = Instant::now();
+            let out = k.classify(&limits)?;
+            let classify_ms = ms(t_cls.elapsed());
+            let (rss_after, hwm_after) = resident();
+            let s = &out.stats;
+            let result = json!({
+                "engine": "sparkles",
+                "mode": "fresh",
+                "threads": s.threads,
+                "parsed_axioms": parsed_axioms,
+                "held_axioms": held_axioms,
+                "classes": out.taxonomy.classes().count(),
+                "contexts": s.contexts,
+                "consistent": out.consistent,
+                "load_ms": load_ms,
+                "construct_ms": construct_ms,
+                "classify_ms": classify_ms,
+                "total_ms": construct_ms + classify_ms,
+                "index_ms": ms(s.index),
+                "saturation_ms": ms(s.saturation),
+                "taxonomy_ms": ms(s.taxonomy),
+                "memory_bytes": s.memory,
+                "peak_memory_bytes": s.peak_memory,
+                "rss_before_bytes": rss_before,
+                "rss_after_bytes": rss_after,
+                "hwm_bytes": hwm_after,
+            });
+            println!("{result}");
+        }
+        "kept" => {
+            if args.len() < 5 {
+                return Err(
+                    "usage: wc793_bench kept INITIAL.ofn THREADS remove|add AXIOM1.ofn [...]".into(),
+                );
+            }
+            let input = &args[1];
+            let threads: usize = args[2].parse()?;
+            assert!(threads > 0);
+            let edit = match args[3].as_str() {
+                "add" => Edit::Add,
+                "remove" => Edit::Remove,
+                _ => return Err("operation must be add or remove".into()),
+            };
+            let axiom_paths = &args[4..];
+            let limits = Limits {
+                threads,
+                el_only: true,
+                ..Limits::default()
+            };
+
+            let t_load = Instant::now();
+            let text = std::fs::read_to_string(input)?;
+            let doc = ofn_read::parse_with(&text, ofn_read::Options { skip_rules: true })
+                .unwrap_or_else(|e| panic!("{input}: {e}"));
+            let mut axioms = Vec::with_capacity(axiom_paths.len());
+            for p in axiom_paths {
+                let sdoc = ofn_read::parse(&std::fs::read_to_string(p)?)
+                    .unwrap_or_else(|e| panic!("{p}: {e}"));
+                let [ax] = sdoc.axioms.as_slice() else {
+                    return Err(format!("expected 1 axiom in {p}").into());
+                };
+                axioms.push(ax.clone());
+            }
+            let load_ms = ms(t_load.elapsed());
+            let parsed_axioms = doc.axioms.len();
+
+            reset_peak();
+            let t_ctor = Instant::now();
+            let mut kept = Classifier::of(&doc.axioms);
+            let construct_ms = ms(t_ctor.elapsed());
+            let held_axioms = kept.len();
+            drop(doc);
+            drop(text);
+
+            let t_cold = Instant::now();
+            let cold = kept.classify(&limits)?;
+            let cold_classify_ms = ms(t_cold.elapsed());
+            let (cold_rss, cold_hwm) = resident();
+            let cs = &cold.stats;
+            let cold_json = json!({
+                "construct_ms": construct_ms,
+                "classify_ms": cold_classify_ms,
+                "total_ms": construct_ms + cold_classify_ms,
+                "index_ms": ms(cs.index),
+                "saturation_ms": ms(cs.saturation),
+                "taxonomy_ms": ms(cs.taxonomy),
+                "consistent": cold.consistent,
+                "classes": cold.taxonomy.classes().count(),
+                "contexts": cs.contexts,
+                "memory_bytes": cs.memory,
+                "peak_memory_bytes": cs.peak_memory,
+                "rss_bytes": cold_rss,
+                "hwm_bytes": cold_hwm,
+            });
+            drop(cold);
+
+            let mut edits_json = Vec::with_capacity(axioms.len() * 2);
+            for (idx, ax) in axioms.iter().enumerate() {
+                for (phase, op) in [("changed", edit), ("restored", edit.inverse())] {
+                    reset_peak();
+                    let rss_before = resident().0;
+                    let t_mut = Instant::now();
+                    op.apply(&mut kept, ax);
+                    let mutate_ms = ms(t_mut.elapsed());
+                    let t_cls = Instant::now();
+                    let out = kept.classify(&limits)?;
+                    let classify_ms = ms(t_cls.elapsed());
+                    let (rss_after, hwm_after) = resident();
+                    let s = &out.stats;
+                    edits_json.push(json!({
+                        "edit_idx": idx,
+                        "phase": phase,
+                        "op": op.name(),
+                        "mutate_ms": mutate_ms,
+                        "classify_ms": classify_ms,
+                        "total_ms": mutate_ms + classify_ms,
+                        "index_ms": ms(s.index),
+                        "saturation_ms": ms(s.saturation),
+                        "taxonomy_ms": ms(s.taxonomy),
+                        "incremental": s.incremental,
+                        "cleared": s.cleared,
+                        "consistent": out.consistent,
+                        "memory_bytes": s.memory,
+                        "peak_memory_bytes": s.peak_memory,
+                        "rss_before_bytes": rss_before,
+                        "rss_after_bytes": rss_after,
+                        "hwm_bytes": hwm_after,
+                    }));
+                }
+            }
+
+            let result = json!({
+                "engine": "sparkles",
+                "mode": "kept",
+                "threads": threads,
+                "parsed_axioms": parsed_axioms,
+                "held_axioms": held_axioms,
+                "load_ms": load_ms,
+                "cold": cold_json,
+                "edits": edits_json,
+            });
+            println!("{result}");
+        }
+        other => return Err(format!("unknown mode {other}").into()),
+    }
+    Ok(())
+}

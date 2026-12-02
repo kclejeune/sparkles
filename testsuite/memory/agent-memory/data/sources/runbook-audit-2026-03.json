@@ -1,0 +1,13 @@
+{
+  "auditVersion": "2026-03",
+  "services": {
+    "ledger/core": {
+      "runbook": "rb-ledger-failover",
+      "retention~days": 365
+    },
+    "billing/api": {
+      "runbook": "rb-billing-throttle",
+      "retention~days": 180
+    }
+  }
+}

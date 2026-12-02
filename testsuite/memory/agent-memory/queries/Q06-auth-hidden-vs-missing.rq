@@ -1,0 +1,31 @@
+# Q06: Role-scoped visibility over caller-authorized graphs.
+# Executed once as role:security-reviewer (grants on public + restricted graphs)
+# and once as role:public-agent (grants on public graphs only).
+# Under role:public-agent, probing a restricted claim IRI must yield the same empty
+# binding set (and 422 evidence-unavailable on /claims/resolve) as a missing IRI.
+PREFIX ev: <urn:x-sparkles:evidence:>
+PREFIX ops: <urn:x-sparkles:demo:agent-memory:vocab#>
+PREFIX ex: <urn:x-sparkles:demo:agent-memory:data:>
+PREFIX rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#>
+PREFIX prov: <http://www.w3.org/ns/prov#>
+
+SELECT ?graph ?claim ?predicate ?object ?revision ?disposition
+WHERE {
+  GRAPH ?graph {
+    ?claim a ev:Claim ;
+      rdf:reifies <<( ex:svc-billing-api ?predicate ?object )>> ;
+      prov:wasDerivedFrom ?revision .
+  }
+  OPTIONAL {
+    GRAPH ?decGraph {
+      ?decision a ev:ReviewDecision ;
+        ev:target ?claim ;
+        ev:disposition ?disposition .
+      FILTER NOT EXISTS {
+        ?newer a ev:ReviewDecision ;
+          ev:supersedes ?decision .
+      }
+    }
+  }
+}
+ORDER BY ?graph ?claim

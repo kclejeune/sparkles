@@ -1,0 +1,24 @@
+#!/usr/bin/env bash
+# sweep.sh OUT BIN_A ENV_A BIN_B ENV_B: every dev file (207, none held out) on 1 and 4 threads,
+# arm A then arm B, with the sorted-taxonomy hash, tier, conclusions and completeness. Run on the worker.
+set -u
+D=$HOME/lanes/wc-1025
+O=$D/out/$1; mkdir -p $O; : > $O/log.txt
+export D O A=$2 EA=$3 B=$4 EB=$5
+one() {
+  f=$1; n=$(basename $f .owl)
+  for t in 1 8; do
+    for arm in A B; do
+      if [ $arm = A ]; then bin=$A; e=$EA; else bin=$B; e=$EB; fi
+      env $e systemd-run --user --scope -q -p MemoryMax=3G -p MemorySwapMax=0 -p OOMPolicy=continue \
+        timeout 900 $D/bin/$bin --threads $t --taxonomy $O/$n.$arm$t.tax $f > $O/$n.$arm$t.json 2> $O/$n.$arm$t.err
+      st=$?
+      sha=$(LC_ALL=C sort $O/$n.$arm$t.tax 2>/dev/null | sha256sum | cut -c1-16)
+      rm -f $O/$n.$arm$t.tax
+      echo "$n t$t $arm $st $sha $(grep '^{' $O/$n.$arm$t.json | jq -c '[.tier,.conclusions,.complete,.contexts,.classifyMs[0]]')"
+    done
+  done
+}
+export -f one
+ls $D/data/$6/*.ofn | xargs -P 4 -I{} bash -c 'one {}' >> $O/log.txt
+echo SWEEP-DONE >> $O/log.txt

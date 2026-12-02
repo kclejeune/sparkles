@@ -1,0 +1,11 @@
+#!/usr/bin/env bash
+# failfirst.sh OUT: the regression test of the composed link at levels 2, 3, 4 and the default.
+cd ~/lanes/wc-1025/wt
+export PATH=$HOME/.local/share/mise/installs/mr-boxington/1.29.1:$HOME/.cargo/bin:$PATH
+O=~/lanes/wc-1025/out/$1.log
+{ echo "# HEAD $(git rev-parse HEAD) dirty=$(git status --porcelain | wc -l) $(git diff --stat | tail -1)"
+for L in 2 3 4 default; do
+  e=X=1; [ $L = default ] || e=SPARKLES_HORN_RULES=$L
+  env $e systemd-run --user --scope -q -p MemoryMax=10G -p MemorySwapMax=1G -p OOMPolicy=continue mbx test -j 6 -p sparkles-owl --test horn_individuals r7_reads_the_realness_of_the_source_of_a_composed_link -- --nocapture > /tmp/ff.log 2>&1
+  echo "level $L exit $?: $(grep -E "^tier|panicked|left:|right:|^test result" /tmp/ff.log | grep -v WARN | tr "\n" " ")"
+done; echo DONE; } > $O 2>&1

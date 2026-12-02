@@ -1,0 +1,129 @@
+@prefix ops: <urn:x-sparkles:demo:agent-memory:vocab#> .
+@prefix owl: <http://www.w3.org/2002/07/owl#> .
+@prefix rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#> .
+@prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .
+@prefix xsd: <http://www.w3.org/2001/XMLSchema#> .
+@prefix dcterms: <http://purl.org/dc/terms/> .
+
+<urn:x-sparkles:demo:agent-memory:ontology>
+    a owl:Ontology ;
+    owl:versionIRI <urn:x-sparkles:demo:agent-memory:ontology:v1> ;
+    owl:versionInfo "1.0.0" ;
+    dcterms:title "Northwind Platform Operations Memory Ontology (v1)"@en ;
+    rdfs:comment "OWL 2 EL and RL compatible domain vocabulary for the Flagship Demo 2.1 agent-memory fixture pack."@en .
+
+# Annotation properties
+
+dcterms:title
+    a owl:AnnotationProperty .
+
+# Classes
+
+ops:Service
+    a owl:Class ;
+    rdfs:label "Service"@en ;
+    rdfs:comment "A deployed software service operated by an engineering team."@en .
+
+ops:CriticalService
+    a owl:Class ;
+    rdfs:subClassOf ops:Service ;
+    rdfs:label "Critical service"@en ;
+    rdfs:comment "A service with strict availability and audit retention obligations."@en .
+
+ops:Team
+    a owl:Class ;
+    rdfs:label "Team"@en ;
+    rdfs:comment "An organizational unit responsible for owning or operating services."@en .
+
+ops:Incident
+    a owl:Class ;
+    rdfs:label "Incident"@en ;
+    rdfs:comment "An operational or security event affecting one or more services."@en .
+
+ops:Runbook
+    a owl:Class ;
+    rdfs:label "Runbook"@en ;
+    rdfs:comment "An operational remediation procedure linked to a service or incident class."@en .
+
+ops:DeploymentRegion
+    a owl:Class ;
+    rdfs:label "Deployment region"@en ;
+    rdfs:comment "A geographic or cloud region hosting service deployments."@en .
+
+# Object properties
+
+ops:ownedBy
+    a owl:ObjectProperty ;
+    rdfs:domain ops:Service ;
+    rdfs:range ops:Team ;
+    rdfs:label "owned by"@en ;
+    rdfs:comment "Identifies the engineering team accountable for a service."@en .
+
+ops:onCallTeam
+    a owl:ObjectProperty ;
+    rdfs:domain ops:Service ;
+    rdfs:range ops:Team ;
+    rdfs:label "on-call team"@en ;
+    rdfs:comment "Identifies the team currently handling operational escalation for a service."@en .
+
+ops:dependsOn
+    a owl:ObjectProperty, owl:TransitiveProperty ;
+    rdfs:domain ops:Service ;
+    rdfs:range ops:Service ;
+    rdfs:label "depends on"@en ;
+    rdfs:comment "Transitive runtime dependency between services."@en .
+
+ops:deployedIn
+    a owl:ObjectProperty ;
+    rdfs:domain ops:Service ;
+    rdfs:range ops:DeploymentRegion ;
+    rdfs:label "deployed in"@en .
+
+ops:hasRunbook
+    a owl:ObjectProperty ;
+    rdfs:domain ops:Service ;
+    rdfs:range ops:Runbook ;
+    rdfs:label "has runbook"@en .
+
+ops:affectsService
+    a owl:ObjectProperty ;
+    rdfs:domain ops:Incident ;
+    rdfs:range ops:Service ;
+    rdfs:label "affects service"@en .
+
+ops:mitigates
+    a owl:ObjectProperty ;
+    rdfs:domain ops:Runbook ;
+    rdfs:range ops:Incident ;
+    rdfs:label "mitigates"@en .
+
+ops:domainScope
+    a owl:ObjectProperty ;
+    rdfs:label "domain scope"@en ;
+    rdfs:comment "Required review-policy scope predicate naming the operational domain of a claim."@en .
+
+# Datatype properties
+
+ops:serviceTier
+    a owl:DatatypeProperty ;
+    rdfs:domain ops:Service ;
+    rdfs:range xsd:string ;
+    rdfs:label "service tier"@en .
+
+ops:retentionDays
+    a owl:DatatypeProperty ;
+    rdfs:domain ops:Service ;
+    rdfs:range xsd:integer ;
+    rdfs:label "audit retention days"@en .
+
+ops:escalationEmail
+    a owl:DatatypeProperty ;
+    rdfs:domain ops:Team ;
+    rdfs:range xsd:string ;
+    rdfs:label "escalation email"@en .
+
+ops:incidentSeverity
+    a owl:DatatypeProperty ;
+    rdfs:domain ops:Incident ;
+    rdfs:range xsd:string ;
+    rdfs:label "incident severity"@en .

@@ -36,6 +36,61 @@ pub const FORMAT: u32 = 1;
 /// control graph.
 pub const PROFILE: u32 = 1;
 
+/// Profile 2 adds application delivery destinations to the jobs settings.
+pub const DELIVERY_PROFILE: u32 = 2;
+
+/// Dataset reader required before writing the new settings or control record kinds.
+pub const DELIVERY_READER: u32 = 12;
+
+/// The first version of the outbox and recurring job records.
+pub const DELIVERY_RECORD_PREFIX: &[u8] = b"jobs/delivery/";
+pub const SCHEDULE_RECORD_PREFIX: &[u8] = b"jobs/schedule/";
+
+pub(crate) fn settings_need_delivery_reader(bytes: &[u8]) -> bool {
+    serde_json::from_slice::<serde_json::Value>(bytes)
+        .ok()
+        .and_then(|value| value.get("profile").and_then(serde_json::Value::as_u64))
+        .is_some_and(|profile| profile >= u64::from(DELIVERY_PROFILE))
+}
+
+pub(crate) fn capture_reader(settings: Option<&[u8]>, state: &crate::control::ControlState) -> u32 {
+    if state.prefix(DELIVERY_RECORD_PREFIX).next().is_some()
+        || state.prefix(SCHEDULE_RECORD_PREFIX).next().is_some()
+        || settings.is_some_and(settings_need_delivery_reader)
+    {
+        DELIVERY_READER
+    } else {
+        READER
+    }
+}
+
+/// Phase 2 state is readable only when the dataset records the reader gate
+/// that was required before writing it.
+pub(crate) fn check_control_reader(
+    root: &std::path::Path,
+    state: &crate::control::ControlState,
+) -> Result<()> {
+    let settings = match crate::formats::read_bounded(&root.join(FILE), MAX_SETTINGS_BYTES as u64) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(error) => return Err(error.into()),
+    };
+    if capture_reader(settings.as_deref(), state) == DELIVERY_READER
+        && !crate::commit::dataset_reader_requirements(root)?
+            .is_some_and(|readers| readers.minimum >= DELIVERY_READER)
+    {
+        return Err(Error::Corrupt(format!(
+            "the jobs settings or control records require minimumReader {DELIVERY_READER} in dataset.json"
+        )));
+    }
+    Ok(())
+}
+
+/// Whether this build accepts the given jobs settings profile.
+pub fn supports_profile(profile: u32) -> bool {
+    matches!(profile, PROFILE | DELIVERY_PROFILE)
+}
+
 /// The dataset reader capability that knows the job ledger (`minimumReader` of
 /// `dataset.json`).
 pub const READER: u32 = 9;
@@ -68,8 +123,40 @@ pub const MAX_INPUTS: usize = 4096;
 /// external collector.
 pub const KIND_QUADS: &str = "quads";
 
+/// The registered built-in kind that classifies the dataset's OWL ontology (spec F24,
+/// roadmap item 589). Its payload names the ontology read and the classifier's options,
+/// and the server's own worker claims, runs and publishes it. Its publication replaces
+/// the taxonomy in the definition's graph, when it names one, and its checkpoint records
+/// the commit that was classified. A release that does not register the kind refuses a
+/// `jobs.json` that defines it.
+pub const KIND_CLASSIFY: &str = "classify";
+
+/// The principal of the server's built-in worker, which claims runs of the built-in
+/// kinds and submits the automatic runs it schedules.
+pub const BUILTIN_WORKER: &str = "urn:x-sparkles:principal:builtin-worker";
+
+/// The registered kind for asynchronous Git ref imports onto `git/<remote>/<ref>` tracking
+/// branches with optional F09 merges (spec F25 Phase 3).
+pub const KIND_GIT_IMPORT: &str = "git-import";
+/// The worker principal that claims `git-import` runs.
+pub const GIT_IMPORT_WORKER: &str = "urn:x-sparkles:jobs:worker:git-sync";
+/// The submitter principal of `git-import` runs.
+pub const GIT_IMPORT_SUBMITTER: &str = "urn:x-sparkles:jobs:submitter:git-sync";
+/// The lease of a `git-import` run, longer than one Git subprocess may take.
+pub const GIT_IMPORT_LEASE_MS: u64 = 10 * 60 * 1000;
+
 /// The kinds this build registers, with the versions it accepts.
-pub const KINDS: &[(&str, &[u32])] = &[(KIND_QUADS, &[1])];
+pub const KINDS: &[(&str, &[u32])] = &[
+    (KIND_QUADS, &[1]),
+    (KIND_CLASSIFY, &[1]),
+    (KIND_GIT_IMPORT, &[1]),
+];
+
+/// Whether `kind` is a built-in kind, which only the server's own worker claims, so no
+/// external worker can publish its result.
+pub fn builtin_kind(kind: &str) -> bool {
+    kind == KIND_CLASSIFY
+}
 
 /// Whether this build runs `kind` at `version`.
 pub fn supports_kind(kind: &str, version: u32) -> bool {
@@ -99,6 +186,21 @@ pub struct Settings {
     /// The registered definitions by name.
     #[serde(default)]
     pub definitions: BTreeMap<String, Definition>,
+    /// Application webhooks by destination name. Available in settings profile 2.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub destinations: BTreeMap<String, Destination>,
+}
+
+/// Designates one administrator-configured C21 webhook and its authorized scope.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Destination {
+    /// The C21 webhook channel name.
+    pub channel: String,
+    /// The account that is permitted to receive the event.
+    pub recipient: String,
+    /// The registered definitions allowed to publish to this destination.
+    pub definitions: Vec<String>,
 }
 
 fn default_max_queued() -> u32 {
@@ -124,6 +226,7 @@ impl Default for Settings {
             max_queued: default_max_queued(),
             max_control_bytes: default_max_control_bytes(),
             definitions: BTreeMap::new(),
+            destinations: BTreeMap::new(),
         }
     }
 }
@@ -165,6 +268,15 @@ pub struct Definition {
     /// The most runs of this definition leased at once.
     #[serde(default = "one")]
     pub concurrency: u32,
+}
+
+/// Whether a name can be used as a jobs settings or control key component.
+pub fn valid_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= MAX_NAME_BYTES
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
 }
 
 fn one() -> u32 {
@@ -213,6 +325,37 @@ impl Definition {
         }
     }
 
+    /// A definition of the `classify` kind that writes its taxonomy into `graph`, or
+    /// writes none and keeps the classification in memory, with the default policy.
+    pub fn classify(graph: Option<String>) -> Definition {
+        Definition {
+            kind: KIND_CLASSIFY.into(),
+            graphs: graph.into_iter().collect(),
+            ..Definition::quads(Vec::new())
+        }
+    }
+
+    /// A definition of the `git-import` kind for asynchronous Git ref imports (F25 Phase 3).
+    /// Only the server's Git sync routes submit its runs and only its worker claims them,
+    /// under principals outside the namespace of authenticated callers.
+    pub fn git_import() -> Definition {
+        Definition {
+            kind: KIND_GIT_IMPORT.into(),
+            version: 1,
+            enabled: true,
+            graphs: Vec::new(),
+            workers: vec![GIT_IMPORT_WORKER.into()],
+            submitters: vec![GIT_IMPORT_SUBMITTER.into()],
+            attempts: default_attempts(),
+            retry_horizon_ms: default_retry_horizon_ms(),
+            lease_ms: GIT_IMPORT_LEASE_MS,
+            max_lease_extension_ms: GIT_IMPORT_LEASE_MS,
+            max_input_bytes: default_max_input_bytes(),
+            max_output_quads: default_max_output_quads(),
+            concurrency: 1,
+        }
+    }
+
     /// `sha256:` and the hex digest of the definition's canonical JSON. Two definitions
     /// with the same revision mean the same thing to an accepted run.
     pub fn revision(&self) -> String {
@@ -244,6 +387,23 @@ impl Definition {
             )));
         }
         crate::managed::check_graphs(&self.graphs).map_err(|e| invalid(format!("graphs: {e}")))?;
+        if self.kind == KIND_CLASSIFY {
+            // One graph holds the taxonomy, and one run at a time replaces it, so a
+            // publication's removal of the previous taxonomy sees everything it removes.
+            if self.graphs.len() > 1 {
+                return Err(invalid(
+                    "a classify definition names at most one graph, the taxonomy's".into(),
+                ));
+            }
+            if self.concurrency != 1 {
+                return Err(invalid("a classify definition has concurrency 1".into()));
+            }
+            if self.workers.iter().any(|w| w != BUILTIN_WORKER) {
+                return Err(invalid(format!(
+                    "a classify definition is run by the server's worker {BUILTIN_WORKER} alone"
+                )));
+            }
+        }
         for p in self.workers.iter().chain(&self.submitters) {
             if oxrdf::NamedNode::new(p).is_err() {
                 return Err(invalid(format!("{p:?} is not an IRI")));
@@ -283,10 +443,11 @@ impl Settings {
         }
         crate::formats::check_settings(FILE, &value)?;
         match value.get("profile").and_then(serde_json::Value::as_u64) {
-            None | Some(1) => {}
+            Some(p) if u32::try_from(p).is_ok_and(supports_profile) => {}
+            None => {}
             Some(p) => {
                 return Err(Error::Unsupported(format!(
-                    "{FILE} has profile {p}; Sparkles {} enforces profile {PROFILE}",
+                    "{FILE} has profile {p}; Sparkles {} enforces profiles {PROFILE} and {DELIVERY_PROFILE}",
                     crate::formats::SPARKLES_VERSION
                 )));
             }
@@ -299,9 +460,9 @@ impl Settings {
 
     /// Check the settings' bounds and every definition.
     pub fn validate(&self) -> Result<()> {
-        if self.format != FORMAT || self.profile != PROFILE {
+        if self.format != FORMAT || !supports_profile(self.profile) {
             return Err(Error::Unsupported(format!(
-                "{FILE} has format {} and profile {}; Sparkles {} writes format {FORMAT} and profile {PROFILE}",
+                "{FILE} has format {} and profile {}; Sparkles {} writes format {FORMAT} and profiles {PROFILE} and {DELIVERY_PROFILE}",
                 self.format,
                 self.profile,
                 crate::formats::SPARKLES_VERSION
@@ -322,9 +483,39 @@ impl Settings {
                 "{FILE}: maxControlBytes is less than 1 MiB or more than {MAX_CONTROL_BYTES}"
             )));
         }
+        if (!self.destinations.is_empty() && self.profile != DELIVERY_PROFILE)
+            || self.destinations.len() > MAX_DEFINITIONS
+        {
+            return Err(Error::invalid(format!(
+                "{FILE}: destinations require profile {DELIVERY_PROFILE} and at most {MAX_DEFINITIONS} entries"
+            )));
+        }
+        for (name, destination) in &self.destinations {
+            if !valid_name(name)
+                || !valid_name(&destination.channel)
+                || destination.recipient.len() > 512
+                || oxrdf::NamedNode::new(&destination.recipient).is_err()
+                || destination.definitions.is_empty()
+                || destination.definitions.len() > MAX_DEFINITIONS
+                || destination
+                    .definitions
+                    .iter()
+                    .any(|d| !self.definitions.contains_key(d))
+            {
+                return Err(Error::invalid(format!(
+                    "{FILE}: invalid destination {name:?}"
+                )));
+            }
+        }
         let mut leases: u64 = 0;
         for (name, d) in &self.definitions {
             d.validate(name)?;
+            // Git sync submits and runs these under its own principals (F25 Phase 3)
+            if d.kind == KIND_GIT_IMPORT && *d != Definition::git_import() {
+                return Err(Error::invalid(format!(
+                    "{FILE}: definition {name:?} of kind {KIND_GIT_IMPORT} must be the one Git sync registers"
+                )));
+            }
             leases += u64::from(d.concurrency);
         }
         if leases > u64::from(MAX_RUNS_PER_STATE) {
@@ -348,12 +539,14 @@ impl Settings {
 /// Why this build cannot read the settings `bytes` at `profile`, if it cannot, for the
 /// managed-graph registry.
 pub(crate) fn check_settings(bytes: &[u8], profile: u32) -> Option<String> {
-    if profile != PROFILE {
-        return Some(format!(
-            "{FILE}: the managed profile {profile} is not the profile {PROFILE} this build enforces"
-        ));
+    match Settings::from_slice(bytes) {
+        Ok(settings) if settings.profile == profile => None,
+        Ok(settings) => Some(format!(
+            "{FILE}: profile {} does not match managed profile {profile}",
+            settings.profile
+        )),
+        Err(error) => Some(error.to_string()),
     }
-    Settings::from_slice(bytes).err().map(|e| e.to_string())
 }
 
 /// `value` with every object's members sorted by key, so that member order and
@@ -381,6 +574,39 @@ pub fn canonical_json(value: &serde_json::Value) -> Vec<u8> {
 /// `sha256:` and the lowercase hex SHA-256 of `bytes`.
 pub fn digest_hex(bytes: &[u8]) -> String {
     crate::managed::settings_digest(bytes)
+}
+
+/// Streaming lowercase-hex SHA-256 hasher for callers that hash files without buffering
+/// them in full.
+pub struct Sha256Stream(sha2::Sha256);
+
+impl Sha256Stream {
+    pub fn new() -> Self {
+        use sha2::Digest as _;
+        Self(sha2::Sha256::new())
+    }
+
+    pub fn update(&mut self, bytes: &[u8]) {
+        use sha2::Digest as _;
+        self.0.update(bytes);
+    }
+
+    pub fn finalize_hex(self) -> String {
+        use sha2::Digest as _;
+        let sum = self.0.finalize();
+        let mut out = String::with_capacity(64);
+        for b in sum {
+            use std::fmt::Write as _;
+            let _ = write!(out, "{b:02x}");
+        }
+        out
+    }
+}
+
+impl Default for Sha256Stream {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 /// A new random bearer lease token and its durable verifier. The token is 32 random
@@ -496,7 +722,7 @@ mod tests {
             Settings::from_slice(newer),
             Err(Error::Unsupported(_))
         ));
-        let profile = br#"{"format":1,"profile":2,"enabled":false}"#;
+        let profile = br#"{"format":1,"profile":3,"enabled":false}"#;
         assert!(matches!(
             Settings::from_slice(profile),
             Err(Error::Unsupported(_))
@@ -584,5 +810,39 @@ mod tests {
     fn canonical_json_sorts_members() {
         let v: serde_json::Value = serde_json::from_str(r#"{"b":[{"y":1,"x":2}],"a":1}"#).unwrap();
         assert_eq!(canonical_json(&v), br#"{"a":1,"b":[{"x":2,"y":1}]}"#);
+    }
+    #[test]
+    fn jobs_delivery_settings_keep_phase_one_revisions_and_fence_old_readers() {
+        let original = enabled();
+        let baseline = original.definitions["collect"].revision();
+        let mut settings = original.clone();
+        settings.destinations.insert(
+            "sink".into(),
+            Destination {
+                channel: "signed".into(),
+                recipient: "urn:recipient".into(),
+                definitions: vec!["collect".into()],
+            },
+        );
+        assert!(settings.validate().is_err());
+        settings.profile = DELIVERY_PROFILE;
+        let read = Settings::from_slice(&settings.canonical()).unwrap();
+        assert_eq!(read.definitions["collect"].revision(), baseline);
+        assert_eq!(
+            capture_reader(Some(&original.canonical()), &Default::default()),
+            READER
+        );
+        assert_eq!(
+            capture_reader(Some(&settings.canonical()), &Default::default()),
+            DELIVERY_READER
+        );
+        settings.profile += 1;
+        assert!(matches!(
+            Settings::from_slice(&settings.canonical()),
+            Err(Error::Unsupported(_))
+        ));
+        let manifest = serde_json::json!({"format": 2, "minimumReader": DELIVERY_READER});
+        assert!(crate::commit::check_dataset_value_as(&manifest, DELIVERY_READER - 1).is_err());
+        crate::commit::check_dataset_value_as(&manifest, DELIVERY_READER).unwrap();
     }
 }

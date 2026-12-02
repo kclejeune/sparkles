@@ -55,9 +55,9 @@ def latest_runs(runs):
     for run in runs:
         if run["status"] != "completed":
             continue
-        name = run["workflowName"]
-        if name not in newest or run["createdAt"] > newest[name]["createdAt"]:
-            newest[name] = run
+        key = workflow_key(run)
+        if key not in newest or order(run) > order(newest[key]):
+            newest[key] = run
     return sorted(newest.values(), key=lambda r: r["workflowName"])
 
 
@@ -120,7 +120,7 @@ def follow_streaks(repo, branch, runs, state_dir, more=None, jobs=None):
 
     Each report works the streak out again from GitHub's history, so a run that finished
     late or a rerun that changed a result is counted as it now stands. When the fetched
-    runs show no run that ended the streak, MORE(workflow name, limit) fetches further
+    runs show no run that ended the streak, MORE(workflow ID or name, limit) fetches further
     back, up to HISTORY_MAX runs. Each draft has a record beside it with its repository,
     branch, workflow and the IDs of the streak's failed runs, which each report extends.
     A streak whose failed runs meet a record's is that record's streak, so a streak opens
@@ -145,7 +145,9 @@ def follow_streaks(repo, branch, runs, state_dir, more=None, jobs=None):
                 records.setdefault(rec["workflow"], []).append((f, rec))
         for key in sorted(by_workflow):
             mine = by_workflow[key]
-            name = max(mine, key=order)["workflowName"]
+            latest = max(mine, key=order)
+            name = latest["workflowName"]
+            workflow = latest.get("workflowDatabaseId") or name
             failed, bounded = current_streak(mine)
             # A window shorter than the fetch limit holds the whole history.
             limit = len(mine)
@@ -155,7 +157,7 @@ def follow_streaks(repo, branch, runs, state_dir, more=None, jobs=None):
             while not bounded and full and limit < HISTORY_MAX and more is not None:
                 limit = min(HISTORY_MAX, limit * 4)
                 try:
-                    longer = [r for r in more(name, limit) if workflow_key(r) == key and r["status"] == "completed"]
+                    longer = [r for r in more(workflow, limit) if workflow_key(r) == key and r["status"] == "completed"]
                 except Exception as e:  # noqa: BLE001 - the follower never fails the report
                     lines.append(f"  {name}: could not fetch older runs ({e}); counting the fetched runs only")
                     break
@@ -219,7 +221,7 @@ def main():
 
     def run_list(workflow, limit):
         return json.loads(gh(
-            "run", "list", "--repo", args.repo, "--workflow", workflow, "--branch", args.branch,
+            "run", "list", "--repo", args.repo, "--workflow", str(workflow), "--branch", args.branch,
             "--status", "completed", "--limit", str(limit), "--json", fields,
         ))
 
@@ -230,12 +232,13 @@ def main():
     try:
         # One query per workflow, so that a workflow that runs rarely is not crowded out
         # by the runs of the others. Pushes and manual dispatches on the branch both count.
-        workflows = json.loads(gh("workflow", "list", "--repo", args.repo, "--json", "name,state"))
+        # Names can be ambiguous in gh, including when they match another workflow's filename.
+        workflows = json.loads(gh("workflow", "list", "--repo", args.repo, "--json", "id,state"))
         runs = []
         for wf in workflows:
             if wf["state"] != "active":
                 continue
-            runs += run_list(wf["name"], 1 if args.no_streaks else HISTORY)
+            runs += run_list(wf["id"], 1 if args.no_streaks else HISTORY)
         failed_jobs = {}
         for run in latest_runs(runs):
             if run["conclusion"] in FAILED:

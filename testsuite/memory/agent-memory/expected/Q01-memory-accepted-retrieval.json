@@ -1,0 +1,69 @@
+{
+  "schemaVersion": 1,
+  "query": "queries/Q01-memory-accepted-retrieval.rq",
+  "description": "Accepted public memory projections backed by live, non-withdrawn, non-superseded supports.",
+  "vars": [
+    "claim",
+    "subject",
+    "predicate",
+    "object",
+    "support",
+    "decision",
+    "revision",
+    "contentDigest"
+  ],
+  "rows": [
+    {
+      "claim": "urn:x-sparkles:demo:agent-memory:data:claim-billing-oncall-q1",
+      "subject": "urn:x-sparkles:demo:agent-memory:data:svc-billing-api",
+      "predicate": "urn:x-sparkles:demo:agent-memory:vocab#onCallTeam",
+      "object": "urn:x-sparkles:demo:agent-memory:data:team-payments",
+      "support": "urn:x-sparkles:demo:agent-memory:data:sup-003",
+      "decision": "urn:x-sparkles:demo:agent-memory:data:dec-003",
+      "revision": "urn:x-sparkles:demo:agent-memory:data:rev-handover-2026-01",
+      "contentDigest": "sha256:3726be62587b4f14f835911b8d3c51fd30dde4ddebad938517562e047e6f2c42"
+    },
+    {
+      "claim": "urn:x-sparkles:demo:agent-memory:data:claim-ledger-owner-v2",
+      "subject": "urn:x-sparkles:demo:agent-memory:data:svc-ledger",
+      "predicate": "urn:x-sparkles:demo:agent-memory:vocab#ownedBy",
+      "object": "urn:x-sparkles:demo:agent-memory:data:team-payments",
+      "support": "urn:x-sparkles:demo:agent-memory:data:sup-004",
+      "decision": "urn:x-sparkles:demo:agent-memory:data:dec-004b",
+      "revision": "urn:x-sparkles:demo:agent-memory:data:rev-postmortem-2026-02",
+      "contentDigest": "sha256:61977f819f97496283f33a9b2b9a533d4acd82ecceeedf5ef8ddca0de3be4cb4"
+    },
+    {
+      "claim": "urn:x-sparkles:demo:agent-memory:data:claim-ledger-runbook-audit",
+      "subject": "urn:x-sparkles:demo:agent-memory:data:svc-ledger",
+      "predicate": "urn:x-sparkles:demo:agent-memory:vocab#hasRunbook",
+      "object": "urn:x-sparkles:demo:agent-memory:data:rb-ledger-failover",
+      "support": "urn:x-sparkles:demo:agent-memory:data:sup-006",
+      "decision": "urn:x-sparkles:demo:agent-memory:data:dec-006",
+      "revision": "urn:x-sparkles:demo:agent-memory:data:rev-runbook-audit-2026-03",
+      "contentDigest": "sha256:c69acd7a813e6d2c46f8724e603f73b28c757d5d0d0142269391aa0084a8259b"
+    }
+  ],
+  "excludedClaims": [
+    {
+      "claim": "urn:x-sparkles:demo:agent-memory:data:claim-ledger-owner-q1",
+      "reason": "withdrawn by ex:withdrawal-001"
+    },
+    {
+      "claim": "urn:x-sparkles:demo:agent-memory:data:claim-ledger-owner-mirror",
+      "reason": "rejected by ex:dec-002"
+    },
+    {
+      "claim": "urn:x-sparkles:demo:agent-memory:data:claim-ledger-owner-not-platform",
+      "reason": "negative polarity never projects"
+    },
+    {
+      "claim": "urn:x-sparkles:demo:agent-memory:data:claim-billing-batch-hypothesis",
+      "reason": "needs-evidence disposition and uncertain polarity"
+    },
+    {
+      "claim": "urn:x-sparkles:demo:agent-memory:data:claim-security-billing-escalation",
+      "reason": "restricted graph not projected into public accepted graph"
+    }
+  ]
+}

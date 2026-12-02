@@ -134,14 +134,21 @@ adds to this file and does not override it.
   row in [docs/ROADMAP.md](docs/ROADMAP.md), all in the same
   change. Update the affected feature guide too. A new known gap in feature documentation
   gets a roadmap item in the same commit.
-- Write documentation as plain technical prose in full sentences. Avoid fragment openers,
+- Write documentation as plain technical prose in full sentences. Describe Sparkles and
+  its behaviour directly rather than using "You can ..." phrasing. Avoid fragment openers,
   label-colon openers, chains of colons, parentheses or semicolons, "(yet)", marketing words
-  and filler. Keep table cells to one to three short sentences.
-  [docs/COMPARISON.md](docs/COMPARISON.md) is the reference voice.
+  and filler. [docs/COMPARISON.md](docs/COMPARISON.md) is the reference voice.
+- Keep table cells across [FEATURES.md](docs/FEATURES.md),
+  [COMPARISON.md](docs/COMPARISON.md), [BENCHMARKS.md](docs/BENCHMARKS.md) and other public
+  docs concise: one to two short sentences (roughly 15 to 35 words) and never multi-paragraph
+  walls. Link deeper flags, caveats and raw numbers to the category guide or workload report
+  instead of repeating them inline.
+- Avoid raw HTML in public Markdown (`<a id>`, `<table>`, `<img>`, `<details>`) so Markdown
+  previews such as Zed render cleanly. Use native Markdown headings, links, tables and images.
 - Public docs describe the project as it is now. README, FEATURES, BENCHMARKS, ROADMAP
   and the guides carry no progress dates, "Done (date)" notes, superseded measurements,
   review history or mentions of agents and lanes. History belongs in CHANGELOG.md and in
-  the specs' Outcome sections. Finished roadmap items go to the roadmap's Completed list.
+  the specs' Outcome sections. Remove a roadmap row after its remaining acceptance passes.
 - `docs/plans/` holds private working notes. Never link to it from tracked files.
 
 ## Multi-agent workflow
@@ -192,19 +199,20 @@ results separately from conversation events.
 
 | Role | Model |
 |---|---|
-| Coordination, dispatch, monitoring and handoff maintenance | GPT-6.1 Sol or Claude Opus 5.5 |
-| Substantive planning, dependencies, validation gates and difficult consults | GPT-6.1 Sol or Claude Opus 5.5 |
-| Implementation requiring substantial engineering judgment | GPT-6.1 Sol or Claude Opus 5.5 |
-| Second-look lanes and consults at critical decisions | Use Claude Fable 5.2 or GPT-6 Astra. Prefer the family that the stalled lane or the consulting session does not use. When neither is available, use the strongest available model in a separate session. |
+| Coordination, dispatch, monitoring and handoff maintenance | GPT-6.2 Sol or Claude Opus 5.5 |
+| Substantive planning, dependencies, validation gates and difficult consults | GPT-6.2 Sol or Claude Opus 5.5 |
+| Implementation requiring substantial engineering judgment | GPT-6.2 Sol or Claude Opus 5.5 |
+| Second-look lanes and consults at critical decisions | Use Claude Fable 5.2 or GPT-6.2 Astra. Prefer the family that the stalled lane or the consulting session does not use. When neither is available, use the strongest available model in a separate session. |
 | Easy, nearly trivial tasks and the execution of a plan that fixes every step | GPT-6.1 Terra or Claude Sonnet 5.5 |
 | Code review and finding validation | Prefer GPT-6.2 Sol. GPT-6.1 Terra may review a nearly trivial change. Claude Opus 5.5 may review when an independent perspective helps. |
+| Technical writing, documentation and prose | Prefer Gemini 4 Neon. |
 | Mechanical tasks with an exact rule | A plain script. |
 | Easy tasks that need a lot of context, such as exploration, broad file scans, searches across many files and log triage | Claude Haiku 5.5 or GPT-6 Luna. |
 
 The table is the assignment policy, and it holds whatever model the orchestrator runs.
-Work defaults to Sol or Opus. Terra or Sonnet takes a task only when it is nearly
-trivial or its plan fixes every step, and Haiku or Luna takes easy work whose cost is
-mostly the context it must read.
+Work defaults to Sol or Opus. Prefer Gemini 4 Neon for technical writing, documentation and
+prose tasks. Terra or Sonnet takes a task only when it is nearly trivial or its plan fixes
+every step, and Haiku or Luna takes easy work whose cost is mostly the context it must read.
 
 A coordinating session delegates substantive plans, dependency decisions and validation
 strategy instead of taking them on because it controls the session. A plan names the
@@ -226,7 +234,7 @@ perspective on difficult work. Model availability or
 quota pressure must not lower the required standard of reasoning or verification, and
 review always uses a separate agent, even when it runs the author's model.
 
-Codex runs GPT-6.1 Sol and Terra at high effort for every task, and GPT-6 Astra at high
+Codex runs GPT-6.2 Sol and GPT-6.1 Terra at high effort for every task, and GPT-6.2 Astra at high
 effort when it takes a second-look lane or a consult at a critical decision. Claude Opus
 runs at medium effort by default, and at high effort for the judgment-sensitive work
 above and for validating findings and planning fixes on that work.
@@ -321,17 +329,18 @@ affect and falls back to the whole workspace when a shared root changes. Lanes d
 full gates of their own.
 
 Finished lanes merge into local `main` as they land, and several lanes may share one
-batch. One gate runs on the batch, with a query screen on an admitted
-Boat worker (`mise run bench:remote --executor boat:bx_ID --build-host boat:bx_ID
-origin/main HEAD`), which is the only screen of record. A small or contested effect is
-checked on an Intel host, and timings from different providers are never compared.
+batch. One gate runs on the batch, with a query screen on a quiet Intel benchmark
+worker, which is the screen of record. Both arms and the reruns of flagged queries run on
+that one host with nothing beside them, and timings from different hosts are never
+compared. A Boat screen (`mise run bench:remote --executor boat:bx_ID A B`) is approximate
+and decides nothing.
 `scripts/gate/gate.sh <rev>` runs the gate on the configured gate hosts and selects its checks from the batch's diff against `origin/main`.
 It runs the `scripts/ci.sh` tasks, conformance suites and spill matrices that the changed
 files call for, with Clippy and the Rust tests for the packages they can affect, as the
 [batch gate section](docs/DEVELOPMENT.md#batch-gate) describes. Build configuration, the CI
 scripts and files that no rule covers run everything. Push when the tests pass and the
 screen shows no query 10% or more slower after the rerun of the flagged queries with more
-rounds, which the screen runs on the same worker and reports beside the first pass.
+rounds, which the screen runs on the same host and reports beside the first pass.
 The screen is skipped when `gate.sh` prints `skip screen (reason)`, which it does only
 when every changed file is one that cannot reach the server's query path or the screen,
 such as documentation, the CI scripts, tests or the OWL and validation crates. Any change
@@ -341,6 +350,17 @@ profiles or the screen's own scripts runs it, as the
 `scripts/premerge.sh` checks the generated clients, the binding lock files, the Python
 parity list, the doc paths and the script tests in minutes, and runs on the merged batch
 before the gate starts.
+
+Once `scripts/premerge.sh` passes on an assembled batch, the coordinator may run the
+independent merge audit and `scripts/gate/gate.sh` in parallel, and may assemble and audit
+the next batch on top of that tip while the current batch gates or screens. A batch still
+pushes only after both its audit and its gate and query screen pass on the final commit
+SHA; any fix commit re-runs the affected gate checks and fix re-review, and a stacked next
+batch rebases onto the pushed tip if the earlier batch changes. When a stacked batch runs
+its query screen, it may reuse the previous batch's Arm B binary as its Arm A only when
+that binary's commit matches the pushed base, both arms run on the same screen host, and
+the build host, compiler versions, environment, and runtime closure match Arm B
+identically.
 
 The nightly gate (`scripts/gate/nightly.sh`) runs every check with `--force` on
 `origin/main`. A nightly failure is bisected across the merges since the last nightly pass

@@ -814,6 +814,319 @@
         }
       },
       "metadata_note": "A gate record of scripts/bench-gate.py. Read the record for its manifest, settings, metrics and checks."
+    },
+    {
+      "run_id": "sha256-43ba8aa5ae7ee39e2d3abc8a555aec0769c6db960a109200feab1a00b0d09adc",
+      "path": "runs/2026-11-28-unified-wal-forge/record.json",
+      "sha256": "43ba8aa5ae7ee39e2d3abc8a555aec0769c6db960a109200feab1a00b0d09adc",
+      "format": "legacy-assessment",
+      "context": {
+        "suite": "native-serial-wal",
+        "scale": "1.05m",
+        "manifest": {
+          "host": {
+            "name": "forge",
+            "cpu": "13th Gen Intel(R) Core(TM) i5-13500",
+            "logical_cpus": 20,
+            "kernel": "7.3.3",
+            "disk_model": "SKHynix_HFS512GEJ9X102N",
+            "filesystem": "ext4",
+            "mount_options": "rw,relatime,discard,errors=remount-ro"
+          },
+          "build_host": "wally",
+          "build_profile": "release",
+          "harness_commit": "a599af6a00f6170474149fa7d4692c7404fa706c",
+          "campaigns": {
+            "native-default": {
+              "settings": {
+                "provider": null,
+                "binary": "/home/kclejeune/lanes/wa-833-wal-writes-bench/sparkles-base",
+                "compare_binary": "/home/kclejeune/lanes/wa-833-wal-writes-bench/sparkles-tip",
+                "compare_ungrouped": false,
+                "write_bench": "/home/kclejeune/lanes/wa-833-wal-writes-bench/write-bench",
+                "out": "native-default",
+                "source_commit": "a599af6a00f6170474149fa7d4692c7404fa706c",
+                "blocks": 5,
+                "people": [
+                  100000
+                ],
+                "indexes": [
+                  "none",
+                  "text"
+                ],
+                "scenarios": [
+                  "serial-literal",
+                  "serial-iri",
+                  "serial-delete"
+                ],
+                "message": null,
+                "serial_changes": 2000,
+                "warmup": 200,
+                "writer_changes": 50000,
+                "write_rate": 0,
+                "rate_fraction": 0.8,
+                "slow_sync_ms": 0,
+                "drive_probe": 64,
+                "port": 3996,
+                "provider_port": 3997,
+                "server_cpus": "0-11",
+                "client_cpus": "12-13",
+                "provider_cpus": "14",
+                "heavy_lock": "/home/kclejeune/lanes/wa-833-wal-writes-bench/campaign.lock"
+              },
+              "binary_sha256": "d0e47e7003d3c743e957507fd7bbf351b74af423a375b271dc930f76043c8c3e",
+              "compare_binary_sha256": "b7f2f7ed6b89d4f1b978937b2c4e581c0937ee9ea17a3c04fd72941e6e682ead",
+              "client_sha256": "2d9bbd6879c565413cbb1fa5ba9ff20c6813f01688086de88b8a02da2b6a4220",
+              "harness_sha256": "74b7752a82976723f4bac73aec05114d4e479b4a985b2e88a92eb588bf5faf3b",
+              "uname": [
+                "Linux",
+                "forge",
+                "7.3.3",
+                "#1-NixOS SMP PREEMPT_DYNAMIC @1793989110",
+                "x86_64"
+              ],
+              "started_unix": 1795894198.0679018,
+              "scope": "native storage; no injected sync delay",
+              "completed": {
+                "finished_unix": 1795894455.7943227,
+                "processes": 120,
+                "load_checks_passed": true
+              },
+              "datasets": {
+                "none": {
+                  "people": 100000,
+                  "index": "none",
+                  "triples": 1052818,
+                  "input_lines": 1052824,
+                  "sha256": "ebade9c0d8953da11594bf1b00071a3eaf87b0d2561ea431ca119cd6df64e1ab"
+                },
+                "text": {
+                  "people": 100000,
+                  "index": "text",
+                  "triples": 1052818,
+                  "input_lines": 1052824,
+                  "sha256": "ebade9c0d8953da11594bf1b00071a3eaf87b0d2561ea431ca119cd6df64e1ab"
+                }
+              }
+            },
+            "native-single": {
+              "settings": {
+                "provider": null,
+                "binary": "/home/kclejeune/lanes/wa-833-wal-writes-bench/sparkles-base",
+                "compare_binary": "/home/kclejeune/lanes/wa-833-wal-writes-bench/sparkles-tip",
+                "compare_ungrouped": true,
+                "write_bench": "/home/kclejeune/lanes/wa-833-wal-writes-bench/write-bench",
+                "out": "native-single",
+                "source_commit": "a599af6a00f6170474149fa7d4692c7404fa706c",
+                "blocks": 5,
+                "people": [
+                  100000
+                ],
+                "indexes": [
+                  "none"
+                ],
+                "scenarios": [
+                  "serial-literal",
+                  "serial-iri",
+                  "serial-delete"
+                ],
+                "message": null,
+                "serial_changes": 2000,
+                "warmup": 200,
+                "writer_changes": 50000,
+                "write_rate": 0,
+                "rate_fraction": 0.8,
+                "slow_sync_ms": 0,
+                "drive_probe": 64,
+                "port": 3996,
+                "provider_port": 3997,
+                "server_cpus": "0-11",
+                "client_cpus": "12-13",
+                "provider_cpus": "14",
+                "heavy_lock": "/home/kclejeune/lanes/wa-833-wal-writes-bench/campaign.lock"
+              },
+              "binary_sha256": "d0e47e7003d3c743e957507fd7bbf351b74af423a375b271dc930f76043c8c3e",
+              "compare_binary_sha256": "b7f2f7ed6b89d4f1b978937b2c4e581c0937ee9ea17a3c04fd72941e6e682ead",
+              "client_sha256": "2d9bbd6879c565413cbb1fa5ba9ff20c6813f01688086de88b8a02da2b6a4220",
+              "harness_sha256": "74b7752a82976723f4bac73aec05114d4e479b4a985b2e88a92eb588bf5faf3b",
+              "uname": [
+                "Linux",
+                "forge",
+                "7.3.3",
+                "#1-NixOS SMP PREEMPT_DYNAMIC @1793989110",
+                "x86_64"
+              ],
+              "started_unix": 1795894456.0959566,
+              "scope": "native storage; no injected sync delay",
+              "completed": {
+                "finished_unix": 1795894582.4022744,
+                "processes": 60,
+                "load_checks_passed": true
+              },
+              "datasets": {
+                "none": {
+                  "people": 100000,
+                  "index": "none",
+                  "triples": 1052818,
+                  "input_lines": 1052824,
+                  "sha256": "ebade9c0d8953da11594bf1b00071a3eaf87b0d2561ea431ca119cd6df64e1ab"
+                }
+              }
+            },
+            "native-annotated": {
+              "settings": {
+                "provider": null,
+                "binary": "/home/kclejeune/lanes/wa-833-wal-writes-bench/sparkles-base",
+                "compare_binary": "/home/kclejeune/lanes/wa-833-wal-writes-bench/sparkles-tip",
+                "compare_ungrouped": false,
+                "write_bench": "/home/kclejeune/lanes/wa-833-wal-writes-bench/write-bench",
+                "out": "native-annotated",
+                "source_commit": "a599af6a00f6170474149fa7d4692c7404fa706c",
+                "blocks": 5,
+                "people": [
+                  100000
+                ],
+                "indexes": [
+                  "none"
+                ],
+                "scenarios": [
+                  "serial-literal"
+                ],
+                "message": "Item 833 annotated WAL commit",
+                "serial_changes": 2000,
+                "warmup": 200,
+                "writer_changes": 50000,
+                "write_rate": 0,
+                "rate_fraction": 0.8,
+                "slow_sync_ms": 0,
+                "drive_probe": 64,
+                "port": 3996,
+                "provider_port": 3997,
+                "server_cpus": "0-11",
+                "client_cpus": "12-13",
+                "provider_cpus": "14",
+                "heavy_lock": "/home/kclejeune/lanes/wa-833-wal-writes-bench/campaign.lock"
+              },
+              "binary_sha256": "d0e47e7003d3c743e957507fd7bbf351b74af423a375b271dc930f76043c8c3e",
+              "compare_binary_sha256": "b7f2f7ed6b89d4f1b978937b2c4e581c0937ee9ea17a3c04fd72941e6e682ead",
+              "client_sha256": "2d9bbd6879c565413cbb1fa5ba9ff20c6813f01688086de88b8a02da2b6a4220",
+              "harness_sha256": "74b7752a82976723f4bac73aec05114d4e479b4a985b2e88a92eb588bf5faf3b",
+              "uname": [
+                "Linux",
+                "forge",
+                "7.3.3",
+                "#1-NixOS SMP PREEMPT_DYNAMIC @1793989110",
+                "x86_64"
+              ],
+              "started_unix": 1795894582.6866436,
+              "scope": "native storage; no injected sync delay",
+              "completed": {
+                "finished_unix": 1795894630.0343487,
+                "processes": 20,
+                "load_checks_passed": true
+              },
+              "datasets": {
+                "none": {
+                  "people": 100000,
+                  "index": "none",
+                  "triples": 1052818,
+                  "input_lines": 1052824,
+                  "sha256": "ebade9c0d8953da11594bf1b00071a3eaf87b0d2561ea431ca119cd6df64e1ab"
+                }
+              }
+            },
+            "native-annotated-single": {
+              "settings": {
+                "provider": null,
+                "binary": "/home/kclejeune/lanes/wa-833-wal-writes-bench/sparkles-base",
+                "compare_binary": "/home/kclejeune/lanes/wa-833-wal-writes-bench/sparkles-tip",
+                "compare_ungrouped": true,
+                "write_bench": "/home/kclejeune/lanes/wa-833-wal-writes-bench/write-bench",
+                "out": "native-annotated-single",
+                "source_commit": "a599af6a00f6170474149fa7d4692c7404fa706c",
+                "blocks": 5,
+                "people": [
+                  100000
+                ],
+                "indexes": [
+                  "none"
+                ],
+                "scenarios": [
+                  "serial-literal"
+                ],
+                "message": "Item 833 annotated WAL commit",
+                "serial_changes": 2000,
+                "warmup": 200,
+                "writer_changes": 50000,
+                "write_rate": 0,
+                "rate_fraction": 0.8,
+                "slow_sync_ms": 0,
+                "drive_probe": 64,
+                "port": 3996,
+                "provider_port": 3997,
+                "server_cpus": "0-11",
+                "client_cpus": "12-13",
+                "provider_cpus": "14",
+                "heavy_lock": "/home/kclejeune/lanes/wa-833-wal-writes-bench/campaign.lock"
+              },
+              "binary_sha256": "d0e47e7003d3c743e957507fd7bbf351b74af423a375b271dc930f76043c8c3e",
+              "compare_binary_sha256": "b7f2f7ed6b89d4f1b978937b2c4e581c0937ee9ea17a3c04fd72941e6e682ead",
+              "client_sha256": "2d9bbd6879c565413cbb1fa5ba9ff20c6813f01688086de88b8a02da2b6a4220",
+              "harness_sha256": "74b7752a82976723f4bac73aec05114d4e479b4a985b2e88a92eb588bf5faf3b",
+              "uname": [
+                "Linux",
+                "forge",
+                "7.3.3",
+                "#1-NixOS SMP PREEMPT_DYNAMIC @1793989110",
+                "x86_64"
+              ],
+              "started_unix": 1795894630.3220391,
+              "scope": "native storage; no injected sync delay",
+              "completed": {
+                "finished_unix": 1795894677.7173142,
+                "processes": 20,
+                "load_checks_passed": true
+              },
+              "datasets": {
+                "none": {
+                  "people": 100000,
+                  "index": "none",
+                  "triples": 1052818,
+                  "input_lines": 1052824,
+                  "sha256": "ebade9c0d8953da11594bf1b00071a3eaf87b0d2561ea431ca119cd6df64e1ab"
+                }
+              }
+            }
+          },
+          "binaries": {
+            "base": {
+              "commit": "3ba8f6d6512071bb85409990eb80831ccd933428",
+              "tree": "9bd36f85be61e3df0ac91822c25c35edb68a9535",
+              "sha256": "d0e47e7003d3c743e957507fd7bbf351b74af423a375b271dc930f76043c8c3e"
+            },
+            "tip": {
+              "commit": "a599af6a00f6170474149fa7d4692c7404fa706c",
+              "tree": "3f6f34f14ffb09fce9a16c4972ac1cfdf8f675ee",
+              "sha256": "b7f2f7ed6b89d4f1b978937b2c4e581c0937ee9ea17a3c04fd72941e6e682ead"
+            }
+          },
+          "compilers": [
+            "rustc 1.99.1 (58cf8f9c3 2026-10-13)",
+            "GCC 16.2.0",
+            "Clang 21.1.8",
+            "LLD 23.1.1"
+          ]
+        },
+        "settings": null,
+        "durability_classes": [
+          "synced"
+        ],
+        "legacy_metadata": {
+          "base_commit": "3ba8f6d6512071bb85409990eb80831ccd933428",
+          "candidate_commit": "a599af6a00f6170474149fa7d4692c7404fa706c",
+          "schema": "native-serial-wal-campaign-v1"
+        }
+      }
     }
   ]
 }
