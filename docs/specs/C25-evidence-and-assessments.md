@@ -2321,9 +2321,10 @@ policy refusal before version disclosure, idempotency keys, dry runs, and shared
 authority fencing across preflight, replays, dry-run previews, and fresh publications
 through `Auth::verify_principal_authority`. Fresh review writes return bound policy
 metadata and commit timestamps from their capability settings and commit receipts, while
-review replays bind policy metadata to the original commit's historical configuration or
-authenticated operation records and omit it when unprovable. Existing HTTP and MCP routes
-continue to dispatch through their established typed handlers.
+contract review replays bind policy metadata to the original commit's historical
+configuration after checking full original policy visibility and omit it when historical
+configuration is unavailable (including pre-activation commits). Existing HTTP and MCP
+routes continue to dispatch through their established typed handlers.
 
 ### Scope changes
 

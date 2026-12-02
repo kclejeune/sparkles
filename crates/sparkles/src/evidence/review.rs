@@ -1137,21 +1137,27 @@ fn hidden_or_missing_policy(name: &str) -> Error {
     ))
 }
 
+/// Resolve the original policy metadata for a contract review replay from the bound
+/// historical configuration at `(origin_branch, At::Commit(commit))`.
+///
+/// Proves full original policy visibility across every required graph of the historical
+/// policy (refusing with `hidden_or_missing_policy` if any required original graph is
+/// hidden from the caller). When historical configuration is unavailable (pruned,
+/// inactive, `LegacyUnbound` pre-activation commit, or foreign lineage), omits the
+/// optional policy reference (`Ok(None)`) rather than returning unproved metadata or
+/// reading unmasked records, while preserving the authenticated replay itself.
 #[allow(clippy::too_many_arguments)]
-fn resolve_replay_review_policy(
+fn resolve_replay_policy(
     main: &Dataset,
     logical: &Dataset,
     origin_branch: Uuid,
     commit: u64,
     policy_name: &str,
     policy_version: u32,
-    operation_iri: &NamedNode,
-    supports: &G,
-    state: &mut State<'_>,
+    kind: super::contract::PolicyKind,
     preparation: &crate::access::Preparation,
     access: Option<&Arc<GraphAccess>>,
     write_access: Option<&Arc<GraphAccess>>,
-    uniform_policy_refusal: bool,
 ) -> Result<Option<super::contract::ResolvedPolicyRef>> {
     let origin_store = if origin_branch == logical.store().branch_id() {
         Some(logical.store())
@@ -1160,176 +1166,86 @@ fn resolve_replay_review_policy(
     } else {
         None
     };
-    if let Some(origin_store) = origin_store {
-        match main.store().evidence_view_with_branch(
-            origin_store,
-            &crate::history::At::Commit(commit),
-            preparation,
-        ) {
-            Ok(orig_view) => {
-                let (orig_settings, _held) =
-                    claims::recorded_settings_controlled(&orig_view, preparation)?;
-                if orig_settings.enabled
-                    && let Some(orig_policy) = orig_settings.policies.get(policy_name)
-                    && orig_policy.version == policy_version
-                {
-                    if uniform_policy_refusal {
-                        for g in [
-                            &orig_policy.decisions,
-                            &orig_policy.supports,
-                            &orig_policy.output,
-                        ] {
-                            if !can_read_branch_iri(access, g)
-                                || !can_read_write_view_iri(write_access, g)
-                            {
-                                return Err(hidden_or_missing_policy(policy_name));
-                            }
+    let Some(origin_store) = origin_store else {
+        return Ok(None);
+    };
+    match main.store().evidence_view_with_branch(
+        origin_store,
+        &crate::history::At::Commit(commit),
+        preparation,
+    ) {
+        Ok(orig_view) => {
+            let (orig_settings, _held) =
+                claims::recorded_settings_controlled(&orig_view, preparation)?;
+            if !orig_settings.enabled {
+                return Ok(None);
+            }
+            match kind {
+                super::contract::PolicyKind::Review => {
+                    let Some(orig_policy) = orig_settings.policies.get(policy_name) else {
+                        return Ok(None);
+                    };
+                    if orig_policy.version != policy_version {
+                        return Ok(None);
+                    }
+                    for g in [
+                        &orig_policy.decisions,
+                        &orig_policy.supports,
+                        &orig_policy.output,
+                    ] {
+                        if !can_read_branch_iri(access, g)
+                            || !can_read_write_view_iri(write_access, g)
+                        {
+                            return Err(hidden_or_missing_policy(policy_name));
                         }
                     }
                     let output = NamedNode::new(orig_policy.output.as_str())
                         .map_err(|e| Error::invalid(format!("policy output graph: {e}")))?;
-                    return Ok(Some(super::contract::ResolvedPolicyRef {
+                    Ok(Some(super::contract::ResolvedPolicyRef {
                         name: policy_name.to_string(),
                         iri: policy_iri(policy_name),
                         version: orig_policy.version,
                         output,
-                        kind: super::contract::PolicyKind::Review,
-                    }));
+                        kind,
+                    }))
                 }
-            }
-            Err(Error::HistoryGone(_)) => {}
-            Err(Error::Managed(m)) if m.kind == ManagedErrorKind::ConfigurationHistoryInactive => {}
-            Err(e) => return Err(e),
-        }
-    }
-    // Fallback when historical configuration is unavailable (e.g. pruned or foreign
-    // lineage): prove the original output graph from authenticated projection or support
-    // records written by this operation, returning `None` if unprovable.
-    let (emitted, more) = state.reads.subjects_up_to(
-        &ev("availabilityReceipt"),
-        &Term::NamedNode(operation_iri.clone()),
-        supports.0.as_str(),
-        MAX_DECISIONS + 4,
-    )?;
-    if more {
-        return Ok(None);
-    }
-    let mut proved_output: Option<NamedNode> = None;
-    for s in emitted {
-        let candidate = if state.typed(&s, supports, RecordKind::Projection)?
-            || state.typed(&s, supports, RecordKind::AcceptanceSupport)?
-        {
-            state.iri(&s, &ev("output"), supports)?
-        } else {
-            None
-        };
-        if let Some(out) = candidate {
-            if let Some(prev) = &proved_output
-                && prev != &out
-            {
-                return Ok(None);
-            }
-            proved_output = Some(out);
-        }
-    }
-    if let Some(output) = proved_output {
-        if uniform_policy_refusal
-            && (!can_read_branch_iri(access, output.as_str())
-                || !can_read_write_view_iri(write_access, output.as_str()))
-        {
-            return Err(hidden_or_missing_policy(policy_name));
-        }
-        return Ok(Some(super::contract::ResolvedPolicyRef {
-            name: policy_name.to_string(),
-            iri: policy_iri(policy_name),
-            version: policy_version,
-            output,
-            kind: super::contract::PolicyKind::Review,
-        }));
-    }
-    Ok(None)
-}
-
-#[allow(clippy::too_many_arguments)]
-fn resolve_replay_matching_policy(
-    main: &Dataset,
-    logical: &Dataset,
-    origin_branch: Uuid,
-    commit: u64,
-    policy_name: &str,
-    policy_version: u32,
-    map_revision: Option<&NamedNode>,
-    maps: &G,
-    state: &mut State<'_>,
-    preparation: &crate::access::Preparation,
-    access: Option<&Arc<GraphAccess>>,
-    write_access: Option<&Arc<GraphAccess>>,
-    uniform_policy_refusal: bool,
-) -> Result<Option<super::contract::ResolvedPolicyRef>> {
-    let origin_store = if origin_branch == logical.store().branch_id() {
-        Some(logical.store())
-    } else if origin_branch == main.dataset_id() {
-        Some(main.store())
-    } else {
-        None
-    };
-    if let Some(origin_store) = origin_store {
-        match main.store().evidence_view_with_branch(
-            origin_store,
-            &crate::history::At::Commit(commit),
-            preparation,
-        ) {
-            Ok(orig_view) => {
-                let (orig_settings, _held) =
-                    claims::recorded_settings_controlled(&orig_view, preparation)?;
-                if orig_settings.enabled
-                    && let Some(orig_mp) = orig_settings.matching_policies.get(policy_name)
-                    && orig_mp.version == policy_version
-                {
-                    if uniform_policy_refusal {
-                        for g in identity::required_graphs(&orig_settings, orig_mp) {
-                            if !can_read_branch_iri(access, &g)
-                                || !can_read_write_view_iri(write_access, &g)
-                            {
-                                return Err(hidden_or_missing_policy(policy_name));
-                            }
+                super::contract::PolicyKind::Matching => {
+                    let Some(orig_mp) = orig_settings.matching_policies.get(policy_name) else {
+                        return Ok(None);
+                    };
+                    if orig_mp.version != policy_version {
+                        return Ok(None);
+                    }
+                    for g in identity::required_graphs(&orig_settings, orig_mp) {
+                        if !can_read_branch_iri(access, &g)
+                            || !can_read_write_view_iri(write_access, &g)
+                        {
+                            return Err(hidden_or_missing_policy(policy_name));
                         }
                     }
                     let output = NamedNode::new(orig_mp.output.as_str()).map_err(|e| {
                         Error::invalid(format!("matching policy output graph: {e}"))
                     })?;
-                    return Ok(Some(super::contract::ResolvedPolicyRef {
+                    Ok(Some(super::contract::ResolvedPolicyRef {
                         name: policy_name.to_string(),
                         iri: policy_iri(policy_name),
                         version: orig_mp.version,
                         output,
-                        kind: super::contract::PolicyKind::Matching,
-                    }));
+                        kind,
+                    }))
                 }
             }
-            Err(Error::HistoryGone(_)) => {}
-            Err(Error::Managed(m)) if m.kind == ManagedErrorKind::ConfigurationHistoryInactive => {}
-            Err(e) => return Err(e),
         }
-    }
-    if let Some(rev) = map_revision
-        && let Some(output) = state.iri(rev, &ev("output"), maps)?
-    {
-        if uniform_policy_refusal
-            && (!can_read_branch_iri(access, output.as_str())
-                || !can_read_write_view_iri(write_access, output.as_str()))
+        Err(Error::HistoryGone(_)) => Ok(None),
+        Err(Error::Managed(m))
+            if m.kind == ManagedErrorKind::ConfigurationHistoryInactive
+                || (m.kind == ManagedErrorKind::EvidenceUnavailable
+                    && m.message.contains("explicitly unbound")) =>
         {
-            return Err(hidden_or_missing_policy(policy_name));
+            Ok(None)
         }
-        return Ok(Some(super::contract::ResolvedPolicyRef {
-            name: policy_name.to_string(),
-            iri: policy_iri(policy_name),
-            version: policy_version,
-            output,
-            kind: super::contract::PolicyKind::Matching,
-        }));
+        Err(e) => Err(e),
     }
-    Ok(None)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1598,22 +1514,23 @@ fn review_inner(
             }
             check_authority(options.authority.as_ref())?;
             let origin_branch = recorded_branch.unwrap_or(branch);
-            let replay_policy = resolve_replay_review_policy(
-                main,
-                logical,
-                origin_branch,
-                commit,
-                policy_name,
-                policy_version,
-                &probe.operation_iri,
-                &p.supports,
-                &mut state,
-                &preparation,
-                access.as_ref(),
-                options.write.as_ref(),
-                uniform_policy_refusal,
-            )?;
-            return Ok(ReviewReceipt {
+            let replay_policy = if uniform_policy_refusal {
+                resolve_replay_policy(
+                    main,
+                    logical,
+                    origin_branch,
+                    commit,
+                    policy_name,
+                    policy_version,
+                    super::contract::PolicyKind::Review,
+                    &preparation,
+                    access.as_ref(),
+                    options.write.as_ref(),
+                )?
+            } else {
+                None
+            };
+            let receipt = ReviewReceipt {
                 reviewed: Reviewed {
                     operation: probe.operation_iri,
                     committed: false,
@@ -1627,7 +1544,9 @@ fn review_inner(
                 },
                 commit_time_ms: ended_at_ms,
                 policy: replay_policy,
-            });
+            };
+            check_authority(options.authority.as_ref())?;
+            return Ok(receipt);
         }
     }
     if head.commit != if_head {

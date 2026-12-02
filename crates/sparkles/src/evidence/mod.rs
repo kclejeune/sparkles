@@ -197,8 +197,9 @@ pub(crate) fn recorded(bytes: &[u8]) -> Result<Settings> {
     })
 }
 
-fn vec_string_bytes(v: &[String]) -> u64 {
-    let slots = (v.len() as u64).saturating_mul(std::mem::size_of::<String>() as u64);
+#[allow(clippy::ptr_arg)]
+fn vec_string_bytes(v: &Vec<String>) -> u64 {
+    let slots = (v.capacity() as u64).saturating_mul(std::mem::size_of::<String>() as u64);
     let chars: u64 = v
         .iter()
         .map(|s| s.capacity() as u64)
@@ -248,19 +249,56 @@ pub(crate) fn settings_retained_bytes(s: &Settings) -> u64 {
     bytes
 }
 
+/// Conservative pre-decode upper bounds `(retained_bound, transient_peak)` for decoding
+/// and validating `Settings` from `input_len` JSON bytes, covering worst-case short-IRI
+/// `Vec<String>` doubling capacities, per-string allocations, policy structs, and
+/// validation `BTreeSet`/`BTreeMap` workspaces before deserialization allocates.
+fn settings_decode_bounds(input_len: usize) -> (u64, u64) {
+    use sparkles_core::evidence::{
+        MAX_POLICIES, MAX_POLICY_SCOPE, MAX_SETTINGS_GRAPHS, MatchingPolicy, Policy,
+    };
+    let input = input_len as u64;
+    // Every absolute IRI element in a JSON array uses at least 5 bytes (`"a:",`).
+    let max_possible_elements =
+        ((6 + MAX_POLICIES) * MAX_SETTINGS_GRAPHS + MAX_POLICIES * MAX_POLICY_SCOPE) as u64;
+    let max_strings = (input / 5).min(max_possible_elements);
+    let max_policies = (input / 64).min(MAX_POLICIES as u64);
+    let string_slot = std::mem::size_of::<String>() as u64;
+    let policy_struct =
+        std::mem::size_of::<Policy>().max(std::mem::size_of::<MatchingPolicy>()) as u64;
+
+    // Retained bound covers up to 2x Vec<String> capacity slack + decoded string bytes +
+    // per-string allocation slack + BTreeMap policy entries.
+    let retained_bound = (std::mem::size_of::<Settings>() as u64)
+        .saturating_add(input)
+        .saturating_add(
+            max_strings.saturating_mul(string_slot.saturating_mul(2).saturating_add(16)),
+        )
+        .saturating_add(max_policies.saturating_mul(policy_struct.saturating_add(256)))
+        .saturating_add(1024);
+
+    // Transient decode + validation peak covers Vec<String> old-buffer doubling overlap,
+    // validation BTreeSet/BTreeMap workspaces, Serde scratch, and nesting scanner state.
+    let transient_peak = max_strings
+        .saturating_mul(string_slot.saturating_add(64))
+        .saturating_add(input)
+        .saturating_add(4096);
+
+    (retained_bound, transient_peak)
+}
+
 /// Decode and retain recorded settings `bytes` under the shared C29 `preparation`,
-/// charging both transient JSON parsing scratch and the retained [`Settings`] allocation
+/// reserving conservative decode and validation peak headroom before deserializing,
+/// releasing transient scratch afterward, and retaining the charged [`Settings`] credit
 /// while honoring cancellation and deadlines.
 pub(crate) fn recorded_controlled(
     bytes: &[u8],
     preparation: &crate::access::Preparation,
 ) -> Result<(std::sync::Arc<Settings>, crate::access::Reservation)> {
     preparation.check()?;
-    let base = (bytes.len() as u64)
-        .saturating_add(std::mem::size_of::<Settings>() as u64)
-        .saturating_add(1024);
-    let mut held = preparation.reserve(base)?;
-    let scratch = preparation.reserve(bytes.len() as u64)?;
+    let (retained_bound, transient_peak) = settings_decode_bounds(bytes.len());
+    let mut held = preparation.reserve(retained_bound)?;
+    let scratch = preparation.reserve(transient_peak)?;
     let settings = Settings::from_slice(bytes, preparation.control()).map_err(|e| match e {
         Error::Cancelled | Error::Timeout | Error::BudgetExceeded(_) => e,
         other => unavailable(format!(
@@ -475,4 +513,84 @@ pub fn reconcile_holds(
     dataset
         .store()
         .reconcile_holds(OwnerKind::Evidence, grace_ms, keep)
+}
+
+#[cfg(test)]
+mod decode_budget_tests {
+    use super::*;
+    use sparkles_core::evidence::{ClaimKind, ConflictMode, Policy};
+
+    #[test]
+    fn short_iri_settings_reserves_decode_peak_before_allocating() {
+        // 1,019 nine-byte source IRIs + 1 proposal + 1 decisions + 1 supports + 1 output
+        // = 1,023 unique managed graphs in compact ~12.6 KiB JSON where Vec<String>
+        // capacity + String slots exceed 2x the raw JSON size.
+        let mut sources = Vec::with_capacity(1019);
+        for i in 0..1000 {
+            sources.push(format!("urn:g:{i:03}"));
+        }
+        for i in 0..19 {
+            sources.push(format!("urn:h:{i:03}"));
+        }
+        let s = Settings {
+            enabled: true,
+            source_records: sources,
+            proposals: vec!["urn:p:000".into()],
+            decisions: vec!["urn:d:000".into()],
+            supports: vec!["urn:s:000".into()],
+            projections: vec!["urn:o:000".into()],
+            policies: [(
+                "main".to_string(),
+                Policy {
+                    version: 1,
+                    admitted_kinds: vec![ClaimKind::Reported],
+                    required_scope: Vec::new(),
+                    conflicts: ConflictMode::Refuse,
+                    boundary: vec!["urn:g:000".into(), "urn:p:000".into()],
+                    decisions: "urn:d:000".into(),
+                    supports: "urn:s:000".into(),
+                    output: "urn:o:000".into(),
+                },
+            )]
+            .into_iter()
+            .collect(),
+            ..Settings::default()
+        };
+        let canonical = s.canonical(&Control::none()).expect("canonical settings");
+        let bytes = canonical.bytes();
+        let parsed = Settings::from_slice(bytes, &Control::none()).expect("valid settings");
+        let actual_retained = settings_retained_bytes(&parsed);
+        let naive_2x = (bytes.len() as u64)
+            .saturating_mul(2)
+            .saturating_add(std::mem::size_of::<Settings>() as u64 + 1024);
+        assert!(
+            actual_retained > naive_2x,
+            "compact short-IRI settings retained capacity ({actual_retained}) must exceed naive 2x JSON ({naive_2x})"
+        );
+        let (retained_bound, transient_peak) = settings_decode_bounds(bytes.len());
+        assert!(
+            retained_bound >= actual_retained,
+            "pre-decode retained_bound ({retained_bound}) must cover actual retained capacity ({actual_retained})"
+        );
+        // Any cap below retained_bound + transient_peak fails before deserializing.
+        let tight = crate::access::Preparation::new(
+            Control::none(),
+            retained_bound.saturating_add(transient_peak / 2),
+        )
+        .expect("prep");
+        assert!(matches!(
+            recorded_controlled(bytes, &tight),
+            Err(Error::BudgetExceeded(_))
+        ));
+        // Cap covering retained_bound + transient_peak + preparation context succeeds.
+        let sufficient = crate::access::Preparation::new(
+            Control::none(),
+            retained_bound
+                .saturating_add(transient_peak)
+                .saturating_add(64 * 1024),
+        )
+        .expect("prep");
+        let (decoded, _held) = recorded_controlled(bytes, &sufficient).expect("bounded decode");
+        assert_eq!(decoded.source_records.len(), 1019);
+    }
 }

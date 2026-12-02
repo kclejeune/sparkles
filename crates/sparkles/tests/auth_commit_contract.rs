@@ -2592,3 +2592,803 @@ fn read_contract_releases_authority_hold_before_caller_callbacks() {
         Error::Managed(m) if m.kind == ManagedErrorKind::AuthorityChanged
     ));
 }
+
+#[test]
+fn mid_replay_authority_change_refuses_proposal_review_and_matching_replays() {
+    let (_dir, ds) = configured_persistent_dataset();
+    let principal = iri("urn:x-sparkles:principal:alice");
+    let mut read_all = |_: &Dataset, _: &str| Some(Arc::new(GraphAccess::all()));
+    let open_write = WriteContractRequest::new(
+        principal.clone(),
+        BranchPin::main(),
+        ActiveGrants::unrestricted(),
+    );
+
+    // 1. Seed a committed proposal, identity proposal, ordinary review, and matching
+    // review, each with an idempotency key.
+    let prop_batch = claim_batch("src-mid-rep", "occ-mid-rep", None);
+    let mut prop_seed = open_write.clone();
+    prop_seed.precondition.idempotency_key = Some("mid-rep-prop".into());
+    let proposed = execute_propose(
+        None,
+        &ds,
+        &ds,
+        &prop_batch,
+        &prop_seed,
+        None,
+        None,
+        None,
+        None,
+        &mut read_all,
+    )
+    .expect("seed proposal");
+    let claim_rec = proposed
+        .payload
+        .records
+        .iter()
+        .find(|r| r.key == "claim")
+        .unwrap()
+        .clone();
+
+    let id_prop = execute_propose(
+        None,
+        &ds,
+        &ds,
+        &EvidenceInput {
+            identities: vec![IdentityInput {
+                version: RecordVersion::V1,
+                key: key("id-mid"),
+                occurrence_key: key("id-occ-mid"),
+                entities: vec![iri("urn:m:a"), iri("urn:m:b")],
+                relation: IdentityRelation::PossibleMatch,
+                preferred: Some(iri("urn:m:a")),
+                attributed_author: iri("urn:matcher"),
+                method: Some(MethodRef {
+                    method: iri("urn:method:names"),
+                    version: key("1"),
+                }),
+            }],
+            ..Default::default()
+        },
+        &open_write,
+        None,
+        None,
+        Some(iri(IDENTITIES)),
+        None,
+        &mut read_all,
+    )
+    .expect("seed identity proposal");
+    let id_rec = id_prop
+        .payload
+        .records
+        .iter()
+        .find(|r| r.key == "id-mid")
+        .unwrap()
+        .clone();
+
+    let rev_decision = DecisionInput {
+        key: "d-mid".into(),
+        target: claim_rec.iri.clone(),
+        target_digest: claim_rec.digest,
+        disposition: Disposition::Accepted,
+        supersedes: None,
+    };
+    let mut rev_seed = open_write.clone();
+    rev_seed.precondition.head = HeadPrecondition::at(ds.store().head_commit().seq);
+    rev_seed.precondition.expected_policy = Some(PolicyTarget::versioned("main", 1));
+    rev_seed.precondition.idempotency_key = Some("mid-rep-rev".into());
+    execute_review(
+        None,
+        &ds,
+        &ds,
+        std::slice::from_ref(&rev_decision),
+        &rev_seed,
+        &mut read_all,
+    )
+    .expect("seed review");
+
+    let match_decision = DecisionInput {
+        key: "m-mid".into(),
+        target: id_rec.iri.clone(),
+        target_digest: id_rec.digest,
+        disposition: Disposition::Accepted,
+        supersedes: None,
+    };
+    let mut match_seed = open_write;
+    match_seed.precondition.head = HeadPrecondition::at(ds.store().head_commit().seq);
+    match_seed.precondition.expected_policy = Some(PolicyTarget::versioned("people", 1));
+    match_seed.precondition.idempotency_key = Some("mid-rep-match".into());
+    execute_review(
+        None,
+        &ds,
+        &ds,
+        std::slice::from_ref(&match_decision),
+        &match_seed,
+        &mut read_all,
+    )
+    .expect("seed matching review");
+
+    // Fence that allows `mutate_on_entry` entries, then mutates authority (either
+    // same-epoch revocation or generation update) immediately after releasing its short
+    // hold so the post-reconstruction authority check MUST catch it.
+    struct MidReplayMutatingFence {
+        registry: Arc<AuthorityRegistry>,
+        grants: ActiveGrants,
+        revoked: Arc<AtomicBool>,
+        enters: Arc<AtomicUsize>,
+        mutate_on_entry: usize,
+        advance_epoch: bool,
+    }
+    impl AuthorityFence for MidReplayMutatingFence {
+        fn enter(&self) -> sparkles::Result<Box<dyn std::any::Any>> {
+            let hold = self.grants.begin_authorized_hold(&self.registry)?;
+            if self.revoked.load(Ordering::SeqCst) {
+                return Err(ManagedError::error(
+                    ManagedErrorKind::AuthorityChanged,
+                    "credential revoked mid-replay",
+                ));
+            }
+            let n = self.enters.fetch_add(1, Ordering::SeqCst);
+            if n == self.mutate_on_entry {
+                drop(hold);
+                if self.advance_epoch {
+                    drop(self.registry.begin_update());
+                } else {
+                    let _rev = self.registry.begin_revocation();
+                    self.revoked.store(true, Ordering::SeqCst);
+                }
+                return Ok(Box::new(()));
+            }
+            Ok(Box::new(hold))
+        }
+    }
+
+    for advance_epoch in [false, true] {
+        let mode = if advance_epoch {
+            "generation drift"
+        } else {
+            "same-epoch revocation"
+        };
+        let make_fence =
+            |mutate_on_entry: usize| -> (ActiveGrants, Arc<dyn AuthorityFence>, Arc<AtomicUsize>) {
+                let registry = Arc::new(AuthorityRegistry::default());
+                let revoked = Arc::new(AtomicBool::new(false));
+                let enters = Arc::new(AtomicUsize::new(0));
+                let grants = ActiveGrants::read_write(
+                    Some("user:alice".into()),
+                    Arc::new(GraphAccess::all()),
+                    Some(registry.generation()),
+                    Some(64 << 20),
+                )
+                .bound_to(ds.dataset_id(), ds.store().branch_id());
+                let fence: Arc<dyn AuthorityFence> = Arc::new(MidReplayMutatingFence {
+                    registry,
+                    grants: grants.clone(),
+                    revoked,
+                    enters: enters.clone(),
+                    mutate_on_entry,
+                    advance_epoch,
+                });
+                (grants, fence, enters)
+            };
+
+        // Contract replay paths: entry 0 = preflight, entry 1 = pre-replay (mutates),
+        // entry 2 = post-reconstruction final check (MUST refuse).
+        let (g, f, enters) = make_fence(1);
+        let mut req = WriteContractRequest::new(principal.clone(), BranchPin::main(), g);
+        req.authority = Some(f);
+        req.precondition.idempotency_key = Some("mid-rep-prop".into());
+        assert!(
+            matches!(
+                execute_propose(None, &ds, &ds, &prop_batch, &req, None, None, None, None, &mut read_all),
+                Err(Error::Managed(m)) if m.kind == ManagedErrorKind::AuthorityChanged
+            ),
+            "{mode}: contract proposal replay must recheck authority after reconstruction"
+        );
+        assert_eq!(enters.load(Ordering::SeqCst), 2);
+
+        let (g, f, enters) = make_fence(1);
+        let mut req = WriteContractRequest::new(principal.clone(), BranchPin::main(), g);
+        req.authority = Some(f);
+        req.precondition.head = HeadPrecondition::at(ds.store().head_commit().seq);
+        req.precondition.expected_policy = Some(PolicyTarget::versioned("main", 1));
+        req.precondition.idempotency_key = Some("mid-rep-rev".into());
+        assert!(
+            matches!(
+                execute_review(None, &ds, &ds, std::slice::from_ref(&rev_decision), &req, &mut read_all),
+                Err(Error::Managed(m)) if m.kind == ManagedErrorKind::AuthorityChanged
+            ),
+            "{mode}: contract review replay must recheck authority after historical policy resolution"
+        );
+        assert_eq!(enters.load(Ordering::SeqCst), 2);
+
+        let (g, f, enters) = make_fence(1);
+        let mut req = WriteContractRequest::new(principal.clone(), BranchPin::main(), g);
+        req.authority = Some(f);
+        req.precondition.head = HeadPrecondition::at(ds.store().head_commit().seq);
+        req.precondition.expected_policy = Some(PolicyTarget::versioned("people", 1));
+        req.precondition.idempotency_key = Some("mid-rep-match".into());
+        assert!(
+            matches!(
+                execute_review(None, &ds, &ds, std::slice::from_ref(&match_decision), &req, &mut read_all),
+                Err(Error::Managed(m)) if m.kind == ManagedErrorKind::AuthorityChanged
+            ),
+            "{mode}: contract matching replay must recheck authority after historical policy resolution"
+        );
+        assert_eq!(enters.load(Ordering::SeqCst), 2);
+
+        // Direct writer replay paths: entry 0 = pre-replay (mutates), entry 1 = post-replay
+        // final check (MUST refuse).
+        let (g, f, enters) = make_fence(0);
+        let mut req = WriteContractRequest::new(principal.clone(), BranchPin::main(), g);
+        req.authority = Some(f);
+        req.precondition.idempotency_key = Some("mid-rep-prop".into());
+        let direct_opts = req.to_propose_options(None, None, None, None);
+        assert!(
+            matches!(
+                evidence::propose(None, &ds, &ds, &prop_batch, &direct_opts, &mut read_all, &Control::none()),
+                Err(Error::Managed(m)) if m.kind == ManagedErrorKind::AuthorityChanged
+            ),
+            "{mode}: direct proposal replay must recheck authority after receipt reads"
+        );
+        assert_eq!(enters.load(Ordering::SeqCst), 1);
+
+        let (g, f, enters) = make_fence(0);
+        let mut req = WriteContractRequest::new(principal.clone(), BranchPin::main(), g);
+        req.authority = Some(f);
+        req.precondition.head = HeadPrecondition::at(ds.store().head_commit().seq);
+        req.precondition.idempotency_key = Some("mid-rep-rev".into());
+        let direct_rev_opts = req.to_review_options();
+        assert!(
+            matches!(
+                evidence::review(None, &ds, &ds, "main", 1, std::slice::from_ref(&rev_decision), &direct_rev_opts, &mut read_all, &Control::none()),
+                Err(Error::Managed(m)) if m.kind == ManagedErrorKind::AuthorityChanged
+            ),
+            "{mode}: direct review replay must recheck authority before returning"
+        );
+        assert_eq!(enters.load(Ordering::SeqCst), 1);
+
+        let (g, f, enters) = make_fence(0);
+        let mut req = WriteContractRequest::new(principal.clone(), BranchPin::main(), g);
+        req.authority = Some(f);
+        req.precondition.head = HeadPrecondition::at(ds.store().head_commit().seq);
+        req.precondition.idempotency_key = Some("mid-rep-match".into());
+        let direct_match_opts = req.to_review_options();
+        assert!(
+            matches!(
+                evidence::review(None, &ds, &ds, "people", 1, std::slice::from_ref(&match_decision), &direct_match_opts, &mut read_all, &Control::none()),
+                Err(Error::Managed(m)) if m.kind == ManagedErrorKind::AuthorityChanged
+            ),
+            "{mode}: direct matching replay must recheck authority before returning"
+        );
+        assert_eq!(enters.load(Ordering::SeqCst), 1);
+    }
+}
+
+#[test]
+fn preactivation_ordinary_and_matching_replays_succeed_after_history_activation() {
+    let dir = tempfile::tempdir().unwrap();
+    let principal = iri("urn:x-sparkles:principal:alice");
+    let mut read_all = |_: &Dataset, _: &str| Some(Arc::new(GraphAccess::all()));
+
+    let (
+        rev_decision,
+        match_decision,
+        first_rev_commit,
+        first_rev_ts,
+        first_match_commit,
+        first_match_ts,
+    ) = {
+        let ds = Dataset::open(dir.path()).unwrap();
+        evidence::configure(&ds, &settings(1), &Control::none()).unwrap();
+        let write_all = WriteContractRequest::new(
+            principal.clone(),
+            BranchPin::main(),
+            ActiveGrants::unrestricted(),
+        );
+        let prop = execute_propose(
+            None,
+            &ds,
+            &ds,
+            &claim_batch("src-preact", "occ-preact", None),
+            &write_all,
+            None,
+            None,
+            None,
+            None,
+            &mut read_all,
+        )
+        .expect("pre-activation proposal");
+        let claim_rec = prop
+            .payload
+            .records
+            .iter()
+            .find(|r| r.key == "claim")
+            .unwrap()
+            .clone();
+
+        let id_prop = execute_propose(
+            None,
+            &ds,
+            &ds,
+            &EvidenceInput {
+                identities: vec![IdentityInput {
+                    version: RecordVersion::V1,
+                    key: key("id-pre"),
+                    occurrence_key: key("id-occ-pre"),
+                    entities: vec![iri("urn:pre:1"), iri("urn:pre:2")],
+                    relation: IdentityRelation::PossibleMatch,
+                    preferred: Some(iri("urn:pre:1")),
+                    attributed_author: iri("urn:matcher"),
+                    method: Some(MethodRef {
+                        method: iri("urn:method:names"),
+                        version: key("1"),
+                    }),
+                }],
+                ..Default::default()
+            },
+            &write_all,
+            None,
+            None,
+            Some(iri(IDENTITIES)),
+            None,
+            &mut read_all,
+        )
+        .expect("pre-activation identity proposal");
+        let id_rec = id_prop
+            .payload
+            .records
+            .iter()
+            .find(|r| r.key == "id-pre")
+            .unwrap()
+            .clone();
+
+        let rev_decision = DecisionInput {
+            key: "d-pre".into(),
+            target: claim_rec.iri.clone(),
+            target_digest: claim_rec.digest,
+            disposition: Disposition::Accepted,
+            supersedes: None,
+        };
+        let mut rev_req = write_all.clone();
+        rev_req.precondition.head = HeadPrecondition::at(ds.store().head_commit().seq);
+        rev_req.precondition.expected_policy = Some(PolicyTarget::versioned("main", 1));
+        rev_req.precondition.idempotency_key = Some("preact-rev-key".into());
+        let first_rev = execute_review(
+            None,
+            &ds,
+            &ds,
+            std::slice::from_ref(&rev_decision),
+            &rev_req,
+            &mut read_all,
+        )
+        .expect("pre-activation review");
+
+        let match_decision = DecisionInput {
+            key: "m-pre".into(),
+            target: id_rec.iri.clone(),
+            target_digest: id_rec.digest,
+            disposition: Disposition::Accepted,
+            supersedes: None,
+        };
+        let mut match_req = write_all;
+        match_req.precondition.head = HeadPrecondition::at(ds.store().head_commit().seq);
+        match_req.precondition.expected_policy = Some(PolicyTarget::versioned("people", 1));
+        match_req.precondition.idempotency_key = Some("preact-match-key".into());
+        let first_match = execute_review(
+            None,
+            &ds,
+            &ds,
+            std::slice::from_ref(&match_decision),
+            &match_req,
+            &mut read_all,
+        )
+        .expect("pre-activation matching review");
+
+        (
+            rev_decision,
+            match_decision,
+            first_rev.coordinates.commit,
+            first_rev.coordinates.commit_time_ms,
+            first_match.coordinates.commit,
+            first_match.coordinates.commit_time_ms,
+        )
+    };
+
+    // Activate configuration history AFTER those commits (preserving them as LegacyUnbound).
+    sparkles::migrate::activate_configuration_history(dir.path(), false, &prep_64m()).unwrap();
+    let ds = Dataset::open(dir.path()).unwrap();
+
+    // Verify exact evidence view on the pre-activation commits really is LegacyUnbound.
+    assert!(matches!(
+        ds.store()
+            .evidence_view_with_branch(ds.store(), &At::Commit(first_rev_commit), &prep_64m()),
+        Err(Error::Managed(m)) if m.kind == ManagedErrorKind::EvidenceUnavailable
+    ));
+
+    // Contract replays of BOTH ordinary and matching pre-activation commits MUST succeed
+    // and omit optional policy metadata (`None`) rather than failing with EvidenceUnavailable.
+    let mut rev_replay_req = WriteContractRequest::new(
+        principal.clone(),
+        BranchPin::main(),
+        ActiveGrants::unrestricted(),
+    );
+    rev_replay_req.precondition.head = HeadPrecondition::at(ds.store().head_commit().seq);
+    rev_replay_req.precondition.expected_policy = Some(PolicyTarget::versioned("main", 1));
+    rev_replay_req.precondition.idempotency_key = Some("preact-rev-key".into());
+    let replayed_rev = execute_review(
+        None,
+        &ds,
+        &ds,
+        std::slice::from_ref(&rev_decision),
+        &rev_replay_req,
+        &mut read_all,
+    )
+    .expect("post-activation ordinary review replay of LegacyUnbound commit must succeed");
+    assert!(replayed_rev.replayed);
+    assert_eq!(replayed_rev.coordinates.commit, first_rev_commit);
+    assert_eq!(replayed_rev.coordinates.commit_time_ms, first_rev_ts);
+    assert!(replayed_rev.policy.is_none());
+
+    let mut match_replay_req =
+        WriteContractRequest::new(principal, BranchPin::main(), ActiveGrants::unrestricted());
+    match_replay_req.precondition.head = HeadPrecondition::at(ds.store().head_commit().seq);
+    match_replay_req.precondition.expected_policy = Some(PolicyTarget::versioned("people", 1));
+    match_replay_req.precondition.idempotency_key = Some("preact-match-key".into());
+    let replayed_match = execute_review(
+        None,
+        &ds,
+        &ds,
+        std::slice::from_ref(&match_decision),
+        &match_replay_req,
+        &mut read_all,
+    )
+    .expect("post-activation matching review replay of LegacyUnbound commit must succeed");
+    assert!(replayed_match.replayed);
+    assert_eq!(replayed_match.coordinates.commit, first_match_commit);
+    assert_eq!(replayed_match.coordinates.commit_time_ms, first_match_ts);
+    assert!(replayed_match.policy.is_none());
+
+    // Established payload-only `evidence::review` entry point also replays both cleanly
+    // without touching historical policy metadata.
+    let direct_rev_opts = rev_replay_req.to_review_options();
+    let direct_rev = evidence::review(
+        None,
+        &ds,
+        &ds,
+        "main",
+        1,
+        std::slice::from_ref(&rev_decision),
+        &direct_rev_opts,
+        &mut read_all,
+        &Control::none(),
+    )
+    .expect("direct ordinary review replay");
+    assert!(direct_rev.replayed);
+    assert_eq!(direct_rev.commit, first_rev_commit);
+
+    let direct_match_opts = match_replay_req.to_review_options();
+    let direct_match = evidence::review(
+        None,
+        &ds,
+        &ds,
+        "people",
+        1,
+        std::slice::from_ref(&match_decision),
+        &direct_match_opts,
+        &mut read_all,
+        &Control::none(),
+    )
+    .expect("direct matching review replay");
+    assert!(direct_match.replayed);
+    assert_eq!(direct_match.commit, first_match_commit);
+}
+
+#[test]
+fn replay_policy_metadata_enforces_original_graph_visibility_and_omits_when_unprovable() {
+    const DECISIONS_B: &str = "urn:ev:decisions-b";
+    const OUTPUT_B: &str = "urn:ev:accepted-b";
+
+    let settings_with = |main_decisions: &str, main_output: &str, alt_output: &str| -> Settings {
+        let mut s = settings(1);
+        s.decisions = vec![DECISIONS.into(), DECISIONS_B.into()];
+        s.projections = vec![OUTPUT.into(), OUTPUT_B.into(), MAP.into()];
+        let mut alt = s.policies.get("main").unwrap().clone();
+        let main_p = s.policies.get_mut("main").unwrap();
+        main_p.decisions = main_decisions.into();
+        main_p.output = main_output.into();
+        alt.decisions = DECISIONS_B.into();
+        alt.output = alt_output.into();
+        s.policies.insert("alt".to_string(), alt);
+        s
+    };
+
+    let principal = iri("urn:x-sparkles:principal:alice");
+    let mut read_all = |_: &Dataset, _: &str| Some(Arc::new(GraphAccess::all()));
+    // Caller authorized for NEW decisions graph (DECISIONS_B), SUPPORTS, both outputs,
+    // and proposals/sources, but NOT the original hidden DECISIONS graph.
+    let new_only_access = Arc::new(GraphAccess::graphs(
+        Graphs::Only(GraphRule::new(
+            [SOURCES, CLAIMS, DECISIONS_B, SUPPORTS, OUTPUT, OUTPUT_B],
+            &[],
+        )),
+        Graphs::Only(GraphRule::new(
+            [SOURCES, CLAIMS, DECISIONS_B, SUPPORTS, OUTPUT, OUTPUT_B],
+            &[],
+        )),
+    ));
+    let mut read_new_only = |_: &Dataset, _: &str| Some(new_only_access.clone());
+    let new_only_grants =
+        ActiveGrants::read_write(Some("user:bob".into()), new_only_access.clone(), None, None);
+
+    // Part A: Unactivated configuration history — policy moves decisions graph from
+    // DECISIONS to DECISIONS_B (keeping SUPPORTS and version = 1). Replay cannot prove
+    // original policy visibility from records alone, so `policy` MUST be omitted (`None`)
+    // rather than leaking OUTPUT from unmasked SUPPORTS records.
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let ds = Dataset::open(dir.path()).unwrap();
+        evidence::configure(
+            &ds,
+            &settings_with(DECISIONS, OUTPUT, OUTPUT_B),
+            &Control::none(),
+        )
+        .unwrap();
+        let write_all = WriteContractRequest::new(
+            principal.clone(),
+            BranchPin::main(),
+            ActiveGrants::unrestricted(),
+        );
+        let prop = execute_propose(
+            None,
+            &ds,
+            &ds,
+            &claim_batch("src-vis-a", "occ-vis-a", None),
+            &write_all,
+            None,
+            None,
+            None,
+            None,
+            &mut read_all,
+        )
+        .expect("prop");
+        let claim_rec = prop
+            .payload
+            .records
+            .iter()
+            .find(|r| r.key == "claim")
+            .unwrap()
+            .clone();
+        let decision = DecisionInput {
+            key: "d-vis-a".into(),
+            target: claim_rec.iri.clone(),
+            target_digest: claim_rec.digest,
+            disposition: Disposition::Accepted,
+            supersedes: None,
+        };
+        let mut first_req = write_all;
+        first_req.precondition.head = HeadPrecondition::at(ds.store().head_commit().seq);
+        first_req.precondition.expected_policy = Some(PolicyTarget::versioned("main", 1));
+        first_req.precondition.idempotency_key = Some("vis-unact-key".into());
+        let first = execute_review(
+            None,
+            &ds,
+            &ds,
+            std::slice::from_ref(&decision),
+            &first_req,
+            &mut read_all,
+        )
+        .expect("first review");
+        assert_eq!(first.policy.as_ref().unwrap().output, iri(OUTPUT));
+
+        // Same-version reconfiguration moving decisions to DECISIONS_B and output to OUTPUT_B.
+        evidence::configure(
+            &ds,
+            &settings_with(DECISIONS_B, OUTPUT_B, OUTPUT),
+            &Control::none(),
+        )
+        .unwrap();
+
+        let mut replay_req = WriteContractRequest::new(
+            principal.clone(),
+            BranchPin::main(),
+            new_only_grants.clone(),
+        );
+        replay_req.precondition.head = HeadPrecondition::at(ds.store().head_commit().seq);
+        replay_req.precondition.expected_policy = Some(PolicyTarget::versioned("main", 1));
+        replay_req.precondition.idempotency_key = Some("vis-unact-key".into());
+        let replayed = execute_review(
+            None,
+            &ds,
+            &ds,
+            std::slice::from_ref(&decision),
+            &replay_req,
+            &mut read_new_only,
+        )
+        .expect("unactivated replay succeeds with omitted unprovable policy ref");
+        assert!(replayed.replayed);
+        assert_eq!(replayed.coordinates.commit, first.coordinates.commit);
+        assert!(
+            replayed.policy.is_none(),
+            "replay without bound historical config must omit policy metadata instead of leaking unverified output"
+        );
+    }
+
+    // Part B: Activated configuration history — historical config proves DECISIONS was
+    // required by the original policy. Caller lacking DECISIONS gets uniform Invalid
+    // refusal, while a caller with full access gets the original OUTPUT.
+    {
+        let dir = tempfile::tempdir().unwrap();
+        {
+            let ds = Dataset::open(dir.path()).unwrap();
+            evidence::configure(
+                &ds,
+                &settings_with(DECISIONS, OUTPUT, OUTPUT_B),
+                &Control::none(),
+            )
+            .unwrap();
+        }
+        sparkles::migrate::activate_configuration_history(dir.path(), false, &prep_64m()).unwrap();
+        let ds = Dataset::open(dir.path()).unwrap();
+        let write_all = WriteContractRequest::new(
+            principal.clone(),
+            BranchPin::main(),
+            ActiveGrants::unrestricted(),
+        );
+        let prop = execute_propose(
+            None,
+            &ds,
+            &ds,
+            &claim_batch("src-vis-b", "occ-vis-b", None),
+            &write_all,
+            None,
+            None,
+            None,
+            None,
+            &mut read_all,
+        )
+        .expect("prop");
+        let claim_rec = prop
+            .payload
+            .records
+            .iter()
+            .find(|r| r.key == "claim")
+            .unwrap()
+            .clone();
+        let decision = DecisionInput {
+            key: "d-vis-b".into(),
+            target: claim_rec.iri.clone(),
+            target_digest: claim_rec.digest,
+            disposition: Disposition::Accepted,
+            supersedes: None,
+        };
+        let mut first_req = write_all.clone();
+        first_req.precondition.head = HeadPrecondition::at(ds.store().head_commit().seq);
+        first_req.precondition.expected_policy = Some(PolicyTarget::versioned("main", 1));
+        first_req.precondition.idempotency_key = Some("vis-act-key".into());
+        execute_review(
+            None,
+            &ds,
+            &ds,
+            std::slice::from_ref(&decision),
+            &first_req,
+            &mut read_all,
+        )
+        .expect("first review");
+
+        evidence::configure(
+            &ds,
+            &settings_with(DECISIONS_B, OUTPUT_B, OUTPUT),
+            &Control::none(),
+        )
+        .unwrap();
+
+        let mut hidden_replay_req =
+            WriteContractRequest::new(principal, BranchPin::main(), new_only_grants);
+        hidden_replay_req.precondition.head = HeadPrecondition::at(ds.store().head_commit().seq);
+        hidden_replay_req.precondition.expected_policy = Some(PolicyTarget::versioned("main", 1));
+        hidden_replay_req.precondition.idempotency_key = Some("vis-act-key".into());
+        let err = execute_review(
+            None,
+            &ds,
+            &ds,
+            std::slice::from_ref(&decision),
+            &hidden_replay_req,
+            &mut read_new_only,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err, Error::Invalid(_)),
+            "hidden historical decisions graph must fail closed with uniform Invalid, got {err:?}"
+        );
+
+        let full_replay = execute_review(
+            None,
+            &ds,
+            &ds,
+            std::slice::from_ref(&decision),
+            &first_req,
+            &mut read_all,
+        )
+        .expect("caller with original + current access succeeds");
+        assert!(full_replay.replayed);
+        assert_eq!(full_replay.policy.as_ref().unwrap().output, iri(OUTPUT));
+    }
+}
+
+#[test]
+fn short_iri_settings_decode_peak_is_bounded_by_shared_preparation() {
+    let ds = Dataset::memory();
+    ds.store()
+        .activate_memory_configuration_history(&prep_64m())
+        .unwrap();
+    let mut sources = Vec::with_capacity(1019);
+    for i in 0..1000 {
+        sources.push(format!("urn:g:{i:03}"));
+    }
+    for i in 0..19 {
+        sources.push(format!("urn:h:{i:03}"));
+    }
+    let compact_short = Settings {
+        enabled: true,
+        source_records: sources,
+        proposals: vec!["urn:p:000".into()],
+        decisions: vec!["urn:d:000".into()],
+        supports: vec!["urn:s:000".into()],
+        projections: vec!["urn:o:000".into()],
+        policies: [(
+            "main".to_string(),
+            Policy {
+                version: 1,
+                admitted_kinds: vec![ClaimKind::Reported],
+                required_scope: Vec::new(),
+                conflicts: ConflictMode::Refuse,
+                boundary: vec!["urn:g:000".into(), "urn:p:000".into()],
+                decisions: "urn:d:000".into(),
+                supports: "urn:s:000".into(),
+                output: "urn:o:000".into(),
+            },
+        )]
+        .into_iter()
+        .collect(),
+        ..Settings::default()
+    };
+    evidence::configure(&ds, &compact_short, &Control::none()).unwrap();
+
+    // Measure minimum cap needed by evidence_view alone vs full read contract decoding
+    // the compact short-IRI settings under the shared Preparation.
+    let find_min = |pred: &dyn Fn(u64) -> bool| -> u64 {
+        let mut lo = 1024u64;
+        let mut hi = 32u64 << 20;
+        assert!(pred(hi), "32 MiB must fit");
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            if pred(mid) {
+                hi = mid;
+            } else {
+                lo = mid + 1;
+            }
+        }
+        lo
+    };
+
+    let contract_fits = |cap: u64| -> sparkles::Result<()> {
+        let mut req = ReadContractRequest::new(
+            StatePin::head(),
+            ActiveGrants::read_only(None, Arc::new(GraphAccess::all()), None, Some(cap)),
+        );
+        req.preparation_bytes = cap;
+        req.policies.review_policy = Some(PolicyTarget::versioned("main", 1));
+        let prepared = prepare_read_contract(&ds, &ds, &req)?;
+        assert_eq!(
+            prepared.metadata().review_policy.as_ref().unwrap().version,
+            1
+        );
+        Ok(())
+    };
+    let min_contract = find_min(&|cap| contract_fits(cap).is_ok());
+    assert!(matches!(
+        contract_fits(min_contract - 1024),
+        Err(Error::BudgetExceeded(_))
+    ));
+}

@@ -232,12 +232,14 @@ pub struct ReadContractEnvelope<T> {
 /// (when configuration history is active), and the bounded [`PreparedView`] so all
 /// stages share one allowance without reparsing or cloning settings outside the cap.
 pub struct PreparedReadContract {
-    preparation: Preparation,
-    _snapshot_reservation: Option<Reservation>,
-    _settings_reservation: Option<Reservation>,
-    evidence_view: Option<BoundEvidenceView>,
-    recorded_settings: Option<Arc<Settings>>,
+    // Payloads are declared ahead of their reservations and the shared Preparation so
+    // Rust drops retained allocations before releasing their budget credits.
     prepared_view: PreparedView,
+    recorded_settings: Option<Arc<Settings>>,
+    evidence_view: Option<BoundEvidenceView>,
+    _settings_reservation: Option<Reservation>,
+    _snapshot_reservation: Option<Reservation>,
+    preparation: Preparation,
     authority: Option<Arc<dyn AuthorityFence>>,
     metadata: ReadContractMetadata,
     control: Control,

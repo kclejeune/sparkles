@@ -31,7 +31,7 @@ use super::{
     Changed, Decided, Evidence, G, MapChange, Options, ProjectionChange, ReplayedOp, ReviewReceipt,
     Reviewed, State, caller_view, capability, check_identities, check_store, claim_graphs, hidden,
     incomplete, operation, policy_iri, projection_unavailable, publish, readable,
-    record_graph_nonces, replayed, resolve_replay_matching_policy, writable,
+    record_graph_nonces, replayed, resolve_replay_policy, writable,
 };
 use crate::access::GraphAccess;
 use crate::evidence::propose::{READS_BYTES, check_authority, managed, settings_of};
@@ -780,22 +780,23 @@ pub(super) fn review_with_stamp(
             }
             check_authority(options.authority.as_ref())?;
             let origin_branch = recorded_branch.unwrap_or(branch);
-            let replay_policy = resolve_replay_matching_policy(
-                main,
-                logical,
-                origin_branch,
-                commit,
-                r.name,
-                r.version,
-                map_revision.as_ref(),
-                &m.maps,
-                &mut state,
-                &preparation,
-                access.as_ref(),
-                options.write.as_ref(),
-                uniform_policy_refusal,
-            )?;
-            return Ok(ReviewReceipt {
+            let replay_policy = if uniform_policy_refusal {
+                resolve_replay_policy(
+                    main,
+                    logical,
+                    origin_branch,
+                    commit,
+                    r.name,
+                    r.version,
+                    super::super::contract::PolicyKind::Matching,
+                    &preparation,
+                    access.as_ref(),
+                    options.write.as_ref(),
+                )?
+            } else {
+                None
+            };
+            let receipt = ReviewReceipt {
                 reviewed: Reviewed {
                     operation: probe.operation_iri,
                     committed: false,
@@ -809,7 +810,9 @@ pub(super) fn review_with_stamp(
                 },
                 commit_time_ms: ended_at_ms,
                 policy: replay_policy,
-            });
+            };
+            check_authority(options.authority.as_ref())?;
+            return Ok(receipt);
         }
     }
     if head.commit != r.if_head {

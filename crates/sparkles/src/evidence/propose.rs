@@ -606,7 +606,9 @@ pub fn propose(
         let mut reads = Reads::new(&preparation, &head);
         if let Some(found) = reads.operation(&plan.operation_iri, &records)? {
             check_authority(options.authority.as_ref())?;
-            return replay(&plan, found, &mut reads, branch, hold);
+            let out = replay(&plan, found, &mut reads, branch, hold)?;
+            check_authority(options.authority.as_ref())?;
+            return Ok(out);
         }
     }
     // The caller's reads decide every reference, before anything is written.
@@ -687,7 +689,9 @@ pub fn propose(
         && let Some(found) = reads.operation(&plan.operation_iri, &records)?
     {
         check_authority(options.authority.as_ref())?;
-        return replay(&plan, found, &mut reads, branch, hold);
+        let out = replay(&plan, found, &mut reads, branch, hold)?;
+        check_authority(options.authority.as_ref())?;
+        return Ok(out);
     }
     // An identity already published with equal content is not written again. Any other
     // content under the identity, or content that is not an authenticated record, is
