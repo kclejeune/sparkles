@@ -15,6 +15,8 @@ pub fn run(dir: &Path, ambient: Option<&str>, args: &[&str]) -> Output {
         .env("no_proxy", "*")
         .env_remove("SPARKLES_SERVER")
         .env_remove("SPARKLES_TOKEN")
+        .env_remove("RUST_BACKTRACE")
+        .env_remove("RUST_LIB_BACKTRACE")
         .args(args);
     if let Some(server) = ambient {
         command.env("SPARKLES_SERVER", server);

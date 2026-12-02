@@ -4242,7 +4242,7 @@ fn run_command(
             // The dataset's query defaults (RDFS on read, the inferred overlay and
             // DESCRIBE), as a server and the library apply them.
             let (ds, _main) = match local {
-                QueryLocal::Store(loc) => branch_cmd::open_db(loc, opts)?,
+                QueryLocal::Store(loc) => branch_cmd::open_query_db(loc, opts)?,
                 QueryLocal::Memory(data) => open_or_load(None, data, opts)?,
             }
             .into_dataset();

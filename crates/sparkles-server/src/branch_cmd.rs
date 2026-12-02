@@ -70,6 +70,12 @@ pub fn open_db(loc: &Path, opts: StoreOptions) -> Result<Db> {
     select_branch(Store::open(loc, opts)?, false)
 }
 
+/// Open the database `loc` and select any named global `--branch` without
+/// creating missing branch storage.
+pub(crate) fn open_query_db(loc: &Path, opts: StoreOptions) -> Result<Db> {
+    select_branch(Store::open(loc, opts)?, true)
+}
+
 /// Recover an existing family and the selected member under their writer locks.
 pub(crate) fn open_existing_db(loc: &Path, opts: StoreOptions) -> Result<Db> {
     select_branch(Store::open_existing(loc, opts, None)?, true)
