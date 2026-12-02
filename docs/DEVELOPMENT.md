@@ -286,17 +286,18 @@ failure. `.config/nextest.toml` holds these settings. Debug builds keep line tab
 so backtraces have file and line numbers but a debugger cannot show variables. Set
 `CARGO_PROFILE_DEV_DEBUG=true` for full debug information.
 
-`sparkles-reasoner` uses optimization level 1 in development and inherited test
-profiles. Line tables, debug assertions and overflow checks remain enabled. Its
-randomized demand and explanation tests still execute their complete profiles,
-seeds, samples and proof checks under the ten-minute case limit. Basic optimization
-adds compilation work and separate cache artifacts. [Item 190](ROADMAP.md) tracks
-that development-build tradeoff alongside the remaining reasoning costs.
+Workspace crates use optimization level 1 in development and inherited test profiles,
+with `sparkles-server` kept at optimization level 0 while its binary and unit-test
+binary both compile `main.rs`. Line tables, debug assertions and overflow checks remain
+enabled. Basic optimization speeds up compute-heavy OWL, SPARQL and reasoner tests and
+shrinks the nextest archive while keeping complete test profiles, seeds, samples and
+proof checks within the ten-minute case limit. [Item 190](ROADMAP.md) tracks the
+remaining reasoning development-build and runtime costs.
 
-For reasoner debugging with unoptimized code and full variable information, run:
+For debugging with unoptimized code and full variable information, run:
 
 ```sh
-CARGO_PROFILE_DEV_DEBUG=true mbx test -p sparkles-reasoner --config 'profile.dev.package.sparkles-reasoner.opt-level=0'
+CARGO_PROFILE_DEV_DEBUG=true mbx test -p sparkles-reasoner --config 'profile.dev.opt-level=0'
 ```
 
 The server crate has no library target, so its unit-test binary and the binary that its
