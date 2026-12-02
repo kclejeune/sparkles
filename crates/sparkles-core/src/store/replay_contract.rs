@@ -1137,10 +1137,35 @@ impl Store {
         options: &ChangesOptions,
     ) -> Result<(RetainedWindow, Option<ControlMetadata>)> {
         options.check()?;
-        let now = self.now_ms();
         // C26 §7.1 load ordering: load control state before data snapshot.
         let control = self.control_state();
         let snap = self.snapshot();
+        self.retained_window_from_snapshot(
+            control,
+            snap,
+            control_epoch,
+            inspect_from,
+            inspect_to,
+            changelog_mode,
+            control_req,
+            options,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn retained_window_from_snapshot(
+        &self,
+        control: Option<Arc<crate::control::ControlState>>,
+        snap: Arc<Snapshot>,
+        control_epoch: Option<u64>,
+        inspect_from: Option<u64>,
+        inspect_to: Option<u64>,
+        changelog_mode: ChangelogInspection,
+        control_req: ControlInspectionRequest,
+        options: &ChangesOptions,
+    ) -> Result<(RetainedWindow, Option<ControlMetadata>)> {
+        options.check()?;
+        let now = self.now_ms();
         let head_commit = snap.commit;
         let gen_num = commit::generation_number(&snap.generation.name);
         let generation = (gen_num > 0).then_some(gen_num);
@@ -1237,12 +1262,13 @@ impl Store {
                 let scan_from = inspect_from.unwrap_or(first).max(first);
                 let scan_cap = inspect_to.map_or(head_commit, |t| t.min(head_commit));
                 let scan_to = scan_cap.min(last);
-                // When bounded to a page, clamp the reported upper range bound to the
-                // inspected ceiling so evaluate() never claims gap-free coverage past
-                // what unrecorded_in_checked() actually verified.
-                let effective_last = match inspect_to {
-                    Some(cap) if first <= cap => last.min(cap),
-                    _ => last,
+                // When bounded to a page or captured head, clamp the reported upper range
+                // bound to the inspected ceiling so evaluate() never claims gap-free
+                // coverage past what unrecorded_in_checked() actually verified.
+                let effective_last = if first <= scan_cap {
+                    last.min(scan_cap)
+                } else {
+                    last
                 };
                 changelog_range = Some((first, effective_last));
                 if scan_from <= scan_to {
@@ -1765,6 +1791,13 @@ impl Store {
     ) -> Result<ReplayPage> {
         options.check()?;
         cursor.validate()?;
+        Self::check_change_feed_triple_admission(options)?;
+        // Bound the replay head BEFORE evaluating family evidence visibility (matching
+        // `Store::changes` and C26 §7.1 control-before-data load ordering). Both WAL and
+        // change-log readers stay bounded by `snap.commit` (`window.head_commit`).
+        let control = self.control_state();
+        let snap = self.snapshot();
+        self.check_change_feed_evidence_admission(options)?;
         if policy.require_live_fence {
             self.validate_live_fence_for_cursor(cursor)?;
         }
@@ -1789,7 +1822,9 @@ impl Store {
             },
             None => ControlInspectionRequest::None,
         };
-        let (window, control_meta) = self.retained_window_internal(
+        let (window, control_meta) = self.retained_window_from_snapshot(
+            control,
+            snap,
             control_epoch,
             Some(inspect_from),
             Some(inspect_to),
@@ -1849,8 +1884,9 @@ impl Store {
                     max_commits: options.max_commits.max(1).min(span),
                     ..options.clone()
                 };
-                let target_last =
-                    through_commit.min(after.saturating_add(bounded_opts.max_commits as u64));
+                let target_last = through_commit
+                    .min(window.head_commit)
+                    .min(after.saturating_add(bounded_opts.max_commits as u64));
 
                 let commits = match source {
                     ReplaySource::RetainedGenerations => self.replay_page_from_generations(

@@ -203,14 +203,9 @@ impl ChangesOptions {
 }
 
 impl Store {
-    /// The commits after commit `after`, each with its net changes, in order: a page of
-    /// at most `o.max_commits` commits (none when `after` is the head). `after` must be
-    /// readable, like every commit listed: a commit past the head is
-    /// [`Error::NotFound`]. The commits the write-ahead logs no longer hold are read
-    /// from the change log, and a commit neither has is [`Error::HistoryGone`]. A page
-    /// ends early where one source does, so the next page reads from the other or
-    /// reports the commit that cannot be read.
-    pub fn changes(&self, after: u64, o: &ChangesOptions) -> Result<ChangePage> {
+    /// Refuse callers whose triple protections depend on the data state (classes or
+    /// patterns) rather than raw quad deltas alone.
+    pub(super) fn check_change_feed_triple_admission(o: &ChangesOptions) -> Result<()> {
         // protections that depend on the data would need the view of every commit
         if o.graphs
             .as_ref()
@@ -223,13 +218,18 @@ impl Store {
                     .into(),
             ));
         }
-        // Bound the upper commit BEFORE checking family evidence admission. Because
-        // `enable_managed` publishes `OwnerKind::Evidence` strictly before any accepted
-        // projection commit can advance `head`, reading `head` first guarantees either
-        // that `head` predates any evidence projection (bounding the raw log range to
-        // commits <= `head.seq`) or that the subsequent Acquire load below observes
-        // `OwnerKind::Evidence` and refuses.
-        let head = self.head_commit();
+        Ok(())
+    }
+
+    /// Check support-aware projection visibility admission AFTER the caller has captured
+    /// its upper commit bound (`head`).
+    ///
+    /// Because `enable_managed` publishes `OwnerKind::Evidence` strictly before any
+    /// accepted projection commit can advance the store head, bounding the upper commit
+    /// before calling this check guarantees either that the bound predates any evidence
+    /// projection or that the subsequent Acquire load below observes `OwnerKind::Evidence`
+    /// and refuses.
+    pub(super) fn check_change_feed_evidence_admission(&self, o: &ChangesOptions) -> Result<()> {
         #[cfg(test)]
         changes_admission_tests::observe(changes_admission_tests::Phase::BeforeAdmission);
         if o.graphs
@@ -244,6 +244,22 @@ impl Store {
         }
         #[cfg(test)]
         changes_admission_tests::observe(changes_admission_tests::Phase::AfterAdmission);
+        Ok(())
+    }
+
+    /// The commits after commit `after`, each with its net changes, in order: a page of
+    /// at most `o.max_commits` commits (none when `after` is the head). `after` must be
+    /// readable, like every commit listed: a commit past the head is
+    /// [`Error::NotFound`]. The commits the write-ahead logs no longer hold are read
+    /// from the change log, and a commit neither has is [`Error::HistoryGone`]. A page
+    /// ends early where one source does, so the next page reads from the other or
+    /// reports the commit that cannot be read.
+    pub fn changes(&self, after: u64, o: &ChangesOptions) -> Result<ChangePage> {
+        Self::check_change_feed_triple_admission(o)?;
+        // Bound the upper commit BEFORE checking family evidence admission so raw log
+        // reads remain bounded to commits <= `head.seq` if Evidence enables concurrently.
+        let head = self.head_commit();
+        self.check_change_feed_evidence_admission(o)?;
         if after > head.seq {
             return Err(Error::NotFound(format!(
                 "no commit {after} (head is {})",
@@ -409,17 +425,7 @@ impl Store {
         o: &ChangesOptions,
         allow_summary: bool,
     ) -> Result<Vec<CommitChanges>> {
-        if o.graphs
-            .as_ref()
-            .and_then(|a| a.triples.as_ref())
-            .is_some_and(|t| t.hides() && !t.state_independent())
-        {
-            return Err(Error::NotPermitted(
-                "the change feed is not available to a caller whose protections depend on \
-                 the data (classes or patterns); the diff between two commits is"
-                    .into(),
-            ));
-        }
+        Self::check_change_feed_triple_admission(o)?;
         o.check()?;
         let mut page = Page {
             o,
@@ -558,17 +564,7 @@ impl Store {
         o: &ChangesOptions,
         allow_summary: bool,
     ) -> Result<Option<Vec<CommitChanges>>> {
-        if o.graphs
-            .as_ref()
-            .and_then(|a| a.triples.as_ref())
-            .is_some_and(|t| t.hides() && !t.state_independent())
-        {
-            return Err(Error::NotPermitted(
-                "the change feed is not available to a caller whose protections depend on \
-                 the data (classes or patterns); the diff between two commits is"
-                    .into(),
-            ));
-        }
+        Self::check_change_feed_triple_admission(o)?;
         o.check()?;
         let Some(log) = self.changelog.as_ref().filter(|l| l.is_enabled()) else {
             return Ok(None);
@@ -899,6 +895,257 @@ mod changes_admission_tests {
                 );
                 for (_, q) in cc.iter() {
                     assert_ne!(q.subject.to_string(), "<urn:secret:s>");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn replay_changes_refuses_evidence_visibility_on_wal_and_changelog() {
+        use crate::history::{
+            ReplayCursor, ReplayDomain, ReplayPolicy, ReplaySource, RetainedPosition,
+        };
+
+        const OUTPUT: &str = "urn:ev:accepted";
+        const PUBLIC: &str = "urn:public";
+        let access = Arc::new(GraphAccess::graphs(
+            Graphs::Only(GraphRule::new([OUTPUT, PUBLIC], &[])),
+            Graphs::none(),
+        ));
+        let policy = ReplayPolicy::history_feed();
+
+        for (use_changelog, expected_source) in [
+            (false, ReplaySource::RetainedGenerations),
+            (true, ReplaySource::ChangeLog),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let store = Store::open(
+                dir.path(),
+                StoreOptions {
+                    group_commit: false,
+                    change_log: use_changelog,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            if let Some(log) = store.change_log() {
+                log.set_background(false);
+            }
+            crate::sparql::update::update(
+                &store,
+                &format!("INSERT DATA {{ GRAPH <{PUBLIC}> {{ <urn:pub> <urn:p> 1 }} }}"),
+                &Default::default(),
+            )
+            .unwrap();
+            enable_evidence_and_project(&store, OUTPUT);
+            if use_changelog {
+                store.flush_change_log().unwrap();
+                store.compact().unwrap();
+            }
+
+            let cursor0 = ReplayCursor::new(
+                ReplayDomain::History,
+                RetainedPosition::at_commit(store.position_epoch(None), 0),
+            );
+            // Unrestricted caller sees the projection commit from the expected source.
+            let unrestricted = store
+                .replay_changes(&cursor0, &ChangesOptions::default(), &policy, None)
+                .unwrap();
+            assert_eq!(unrestricted.source, Some(expected_source));
+            assert!(
+                unrestricted
+                    .commits
+                    .iter()
+                    .flat_map(|c| c.iter())
+                    .any(|(_, q)| q.subject.to_string() == "<urn:secret:s>"),
+                "unrestricted replay on {expected_source:?} should observe projection commit"
+            );
+
+            // Graph-scoped caller subject to support-aware visibility MUST be refused.
+            let scoped_opts = ChangesOptions {
+                graphs: Some(access.clone()),
+                ..Default::default()
+            };
+            let err = store
+                .replay_changes(&cursor0, &scoped_opts, &policy, None)
+                .err();
+            assert!(
+                matches!(err, Some(Error::NotPermitted(_))),
+                "expected NotPermitted on {expected_source:?} replay, got {err:?}"
+            );
+
+            // Caught-up cursor MUST also refuse rather than returning a page.
+            let head_cursor = ReplayCursor::new(
+                ReplayDomain::History,
+                RetainedPosition::at_commit(store.position_epoch(None), store.head_commit().seq),
+            );
+            let caught_up_err = store
+                .replay_changes(&head_cursor, &scoped_opts, &policy, None)
+                .err();
+            assert!(
+                matches!(caught_up_err, Some(Error::NotPermitted(_))),
+                "expected NotPermitted on caught-up {expected_source:?} replay, got {caught_up_err:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn replay_changes_bounds_head_before_evidence_admission_on_wal_and_changelog() {
+        use crate::history::{
+            ReplayCursor, ReplayDomain, ReplayPolicy, ReplaySource, RetainedPosition,
+        };
+
+        const OUTPUT: &str = "urn:ev:accepted";
+        const PUBLIC: &str = "urn:public";
+        let access = Arc::new(GraphAccess::graphs(
+            Graphs::Only(GraphRule::new([OUTPUT, PUBLIC], &[])),
+            Graphs::none(),
+        ));
+        let policy = ReplayPolicy::history_feed();
+
+        for (use_changelog, expected_source) in [
+            (false, ReplaySource::RetainedGenerations),
+            (true, ReplaySource::ChangeLog),
+        ] {
+            // Interleaving A: Evidence is enabled and a projection commits between
+            // capturing the replay head and `has_evidence_visibility_for_access()`.
+            // Admission MUST refuse.
+            let dir_a = tempfile::tempdir().unwrap();
+            let store_a = Arc::new(
+                Store::open(
+                    dir_a.path(),
+                    StoreOptions {
+                        group_commit: false,
+                        change_log: use_changelog,
+                        ..Default::default()
+                    },
+                )
+                .unwrap(),
+            );
+            if let Some(log) = store_a.change_log() {
+                log.set_background(false);
+            }
+            crate::sparql::update::update(
+                &store_a,
+                &format!("INSERT DATA {{ GRAPH <{PUBLIC}> {{ <urn:a> <urn:p> 1 }} }}"),
+                &Default::default(),
+            )
+            .unwrap();
+            if use_changelog {
+                store_a.flush_change_log().unwrap();
+                store_a.compact().unwrap();
+            }
+            let cursor_a = ReplayCursor::new(
+                ReplayDomain::History,
+                RetainedPosition::at_commit(store_a.position_epoch(None), 0),
+            );
+            {
+                let s = store_a.clone();
+                let mut fired = false;
+                let _g = set_hook(move |phase| {
+                    if phase == Phase::BeforeAdmission && !fired {
+                        fired = true;
+                        enable_evidence_and_project(&s, OUTPUT);
+                        if use_changelog {
+                            s.flush_change_log().unwrap();
+                            s.compact().unwrap();
+                        }
+                    }
+                });
+                let err = store_a
+                    .replay_changes(
+                        &cursor_a,
+                        &ChangesOptions {
+                            graphs: Some(access.clone()),
+                            ..Default::default()
+                        },
+                        &policy,
+                        None,
+                    )
+                    .err();
+                assert!(
+                    matches!(err, Some(Error::NotPermitted(_))),
+                    "expected NotPermitted on {expected_source:?} when Evidence enables before admission, got {err:?}"
+                );
+            }
+
+            // Interleaving B: Evidence is enabled and a projection commits immediately
+            // AFTER `has_evidence_visibility_for_access()`. Because the replay head was
+            // captured beforehand, BOTH the WAL and change-log readers MUST stop at
+            // pre-enablement head `c1` and never leak the projection.
+            let dir_b = tempfile::tempdir().unwrap();
+            let store_b = Arc::new(
+                Store::open(
+                    dir_b.path(),
+                    StoreOptions {
+                        group_commit: false,
+                        change_log: use_changelog,
+                        ..Default::default()
+                    },
+                )
+                .unwrap(),
+            );
+            if let Some(log) = store_b.change_log() {
+                log.set_background(false);
+            }
+            crate::sparql::update::update(
+                &store_b,
+                &format!("INSERT DATA {{ GRAPH <{PUBLIC}> {{ <urn:b> <urn:p> 1 }} }}"),
+                &Default::default(),
+            )
+            .unwrap();
+            if use_changelog {
+                store_b.flush_change_log().unwrap();
+                store_b.compact().unwrap();
+            }
+            let c1 = store_b.head_commit().seq;
+            let cursor_b = ReplayCursor::new(
+                ReplayDomain::History,
+                RetainedPosition::at_commit(store_b.position_epoch(None), 0),
+            );
+            {
+                let s = store_b.clone();
+                let mut fired = false;
+                let _g = set_hook(move |phase| {
+                    if phase == Phase::AfterAdmission && !fired {
+                        fired = true;
+                        enable_evidence_and_project(&s, OUTPUT);
+                        if use_changelog {
+                            s.flush_change_log().unwrap();
+                            s.compact().unwrap();
+                        }
+                    }
+                });
+                let page = store_b
+                    .replay_changes(
+                        &cursor_b,
+                        &ChangesOptions {
+                            graphs: Some(access.clone()),
+                            ..Default::default()
+                        },
+                        &policy,
+                        None,
+                    )
+                    .unwrap();
+                assert_eq!(page.source, Some(expected_source));
+                assert_eq!(page.head_position.commit_seq, c1);
+                assert!(
+                    store_b.head_commit().seq > c1,
+                    "post-admission projection commit must have advanced store head on {expected_source:?}"
+                );
+                assert!(
+                    !page.commits.is_empty(),
+                    "pre-enablement commit on {expected_source:?} should still be returned"
+                );
+                for cc in &page.commits {
+                    assert!(
+                        cc.commit.seq <= c1,
+                        "bounded {expected_source:?} replay page must not include post-enablement commit {}",
+                        cc.commit.seq
+                    );
+                    for (_, q) in cc.iter() {
+                        assert_ne!(q.subject.to_string(), "<urn:secret:s>");
+                    }
                 }
             }
         }

@@ -2575,3 +2575,132 @@ fn control_log_distinguishes_middle_record_corruption_from_torn_tail() {
     let prefix_seqs: Vec<u64> = page_prefix.frames.iter().map(|f| f.seq).collect();
     assert_eq!(prefix_seqs, vec![1]);
 }
+
+#[test]
+fn replay_changes_refuses_graph_scoped_evidence_visibility_on_both_sources() {
+    use oxrdf::Term;
+    use sparkles_core::access::{GraphAccess, GraphRule, Graphs};
+    use sparkles_core::evidence::{ClaimKind, ConflictMode, Policy};
+    use sparkles_core::managed::{OwnerEntry, OwnerKind};
+    use sparkles_core::task::Control;
+
+    const OUTPUT: &str = "urn:ev:accepted";
+    const PUBLIC: &str = "urn:public";
+    let access = Arc::new(GraphAccess::graphs(
+        Graphs::Only(GraphRule::new([OUTPUT, PUBLIC], &[])),
+        Graphs::none(),
+    ));
+    let policy = ReplayPolicy::history_feed();
+
+    for (use_changelog, expected_source) in [
+        (false, ReplaySource::RetainedGenerations),
+        (true, ReplaySource::ChangeLog),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path(), persistent_opts(false, use_changelog)).unwrap();
+        if let Some(log) = store.change_log() {
+            log.set_background(false);
+        }
+
+        // Commit 1: public data quad.
+        {
+            let mut txn = store.write_with(CommitKind::Update, Default::default());
+            let q = Quad::new(
+                NamedNode::new("urn:pub:s").unwrap(),
+                NamedNode::new("urn:p").unwrap(),
+                NamedNode::new("urn:pub:o").unwrap(),
+                GraphName::NamedNode(NamedNode::new(PUBLIC).unwrap()),
+            );
+            let ids = txn.encode_quad(&q, &mut Default::default()).unwrap();
+            assert!(txn.insert(ids).unwrap());
+            txn.commit().unwrap();
+        }
+
+        // Enable Evidence and commit a projection quad in OUTPUT (commit 2).
+        let settings = sparkles_core::evidence::Settings {
+            enabled: true,
+            source_records: vec!["urn:ev:sources".to_string()],
+            proposals: vec!["urn:ev:proposals".to_string()],
+            decisions: vec!["urn:ev:decisions".to_string()],
+            supports: vec!["urn:ev:supports".to_string()],
+            projections: vec![OUTPUT.to_string()],
+            policies: [(
+                "main".to_string(),
+                Policy {
+                    version: 1,
+                    admitted_kinds: vec![ClaimKind::Reported],
+                    required_scope: Vec::new(),
+                    conflicts: ConflictMode::AdmitLabelled,
+                    boundary: vec!["urn:ev:sources".to_string(), "urn:ev:proposals".to_string()],
+                    decisions: "urn:ev:decisions".to_string(),
+                    supports: "urn:ev:supports".to_string(),
+                    output: OUTPUT.to_string(),
+                },
+            )]
+            .into_iter()
+            .collect(),
+            ..Default::default()
+        };
+        let canonical = settings.canonical(&Control::none()).unwrap();
+        let bytes = canonical.bytes().to_vec();
+        store
+            .enable_managed(
+                OwnerKind::Evidence,
+                OwnerEntry::for_settings(1, settings.managed_graphs(), &bytes),
+                &bytes,
+            )
+            .unwrap();
+        let cap = store
+            .managed_writer(OwnerKind::Evidence, uuid::Uuid::new_v4())
+            .unwrap();
+        {
+            let mut txn = store.write();
+            txn.set_managed(cap).unwrap();
+            let s = txn
+                .intern(&Term::NamedNode(NamedNode::new_unchecked("urn:secret:s")))
+                .unwrap();
+            let p = txn
+                .intern(&Term::NamedNode(NamedNode::new_unchecked("urn:secret:p")))
+                .unwrap();
+            let o = txn
+                .intern(&Term::NamedNode(NamedNode::new_unchecked("urn:secret:o")))
+                .unwrap();
+            let g = txn
+                .intern(&Term::NamedNode(NamedNode::new_unchecked(OUTPUT)))
+                .unwrap();
+            txn.insert([s, p, o, g]).unwrap();
+            txn.commit().unwrap();
+        }
+
+        if use_changelog {
+            store.flush_change_log().unwrap();
+            store.compact().unwrap();
+        }
+
+        let cursor0 = ReplayCursor::new(
+            ReplayDomain::History,
+            RetainedPosition::at_commit(store.position_epoch(None), 0),
+        );
+        let unrestricted = store
+            .replay_changes(&cursor0, &ChangesOptions::default(), &policy, None)
+            .unwrap();
+        assert_eq!(unrestricted.source, Some(expected_source));
+        assert_eq!(unrestricted.commits.len(), 2);
+
+        let err = store
+            .replay_changes(
+                &cursor0,
+                &ChangesOptions {
+                    graphs: Some(access.clone()),
+                    ..Default::default()
+                },
+                &policy,
+                None,
+            )
+            .err();
+        assert!(
+            matches!(err, Some(Error::NotPermitted(_))),
+            "expected NotPermitted on {expected_source:?} replay, got {err:?}"
+        );
+    }
+}
