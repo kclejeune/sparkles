@@ -938,7 +938,7 @@ fn post_json_cancellable(
     let url_str = url.to_string();
     let headers = headers.to_vec();
     let flag_worker = flag.clone();
-    let on_abandoned = on_abandoned.cloned();
+    let mut on_abandoned = on_abandoned.cloned();
     let handoff = Arc::new((
         parking_lot::Mutex::new(Handoff::Pending),
         parking_lot::Condvar::new(),
@@ -988,6 +988,7 @@ fn post_json_cancellable(
                     }
                     let mut g = handoff_worker.0.lock();
                     if matches!(*g, Handoff::Pending) {
+                        drop(on_abandoned.take());
                         *g = Handoff::NotSent(cancelled, slot);
                         handoff_worker.1.notify_one();
                         return;
@@ -1000,6 +1001,7 @@ fn post_json_cancellable(
             };
             let mut g = handoff_worker.0.lock();
             if matches!(*g, Handoff::Pending) {
+                drop(on_abandoned.take());
                 *g = Handoff::Finished(res, ticket, slot);
                 handoff_worker.1.notify_one();
                 return;
@@ -1016,7 +1018,7 @@ fn post_json_cancellable(
                     tk.settle(usage_of(kind, &posted.body, ttl));
                 }
                 if body_usage != Usage::default()
-                    && let Some(cb) = on_abandoned
+                    && let Some(cb) = on_abandoned.take()
                 {
                     let delta_budget = prior_usage
                         .plus(body_usage)

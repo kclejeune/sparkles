@@ -426,29 +426,39 @@ async fn ask_route(
     let span = tracing::Span::current();
     tokio::task::spawn_blocking(move || {
         let _held = held;
+        // Keep `tx` open until `finish` and `server` drop so an SSE consumer reading to
+        // EOF cannot race this blocking task for `AppState` / persistent store release.
+        let tx = tx;
         span.in_scope(|| {
-            let mut on = |event: &str, data: &Value| {
-                if event == "ground" {
-                    *ground.lock() = data.clone();
-                }
-                let with_thread;
-                let data = if event == "usage" {
-                    let mut d = data.clone();
-                    d["threadId"] = thread.clone().into();
-                    with_thread = d;
-                    &with_thread
-                } else {
-                    data
+            let server = server;
+            let finish = finish;
+            let out = {
+                let mut on = |event: &str, data: &Value| {
+                    if event == "ground" {
+                        *ground.lock() = data.clone();
+                    }
+                    let with_thread;
+                    let data = if event == "usage" {
+                        let mut d = data.clone();
+                        d["threadId"] = thread.clone().into();
+                        with_thread = d;
+                        &with_thread
+                    } else {
+                        data
+                    };
+                    let e = Event::default().event(event).data(data.to_string());
+                    if tx.send(e).is_err() {
+                        // the client went away: stop at the next step
+                        cancel.store(true, Ordering::Relaxed);
+                    }
                 };
-                let e = Event::default().event(event).data(data.to_string());
-                if tx.send(e).is_err() {
-                    // the client went away: stop at the next step
-                    cancel.store(true, Ordering::Relaxed);
-                }
+                ask(&server, &models, &principal, &o, &mut on)
             };
-            let out = ask(&server, &models, &principal, &o, &mut on);
             finish(&out);
-        })
+            drop(finish);
+            drop(server);
+        });
+        drop(tx);
     });
     let stream = futures_util::stream::unfold(rx, |mut rx| async move {
         rx.recv()

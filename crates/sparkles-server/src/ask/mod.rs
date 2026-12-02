@@ -712,13 +712,17 @@ impl Asking<'_, '_> {
         &self,
         pair: &Pair,
     ) -> Arc<dyn Fn(crate::models::admission::Usage, u64, Option<f64>) + Send + Sync> {
-        let st = self.server.state.clone();
+        // Capture only the in-memory usage tracker, never `Arc<AppState>`: the detached
+        // `model-http` worker thread retains this callback until it exits, so capturing
+        // `AppState` would keep open persistent stores and their process locks alive past
+        // the end of `ask()` / `run_cli_with()`.
+        let asks = self.server.state.asks.clone();
         let dataset = self.o.dataset.clone();
         let principal = self.principal.id();
         let provider = pair.provider.clone();
         let model = pair.model.clone();
         Arc::new(move |usage, budget_tokens, cost| {
-            st.asks.charge_abandoned(
+            asks.charge_abandoned(
                 &dataset,
                 &principal,
                 &provider,

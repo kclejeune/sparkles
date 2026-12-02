@@ -639,7 +639,7 @@ pub struct AppState {
     /// the declared settings file (`serve --settings`, spec C19 §5)
     pub settings: crate::settings::Settings,
     /// recent asks, usage counts and daily token counts (spec C18 §5.5)
-    pub asks: crate::assistant::Runtime,
+    pub asks: Arc<crate::assistant::Runtime>,
     /// the queue, the conditions and the delivery status of outbound notifications
     /// (spec C21)
     pub notifier: crate::notify::Notifier,

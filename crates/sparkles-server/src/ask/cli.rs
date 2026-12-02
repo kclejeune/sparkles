@@ -2125,4 +2125,88 @@ mod tests {
         let keys: Vec<&str> = used.keys().map(String::as_str).collect();
         assert_eq!(keys, ["evp", "res", "xsd"]);
     }
+
+    #[test]
+    fn abandoned_model_http_worker_does_not_hold_persistent_store_open() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::mpsc;
+
+        struct ReleaseOnDrop(Option<mpsc::Sender<()>>);
+        impl Drop for ReleaseOnDrop {
+            fn drop(&mut self) {
+                if let Some(tx) = self.0.take() {
+                    let _ = tx.send(());
+                }
+            }
+        }
+
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let release_rx = Arc::new(parking_lot::Mutex::new(release_rx));
+        let _release_guard = ReleaseOnDrop(Some(release_tx));
+
+        let mock = MockModel::start(move |_, _| {
+            let _ = entered_tx.send(());
+            let _ = release_rx.lock().recv_timeout(Duration::from_secs(10));
+            (
+                200,
+                mock::openai(&draft("SELECT ?t WHERE { ?t a ex:Team }")),
+            )
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("org");
+        {
+            let ds = sparkles::Dataset::open(&db).unwrap();
+            ds.store()
+                .load(&[Source::from_bytes(
+                    ORG.as_bytes().to_vec(),
+                    sparkles::io::RdfFormat::Turtle,
+                    None,
+                )])
+                .unwrap();
+        }
+        let cfg_path = write_model_config(dir.path(), &mock.url());
+        let models = Models::new(
+            ModelsConfig::parse(&std::fs::read_to_string(&cfg_path).unwrap()).unwrap(),
+            Default::default(),
+            sparkles::outbound::OutboundPolicy {
+                allow_private: true,
+                ..Default::default()
+            },
+        );
+        let cancel = Arc::new(AtomicBool::new(false));
+        let cancel_on_flight = cancel.clone();
+        let canceller = std::thread::spawn(move || {
+            entered_rx
+                .recv_timeout(Duration::from_secs(10))
+                .expect("model-http request reached mock server");
+            cancel_on_flight.store(true, Ordering::Relaxed);
+        });
+
+        {
+            let mut st = AppState::standalone(StoreOptions::default(), Duration::from_secs(30));
+            st.read_only = true;
+            st.allow_service = false;
+            let st = Arc::new(st);
+            st.attach("org", DbType::Persistent, Some(&db)).unwrap();
+            let srv = McpServer::new(st, McpConfig::default());
+            let o = AskOptions {
+                dataset: "org".into(),
+                question: "Which teams does Acme have?".into(),
+                cancel: Some(cancel),
+                ..AskOptions::default()
+            };
+            let out = ask(&srv, &models, &Principal::local(), &o, &mut |_, _| {});
+            assert_eq!(out["outcome"], "error", "{out}");
+            assert_eq!(out["error"]["code"], "cancelled", "{out}");
+        }
+        canceller.join().unwrap();
+
+        // While the detached `model-http` worker is still blocked inside the mock server,
+        // `AppState` and its persistent store must already have released `sparkles.lock`.
+        let reopened = sparkles::Dataset::open(&db)
+            .expect("persistent store lock must be released even while model-http is in flight");
+        drop(reopened);
+    }
 }
