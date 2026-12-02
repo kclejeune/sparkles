@@ -1310,7 +1310,7 @@ async fn dispatch(st: &Arc<AppState>) {
             match due_definitions(&ds.dataset) {
                 Ok(defs) if !defs.is_empty() => due.push((name, ds, defs)),
                 Ok(_) => {}
-                Err(e) => tracing::debug!(dataset = %name, error = %e, "git sync: no due check"),
+                Err(e) => tracing::debug!(target: "sparkles::git_sync", dataset = %name, error = %e, "git sync: no due check"),
             }
         }
         due
@@ -1364,7 +1364,7 @@ fn drain(st: &Arc<AppState>, name: &str, ds: &sparkles::Dataset, defs: &[String]
             Ok(Some(job)) => execute_claimed_job(st, name, ds, job),
             Ok(None) => return,
             Err(e) => {
-                tracing::warn!(dataset = %name, error = %e, "git sync: claim failed");
+                tracing::warn!(target: "sparkles::git_sync", dataset = %name, error = %e, "git sync: claim failed");
                 return;
             }
         }
@@ -1409,7 +1409,7 @@ fn execute_claimed_job(st: &Arc<AppState>, name: &str, ds: &sparkles::Dataset, j
                 report.tracking_head_seq,
             ));
             if let Err(e) = ds.jobs().publish(job.run, &job.token, &p, &w) {
-                tracing::warn!(dataset = %name, run = %job.run, error = %e, "git sync: the result was not recorded");
+                tracing::warn!(target: "sparkles::git_sync", dataset = %name, run = %job.run, error = %e, "git sync: the result was not recorded");
             }
         }
         Ending::Failed { transient, reason } => {
@@ -1419,7 +1419,7 @@ fn execute_claimed_job(st: &Arc<AppState>, name: &str, ds: &sparkles::Dataset, j
                 retry_after_ms: None,
             };
             if let Err(e) = ds.jobs().fail(job.run, &job.token, &f, expected, &w) {
-                tracing::warn!(dataset = %name, run = %job.run, error = %e, "git sync: the failure was not recorded");
+                tracing::warn!(target: "sparkles::git_sync", dataset = %name, run = %job.run, error = %e, "git sync: the failure was not recorded");
             }
         }
     }

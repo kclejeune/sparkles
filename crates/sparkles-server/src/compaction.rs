@@ -277,7 +277,7 @@ pub fn tick(st: &Arc<AppState>, now: Instant) {
         }
     }
     for (ds, t) in start {
-        tracing::info!("auto-compact /{}: {}", ds.key(), t.detail);
+        tracing::info!(target: "sparkles::compaction", "auto-compact /{}: {}", ds.key(), t.detail);
         start_compaction(st, ds, Some(t));
     }
 }

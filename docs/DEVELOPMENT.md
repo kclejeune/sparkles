@@ -299,15 +299,16 @@ For reasoner debugging with unoptimized code and full variable information, run:
 CARGO_PROFILE_DEV_DEBUG=true mbx test -p sparkles-reasoner --config 'profile.dev.package.sparkles-reasoner.opt-level=0'
 ```
 
-The server crate puts its implementation in `sparkles_server` (`src/lib.rs`) with a thin
-`sparkles` binary entrypoint (`src/main.rs`, `test = false`), so the binary links the
-library without compiling server modules twice. In a debug test build, the `cfg(test)`
-library unit-test binary and the non-test library that the `sparkles` binary links each
-peak at about 10 GB of rustc memory, mostly while collecting monomorphized items, and a
-build that runs both at once needs about 20 GB. `mise run test` therefore first runs
-`mbx test --workspace --no-run --lib` to build the library unit-test binaries on their own,
-and only then runs nextest. That keeps the peak near 10 GB and avoids overlapping the two
-server compiles.
+The server crate keeps its implementation in the `sparkles_server` library at `src/lib.rs`,
+and `src/main.rs` is a thin `sparkles` executable with `test = false` that links that
+ordinary library. A debug test build still performs two heavy compiles of the server
+implementation, one for the `cfg(test)` library unit-test harness and one for the ordinary
+library linked by the `sparkles` binary. Each rustc process peaks at about 10 GB of memory,
+mostly while collecting monomorphized items, so running both at once needs about 20 GB.
+`mise run test` and CI therefore schedule the two server compiles in separate steps,
+running `mbx test --workspace --no-run --lib` to build the library unit-test harnesses
+first and running nextest afterwards. That keeps peak memory near 10 GB and avoids
+overlapping the two server compiles.
 
 No single test should dominate a run, since nextest ends only when its slowest test does.
 A test that loops over independent configurations, such as the crash images of each

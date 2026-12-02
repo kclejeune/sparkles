@@ -67,7 +67,7 @@ pub(crate) fn redirect(
             Ok(_) => {}
             // created meanwhile by another call
             Err(e) if server.state.branch_dataset(&ds, &branch).is_ok() => {
-                tracing::debug!("{branch}: {}", e.message);
+                tracing::debug!(target: "sparkles::mcp::memory::policy", "{branch}: {}", e.message);
             }
             Err(e) => return Err(e),
         }

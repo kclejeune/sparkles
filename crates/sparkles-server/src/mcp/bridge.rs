@@ -66,7 +66,7 @@ impl<W: AsyncWrite + Unpin + Send + 'static> Bridge<W> {
         line.push('\n');
         let mut out = self.out.lock().await;
         if out.write_all(line.as_bytes()).await.is_err() || out.flush().await.is_err() {
-            tracing::warn!("MCP bridge: stdout is closed");
+            tracing::warn!(target: "sparkles::mcp::bridge", "MCP bridge: stdout is closed");
         }
     }
 
@@ -78,7 +78,7 @@ impl<W: AsyncWrite + Unpin + Send + 'static> Bridge<W> {
                     "error": {"code": code, "message": message}}))
                     .await;
             }
-            None => tracing::warn!("MCP bridge: {message}"),
+            None => tracing::warn!(target: "sparkles::mcp::bridge", "MCP bridge: {message}"),
         }
     }
 

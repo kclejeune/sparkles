@@ -170,10 +170,10 @@ impl ServeArgs {
             }
         }
         if self.mcp_allow_update && st.read_only {
-            tracing::warn!("--mcp-allow-update has no effect on a --read-only server");
+            tracing::warn!(target: "sparkles::mcp::http", "--mcp-allow-update has no effect on a --read-only server");
         }
         if self.mcp_allow_service && !st.allow_service {
-            tracing::warn!("--mcp-allow-service has no effect with --no-service");
+            tracing::warn!(target: "sparkles::mcp::http", "--mcp-allow-service has no effect with --no-service");
         }
         let scratch_ttl = match &self.mcp_scratch_branch_ttl {
             None => None,

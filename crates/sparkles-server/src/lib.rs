@@ -2749,7 +2749,16 @@ fn print_log(
 /// their own stack (`sparkles::sparql::depth::with_stack`).
 pub(crate) const THREAD_STACK: usize = 8 << 20;
 
-pub fn main() -> Result<ExitCode> {
+/// Run the `sparkles` CLI and server entrypoint.
+///
+/// # Safety
+///
+/// When the `embed-local` feature is enabled, this function calls
+/// `sparkles_embed::confine_candle_threads()`, which mutates process environment variables
+/// (`CANDLE_NUM_THREADS` and, on Linux, `CANDLE_CPU_MASK`). Call it only during
+/// single-threaded process startup, before any other thread exists that could read or
+/// write the process environment.
+pub unsafe fn main() -> Result<ExitCode> {
     // a PDF or Office conversion child of a server (spec C18 §7.1.1), before anything
     // else of the binary starts
     #[cfg(any(feature = "pdf", feature = "office"))]
@@ -2762,8 +2771,8 @@ pub fn main() -> Result<ExitCode> {
     }
     // Candle's kernels run on the embedding pools only (spec F12 §4.5)
     #[cfg(feature = "embed-local")]
-    // SAFETY: called while the process starts, before the runtime and the other threads
-    // that could read the environment exist
+    // SAFETY: the caller guarantees that `main` runs during single-threaded process
+    // startup, before any other thread exists to read or write the environment
     unsafe {
         sparkles_embed::confine_candle_threads()
     };

@@ -564,13 +564,13 @@ pub fn auto_reason_tick(st: &Arc<AppState>, now: Instant) {
         let (profile, extras, inputs) = match run {
             Some(Ok(p)) => p,
             Some(Err(e)) => {
-                tracing::warn!("auto-reason /{}: {e:#}", ds.name);
+                tracing::warn!(target: "sparkles::reasoning", "auto-reason /{}: {e:#}", ds.name);
                 p.failed = Some(head);
                 continue;
             }
             None => continue,
         };
-        tracing::info!("auto-reason /{}: re-running {}", ds.name, profile.name());
+        tracing::info!(target: "sparkles::reasoning", "auto-reason /{}: re-running {}", ds.name, profile.name());
         let trigger = Trigger::Auto {
             superseded_by_writes: !forced,
         };

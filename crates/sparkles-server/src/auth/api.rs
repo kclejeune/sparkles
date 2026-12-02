@@ -173,21 +173,23 @@ pub fn load(
     {
         let (auth, warnings) = super::Auth::open(path, data_dir)?;
         for w in warnings {
-            tracing::warn!("auth configuration: {w}");
+            tracing::warn!(target: "sparkles::auth::api", "auth configuration: {w}");
         }
         if !crate::exposure::local_listener(host) {
             if !tls {
                 tracing::warn!(
+                    target: "sparkles::auth::api",
                     "credentials are accepted over plain HTTP on {host}; terminate TLS in front of the server or pass --tls-cert and --tls-key"
                 );
             }
             if auth.policy().proxy.is_some() {
                 tracing::warn!(
+                    target: "sparkles::auth::api",
                     "trusted-header auth is enabled and the server listens on {host}: any host in proxy.trusted can impersonate any user; make sure only the proxy can reach this port"
                 );
             }
         }
-        tracing::info!("authentication enabled ({})", path.display());
+        tracing::info!(target: "sparkles::auth::api", "authentication enabled ({})", path.display());
         Ok(Some(Arc::new(auth)))
     }
     #[cfg(not(feature = "auth"))]
@@ -275,10 +277,10 @@ pub fn flush(st: &AppState) {
     #[cfg(feature = "auth")]
     if let Some(a) = &st.auth {
         if let Err(e) = a.tokens.flush() {
-            tracing::warn!("cannot write the token store: {e:#}");
+            tracing::warn!(target: "sparkles::auth::api", "cannot write the token store: {e:#}");
         }
         if let Err(e) = a.sessions.flush() {
-            tracing::warn!("cannot write the session store: {e:#}");
+            tracing::warn!(target: "sparkles::auth::api", "cannot write the session store: {e:#}");
         }
     }
     let _ = st;
@@ -294,7 +296,7 @@ pub fn spawn_reload_on_sighup(st: &Arc<AppState>) {
         let hup = signal(SignalKind::hangup());
         tokio::spawn(async move {
             let Ok(mut hup) = hup else {
-                tracing::warn!("cannot listen for SIGHUP: auth reload disabled");
+                tracing::warn!(target: "sparkles::auth::api", "cannot listen for SIGHUP: auth reload disabled");
                 return;
             };
             let prune_auth = auth.clone();
@@ -305,7 +307,7 @@ pub fn spawn_reload_on_sighup(st: &Arc<AppState>) {
                     let now = prune_auth.now();
                     let idle = prune_auth.policy().session_idle;
                     if let Err(e) = prune_auth.sessions.prune(now, idle) {
-                        tracing::warn!("cannot prune sessions: {e:#}");
+                        tracing::warn!(target: "sparkles::auth::api", "cannot prune sessions: {e:#}");
                     }
                 }
             });
@@ -313,19 +315,21 @@ pub fn spawn_reload_on_sighup(st: &Arc<AppState>) {
             if let Some(c) = auth.oidc.client() {
                 tokio::spawn(async move {
                     if let Err(e) = c.metadata().await {
-                        tracing::warn!("OIDC discovery failed (logins retry it): {e:#}");
+                        tracing::warn!(target: "sparkles::auth::api", "OIDC discovery failed (logins retry it): {e:#}");
                     }
                 });
             }
             while hup.recv().await.is_some() {
                 match auth.reload() {
                     Ok(warnings) => {
-                        tracing::info!("auth configuration reloaded");
+                        tracing::info!(target: "sparkles::auth::api", "auth configuration reloaded");
                         for w in warnings {
-                            tracing::warn!("auth configuration: {w}");
+                            tracing::warn!(target: "sparkles::auth::api", "auth configuration: {w}");
                         }
                     }
-                    Err(e) => tracing::error!("auth configuration not reloaded: {e:#}"),
+                    Err(e) => {
+                        tracing::error!(target: "sparkles::auth::api", "auth configuration not reloaded: {e:#}")
+                    }
                 }
             }
         });

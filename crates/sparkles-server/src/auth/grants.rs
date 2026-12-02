@@ -257,7 +257,7 @@ impl CliGrants {
     /// [`save`](Self::save), logging a failure: the grant still works until a restart.
     fn persist(&self, inner: &Inner) {
         if let Err(e) = self.save(inner) {
-            tracing::error!("cannot write the device grants: {e:#}");
+            tracing::error!(target: "sparkles::auth::grants", "cannot write the device grants: {e:#}");
         }
     }
 

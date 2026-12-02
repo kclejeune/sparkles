@@ -41,7 +41,7 @@ async fn put_setting(
         .map_err(|e: sparkles::Error| err(StatusCode::BAD_REQUEST, e.to_string()))?;
     blocking(move || {
         ds.dataset.settings().aggregate_errors().set(m)?;
-        tracing::info!("/{}: aggregate errors now read as {m}", ds.name);
+        tracing::info!(target: "sparkles::http::aggerrors", "/{}: aggregate errors now read as {m}", ds.name);
         Ok(Json(status_json(&ds)))
     })
     .await

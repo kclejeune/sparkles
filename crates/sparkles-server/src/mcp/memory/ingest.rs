@@ -222,12 +222,12 @@ pub fn profiles(st: &AppState, ds: &Dataset) -> BTreeMap<String, ProfileSpec> {
         Ok(Some(v)) => serde_json::from_value(v.get("profiles").cloned().unwrap_or(Value::Null))
             .map(Option::unwrap_or_default)
             .unwrap_or_else(|e| {
-                tracing::warn!(dataset = %ds.name, "{INGEST_FILE}: profiles: {e}");
+                tracing::warn!(target: "sparkles::mcp::memory::ingest", dataset = %ds.name, "{INGEST_FILE}: profiles: {e}");
                 BTreeMap::new()
             }),
         Ok(None) => BTreeMap::new(),
         Err(e) => {
-            tracing::warn!(dataset = %ds.name, "{e:#}");
+            tracing::warn!(target: "sparkles::mcp::memory::ingest", dataset = %ds.name, "{e:#}");
             BTreeMap::new()
         }
     }

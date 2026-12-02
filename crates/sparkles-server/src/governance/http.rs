@@ -292,7 +292,7 @@ fn now_of(
     };
     let mut read = |id| {
         name_of_until(ds, id, &head_opts).unwrap_or_else(|e| {
-            tracing::warn!(request = %r.id, branch = %id, error = ?e.into_response().status(), "a branch of a change request could not be read");
+            tracing::warn!(target: "sparkles::governance::http", request = %r.id, branch = %id, error = ?e.into_response().status(), "a branch of a change request could not be read");
             unreadable = true;
             None
         })
@@ -312,7 +312,7 @@ fn now_of(
                 None
             }
             Err(e) => {
-                tracing::warn!(request = %r.id, branch = %r.source_id, error = ?e.into_response().status(), "the source of a change request could not be read");
+                tracing::warn!(target: "sparkles::governance::http", request = %r.id, branch = %r.source_id, error = ?e.into_response().status(), "the source of a change request could not be read");
                 unreadable = true;
                 None
             }
@@ -327,7 +327,7 @@ fn now_of(
                 target = None;
             }
             Err(e) => {
-                tracing::warn!(request = %r.id, branch = %r.target_id, error = ?e.into_response().status(), "the release branch of a change request could not be read");
+                tracing::warn!(target: "sparkles::governance::http", request = %r.id, branch = %r.target_id, error = ?e.into_response().status(), "the release branch of a change request could not be read");
                 unreadable = true;
             }
         }
@@ -493,6 +493,7 @@ fn reconcile(
             )
         } else {
             tracing::warn!(
+                target: "sparkles::governance::http",
                 request = %id,
                 reason = %what,
                 "could not verify the release branch's history while settling another pending merge intent"
@@ -739,6 +740,7 @@ fn settle_target_intents(
                 ));
             }
             tracing::debug!(
+                target: "sparkles::governance::http",
                 request = %current_id,
                 blocking_request = %other_id,
                 "refusing change-request merge because another merge is active on the release branch"
@@ -1315,6 +1317,7 @@ async fn get_request(
             && let Err(e) = reconcile(&st, &ds, &id, false, true)
         {
             tracing::warn!(
+                target: "sparkles::governance::http",
                 dataset = %name,
                 request = %id,
                 status = %e.into_response().status(),
@@ -2295,7 +2298,7 @@ impl Merge {
                 let (st3, ds3, id3) = (st.clone(), ds.clone(), id.clone());
                 if let Err(e) = blocking(move || reconcile(&st3, &ds3, &id3, true, true)).await {
                     let status = e.into_response().status();
-                    tracing::error!(dataset = %name, request = %id, %status, "the intent of a refused change-request merge was not settled; it is settled when read");
+                    tracing::error!(target: "sparkles::governance::http", dataset = %name, request = %id, %status, "the intent of a refused change-request merge was not settled; it is settled when read");
                 }
                 return other;
             }
@@ -2329,7 +2332,7 @@ impl Merge {
         if let Err(e) = saved {
             // the merge landed; the intent stays and is reconciled once no merge holds it
             let status = e.into_response().status();
-            tracing::error!(dataset = %name, request = %id, %status, "a merged change request was not recorded; it is reconciled when read");
+            tracing::error!(target: "sparkles::governance::http", dataset = %name, request = %id, %status, "a merged change request was not recorded; it is reconciled when read");
         }
         drop(live);
         tracing::info!(

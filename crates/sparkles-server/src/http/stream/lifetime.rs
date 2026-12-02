@@ -35,7 +35,7 @@ fn finalize_callback(kind: &'static str, callback: Callback) {
         // public pool-waker callbacks. The abort's earlier real cause stays
         // primary; this secondary fault must not skip another finalizer or
         // body wake/notify, including during producer unwinding or late binding.
-        tracing::error!(callback = kind, "stream body abort finalizer panicked");
+        tracing::error!(target: "sparkles::http::stream::lifetime", callback = kind, "stream body abort finalizer panicked");
     }
 }
 #[derive(Default)]
@@ -178,7 +178,7 @@ impl Shared {
             } else {
                 "idle"
             };
-            tracing::debug!(limit, "streamed response deadline expired");
+            tracing::debug!(target: "sparkles::http::stream::lifetime", limit, "streamed response deadline expired");
             Self::abort_locked(state, &sparkles::Error::Timeout)
         } else {
             None
@@ -485,7 +485,7 @@ impl Drop for Producer {
                 if !matches!(joined, Ok(Ok(()))) {
                     // The already-latched producer failure remains primary. This
                     // branch cannot publish successful EOF after a failed join.
-                    tracing::error!("response timer join failed during producer cleanup");
+                    tracing::error!(target: "sparkles::http::stream::lifetime", "response timer join failed during producer cleanup");
                 }
             }
             self.release_permit();

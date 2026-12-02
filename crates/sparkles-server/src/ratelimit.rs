@@ -1308,6 +1308,7 @@ impl RateLimiter {
                 PeerAddr::Unix => "the Unix socket".to_string(),
             };
             tracing::warn!(
+                target: "sparkles::ratelimit",
                 "a request from {from} carries X-Forwarded-For or Forwarded, but {from} is not a \
                  trusted proxy: the header is ignored. Behind a reverse proxy every client then \
                  counts as the proxy and shares its budgets; list the proxy with \
@@ -1531,11 +1532,17 @@ pub fn spawn_reload_on_sighup(rl: Arc<RateLimiter>, sources: Sources) {
             let loaded = tokio::task::spawn_blocking(move || s.load()).await;
             match loaded {
                 Ok(Ok(cfg)) => match rl.reload(&cfg.unwrap_or_default()) {
-                    Ok(()) => tracing::info!("rate limits reloaded"),
-                    Err(e) => tracing::error!("rate limits not reloaded: {e}"),
+                    Ok(()) => tracing::info!(target: "sparkles::ratelimit", "rate limits reloaded"),
+                    Err(e) => {
+                        tracing::error!(target: "sparkles::ratelimit", "rate limits not reloaded: {e}")
+                    }
                 },
-                Ok(Err(e)) => tracing::error!("rate limits not reloaded: {e:#}"),
-                Err(e) => tracing::error!("rate limits not reloaded: {e}"),
+                Ok(Err(e)) => {
+                    tracing::error!(target: "sparkles::ratelimit", "rate limits not reloaded: {e:#}")
+                }
+                Err(e) => {
+                    tracing::error!(target: "sparkles::ratelimit", "rate limits not reloaded: {e}")
+                }
             }
         }
     });
@@ -1550,7 +1557,7 @@ pub fn spawn_sweeper(rl: Arc<RateLimiter>, every: Duration) {
             tick.tick().await;
             let n = rl.sweep();
             if n > 0 {
-                tracing::debug!(dropped = n, "rate limiter: idle clients dropped");
+                tracing::debug!(target: "sparkles::ratelimit", dropped = n, "rate limiter: idle clients dropped");
             }
         }
     });

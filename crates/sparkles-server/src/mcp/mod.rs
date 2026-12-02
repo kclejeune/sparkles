@@ -697,7 +697,7 @@ impl McpServer {
         })
         .await;
         joined.unwrap_or_else(|e| {
-            tracing::error!(request_id, "MCP tool call panicked: {e}");
+            tracing::error!(target: "sparkles::mcp", request_id, "MCP tool call panicked: {e}");
             Err(ToolError::internal(&request_id))
         })
     }

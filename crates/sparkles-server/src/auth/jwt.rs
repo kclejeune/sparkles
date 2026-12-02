@@ -114,7 +114,7 @@ impl Jwks {
                 // a provider that is briefly down: the keys it published an hour ago
                 // still verify its tokens
                 if !unknown_kid && let Some((set, _)) = &*self.cache.read().await {
-                    tracing::warn!("cannot refresh the key set {url}, using the cached one: {e:#}");
+                    tracing::warn!(target: "sparkles::auth::jwt", "cannot refresh the key set {url}, using the cached one: {e:#}");
                     return Ok(Some(set.clone()));
                 }
                 Err(e)

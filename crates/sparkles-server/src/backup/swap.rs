@@ -135,6 +135,7 @@ pub fn replace_in_place(
             let skip = false;
             if !skip && let Err(e) = st.governance.forget(old_id) {
                 tracing::warn!(
+                    target: "sparkles::backup::swap",
                     dataset = %name,
                     error = ?e,
                     "the governance records of a replaced dataset identity were kept; cleanup will replay at startup"

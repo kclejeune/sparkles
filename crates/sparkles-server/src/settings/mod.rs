@@ -918,7 +918,7 @@ impl Resolved {
     /// features treat it as they treat a missing provider.
     pub fn typed<T: Typed>(&self, dataset: &str) -> T {
         serde_json::from_value(self.effective.clone()).unwrap_or_else(|e| {
-            tracing::warn!(dataset, kind = self.kind.name, "settings: {e}");
+            tracing::warn!(target: "sparkles::settings", dataset, kind = self.kind.name, "settings: {e}");
             T::default()
         })
     }
@@ -1061,12 +1061,12 @@ impl Settings {
                 s.read_at = Some(now());
                 s.error = None;
                 s.error_at = None;
-                tracing::info!("settings reloaded from {}", path.display());
+                tracing::info!(target: "sparkles::settings", "settings reloaded from {}", path.display());
                 Ok(())
             }
             Err(e) => {
                 let msg = format!("{e:#}");
-                tracing::error!("settings not reloaded, the previous ones stay: {msg}");
+                tracing::error!(target: "sparkles::settings", "settings not reloaded, the previous ones stay: {msg}");
                 let mut s = self.status.lock();
                 s.error = Some(msg.clone());
                 s.error_at = Some(now());
@@ -1211,7 +1211,7 @@ pub fn store_runtime(
 /// be read is logged and left out.
 pub fn resolved(st: &AppState, ds: &Dataset, kind: &'static Kind) -> Resolved {
     let rt = runtime(st, ds, kind).unwrap_or_else(|e| {
-        tracing::warn!(dataset = %ds.name, "{e:#}");
+        tracing::warn!(target: "sparkles::settings", dataset = %ds.name, "{e:#}");
         Value::Object(Map::new())
     });
     let models = st.models();
@@ -1252,13 +1252,14 @@ pub fn log_invalid(st: &AppState) {
     for ds in st.datasets().values() {
         for k in KINDS {
             if let Err(e) = resolved(st, ds, k).status {
-                tracing::warn!(dataset = %ds.name, kind = k.name, "settings are not valid: {e}");
+                tracing::warn!(target: "sparkles::settings", dataset = %ds.name, kind = k.name, "settings are not valid: {e}");
             }
         }
         if let Ok(state) = evidence::inspect(st, ds)
             && state.drift
         {
             tracing::warn!(
+                target: "sparkles::settings",
                 dataset = %ds.name,
                 "declared and recorded evidence settings differ; typed evidence operations are refused until reconciled"
             );

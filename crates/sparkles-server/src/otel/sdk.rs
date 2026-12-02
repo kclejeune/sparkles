@@ -79,7 +79,9 @@ fn exporter_choice(var: &str) -> Option<bool> {
         match part {
             "otlp" => on = true,
             "none" => {}
-            other => tracing::warn!("{var}={other}: only `otlp` and `none` are supported"),
+            other => {
+                tracing::warn!(target: "sparkles::otel::sdk", "{var}={other}: only `otlp` and `none` are supported")
+            }
         }
     }
     Some(on)

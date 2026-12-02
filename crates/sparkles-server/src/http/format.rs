@@ -358,6 +358,7 @@ fn format_error(e: &FormatError, job: &Job) -> ApiError {
         }
         FormatError::Unsupported { .. } | FormatError::Unsafe { .. } => {
             tracing::warn!(
+                target: "sparkles::http::format",
                 code = e.code(),
                 sha256 = %sha256_hex(&job.text),
                 "the formatter refused its output: {e}"

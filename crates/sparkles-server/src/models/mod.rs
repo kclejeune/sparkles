@@ -78,7 +78,7 @@ impl ModelArgs {
         let secrets = parse_secrets(&self.model_secret)?;
         let Some(path) = &self.model_config else {
             if !secrets.is_empty() {
-                tracing::warn!("--model-secret has no effect without --model-config");
+                tracing::warn!(target: "sparkles::models", "--model-secret has no effect without --model-config");
             }
             return Ok(None);
         };

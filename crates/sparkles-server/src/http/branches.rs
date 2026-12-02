@@ -1287,6 +1287,7 @@ pub(crate) async fn patch_branch(
     let changing = grants_changing(&st, &name, &branch, &new);
     if !changing.is_empty() {
         tracing::warn!(
+            target: "sparkles::http::branches",
             "/{name}: renaming branch {branch} to {new} changes what {} grant{} cover: {}",
             changing.len(),
             if changing.len() == 1 { "" } else { "s" },

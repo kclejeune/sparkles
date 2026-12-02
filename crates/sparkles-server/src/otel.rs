@@ -327,9 +327,10 @@ pub fn rate_limited(class: &'static str, reason: &'static str) {
 /// The root span of a background task, linked to the request that started it.
 pub fn task_span(kind: &str, id: &str, dataset: &str) -> Span {
     if !enabled() {
-        return tracing::info_span!(parent: None, "task", kind, id, dataset);
+        return tracing::info_span!(target: "sparkles::otel", parent: None, "task", kind, id, dataset);
     }
     let span = tracing::info_span!(
+        target: "sparkles::otel",
         parent: None,
         "task",
         kind,

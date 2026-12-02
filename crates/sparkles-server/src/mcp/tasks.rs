@@ -584,7 +584,7 @@ impl Tasks {
                 r = &mut work => match r {
                     Ok(out) => Ok(out),
                     Err(e) => {
-                        tracing::error!("MCP task failed: {e}");
+                        tracing::error!(target: "sparkles::mcp::tasks", "MCP task failed: {e}");
                         Err(Some(McpError::internal_error("the tool call failed", None)))
                     }
                 },

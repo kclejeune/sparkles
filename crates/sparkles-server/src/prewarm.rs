@@ -44,7 +44,7 @@ pub fn start(st: Arc<AppState>, interval: Duration) -> Option<Worker> {
             handle: Some(handle),
         }),
         Err(e) => {
-            tracing::warn!("--prewarm: the worker thread did not start: {e}");
+            tracing::warn!(target: "sparkles::prewarm", "--prewarm: the worker thread did not start: {e}");
             None
         }
     }
@@ -76,22 +76,26 @@ fn run(st: &AppState, interval: Duration, stop: &AtomicBool) {
         match ds.store.prewarm(&|| stopped(st, stop)) {
             Ok(done) => match &done.skipped {
                 None => tracing::info!(
+                    target: "sparkles::prewarm",
                     "prewarm of /{name} finished: {} block parts and {:.1} MiB of pages in {:.1} ms",
                     done.parts,
                     done.page_bytes as f64 / (1 << 20) as f64,
                     done.elapsed_ms
                 ),
                 Some(why) => tracing::info!(
+                    target: "sparkles::prewarm",
                     "prewarm of /{name} read {} block parts and {:.1} MiB of pages in {:.1} ms: {why}",
                     done.parts,
                     done.page_bytes as f64 / (1 << 20) as f64,
                     done.elapsed_ms
                 ),
             },
-            Err(e) => tracing::warn!("prewarm of /{name} skipped: {e}"),
+            Err(e) => {
+                tracing::warn!(target: "sparkles::prewarm", "prewarm of /{name} skipped: {e}")
+            }
         }
     }
-    tracing::info!("prewarm finished in {:.1?}", t0.elapsed());
+    tracing::info!(target: "sparkles::prewarm", "prewarm finished in {:.1?}", t0.elapsed());
     loop {
         let next = Instant::now() + interval;
         while Instant::now() < next {
@@ -112,12 +116,15 @@ pub fn record_all(st: &AppState) {
         }
         match ds.store.record_prewarm() {
             Ok(Some(r)) => tracing::debug!(
+                target: "sparkles::prewarm",
                 "recorded the prewarm list of /{name}: {} block parts, {} bytes of pages",
                 r.parts,
                 r.page_bytes
             ),
             Ok(None) => {}
-            Err(e) => tracing::warn!("recording the prewarm list of /{name} failed: {e}"),
+            Err(e) => {
+                tracing::warn!(target: "sparkles::prewarm", "recording the prewarm list of /{name} failed: {e}")
+            }
         }
     }
 }

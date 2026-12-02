@@ -141,7 +141,7 @@ async fn put_rdfs(
         NewSchema::Triples(parse(body.to_vec(), format).map_err(|e| bad(format!("{e:#}")))?)
     };
     set(&ds, Some(new)).map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}")))?;
-    tracing::info!("/{name}: RDFS on read set");
+    tracing::info!(target: "sparkles::rdfs", "/{name}: RDFS on read set");
     Ok(Json(status(&ds)?))
 }
 

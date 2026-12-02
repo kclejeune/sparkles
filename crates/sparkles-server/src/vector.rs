@@ -287,7 +287,7 @@ pub fn ensure_worker(st: &Arc<crate::state::AppState>, ds: &Arc<crate::state::Da
     let spawned = std::thread::Builder::new()
         .name(format!("embed-{name}"))
         .spawn(move || {
-            tracing::info!("embedding worker of /{name} started");
+            tracing::info!(target: "sparkles::vector", "embedding worker of /{name} started");
             sparkles::vector::embed::run_worker(shared, &|f| match weak.upgrade() {
                 Some(ds) => {
                     f(&ds.store);
@@ -295,10 +295,10 @@ pub fn ensure_worker(st: &Arc<crate::state::AppState>, ds: &Arc<crate::state::Da
                 }
                 None => false,
             });
-            tracing::info!("embedding worker of /{name} stopped");
+            tracing::info!(target: "sparkles::vector", "embedding worker of /{name} stopped");
         });
     if let Err(e) = spawned {
-        tracing::error!("cannot start an embedding worker: {e}");
+        tracing::error!(target: "sparkles::vector", "cannot start an embedding worker: {e}");
     }
 }
 
@@ -319,7 +319,7 @@ pub fn spawn_embedders(st: Arc<crate::state::AppState>) {
             }
         });
     if let Err(e) = spawned {
-        tracing::error!("cannot start the embedding supervisor: {e}");
+        tracing::error!(target: "sparkles::vector", "cannot start the embedding supervisor: {e}");
     }
 }
 

@@ -433,6 +433,7 @@ fn apply_or_declared(st: &AppState, d: &Declared) -> Result<(), String> {
         Ok(()) => Ok(()),
         Err(e) => {
             tracing::error!(
+                target: "sparkles::settings::server",
                 "the runtime model settings do not apply, the declared configuration is used until they are changed: {e}"
             );
             if st.models().is_none() {
@@ -501,16 +502,17 @@ pub fn reload(st: &AppState, args: &ModelArgs) {
     let mut outcome: Result<(), String> = Ok(());
     if let Err(e) = settings.server.load_declared(args) {
         let msg = format!("{e:#}");
-        tracing::error!("model configuration not reloaded, the previous one stays: {msg}");
+        tracing::error!(target: "sparkles::settings::server", "model configuration not reloaded, the previous one stays: {msg}");
         outcome = Err(msg);
     }
     if let Err(e) = settings.server.load_runtime() {
         let msg = format!("{e:#}");
-        tracing::error!("runtime model settings not reloaded, the previous ones stay: {msg}");
+        tracing::error!(target: "sparkles::settings::server", "runtime model settings not reloaded, the previous ones stay: {msg}");
         outcome = outcome.and(Err(msg));
     }
     if let Err(e) = settings.server.load_others() {
         tracing::error!(
+            target: "sparkles::settings::server",
             "runtime notification settings not reloaded, the previous ones stay: {e:#}"
         );
     }
@@ -528,7 +530,7 @@ pub fn reload(st: &AppState, args: &ModelArgs) {
     }
     if args.model_config.is_some() || outcome.is_err() {
         if outcome.is_ok() {
-            tracing::info!("model configuration reloaded");
+            tracing::info!(target: "sparkles::settings::server", "model configuration reloaded");
         }
         settings.models_reloaded(outcome);
     }
@@ -552,10 +554,10 @@ pub fn reload(st: &AppState, args: &ModelArgs) {
             s.read_at = Some(super::now());
             s.error = None;
             s.error_at = None;
-            tracing::info!("settings reloaded");
+            tracing::info!(target: "sparkles::settings::server", "settings reloaded");
         }
         Err(msg) => {
-            tracing::error!("settings not reloaded, the previous ones stay: {msg}");
+            tracing::error!(target: "sparkles::settings::server", "settings not reloaded, the previous ones stay: {msg}");
             {
                 let mut s = settings.status.lock();
                 s.error = Some(msg);
@@ -636,7 +638,7 @@ pub async fn write(
         if kind.name == MODELS.name
             && let Err(e) = apply_with(&st, &d)
         {
-            tracing::error!("model configuration not rebuilt: {e}");
+            tracing::error!(target: "sparkles::settings::server", "model configuration not rebuilt: {e}");
         }
         let fields = changed(&cur.effective, &r.effective);
         tracing::info!(

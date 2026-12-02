@@ -262,6 +262,7 @@ pub fn run(iso: &Isolation, job: Job, bytes: &[u8], o: &Options) -> Result<Reply
         // the binary is gone, as after an upgrade that replaced it
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             tracing::warn!(
+                target: "sparkles::ingest::isolate",
                 "the conversion child {} is missing, converting in process",
                 iso.exe.display()
             );
@@ -336,6 +337,7 @@ pub fn run(iso: &Isolation, job: Job, bytes: &[u8], o: &Options) -> Result<Reply
     // error, such as a panic's message, and the log keeps all of the first 2 KiB
     let failure = |what: &str, r: Refusal| {
         tracing::warn!(
+            target: "sparkles::ingest::isolate",
             status = ?status,
             stderr = %String::from_utf8_lossy(&err_text.0),
             "a conversion child {what}"

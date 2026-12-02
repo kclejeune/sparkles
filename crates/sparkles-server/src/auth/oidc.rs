@@ -279,7 +279,9 @@ impl Oidc {
                     }
                 }
                 Ok(_) => bail!("OIDC UserInfo subject differs from the ID token's"),
-                Err(e) => tracing::warn!("OIDC UserInfo request failed: {e:#}"),
+                Err(e) => {
+                    tracing::warn!(target: "sparkles::auth::oidc", "OIDC UserInfo request failed: {e:#}")
+                }
             }
         }
         Ok((claims, id_token))

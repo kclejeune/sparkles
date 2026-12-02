@@ -644,7 +644,7 @@ pub fn start(
             Job::Retention(r) => retention(&ctx, r),
         };
         if let Err(e) = &out {
-            tracing::info!(task = %t.id, kind = job.kind(), code = %e["code"], "maintenance failed");
+            tracing::info!(target: "sparkles::ingest::maintain", task = %t.id, kind = job.kind(), code = %e["code"], "maintenance failed");
         }
         t.finish(out, usage);
     };
@@ -727,7 +727,9 @@ pub fn tick(st: &Arc<AppState>) {
                     });
                     changed = true;
                 }
-                Err(e) => tracing::warn!(dataset = %ds.name, "scheduled consolidation: {e}"),
+                Err(e) => {
+                    tracing::warn!(target: "sparkles::ingest::maintain", dataset = %ds.name, "scheduled consolidation: {e}")
+                }
             }
         }
         if let Some(rule) = &memory.retention {
@@ -750,7 +752,9 @@ pub fn tick(st: &Arc<AppState>) {
                         });
                         changed = true;
                     }
-                    Err(e) => tracing::warn!(dataset = %ds.name, "scheduled retention: {e}"),
+                    Err(e) => {
+                        tracing::warn!(target: "sparkles::ingest::maintain", dataset = %ds.name, "scheduled retention: {e}")
+                    }
                 }
             }
         }
@@ -762,7 +766,7 @@ pub fn tick(st: &Arc<AppState>) {
                 &serde_json::to_value(&sched).unwrap_or_default(),
             )
         {
-            tracing::warn!(dataset = %ds.name, "{e:#}");
+            tracing::warn!(target: "sparkles::ingest::maintain", dataset = %ds.name, "{e:#}");
         }
     }
 }

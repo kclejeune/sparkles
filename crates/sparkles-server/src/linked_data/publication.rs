@@ -269,7 +269,7 @@ impl<'a> Read<'a> {
 
     pub(super) fn catalog(&self) -> ApiResult<CatalogFile> {
         self.st.resources.read().map_err(|e| {
-            tracing::warn!("linked-data catalog read failed: {e:?}");
+            tracing::warn!(target: "sparkles::linked_data::publication", "linked-data catalog read failed: {e:?}");
             err_code(
                 StatusCode::SERVICE_UNAVAILABLE,
                 "catalog-unreadable",

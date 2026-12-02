@@ -211,7 +211,7 @@ impl ErrorContext<'_> {
                 .hint("nothing was written: managed graphs change only through their profile's operations"),
             Error::Cancelled => ToolError::new("internal", 500, "call cancelled: server shutting down"),
             e => {
-                tracing::error!(request_id = self.request_id, "MCP tool call failed: {e}");
+                tracing::error!(target: "sparkles::mcp::errors", request_id = self.request_id, "MCP tool call failed: {e}");
                 ToolError::internal(self.request_id)
             }
         }

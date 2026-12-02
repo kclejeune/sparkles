@@ -2207,7 +2207,7 @@ pub(crate) async fn run_query(
                         return Err(e);
                     }
                 };
-                tracing::debug!("query executed in {:?} ({} results)", t.elapsed(), r.len());
+                tracing::debug!(target: "sparkles::http", "query executed in {:?} ({} results)", t.elapsed(), r.len());
                 Ok((r, seq, resolved, t0, t))
             }
         };
@@ -2493,11 +2493,13 @@ fn serialize_result(
 fn stream_end_log(what: &str, end: &stream::StreamEnd) {
     let (bytes, ms) = (end.bytes, end.serialize_ms);
     match &end.error {
-        None => tracing::debug!(bytes, serialize_ms = ms, "{what} stream finished"),
-        Some(_) if end.disconnected => {
-            tracing::debug!(bytes, "{what} stream: client disconnected")
+        None => {
+            tracing::debug!(target: "sparkles::http", bytes, serialize_ms = ms, "{what} stream finished")
         }
-        Some(e) => tracing::warn!(bytes, "{what} stream aborted: {e}"),
+        Some(_) if end.disconnected => {
+            tracing::debug!(target: "sparkles::http", bytes, "{what} stream: client disconnected")
+        }
+        Some(e) => tracing::warn!(target: "sparkles::http", bytes, "{what} stream aborted: {e}"),
     }
 }
 
@@ -6519,7 +6521,7 @@ async fn shacl(
         opts.max_results = max_results;
         opts.pool = crate::validation_common::validation_pool();
         let t = std::time::Instant::now();
-        let _validate = tracing::info_span!("shacl.validate").entered();
+        let _validate = tracing::info_span!(target: "sparkles::http", "shacl.validate").entered();
         let report = match targets.as_slice() {
             [] => sparkles_shacl::validate(&snap, &shapes, &opts),
             [node] => sparkles_shacl::validate_node(&snap, &shapes, node, &opts),
@@ -6541,6 +6543,7 @@ async fn shacl(
             }
         })?;
         tracing::debug!(
+            target: "sparkles::http",
             "SHACL validation of /{} in {:?}: {} results",
             ds.name,
             t.elapsed(),

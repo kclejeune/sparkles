@@ -159,7 +159,7 @@ pub fn start_idle_release(interval: Duration) {
                 if DIRTY.swap(false, Ordering::SeqCst) {
                     let t = Instant::now();
                     release();
-                    tracing::debug!("released idle heap memory in {:?}", t.elapsed());
+                    tracing::debug!(target: "sparkles::alloc", "released idle heap memory in {:?}", t.elapsed());
                 }
             }
         })

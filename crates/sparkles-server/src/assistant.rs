@@ -1418,7 +1418,7 @@ pub fn remember(st: &AppState, ds: &Dataset, rec: AskRecord) {
     let mut list = match history_of(st, ds) {
         Ok(l) => l,
         Err(e) => {
-            tracing::warn!(dataset = %ds.name, "the ask is not kept: {e}");
+            tracing::warn!(target: "sparkles::assistant", dataset = %ds.name, "the ask is not kept: {e}");
             return;
         }
     };
@@ -1429,7 +1429,7 @@ pub fn remember(st: &AppState, ds: &Dataset, rec: AskRecord) {
         list.drain(..drop);
     }
     if let Err(e) = store_history(st, ds, &list) {
-        tracing::warn!(dataset = %ds.name, "{e:#}");
+        tracing::warn!(target: "sparkles::assistant", dataset = %ds.name, "{e:#}");
     }
 }
 
@@ -1444,7 +1444,7 @@ pub fn prune(st: &AppState) {
         let list = match history_of(st, ds) {
             Ok(l) => l,
             Err(e) => {
-                tracing::warn!(dataset = %ds.name, "the history is not pruned: {e}");
+                tracing::warn!(target: "sparkles::assistant", dataset = %ds.name, "the history is not pruned: {e}");
                 continue;
             }
         };
@@ -1459,7 +1459,7 @@ pub fn prune(st: &AppState) {
         if kept.len() != list.len()
             && let Err(e) = store_history(st, ds, &kept)
         {
-            tracing::warn!(dataset = %ds.name, "{e:#}");
+            tracing::warn!(target: "sparkles::assistant", dataset = %ds.name, "{e:#}");
         }
     }
 }
@@ -1591,7 +1591,7 @@ pub fn feedback(
         let _g = HISTORY_LOCK.lock();
         // a file this release cannot read keeps its entries as they are
         let mut list = history_of(st, ds).unwrap_or_else(|e| {
-            tracing::warn!(dataset = %ds.name, "the feedback is not kept in the history: {e}");
+            tracing::warn!(target: "sparkles::assistant", dataset = %ds.name, "the feedback is not kept in the history: {e}");
             Vec::new()
         });
         if let Some(r) = list
@@ -1604,7 +1604,7 @@ pub fn feedback(
             }
             in_history = true;
             if let Err(e) = store_history(st, ds, &list) {
-                tracing::warn!(dataset = %ds.name, "{e:#}");
+                tracing::warn!(target: "sparkles::assistant", dataset = %ds.name, "{e:#}");
             }
         }
     }

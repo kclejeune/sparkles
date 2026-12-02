@@ -5,5 +5,7 @@
 static GLOBAL: sparkles_alloc::Mimalloc = sparkles_alloc::Mimalloc;
 
 fn main() -> anyhow::Result<std::process::ExitCode> {
-    sparkles_server::main()
+    // SAFETY: this binary entrypoint runs during single-threaded process startup,
+    // before any runtime or worker threads exist to read or write the environment.
+    unsafe { sparkles_server::main() }
 }

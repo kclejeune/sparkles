@@ -117,6 +117,7 @@ pub(super) async fn set_state(State(st): St, Path(name): Path<String>, uri: Uri)
     };
     ds.offline.store(offline, Ordering::Relaxed);
     tracing::info!(
+        target: "sparkles::http::fuseki",
         dataset = %name,
         "dataset /{name} is {}",
         if offline { "offline" } else { "active" }

@@ -1450,7 +1450,7 @@ impl AppState {
             && let Some(root) = dataset.store.root()
             && let Err(error) = crate::resources::load::clean_staging(root)
         {
-            tracing::warn!(dataset = name, %error, "could not clear source load staging");
+            tracing::warn!(target: "sparkles::state", dataset = name, %error, "could not clear source load staging");
         }
         Ok(dataset)
     }
@@ -1719,7 +1719,7 @@ impl AppState {
                     if let Some(id) = identity
                         && let Err(e) = self.governance.forget(id)
                     {
-                        tracing::warn!(dataset = %name, error = ?e, "the governance records of a deleted dataset were kept");
+                        tracing::warn!(target: "sparkles::state", dataset = %name, error = ?e, "the governance records of a deleted dataset were kept");
                     }
                 }
                 Ok((deleted, deleted.then_some(identity).flatten()))
@@ -1851,7 +1851,7 @@ impl AppState {
         if let Some(b) = &self.backup
             && let Err(e) = crate::backup::policies::rename_dataset(b, from, to)
         {
-            tracing::warn!("backup policies still name /{from}: {e:#}");
+            tracing::warn!(target: "sparkles::state", "backup policies still name /{from}: {e:#}");
         }
         if let Some(ds) = self.get(to) {
             ds.offline.store(offline, Ordering::Relaxed);

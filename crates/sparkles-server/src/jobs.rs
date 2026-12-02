@@ -947,7 +947,7 @@ fn tick_schedules(st: &AppState) {
             || epoch & 1 == 0 && epoch == st.access_epoch() && ready(st),
         );
         if let Err(e) = result {
-            tracing::warn!(dataset = %name, error = %e, "recurring jobs tick failed");
+            tracing::warn!(target: "sparkles::jobs", dataset = %name, error = %e, "recurring jobs tick failed");
         }
     }
 }
@@ -964,7 +964,7 @@ fn dispatch_batch(st: &Arc<AppState>, name: &str, jobs: &sparkles::jobs::Jobs) {
             Ok(true) => {}
             Ok(false) => break,
             Err(error) => {
-                tracing::warn!(dataset = %name, %error, "durable delivery tick failed");
+                tracing::warn!(target: "sparkles::jobs", dataset = %name, %error, "durable delivery tick failed");
                 break;
             }
         }
@@ -990,7 +990,7 @@ pub fn spawn(st: &Arc<AppState>) {
             if ready(&st)
                 && let Err(error) = tokio::task::spawn_blocking(move || tick_schedules(&st)).await
             {
-                tracing::warn!(%error, "recurring jobs task failed");
+                tracing::warn!(target: "sparkles::jobs", %error, "recurring jobs task failed");
             }
         }
     });
@@ -1006,7 +1006,7 @@ pub fn spawn(st: &Arc<AppState>) {
                 let id = match result {
                     Ok((id, ())) => id,
                     Err(error) => {
-                        tracing::warn!(%error, "durable delivery task failed");
+                        tracing::warn!(target: "sparkles::jobs", %error, "durable delivery task failed");
                         error.id()
                     }
                 };
@@ -1045,7 +1045,7 @@ pub fn spawn(st: &Arc<AppState>) {
         // Allow a claimed event to finish or release on a graceful drain.
         while let Some(result) = tasks.join_next().await {
             if let Err(error) = result {
-                tracing::warn!(%error, "durable delivery task failed");
+                tracing::warn!(target: "sparkles::jobs", %error, "durable delivery task failed");
             }
         }
     });
