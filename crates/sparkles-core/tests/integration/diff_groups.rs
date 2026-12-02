@@ -355,7 +355,7 @@ fn the_charge_counts_the_strings_each_group_owns() {
 }
 
 /// Diff size against time, for the numbers in the U01 Phase 4 outcome. Run it with
-/// `cargo test --release -p sparkles-core --test diff_groups -- --ignored --nocapture`.
+/// `cargo test --release -p sparkles-core --test integration -- diff_groups:: --ignored --nocapture`.
 #[test]
 #[ignore]
 fn measure_grouping_time_by_diff_size() {

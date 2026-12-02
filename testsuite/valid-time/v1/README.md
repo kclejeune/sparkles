@@ -26,5 +26,5 @@ that ordinary RDF can contain an arbitrary availability timestamp. That is an ex
 unmet A4 control, not evidence of authenticated receipt or backdating refusal.
 
 ```sh
-CARGO_TARGET_DIR=target/valid-time cargo test -p sparkles --test valid_time --features shacl
+CARGO_TARGET_DIR=target/valid-time cargo test -p sparkles --test integration --features shacl -- valid_time::
 ```

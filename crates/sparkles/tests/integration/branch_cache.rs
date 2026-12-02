@@ -75,31 +75,38 @@ fn cached_branch_follows_identity_during_rename() {
         rename_case(&storage);
         return;
     }
+    const SELECTOR: &str = "branch_cache::cached_branch_follows_identity_during_rename";
     let mut failed = Vec::new();
     for storage in ["memory", "persistent"] {
         let root = tempfile::tempdir().unwrap();
         let mut child = std::process::Command::new(std::env::current_exe().unwrap())
-            .args([
-                "--exact",
-                "cached_branch_follows_identity_during_rename",
-                "--nocapture",
-            ])
+            .args(["--exact", SELECTOR, "--nocapture"])
             .env("SPARKLES_BRANCH_CACHE_CHILD", storage)
             .env("SPARKLES_BRANCH_CACHE_ROOT", root.path().join("db"))
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
             .spawn()
             .unwrap();
         let deadline = Instant::now() + Duration::from_secs(15);
         loop {
-            if let Some(status) = child.try_wait().unwrap() {
-                if !status.success() {
-                    failed.push(storage);
+            if child.try_wait().unwrap().is_some() {
+                let output = child.wait_with_output().unwrap();
+                let stdout = String::from_utf8_lossy(&output.stdout);
+                let ran = stdout.contains(&format!("test {SELECTOR} ... ok"))
+                    && stdout.contains("1 passed; 0 failed");
+                if !output.status.success() || !ran {
+                    failed.push(format!(
+                        "{storage} (status={}, stdout={stdout:?}, stderr={:?})",
+                        output.status,
+                        String::from_utf8_lossy(&output.stderr),
+                    ));
                 }
                 break;
             }
             if Instant::now() >= deadline {
                 child.kill().unwrap();
                 child.wait().unwrap();
-                failed.push(storage);
+                failed.push(format!("{storage} (timed out)"));
                 break;
             }
             std::thread::sleep(Duration::from_millis(10));

@@ -473,7 +473,7 @@ fn lateral_and_initial_bindings_reach_the_service() {
 /// The measurements of spec G10: a correlated federated query, one input per request,
 /// in bulk, and from a cold and a warm cache, against an endpoint that adds `DELAY_MS`
 /// to each request. Run with
-/// `cargo test --release -p sparkles-core --test service_enhancer -- --ignored --nocapture`.
+/// `cargo test --release -p sparkles-core --test integration -- service_enhancer:: --ignored --nocapture`.
 #[test]
 #[ignore]
 fn measure_bulk_and_cache() {

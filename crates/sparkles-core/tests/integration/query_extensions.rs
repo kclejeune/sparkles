@@ -67,19 +67,23 @@ fn destruction_subprocess(name: &str, run: impl FnOnce()) {
         std::thread::sleep(std::time::Duration::from_millis(5));
     }
     let output = child.wait_with_output().unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
         output.status.success(),
-        "thread-destruction child failed: {}\n{}\n{}",
+        "thread-destruction child failed: {}\n{stdout}\n{stderr}",
         output.status,
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        stdout.contains(&format!("test {name} ... ok")) && stdout.contains("1 passed; 0 failed"),
+        "thread-destruction child did not run `{name}`:\n{stdout}\n{stderr}",
     );
 }
 
 #[test]
 fn a_thread_local_owner_can_snapshot_after_callback_tracking_cleanup() {
     destruction_subprocess(
-        "a_thread_local_owner_can_snapshot_after_callback_tracking_cleanup",
+        "query_extensions::a_thread_local_owner_can_snapshot_after_callback_tracking_cleanup",
         || {
             struct Owner {
                 store: Arc<Store>,
@@ -174,7 +178,7 @@ fn during_thread_destruction(make: impl FnOnce() -> Box<dyn FnOnce()> + Send + '
 #[test]
 fn late_callbacks_keep_snapshot_and_nested_family_restrictions() {
     destruction_subprocess(
-        "late_callbacks_keep_snapshot_and_nested_family_restrictions",
+        "query_extensions::late_callbacks_keep_snapshot_and_nested_family_restrictions",
         || {
             during_thread_destruction(|| {
                 let a = Arc::new(Store::in_memory(StoreOptions::default()));
@@ -279,7 +283,7 @@ fn late_callbacks_keep_snapshot_and_nested_family_restrictions() {
 #[test]
 fn a_writer_retained_by_a_tls_owner_keeps_its_family_and_sticky_failure() {
     destruction_subprocess(
-        "a_writer_retained_by_a_tls_owner_keeps_its_family_and_sticky_failure",
+        "query_extensions::a_writer_retained_by_a_tls_owner_keeps_its_family_and_sticky_failure",
         || {
             during_thread_destruction(|| {
                 static WRITER_STORE: std::sync::OnceLock<Store> = std::sync::OnceLock::new();
@@ -349,7 +353,7 @@ fn a_late_captured_property_view_preserves_visibility_and_family_rejection() {
         PropertyPosition, PropertyRow, PropertyStream,
     };
     destruction_subprocess(
-        "a_late_captured_property_view_preserves_visibility_and_family_rejection",
+        "query_extensions::a_late_captured_property_view_preserves_visibility_and_family_rejection",
         || {
             during_thread_destruction(|| {
                 struct ReadView {

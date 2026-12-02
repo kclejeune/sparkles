@@ -502,8 +502,8 @@ Reuse the existing software-inventory fixture's immutable supplied source bytes 
 identity boundaries through an explicit versioned mapping. Do not copy its offline
 fixture IDs into C25 admitted identities or expand matcher scope implicitly.
 
-During iteration run `mbx test -p sparkles --test shared_entity_profile` and its
-`--features shacl` variant. Phase 2 adds `mbx test -p sparkles --test shared_entity_replay`.
+During iteration run `mbx test -p sparkles --test integration -- shared_entity_profile::` and its
+`--features shacl` variant. Phase 2 adds `mbx test -p sparkles --test integration -- shared_entity_replay::`.
 Validate the pinned Boxington version first. Resource-only work needs independent
 resource/oracle review, `python3 scripts/check-doc-paths.py --code`, formatting and the
 relevant tests. Before reporting an implementation phase complete, run `scripts/ci.sh`

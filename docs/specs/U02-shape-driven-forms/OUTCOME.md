@@ -210,7 +210,7 @@ forms, and a session branch is an ordinary branch that stays after a merge until
 deletes it.
 
 **Tests.** `sparkles-shacl/tests/forms.rs` covers the layout, the merge of shapes and the
-widgets. `sparkles/tests/forms.rs` covers targets by class with subclasses, inverse and
+widgets. `sparkles/tests/integration/forms.rs` covers targets by class with subclasses, inverse and
 complex paths, other properties, checks and conflicts through the library. The server's
 `http/forms_tests.rs` covers A1 to A5 and A7 over HTTP, the check against `/{ds}/shacl` on
 the same state, a check before the session branch exists, conflicts under six concurrent

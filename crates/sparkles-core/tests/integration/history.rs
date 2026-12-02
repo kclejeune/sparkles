@@ -593,8 +593,8 @@ fn past_states_agree_whatever_they_start_from() {
     assert_eq!(d.method, sparkles_core::store::DiffMethod::Log);
 }
 
-/// Timings of point-in-time reads: `cargo test --release -p sparkles-core --test history --
-/// --ignored --nocapture history_performance`. `HIST_BASE` quads (default 1,000,000) in
+/// Timings of point-in-time reads: `cargo test --release -p sparkles-core --test integration --
+/// history::history_performance --ignored --nocapture`. `HIST_BASE` quads (default 1,000,000) in
 /// a bulk-built base, then `HIST_COMMITS` single-quad commits (default 50,000) in one
 /// generation, as in the F06 benchmark at a smaller scale.
 #[test]

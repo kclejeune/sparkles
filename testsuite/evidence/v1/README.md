@@ -53,8 +53,8 @@ as an existing link, but a different IRI and creation activity. Both identities 
 Run the resource integration tests with:
 
 ```sh
-cargo test -p sparkles --features shacl --test evidence_profile
-cargo test -p sparkles --no-default-features --test evidence_profile
+cargo test -p sparkles --features shacl --test integration -- evidence_profile::
+cargo test -p sparkles --no-default-features --test integration -- evidence_profile::
 ```
 
 The first run includes structural validation and confidence cases. Both runs check

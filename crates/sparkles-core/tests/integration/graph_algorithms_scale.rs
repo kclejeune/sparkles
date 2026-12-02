@@ -3,7 +3,7 @@
 //!
 //! ```text
 //! ALGO_NODES=1000000 ALGO_EDGES=5000000 cargo test --release -p sparkles-core \
-//!     --test graph_algorithms_scale -- --ignored --nocapture
+//!     --test integration -- graph_algorithms_scale:: --ignored --nocapture
 //! ```
 
 use sparkles_core::algo::{
@@ -57,7 +57,7 @@ fn graph(n: usize, m: usize, par: &Par) -> Graph {
 ///
 /// ```text
 /// ALGO_NODES=1000000 ALGO_EDGES=5000000 ALGO_ROUNDS=5 cargo test --release \
-///     -p sparkles-core --test graph_algorithms_scale polling_cost -- --ignored --nocapture
+///     -p sparkles-core --test integration -- graph_algorithms_scale::polling_cost --ignored --nocapture
 /// ```
 #[test]
 #[ignore]

@@ -957,8 +957,8 @@ fn max_bytes_trims_the_window() {
     assert!(st.bytes <= newest + 1);
 }
 
-/// Timings of the two diff paths: `cargo test --release -p sparkles-core --test diff --
-/// --ignored --nocapture`. `DIFF_BASE` quads (default 1,000,000) in a bulk-built base,
+/// Timings of the two diff paths: `cargo test --release -p sparkles-core --test integration --
+/// diff::diff_performance --ignored --nocapture`. `DIFF_BASE` quads (default 1,000,000) in a bulk-built base,
 /// then 20,000 commits of 5 inserts each, then a compaction and a bulk commit.
 #[test]
 #[ignore = "a benchmark"]
