@@ -2306,17 +2306,24 @@ A unified authorized, commit-pinned read and write contract now shares request a
 response primitives across `sparkles::access::contract`, `sparkles::guard::precondition`,
 `sparkles::evidence::contract`, and `sparkles_server::auth::contract`. Read contracts pin
 a dataset, branch, commit, and historical configuration (or an opt-in bounded physical
-fallback snapshot) under one shared C29 `Preparation`, bind active grants to an explicit
-operation kind and resolved dataset and branch identity, enforce live authority fences
-during preparation, claim reads, and envelope publication, resolve named review and
-matching policies against the pinned view's recorded settings, apply bitemporal filtering
-in `PreparedReadContract::claim_states`, and retain both fallback and partial notices in
+fallback snapshot) under one shared C29 `Preparation`, decode and retain recorded evidence
+settings once within that same allowance, bind active grants to an explicit operation kind
+and resolved dataset and branch identity, verify live authority fences with short holds
+before and after preparation, claim reads, and envelope publication without holding the
+authority registry lock across caller callbacks, resolve named review and matching policies
+against the pinned view's recorded settings, enforce authenticated claim publication and
+source revision availability alongside C27 valid-time verdicts in
+`PreparedReadContract::claim_states`, and retain both fallback and partial notices in
 `CompletenessStatus`. Write contracts refuse read-only or unfenced epoch-bound grants,
-enforce dataset and branch identity, expected head commits, uniform hidden-or-missing
-policy refusal before version disclosure, idempotency keys, dry runs, and shared
-publication authority fencing through `Auth::verify_principal_authority`, returning bound
-policy metadata and authoritative commit or replay timestamps while existing HTTP and MCP
-routes continue to dispatch through their established typed handlers.
+resolve server branch names and branch handles together before minting grants, check
+dataset and branch identity, expected head commits, fail-closed uniform hidden-or-missing
+policy refusal before version disclosure, idempotency keys, dry runs, and shared live
+authority fencing across preflight, replays, dry-run previews, and fresh publications
+through `Auth::verify_principal_authority`. Fresh review writes return bound policy
+metadata and commit timestamps from their capability settings and commit receipts, while
+review replays bind policy metadata to the original commit's historical configuration or
+authenticated operation records and omit it when unprovable. Existing HTTP and MCP routes
+continue to dispatch through their established typed handlers.
 
 ### Scope changes
 

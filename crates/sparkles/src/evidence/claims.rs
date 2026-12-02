@@ -113,6 +113,22 @@ pub(super) fn view_settings(view: &BoundEvidenceView) -> Result<Settings> {
     }
 }
 
+/// The evidence settings an evidence view's configuration records, parsed and retained
+/// under the shared C29 [`crate::access::Preparation`].
+pub(crate) fn recorded_settings_controlled(
+    view: &BoundEvidenceView,
+    preparation: &crate::access::Preparation,
+) -> Result<(Arc<Settings>, crate::access::Reservation)> {
+    preparation.check()?;
+    match view.owner_settings(OwnerKind::Evidence) {
+        Some(bytes) => super::super::recorded_controlled(bytes, preparation),
+        None => {
+            let held = preparation.reserve(std::mem::size_of::<Settings>() as u64)?;
+            Ok((Arc::new(Settings::default()), held))
+        }
+    }
+}
+
 /// The evidence settings that `view`'s configuration records, or the default settings
 /// when it records none. A reader compares them with the current settings to notice a
 /// configuration change during a long read.
@@ -146,6 +162,29 @@ fn can_read(access: Option<&Arc<GraphAccess>>, g: &str) -> bool {
     access.is_none_or(|a| a.readable(Some(&term)))
 }
 
+/// Check matching policy `name` against already-parsed `settings` without re-decoding
+/// the configuration bytes.
+pub(crate) fn check_matching_policy_in_settings(
+    settings: &Settings,
+    name: &str,
+    access: Option<&Arc<GraphAccess>>,
+) -> Result<u32> {
+    let Some(p) = settings
+        .matching_policies
+        .get(name)
+        .filter(|_| settings.enabled)
+    else {
+        return Err(unknown_matching_policy(name));
+    };
+    if !super::identity::required_graphs(settings, p)
+        .iter()
+        .all(|g| can_read(access, g))
+    {
+        return Err(unknown_matching_policy(name));
+    }
+    Ok(p.version)
+}
+
 /// The version of the matching policy `name` at `view`. Refuses with
 /// [`unknown_matching_policy`] unless the view's configuration names that matching
 /// policy and the caller may read its decisions, maps and output graphs and the
@@ -156,20 +195,7 @@ pub fn check_matching_policy(
     access: Option<&Arc<GraphAccess>>,
 ) -> Result<u32> {
     let settings = view_settings(view)?;
-    let Some(p) = settings
-        .matching_policies
-        .get(name)
-        .filter(|_| settings.enabled)
-    else {
-        return Err(unknown_matching_policy(name));
-    };
-    if !super::identity::required_graphs(&settings, p)
-        .iter()
-        .all(|g| can_read(access, g))
-    {
-        return Err(unknown_matching_policy(name));
-    }
-    Ok(p.version)
+    check_matching_policy_in_settings(&settings, name, access)
 }
 
 /// The claims of one review policy at one evidence view, as one caller may see them.
@@ -177,7 +203,7 @@ pub struct PolicyClaims<'a> {
     state: State<'a>,
     access: Option<Arc<GraphAccess>>,
     graphs: PolicyGraphs,
-    settings: Settings,
+    settings: Arc<Settings>,
     version: u32,
     control: Control,
 }
@@ -245,7 +271,7 @@ pub fn with_policy_claims<R>(
         access,
         graphs,
         version: p.version,
-        settings: settings.clone(),
+        settings: Arc::new(settings),
         control: control.clone(),
     };
     claims.state.check_projection(&claims.graphs, None)?;
@@ -253,10 +279,13 @@ pub fn with_policy_claims<R>(
 }
 
 /// Read the claims of the review policy `policy` at `view` using an already-prepared
-/// bounded [`crate::access::PreparedView`] and its shared [`crate::access::Preparation`],
-/// without allocating a second preparation or rebuilding the permission mask (spec C29).
+/// bounded [`crate::access::PreparedView`], already-charged [`Settings`], and shared
+/// [`crate::access::Preparation`], without allocating a second preparation, reparsing
+/// settings, or rebuilding the permission mask (spec C29).
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn with_policy_claims_prepared<R>(
     view: &BoundEvidenceView,
+    settings: Arc<Settings>,
     prepared_view: &crate::access::PreparedView,
     preparation: &crate::access::Preparation,
     policy: &str,
@@ -265,7 +294,6 @@ pub(crate) fn with_policy_claims_prepared<R>(
 ) -> Result<R> {
     control.check()?;
     preparation.check()?;
-    let settings = view_settings(view)?;
     let Some(p) = settings.policies.get(policy).filter(|_| settings.enabled) else {
         return Err(unknown_policy(policy));
     };
@@ -298,12 +326,13 @@ pub(crate) fn with_policy_claims_prepared<R>(
         superseded: BTreeSet::new(),
         withdrawn: BTreeSet::new(),
     };
+    let version = p.version;
     let mut claims = PolicyClaims {
         state,
         access,
         graphs,
-        version: p.version,
-        settings: settings.clone(),
+        version,
+        settings,
         control: control.clone(),
     };
     claims.state.check_projection(&claims.graphs, None)?;
@@ -443,8 +472,9 @@ impl PolicyClaims<'_> {
         let mut source = None;
         if let Some(r) = revision.clone() {
             let mut visible = false;
-            for sg in self.settings.source_records.clone() {
-                let sg = NamedNode::new_unchecked(sg);
+            let settings = Arc::clone(&self.settings);
+            for sg in &settings.source_records {
+                let sg = NamedNode::new_unchecked(sg.as_str());
                 if self
                     .state
                     .reads

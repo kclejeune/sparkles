@@ -240,8 +240,9 @@ published benchmark results.
 
 The shared authorized, commit-pinned read contract in `sparkles::access::contract` and
 `sparkles::evidence::contract` prepares bounded views through one shared `Preparation`,
-admitting both historical evidence views and opt-in physical fallback snapshots alongside
-`ActiveGrants::prepare_controlled` and reusing the prepared view and ledger in review
+admitting historical evidence views, controlled settings decoding and retention, opt-in
+physical fallback snapshots, and `ActiveGrants::prepare_controlled` within one combined
+allowance, and reusing the prepared view, charged `Arc<Settings>`, and ledger in review
 claim reads. Unsupported guard providers and combined budget exhaustion fail closed
-without falling back to unbounded preparation, while the `PreparedView` and snapshot
-reservations stay alive for the lifetime of the read.
+without falling back to unbounded preparation, while the snapshot, parsed settings, and
+`PreparedView` reservations stay alive for the lifetime of the read.

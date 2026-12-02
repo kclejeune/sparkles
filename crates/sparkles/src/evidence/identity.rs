@@ -28,13 +28,13 @@
 //! rewritten through a map.
 
 use super::{
-    Changed, Decided, Evidence, G, MapChange, Options, ProjectionChange, ReplayedOp, Reviewed,
-    State, branch_name, caller_view, capability, check_identities, check_store, claim_graphs,
-    hidden, incomplete, operation, projection_unavailable, publish, readable, record_graph_nonces,
-    replayed, writable,
+    Changed, Decided, Evidence, G, MapChange, Options, ProjectionChange, ReplayedOp, ReviewReceipt,
+    Reviewed, State, caller_view, capability, check_identities, check_store, claim_graphs, hidden,
+    incomplete, operation, policy_iri, projection_unavailable, publish, readable,
+    record_graph_nonces, replayed, resolve_replay_matching_policy, writable,
 };
 use crate::access::GraphAccess;
-use crate::evidence::propose::{READS_BYTES, managed, settings_of};
+use crate::evidence::propose::{READS_BYTES, check_authority, managed, settings_of};
 use crate::evidence::resolve::{Resolution, unavailable};
 use crate::managed::ManagedErrorKind;
 use crate::task::Control;
@@ -649,8 +649,14 @@ pub(super) fn review(
     read: &mut dyn FnMut(&Dataset, &str) -> Option<Arc<GraphAccess>>,
     control: &Control,
 ) -> Result<Reviewed> {
-    review_with_stamp(catalog, main, logical, r, decisions, options, read, control)
-        .map(|(reviewed, _)| reviewed)
+    let access = match super::branch_name(main, logical)? {
+        Some(b) => read(main, &b),
+        None => None,
+    };
+    review_with_stamp(
+        catalog, main, logical, r, decisions, options, access, read, control, false,
+    )
+    .map(|receipt| receipt.reviewed)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -661,9 +667,11 @@ pub(super) fn review_with_stamp(
     r: Request<'_>,
     decisions: &[DecisionInput],
     options: &Options,
+    access: Option<Arc<GraphAccess>>,
     read: &mut dyn FnMut(&Dataset, &str) -> Option<Arc<GraphAccess>>,
     control: &Control,
-) -> Result<(Reviewed, Option<i64>)> {
+    uniform_policy_refusal: bool,
+) -> Result<ReviewReceipt> {
     debug_assert!(!decisions.is_empty() && decisions.len() <= MAX_DECISIONS);
     if r.policy.version != r.version {
         return Err(managed(
@@ -674,12 +682,17 @@ pub(super) fn review_with_stamp(
             ),
         ));
     }
+    let output = NamedNode::new(r.policy.output.as_str())
+        .map_err(|e| Error::invalid(format!("matching policy output graph: {e}")))?;
+    let resolved_policy = super::super::contract::ResolvedPolicyRef {
+        name: r.name.to_string(),
+        iri: policy_iri(r.name),
+        version: r.policy.version,
+        output,
+        kind: super::super::contract::PolicyKind::Matching,
+    };
     let operation = operation(main, options)?;
     let payload = rv::review_payload_digest(r.name, r.version, decisions, control)?;
-    let access = match branch_name(main, logical)? {
-        Some(b) => read(main, &b),
-        None => None,
-    };
     for g in [&r.policy.decisions, &r.policy.maps, &r.policy.output] {
         let g = NamedNode::new(g.as_str()).map_err(|e| Error::invalid(e.to_string()))?;
         writable(options.write.as_ref(), &g)?;
@@ -765,20 +778,38 @@ pub(super) fn review_with_stamp(
                     map_revision = Some(s);
                 }
             }
-            return Ok((
-                Reviewed {
+            check_authority(options.authority.as_ref())?;
+            let origin_branch = recorded_branch.unwrap_or(branch);
+            let replay_policy = resolve_replay_matching_policy(
+                main,
+                logical,
+                origin_branch,
+                commit,
+                r.name,
+                r.version,
+                map_revision.as_ref(),
+                &m.maps,
+                &mut state,
+                &preparation,
+                access.as_ref(),
+                options.write.as_ref(),
+                uniform_policy_refusal,
+            )?;
+            return Ok(ReviewReceipt {
+                reviewed: Reviewed {
                     operation: probe.operation_iri,
                     committed: false,
                     replayed: true,
                     commit,
-                    branch: recorded_branch.unwrap_or(branch),
+                    branch: origin_branch,
                     decisions: out,
                     changed: Changed::default(),
                     map_revision,
                     preview: None,
                 },
-                ended_at_ms,
-            ));
+                commit_time_ms: ended_at_ms,
+                policy: replay_policy,
+            });
         }
     }
     if head.commit != r.if_head {
@@ -1044,8 +1075,8 @@ pub(super) fn review_with_stamp(
     let committed = publish(
         main, logical, capability, r.if_head, &batch, &skip, &changes, options, control,
     )?;
-    Ok((
-        Reviewed {
+    Ok(ReviewReceipt {
+        reviewed: Reviewed {
             operation: batch.operation_iri.clone(),
             committed: committed.committed,
             replayed: false,
@@ -1056,8 +1087,9 @@ pub(super) fn review_with_stamp(
             map_revision,
             preview: committed.preview,
         },
-        committed.timestamp_ms,
-    ))
+        commit_time_ms: committed.timestamp_ms,
+        policy: Some(resolved_policy),
+    })
 }
 
 /// Refuse as `identity-conflict` when an effective separation names two entities of

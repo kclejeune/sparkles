@@ -80,6 +80,15 @@ impl Drop for Release {
     }
 }
 
+/// Verify live caller authority with a short hold that is released immediately so it
+/// never spans callbacks or writer-lock waits.
+pub(super) fn check_authority(authority: Option<&Arc<dyn AuthorityFence>>) -> Result<()> {
+    if let Some(a) = authority {
+        drop(a.enter()?);
+    }
+    Ok(())
+}
+
 /// The publish hook of a typed evidence commit: it runs `first` and then the caller's
 /// authority fence on the committing thread, inside the commit, and keeps the guards
 /// they return in this thread's slot until the returned [`Release`] is dropped once the
@@ -596,6 +605,7 @@ pub fn propose(
         let preparation = crate::access::Preparation::new(control.clone(), READS_BYTES)?;
         let mut reads = Reads::new(&preparation, &head);
         if let Some(found) = reads.operation(&plan.operation_iri, &records)? {
+            check_authority(options.authority.as_ref())?;
             return replay(&plan, found, &mut reads, branch, hold);
         }
     }
@@ -676,6 +686,7 @@ pub fn propose(
     if options.idempotency_key.is_some()
         && let Some(found) = reads.operation(&plan.operation_iri, &records)?
     {
+        check_authority(options.authority.as_ref())?;
         return replay(&plan, found, &mut reads, branch, hold);
     }
     // An identity already published with equal content is not written again. Any other
@@ -738,22 +749,28 @@ pub fn propose(
         }
     }
     main.store().failpoint("evidence-before-commit");
+    if options.dry_run {
+        check_authority(options.authority.as_ref())?;
+    }
     let committed = t.commit();
     // The authority guard is released once the commit published or was refused.
     drop(release);
     let records = result(&plan, &skip);
     match committed {
-        Err(Error::DryRun(preview)) => Ok(Proposed {
-            operation: plan.operation_iri.clone(),
-            committed: false,
-            replayed: false,
-            commit: head.commit,
-            branch,
-            first_available_at: None,
-            hold: None,
-            records,
-            preview: Some(preview),
-        }),
+        Err(Error::DryRun(preview)) => {
+            check_authority(options.authority.as_ref())?;
+            Ok(Proposed {
+                operation: plan.operation_iri.clone(),
+                committed: false,
+                replayed: false,
+                commit: head.commit,
+                branch,
+                first_available_at: None,
+                hold: None,
+                records,
+                preview: Some(preview),
+            })
+        }
         Err(e) => Err(e),
         Ok(receipt) => {
             main.store().failpoint("evidence-committed");

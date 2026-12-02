@@ -25,10 +25,11 @@
 
 use super::propose::{
     self, AuthorityFence, HeldCommit, Options as ProposeOptions, OrdinaryChanges, Proposed,
+    check_authority,
 };
 use super::resolve::MEMORY_BYTES;
 use super::review::claims::{
-    ClaimOccurrence, PolicyClaims, check_matching_policy, recorded_settings,
+    ClaimOccurrence, PolicyClaims, check_matching_policy_in_settings, recorded_settings_controlled,
     unknown_matching_policy, unknown_policy, with_policy_claims_prepared,
 };
 use super::review::{self, Options as ReviewOptions, Reviewed, Withdrawn, policy_iri};
@@ -36,7 +37,7 @@ use crate::access::{
     GraphAccess, Preparation, PreparedView, Reservation, prepare_bounded_snapshot,
 };
 use crate::history::{At, ConfigurationIdentity};
-use crate::managed::{ManagedError, ManagedErrorKind};
+use crate::managed::{ManagedError, ManagedErrorKind, OwnerKind};
 use crate::store::{BoundEvidenceView, Snapshot};
 use crate::task::Control;
 use crate::{Catalog, Dataset, Error, Result};
@@ -61,7 +62,12 @@ pub use crate::guard::precondition::{HeadPrecondition, WriteGuardContract};
 
 const EV: &str = "urn:x-sparkles:evidence:";
 const VT: &str = "urn:x-sparkles:valid-time:";
+const RDF_TYPE: &str = "http://www.w3.org/1999/02/22-rdf-syntax-ns#type";
+const XSD_STRING: &str = "http://www.w3.org/2001/XMLSchema#string";
+const XSD_INTEGER: &str = "http://www.w3.org/2001/XMLSchema#integer";
+const XSD_DATE_TIME: &str = "http://www.w3.org/2001/XMLSchema#dateTime";
 const PROV_ENDED_AT: &str = "http://www.w3.org/ns/prov#endedAtTime";
+const PROV_WAS_DERIVED_FROM: &str = "http://www.w3.org/ns/prov#wasDerivedFrom";
 
 /// Whether a named evidence policy governs claim reviews or entity matching.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -222,12 +228,15 @@ pub struct ReadContractEnvelope<T> {
 /// An active, commit-pinned, C29-bounded authorized read view.
 ///
 /// Holds the single shared [`Preparation`], any physical fallback snapshot reservation,
-/// the store-minted [`BoundEvidenceView`] (when configuration history is active), and
-/// the bounded [`PreparedView`] so all stages share one allowance.
+/// the charged parsed [`Settings`] reservation, the store-minted [`BoundEvidenceView`]
+/// (when configuration history is active), and the bounded [`PreparedView`] so all
+/// stages share one allowance without reparsing or cloning settings outside the cap.
 pub struct PreparedReadContract {
     preparation: Preparation,
     _snapshot_reservation: Option<Reservation>,
+    _settings_reservation: Option<Reservation>,
     evidence_view: Option<BoundEvidenceView>,
+    recorded_settings: Option<Arc<Settings>>,
     prepared_view: PreparedView,
     authority: Option<Arc<dyn AuthorityFence>>,
     metadata: ReadContractMetadata,
@@ -245,6 +254,12 @@ impl PreparedReadContract {
 
     pub fn prepared_view(&self) -> &PreparedView {
         &self.prepared_view
+    }
+
+    /// The single shared C29 [`Preparation`] ledger backing this read contract's pinned
+    /// snapshot, decoded settings, permission mask, and claim reads.
+    pub fn preparation(&self) -> &Preparation {
+        &self.preparation
     }
 
     pub fn evidence_view(&self) -> Option<&BoundEvidenceView> {
@@ -273,10 +288,11 @@ impl PreparedReadContract {
         first_available_ms <= self.metadata.first_available_cutoff_ms
     }
 
-    /// Whether this read carries a valid-time filter or a tightened first-availability
-    /// cutoff narrower than the pinned commit's own timestamp.
+    /// Whether this read carries a valid-time filter or an explicit/tightened
+    /// first-availability cutoff.
     pub fn has_temporal_filter(&self) -> bool {
         self.metadata.bitemporal.valid_time != ValidTimeSelection::Any
+            || self.metadata.bitemporal.max_first_available_ms.is_some()
             || self
                 .metadata
                 .coordinates
@@ -312,10 +328,11 @@ impl PreparedReadContract {
     }
 
     /// Read claim states under this contract's resolved review policy, enforcing:
-    /// 1. Live authority fence verification.
-    /// 2. The single shared C29 [`Preparation`] and [`PreparedView`].
-    /// 3. The contract's `first_available_cutoff_ms` against visible source revisions and
-    ///    operation receipts.
+    /// 1. Short-hold live authority fence verification before work and before returning.
+    /// 2. The single shared C29 [`Preparation`], charged [`Settings`], and [`PreparedView`].
+    /// 3. The contract's `first_available_cutoff_ms` against authenticated claim
+    ///    publications and authenticated source revisions under pinned protection nonces
+    ///    and masked access.
     /// 4. The contract's [`ValidTimeSelection`] and [`VerdictPolicy`] over visible C27
     ///    validity records, recording [`PartialReason::UnknownValidityRows`] if any
     ///    retained row carries [`TemporalVerdict::Unknown`].
@@ -323,11 +340,17 @@ impl PreparedReadContract {
         &mut self,
         claims: &[NamedNode],
     ) -> Result<Vec<Option<ContractClaimOccurrence>>> {
-        let _auth_guard = self.verify_authority()?;
+        drop(self.verify_authority()?);
         let Some(view) = &self.evidence_view else {
             return Err(ManagedError::error(
                 ManagedErrorKind::ConfigurationHistoryInactive,
                 "review policy reads require an evidence view with active configuration history",
+            ));
+        };
+        let Some(settings) = &self.recorded_settings else {
+            return Err(ManagedError::error(
+                ManagedErrorKind::ConfigurationHistoryInactive,
+                "review policy reads require bound evidence settings",
             ));
         };
         let Some(policy) = &self.metadata.review_policy else {
@@ -335,9 +358,9 @@ impl PreparedReadContract {
                 "read contract has no resolved review policy selected",
             ));
         };
-        let settings = recorded_settings(view)?;
         let raw = with_policy_claims_prepared(
             view,
+            Arc::clone(settings),
             &self.prepared_view,
             &self.preparation,
             &policy.name,
@@ -345,11 +368,12 @@ impl PreparedReadContract {
             |c| c.states(claims),
         )?;
 
-        let tightened_cutoff = self
-            .metadata
-            .coordinates
-            .commit_time_ms
-            .is_some_and(|commit_ms| self.metadata.first_available_cutoff_ms < commit_ms);
+        let require_proven_availability = self.metadata.bitemporal.max_first_available_ms.is_some()
+            || self
+                .metadata
+                .coordinates
+                .commit_time_ms
+                .is_some_and(|commit_ms| self.metadata.first_available_cutoff_ms < commit_ms);
         let check_valid_time = self.metadata.bitemporal.valid_time != ValidTimeSelection::Any;
         let mut masked_reads = Reads::new(&self.preparation, self.prepared_view.snapshot());
         let mut out = Vec::with_capacity(raw.len());
@@ -362,9 +386,10 @@ impl PreparedReadContract {
                 continue;
             };
             let first_available_ms = read_occurrence_first_available(
+                view,
                 &mut masked_reads,
                 self.prepared_view.access(),
-                &settings,
+                settings,
                 &occ,
             )?;
             if let Some(ts) = first_available_ms {
@@ -372,8 +397,9 @@ impl PreparedReadContract {
                     out.push(None);
                     continue;
                 }
-            } else if tightened_cutoff {
-                // Tightened as-known cutoff fails closed when availability cannot be proved.
+            } else if require_proven_availability {
+                // Tightened or explicit as-known cutoff fails closed when authenticated
+                // claim publication and source revision availability cannot be proved.
                 out.push(None);
                 continue;
             }
@@ -407,14 +433,15 @@ impl PreparedReadContract {
                 .completeness
                 .add_partial(PartialReason::UnknownValidityRows, None);
         }
+        drop(self.verify_authority()?);
         Ok(out)
     }
 
     /// Read claim states under this contract's resolved review policy using the shared
     /// C29 preparation and prepared view.
     ///
-    /// Refuses when a valid-time filter or tightened `max_first_available_ms` cutoff is
-    /// active so callers never silently bypass temporal filtering; use
+    /// Refuses when a valid-time filter or explicit/tightened `max_first_available_ms`
+    /// cutoff is active so callers never silently bypass temporal filtering; use
     /// [`claim_states`](Self::claim_states) for filtered reads or
     /// [`with_unfiltered_review_claims`](Self::with_unfiltered_review_claims) when raw
     /// unfiltered access is explicitly intended.
@@ -431,7 +458,8 @@ impl PreparedReadContract {
     }
 
     /// Low-level unfiltered access to [`PolicyClaims`] over the contract's shared C29
-    /// preparation and prepared view, re-checking live authority before execution.
+    /// preparation and prepared view, verifying live authority before invoking `f` and
+    /// again before returning without holding any authority registry guard across `f`.
     ///
     /// Callers using this method are responsible for applying
     /// [`ReadContractMetadata::bitemporal`] and
@@ -440,11 +468,17 @@ impl PreparedReadContract {
         &self,
         f: impl FnOnce(&mut PolicyClaims<'_>) -> Result<R>,
     ) -> Result<R> {
-        let _auth_guard = self.verify_authority()?;
+        drop(self.verify_authority()?);
         let Some(view) = &self.evidence_view else {
             return Err(ManagedError::error(
                 ManagedErrorKind::ConfigurationHistoryInactive,
                 "review policy reads require an evidence view with active configuration history",
+            ));
+        };
+        let Some(settings) = &self.recorded_settings else {
+            return Err(ManagedError::error(
+                ManagedErrorKind::ConfigurationHistoryInactive,
+                "review policy reads require bound evidence settings",
             ));
         };
         let Some(policy) = &self.metadata.review_policy else {
@@ -452,20 +486,23 @@ impl PreparedReadContract {
                 "read contract has no resolved review policy selected",
             ));
         };
-        with_policy_claims_prepared(
+        let res = with_policy_claims_prepared(
             view,
+            Arc::clone(settings),
             &self.prepared_view,
             &self.preparation,
             &policy.name,
             &self.control,
             f,
-        )
+        )?;
+        drop(self.verify_authority()?);
+        Ok(res)
     }
 
     /// Verify live authority one final time and return the [`ReadContractEnvelope`]
     /// carrying `payload`.
     pub fn into_envelope<T>(self, payload: T) -> Result<ReadContractEnvelope<T>> {
-        let _auth_guard = self.verify_authority()?;
+        drop(self.verify_authority()?);
         Ok(ReadContractEnvelope {
             metadata: self.metadata,
             payload,
@@ -510,37 +547,146 @@ fn read_single_literal(
     })
 }
 
+fn verify_authenticated_receipt_time(
+    reads: &mut Reads<'_>,
+    subject: &str,
+    expected_type: &str,
+    graph: &str,
+    nonce: Option<Uuid>,
+) -> Result<Option<i64>> {
+    if nonce.is_none() {
+        return Ok(None);
+    }
+    let ty = Term::NamedNode(NamedNode::new_unchecked(expected_type));
+    if !reads.contains(subject, RDF_TYPE, &ty, graph)? {
+        return Ok(None);
+    }
+    if !reads.authenticated(subject, graph, nonce)? {
+        return Ok(None);
+    }
+    let Some(op) = read_single_iri(reads, subject, &format!("{EV}availabilityReceipt"), graph)?
+    else {
+        return Ok(None);
+    };
+    for pred in ["datasetId", "branchId"] {
+        let Some(lit) = read_single_literal(reads, op.as_str(), &format!("{EV}{pred}"), graph)?
+        else {
+            return Ok(None);
+        };
+        if lit.datatype().as_str() != XSD_STRING || Uuid::parse_str(lit.value()).is_err() {
+            return Ok(None);
+        }
+    }
+    let Some(commit_lit) = read_single_literal(reads, op.as_str(), &format!("{EV}commit"), graph)?
+    else {
+        return Ok(None);
+    };
+    if commit_lit.datatype().as_str() != XSD_INTEGER || commit_lit.value().parse::<u64>().is_err() {
+        return Ok(None);
+    }
+    let Some(ended_lit) = read_single_literal(reads, op.as_str(), PROV_ENDED_AT, graph)? else {
+        return Ok(None);
+    };
+    if ended_lit.datatype().as_str() != XSD_DATE_TIME {
+        return Ok(None);
+    }
+    Ok(parse_rfc3339_ms(ended_lit.value()))
+}
+
+/// Prove the occurrence's authenticated availability time under the pinned configuration,
+/// current protection nonces, operation receipts, and masked caller view (spec C27 §4.3).
+///
+/// Requires the claim occurrence's own authenticated publication time in `occ.graph` and,
+/// when `occ.revision` is present, proves that the referenced `ev:SourceRevision` appears
+/// uniquely in a readable protected source-record graph with a matching protection nonce,
+/// authenticated receipt, and `ev:firstAvailableAt` matching its receipt's `endedAtTime`.
+/// Returns `claim_time_ms.max(rev_avail_ms)` so a later claim citing an earlier revision
+/// cannot inherit the earlier revision's timestamp to bypass a cutoff.
 fn read_occurrence_first_available(
+    view: &BoundEvidenceView,
     reads: &mut Reads<'_>,
     access: &GraphAccess,
     settings: &Settings,
     occ: &ClaimOccurrence,
 ) -> Result<Option<i64>> {
-    let first_avail_pred = format!("{EV}firstAvailableAt");
-    if let Some(rev) = &occ.revision {
-        for sg in &settings.source_records {
-            if !can_read_graph(access, sg) {
-                continue;
+    let owner = view.owner(OwnerKind::Evidence);
+    let nonce_of = |g: &str| -> Option<Uuid> {
+        owner
+            .filter(|e| e.graphs.iter().any(|x| x == g))
+            .and_then(|e| e.protections.get(g).copied())
+    };
+    if !can_read_graph(access, occ.graph.as_str()) {
+        return Ok(None);
+    }
+    let Some(claim_time_ms) = verify_authenticated_receipt_time(
+        reads,
+        occ.claim.as_str(),
+        &format!("{EV}Claim"),
+        occ.graph.as_str(),
+        nonce_of(occ.graph.as_str()),
+    )?
+    else {
+        return Ok(None);
+    };
+    let (mut derived_vals, more_derived) = reads.objects_up_to(
+        occ.claim.as_str(),
+        PROV_WAS_DERIVED_FROM,
+        occ.graph.as_str(),
+        2,
+    )?;
+    if more_derived || derived_vals.len() > 1 {
+        return Ok(None);
+    }
+    let derived_from = match derived_vals.pop() {
+        Some(Term::NamedNode(n)) => Some(n),
+        Some(_) => return Ok(None),
+        None => None,
+    };
+    let rev = match (&occ.revision, derived_from) {
+        (Some(a), Some(b)) if a == &b => Some(b),
+        (Some(_), _) => return Ok(None),
+        (None, Some(b)) => Some(b),
+        (None, None) => None,
+    };
+    let Some(rev) = rev else {
+        return Ok(Some(claim_time_ms));
+    };
+    let rev_type_iri = format!("{EV}SourceRevision");
+    let rev_type_term = Term::NamedNode(NamedNode::new_unchecked(rev_type_iri.as_str()));
+    let mut rev_graph: Option<&str> = None;
+    for sg in &settings.source_records {
+        if !can_read_graph(access, sg) {
+            continue;
+        }
+        if reads.contains(rev.as_str(), RDF_TYPE, &rev_type_term, sg)? {
+            if rev_graph.is_some() {
+                return Ok(None);
             }
-            if let Some(lit) = read_single_literal(reads, rev.as_str(), &first_avail_pred, sg)? {
-                return Ok(parse_rfc3339_ms(lit.value()));
-            }
+            rev_graph = Some(sg.as_str());
         }
     }
-    // Fall back to the claim's own operation receipt endedAtTime in the claim's graph.
-    if can_read_graph(access, occ.graph.as_str())
-        && let Some(op) = read_single_iri(
-            reads,
-            occ.claim.as_str(),
-            &format!("{EV}availabilityReceipt"),
-            occ.graph.as_str(),
-        )?
-        && let Some(lit) =
-            read_single_literal(reads, op.as_str(), PROV_ENDED_AT, occ.graph.as_str())?
-    {
-        return Ok(parse_rfc3339_ms(lit.value()));
+    let Some(sg) = rev_graph else {
+        return Ok(None);
+    };
+    let Some(rev_op_time_ms) =
+        verify_authenticated_receipt_time(reads, rev.as_str(), &rev_type_iri, sg, nonce_of(sg))?
+    else {
+        return Ok(None);
+    };
+    let first_avail_pred = format!("{EV}firstAvailableAt");
+    let Some(avail_lit) = read_single_literal(reads, rev.as_str(), &first_avail_pred, sg)? else {
+        return Ok(None);
+    };
+    if avail_lit.datatype().as_str() != XSD_DATE_TIME {
+        return Ok(None);
     }
-    Ok(None)
+    let Some(rev_avail_ms) = parse_rfc3339_ms(avail_lit.value()) else {
+        return Ok(None);
+    };
+    if rev_avail_ms != rev_op_time_ms {
+        return Ok(None);
+    }
+    Ok(Some(claim_time_ms.max(rev_avail_ms)))
 }
 
 fn read_boundary_input(
@@ -781,12 +927,11 @@ fn resolve_review_policy(
 }
 
 fn resolve_matching_policy(
-    view: &BoundEvidenceView,
     settings: &Settings,
     target: &PolicyTarget,
     access: &Arc<GraphAccess>,
 ) -> Result<ResolvedPolicyRef> {
-    let version = check_matching_policy(view, &target.name, Some(access))?;
+    let version = check_matching_policy_in_settings(settings, &target.name, Some(access))?;
     if let Some(expected) = target.expected_version
         && version != expected
     {
@@ -818,8 +963,9 @@ fn resolve_matching_policy(
 /// 1. Validates cancellation/deadline, bitemporal selector syntax (`validBetween`),
 ///    resolved target identity on [`ActiveGrants`], and required live authority fence
 ///    when grants carry an `access_epoch`.
-/// 2. Holds the authority fence guard across preparation so a policy reload, credential
-///    expiry, or credential revocation cannot slip past preparation.
+/// 2. Checks the authority fence with a short hold before preparation and again before
+///    returning, without holding the registry guard across permission-guard or progress
+///    callbacks.
 /// 3. Resolves the request clock once (C27 A14) and verifies [`BranchPin`] matches
 ///    `logical` (no cross-branch aliasing).
 /// 4. Allocates one shared C29 [`Preparation`] capped at the smaller of
@@ -830,8 +976,9 @@ fn resolve_matching_policy(
 ///    policy is requested).
 /// 6. Prepares the caller's bounded permission view via `ActiveGrants::prepare_controlled`
 ///    under the remaining shared allowance (never falling back to unbounded preparation).
-/// 7. Resolves requested review and matching policies against the pinned view's recorded
-///    settings with uniform hidden-or-missing refusal.
+/// 7. Decodes and retains the pinned view's recorded settings once under the same shared
+///    [`Preparation`], and resolves requested review and matching policies with uniform
+///    hidden-or-missing refusal.
 pub fn prepare_read_contract(
     main: &Dataset,
     logical: &Dataset,
@@ -845,7 +992,7 @@ pub fn prepare_read_contract(
             "authenticated read contract requires an authority fence",
         ));
     }
-    let _auth_guard = req.authority.as_ref().map(|a| a.enter()).transpose()?;
+    check_authority(req.authority.as_ref())?;
     check_branch_pin(main, logical, &req.pin.branch, &req.control)?;
     req.grants
         .check_target(main.dataset_id(), logical.store().branch_id())?;
@@ -940,25 +1087,26 @@ pub fn prepare_read_contract(
 
     let prepared_view = effective_grants.prepare_controlled(&snapshot, &preparation)?;
 
-    let (review_policy, matching_policy) = if let Some(ev_view) = &evidence_view {
-        let settings = recorded_settings(ev_view)?;
-        let bound_access = Arc::new(prepared_view.access().clone());
-        let review = req
-            .policies
-            .review_policy
-            .as_ref()
-            .map(|target| resolve_review_policy(&settings, target, &bound_access))
-            .transpose()?;
-        let matching = req
-            .policies
-            .matching_policy
-            .as_ref()
-            .map(|target| resolve_matching_policy(ev_view, &settings, target, &bound_access))
-            .transpose()?;
-        (review, matching)
-    } else {
-        (None, None)
-    };
+    let (recorded_settings, settings_reservation, review_policy, matching_policy) =
+        if let Some(ev_view) = &evidence_view {
+            let (settings, held_settings) = recorded_settings_controlled(ev_view, &preparation)?;
+            let bound_access = Arc::new(prepared_view.access().clone());
+            let review = req
+                .policies
+                .review_policy
+                .as_ref()
+                .map(|target| resolve_review_policy(&settings, target, &bound_access))
+                .transpose()?;
+            let matching = req
+                .policies
+                .matching_policy
+                .as_ref()
+                .map(|target| resolve_matching_policy(&settings, target, &bound_access))
+                .transpose()?;
+            (Some(settings), Some(held_settings), review, matching)
+        } else {
+            (None, None, None, None)
+        };
 
     let first_available_cutoff_ms =
         normalized_bitemporal.effective_first_available_cutoff(commit_time_ms);
@@ -980,10 +1128,13 @@ pub fn prepare_read_contract(
         completeness,
     };
 
+    check_authority(req.authority.as_ref())?;
     Ok(PreparedReadContract {
         preparation,
         _snapshot_reservation: snapshot_reservation,
+        _settings_reservation: settings_reservation,
         evidence_view,
+        recorded_settings,
         prepared_view,
         authority: req.authority.clone(),
         metadata,
@@ -1049,6 +1200,7 @@ impl WriteContractRequest {
                 "authenticated write contract requires a publication authority fence",
             ));
         }
+        check_authority(self.authority.as_ref())?;
         self.precondition.head.validate()?;
         check_branch_pin(main, logical, &self.branch, &self.control)?;
         self.grants
@@ -1259,7 +1411,7 @@ pub fn execute_review(
         coordinates,
         first_available_at: None,
         hold: None,
-        policy: Some(receipt.policy),
+        policy: receipt.policy,
         completeness: CompletenessStatus::complete(),
         payload: receipt.reviewed,
     })

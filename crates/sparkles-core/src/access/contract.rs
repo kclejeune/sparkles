@@ -462,20 +462,12 @@ pub fn compose_graph_access(a: &GraphAccess, b: &GraphAccess) -> Result<GraphAcc
                 ));
             }
             let mut rules: Vec<Rule> = Vec::with_capacity(ta.rules.len() + tb.rules.len());
-            for ra in &ta.rules {
-                if let Some(rb) = tb.rules.iter().find(|rb| rb.protection == ra.protection) {
-                    rules.push(Rule {
-                        protection: ra.protection.clone(),
-                        read: intersect_graphs(&ra.read, &rb.read)?,
-                        write: intersect_graphs(&ra.write, &rb.write)?,
-                    });
+            for r in ta.rules.iter().chain(&tb.rules) {
+                if let Some(existing) = rules.iter_mut().find(|e| e.protection == r.protection) {
+                    existing.read = intersect_graphs(&existing.read, &r.read)?;
+                    existing.write = intersect_graphs(&existing.write, &r.write)?;
                 } else {
-                    rules.push(ra.clone());
-                }
-            }
-            for rb in &tb.rules {
-                if !ta.rules.iter().any(|ra| ra.protection == rb.protection) {
-                    rules.push(rb.clone());
+                    rules.push(r.clone());
                 }
             }
             let limits = Limits {
@@ -1367,6 +1359,106 @@ mod tests {
             compose_graph_access(&restricted, &other_caller),
             Err(Error::Unsupported(_))
         ));
+
+        // Duplicate protections on the right (and left) must intersect every lift set
+        // rather than discarding later rules sharing the same protection.
+        let g1 = oxrdf::Term::NamedNode(oxrdf::NamedNode::new_unchecked("http://ex/g1"));
+        let g2 = oxrdf::Term::NamedNode(oxrdf::NamedNode::new_unchecked("http://ex/g2"));
+        let g3 = oxrdf::Term::NamedNode(oxrdf::NamedNode::new_unchecked("http://ex/g3"));
+        let shared_prot = Arc::new(Protection {
+            name: "secret-p".into(),
+            predicates: Some(vec!["http://ex/secret".into()]),
+            classes: None,
+            subclasses: false,
+            graphs: None,
+            pattern: None,
+            prefixes: std::collections::BTreeMap::new(),
+            hide_inferences: false,
+        });
+        let caller = Caller {
+            user: Some("alice".into()),
+            roles: vec![],
+            groups: vec![],
+        };
+        let left_dup = GraphAccess::with_triples(
+            Graphs::All,
+            Graphs::All,
+            TripleRules {
+                rules: vec![Rule {
+                    protection: shared_prot.clone(),
+                    read: Graphs::Only(GraphRule::new(["http://ex/g1", "http://ex/g2"], &[])),
+                    write: Graphs::Only(GraphRule::new(["http://ex/g1", "http://ex/g2"], &[])),
+                }],
+                caller: caller.clone(),
+                limits: Limits::default(),
+            },
+        );
+        let right_dup = GraphAccess::with_triples(
+            Graphs::All,
+            Graphs::All,
+            TripleRules {
+                rules: vec![
+                    // First right rule lifts g1 and g2.
+                    Rule {
+                        protection: shared_prot.clone(),
+                        read: Graphs::Only(GraphRule::new(["http://ex/g1", "http://ex/g2"], &[])),
+                        write: Graphs::Only(GraphRule::new(["http://ex/g1", "http://ex/g2"], &[])),
+                    },
+                    // Second right rule with the same protection lifts only g2 (denying g1).
+                    Rule {
+                        protection: shared_prot.clone(),
+                        read: Graphs::Only(GraphRule::new(["http://ex/g2", "http://ex/g3"], &[])),
+                        write: Graphs::Only(GraphRule::new(["http://ex/g2", "http://ex/g3"], &[])),
+                    },
+                ],
+                caller,
+                limits: Limits::default(),
+            },
+        );
+        let composed_dup = compose_graph_access(&left_dup, &right_dup).unwrap();
+        let rules = composed_dup.triples.as_ref().expect("triple rules kept");
+        assert!(
+            rules.hides_quad("http://ex/secret", Some(&g1)),
+            "g1 must remain hidden because right's second duplicate rule does not lift it"
+        );
+        assert!(
+            !rules.hides_quad("http://ex/secret", Some(&g2)),
+            "g2 is lifted by every rule on both sides"
+        );
+        assert!(
+            rules.hides_quad("http://ex/secret", Some(&g3)),
+            "g3 is not lifted by the left rule"
+        );
+        // Check write enforcement directly through WriteCheck.
+        let store = Store::in_memory(crate::store::StoreOptions::default());
+        let snap = store.snapshot();
+        let mut guard = crate::access::triples::WriteCheck::new(rules, snap)
+            .unwrap()
+            .expect("write check");
+        let undef = [
+            crate::id::Id::UNDEF,
+            crate::id::Id::UNDEF,
+            crate::id::Id::UNDEF,
+            crate::id::Id::UNDEF,
+        ];
+        assert!(
+            matches!(
+                guard.check(undef, "http://ex/secret", Some(&g1)),
+                Err(Error::NotPermitted(_))
+            ),
+            "write in g1 must be denied by composed duplicate right rules"
+        );
+        assert!(
+            guard.check(undef, "http://ex/secret", Some(&g2)).is_ok(),
+            "write in g2 must be allowed because every rule lifts g2"
+        );
+        assert!(
+            matches!(
+                guard.check(undef, "http://ex/secret", Some(&g3)),
+                Err(Error::NotPermitted(_))
+            ),
+            "write in g3 must be denied because left does not lift g3"
+        );
     }
 
     #[test]

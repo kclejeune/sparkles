@@ -197,6 +197,83 @@ pub(crate) fn recorded(bytes: &[u8]) -> Result<Settings> {
     })
 }
 
+fn vec_string_bytes(v: &[String]) -> u64 {
+    let slots = (v.len() as u64).saturating_mul(std::mem::size_of::<String>() as u64);
+    let chars: u64 = v
+        .iter()
+        .map(|s| s.capacity() as u64)
+        .fold(0u64, u64::saturating_add);
+    slots.saturating_add(chars)
+}
+
+pub(crate) fn settings_retained_bytes(s: &Settings) -> u64 {
+    let mut bytes = std::mem::size_of::<Settings>() as u64;
+    for v in [
+        &s.source_records,
+        &s.proposals,
+        &s.decisions,
+        &s.supports,
+        &s.identity,
+        &s.projections,
+    ] {
+        bytes = bytes.saturating_add(vec_string_bytes(v));
+    }
+    for (name, p) in &s.policies {
+        bytes =
+            bytes
+                .saturating_add(64)
+                .saturating_add(std::mem::size_of::<String>() as u64)
+                .saturating_add(name.capacity() as u64)
+                .saturating_add(std::mem::size_of::<sparkles_core::evidence::Policy>() as u64)
+                .saturating_add((p.admitted_kinds.capacity() as u64).saturating_mul(
+                    std::mem::size_of::<sparkles_core::evidence::ClaimKind>() as u64,
+                ))
+                .saturating_add(vec_string_bytes(&p.required_scope))
+                .saturating_add(vec_string_bytes(&p.boundary))
+                .saturating_add(p.decisions.capacity() as u64)
+                .saturating_add(p.supports.capacity() as u64)
+                .saturating_add(p.output.capacity() as u64);
+    }
+    for (name, p) in &s.matching_policies {
+        bytes = bytes
+            .saturating_add(64)
+            .saturating_add(std::mem::size_of::<String>() as u64)
+            .saturating_add(name.capacity() as u64)
+            .saturating_add(std::mem::size_of::<sparkles_core::evidence::MatchingPolicy>() as u64)
+            .saturating_add(vec_string_bytes(&p.boundary))
+            .saturating_add(p.decisions.capacity() as u64)
+            .saturating_add(p.maps.capacity() as u64)
+            .saturating_add(p.output.capacity() as u64);
+    }
+    bytes
+}
+
+/// Decode and retain recorded settings `bytes` under the shared C29 `preparation`,
+/// charging both transient JSON parsing scratch and the retained [`Settings`] allocation
+/// while honoring cancellation and deadlines.
+pub(crate) fn recorded_controlled(
+    bytes: &[u8],
+    preparation: &crate::access::Preparation,
+) -> Result<(std::sync::Arc<Settings>, crate::access::Reservation)> {
+    preparation.check()?;
+    let base = (bytes.len() as u64)
+        .saturating_add(std::mem::size_of::<Settings>() as u64)
+        .saturating_add(1024);
+    let mut held = preparation.reserve(base)?;
+    let scratch = preparation.reserve(bytes.len() as u64)?;
+    let settings = Settings::from_slice(bytes, preparation.control()).map_err(|e| match e {
+        Error::Cancelled | Error::Timeout | Error::BudgetExceeded(_) => e,
+        other => unavailable(format!(
+            "{} cannot be read by this build: {other}",
+            OwnerKind::Evidence.settings_file()
+        )),
+    })?;
+    drop(scratch);
+    let retained = settings_retained_bytes(&settings);
+    held.grow_to(retained)?;
+    Ok((std::sync::Arc::new(settings), held))
+}
+
 /// The status of one registry, `graphs`, and the evidence settings `bytes` it records.
 fn status_from(
     graphs: Option<&crate::managed::ManagedGraphs>,
