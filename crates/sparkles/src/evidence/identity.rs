@@ -28,7 +28,7 @@
 //! rewritten through a map.
 
 use super::{
-    Changed, Decided, Evidence, G, MapChange, Options, ProjectionChange, ReplayVisibility,
+    Changed, Decided, Evidence, G, MapChange, Options, PreparedReplayVisibility, ProjectionChange,
     ReplayedOp, ReviewReceipt, Reviewed, State, caller_view, caller_view_evidence, capability,
     check_identities, check_store, claim_graphs, hidden, incomplete, operation, policy_iri,
     publish, readable, record_graph_nonces, replayed, resolve_replay_policy,
@@ -725,8 +725,23 @@ pub(super) fn review(
         Some(b) => read(main, &b),
         None => None,
     };
+    let head = logical.store().snapshot();
+    let mask_preparation =
+        crate::access::Preparation::new(control.clone(), super::super::resolve::MEMORY_BYTES)?;
     review_with_stamp(
-        catalog, main, logical, r, decisions, options, access, read, control, false,
+        catalog,
+        main,
+        logical,
+        r,
+        decisions,
+        options,
+        access,
+        head,
+        &mask_preparation,
+        None,
+        read,
+        control,
+        false,
     )
     .map(|receipt| receipt.reviewed)
 }
@@ -740,6 +755,9 @@ pub(super) fn review_with_stamp(
     decisions: &[DecisionInput],
     options: &Options,
     access: Option<Arc<GraphAccess>>,
+    head: Arc<crate::store::Snapshot>,
+    mask_preparation: &crate::access::Preparation,
+    prepared_vis: Option<PreparedReplayVisibility<'_>>,
     read: &mut dyn FnMut(&Dataset, &str) -> Option<Arc<GraphAccess>>,
     control: &Control,
     uniform_policy_refusal: bool,
@@ -767,23 +785,29 @@ pub(super) fn review_with_stamp(
     let payload = rv::review_payload_digest(r.name, r.version, decisions, control)?;
     for g in [&r.policy.decisions, &r.policy.maps, &r.policy.output] {
         let g = NamedNode::new(g.as_str()).map_err(|e| Error::invalid(e.to_string()))?;
-        writable(options.write.as_ref(), &g)?;
-        readable(access.as_ref(), &g)?;
+        if let Some(vis) = prepared_vis.as_ref() {
+            vis.check_writable(&g)?;
+            vis.check_readable(&g)?;
+        } else {
+            writable(options.write.as_ref(), &g)?;
+            readable(access.as_ref(), &g)?;
+        }
     }
     let capability = capability(logical, operation, r.settings_bytes)?;
     let m = MapGraphs::new(r.name, r.policy, r.settings, &|g| capability.protection(g))?;
     // The clusters are read from every identity graph of the boundary, so the caller
     // must be able to read each of them, as for the resolution read.
     for (g, _) in &m.proposals {
-        readable(access.as_ref(), g)?;
+        if let Some(vis) = prepared_vis.as_ref() {
+            vis.check_readable(g)?;
+        } else {
+            readable(access.as_ref(), g)?;
+        }
     }
     let nonces = m.protected()?;
     let store = logical.store();
     let branch = store.branch_id();
-    let head = store.snapshot();
     let preparation = crate::access::Preparation::new(control.clone(), READS_BYTES)?;
-    let mask_preparation =
-        crate::access::Preparation::new(control.clone(), super::super::resolve::MEMORY_BYTES)?;
     let masked;
     let mut state = State {
         reads: Reads::new(&preparation, &head),
@@ -828,25 +852,14 @@ pub(super) fn review_with_stamp(
         {
             check_authority(options.authority.as_ref())?;
             let origin_branch = recorded_branch.unwrap_or(branch);
-            let prepared_vis = if uniform_policy_refusal {
-                Some(
-                    ReplayVisibility {
-                        access: access.as_ref(),
-                        write_access: options.write.as_ref(),
-                        head: &head,
-                        mask_preparation: &mask_preparation,
-                    }
-                    .prepare()?,
-                )
-            } else {
+            if prepared_vis.is_none() {
                 if let Some(a) = access.as_deref() {
                     a.validate_bound_snapshot(&head)?;
                 }
                 if let Some(w) = options.write.as_deref() {
                     w.validate_bound_snapshot(&head)?;
                 }
-                None
-            };
+            }
             let replay_info = if let Some(vis) = prepared_vis.as_ref() {
                 resolve_replay_policy(
                     main,
@@ -912,6 +925,7 @@ pub(super) fn review_with_stamp(
                         decisions,
                         Some(&dec_g),
                         Some(&maps_g),
+                        &preparation,
                         prepared_vis.as_ref(),
                     )?
                 }
@@ -933,6 +947,7 @@ pub(super) fn review_with_stamp(
                         decisions,
                         expected_dec,
                         expected_maps,
+                        &preparation,
                         prepared_vis.as_ref(),
                     )?
                 }
@@ -965,15 +980,23 @@ pub(super) fn review_with_stamp(
             ),
         ));
     }
-    if let Some(a) = access.as_deref() {
+    if prepared_vis.is_none()
+        && let Some(a) = access.as_deref()
+    {
         a.validate_bound_snapshot(&head)?;
     }
     let hides_triples = access.as_deref().is_some_and(GraphAccess::hides_triples);
     let previous = latest(&mut state, main.dataset_id(), &m, hides_triples, control)?;
-    masked = caller_view(access.as_ref(), &head, &mask_preparation)?;
+    masked = match prepared_vis {
+        Some(vis) if access.as_deref().is_some_and(|a| !a.reads_everything()) => {
+            vis.into_read_view()
+        }
+        Some(_) => None,
+        None => caller_view(access.as_ref(), &head, mask_preparation)?,
+    };
     state.seen = masked
         .as_ref()
-        .map(|v| Reads::from_prepared(&mask_preparation, v));
+        .map(|v| Reads::from_prepared(mask_preparation, v));
     let mut resolution = Resolution::new(control.clone())?;
     let mut evidence = Evidence {
         resolution: &mut resolution,

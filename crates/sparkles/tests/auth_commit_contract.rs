@@ -4619,6 +4619,688 @@ fn stale_bound_graph_only_grant_is_refused_on_unactivated_replay() {
 }
 
 #[test]
+fn fallback_matching_replay_handles_detached_graphs_truncation_and_masked_candidates() {
+    const DECISIONS_B: &str = "urn:ev:decisions-b";
+    const MAPS_B: &str = "urn:ev:maps-b";
+    const MAPS_C: &str = "urn:ev:maps-c";
+    const DETACHED_ID: &str = "urn:ev:detached-id";
+    const MAP_B: &str = "urn:ev:map-b";
+    const EV_RECEIPT: &str = "urn:x-sparkles:evidence:availabilityReceipt";
+    const EV_RES_MAP: &str = "urn:x-sparkles:evidence:ResolutionMap";
+    const PROV_GENERATED_BY: &str = "http://www.w3.org/ns/prov#wasGeneratedBy";
+
+    let make_settings = |decisions_graph: &str,
+                         maps_graph: &str,
+                         map_output: &str,
+                         alt_output: &str,
+                         extra_identity: &[&str]|
+     -> Settings {
+        let mut s = settings(1);
+        s.decisions = vec![DECISIONS.into(), DECISIONS_B.into()];
+        s.identity = vec![IDENTITIES.into(), MAPS.into(), MAPS_B.into()];
+        for g in extra_identity {
+            s.identity.push((*g).into());
+        }
+        s.projections = vec![OUTPUT.into(), MAP.into(), MAP_B.into()];
+        let mut alt = s.matching_policies.get("people").unwrap().clone();
+        let mp = s.matching_policies.get_mut("people").unwrap();
+        mp.decisions = decisions_graph.into();
+        mp.maps = maps_graph.into();
+        mp.output = map_output.into();
+        alt.decisions = DECISIONS_B.into();
+        alt.maps = MAPS_B.into();
+        alt.output = alt_output.into();
+        s.matching_policies.insert("alt-people".to_string(), alt);
+        s
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let ds = Dataset::open(dir.path()).unwrap();
+    evidence::configure(
+        &ds,
+        &make_settings(DECISIONS, MAPS, MAP, MAP_B, &[DETACHED_ID]),
+        &Control::none(),
+    )
+    .unwrap();
+
+    let principal = iri("urn:x-sparkles:principal:alice");
+    let mut read_all = |_: &Dataset, _: &str| Some(Arc::new(GraphAccess::all()));
+    let write_all = WriteContractRequest::new(
+        principal.clone(),
+        BranchPin::main(),
+        ActiveGrants::unrestricted(),
+    );
+
+    let prop = execute_propose(
+        None,
+        &ds,
+        &ds,
+        &EvidenceInput {
+            identities: vec![IdentityInput {
+                version: RecordVersion::V1,
+                key: key("id-fallback"),
+                occurrence_key: key("id-fallback-occ"),
+                entities: vec![iri("urn:person:a"), iri("urn:person:b")],
+                relation: IdentityRelation::PossibleMatch,
+                preferred: Some(iri("urn:person:a")),
+                attributed_author: iri("urn:matcher"),
+                method: Some(MethodRef {
+                    method: iri("urn:method:names"),
+                    version: key("1"),
+                }),
+            }],
+            ..Default::default()
+        },
+        &write_all,
+        None,
+        None,
+        Some(iri(IDENTITIES)),
+        None,
+        &mut read_all,
+    )
+    .expect("identity proposal");
+    let id_rec = prop
+        .payload
+        .records
+        .iter()
+        .find(|r| r.key == "id-fallback")
+        .unwrap()
+        .clone();
+    let decision = DecisionInput {
+        key: "d-match-fallback".into(),
+        target: id_rec.iri.clone(),
+        target_digest: id_rec.digest,
+        disposition: Disposition::Accepted,
+        supersedes: None,
+    };
+
+    let mut first_req = write_all.clone();
+    first_req.precondition.head = HeadPrecondition::at(ds.store().head_commit().seq);
+    first_req.precondition.expected_policy = Some(PolicyTarget::versioned("people", 1));
+    first_req.precondition.idempotency_key = Some("match-fallback-edge-key".into());
+    let first = execute_review(
+        None,
+        &ds,
+        &ds,
+        std::slice::from_ref(&decision),
+        &first_req,
+        &mut read_all,
+    )
+    .expect("initial matching review");
+    let op_iri = first.operation.as_str().to_string();
+    assert!(first.payload.map_revision.is_some());
+
+    // Move MatchingPolicy::maps from MAPS to MAPS_B while keeping MAPS protected.
+    evidence::configure(
+        &ds,
+        &make_settings(DECISIONS_B, MAPS_B, MAP_B, MAP, &[DETACHED_ID]),
+        &Control::none(),
+    )
+    .unwrap();
+
+    // 1. Detach unrelated identity graph DETACHED_ID and write an unauthenticated
+    // ResolutionMap candidate referencing `op_iri` into it. Fallback search must skip
+    // detached graphs and still return the authenticated map_revision from protected MAPS.
+    evidence::detach(&ds, DETACHED_ID).expect("detach unrelated identity graph");
+    ds.update(&format!(
+        "INSERT DATA {{ GRAPH <{DETACHED_ID}> {{ \
+            <urn:map:detached-junk> a <{EV_RES_MAP}> ; \
+                <{EV_RECEIPT}> <{op_iri}> ; \
+                <{PROV_GENERATED_BY}> <{op_iri}> . \
+        }} }}"
+    ))
+    .expect("plant candidate in detached graph");
+
+    let make_req = |ds: &Dataset, grants: ActiveGrants| {
+        let mut req = WriteContractRequest::new(principal.clone(), BranchPin::main(), grants);
+        req.precondition.head = HeadPrecondition::at(ds.store().head_commit().seq);
+        req.precondition.expected_policy = Some(PolicyTarget::versioned("people", 1));
+        req.precondition.idempotency_key = Some("match-fallback-edge-key".into());
+        req
+    };
+
+    let replayed = execute_review(
+        None,
+        &ds,
+        &ds,
+        std::slice::from_ref(&decision),
+        &make_req(&ds, ActiveGrants::unrestricted()),
+        &mut read_all,
+    )
+    .expect("unrelated detached identity graph must not block authentic fallback replay");
+    assert!(replayed.replayed);
+    assert_eq!(replayed.payload.map_revision, first.payload.map_revision);
+
+    // 2. Plant > MAX_DECISIONS (1005) non-map decoy triples sharing `ev:availabilityReceipt`
+    // plus an unauthenticated ResolutionMap candidate `<urn:z-map:hidden-conflict>` into
+    // MAPS_C before registering and protecting MAPS_C in settings.identity.
+    let mut insert = format!("INSERT DATA {{ GRAPH <{MAPS_C}> {{ ");
+    for i in 0..1005 {
+        insert.push_str(&format!("<urn:decoy:{i:04}> <{EV_RECEIPT}> <{op_iri}> . "));
+    }
+    insert.push_str(&format!(
+        "<urn:z-map:hidden-conflict> a <{EV_RES_MAP}> ; \
+            <{EV_RECEIPT}> <{op_iri}> ; \
+            <{PROV_GENERATED_BY}> <{op_iri}> . \
+        }} }}"
+    ));
+    ds.update(&insert)
+        .expect("plant decoys and unauthenticated map candidate into MAPS_C");
+
+    evidence::configure(
+        &ds,
+        &make_settings(DECISIONS_B, MAPS_B, MAP_B, MAP, &[DETACHED_ID, MAPS_C]),
+        &Control::none(),
+    )
+    .unwrap();
+    // `evidence::configure` re-protects listed graphs; keep DETACHED_ID detached so only
+    // MAPS_C carries the protected unauthenticated candidate for step 2.
+    evidence::detach(&ds, DETACHED_ID).expect("keep DETACHED_ID detached");
+
+    // 2a. With publication association masked on readable protected MAPS_C (while rdf:type
+    // stays visible), replay must return uniform Error::Invalid and MUST NOT disclose
+    // `<urn:z-map:hidden-conflict>` via an ImmutableRecordConflict error, independently on
+    // the branch read grant and write grant.
+    let mask_maps_c = |name: &str, predicates: &[&str]| -> Arc<GraphAccess> {
+        Arc::new(GraphAccess::with_triples(
+            Graphs::All,
+            Graphs::All,
+            TripleRules {
+                rules: vec![Rule {
+                    protection: Arc::new(Protection {
+                        name: name.into(),
+                        predicates: Some(predicates.iter().map(|p| (*p).to_string()).collect()),
+                        classes: None,
+                        subclasses: false,
+                        graphs: Some(Graphs::Only(GraphRule::new([MAPS_C], &[]))),
+                        pattern: None,
+                        prefixes: BTreeMap::new(),
+                        hide_inferences: false,
+                    }),
+                    read: Graphs::none(),
+                    write: Graphs::All,
+                }],
+                caller: Caller::default(),
+                limits: Limits::default(),
+            },
+        ))
+    };
+
+    for (label, predicates) in [
+        ("receipt-only", &[EV_RECEIPT][..]),
+        ("was-generated-by-only", &[PROV_GENERATED_BY][..]),
+    ] {
+        let masked_grant = mask_maps_c(label, predicates);
+
+        let mut read_masked = |_: &Dataset, _: &str| Some(masked_grant.clone());
+        let err = execute_review(
+            None,
+            &ds,
+            &ds,
+            std::slice::from_ref(&decision),
+            &make_req(&ds, ActiveGrants::unrestricted()),
+            &mut read_masked,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err, Error::Invalid(_)),
+            "masked unauthenticated map candidate ({label}, read grant) must return uniform Invalid, got {err:?}"
+        );
+        assert!(
+            !err.to_string().contains("hidden-conflict"),
+            "masked unauthenticated candidate error must not disclose revision IRI: {err:?}"
+        );
+
+        let err = execute_review(
+            None,
+            &ds,
+            &ds,
+            std::slice::from_ref(&decision),
+            &make_req(
+                &ds,
+                ActiveGrants::read_write(
+                    Some("user:masked-writer".into()),
+                    masked_grant.clone(),
+                    None,
+                    None,
+                ),
+            ),
+            &mut read_all,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err, Error::Invalid(_)),
+            "masked unauthenticated map candidate ({label}, write grant) must return uniform Invalid, got {err:?}"
+        );
+        assert!(
+            !err.to_string().contains("hidden-conflict"),
+            "masked unauthenticated candidate error must not disclose revision IRI: {err:?}"
+        );
+    }
+
+    // 2b. With unrestricted access, the 1005 non-map decoys must NOT truncate the map scan:
+    // the conflicting unauthenticated candidate `<urn:z-map:hidden-conflict>` is found and
+    // fails closed with ImmutableRecordConflict.
+    let err = execute_review(
+        None,
+        &ds,
+        &ds,
+        std::slice::from_ref(&decision),
+        &make_req(&ds, ActiveGrants::unrestricted()),
+        &mut read_all,
+    )
+    .unwrap_err();
+    assert!(
+        matches!(
+            err,
+            Error::Managed(ref m) if m.kind == ManagedErrorKind::ImmutableRecordConflict
+        ),
+        "conflicting map candidate behind 1005 decoys must fail closed with ImmutableRecordConflict, got {err:?}"
+    );
+
+    // 3. Remove MAPS_C from settings and detach the ORIGINAL MAPS graph itself: fallback
+    // search must fail closed rather than silently dropping map_revision to None.
+    evidence::detach(&ds, MAPS_C).expect("detach MAPS_C");
+    evidence::configure(
+        &ds,
+        &make_settings(DECISIONS_B, MAPS_B, MAP_B, MAP, &[]),
+        &Control::none(),
+    )
+    .unwrap();
+    evidence::detach(&ds, MAPS).expect("detach original MAPS");
+
+    let err = execute_review(
+        None,
+        &ds,
+        &ds,
+        std::slice::from_ref(&decision),
+        &make_req(&ds, ActiveGrants::unrestricted()),
+        &mut read_all,
+    )
+    .unwrap_err();
+    assert!(
+        matches!(
+            err,
+            Error::Managed(ref m) if m.kind == ManagedErrorKind::ImmutableRecordConflict
+        ),
+        "detaching original MAPS must fail closed rather than dropping map_revision, got {err:?}"
+    );
+}
+
+#[test]
+fn early_policy_checks_validate_stale_bounds_and_evaluate_undecided_guards_at_head() {
+    struct CommitAwareGuard {
+        allow_commit: u64,
+        graph: &'static str,
+    }
+
+    impl GuardDecision for CommitAwareGuard {
+        fn exempt(&self, snap: &Arc<Snapshot>) -> Vec<String> {
+            if snap.commit == self.allow_commit {
+                vec![self.graph.into()]
+            } else {
+                Vec::new()
+            }
+        }
+
+        fn exempt_controlled(
+            &self,
+            snap: &sparkles::access::GuardSnapshot<'_>,
+            preparation: &Preparation,
+        ) -> sparkles::Result<sparkles::access::Exemptions> {
+            let mut out = sparkles::access::Exemptions::new(preparation)?;
+            if snap.commit() == self.allow_commit {
+                out.push(self.graph)?;
+            }
+            Ok(out)
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let ds = Dataset::open(dir.path()).unwrap();
+    evidence::configure(&ds, &settings(1), &Control::none()).unwrap();
+
+    let principal = iri("urn:x-sparkles:principal:alice");
+    let mut read_all = |_: &Dataset, _: &str| Some(Arc::new(GraphAccess::all()));
+    let write_all = WriteContractRequest::new(
+        principal.clone(),
+        BranchPin::main(),
+        ActiveGrants::unrestricted(),
+    );
+
+    // Propose one claim and one identity proposal, and perform initial reviews under
+    // ordinary policy "main" v1 and matching policy "people" v1.
+    let prop_claim = execute_propose(
+        None,
+        &ds,
+        &ds,
+        &claim_batch("src-early", "occ-early", None),
+        &write_all,
+        None,
+        None,
+        None,
+        None,
+        &mut read_all,
+    )
+    .expect("claim proposal");
+    let claim_rec = prop_claim
+        .payload
+        .records
+        .iter()
+        .find(|r| r.key == "claim")
+        .unwrap()
+        .clone();
+    let claim_decision = DecisionInput {
+        key: "d-early-claim".into(),
+        target: claim_rec.iri.clone(),
+        target_digest: claim_rec.digest,
+        disposition: Disposition::Accepted,
+        supersedes: None,
+    };
+
+    let mut req_claim = write_all.clone();
+    req_claim.precondition.head = HeadPrecondition::at(ds.store().head_commit().seq);
+    req_claim.precondition.expected_policy = Some(PolicyTarget::versioned("main", 1));
+    req_claim.precondition.idempotency_key = Some("early-claim-key".into());
+    let first_claim = execute_review(
+        None,
+        &ds,
+        &ds,
+        std::slice::from_ref(&claim_decision),
+        &req_claim,
+        &mut read_all,
+    )
+    .expect("initial claim review");
+
+    let prop_id = execute_propose(
+        None,
+        &ds,
+        &ds,
+        &EvidenceInput {
+            identities: vec![IdentityInput {
+                version: RecordVersion::V1,
+                key: key("id-early"),
+                occurrence_key: key("id-early-occ"),
+                entities: vec![iri("urn:person:e1"), iri("urn:person:e2")],
+                relation: IdentityRelation::PossibleMatch,
+                preferred: Some(iri("urn:person:e1")),
+                attributed_author: iri("urn:matcher"),
+                method: Some(MethodRef {
+                    method: iri("urn:method:names"),
+                    version: key("1"),
+                }),
+            }],
+            ..Default::default()
+        },
+        &write_all,
+        None,
+        None,
+        Some(iri(IDENTITIES)),
+        None,
+        &mut read_all,
+    )
+    .expect("identity proposal");
+    let id_rec = prop_id
+        .payload
+        .records
+        .iter()
+        .find(|r| r.key == "id-early")
+        .unwrap()
+        .clone();
+    let match_decision = DecisionInput {
+        key: "d-early-match".into(),
+        target: id_rec.iri.clone(),
+        target_digest: id_rec.digest,
+        disposition: Disposition::Accepted,
+        supersedes: None,
+    };
+
+    let mut req_match = write_all.clone();
+    req_match.precondition.head = HeadPrecondition::at(ds.store().head_commit().seq);
+    req_match.precondition.expected_policy = Some(PolicyTarget::versioned("people", 1));
+    req_match.precondition.idempotency_key = Some("early-match-key".into());
+    let first_match = execute_review(
+        None,
+        &ds,
+        &ds,
+        std::slice::from_ref(&match_decision),
+        &req_match,
+        &mut read_all,
+    )
+    .expect("initial matching review");
+
+    let snap_at_v1 = ds.store().snapshot();
+    let c1 = snap_at_v1.commit;
+    let all_graphs = [
+        SOURCES, CLAIMS, IDENTITIES, DECISIONS, SUPPORTS, OUTPUT, MAPS, MAP,
+    ];
+
+    // Part A: Undecided graph-only guard on a CURRENT required graph whose exemption holds
+    // at `head` (`c1`). Raw `GraphAccess::readable` returns false while undecided, yet
+    // both ordinary and matching retries must evaluate the guard at `head` and succeed.
+    let guard_decisions = Decider(Arc::new(CommitAwareGuard {
+        allow_commit: c1,
+        graph: DECISIONS,
+    }));
+    let undecided_decisions = Arc::new(GraphAccess::graphs(
+        Graphs::Only(GraphRule::new(all_graphs, &[]))
+            .guarded_by(DECISIONS, guard_decisions.clone()),
+        Graphs::Only(GraphRule::new(all_graphs, &[])).guarded_by(DECISIONS, guard_decisions),
+    ));
+    assert!(
+        !undecided_decisions.readable(Some(&oxrdf::Term::NamedNode(iri(DECISIONS)))),
+        "raw readable() must treat undecided guard as denied before binding to head"
+    );
+
+    let mut read_undecided_dec = |_: &Dataset, _: &str| Some(undecided_decisions.clone());
+    let mut replay_claim_req = WriteContractRequest::new(
+        principal.clone(),
+        BranchPin::main(),
+        ActiveGrants::read_write(
+            Some("user:guarded-claim".into()),
+            undecided_decisions.clone(),
+            None,
+            None,
+        ),
+    );
+    replay_claim_req.precondition.head = HeadPrecondition::at(c1);
+    replay_claim_req.precondition.expected_policy = Some(PolicyTarget::versioned("main", 1));
+    replay_claim_req.precondition.idempotency_key = Some("early-claim-key".into());
+    let replayed_claim = execute_review(
+        None,
+        &ds,
+        &ds,
+        std::slice::from_ref(&claim_decision),
+        &replay_claim_req,
+        &mut read_undecided_dec,
+    )
+    .expect("undecided guard holding at head must allow ordinary review replay");
+    assert!(replayed_claim.replayed);
+    assert_eq!(
+        replayed_claim.coordinates.commit,
+        first_claim.coordinates.commit
+    );
+
+    let guard_maps = Decider(Arc::new(CommitAwareGuard {
+        allow_commit: c1,
+        graph: MAPS,
+    }));
+    let undecided_maps = Arc::new(GraphAccess::graphs(
+        Graphs::Only(GraphRule::new(all_graphs, &[])).guarded_by(MAPS, guard_maps.clone()),
+        Graphs::Only(GraphRule::new(all_graphs, &[])).guarded_by(MAPS, guard_maps),
+    ));
+    assert!(
+        !undecided_maps.readable(Some(&oxrdf::Term::NamedNode(iri(MAPS)))),
+        "raw readable() must treat undecided guard as denied before binding to head"
+    );
+
+    let mut read_undecided_maps = |_: &Dataset, _: &str| Some(undecided_maps.clone());
+    let mut replay_match_req = WriteContractRequest::new(
+        principal.clone(),
+        BranchPin::main(),
+        ActiveGrants::read_write(
+            Some("user:guarded-match".into()),
+            undecided_maps.clone(),
+            None,
+            None,
+        ),
+    );
+    replay_match_req.precondition.head = HeadPrecondition::at(c1);
+    replay_match_req.precondition.expected_policy = Some(PolicyTarget::versioned("people", 1));
+    replay_match_req.precondition.idempotency_key = Some("early-match-key".into());
+    let replayed_match = execute_review(
+        None,
+        &ds,
+        &ds,
+        std::slice::from_ref(&match_decision),
+        &replay_match_req,
+        &mut read_undecided_maps,
+    )
+    .expect("undecided guard holding at head must allow matching review replay");
+    assert!(replayed_match.replayed);
+    assert_eq!(
+        replayed_match.payload.map_revision,
+        first_match.payload.map_revision
+    );
+
+    // Part B: Stale graph-only bound exemption on a CURRENT required graph must refuse
+    // before disclosing PolicyChanged (current version = 2) for both ordinary and matching
+    // policies, independently on the branch read grant and the write grant.
+    let stale_decisions = undecided_decisions.bound(&snap_at_v1);
+    let stale_maps = undecided_maps.bound(&snap_at_v1);
+    assert!(stale_decisions.readable(Some(&oxrdf::Term::NamedNode(iri(DECISIONS)))));
+    assert!(stale_maps.readable(Some(&oxrdf::Term::NamedNode(iri(MAPS)))));
+
+    let mut v2 = settings(2);
+    v2.matching_policies.get_mut("people").unwrap().version = 2;
+    evidence::configure(&ds, &v2, &Control::none()).unwrap();
+    ds.update("INSERT DATA { <urn:early:advance> <urn:p> \"2\" }")
+        .unwrap();
+    let c2 = ds.store().head_commit().seq;
+    assert!(c2 > c1);
+
+    // Ordinary policy "main" (current version = 2, requested version = 1):
+    let mut req_v1_claim = WriteContractRequest::new(
+        principal.clone(),
+        BranchPin::main(),
+        ActiveGrants::unrestricted(),
+    );
+    req_v1_claim.precondition.head = HeadPrecondition::at(c2);
+    req_v1_claim.precondition.expected_policy = Some(PolicyTarget::versioned("main", 1));
+    req_v1_claim.precondition.idempotency_key = Some("early-claim-key".into());
+
+    let mut read_stale_dec = |_: &Dataset, _: &str| Some(stale_decisions.clone());
+    let err = execute_review(
+        None,
+        &ds,
+        &ds,
+        std::slice::from_ref(&claim_decision),
+        &req_v1_claim,
+        &mut read_stale_dec,
+    )
+    .unwrap_err();
+    assert!(
+        matches!(err, Error::Invalid(_)),
+        "stale exemption on current review graph (read grant) must refuse before PolicyChanged, got {err:?}"
+    );
+    assert!(
+        !err.to_string().contains("version 2"),
+        "stale exemption error must not disclose current policy version: {err:?}"
+    );
+
+    let mut req_v1_claim_write = WriteContractRequest::new(
+        principal.clone(),
+        BranchPin::main(),
+        ActiveGrants::read_write(
+            Some("user:stale-claim-write".into()),
+            stale_decisions.clone(),
+            None,
+            None,
+        ),
+    );
+    req_v1_claim_write.precondition.head = HeadPrecondition::at(c2);
+    req_v1_claim_write.precondition.expected_policy = Some(PolicyTarget::versioned("main", 1));
+    req_v1_claim_write.precondition.idempotency_key = Some("early-claim-key".into());
+    let err = execute_review(
+        None,
+        &ds,
+        &ds,
+        std::slice::from_ref(&claim_decision),
+        &req_v1_claim_write,
+        &mut read_all,
+    )
+    .unwrap_err();
+    assert!(
+        matches!(err, Error::Invalid(_)),
+        "stale exemption on current review graph (write grant) must refuse before PolicyChanged, got {err:?}"
+    );
+    assert!(
+        !err.to_string().contains("version 2"),
+        "stale exemption error must not disclose current policy version: {err:?}"
+    );
+
+    // Matching policy "people" (current version = 2, requested version = 1):
+    let mut req_v1_match = WriteContractRequest::new(
+        principal.clone(),
+        BranchPin::main(),
+        ActiveGrants::unrestricted(),
+    );
+    req_v1_match.precondition.head = HeadPrecondition::at(c2);
+    req_v1_match.precondition.expected_policy = Some(PolicyTarget::versioned("people", 1));
+    req_v1_match.precondition.idempotency_key = Some("early-match-key".into());
+
+    let mut read_stale_maps = |_: &Dataset, _: &str| Some(stale_maps.clone());
+    let err = execute_review(
+        None,
+        &ds,
+        &ds,
+        std::slice::from_ref(&match_decision),
+        &req_v1_match,
+        &mut read_stale_maps,
+    )
+    .unwrap_err();
+    assert!(
+        matches!(err, Error::Invalid(_)),
+        "stale exemption on current matching graph (read grant) must refuse before PolicyChanged, got {err:?}"
+    );
+    assert!(
+        !err.to_string().contains("version 2"),
+        "stale exemption error must not disclose current matching version: {err:?}"
+    );
+
+    let mut req_v1_match_write = WriteContractRequest::new(
+        principal,
+        BranchPin::main(),
+        ActiveGrants::read_write(
+            Some("user:stale-match-write".into()),
+            stale_maps.clone(),
+            None,
+            None,
+        ),
+    );
+    req_v1_match_write.precondition.head = HeadPrecondition::at(c2);
+    req_v1_match_write.precondition.expected_policy = Some(PolicyTarget::versioned("people", 1));
+    req_v1_match_write.precondition.idempotency_key = Some("early-match-key".into());
+    let err = execute_review(
+        None,
+        &ds,
+        &ds,
+        std::slice::from_ref(&match_decision),
+        &req_v1_match_write,
+        &mut read_all,
+    )
+    .unwrap_err();
+    assert!(
+        matches!(err, Error::Invalid(_)),
+        "stale exemption on current matching graph (write grant) must refuse before PolicyChanged, got {err:?}"
+    );
+    assert!(
+        !err.to_string().contains("version 2"),
+        "stale exemption error must not disclose current matching version: {err:?}"
+    );
+}
+
+#[test]
 fn cloned_physical_fallback_view_retains_historical_snapshot_credit_after_contract_drop() {
     let dir = tempfile::tempdir().unwrap();
     let ds = Dataset::open(dir.path()).unwrap();
