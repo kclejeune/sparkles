@@ -169,6 +169,48 @@ impl fmt::Debug for Id {
     }
 }
 
+/// Proven upper bound on peak heap allocation (including `String` growth scratch and
+/// owned `Term` storage) when decoding or canonically formatting an inline `xsd:double`.
+///
+/// An inline subnormal such as `f64::from_bits(0x10)` formats via `Display` to 325+
+/// decimal bytes, allocating a 528-byte formatting buffer (with up to ~792 bytes live
+/// briefly during buffer growth) plus the datatype IRI.
+pub const INLINE_DOUBLE_DECODE_PEAK_BYTES: usize = 1024;
+
+/// Proven upper bound on peak heap allocation when decoding or canonically formatting
+/// any non-double inline `Id` (`Bool`, `Int`, `Decimal`, `DateTime`, `Date`) or `BNode`.
+pub const INLINE_OTHER_DECODE_PEAK_BYTES: usize = 256;
+
+/// Proven upper bound on peak heap allocation when decoding an inline or blank-node `Id`
+/// into an owned `Term`.
+#[inline]
+pub const fn inline_decode_peak_bytes(tag: Tag) -> usize {
+    match tag {
+        Tag::Double => INLINE_DOUBLE_DECODE_PEAK_BYTES,
+        _ => INLINE_OTHER_DECODE_PEAK_BYTES,
+    }
+}
+
+/// Proven upper bound on temporary heap allocation made by [`inline_id`] while checking
+/// whether `term` has a canonical inline spelling.
+pub fn inline_id_scratch_bytes(term: &Term) -> usize {
+    let Term::Literal(l) = term else {
+        return 0;
+    };
+    let dt = l.datatype().as_str();
+    if dt == xsd::DOUBLE.as_str() {
+        INLINE_DOUBLE_DECODE_PEAK_BYTES
+    } else if dt == xsd::INTEGER.as_str()
+        || dt == xsd::DECIMAL.as_str()
+        || dt == xsd::DATE_TIME.as_str()
+        || dt == xsd::DATE.as_str()
+    {
+        INLINE_OTHER_DECODE_PEAK_BYTES
+    } else {
+        0
+    }
+}
+
 /// Try to encode a term as an inline id (no vocabulary involved).
 pub fn inline_id(term: &Term) -> Option<Id> {
     match term {

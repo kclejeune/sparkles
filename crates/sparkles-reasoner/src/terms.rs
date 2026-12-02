@@ -193,7 +193,7 @@ pub(crate) fn decode_store_term_controlled(
             .dvocab
             .with(|vocab| vocab.get(id.payload()).map(&mut decode).transpose())?,
         _ => {
-            decoded.try_grow(256)?;
+            decoded.try_grow(id::inline_decode_peak_bytes(id.tag()))?;
             snap.term(id)
         }
     };
@@ -1082,7 +1082,7 @@ impl Terms {
                 .with(|vocab| vocab.get(id.payload()).map(&mut decode).transpose())?,
             Tag::Undef | Tag::Special => None,
             _ => {
-                retained.try_grow(256)?;
+                retained.try_grow(id::inline_decode_peak_bytes(id.tag()))?;
                 self.term(raw)
             }
         };
@@ -1092,14 +1092,15 @@ impl Terms {
         Ok((term, retained))
     }
 
-    /// Estimate the heap bytes an owned decoded term for `raw` will hold without
-    /// allocating an owned `Term`, admitting any base-vocabulary reconstruction scratch
-    /// against `budget` before allocating it.
+    /// Estimate the heap bytes an owned decoded term for `raw` will hold and the peak
+    /// base-vocabulary reconstruction scratch required to decode it, without allocating an
+    /// owned `Term`, admitting any base-vocabulary scratch against `budget` before
+    /// allocating it.
     pub(crate) fn term_decode_bytes_admitted(
         &self,
         raw: u64,
         budget: &Arc<Budget>,
-    ) -> anyhow::Result<Option<usize>> {
+    ) -> anyhow::Result<Option<(usize, usize)>> {
         let id = Id(raw);
         let slot = size_of::<Term>();
         let key_bytes = |key: &[u8]| -> anyhow::Result<usize> {
@@ -1108,31 +1109,39 @@ impl Terms {
         };
         match id.tag() {
             Tag::Local => match self.table.get(id.payload()) {
-                Some(LocalTerm::Key(key)) => Ok(Some(key_bytes(key)?)),
-                Some(LocalTerm::RuleBNode(key)) => {
-                    Ok(Some(rule_bnode_label_len(key).saturating_add(slot)))
-                }
-                Some(LocalTerm::BNode) => Ok(Some(32 + slot)),
+                Some(LocalTerm::Key(key)) => Ok(Some((key_bytes(key)?, 0))),
+                Some(LocalTerm::RuleBNode(key)) => Ok(Some((
+                    rule_bnode_label_len(key).max(32).saturating_add(slot),
+                    0,
+                ))),
+                Some(LocalTerm::BNode) => Ok(Some((32 + slot, 0))),
                 _ => Ok(None),
             },
             Tag::Vocab => {
                 let scratch = std::cell::RefCell::new(Held::new(budget));
+                let peak_scratch = std::cell::Cell::new(0usize);
                 self.snap.generation.vocab.get_with_controlled_capacity(
                     id.payload(),
                     |old, new| -> anyhow::Result<()> {
-                        Ok(scratch.borrow_mut().try_set(old.saturating_add(new))?)
+                        let need = old.saturating_add(new);
+                        peak_scratch.set(peak_scratch.get().max(need));
+                        Ok(scratch.borrow_mut().try_set(need)?)
                     },
-                    |capacity| Ok(scratch.borrow_mut().try_set(capacity)?),
-                    key_bytes,
+                    |capacity| {
+                        peak_scratch.set(peak_scratch.get().max(capacity));
+                        Ok(scratch.borrow_mut().try_set(capacity)?)
+                    },
+                    |key| Ok((key_bytes(key)?, peak_scratch.get())),
                 )
             }
-            Tag::Delta => self
-                .snap
-                .generation
-                .dvocab
-                .with(|vocab| vocab.get(id.payload()).map(key_bytes).transpose()),
+            Tag::Delta => self.snap.generation.dvocab.with(|vocab| {
+                vocab
+                    .get(id.payload())
+                    .map(|key| Ok((key_bytes(key)?, 0)))
+                    .transpose()
+            }),
             Tag::Undef | Tag::Special => Ok(None),
-            _ => Ok(Some(256)),
+            _ => Ok(Some((id::inline_decode_peak_bytes(id.tag()), 0))),
         }
     }
 

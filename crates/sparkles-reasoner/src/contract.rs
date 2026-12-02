@@ -1637,20 +1637,19 @@ fn verify_rdf_graph_parity_budgeted(
 }
 
 /// Approximate heap bytes owned by an RDF [`Term`], iteratively descending into nested
-/// RDF 1.2 triple terms and including literal datatype/language allocations.
-pub(crate) fn term_approx_bytes(term: &Term) -> usize {
+/// RDF 1.2 triple terms without allocating, including literal datatype/language storage.
+pub(crate) fn term_approx_bytes(mut cur: &Term) -> usize {
     let mut total = 0usize;
-    let mut stack = vec![term];
-    while let Some(cur) = stack.pop() {
+    loop {
         match cur {
             Term::NamedNode(n) => {
-                total = total.saturating_add(n.as_str().len());
+                return total.saturating_add(n.as_str().len());
             }
             Term::BlankNode(b) => {
-                total = total.saturating_add(b.as_str().len());
+                return total.saturating_add(b.as_str().len());
             }
             Term::Literal(l) => {
-                total = total
+                return total
                     .saturating_add(l.value().len())
                     .saturating_add(l.language().map_or(0, str::len))
                     .saturating_add(l.datatype().as_str().len())
@@ -1666,11 +1665,10 @@ pub(crate) fn term_approx_bytes(term: &Term) -> usize {
                     .saturating_add(s)
                     .saturating_add(inner.predicate.as_str().len())
                     .saturating_add(32);
-                stack.push(&inner.object);
+                cur = &inner.object;
             }
         }
     }
-    total
 }
 
 pub(crate) fn triple_approx_bytes(t: &Triple) -> usize {
@@ -1797,7 +1795,7 @@ pub(crate) fn decode_snapshot_term_admitted(
             .with(|vocab| vocab.get(id.payload()).map(&mut decode).transpose())?,
         Tag::Undef | Tag::Special | Tag::Local => None,
         _ => {
-            retained.try_grow(256)?;
+            retained.try_grow(sparkles_core::id::inline_decode_peak_bytes(id.tag()))?;
             snap.term(id)
         }
     };
@@ -4893,7 +4891,7 @@ mod tests {
         let terms = crate::terms::Terms::new(snap.clone());
         let b6 = Budget::new(Some(32 << 10));
         let (r6, _p6, l6) = crate::alloc_probe::peak_and_largest_of(|| {
-            let bytes = terms
+            let (bytes, _scratch) = terms
                 .term_decode_bytes_admitted(inferred_ids[2].0, &b6)?
                 .expect("stored literal");
             let mut ct_held = Held::new(&b6);
@@ -4977,5 +4975,451 @@ mod tests {
             largest_local < 128 << 10,
             "local-vocabulary growth must refuse before allocating the 256 KiB encoded key (largest={largest_local})"
         );
+    }
+
+    #[test]
+    fn r5_p1_emitted_change_delta_decode_stays_within_single_payload_and_admits_vocab_scratch() {
+        let store = Store::in_memory(StoreOptions::default());
+        let big_payload = "D".repeat(1 << 20);
+        let s_node = NamedNode::new_unchecked("http://ex.org/s");
+        let p_in = NamedNode::new_unchecked("http://ex.org/p");
+        let p_out = NamedNode::new_unchecked("http://ex.org/q");
+        let big_lit = Term::Literal(oxrdf::Literal::new_simple_literal(big_payload));
+
+        // Seed the 1 MiB literal into the delta vocabulary (`Tag::Delta`) and `ex:q` as well.
+        {
+            let mut txn = store.write();
+            let mut labels = std::collections::HashMap::new();
+            let q1 = Quad::new(
+                s_node.clone(),
+                p_in.clone(),
+                big_lit.clone(),
+                GraphName::DefaultGraph,
+            );
+            let q2 = Quad::new(
+                s_node.clone(),
+                p_out.clone(),
+                Term::NamedNode(NamedNode::new_unchecked("http://ex.org/seed")),
+                GraphName::DefaultGraph,
+            );
+            let enc1 = txn.encode_quad(&q1, &mut labels).unwrap();
+            let enc2 = txn.encode_quad(&q2, &mut labels).unwrap();
+            txn.insert(enc1).unwrap();
+            txn.insert(enc2).unwrap();
+            txn.commit().unwrap();
+        }
+
+        let snap = store.snapshot();
+        let s_id = snap.lookup_iri(s_node.as_str()).unwrap();
+        let q_id = snap.lookup_iri(p_out.as_str()).unwrap();
+        let lit_id = snap
+            .lookup_key(&sparkles_core::id::term_key(&big_lit))
+            .unwrap();
+        assert_eq!(lit_id.tag(), Tag::Delta);
+
+        // Part A: Real `prepare_changes` + `apply_changes` emission path for a 1 MiB
+        // delta-vocabulary literal under a 1.5 MiB cap (admits one payload, excludes two).
+        let derived = [s_id.0, q_id.0, lit_id.0];
+        let mut g = crate::graph::Graph::default();
+        g.try_add_batch(vec![derived]).unwrap();
+        let closure =
+            crate::incremental::Closure::new(g, crate::terms::Terms::new(snap.clone())).unwrap();
+        let exec = crate::pool::Exec::admit(Some(1), None, None).unwrap();
+
+        let cap = 1536 << 10; // 1.5 MiB: admits one 1 MiB payload, excludes two (2 MiB).
+        let budget = Budget::new(Some(cap));
+        let mut txn = store.write();
+        let (res, peak, largest) =
+            crate::alloc_probe::peak_and_largest_of(|| -> anyhow::Result<_> {
+                let prepared = crate::prepare_changes(
+                    &exec,
+                    &txn,
+                    &snap,
+                    &closure,
+                    std::iter::once(&derived),
+                    &budget,
+                    usize::MAX,
+                    true,
+                    true,
+                )?;
+                crate::apply_changes(&mut txn, &snap, &closure, prepared)
+            });
+        let written =
+            res.expect("borrowed delta decode must fit one 1 MiB payload under 1.5 MiB cap");
+        assert!(
+            budget.peak() <= cap,
+            "budget peak ({}) exceeded 1.5 MiB cap ({cap})",
+            budget.peak()
+        );
+        assert!(
+            peak < cap && largest < cap,
+            "real prepare_changes + apply_changes allocated >= 1.5 MiB (peak={peak}, largest={largest}); delta decode must not copy key into a second 1 MiB Vec"
+        );
+        let (decoded, _held) = written
+            .change_triples
+            .expect("captured decoded change triples");
+        assert_eq!(decoded.len(), 1);
+        assert_eq!(decoded[0].1, 1);
+        assert_eq!(decoded[0].0.object, big_lit);
+        drop(txn);
+
+        // Part B: Base-vocabulary (`Tag::Vocab`) overlapping decode scratch is admitted in
+        // `prepare_changes` while all output credit is live and BEFORE writer mutation.
+        let vocab_store = Store::in_memory(StoreOptions::default());
+        let v_lit = Term::Literal(oxrdf::Literal::new_simple_literal("V".repeat(256 << 10)));
+        {
+            let mut txn = vocab_store.write();
+            let mut labels = std::collections::HashMap::new();
+            let q1 = Quad::new(
+                s_node.clone(),
+                p_in.clone(),
+                v_lit.clone(),
+                GraphName::DefaultGraph,
+            );
+            let q2 = Quad::new(
+                s_node.clone(),
+                p_out.clone(),
+                Term::NamedNode(NamedNode::new_unchecked("http://ex.org/seed")),
+                GraphName::DefaultGraph,
+            );
+            let enc1 = txn.encode_quad(&q1, &mut labels).unwrap();
+            let enc2 = txn.encode_quad(&q2, &mut labels).unwrap();
+            txn.insert(enc1).unwrap();
+            txn.insert(enc2).unwrap();
+            txn.commit().unwrap();
+        }
+        vocab_store.compact().unwrap();
+        let vsnap = vocab_store.snapshot();
+        let vs_id = vsnap.lookup_iri(s_node.as_str()).unwrap();
+        let vq_id = vsnap.lookup_iri(p_out.as_str()).unwrap();
+        let vlit_id = vsnap
+            .lookup_key(&sparkles_core::id::term_key(&v_lit))
+            .unwrap();
+        assert_eq!(vlit_id.tag(), Tag::Vocab);
+
+        let vderived = [vs_id.0, vq_id.0, vlit_id.0];
+        let mut vg = crate::graph::Graph::default();
+        vg.try_add_batch(vec![vderived]).unwrap();
+        let vclosure =
+            crate::incremental::Closure::new(vg, crate::terms::Terms::new(vsnap.clone())).unwrap();
+        // 384 KiB admits either the 256 KiB vocab scratch OR the 256 KiB output credit alone,
+        // but excludes both overlapping (~512 KiB).
+        let overlap_cap = Budget::new(Some(384 << 10));
+        let vtxn = vocab_store.write();
+        let err = crate::prepare_changes(
+            &exec,
+            &vtxn,
+            &vsnap,
+            &vclosure,
+            std::iter::once(&vderived),
+            &overlap_cap,
+            usize::MAX,
+            true,
+            true,
+        )
+        .err()
+        .expect("overlapping base-vocab scratch + output credit must refuse in prepare_changes");
+        assert!(
+            err.downcast_ref::<crate::budget::MemoryExceeded>()
+                .is_some(),
+            "expected MemoryExceeded, got: {err:#}"
+        );
+        assert!(
+            !vtxn.is_dirty(),
+            "prepare_changes refusal must leave writer transaction completely clean"
+        );
+    }
+
+    #[test]
+    fn r5_p1_subnormal_inline_double_decode_and_reference_output_respect_tight_cap() {
+        let store = Store::in_memory(StoreOptions::default());
+        let subnormal = oxsdatatypes::Double::from(f64::from_bits(0x10));
+        let lit =
+            oxrdf::Literal::new_typed_literal(subnormal.to_string(), oxrdf::vocab::xsd::DOUBLE);
+        assert!(
+            lit.value().len() >= 320,
+            "expected 325-byte subnormal decimal spelling, got {}",
+            lit.value().len()
+        );
+        let term = Term::Literal(lit.clone());
+        let id = sparkles_core::id::inline_id(&term).expect("f64::from_bits(0x10) must inline");
+        assert_eq!(id.tag(), Tag::Double);
+
+        let s_node = NamedNode::new_unchecked("http://ex.org/s");
+        let p_in = NamedNode::new_unchecked("http://ex.org/p");
+        let p_out = NamedNode::new_unchecked("http://ex.org/q");
+        {
+            let mut txn = store.write();
+            let mut labels = std::collections::HashMap::new();
+            let q = Quad::new(
+                s_node.clone(),
+                p_in.clone(),
+                term.clone(),
+                GraphName::DefaultGraph,
+            );
+            let enc = txn.encode_quad(&q, &mut labels).unwrap();
+            assert_eq!(enc[2], id);
+            txn.insert(enc).unwrap();
+            txn.commit().unwrap();
+        }
+        let snap = store.snapshot();
+
+        // 1. Snapshot decoder under a tight 512-byte cap refuses BEFORE allocating the
+        //    528-byte formatting buffer, and succeeds under the proven 1024-byte peak bound.
+        let tight = Budget::new(Some(512));
+        let (r_snap_tight, p_snap_tight, l_snap_tight) =
+            crate::alloc_probe::peak_and_largest_of(|| {
+                decode_snapshot_term_admitted(&snap, id, Some(&tight))
+            });
+        assert!(
+            r_snap_tight
+                .unwrap_err()
+                .downcast_ref::<crate::budget::MemoryExceeded>()
+                .is_some()
+        );
+        assert!(
+            p_snap_tight < 256 && l_snap_tight < 256,
+            "snapshot decoder must refuse subnormal double before 528-byte formatting allocation (peak={p_snap_tight}, largest={l_snap_tight})"
+        );
+
+        let bound = Budget::new(Some(sparkles_core::id::INLINE_DOUBLE_DECODE_PEAK_BYTES));
+        let (decoded_snap, held_snap) =
+            decode_snapshot_term_admitted(&snap, id, Some(&bound)).unwrap();
+        assert_eq!(decoded_snap, Some(term.clone()));
+        drop(held_snap);
+
+        // 2. `Terms::term_admitted` and `term_decode_bytes_admitted` refuse under 512 bytes
+        //    and succeed under 1024 bytes without tripping `debug_assert!(live <= retained)`.
+        let terms = crate::terms::Terms::new(snap.clone());
+        let (r_term_tight, p_term_tight, l_term_tight) =
+            crate::alloc_probe::peak_and_largest_of(|| terms.term_admitted(id.0, &tight));
+        assert!(
+            r_term_tight
+                .unwrap_err()
+                .downcast_ref::<crate::budget::MemoryExceeded>()
+                .is_some()
+        );
+        assert!(
+            p_term_tight < 256 && l_term_tight < 256,
+            "Terms::term_admitted must refuse subnormal double before 528-byte formatting allocation (peak={p_term_tight}, largest={l_term_tight})"
+        );
+
+        let (decoded_term, _held_term) = terms.term_admitted(id.0, &bound).unwrap();
+        assert_eq!(decoded_term, Some(term.clone()));
+        let (sized_bytes, scratch_bytes) = terms
+            .term_decode_bytes_admitted(id.0, &bound)
+            .unwrap()
+            .expect("inline double size");
+        assert!(sized_bytes >= sparkles_core::id::INLINE_DOUBLE_DECODE_PEAK_BYTES);
+        assert_eq!(scratch_bytes, 0);
+
+        // 3. Ordinary reference output (`infer_with_exec` and `infer_set_with_exec`) renders
+        //    the subnormal inline double without hitting the debug assertion, and refuses
+        //    cleanly under a cap strictly below its measured peak.
+        let profile = Profile::Rules(
+            "@prefix ex: <http://ex.org/> . [r: (?x ex:p ?y) -> (?x ex:q ?y)]".to_string(),
+        );
+        let expected_triple = Triple::new(s_node, p_out, term);
+
+        let probe_opts = ReasonOptions {
+            max_memory: Some(256 << 10),
+            ..ReasonOptions::default()
+        };
+        let (out_vec, rep_vec) =
+            crate::infer_with_extras(snap.clone(), &profile, &Extras::default(), &probe_opts)
+                .unwrap();
+        assert_eq!(out_vec, vec![expected_triple.clone()]);
+
+        let tight_vec_opts = ReasonOptions {
+            max_memory: Some((rep_vec.peak_bytes as usize).saturating_sub(256)),
+            ..ReasonOptions::default()
+        };
+        let err_vec =
+            crate::infer_with_extras(snap.clone(), &profile, &Extras::default(), &tight_vec_opts)
+                .unwrap_err();
+        assert!(
+            err_vec
+                .downcast_ref::<crate::budget::MemoryExceeded>()
+                .is_some(),
+            "infer_with_exec under tight cap must return MemoryExceeded, got: {err_vec:#}"
+        );
+
+        let set_budget = Budget::new(Some(256 << 10));
+        let (out_set, _set_held, rep_set) = crate::infer_set_with_extras(
+            snap.clone(),
+            &profile,
+            &Extras::default(),
+            &probe_opts,
+            &set_budget,
+        )
+        .unwrap();
+        assert!(out_set.contains(&expected_triple));
+        assert_eq!(out_set.len(), 1);
+
+        let tight_set_cap = (rep_set.peak_bytes as usize).saturating_sub(256);
+        let tight_set_budget = Budget::new(Some(tight_set_cap));
+        let tight_set_opts = ReasonOptions {
+            max_memory: Some(tight_set_cap),
+            ..ReasonOptions::default()
+        };
+        let err_set = crate::infer_set_with_extras(
+            snap,
+            &profile,
+            &Extras::default(),
+            &tight_set_opts,
+            &tight_set_budget,
+        )
+        .unwrap_err();
+        assert!(
+            err_set
+                .downcast_ref::<crate::budget::MemoryExceeded>()
+                .is_some(),
+            "infer_set_with_exec under tight cap must return MemoryExceeded, got: {err_set:#}"
+        );
+    }
+
+    #[test]
+    fn r5_p1_record_program_settled_vocab_capacity_follow_on_and_alloc_free_compile_bytes() {
+        let store = Store::in_memory(StoreOptions::default());
+        let snap = store.snapshot();
+        let control = Control::none();
+        let cx = RuleCx {
+            new: snap.clone(),
+            old: snap.clone(),
+            added: &[],
+            removed: &[],
+            control: &control,
+        };
+
+        // 1. `term_approx_bytes` (even on nested RDF 1.2 triple terms) and
+        //    `RuleProgram::compile_bytes` are strictly allocation-free.
+        let inner = Triple::new(
+            NamedNode::new_unchecked("http://ex.org/a"),
+            NamedNode::new_unchecked("http://ex.org/b"),
+            Term::Literal(oxrdf::Literal::new_simple_literal("nested")),
+        );
+        let nested_term = Term::Triple(Box::new(Triple::new(
+            NamedNode::new_unchecked("http://ex.org/outer"),
+            NamedNode::new_unchecked("http://ex.org/rel"),
+            Term::Triple(Box::new(inner)),
+        )));
+        let (approx_sz, approx_peak, approx_largest) =
+            crate::alloc_probe::peak_and_largest_of(|| term_approx_bytes(&nested_term));
+        assert!(approx_sz > 0);
+        assert_eq!(
+            (approx_peak, approx_largest),
+            (0, 0),
+            "term_approx_bytes must not allocate"
+        );
+
+        // 230 distinct unstored constants cross 225 keys (keys cap=256, map cap=448).
+        let mut many_const_rules = String::from("@prefix ex: <http://ex.org/> .\n");
+        for i in 0..230usize {
+            many_const_rules.push_str(&format!("[r{i}: (?x ex:p ?y) -> (?x ex:k{i} ?y)]\n"));
+        }
+        let parsed = crate::parse_rules(&many_const_rules).unwrap();
+        let (compile_res, compile_peak, compile_largest) =
+            crate::alloc_probe::peak_and_largest_of(|| RuleProgram::compile_bytes(&parsed));
+        let compile_bytes = compile_res.unwrap();
+        assert!(compile_bytes > 0);
+        assert_eq!(
+            (compile_peak, compile_largest),
+            (0, 0),
+            "RuleProgram::compile_bytes must be strictly allocation-free"
+        );
+
+        // 2. Physical-capacity regression just after local table growth (225+ distinct keys)
+        //    and a follow-on admission while the grown table remains live.
+        let unlimited = Budget::unlimited();
+        let (mut prog, mut held) = RuleProgram::new_budgeted(&parsed, &unlimited).unwrap();
+        prog.begin_budgeted(&cx, &mut held).unwrap();
+        assert!(prog.terms_key_count() >= 225);
+        assert_eq!(held.bytes(), prog.heap_bytes());
+        assert!(
+            prog.terms_table_bytes() >= 14_864,
+            "settled local table credit ({}) must cover >= 14,864 physical bytes at 225+ keys",
+            prog.terms_table_bytes()
+        );
+
+        let settled = prog.heap_bytes();
+        // While the grown table remains live, a budget of `settled + 512` admits the settled
+        // program (including its full grown Vec + HashMap capacities) and must refuse a
+        // follow-on 1024-byte admission.
+        let follow_budget = Budget::new(Some(settled + 512));
+        let _live_prog = Held::try_new(&follow_budget, settled).unwrap();
+        assert!(
+            Held::try_new(&follow_budget, 1024).is_err(),
+            "follow-on admission must not fit into undercharged headroom while grown table is live"
+        );
+
+        // 3. Canonical-literal formatting scratch admission BEFORE `id::inline_id` during
+        //    `RuleProgram::begin_budgeted` for the subnormal `f64::from_bits(0x10)` double.
+        let dbl_store = Store::in_memory(StoreOptions::default());
+        {
+            let mut txn = dbl_store.write();
+            let mut labels = std::collections::HashMap::new();
+            for p in ["http://ex.org/p", "http://ex.org/q"] {
+                let q = Quad::new(
+                    NamedNode::new_unchecked("http://ex.org/seed"),
+                    NamedNode::new_unchecked(p),
+                    Term::NamedNode(NamedNode::new_unchecked("http://ex.org/v")),
+                    GraphName::DefaultGraph,
+                );
+                let enc = txn.encode_quad(&q, &mut labels).unwrap();
+                txn.insert(enc).unwrap();
+            }
+            txn.commit().unwrap();
+        }
+        let dsnap = dbl_store.snapshot();
+        let dcx = RuleCx {
+            new: dsnap.clone(),
+            old: dsnap.clone(),
+            added: &[],
+            removed: &[],
+            control: &control,
+        };
+        let subnormal = oxsdatatypes::Double::from(f64::from_bits(0x10));
+        let dbl_rule_text = format!(
+            "@prefix ex: <http://ex.org/> . @prefix xsd: <http://www.w3.org/2001/XMLSchema#> .\n\
+             [r: (?x ex:p ?y) -> (?x ex:q \"{}\"^^xsd:double)]",
+            subnormal
+        );
+        let dbl_rules = crate::parse_rules(&dbl_rule_text).unwrap();
+        let (mut probe_prog, _probe_held) =
+            RuleProgram::new_budgeted(&dbl_rules, &Budget::unlimited()).unwrap();
+        let before_resolve = probe_prog.heap_bytes();
+        // Use a small finite cap (16 KiB -> 1-byte `Budget` step) so `probe_b.peak()` measures
+        // exact byte-level resolution peak without the 16 KiB `MAX_STEP` slack of unlimited budgets.
+        let probe_b = Budget::new(Some(16 << 10));
+        let mut probe_h = Held::try_new(&probe_b, before_resolve).unwrap();
+        probe_prog.begin_budgeted(&dcx, &mut probe_h).unwrap();
+        let resolve_peak = probe_b.peak();
+
+        // Build a fresh program with cap `resolve_peak - 512`: leaves room for resolution
+        // buffers + stored IRI lookups, but strictly less than the 1024-byte inline-double
+        // formatting scratch.
+        let (mut dbl_prog, _dbl_held) =
+            RuleProgram::new_budgeted(&dbl_rules, &Budget::unlimited()).unwrap();
+        let tight_dbl = Budget::new(Some(resolve_peak.saturating_sub(512)));
+        let mut tight_dbl_held = Held::try_new(&tight_dbl, dbl_prog.heap_bytes()).unwrap();
+        let (res_dbl, _peak_dbl, largest_dbl) = crate::alloc_probe::peak_and_largest_of(|| {
+            dbl_prog.begin_budgeted(&dcx, &mut tight_dbl_held)
+        });
+        assert!(
+            res_dbl
+                .unwrap_err()
+                .downcast_ref::<crate::budget::MemoryExceeded>()
+                .is_some()
+        );
+        assert!(
+            largest_dbl < 512,
+            "inline double constant must refuse before allocating the 528-byte formatting buffer (largest={largest_dbl})"
+        );
+        // With the full `resolve_peak` budget, resolution succeeds cleanly.
+        let exact_dbl = Budget::new(Some(resolve_peak));
+        let mut exact_dbl_held = Held::try_new(&exact_dbl, dbl_prog.heap_bytes()).unwrap();
+        dbl_prog
+            .begin_budgeted(&dcx, &mut exact_dbl_held)
+            .expect("inline double resolution fits at exact measured peak");
     }
 }

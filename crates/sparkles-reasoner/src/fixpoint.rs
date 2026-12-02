@@ -897,7 +897,14 @@ impl RuleProgram {
                                         Ok(())
                                     }
                                 },
-                                |n| program_held.try_grow(n).map_err(anyhow::Error::from),
+                                |admit, n| {
+                                    if admit {
+                                        program_held.try_grow(n).map_err(anyhow::Error::from)
+                                    } else {
+                                        program_held.shrink(n);
+                                        Ok(())
+                                    }
+                                },
                                 || anyhow::anyhow!("rule-program local term size overflow"),
                             )?;
                             consts.push(id);
@@ -1017,6 +1024,16 @@ impl RuleProgram {
     /// Borrow the encoded vocabulary key of a `Tag::Local` id owned by this program.
     pub(crate) fn local_key_bytes(&self, index: usize) -> Option<&[u8]> {
         self.terms.key_bytes(index)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn terms_table_bytes(&self) -> u64 {
+        self.terms.table_bytes()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn terms_key_count(&self) -> usize {
+        self.terms.key_count()
     }
 
     /// Bind `t` into `b` by pattern `pat`, or `false` when it does not match.

@@ -2106,7 +2106,7 @@ struct Done {
 
 /// What a run wrote to the inferred graph.
 #[derive(Default)]
-struct Written {
+pub(crate) struct Written {
     added: u64,
     removed: u64,
     /// triples in the inferred graph after the run
@@ -2167,16 +2167,62 @@ struct FinishOutcome {
     zset_unavailable_reason: Option<String>,
 }
 
-/// Decode a triple of store/transaction IDs using `snap` with uncommitted `dvocab` visible.
-fn decode_txn_triple(decode_snap: &Snapshot, ids: [Id; 3]) -> anyhow::Result<Triple> {
-    let s = decode_snap.term(ids[0]).ok_or_else(|| {
+/// Decode a single store/transaction term without copying delta-vocabulary keys into a
+/// temporary `Vec<u8>` and with base-vocabulary reconstruction scratch charged to
+/// `decode_scratch` (already pre-admitted in [`prepare_changes`]).
+fn decode_txn_term(
+    decode_snap: &Snapshot,
+    id: Id,
+    decode_scratch: &mut Held,
+) -> anyhow::Result<Option<Term>> {
+    match id.tag() {
+        Tag::Vocab => {
+            let scratch = std::cell::RefCell::new(decode_scratch);
+            decode_snap.generation.vocab.get_with_controlled_capacity(
+                id.payload(),
+                |old, new| -> anyhow::Result<()> {
+                    let need = old.saturating_add(new);
+                    let mut held = scratch.borrow_mut();
+                    let cur = held.bytes();
+                    if need > cur {
+                        held.try_grow(need - cur)?;
+                    }
+                    Ok(())
+                },
+                |capacity| -> anyhow::Result<()> {
+                    let mut held = scratch.borrow_mut();
+                    let cur = held.bytes();
+                    if capacity > cur {
+                        held.try_grow(capacity - cur)?;
+                    }
+                    Ok(())
+                },
+                |key| Ok(sparkles_core::id::key_to_term(key)),
+            )
+        }
+        Tag::Delta => Ok(decode_snap
+            .generation
+            .dvocab
+            .with(|vocab| vocab.get(id.payload()).map(sparkles_core::id::key_to_term))),
+        Tag::Undef | Tag::Special | Tag::Local => Ok(None),
+        _ => Ok(decode_snap.term(id)),
+    }
+}
+
+/// Decode a triple of store/transaction IDs using borrowed delta keys and pre-admitted
+/// base-vocabulary reconstruction scratch.
+fn decode_txn_triple(
+    decode_snap: &Snapshot,
+    ids: [Id; 3],
+    decode_scratch: &mut Held,
+) -> anyhow::Result<Triple> {
+    let s = decode_txn_term(decode_snap, ids[0], decode_scratch)?.ok_or_else(|| {
         anyhow::anyhow!("staged subject id {:?} missing from transaction", ids[0])
     })?;
-    let p = decode_snap.term(ids[1]).ok_or_else(|| {
+    let p = decode_txn_term(decode_snap, ids[1], decode_scratch)?.ok_or_else(|| {
         anyhow::anyhow!("staged predicate id {:?} missing from transaction", ids[1])
     })?;
-    let o = decode_snap
-        .term(ids[2])
+    let o = decode_txn_term(decode_snap, ids[2], decode_scratch)?
         .ok_or_else(|| anyhow::anyhow!("staged object id {:?} missing from transaction", ids[2]))?;
     let s = match s {
         Term::NamedNode(n) => oxrdf::NamedOrBlankNode::NamedNode(n),
@@ -2510,13 +2556,17 @@ fn store_ids(
             match stored.get(&x) {
                 Some(&id) => id,
                 None => {
-                    let id = match terms.local(x) {
-                        Some(LocalTerm::Key(k)) => txn.intern_key(&k)?,
-                        Some(LocalTerm::BNode | LocalTerm::RuleBNode(_)) => txn.new_bnode(),
-                        Some(LocalTerm::Tail(_)) => {
-                            anyhow::bail!("a relation tail {x:#x} reached the store")
+                    let id = if let Some(k) = terms.local_key(x) {
+                        txn.intern_key(k)?
+                    } else {
+                        match terms.local(x) {
+                            Some(LocalTerm::Key(k)) => txn.intern_key(&k)?,
+                            Some(LocalTerm::BNode | LocalTerm::RuleBNode(_)) => txn.new_bnode(),
+                            Some(LocalTerm::Tail(_)) => {
+                                anyhow::bail!("a relation tail {x:#x} reached the store")
+                            }
+                            None => anyhow::bail!("dangling local term id {x:#x}"),
                         }
-                        None => anyhow::bail!("dangling local term id {x:#x}"),
                     };
                     stored.insert(x, id);
                     id
@@ -2953,7 +3003,7 @@ const PAR_PROBES: usize = 256;
 
 /// Prepared, fully memory-admitted write plan for [`INFERRED_GRAPH`], computed without
 /// mutating `txn` so any budget refusal before [`apply_changes`] leaves `txn` clean.
-struct PreparedChanges {
+pub(crate) struct PreparedChanges {
     graph: Option<Id>,
     before: u64,
     insert: Vec<[u64; 3]>,
@@ -2963,12 +3013,14 @@ struct PreparedChanges {
     _held: Held,
     change_held: Option<Held>,
     change_triples_held: Option<Held>,
+    decode_scratch_held: Option<Held>,
 }
 
 /// Prepare the incremental changes to [`INFERRED_GRAPH`] and admit all required write,
-/// Z-set, and decoded-delta buffers under `budget` without mutating `txn`.
+/// Z-set, decoded-delta, and overlapping base-vocabulary scratch buffers under `budget`
+/// without mutating `txn`.
 #[allow(clippy::too_many_arguments)]
-fn prepare_changes<'a>(
+pub(crate) fn prepare_changes<'a>(
     exec: &pool::Exec,
     txn: &sparkles_core::store::WriteTxn<'_>,
     snap: &Snapshot,
@@ -3105,7 +3157,7 @@ fn prepare_changes<'a>(
     } else {
         None
     };
-    let change_triples_held = if capture_change_triples {
+    let (change_triples_held, decode_scratch_held) = if capture_change_triples {
         let mut ct_held = Held::try_new(
             budget,
             total_changes
@@ -3120,26 +3172,28 @@ fn prepare_changes<'a>(
                 e
             }
         };
+        let mut max_vocab_scratch = 0usize;
         for t in delete.iter().chain(&insert) {
-            let s_bytes = c
+            let s = c
                 .terms
                 .term_decode_bytes_admitted(t[0], budget)
                 .map_err(wrap_ctx)?;
-            let p_bytes = c
+            let p = c
                 .terms
                 .term_decode_bytes_admitted(t[1], budget)
                 .map_err(wrap_ctx)?;
-            let o_bytes = c
+            let o = c
                 .terms
                 .term_decode_bytes_admitted(t[2], budget)
                 .map_err(wrap_ctx)?;
-            if let (Some(sb), Some(pb), Some(ob)) = (s_bytes, p_bytes, o_bytes) {
+            if let (Some((sb, ss)), Some((pb, ps)), Some((ob, os))) = (s, p, o) {
                 if !matches!(c.terms.kind(t[0]), terms::Kind::Iri | terms::Kind::BNode) {
                     anyhow::bail!("staged triple has non-subject term");
                 }
                 if c.terms.kind(t[1]) != terms::Kind::Iri {
                     anyhow::bail!("staged triple has non-IRI predicate");
                 }
+                max_vocab_scratch = max_vocab_scratch.max(ss).max(ps).max(os);
                 let triple_bytes = size_of::<Triple>()
                     .saturating_add(sb)
                     .saturating_add(pb)
@@ -3150,9 +3204,14 @@ fn prepare_changes<'a>(
                     .map_err(|e| e.with_context(context()))?;
             }
         }
-        Some(ct_held)
+        // Admit the overlapping base-vocabulary decode scratch WHILE all output credit in
+        // `ct_held` is live and BEFORE `apply_changes` mutates `txn`, so any refusal leaves
+        // `txn` clean for automatic fallback.
+        let decode_scratch =
+            Held::try_new(budget, max_vocab_scratch).map_err(|e| e.with_context(context()))?;
+        (Some(ct_held), Some(decode_scratch))
     } else {
-        None
+        (None, None)
     };
     Ok(PreparedChanges {
         graph,
@@ -3164,11 +3223,12 @@ fn prepare_changes<'a>(
         _held: held,
         change_held,
         change_triples_held,
+        decode_scratch_held,
     })
 }
 
 /// Apply an already memory-admitted [`PreparedChanges`] plan to `txn`.
-fn apply_changes(
+pub(crate) fn apply_changes(
     txn: &mut sparkles_core::store::WriteTxn<'_>,
     snap: &Snapshot,
     c: &incremental::Closure,
@@ -3184,6 +3244,7 @@ fn apply_changes(
         _held,
         change_held,
         change_triples_held,
+        decode_scratch_held,
     } = prepared;
     let mut w = Written::default();
     let total_changes = insert.len() + delete.len();
@@ -3217,13 +3278,13 @@ fn apply_changes(
     if capture_change_triples
         && let Some((entries, _)) = &change
         && let Some(ct_held) = change_triples_held
+        && let Some(mut decode_scratch) = decode_scratch_held
     {
-        let mut decode_snap = snap.clone();
-        decode_snap.dvocab_len = u64::MAX;
         let mut decoded = Vec::with_capacity(entries.len());
         for &(ids, weight) in entries {
-            decoded.push((decode_txn_triple(&decode_snap, ids)?, weight));
+            decoded.push((decode_txn_triple(snap, ids, &mut decode_scratch)?, weight));
         }
+        drop(decode_scratch);
         w.change_triples = Some((decoded, ct_held));
     }
     w.change = if report_change { change } else { None };

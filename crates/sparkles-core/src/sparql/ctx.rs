@@ -8454,8 +8454,9 @@ mod charge_tests {
     fn circuit_vocab_checked_insert_covers_long_keys_and_refuses_before_mutation() {
         let store = Store::in_memory(StoreOptions::default());
         let long_key = format!("\"{}\x00", "a".repeat(256));
-        let expected_retained =
-            crate::incr::terms::Terms::key_retained_bytes(long_key.len()).unwrap();
+        let mut probe_terms = crate::incr::terms::Terms::default();
+        probe_terms.push_local_key(long_key.as_bytes());
+        let expected_retained = probe_terms.bytes();
         assert!(expected_retained > long_key.len() as u64 + 96);
 
         // 1. Direct checked insertion into an attached empty circuit term table with a key
