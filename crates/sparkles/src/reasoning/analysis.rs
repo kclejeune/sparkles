@@ -1,5 +1,6 @@
 //! Shared controls and isolated states for entailment diffs and justifications.
 
+use super::memory::Memory;
 use crate::Dataset;
 use crate::access::GraphAccess;
 use crate::error::{ComponentError, Error, Result};
@@ -199,22 +200,49 @@ pub(crate) fn view(snapshot: &Arc<Snapshot>, options: &AnalysisOptions) -> Resul
     }
 }
 
-pub(crate) fn input_graphs(
+pub(crate) fn input_graphs_controlled(
     snapshot: &Arc<Snapshot>,
     program: &AnalysisProgram,
     options: &AnalysisOptions,
-) -> Vec<crate::id::Id> {
-    let readable = |graph| {
-        options
-            .access
-            .as_ref()
-            .is_none_or(|access| access.bound(snapshot).readable_id(snapshot, graph))
-    };
-    sparkles_reasoner::inputs::resolve_readable(snapshot, &program.inputs, &readable)
-        .ids(snapshot)
-        .into_iter()
-        .filter(|&graph| readable(graph))
-        .collect()
+    control: &AnalysisControl,
+    max_memory: Option<usize>,
+    memory_parent: Option<sparkles_reasoner::ParentHandle>,
+) -> Result<(Vec<crate::id::Id>, usize)> {
+    let bound = options
+        .access
+        .as_ref()
+        .filter(|access| !access.reads_all())
+        .map(|access| access.bound(snapshot));
+    let mut check = || control.check().map_err(anyhow::Error::new);
+    sparkles_reasoner::inputs::resolve_ids_controlled_with_parent(
+        snapshot,
+        &program.inputs,
+        bound.as_deref(),
+        max_memory,
+        memory_parent,
+        &mut check,
+    )
+    .map_err(|error| materialization_error(control, error))
+}
+
+pub(crate) fn graph_refs_controlled(
+    snapshot: &Snapshot,
+    graphs: &[crate::id::Id],
+    extra: &[sparkles_reasoner::GraphRef],
+    max_memory: Option<usize>,
+    memory_parent: Option<sparkles_reasoner::ParentHandle>,
+    control: &AnalysisControl,
+) -> Result<(Vec<sparkles_reasoner::GraphRef>, usize)> {
+    let mut check = || control.check().map_err(anyhow::Error::new);
+    sparkles_reasoner::inputs::graph_refs_controlled_with_parent(
+        snapshot,
+        graphs,
+        extra,
+        max_memory,
+        memory_parent,
+        &mut check,
+    )
+    .map_err(|error| materialization_error(control, error))
 }
 
 pub(crate) type Facts = std::collections::BTreeMap<String, [oxrdf::Term; 3]>;
@@ -233,6 +261,77 @@ pub(crate) struct State {
     pub diagnostics: sparkles_reasoner::diagnostics::DiagnosticsReport,
     pub bytes: usize,
     pub warnings: Vec<String>,
+    _memory: Memory,
+    _diagnostics_memory: sparkles_reasoner::diagnostics::DiagnosticMemory,
+}
+
+fn hold_state(
+    limit: Option<usize>,
+    bytes: &mut usize,
+    memory: &mut Memory,
+    additional: usize,
+) -> Result<()> {
+    hold(limit, bytes, additional)?;
+    memory.grow(additional as u64)
+}
+
+fn literal_typing_bytes(typings: &sparkles_reasoner::diagnostics::GuardedLiteralTypings) -> usize {
+    typings
+        .facts
+        .iter()
+        .map(|(literal, datatype)| {
+            128 + literal.value().len() * 2
+                + literal.language().map_or(0, str::len) * 2
+                + literal.datatype().as_str().len() * 2
+                + datatype.as_str().len() * 2
+        })
+        .sum()
+}
+
+fn diagnostic_bytes(finding: &sparkles_reasoner::diagnostics::Finding) -> usize {
+    use sparkles_reasoner::diagnostics::Evidence;
+    256 + finding.message.len()
+        + crate::explain::term_bytes(&finding.focus)
+        + finding
+            .evidence
+            .iter()
+            .map(|(name, evidence)| {
+                name.len()
+                    + match evidence {
+                        Evidence::One(term) => crate::explain::term_bytes(term),
+                        Evidence::Many(terms) => terms.iter().map(crate::explain::term_bytes).sum(),
+                    }
+            })
+            .sum::<usize>()
+}
+
+fn decode_fact(
+    snapshot: &Snapshot,
+    quad: &[crate::id::Id; 4],
+    control: &AnalysisControl,
+    scratch: &mut Memory,
+) -> Result<[oxrdf::Term; 3]> {
+    let mut term = |i| {
+        super::memory::term(snapshot, quad[i], scratch, &mut || control.check())
+            .map_err(share_error)?
+            .ok_or_else(|| Error::Corrupt("an entailment fact has an unknown term".into()))
+    };
+    let triple = [term(0)?, term(1)?, term(2)?];
+    scratch
+        .grow(triple.iter().map(crate::explain::term_bytes).sum::<usize>() as u64 * 2)
+        .map_err(share_error)?;
+    Ok(triple)
+}
+
+/// A decoding scratch that passes the limit of its analysis share has passed the
+/// analysis's memory limit. A refusal of the shared server memory stays as it is.
+pub(crate) fn share_error(error: Error) -> Error {
+    match error {
+        Error::BudgetExceeded(b) if b.kind == crate::BudgetKind::Memory => budget(format!(
+            "the entailment analysis passed its memory limit: {b}"
+        )),
+        error => error,
+    }
 }
 
 pub(crate) fn hold(limit: Option<usize>, bytes: &mut usize, additional: usize) -> Result<()> {
@@ -258,6 +357,11 @@ pub(crate) fn stored(
     retained: usize,
 ) -> Result<State> {
     use sparkles_reasoner::diagnostics::{DiagnoseOptions, DiagnosticControls, MAX_LIMIT};
+    let pool = dataset.state().pool.clone();
+    let parent = pool
+        .as_ref()
+        .map(crate::sparql::pool::QueryPool::work_parent);
+    let mut memory = Memory::new(None, parent.clone());
     let cache = &dataset.state().closure;
     let share = options.max_memory.map(|limit| {
         limit
@@ -265,7 +369,7 @@ pub(crate) fn stored(
             .saturating_sub(control.witness_memory.unwrap_or(0))
             / 8
     });
-    let typings = sparkles_reasoner::literal_typings_controlled(
+    let typings = sparkles_reasoner::literal_typings_controlled_guarded(
         dataset.store(),
         snapshot.commit,
         Some(cache),
@@ -274,56 +378,65 @@ pub(crate) fn stored(
             cancel: Some(control.cancel.clone()),
             max_memory: share.map(|bytes| bytes as u64),
             access: None,
+            memory_parent: pool.as_ref().map(|p| p.work_parent()),
         },
     )
     .map_err(|error| materialization_error(control, error))?;
     let summary_complete = typings.is_some();
     let typings = typings.unwrap_or_default();
-    let graphs = input_graphs(snapshot, program, options);
-    let inferred = snapshot.lookup_iri(super::INFERRED_GRAPH);
     let mut asserted = Facts::new();
     let mut closure = Facts::new();
-    let mut bytes = typings
-        .facts
-        .iter()
-        .map(|(literal, datatype)| {
-            128 + literal.to_string().len() * 2 + datatype.as_str().len() * 2
-        })
-        .sum();
-    hold(share, &mut bytes, 0)?;
+    let typings_bytes = literal_typing_bytes(&typings);
+    let mut bytes = 0;
+    hold(share, &mut bytes, typings_bytes)?;
+    let (graphs, graphs_bytes) = input_graphs_controlled(
+        snapshot,
+        program,
+        options,
+        control,
+        share.map(|limit| limit.saturating_sub(bytes)),
+        pool.as_ref().map(|p| p.work_parent()),
+    )?;
+    hold_state(share, &mut bytes, &mut memory, graphs_bytes)?;
+    let inferred = snapshot.lookup_iri(super::INFERRED_GRAPH);
     snapshot.for_each_quad(|quad| {
         control.check()?;
         let input = graphs.contains(&quad[3]);
         if !input && Some(quad[3]) != inferred {
             return Ok(());
         }
-        let triple = [
-            snapshot.term(quad[0]).unwrap(),
-            snapshot.term(quad[1]).unwrap(),
-            snapshot.term(quad[2]).unwrap(),
-        ];
+        let mut scratch = Memory::new(share.map(|n| n as u64), parent.clone());
+        let triple = decode_fact(snapshot, quad, control, &mut scratch)?;
         let key = fact_key(&triple);
         if input && !asserted.contains_key(&key) {
-            hold(share, &mut bytes, fact_bytes(&key, &triple))?;
+            hold_state(share, &mut bytes, &mut memory, fact_bytes(&key, &triple))?;
             asserted.insert(key.clone(), triple.clone());
         }
         if let std::collections::btree_map::Entry::Vacant(entry) = closure.entry(key) {
-            hold(share, &mut bytes, fact_bytes(entry.key(), &triple))?;
+            hold_state(
+                share,
+                &mut bytes,
+                &mut memory,
+                fact_bytes(entry.key(), &triple),
+            )?;
             entry.insert(triple);
         }
         Ok(())
     })?;
-    let mut names: Vec<_> = graphs
-        .iter()
-        .filter_map(|graph| {
-            if *graph == crate::id::Id::DEFAULT_GRAPH {
-                Some("default".to_string())
-            } else {
-                match snapshot.term(*graph) {
-                    Some(oxrdf::Term::NamedNode(node)) => Some(node.into_string()),
-                    _ => None,
-                }
-            }
+    let (graph_refs, names_bytes) = graph_refs_controlled(
+        snapshot,
+        &graphs,
+        &[],
+        share.map(|limit| limit.saturating_sub(bytes)),
+        pool.as_ref().map(|p| p.work_parent()),
+        control,
+    )?;
+    hold_state(share, &mut bytes, &mut memory, names_bytes)?;
+    let mut names: Vec<_> = graph_refs
+        .into_iter()
+        .map(|graph| match graph {
+            sparkles_reasoner::GraphRef::Default => "default".to_string(),
+            sparkles_reasoner::GraphRef::Named(name) => name,
         })
         .collect();
     if names.is_empty() {
@@ -337,24 +450,27 @@ pub(crate) fn stored(
             }
         }
     }
-    let mut diagnostics = sparkles_reasoner::diagnostics::diagnose_controlled(
-        snapshot.clone(),
-        &DiagnoseOptions {
-            graphs: names,
-            inferences: true,
-            limit: MAX_LIMIT,
-            timeout: control.remaining(),
-            ..Default::default()
-        },
-        Some(&typings),
-        &DiagnosticControls {
-            deadline: control.deadline,
-            cancel: Some(control.cancel.clone()),
-            max_memory: share.map(|bytes| bytes as u64 / 2),
-            access: options.access.clone(),
-        },
-    )
-    .map_err(|error| control.error(crate::handles::from_anyhow(error)))?;
+    let (mut diagnostics, diagnostics_memory) =
+        sparkles_reasoner::diagnostics::diagnose_controlled_guarded(
+            snapshot.clone(),
+            &DiagnoseOptions {
+                graphs: names,
+                inferences: true,
+                limit: MAX_LIMIT,
+                timeout: control.remaining(),
+                grant: pool.as_ref().map(|p| Arc::new(p.empty_grant())),
+                ..Default::default()
+            },
+            Some(&typings),
+            &DiagnosticControls {
+                deadline: control.deadline,
+                cancel: Some(control.cancel.clone()),
+                max_memory: share.map(|bytes| bytes as u64 / 2),
+                access: options.access.clone(),
+                memory_parent: pool.as_ref().map(|p| p.work_parent()),
+            },
+        )
+        .map_err(|error| diagnostic_error(control, error))?;
     if !summary_complete
         && let Some(check) = diagnostics
             .checks
@@ -370,18 +486,17 @@ pub(crate) fn stored(
         }
     }
     for finding in &diagnostics.findings {
-        hold(
-            share,
-            &mut bytes,
-            256 + super::diff::finding_key(finding).len() * 2 + finding.message.len(),
-        )?;
+        hold(share, &mut bytes, diagnostic_bytes(finding))?;
     }
+    drop(typings);
     Ok(State {
         asserted,
         closure,
         diagnostics,
-        bytes,
+        bytes: bytes - typings_bytes,
         warnings: Vec::new(),
+        _memory: memory,
+        _diagnostics_memory: diagnostics_memory,
     })
 }
 
@@ -396,6 +511,20 @@ fn materialization_error(control: &AnalysisControl, error: anyhow::Error) -> Err
     } else {
         control.error(crate::handles::from_anyhow(error))
     }
+}
+
+/// A diagnostic report that passes the limit of its analysis share, either its own
+/// local limit or an enclosing memory share, has passed the analysis's memory limit.
+/// Cancellation, the deadline and a refusal of the shared server memory or of graph
+/// ownership keep their own errors.
+pub(crate) fn diagnostic_error(control: &AnalysisControl, error: anyhow::Error) -> Error {
+    if let Err(stopped) = control.check() {
+        return stopped;
+    }
+    if let Some(error) = error.downcast_ref::<sparkles_reasoner::MemoryLimitExceeded>() {
+        return budget(error.to_string());
+    }
+    control.error(share_error(crate::handles::from_anyhow(error)))
 }
 
 /// Full-closure fallback on a private writable copy. Data and blank identities come
@@ -428,11 +557,9 @@ fn analyze_with_cache_limit(
     checks: &[String],
     cache_limit: Option<usize>,
 ) -> Result<State> {
-    use crate::id::Id;
     use sparkles_reasoner::{GraphRef, ImportMode};
     control.check()?;
     let snapshot = view(snapshot, options)?;
-    let graphs = input_graphs(&snapshot, program, options);
     let available = options
         .max_memory
         .map(|limit| {
@@ -443,12 +570,25 @@ fn analyze_with_cache_limit(
                 .ok_or_else(|| budget("the retained analysis result exhausts its memory limit"))
         })
         .transpose()?;
+    let pool = dataset.state().pool.clone();
+    let parent = pool
+        .as_ref()
+        .map(crate::sparql::pool::QueryPool::work_parent);
+    let mut memory = Memory::new(None, parent.clone());
     // The data copy, reasoner, diagnostic query and retained output each have a
     // separate share. Their overlapping lifetimes stay inside one request grant.
     let share = available.map(|bytes| bytes / 8);
+    let (graphs, graphs_bytes) = input_graphs_controlled(
+        &snapshot,
+        program,
+        options,
+        control,
+        share,
+        pool.as_ref().map(|p| p.work_parent()),
+    )?;
     let copied = dataset
         .store()
-        .copy_view_to_memory(
+        .copy_view_to_memory_with_parent(
             &snapshot,
             crate::store::StoreOptions {
                 max_memory_bytes: share.map(|bytes| bytes as u64),
@@ -458,6 +598,7 @@ fn analyze_with_cache_limit(
                 ..Default::default()
             },
             &control.write_options(),
+            parent.clone(),
             |quad| {
                 Ok(graphs.contains(&quad[3]) && subset.is_none_or(|subset| subset.contains(quad)))
             },
@@ -468,9 +609,10 @@ fn analyze_with_cache_limit(
     let witnesses = control
         .witnesses
         .get_or_init(|| {
-            sparkles_reasoner::analysis::WitnessMap::new(
+            sparkles_reasoner::analysis::WitnessMap::with_memory_parent(
                 ordinal,
                 control.witness_memory,
+                pool.as_ref().map(|p| p.work_parent()),
                 control.cancel.clone(),
                 control.deadline,
             )
@@ -486,52 +628,59 @@ fn analyze_with_cache_limit(
             program.inputs
         ),
     )
-    .map_err(|error| control.error(budget(error.to_string())))?;
+    .map_err(|error| materialization_error(control, error))?;
     let copied = Dataset::from_store_with(
         copied,
         crate::DatasetOptions {
-            closure_cache_triples: cache_limit.unwrap_or(super::DEFAULT_CLOSURE_CACHE_TRIPLES),
+            closure_cache_triples: cache_limit.unwrap_or(0),
             ..Default::default()
         },
     );
     let before = copied.store().snapshot();
     let mut asserted = Facts::new();
     let mut bytes = 0;
+    hold_state(share, &mut bytes, &mut memory, graphs_bytes)?;
     before.for_each_quad(|quad| {
         control.check()?;
-        let triple = [
-            before.term(quad[0]).unwrap(),
-            before.term(quad[1]).unwrap(),
-            before.term(quad[2]).unwrap(),
-        ];
+        let mut scratch = Memory::new(share.map(|n| n as u64), parent.clone());
+        let triple = decode_fact(&before, quad, control, &mut scratch)?;
         let key = fact_key(&triple);
         if let std::collections::btree_map::Entry::Vacant(entry) = asserted.entry(key) {
-            hold(share, &mut bytes, fact_bytes(entry.key(), &triple))?;
+            hold_state(
+                share,
+                &mut bytes,
+                &mut memory,
+                fact_bytes(entry.key(), &triple),
+            )?;
             entry.insert(triple);
         }
         Ok(())
     })?;
     drop(before);
-    let mut selected: Vec<_> = graphs
-        .iter()
-        .filter_map(|graph| {
-            if *graph == Id::DEFAULT_GRAPH {
-                Some(GraphRef::Default)
-            } else {
-                match snapshot.term(*graph) {
-                    Some(oxrdf::Term::NamedNode(node)) => Some(GraphRef::Named(node.into_string())),
-                    _ => None,
-                }
-            }
-        })
-        .collect();
+    let (mut selected, selected_bytes) = graph_refs_controlled(
+        &snapshot,
+        &graphs,
+        &[],
+        share.map(|limit| limit.saturating_sub(bytes)),
+        pool.as_ref().map(|p| p.work_parent()),
+        control,
+    )?;
+    hold_state(share, &mut bytes, &mut memory, selected_bytes)?;
     if selected.is_empty() {
         selected.push(GraphRef::Default);
     }
-    let input_names: Vec<_> = selected
-        .iter()
-        .map(|graph| graph.as_str().to_string())
-        .collect();
+    let mut input_names = Vec::new();
+    for graph in &selected {
+        control.check()?;
+        let name = graph.as_str();
+        hold_state(
+            share,
+            &mut bytes,
+            &mut memory,
+            std::mem::size_of::<String>() + name.len(),
+        )?;
+        input_names.push(name.to_string());
+    }
     let request = sparkles_reasoner::ReasonOptions {
         analysis: Some(context.clone()),
         inputs: Inputs {
@@ -541,6 +690,7 @@ fn analyze_with_cache_limit(
             location_mapping: Default::default(),
         },
         max_memory: share,
+        memory_parent: pool.as_ref().map(|p| p.work_parent()),
         max_inferred: options
             .max_inferred
             .unwrap_or(sparkles_reasoner::DEFAULT_MAX_INFERRED),
@@ -555,7 +705,9 @@ fn analyze_with_cache_limit(
         &program.extras,
         sparkles_reasoner::Incremental {
             since: None,
-            cache: Some(&copied.state().closure),
+            cache: cache_limit
+                .filter(|limit| *limit > 0)
+                .map(|_| &copied.state().closure),
         },
         &request,
     )
@@ -565,74 +717,61 @@ fn analyze_with_cache_limit(
     let mut closure = Facts::new();
     snapshot.for_each_quad(|quad| {
         control.check()?;
-        let triple = [
-            snapshot.term(quad[0]).unwrap(),
-            snapshot.term(quad[1]).unwrap(),
-            snapshot.term(quad[2]).unwrap(),
-        ];
+        let mut scratch = Memory::new(share.map(|n| n as u64), parent.clone());
+        let triple = decode_fact(&snapshot, quad, control, &mut scratch)?;
         let key = fact_key(&triple);
         if let std::collections::btree_map::Entry::Vacant(entry) = closure.entry(key) {
-            hold(share, &mut bytes, fact_bytes(entry.key(), &triple))?;
+            hold_state(
+                share,
+                &mut bytes,
+                &mut memory,
+                fact_bytes(entry.key(), &triple),
+            )?;
             entry.insert(triple);
         }
         Ok(())
     })?;
     let typings = context
-        .take_literal_typings(snapshot.commit)
+        .take_literal_typings_guarded(snapshot.commit)
         .ok_or_else(|| budget("the analysis did not retain its generalized diagnostics"))?;
-    hold(
-        share,
-        &mut bytes,
-        typings
-            .facts
-            .iter()
-            .map(|(literal, datatype)| {
-                128 + literal.to_string().len() * 2 + datatype.as_str().len() * 2
-            })
-            .sum(),
-    )?;
-    let diagnostics = sparkles_reasoner::diagnostics::diagnose_controlled(
-        snapshot,
-        &sparkles_reasoner::diagnostics::DiagnoseOptions {
-            checks: checks.to_vec(),
-            inferences: true,
-            graphs: input_names,
-            limit: sparkles_reasoner::diagnostics::MAX_LIMIT,
-            timeout: control.remaining(),
-            prefixes: dataset.store().prefixes().into_iter().collect(),
-            ..Default::default()
-        },
-        Some(&typings),
-        &sparkles_reasoner::diagnostics::DiagnosticControls {
-            deadline: control.deadline,
-            cancel: Some(control.cancel.clone()),
-            max_memory: available.map(|bytes| (bytes / 16) as u64),
-            access: None,
-        },
-    )
-    .map_err(|error| control.error(crate::handles::from_anyhow(error)))?;
+    let typings_bytes = literal_typing_bytes(&typings);
+    hold(share, &mut bytes, typings_bytes)?;
+    let (diagnostics, diagnostics_memory) =
+        sparkles_reasoner::diagnostics::diagnose_controlled_guarded(
+            snapshot,
+            &sparkles_reasoner::diagnostics::DiagnoseOptions {
+                checks: checks.to_vec(),
+                inferences: true,
+                graphs: input_names,
+                limit: sparkles_reasoner::diagnostics::MAX_LIMIT,
+                timeout: control.remaining(),
+                prefixes: dataset.store().prefixes().into_iter().collect(),
+                grant: pool.as_ref().map(|p| Arc::new(p.empty_grant())),
+                ..Default::default()
+            },
+            Some(&typings),
+            &sparkles_reasoner::diagnostics::DiagnosticControls {
+                deadline: control.deadline,
+                cancel: Some(control.cancel.clone()),
+                max_memory: available.map(|bytes| (bytes / 16) as u64),
+                access: None,
+                memory_parent: pool.as_ref().map(|p| p.work_parent()),
+            },
+        )
+        .map_err(|error| diagnostic_error(control, error))?;
     control.check()?;
     for finding in &diagnostics.findings {
-        let mut size = 256 + finding.message.len() + crate::explain::term_bytes(&finding.focus);
-        for (name, evidence) in &finding.evidence {
-            size += name.len();
-            size += match evidence {
-                sparkles_reasoner::diagnostics::Evidence::One(term) => {
-                    crate::explain::term_bytes(term)
-                }
-                sparkles_reasoner::diagnostics::Evidence::Many(terms) => {
-                    terms.iter().map(crate::explain::term_bytes).sum()
-                }
-            };
-        }
-        hold(share, &mut bytes, size)?;
+        hold(share, &mut bytes, diagnostic_bytes(finding))?;
     }
+    drop(typings);
     Ok(State {
         asserted,
         closure,
         diagnostics,
-        bytes,
+        bytes: bytes - typings_bytes,
         warnings: outcome.warnings,
+        _memory: memory,
+        _diagnostics_memory: diagnostics_memory,
     })
 }
 
@@ -774,7 +913,14 @@ mod review_regressions {
     use super::*;
     #[test]
     fn declined_optional_cache_does_not_erase_generalized_diagnostics() {
-        let dataset = Dataset::memory();
+        let pool = crate::sparql::pool::QueryPool::new(16 << 20);
+        let dataset = Dataset::from_store_with(
+            crate::store::Store::in_memory(Default::default()),
+            crate::DatasetOptions {
+                pool: Some(pool.clone()),
+                ..Default::default()
+            },
+        );
         dataset
             .update("INSERT DATA {<urn:s> <urn:p> <urn:o> . <urn:literal> <urn:value> \"abc\"}")
             .unwrap();
@@ -801,6 +947,32 @@ mod review_regressions {
                 .any(|finding| finding.check == "literal-not-in-datatype"),
             "optional caching lost an entailed literal typing conflict"
         );
+        let diagnostics = state
+            .diagnostics
+            .findings
+            .iter()
+            .map(diagnostic_bytes)
+            .sum::<usize>();
+        assert_eq!(state.bytes, state._memory.bytes() as usize + diagnostics);
+        // The grounded and generalized versions have identical retained RDF facts.
+        // The generalized literal typing must not get a second state reservation.
+        let plain = analyze(
+            &dataset,
+            &dataset.store().snapshot(),
+            &AnalysisProgram {
+                profile: Profile::Rules(
+                    "[identity: (<urn:s> <urn:p> <urn:o>) -> (<urn:s> <urn:p> <urn:o>)]".into(),
+                ),
+                ..program
+            },
+            &options,
+            &control,
+            0,
+            None,
+            &[],
+        )
+        .unwrap();
+        assert_eq!(state._memory.bytes(), plain._memory.bytes());
     }
     #[test]
     fn cancellation_during_diagnostic_capture_is_not_a_memory_refusal() {
@@ -817,5 +989,40 @@ mod review_regressions {
         };
         let error = materialization_error(&control, anyhow::Error::new(capture));
         assert!(matches!(error, Error::Cancelled), "{error}");
+    }
+
+    #[test]
+    fn diagnostic_refusals_keep_cancellation_and_shared_memory_and_map_local_memory() {
+        let refusal = |kind| {
+            anyhow::Error::new(Error::BudgetExceeded(crate::Budget {
+                kind,
+                limit: 1024,
+                requested: 2048,
+            }))
+        };
+        let is_budget = |error: &Error| matches!(error, Error::Component(c) if c.code == super::super::explain::REASONING_BUDGET);
+        let control = AnalysisControl::new(&AnalysisOptions::default()).unwrap();
+        let local = sparkles_reasoner::MemoryLimitExceeded {
+            limit: 1024,
+            context: " while retaining the report scope".into(),
+        };
+        let error = diagnostic_error(&control, anyhow::Error::new(local.clone()));
+        assert!(is_budget(&error), "{error:?}");
+        let error = diagnostic_error(&control, refusal(crate::BudgetKind::Memory));
+        assert!(is_budget(&error), "{error:?}");
+        let error = diagnostic_error(&control, refusal(crate::BudgetKind::ServerMemory));
+        assert!(
+            matches!(&error, Error::BudgetExceeded(b) if b.kind == crate::BudgetKind::ServerMemory),
+            "{error:?}"
+        );
+        let caller = Arc::new(AtomicBool::new(false));
+        let control = AnalysisControl::new(&AnalysisOptions {
+            cancel: Some(caller.clone()),
+            ..Default::default()
+        })
+        .unwrap();
+        caller.store(true, Ordering::Relaxed);
+        let error = diagnostic_error(&control, anyhow::Error::new(local));
+        assert!(matches!(error, Error::Cancelled), "{error:?}");
     }
 }

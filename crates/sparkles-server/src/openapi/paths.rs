@@ -253,6 +253,26 @@ fn write_ok(o: Op, status: &str) -> Op {
     o.resp_ref(status, "WriteDone")
 }
 
+fn license_warning() -> J {
+    json!({
+        "description": "Present under the warn policy when the exported data could not be cleared for redistribution.",
+        "schema": str_enum(&["license-policy-warning"]),
+    })
+}
+
+fn license_task(o: Op) -> Op {
+    o.resp_h(
+        "202",
+        "The task was started. Follow it at `/$/tasks/{id}`.",
+        Some(json!({ "application/json": { "schema": sref("Task") } })),
+        json!({
+            "Location": { "description": "Where to follow the result.", "schema": s() },
+            "Sparkles-License-Warning": license_warning(),
+        }),
+    )
+    .errors(&[403])
+}
+
 /// The shared responses of `components.responses`.
 pub(super) fn shared_responses() -> Map<String, J> {
     let mut m = Map::new();
@@ -271,6 +291,7 @@ pub(super) fn shared_responses() -> Map<String, J> {
             "headers": {
                 "ETag": { "description": "A weak tag naming the commit and the serialization.", "schema": { "type": "string" } },
                 "Sparkles-Commit": { "description": "The commit read.", "schema": { "type": "integer" } },
+                "Sparkles-License-Warning": license_warning(),
             },
             "content": rdf(),
         }),
@@ -383,7 +404,7 @@ fn graph_store(p: &mut Paths, route: &'static str, prefix: &str, methods: &[Meth
     };
     let read = |m: Method, suffix: &str, summary: &str| {
         let o = op(m, route, &format!("{prefix}{suffix}"), "Graph Store", summary)
-            .doc("Reads a graph, or the whole dataset as N-Quads or TriG when no graph is named. The `ETag` names the commit read.")
+            .doc("Reads a graph, or the whole dataset as N-Quads or TriG when no graph is named. The `ETag` names the commit read. The licence policy can refuse the read with `403 license-policy-refused`.")
             .see("per-dataset-sparql-protocol-fuseki-compatible");
         selector(o)
             .params(&[
@@ -394,9 +415,17 @@ fn graph_store(p: &mut Paths, route: &'static str, prefix: &str, methods: &[Meth
                 "ifNoneMatch",
                 "acceptDatetime",
             ])
+            .param("licensePolicy")
             .resp_ref("200", "GraphRead")
-            .resp("304", "Not modified (`If-None-Match`).", None)
-            .errors(&[400, 410, 412, 507])
+            .resp_h(
+                "304",
+                "Not modified (`If-None-Match`).",
+                None,
+                json!({
+                    "Sparkles-License-Warning": license_warning(),
+                }),
+            )
+            .errors(&[400, 403, 410, 412, 507])
     };
     for m in methods {
         let o = match *m {
@@ -537,8 +566,82 @@ pub(super) fn add_all(p: &mut Paths) {
     openapi(p);
 }
 
+/// Source load and vocabulary management from spec C30.
+fn source_manager(p: &mut Paths) {
+    let tag = "Catalog";
+    let base =
+        |method, route, id, summary| op(method, route, id, tag, summary).see("source-manager");
+    let write = |operation: Op| {
+        operation
+            .param("ifMatch")
+            .errors(&[400, 403, 404, 408, 409, 412, 413, 502, 503, 507])
+    };
+    let manifest_commit = |operation: Op| operation.param("commit");
+    p.add(
+        base(
+            GET,
+            "/$/sources",
+            "listCatalogSources",
+            "List catalog sources",
+        )
+        .doc("Lists source resources and their versions. Needs server admin.")
+        .json("200", "Catalog sources.", "ResourceList")
+        .errors(&[403, 503]),
+    );
+    p.add(
+        base(
+            POST,
+            "/$/sources/plan",
+            "planCatalogLoad",
+            "Plan a source load",
+        )
+        .doc("Resolves pinned single-graph distributions without downloading. Needs server admin.")
+        .json_body(true, "SourceRecipe")
+        .json("200", "Resolved plan.", "SourceLoadPlan")
+        .errors(&[400, 403, 404, 503]),
+    );
+    p.add(base(POST, "/$/sources/harvest", "harvestCatalogSources", "Preview harvested catalog entries")
+        .doc("Reads supplied metadata and returns source candidates or Qleverfile inputs. Needs server admin.")
+        .json_body(true, "SourceHarvestRequest").json("200", "Harvest preview.", "SourceHarvestPreview")
+        .errors(&[400, 403, 413]));
+    p.add(write(base(POST, "/$/sources/{ds}/load", "loadCatalogSources", "Replace graphs from pinned sources")
+        .doc("Verifies downloads and atomically replaces the recipe's named graphs on main. Needs server admin, Query access and Upload access to every target graph.")
+        .json_body(true, "SourceRecipe").json("200", "Commit and manifest.", "SourceLoadResult")));
+    p.add(manifest_commit(base(GET, "/$/sources/{ds}/manifests/{commit}", "getSourceLoadManifest", "Read a source load manifest")
+        .doc("Checks the manifest against its commit annotation. Needs server admin and full Query access on main.")
+        .json("200", "Recorded provenance.", "SourceLoadManifest").errors(&[400, 403, 404, 503])));
+    p.add(write(manifest_commit(base(POST, "/$/sources/{ds}/manifests/{commit}/reload", "reloadCatalogSources", "Reload graphs from a source manifest")
+        .doc("Uses the same pins, checksums and graph targets to make a new replacement commit on main. Needs server admin, full Query access and Upload access to every target graph.")
+        .json("200", "Commit and manifest.", "SourceLoadResult"))));
+    p.add(
+        base(
+            GET,
+            "/$/resources/{id}/versions/{version}/recipe",
+            "getCatalogRecipe",
+            "Get a dataset version's recipe",
+        )
+        .doc("Builds a recipe from the version's graph sources. Needs server admin.")
+        .json("200", "Dataset recipe.", "SourceRecipe")
+        .errors(&[400, 403, 404, 503]),
+    );
+    p.add(base(GET, "/$/resources/{id}/versions/{version}/lock", "getSourceImportLock", "Export a pinned import lock")
+        .doc("Returns transitive imports in stable order with version record digests. Needs server admin.")
+        .json("200", "Import lock.", "SourceImportLock").errors(&[400, 403, 404, 409, 503]));
+    p.add(base(POST, "/$/resources/{id}/versions/{version}/lock", "checkSourceImportLock", "Verify a pinned import lock")
+        .doc("Checks the document version, pins and digests against the current catalog. Needs server admin.")
+        .json_body(true, "SourceImportLock").json("200", "Verified import lock.", "SourceImportLock")
+        .errors(&[400, 403, 404, 409, 503]));
+    p.add(write(base(POST, "/$/resources/{id}/versions/{version}/bundle/{ds}", "installVocabularyBundle", "Install pinned vocabulary graphs and prefixes")
+        .doc("Replaces the named graph of each pinned vocabulary in the bundle and installs its prefixes on main. Needs server admin, Query access and Upload access to every target graph.")
+        .json("200", "Commit and manifest.", "SourceLoadResult")));
+    p.add(write(base(POST, "/$/resources/{id}/mint/{ds}", "mintVocabularyIri", "Mint a vocabulary IRI")
+        .doc("Uses the vocabulary's policy and records the reservation in a dedicated graph on main. Needs Query access to the whole dataset and Update access to the reservation graph.")
+        .json_body(true, "VocabularyIriMintRequest").json("200", "Reserved IRI and commit.", "VocabularyIriReservation")));
+}
+
 /// The resource catalog of spec C30.
 fn resources(p: &mut Paths) {
+    source_manager(p);
     let tag = "Catalog";
     let rdf_or_json = || {
         let mut m = Map::new();
@@ -664,6 +767,22 @@ fn resources(p: &mut Paths) {
             .errors(&[404, 409, 503]),
     );
     p.add(
+        op(GET, "/$/resources/{id}/recipes", "getVocabularyRecipes", tag, "Export PURL or w3id redirection recipes")
+            .doc("Generates Apache `.htaccess` rules (for `w3id.org` or a self-hosted domain) or PURL redirection recipes for a vocabulary resource's hosted namespaces and version IRIs. Representation negotiation is delegated to Sparkles. Returns `text/plain` by default or JSON on `Accept: application/json` or `format=json`. Needs server `admin`.")
+            .see("linked-data-publishing")
+            .query("kind", str_enum(&["w3id", "htaccess", "purl"]), "Recipe target (`w3id` by default).")
+            .query("base", s(), "Public `http(s)` base URL of this Sparkles server.")
+            .query("mount", s(), "Optional `.htaccess` directory mount to strip from `RewriteRule` patterns (defaults to the shared first path segment for `w3id`, or site root for `htaccess`).")
+            .query("format", str_enum(&["text", "json"]), "Response format (`text` by default).")
+            .resp_h("200", "The generated recipe.", Some(json!({
+                "text/plain": text(),
+                "application/json": { "schema": sref("RecipeExport") },
+            })), json!({
+                "Vary": { "description": "`Accept`.", "schema": s() },
+            }))
+            .errors(&[400, 404, 409, 503]),
+    );
+    p.add(
         op(POST, "/$/resources/{id}/install/{ds}", "installVocabularyPrefixes", tag, "Install a vocabulary's prefixes")
             .doc("Binds the namespaces of the vocabulary and of the vocabularies its current version imports as prefixes of the dataset in one settings write, which honours the operator's locks and the prefix limit. A prefix the dataset binds to another IRI is `409 prefix-conflict` unless `replace=true`. Needs `admin` on the dataset.")
             .see("vocabulary-resources")
@@ -671,6 +790,271 @@ fn resources(p: &mut Paths) {
             .json("200", "What the write bound.", "PrefixInstall")
             .errors(&[400, 403, 404, 409, 503]),
     );
+    let ld_content = || {
+        json!({
+            "text/html": text(),
+            "text/turtle": text(),
+            "application/ld+json": text(),
+            "application/rdf+xml": text(),
+            "application/n-triples": text(),
+        })
+    };
+    let ld_headers = json!({
+        "Vary": { "description": "`Accept`.", "schema": s() },
+        "Link": { "description": "Alternate representation links (and `rel=\"original\"` for historical snapshots of live IRIs).", "schema": s() },
+        "Sparkles-Describe-Truncated": { "description": "`true` when the bounded DESCRIBE reached its triple or term limit.", "schema": s() },
+        "Sparkles-At": { "description": "Resolved point-in-time selector when reading a single dataset's pinned snapshot or historical state.", "schema": s() },
+        "Sparkles-Head": { "description": "Current head commit sequence of the resolved dataset when reading a historical state.", "schema": s() },
+        "Memento-Datetime": { "description": "HTTP-date timestamp of the resolved historical commit (RFC 7089).", "schema": s() },
+        "Content-Security-Policy": { "description": "Script-free Content Security Policy sent on `text/html` responses.", "schema": s() },
+        "Sparkles-License-Warning": license_warning(),
+    });
+    let ld_redirect_headers = json!({
+        "Location": { "description": "The document URL for the negotiated representation.", "schema": s() },
+        "Vary": { "description": "`Accept`.", "schema": s() },
+        "Sparkles-License-Warning": license_warning(),
+    });
+    let ld_format = str_enum(&["html", "turtle", "jsonld", "rdfxml", "ntriples"]);
+    let ld_not_acceptable = json!({ "application/json": { "schema": sref("Error") } });
+    let ld_vary_header = json!({
+        "Vary": { "description": "`Accept`.", "schema": s() },
+    });
+    let ld_common = |o: Op| {
+        o.see("linked-data-publishing")
+            .query("format", ld_format.clone(), "Override `Accept` negotiation (`html`, `turtle`, `jsonld`, `rdfxml` or `ntriples`).")
+            .query("version", s(), "Catalog version name to resolve against its pinned snapshot.")
+            .param("at")
+            .param("describe")
+            .param("describeLabels")
+            .param("describeReifiers")
+            .param("describeMaxTriples")
+            .param("describeMaxDepth")
+            .resp_h("200", "The negotiated HTML or bounded DESCRIBE RDF representation.", Some(ld_content()), ld_headers.clone())
+            .resp_h("406", "No supported representation matches `Accept`.", Some(ld_not_acceptable.clone()), ld_vary_header.clone())
+            .errors(&[400, 403, 404, 408, 410, 503, 507])
+    };
+    p.add(
+        ld_common(
+            op(GET, "/$/ld", "resolveLinkedData", tag, "Resolve a hosted IRI with content negotiation")
+                .doc("Resolves an IRI under a hosted vocabulary namespace or configured version IRI. Slash IRIs answer `303 See Other` with `Vary: Accept` to `/$/ld/doc`; hash IRIs answer `200 OK` directly. Shows only data the caller is permitted to read.")
+                .query_req("iri", s(), "The absolute IRI to resolve.")
+                .resp_h("303", "Redirect from a slash IRI to its negotiated document representation.", None, ld_redirect_headers.clone()),
+        ),
+    );
+    p.add(
+        ld_common(
+            op(GET, "/$/ld/doc", "getLinkedDataDocument", tag, "Get the document representation of a hosted IRI")
+                .doc("Returns the negotiated HTML or bounded `DESCRIBE` RDF representation of a hosted IRI directly with `200 OK` and `Vary: Accept`. Shows only data the caller is permitted to read.")
+                .query_req("iri", s(), "The absolute IRI to describe."),
+        ),
+    );
+    p.add(
+        ld_common(
+            op(GET, "/$/ld/ns/{prefix}", "resolveHostedNamespace", tag, "Resolve a hosted namespace root by prefix")
+                .doc("Resolves the namespace IRI owned by `prefix`. Hash namespaces answer `200 OK` directly; slash namespaces answer `303 See Other` with `Vary: Accept`.")
+                .resp_h("303", "Redirect from a slash namespace IRI to its negotiated document representation.", None, ld_redirect_headers.clone()),
+        ),
+    );
+    p.add(
+        ld_common(
+            op(GET, "/$/ld/ns/{prefix}/", "resolveHostedNamespaceSlash", tag, "Resolve a hosted namespace root by prefix with a trailing slash")
+                .doc("Resolves the namespace IRI owned by `prefix`, matching PURL partial redirects with an empty suffix. Hash namespaces answer `200 OK` directly; slash namespaces answer `303 See Other` with `Vary: Accept`.")
+                .resp_h("303", "Redirect from a slash namespace IRI to its negotiated document representation.", None, ld_redirect_headers.clone()),
+        ),
+    );
+    p.add(
+        ld_common(
+            op(GET, "/$/ld/ns/{prefix}/{*local}", "resolveHostedTerm", tag, "Resolve a term under a hosted namespace prefix")
+                .doc("Resolves `<namespace_iri><local>` for the hosted namespace owned by `prefix`. Slash IRIs answer `303 See Other` with `Vary: Accept`; hash IRIs answer `200 OK` directly.")
+                .resp_h("303", "Redirect from a slash IRI to its negotiated document representation.", None, ld_redirect_headers),
+        ),
+    );
+    publication(p);
+}
+
+fn publication(p: &mut Paths) {
+    let begin = |route, id, title| {
+        op(GET, route, id, "Catalog", title)
+            .see("linked-data-publishing")
+            .errors(&[400, 404, 408, 429, 503, 507])
+    };
+    let cache = json!({
+        "Cache-Control": { "description": "Private, with storage prohibited.", "schema": s() }
+    });
+    let mut doc_headers = cache.clone();
+    doc_headers["Content-Disposition"] = json!({
+        "description": "Attachment for a static HTML export when download is true.",
+        "schema": s(),
+    });
+    doc_headers["Content-Security-Policy"] = json!({
+        "description": "Script-free Content Security Policy.", "schema": s(),
+    });
+    doc_headers["Sparkles-License-Warning"] = license_warning();
+    for (route, id, title) in [
+        (
+            "/$/ontology/{ds}/doc",
+            "getOntologyDocumentation",
+            "Get dataset ontology documentation",
+        ),
+        (
+            "/$/ld/resources/{id}/doc",
+            "getCatalogDocumentation",
+            "Get catalog resource documentation",
+        ),
+    ] {
+        p.add(
+            begin(route, id, title)
+                .doc("Generates self-contained HTML from the asserted RDF the caller can query. The licence policy can refuse publication with `403 license-policy-refused`.")
+                .query(
+                    "iri",
+                    s(),
+                    "Render one term's documentation instead of the whole scope.",
+                )
+                .query("download", boolean(), "Download a standalone HTML file.")
+                .resp_h(
+                    "200",
+                    "The generated documentation.",
+                    Some(json!({"text/html": text()})),
+                    doc_headers.clone(),
+                )
+                .errors(&[403]),
+        );
+    }
+    let search_schema = json!({
+        "type": "object",
+        "required": ["total", "hits", "facets"],
+        "properties": {
+            "total": int(),
+            "facets": {"type": "object", "additionalProperties": int()},
+            "hits": {"type": "array", "items": {
+                "type": "object",
+                "required": ["iri", "ontology", "label", "kind", "documentation"],
+                "properties": {
+                    "iri": s(), "ontology": s(), "label": s(), "documentation": s(),
+                    "kind": str_enum(&["class", "property", "individual", "ontology"])
+                }
+            }}
+        }
+    });
+    p.add(begin("/$/ld/search", "searchCatalogTerms", "Search published terms")
+        .doc("Searches the caller's readable catalog terms. Facets count every match in each ontology before paging.")
+        .query_req("q", s(), "The search text, at most 1000 bytes.")
+        .query("mode", str_enum(&["hybrid", "lexical", "vector", "prefix"]), "Ranking or autocomplete mode. The default is hybrid.")
+        .query("ontology", s(), "Repeat or pass comma-separated catalog resource ids.")
+        .query("lang", s(), "Preferred label language.")
+        .query("limit", int(), "The page size, 1 to 100. The default is 20.")
+        .query("offset", int(), "The number of matches to skip. Offset plus limit must be at most 10000.")
+        .resp_h("200", "Visible matches and ontology facets.", Some(json!({
+            "application/json": { "schema": search_schema }
+        })), cache.clone()));
+
+    let ols_reply = |op: Op, description, required: &[&str]| {
+        op.resp_h("200", description, Some(json!({
+            "application/json": { "schema": { "type": "object", "required": required, "additionalProperties": true } }
+        })), cache.clone())
+    };
+    let ols_page = |op: Op| {
+        op.query("page", int(), "The zero-based page number.")
+            .query("size", int(), "The page size, 1 to 100. The default is 20.")
+            .query("lang", s(), "Preferred label language.")
+    };
+    p.add(ols_reply(
+        begin("/ols4/api", "getOlsIndex", "Discover OLS resources"),
+        "Links to the OLS4-compatible endpoints.",
+        &["_links"],
+    ));
+    for (route, id, title) in [
+        ("/ols4/api/search", "searchOlsTerms", "Search OLS terms"),
+        ("/ols4/api/select", "selectOlsTerms", "Select OLS terms"),
+        (
+            "/ols4/api/suggest",
+            "suggestOlsTerms",
+            "Autocomplete OLS labels and synonyms",
+        ),
+    ] {
+        let search = begin(route, id, title)
+            .query_req("q", s(), "The search text, at most 1000 bytes.")
+            .query("rows", int(), "The page size, 1 to 100. The default is 10.")
+            .query(
+                "start",
+                int(),
+                "The number of matches to skip. Start plus rows must be at most 10000.",
+            )
+            .query(
+                "ontology",
+                s(),
+                "Repeat or pass comma-separated catalog resource ids.",
+            )
+            .query("type", s(), "Repeat or pass comma-separated entity types.")
+            .query("lang", s(), "Preferred label language.")
+            .query(
+                "queryFields",
+                s(),
+                "Comma-separated label, synonym, description or identifier fields.",
+            )
+            .query("obsoletes", boolean(), "Include obsolete terms.");
+        let search = if route.ends_with("/suggest") {
+            search
+        } else {
+            search.query("exact", boolean(), "Match complete normalized values only.")
+        };
+        p.add(ols_reply(
+            search,
+            "An OLS4 search response.",
+            &["response", "responseHeader"],
+        ));
+    }
+    let hal = &["_embedded", "_links", "page"];
+    p.add(ols_reply(
+        ols_page(begin(
+            "/ols4/api/ontologies",
+            "listOlsOntologies",
+            "List OLS ontologies",
+        )),
+        "A page of visible catalog ontologies.",
+        hal,
+    ));
+    p.add(ols_reply(
+        begin(
+            "/ols4/api/ontologies/{id}",
+            "getOlsOntology",
+            "Get an OLS ontology",
+        )
+        .query("lang", s(), "Preferred label language."),
+        "Visible ontology metadata.",
+        &["ontologyId", "config", "_links"],
+    ));
+    p.add(ols_reply(
+        ols_page(begin(
+            "/ols4/api/ontologies/{id}/terms",
+            "listOlsTerms",
+            "List OLS terms",
+        ))
+        .query("iri", s(), "Filter by an absolute term IRI.")
+        .query("short_form", s(), "Filter by the short form.")
+        .query("obo_id", s(), "Filter by the OBO identifier."),
+        "A page of visible ontology terms.",
+        hal,
+    ));
+    p.add(ols_reply(
+        begin(
+            "/ols4/api/ontologies/{id}/terms/{iri}",
+            "getOlsTerm",
+            "Get an OLS term",
+        )
+        .query("lang", s(), "Preferred label language."),
+        "The visible term document.",
+        &["iri", "label", "ontology_name", "_links"],
+    ));
+    p.add(ols_reply(
+        ols_page(begin(
+            "/ols4/api/ontologies/{id}/terms/{iri}/{relation}",
+            "getOlsTermRelations",
+            "Browse the asserted OLS hierarchy",
+        )),
+        "A page of visible parents, children, ancestors or descendants.",
+        hal,
+    ));
 }
 
 /// Editing forms generated from SHACL shapes (U02).
@@ -713,6 +1097,7 @@ fn ontology(p: &mut Paths) {
             .param("at")
             .query("inferences", boolean(), "Also read the materialized inferences while the dataset has them, so that the axioms include the materialized closure. The answer's `inferences` says whether they were read and whether they are stale.")
             .param("ifNoneMatch")
+            .query("view", json!({ "type": "string", "enum": ["full", "head"] }), "`full` (the default) or `head`. The head answers the header, the counts of declared entities, the graphs read, the imports and the imports closure from bounded index reads, without mapping the whole graph into axioms, and leaves out `axioms`, `axiomCount`, `triples`, `unmapped`, `diagnostics` and `cached`. Its entity tag also names the commit for an edit's `If-Match`. It refuses `metrics`.")
             .query("metrics", boolean(), "Also stream assertions and return scoped axiom counts, distinct signature entities, a conservative containing DL and bounded EL, QL, RL and DL reports in metrics. Refuses scopes over 1000000 mapped axioms and assertion triples or signature entities. Ordinary summaries omit this work.")
             .resp("200", "The summary.", Some(object.clone()))
             .resp("304", "The summary is still at the tagged commit.", None)
@@ -720,7 +1105,7 @@ fn ontology(p: &mut Paths) {
     );
     p.add(
         read(op(GET, "/$/ontology/{ds}/axioms", "getOntologyAxioms", "Ontology", "Ontology axioms"))
-            .doc("The axioms of the ontology with a type in `type` and mentioning `about`, one page at a time, in functional-style syntax and in their JSON form, or as one functional-style document with `format=ofn`. The assertions the store holds are listed with `assertions=true`. `about` an IRI that the ontology neither declares nor uses is `404`.")
+            .doc("The axioms of the ontology with a type in `type` and mentioning `about`, one page at a time, in functional-style syntax and in their JSON form, or as one functional-style document with `format=ofn`. The assertions the store holds are listed with `assertions=true`. In an asserted listing, `about` an IRI that the ontology neither declares nor uses is `404`. A `classification=kept` listing instead answers `200` with `entity.present: false` and no axioms for a class the kept result does not hold. A kept listing is admitted to the server's query memory pool and counts the rows it builds against the request's memory limit and the pool. A page past the request's limit or the whole pool is `507`, and one that the busy pool cannot take is `503`.")
             .see("ontology")
             .param("at")
             .query("inferences", boolean(), "Also read the materialized inferences while the dataset has them, so that the axioms include the materialized closure. The answer's `inferences` says whether they were read and whether they are stale.")
@@ -728,8 +1113,11 @@ fn ontology(p: &mut Paths) {
             .query("about", s(), "An entity IRI the axioms mention.")
             .query("assertions", boolean(), "Also list the assertions the store holds.")
             .query("format", json!({ "type": "string", "enum": ["json", "ofn"] }), "`json` (the default) or `ofn`.")
-            .query("limit", int(), "The most axioms listed, from 1 to 10,000 (100 by default).")
-            .query("offset", int(), "The axioms skipped.")
+            .query("limit", int(), "The most axioms listed, from 1 to 10,000 (100 by default), or to 1,000 with `classification=kept`.")
+            .query("offset", int(), "The axioms skipped. With `classification=kept`, a nonzero offset needs `resultId` and `at=commit:N`.")
+            .query("classification", json!({ "type": "string", "enum": ["kept"] }), "`kept` lists the axioms that the dataset's kept classification infers instead of the asserted axioms, without classifying on a miss. Each group of several equivalent classes gives an `EquivalentClasses` axiom and each direct parent group a `SubClassOf` axiom between the groups' first classes. The answer has the kept read's `status`, `reason`, `result` and `outcome`, and `axioms` and `total` are null unless the status is `available`. It is `Cache-Control: no-store` and refuses `inferences`, `assertions` and `format=ofn`.")
+            .query("elOnly", boolean(), "With `classification=kept`, read the kept EL-only classification.")
+            .query("resultId", json!({"type":"string","format":"uuid"}), "With `classification=kept`, the immutable result to read.")
             .resp(
                 "200",
                 "One page of axioms.",
@@ -738,7 +1126,7 @@ fn ontology(p: &mut Paths) {
                     "text/owl-functional": { "schema": { "type": "string" } }
                 })),
             )
-            .errors(&[400, 404, 408]),
+            .errors(&[400, 404, 408, 503, 507]),
     );
     p.add(
         read(op(GET, "/$/ontology/{ds}/entities", "listOntologyEntities", "Ontology", "Ontology entities"))
@@ -761,7 +1149,11 @@ fn ontology(p: &mut Paths) {
             .query("iri", s(), "The entity's IRI.")
             .query("kind", s(), "The one entity kind answered, such as `Class` (every kind the IRI has by default).")
             .query("assertions", boolean(), "Also read the instances, types and property assertions the store holds.")
-            .query("limit", int(), "The most entries of each streamed list, from 1 to 10,000 (100 by default).")
+            .query("limit", int(), "The most entries of each streamed list, from 1 to 10,000 (100 by default), and of each kept page, from 1 to 1,000, with `classification=kept`.")
+            .query("classification", json!({ "type": "string", "enum": ["kept"] }), "`kept` adds a `classification` member read from the dataset's kept classification without classifying on a miss: the read's `status`, `reason`, `result` and `outcome`, the class's `entity` status, and the first pages of its direct `parents`, direct `children` and named `equivalents`, which are null unless the class is present in an available result. It covers named classes only, is `Cache-Control: no-store` and refuses `inferences`.")
+            .query("elOnly", boolean(), "With `classification=kept`, read the kept EL-only classification.")
+            .query("resultId", json!({"type":"string","format":"uuid"}), "With `classification=kept`, the immutable result to read.")
+            .query("lang", s(), "With `classification=kept`, comma-separated preferred label languages of the kept pages, otherwise Accept-Language.")
             .resp("200", "The entity.", Some(object.clone()))
             .errors(&[400, 404, 408]),
     );
@@ -802,15 +1194,19 @@ fn ontology(p: &mut Paths) {
             .query("offset", json!({"type":"integer","minimum":0}), "The first row, zero by default. Nonzero offsets require an exact commit and resultId.")
             .query("limit", json!({"type":"integer","minimum":1,"maximum":1000}), "At most this many rows, 100 by default.")
             .query("lang", s(), "Comma-separated preferred label languages, otherwise Accept-Language.")
+            .query("assertions", boolean(), "Read the kept classification with assertions instead of the terminology-only classification (false by default).")
+            .query("elOnly", boolean(), "Read the kept EL-only classification instead of the default classification (false by default).")
             .query("timeout", json!({"type":"number","minimum":0}), "The read deadline in milliseconds.")
             .resp("200", "Availability and an optional bounded page from one immutable result.", Some(json!({"application/json":{"schema":sref("KeptClassification")}})))
             .errors(&[400,403,404,408,410]),
     );
     p.add(
         write_params(op(POST, "/$/ontology/{ds}/classify", "classifyOntology", "Ontology", "Classify an ontology and optionally project a bounded class frame"))
-            .doc("Classifies the terminology with the OWL 2 EL classifier and answers whether it is consistent, the unsatisfiable classes, the axioms outside OWL 2 EL that the classification left out or used in part, and the run's statistics. `about` adds one class's direct and inferred superclasses and subclasses and its equivalent classes, which is `404` for a class the ontology does not mention, and `nodes` adds the taxonomy one page of nodes at a time. The dataset keeps the last classification and reuses it incrementally when the ontology changes. `target` writes the direct taxonomy into that named graph as one commit with PROV-O provenance on its ontology header, which needs write access, and replaces the taxonomy the graph held. A graph read that changed after the classification is `409`. `format=ofn` answers the direct taxonomy in functional-style syntax. A run past the memory budget is `507` and past its deadline `408`, unless `partial` asks for what a run with the disjunctive rules proved before it stopped. The answer's `complete` is false for such a partial answer, `partial` is true, `incomplete` lists the classes whose superclasses it may miss and `consistency` is `consistent`, `inconsistent` or `unknown`. `tier` names the rules the axioms need, `el`, `horn` or `disjunctive`. `partial` cannot go with `target` or `format=ofn`.")
+            .doc("Classifies the ontology, its terminology and by default the assertions the store holds, using the OWL 2 EL, Horn or disjunctive rules that the axioms need, and answers whether it is consistent, the unsatisfiable classes, the axioms that the classification left out or used only in part, and the run's statistics. `about` adds one class's direct and inferred superclasses and subclasses, its equivalent classes and whether it is in the incomplete set, which is `404` for a class the ontology does not mention, and `nodes` adds the taxonomy one page of nodes at a time. With `projection` set to `frame`, `about` returns bounded direct parents, equivalents, source samples and exclusion samples instead of the full taxonomy payload. The dataset keeps the last eligible classification and reuses it incrementally when the ontology changes. `target` writes the direct taxonomy into that named graph as one commit with PROV-O provenance on its ontology header, which needs write access, and replaces the taxonomy the graph held. A graph read that changed after the classification is `409`. `format=ofn` answers the direct taxonomy in functional-style syntax. A run past the memory budget is `507` and past its deadline `408`, unless `partial` asks for what the active EL, Horn or disjunctive run proved after saturation began. `complete` is false when the run stopped early, left axioms out or used them only in part, left assertions unread or saw unmapped triples, and `incomplete` lists the classes whose superclasses may be missed while `consistency` is `consistent`, `inconsistent` or `unknown`. A finished run has `partial` false and `completeForTaken` true, and still leaves affected classes in `incomplete` when excluded axioms, unread assertions or unmapped triples could affect them. `tier` names the rules the axioms need, `el`, `horn` or `disjunctive`. `partial` cannot go with `target` or `format=ofn`.")
             .see("ontology")
             .query("format", json!({ "type": "string", "enum": ["json", "ofn"] }), "`json` (the default) or `ofn`.")
+            .query("elOnly", boolean(), "Classify by the OWL 2 EL rules alone, as ELK does, leaving out every axiom outside OWL 2 EL. Refused if repeated, malformed, or also set in the JSON body.")
+            .query("assertions", json!({ "type": "boolean", "default": true }), "Classify with the assertions the store holds, true by default. `false` classifies the terminology alone, which counts an assertion with logical content as left out. An `assertions` value in the JSON body takes precedence.")
             .body(
                 false,
                 "The ontology and what to answer.",
@@ -821,7 +1217,8 @@ fn ontology(p: &mut Paths) {
                         "graph": selection["graph"],
                         "imports": selection["imports"],
                         "mode": selection["mode"],
-                        "assertions": { "type": "boolean", "description": "Also classify the assertions the store holds, so that they can make the ontology inconsistent. Such a run is not kept." },
+                        "assertions": { "type": "boolean", "default": true, "description": "Classify with the assertions the store holds (the default), which can make the ontology inconsistent. False classifies the terminology alone, which counts an assertion with logical content as left out. The dataset keeps assertion-inclusive classifications separately from terminology-only runs." },
+                        "elOnly": { "type": "boolean", "description": "Classify by the OWL 2 EL rules alone, as ELK does, leaving out every axiom outside OWL 2 EL. The dataset keeps EL-only classifications separately from default runs." },
                         "target": { "type": "string", "description": "A named graph outside the graphs read that takes the direct taxonomy." },
                         "message": { "type": "string", "description": "The commit message of the write, also kept as a comment on the header." },
                         "about": { "type": "string", "description": "A class IRI to describe." },
@@ -831,20 +1228,22 @@ fn ontology(p: &mut Paths) {
                         "limit": { "type": "integer", "minimum": 1, "maximum": 10000, "description": "The most nodes, unsatisfiable classes, incomplete classes and excluded axioms listed (100 by default)." },
                         "offset": { "type": "integer", "minimum": 0, "description": "The first node listed." },
                         "threads": { "type": "integer", "minimum": 0, "maximum": 1024, "description": "The worker threads, within the algorithm pool's grant (0 for the grant)." },
-                        "partial": { "type": "boolean", "description": "Answer what a run with the disjunctive rules proved when its deadline, cancellation or memory budget stops it, instead of failing. Runs of the other rules fail as before." },
+                        "partial": { "type": "boolean", "description": "Answer what the active EL, Horn or disjunctive run proved when its deadline, cancellation or memory budget stops it after saturation begins, instead of failing." },
+                        "strict": { "type": "boolean", "description": "Refuse with `422` and code `classification-incomplete` when the classifier would leave an axiom out or use one only in part, or the run stopped, so that an answer is always complete for the whole ontology, as HermiT refuses what it does not support. The message names the axioms and the rules they break." },
                         "expansion": { "type": "string", "enum": ["cautious", "eager"], "description": "The expansion strategy of the disjunctive rules, `cautious` by default. Both give the same answer." }
                     }
                 } } }),
             )
             .resp(
                 "200",
-                "The classification, with the receipt when a write asked for one.",
+                "The classification, or the receipt-bearing classification under `application/x-sparkles+json` when a `target` write asks for a receipt.",
                 Some(json!({
-                    "application/json": { "schema": { "oneOf": [{ "type": "object", "required": ["consistent","complete","classes"], "properties": {"consistent":{"type":"boolean"},"complete":{"type":"boolean"},"classes":{"type":"integer"}} }, sref("OntologyFrameClassification")] } },
+                    "application/json": { "schema": { "oneOf": [sref("OntologyClassification"), sref("OntologyFrameClassification")] } },
+                    "application/x-sparkles+json": { "schema": sref("OntologyClassificationReceipt") },
                     "text/owl-functional": { "schema": { "type": "string" } }
                 })),
             )
-            .errors(&[400, 403, 404, 408, 409, 507]),
+            .errors(&[400, 403, 404, 408, 409, 422, 507]),
     );
     p.add(
         op(POST, "/$/ontology/{ds}/parse", "parseManchester", "Ontology", "Read Manchester syntax")
@@ -890,6 +1289,7 @@ fn ontology(p: &mut Paths) {
                         "expression": { "description": "The class expression: Manchester or functional-style text, or the JSON form." },
                         "syntax": { "type": "string", "enum": ["manchester", "functional"], "description": "The syntax of a text expression (`manchester` by default). An object is read as the JSON form." },
                         "reasoning": { "type": "string", "enum": ["auto", "el", "rl"], "description": "The engine (`auto` by default)." },
+                        "elOnly": { "type": "boolean", "description": "Classify by the OWL 2 EL rules alone, as ELK does, leaving out every axiom outside OWL 2 EL and using the dataset's EL-only kept saturation. Refused with `reasoning: \"rl\"` or an expression outside OWL 2 EL." },
                         "answers": { "type": "array", "items": { "type": "string", "enum": ["equivalents", "superclasses", "directSuperclasses", "subclasses", "directSubclasses", "instances"] } },
                         "limit": { "type": "integer", "minimum": 1, "maximum": 10000, "description": "The most IRIs each answer and the gaps list (1,000 by default)." },
                         "threads": { "type": "integer", "minimum": 0, "maximum": 1024, "description": "The worker threads of the EL classifier, within the algorithm pool's grant (0 for the grant)." },
@@ -1168,7 +1568,10 @@ fn ontology(p: &mut Paths) {
                         "remove": { "type": "array", "items": axiom_in },
                         "declare": { "type": "boolean" },
                         "target": { "type": "string", "description": "The graph that takes the added axioms." },
-                        "message": { "type": "string" }
+                        "message": { "type": "string" },
+                        "ifHead": { "type": "integer", "minimum": 0, "description": "Base commit sequence for concurrent axiom-level merge when `merge` is true." },
+                        "merge": { "type": "boolean", "description": "When true, plan a concurrent axiom-level rebase from `ifHead` (or `If-Match`) onto the published head, verify that the opened head still matches under the writer lock, and commit non-conflicting edits (`merged: true`) or return `409` (`coedit-conflict`) if the same axiom or entity was concurrently modified or removed." },
+                        "entity": { "type": "string", "description": "Optional entity IRI being co-edited, used to scope conflict reports and broadcast delta events." }
                     }
                 } } }),
             )
@@ -1189,7 +1592,42 @@ fn ontology(p: &mut Paths) {
                         "inserted": { "type": "integer" },
                         "deleted": { "type": "integer" },
                         "kept": { "type": "integer" },
-                        "committed": { "type": "boolean" }
+                        "committed": { "type": "boolean" },
+                        "merged": { "type": "boolean", "description": "Whether a concurrent commit was merged under `merge: true`." },
+                        "baseCommit": { "type": "integer", "description": "Base commit sequence used for concurrent merge." },
+                        "remoteAdded": { "type": "array", "items": { "type": "object", "properties": { "axiom": {}, "ofn": { "type": "string" } } } },
+                        "remoteRemoved": { "type": "array", "items": { "type": "object", "properties": { "axiom": {}, "ofn": { "type": "string" } } } },
+                        "remoteTruncated": { "type": "boolean", "description": "Whether `remoteAdded` or `remoteRemoved` was capped." }
+                    }
+                } } })),
+            )
+            .resp(
+                "409",
+                "Concurrent merge conflict (`coedit-conflict`), moved head (`head-moved`) or unavailable merge base (`merge-base-unavailable`).",
+                Some(json!({ "application/json": { "schema": {
+                    "type": "object",
+                    "required": ["error", "code"],
+                    "properties": {
+                        "error": { "type": "string" },
+                        "code": { "type": "string" },
+                        "baseCommit": { "type": "integer" },
+                        "headCommit": { "type": "integer" },
+                        "conflicts": {
+                            "type": "array",
+                            "items": {
+                                "type": "object",
+                                "required": ["kind", "message"],
+                                "properties": {
+                                    "kind": { "type": "string", "enum": ["axiom-removed-remotely", "axiom-modified-remotely", "entity-removed-remotely"] },
+                                    "axiom": {},
+                                    "ofn": { "type": "string" },
+                                    "message": { "type": "string" }
+                                }
+                            }
+                        },
+                        "remoteAdded": { "type": "array", "items": { "type": "object", "properties": { "axiom": {}, "ofn": { "type": "string" } } } },
+                        "remoteRemoved": { "type": "array", "items": { "type": "object", "properties": { "axiom": {}, "ofn": { "type": "string" } } } },
+                        "remoteTruncated": { "type": "boolean" }
                     }
                 } } })),
             )
@@ -1254,6 +1692,33 @@ fn ontology(p: &mut Paths) {
             .resp("200", "The map after the change.", Some(import_map))
             .errors(&[400, 403, 404, 412, 428]),
     );
+    p.add(
+        read(op(GET, "/$/ontology/{ds}/auto", "getAutoClassification", "Ontology", "The automatic classification"))
+            .doc("The dataset's automatic classification and the checkpoint of the latest successful run of its definition. A caller who does not read every graph sees neither the payload nor the checkpoint.")
+            .see("automatic-classification")
+            .json("200", "The setting.", "AutoClassifyStatus")
+            .errors(&[404]),
+    );
+    p.add(
+        op(PUT, "/$/ontology/{ds}/auto", "setAutoClassification", "Ontology", "Set the automatic classification")
+            .doc("Turns the automatic classification on or off. While it is on, the server's worker submits a run of the named `classify` definition once the head has not changed for the debounce, or the maximum delay after the classified commit went stale while writes continue. A definition that is not an enabled `classify` definition, or whose submitters leave out the built-in worker, is `409`.")
+            .see("automatic-classification")
+            .json_body(true, "AutoClassifyRequest")
+            .json("200", "The setting.", "AutoClassifyStatus")
+            .errors(&[400, 403, 404, 409]),
+    );
+    p.add(
+        op(
+            DELETE,
+            "/$/ontology/{ds}/auto",
+            "clearAutoClassification",
+            "Ontology",
+            "Turn the automatic classification off",
+        )
+        .see("automatic-classification")
+        .json("200", "The setting.", "AutoClassifyStatus")
+        .errors(&[403, 404]),
+    );
     let mut o = op(POST, "/$/ontology/{ds}/imports/catalog", "loadOntologyImportCatalog", "Ontology", "Load an XML catalog")
         .doc("Loads an OASIS XML catalog and the files it names in one commit on the branch, and writes its entries to the import map with source `catalog`. Each `uri` entry maps its `name` to a graph. A relative `uri` whose file is a part of the body replaces the graph named by `name`, and an absolute `uri` maps the name to that graph. Other entries, entries under an `xml:base` and missing files are listed in `skipped`. A document type or entity declaration is refused, and nothing outside the body is read. The catalog is at most 1 MiB with 1,000 entries.")
         .see("ontology")
@@ -1314,6 +1779,360 @@ fn ontology(p: &mut Paths) {
             } } } })),
         );
     p.add(write_params(o).errors(&[400, 403, 404, 408, 412, 422]));
+    let pattern_table = json!({
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["data"],
+        "properties": {
+            "data": { "type": "string", "description": "CSV or TSV spreadsheet text (at most 2 MiB and 5,000 data rows)." },
+            "format": { "type": "string", "enum": ["auto", "csv", "tsv"], "description": "Delimiter selection (`auto` by default)." }
+        }
+    });
+    let pattern_spec = json!({
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["mode"],
+        "properties": {
+            "mode": { "type": "string", "enum": ["robot", "pattern"], "description": "`robot` for ROBOT-template column directives, or `pattern` for DOSDP/Cellfie-style parameterized axiom rules." },
+            "baseIri": { "type": ["string", "null"], "description": "Optional base IRI for resolving bare local names." },
+            "prefixes": { "type": "object", "additionalProperties": { "type": "string" }, "description": "Extra prefix bindings merged on top of the dataset's prefixes." },
+            "headerTemplateRow": { "type": "boolean", "description": "In `robot` mode, whether row 2 carries the directive strings." },
+            "columns": { "type": "array", "items": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["column", "directive"],
+                "properties": {
+                    "column": { "type": "string" },
+                    "directive": { "type": "string" },
+                    "split": { "type": ["string", "null"] }
+                }
+            } },
+            "rules": { "type": "array", "items": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["template"],
+                "properties": {
+                    "name": { "type": ["string", "null"] },
+                    "template": { "type": "string" },
+                    "syntax": { "type": "string", "enum": ["manchester", "functional"] },
+                    "skipIfEmpty": { "type": "boolean" },
+                    "requiredColumns": { "type": "array", "items": { "type": "string" } },
+                    "split": { "type": "object", "additionalProperties": { "type": "string" } },
+                    "annotations": { "type": "array", "items": {
+                        "type": "object",
+                        "additionalProperties": false,
+                        "required": ["property", "value"],
+                        "properties": {
+                            "property": { "type": "string" },
+                            "value": { "type": "string" },
+                            "lang": { "type": ["string", "null"] },
+                            "datatype": { "type": ["string", "null"] },
+                            "iri": { "type": "boolean" }
+                        }
+                    } }
+                }
+            } },
+            "declarations": { "type": "array", "items": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["column", "kind"],
+                "properties": {
+                    "column": { "type": "string" },
+                    "kind": { "type": "string", "enum": ["Class", "ObjectProperty", "DataProperty", "AnnotationProperty", "NamedIndividual", "Datatype"] },
+                    "split": { "type": ["string", "null"] }
+                }
+            } }
+        }
+    });
+    let pattern_diag = json!({
+        "type": "object",
+        "properties": {
+            "row": { "type": "integer", "description": "1-based source line number." },
+            "column": { "type": ["string", "null"] },
+            "severity": { "type": "string", "enum": ["error", "warning"] },
+            "code": { "type": "string" },
+            "message": { "type": "string" }
+        }
+    });
+    let mut preview_headers = commit_headers();
+    if let Some(m) = preview_headers.as_object_mut() {
+        m.insert(
+            "ETag".into(),
+            json!({ "description": "A weak entity tag naming the commit, ontology import-target digest, and dataset prefix digest, reusable as `If-Match` on apply.", "schema": { "type": "string" } }),
+        );
+    }
+    let mut apply_headers = commit_headers();
+    if let Some(m) = apply_headers.as_object_mut() {
+        m.insert(
+            "Sparkles-Dry-Run".into(),
+            json!({ "description": "Present and `true` on dry-run responses.", "schema": { "type": "boolean" } }),
+        );
+        m.insert(
+            "Sparkles-Dry-Run-Outcome".into(),
+            json!({ "description": "The dry-run outcome (`commit`, `no-change`, `precondition-failed`, `rejected`, or `storage-refused`), present on dry-run responses.", "schema": { "type": "string", "enum": ["commit", "no-change", "precondition-failed", "rejected", "storage-refused"] } }),
+        );
+    }
+    let dry_run_headers = json!({
+        "Sparkles-Dry-Run": { "description": "Present and `true` on dry-run responses.", "schema": { "type": "boolean" } },
+        "Sparkles-Dry-Run-Outcome": { "description": "The dry-run outcome (`commit`, `no-change`, `precondition-failed`, `rejected`, or `storage-refused`), present on dry-run responses.", "schema": { "type": "string", "enum": ["commit", "no-change", "precondition-failed", "rejected", "storage-refused"] } }
+    });
+    let pattern_apply_ok = json!({
+        "type": "object",
+        "properties": {
+            "added": { "type": "integer" },
+            "present": { "type": "integer" },
+            "removed": { "type": "integer" },
+            "absent": { "type": "array", "items": { "type": "string" } },
+            "declared": { "type": "array", "items": { "type": "string" } },
+            "addedAxioms": edited.clone(),
+            "removedAxioms": edited.clone(),
+            "axiomsTruncated": { "type": "boolean" },
+            "inserted": { "type": "integer" },
+            "deleted": { "type": "integer" },
+            "kept": { "type": "integer" },
+            "committed": { "type": "boolean" },
+            "pattern": { "type": "object", "properties": {
+                "delimiter": { "type": "string" },
+                "headers": { "type": "array", "items": { "type": "string" } },
+                "rowsProcessed": { "type": "integer" },
+                "rowsSkipped": { "type": "integer" },
+                "rowsWithErrors": { "type": "integer" },
+                "generated": { "type": "integer" },
+                "valid": { "type": "boolean" },
+                "diagnostics": { "type": "array", "items": pattern_diag.clone() },
+                "diagnosticsTruncated": { "type": "boolean" }
+            } }
+        }
+    });
+    let pattern_errors = json!({
+        "type": "object",
+        "required": ["error", "code", "rowsProcessed", "rowsSkipped", "rowsWithErrors", "diagnostics", "diagnosticsTruncated"],
+        "properties": {
+            "error": { "type": "string" },
+            "code": { "type": "string", "const": "pattern-errors" },
+            "rowsProcessed": { "type": "integer" },
+            "rowsSkipped": { "type": "integer" },
+            "rowsWithErrors": { "type": "integer" },
+            "diagnostics": { "type": "array", "items": pattern_diag.clone() },
+            "diagnosticsTruncated": { "type": "boolean" }
+        }
+    });
+    p.add(
+        read(op(POST, "/$/ontology/{ds}/patterns/preview", "previewOntologyPatterns", "Ontology", "Preview axioms generated from a table"))
+            .doc("Evaluates CSV or TSV spreadsheet rows against a ROBOT-template or DOSDP/Cellfie-style parameterized axiom pattern specification using the ontology's vocabulary and prefixes, without modifying the dataset. Returns deduplicated generated axioms (bounded by `limit`, default 200, max 2,000), counts of new and existing axioms matching the store, auto-declarations that `declare=true` would add, estimated RDF triples, and per-row diagnostics. The response carries the pattern preview entity tag (encoding the head commit, import-target digest, and dataset prefix binding digest) and commit headers for `If-Match` on apply.")
+            .see("ontology")
+            .param("at")
+            .param("timeout")
+            .body(
+                true,
+                "The table, pattern specification, and preview options.",
+                json!({ "application/json": { "schema": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": ["table", "spec"],
+                    "properties": {
+                        "graph": selection["graph"],
+                        "imports": selection["imports"],
+                        "mode": selection["mode"],
+                        "table": pattern_table.clone(),
+                        "spec": pattern_spec.clone(),
+                        "declare": { "type": "boolean", "description": "Whether missing entity declarations would be added on apply (true by default)." },
+                        "target": { "type": "string", "description": "The graph that would take the added axioms." },
+                        "limit": { "type": "integer", "minimum": 1, "maximum": 2000, "description": "The most generated axioms listed in `axioms` (200 by default)." }
+                    }
+                } } }),
+            )
+            .resp_h(
+                "200",
+                "The preview of generated axioms, diff summary, and row diagnostics.",
+                Some(json!({ "application/json": { "schema": {
+                    "type": "object",
+                    "properties": {
+                        "dataset": { "type": "string" },
+                        "commit": { "type": "integer" },
+                        "graphs": { "type": "array", "items": { "type": "string" } },
+                        "target": { "type": "string" },
+                        "delimiter": { "type": "string", "enum": ["csv", "tsv"] },
+                        "headers": { "type": "array", "items": { "type": "string" } },
+                        "valid": { "type": "boolean" },
+                        "rowsProcessed": { "type": "integer" },
+                        "rowsSkipped": { "type": "integer" },
+                        "rowsWithErrors": { "type": "integer" },
+                        "generated": { "type": "integer" },
+                        "newAxioms": { "type": "integer" },
+                        "existingAxioms": { "type": "integer" },
+                        "autoDeclarations": { "type": "array", "items": { "type": "object", "properties": { "iri": { "type": "string" }, "kind": { "type": "string" } } } },
+                        "estimatedTriples": { "type": "integer" },
+                        "axioms": { "type": "array", "items": {
+                            "type": "object",
+                            "properties": {
+                                "type": { "type": "string" },
+                                "ofn": { "type": "string" },
+                                "manchester": { "type": ["string", "null"] },
+                                "axiom": { "type": "object" },
+                                "rows": { "type": "array", "items": { "type": "integer" } },
+                                "status": { "type": "string", "enum": ["new", "existing"] }
+                            }
+                        } },
+                        "axiomsTruncated": { "type": "boolean" },
+                        "diagnostics": { "type": "array", "items": pattern_diag },
+                        "diagnosticsTruncated": { "type": "boolean" }
+                    }
+                } } })),
+                preview_headers,
+            )
+            .errors(&[400, 403, 404, 408, 413, 507]),
+    );
+    p.add(
+        write_params(op(POST, "/$/ontology/{ds}/patterns/apply", "applyOntologyPatterns", "Ontology", "Generate and commit axioms from a table"))
+            .doc("Evaluates CSV or TSV spreadsheet rows against a ROBOT-template or DOSDP/Cellfie-style parameterized axiom pattern specification under the writer lock and commits all generated axioms as one atomic ontology edit. Honors dataset write authorization, protected branches, target graph write grants, `If-Match` preconditions (including import-target and dataset prefix binding digest parity), `receipt=true`, and `dryRun=true` preview parity. With `onError: \"abort\"` (the default), any row diagnostic error refuses the commit with `422` (`pattern-errors`) and writes nothing; `onError: \"skip\"` discards erroneous rows atomically and commits the axioms from valid rows. Request-wide budget and structural specification errors refuse the commit under either policy.")
+            .see("ontology")
+            .param("ifMatch")
+            .body(
+                true,
+                "The table, pattern specification, and commit options.",
+                json!({ "application/json": { "schema": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": ["table", "spec"],
+                    "properties": {
+                        "graph": selection["graph"],
+                        "imports": selection["imports"],
+                        "mode": selection["mode"],
+                        "table": pattern_table,
+                        "spec": pattern_spec,
+                        "declare": { "type": "boolean" },
+                        "target": { "type": "string", "description": "The graph that takes the added axioms." },
+                        "message": { "type": "string" },
+                        "onError": { "type": "string", "enum": ["abort", "skip"], "description": "Whether row errors refuse the commit (`abort`, the default) or skip erroneous rows (`skip`)." }
+                    }
+                } } }),
+            )
+            .resp_h(
+                "200",
+                "What the commit wrote with pattern counts and diagnostics, a receipt-bearing response when `receipt=true` or `Accept: application/x-sparkles+json`, or a dry-run report (JSON, or RDF Patch when `Accept` prefers `application/rdf-patch`, `text/rdf-patch`, or `application/rdf-patch+thrift`) when `dryRun=true`.",
+                Some(json!({
+                    "application/json": { "schema": { "anyOf": [pattern_apply_ok.clone(), sref("DryRunReport")] } },
+                    "application/x-sparkles+json": { "schema": { "allOf": [sref("Receipt"), pattern_apply_ok] } },
+                    "application/rdf-patch": text(),
+                    "text/rdf-patch": text(),
+                    "application/rdf-patch+thrift": binary()
+                })),
+                apply_headers,
+            )
+            .errors(&[400, 403, 404, 408, 413])
+            .resp_h(
+                "412",
+                "Precondition failed (`If-Match` did not match the current head, import-target digest, or dataset prefix binding digest), or a dry-run precondition failure report.",
+                Some(json!({ "application/json": { "schema": { "anyOf": [sref("DryRunReport"), sref("Error")] } } })),
+                dry_run_headers.clone(),
+            )
+            .resp_h(
+                "422",
+                "Pattern evaluation errors (`pattern-errors`), write validation refusal, or a dry-run validation rejection report.",
+                Some(json!({ "application/json": { "schema": { "anyOf": [pattern_errors, sref("DryRunReport"), sref("Error")] } } })),
+                dry_run_headers.clone(),
+            )
+            .resp_h(
+                "507",
+                "Projected RDF triple or payload budget refusal (`triple-limit`), storage limit refusal, or a dry-run storage refusal report.",
+                Some(json!({ "application/json": { "schema": { "anyOf": [sref("DryRunReport"), sref("Error")] } } })),
+                dry_run_headers,
+            ),
+    );
+    let coedit_editor = json!({
+        "type": "object",
+        "properties": {
+            "sessionId": { "type": "string" },
+            "user": { "type": "string" },
+            "displayName": { "type": "string" },
+            "mode": { "type": "string", "enum": ["viewing", "editing"] },
+            "joinedAt": { "type": "integer" },
+            "lastSeen": { "type": "integer" }
+        }
+    });
+    let coedit_presence_resp = json!({ "application/json": { "schema": {
+        "type": "object",
+        "properties": {
+            "dataset": { "type": "string" },
+            "branch": { "type": "string" },
+            "graph": { "type": ["string", "null"] },
+            "entity": { "type": "string" },
+            "sessionId": { "type": "string" },
+            "ttlSeconds": { "type": "integer" },
+            "editors": { "type": "array", "items": coedit_editor.clone() }
+        }
+    } } });
+    p.add(
+        op(GET, "/$/ontology/{ds}/coedit/presence", "getOntologyCoeditPresence", "Ontology", "List active co-editors on an entity")
+            .doc("Lists active co-editing sessions for one entity in a dataset, branch and graph. Requires read access to the dataset, branch and graph.")
+            .see("ontology")
+            .param("ds")
+            .query_req("entity", s(), "The entity IRI.")
+            .query("graph", s(), "Optional named graph IRI (defaults to the default graph).")
+            .resp("200", "Active co-editors and session TTL.", Some(coedit_presence_resp.clone()))
+            .errors(&[400, 403, 404]),
+    );
+    p.add(
+        op(POST, "/$/ontology/{ds}/coedit/presence", "updateOntologyCoeditPresence", "Ontology", "Join or refresh co-editing presence on an entity")
+            .doc("Registers or refreshes an editor presence session on one entity and broadcasts the update to connected co-editing streams. Setting `mode: \"editing\"` requires write access to the dataset, branch and graph. Presence carries only viewing or editing mode and no axiom text.")
+            .see("ontology")
+            .param("ds")
+            .body(
+                true,
+                "Presence heartbeat payload.",
+                json!({ "application/json": { "schema": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": ["entity", "sessionId"],
+                    "properties": {
+                        "entity": { "type": "string" },
+                        "graph": { "type": ["string", "null"] },
+                        "sessionId": { "type": "string" },
+                        "displayName": { "type": "string" },
+                        "mode": { "type": "string", "enum": ["viewing", "editing"] }
+                    }
+                } } }),
+            )
+            .resp("200", "Updated active co-editors list.", Some(coedit_presence_resp))
+            .errors(&[400, 403, 404, 429]),
+    );
+    p.add(
+        op(DELETE, "/$/ontology/{ds}/coedit/presence", "leaveOntologyCoeditPresence", "Ontology", "Leave co-editing presence on an entity")
+            .doc("Removes an active presence session owned by the caller (or any session as dataset admin) and broadcasts the departure.")
+            .see("ontology")
+            .param("ds")
+            .query_req("entity", s(), "The entity IRI.")
+            .query_req("sessionId", s(), "The session identifier to remove.")
+            .query("graph", s(), "Optional named graph IRI.")
+            .resp(
+                "200",
+                "Whether the session was removed and the remaining editors.",
+                Some(json!({ "application/json": { "schema": {
+                    "type": "object",
+                    "properties": {
+                        "removed": { "type": "boolean" },
+                        "editors": { "type": "array", "items": coedit_editor }
+                    }
+                } } })),
+            )
+            .errors(&[400, 403, 404]),
+    );
+    p.add(
+        op(GET, "/$/ontology/{ds}/coedit/stream", "streamOntologyCoedit", "Ontology", "Stream live co-editing presence and entity deltas")
+            .doc("Opens a Server-Sent Events stream (`text/event-stream`) delivering `presence`, `delta`, `resync` and `error` events for one entity in a dataset, branch and graph. Enforces read grants, masked delta recomputation under graph, triple and evidence restrictions, global and per-principal capacity limits, access revocation and clean shutdown drain.")
+            .see("ontology")
+            .param("ds")
+            .query_req("entity", s(), "The entity IRI.")
+            .query("graph", s(), "Optional named graph IRI.")
+            .query("sessionId", s(), "Optional presence session identifier bound to this stream's lifetime.")
+            .resp(
+                "200",
+                "Server-Sent Events stream of co-editing events.",
+                Some(json!({ "text/event-stream": { "schema": { "type": "string" } } })),
+            )
+            .errors(&[400, 403, 404, 429]),
+    );
     p.add(
         write_params(sel(op(DELETE, "/$/ontology/{ds}/entity", "removeOntologyEntity", "Ontology", "Remove an entity")))
             .doc("Removes an entity in one commit: its declarations, the axioms of the graphs read that mention it and the assertions about it that the store holds there. The ontology is read from the head under the writer lock. The answer is an edit's, and `removedAxioms` lists what the removal took. An IRI the ontology does not mention removes nothing and makes no commit.")
@@ -2045,22 +2864,21 @@ fn admin(p: &mut Paths) {
         .errors(&[409]),
     );
     p.add(
-        op(
+        license_task(op(
             POST,
             "/$/backup/{ds}",
             "backupNquads",
             "Backups",
             "Write an N-Quads backup file",
         )
-        .doc("Writes a compressed N-Quads dump to `<data>/backups`.")
+        .doc("Writes a compressed N-Quads dump to `<data>/backups`. The licence policy can refuse the dump with `403 license-policy-refused`.")
         .see("datasets-admin")
         .query(
             "compression",
             json!({ "type": "string", "enum": ["gzip", "xz", "bzip2", "zstd", "brotli", "lz4", "none"] }),
             "The codec.",
         )
-        .query("level", int(), "The codec's level.")
-        .task(),
+        .query("level", int(), "The codec's level.")),
     );
     p.add(
         op(GET, "/$/reason/{ds}", "getReasoning", "Reasoning", "Reasoning status")
@@ -2360,7 +3178,16 @@ fn queries(p: &mut Paths) {
             "Get a stored query",
         )
         .see("stored-queries")
-        .query("version", int(), "An older version, while it is kept.")
+        .query(
+            "version",
+            int(),
+            "An older version, while it is kept and the caller may see it.",
+        )
+        .query(
+            "owner",
+            s(),
+            "The owner of the private query to reach. Only an admin names another owner.",
+        )
         .resp_h(
             "200",
             "The definition.",
@@ -2370,13 +3197,14 @@ fn queries(p: &mut Paths) {
     );
     p.add(
         op(PUT, "/$/queries/{ds}/{name}", "putStoredQuery", "Stored queries", "Store a query")
-            .doc("Stores the definition as the next version. `If-Match: \"v<N>\"` stores only over version N, and `If-None-Match: *` only when the query does not exist.")
+            .doc("Stores the definition as the next version. `If-Match: \"v<N>\"` stores only over version N, and `If-None-Match: *` only when the query does not exist. Any reader of the dataset keeps private queries of its own, and a dataset-visible definition or an update needs `admin`. A private name is the caller's own, so another owner's query of the same name is neither shown nor changed. A private name that a dataset query has, and a dataset name that another owner's private query has, answer `409`.")
             .see("stored-queries")
             .params(&["ifMatch", "ifNoneMatch", "commitMessage"])
-            .json_body(true, "StoredQuery")
+            .query("owner", s(), "The owner of the private query to reach. Only an admin names another owner.")
+            .json_body(true, "StoredQueryInput")
             .json("200", "Stored as a new version, or unchanged (`changed: false`).", "StoredQuery")
             .json("201", "Created.", "StoredQuery")
-            .errors(&[400, 409, 412]),
+            .errors(&[400, 403, 409, 412]),
     );
     p.add(
         op(
@@ -2386,10 +3214,12 @@ fn queries(p: &mut Paths) {
             "Stored queries",
             "Delete a stored query",
         )
+        .doc("Deletes the caller's private query of this name, or else the dataset query, which needs `admin`.")
         .see("stored-queries")
         .param("ifMatch")
+        .query("owner", s(), "The owner of the private query to reach. Only an admin names another owner.")
         .no_content("Deleted with its versions.")
-        .errors(&[412]),
+        .errors(&[403, 404, 412]),
     );
     p.add(
         op(
@@ -2400,9 +3230,14 @@ fn queries(p: &mut Paths) {
             "List the versions of a stored query",
         )
         .see("stored-queries")
+        .query(
+            "owner",
+            s(),
+            "The owner of the private query to reach. Only an admin names another owner.",
+        )
         .json(
             "200",
-            "The kept versions, newest first.",
+            "The kept versions the caller may see, newest first.",
             "StoredQueryVersions",
         ),
     );
@@ -2460,14 +3295,39 @@ fn queries(p: &mut Paths) {
     );
     for (m, id, summary) in [
         (GET, "runStoredQuery", "Run a stored query"),
-        (POST, "runStoredQueryPost", "Run a stored query (POST)"),
+        (
+            POST,
+            "runStoredQueryPost",
+            "Run a stored query or update (POST)",
+        ),
     ] {
         let mut o = op(m.clone(), "/{ds}/queries/{name}", id, "SPARQL", summary)
-            .doc("The query's parameters are request parameters by name (`minAge=40` or `$minAge=40`). The run takes the parameters of `/{ds}/sparql`, and `version`.")
+            .doc("The query's parameters are request parameters by name (`minAge=40` or `$minAge=40`), and a list parameter repeats its name or takes a JSON array. The run takes the parameters of `/{ds}/sparql`, and `version`. A stored update runs only with `POST`, and a `GET` of one answers `405`. It needs write through the update endpoint and runs as `/{ds}/update` does, with its `dryRun`, `receipt`, `validate`, `branch` and USING parameters, `ifHead` (the head commit the write expects) and `message`, and it answers as `/{ds}/update` does. A JSON body holds parameter values only, and its limit is `--max-update-body-mb` for a stored update and `--max-query-body-mb` for a query. A form `version` that names a definition of the other kind than the URI's answers `409`.")
             .see("stored-queries")
-            .params(&["format", "timeout", "reasoning", "nocache", "at", "send", "execution"])
-            .query("version", int(), "Run an older version.");
+            .params(&["format", "reasoning", "nocache", "at", "send", "execution"])
+            .query("version", int(), "Run an older version.")
+            .header("Sparkles-Query-Owner", s(), "The owner of the private query to run, such as `user:bob`. Only an admin names another owner.");
         if m == POST {
+            // a stored update takes the parameters of every write, which include `timeout`,
+            // and the budgets of `/{ds}/update`, which the shared executor reads
+            o = write_params(o)
+                .params(&["memoryMb", "maxRows", "maxRowsProduced", "aggregateErrors"])
+                .query(
+                    "using-graph-uri",
+                    json!({ "type": "array", "items": { "type": "string" } }),
+                    "A stored update: `USING` graphs.",
+                )
+                .query(
+                    "using-named-graph-uri",
+                    json!({ "type": "array", "items": { "type": "string" } }),
+                    "A stored update: `USING NAMED` graphs.",
+                )
+                .query(
+                    "ifHead",
+                    int(),
+                    "A stored update: write only while this commit is the head.",
+                )
+                .query("message", s(), "A stored update: the commit message.");
             o = o.body(
                 false,
                 "Parameter values.",
@@ -2476,16 +3336,31 @@ fn queries(p: &mut Paths) {
                     "application/x-www-form-urlencoded": { "schema": { "type": "object", "additionalProperties": true } },
                 }),
             );
+        } else {
+            o = o.param("timeout");
         }
-        p.add(
+        let version = json!({ "Sparkles-Query-Version": { "description": "The version run.", "schema": { "type": "integer" } } });
+        let o = if m == POST {
+            // a stored query's results, or a stored update's reply as `/{ds}/update` gives it
+            let mut content = query_results();
+            content["application/json"] = json!({ "schema": { "anyOf": [sref("UpdateResult"), sref("Receipt"), sref("DryRunReport")] } });
+            content["application/x-sparkles+json"] =
+                json!({ "schema": { "anyOf": [sref("SparklesResult"), sref("UpdateResult")] } });
+            content["application/rdf-patch"] = text();
+            let mut headers = commit_headers();
+            headers["Sparkles-Query-Version"] = version["Sparkles-Query-Version"].clone();
             o.resp_h(
                 "200",
-                "The results.",
-                Some(query_results()),
-                json!({ "Sparkles-Query-Version": { "description": "The version run.", "schema": { "type": "integer" } } }),
+                "A stored query's results, or a stored update's statistics with a receipt or a dry run's report when asked.",
+                Some(content),
+                headers,
             )
-            .errors(&[400, 408, 507]),
-        );
+            .errors(&[400, 403, 404, 405, 408, 409, 412, 413, 415, 422, 503, 507])
+        } else {
+            o.resp_h("200", "The results.", Some(query_results()), version)
+                .errors(&[400, 403, 404, 405, 408, 412, 422, 507])
+        };
+        p.add(o);
     }
 }
 
@@ -2853,7 +3728,7 @@ fn branches(p: &mut Paths) {
     );
     p.add(
         op(POST, "/$/merge/{ds}", "merge", "Branches", "Merge a branch")
-            .doc("Merges `source` into `target` as one commit of kind `merge`: a fast-forward when the target has not moved since the merge base, a three-way merge of quad sets otherwise. With `ff: \"replay\"` and a target that holds the merge base's state, each commit of the source after the base is replayed as its own commit on the target with its kind, message and author, and records the commit it replays. With `squash: true` the changes are one commit of kind `merge` that records no second parent, so the target does not descend from the source, and a squash that changes nothing makes no commit. Conflicts that resolutions and `onConflict` leave answer `409` with the conflict report, and nothing is written. `dryRun: true` answers the write preview of the merge commit with the merge fields under `merge`.")
+            .doc("A target that a governed vocabulary's change requests guard answers `403 change-request-required`: it takes merges only through `POST /$/change-requests/{ds}/{id}/merge`. A target that requires gate suites runs them on the merge candidate under the writer lock. A failing suite answers `422 gate-failed` with the verdict under `gate`, which names both branches with their ids and heads, and nothing is written, unless `gateOverride` names every blocking check, `expect` names both heads and both branch ids and the caller has admin on the target. A target without an installed gate answers `501 gate-missing`, and a replay into such a target answers `409 cannot-replay`. `dryRun: true` runs the gate as the merge would and returns its verdict under `merge.gate`, and `GET /$/merge/{ds}` does not run it. Merges `source` into `target` as one commit of kind `merge`: a fast-forward when the target has not moved since the merge base, a three-way merge of quad sets otherwise. With `ff: \"replay\"` and a target that holds the merge base's state, each commit of the source after the base is replayed as its own commit on the target with its kind, message and author, and records the commit it replays. With `squash: true` the changes are one commit of kind `merge` that records no second parent, so the target does not descend from the source, and a squash that changes nothing makes no commit. Conflicts that resolutions and `onConflict` leave answer `409` with the conflict report, and nothing is written. `dryRun: true` answers the write preview of the merge commit with the merge fields under `merge`.")
             .see("merges")
             .header("Prefer", s(), "`respond-async` runs it as a cancellable task: `202` with the task and `Location: /$/tasks/{id}`.")
             .resp("202", "Started as a task (`Prefer: respond-async`).", Some(json!({ "application/json": { "schema": sref("Task") } })))
@@ -2864,7 +3739,36 @@ fn branches(p: &mut Paths) {
                 "Conflicts remain (`merge-conflict`, with the report), the target moved (`head-moved`), not a fast-forward (`not-fast-forward`), or several merge bases (`ambiguous-merge-base`).",
                 Some(json!({ "application/json": { "schema": sref("ConflictReport") } })),
             )
-            .errors(&[400, 403, 404, 410, 412, 422, 507]),
+            .errors(&[400, 403, 404, 410, 412, 422, 501, 507])
+            .resp(
+                "422",
+                "A required gate suite failed and no override covers it (`gate-failed`, with the verdict under `gate`), or the write guard rejected the merge commit (`validation-failed`).",
+                Some(json!({ "application/json": { "schema": sref("GateRefusal") } })),
+            ),
+    );
+    p.add(
+        op(GET, "/$/gate/{ds}/{name}", "getGate", "Branches", "Get a branch's required gate suites")
+            .doc("The gate suites that merges into the branch must pass, each with the revision the branch pins and its `state` on the branch now: `current`, `changed` when the suite graph holds another revision or a pinned shapes graph another digest, `missing` or `invalid`. Needs read on the branch and grants without graph restrictions.")
+            .see("merges")
+            .json("200", "The required suites.", "GateSuites")
+            .errors(&[403, 404]),
+    );
+    p.add(
+        op(PUT, "/$/gate/{ds}/{name}", "setGate", "Branches", "Require gate suites on a branch")
+            .doc("Requires the listed gate suites on every merge into the branch, each pinned at the revision of the suite graph the branch holds now and at the digest of each shapes graph it reads. The suites are read under the branch's writer lock, so a merge in progress publishes under the old requirement first. Each suite is the graph named by its IRI. An empty list removes the requirement. The branch must be protected (`409 branch-not-protected`), so reverts and cherry-picks onto it are refused, and while it requires suites its protection cannot be removed (`409 gate-suites-required`). A suite that is missing or invalid answers `400`. Needs admin on the branch and grants without graph restrictions.")
+            .see("merges")
+            .json_body(true, "GateRequirement")
+            .json("200", "The required suites.", "GateSuites")
+            .errors(&[400, 403, 404, 409]),
+    );
+    p.add(
+        op(GET, "/$/gate/{ds}/{name}/runs", "listGateRuns", "Branches", "List a branch's gate run records")
+            .doc("A page of the run records of the gated merges into the branch, oldest first, one per suite of each merge, which the merge commit wrote to the graph `urn:x-sparkles:checks:runs`. A page holds whole merges, at least `limit` records when that many remain, and `next` is the `after` of the next page. A record is `stale` when an input it read, the suite, a shapes graph or a pinned stored query, is different on the branch now, and `staleInputs` names those inputs, a stored query by its check's IRI. Needs read on the branch and grants without graph restrictions.")
+            .see("merges")
+            .query("limit", json!({ "type": "integer", "minimum": 1, "maximum": 1000, "default": 100 }), "The fewest records of the page when that many remain.")
+            .query("after", json!({ "type": "integer", "minimum": 0 }), "The `next` of the previous page: the parent commit of its last merge.")
+            .json("200", "The run records.", "GateRuns")
+            .errors(&[403, 404]),
     );
     p.add(
         op(GET, "/$/revert/{ds}", "previewRevert", "Branches", "Preview a revert")
@@ -3031,9 +3935,9 @@ fn history(p: &mut Paths) {
                 "application/x-www-form-urlencoded": { "schema": sref("SnapshotRequest") },
             }),
         )
-        .json("200", "The name already pins that commit.", "NamedSnapshot")
+        .json("200", "Existing pin meets the request.", "NamedSnapshot")
         .json("201", "Created.", "NamedSnapshot")
-        .errors(&[400, 409, 410]),
+        .errors(&[400, 408, 409, 410, 501, 503, 507]),
     );
     p.add(
         op(
@@ -3056,6 +3960,30 @@ fn history(p: &mut Paths) {
         )
         .see("named-snapshots-and-retention")
         .no_content("Deleted."),
+    );
+    p.add(
+        op(
+            PUT,
+            "/$/snapshots/{ds}/{name}/text",
+            "rebuildSnapshotText",
+            "History",
+            "Rebuild a named snapshot's full-text index",
+        )
+        .see("named-snapshots-and-retention")
+        .json("200", "The snapshot.", "NamedSnapshot")
+        .errors(&[400, 408, 410, 501, 503, 507]),
+    );
+    p.add(
+        op(
+            DELETE,
+            "/$/snapshots/{ds}/{name}/text",
+            "dropSnapshotText",
+            "History",
+            "Drop a named snapshot's full-text index",
+        )
+        .see("named-snapshots-and-retention")
+        .no_content("The RDF snapshot is still pinned.")
+        .errors(&[404]),
     );
     p.add(
         op(
@@ -3445,7 +4373,7 @@ fn settings(p: &mut Paths) {
         "write-time validation",
         "WriteValidation",
         "ValidationStatus",
-        "ValidationConfig",
+        "ValidationConfigRequest",
         "write-time-validation",
     );
     setting(
@@ -3728,10 +4656,10 @@ fn assist(p: &mut Paths) {
         "/{ds}/recall",
         "recallFacts",
         "Recall facts",
-        "The MCP tool `recall` in its JSON format: the facts around the seeds or the entities a search finds, with citations and, when the dataset names agent memory graphs, the review status of each fact.",
+        "The MCP tool `recall` in its JSON format: the facts around the seeds or the entities a search finds, with citations and, when the dataset names agent memory graphs, the review status of each fact. A request using a review or matching policy returns `409 evidence-settings-drift` while the evidence settings need reconciliation.",
         "RecallRequest",
         "RecallResult",
-    ));
+    ).errors(&[409, 503]));
     p.add(
         op(POST, "/{ds}/facts", "assertFacts", "SPARQL", "Write facts with provenance")
             .doc("The MCP tool `assert_facts` as the caller, with its checks. Needs `write` on the graphs written and counts as an update. `sparkles memory import` and `assert` call it.")
@@ -3742,15 +4670,15 @@ fn assist(p: &mut Paths) {
     );
     p.add(
         op(POST, "/{ds}/claims/resolve", "resolveEvidence", "SPARQL", "Verify evidence references")
-            .doc("Needs `read` on the dataset through the query endpoint, and counts as a query. Verifies each reference in order: a stored fact at the exact commit of the branch its identities name, read through the caller's view of that dataset and branch, and a record as an authenticated record of the dataset's protected evidence graphs at the request branch's current state. The first reference that does not verify is answered with its `code` and `reference` key: `422 evidence-unavailable` for a missing, unretained or unreadable reference alike, `422 incomplete-evidence` when the 64 MiB resolution limit or the caller's access policy stops verification, `422 unanchored-evidence`, `422 span-mismatch`, `422 origin-not-reproduced` and `409 immutable-record-conflict`. A malformed reference is a `400` that names its field.")
+            .doc("Needs `read` on the dataset through the query endpoint, and counts as a query. Verifies each reference in order: a stored fact at the exact commit of the branch its identities name, read through the caller's view of that dataset and branch, and a record as an authenticated record of the dataset's protected evidence graphs at the request branch's current state. The first reference that does not verify is answered with its `code` and `reference` key: `422 evidence-unavailable` for a missing, unretained or unreadable reference alike, `422 incomplete-evidence` when the 64 MiB resolution limit or the caller's access policy stops verification, `422 unanchored-evidence`, `422 span-mismatch`, `422 origin-not-reproduced` and `409 immutable-record-conflict`. A malformed reference is a `400` that names its field. Returns `409 evidence-settings-drift` while the effective and recorded evidence settings differ.")
             .see("evidence-resolution")
             .json_body(true, "EvidenceResolveRequest")
             .json("200", "Every reference, verified.", "EvidenceResolveResult")
-            .errors(&[400, 403, 404, 408, 409, 413, 422]),
+            .errors(&[400, 403, 404, 408, 409, 413, 422, 503]),
     );
     p.add(
         op(POST, "/{ds}/claims", "proposeClaims", "SPARQL", "Propose claims with their evidence")
-            .doc("Needs `write` on the dataset or branch through the update endpoint, update grants on every graph the batch writes, and read access to every record and stored fact it references, decided as `POST /{ds}/claims/resolve` decides it. Counts as an update. Publishes the batch's source revisions, renditions and passages in the evidence settings' source-record graph and its references, claims, links and assessments in the proposal graph, as one commit of the evidence owner. Claims describe their propositions and never assert them. The server sets each record's receipt, creation activity and record digest, a source revision's `firstAvailableAt` and the operation that the authenticated caller is the agent of. A repeated `idempotencyKey` with the same payload answers the first receipt with `replayed` and writes nothing. Refusals write nothing: `400` for a malformed or inconsistent batch, naming its field, `403` for a written graph the caller may not update, `409 head-changed`, `409 idempotency-conflict`, `409 immutable-record-conflict` for a record identity that holds other content or no authenticated record, `409 unsupported-profile`, the reference outcomes of `POST /{ds}/claims/resolve`, and `503 authority-changed` when the caller's credential was revoked or the access policy changed before publication.")
+            .doc("Needs `write` on the dataset or branch through the update endpoint, update grants on every graph the batch writes, and read access to every record and stored fact it references, decided as `POST /{ds}/claims/resolve` decides it. Counts as an update. Publishes the batch's source revisions, renditions and passages in the evidence settings' source-record graph and its references, claims, links and assessments in the proposal graph, as one commit of the evidence owner. Claims describe their propositions and never assert them. The server sets each record's receipt, creation activity and record digest, a source revision's `firstAvailableAt` and the operation that the authenticated caller is the agent of. A foreign stored fact requires `admin` on every branch and graph of the dataset that serves it. The proposal acquires one hold per referenced dataset before publication. A repeated `idempotencyKey` with the same payload answers the first receipt with `replayed`. A replay found before reference resolution writes nothing. Competing proposals may acquire holds before one finds the receipt at the writer check. A refusal before publication writes no proposal records. A publication storage failure may leave a receipt that recovers when the origin reopens. The proposal answers `400` for a malformed or inconsistent batch, naming its field, `403` for insufficient update grants or foreign-source admin, `409 head-changed`, `409 idempotency-conflict`, `409 immutable-record-conflict`, `409 hold-conflict`, `409 holds-limit`, `409 unsupported-profile`, the reference outcomes of `POST /{ds}/claims/resolve`, `503 holds-unavailable` when a durable hold cannot be confirmed, and `503 authority-changed` when the caller's credential or access policy changed before publication. Returns `409 evidence-settings-drift` while the effective and recorded evidence settings differ.")
             .see("evidence-proposals")
             .json_body(true, "EvidenceProposal")
             .json("200", "The operation and its records, published, replayed or previewed.", "EvidenceProposalResult")
@@ -3758,7 +4686,7 @@ fn assist(p: &mut Paths) {
     );
     p.add(
         op(POST, "/{ds}/claims/review", "reviewClaims", "SPARQL", "Review claims under a policy")
-            .doc("Needs `write` on the dataset or branch through the update endpoint, update and read grants on the policy's decisions, supports and output graphs, and read access to each target and, for an acceptance, to every evidence link of the target with its reference and what that names and to every negative claim of the same proposition in the policy's evidence boundary. Such a record the caller cannot read answers exactly as an unreadable target, `422 evidence-unavailable`. Counts as an update. Appends one immutable decision per target in the policy's decisions graph as one commit of the evidence owner, with the caller as the reviewer. An acceptance of a positive claim of an admitted kind with the required scope records an acceptance support and projects the claim's proposition into the policy's output graph. A projected triple stays while one live support owns it, and a decision that supersedes an acceptance ends its support. Every read is made at `ifHead`. Under a matching policy the targets are identity proposals and the policy's resolution map follows the decisions: an operation that changes which accepted decisions it follows writes one immutable map revision in the policy's maps graph and rewrites the clusters it changed in the output graph, and needs update and read grants on the decisions, maps and output graphs and read access to every effective proposal of those clusters. Refusals write nothing: `400` for a malformed request or an unknown policy, `403` for a graph the caller may not update or read, `409 policy-changed`, `409 head-changed`, `409 target-changed`, `409 decision-superseded`, `409 target-withdrawn`, `409 evidence-conflict` for contrary evidence under a policy that refuses conflicts, `409 identity-conflict` when an accepted separation would share a cluster, `409 idempotency-conflict`, `422 evidence-unavailable`, `422 incomplete-evidence`, `503 projection-unavailable` when a graph of the policy's projection was detached and protected again, and `503 authority-changed`.")
+            .doc("Needs `write` on the dataset or branch through the update endpoint, update and read grants on the policy's decisions, supports and output graphs, and read access to each target and, for an acceptance, to every evidence link of the target with its reference and what that names and to every negative claim of the same proposition in the policy's evidence boundary. Such a record the caller cannot read answers exactly as an unreadable target, `422 evidence-unavailable`. Counts as an update. Appends one immutable decision per target in the policy's decisions graph as one commit of the evidence owner, with the caller as the reviewer. An acceptance of a positive claim of an admitted kind with the required scope records an acceptance support and projects the claim's proposition into the policy's output graph. A projected triple stays while one live support owns it, and a decision that supersedes an acceptance ends its support. Every read is made at `ifHead`. Under a matching policy the targets are identity proposals and the policy's resolution map follows the decisions: an operation that changes which accepted decisions it follows writes one immutable map revision in the policy's maps graph and rewrites the clusters it changed in the output graph, and needs update and read grants on the decisions, maps and output graphs and read access to every effective proposal of those clusters. Refusals write nothing: `400` for a malformed request or an unknown policy, `403` for a graph the caller may not update or read, `409 policy-changed`, `409 head-changed`, `409 target-changed`, `409 decision-superseded`, `409 target-withdrawn`, `409 evidence-conflict` for contrary evidence under a policy that refuses conflicts, `409 identity-conflict` when an accepted separation would share a cluster, `409 idempotency-conflict`, `422 evidence-unavailable`, `422 incomplete-evidence`, `503 projection-unavailable` when a graph of the policy's projection was detached and protected again, and `503 authority-changed`. Returns `409 evidence-settings-drift` while the effective and recorded evidence settings differ.")
             .see("evidence-reviews")
             .json_body(true, "EvidenceReview")
             .json("200", "The operation and its decisions, published, replayed or previewed.", "EvidenceReviewResult")
@@ -3766,7 +4694,7 @@ fn assist(p: &mut Paths) {
     );
     p.add(
         op(POST, "/{ds}/claims/withdraw", "withdrawClaims", "SPARQL", "Withdraw claim occurrences")
-            .doc("Needs `write` on the dataset or branch through the update endpoint, update grants on each claim's graph, and update and read grants on the output graph and read grants on the decisions and supports graphs of every review policy. Counts as an update. Records a withdrawal with `prov:invalidatedAtTime` in each claim's graph as one commit of the evidence owner, without making a contrary claim. The claims' supports stop being live, and each projected triple left without a live support leaves its output graph. A claim that is already withdrawn is answered as `existing`. Refusals write nothing: `400`, `403`, `409 head-changed`, `409 target-changed`, `409 idempotency-conflict`, `422 evidence-unavailable`, `503 projection-unavailable` and `503 authority-changed`.")
+            .doc("Needs `write` on the dataset or branch through the update endpoint, update grants on each claim's graph, and update and read grants on the output graph and read grants on the decisions and supports graphs of every review policy. Counts as an update. Records a withdrawal with `prov:invalidatedAtTime` in each claim's graph as one commit of the evidence owner, without making a contrary claim. The claims' supports stop being live, and each projected triple left without a live support leaves its output graph. A claim that is already withdrawn is answered as `existing`. Refusals write nothing: `400`, `403`, `409 head-changed`, `409 target-changed`, `409 idempotency-conflict`, `422 evidence-unavailable`, `503 projection-unavailable` and `503 authority-changed`. Returns `409 evidence-settings-drift` while the effective and recorded evidence settings differ.")
             .see("evidence-reviews")
             .json_body(true, "EvidenceWithdrawal")
             .json("200", "The operation and its withdrawals, published, replayed or previewed.", "EvidenceWithdrawalResult")
@@ -3774,19 +4702,19 @@ fn assist(p: &mut Paths) {
     );
     p.add(
         op(POST, "/{ds}/claims/identities", "resolveIdentities", "SPARQL", "Resolve entities through a resolution map")
-            .doc("Needs `read` on the dataset or branch through the query endpoint, and read grants on the matching policy's decisions, maps and output graphs and on the identity graphs of its boundary. Counts as a query. Answers what the policy's current resolution map selects for each entity: its representative, the members of its cluster and the current accepted decisions that join it. An entity the map does not name resolves to itself. The map is ordinary RDF in the policy's output graph, `<member> ev:resolvesTo <representative>`, which queries join explicitly. Refusals: `400` for a malformed request or an unknown policy, `403` for a graph the caller may not read, `422 incomplete-evidence` when a cluster's records exceed 10,000, and `503 projection-unavailable` when a graph of the policy was detached and protected again or an identity graph the map was built from left the boundary.")
+            .doc("Needs `read` on the dataset or branch through the query endpoint, and read grants on the matching policy's decisions, maps and output graphs and on the identity graphs of its boundary. Counts as a query. Answers what the policy's current resolution map selects for each entity: its representative, the members of its cluster and the current accepted decisions that join it. An entity the map does not name resolves to itself. The map is ordinary RDF in the policy's output graph, `<member> ev:resolvesTo <representative>`, which queries join explicitly. Refusals: `400` for a malformed request or an unknown policy, `403` for a graph the caller may not read, `422 incomplete-evidence` when a cluster's records exceed 10,000, and `503 projection-unavailable` when a graph of the policy was detached and protected again or an identity graph the map was built from left the boundary. Returns `409 evidence-settings-drift` while the effective and recorded evidence settings differ.")
             .see("evidence-identities")
             .json_body(true, "EvidenceIdentities")
             .json("200", "The map's revision and each entity's resolution.", "EvidenceIdentitiesResult")
-            .errors(&[400, 403, 404, 408, 413, 422, 503]),
+            .errors(&[400, 403, 404, 408, 409, 413, 422, 503]),
     );
     p.add(
-        op(POST, "/{ds}/claims/dependents", "listEvidenceDependents", "SPARQL", "Find the assessments that depend on changed records")
-            .doc("Needs `read` on the dataset or branch through the query endpoint, and counts as a query. Answers the authenticated assessments in the proposal graphs the caller can read whose `ev:target` or `prov:used` names one of the changed record identities, and with `transitive` the assessments that depend on those, each once at its smallest depth. A graph the caller cannot read is not searched, and an assessment any of whose triples the caller's view hides is neither reported nor followed, so the answer discloses nothing hidden. A review or withdrawal names its changed identities in `changed`, its decisions and its withdrawals. Refusals: `400` for a malformed request and `422 incomplete-evidence` when more than 10,000 candidate records would be read.")
+        op(POST, "/{ds}/claims/dependents", "listEvidenceDependents", "SPARQL", "Find the assessments and reports that depend on changed records")
+            .doc("Needs `read` on the dataset or branch through the query endpoint, and counts as a query. Answers the authenticated assessments in the proposal graphs the caller can read whose `ev:target` or `prov:used` names one of the changed record identities, and the community reports in guarded reports graphs proven for the caller whose activity recorded `prov:used` for one of them (including person-edited reports via `gr:editOf`), and with `transitive` the assessments and reports that depend on those, each once at its smallest depth. A graph the caller cannot read or cannot prove under the disclosure guard is not searched, and a record any of whose triples the caller's view hides is neither reported nor followed, so the answer discloses nothing hidden. A review or withdrawal names its changed identities in `changed`, its decisions and its withdrawals. Refusals: `400` for a malformed request and `422 incomplete-evidence` when more than 10,000 candidate records would be read. Returns `409 evidence-settings-drift` while the effective and recorded evidence settings differ.")
             .see("evidence-dependents")
             .json_body(true, "EvidenceDependents")
-            .json("200", "The dependent assessments.", "EvidenceDependentsResult")
-            .errors(&[400, 403, 404, 408, 413, 422]),
+            .json("200", "The dependent assessments and community reports.", "EvidenceDependentsResult")
+            .errors(&[400, 403, 404, 408, 409, 413, 422, 503]),
     );
     p.add(
         op(POST, "/{ds}/sources", "registerSource", "SPARQL", "Register a source document")
@@ -3862,7 +4790,7 @@ fn assist(p: &mut Paths) {
             "Datasets",
             "Set the evidence settings",
         )
-        .doc("Needs `admin` on the dataset. Records complete settings and protects every graph of their roles. A configuration that would stop protecting a graph, or that races with another change, is a `409` that writes nothing.")
+        .doc("Needs `admin` on the dataset. Records complete settings and protects every graph of their roles. A configuration that would stop protecting a graph, change a field locked by `serve --settings` (`locked-by-config`), or race with another change is a `409` that writes nothing.")
         .see("evidence-settings")
         .json_body(true, "EvidenceSettings")
         .json("200", "The settings and their protection.", "EvidenceSettingsStatus")
@@ -3876,11 +4804,63 @@ fn assist(p: &mut Paths) {
             "Datasets",
             "Stop protecting an evidence graph",
         )
-        .doc("Needs `admin` on the dataset. Ordinary writes can change the graph until the settings are recorded again.")
+        .doc("Needs `admin` on the dataset. Ordinary writes can change the graph until the settings are recorded again. Refused with `409 locked-by-config` when `serve --settings` locks evidence enabled and locks a role or policy requiring the graph.")
         .see("evidence-settings")
         .json_body(true, "EvidenceDetach")
         .json("200", "The settings and their protection.", "EvidenceSettingsStatus")
         .errors(&[400, 404, 409, 503]),
+    );
+    p.add(
+        op(
+            POST,
+            "/$/evidence/{ds}/identities/rebuild",
+            "rebuildIdentityMap",
+            "Datasets",
+            "Rebuild a resolution map",
+        )
+        .doc("Needs unrestricted `admin` on the dataset or branch. Recomputes the clusters of the matching policy's current authenticated accepted decisions in its current protected identity-graph boundary, rewrites its output graph atomically and records the new protections and boundary in a fresh `ev:ResolutionMap` revision, restoring reviews and reads that answered `503 projection-unavailable`. Refusals write nothing: `400` for a malformed request or unknown matching policy, `403` for a read-only server or missing unrestricted admin grant, `409 policy-changed`, `409 head-changed`, `409 identity-conflict`, `409 idempotency-conflict`, `409 immutable-record-conflict`, `409 unsupported-profile`, `409 evidence-settings-drift`, `422 incomplete-evidence` and `503 authority-changed`.")
+        .see("evidence-identities")
+        .param("branch")
+        .json_body(true, "EvidenceIdentitiesRebuild")
+        .json(
+            "200",
+            "The rebuilt resolution map revision and what changed.",
+            "EvidenceIdentitiesRebuildResult",
+        )
+        .errors(&[400, 403, 404, 409, 422, 503]),
+    );
+    p.add(
+        op(
+            POST,
+            "/$/evidence/{ds}/reauthenticate",
+            "reauthenticateEvidence",
+            "Datasets",
+            "Re-authenticate evidence records under a graph's current protection",
+        )
+        .doc("Needs `admin` on the dataset and target branch, and requires activated configuration history (`409 configuration-history-inactive` otherwise). Verifies records written under an earlier protection nonce in a protected evidence record graph against their retained, configuration-bound publication views, recorded digests, retained content, passage spans and receipt lineage, and atomically marks the verified records and their receipt operations under the graph's current protection nonce together with an audit operation. Refuses tampered, unretained or mismatched records without writing (`409 immutable-record-conflict`, `409 target-changed`, `422 origin-not-reproduced`, `422 span-mismatch`, `422 evidence-unavailable`, `422 incomplete-evidence`). Returns `409 evidence-settings-drift` while the effective and recorded evidence settings differ, `409 head-changed` for a stale `ifHead`, `409 idempotency-conflict` for a reused key with another payload, `409 unsupported-profile` while the graph is detached or the profile is disabled, and `503 authority-changed` when authorization changes before publication.")
+        .see("evidence-settings")
+        .json_body(true, "EvidenceReauthenticateRequest")
+        .json(
+            "200",
+            "The reconciliation receipt and verified records.",
+            "EvidenceReauthenticateResult",
+        )
+        .errors(&[400, 403, 404, 409, 413, 422, 503]),
+    );
+    p.add(
+        op(
+            POST,
+            "/$/evidence/{ds}/projections/reconcile",
+            "reconcileEvidenceProjection",
+            "Datasets",
+            "Reconcile a review policy's accepted projection",
+        )
+        .doc("Needs `admin` on the dataset or selected branch, with update grants on the policy's supports and output graphs and unmasked read grants on its decisions, supports and output graphs and on every configured proposal graph. Rebuilds the review policy's output graph strictly from the live acceptance supports that authenticate under the current protections, or empties it when none vouch, and records the new protection nonces in a fresh `ev:Projection` record that supersedes prior unsuperseded projection records of the policy, or reuses the active projection record when the protections and output are already valid. Restores normal reviews, withdrawals and policy reads after a detach and new protection of the policy's decisions, supports or output graph. Refusals write nothing: `400` for a malformed request, unknown policy or matching policy, `403` for a read-only server or missing or masked grants, `409 evidence-settings-drift`, `409 policy-changed`, `409 head-changed`, `409 idempotency-conflict`, `409 immutable-record-conflict`, `409 unsupported-profile` when the profile is disabled or a policy graph is still detached, `422 incomplete-evidence`, `503` for `managed-unavailable`, `projection-unavailable` when the supports, output or conflict mode changed without raising the policy version, `authority-changed`, or temporary query memory pool exhaustion (with `Retry-After`), and `507` when the request exceeds the configured query memory pool.")
+        .see("evidence-reviews")
+        .param("branch")
+        .json_body(true, "EvidenceProjectionReconcile")
+        .json("200", "The reconciled projection, vouched supports and output changes.", "EvidenceProjectionReconcileResult")
+        .errors(&[400, 403, 404, 408, 409, 413, 422, 503, 507]),
     );
     p.add(
         op(
@@ -3926,6 +4906,57 @@ fn assist(p: &mut Paths) {
         .see("evidence-holds")
         .no_content("Released.")
         .errors(&[400, 404, 503]),
+    );
+    let receipt = json!({ "application/json": { "schema": sref("GitSyncReceipt") } });
+    let location =
+        json!({ "Location": { "description": "The durable job run route.", "schema": s() } });
+    let manual_location = json!({ "Location": { "description": "The route of the run, `/$/git-sync/{ds}/remotes/{remote}/runs/{id}?ref=`, which its requester can read.", "schema": s() } });
+    let replay_location = json!({ "Location": { "description": "The durable job run route, present on a replayed delivery's receipt.", "schema": s() } });
+    p.add(
+        op(GET, "/$/git-sync/{ds}/config", "getGitSyncConfig", "Datasets", "Get git sync configuration")
+            .doc("Needs `admin` on the dataset. Returns `git-sync.json`, which holds secret references only.")
+            .see("git-sync")
+            .json("200", "The git sync configuration.", "GitSyncConfig")
+            .errors(&[403, 404, 503]),
+    );
+    p.add(
+        op(PUT, "/$/git-sync/{ds}/config", "putGitSyncConfig", "Datasets", "Set git sync configuration")
+            .doc("Needs `admin` on every branch and graph of the dataset, since webhook runs write the tracking and target branches under Git sync's own authority. Validates and saves `git-sync.json` and registers each remote's `git-import` job definition. Remotes need the server's `--git-sync-root`, and a saved file of an unknown version is not replaced.")
+            .see("git-sync")
+            .json_body(true, "GitSyncConfig")
+            .json("200", "The saved git sync configuration.", "GitSyncConfig")
+            .errors(&[400, 403, 404, 409, 413, 503]),
+    );
+    p.add(
+        op(POST, "/$/git-sync/{ds}/remotes/{remote}/sync", "triggerGitSync", "Datasets", "Enqueue a git ref import")
+            .doc("Needs unrestricted `write` on the dataset and on the tracking branch, and F09's merge grants on the tracking and target branches when the remote's policy merges. The grants are checked again when the run executes, so the credential must be one the server can resolve later. Enqueues a durable `git-import` run that imports an allowed ref onto `git/<remote>/<ref>` and applies the remote's merge policy.")
+            .see("git-sync")
+            .json_body(false, "GitSyncTrigger")
+            .resp_h("202", "The durable job receipt.", Some(receipt.clone()), manual_location.clone())
+            .resp_h("200", "The run of a repeated idempotency key.", Some(receipt.clone()), manual_location)
+            .errors(&[400, 403, 404, 409, 429, 503]),
+    );
+    p.add(
+        op(GET, "/$/git-sync/{ds}/remotes/{remote}/runs/{id}", "getGitSyncRun", "Datasets", "Inspect a manual git sync run")
+            .doc("Needs `read` on the dataset. Shows a manual sync's run to the caller who asked for it, recognized by the run's payload digest, and to admins of every branch and graph. Other callers and webhook runs answer `404`.")
+            .see("git-sync")
+            .query_req("ref", s(), "The full ref the run imports, as the receipt names it.")
+            .json("200", "The redacted state of the run.", "JobRun")
+            .errors(&[404, 503]),
+    );
+    p.add(
+        op(POST, "/$/git-sync/{ds}/webhook/{remote}", "gitSyncWebhook", "Datasets", "Inbound git sync webhook")
+            .doc("Authenticated by HMAC-SHA256: GitHub's `X-Hub-Signature-256` over the body, or Standard Webhooks' `webhook-id`, `webhook-timestamp` and `webhook-signature` within the configured timestamp window. Every failure before a verified signature answers the same `401`. A delivery is deduplicated by a key derived from what its signature covers. An allowed push enqueues a `git-import` run of the ref's current tip.")
+            .see("git-sync")
+            .header("X-Hub-Signature-256", s(), "GitHub's `sha256=` HMAC of the body.")
+            .header("X-GitHub-Event", s(), "GitHub's event. A GitHub delivery makes a run only as `push`.")
+            .header("webhook-id", s(), "The Standard Webhooks delivery id, which the signature covers and which deduplicates the delivery.")
+            .header("webhook-timestamp", s(), "The Standard Webhooks timestamp, in Unix seconds within the remote's skew window.")
+            .header("webhook-signature", s(), "The Standard Webhooks `v1,` signatures.")
+            .body(true, "The GitHub or Standard Webhooks push payload, with `ref`, `after` and `deleted`. A Standard Webhooks body without `ref` syncs the remote's `defaultRef`.", json!({ "application/json": { "schema": { "type": "object", "properties": { "ref": s(), "after": s(), "deleted": { "type": "boolean" } } } } }))
+            .resp_h("202", "The durable job receipt.", Some(receipt.clone()), location.clone())
+            .resp_h("200", "A replayed delivery's receipt, or the answer to a delivery that makes no run.", Some(json!({ "application/json": { "schema": { "oneOf": [sref("GitSyncReceipt"), sref("GitSyncWebhookAck")] } } })), replay_location)
+            .errors(&[400, 401, 403, 413, 429, 503]),
     );
     p.add(
         op(GET, "/$/jobs/{ds}/settings", "getJobsSettings", "Datasets", "Get the jobs settings")
@@ -3981,6 +5012,61 @@ fn assist(p: &mut Paths) {
             .errors(&[400, 403, 409, 503]),
     );
     p.add(
+        op(GET, "/$/jobs/{ds}/deliveries", "listJobDeliveries", "Datasets", "List redacted outbox deliveries")
+            .doc("Needs dataset admin. Returns up to 256 entries in UUID order. Event payloads and lease credentials are excluded.")
+            .see("durable-jobs")
+            .query("after", s(), "The last event UUID from the previous page.")
+            .query("limit", json!({"type": "integer", "minimum": 1, "maximum": 256}), "The page size. Defaults to 100.")
+            .json("200", "Delivery state and metadata.", "JobDeliveries")
+            .errors(&[400, 403, 503]),
+    );
+    p.add(
+        op(POST, "/$/jobs/{ds}/deliveries/{id}", "resolveJobDelivery", "Datasets", "Resolve a paused or dead-lettered delivery")
+            .doc("Needs dataset admin. Set discard to true to release the stream or to false to resume with the same event ID after checking authorization and uncertain prior sends.")
+            .see("durable-jobs")
+            .json_body(true, "JobDeliveryDecision")
+            .json("200", "The delivery state.", "JobDelivery")
+            .errors(&[400, 403, 404, 409, 429, 503]),
+    );
+    let recurring = "/$/jobs/{ds}/recurring";
+    let named_recurring = "/$/jobs/{ds}/recurring/{name}";
+    p.add(
+        op(
+            GET,
+            recurring,
+            "listRecurringJobs",
+            "Datasets",
+            "List recurring jobs",
+        )
+        .doc("Needs dataset admin. A schedule restored from a backup reports as paused.")
+        .see("durable-jobs")
+        .json("200", "Recurring jobs and their cursors.", "RecurringJobs")
+        .errors(&[403, 503]),
+    );
+    p.add(
+        op(PUT, named_recurring, "putRecurringJob", "Datasets", "Create or update a recurring job")
+            .doc("Needs dataset admin. Records an interval or UTC cron schedule and its principal for a registered job definition. Editing starts the revised schedule at the next future slot.")
+            .see("durable-jobs")
+            .json_body(true, "RecurringJobRequest")
+            .json("200", "The recurring job.", "RecurringJob")
+            .errors(&[400, 403, 404, 409, 429, 503]),
+    );
+    p.add(
+        op(POST, named_recurring, "pauseRecurringJob", "Datasets", "Pause or resume a recurring job")
+            .doc("Needs dataset admin. Resuming starts at the next future slot. This route also resumes restored schedules.")
+            .see("durable-jobs")
+            .json_body(true, "RecurringJobDecision")
+            .json("200", "The recurring job.", "RecurringJob")
+            .errors(&[400, 403, 404, 409, 503]),
+    );
+    p.add(
+        op(DELETE, named_recurring, "deleteRecurringJob", "Datasets", "Delete a recurring job")
+            .doc("Needs dataset admin. Stops future occurrences. Runs already admitted retain their own lifecycle.")
+            .see("durable-jobs")
+            .no_content("The recurring job was deleted.")
+            .errors(&[403, 404, 409, 503]),
+    );
+    p.add(
         op(GET, "/$/jobs/{ds}/{id}", "getJob", "Datasets", "Inspect a run")
             .doc("Needs `read` on the dataset through the query endpoint. An unknown run and a run the caller may not see share the same `404`. The response never carries a lease token or its verifier.")
             .see("durable-jobs")
@@ -3998,12 +5084,12 @@ fn assist(p: &mut Paths) {
     );
     p.add(
         op(POST, "/$/jobs/{ds}/{id}/publish", "publishJob", "Datasets", "Publish a run's result")
-            .doc("Needs `write` through the update endpoint, update grants on every graph the result writes and the lease token in `Sparkles-Job-Lease`. Commits the result's quads, the publication record, the checkpoint and the run's completion in one commit of the dataset, so a crash leaves all of them or none. A result that changes no quad makes no commit: its receipt names the head it follows with `committed` false. A repeated `operation` with the same quads and checkpoint answers the original receipt with `replayed`, even after the lease ended, and another result under the same `operation` is `409 publication-conflict`. Refusals write nothing: `400` for malformed quads or more quads than the definition allows, `403` for a graph outside the definition's graphs or the caller's grants, `409 profile-managed-graph` for a managed graph, `409 lease-lost`, `412 precondition-failed` and `401 lease-missing`.")
+            .doc("Needs `write` through the update endpoint, update grants on every graph the result writes and the lease token in `Sparkles-Job-Lease`. Commits the result's quads, the publication record, the checkpoint, the outbox entries and the run's completion in one commit of the dataset, so a crash leaves all of them or none. A result that changes no quad makes no commit: its receipt names the head it follows with `committed` false. A repeated `operation` with the same quads, checkpoint and deliveries answers the original receipt with `replayed`, even after the lease ended, and another result under the same `operation` is `409 publication-conflict`. Refusals write nothing: `400` for malformed quads or more quads than the definition allows, `403` for a graph outside the definition's graphs or the caller's grants, `409 profile-managed-graph` for a managed graph, `409 lease-lost`, `412 precondition-failed`, `401 lease-missing`, and `503 authority-changed` if the caller's credential or access policy changes before publication or replay.")
             .see("durable-jobs")
             .header_req("Sparkles-Job-Lease", s(), "The bearer lease token the claim returned.")
             .json_body(true, "JobPublish")
             .json("200", "The receipt of the publication.", "JobPublished")
-            .errors(&[400, 401, 403, 409, 412, 503]),
+            .errors(&[400, 401, 403, 409, 412, 429, 503]),
     );
     p.add(
         op(POST, "/$/jobs/{ds}/{id}/fail", "failJob", "Datasets", "Record a failure")
@@ -4498,15 +5584,19 @@ fn assist(p: &mut Paths) {
             "Datasets",
             "Get every settings kind",
         )
-        .doc("Each kind's effective object with its layers, sources and locks.")
+        .doc("Each kind's effective object with its layers, sources and locks. The `evidence` kind is included only for callers with `admin` on the dataset.")
         .see("settings")
-        .json("200", "The kinds.", "DatasetSettings"),
+        .json("200", "The kinds.", "DatasetSettings")
+        .errors(&[503]),
     );
+    let index_branch = |o: super::Op| {
+        o.query("branch", s(), "For the index kind, the branch whose generation supplies the inherited codec. The runtime layer is shared by the dataset.")
+    };
     let kind_body = |o: super::Op| {
-        o.body(
+        index_branch(o).body(
             true,
-            "Fields of the kind: `AssistantSettings`, `MemorySettings`, `IngestSettingsRequest`, or for `prefixes` a map from prefix names to IRIs.",
-            json!({ "application/json": { "schema": { "type": "object" } } }),
+            "Fields of the kind: `AssistantSettings`, `MemorySettings`, `IngestSettingsRequest`, `EvidenceSettings`, or for `prefixes` a map from prefix names to IRIs. The `index` kind accepts `IndexSettings`.",
+            json!({ "application/json": { "schema": { "type": "object", "additionalProperties": true } } }),
         )
         .header(
             "If-Match",
@@ -4514,34 +5604,35 @@ fn assist(p: &mut Paths) {
             "The `etag` of the runtime layer the change is based on.",
         )
         .json("200", "The kind after the change.", "SettingsKind")
-        .errors(&[400, 409, 412])
+        .errors(&[400, 409, 412, 503])
     };
-    p.add(
+    p.add(index_branch(
         op(GET, "/$/settings/{ds}/{kind}", "getSettings", "Datasets", "Get a settings kind")
-            .doc("The kind's effective object, its declared and runtime layers, the source of each field, the locked fields and whether the effective object is valid. The `ETag` names the runtime layer.")
+            .doc("The kind's effective object, its declared and runtime layers, the source of each field, the locked fields and whether the effective object is valid. The `ETag` names the runtime layer. The `evidence` kind needs `admin` on the dataset and includes `recorded`. The `index` kind accepts `?branch=NAME` and includes its resolved `base`.")
             .see("settings")
             .json("200", "The kind.", "SettingsKind")
-            .errors(&[404]),
-    );
+            .errors(&[401, 403, 404, 503]),
+    ));
     p.add(kind_body(
         op(PATCH, "/$/settings/{ds}/{kind}", "patchSettings", "Datasets", "Change settings fields")
-            .doc("Merges the body into the runtime layer as RFC 7396 says. `null` removes a runtime value, so the field falls back to the declared value or the default. A change to a locked field is a `409` with `locked-by-config` and `fields`, and an `endpoint` or `apiKey` anywhere is a `400`. Needs `admin`.")
+            .doc("Merges the body into the runtime layer as RFC 7396 says. `null` removes a runtime value, so the field falls back to the declared value or the default. A change to a locked field is a `409` with `locked-by-config` and `fields`, and an `endpoint` or `apiKey` anywhere is a `400`. Needs `admin` on the whole dataset for `index`, including when `?branch=NAME` selects a branch.")
+            .header("If-Ingest-Confirmation", json!({ "type": "string" }), "For an assistant ingestion enable patch, percent-encoded JSON naming the approved settings fields, document recipients, and the modelRevision from assistant status. A changed proposal returns 412.")
             .see("settings"),
     ));
     p.add(kind_body(
         op(PUT, "/$/settings/{ds}/{kind}", "putSettings", "Datasets", "Set a settings kind")
-            .doc("Makes the effective object equal to the body, with built-in defaults for the members it leaves out and the current value for locked fields it leaves out. The runtime layer keeps the fields where the body differs from the declared values and the defaults. Needs `admin`.")
+            .doc("Makes the effective object equal to the body, with built-in defaults for the members it leaves out and the current value for locked fields it leaves out. The runtime layer keeps the fields where the body differs from the declared values and the defaults. For `index`, explicit values including equal ones are stored, and omitted or null fields inherit the resolved base. The `index` kind accepts `?branch=NAME` and requires `admin` on the whole dataset.")
             .see("settings"),
     ));
-    p.add(
+    p.add(index_branch(
         op(DELETE, "/$/settings/{ds}/{kind}", "resetSettings", "Datasets", "Reset settings")
-            .doc("Clears the runtime layer, or with `field` one field of it, so the declared values and the defaults apply. Needs `admin`.")
+            .doc("Clears the runtime layer, or with `field` one field of it, so the declared values and the defaults apply. Needs `admin` on the whole dataset for `index`, including when `?branch=NAME` selects a branch.")
             .see("settings")
             .query("field", json!({ "type": "string" }), "A dotted field such as `historyDays` or `budget.perRequest`.")
             .header("If-Match", json!({ "type": "string" }), "The `etag` of the runtime layer the change is based on.")
             .json("200", "The kind after the change.", "SettingsKind")
-            .errors(&[400, 409, 412]),
-    );
+            .errors(&[400, 409, 412, 503]),
+    ));
     let server_body = |o: super::Op| {
         o.body(
             true,
@@ -4615,6 +5706,108 @@ fn assist(p: &mut Paths) {
             .see("notifications")
             .json("200", "The channel accepted the notification.", "NotificationTest")
             .errors(&[404, 502]),
+    );
+    p.add(
+        op(GET, "/$/vocabularies/{ds}", "listVocabularies", "Branches", "List governed vocabularies")
+            .doc("The governed vocabularies of the dataset whose release branch the caller can read, each with the roles the caller holds. A governance file that this server cannot read answers `503` with `governance-unavailable` and is left as it is.")
+            .see("change-requests")
+            .json("200", "The vocabularies.", "VocabularyList")
+            .errors(&[404, 503]),
+    );
+    p.add(
+        op(
+            GET,
+            "/$/vocabularies/{ds}/{id}",
+            "getVocabulary",
+            "Branches",
+            "Get a governed vocabulary",
+        )
+        .doc("A governed vocabulary whose release branch the caller can read.")
+        .see("change-requests")
+        .json("200", "The vocabulary.", "Vocabulary")
+        .errors(&[404, 503]),
+    );
+    p.add(
+        op(PUT, "/$/vocabularies/{ds}/{id}", "putVocabulary", "Branches", "Govern a vocabulary")
+            .doc("Creates or changes a governed vocabulary: its protected release branch, its graphs, the members of its editor, reviewer and approver roles and the approvals a change request needs. Creating one makes the release branch take merges only through approved change requests, which every merge surface enforces (`403 change-request-required`), and the branch keeps its protection while it is governed. A branch has at most one vocabulary. A change of the roles or the required approvals raises the revision, so earlier reviews no longer count. Needs admin on the whole release branch. A server without authentication answers `409 governance-needs-auth`, since every caller there is the server's operator, who cannot approve its own requests.")
+            .see("change-requests")
+            .json_body(true, "VocabularyPut")
+            .json("200", "The changed vocabulary.", "Vocabulary")
+            .json("201", "The new vocabulary.", "Vocabulary")
+            .errors(&[400, 403, 404, 409, 503]),
+    );
+    p.add(
+        op(DELETE, "/$/vocabularies/{ds}/{id}", "deleteVocabulary", "Branches", "Stop governing a vocabulary")
+            .doc("Removes the vocabulary and the release branch's requirement of change requests. Refused with `409 vocabulary-in-use` while the vocabulary has open change requests. Needs admin on the whole release branch.")
+            .see("change-requests")
+            .no_content("Removed.")
+            .errors(&[403, 404, 409, 503]),
+    );
+    p.add(
+        op(GET, "/$/change-requests/{ds}", "listChangeRequests", "Branches", "List change requests")
+            .doc("The change requests of the dataset whose source and release branches the caller can read, newest first and without their events. A page stops early at its time or scan budget with `partial` and a `next` that continues after the last request it scanned. A request whose branch cannot be read is listed with `unreadable` and its stored status.")
+            .see("change-requests")
+            .query("vocabulary", s(), "Only the requests of this vocabulary.")
+            .query("state", json!({ "type": "string", "enum": ["draft", "review", "approved", "merged", "rejected", "open"] }), "Only the requests in this state. `open` is draft, review and approved.")
+            .query("limit", json!({ "type": "integer", "minimum": 1, "maximum": 200, "default": 50 }), "The most requests listed.")
+            .query("after", s(), "The `next` of the previous page.")
+            .json("200", "The requests.", "ChangeRequestList")
+            .errors(&[400, 404, 503]),
+    );
+    p.add(
+        op(POST, "/$/change-requests/{ds}", "createChangeRequest", "Branches", "Open a change request")
+            .doc("Proposes the edits of a source branch to a vocabulary's release branch. Needs the editor role, write on the whole source branch through the branch routes and read on the release branch. A read-only token or grant only reads requests. A source branch has at most one open request per vocabulary (`409 change-request-exists`).")
+            .see("change-requests")
+            .json_body(true, "ChangeRequestCreate")
+            .json("201", "The new request.", "ChangeRequest")
+            .errors(&[400, 403, 404, 409, 503]),
+    );
+    p.add(
+        op(
+            GET,
+            "/$/change-requests/{ds}/{id}",
+            "getChangeRequest",
+            "Branches",
+            "Get a change request",
+        )
+        .doc("A change request with its history and its approvals at the source's current head.")
+        .see("change-requests")
+        .json("200", "The request.", "ChangeRequest")
+        .errors(&[404, 503]),
+    );
+    p.add(
+        op(PATCH, "/$/change-requests/{ds}/{id}", "updateChangeRequest", "Branches", "Edit or move a change request")
+            .doc("The author, while an editor, changes the title and description and moves the request between `draft` and `review`, which needs write on the whole source branch. The author withdraws a request and an approver rejects one with `rejected`, which closes it. An approver's rejection needs write on the whole release branch through the merge route. A request merges only through its merge route.")
+            .see("change-requests")
+            .json_body(true, "ChangeRequestPatch")
+            .json("200", "The request.", "ChangeRequest")
+            .errors(&[400, 403, 404, 409, 503]),
+    );
+    p.add(
+        op(POST, "/$/change-requests/{ds}/{id}/reviews", "reviewChangeRequest", "Branches", "Review a change request")
+            .doc("Records a comment, an approval or a request for changes at the source's current head. An approval or a request for changes needs the reviewer or approver role and a request in review, and an approval names the head it approves. An approval or a request for changes needs write on the whole release branch through the merge route, and a comment needs write on the source or the release branch. Only an approver's approval counts, and never the author's. An approval through a `group:` or `role:` entry counts only while that membership can be read again, which holds for the caller and for configured users and not for other OIDC or proxy accounts. A request for changes blocks the merge until the same reviewer approves. A new source commit dismisses earlier approvals.")
+            .see("change-requests")
+            .json_body(true, "ChangeRequestReview")
+            .json("200", "The request.", "ChangeRequest")
+            .errors(&[400, 403, 404, 409, 503]),
+    );
+    p.add(
+        op(POST, "/$/change-requests/{ds}/{id}/merge", "mergeChangeRequest", "Branches", "Merge an approved change request")
+            .doc("Merges the approved source head into the release branch as one merge commit. Needs the approver role and the access of `POST /$/merge/{ds}`. The approvals and the caller's role are checked again as the merge starts, together with its intent, so no review or role change comes between them. The merge is bound to the approved head and to both branch incarnations, takes no resolutions, conflict rule, squash or replay, and meets the branch's required gate suites. It runs to its end when the client goes away, and the request records it. A request that is not approved answers `409 not-approved`, and a merge that conflicts answers `409` with its conflicts, to be resolved on the source and reviewed again. A `dryRun` value that is neither a boolean nor `null` answers `400 invalid-merge`. The answer is a `MergeResult` for a real merge or an already-up-to-date dry run (`upToDate: true`), and a `MergePreview` with the merge report under `merge` when `dryRun` is `true` and changes would be merged.")
+            .see("change-requests")
+            .json_body(false, "ChangeRequestMerge")
+            .resp(
+                "200",
+                "A `MergeResult` for a real merge or an already-up-to-date dry run, or a `MergePreview` when `dryRun` is `true` and changes would be merged.",
+                Some(json!({
+                    "application/json": {
+                        "schema": {
+                            "oneOf": [sref("MergeResult"), sref("MergePreview")]
+                        }
+                    }
+                })),
+            )
+            .errors(&[400, 403, 404, 409, 412, 422, 503]),
     );
     p.add(
         op(GET, "/$/watches", "listWatches", "Server", "List your watches")
@@ -4869,13 +6062,12 @@ fn backups(p: &mut Paths) {
         .json("200", "The backups.", "BackupList"),
     );
     p.add(
-        op(POST, "/$/backups/{ds}", "createBackup", tag, "Back up a dataset")
-            .doc("A JSON body captures the selected branch as a standalone dataset in a repository. Branch restores use a fresh identity. Without a JSON body, this is Fuseki's N-Quads file alias.")
+        license_task(op(POST, "/$/backups/{ds}", "createBackup", tag, "Back up a dataset")
+            .doc("A JSON body captures the selected branch as a standalone dataset in a repository. Branch restores use a fresh identity. Without a JSON body, this is Fuseki's N-Quads file alias. The licence policy can refuse the backup with `403 license-policy-refused`.")
             .param("branch")
             .see("backup-routes")
             .body(false, "", json!({ "application/json": { "schema": sref("BackupRequest") } }))
-            .task()
-            .errors(&[400, 409]),
+            .errors(&[400, 409])),
     );
     p.add(
         op(
@@ -5276,9 +6468,9 @@ fn protocol(p: &mut Paths) {
     // the dataset URL: query, update or Graph Store, by the request
     p.add(
         query_get("/{ds}", "datasetGet")
-            .doc("A query with `query=`, an update with `update=` is refused (`405`), and any other GET reads the whole dataset or a graph with the Graph Store Protocol (`graph`, `default`).")
-            .params(&["gspGraph", "gspDefault"])
-            .errors(&[405]),
+            .doc("A query with `query=`, an update with `update=` is refused (`405`), and any other GET reads the whole dataset or a graph with the Graph Store Protocol (`graph`, `default`). The Graph Store response can carry `Sparkles-License-Warning` or refuse under the licence policy.")
+            .params(&["gspGraph", "gspDefault", "licensePolicy"])
+            .errors(&[403, 405]),
     );
     p.add(
         op(
@@ -5289,9 +6481,26 @@ fn protocol(p: &mut Paths) {
             "Read the dataset's headers",
         )
         .see("per-dataset-sparql-protocol-fuseki-compatible")
-        .params(&["gspGraph", "gspDefault", "at", "ifNoneMatch"])
-        .resp("200", "The headers of the read.", None)
-        .resp("304", "Not modified.", None),
+        .params(&[
+            "gspGraph",
+            "gspDefault",
+            "at",
+            "ifNoneMatch",
+            "licensePolicy",
+        ])
+        .resp_h(
+            "200",
+            "The headers of the read.",
+            None,
+            json!({"Sparkles-License-Warning": license_warning()}),
+        )
+        .resp_h(
+            "304",
+            "Not modified.",
+            None,
+            json!({"Sparkles-License-Warning": license_warning()}),
+        )
+        .errors(&[403]),
     );
     let mut post_body = Map::new();
     post_body.insert("application/sparql-query".into(), text());

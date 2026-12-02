@@ -647,3 +647,115 @@ async fn grouped_diffs_read_classes_on_each_branch() {
     let (r, _) = get(&app, "/ds/diff?fromBranch=main&toBranch=nope&group=class").await;
     assert_eq!(r.status, StatusCode::NOT_FOUND, "{}", r.text());
 }
+
+/// A gate status assembled after its deadline or cancel is no answer, even when it
+/// requires no suite or every read finished, so a stop is never answered as a status
+/// (C31).
+#[test]
+fn a_gate_status_after_its_stop_is_an_error() {
+    let store = sparkles::store::Store::in_memory(StoreOptions::default());
+    let past = Some(std::time::Instant::now());
+    let r = crate::http::branches::gate_json_of("main", &store, &[], past, None);
+    assert!(matches!(r, Err(sparkles::Error::Timeout)), "{r:?}");
+    let cancel = std::sync::atomic::AtomicBool::new(true);
+    let r = crate::http::branches::gate_json_of("main", &store, &[], None, Some(&cancel));
+    assert!(matches!(r, Err(sparkles::Error::Cancelled)), "{r:?}");
+    let r = crate::http::branches::gate_json_of("main", &store, &[], None, None);
+    assert!(r.is_ok(), "{r:?}");
+}
+
+/// A run-history page whose deadline passes, or whose client leaves, after the
+/// page's body is prepared is refused: the stop is checked after the body exists.
+#[tokio::test]
+async fn a_run_history_page_prepared_past_its_stop_is_an_error() {
+    const SUITE: &str = "urn:example:release";
+    const CHECK: &str = "urn:example:release#no-bad";
+    let dir = tempfile::tempdir().unwrap();
+    let st = Arc::new(
+        AppState::new(dir.path(), StoreOptions::default(), Duration::from_secs(3)).unwrap(),
+    );
+    st.create("ds", DbType::Persistent).unwrap();
+    let app = router(st.clone());
+    let (r, _) = update(
+        &app,
+        "ds",
+        &format!(
+            "PREFIX chk: <urn:x-sparkles:checks#>
+             INSERT DATA {{ <urn:a> <urn:p> <urn:o> .
+               GRAPH <{SUITE}> {{
+                 <{SUITE}> a chk:Suite ; chk:check <{CHECK}> .
+                 <{CHECK}> a chk:QueryCheck ; chk:query \"SELECT ?s WHERE {{ ?s a <urn:Bad> }}\" .
+               }} }}"
+        ),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    let (r, _) = json_req(
+        &app,
+        "PATCH",
+        "/$/branches/ds/main",
+        json!({"protected": true}),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    let (r, _) = json_req(&app, "PUT", "/$/gate/ds/main", json!({"suites": [SUITE]})).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    let (r, _) = json_req(&app, "POST", "/$/branches/ds", json!({"name": "dev"})).await;
+    assert_eq!(r.status, StatusCode::CREATED, "{}", r.text());
+    let (r, _) = update(&app, "ds@dev", "INSERT DATA { <urn:x> <urn:p> <urn:y> }").await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    let (r, _) = json_req(&app, "POST", "/$/merge/ds", json!({"source": "dev"})).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    // the same page, answered, interrupted by its deadline and by its client
+    type Hook = Arc<
+        dyn Fn(&[u8], Option<std::time::Instant>, &std::sync::atomic::AtomicBool) + Send + Sync,
+    >;
+    let page = |hook: Option<Hook>| {
+        let app = app.clone();
+        async move {
+            let probe = crate::http::algo::probe::Probe {
+                runs_page_ready: hook,
+                ..Default::default()
+            };
+            crate::http::algo::probe::CURRENT
+                .scope(probe, get(&app, "/$/gate/ds/main/runs"))
+                .await
+                .0
+        }
+    };
+    let r = page(None).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    assert_eq!(r.json()["runs"].as_array().unwrap().len(), 1);
+    assert_eq!(r.json()["runs"][0]["suite"], SUITE);
+    let seen = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let s = seen.clone();
+    let r = page(Some(Arc::new(
+        move |body: &[u8],
+              deadline: Option<std::time::Instant>,
+              _: &std::sync::atomic::AtomicBool| {
+            // the body is whole when the hook runs
+            let j: J = serde_json::from_slice(body).unwrap();
+            assert_eq!(j["runs"][0]["suite"], SUITE);
+            s.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let d = deadline.expect("the page has a deadline");
+            while std::time::Instant::now() < d {
+                std::thread::sleep(d.saturating_duration_since(std::time::Instant::now()));
+            }
+        },
+    )))
+    .await;
+    assert_eq!(r.status, StatusCode::REQUEST_TIMEOUT, "{}", r.text());
+    let s = seen.clone();
+    let r = page(Some(Arc::new(
+        move |_: &[u8], _: Option<std::time::Instant>, cancel: &std::sync::atomic::AtomicBool| {
+            s.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+        },
+    )))
+    .await;
+    assert_eq!(r.status, StatusCode::SERVICE_UNAVAILABLE, "{}", r.text());
+    assert_eq!(seen.load(std::sync::atomic::Ordering::Relaxed), 2);
+    let r = page(None).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    assert_eq!(r.content_type, "application/json");
+}

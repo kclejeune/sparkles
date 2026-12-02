@@ -1,0 +1,28 @@
+#!/usr/bin/env python3
+"""summ.py OUT BASEARM: per file, thread count and arm, the median classification time over
+all processes' repeats, the median over rounds of the per-round ratio to BASEARM (each round's
+ratio is the ratio of the two processes' medians), the range of the rounds' ratios, the count of
+rounds where the arm was faster, and the conclusions."""
+import json, os, re, statistics as S, sys, collections
+out, basearm = sys.argv[1], sys.argv[2]
+data = collections.defaultdict(dict)  # (f,t,arm) -> {round: (median ms, all ms, conclusions)}
+for r in sorted(os.listdir(out)):
+    if not re.fullmatch(r"r\d+", r): continue
+    for arm in os.listdir(f"{out}/{r}"):
+        for fn in os.listdir(f"{out}/{r}/{arm}"):
+            if not fn.endswith(".json"): continue
+            m = re.fullmatch(r"(.+)\.t(\d+)\.json", fn)
+            line = [l for l in open(f"{out}/{r}/{arm}/{fn}") if l.startswith("{")]
+            if not line: continue
+            j = json.loads(line[-1])
+            ms = j["classifyMs"]
+            data[(m[1], int(m[2]), arm)][int(r[1:])] = (S.median(ms), ms, j["conclusions"], S.median([j["saturationMs"]]))
+rows = []
+for (f, t, arm), rs in sorted(data.items()):
+    allms = [x for v in rs.values() for x in v[1]]
+    b = data.get((f, t, basearm), {})
+    ratios = [rs[k][0] / b[k][0] for k in rs if k in b]
+    mins = [min(rs[k][1]) / min(b[k][1]) for k in rs if k in b]
+    faster = sum(1 for x in ratios if x < 1)
+    concl = sorted({v[2] for v in rs.values()})
+    print(f"{f} t{t} {arm:6} median={S.median(allms):9.2f} ratio={S.median(ratios):.3f} range={min(ratios):.3f}..{max(ratios):.3f} faster={faster}/{len(ratios)} min={min(allms):9.2f} minratio={S.median(mins):.3f} minfaster={sum(1 for x in mins if x < 1)}/{len(mins)} concl={concl if t == 1 else '-'}")

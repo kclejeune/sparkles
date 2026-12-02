@@ -1,0 +1,52 @@
+{
+  "axioms": 740004,
+  "classes": 370001,
+  "coldStageMs": [
+    1031.1263020000001,
+    964.13274,
+    970.827904,
+    1030.27424,
+    1074.9619260000002
+  ],
+  "coldTotalMs": [
+    4855.153424,
+    4448.808209,
+    4506.194173,
+    4526.2099180000005,
+    4550.708243
+  ],
+  "contentFingerprint": "sha256:c30c146aea1b05666ebf82711de0c647faa5d7b1cb77bdcc9bf1e06010ee819f",
+  "elOnly": false,
+  "label": "synthetic-snomed-370000",
+  "loadMs": 853.423266,
+  "maxRssKib": 2722220,
+  "medianColdStageMs": 1030.27424,
+  "medianColdTotalMs": 4526.2099180000005,
+  "medianReloadClassifyMs": 3140.4104789999997,
+  "medianReloadKeptMs": 110.620191,
+  "nodes": 369931,
+  "parityOk": true,
+  "parseMs": 145.197236,
+  "persistedBytes": 18049367,
+  "quads": 1405968,
+  "reloadClassifyMs": [
+    3089.487131,
+    3623.607623,
+    3132.986501,
+    3169.2407249999997,
+    3140.4104789999997
+  ],
+  "reloadKeptMs": [
+    110.620191,
+    106.20386699999999,
+    104.725775,
+    116.800498,
+    115.07491999999999
+  ],
+  "rounds": 5,
+  "speedupStageVsReloadKept": 9.313618342965977,
+  "speedupTotalVsReloadClassify": 1.4412797143134233,
+  "speedupTotalVsReloadKept": 40.91667061034093,
+  "threads": 8,
+  "unsatisfiable": 0
+}

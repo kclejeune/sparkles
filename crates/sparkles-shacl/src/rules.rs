@@ -75,6 +75,18 @@ impl Shapes {
         graphs: &[String],
         prefixes: &[(String, String)],
     ) -> Result<Shapes> {
+        Self::for_rules_with_data(snap, graphs, &[], prefixes)
+    }
+
+    /// Like [`Shapes::for_rules`], also consulting `data_graphs` for `rdf:type` and
+    /// `rdfs:subClassOf` when checking class-valued SPIN `spl:valueType` template arguments
+    /// across separate shapes and data graphs.
+    pub fn for_rules_with_data(
+        snap: &Snapshot,
+        graphs: &[String],
+        data_graphs: &[String],
+        prefixes: &[(String, String)],
+    ) -> Result<Shapes> {
         let mut g = oxrdf::Graph::new();
         for iri in graphs {
             if sparkles_core::validation::graph_id(snap, iri).is_none() {
@@ -83,7 +95,9 @@ impl Shapes {
             g.extend(crate::data::read_graph(snap, Some(iri))?.iter());
         }
         if crate::spin::has_rules(&g) {
-            let spin = crate::spin::translate(&g, prefixes)?;
+            let extra =
+                (!data_graphs.is_empty()).then(|| crate::spin::ExtraTypes::new(snap, data_graphs));
+            let spin = crate::spin::translate_with_extra_types(&g, extra.as_ref(), prefixes)?;
             g.extend(spin.iter());
         }
         let mut shapes = Parser::new(&g).parse(true)?;
@@ -119,13 +133,13 @@ fn number(t: &Term, what: &str) -> Result<f64> {
 impl Parser<'_> {
     /// Read every `sh:rule` of the shapes graph into [`Shapes::rules`].
     pub(crate) fn parse_rules(&mut self) -> Result<()> {
-        let mut pairs: Vec<(Term, Term)> = self
-            .g
-            .g
-            .triples_for_predicate(sh::RULE)
-            .map(|t| (Term::from(t.subject.into_owned()), t.object.into_owned()))
-            .collect();
+        let mut pairs = Vec::new();
+        for t in self.g.g.triples_for_predicate(sh::RULE) {
+            self.check_deadline()?;
+            pairs.push((Term::from(t.subject.into_owned()), t.object.into_owned()));
+        }
         pairs.sort_by_cached_key(|(s, r)| (s.to_string(), r.to_string()));
+        self.check_deadline()?;
         for (s, r) in pairs {
             let shape = self
                 .shape(&s)
@@ -199,7 +213,7 @@ impl Parser<'_> {
                     [] => bail!("a SPARQL rule needs sh:construct"),
                     _ => bail!("sh:construct has more than one value"),
                 };
-                let prefixes = crate::sparql::prefixes(&self.g, r);
+                let prefixes = crate::sparql::prefixes(&self.g, r, self.deadline)?;
                 let query = crate::sparql::parse(&text, &prefixes, &["this".to_string()])?;
                 if !matches!(query, Query::Construct { .. }) {
                     bail!("sh:construct is not a CONSTRUCT query");
@@ -409,7 +423,7 @@ impl RuleData {
                 let Some(&(_, col)) = all.iter().find(|(n, _)| n == name) else {
                     return Ok(None);
                 };
-                match Engine::fresh_result_term(&ctx, table.get(row, col), &tag) {
+                match Engine::fresh_result_term(&ctx, table.get(row, col), &tag)? {
                     Some(t) => Ok(Some(self.node(self.data.resolve_shared(&t, true))?)),
                     None => Ok(None),
                 }

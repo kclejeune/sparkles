@@ -374,13 +374,22 @@ Read the [design provenance](X17-tiered-segments/SPEC.md#provenance).
 
 Read the [design provenance](X18-fragment-composition/SPEC.md#provenance).
 
+## Formal verification
+
+Read the [design provenance](X20-formal-verification/SPEC.md#provenance).
+## Charged buffers
+
+Read the [provenance record](X19-charged-buffers/SPEC.md#provenance).
+
 ## Reasoner core
 
 Read the [design provenance](F23-reasoner-core/SPEC.md#provenance).
 
 ## OWL classification
 
-Read the [design provenance](F24-owl-classification/SPEC.md#provenance).
+The [design provenance](F24-owl-classification/SPEC.md#provenance) records the
+classification sources. The [OWL 2 ontology API record](F21-ontology-api.md#provenance)
+covers the shared axiom model.
 
 ## Git sync and remotes
 
@@ -400,7 +409,9 @@ Read the [design provenance](F28-ml-and-probabilistic-integration/SPEC.md#proven
 
 ## Ontology workbench
 
-Read the [design provenance](U12-ontology-workbench/SPEC.md#provenance).
+The [design provenance](U12-ontology-workbench/SPEC.md#provenance) records the
+editor and collaboration sources. The [OWL 2 ontology API record](F21-ontology-api.md#provenance)
+covers the shared axiom and syntax surfaces.
 
 The visual SHACL editor's record covers the W3C Recommendation, the supported SHACL 1.2
 draft list parameters and Sparkles' existing patch, branch and validation contracts.

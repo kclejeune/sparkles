@@ -284,8 +284,9 @@ on CPU 11 and the server on CPUs 0–9, with the result cache off.
 Cold mode restarts the server and evicts its files from the OS page cache before each
 query, three times per query, and reports the median request time without process
 startup. Eviction does not guarantee that the device itself is cold. A Sparkles server is
-ready 0.09 s after a restart at both scales. Sparkles is fastest on 21 of 28 cold queries
-at 1.05M and on 24 of 28 at 10.5M. The cold losses are these:
+ready 0.09 s after a restart at both scales. Against Fluree at 1.05M,
+[Cold against Fluree at 1.05M](#cold-against-fluree-at-105m) gives the current figures.
+Against the other engines, the run of all 28 queries found these cold losses:
 
 Jena also completes `knows-reach` with the larger stack after three process restarts
 and file-cache evictions at each scale. Its median request times are 1,417.885 ms and
@@ -296,17 +297,72 @@ result.
 
 | Query, cold | Faster engine | 1.05M | 10.5M |
 |---|---|---|---|
-| `count-all` | Fluree at 1.05M | 1.55× (3.4 against 2.2 ms) | — |
-| `two-hop-count` | Fluree at 1.05M | 1.05× (18.6 against 17.7 ms) | — |
-| `contains` | Fluree at 1.05M | 1.17× (14.2 against 12.1 ms) | — |
 | `path-plus` | Oxigraph | 2.95× (6.5 against 2.2 ms) | 2.94× (4.7 against 1.6 ms) |
-| `distinct-obj` | Fluree at 1.05M | 3.0× (4.8 against 1.6 ms) | — |
 | `star-lookup` | Oxigraph at 10.5M | — | 1.31× (20.1 against 15.4 ms) |
 | `values-star` | Oxigraph | 1.51× (8.0 against 5.3 ms) | 1.50× (8.1 against 5.4 ms) |
-| `employee-docs` | Fluree at 1.05M, Oxigraph at 10.5M | 1.38× (11.7 against 8.5 ms) | 1.07× (14.7 against 13.7 ms) |
+| `employee-docs` | Oxigraph at 10.5M | — | 1.07× (14.7 against 13.7 ms) |
 
 *Sparkles was measured on forge on 2026-10-23 at commit 6699f27d, and the other engines on
 2026-10-19. Medians of three restarts are noisy at these sizes.*
+
+#### Cold against Fluree at 1.05M
+
+Sparkles at commit b47b582b and Fluree 4.2.2 from the repository's pinned package were
+measured in one run on forge, each loaded fresh from the same data. The cold mode of
+`bench.sh` ran 7 restarts per engine and query in each of three rounds, with the engines in
+the orders Sparkles then Fluree, Fluree then Sparkles, and Sparkles then Fluree. Both
+engines give the same answers to all eight queries. Each cell is the median of 21 samples,
+followed by the fastest and the slowest.
+
+| Cold, ms | Sparkles | Fluree |
+|---|---:|---:|
+| `count-all` | **2.1** (1.5 to 2.5) | 19.2 (1.5 to 27.4) |
+| `two-hop-count` | **13.0** (11.5 to 15.5) | 36.4 (21.8 to 49.5) |
+| `contains` | **11.9** (10.6 to 13.2) | 29.0 (25.2 to 33.7) |
+| `distinct-obj` | **1.8** (1.1 to 2.6) | 19.3 (2.0 to 27.2) |
+| `employee-docs` | **7.4** (5.7 to 8.3) | 29.5 (14.2 to 36.5) |
+| `star-lookup` | **10.1** (6.6 to 11.0) | 44.8 (35.7 to 54.4) |
+| `values-star` | **5.2** (3.4 to 6.0) | 36.5 (27.0 to 44.4) |
+| `path-plus` | **2.5** (1.5 to 3.2) | 29.1 (22.9 to 36.7) |
+
+Fluree answers its readiness check 0.02 s after most restarts, against 0.09 s for
+Sparkles, and its first request then takes 14 to 55 ms. On 28 of the 168 restarts its check
+answered only on the harness's second poll, 0.05 s or more after the start, and the first
+request was faster, with medians of 1.8 ms on `count-all`, 2.1 ms on `distinct-obj` and
+15.1 ms on `employee-docs`. A Fluree store of the same data loaded earlier behaves the same
+way.
+
+The harness sends the timed request as soon as the server answers its readiness check. A
+second run of the same rounds waited 1 s between the readiness check and the request, in a
+copy of the harness with that one change.
+
+| Cold after a 1 s pause, ms | Sparkles | Fluree |
+|---|---:|---:|
+| `count-all` | 10.1 (9.2 to 11.4) | **2.8** (1.1 to 3.3) |
+| `two-hop-count` | **22.9** (14.7 to 25.1) | 43.7 (34.1 to 52.8) |
+| `contains` | **22.3** (20.2 to 25.0) | 34.3 (26.6 to 37.6) |
+| `distinct-obj` | **9.9** (8.7 to 10.9) | 10.8 (2.3 to 12.6) |
+| `employee-docs` | **17.7** (16.4 to 19.4) | 29.3 (16.6 to 36.1) |
+| `star-lookup` | **20.7** (19.0 to 23.5) | 54.2 (45.0 to 73.7) |
+| `values-star` | **14.7** (7.5 to 16.5) | 45.9 (36.7 to 58.9) |
+| `path-plus` | **11.0** (9.2 to 12.1) | 36.4 (32.4 to 41.5) |
+
+After the pause Fluree leads `count-all` 3.6 times, and `distinct-obj` is within 10%.
+Every Sparkles query takes 8 to 11 ms longer than without the pause. In the server's own
+`profile=io` timings, `count-all` reads no index block and one vocabulary page, for the
+`rdf:type` lookup of the planner's characteristic sets. That lookup takes 0.2 ms right
+after the readiness check and 7.5 to 8.4 ms after a 1 s pause, while parsing, execution
+and serialization do not change. Pauses of 0.2, 0.5 and 3 s cost the request as much.
+Single direct 4 KiB reads on forge's NVMe drive take 0.1 to 0.5 ms within 50 ms of the
+previous read, while after 0.2 to 1 s without reads some of them take about 8 ms. That is
+consistent with the drive leaving a low-power state, which was not measured directly. The
+harness's cold rows on this page were taken right after a restart, when the drive had just
+been read.
+
+Cold `contains` spends 3.9 to 6.4 ms of its 11 to 14 ms in the server on planning, where
+the selectivity sample of its filter decodes four PSO columns. The
+[run record](runs/2026-11-21-cold-fluree-forge-b47b582b/README.md) holds every sample, the
+harness patch, the server timings and the drive probe.
 
 Sparse point lookups and several small scans lose because warm execution hides their
 first-use reads and block decoding. Sparkles memory-maps its index and vocabulary, and
@@ -316,7 +372,8 @@ these features limit what a cold lookup reads:
   a query reads. `SPARKLES_IO_HINTS=off` disables them.
 * A sparse vocabulary index, `vocab.idx`, holds the first key of every 128th front-coded
   block. It narrows a lookup to one range of offsets and data, and costs 66 KB at 10.5M and
-  8.4 MB of memory at 1.01B quads. `SPARKLES_SPARSE_VOCAB=off` disables its use.
+  8.4 MB of memory at 1.01B quads. The historical ablation disabled it with
+  `SPARKLES_SPARSE_VOCAB=off` on the measured revision.
 * An index join with up to 16,384 keys requests its blocks before it decodes the first, so
   their reads overlap.
 * A filter, sort or aggregate over non-canonical numeric literals reads 8-byte values from
@@ -750,8 +807,9 @@ Eager `expr-bind-group` read 0.839 of the base, 0.50 ms against 0.60 ms, `expr-a
 and EXPLAIN marks it `[incremental]`. `group-avg` and `expr-bind-group` kept running state
 in the base as well. Streamed, the same queries read 0.975, 1.004 and 0.980. `types-grouped`,
 `predicate-counts` and `subquery-agg` keep their count plans and read 0.955 to 1.021 in
-both modes, within the spread of the base. Eager `types-grouped` read 1.003, a median of
-0.02 µs more in this one order of the A/B, under the 0.5 µs bound of the Intel rule. The
+both modes, within the spread of the base. Eager `subquery-agg` read 1.009 and streamed
+`predicate-counts` read 1.021. Eager `types-grouped` read 1.003, a median of 0.02 µs more
+in this order of the A/B, under the 0.5 µs bound of the Intel rule. The
 12-thread cells of these queries come from the forge matrix. Roadmap item 1067 follows
 these small deltas.
 
@@ -780,8 +838,141 @@ BIND form take about 13.5 ms in most server processes and 17 to 22 ms in some, i
 three builds, so the second pair's streamed ratios of 1.35 and 1.32 are noise that a round
 below 1.0 shows. Against the build before item 826, eager `SUM(STRLEN(?n))` grouped by
 employer reads 0.784, and eager `SUM(?s * 2)` reads 1.163, 57.9 ms against 49.7 ms, which
-roadmap item 1099 follows. Item 1067 holds the streamed costs of 1% to 7% that the same
-pair shows.
+roadmap item 1099 follows. With one thread at 10.5M triples, the same pair reads 1.039 for
+streamed `SUM(STRLEN(STR(?o)))`, 1.074 for streamed `expr-agg-arg`, 1.013 for streamed
+`SUM(?s * 2)` and 1.008 for streamed `SUM(STRLEN(?n))`. The fix is slower in all three
+rounds for each query. Item 1067 holds these costs and the 12-thread `group-avg` follow-up
+from the [pinned forge comparison](#pinned-checks-and-drift-at-batch-37).
+
+### Leaf cursors
+
+The first part of item 829 was compared with its base on forge alone, under the host's
+heavy lock. A is main at bccc5f7b and B is 9df856f3, the part-1 engine before a cursor
+returned the count on two variables to the eager kernel, both release builds made on
+stanley with the same compilers. The
+[run record](runs/2026-11-18-leaf-cursors-ab-forge-9df856f3/README.md) keeps the samples,
+answers, queries and scripts of every run. A first pass ran the 31-query matrix at 1.05M
+triples with one thread in eight rounds of A,B,B,A in each mode, and the text, geo and
+vector scripts in one A,B,B,A round per mode with 12 threads and with one. A confirmation
+then ran the synthetic queries under 0.3 ms, the ones over it that the first pass flagged
+and the vector queries in twelve rounds of A,B,B,A in both orders, with 200 timed
+requests per query and server for the synthetic queries and 50 for the vector queries,
+and `scripts/x08-gates/combine.py` removed the position bias. Every server returned the
+same answers in every run.
+
+`mise run bench:request-insn` counted the instructions per request of the same two
+binaries on stanley, in eight rounds of A,B,B,A with 50 requests per query and server.
+Streamed `distinct-join`, `employee-docs`, `expr-bind-group`, `values-star` and
+`star-lookup` run 0.6% to 1.9% more instructions, and every other counted query runs
+the same count within the host's noise floor. Eager execution runs the same count as the
+base on every counted query.
+
+The confirmation's real costs in server time are these, where the item column names the
+roadmap item that holds each one. Costs under 0.3 ms within the cap of item 1074, with both modes of a
+query counted together, are its lines, each a kept-path cost without a profile. Instructions are the stanley ratio, and
+the vector store was not counted.
+
+| Query | Mode | Base | Tip/base | 95% interval | Added | Instructions | Item |
+|---|---|--:|--:|---|--:|--:|---|
+| `distinct-join` | streaming | 3.75 ms | 1.035 | 1.035–1.036 | 131 µs | 1.011 | 1160 |
+| `distinct-join` | eager | 3.57 ms | 1.022 | 1.021–1.023 | 78 µs | 1.000 | 1161 |
+| `lang-filter` | streaming | 1.79 ms | 1.028 | 1.027–1.029 | 50 µs | 1.000 | 1161 |
+| `lang-filter` | eager | 1.79 ms | 1.027 | 1.026–1.028 | 48 µs | 1.000 | 1161 |
+| `star-join` | eager | 1.39 ms | 1.019 | 1.016–1.022 | 27 µs | 1.000 | 1161 |
+| `star-join` | streaming | 1.41 ms | 1.013 | 1.010–1.016 | 18 µs | 1.001 | 1160 |
+| `regex-iri` | eager | 3.72 ms | 1.011 | 1.009–1.011 | 39 µs | 1.000 | 1161 |
+| `regex-iri` | streaming | 3.72 ms | 1.010 | 1.008–1.010 | 36 µs | 1.000 | 1161 |
+| `contains` | eager | 2.53 ms | 1.006 | 1.006–1.007 | 16 µs | 1.000 | 1161 |
+| `contains` | streaming | 2.53 ms | 1.006 | 1.006–1.007 | 16 µs | 1.000 | 1161 |
+| `minus` | eager | 0.36 ms | 1.008 | 1.003–1.010 | 2.7 µs | 1.000 | 1161 |
+| `expr-bind-group` | streaming | 0.36 ms | 1.013 | 1.009–1.015 | 4.7 µs | 1.013 | 1160 |
+| `employee-docs` | streaming | 0.041 ms | 1.039 | 1.030–1.053 | 1.6 µs | 1.019 | 1160 |
+| `star-lookup` | streaming | 0.063 ms | 1.032 | 1.027–1.037 | 2.0 µs | 1.006 | 1160 |
+| `star-lookup` | eager | 0.059 ms | 1.018 | 1.012–1.026 | 1.0 µs | 1.000 | 1161 |
+| `values-star` | streaming | 0.020 ms | 1.052 | 1.041–1.063 | 1.0 µs | 1.010 | 1160 |
+| `q-ef-256` | streaming | 0.57 ms | 1.006 | 1.001–1.009 | 3.2 µs | | 1162 |
+| `q-exact-true` | eager | 10.8 ms | 1.001 | 1.000–1.002 | 13 µs | | 1162 |
+| `q-ef-128` | eager | 0.22 ms | 1.006 | 1.003–1.010 | 1.3 µs | | 1074, 1162 |
+| `q-ef-128` | streaming | 0.23 ms | 1.007 | 1.002–1.012 | 1.6 µs | | 1074, 1162 |
+| `q-ef-64` | eager | 0.11 ms | 1.012 | 1.007–1.018 | 1.3 µs | | 1162 |
+| `q-ef-64` | streaming | 0.11 ms | 1.011 | 1.004–1.016 | 1.3 µs | | 1162 |
+| `q-ef-32` | eager | 0.071 ms | 1.009 | 1.006–1.020 | 0.65 µs | | 1162 |
+| `q-ef-32` | streaming | 0.075 ms | 1.013 | 1.008–1.022 | 0.99 µs | | 1162 |
+| `q-ef-16` | eager | 0.053 ms | 1.012 | 1.003–1.017 | 0.61 µs | | 1162 |
+| `q-ef-16` | streaming | 0.056 ms | 1.016 | 1.010–1.030 | 0.91 µs | | 1162 |
+
+The other confirmed queries read as noise by the Intel rule, with an interval that
+reaches 1.0 or a median added time of at most 0.5 µs, and `subquery-agg` reads 0.988
+eager and 0.996 streamed. The confirmation's wall times are curl's transfer times, which split between
+about 1 and 2 ms for many of the short queries, so their medians can move by a whole
+step between servers. Over that column, every vector query reads within 1.0006 of the
+base, and five synthetic queries read as real costs, which item 1161 holds beside their
+server time.
+
+| Query | Mode | Base wall | Tip/base | 95% interval | Added | Item |
+|---|---|--:|--:|---|--:|---|
+| `predicate-counts` | streaming | 1.78 ms | 1.160 | 1.028–1.359 | 285 µs | 1161 |
+| `distinct-join` | eager | 5.23 ms | 1.018 | 1.014–1.023 | 92 µs | 1161 |
+| `regex-iri` | streaming | 4.91 ms | 1.009 | 1.001–1.012 | 43 µs | 1161 |
+| `contains` | streaming | 3.75 ms | 1.007 | 1.0001–1.0121 | 26 µs | 1161 |
+| `contains` | eager | 3.70 ms | 1.005 | 1.004–1.013 | 20 µs | 1161 |
+
+Streamed `predicate-counts` reads as noise in server time and runs the same instructions
+as the base, and between 35% and 72% of the requests to each of its servers took the
+upper step, so its wall-time cost waits for a rerun that separates the step from the
+build.
+
+The [script rerun](runs/2026-11-20-leaf-cursors-scripts-rerun-forge-9df856f3/README.md)
+ran the text, geo and vector scripts again on forge with the same two binaries, in three
+rounds of A,B,B,A, B,A,A,B and A,B,B,A over one store per script, which gives six pairs
+per query. The ratios are of client wall time, which includes the start of a curl process
+per request, and a configuration is slower when every pair is above 1. Of the 88
+configurations, 80 read as noise, 5 as faster and 3 as slower, and every server returned
+the same answers. Two of the slower ones are real costs that item 1162 holds.
+
+| Script | Query | Mode | Threads | Base | Tip/base | Pairs | Same-binary spread | Item |
+|---|---|---|--:|--:|--:|---|--:|---|
+| geo | `q6-touching-counties` | eager | 1 | 1,937 ms | 1.012 | 1.000 to 1.019 | 0.8% | 1162 |
+| vector | `q-ef-64` | eager | 1 | 9.85 ms | 1.080 | 1.013 to 1.737 | 78% | 1162 |
+
+The wall times of eager `q-ef-64` with one thread are bimodal within a server, so its
+ratio is unsteady, and the confirmation above measured 1.2% more server time for it. The
+third slower configuration is streamed geo `q9-star` with 12 threads, which read 1.144
+pooled, with pairs from 1.002 to 1.504 and a same-binary spread of 13.9%.
+
+A [q9-star rerun](runs/2026-11-20-leaf-cursors-q9-star-forge-cde29b37/README.md) then
+timed that query alone on forge at 12 threads for three builds, which are the base
+bccc5f7b, main at 5f3f69c2 and the tip of item 829's first part at cde29b37 on that main.
+It ran six rounds in which the builds rotate through the positions, with 25 timed requests
+for each of 12 server processes per build and mode. Its ratios have a 95% bootstrap
+interval over server processes. The tip against main, item 829's own cost, reads 0.966
+streamed, with an interval of 0.944 to 0.991, and 1.006 eager, with an interval of 0.975 to
+1.044, so the item adds no cost to the query. The server without the spatial rewrites
+runs the same plan and reads 0.971 and 0.982.
+
+Main against the base reads 1.078 streamed, with an interval of 1.011 to 1.134 that
+excludes 1.0, so main's changes since bccc5f7b slow the streamed query, and item 1235
+investigates it. The requests of every build split between a fast mode under 22 ms and
+a slow mode of 26 to 30 ms. Streamed, 70 of the base's 300 requests take the fast mode
+against 22 of main's, and the base's servers differ from each other by up to 40.7%.
+Within the slow mode alone main reads 1.031 of the base, with an interval of 0.993 to
+1.080, so most of the difference is how often main's servers reach the fast mode. The
+run's CPU samples show no correlation between a server's median and its share of P
+cores, though with one indexed streamed server whose median is under 22 ms they cannot
+rule out placement of single requests, so the cause of the fast mode is open. The tip against the base reads 1.042
+streamed, with pairs from 0.834 to 1.376, and 0.997 eager.
+
+The same confirmation compared the tip's eager and streamed `CountJoin` in both orders.
+The streamed count of `{ ?a foaf:knows ?b . ?b foaf:knows ?a }`, a merge join on two
+variables, took 1.813 of the eager time, 9.58 ms against 5.28 ms, with an interval of
+1.807 to 1.815, and it runs 2.26 times the instructions of the base, which counted it
+eagerly in both modes. Item 1129 follows it, and until it lands a cursor runs the eager
+kernel for a count over a merge join on two or more variables, so streamed execution no
+longer takes the path measured here. The streamed count of
+`?a foaf:knows ?b FILTER(?a != ?b) ?b ex:worksFor ?o` took 0.151 of the eager time, 8.4 ms
+against 55.3 ms, and `two-hop-count`, which counts from key runs in both modes, read
+0.991. Automatic execution keeps both counts eager, item 1221 decides when it should
+stream the filtered one, and the record keeps the plans of both queries in each mode.
 
 ### Per-query floor cache
 
@@ -825,13 +1016,38 @@ and item 678's pair compared
 The screens against the base ran three rounds and read a geometric mean of 0.980 in
 streaming and 0.970 in automatic execution, with no query 10% slower, and automatic
 `str-pair-colleague` read 0.777. Roadmap item 1088 follows the streaming cost of
-`str-pair-colleague`, whose names rarely repeat, item 1140 the cost of the table's growth
-on `str-pair-names` against the per-worker maps, and item 1089 the 12-thread cost of
-`str-filter-two` and the costs of 0.2% to 2.8% that the screens found in queries the
-floors do not reach, together with item 678's costs
-on `lang-filter`, `str-filter-two` and `distinct-join` of 1.8% to 2.9%. Automatic
-`str-filter-two` spread by 22% to 23% between server processes of one build, which item
-1087 follows.
+`str-pair-colleague`, whose names rarely repeat, and item 1089 follows the 12-thread cost
+of `str-filter-two` and the costs of 0.2% to 2.8% that the screens found in queries the
+floors do not reach, together with item 678's costs on `lang-filter`, `str-filter-two` and
+`distinct-join` of 1.8% to 2.9%. Automatic `str-filter-two` spread by 22% to 23% between
+server processes of one build, which item 1087 follows.
+
+Item 1140 shipped sample-based initial sizing and direct entry migration on growth for
+the shared floor table, leaving the Forge table above as historical evidence for
+`174de1f8..3a8b7adb`. On `atlas` at 1.05M triples in twelve alternating ABBA and BAAB
+rounds of 16 measured requests per query and server process, with four processes per round
+across 12 rounds, `329f82f9` against its own base `a643de75` returned byte-identical
+sorted TSV answers across every cell and control, and `f0240009` only extracted an inline
+stratum-bounds helper and tightened a unit test. Both one-thread A/B cells stayed within
+the 3% spread limit at 1.79% in streaming execution and 1.77% in eager execution, whereas
+the separate six-round, 12-request-per-process `streaming-1t` A/A control failed at 4.55%
+and `eager-1t` A/A passed at 1.45%. Against `a643de75`, `str-pair-names` improved by 3.0%
+in streaming execution at 0.970×, 27.40 against 28.23 ms with a 95% interval of 0.966 to
+0.974 and 0.975× instructions, and by 10.0% in eager execution at 0.900×, 24.95 against
+27.68 ms with a pooled ratio of 0.901×, a 95% interval of 0.896 to 0.903 and 0.918×
+instructions, faster in all twelve rounds in both modes. Eager `str-pair-lt` stayed flat
+at 1.000× and streaming `str-filter-two` crossed 1.0 at 1.002×. That Atlas comparison
+qualifies only `a643de75..329f82f9` on `atlas` and does not establish recovery of the
+separate Forge gap against `174de1f8`. Both 12-thread cells failed the 3% spread
+diagnostic without a repeat run, with A/B spreads of 7.19% in streaming and 40.50% in
+eager execution against 9.37% and 25.30% in their A/A controls, leaving their ratios,
+such as eager `str-pair-names` at 0.954×, as observations from cells that failed the
+diagnostic. Six small one-thread observations whose added time under
+`pooled base median × (order-balanced ratio − 1)` and on paired round medians exceeded
+0.5 µs despite unchanged or lower instruction counts move to item 1089. Eager
+`str-pair-colleague`, at +36.6 µs against its valid A/A control's +22.6 µs with
+overlapping 95% intervals, awaits confirmation, and the
+[X14 Outcome](../../specs/X14-unified-executor/SPEC.md#outcome) lists each line.
 
 ### Forge record at batch 30 against cc94ac7f
 
@@ -950,14 +1166,114 @@ of them under 0.3 ms. The table lists all 24 flags above 0.3 ms.
 Eager `minus` read 1.30 to 1.42 of cc94ac7f in the batch-30 record and 1.16 to 1.28 here.
 With one thread, every server process of a cell agrees on `lang-filter`, `regex-iri` and
 streamed `optional-chain`, and their ratios to cc94ac7f are within 0.04 of those in the
-[batch-30 record](#forge-record-at-batch-30-against-cc94ac7f). Row 1072 records
-`lang-filter` at about 2.5% slower after item 678, and no row records a cost on
-`regex-iri`, streamed `optional-chain` or streamed `optional-count`, so the drift of these
-four queries from cc94ac7f is larger than the recorded costs that
-[row 1074](../../ROADMAP.md) counts. An interleaved forge A/B of cc94ac7f and the current
-main decides how much of that drift is a cost of the code before the range is bisected. In
+[batch-30 record](#forge-record-at-batch-30-against-cc94ac7f). At batch 33, item 1072
+recorded `lang-filter` at about 2.5% slower after item 678. Costs on `regex-iri` and
+streamed `optional-chain` and `optional-count` had no rows. The drift of the four queries
+from cc94ac7f exceeded the costs that [row 1074](../../ROADMAP.md) counted and prompted
+the [pinned interleaved run](#pinned-checks-and-drift-at-batch-37). In
 wall time, streamed `export-500k` is 7% to 9% slower than cc94ac7f in all four cells, and
 `lang-filter` and `regex-iri` 9% slower at 10.5M triples with one thread.
+
+### Pinned checks and drift at batch 37
+
+Forge ran eleven interleaved pairs alone under its benchmark and build locks, in rounds of
+A,B,B,A, with release builds of the matrix recipe that the laptop made with the compilers
+and build configuration of the cc94ac7f build. The
+[run record](runs/2026-11-19-post-push-pinned-forge-stage3/README.md) holds the
+scripts, samples, answer checksums, binary hashes and verdicts. For every pair, the sorted
+TSV answers of both builds have the same checksums, and the timed responses were not
+compared. A query whose arm medians are both under 0.3 ms is judged by the D4 rule of the
+pinned checks above. Otherwise a ratio of 1.05 or more fails, and a lower ratio that is
+slower in every round is a confirmed cost that needs a roadmap row. The record's
+`verdict.txt` applies this rule to the output of `analyze.py`, whose own verdict field
+tests only the ratio above 0.3 ms.
+
+The screen flags of batches 33 and 35 pass. Against eda22fce, the main before batch 32,
+bccc5f7b runs `types-grouped` at 0.984 eager and 0.969 streamed. Under automatic execution
+it reads 1.030 with an interval that reaches 1.037, and it passes because the added time
+is 0.22 µs. Against ffb18866, the main before batch 35, `subquery-agg` reads 0.997 under
+automatic execution and 1.001 streamed, with intervals that reach 1.0.
+
+The pairs of eda22fce and bccc5f7b rerun the candidates above 0.3 ms that the
+[batch-33 record](#forge-record-at-batch-33-against-cc94ac7f) listed, apart from streamed
+`group-avg` and `export-500k` at 10.5M triples with one thread, which have no pair. Every
+ratio is below 1.05, and two are confirmed costs.
+
+| query | mode | cell | ratio | rounds slower |
+|---|---|---|--:|--:|
+| `export-500k` | streaming | 1.05M, one thread | 1.032 | 12 of 12 |
+| `group-avg` | streaming | 10.5M, 12 threads | 1.022 | 8 of 8 |
+| `expr-order-key` | streaming | 10.5M, 12 threads | 1.022 | 7 of 8 |
+| `order-by-full` | streaming | 10.5M, 12 threads | 1.009 | 7 of 8 |
+| `order-by-full` | eager | 10.5M, 12 threads | 1.001 | 4 of 8 |
+| `order-by-full` | eager | 1.05M, 12 threads | 1.003 | 6 of 12 |
+| `class-predicates` | streaming | 1.05M, 12 threads | 1.006 | 9 of 12 |
+
+Row 1063 holds the `export-500k` cost and row 1067 the `group-avg` cost. The pairs
+span batches 32 and 33. Batch 32 merged items 826, 678 and 1039, which are
+starting points for investigating `group-avg`. Streamed
+`expr-order-key` has an interval from 1.010 to 1.031 but is faster in one of eight rounds,
+which the rule above counts as noise. Eager `order-by-full` at 10.5M triples, which the
+separate matrix runs read at 1.20, reads 1.001 here with an interval from 0.994 to 1.007.
+
+The pair of cc94ac7f and 71c277b0, the main at batch 37, measures the drift of streamed
+queries since the fixed baseline with one thread at 1.05M triples.
+
+| query | cc94ac7f ms | 71c277b0 ms | ratio | 95% interval | rounds slower | row |
+|---|--:|--:|--:|---|--:|---|
+| `optional-chain` | 1.940 | 2.096 | 1.081 | 1.076 to 1.085 | 12 of 12 | 1202 |
+| `optional-count` | 0.517 | 0.545 | 1.056 | 1.052 to 1.059 | 12 of 12 | 1203 |
+| `regex-iri` | 3.476 | 3.593 | 1.034 | 1.031 to 1.038 | 12 of 12 | 1204 |
+| `lang-filter` | 1.632 | 1.679 | 1.029 | 1.027 to 1.031 | 12 of 12 | 1204 |
+| `export-500k` | 0.417 | 0.398 | 0.956 | 0.952 to 0.959 | 0 of 12 | none |
+
+Each ratio is the whole drift since cc94ac7f. The
+[separate timing of item 678](../../specs/X14-unified-executor/SPEC.md#charged-query-state-and-chunked-live-reservations)
+compares `lang-filter` against that item's own base. Roadmap item 1089 tracks that cost.
+The share of the 1.029 endpoint ratio attributable to item 678 remains unresolved. The
+separate matrix runs of 8baa5686 and bccc5f7b read
+`lang-filter` and `regex-iri` at 1.08 to 1.12 of the cc94ac7f run in the same cells, against
+1.03 here. Their instruction counts are nearly flat from 8baa5686 to 71c277b0, so the gap
+between the two methods is not explained. The 10.5M and 12-thread cells of these four
+queries have no interleaved pair. In wall time this pair reads 0.650 for `optional-chain`
+and 0.543 for `export-500k`, over every change from cc94ac7f to 71c277b0. The atlas
+comparison of 8baa5686 and a016b7bd in the
+[streamed response section](../../specs/X14-unified-executor/SPEC.md#the-streamed-response-cost)
+measures item 240's buffered cursor writer on its own and does not divide this difference.
+Server execution time covers the cursor's batches and leaves out the writer and its term
+cache.
+
+The [attribution files](runs/2026-11-19-post-push-pinned-forge-stage3/attribution/README.md)
+count instructions per request on the laptop, streamed with one Rayon thread at 1.05M
+triples. They compare consecutive matrix builds from cc94ac7f to 71c277b0 and, between
+cc94ac7f and 8baa5686, cached screen builds of another toolchain. Counts locate a change in
+the code, and only the forge pair sizes a cost.
+
+- On `optional-count`, the screen builds 321508fe and 06ca04ef differ by 4.4%, and no
+  other adjacent step in the screen ladder adds more than 0.3%. The range holds item 825 and the Horn classifier
+  with individuals, which no synthetic query runs.
+- On `optional-chain`, the same range adds 0.5% while `export-500k` stays flat. The matrix
+  step from ffb18866 to 1cbc23cd adds another 0.55% to `optional-chain` and 0.47% to
+  `export-500k`, and from cc94ac7f to 8baa5686 the whole request runs 0.16% fewer
+  instructions. Most of this request is the writer, so these totals do not show where the
+  query's own instructions changed.
+- On `lang-filter` and `regex-iri`, adbe757c to 65c570db, which is batch 21, adds 1.8% and
+  1.6%, and no other adjacent step in the screen ladder adds more than 0.06%. Item 948 changed the checked vocabulary
+  decode in that batch and is a candidate that its own comparison would confirm.
+
+[Flat profiles](runs/2026-11-19-post-push-pinned-forge-stage3/attribution/perf/) of
+cc94ac7f and 71c277b0 on the laptop's performance cores, sampled on user-space instructions,
+name the code without isolating the execution window. In cc94ac7f the cursor joined
+`optional-chain` through its own hash index in `cursor::binary`. In 71c277b0 it joins
+through the `join::hash` kernels that item 825 added, which build a partitioned index. The
+join symbols, counting the merge bounds and zipper on both sides, take an estimated 8.9
+million instructions per request against 6.9 million. The count of `optional-count` moved
+from the cursor's grouping count over `zipper::lower_bounds` to `join::merge::count` and
+`join::merge::bounds`, and those symbols with the zipper take an estimated 4.1 million
+instructions per request against 3.8 million. The merge keeps both kernel families, so
+both costs are on the kept path. The filter profiles do not locate the added instructions,
+so row 1204 is on the kept path by default. The laptop carried other work, so the cycle
+profiles are not measurements.
 
 ### Execution mode of quick texts in fresh servers
 
@@ -976,7 +1292,7 @@ samples, the answers, the scripts and the screen.
 
 All runs used one Rayon thread with the server on CPU 2, the client on CPU 4 and spinners
 on both, at 1.05M triples. The atlas runs went through `scripts/nsc-bench-remote.sh` on
-atlas, while an unpinned single-threaded job of another lane ran there. The wally builds
+atlas, while an unpinned single-threaded job ran there. The wally builds
 used `scripts/nsc-build.sh`, and the server of cf033f12 is that of bf740bed, the merge of
 item 454, since cf033f12 changed only a Kotlin test.
 
@@ -1040,3 +1356,170 @@ same time. On Namespace, the wally builds of 125edd41 and 6b8f86e6 ran in 4 roun
 timed requests over all 30 queries. The fix ran `expr-bind-group` at 0.852 of 125edd41 and
 the 30 queries at a geometric mean of 0.956. The first pass flagged `not-exists` at 1.119
 and `star-lookup` at 1.232, and the rerun in 8 rounds of 40 read them at 1.010 and 0.985.
+
+### Matrix flags at batches 49 and 50
+
+The forge matrices of b47b582b and 0779d666 ran `order-by-full` and `optional-chain` far
+slower than the matrix of 6dbf2a08 in the 10.5M cell with 12 threads, as the table shows.
+The range from 6dbf2a08 to b47b582b holds item 1136's admission before construction, and
+the range to 0779d666 adds batch 50. The matrix of 0779d666 also flagged eager
+`export-500k` at 1.94 in that cell. The same matrices flagged these queries above 0.3 ms in
+the other cells, as ratios to the 6dbf2a08 matrix.
+
+| query | mode | cell | b47b582b | 0779d666 |
+|---|---|---|--:|--:|
+| `order-by-full` | eager | 10.5M, one thread | 1.145 | 1.260 |
+| `order-by-full` | streaming | 10.5M, one thread | 1.119 | 1.283 |
+| `optional-chain` | streaming | 10.5M, one thread | | 1.129 |
+| `order-by-full` | eager | 1.05M, 12 threads | 1.144 | 1.106 |
+| `order-by-full` | streaming | 1.05M, 12 threads | 1.215 | 1.127 |
+| `export-500k` | eager | 1.05M, 12 threads | | 1.802 |
+| `export-500k` | streaming | 1.05M, 12 threads | | 1.056 |
+| `optional-chain` | streaming | 1.05M, 12 threads | 1.065 | 1.086 |
+| `expr-bind-group` | streaming | 1.05M, 12 threads | 1.073 | |
+| `expr-agg-arg` | streaming | 1.05M, 12 threads | | 1.061 |
+| `expr-order-key` | streaming | 1.05M, 12 threads | | 1.087 |
+| `regex-iri` | eager | 1.05M, 12 threads | 1.082 | 1.067 |
+| `export-500k` | eager | 1.05M, one thread | | 1.081 |
+
+An empty cell is a ratio that the matrix comparison did not flag.
+
+A [same-day run](runs/2026-11-21-matrix-flags-forge-full3/README.md) of the three matrix
+binaries reran the 10.5M cell with 12 threads through the unmodified matrix harness, in six
+invocations in the order 6dbf2a08, b47b582b, 0779d666, 0779d666, b47b582b, 6dbf2a08. Each
+build had four eager and four streaming server epochs of all 31 queries on a shared store,
+and every invocation returned the same answers.
+
+| query | mode | 6dbf2a08 matrix ms | b47b582b matrix ms | 0779d666 matrix ms | same-day 6dbf2a08 ms | same-day b47b582b ms | same-day 0779d666 ms |
+|---|---|--:|--:|--:|--:|--:|--:|
+| `order-by-full` | eager | 124.6 | 181.5 | 195.1 | 108.5 | 103.2 | 103.6 |
+| `order-by-full` | streaming | 114.2 | 197.8 | 209.4 | 107.0 | 106.6 | 106.5 |
+| `optional-chain` | eager | 26.2 | 37.3 | 42.4 | 25.1 | 24.9 | 25.3 |
+| `optional-chain` | streaming | 26.4 | 34.9 | 38.4 | 26.5 | 26.6 | 26.6 |
+| `export-500k` | eager | 2.41 | 2.40 | 4.68 | 2.32 | 2.38 | 2.38 |
+
+In the same-day run the three builds agree on these queries within the spread of their
+epochs. Every build runs below the times of the 6dbf2a08 matrix on four of the five query
+and mode pairs. On streamed `optional-chain` the builds take 26.51 to 26.65 ms, 1.005 to
+1.010 times the 26.38 ms of that matrix. The flags of this cell therefore did not reproduce
+in this run. One run cannot rule out an effect of either range that appears only under the
+conditions of the matrices, and the cause of the flags is not known.
+
+The same-day run held the same locks and used the same data as the matrices, with the disk
+96% to 97% full, and its throttle counters did not change. In the two slow matrices
+`knows-reach` took 1.013 to 1.031 times as long as in the 6dbf2a08 matrix, far less than
+the flagged queries. The other three cells have no same-day run, and roadmap item 1267
+holds their flags. If the next forge matrix still flags these cells against 6dbf2a08, the
+next step is a same-day rerun of the 6dbf2a08 binary's matrix with host sampling and a
+same-day check of the three binaries in the flagged cells.
+
+Paired epoch by epoch with its neighbour in the run order, b47b582b is slower than 6dbf2a08
+in all four paired epochs of a mode on nine query and mode pairs above 0.3 ms, and faster in
+all four on five, so most of these single directions are within what four pairs give by
+chance. `class-predicate-list` and `class-predicates` are slower in both modes, by 2.5% to
+3.4%. The 0779d666 arm reads 1.022 to 1.035 on them, and both matrices read 1.006 to
+1.022, so roadmap item 1255 records them as costs of item 1136. In this run b47b582b takes
+10.53 and 10.90 ms on `class-predicate-list` and 10.41 and 10.81 ms on `class-predicates`,
+eager and streamed, as medians of its four epochs in each mode.
+
+| query | mode | 6dbf2a08 ms | median ratio | lowest ratio |
+|---|---|--:|--:|--:|
+| `class-predicate-list` | eager | 10.08 | 1.034 | 1.018 |
+| `class-predicate-list` | streaming | 10.60 | 1.033 | 1.011 |
+| `class-predicates` | eager | 10.13 | 1.026 | 1.018 |
+| `class-predicates` | streaming | 10.54 | 1.025 | 1.017 |
+
+The other pairs slower in all four epochs are leads that need an interleaved A/B before
+they count as costs. They are eager `not-exists` at 1.032, streamed `expr-bind-group` at
+1.034, eager `expr-agg-arg` at 1.016, and `distinct-join` at 1.015 eager and 1.010 streamed,
+with lowest ratios of 1.001 to 1.016. Streamed `order-by-full` reads 0.996 here. Queries
+under 0.3 ms are not judged from these epochs.
+
+### Streamed response hand-off on atlas
+
+Roadmap item 534 moves a pool-routed cursor's open and serialization into one blocking
+task and lets an eligible `execution=auto` cursor drain in place, as the
+[X14 outcome](../../specs/X14-unified-executor/SPEC.md#the-streamed-response-cost)
+describes. Its hand-off was timed on atlas at 1.05M triples in native JSON, with
+dcdf4726 against 5369883f, the batch just before the hand-off merged. Each build ran in
+streaming, default and eager execution. The range holds 852 commits, and item 534 also
+changes the result encoders and the write path that eager answers share, so the eager
+arms show what changed for eager requests without assigning a cause. The [run record](runs/2026-11-28-streamed-response-atlas-dcdf4726/README.md)
+gives the builds, the method, the answers and every sample.
+
+Every cell failed the same-binary spread diagnostic of `scripts/nsc-bench-summary.py`.
+The 12-thread cells read spreads of 12% to 25% against a limit of 3%. One base server
+process in each 12-thread pass had 13% and 26% lower normalized execution time than the
+median process, and the rerun's slowest was 5.9% above it, against a limit of 5%. The
+one-thread cell read spreads of 3.7% to 4.6%. The ratios below are therefore observations from cells that
+failed the diagnostic, with the class that the Intel rule gives each one. Every arm
+returned the same row counts and ORDER BY digests. The builds differ in the values of
+`group-avg`, which item 1084 changed to ARQ's precision, and each build returned the same
+answers in all three modes.
+
+With 12 threads, the streamed requests of the nine queries under 1 ms took 61 to 89 µs
+less wall time at the tip, and the 95% interval of each ratio lies below 1. The streamed
+`star-lookup` saved 89 µs as well. A streamed answer still takes 0.08 to 0.20 ms more wall
+time than an eager one on the nine queries, against 0.17 to 0.29 ms in the base. The
+ratios of `path-plus`, `predicate-counts`, `predicate-subjects`, `subquery-agg` and
+`types-grouped` come from the rerun, and the gaps to eager execution from the first pass.
+
+| query | base streamed ms | tip streamed ms | ratio | 95% interval | base gap to eager ms | tip gap to eager ms |
+|---|--:|--:|--:|---|--:|--:|
+| `count-all` | 0.736 | 0.647 | 0.880 | 0.803 to 0.974 | 0.266 | 0.156 |
+| `distinct-obj` | 0.733 | 0.645 | 0.879 | 0.820 to 0.933 | 0.239 | 0.139 |
+| `employee-docs` | 0.880 | 0.806 | 0.915 | 0.884 to 0.933 | 0.197 | 0.112 |
+| `path-plus` | 0.738 | 0.659 | 0.893 | 0.860 to 0.935 | 0.262 | 0.128 |
+| `predicate-counts` | 0.739 | 0.678 | 0.918 | 0.877 to 0.956 | 0.277 | 0.169 |
+| `predicate-subjects` | 0.723 | 0.651 | 0.900 | 0.881 to 0.946 | 0.294 | 0.204 |
+| `subquery-agg` | 0.958 | 0.896 | 0.935 | 0.920 to 0.953 | 0.175 | 0.080 |
+| `types-grouped` | 0.737 | 0.662 | 0.898 | 0.866 to 0.934 | 0.225 | 0.140 |
+| `values-star` | 0.867 | 0.786 | 0.906 | 0.878 to 0.943 | 0.194 | 0.104 |
+| `star-lookup` | 1.039 | 0.950 | 0.914 | 0.871 to 0.954 | 0.237 | 0.144 |
+
+The geometric mean of the streamed wall-time ratios over the 31 queries is 0.938 with 12
+threads, against 0.993 in default execution and 0.995 in eager execution. On the large
+answers the streamed `export-500k` took 107.3 against 108.7 ms and `star-join` 4.38
+against 4.45 ms, both faster under the rule. The streamed `optional-chain` took 9.84
+against 9.75 ms, 1.009 with an interval of 1.001 to 1.021, and `order-by-full` 31.26
+against 30.71 ms in the rerun, 1.018 with an interval of 1.014 to 1.022. The streamed
+`expr-agg-arg` took 3.10 against 3.04 ms in the rerun, 1.017 with an interval of 1.007 to
+1.034 and 53 µs added. The eager wall times of the three queries were lower at the tip, at
+0.949, 0.944 and 0.990, so the eager arms do not show these streamed differences. Server
+execution of `order-by-full` took 266 µs longer streamed and 195 µs longer eager, so about
+half of its streamed wall-time difference lies outside server execution. At the tip the four large answers still finish sooner
+streamed than eager, in 107.3 against 190.5 ms, 4.38 against 4.71 ms, 9.84 against 13.0 ms
+and 31.3 against 38.1 ms.
+
+Default execution of most queries under 1 ms took the eager arm's time in both builds,
+within 6% of it, so it shows no saving against the base. The base has no in-place drain,
+so its default requests ran eagerly. At the tip a cursor that drains in place within the
+first MiB also answers without a thread hop, so these timings cannot tell an in-place
+drain from eager execution, and the server logs do not record the route. On `minus` the tip's default requests took 0.977 ms against 1.104 ms eager and
+1.061 ms streamed, while the base's took 1.080 ms against 1.086 ms eager, a ratio of
+0.905 with an interval of 0.891 to 0.939. On `expr-bind-group` the tip's default requests
+took 1.139 ms against 1.212 ms streamed and 1.380 ms eager, a ratio of 0.898 against the
+base. Both fit a cursor that drains in place. Default execution of `export-500k` streamed
+in both builds, and of `optional-chain` and `order-by-full` took the eager times in both,
+12.9 and 38.2 ms at the tip.
+
+With one thread the wall times sit on the floor of about 2 ms that the matrix describes,
+and the streamed `count-all`, `distinct-obj` and `predicate-subjects` fall on both sides
+of it, which gives wall-time ratios of 1.44 to 1.47 that say nothing about the hand-off.
+Their server execution times were faster or unchanged at the tip, and the geometric mean
+of the streamed execution-time ratios is 0.975. The streamed `export-500k`,
+`optional-chain`, `order-by-full` and `star-join` read 1.002, 1.012, 1.001 and 1.021, all
+noise under the rule.
+
+Several queries were slower at the tip in modes other than streaming. These observations
+do not assign a cause, since the range holds item 534's shared writer changes as well as
+the other commits and the cells failed the diagnostic. With 12 threads the eager wall time
+of `group-avg` read 1.048, `path-plus` 1.049, `contains` 1.035, `regex-iri` 1.034, `subquery-agg` 1.031,
+`types-grouped` 1.030, `distinct-join` 1.018, `minus` 1.017, `employee-docs` 1.016,
+`class-predicates` 1.014, `class-predicate-list` 1.012, `lang-filter` 1.012 and
+`range-topk` 1.005, each with an interval above 1. The default wall time of `path-plus` read
+1.043 while its streamed wall time read 0.893. With one thread the eager wall time of
+`contains` read 1.055, `regex-iri` 1.052, `expr-agg-arg` 1.037 and `group-avg` 1.032. With
+12 threads the server execution time of `expr-agg-arg` read 1.051 streamed and 1.061 in
+default execution, while its eager execution time read 0.984. Roadmap item 1680
+investigates these observations.

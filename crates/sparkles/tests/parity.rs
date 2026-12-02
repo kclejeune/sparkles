@@ -321,6 +321,12 @@ fn entries() -> Vec<(&'static str, Entry)> {
         op!("deleteSnapshot", "snapshots.delete", |ds| {
             ds.snapshots().delete("s");
         }),
+        op!("rebuildSnapshotText", "snapshots.rebuild_text", |ds| {
+            ds.snapshots().rebuild_text("s", &Default::default());
+        }),
+        op!("dropSnapshotText", "snapshots.drop_text", |ds| {
+            ds.snapshots().drop_text("s");
+        }),
         op!("diff", "history.diff", |ds| {
             ds.history().diff(
                 &sparkles::history::At::Commit(1),
@@ -382,6 +388,17 @@ fn entries() -> Vec<(&'static str, Entry)> {
         }),
         op!("getCommitGraph", "branches.commit_graph", |ds| {
             ds.commit_graph(&Default::default());
+        }),
+        // ------------------------------------------------- required gate suites
+        op!("getGate", "gate.get", |ds| {
+            ds.store().required_suites("main");
+            sparkles::gate::merge::read_suite(&ds.store().snapshot(), "urn:s", None);
+        }),
+        op!("setGate", "gate.set", |ds| {
+            sparkles::gate::merge::require(ds.store(), "main", &[]);
+        }),
+        op!("listGateRuns", "gate.runs", |ds| {
+            sparkles::gate::merge::runs(&ds.store().snapshot());
         }),
         // ----------------------------------------------------------- search indexes
         op!("getTextIndex", "indexes.text.status", |ds| {
@@ -447,6 +464,24 @@ fn entries() -> Vec<(&'static str, Entry)> {
         op!("detachEvidenceGraph", "evidence.detach", |ds| {
             let _ = sparkles::evidence::detach(ds, &any::<String>());
         }),
+        op!("reauthenticateEvidence", "evidence.reauthenticate", |ds| {
+            let _ = sparkles::evidence::reauthenticate(ds, ds, &any(), &any(), &any());
+        }),
+        op!(
+            "reconcileEvidenceProjection",
+            "evidence.reconcile_projection",
+            |ds| {
+                let _ = sparkles::evidence::reconcile_projection(
+                    ds,
+                    ds,
+                    "",
+                    None,
+                    &any(),
+                    None,
+                    &any(),
+                );
+            }
+        ),
         op!("listEvidenceHolds", "evidence.holds", |ds| {
             let _ = sparkles::evidence::holds(ds);
         }),
@@ -510,6 +545,24 @@ fn entries() -> Vec<(&'static str, Entry)> {
         op!("recoverJobs", "jobs.resume", |ds| {
             let _ = ds.jobs().resume(&[], &any());
         }),
+        op!("listJobDeliveries", "jobs.deliveries", |ds| {
+            let _ = ds.jobs().deliveries(None, 100, &any());
+        }),
+        op!("resolveJobDelivery", "jobs.resolve_delivery", |ds| {
+            let _ = ds.jobs().resolve_delivery(any(), false, &any());
+        }),
+        op!("listRecurringJobs", "jobs.recurring", |ds| {
+            let _ = ds.jobs().recurring(&any());
+        }),
+        op!("putRecurringJob", "jobs.put_recurring", |ds| {
+            let _ = ds.jobs().put_recurring("daily", &any(), &any());
+        }),
+        op!("pauseRecurringJob", "jobs.pause_recurring", |ds| {
+            let _ = ds.jobs().pause_recurring("daily", false, &any());
+        }),
+        op!("deleteRecurringJob", "jobs.delete_recurring", |ds| {
+            let _ = ds.jobs().delete_recurring("daily", &any());
+        }),
         op!("withdrawClaims", "evidence.withdraw", |ds| {
             let _ = sparkles::evidence::withdraw(ds, ds, &[], &any(), &mut |_, _| None, &any());
         }),
@@ -520,6 +573,14 @@ fn entries() -> Vec<(&'static str, Entry)> {
         op!("resolveIdentities", "evidence.resolve_entities", |ds| {
             let _ = sparkles::evidence::resolve_entities(ds, ds, "", &[], None, &any());
         }),
+        op!(
+            "rebuildIdentityMap",
+            "evidence.rebuild_resolution_map",
+            |ds| {
+                let _ =
+                    sparkles::evidence::rebuild_resolution_map(ds, ds, "", None, &any(), &any());
+            }
+        ),
         op!("listEvidenceDependents", "evidence.find_dependents", |ds| {
             let _ = sparkles::evidence::find_dependents(ds, ds, &[], false, None, &any());
         }),
@@ -642,13 +703,59 @@ fn entries() -> Vec<(&'static str, Entry)> {
                 &any(),
             );
         }),
+        op_if!(
+            "ontology",
+            "previewOntologyPatterns",
+            "ontology.patterns.preview",
+            |ds| {
+                if let Ok(o) = ds.ontology().open(&any(), &any()) {
+                    let v = sparkles::owl::manchester::Vocabulary::of_ontology(
+                        &o.ontology,
+                        std::collections::BTreeMap::<String, String>::new(),
+                    );
+                    let _ = sparkles::owl::patterns::evaluate("", any(), &any(), &v, &any());
+                }
+            }
+        ),
+        op_if!(
+            "ontology",
+            "applyOntologyPatterns",
+            "ontology.patterns.apply",
+            |ds| {
+                let _ = ds.ontology().edit_from_head(
+                    &any(),
+                    None,
+                    None,
+                    &any(),
+                    |_, _| {},
+                    |o| {
+                        let v = sparkles::owl::manchester::Vocabulary::of_ontology(
+                            &o.ontology,
+                            std::collections::BTreeMap::<String, String>::new(),
+                        );
+                        let _ = sparkles::owl::patterns::evaluate("", any(), &any(), &v, &any());
+                        Ok::<_, ()>((any(), ()))
+                    },
+                );
+            }
+        ),
         // the import map (item 624) is a file of the server beside the dataset, like the
         // ingest and memory settings, and a fetch goes through the server's outbound
         // policy; a library caller passes the map's targets in `OntologyRequest`
         server_only!("getOntologyImportMap", Process),
         server_only!("patchOntologyImportMap", Process),
+        // the automatic classification is a schedule of the server's built-in worker
+        server_only!("getAutoClassification", Schedulers),
+        server_only!("setAutoClassification", Schedulers),
+        server_only!("clearAutoClassification", Schedulers),
         server_only!("loadOntologyImportCatalog", Process),
         server_only!("fetchOntologyImport", Process),
+        // real-time co-editing presence and SSE rooms (item 629) live in the server's
+        // in-memory CoeditHub across HTTP clients
+        server_only!("getOntologyCoeditPresence", Process),
+        server_only!("updateOntologyCoeditPresence", Process),
+        server_only!("leaveOntologyCoeditPresence", Process),
+        server_only!("streamOntologyCoedit", Process),
         // ------------------------------------------------------------------- schema
         op!("getSchema", "schema.report", |ds| {
             if let Ok(r) = ds.schema().report(&Default::default()) {
@@ -1002,6 +1109,14 @@ fn entries() -> Vec<(&'static str, Entry)> {
         server_only!("updatePolicy", Schedulers),
         server_only!("deletePolicy", Schedulers),
         server_only!("listPolicyRuns", Schedulers),
+        // ------------------------------------------------------------------- git sync
+        // The server's git-sync dispatcher runs durable `git-import` jobs. The step it
+        // takes is `Dataset::import_git_ref`, and the webhook checks a caller's HMAC.
+        server_only!("getGitSyncConfig", Schedulers),
+        server_only!("putGitSyncConfig", Schedulers),
+        server_only!("triggerGitSync", Schedulers),
+        server_only!("getGitSyncRun", Schedulers),
+        server_only!("gitSyncWebhook", Credentials),
         // -------------------------------------------------------- stateless utilities
         op!("validateQuery", "sparql.parse_query", |_| {
             sparkles::sparql::parse_query("ASK {}", None, &[]);
@@ -1144,6 +1259,18 @@ fn entries() -> Vec<(&'static str, Entry)> {
         server_only!("createWatch", Process),
         server_only!("deleteWatch", Process),
         server_only!("listWatchMatches", Process),
+        // U12 vocabulary governance and change requests (item 627): kept in
+        // `<dataDir>/governance.json` per authenticated principal and role
+        server_only!("listVocabularies", Process),
+        server_only!("getVocabulary", Process),
+        server_only!("putVocabulary", Process),
+        server_only!("deleteVocabulary", Process),
+        server_only!("listChangeRequests", Process),
+        server_only!("createChangeRequest", Process),
+        server_only!("getChangeRequest", Process),
+        server_only!("updateChangeRequest", Process),
+        server_only!("reviewChangeRequest", Process),
+        server_only!("mergeChangeRequest", Process),
         server_only!("markWatchSeen", Process),
         // C30: the resource catalog is a file of the server's data directory, and its
         // header read and install act on the server's datasets through their HTTP state
@@ -1159,7 +1286,38 @@ fn entries() -> Vec<(&'static str, Entry)> {
         server_only!("getResourceLicense", Process),
         server_only!("getResourceNotice", Process),
         server_only!("getVocabularyHeader", Process),
+        server_only!("getVocabularyRecipes", Process),
         server_only!("installVocabularyPrefixes", Process),
+        server_only!("listCatalogSources", Process),
+        server_only!("planCatalogLoad", Process),
+        server_only!("harvestCatalogSources", Process),
+        server_only!("loadCatalogSources", Process),
+        server_only!("getSourceLoadManifest", Process),
+        server_only!("reloadCatalogSources", Process),
+        server_only!("getCatalogRecipe", Process),
+        server_only!("getSourceImportLock", Process),
+        server_only!("checkSourceImportLock", Process),
+        server_only!("installVocabularyBundle", Process),
+        server_only!("mintVocabularyIri", Process),
+        // C32: linked-data publishing serves HTTP content negotiation, 303 redirects,
+        // HTML/RDF documentation, catalog search and the OLS4 REST subset over the server
+        server_only!("resolveLinkedData", Process),
+        server_only!("getLinkedDataDocument", Process),
+        server_only!("resolveHostedNamespace", Process),
+        server_only!("resolveHostedNamespaceSlash", Process),
+        server_only!("resolveHostedTerm", Process),
+        server_only!("getCatalogDocumentation", Process),
+        server_only!("searchCatalogTerms", Process),
+        server_only!("getOntologyDocumentation", Process),
+        server_only!("getOlsIndex", Process),
+        server_only!("listOlsOntologies", Process),
+        server_only!("getOlsOntology", Process),
+        server_only!("listOlsTerms", Process),
+        server_only!("getOlsTerm", Process),
+        server_only!("getOlsTermRelations", Process),
+        server_only!("searchOlsTerms", Process),
+        server_only!("selectOlsTerms", Process),
+        server_only!("suggestOlsTerms", Process),
         server_only!("listAsks", Process),
         server_only!("deleteAsks", Process),
         server_only!("askFeedback", Process),
@@ -1191,6 +1349,34 @@ fn operations() -> Vec<(String, String, String)> {
         }
     }
     out
+}
+
+#[test]
+fn graph_store_licence_policy_is_part_of_the_http_contract() {
+    let doc: serde_json::Value =
+        serde_json::from_str(include_str!("../../../docs/openapi.json")).unwrap();
+    let parameter = &doc["components"]["parameters"]["licensePolicy"];
+    assert_eq!(parameter["name"], "Sparkles-License-Policy");
+    assert_eq!(parameter["schema"]["enum"], serde_json::json!(["enforce"]));
+    for route in ["/{ds}/data", "/{ds}/get", "/{ds}/{graph}"] {
+        for method in ["get", "head"] {
+            let operation = &doc["paths"][route][method];
+            assert!(
+                operation["parameters"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|param| { param["$ref"] == "#/components/parameters/licensePolicy" }),
+                "{method} {route}"
+            );
+            assert!(!operation["responses"]["403"].is_null(), "{method} {route}");
+        }
+    }
+    assert_eq!(
+        doc["components"]["responses"]["GraphRead"]["headers"]["Sparkles-License-Warning"]["schema"]
+            ["enum"],
+        serde_json::json!(["license-policy-warning"]),
+    );
 }
 
 #[test]
@@ -1255,6 +1441,7 @@ const EXTRA_KEYS: &[&str] = &[
     "dataset.clone_to_memory_with",
     "dataset.branch",
     "dataset.run_mapping",
+    "evidence.claim_states",
     "history.wait_for_commit",
     "history.prune",
     "history.tick",
@@ -1291,6 +1478,7 @@ fn check_library_only_calls(ds: &Dataset, cat: &sparkles::Catalog) {
     ds.run_mapping("", None, &any(), &any(), None);
     ds.clone_to_with("clone", &Default::default(), &Default::default());
     ds.clone_to_memory_with("clone", &Default::default(), &Default::default());
+    let _ = sparkles::evidence::binding::claim_states(ds, None, None, "", &[], &any());
     ds.algorithms().query_text(&any(), false);
     ds.algorithms().stats(&any(), &Default::default());
     ds.algorithms().run_write(

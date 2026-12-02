@@ -1,0 +1,27 @@
+# wc-722 phase 3 rules (written before any result)
+
+Purpose. Attribute and confirm recovery of roadmap items 1224 (5f3f69c2 vs 0134cd85 on
+`ore_ont_9855` 1T and `ore_ont_13482` 4T) and 1288 (b47b582b vs 89deb60f on GO 1T) on
+forge, including `0134cd85` with `SPARKLES_LINEAR_CHAINS=0`, both historical pairs with
+the 5-function 64-byte pin (`-pin`), and the current candidate `sec-c4` at 9390dcc5.
+
+Builds. All ten binaries built on Boat worker bx_her43qgt (rustc 1.99.1, mbx 1.29.1,
+`mbx build --release -p sparkles-owl --example el_classify`), hashes in SHA256SUMS.
+- 5f3f69c2-o, 0134cd85-o, 0134cd85-nochain (`SPARKLES_LINEAR_CHAINS=0`): item 1224 pair.
+- 5f3f69c2-pin, 0134cd85-pin: item 1224 pair with 64-byte function pin.
+- b47b582b-o, 89deb60f-o: item 1288 pair.
+- b47b582b-pin, 89deb60f-pin: item 1288 pair with 64-byte function pin.
+- sec-c4: 9390dcc5 with page-aligned `.text.sparkles_sat` / `.text.sparkles_idx` sections
+  and 4-element SIMD `has()` (`as_chunks::<4>()`).
+
+Host, pinning, scope, perf counters, order and taxonomy check are as in phase 1.
+
+Cells. `go.ofn` (1T, repeat 5), `ore_ont_9855.owl` (1T, repeat 5), `ore_ont_13482.owl`
+(4T, repeat 5). 9 rounds.
+
+Metric. Per cell, median over rounds of per-round ratios with 95% bootstrap intervals
+(4000 resamples, seed 722) comparing:
+- 0134cd85-o vs 5f3f69c2-o, 0134cd85-nochain vs 0134cd85-o, 0134cd85-pin vs 5f3f69c2-pin,
+  and sec-c4 vs 5f3f69c2-o (item 1224).
+- 89deb60f-o vs b47b582b-o, 89deb60f-pin vs b47b582b-pin, and sec-c4 vs b47b582b-o
+  (item 1288).

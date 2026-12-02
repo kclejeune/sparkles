@@ -1,0 +1,16 @@
+ore_ont_10951 t1 l4     median=    10.46 ratio=1.000 range=1.000..1.000 faster=0/10 min=     8.92 minratio=1.000 minfaster=0/10 concl=[131162]
+ore_ont_10951 t1 l8     median=     8.66 ratio=0.872 range=0.779..0.961 faster=10/10 min=     7.99 minratio=0.893 minfaster=9/10 concl=[109797]
+ore_ont_10951 t4 l4     median=     7.85 ratio=1.000 range=1.000..1.000 faster=0/10 min=     5.23 minratio=1.000 minfaster=0/10 concl=-
+ore_ont_10951 t4 l8     median=     7.64 ratio=0.928 range=0.729..1.293 faster=8/10 min=     4.86 minratio=0.938 minfaster=7/10 concl=-
+ore_ont_12901 t1 l4     median=   159.55 ratio=1.000 range=1.000..1.000 faster=0/10 min=   129.70 minratio=1.000 minfaster=0/10 concl=[1295992]
+ore_ont_12901 t1 l8     median=   155.25 ratio=0.986 range=0.739..1.088 faster=6/10 min=   124.56 minratio=0.950 minfaster=7/10 concl=[1090710]
+ore_ont_12901 t4 l4     median=   110.01 ratio=1.000 range=1.000..1.000 faster=0/10 min=    86.57 minratio=1.000 minfaster=0/10 concl=-
+ore_ont_12901 t4 l8     median=   104.88 ratio=0.970 range=0.853..1.011 faster=9/10 min=    78.29 minratio=0.989 minfaster=5/10 concl=-
+ore_ont_14375 t1 l4     median=    23.65 ratio=1.000 range=1.000..1.000 faster=0/10 min=    21.04 minratio=1.000 minfaster=0/10 concl=[267367]
+ore_ont_14375 t1 l8     median=    21.51 ratio=0.911 range=0.756..1.093 faster=9/10 min=    18.31 minratio=0.920 minfaster=10/10 concl=[231259]
+ore_ont_14375 t4 l4     median=    19.05 ratio=1.000 range=1.000..1.000 faster=0/10 min=    14.94 minratio=1.000 minfaster=0/10 concl=-
+ore_ont_14375 t4 l8     median=    18.81 ratio=1.016 range=0.876..1.115 faster=4/10 min=    15.12 minratio=0.998 minfaster=5/10 concl=-
+ore_ont_4510 t1 l4     median=   229.55 ratio=1.000 range=1.000..1.000 faster=0/10 min=   175.06 minratio=1.000 minfaster=0/10 concl=[1690752]
+ore_ont_4510 t1 l8     median=   209.25 ratio=0.913 range=0.789..1.018 faster=9/10 min=   152.16 minratio=0.916 minfaster=10/10 concl=[1431073]
+ore_ont_4510 t4 l4     median=   140.50 ratio=1.000 range=1.000..1.000 faster=0/10 min=   117.13 minratio=1.000 minfaster=0/10 concl=-
+ore_ont_4510 t4 l8     median=   137.19 ratio=1.010 range=0.902..1.410 faster=4/10 min=   119.88 minratio=0.995 minfaster=6/10 concl=-

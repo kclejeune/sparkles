@@ -101,6 +101,32 @@ impl Class {
     }
 }
 
+/// The kind of stored definition that a `POST /{ds}/queries/{name}`, or an MCP call of a
+/// stored tool, was admitted as. The auth layer or the MCP endpoint resolves the
+/// definition once and puts this in the request's extensions. [`classify_request`]
+/// charges a run that writes as an update, and the run refuses a definition of the other
+/// kind with `409`, so a run is never charged as the wrong class.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StoredRun {
+    /// whether the admitted definition is a stored update
+    pub writes: bool,
+}
+
+/// [`classify`] for a request, with a stored update's run as [`Class::Update`].
+pub fn classify_request(route: Option<&str>, req: &Request) -> Option<Class> {
+    let class = classify(route, req.method(), req.uri(), req.headers());
+    if class == Some(Class::Query)
+        && req
+            .extensions()
+            .get::<StoredRun>()
+            .is_some_and(|r| r.writes)
+    {
+        Some(Class::Update)
+    } else {
+        class
+    }
+}
+
 /// The class of a request (`None`: never limited), from its matched route template.
 pub fn classify(
     route: Option<&str>,
@@ -124,6 +150,9 @@ pub fn classify(
     // once, before the restore guard. Projection management keeps Admin policy.
     if r == "/$/algo/{ds}/run" && *method == Method::POST {
         return None;
+    }
+    if r.starts_with("/ols4/api/") {
+        return Some(Class::Query);
     }
     if let Some(admin) = r.strip_prefix("/$/") {
         // MCP charges each message by its tool and dataset (`mcp::http`)
@@ -150,10 +179,28 @@ pub fn classify(
             || admin == "commits/{ds}/timeline"
             // a vocabulary header reads graphs of the datasets that hold it
             || admin == "resources/{id}/header"
+            || admin == "sources/{ds}/manifests/{commit}"
+            // linked-data publishing runs bounded DESCRIBE queries over readable graphs
+            || admin == "ld"
+            || admin.starts_with("ld/")
+            // a listing of the kept classification's axioms charges its rows to the
+            // query memory pool
+            || (admin == "ontology/{ds}/axioms"
+                && read
+                && form_urlencoded::parse(uri.query().unwrap_or("").as_bytes())
+                    .any(|(k, v)| k == "classification" && v == "kept"))
+            || admin == "ontology/{ds}/doc"
         {
             return Some(Class::Query);
         }
-        if admin == "forms/{ds}/save" {
+        if matches!(
+            admin,
+            "forms/{ds}/save"
+                | "sources/{ds}/load"
+                | "sources/{ds}/manifests/{commit}/reload"
+                | "resources/{id}/versions/{version}/bundle/{ds}"
+                | "resources/{id}/mint/{ds}"
+        ) {
             return Some(Class::Update);
         }
         return (!read && *method != Method::OPTIONS).then_some(Class::Admin);
@@ -1887,7 +1934,7 @@ pub async fn admit(
 /// and counted): the class limits.
 pub async fn limit(State(rl): State<Arc<RateLimiter>>, req: Request, next: Next) -> Response {
     let route = req.extensions().get::<MatchedPath>().map(|m| m.as_str());
-    let Some(class) = classify(route, req.method(), req.uri(), req.headers()) else {
+    let Some(class) = classify_request(route, &req) else {
         return next.run(req).await;
     };
     let dataset = dataset_of(route, req.uri());

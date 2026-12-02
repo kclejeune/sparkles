@@ -8,7 +8,8 @@ use crate::history::{CatalogHorizon, HistoryStatus, Retention, Schedule};
 use crate::sparql::AggregateErrors;
 use crate::sparql::describe::{DescribeMode, DescribeOptions};
 use crate::store::{
-    ChangeLogSettings, ChangeLogStatus, CompactionMeasures, CompactionSettings, QuotaStatus,
+    ChangeLogSettings, ChangeLogStatus, CompactionMeasures, CompactionSettings, IndexSettings,
+    QuotaStatus, ServiceCacheSettings, ServiceCacheStatus,
 };
 use crate::store::{CompactionPolicy, Trigger};
 use serde::Serialize;
@@ -20,6 +21,13 @@ pub struct Settings {
 }
 
 impl Settings {
+    /// The vocabulary codec and predicate patterns for future generation builds.
+    pub fn index(&self) -> IndexSetting {
+        IndexSetting {
+            ds: self.ds.clone(),
+        }
+    }
+
     /// Automatic compaction (`compaction.json`).
     pub fn compaction(&self) -> CompactionSetting {
         CompactionSetting {
@@ -38,6 +46,14 @@ impl Settings {
     /// (`aggregate-errors.json`).
     pub fn aggregate_errors(&self) -> AggregateErrorsSetting {
         AggregateErrorsSetting {
+            ds: self.ds.clone(),
+        }
+    }
+
+    /// The cache of remote SERVICE results: its disk tier and time to live
+    /// (`service-cache.json`).
+    pub fn service_cache(&self) -> ServiceCacheSetting {
+        ServiceCacheSetting {
             ds: self.ds.clone(),
         }
     }
@@ -61,6 +77,34 @@ impl Settings {
         ChangeLogSetting {
             ds: self.ds.clone(),
         }
+    }
+}
+
+/// The build settings shared by a dataset and its branches.
+#[derive(Clone)]
+pub struct IndexSetting {
+    ds: Dataset,
+}
+
+impl IndexSetting {
+    /// Choices for the next build under the current policy.
+    pub fn get(&self) -> IndexSettings {
+        self.ds.store().index_settings()
+    }
+
+    /// The dataset's own overrides, with inherited fields absent.
+    pub fn layer(&self) -> IndexSettings {
+        self.ds.store().index_settings_layer()
+    }
+
+    /// Replace the dataset's overrides. Use the main dataset to edit them.
+    pub fn set(&self, settings: IndexSettings) -> Result<()> {
+        self.ds.store().set_index_settings(settings)
+    }
+
+    /// Remove the dataset's overrides.
+    pub fn reset(&self) -> Result<()> {
+        self.set(IndexSettings::default())
     }
 }
 
@@ -219,6 +263,35 @@ impl DescribeSetting {
     }
 }
 
+/// The dataset's setting for its cache of remote SERVICE results (see
+/// [`ServiceCacheSettings`]). Unset members follow the store's options, which are the
+/// server's `--service-cache-disk-mb` and `--service-cache-ttl`.
+#[derive(Clone)]
+pub struct ServiceCacheSetting {
+    ds: Dataset,
+}
+
+impl ServiceCacheSetting {
+    pub fn get(&self) -> Result<ServiceCacheSettings> {
+        self.ds.store().service_cache_settings()
+    }
+
+    /// Replace the setting. It applies at once, and turning `disk` off removes the
+    /// files.
+    pub fn set(&self, s: ServiceCacheSettings) -> Result<()> {
+        self.ds.store().set_service_cache_settings(Some(s))
+    }
+
+    pub fn reset(&self) -> Result<()> {
+        self.ds.store().set_service_cache_settings(None)
+    }
+
+    /// The setting with the defaults applied, and what the disk tier holds.
+    pub fn status(&self) -> Result<ServiceCacheStatus> {
+        self.ds.store().service_cache_status()
+    }
+}
+
 /// How the dataset's aggregates treat errors and values that are not strings, unless a
 /// query chooses (see [`AggregateErrors`]). Without a setting of its own the dataset
 /// follows the store's option, which is the server's default.
@@ -237,14 +310,14 @@ impl AggregateErrorsSetting {
     /// under it.
     pub fn set(&self, m: AggregateErrors) -> Result<()> {
         self.ds.store().set_aggregate_errors_setting(Some(m))?;
-        self.ds.inner.views.kick();
+        self.ds.inner.views.mode_changed();
         Ok(())
     }
 
     /// Remove the dataset's own reading, so that the store's option applies.
     pub fn reset(&self) -> Result<()> {
         self.ds.store().set_aggregate_errors_setting(None)?;
-        self.ds.inner.views.kick();
+        self.ds.inner.views.mode_changed();
         Ok(())
     }
 

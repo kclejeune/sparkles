@@ -161,6 +161,7 @@ fn history(put: &mut dyn FnMut(&str, J)) {
                     "generation": nullable("string"),
                     "reconstructable": boolean(),
                     "warm": { "type": "boolean", "description": "Kept materialized." },
+                    "textBytes": { "type": "integer", "description": "Disk bytes held by the snapshot's full-text index." },
                 }),
             ),
             "A named snapshot: the commit it pins and its expiry.",
@@ -253,9 +254,11 @@ fn queries(put: &mut dyn FnMut(&str, J)) {
         "dataset": string(),
         "query": string(),
         "description": string(),
-        "kind": string_enum(&["SELECT", "ASK", "CONSTRUCT", "DESCRIBE"]),
-        "parameters": { "type": "object", "additionalProperties": true, "description": "The parameters by name, with their types and defaults." },
-        "results": { "type": "object", "additionalProperties": true },
+        "kind": { "type": "string", "enum": ["SELECT", "ASK", "CONSTRUCT", "DESCRIBE", "UPDATE"], "description": "The SPARQL form of the definition." },
+        "visibility": { "type": "string", "enum": ["dataset", "private"], "description": "`dataset` (the default) for every reader of the dataset, or `private` for its owner and the dataset's admins." },
+        "owner": { "type": "string", "description": "The owner of a private definition, the caller's name with its kind such as `user:bob`, set by the server from the caller. A PUT ignores it." },
+        "parameters": { "type": "object", "additionalProperties": true, "description": "The parameters by name, with their types and defaults. A parameter with `list: true` takes several values, between `minItems` and `maxItems` (at most 1,000 by default)." },
+        "results": { "type": "string", "description": "The format of runs that ask for none: `json`, `xml`, `csv` or `tsv`, or `turtle`, `ntriples`, `jsonld` or `rdfxml` for graphs. Not valid for updates." },
         "mcp": { "type": "boolean", "description": "Whether the MCP server offers it as a tool." },
         "questions": { "type": "array", "items": string(), "maxItems": 20, "description": "Example questions the query answers, at most 500 characters each. The MCP tool similar_queries ranks queries by them." },
         "version": version,
@@ -265,7 +268,17 @@ fn queries(put: &mut dyn FnMut(&str, J)) {
         "StoredQuery",
         doc(
             obj(&["query"], members.clone()),
-            "A stored query definition. A PUT sends `query` and the optional members, and reads add `name`, `dataset`, `kind` and `version`.",
+            "A stored query or update definition, as reads and PUT responses give it, with `name`, `dataset`, `kind`, `owner` and `version`.",
+            "stored-queries",
+        ),
+    );
+    let mut input = members.clone();
+    input.as_object_mut().expect("an object")["kind"] = json!({ "type": "string", "enum": ["query", "update", "SELECT", "ASK", "CONSTRUCT", "DESCRIBE", "UPDATE"], "description": "`query` (the default) or `update`. The SPARQL forms that reads give are accepted too, so a definition read back can be stored again." });
+    put(
+        "StoredQueryInput",
+        doc(
+            obj(&["query"], input),
+            "A stored query or update definition as a PUT sends it, with `query` and the optional members. The server sets `name`, `dataset`, `owner` and `version`, and ignores them in the body.",
             "stored-queries",
         ),
     );
@@ -606,6 +619,7 @@ fn indexes(put: &mut dyn FnMut(&str, J)) {
                             "diskBytes": int(),
                             "segments": int(),
                             "config": sref("TextConfig"),
+                            "pendingConfig": sref("TextConfig"),
                             "formatVersion": int(),
                             "lastRebuild": last_build("docs"),
                             "message": string(),
@@ -922,28 +936,57 @@ fn reasoning(put: &mut dyn FnMut(&str, J)) {
 // -------------------------------------------------------------- validation --
 
 fn validation(put: &mut dyn FnMut(&str, J)) {
+    let single = obj(
+        &["mode"],
+        json!({
+            "format": { "type": "integer", "description": "2 for stored SHACL, 3 for standalone ShEx with one source kind, or 4 for ShEx with a file and graphs. Earlier versions remain readable." },
+            "language": string_enum(&["shacl", "shex"]),
+            "mode": string_enum(&["reject", "warn", "off"]),
+            "shapes": { "type": "object", "additionalProperties": true, "description": "SHACL: `{graphs?, inline?, format?}`, stored with `file` and `sha256`." },
+            "schema": { "type": "object", "additionalProperties": true, "description": "ShEx: set `inline`, `graphs`, or both. Copied schemas store `file`, `format`, original-source `sha256` and verified-copy `copySha256`. Guards in a list keep the copy inline." },
+            "shapeMap": { "oneOf": [string(), array(obj(&["node", "shape"], json!({ "node": string(), "shape": string() })))] },
+            "dataGraph": { "oneOf": [string_enum(&["default", "union"]), strings()] },
+            "includeInferences": boolean(),
+            "threshold": string_enum(&["violation", "warning", "info"]),
+            "baseline": string_enum(&["strict", "grandfather"]),
+            "timeoutSeconds": num(),
+            "reportLimit": int(),
+            "updated": string(),
+        }),
+    );
     put(
         "ValidationConfig",
         doc(
+            single.clone(),
+            "A standalone SHACL or ShEx guard.",
+            "write-time-validation",
+        ),
+    );
+    let guards = json!({
+        "type": "array", "minItems": 1, "maxItems": 2, "items": sref("ValidationConfig")
+    });
+    put(
+        "CombinedValidationConfig",
+        doc(
             obj(
-                &["mode"],
-                json!({
-                    "format": { "type": "integer", "description": "2 for stored SHACL configurations and 3 for stored ShEx configurations. ShEx format 2 is also read." },
-                    "language": string_enum(&["shacl", "shex"]),
-                    "mode": string_enum(&["reject", "warn", "off"]),
-                    "shapes": { "type": "object", "additionalProperties": true, "description": "SHACL: `{graphs?, inline?, format?}`, stored with `file` and `sha256`." },
-                    "schema": { "type": "object", "additionalProperties": true, "description": "ShEx: `{inline, format?, base?, source?}` or `{graphs, prefixes?, base?}`. Copied schemas store `file`, `format`, original-source `sha256` and verified-copy `copySha256`." },
-                    "shapeMap": { "oneOf": [string(), array(obj(&["node", "shape"], json!({ "node": string(), "shape": string() })))] },
-                    "dataGraph": { "oneOf": [string_enum(&["default", "union"]), strings()] },
-                    "includeInferences": boolean(),
-                    "threshold": string_enum(&["violation", "warning", "info"]),
-                    "baseline": string_enum(&["strict", "grandfather"]),
-                    "timeoutSeconds": num(),
-                    "reportLimit": int(),
-                    "updated": string(),
-                }),
+                &["format", "guards"],
+                json!({ "format": {"const": 4}, "guards": guards }),
             ),
-            "A write-time validation configuration, SHACL or ShEx.",
+            "A format 4 list with the guards in evaluation order.",
+            "write-time-validation",
+        ),
+    );
+    let mut props = single["properties"].clone();
+    props["guards"] = guards;
+    put(
+        "ValidationConfigRequest",
+        doc(
+            json!({
+                "type": "object",
+                "properties": props,
+                "anyOf": [sref("ValidationConfig"), sref("CombinedValidationConfig")],
+            }),
+            "A standalone guard or a format 4 list of guards.",
             "write-time-validation",
         ),
     );
@@ -959,6 +1002,20 @@ fn validation(put: &mut dyn FnMut(&str, J)) {
                     obj(
                         &["config"],
                         json!({ "config": { "type": "null" }, "unionDefaultGraph": boolean() }),
+                    ),
+                    obj(
+                        &["language", "config", "status"],
+                        json!({
+                            "language": {"const": "combined"},
+                            "config": sref("CombinedValidationConfig"),
+                            "unionDefaultGraph": boolean(),
+                            "status": obj(&["guards"], json!({
+                                "guards": array(obj(&["language", "status"], json!({
+                                    "language": string_enum(&["shacl", "shex"]),
+                                    "status": {"type": "object", "additionalProperties": true},
+                                }))),
+                            })),
+                        }),
                     ),
                     obj(
                         &["language", "config", "status"],

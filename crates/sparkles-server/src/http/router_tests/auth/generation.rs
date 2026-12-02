@@ -474,10 +474,12 @@ async fn expect_ended(
 
 /// Streams opened with a session end when the session reaches its absolute
 /// lifetime or its idle timeout, and streams of a token end when it expires.
+/// Freeze each server's auth clock before issuance to check exact boundaries.
 #[tokio::test]
 async fn streams_end_when_their_credential_expires() {
     // the absolute lifetime of a session: twelve hours by default
     let s = build(Fixture::default());
+    s.auth().freeze_clock();
     let (cookie, _) = password_session(&s, "bob").await;
     let mut streams = open_both(&s, &[("cookie", &cookie)]).await;
     s.auth().advance(43_200);
@@ -488,6 +490,7 @@ async fn streams_end_when_their_credential_expires() {
         extra: "[session]\nidle_timeout = \"10m\"\n".into(),
         ..Default::default()
     });
+    s.auth().freeze_clock();
     let (cookie, _) = password_session(&s, "bob").await;
     let mut streams = open_both(&s, &[("cookie", &cookie)]).await;
     s.auth().advance(600);
@@ -495,6 +498,7 @@ async fn streams_end_when_their_credential_expires() {
 
     // a minted token
     let s = build(Fixture::default());
+    s.auth().freeze_clock();
     let r = super::tokens::mint_as(
         &s.app,
         &[("authorization", &b("bob"))],

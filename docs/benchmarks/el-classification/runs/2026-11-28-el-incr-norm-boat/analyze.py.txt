@@ -1,0 +1,35 @@
+#!/usr/bin/env python3
+"""Summarize a bench log of incremental_classify A/B rounds.
+
+Kept edit: median over an arm's processes of removal_ms[0]. Kept index stage: median of
+kept_steps_ms[0]. Per-round ratios use the mean of the round's two processes of each arm.
+"""
+import json, re, statistics as st, sys
+
+rows = []
+for line in open(sys.argv[1]):
+    m = re.match(r"== run round=(\d) arm=(\w+) threads=(\d)", line)
+    if m:
+        rnd, arm, t = int(m[1]), m[2], int(m[3])
+        continue
+    if line.startswith("{"):
+        d = json.loads(line)
+        d.update(round=rnd, arm=arm, t=t)
+        rows.append(d)
+print("processes", len(rows), "checked", sum(r["checked"] for r in rows))
+for t in (1, 4):
+    out = {}
+    for arm in ("base", "tip"):
+        R = [r for r in rows if r["t"] == t and r["arm"] == arm]
+        out[arm] = R
+        print(f"t={t} {arm}: kept edit {st.median(r['removal_ms'][0] for r in R):.2f} ms,"
+              f" kept index {st.median(r['kept_steps_ms'][0] for r in R):.2f} ms,"
+              f" kept memory {R[0]['kept_memory']}, kept peak {st.median(r['kept_peak'] for r in R) / 1e6:.2f} MB")
+    for k, name in (("removal_ms", "kept edit"), ("full_ms", "fresh run")):
+        ratios = []
+        for rnd in sorted({r["round"] for r in rows}):
+            m = {a: st.mean(r[k][0] for r in out[a] if r["round"] == rnd) for a in out}
+            ratios.append(m["tip"] / m["base"])
+        print(f"t={t} {name} tip/base per round: " + ", ".join(f"{x:.2f}" for x in ratios))
+    b, p = out["base"][0]["kept_memory"], out["tip"][0]["kept_memory"]
+    print(f"t={t} kept memory +{p - b} bytes ({(p - b) / b * 100:.2f}%)")

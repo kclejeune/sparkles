@@ -1,0 +1,4 @@
+{"arms": {"base": {"bin": "bin/base"}, "copy": {"bin": "bin/copy"}, "p1": {"bin": "bin/p1"}, "p2": {"bin": "bin/p2"},
+  "p3": {"bin": "bin/p3"}, "p5": {"bin": "bin/p5"}, "nochain": {"bin": "bin/base", "env": {"SPARKLES_LINEAR_CHAINS": "0"}}},
+ "cells": [["go.ofn",1,5],["chebi_lite.ofn",1,3],["ore_ont_3836.owl",1,5],["ore_ont_13482.owl",1,5],["ore_ont_7914.owl",1,5],["ore_ont_9855.owl",1,5],["ore_ont_13482.owl",4,5]],
+ "rounds": 9}

@@ -543,6 +543,11 @@ adoption entry existed in the former central provenance registry.
 
 ## Outcome
 
+Local clones preserve the committed quad snapshot, stored identity and source
+lineage under the scope below. The [completion path](#completion-path) assigns
+remote or archive transfer to item 45 and remaining in-memory managed definitions
+to item 401. Git ref imports and planned server remotes have their own contracts.
+
 **Delivered.** Phase 1 landed on 2026-09-30, after durable commit identity. The clone
 was therefore a new lineage from the start, with a new dataset id and root commit `0`.
 The source's id and the copied commit are recorded as `forkedFrom` in `dataset.json`,

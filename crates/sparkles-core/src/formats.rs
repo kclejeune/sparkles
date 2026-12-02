@@ -183,10 +183,10 @@ pub const WAL_VERSION: u32 = 2;
 pub const DATASET: FileKind = FileKind {
     id: "dataset",
     files: "dataset.json",
-    marker: "`format` 2, `minimumReader` (the reader capability the database needs) and `writtenBy`",
+    marker: "`format` 2, `minimumReader`, `writtenBy`, and `configurationRequirement` from reader 12",
     class: Class::Primary,
     writes: crate::commit::DATASET_READER,
-    reads: &[5, 6, 7, 8, 9],
+    reads: &[5, 6, 7, 8, 9, 10, 11, crate::jobs::DELIVERY_READER],
 };
 
 /// A generation's index: `gen-*/meta.json` and the permutation and vocabulary files.
@@ -224,14 +224,16 @@ pub const VOCAB_FSST: FileKind = FileKind {
     reads: &[1],
 };
 
-/// The numeric column of a generation's vocabulary.
+/// The numeric column of a generation's vocabulary. Derived from the vocabulary keys: a
+/// version this build does not read is ignored so queries decode from the vocabulary, and
+/// compaction or `vocab-index` rebuilds the current version.
 pub const NUMERIC_COLUMN: FileKind = FileKind {
     id: "numeric-column",
     files: "gen-*/vocab.num",
-    marker: "magic `SPKVNUM2`",
-    class: Class::Primary,
-    writes: 2,
-    reads: &[2],
+    marker: "magic `SPKVNUM4`; another version is not used, queries decode from the vocabulary, and compaction or `vocab-index` rebuilds it",
+    class: Class::Derived,
+    writes: 4,
+    reads: &[4],
 };
 
 /// A generation's predicate patterns (X11 Phase 1). Derived from the generation's SPO
@@ -243,6 +245,19 @@ pub const PATTERNS: FileKind = FileKind {
     marker: "the u32 after the `SPKPATT\\0` magic; another version is not used and is rebuilt at the next full compaction",
     class: Class::Derived,
     writes: crate::patterns::VERSION,
+    reads: &[1],
+};
+
+/// A generation's reifier proposition-term index (roadmap item 766). Derived from the
+/// generation's POS permutation and vocabulary: a version this build does not read is
+/// left unused, claim lookups fall back to scanning, and the next compaction writes the
+/// current version.
+pub const REIFIERS: FileKind = FileKind {
+    id: "reifiers",
+    files: "gen-*/reifiers.bin",
+    marker: "the u32 after the `SPKREIF\\0` magic; another version is not used and is rebuilt at the next compaction",
+    class: Class::Derived,
+    writes: crate::reifiers::VERSION,
     reads: &[1],
 };
 
@@ -321,10 +336,10 @@ pub const GENERATION_COMMIT: FileKind = FileKind {
 pub const CONFIGURATION_GENERATION: FileKind = FileKind {
     id: "configuration-generation",
     files: "evidence-history/LINEAGE/generations/SHA256.json",
-    marker: "format 1 and the digest of the unique canonical document",
+    marker: "format and the digest of the unique canonical document. Format 2 records projectionOnly graphs",
     class: Class::Primary,
-    writes: 1,
-    reads: &[1],
+    writes: crate::store::managed_history::GENERATION_FORMAT,
+    reads: &[1, 2],
 };
 
 pub const CONFIGURATION_COVERAGE: FileKind = FileKind {
@@ -339,10 +354,10 @@ pub const CONFIGURATION_COVERAGE: FileKind = FileKind {
 pub const CONFIGURATION_ORIGIN: FileKind = FileKind {
     id: "configuration-origin",
     files: "evidence-history/origin.json",
-    marker: "format 1 and the exact imported source prefix/identity closure",
+    marker: "format 1 (metadata-only) or 2 (destination publication and imported source prefix/identity closure)",
     class: Class::Primary,
-    writes: 1,
-    reads: &[1],
+    writes: 2,
+    reads: &[1, 2],
 };
 
 /// The commit catalog.
@@ -375,6 +390,16 @@ pub const ANNOTATIONS: FileKind = FileKind {
     reads: &[1],
 };
 
+/// A source load's provenance beside its annotated data commit.
+pub const SOURCE_MANIFEST: FileKind = FileKind {
+    id: "source-manifest",
+    files: "source-manifests/COMMIT.json",
+    marker: "`format` of the load-manifest document",
+    class: Class::Primary,
+    writes: 1,
+    reads: &[1],
+};
+
 /// A branch generation's link to the logs it inherits, with its base overlay.
 pub const LINK: FileKind = FileKind {
     id: "link",
@@ -389,16 +414,16 @@ pub const LINK: FileKind = FileKind {
 pub const CATALOG: FileKind = FileKind {
     id: "catalog",
     files: "config.json of the data directory",
-    marker: "`format`, absent meaning 1",
+    marker: "`format`, absent meaning 1. Format 2 records persistent dataset UUIDs; format 3 adds swap revisions",
     class: Class::Primary,
-    writes: 1,
-    reads: &[1],
+    writes: 3,
+    reads: &[1, 2, 3],
 };
 
 /// The full-text index.
 pub const TEXT: FileKind = FileKind {
     id: "text",
-    files: "text/ (Tantivy) and text.json",
+    files: "text/ (Tantivy), text.json and text.pending.json",
     marker: "`FORMAT` of the index metadata; another format is rebuilt on open",
     class: Class::Derived,
     writes: 2,
@@ -476,6 +501,33 @@ pub const PREWARM: FileKind = FileKind {
     reads: &[1],
 };
 
+/// The disk tier of the cache of remote SERVICE results (spec G10, roadmap item 38):
+/// one file per entry under a dataset's `service-cache/`, named by the SHA-256 of the
+/// entry's key. A file of another version is not read and is evicted like any other, so
+/// the entries of a newer release are a miss here.
+pub const SERVICE_CACHE: FileKind = FileKind {
+    id: "service-cache",
+    files: "service-cache/*.svc",
+    marker: "the u32 after the `SPKSVC` magic; another version is a cache miss",
+    class: Class::Derived,
+    writes: 1,
+    reads: &[1],
+};
+
+/// The persisted kept OWL classification of a dataset or branch (spec F24, roadmap item 1495):
+/// one file per `(assertions, el_only)` slot under `kept-classification/` in the store's
+/// directory, pinned to the dataset, branch, generation, commit and input scope. A file of
+/// a version this build does not read is refused with [`Error::Unsupported`] and left
+/// untouched.
+pub const KEPT_CLASSIFICATION: FileKind = FileKind {
+    id: "kept-classification",
+    files: "kept-classification/*.bin",
+    marker: "the u32 after the `SPKCLSF\\0` magic; another version is refused and left untouched",
+    class: Class::Derived,
+    writes: 1,
+    reads: &[1],
+};
+
 /// The spill files of cursor operators that outgrow their memory budget. Only the
 /// process that wrote a file reads it, and a start removes what dead processes left.
 pub const SPILL: FileKind = FileKind {
@@ -491,10 +543,10 @@ pub const SPILL: FileKind = FileKind {
 pub const BACKUP_LAYOUT: FileKind = FileKind {
     id: "backup-layout",
     files: "sparkles-repo.json of a backup repository",
-    marker: "`format`",
+    marker: "`format`; default repositories still write 1",
     class: Class::Archive,
-    writes: 1,
-    reads: &[1],
+    writes: 2,
+    reads: &[1, 2],
 };
 
 /// The blobs of a backup repository.
@@ -526,8 +578,10 @@ pub const BACKUP_MANIFEST: FileKind = FileKind {
     files: "backup manifests",
     marker: "`format`, with `indexFormat`, `server.version` and the features in `requires`",
     class: Class::Archive,
-    writes: 1,
-    reads: &[1],
+    // format 2 is a branch backup of a hierarchical branch name, `git/<remote>/<ref>`,
+    // which older releases refuse by its version before they read the name
+    writes: 2,
+    reads: &[1, 2],
 };
 
 /// The nested definition entries of a backup manifest: a `files` entry whose path is
@@ -549,7 +603,9 @@ pub const BACKUP_DEFINITION: FileKind = FileKind {
 pub const BACKUP_MANIFEST_FEATURES: &[&str] = &[
     "definitions",
     "evidence-configuration-history/1",
+    "evidence-configuration-history/2",
     "control/1",
+    "fastcdc-2016/1",
 ];
 
 /// A kind of dataset-managed definition that backups and clones carry beside the data,
@@ -619,6 +675,16 @@ pub const MIGRATION_STATE: FileKind = FileKind {
     reads: &[1],
 };
 
+/// Staged in-place restore swap state stored inside the replaced predecessor directory.
+pub const RESTORE_SWAP_MARKER: FileKind = FileKind {
+    id: "restore-swap-marker",
+    files: "databases/.replaced-NAME-TASK/.restore-swap.json",
+    marker: "JSON `format`, naming the dataset, predecessor and restored identities and swap revisions",
+    class: Class::Config,
+    writes: 1,
+    reads: &[1],
+};
+
 /// The family prefix of a sealed server runtime secret, including unknown versions.
 pub const SEALED_SECRET_FAMILY: &str = "sparkles-sealed-secret/";
 /// The exact existing v1 writer prefix, checked against [`RUNTIME_SECRETS`].
@@ -681,6 +747,7 @@ pub const KINDS: &[&FileKind] = &[
     &VOCAB_FSST,
     &NUMERIC_COLUMN,
     &PATTERNS,
+    &REIFIERS,
     &PLANNER_STATISTICS,
     &DELTA_VOCAB,
     &WAL,
@@ -693,9 +760,11 @@ pub const KINDS: &[&FileKind] = &[
     &COMMITS,
     &CHANGE_LOG,
     &ANNOTATIONS,
+    &SOURCE_MANIFEST,
     &LINK,
     &CATALOG,
     &MIGRATION_STATE,
+    &RESTORE_SWAP_MARKER,
     &RUNTIME_SECRETS,
     &SECRETS_KEY,
     &TEXT,
@@ -705,6 +774,8 @@ pub const KINDS: &[&FileKind] = &[
     &VIEW_STATE,
     &INTERNAL_CIRCUIT_STATE,
     &PREWARM,
+    &SERVICE_CACHE,
+    &KEPT_CLASSIFICATION,
     &SPILL,
     &BACKUP_LAYOUT,
     &BACKUP_BLOB,
@@ -780,18 +851,23 @@ pub const SETTINGS: &[SettingsFile] = &[
     // a dataset's directory
     ds("describe.json", 1),
     ds("aggregate-errors.json", 1),
+    ds("service-cache.json", 1),
     ds("compaction.json", 1),
+    ds(crate::store::INDEX_SETTINGS_FILE, 1),
     ds("quota.json", 1),
     ds("changelog.json", 1),
-    ds("history.json", 2),
-    ds("branches.json", 3),
+    ds("history.json", 3),
+    ds("branches.json", 6),
     ds("branch.json", 2),
-    ds("queries.json", 1),
+    ds("queries.json", 2),
     ds("mappings.json", 1),
     ds("algo.json", 2),
-    ds("validation.json", 3),
+    ds("validation.json", 4),
     ds("validation-status.json", 1),
     ds("text.json", 1),
+    ds("text.pending.json", 1),
+    ds("text.snapshot.json", 1),
+    ds("reasoning-imports.json", 2),
     named(ds("reasoning.json", 2), "reasoningFormat"),
     named(ds("query-reasoning.json", 1), "queryReasoningFormat"),
     named(ds("rdfs.json", 1), "rdfsFormat"),
@@ -799,34 +875,42 @@ pub const SETTINGS: &[SettingsFile] = &[
     ds("graphql.json", 1),
     named(ds("restore.json", 1), "restoreFormat"),
     ds("assistant.json", 1),
-    ds("memory.json", 3),
+    ds("memory.json", 4),
     ds("ingest.json", 1),
-    ds("asks.json", 2),
+    ds("asks.json", 3),
     ds("query-suggestions.json", 1),
     ds("maintenance.json", 1),
     ds("review.json", 1),
     ds("graphrag.json", 1),
     ds("paths.json", 1),
     ds("forms.json", 1),
+    // Git ref sync remotes and webhooks (`sparkles-server`'s `git_sync`, F25 Phase 3)
+    named(ds("git-sync.json", 1), "formatVersion"),
     // the import map of the ontology editor (spec U12, import resolution)
     ds("ontology-imports.json", 1),
+    // the automatic classification of the ontology (spec F24, item 589)
+    ds("ontology-classify.json", 1),
     // the managed-graph registry and its owners' settings (see `crate::managed`)
-    ds("managed.json", 3),
+    ds("managed.json", crate::managed::FORMAT),
     ds("evidence.json", 1),
     ds("jobs.json", crate::jobs::FORMAT),
-    // durable source holds (see `crate::holds`)
-    ds("holds.json", 1),
+    // durable source holds (see `crate::holds`): format 2 adds cross-dataset `forDatasetId`
+    ds(crate::holds::FILE, crate::holds::FORMAT),
     // a view's definition, `views/NAME/view.json`: format 2 is a paused one
     ds("view.json", 2),
     named(ds("graphrag/state.json", 3), "version"),
     named(ds("graphrag/ledger.json", 1), "version"),
     // the data directory
-    server("config.json", 1),
+    server("config.json", 3),
+    server("delete.json", 4),
     server("models.json", 1),
     server("notifications.json", 1),
     server("notifications-state.json", 1),
     // watches on entities and their matched commits (`sparkles-server`'s `watches`)
     server("watches.json", 1),
+    // governed vocabularies and change requests (`sparkles-server`'s `governance`):
+    // format 2 adds `pendingForgets` and slot-bound merge intents (`targetBound`)
+    server("governance.json", 2),
     server("connections.json", 1),
     server("tokens.json", 1),
     server("sessions.json", 1),
@@ -835,8 +919,8 @@ pub const SETTINGS: &[SettingsFile] = &[
     server("policies.json", 1),
     server("policy-state.json", 1),
     server("runs.json", 1),
-    // the resource catalog (spec C30)
-    server("resources.json", 1),
+    // the resource catalog (spec C30, format 2 adds versionIri and snapshot pins for C32)
+    server("resources.json", 3),
     server(".key-epoch.json", 1),
 ];
 
@@ -920,10 +1004,20 @@ pub fn dataset_dir_refusals(dir: &std::path::Path) -> Vec<Error> {
             && !informational(s.name)
             && !WRITE_FENCED_SETTINGS.contains(&s.name)
     }) {
-        let fenced = RETENTION_FENCED_SETTINGS.contains(&s.name);
-        // a fenced file's own reader bounds its size, and so does this check
-        let read = if fenced {
-            read_bounded(&dir.join(s.name), crate::holds::MAX_FILE_BYTES)
+        let limit = RETENTION_FENCED_SETTINGS
+            .contains(&s.name)
+            .then_some(crate::holds::MAX_FILE_BYTES)
+            .or_else(|| {
+                BOUNDED_SETTINGS
+                    .iter()
+                    .find(|(name, _)| *name == s.name)
+                    .map(|(_, limit)| *limit)
+            });
+        let fenced = limit.is_some();
+        // a bounded file's own reader limits its size and refuses a file that is not
+        // regular, and so does this check
+        let read = if let Some(limit) = limit {
+            read_bounded(&dir.join(s.name), limit)
         } else {
             std::fs::read(dir.join(s.name)).map(Some)
         };
@@ -942,10 +1036,18 @@ pub fn dataset_dir_refusals(dir: &std::path::Path) -> Vec<Error> {
         };
         let refused = out.len();
         let checked = check_settings(s.name, &v).and_then(|found| {
-            if matches!(s.name, "history.json" | "branch.json")
-                && found >= 2
-                && let Some(reader) = recorded_reader(dir)
-            {
+            let configuration_history = (s.name == "branch.json" && found >= 2)
+                || (s.name == "history.json"
+                    && (found == 2
+                        || (found == 3
+                            && v.get("snapshots")
+                                .and_then(serde_json::Value::as_array)
+                                .is_some_and(|pins| {
+                                    pins.iter().any(|pin| {
+                                        pin.get("configuration").is_some_and(|v| !v.is_null())
+                                    })
+                                }))));
+            if configuration_history && let Some(reader) = recorded_configuration_reader(dir) {
                 admit_configuration_version(reader, s.name, found)?;
             }
             Ok(found)
@@ -977,17 +1079,48 @@ pub fn dataset_dir_refusals(dir: &std::path::Path) -> Vec<Error> {
             error => error,
         });
     }
+    // Check any staged prefix recovery sidecar in this root or branch directory before
+    // any startup writer (WAL repair, catalog open, or scratch cleanup) runs.
+    if let Err(error) = crate::store::preflight_staged_prefixes(dir) {
+        out.push(match error {
+            Error::Unsupported(message) => {
+                Error::Unsupported(format!("{}: {message}", dir.display()))
+            }
+            Error::Corrupt(message) => Error::Corrupt(format!("{}: {message}", dir.display())),
+            error => error,
+        });
+    }
     out
 }
 
-/// The bytes of `path`, or `None` when it is longer than `limit`, read without taking
-/// more than `limit + 1` bytes into memory.
-fn read_bounded(path: &std::path::Path, limit: u64) -> std::io::Result<Option<Vec<u8>>> {
+/// Settings files whose owner reads at most this many bytes. The preflight reads them
+/// the same way, so a large or special file there cannot stall or exhaust it.
+const BOUNDED_SETTINGS: &[(&str, u64)] = &[("git-sync.json", 1 << 20)];
+
+/// At most `limit` bytes of the regular file at `path`, or `None` when it is larger. The
+/// file is opened without blocking, so a FIFO or a device there is an error and not a
+/// wait.
+pub(crate) fn read_bounded(path: &std::path::Path, limit: u64) -> std::io::Result<Option<Vec<u8>>> {
     use std::io::Read;
+    let read_limit = limit.checked_add(1).ok_or_else(|| {
+        std::io::Error::new(std::io::ErrorKind::InvalidInput, "file read limit overflow")
+    })?;
+    let mut open = std::fs::OpenOptions::new();
+    open.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        open.custom_flags(libc::O_NONBLOCK);
+    }
+    let file = open.open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("{} is not a regular file", path.display()),
+        ));
+    }
     let mut bytes = Vec::new();
-    std::fs::File::open(path)?
-        .take(limit + 1)
-        .read_to_end(&mut bytes)?;
+    file.take(read_limit).read_to_end(&mut bytes)?;
     Ok((bytes.len() as u64 <= limit).then_some(bytes))
 }
 
@@ -1042,30 +1175,68 @@ fn registered(name: &str) -> &'static SettingsFile {
 }
 
 fn settings_max_format(s: &SettingsFile, v: &serde_json::Value) -> u32 {
-    // Validation format 3 is specific to ShEx's verified schema copies. SHACL
-    // keeps its format 1/2 contract, including files without a language member.
-    if s.name == "validation.json"
-        && v.get("language").and_then(serde_json::Value::as_str) != Some("shex")
-    {
-        2
-    } else {
-        s.writes
+    if s.name != "validation.json" {
+        return s.writes;
     }
+    if v.get("guards").is_some() {
+        return 4;
+    }
+    if v.get("language").and_then(serde_json::Value::as_str) == Some("shex") {
+        if let Some(schema) = v.get("schema")
+            && schema
+                .get("graphs")
+                .is_some_and(serde_json::Value::is_array)
+            && ["file", "inline"]
+                .into_iter()
+                .any(|key| schema.get(key).is_some_and(serde_json::Value::is_string))
+        {
+            return 4;
+        }
+        return 3;
+    }
+    2
 }
 
 /// The version a settings file's content is stamped with. It is the highest version
 /// this build writes, except that a file whose content an older release reads keeps
 /// that older version, so only a file that uses a newer feature is refused by older
 /// releases. `memory.json` is format 2 when it holds `scratchBranches` with `ttl` only,
-/// and format 3 when `scratchBranches` holds `maxPerPrincipal` or `notifyBefore`.
+/// format 3 when `scratchBranches` holds `maxPerPrincipal` or `notifyBefore`, and
+/// format 4 when it holds `redaction`.
 fn settings_stamp_format(s: &SettingsFile, v: &serde_json::Value) -> u32 {
     if s.name == "memory.json" {
+        if v.get("redaction").is_some() {
+            return 4;
+        }
         let Some(sb) = v.get("scratchBranches") else {
             return 1;
         };
         if sb.get("maxPerPrincipal").is_none() && sb.get("notifyBefore").is_none() {
             return 2;
         }
+        return 3;
+    }
+    if s.name == "governance.json" {
+        let has_pending_forgets = v
+            .get("pendingForgets")
+            .and_then(serde_json::Value::as_array)
+            .is_some_and(|a| !a.is_empty());
+        let has_target_bound = v
+            .get("requests")
+            .and_then(serde_json::Value::as_array)
+            .is_some_and(|reqs| {
+                reqs.iter().any(|r| {
+                    r.get("merging")
+                        .and_then(|m| m.get("targetBound"))
+                        .and_then(serde_json::Value::as_bool)
+                        == Some(true)
+                })
+            });
+        return if has_pending_forgets || has_target_bound {
+            2
+        } else {
+            1
+        };
     }
     settings_max_format(s, v)
 }
@@ -1075,8 +1246,9 @@ fn settings_stamp_format(s: &SettingsFile, v: &serde_json::Value) -> u32 {
 /// this build would misread.
 /// Refuse `version` of `what` in a dataset that records `recorded_reader` unless
 /// that is the reader of configuration history. Only activation writes the
-/// versions that need it (logs 2, generation `commit.json` 2, `managed.json` 3,
-/// `history.json` 2 and `branch.json` 2), and it raises the dataset reader first.
+/// versions that need it (logs 2, generation `commit.json` 2, `managed.json` 3
+/// and `managed.json` 4 with `configurationHistory`, `history.json` 2 and
+/// `branch.json` 2), and it raises the dataset reader first.
 /// A dataset that records an older reader holds none of them, so one there is a
 /// newer file that this dataset does not admit, refused as a newer release's is.
 /// Callers pass the reader they already read, and bounded readers do not call it.
@@ -1110,11 +1282,11 @@ pub(crate) fn admit_control_version(recorded_reader: u32, what: &str, version: u
 }
 
 /// The reader that the dataset in `dir` records, when it has a `dataset.json`.
-fn recorded_reader(dir: &std::path::Path) -> Option<u32> {
-    crate::commit::read_dataset_versions(dir)
+fn recorded_configuration_reader(dir: &std::path::Path) -> Option<u32> {
+    crate::commit::dataset_reader_requirements(dir)
         .ok()
         .flatten()
-        .map(|versions| versions.minimum_reader)
+        .map(|readers| readers.configuration)
 }
 
 /// Refuse the generations of the store in `dir` that hold a log or `commit.json`
@@ -1124,9 +1296,12 @@ fn recorded_reader(dir: &std::path::Path) -> Option<u32> {
 /// record and a generation's small `commit.json`, as open reads them.
 pub(crate) fn check_configuration_versions(dir: &std::path::Path) -> Result<()> {
     use std::io::Read;
-    let Some(reader) = recorded_reader(dir) else {
+    let readers = crate::commit::dataset_reader_requirements(dir)?;
+    check_origin_version(dir, readers.as_ref().map(|readers| readers.configuration))?;
+    let Some(readers) = readers else {
         return Ok(());
     };
+    let reader = readers.configuration;
     if reader >= crate::store::managed_history::READER {
         return Ok(());
     }
@@ -1168,7 +1343,11 @@ pub(crate) fn check_configuration_versions(dir: &std::path::Path) -> Result<()> 
                 if read == header.len() && header[..8] == crate::store::wal::MAGIC {
                     let version = u32::from_le_bytes(header[8..12].try_into().unwrap());
                     if version == WAL_CONTROL_VERSION {
-                        admit_control_version(reader, &wal.display().to_string(), version)?;
+                        admit_control_version(
+                            readers.minimum,
+                            &wal.display().to_string(),
+                            version,
+                        )?;
                     } else if version > crate::store::wal::PLAIN_VERSION {
                         admit_configuration_version(reader, &wal.display().to_string(), version)?;
                     }
@@ -1197,6 +1376,42 @@ pub(crate) fn check_configuration_versions(dir: &std::path::Path) -> Result<()> 
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
             Err(error) => return Err(error.into()),
         }
+    }
+    Ok(())
+}
+
+/// Refuse an `evidence-history/origin.json` with an unknown format version or a
+/// format 2 origin in a dataset whose recorded reader is below
+/// [`crate::commit::IMPORTED_DESTINATION_READER`].
+fn check_origin_version(dir: &std::path::Path, reader: Option<u32>) -> Result<()> {
+    let origin = dir.join("evidence-history").join("origin.json");
+    match read_bounded(&origin, crate::store::managed_history::MAX_BYTES as u64) {
+        Ok(Some(bytes)) => {
+            if let Some(format) = serde_json::from_slice::<serde_json::Value>(&bytes)
+                .ok()
+                .and_then(|value| value.get("format").and_then(serde_json::Value::as_u64))
+            {
+                if !matches!(format, 1 | 2) {
+                    return Err(Error::Unsupported(format!(
+                        "{} has format {format}; this codec reads 1 and 2",
+                        origin.display()
+                    )));
+                }
+                if format == 2
+                    && let Some(recorded) = reader
+                    && recorded < crate::commit::IMPORTED_DESTINATION_READER
+                {
+                    return Err(Error::Unsupported(format!(
+                        "{} has format 2, which requires dataset reader {}; this dataset records reader {recorded}",
+                        origin.display(),
+                        crate::commit::IMPORTED_DESTINATION_READER
+                    )));
+                }
+            }
+        }
+        Ok(None) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error.into()),
     }
     Ok(())
 }
@@ -1314,6 +1529,36 @@ mod tests {
 
     use super::*;
 
+    /// Astra r2 10: the preflight reads `git-sync.json` as its owner does, so a FIFO
+    /// does not block the open and an oversized file is not read whole.
+    #[cfg(unix)]
+    #[test]
+    fn git_sync_config_is_read_bounded_and_regular() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("git-sync.json");
+        let c = std::ffi::CString::new(path.to_str().unwrap()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
+        let d = dir.path().to_path_buf();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(dataset_dir_refusals(&d).len());
+        });
+        assert_eq!(
+            rx.recv_timeout(std::time::Duration::from_secs(20))
+                .expect("a FIFO does not block the preflight"),
+            0
+        );
+        std::fs::remove_file(&path).unwrap();
+        // a newer version past the size limit is left to the owner's reader
+        let mut big = br#"{"formatVersion": 99, "pad": ""#.to_vec();
+        big.resize(2 << 20, b'x');
+        big.extend_from_slice(br#""}"#);
+        std::fs::write(&path, &big).unwrap();
+        assert!(dataset_dir_refusals(dir.path()).is_empty());
+        std::fs::write(&path, br#"{"formatVersion": 99}"#).unwrap();
+        assert!(!dataset_dir_refusals(dir.path()).is_empty());
+    }
+
     #[test]
     fn runtime_secret_reader_windows_are_registered() {
         let secrets = kind("runtime-secrets").expect("runtime secret files must be registered");
@@ -1344,6 +1589,7 @@ mod tests {
         assert!(INDEX.reads(crate::builder::FORMAT_VERSION));
         assert_eq!(DELTA_VOCAB.writes, crate::vocab::delta::VERSION);
         assert_eq!(PATTERNS.writes, crate::patterns::VERSION);
+        assert_eq!(REIFIERS.writes, crate::reifiers::VERSION);
         assert_eq!(
             PLANNER_STATISTICS.writes,
             crate::builder::correlations::VERSION
@@ -1366,6 +1612,14 @@ mod tests {
         assert_eq!(VIEW_STATE.writes, crate::incr::persist::FORMAT);
         assert_eq!(VIEW_STATE.reads, crate::incr::persist::FORMATS);
         assert_eq!(PREWARM.writes, crate::store::prewarm::VERSION);
+        let kept = kind("kept-classification").expect("kept-classification must be registered");
+        assert_eq!(kept.writes, 1);
+        assert_eq!(kept.reads, [1]);
+        assert_eq!(kept.class, Class::Derived);
+        assert!(matches!(
+            kept.check("kept-classification/terminology-default.bin", 2, None),
+            Err(Error::Unsupported(ref msg)) if msg.contains("newer release")
+        ));
         assert_eq!(
             INTERNAL_CIRCUIT_STATE.writes,
             crate::incr::persist::INTERNAL_FORMAT
@@ -1440,7 +1694,7 @@ mod tests {
     #[test]
     fn validation_formats_are_language_specific() {
         use serde_json::json;
-        assert_eq!(settings_file("validation.json").unwrap().writes, 3);
+        assert_eq!(settings_file("validation.json").unwrap().writes, 4);
         for language in [None, Some("shacl"), Some("shex")] {
             let mut value = json!({});
             if let Some(language) = language {
@@ -1472,9 +1726,27 @@ mod tests {
     }
 
     #[test]
+    fn validation_format_four_is_reserved_for_composition() {
+        use serde_json::json;
+        for mut cfg in [
+            json!({"guards": [{"language": "shacl"}, {"language": "shex"}]}),
+            json!({"language": "shex", "schema": {"graphs": ["urn:schema"], "file": "validation-schema.json"}}),
+        ] {
+            stamp_settings("validation.json", &mut cfg);
+            assert_eq!(cfg["format"], 4);
+            assert!(check_settings("validation.json", &cfg).is_ok());
+            cfg["format"] = json!(5);
+            assert!(matches!(
+                check_settings("validation.json", &cfg),
+                Err(Error::Unsupported(_))
+            ));
+        }
+    }
+
+    #[test]
     fn memory_format_two_needs_scratch_branches() {
         use serde_json::json;
-        assert_eq!(settings_file("memory.json").unwrap().writes, 3);
+        assert_eq!(settings_file("memory.json").unwrap().writes, 4);
         let mut plain = json!({"agentGraphs": ["urn:x:a/*"]});
         stamp_settings("memory.json", &mut plain);
         assert_eq!(plain["format"], 1, "older releases keep reading it");
@@ -1485,7 +1757,7 @@ mod tests {
         let v: serde_json::Value = serde_json::from_slice(&b).unwrap();
         assert_eq!(v["format"], 2);
         assert!(check_settings("memory.json", &v).is_ok());
-        let e = check_settings("memory.json", &json!({"format": 4})).unwrap_err();
+        let e = check_settings("memory.json", &json!({"format": 5})).unwrap_err();
         assert!(matches!(e, Error::Unsupported(_)), "{e}");
     }
 
@@ -1506,6 +1778,65 @@ mod tests {
         let mut v = json!({"scratchBranches": {"ttl": "1d"}});
         stamp_settings("memory.json", &mut v);
         assert_eq!(v["format"], 2);
+    }
+
+    #[test]
+    fn memory_format_four_needs_redaction() {
+        use serde_json::json;
+        let mut v = json!({"redaction": {"serverIngest": "refuse"}});
+        stamp_settings("memory.json", &mut v);
+        assert_eq!(v["format"], 4, "{v}");
+        assert!(check_settings("memory.json", &v).is_ok());
+    }
+
+    #[test]
+    fn governance_format_two_needs_pending_forgets_or_target_bound_intent() {
+        use serde_json::json;
+        assert_eq!(settings_file("governance.json").unwrap().writes, 2);
+
+        // Plain format-1 bodies keep format 1 so older releases still read them.
+        let mut plain = json!({
+            "vocabularies": [],
+            "requests": [{
+                "id": "r1",
+                "merging": { "head": 1, "by": "user:a", "at": "2026-01-01T00:00:00.000Z", "target": 0 }
+            }]
+        });
+        stamp_settings("governance.json", &mut plain);
+        assert_eq!(plain["format"], 1, "{plain}");
+        assert!(check_settings("governance.json", &plain).is_ok());
+
+        // Non-empty pendingForgets requires format 2.
+        let mut with_journal = json!({
+            "vocabularies": [],
+            "requests": [],
+            "pendingForgets": [{ "dataset": "ds", "datasetId": "00000000-0000-0000-0000-000000000001" }]
+        });
+        stamp_settings("governance.json", &mut with_journal);
+        assert_eq!(with_journal["format"], 2, "{with_journal}");
+        assert!(check_settings("governance.json", &with_journal).is_ok());
+
+        // A slot-bound merge intent (targetBound: true) requires format 2.
+        let mut with_bound = json!({
+            "vocabularies": [],
+            "requests": [{
+                "id": "r1",
+                "merging": {
+                    "head": 1,
+                    "by": "user:a",
+                    "at": "2026-01-01T00:00:00.000Z",
+                    "target": 0,
+                    "targetBound": true
+                }
+            }]
+        });
+        stamp_settings("governance.json", &mut with_bound);
+        assert_eq!(with_bound["format"], 2, "{with_bound}");
+        assert!(check_settings("governance.json", &with_bound).is_ok());
+
+        // Newer versions are refused cleanly as Unsupported.
+        let err = check_settings("governance.json", &json!({"format": 3})).unwrap_err();
+        assert!(matches!(err, Error::Unsupported(_)), "{err}");
     }
 
     #[test]
@@ -1558,6 +1889,29 @@ mod algo_catalog_registry_tests {
             .collect();
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0]["writes"], 2);
+    }
+
+    #[test]
+    fn catalog_and_restore_swap_marker_formats_are_registered() {
+        let catalog = kind("catalog").expect("catalog format must be registered");
+        assert_eq!(catalog.writes, 3);
+        assert_eq!(catalog.reads, &[1, 2, 3]);
+        assert_eq!(settings_file("config.json").unwrap().writes, 3);
+
+        let marker =
+            kind("restore-swap-marker").expect("restore swap marker format must be registered");
+        assert_eq!(marker.writes, 1);
+        assert_eq!(marker.reads, &[1]);
+        assert_eq!(marker.class, Class::Config);
+
+        let inventory = report();
+        let kinds = inventory["kinds"].as_array().unwrap();
+        assert!(kinds.iter().any(|k| k["id"] == "restore-swap-marker"));
+        assert!(
+            kinds
+                .iter()
+                .any(|k| k["id"] == "catalog" && k["writes"] == 3)
+        );
     }
 }
 
@@ -1631,7 +1985,7 @@ mod history_refusal_nonmutation_tests {
 
     #[test]
     fn supported_corrupt_history_refuses_before_any_metadata_writer() {
-        assert_eq!(super::settings_file("history.json").unwrap().writes, 2);
+        assert_eq!(super::settings_file("history.json").unwrap().writes, 3);
         // An activated dataset admits format 2, so a malformed one is corruption.
         let directory = tempfile::tempdir().unwrap();
         let root = directory.path().join("db");
@@ -1677,6 +2031,8 @@ mod history_refusal_nonmutation_tests {
                     expires_ms: None,
                     warm: false,
                     configuration: Some(crate::history::PinnedConfiguration::legacy()),
+                    text_index: None,
+                    text_bytes: 0,
                 },
             );
         }
@@ -1790,7 +2146,7 @@ mod history_refusal_nonmutation_tests {
         let root = directory.path();
         std::fs::write(
             root.join("history.json"),
-            br#"{"format":3,"futureShape":true}"#,
+            br#"{"format":4,"futureShape":true}"#,
         )
         .unwrap();
         let before = metadata_files(root);

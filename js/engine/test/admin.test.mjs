@@ -48,7 +48,8 @@ test('strict inferred browse retains materialization source and bigint commits',
       <urn:p> a owl:ObjectProperty; rdfs:subPropertyOf <urn:q> . <urn:q> a owl:ObjectProperty; rdfs:subPropertyOf <urn:r> . <urn:r> a owl:ObjectProperty .
       <urn:i> a owl:NamedIndividual, <urn:A> .
     }`);
-  await ds.ontology.classify({ threads: 1 });
+  // the dataset keeps the classification of the terminology alone
+  await ds.ontology.classify({ threads: 1, assertions: false });
   const classified = (await ds.history.commit()).seq;
   const roots = await ds.ontology.keptClassification({ part: 'roots', at: classified });
   const children = await ds.ontology.keptClassification({
@@ -1023,12 +1024,13 @@ test('kept classifications read immutable pages and native frame defaults', asyn
   assert.equal(projected.frame.retention.kept, true);
   assert.equal(projected.class, undefined);
   assert.equal(projected.nodes, undefined);
-  const status = await onto.keptClassification({ about: 'http://ex.org/A' });
+  assert.equal((await onto.keptClassification()).status, 'unavailable');
+  const status = await onto.keptClassification({ assertions: true, about: 'http://ex.org/A' });
   assert.equal(status.status, 'available');
   assert.equal(status.entity.present, true);
   assert.equal(typeof status.result.classifiedCommit, 'bigint');
   assert.equal(status.result.classifiedCommit, status.commit);
-  const pin = { at: status.commit, resultId: status.result.resultId };
+  const pin = { assertions: true, at: status.commit, resultId: status.result.resultId };
   const first = await onto.keptClassification({
     ...pin,
     part: 'equivalents',
@@ -1049,7 +1051,7 @@ test('kept classifications read immutable pages and native frame defaults', asyn
   assert.equal(last.page.nextOffset, null);
   assert.deepEqual(last.result, status.result);
   await ds.update('INSERT DATA { <urn:New> a <http://www.w3.org/2002/07/owl#Class> }');
-  const mismatch = await onto.keptClassification();
+  const mismatch = await onto.keptClassification({ assertions: true });
   assert.equal(mismatch.status, 'mismatch');
   assert.equal(mismatch.staleCommit, status.commit);
 });
@@ -1069,8 +1071,10 @@ test('kept and projected native exclusions carry typed gaps and legacy source id
   const diagnostic = projection.frame.excluded.items[0];
   assert.equal(diagnostic.gap.kind, 'partiallyUsed');
   assert.equal(typeof diagnostic.gap.reason, 'string');
-  const status = await ds.ontology.keptClassification();
+  const status = await ds.ontology.keptClassification({ assertions: true });
+  assert.equal(status.status, 'available');
   const page = await ds.ontology.keptClassification({
+    assertions: true,
     at: status.commit,
     resultId: status.result.resultId,
     part: 'excluded',
@@ -1158,19 +1162,38 @@ async function wholeRun(t, inconsistent) {
   assert.equal(full.consistency, want);
   assert.equal(full.tier, 'disjunctive');
   assert.deepEqual(full.incomplete, []);
-  return { body, full, took, want };
+  const classIris = [...new Set(body.match(/:[BCEFGKN]\d+\b/g))]
+    .map((name) => `http://ex.org/${name.slice(1)}`)
+    .sort();
+  assert.equal(classIris.length, full.classes);
+  return { body, full, took, want, classIris };
 }
 
 /** Check an answer to a stopped classification against the full one, and return its consistency when it is partial. */
-function checkAnswer(r, { full, want }) {
+function checkAnswer(r, { full, want, classIris }) {
   assert.equal(r.classes, full.classes);
+  assert.equal(r.tier, 'disjunctive');
+  assert.equal(typeof r.partial, 'boolean');
+  assert.equal(r.completeForTaken, !r.partial);
+  assert.equal(r.excludedCount, 0);
+  assert.deepEqual(r.excluded, []);
+  assert.equal(r.stats.unmapped, 0);
+  assert.equal(typeof r.stats.coverageStopped, 'boolean');
+  assert.equal(r.incompleteCount, r.incomplete.length);
+  // The deadline can stop the check for unread assertions whether saturation finished or not.
+  if (r.stats.coverageStopped) {
+    assert.equal(r.complete, false);
+    assert.equal(r.consistency, 'unknown');
+    assert.deepEqual(r.incomplete, classIris);
+    return r.partial ? r.consistency : undefined;
+  }
   if (!r.partial) {
     assert.equal(r.complete, true);
     assert.equal(r.consistency, want);
+    assert.deepEqual(r.incomplete, []);
     return undefined;
   }
   assert.equal(r.complete, false, 'a partial answer is presented as complete');
-  assert.equal(r.incompleteCount, r.incomplete.length);
   assert.ok([want, 'unknown'].includes(r.consistency), r.consistency);
   if (r.consistency === 'unknown') assert.ok(r.incomplete.length + 2 >= r.classes);
   return r.consistency;
@@ -1254,6 +1277,8 @@ async function budgetAnswers(t, inconsistent) {
     await ds.update(whole.body);
     let r;
     try {
+      // The cap comes from the classifier peak. Prepare the ontology first.
+      await ds.ontology.summary();
       r = await ds.ontology.classify({
         partial: true,
         threads: 1,
@@ -1261,7 +1286,7 @@ async function budgetAnswers(t, inconsistent) {
         maxMemoryBytes: Math.floor((estimate * k) / 20),
       });
     } catch (e) {
-      // a budget under the size of the ontology and its index refuses the run
+      // A budget under the size of the classifier's index refuses the run.
       if (e instanceof BudgetExceededError) continue;
       throw e;
     } finally {
@@ -1313,15 +1338,14 @@ test('a classification answers in part when its signal aborts it', async (t) => 
     await ds.update(whole.body);
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), ms);
+    let r;
     try {
-      const r = await ds.ontology.classify({
+      r = await ds.ontology.classify({
         partial: true,
         threads: 1,
         limit: 10000,
         signal: controller.signal,
       });
-      if (checkAnswer(r, whole)) partial++;
-      return true;
     } catch (e) {
       if (!controller.signal.aborted) throw e;
       return false;
@@ -1329,6 +1353,8 @@ test('a classification answers in part when its signal aborts it', async (t) => 
       clearTimeout(timer);
       await ds.close();
     }
+    if (checkAnswer(r, whole)) partial++;
+    return true;
   });
   assert.ok(partial > 0, 'no abort gave a partial answer');
 });
@@ -1364,6 +1390,80 @@ test('the ontology handle reads Manchester syntax and answers DL queries', async
   assert.deepEqual(r.instances, ['http://ex.org/a']);
   const rl = await onto.dlQuery('p some B', { reasoning: 'rl', answers: ['subclasses'] });
   assert.equal(rl.reasoning.engine, 'rl');
+});
+
+test('ontology elOnly classifies, queries and caches separately from default runs', async (t) => {
+  const ds = t.resource(await Dataset.open(join(await temp(), 'db')));
+  await ds.update(`PREFIX : <http://ex.org/>
+    PREFIX owl: <http://www.w3.org/2002/07/owl#>
+    PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>
+    INSERT DATA {
+      :o a owl:Ontology .
+      :A a owl:Class . :B a owl:Class . :C a owl:Class . :D a owl:Class . :BC a owl:Class .
+      :r a owl:ObjectProperty .
+      :A rdfs:subClassOf [ a owl:Restriction ; owl:onProperty :r ; owl:someValuesFrom :B ] ,
+                         [ a owl:Restriction ; owl:onProperty :r ; owl:allValuesFrom :C ] .
+      :BC owl:equivalentClass [ a owl:Class ; owl:intersectionOf ( :B :C ) ] .
+      [ a owl:Restriction ; owl:onProperty :r ; owl:someValuesFrom :BC ] rdfs:subClassOf :D .
+    }`);
+  const onto = ds.ontology;
+
+  const full = await onto.classify({ about: 'http://ex.org/A' });
+  assert.equal(full.reused, false);
+  assert.equal(full.tier, 'horn');
+  assert.equal(full.complete, true);
+  assert.equal(full.classificationSource.producer.elOnly, false);
+  assert.ok(full.class.superClasses.includes('http://ex.org/D'));
+
+  const elk = await onto.classify({ about: 'http://ex.org/A', elOnly: true });
+  assert.equal(elk.reused, false);
+  assert.equal(elk.tier, 'horn');
+  assert.equal(elk.complete, false);
+  assert.equal(elk.completeForTaken, true);
+  assert.equal(elk.excludedCount, 1);
+  assert.equal(elk.classificationSource.producer.elOnly, true);
+  assert.ok(!elk.class.superClasses.includes('http://ex.org/D'));
+
+  // Both stay cached separately without clobbering each other.
+  const full2 = await onto.classify({ about: 'http://ex.org/A' });
+  assert.equal(full2.reused, true);
+  assert.equal(full2.resultId, full.resultId);
+  const elk2 = await onto.classify({ about: 'http://ex.org/A', elOnly: true });
+  assert.equal(elk2.reused, true);
+  assert.equal(elk2.resultId, elk.resultId);
+
+  const keptFull = await onto.keptClassification({ assertions: true });
+  assert.equal(keptFull.status, 'available');
+  assert.equal(keptFull.result.elOnly, false);
+  assert.equal(keptFull.result.resultId, full.resultId);
+
+  const keptElk = await onto.keptClassification({ assertions: true, elOnly: true });
+  assert.equal(keptElk.status, 'available');
+  assert.equal(keptElk.result.elOnly, true);
+  assert.equal(keptElk.result.resultId, elk.resultId);
+
+  // DL query reproduces ELK with elOnly and uses Horn rules with reasoning: 'el'.
+  const qHorn = await onto.dlQuery('r some (B and C)', {
+    reasoning: 'el',
+    answers: ['subclasses'],
+  });
+  assert.equal(qHorn.reasoning.engine, 'el');
+  assert.equal(qHorn.reasoning.elOnly, false);
+  assert.deepEqual(qHorn.subclasses, ['http://ex.org/A']);
+
+  const qElk = await onto.dlQuery('r some (B and C)', {
+    elOnly: true,
+    answers: ['subclasses'],
+  });
+  assert.equal(qElk.reasoning.engine, 'el');
+  assert.equal(qElk.reasoning.elOnly, true);
+  assert.equal(qElk.reasoning.complete, false);
+  assert.deepEqual(qElk.subclasses, []);
+
+  await assert.rejects(
+    onto.dlQuery('r some (B and C)', { reasoning: 'rl', elOnly: true }),
+    (e) => e.name === 'InvalidInputError',
+  );
 });
 
 test('the ontology handle lists entities and answers entity accessors', async (t) => {

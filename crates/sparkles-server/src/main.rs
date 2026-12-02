@@ -37,10 +37,14 @@ mod fmt;
 mod fuseki_config;
 mod geo;
 mod geo_index_cmd;
+mod git_cmd;
+mod git_sync;
+mod governance;
 #[cfg(feature = "graphql")]
 mod graphql;
 mod graphrag;
 mod http;
+mod index_cmd;
 #[cfg(feature = "mcp")]
 mod ingest;
 mod jobs;
@@ -55,6 +59,7 @@ mod migrate_cmd;
 mod model_store;
 mod views_cmd;
 // the pipeline that uses most of the model clients (`ask`) needs the `mcp` feature
+mod linked_data;
 #[cfg_attr(not(feature = "mcp"), allow(dead_code, unused_imports))]
 mod models;
 mod models_cmd;
@@ -121,6 +126,7 @@ use std::time::{Duration, Instant};
 #[command(
     name = "sparkles",
     version,
+    defer(cli_docs::group_root_help),
     about = "High-performance RDF/SPARQL database (Jena/Fuseki compatible)"
 )]
 struct Cli {
@@ -145,6 +151,19 @@ struct Cli {
     /// (0 disables it; default 64, `small`: 16)
     #[arg(long, global = true)]
     service_cache_mb: Option<u64>,
+    /// Seconds a cached remote SERVICE result answers after it was stored, unless the
+    /// dataset's service-cache.json says otherwise (0: until it is evicted)
+    #[arg(long, global = true, value_name = "SECS", default_value_t = sparkles::sparql::svccache::DEFAULT_TTL.as_secs())]
+    service_cache_ttl: u64,
+    /// The disk a persistent dataset's SERVICE cache may take, in MiB, when its
+    /// service-cache.json sets disk without diskMb (0: no disk tier)
+    #[arg(long, global = true, value_name = "N", default_value_t = 256,
+        value_parser = clap::value_parser!(u64).range(..=(u64::MAX >> 20)))]
+    service_cache_disk_mb: u64,
+    /// Let callers with admin on a dataset remove their entries of its SERVICE cache
+    /// with se:cacheRm (Jena's enableMgmt)
+    #[arg(long, global = true)]
+    service_cache_mgmt: bool,
     /// Treat the default graph as the union of all named graphs
     #[arg(long, global = true)]
     union_default_graph: bool,
@@ -202,18 +221,16 @@ struct Cli {
     /// data stops adding its prefixes
     #[arg(long, global = true, default_value_t = sparkles::store::DEFAULT_MAX_PREFIXES)]
     max_prefixes: usize,
-    /// Build no predicate patterns when a bulk load or a compaction writes a generation
-    /// (queries then read the permutations for predicate listings)
+    /// Default to skipping predicate patterns in new generations, unless dataset settings
+    /// enable them
     #[arg(long, global = true)]
     no_patterns: bool,
     /// Memory in MiB for the distinct predicate patterns while a generation is built; a
     /// generation that needs more is built without them
     #[arg(long, global = true, default_value_t = 1024)]
     pattern_memory_mb: usize,
-    /// How a bulk load or a full compaction stores the vocabulary: `front` (front-coded
-    /// keys) or `fsst` (front-coded keys whose suffixes are FSST-compressed, an index of
-    /// format 4 that releases reading only format 3 cannot open)
-    /// (default: front for a new database, and the current generation's for a compaction)
+    /// Default vocabulary codec for new generations: `front` or `fsst`. Dataset settings
+    /// can override it. Standalone rebuilds without a codec setting keep the current codec
     #[arg(long, global = true)]
     vocab_codec: Option<sparkles::builder::VocabCodec>,
     /// Write without write-time validation (load, update, infer)
@@ -252,6 +269,9 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum ShaclCmd {
+    /// Validate a database or data files against a SHACL shapes graph. Exits with
+    /// status 1 when the data does not conform
+    Validate(ShaclValidateArgs),
     /// Read shapes files, check that they are well-formed SHACL, and print them in
     /// another syntax (Jena's `shacl parse`); several files are printed one after
     /// another, each after a `# FILE` header
@@ -271,6 +291,124 @@ enum ShaclCmd {
         #[arg(long, value_name = "IRI")]
         base: Option<String>,
     },
+}
+
+#[derive(clap::Args)]
+struct ShaclValidateArgs {
+    /// Database directory
+    #[arg(long)]
+    loc: Option<PathBuf>,
+    /// Data files to validate (loaded into memory)
+    #[arg(long)]
+    data: Vec<PathBuf>,
+    /// Shapes graph file (Turtle, N-Triples, RDF/XML, JSON-LD, ..., or SHACLC as
+    /// `.shaclc` or `.shc`; `.gz` allowed)
+    #[arg(long, required = true)]
+    shapes: Option<PathBuf>,
+    /// Data graph: `default`, `union` (all graphs) or a graph IRI
+    #[arg(long, default_value = "default")]
+    graph: String,
+    /// Report format: ttl, json, text (also nt, jsonld, rdfxml)
+    #[arg(long, default_value = "ttl")]
+    format: String,
+    /// Leave materialized inferences (`urn:x-sparkles:inferred`) out of the data graph
+    #[arg(long)]
+    no_inferences: bool,
+    /// Timeout in seconds
+    #[arg(long)]
+    timeout: Option<f64>,
+}
+
+#[cfg(test)]
+mod shacl_cli_tests {
+    use super::*;
+    use clap::error::ErrorKind;
+
+    #[test]
+    fn legacy_and_explicit_shacl_parsing() {
+        std::thread::Builder::new()
+            .stack_size(THREAD_STACK)
+            .spawn(|| {
+                let legacy = Cli::try_parse_from([
+                    "sparkles",
+                    "shacl",
+                    "--log-format",
+                    "json",
+                    "--shapes",
+                    "validate",
+                    "--loc",
+                    "validate",
+                    "--data",
+                    "parse",
+                ])
+                .unwrap();
+                assert!(matches!(legacy.log_format, LogFormat::Json));
+                let Cmd::Shacl { cmd: None, args } = legacy.cmd else {
+                    panic!("expected legacy validation");
+                };
+                assert_eq!(args.shapes, Some(PathBuf::from("validate")));
+                assert_eq!(args.loc, Some(PathBuf::from("validate")));
+                assert_eq!(args.data, [PathBuf::from("parse")]);
+                assert_eq!(args.format, "ttl");
+                assert_eq!(args.graph, "default");
+
+                let explicit = Cli::try_parse_from([
+                    "sparkles",
+                    "--no-validate",
+                    "shacl",
+                    "validate",
+                    "--shapes",
+                    "validate",
+                    "--data",
+                    "parse",
+                    "--data",
+                    "validate",
+                    "--log-format",
+                    "json",
+                ])
+                .unwrap();
+                assert!(explicit.no_validate);
+                assert!(matches!(explicit.log_format, LogFormat::Json));
+                let Cmd::Shacl {
+                    cmd: Some(ShaclCmd::Validate(args)),
+                    ..
+                } = explicit.cmd
+                else {
+                    panic!("expected explicit validation");
+                };
+                assert_eq!(args.shapes, Some(PathBuf::from("validate")));
+                assert_eq!(
+                    args.data,
+                    [PathBuf::from("parse"), PathBuf::from("validate")]
+                );
+                assert_eq!(args.format, "ttl");
+
+                for command in ["parse", "p", "print"] {
+                    let cli =
+                        Cli::try_parse_from(["sparkles", "shacl", command, "validate"]).unwrap();
+                    let Cmd::Shacl {
+                        cmd: Some(ShaclCmd::Parse { files, .. }),
+                        ..
+                    } = cli.cmd
+                    else {
+                        panic!("expected shapes conversion");
+                    };
+                    assert_eq!(files, [PathBuf::from("validate")]);
+                }
+
+                for args in [&["shacl"][..], &["shacl", "validate"][..]] {
+                    match Cli::try_parse_from(
+                        std::iter::once("sparkles").chain(args.iter().copied()),
+                    ) {
+                        Err(error) => assert_eq!(error.kind(), ErrorKind::MissingRequiredArgument),
+                        Ok(_) => panic!("unexpectedly accepted {args:?}"),
+                    }
+                }
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
 }
 
 #[derive(Subcommand)]
@@ -1003,66 +1141,213 @@ fn open_spill(
     Ok(spill)
 }
 
+#[derive(Subcommand)]
+enum InferCmd {
+    /// Materialize inferences, optionally checking for inconsistencies afterward
+    Run(InferRunArgs),
+}
+
+#[derive(clap::Args)]
+struct InferArgs {
+    #[command(flatten)]
+    run: InferRunArgs,
+    /// Remove materialized inferences instead
+    #[arg(long, conflicts_with_all = ["full", "check"])]
+    clear: bool,
+    /// Print the reasoning status (are the inferences up to date?)
+    #[arg(long, conflicts_with_all = ["clear", "check", "profile", "rules"])]
+    status: bool,
+    /// Compare entailments of two states, such as main..feature, without writing
+    #[arg(long, value_name = "FROM..TO", conflicts_with_all = ["clear", "full", "status", "check", "why", "why_not"])]
+    diff: Option<String>,
+    /// Set the dataset's query-time reasoning default (spec F17 §2.2): auto, demand,
+    /// materialized or false. Alone, it materializes nothing
+    #[arg(long, value_name = "MODE", conflicts_with_all = ["clear", "status", "diff"])]
+    query_default: Option<String>,
+    /// With --query-default: record --profile or --rules and the input graph options
+    /// as the dataset's query-time reasoning and materialize nothing, as a Jena rule
+    /// set in backward mode answers every query on demand (spec F17 §5.3)
+    #[arg(long, requires = "query_default", conflicts_with = "check")]
+    query_only: bool,
+    /// Explain why the database entails a triple, given in Turtle with the
+    /// database's prefixes, such as '<http://ex.org/tom> a ex:Animal'
+    #[arg(long, value_name = "TRIPLE", conflicts_with_all = ["clear", "check", "status", "rules", "full", "why_not"])]
+    why: Option<String>,
+    /// Explain which missing facts would entail a triple
+    #[arg(long, value_name = "TRIPLE", conflicts_with_all = ["clear", "check", "status", "rules", "full", "why"])]
+    why_not: Option<String>,
+    /// Missing facts per hypothesis, at most four
+    #[arg(long, default_value_t = 2)]
+    max_missing: usize,
+    /// Hypotheses returned by a why-not search
+    #[arg(long, default_value_t = 10)]
+    max_hypotheses: usize,
+    /// Read materialized inferences or derive on demand
+    #[arg(long, value_parser = ["materialized", "demand"])]
+    source: Option<String>,
+    /// Derivations whose top rules differ, with --why (at most 10)
+    #[arg(long, value_name = "N", default_value_t = 1)]
+    max_trees: usize,
+    /// The depth of the trees, with --why (at most 64); deeper nodes are cut
+    #[arg(long, value_name = "N", default_value_t = 32)]
+    max_depth: u32,
+}
+
+#[derive(clap::Args)]
+struct InferRunArgs {
+    #[arg(long, required = true)]
+    loc: Option<PathBuf>,
+    /// rdfs (the default), rdfs-simple or owl-rl
+    #[arg(long)]
+    profile: Option<String>,
+    #[arg(long)]
+    rules: Option<PathBuf>,
+    /// Add a built-in vocabulary's axioms to the rules: geosparql (repeatable)
+    #[arg(long = "vocab", value_name = "NAME")]
+    vocab: Vec<String>,
+    /// Also materialize geo:hasDefaultGeometry for features with exactly one
+    /// geo:hasGeometry
+    #[arg(long)]
+    geo_default_geometry: bool,
+    /// Materialize in full instead of updating the previous materialization
+    /// incrementally
+    #[arg(long)]
+    full: bool,
+    /// Run the inconsistency checks. With infer run, check after materializing.
+    /// Exits with 1 when violations are found, 2 when incomplete
+    #[arg(long)]
+    check: bool,
+    /// Include the first minimal asserted support of each diagnostics finding
+    #[arg(long, requires = "check")]
+    justify: bool,
+    /// Oracle checks shared by all justification searches
+    #[arg(long, default_value_t = 500)]
+    max_checks: usize,
+    /// Comma-separated check ids (default: all)
+    #[arg(long, value_delimiter = ',', requires = "check")]
+    checks: Vec<String>,
+    /// Findings per check
+    #[arg(long, default_value_t = 100, requires = "check")]
+    limit: usize,
+    /// Check the asserted data only, without the materialized inferences
+    #[arg(long, requires = "check")]
+    no_inferences: bool,
+    /// Check the merge of these graphs instead of the default graph: `default` or a
+    /// graph IRI (repeatable). The inferences are included only with `default`
+    #[arg(long = "graph", value_name = "GRAPH", requires = "check")]
+    graphs: Vec<String>,
+    /// `subclass` (type tests follow rdfs:subClassOf*) or `none`
+    #[arg(long, default_value = "subclass", requires = "check")]
+    closure: String,
+    /// text or json (with --check also turtle)
+    #[arg(long, default_value = "text")]
+    format: String,
+    /// Timeout in seconds for diagnostics or explanations
+    #[arg(long)]
+    timeout: Option<f64>,
+    /// A graph whose triples the rules read: `default` or a graph IRI (repeatable;
+    /// default: the default graph). Without input options, a run reads the graphs
+    /// the recorded status names
+    #[arg(long = "data-graph", value_name = "GRAPH")]
+    data_graphs: Vec<String>,
+    /// A graph that holds the ontology, read like the data graphs (repeatable)
+    #[arg(long = "ontology-graph", value_name = "GRAPH")]
+    ontology_graphs: Vec<String>,
+    /// What to do with owl:imports: `none`, `dataset` (follow them to graphs of the
+    /// database, the default) or `fetch` (also load the missing ones, as LOAD does)
+    #[arg(long, value_name = "MODE")]
+    imports: Option<String>,
+    /// A Jena location-mapping file (lm:name/lm:altName, lm:prefix/lm:altPrefix) for
+    /// the imports
+    #[arg(long, value_name = "FILE")]
+    location_mapping: Option<PathBuf>,
+    /// Load again the imports that earlier runs fetched
+    #[arg(long)]
+    refresh_imports: bool,
+    /// Threads that the run evaluates rules on (default: all cores)
+    #[arg(long, value_name = "N")]
+    threads: Option<usize>,
+    /// The derived triples the run may produce before it fails (0: no limit)
+    #[arg(long, value_name = "N", default_value_t = state::DEFAULT_REASON_MAX_INFERRED)]
+    max_inferred: usize,
+    // where fetched imports may come from
+    #[command(flatten)]
+    outbound: outbound::OutboundArgs,
+}
+
 #[allow(clippy::large_enum_variant)]
 #[derive(Subcommand)]
 enum Cmd {
     /// Run the SPARQL server with the web UI
     Serve {
         /// Directory holding the dataset registry, databases and backups
-        #[arg(long, default_value = "./data")]
+        #[arg(long, default_value = "./data", help_heading = "Datasets and storage")]
         data: PathBuf,
         /// Address to listen on; a non-loopback address needs --auth-config or
         /// --allow-open-network
-        #[arg(long, default_value = "127.0.0.1")]
+        #[arg(long, default_value = "127.0.0.1", help_heading = "Network and HTTP")]
         host: String,
-        #[arg(long, default_value_t = 3030)]
+        #[arg(long, default_value_t = 3030, help_heading = "Network and HTTP")]
         port: u16,
         /// Add an in-memory dataset (not persisted), e.g. --mem ds
-        #[arg(long)]
+        #[arg(long, help_heading = "Datasets and storage")]
         mem: Vec<String>,
         /// Start from a Fuseki configuration: a config.ttl, or a Fuseki base directory
         /// with config.ttl, configuration/ and shiro.ini. Its datasets, indexes,
         /// inference, timeouts and access rules are converted at each start, and the
         /// flags given here win; a part with no Sparkles equivalent stops the start
-        #[arg(long, value_name = "PATH")]
+        #[arg(long, value_name = "PATH", help_heading = "Datasets and storage")]
         fuseki_config: Option<PathBuf>,
         /// Serve an existing database directory, e.g. --loc ds=/path/to/db
-        #[arg(long)]
+        #[arg(long, help_heading = "Datasets and storage")]
         loc: Vec<String>,
         /// The directory of the dictionaries of the ja-dict, zh-dict and ko-dict
         /// full-text analyzers, which `sparkles text-dict` installs [default:
         /// DATA/text-dicts]
-        #[arg(long, value_name = "DIR", env = "SPARKLES_TEXT_DICTS")]
+        #[arg(
+            long,
+            value_name = "DIR",
+            env = "SPARKLES_TEXT_DICTS",
+            help_heading = "Search, reasoning, and validation"
+        )]
         text_dicts: Option<PathBuf>,
         /// Default query timeout in seconds [default: 60]
-        #[arg(long, value_name = "TIMEOUT")]
+        #[arg(
+            long,
+            value_name = "TIMEOUT",
+            help_heading = "Queries and request limits"
+        )]
         timeout: Option<f64>,
         /// Largest `timeout` a query or update may ask for, in seconds (0: unlimited);
         /// never below --timeout or --update-timeout
-        #[arg(long, default_value_t = 1800.0)]
+        #[arg(
+            long,
+            default_value_t = 1800.0,
+            help_heading = "Queries and request limits"
+        )]
         max_timeout: f64,
         /// How a query runs when its request names no `execution`: `auto` streams the
         /// plans that measured faster and runs the rest eagerly, `eager` runs every query
         /// eagerly
-        #[arg(long, value_name = "MODE", default_value = "auto", value_parser = ["auto", "eager"])]
+        #[arg(long, value_name = "MODE", default_value = "auto", value_parser = ["auto", "eager"], help_heading = "Queries and request limits")]
         default_execution: String,
         /// Reject updates, uploads and admin changes
-        #[arg(long)]
+        #[arg(long, help_heading = "Authentication and access")]
         read_only: bool,
         /// Disable federated SERVICE calls
-        #[arg(long)]
+        #[arg(long, help_heading = "Queries and request limits")]
         no_service: bool,
-        #[command(flatten)]
+        #[command(flatten, next_help_heading = "Queries and request limits")]
         outbound: outbound::OutboundArgs,
-        #[command(flatten)]
+        #[command(flatten, next_help_heading = "Optional services and models")]
         models: models::ModelArgs,
-        #[command(flatten)]
+        #[command(flatten, next_help_heading = "Optional services and models")]
         model_store: model_store::ModelStoreArgs,
         /// Declared dataset settings, as JSON (spec C19 §5): defaults and per-dataset
         /// values of the assistant, memory and ingest settings, and the fields that cannot
         /// be changed at runtime, including server.locked for the model configuration and
         /// its secrets. Read again on SIGHUP, together with --model-config
-        #[arg(long, value_name = "FILE")]
+        #[arg(long, value_name = "FILE", help_heading = "Datasets and storage")]
         settings: Option<PathBuf>,
         /// Seal the runtime secret values of `/$/server/secrets` in the data directory
         /// with this key, read once at the start: file:PATH, env:VAR, credential:NAME
@@ -1071,107 +1356,146 @@ enum Cmd {
         /// sparkles-secrets-key, then <data>/secrets.key, which it generates when it
         /// first stores a value. Plaintext values are sealed at the start. `none` keeps
         /// the values as plaintext files
-        #[arg(long, value_name = "SOURCE", env = "SPARKLES_SECRETS_KEY")]
+        #[arg(
+            long,
+            value_name = "SOURCE",
+            env = "SPARKLES_SECRETS_KEY",
+            help_heading = "Authentication and access"
+        )]
         secrets_key: Option<String>,
         #[cfg(feature = "mcp")]
-        #[command(flatten)]
+        #[command(flatten, next_help_heading = "Optional services and models")]
         ingest: ingest::IngestServeArgs,
         /// How many days each principal's ask history is kept, for datasets whose
         /// assistant settings do not say (0: no history; spec C18 §6.4)
-        #[arg(long, value_name = "DAYS", default_value_t = assistant::DEFAULT_HISTORY_DAYS)]
+        #[arg(long, value_name = "DAYS", default_value_t = assistant::DEFAULT_HISTORY_DAYS, help_heading = "Optional services and models")]
         ask_history_days: u32,
         /// A secret vector indexes may name as their embedding API key, read from an
         /// environment variable or a file when a request is made: NAME=env:VARIABLE or
         /// NAME=file:PATH (repeatable)
-        #[arg(long, value_name = "NAME=SOURCE")]
+        #[arg(
+            long,
+            value_name = "NAME=SOURCE",
+            help_heading = "Optional services and models"
+        )]
         embedding_secret: Vec<String>,
         /// Compute no embeddings: no worker sends text to a provider, and searches
         /// cannot pass text (the configurations are kept)
-        #[arg(long)]
+        #[arg(long, help_heading = "Optional services and models")]
         no_embedding: bool,
         /// Let `LOAD <file:…>` read the files under this directory (and nothing else);
         /// without it, the server refuses file loads
-        #[arg(long, value_name = "DIR")]
+        #[arg(long, value_name = "DIR", help_heading = "Datasets and storage")]
         load_dir: Option<PathBuf>,
+        /// Let datasets sync from the Git repositories under this directory (and nothing
+        /// else); without it, the server refuses Git sync remotes
+        #[arg(long, value_name = "DIR", help_heading = "Datasets and storage")]
+        git_sync_root: Option<PathBuf>,
         /// Return free heap memory to the OS after this many idle milliseconds (0: never)
-        #[arg(long, default_value_t = 1000)]
+        #[arg(long, default_value_t = 1000, help_heading = "Datasets and storage")]
         idle_release_ms: u64,
         /// Do not run the query that builds the query path's one-time state before the
         /// server reports ready
-        #[arg(long)]
+        #[arg(long, help_heading = "Datasets and storage")]
         no_warm_up: bool,
         /// Do not map the executable's code into memory at start, which keeps about 100 MB
         /// of shared file pages out of the resident set
-        #[arg(long)]
+        #[arg(long, help_heading = "Datasets and storage")]
         no_code_prefault: bool,
         /// Record the index blocks and file pages that each persistent dataset used, at
         /// shutdown and every --prewarm-interval seconds, and after a start is ready read
         /// the ones recorded before in the background (off by default)
-        #[arg(long)]
+        #[arg(long, help_heading = "Datasets and storage")]
         prewarm: bool,
         /// Seconds between two recordings of the prewarm lists (with --prewarm)
-        #[arg(long, value_name = "SECONDS", default_value_t = 300.0)]
+        #[arg(
+            long,
+            value_name = "SECONDS",
+            default_value_t = 300.0,
+            help_heading = "Datasets and storage"
+        )]
         prewarm_interval: f64,
         /// Enable full-text search for a dataset: NAME, or NAME=CONFIG.json
-        #[arg(long)]
+        #[arg(long, help_heading = "Search, reasoning, and validation")]
         text: Vec<String>,
         /// Enable the spatial index (GeoSPARQL) for a dataset: NAME, or NAME=geo.json
-        #[arg(long)]
+        #[arg(long, help_heading = "Search, reasoning, and validation")]
         geo: Vec<String>,
         /// Set a dataset's write-time validation at startup from NAME=CONFIG.json (the
         /// body of PUT /$/validation/{ds}), or with NAME alone validate it with the
         /// configuration it has; the data is validated in full and the result logged
-        #[arg(long, value_name = "NAME[=CONFIG]")]
+        #[arg(
+            long,
+            value_name = "NAME[=CONFIG]",
+            help_heading = "Search, reasoning, and validation"
+        )]
         validate: Vec<String>,
         /// Answer a dataset's queries over the RDFS closure of its graphs with respect to
         /// the schema in FILE, as Fuseki's --rdfs does (NAME=FILE, repeatable); the
         /// setting is kept like one made with PUT /$/rdfs/{ds}
-        #[arg(long, value_name = "NAME=FILE")]
+        #[arg(
+            long,
+            value_name = "NAME=FILE",
+            help_heading = "Search, reasoning, and validation"
+        )]
         rdfs: Vec<String>,
         /// Set a dataset's query-time reasoning profile at startup (NAME=PROFILE,
         /// repeatable; spec F17 §2.2): rdfs, rdfs-simple, owl-rl or a Jena rules file as
         /// rules:FILE. The setting is kept like one made with PUT /$/reason/{ds}/query,
         /// and a setting the dataset already has keeps its other members
-        #[arg(long, value_name = "NAME=PROFILE")]
+        #[arg(
+            long,
+            value_name = "NAME=PROFILE",
+            help_heading = "Search, reasoning, and validation"
+        )]
         query_reasoning: Vec<String>,
         /// Memory for each dataset's spatial index, in MiB; a build that would exceed it
         /// is refused and queries run without the index
-        #[arg(long, default_value_t = 4096)]
+        #[arg(long, default_value_t = 4096, help_heading = "Memory and spill")]
         geo_mb: u64,
         /// Largest sum of input vertices of one geometry operation (overlay, buffer,
         /// hull, relate); larger ones are a type error
-        #[arg(long, default_value_t = 2_000_000)]
+        #[arg(
+            long,
+            default_value_t = 2_000_000,
+            help_heading = "Search, reasoning, and validation"
+        )]
         geo_op_vertices: u64,
         /// Never rewrite GeoSPARQL topological properties, whatever a dataset's geo.json
         /// says
-        #[arg(long)]
+        #[arg(long, help_heading = "Search, reasoning, and validation")]
         no_geo_rewrite: bool,
         /// A MapLibre style JSON for the UI's maps (an http(s) URL whose origin the UI's
         /// Content Security Policy allows; the style's tiles, glyphs and sprites must come
         /// from that origin too); without it the UI draws its bundled basemap
-        #[arg(long, value_name = "URL")]
+        #[arg(
+            long,
+            value_name = "URL",
+            help_heading = "Search, reasoning, and validation"
+        )]
         map_style_url: Option<String>,
         /// Largest number of classes, and of predicates, a schema report may have
-        #[arg(long, default_value_t = sparkles::schema::DEFAULT_MAX_ENTRIES)]
+        #[arg(long, default_value_t = sparkles::schema::DEFAULT_MAX_ENTRIES, help_heading = "Search, reasoning, and validation")]
         schema_max_entries: usize,
         /// Above this many quads, the schema reports of the MCP tools, `check_query` and
         /// the asking pipeline count classes and predicates from the index statistics
         /// instead of scanning the indexes; `off` always scans. `/{ds}/schema` always
         /// scans
-        #[arg(long, value_name = "QUADS", default_value_t = state::StatisticsAbove::default())]
+        #[arg(long, value_name = "QUADS", default_value_t = state::StatisticsAbove::default(), help_heading = "Search, reasoning, and validation")]
         schema_statistics_above: state::StatisticsAbove,
         // the ceilings of GraphQL requests
         #[cfg(feature = "graphql")]
-        #[command(flatten)]
+        #[command(flatten, next_help_heading = "Optional services and models")]
         graphql: graphql::GraphqlServeArgs,
         // what the imports of a ShEx schema may read
-        #[command(flatten)]
+        #[command(flatten, next_help_heading = "Search, reasoning, and validation")]
         shex_imports: shex_cmd::ImportArgs,
         /// Fuseki's Graph Store direct naming: a request to /{ds}/{path} that names no
         /// endpoint reads or writes the graph whose IRI is the request URL. Alone, the
         /// flag turns it on for every dataset. `--gsp-direct-naming=NAME` does so for
         /// one dataset, and `=NAME=read` or `=NAME=read-write` sets what it allows.
         #[arg(
+            help_heading = "Optional services and models",
             long,
             num_args = 0..=1,
             require_equals = true,
@@ -1181,26 +1505,35 @@ enum Cmd {
         )]
         gsp_direct_naming: Vec<String>,
         /// Do not log one line per request (target `sparkles::access`)
-        #[arg(long)]
+        #[arg(long, help_heading = "Logging, metrics, and tracing")]
         no_access_log: bool,
         /// Disable /$/metrics and stop recording request metrics
-        #[arg(long)]
+        #[arg(long, help_heading = "Logging, metrics, and tracing")]
         no_metrics: bool,
         /// Datasets with their own metric labels; the others share `$other`
-        #[arg(long, default_value_t = 100)]
+        #[arg(long, default_value_t = obs::DEFAULT_METRICS_MAX_DATASETS, help_heading = "Logging, metrics, and tracing")]
         metrics_max_datasets: usize,
         /// Also expose Fuseki's metric names (fuseki_requests, fuseki_requests_good,
         /// fuseki_requests_bad, ...) on /$/metrics, for dashboards built for Fuseki
-        #[arg(long, conflicts_with = "no_metrics")]
+        #[arg(
+            long,
+            conflicts_with = "no_metrics",
+            help_heading = "Logging, metrics, and tracing"
+        )]
         metrics_fuseki_names: bool,
         /// Also serve /$/metrics on this address (HOST:PORT), under the same
         /// authentication; a non-loopback address without --auth-config needs
         /// --allow-open-network
-        #[arg(long, value_name = "HOST:PORT", conflicts_with = "no_metrics")]
+        #[arg(
+            long,
+            value_name = "HOST:PORT",
+            conflicts_with = "no_metrics",
+            help_heading = "Logging, metrics, and tracing"
+        )]
         metrics_addr: Option<String>,
         /// Budget for the estimated memory of a query's intermediate results, in MiB
         /// (0: unlimited; default 8192, `small`: 1024)
-        #[arg(long)]
+        #[arg(long, help_heading = "Memory and spill")]
         query_memory_mb: Option<u64>,
         /// Estimated memory that all queries and updates may hold together, in MiB: the
         /// query memory pool. A request waits for a share of it before it runs, and a
@@ -1208,11 +1541,11 @@ enum Cmd {
         /// half of the memory available to the process (its cgroup limit or the physical
         /// memory) less the caches, and at least 256 MiB; `small` sets 2048. 0 turns the
         /// pool off.
-        #[arg(long)]
+        #[arg(long, help_heading = "Memory and spill")]
         total_query_memory_mb: Option<u64>,
         /// Seconds a request waits for the query memory pool before it answers `503`
         /// with `Retry-After`
-        #[arg(long, default_value_t = 2.0)]
+        #[arg(long, default_value_t = 2.0, help_heading = "Memory and spill")]
         query_admission_wait: f64,
         /// Whether streamed sorts, groupings, DISTINCT and joins that outgrow their memory
         /// budget write their excess to disk (`on`, the default), do so with every spill
@@ -1220,229 +1553,325 @@ enum Cmd {
         /// their memory budget (`off`). When spill is on by default and its directory
         /// cannot be used, the server warns and runs without spill. `--spill on` and
         /// `--spill encrypted` fail the start instead.
-        #[arg(long, value_enum)]
+        #[arg(long, value_enum, help_heading = "Memory and spill")]
         spill: Option<SpillMode>,
         /// Directory of the spill files, on a local disk, owned by the server's user and
         /// writable by no other user; a tmpfs or ramfs is refused (default:
         /// `<data>/.spill`)
-        #[arg(long, value_name = "DIR")]
+        #[arg(long, value_name = "DIR", help_heading = "Memory and spill")]
         spill_dir: Option<PathBuf>,
         /// Disk all queries' spill files may reserve together, in MiB, at least 1 (default:
         /// a quarter of the free space of the spill directory at start, at most 64 GiB)
-        #[arg(long)]
+        #[arg(long, help_heading = "Memory and spill")]
         spill_max_mb: Option<u64>,
         /// Disk one query's spill files may reserve, in MiB; a request may lower it with
         /// `spill-mb`
-        #[arg(long, default_value_t = 16384)]
+        #[arg(long, default_value_t = 16384, help_heading = "Memory and spill")]
         query_spill_mb: u64,
         /// Budget for the serialized body of a SPARQL query response, in MiB (0: unlimited)
-        #[arg(long, default_value_t = 1024)]
+        #[arg(long, default_value_t = 1024, help_heading = "Memory and spill")]
         max_result_mb: u64,
         /// Budget for the serialized body of a Graph Store GET (a graph or whole-dataset
         /// export), in MiB (0: unlimited)
-        #[arg(long, default_value_t = 0)]
+        #[arg(long, default_value_t = 0, help_heading = "Memory and spill")]
         max_export_mb: u64,
         /// Maximum number of rows of any intermediate result
-        #[arg(long, default_value_t = 200_000_000)]
+        #[arg(
+            long,
+            default_value_t = 200_000_000,
+            help_heading = "Queries and request limits"
+        )]
         max_rows: usize,
         /// Budget for the rows all the operators of one query produce together (0:
         /// unlimited); `max-rows-produced=` lowers it per request
-        #[arg(long, default_value_t = 0)]
+        #[arg(long, default_value_t = 0, help_heading = "Queries and request limits")]
         max_rows_produced: u64,
         /// Honor `validate=false` on writes, which skips write-time validation
-        #[arg(long)]
+        #[arg(long, help_heading = "Authentication and access")]
         allow_unvalidated_writes: bool,
         /// Timeout of SPARQL updates without a `timeout` parameter, in seconds (0: none)
         /// [default: 0]
-        #[arg(long, value_name = "UPDATE_TIMEOUT")]
+        #[arg(
+            long,
+            value_name = "UPDATE_TIMEOUT",
+            help_heading = "Queries and request limits"
+        )]
         update_timeout: Option<f64>,
         /// Re-materialize stale inferences automatically once a dataset has had no
         /// commit for this many seconds (off by default; each run holds the writer lock)
-        #[arg(long, value_name = "SECS")]
+        #[arg(
+            long,
+            value_name = "SECS",
+            help_heading = "Search, reasoning, and validation"
+        )]
         auto_reason: Option<f64>,
         /// With --auto-reason: run at the latest this many seconds after the inferences
         /// became stale, even while writes continue (default: 12 x the debounce)
-        #[arg(long, value_name = "SECS", requires = "auto_reason")]
+        #[arg(
+            long,
+            value_name = "SECS",
+            requires = "auto_reason",
+            help_heading = "Search, reasoning, and validation"
+        )]
         auto_reason_max_delay: Option<f64>,
         /// Keep the closure of each dataset's last materialization in memory, up to this
         /// many derived triples, so that the next run updates it incrementally (0: keep
         /// none; a run then reads it back from a persistent dataset)
-        #[arg(long, value_name = "N", default_value_t = state::DEFAULT_REASON_CACHE_TRIPLES)]
+        #[arg(long, value_name = "N", default_value_t = state::DEFAULT_REASON_CACHE_TRIPLES, help_heading = "Memory and spill")]
         reason_cache_triples: usize,
         /// The most live queries (`GET /{ds}/live`) running at once on one dataset
-        #[arg(long, value_name = "N", default_value_t = 1000)]
+        #[arg(
+            long,
+            value_name = "N",
+            default_value_t = 1000,
+            help_heading = "Queries and request limits"
+        )]
         max_live_queries: usize,
         /// The most live queries one principal runs on a dataset at once
-        #[arg(long, value_name = "N", default_value_t = 20)]
+        #[arg(
+            long,
+            value_name = "N",
+            default_value_t = 20,
+            help_heading = "Queries and request limits"
+        )]
         max_live_queries_per_principal: usize,
         /// A view's maintenance pass that runs longer suspends the view
-        #[arg(long, value_name = "SECS", default_value_t = 30.0)]
+        #[arg(
+            long,
+            value_name = "SECS",
+            default_value_t = 30.0,
+            help_heading = "Queries and request limits"
+        )]
         view_pass_timeout: f64,
         /// The memory all views of a dataset may keep together, in MiB (default: no
         /// limit beyond each view's memoryBytes)
-        #[arg(long, value_name = "MB")]
+        #[arg(long, value_name = "MB", help_heading = "Memory and spill")]
         views_memory: Option<u64>,
         /// Threads that materializations evaluate rules on, shared by all runs (default:
         /// half the cores; 0: all of them, on the pool queries also use)
-        #[arg(long, value_name = "N")]
+        #[arg(
+            long,
+            value_name = "N",
+            help_heading = "Search, reasoning, and validation"
+        )]
         reason_threads: Option<usize>,
         /// The derived triples a materialization may produce before it fails, for every
         /// run of the server; a request may ask for fewer with `maxInferred` (0: no limit)
-        #[arg(long, value_name = "N", default_value_t = state::DEFAULT_REASON_MAX_INFERRED)]
+        #[arg(long, value_name = "N", default_value_t = state::DEFAULT_REASON_MAX_INFERRED, help_heading = "Search, reasoning, and validation")]
         reason_max_inferred: usize,
         /// The facts one query's query-time reasoning (`reasoning=demand`) may derive,
         /// magic facts aside; a request may ask for fewer with `maxDerived` (0: no limit)
-        #[arg(long, value_name = "N", default_value_t = state::DEFAULT_REASON_MAX_DERIVED)]
+        #[arg(long, value_name = "N", default_value_t = state::DEFAULT_REASON_MAX_DERIVED, help_heading = "Search, reasoning, and validation")]
         reason_max_derived: usize,
         /// Compress responses for clients that accept it: auto or off
-        #[arg(long, default_value = "auto", value_name = "MODE")]
+        #[arg(
+            long,
+            default_value = "auto",
+            value_name = "MODE",
+            help_heading = "Network and HTTP"
+        )]
         http_compression: String,
         /// Maximum time ready response data or EOF can remain unread, in seconds
-        #[arg(long, env = "SPARKLES_STREAM_IDLE_TIMEOUT", default_value = "60", value_name = "SECONDS", value_parser = parse_stream_timeout)]
+        #[arg(long, env = "SPARKLES_STREAM_IDLE_TIMEOUT", default_value = "60", value_name = "SECONDS", value_parser = parse_stream_timeout, help_heading = "Network and HTTP")]
         stream_idle_timeout: Duration,
         /// Optional absolute streamed-response transfer deadline, in seconds
-        #[arg(long, env = "SPARKLES_STREAM_TRANSFER_TIMEOUT", value_name = "SECONDS", value_parser = parse_stream_timeout)]
+        #[arg(long, env = "SPARKLES_STREAM_TRANSFER_TIMEOUT", value_name = "SECONDS", value_parser = parse_stream_timeout, help_heading = "Network and HTTP")]
         stream_transfer_timeout: Option<Duration>,
         /// Response compression level: fastest, default (zstd 3, brotli 4, gzip 6), best
         /// or a number for the chosen algorithm
-        #[arg(long, default_value = "default", value_name = "LEVEL")]
+        #[arg(
+            long,
+            default_value = "default",
+            value_name = "LEVEL",
+            help_heading = "Network and HTTP"
+        )]
         http_compression_level: String,
         /// Response encodings offered, comma-separated
-        #[arg(long, default_value = "zstd,br,gzip,deflate", value_name = "LIST")]
+        #[arg(
+            long,
+            default_value = "zstd,br,gzip,deflate",
+            value_name = "LIST",
+            help_heading = "Network and HTTP"
+        )]
         http_compression_algorithms: String,
         /// Largest decompressed request body or RDF source size, including plain RDF, in MiB
         /// (0: unlimited)
-        #[arg(long, default_value_t = 65536)]
+        #[arg(
+            long,
+            default_value_t = 65536,
+            help_heading = "Queries and request limits"
+        )]
         max_decompressed_mb: u64,
         /// Largest request body of a SPARQL query (also explain and a /shacl shapes
         /// graph), in MiB (0: unlimited)
-        #[arg(long, default_value_t = 16)]
+        #[arg(
+            long,
+            default_value_t = 16,
+            help_heading = "Queries and request limits"
+        )]
         max_query_body_mb: u64,
         /// Largest request body of a SPARQL update, in MiB (0: unlimited); bulk data
         /// goes through the Graph Store or upload endpoints
-        #[arg(long, default_value_t = 256)]
+        #[arg(
+            long,
+            default_value_t = 256,
+            help_heading = "Queries and request limits"
+        )]
         max_update_body_mb: u64,
         /// Largest request body of an admin (/$/…) request or a prefix change, in MiB
         /// (0: unlimited)
-        #[arg(long, default_value_t = 16)]
+        #[arg(
+            long,
+            default_value_t = 16,
+            help_heading = "Queries and request limits"
+        )]
         max_admin_body_mb: u64,
         /// Largest body of a Graph Store write or upload, in MiB, counted after HTTP
         /// decompression (0: unlimited)
-        #[arg(long, default_value_t = 4096)]
+        #[arg(
+            long,
+            default_value_t = 4096,
+            help_heading = "Queries and request limits"
+        )]
         max_upload_mb: u64,
         /// Refuse (507) to spool a request body to the temporary directory, and to commit
         /// to a persistent dataset or write an N-Quads backup in the data directory,
         /// once that would leave less than this much free disk space, in MiB (0: no
         /// check)
-        #[arg(long, default_value_t = 1024)]
+        #[arg(long, default_value_t = 1024, help_heading = "Datasets and storage")]
         min_free_disk_mb: u64,
         /// Largest size of an in-memory dataset, in MiB: a commit that would grow one
         /// past it is refused with 507 (0: unlimited)
-        #[arg(long, default_value_t = 4096)]
+        #[arg(long, default_value_t = 4096, help_heading = "Datasets and storage")]
         max_mem_dataset_mb: u64,
         /// Default storage quota of a persistent dataset, in MiB of its directory on
         /// disk: a write that would take a dataset past it is refused with 507 (0:
         /// unlimited); PUT /$/quota/{ds} or `sparkles quota` sets one per dataset
-        #[arg(long, default_value_t = 0)]
+        #[arg(long, default_value_t = 0, help_heading = "Datasets and storage")]
         max_dataset_mb: u64,
         /// On SIGTERM or SIGINT, seconds to let requests in flight finish before they
         /// are cancelled (a cancelled write commits nothing)
-        #[arg(long, default_value_t = 20.0, value_name = "SECS")]
+        #[arg(
+            long,
+            default_value_t = 20.0,
+            value_name = "SECS",
+            help_heading = "Queries and request limits"
+        )]
         shutdown_grace: f64,
         /// Report ready while a dataset that failed to open stays closed; the server is
         /// still `degraded` in GET /$/ready
-        #[arg(long)]
+        #[arg(long, help_heading = "Datasets and storage")]
         ready_ignore_failed: bool,
         /// What the licence gate of the resource catalog does with data that may not be
         /// redistributed: `warn` reports it, `enforce` refuses it
-        #[arg(long, value_enum, default_value_t = resources::license::Policy::Warn)]
+        #[arg(long, value_enum, default_value_t = resources::license::Policy::Warn, help_heading = "Datasets and storage")]
         license_policy: resources::license::Policy,
         /// Stop the server when a dataset fails to open, instead of serving the others
         /// degraded
-        #[arg(long)]
+        #[arg(long, help_heading = "Datasets and storage")]
         require_all_datasets: bool,
         /// Datasets opened at once at startup (default: the number of cores, at most 4)
-        #[arg(long, value_name = "N", value_parser = clap::value_parser!(u32).range(1..))]
+        #[arg(long, value_name = "N", value_parser = clap::value_parser!(u32).range(1..), help_heading = "Datasets and storage")]
         open_threads: Option<u32>,
         /// Where request work runs on a processor with performance and efficiency cores:
         /// `auto` runs it on the performance cores while at most one request per
         /// performance core is in flight and sizes the query pool to leave room for it,
         /// `all` lets every thread run anywhere. RAYON_NUM_THREADS still sets the query
         /// pool's size
-        #[arg(long, value_enum, default_value_t = RequestCpus::Auto)]
+        #[arg(long, value_enum, default_value_t = RequestCpus::Auto, help_heading = "Queries and request limits")]
         request_cpus: RequestCpus,
         /// Background tasks (compaction, clones, reasoning, full-text builds, N-Quads
         /// backups) that run at once; more wait, queued (0: no limit). Backup repository
         /// tasks have their own --backup-max-tasks
-        #[arg(long, default_value_t = state::DEFAULT_MAX_TASKS)]
+        #[arg(long, default_value_t = state::DEFAULT_MAX_TASKS, help_heading = "Queries and request limits")]
         max_tasks: usize,
         /// Clones that run at once, within --max-tasks; more wait, queued (0: only
         /// --max-tasks limits them)
-        #[arg(long, default_value_t = state::DEFAULT_MAX_CLONES)]
+        #[arg(long, default_value_t = state::DEFAULT_MAX_CLONES, help_heading = "Queries and request limits")]
         max_clones: usize,
-        #[command(flatten)]
+        #[command(flatten, next_help_heading = "Datasets and storage")]
         auto_compact: compaction::AutoCompactArgs,
         /// Limit a request class per client: CLASS[@DATASET]=RATE[,burst=N]
         /// [,concurrency=N][,client-concurrency=N][,failure-cost=N] or CLASS=off; classes
         /// auth, query, update, admin (e.g. query=100/s,burst=200)
-        #[arg(long, value_name = "SPEC")]
+        #[arg(long, value_name = "SPEC", help_heading = "Queries and request limits")]
         rate_limit: Vec<String>,
         /// JSON file of rate limits (re-read on SIGHUP); --rate-limit flags apply on top
-        #[arg(long, value_name = "FILE")]
+        #[arg(long, value_name = "FILE", help_heading = "Queries and request limits")]
         rate_limit_config: Option<PathBuf>,
         /// Proxy (address, CIDR, or `unix` for the Unix socket) whose forwarding header
         /// names the client for rate limiting and the auth layer's limits
-        #[arg(long, value_name = "CIDR")]
+        #[arg(long, value_name = "CIDR", help_heading = "Queries and request limits")]
         rate_limit_trusted_proxy: Vec<String>,
         /// The header trusted proxies name the client in: x-forwarded-for (the default)
         /// or forwarded; the other one is ignored
-        #[arg(long, value_name = "HEADER")]
+        #[arg(
+            long,
+            value_name = "HEADER",
+            help_heading = "Queries and request limits"
+        )]
         rate_limit_trusted_proxy_header: Option<String>,
         /// Export traces and metrics over OTLP (also enabled by OTEL_EXPORTER_OTLP_ENDPOINT
         /// and the other OTEL_* variables)
-        #[arg(long)]
+        #[arg(long, help_heading = "Logging, metrics, and tracing")]
         otel: bool,
         /// Record query and update text (db.query.text) and plan operator descriptions in
         /// spans; they may hold data
-        #[arg(long)]
+        #[arg(long, help_heading = "Logging, metrics, and tracing")]
         otel_query_text: bool,
         /// One span per executed plan operator, synthesized from the recorded timings
-        #[arg(long)]
+        #[arg(long, help_heading = "Logging, metrics, and tracing")]
         otel_plan_spans: bool,
         /// Export log events over OTLP too (also OTEL_LOGS_EXPORTER=otlp)
-        #[arg(long)]
+        #[arg(long, help_heading = "Logging, metrics, and tracing")]
         otel_logs: bool,
         /// Enable authentication and per-dataset authorization from this TOML file
         /// (re-read on SIGHUP); without it the server is open
-        #[arg(long, value_name = "FILE")]
+        #[arg(long, value_name = "FILE", help_heading = "Authentication and access")]
         auth_config: Option<PathBuf>,
         /// Backup repositories and policies from this TOML file (read-only through the
         /// API; re-read on SIGHUP)
         #[cfg(feature = "backup")]
-        #[arg(long, value_name = "FILE", env = "SPARKLES_BACKUP_CONFIG")]
+        #[arg(
+            long,
+            value_name = "FILE",
+            env = "SPARKLES_BACKUP_CONFIG",
+            help_heading = "Datasets and storage"
+        )]
         backup_config: Option<PathBuf>,
         /// Backup, restore, verify and GC tasks that run at once; more wait, queued
         #[cfg(feature = "backup")]
-        #[arg(long, default_value_t = 2)]
+        #[arg(long, default_value_t = 2, help_heading = "Datasets and storage")]
         backup_max_tasks: usize,
         /// Serve HTTPS with this PEM certificate chain (the server's certificate first;
         /// with --tls-key). HTTP/2 and HTTP/1.1 are negotiated through ALPN, and the files
         /// are read again on SIGHUP and when they change. Most deployments terminate TLS
         /// at a reverse proxy instead
-        #[arg(long, value_name = "FILE", requires = "tls_key")]
+        #[arg(
+            long,
+            value_name = "FILE",
+            requires = "tls_key",
+            help_heading = "Authentication and access"
+        )]
         tls_cert: Option<PathBuf>,
         /// The PEM private key of --tls-cert (PKCS#8, PKCS#1 or SEC1)
-        #[arg(long, value_name = "FILE", requires = "tls_cert")]
+        #[arg(
+            long,
+            value_name = "FILE",
+            requires = "tls_cert",
+            help_heading = "Authentication and access"
+        )]
         tls_key: Option<PathBuf>,
         /// Listen on this Unix socket (mode 0660) instead of TCP; with auth, trusted
         /// proxy headers can then be limited to the socket (`proxy.trusted = ["unix"]`)
-        #[arg(long, value_name = "PATH")]
+        #[arg(long, value_name = "PATH", help_heading = "Network and HTTP")]
         unix_socket: Option<PathBuf>,
         /// Reload when a file of --settings, --model-config, --auth-config,
         /// --backup-config or --rate-limit-config changes, as on SIGHUP. The files are
         /// read every 2 s, through symlinks, so an updated Kubernetes ConfigMap or Secret
         /// volume is seen too
         #[arg(
+            help_heading = "Datasets and storage",
             long,
             env = "SPARKLES_WATCH_CONFIG",
             value_parser = clap::builder::BoolishValueParser::new()
@@ -1452,6 +1881,7 @@ enum Cmd {
         /// otherwise: every client that can reach the port may then read, write and
         /// administer every dataset
         #[arg(
+            help_heading = "Authentication and access",
             long,
             env = exposure::ALLOW_OPEN_NETWORK_ENV,
             value_parser = clap::builder::BoolishValueParser::new()
@@ -1461,7 +1891,11 @@ enum Cmd {
         /// cross-origin, without credentials (repeatable; with --auth-config, added to
         /// `cors.origins`). Without auth, such a page may do everything the server
         /// allows. By default no other origin gets CORS headers
-        #[arg(long, value_name = "ORIGIN")]
+        #[arg(
+            long,
+            value_name = "ORIGIN",
+            help_heading = "Authentication and access"
+        )]
         cors_origin: Vec<String>,
         /// A host name clients reach the server by without --auth-config, such as a
         /// reverse proxy's (repeatable). An open server answers only IP addresses,
@@ -1469,23 +1903,32 @@ enum Cmd {
         /// which stops web pages that rebind their DNS name to it; with auth, the same
         /// holds for requests carrying trusted proxy headers from loopback or the Unix
         /// socket
-        #[arg(long, value_name = "NAME")]
+        #[arg(long, value_name = "NAME", help_heading = "Network and HTTP")]
         public_host: Vec<String>,
         /// Who may use POST /$/format: on (every caller the server admits), authenticated
         /// (not the anonymous principal) or off
         #[cfg(feature = "fmt")]
-        #[arg(long, value_enum, default_value_t = state::FormatEndpoint::On, value_name = "MODE")]
+        #[arg(long, value_enum, default_value_t = state::FormatEndpoint::On, value_name = "MODE", help_heading = "Optional services and models")]
         format_endpoint: state::FormatEndpoint,
         /// Largest request body of POST /$/format, in MiB (0: unlimited)
         #[cfg(feature = "fmt")]
-        #[arg(long, default_value_t = 16)]
+        #[arg(
+            long,
+            default_value_t = 16,
+            help_heading = "Optional services and models"
+        )]
         format_max_mb: u64,
         /// Seconds a POST /$/format request may take, waiting for a slot included
         #[cfg(feature = "fmt")]
-        #[arg(long, default_value_t = 10.0, value_name = "SECS")]
+        #[arg(
+            long,
+            default_value_t = 10.0,
+            value_name = "SECS",
+            help_heading = "Optional services and models"
+        )]
         format_timeout: f64,
         #[cfg(feature = "mcp")]
-        #[command(flatten)]
+        #[command(flatten, next_help_heading = "Optional services and models")]
         mcp: mcp::http::ServeArgs,
     },
     /// Authentication: hashes, tokens, configuration checks
@@ -1529,34 +1972,13 @@ enum Cmd {
     /// and their quick fixes for the languages `sparkles fmt` formats
     #[cfg(feature = "fmt")]
     Lsp(lsp::LspArgs),
-    /// Build, rebuild or inspect a database's full-text index
-    TextIndex {
-        #[arg(long)]
-        loc: PathBuf,
-        /// index only these predicates (default: every predicate)
-        #[arg(long)]
-        predicate: Vec<String>,
-        /// do not index these graphs (IRIs; urn:x-arq:DefaultGraph for the default graph)
-        #[arg(long)]
-        exclude_graph: Vec<String>,
-        /// also index the literals of this language stemmed, for lang: searches (a
-        /// primary tag such as en, all, or a tag with an analyzer, as in fr=french-light)
-        #[arg(long)]
-        language: Vec<String>,
-        /// rebuild even if the index is current
-        #[arg(long)]
-        rebuild: bool,
-        /// print the status as JSON and change nothing
-        #[arg(long)]
-        status: bool,
-        /// turn full-text search off and delete the index
-        #[arg(long)]
-        disable: bool,
-        /// the directory of the dictionaries of ja-dict, zh-dict and ko-dict (default
-        /// $SPARKLES_TEXT_DICTS, else ./data/text-dicts)
-        #[arg(long, value_name = "DIR")]
-        text_dicts: Option<PathBuf>,
+    /// Manage full-text, spatial, and vector indexes
+    Index {
+        #[command(subcommand)]
+        cmd: index_cmd::IndexCmd,
     },
+    /// Build, rebuild or inspect a database's full-text index
+    TextIndex(index_cmd::TextIndexArgs),
     /// The dictionaries of the ja-dict, zh-dict and ko-dict full-text analyzers: fetch
     /// a pinned source with a verified hash, install a local one, or list them
     #[cfg(feature = "text-cjk-dict")]
@@ -1565,36 +1987,7 @@ enum Cmd {
     /// with --loc, or with --server)
     Vector(vector_cmd::VectorArgs),
     /// Build, rebuild or inspect a database's spatial index (GeoSPARQL)
-    GeoIndex {
-        #[arg(long)]
-        loc: PathBuf,
-        /// index the geometry literals of these predicates (default: geo:asWKT,
-        /// geo:asGeoJSON, geo:asGML, geo:asKML, geo:hasSerialization)
-        #[arg(long)]
-        predicate: Vec<String>,
-        /// feature → geometry links of the spatial: functions (default:
-        /// geo:hasDefaultGeometry, geo:hasGeometry)
-        #[arg(long)]
-        feature_link: Vec<String>,
-        /// do not index these graphs (IRIs; urn:x-arq:DefaultGraph for the default graph)
-        #[arg(long)]
-        exclude_graph: Vec<String>,
-        /// distances on geographic coordinates: geodesic (default) or haversine
-        #[arg(long)]
-        distance: Option<String>,
-        /// also index W3C Basic Geo (wgs84_pos:lat / wgs84_pos:long) pairs as points
-        #[arg(long)]
-        wgs84: bool,
-        /// rebuild even if the index is current
-        #[arg(long, conflicts_with_all = ["status", "disable"])]
-        rebuild: bool,
-        /// print the status as JSON and change nothing
-        #[arg(long, conflicts_with = "disable")]
-        status: bool,
-        /// turn the spatial index off
-        #[arg(long)]
-        disable: bool,
-    },
+    GeoIndex(geo_index_cmd::IndexArgs),
     /// Bulk load RDF files, and CSV and TSV tables, into a database (creates it if
     /// needed)
     Load {
@@ -1793,6 +2186,9 @@ enum Cmd {
         #[command(subcommand)]
         cmd: dataset_cmd::DatasetCmd,
     },
+    /// Browse, register and load checksum-pinned catalog sources on a running server
+    #[cfg(feature = "auth")]
+    Source(resources::cli::SourceArgs),
     /// Show or change a dataset's automatic compaction settings, on a local database or
     /// on a server
     Compaction(compaction_cmd::CompactionArgs),
@@ -1854,9 +2250,8 @@ enum Cmd {
         #[arg(long)]
         loc: PathBuf,
     },
-    /// Back up to a backup repository (create, list, show, delete, restore, verify,
-    /// policy); without a subcommand, write a compressed N-Quads dump of --loc to --out
-    /// (zstd unless --compress says otherwise)
+    /// Manage backups. Without a subcommand, write a compressed
+    /// N-Quads dump of --loc to --out (zstd unless --compress says otherwise)
     #[command(args_conflicts_with_subcommands = true, subcommand_negates_reqs = true)]
     Backup {
         #[arg(long, required = true)]
@@ -1865,6 +2260,8 @@ enum Cmd {
         out: PathBuf,
         #[command(flatten)]
         compress: CompressArgs,
+        #[command(flatten)]
+        license: resources::export::LocalArgs,
         #[cfg(feature = "backup")]
         #[command(subcommand)]
         cmd: Option<backup::cli::BackupCmd>,
@@ -1915,6 +2312,11 @@ enum Cmd {
     Branch {
         #[command(subcommand)]
         cmd: branch_cmd::BranchCmd,
+    },
+    /// Canonical git serialization and branch export
+    Git {
+        #[command(subcommand)]
+        cmd: git_cmd::GitCmd,
     },
     /// Merge a branch into another (main by default); exits 2 when conflicts stopped it
     Merge(branch_cmd::MergeArgs),
@@ -2026,125 +2428,12 @@ enum Cmd {
     },
     /// Materialize inferences (rdfs, rdfs-simple, owl-rl or a Jena rules file), show
     /// their status, or check the data for OWL 2 RL inconsistencies
+    #[command(args_conflicts_with_subcommands = true, subcommand_negates_reqs = true)]
     Infer {
-        #[arg(long)]
-        loc: PathBuf,
-        /// rdfs (the default), rdfs-simple or owl-rl
-        #[arg(long)]
-        profile: Option<String>,
-        #[arg(long)]
-        rules: Option<PathBuf>,
-        /// Add a built-in vocabulary's axioms to the rules: geosparql (repeatable)
-        #[arg(long = "vocab", value_name = "NAME")]
-        vocab: Vec<String>,
-        /// Also materialize geo:hasDefaultGeometry for features with exactly one
-        /// geo:hasGeometry
-        #[arg(long)]
-        geo_default_geometry: bool,
-        /// Remove materialized inferences instead
-        #[arg(long)]
-        clear: bool,
-        /// Materialize in full instead of updating the previous materialization
-        /// incrementally
-        #[arg(long, conflicts_with = "clear")]
-        full: bool,
-        /// Print the reasoning status (are the inferences up to date?)
-        #[arg(long, conflicts_with_all = ["clear", "check", "profile", "rules"])]
-        status: bool,
-        /// Run the inconsistency checks (after materializing, when --profile or --rules
-        /// is given); exits with 1 when violations are found, 2 when incomplete
-        #[arg(long, conflicts_with = "clear")]
-        check: bool,
-        /// Compare entailments of two states, such as main..feature, without writing
-        #[arg(long, value_name = "FROM..TO", conflicts_with_all = ["clear", "full", "status", "check", "why", "why_not"])]
-        diff: Option<String>,
-        /// Include the first minimal asserted support of each diagnostics finding
-        #[arg(long, requires = "check")]
-        justify: bool,
-        /// Oracle checks shared by all justification searches
-        #[arg(long, default_value_t = 500)]
-        max_checks: usize,
-        /// Comma-separated check ids (default: all)
-        #[arg(long, value_delimiter = ',', requires = "check")]
-        checks: Vec<String>,
-        /// Findings per check
-        #[arg(long, default_value_t = 100, requires = "check")]
-        limit: usize,
-        /// Check the asserted data only, without the materialized inferences
-        #[arg(long, requires = "check")]
-        no_inferences: bool,
-        /// Check the merge of these graphs instead of the default graph: `default` or a
-        /// graph IRI (repeatable). The inferences are included only with `default`
-        #[arg(long = "graph", value_name = "GRAPH", requires = "check")]
-        graphs: Vec<String>,
-        /// `subclass` (type tests follow rdfs:subClassOf*) or `none`
-        #[arg(long, default_value = "subclass", requires = "check")]
-        closure: String,
-        /// text or json (with --check also turtle)
-        #[arg(long, default_value = "text")]
-        format: String,
-        /// Set the dataset's query-time reasoning default (spec F17 §2.2): auto, demand,
-        /// materialized or false. Alone, it materializes nothing
-        #[arg(long, value_name = "MODE", conflicts_with_all = ["clear", "status", "diff"])]
-        query_default: Option<String>,
-        /// With --query-default: record --profile or --rules and the input graph options
-        /// as the dataset's query-time reasoning and materialize nothing, as a Jena rule
-        /// set in backward mode answers every query on demand (spec F17 §5.3)
-        #[arg(long, requires = "query_default", conflicts_with = "check")]
-        query_only: bool,
-        /// Timeout of the checks, or of --why, in seconds
-        #[arg(long)]
-        timeout: Option<f64>,
-        /// A graph whose triples the rules read: `default` or a graph IRI (repeatable;
-        /// default: the default graph). Without input options, a run reads the graphs
-        /// the recorded status names
-        #[arg(long = "data-graph", value_name = "GRAPH")]
-        data_graphs: Vec<String>,
-        /// A graph that holds the ontology, read like the data graphs (repeatable)
-        #[arg(long = "ontology-graph", value_name = "GRAPH")]
-        ontology_graphs: Vec<String>,
-        /// What to do with owl:imports: `none`, `dataset` (follow them to graphs of the
-        /// database, the default) or `fetch` (also load the missing ones, as LOAD does)
-        #[arg(long, value_name = "MODE")]
-        imports: Option<String>,
-        /// A Jena location-mapping file (lm:name/lm:altName, lm:prefix/lm:altPrefix) for
-        /// the imports
-        #[arg(long, value_name = "FILE")]
-        location_mapping: Option<PathBuf>,
-        /// Load again the imports that earlier runs fetched
-        #[arg(long)]
-        refresh_imports: bool,
-        /// Threads that the run evaluates rules on (default: all cores)
-        #[arg(long, value_name = "N")]
-        threads: Option<usize>,
-        /// The derived triples the run may produce before it fails (0: no limit)
-        #[arg(long, value_name = "N", default_value_t = state::DEFAULT_REASON_MAX_INFERRED)]
-        max_inferred: usize,
-        /// Explain why the database entails a triple, given in Turtle with the
-        /// database's prefixes, such as '<http://ex.org/tom> a ex:Animal'
-        #[arg(long, value_name = "TRIPLE", conflicts_with_all = ["clear", "check", "status", "rules", "full", "why_not"])]
-        why: Option<String>,
-        /// Explain which missing facts would entail a triple
-        #[arg(long, value_name = "TRIPLE", conflicts_with_all = ["clear", "check", "status", "rules", "full", "why"])]
-        why_not: Option<String>,
-        /// Missing facts per hypothesis, at most four
-        #[arg(long, default_value_t = 2)]
-        max_missing: usize,
-        /// Hypotheses returned by a why-not search
-        #[arg(long, default_value_t = 10)]
-        max_hypotheses: usize,
-        /// Read materialized inferences or derive on demand
-        #[arg(long, value_parser = ["materialized", "demand"])]
-        source: Option<String>,
-        /// Derivations whose top rules differ, with --why (at most 10)
-        #[arg(long, value_name = "N", default_value_t = 1)]
-        max_trees: usize,
-        /// The depth of the trees, with --why (at most 64); deeper nodes are cut
-        #[arg(long, value_name = "N", default_value_t = 32)]
-        max_depth: u32,
-        // where fetched imports may come from
+        #[command(subcommand)]
+        cmd: Option<InferCmd>,
         #[command(flatten)]
-        outbound: outbound::OutboundArgs,
+        args: InferArgs,
     },
     /// Print the schema of a database (or data files): classes and predicates with exact
     /// counts and their RDFS/OWL declarations; exits with status 2 when a budget is exceeded
@@ -2230,35 +2519,13 @@ enum Cmd {
         #[arg(long, value_name = "AT", requires = "diff")]
         to: Option<String>,
     },
-    /// Validate a database (or data files) against a SHACL shapes graph; exits with
-    /// status 1 when the data does not conform. `sparkles shacl parse` prints shapes
-    /// files in another syntax
+    /// Validate data against SHACL shapes or convert shapes files between syntaxes
     #[command(args_conflicts_with_subcommands = true, subcommand_negates_reqs = true)]
     Shacl {
         #[command(subcommand)]
         cmd: Option<ShaclCmd>,
-        /// Database directory
-        #[arg(long)]
-        loc: Option<PathBuf>,
-        /// Data files to validate (loaded into memory)
-        #[arg(long)]
-        data: Vec<PathBuf>,
-        /// Shapes graph file (Turtle, N-Triples, RDF/XML, JSON-LD, ..., or SHACLC as
-        /// `.shaclc` or `.shc`; `.gz` allowed)
-        #[arg(long, required = true)]
-        shapes: Option<PathBuf>,
-        /// Data graph: `default`, `union` (all graphs) or a graph IRI
-        #[arg(long, default_value = "default")]
-        graph: String,
-        /// Report format: ttl, json, text (also nt, jsonld, rdfxml)
-        #[arg(long, default_value = "ttl")]
-        format: String,
-        /// Leave materialized inferences (`urn:x-sparkles:inferred`) out of the data graph
-        #[arg(long)]
-        no_inferences: bool,
-        /// Timeout in seconds
-        #[arg(long)]
-        timeout: Option<f64>,
+        #[command(flatten)]
+        args: ShaclValidateArgs,
     },
     /// ShEx: validate a database (or data files) against a schema and a shape map
     /// (exits with status 1 when an association does not conform), or print schemas
@@ -2281,6 +2548,26 @@ enum Cmd {
     Map(map_cmd::MapArgs),
 }
 
+fn report_index_overrides(
+    store: &Store,
+    vocab_codec: Option<sparkles::builder::VocabCodec>,
+    no_patterns: bool,
+) {
+    let saved = store.index_settings_layer();
+    if let (Some(requested), Some(saved)) = (vocab_codec, saved.vocab_codec)
+        && requested != saved
+    {
+        eprintln!(
+            "dataset index settings choose vocabulary codec {saved}. The --vocab-codec {requested} flag supplies the default"
+        );
+    }
+    if no_patterns && saved.patterns == Some(true) {
+        eprintln!(
+            "dataset index settings enable predicate patterns. The --no-patterns flag supplies the default"
+        );
+    }
+}
+
 fn store_opts(cli: &Cli) -> StoreOptions {
     #[cfg(feature = "reasoning")]
     sparkles_reasoner::tables::set_capacity(server_memory::derived_table_cache_bytes(cli));
@@ -2289,10 +2576,13 @@ fn store_opts(cli: &Cli) -> StoreOptions {
     sparkles::algo::pool::configure(cli.algo_threads, cli.algo_max_threads_per_call);
     sparkles::algo::cache::set_limit(cli.algo_cache_mb << 20);
     sparkles::algo::pool::set_exact_betweenness_max(cli.algo_exact_betweenness_max);
+    auth::set_service_cache_mgmt(cli.service_cache_mgmt);
     StoreOptions {
         cache_bytes: sizes.blocks,
         result_cache_bytes: sizes.results,
         service_cache_bytes: sizes.service,
+        service_cache_ttl: std::time::Duration::from_secs(cli.service_cache_ttl),
+        service_cache_disk_bytes: cli.service_cache_disk_mb << 20,
         union_default_graph: cli.union_default_graph,
         aggregate_errors: cli
             .aggregate_errors
@@ -2366,94 +2656,6 @@ fn enable_text_for(st: &state::AppState, spec: &str) -> Result<()> {
 #[cfg(not(feature = "text"))]
 fn enable_text_for(_: &state::AppState, _: &str) -> Result<()> {
     bail!("built without full-text search (cargo feature \"text\")")
-}
-
-/// `sparkles text-index`
-#[cfg(feature = "text")]
-#[allow(clippy::too_many_arguments)]
-fn text_index(
-    text_dicts: Option<PathBuf>,
-    loc: &std::path::Path,
-    opts: StoreOptions,
-    predicates: Vec<String>,
-    exclude_graph: Vec<String>,
-    languages: Vec<String>,
-    rebuild: bool,
-    status: bool,
-    disable: bool,
-) -> Result<()> {
-    use sparkles::text::{Languages, PredicateSet, TextConfig};
-    #[cfg(feature = "text-cjk-dict")]
-    if let Some(d) = text_dicts {
-        sparkles::text::dict::set_dir(d);
-    }
-    #[cfg(not(feature = "text-cjk-dict"))]
-    let _ = text_dicts;
-    let store = Store::open(loc, opts)?;
-    if disable {
-        store.disable_text()?;
-        eprintln!("full-text search disabled");
-        return Ok(());
-    }
-    if status {
-        let s = store.text_status();
-        println!(
-            "{}",
-            match s {
-                Some(s) => serde_json::to_string_pretty(&s)?,
-                None => r#"{ "enabled": false }"#.to_string(),
-            }
-        );
-        return Ok(());
-    }
-    let t = Instant::now();
-    let configured = !predicates.is_empty() || !exclude_graph.is_empty() || !languages.is_empty();
-    let s = match store.text_status() {
-        Some(_) if !configured && rebuild => store.rebuild_text()?,
-        Some(s) if !configured && matches!(s.state.as_str(), "rebuilding" | "failed") => {
-            // This command completes recovery before dropping the store.
-            store.rebuild_text()?
-        }
-        Some(s) if !configured => s,
-        _ => {
-            let mut cfg = TextConfig::default();
-            if !predicates.is_empty() {
-                cfg.predicates = PredicateSet::Only(predicates);
-            }
-            cfg.graphs.exclude = exclude_graph;
-            cfg.languages = Languages::from_args(&languages).map_err(anyhow::Error::msg)?;
-            store.enable_text(cfg)?
-        }
-    };
-    let preds = match &s.config.predicates {
-        PredicateSet::All => "all predicates".to_string(),
-        PredicateSet::Only(v) => format!("{} predicates", v.len()),
-    };
-    eprintln!(
-        "text index: {} docs ({preds}), seq {}, {} in {:.0} ms",
-        s.docs,
-        s.seq,
-        s.state,
-        t.elapsed().as_secs_f64() * 1000.0
-    );
-    Ok(())
-}
-
-#[cfg(not(feature = "text"))]
-#[allow(clippy::too_many_arguments)]
-fn text_index(
-    _: Option<PathBuf>,
-    _: &std::path::Path,
-    _: StoreOptions,
-    _: Vec<String>,
-    _: Vec<String>,
-    _: Vec<String>,
-    _: bool,
-    _: bool,
-    _: bool,
-) -> Result<()> {
-    eprintln!("built without full-text search (cargo feature \"text\")");
-    std::process::exit(2)
 }
 
 /// `sparkles log`: read `dataset.json` and `commits.bin` without taking the database lock.
@@ -2589,43 +2791,58 @@ fn main() -> Result<()> {
 fn rejected_exit(e: anyhow::Error) -> anyhow::Error {
     if let Some(sparkles::Error::Rejected(r)) = e.downcast_ref::<sparkles::Error>() {
         eprintln!("{r}");
-        for res in r.summary.results.iter().take(10) {
-            let t = |k: &str| res[k]["value"].as_str().unwrap_or("").to_string();
-            if r.summary.language == sparkles::guard::GuardLanguage::Shex {
-                // a ShEx result: node, shape (or START) and the first failure
-                let shape = match res["shape"]["type"].as_str() {
-                    Some("start") => "START".to_string(),
-                    _ => t("shape"),
-                };
-                let reason = res["reason"].as_str().unwrap_or("");
-                eprintln!("  {} @ {shape}: {reason}", t("node"));
-                continue;
-            }
-            let msg = res["messages"][0].as_str().unwrap_or("");
-            eprintln!(
-                "  {} at {}{}",
-                t("sourceConstraintComponent")
-                    .rsplit('#')
-                    .next()
-                    .unwrap_or(""),
-                t("focusNode"),
-                if msg.is_empty() {
-                    String::new()
-                } else {
-                    format!(": {msg}")
+        if r.summary.guards.is_empty() {
+            print_validation_findings(&r.summary);
+        } else {
+            for section in &r.summary.guards {
+                eprintln!("{} ({}):", section.language.title(), section.status.name());
+                if let Some(error) = &section.shapes_error {
+                    eprintln!("  {error}");
                 }
-            );
-        }
-        if r.summary.blocking > 10 {
-            eprintln!("  … {} more", r.summary.blocking - 10);
+                print_validation_findings(section);
+            }
         }
         std::process::exit(3);
     }
     e
 }
 
+fn print_validation_findings(s: &sparkles::guard::ValidationSummary) {
+    for res in s.results.iter().take(10) {
+        let t = |k: &str| res[k]["value"].as_str().unwrap_or("").to_string();
+        if s.language == sparkles::guard::GuardLanguage::Shex {
+            // a ShEx result: node, shape (or START) and the first failure
+            let shape = match res["shape"]["type"].as_str() {
+                Some("start") => "START".to_string(),
+                _ => t("shape"),
+            };
+            let reason = res["reason"].as_str().unwrap_or("");
+            eprintln!("  {} @ {shape}: {reason}", t("node"));
+            continue;
+        }
+        let msg = res["messages"][0].as_str().unwrap_or("");
+        eprintln!(
+            "  {} at {}{}",
+            t("sourceConstraintComponent")
+                .rsplit('#')
+                .next()
+                .unwrap_or(""),
+            t("focusNode"),
+            if msg.is_empty() {
+                String::new()
+            } else {
+                format!(": {msg}")
+            }
+        );
+    }
+    if s.blocking > 10 {
+        eprintln!("  … {} more", s.blocking - 10);
+    }
+}
+
 /// The input graphs that `sparkles infer` was given, or `None` when it was given none of
 /// the input options and the recorded inputs apply.
+#[cfg(feature = "reasoning")]
 fn cli_inputs(
     data_graphs: &[String],
     ontology_graphs: &[String],
@@ -2740,6 +2957,9 @@ fn run() -> Result<()> {
             | Cmd::Patch(_)
             | Cmd::Revert(_)
             | Cmd::CherryPick(_)
+            | Cmd::Git {
+                cmd: git_cmd::GitCmd::Export { .. } | git_cmd::GitCmd::WriteTree { .. },
+            }
     );
     #[cfg(feature = "backup")]
     let branch_capable = branch_capable
@@ -2771,12 +2991,14 @@ fn run() -> Result<()> {
             otel_query_text,
             otel_plan_spans,
             otel_logs,
+            metrics_max_datasets,
             ..
         } => otel::Settings {
             enabled: *otel,
             query_text: *otel_query_text,
             plan_spans: *otel_plan_spans,
             logs: *otel_logs,
+            metrics_max_datasets: *metrics_max_datasets,
         },
         _ => otel::Settings::default(),
     };
@@ -2834,6 +3056,7 @@ fn run() -> Result<()> {
             ingest,
             ask_history_days,
             load_dir,
+            git_sync_root,
             idle_release_ms,
             no_warm_up,
             no_code_prefault,
@@ -3015,6 +3238,7 @@ fn run() -> Result<()> {
             opts.geo_query_rewrite = !no_geo_rewrite;
             // a read-only server writes no index files (it still reads good ones)
             opts.geo_files = !read_only;
+            opts.service_cache_files = !read_only;
             if let Some(url) = &map_style_url {
                 ui::map_style_origin(url)?;
             }
@@ -3125,6 +3349,14 @@ fn run() -> Result<()> {
                 providers: Some(providers.clone()),
             });
             st.file_loads = outbound::file_loads(load_dir.as_deref(), &data)?;
+            if let Some(dir) = &git_sync_root {
+                let canonical = std::fs::canonicalize(dir)
+                    .with_context(|| format!("--git-sync-root {}", dir.display()))?;
+                if !canonical.is_dir() {
+                    bail!("--git-sync-root {} is not a directory", dir.display());
+                }
+                st.git_sync.set_root(Some(canonical));
+            }
             // the model configuration is the `models` settings kind (spec C19 §11): the
             // declared --model-config, the runtime layer of the data directory and the
             // locks of the settings file
@@ -3444,6 +3676,8 @@ fn run() -> Result<()> {
                 let rt = rt.handle().clone();
                 move |st: &Arc<state::AppState>, stop: &startup::StopFlag| -> Result<()> {
                     after_open(st, stop)?;
+                    stop.check()?;
+                    governance::after_open(st, stop)?;
                     if !no_warm_up {
                         stop.check()?;
                         // the outcome is in the debug log: the server serves either way
@@ -3480,7 +3714,11 @@ fn run() -> Result<()> {
             // and runs its request itself, instead of waking this thread to accept and
             // then another worker to serve it.
             let serve = async move {
-                let addr = format!("{host}:{port}");
+                let addr = if host.parse::<std::net::Ipv6Addr>().is_ok() {
+                    format!("[{host}]:{port}")
+                } else {
+                    format!("{host}:{port}")
+                };
                 let tcp = match &unix_socket {
                     None => Some(
                         tokio::net::TcpListener::bind(&addr)
@@ -3493,6 +3731,8 @@ fn run() -> Result<()> {
                 assistant::spawn_pruning(st.clone());
                 // the lasting conditions of outbound notifications (C21 §6.4)
                 notify::events::spawn(st.clone());
+                jobs::spawn(&st);
+                git_sync::spawn(&st);
                 watches::spawn(&st);
                 // scheduled consolidation and retention of agent memory (C18 §8.3, §8.4)
                 #[cfg(feature = "mcp")]
@@ -3502,7 +3742,17 @@ fn run() -> Result<()> {
                     let l = tokio::net::TcpListener::bind(maddr)
                         .await
                         .with_context(|| format!("binding --metrics-addr {maddr}"))?;
-                    tracing::info!("metrics at http://{maddr}/$/metrics");
+                    let bound = if maddr
+                        .rsplit_once(':')
+                        .is_some_and(|(_, port)| port.parse::<u16>() == Ok(0))
+                    {
+                        l.local_addr()
+                            .context("reading the metrics listener address")?
+                            .to_string()
+                    } else {
+                        maddr.clone()
+                    };
+                    tracing::info!("metrics at http://{bound}/$/metrics");
                     let service = obs::metrics_router(st.clone())
                         .into_make_service_with_connect_info::<auth::Peer>();
                     tokio::spawn(async move {
@@ -3521,17 +3771,22 @@ fn run() -> Result<()> {
                     bail!("--unix-socket needs a Unix platform");
                 }
                 let scheme = if tls_cert.is_some() { "https" } else { "http" };
-                // the address and port the socket bound, which differ from a `--host`
-                // name or `--port 0`, for recognising SERVICE calls to this server
-                if let Some(addr) = tcp.as_ref().and_then(|l| l.local_addr().ok()) {
+                let addr = if let Some(listener) = &tcp {
+                    // Recognise SERVICE calls to the actual socket address.
+                    let bound = listener
+                        .local_addr()
+                        .context("reading the listener address")?;
                     let _ = st.listener.set(http::self_service::Listener {
                         scheme,
-                        ip: addr.ip(),
-                        port: addr.port(),
+                        ip: bound.ip(),
+                        port: bound.port(),
                     });
-                }
+                    if port == 0 { bound.to_string() } else { addr }
+                } else {
+                    addr
+                };
                 let listening = match &unix_socket {
-                    Some(p) => format!("unix:{}", p.display()),
+                    Some(path) => format!("unix:{}", path.display()),
                     None => format!("{scheme}://{addr}/"),
                 };
                 tracing::info!(
@@ -3733,7 +3988,7 @@ fn run() -> Result<()> {
         } => {
             let message = message
                 .as_deref()
-                .map(sparkles::annotations::validate_message)
+                .map(sparkles::annotations::validate_user_message)
                 .transpose()?
                 .flatten();
             // a template with --lookup reads the database's head before the load
@@ -3796,6 +4051,7 @@ fn run() -> Result<()> {
                 Some(db) => db,
                 None => open_for_write(&loc, opts, no_validate)?,
             };
+            report_index_overrides(&store, cli.vocab_codec, cli.no_patterns);
             let g = graph.map(oxrdf::NamedNode::new).transpose()?;
             let explicit = match compression.as_str() {
                 "auto" => None,
@@ -4205,7 +4461,7 @@ fn run() -> Result<()> {
             };
             let message = message
                 .as_deref()
-                .map(sparkles::annotations::validate_message)
+                .map(sparkles::annotations::validate_user_message)
                 .transpose()?
                 .flatten();
             let Some(loc) = loc else {
@@ -4257,51 +4513,10 @@ fn run() -> Result<()> {
         Cmd::Patch(a) => patch_cmd::run(a, opts, no_validate),
         #[cfg(feature = "auth")]
         Cmd::Auth { cmd } => auth::cli::run(cmd),
+        Cmd::Index { cmd } => index_cmd::run(cmd, opts),
         Cmd::Vector(a) => vector_cmd::cli(a, opts),
-        Cmd::GeoIndex {
-            loc,
-            predicate,
-            feature_link,
-            exclude_graph,
-            distance,
-            wgs84,
-            rebuild,
-            status,
-            disable,
-        } => geo_index_cmd::run(
-            &loc,
-            opts,
-            geo_index_cmd::IndexArgs {
-                predicate,
-                feature_link,
-                exclude_graph,
-                distance,
-                wgs84,
-                rebuild,
-                status,
-                disable,
-            },
-        ),
-        Cmd::TextIndex {
-            loc,
-            predicate,
-            exclude_graph,
-            language,
-            rebuild,
-            status,
-            disable,
-            text_dicts,
-        } => text_index(
-            text_dicts,
-            &loc,
-            opts,
-            predicate,
-            exclude_graph,
-            language,
-            rebuild,
-            status,
-            disable,
-        ),
+        Cmd::GeoIndex(a) => geo_index_cmd::run(a, opts),
+        Cmd::TextIndex(a) => index_cmd::run_text(a, opts),
         Cmd::Log {
             loc,
             limit,
@@ -4370,6 +4585,8 @@ fn run() -> Result<()> {
         #[cfg(feature = "text-cjk-dict")]
         Cmd::TextDict(args) => text_dict_cmd::run(args),
         Cmd::Dataset { cmd } => dataset_cmd::run(cmd, opts),
+        #[cfg(feature = "auth")]
+        Cmd::Source(args) => resources::cli::run(args),
         Cmd::Compaction(args) => compaction_cmd::run(args, opts),
         Cmd::Views(args) => views_cmd::run(args, opts),
         #[cfg(feature = "auth")]
@@ -4412,6 +4629,7 @@ fn run() -> Result<()> {
                     }
                 }
             }
+            report_index_overrides(&store, cli.vocab_codec, cli.no_patterns);
             let t = Instant::now();
             let rep = store.compact_with(&sparkles::store::CompactOptions {
                 partial,
@@ -4433,11 +4651,34 @@ fn run() -> Result<()> {
         #[cfg(feature = "backup")]
         Cmd::Backup { cmd: Some(cmd), .. } => backup::cli::run_backup(cmd, opts),
         Cmd::Backup {
-            loc, out, compress, ..
+            loc,
+            out,
+            compress,
+            license,
+            ..
         } => {
             // clap requires --loc without a subcommand
             let loc = loc.context("--loc is required")?;
             let store = Store::open(&loc, opts)?;
+            let (resources, catalog_name) = license.catalog(&loc)?;
+            let catalog = resources::export::read(&resources);
+            let snap = store.snapshot();
+            let cut = resources::export::DatasetCut {
+                name: &catalog_name,
+                main: &store,
+                selected: &store,
+                commit: snap.commit,
+                versions: resources::export::Versions::Current,
+            };
+            license.check(cut.blocked(
+                &resources,
+                catalog.as_deref(),
+                &mut resources::export::snapshot_coverage(
+                    &snap,
+                    None,
+                    resources::export::GraphSelection::All,
+                ),
+            )?)?;
             let name = loc
                 .file_name()
                 .map(|f| f.to_string_lossy().into_owned())
@@ -4507,6 +4748,7 @@ fn run() -> Result<()> {
         } => check_cmd::run(loc, data, &format, quick),
         Cmd::Migrate(a) => migrate_cmd::run(a),
         Cmd::Branch { cmd } => branch_cmd::run_branch(cmd, opts),
+        Cmd::Git { cmd } => git_cmd::run(cmd, opts),
         Cmd::Merge(a) => {
             let code = branch_cmd::run_merge(a, opts)?;
             if code != 0 {
@@ -4590,44 +4832,53 @@ fn run() -> Result<()> {
         #[cfg(not(feature = "reasoning"))]
         Cmd::Infer { .. } => bail!("built without the `reasoning` feature"),
         #[cfg(feature = "reasoning")]
-        Cmd::Infer {
-            loc,
-            profile,
-            rules,
-            vocab,
-            geo_default_geometry,
-            clear,
-            full,
-            status,
-            check,
-            diff,
-            justify,
-            max_checks,
-            checks,
-            limit,
-            no_inferences,
-            graphs,
-            closure,
-            format,
-            query_default,
-            query_only,
-            timeout,
-            data_graphs,
-            ontology_graphs,
-            imports,
-            location_mapping,
-            refresh_imports,
-            threads,
-            max_inferred,
-            why,
-            why_not,
-            max_missing,
-            max_hypotheses,
-            source,
-            max_trees,
-            max_depth,
-            outbound,
-        } => {
+        Cmd::Infer { cmd, args } => {
+            let InferArgs {
+                run,
+                clear,
+                status,
+                diff,
+                query_default,
+                query_only,
+                why,
+                why_not,
+                max_missing,
+                max_hypotheses,
+                source,
+                max_trees,
+                max_depth,
+            } = args;
+            let (explicit_run, run) = match cmd {
+                Some(InferCmd::Run(args)) => (true, args),
+                None => (false, run),
+            };
+            let InferRunArgs {
+                loc,
+                profile,
+                rules,
+                vocab,
+                geo_default_geometry,
+                full,
+                check,
+                justify,
+                max_checks,
+                checks,
+                limit,
+                no_inferences,
+                graphs,
+                closure,
+                format,
+                timeout,
+                data_graphs,
+                ontology_graphs,
+                imports,
+                location_mapping,
+                refresh_imports,
+                threads,
+                max_inferred,
+                outbound,
+            } = run;
+            let loc = loc.context("--loc is required")?;
             use sparkles_reasoner::diagnostics::{self, Closure, DiagnoseOptions};
             if let Some(range) = diff {
                 return entailment_diff_cli(
@@ -4693,6 +4944,11 @@ fn run() -> Result<()> {
                 );
                 std::process::exit(2);
             }
+            let diagnostic_timeout = if check {
+                validation_timeout(timeout)
+            } else {
+                None
+            };
             if !loc.join("CURRENT").exists() {
                 bail!("{} is not a Sparkles database (no CURRENT)", loc.display());
             }
@@ -4761,7 +5017,8 @@ fn run() -> Result<()> {
                 eprintln!("removed {n} inferred triples");
                 return Ok(());
             }
-            if !check || profile.is_some() || rules.is_some() || !extras.is_empty() {
+            if explicit_run || !check || profile.is_some() || rules.is_some() || !extras.is_empty()
+            {
                 let profile = match rules {
                     Some(f) => sparkles_reasoner::Profile::Rules(std::fs::read_to_string(f)?),
                     None => {
@@ -4872,7 +5129,7 @@ fn run() -> Result<()> {
                 inferences: has_inferred && !no_inferences && default_checked,
                 graphs,
                 closure,
-                timeout: timeout.map(Duration::from_secs_f64),
+                timeout: diagnostic_timeout,
                 prefixes: store.prefixes().into_iter().collect(),
                 grant: None,
             };
@@ -5130,15 +5387,20 @@ fn run() -> Result<()> {
         } => shacl_parse(&files, &out, input.as_deref(), base.as_deref()),
         #[cfg(feature = "shacl")]
         Cmd::Shacl {
-            cmd: None,
-            loc,
-            data,
-            shapes,
-            graph,
-            format,
-            no_inferences,
-            timeout,
-        } => {
+            cmd: Some(ShaclCmd::Validate(args)),
+            ..
+        }
+        | Cmd::Shacl { cmd: None, args } => {
+            let ShaclValidateArgs {
+                loc,
+                data,
+                shapes,
+                graph,
+                format,
+                no_inferences,
+                timeout,
+            } = args;
+            let timeout = validation_timeout(timeout);
             let fmt = shacl::ReportFormat::from_name(&format)
                 .with_context(|| format!("unknown report format '{format}'"))?;
             let shapes = read_shapes(&shapes.context("--shapes is required")?)?;
@@ -5153,7 +5415,7 @@ fn run() -> Result<()> {
             let inferred = validation_common::graph_exists(&snap, http::INFERRED_GRAPH)
                 .then_some(http::INFERRED_GRAPH);
             let mut vopts = shacl::validate_options(&snap, &graph, inferred, !no_inferences)?;
-            vopts.timeout = timeout.map(Duration::from_secs_f64);
+            vopts.timeout = timeout;
             let report = sparkles_shacl::validate(&snap, &shapes, &vopts)?;
             let mut out = std::io::stdout().lock();
             out.write_all(&shacl::write_report(&report, fmt)?)?;
@@ -5170,7 +5432,7 @@ fn run() -> Result<()> {
 }
 
 /// The constraints layer of `sparkles schema`: the sources of `--shapes`, or else the
-/// shapes of the database's write-time SHACL validation, if any.
+/// shapes and schemas of the database's write-time validation, if any.
 fn schema_constraints(
     store: &sparkles::store::Store,
     snap: &sparkles::store::Snapshot,
@@ -5179,18 +5441,31 @@ fn schema_constraints(
     let req = http::ShapesRequest::from_values(shapes).map_err(anyhow::Error::msg)?;
     #[cfg(feature = "shacl")]
     {
-        use sparkles_shacl::constraints::{configured_source, graphs_source};
         let mut layer = sparkles::schema::ConstraintsLayer::default();
         if req.guard != Some(false) {
-            match sparkles_shacl::guard::configured_shapes(store)? {
-                Some((cfg, s)) => layer.sources.push(configured_source(&cfg, &s)),
-                None => match shex_guard_source(store)? {
-                    Some(s) => layer.sources.push(s),
-                    None if req.guard == Some(true) => {
-                        bail!("the database has no write-time validation")
-                    }
-                    None => {}
-                },
+            #[cfg(feature = "shex")]
+            if let Some(guard) = write_validation::install(store)? {
+                if let Some(g) = guard.shacl() {
+                    layer
+                        .sources
+                        .push(sparkles_shacl::constraints::guard_source(g));
+                }
+                if let Some(g) = guard.shex() {
+                    layer
+                        .sources
+                        .push(sparkles_shex::constraints::guard_source(g));
+                }
+            }
+            #[cfg(not(feature = "shex"))]
+            if let Some((cfg, shapes)) = sparkles_shacl::guard::configured_shapes(store)? {
+                layer
+                    .sources
+                    .push(sparkles_shacl::constraints::configured_source(
+                        &cfg, &shapes,
+                    ));
+            }
+            if layer.sources.is_empty() && req.guard == Some(true) {
+                bail!("the database has no write-time validation");
             }
         }
         for g in req.graphs.iter().filter(|g| *g != "default") {
@@ -5199,7 +5474,12 @@ fn schema_constraints(
             }
         }
         if !req.graphs.is_empty() {
-            layer.sources.push(graphs_source(snap, &req.graphs)?);
+            layer
+                .sources
+                .push(sparkles_shacl::constraints::graphs_source(
+                    snap,
+                    &req.graphs,
+                )?);
         }
         Ok((!layer.is_empty()).then_some(layer))
     }
@@ -5211,21 +5491,6 @@ fn schema_constraints(
         }
         Ok(None)
     }
-}
-
-/// The source of the schema of the database's write-time ShEx validation, if it has one.
-#[cfg(all(feature = "shacl", feature = "shex"))]
-fn shex_guard_source(
-    store: &sparkles::store::Store,
-) -> Result<Option<sparkles::schema::constraints::ConstraintSource>> {
-    Ok(sparkles_shex::guard::install(store)?.map(|g| sparkles_shex::constraints::guard_source(&g)))
-}
-
-#[cfg(all(feature = "shacl", not(feature = "shex")))]
-fn shex_guard_source(
-    _store: &sparkles::store::Store,
-) -> Result<Option<sparkles::schema::constraints::ConstraintSource>> {
-    Ok(None)
 }
 
 /// `sparkles schema --format text`: the constraints layer, one line per property shape.
@@ -6431,7 +6696,7 @@ fn entailment_diff_cli(
     if request.all_changes {
         request.sample_limit = 100_000;
     }
-    let result = dataset.reasoning().diff(&request)?;
+    let result = dataset.reasoning().diff_admitted(&request)?;
     match format {
         "json" => println!("{}", serde_json::to_string_pretty(&result.to_json())?),
         "turtle" | "trig" => print!("{}", result.to_trig()?),
@@ -6464,6 +6729,19 @@ fn entailment_diff_cli(
     Ok(())
 }
 
+#[cfg(any(feature = "reasoning", feature = "shacl"))]
+fn validation_timeout(seconds: Option<f64>) -> Option<Duration> {
+    seconds.map(|seconds| {
+        if let Ok(duration) = Duration::try_from_secs_f64(seconds)
+            && Instant::now().checked_add(duration).is_some()
+        {
+            return duration;
+        }
+        eprintln!("error: --timeout must be a finite, representable number of nonnegative seconds");
+        std::process::exit(2)
+    })
+}
+
 /// Reject nonfinite, rounded-to-zero and unrepresentable server timer durations.
 fn parse_stream_timeout(text: &str) -> std::result::Result<Duration, String> {
     let seconds: f64 = text
@@ -6477,6 +6755,98 @@ fn parse_stream_timeout(text: &str) -> std::result::Result<Duration, String> {
         return Err("stream timeout is not representable".into());
     }
     Ok(duration)
+}
+
+#[cfg(test)]
+mod infer_cli_tests {
+    use super::*;
+    use clap::error::ErrorKind;
+
+    #[test]
+    fn legacy_and_explicit_infer_parsing() {
+        std::thread::Builder::new()
+            .stack_size(THREAD_STACK)
+            .spawn(|| {
+                let legacy = Cli::try_parse_from([
+                    "sparkles",
+                    "infer",
+                    "--log-format",
+                    "json",
+                    "--loc",
+                    "run",
+                    "--check",
+                ])
+                .unwrap();
+                assert!(matches!(legacy.log_format, LogFormat::Json));
+                let Cmd::Infer { cmd: None, args } = legacy.cmd else {
+                    panic!("expected legacy inference");
+                };
+                assert_eq!(args.run.loc, Some(PathBuf::from("run")));
+                assert!(args.run.check);
+
+                let explicit = Cli::try_parse_from([
+                    "sparkles",
+                    "--no-validate",
+                    "infer",
+                    "run",
+                    "--loc",
+                    "run",
+                    "--full",
+                    "--check",
+                    "--checks",
+                    "disjoint-classes,same-different",
+                    "--closure",
+                    "none",
+                    "--log-format",
+                    "json",
+                ])
+                .unwrap();
+                assert!(explicit.no_validate);
+                assert!(matches!(explicit.log_format, LogFormat::Json));
+                let Cmd::Infer {
+                    cmd: Some(InferCmd::Run(run)),
+                    ..
+                } = explicit.cmd
+                else {
+                    panic!("expected explicit materialization");
+                };
+                assert_eq!(run.loc, Some(PathBuf::from("run")));
+                assert!(run.full && run.check);
+                assert_eq!(run.checks, ["disjoint-classes", "same-different"]);
+                assert_eq!(run.closure, "none");
+
+                for (args, expected) in [
+                    (&["infer"][..], ErrorKind::MissingRequiredArgument),
+                    (&["infer", "run"][..], ErrorKind::MissingRequiredArgument),
+                    (
+                        &["infer", "run", "--loc", "db", "--justify"][..],
+                        ErrorKind::MissingRequiredArgument,
+                    ),
+                    (
+                        &["infer", "run", "--loc", "db", "--status"][..],
+                        ErrorKind::UnknownArgument,
+                    ),
+                    (
+                        &["infer", "--loc", "db", "--clear", "--check"][..],
+                        ErrorKind::ArgumentConflict,
+                    ),
+                    (
+                        &["infer", "--loc", "db", "--clear", "--full"][..],
+                        ErrorKind::ArgumentConflict,
+                    ),
+                ] {
+                    match Cli::try_parse_from(
+                        std::iter::once("sparkles").chain(args.iter().copied()),
+                    ) {
+                        Err(error) => assert_eq!(error.kind(), expected, "{args:?}: {error}"),
+                        Ok(_) => panic!("unexpectedly accepted {args:?}"),
+                    }
+                }
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
 }
 
 #[cfg(test)]

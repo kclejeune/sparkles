@@ -1,0 +1,14 @@
+#!/usr/bin/env bash
+# fulltest.sh TAG: fmt, clippy and the whole sparkles-owl test suite on the worker checkout
+cd ~/lanes/wc-1025/wt
+export PATH=$HOME/.local/share/mise/installs/mr-boxington/1.29.1:$HOME/.cargo/bin:$PATH
+O=~/lanes/wc-1025/out/$1.log
+{
+echo "# $(date -Is) HEAD $(git rev-parse HEAD) tree $(git rev-parse HEAD^{tree}) dirty=$(git status --porcelain | wc -l)"
+echo "mbx $(mbx --version 2>/dev/null | head -1)"; rustc --version
+mbx fmt --check > /tmp/fmt.log 2>&1; echo "FMT $?"
+systemd-run --user --scope -q -p MemoryMax=13G -p MemorySwapMax=2G -p OOMPolicy=continue mbx clippy -p sparkles-owl --all-targets -- -D warnings > /tmp/clippy.log 2>&1; echo "CLIPPY $?"; grep -E "^(warning|error)" -A6 /tmp/clippy.log | grep -v WARN | head -40
+systemd-run --user --scope -q -p MemoryMax=13G -p MemorySwapMax=2G -p OOMPolicy=continue mbx test -p sparkles-owl --no-fail-fast > /tmp/test.log 2>&1; echo "TEST $?"
+grep -E "^test result|Running|FAILED|panicked" /tmp/test.log | grep -v WARN
+echo DONE
+} > $O 2>&1

@@ -85,7 +85,11 @@ pub fn run(
 
 /// Bound structured evidence without allocating a second serialized response. MCP's
 /// mirrored text and protocol envelope are outside this structured-content budget.
-fn evidence_bytes(value: &Value, limit: usize, ctx: &ErrorContext) -> Result<(), ToolError> {
+pub(super) fn evidence_bytes(
+    value: &Value,
+    limit: usize,
+    ctx: &ErrorContext,
+) -> Result<(), ToolError> {
     struct Limited {
         remaining: usize,
     }
@@ -126,7 +130,7 @@ pub(crate) fn sparql_query_full(
         return Err(t.ctx(&[], 0.0).engine(Error::Cancelled));
     }
     let a: SparqlQueryArgs = parse(args)?;
-    let (out, whole) = t.run_sparql_with(a, Vec::new(), true)?;
+    let (out, whole) = t.run_sparql_with(a, Default::default(), true)?;
     Ok((out, whole.unwrap_or(Value::Null)))
 }
 
@@ -148,6 +152,9 @@ const INBOX_TOOLS: &[&str] = &[
 
 fn dispatch(t: &Tools, name: &str, args: Map<String, Value>) -> Result<Outcome, ToolError> {
     match name {
+        n if super::catalog::READ.contains(&n) || super::catalog::WRITE.contains(&n) => {
+            super::catalog::run(t, n, args)
+        }
         n if super::evidence::NAMES.contains(&n) => t.evidence(n, args),
         "list_datasets" => t.list_datasets(args),
         "describe_schema" => t.describe_schema(args),
@@ -181,6 +188,7 @@ fn dispatch(t: &Tools, name: &str, args: Map<String, Value>) -> Result<Outcome, 
         RECALL_PREFLIGHT => t.recall_preflight(args),
         "community_reports" => t.community_reports(args),
         "why_empty" => t.why_empty(args),
+        "ask" => t.ask(args),
         #[cfg(feature = "reasoning")]
         "explain_inference" => t.explain_inference(args),
         #[cfg(feature = "reasoning")]
@@ -189,6 +197,16 @@ fn dispatch(t: &Tools, name: &str, args: Map<String, Value>) -> Result<Outcome, 
         "sparql_update" => t.sparql_update(args),
         #[cfg(feature = "ontology")]
         "ontology_axioms" => t.ontology_axioms(args),
+        #[cfg(feature = "ontology")]
+        "ontology_entities" => t.ontology_entities(args),
+        #[cfg(feature = "ontology")]
+        "ontology_entity" => t.ontology_entity(args),
+        #[cfg(feature = "ontology")]
+        "ontology_classify" => t.ontology_classify(args),
+        #[cfg(feature = "ontology")]
+        "ontology_dl_query" => t.ontology_dl_query(args),
+        #[cfg(feature = "ontology")]
+        "ontology_parse" => t.ontology_parse(args),
         "assert_facts" => t.assert_facts(args),
         "register_source" => t.register_source(args),
         // `POST /$/ingest/{ds}`, never offered as a tool
@@ -673,10 +691,21 @@ impl Tools<'_> {
         }
     }
 
+    /// Effective absolute deadline for a tool call with `timeout`, clamped by any
+    /// absolute deadline cap on the enclosing [`McpServer`] so derived child calls never
+    /// widen their parent's deadline.
+    pub(super) fn deadline(&self, timeout: Duration) -> Instant {
+        let d = self.call.arrived + timeout;
+        match self.server.deadline() {
+            Some(cap) => d.min(cap),
+            None => d,
+        }
+    }
+
     /// Whether a call reads the materialized inferences (as the HTTP `reasoning`
     /// parameter: when the dataset has them and the argument is not false).
     pub(super) fn reasoning(ds: &Dataset, arg: Option<bool>) -> bool {
-        arg != Some(false) && ds.reasoning.read().is_some()
+        arg != Some(false) && ds.read_reasoning().is_some()
     }
 
     /// The reasoning mode of a query tool's `reasoning` argument. An absent argument is
@@ -795,8 +824,20 @@ impl Tools<'_> {
         prefixes: &BTreeMap<String, String>,
         ctx: &ErrorContext,
     ) -> Result<Query, ToolError> {
+        self.parse_query_listed(q, prefixes, &[], ctx)
+    }
+
+    /// [`Tools::parse_query`] with the list bindings of a stored query, which the parser
+    /// places as `VALUES` blocks at the start of the outermost WHERE group.
+    pub(crate) fn parse_query_listed(
+        &self,
+        q: &str,
+        prefixes: &BTreeMap<String, String>,
+        lists: &[(String, Vec<Term>)],
+        ctx: &ErrorContext,
+    ) -> Result<Query, ToolError> {
         let pv = prefix_vec(prefixes);
-        sparql::parse_query(q, None, &pv).map_err(|e| {
+        sparql::parse_query_listed(q, None, &pv, lists).map_err(|e| {
             if is_update(q, &pv) {
                 let hint = if self.server.offers("sparql_update") {
                     "use sparql_update"
@@ -824,7 +865,7 @@ impl Tools<'_> {
                 let snap = ds.store.snapshot();
                 let head = ds.store.head_commit();
                 let modified = ds.store.commit(snap.commit).unwrap_or(head).timestamp();
-                let reasoning = ds.reasoning.read().as_ref().map_or(Value::Null, |info| {
+                let reasoning = ds.read_reasoning().as_ref().map_or(Value::Null, |info| {
                     let f = crate::reasoning::freshness(info, &ds.store, snap.commit);
                     json!({ "profile": info.profile, "stale": f.stale })
                 });
@@ -848,6 +889,10 @@ impl Tools<'_> {
                 // graphql_query reads this dataset
                 if self.server.offers("graphql_query") && super::graphql_on(p, ds) {
                     j["graphql"] = true.into();
+                }
+                // ask queries this dataset
+                if self.server.offers("ask") && super::ask::ask_on(&self.server.state, p, ds) {
+                    j["ask"] = true.into();
                 }
                 j
             })
@@ -985,12 +1030,12 @@ impl Tools<'_> {
                     ));
                 }
                 let snap = self
-                    .snapshot(&ds, Some(cur.c), None, self.call.arrived + timeout)
+                    .snapshot(&ds, Some(cur.c), None, self.deadline(timeout))
                     .map_err(|_| stale(409, "the schema changed since the first page"))?;
                 (snap, Some(cur.a))
             }
             None => (
-                self.snapshot(&ds, a.at_commit, a.at.as_ref(), self.call.arrived + timeout)?,
+                self.snapshot(&ds, a.at_commit, a.at.as_ref(), self.deadline(timeout))?,
                 None,
             ),
         };
@@ -1005,7 +1050,7 @@ impl Tools<'_> {
         )?;
         let include_builtin = a.include_builtin.unwrap_or(false);
         let mut terms = Terms::new(&prefixes, 500);
-        let deadline = self.call.arrived + timeout;
+        let deadline = self.deadline(timeout);
         let exact = report.basis.is_exact();
         let listed = |p: &PredicateEntry, terms: &mut Terms| -> Result<Value, ToolError> {
             let (objects, sampled) = self.entry_objects(&ds, &snap, &report, p, deadline, &ctx)?;
@@ -1109,7 +1154,7 @@ impl Tools<'_> {
                     graph: graph.clone(),
                     inferred_graph: Some(INFERRED_GRAPH.to_string()),
                     include_inferred: reasoning,
-                    deadline: Some(self.call.arrived + timeout),
+                    deadline: Some(self.deadline(timeout)),
                     ..Default::default()
                 };
                 let p = self.class_profiles(&ds, &snap, schema, profile_classes, &ctx)?;
@@ -1198,7 +1243,7 @@ impl Tools<'_> {
             .call
             .principal
             .view(&ds.name, crate::auth::Endpoint::Info);
-        let deadline = self.call.arrived + timeout;
+        let deadline = self.deadline(timeout);
         let opts = SchemaOptions {
             graph,
             declared_graph: None,
@@ -1273,14 +1318,14 @@ impl Tools<'_> {
 
     fn sparql_query(&self, args: Map<String, Value>) -> Result<Outcome, ToolError> {
         let a: SparqlQueryArgs = parse(args)?;
-        self.run_sparql(a, Vec::new())
+        self.run_sparql(a, Default::default())
     }
 
     /// `sparql_query` with `bindings` as initial bindings (stored queries).
     pub(super) fn run_sparql(
         &self,
         a: SparqlQueryArgs,
-        bindings: Vec<(String, Term)>,
+        bindings: sparkles::stored::Bindings,
     ) -> Result<Outcome, ToolError> {
         self.run_sparql_with(a, bindings, false).map(|(o, _)| o)
     }
@@ -1291,7 +1336,7 @@ impl Tools<'_> {
     fn run_sparql_with(
         &self,
         a: SparqlQueryArgs,
-        bindings: Vec<(String, Term)>,
+        bindings: sparkles::stored::Bindings,
         full: bool,
     ) -> Result<(Outcome, Option<Value>), ToolError> {
         let cfg = self.cfg();
@@ -1320,11 +1365,13 @@ impl Tools<'_> {
         let prefixes = Prefixes::new(&prefix_map);
         let names = prefixes.names();
         let ctx = self.ctx(&names, timeout.as_secs_f64());
-        let snap = self.snapshot(&ds, a.at_commit, a.at.as_ref(), self.call.arrived + timeout)?;
+        let deadline = self.deadline(timeout);
+        let snap = self.snapshot(&ds, a.at_commit, a.at.as_ref(), deadline)?;
         let mode = Self::reasoning_mode(&ds, a.reasoning.as_ref())?;
-        let reasoning = mode.reads_inferences() && ds.reasoning.read().is_some();
+        let reasoning = mode.reads_inferences() && ds.read_reasoning().is_some();
         let t0 = Instant::now();
-        let mut parsed = self.parse_query(&a.query, &prefix_map, &ctx)?;
+        // a stored query's lists are part of the parse, so the options carry none
+        let mut parsed = self.parse_query_listed(&a.query, &prefix_map, &bindings.lists, &ctx)?;
         let parse_ms = t0.elapsed().as_secs_f64() * 1000.0;
         // exactTotal=false: stop after offset+maxRows+1 solutions
         let capped = !exact_total && matches!(parsed, Query::Select { .. });
@@ -1342,7 +1389,6 @@ impl Tools<'_> {
                 length: Some(offset.saturating_add(max_rows).saturating_add(1)),
             };
         }
-        let deadline = self.call.arrived + timeout;
         let mut opts = self
             .query_options(
                 &ds.name,
@@ -1362,7 +1408,7 @@ impl Tools<'_> {
         if let Some(m) = a.aggregate_errors {
             opts.aggregate_errors = Some(m);
         }
-        opts.initial_bindings = bindings;
+        opts.initial_bindings = bindings.initial;
         let request = self
             .call
             .preparation
@@ -1396,17 +1442,19 @@ impl Tools<'_> {
             })
             .transpose()?;
         let derived = r.reasoning().and_then(|a| a.header());
-        let text = match r.kind {
-            QueryKind::Ask => match format {
-                Format::Table => render::ask_table(snap.commit, r.boolean, derived.as_deref()),
-                Format::Json => render::ask_json(
-                    &ds.name,
-                    snap.commit,
-                    r.boolean,
-                    elapsed_ms,
-                    derived.as_deref(),
-                ),
-            },
+        let budget = sparkles::sparql::output::NativeBudget::from_preparation(&controlled)
+            .map_err(|e| ctx.engine(e))?;
+        let rendered = match r.kind {
+            QueryKind::Ask => render::owned_ask(
+                &ds.name,
+                snap.commit,
+                r.boolean,
+                elapsed_ms,
+                derived.as_deref(),
+                format == Format::Json,
+                &budget,
+            )
+            .map_err(|e| ctx.engine(e))?,
             kind => {
                 let len = r.len();
                 let start = offset.min(len);
@@ -1433,13 +1481,12 @@ impl Tools<'_> {
                     elapsed_ms,
                     reasoning: derived.as_deref(),
                 };
-                match format {
-                    Format::Table => render::table(&page, &prefixes),
-                    Format::Json => render::json(&page, &prefixes),
-                }
+                render::owned_page(&page, &prefixes, format == Format::Json, &budget)
+                    .map_err(|e| ctx.engine(e))?
             }
         };
-        Ok((Outcome::Text(text), whole))
+        drop(r);
+        Ok((Outcome::Retained(rendered), whole))
     }
 
     // ------------------------------------------------------------- explain_query ------
@@ -1476,14 +1523,15 @@ impl Tools<'_> {
         };
         let ctx = self.ctx(&names, timeout.as_secs_f64());
         let mode = Self::reasoning_mode(&ds, a.reasoning.as_ref())?;
-        let reasoning = mode.reads_inferences() && ds.reasoning.read().is_some();
+        let reasoning = mode.reads_inferences() && ds.read_reasoning().is_some();
         let parsed = self.parse_query(&a.query, &prefix_map, &ctx)?;
+        let deadline = self.deadline(timeout);
         let mut opts = self
             .query_options(
                 &ds.name,
                 crate::auth::Endpoint::Query,
                 reasoning,
-                self.call.arrived + timeout,
+                deadline,
                 &prefix_map,
             )
             .map_err(|e| ctx.engine(e))?;
@@ -1513,7 +1561,7 @@ impl Tools<'_> {
                 depth: 0,
             });
         }
-        let snap = self.snapshot(&ds, a.at_commit, a.at.as_ref(), self.call.arrived + timeout)?;
+        let snap = self.snapshot(&ds, a.at_commit, a.at.as_ref(), deadline)?;
         let (algebra, plan) =
             sparql::explain(snap.clone(), &a.query, &opts).map_err(|e| ctx.engine(e))?;
         // refused before the run, which a deeper plan than the notes read would waste
@@ -1531,12 +1579,7 @@ impl Tools<'_> {
                 let mut opts = opts.clone();
                 opts.union_default_graph = Some(false);
                 opts.default_graph_extra.clear();
-                super::memory::Reader {
-                    snap: snap.clone(),
-                    opts,
-                    deadline: self.call.arrived + timeout,
-                    reasoning,
-                }
+                super::memory::Reader::from_snapshot(snap.clone(), opts, deadline, reasoning)
             });
         // the planner's own notes first (spatial filters not pushed down, …)
         let mut warnings: Vec<Value> = plan
@@ -1719,9 +1762,9 @@ impl Tools<'_> {
         let timeout = self.cfg().default_timeout();
         let ctx = self.ctx(&names, timeout.as_secs_f64());
         let resource = parse_iri(&a.iri, &prefix_map, true)?;
-        let snap = self.snapshot(&ds, a.at_commit, a.at.as_ref(), self.call.arrived + timeout)?;
+        let deadline = self.deadline(timeout);
+        let snap = self.snapshot(&ds, a.at_commit, a.at.as_ref(), deadline)?;
         let reasoning = Self::reasoning(&ds, a.reasoning);
-        let deadline = self.call.arrived + timeout;
         let opts = self
             .query_options(
                 &ds.name,

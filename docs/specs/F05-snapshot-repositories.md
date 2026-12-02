@@ -158,7 +158,7 @@ See the [section in its current document](F05-snapshot-repositories/OUTCOME.md#r
 
 ### Remaining history and retention contract
 
-See the [section in its current document](F05-snapshot-repositories/OUTCOME.md#remaining-history-and-retention-contract).
+See the [section in its current document](F05-snapshot-repositories/OUTCOME.md#remaining-history-contract).
 
 ### Recovery of managed definitions
 

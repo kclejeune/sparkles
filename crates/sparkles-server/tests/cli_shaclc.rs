@@ -40,6 +40,68 @@ fn text(o: &Output) -> String {
 }
 
 #[test]
+fn shacl_validate_matches_the_legacy_report() {
+    let d = tempfile::tempdir().unwrap();
+    let dir = d.path();
+    std::fs::write(dir.join("data.ttl"), "<urn:alice> a <urn:Person> .").unwrap();
+    std::fs::write(
+        dir.join("shapes.ttl"),
+        "@prefix sh: <http://www.w3.org/ns/shacl#> .
+         <urn:shape> a sh:NodeShape ; sh:targetNode <urn:alice> ; sh:property <urn:property> .
+         <urn:property> a sh:PropertyShape ; sh:path <urn:name> ; sh:minCount 1 .",
+    )
+    .unwrap();
+    let args = [
+        "--data",
+        "data.ttl",
+        "--shapes",
+        "shapes.ttl",
+        "--format",
+        "json",
+    ];
+    for command in [&["shacl"][..], &["shacl", "validate"][..]] {
+        let output = sparkles(
+            dir,
+            &[
+                command,
+                &[
+                    "--shapes",
+                    "missing.ttl",
+                    "--data",
+                    "missing.ttl",
+                    "--timeout",
+                    "NaN",
+                ],
+            ]
+            .concat(),
+        );
+        assert_eq!(output.status.code(), Some(2), "{}", text(&output));
+        assert!(output.stdout.is_empty());
+        assert!(text(&output).contains("--timeout"), "{}", text(&output));
+    }
+    let legacy = sparkles(dir, &[&["shacl"][..], &args].concat());
+    let explicit = sparkles(dir, &[&["shacl", "validate"][..], &args].concat());
+    assert_eq!(legacy.status.code(), Some(1), "{}", text(&legacy));
+    assert_eq!(
+        explicit.status.code(),
+        legacy.status.code(),
+        "{}",
+        text(&explicit)
+    );
+    assert!(legacy.stderr.is_empty(), "{}", text(&legacy));
+    assert_eq!(explicit.stderr, legacy.stderr);
+    assert_eq!(explicit.stdout, legacy.stdout);
+    assert!(explicit.stdout.ends_with(b"\n"));
+    let report: serde_json::Value = serde_json::from_slice(&explicit.stdout).unwrap();
+    assert_eq!(report["conforms"], false, "{report}");
+    assert_eq!(
+        report["results"][0]["focusNode"]["value"], "urn:alice",
+        "{report}"
+    );
+    assert_eq!(std::fs::read_dir(dir).unwrap().count(), 2);
+}
+
+#[test]
 fn shaclc_files_on_the_command_line() {
     let d = tempfile::tempdir().unwrap();
     let dir = d.path();
@@ -63,7 +125,12 @@ fn shaclc_files_on_the_command_line() {
     assert_eq!(o.status.code(), Some(1), "{}", text(&o));
     let report: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
     assert_eq!(report["results"].as_array().unwrap().len(), 2, "{report}");
-    let o = sparkles(dir, &["shacl", "--data", "data.ttl", "--shapes", "bad.shc"]);
+    let o = sparkles(
+        dir,
+        &[
+            "shacl", "validate", "--data", "data.ttl", "--shapes", "bad.shc",
+        ],
+    );
     assert_ne!(o.status.code(), Some(0));
     assert!(text(&o).contains("SHACLC syntax error"), "{}", text(&o));
 

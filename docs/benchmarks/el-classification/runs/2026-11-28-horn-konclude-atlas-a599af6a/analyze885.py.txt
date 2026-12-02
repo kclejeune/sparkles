@@ -1,0 +1,107 @@
+#!/usr/bin/env python3
+"""analyze885.py OUT JUDGE.jsonl: the table of roadmap item 885 from timing885.sh's output.
+
+For each file and thread count, Sparkles' round value is its process's median
+classification (classifyMedianMs) and Konclude's is its process's classification, the
+total processing time minus the parse that its log reports. The row gives the median over
+the rounds of each, their ratio, and whether Sparkles is slower in every round. The process
+columns give Sparkles' read plus first classification against Konclude's whole process.
+It prints one JSON line per row to OUT/rows.jsonl and a Markdown table to stdout.
+"""
+
+import json
+import math
+import os
+import statistics
+import sys
+
+out, judge_path = sys.argv[1], sys.argv[2]
+judge = {}
+for line in open(judge_path):
+    j = json.loads(line)
+    judge[(j["name"], j["threads"])] = j
+rounds = sorted(d for d in os.listdir(out) if d.startswith("r") and d[1:].isdigit())
+
+
+def load(path):
+    try:
+        with open(path) as f:
+            text = f.read().strip().splitlines()
+        return json.loads(text[-1]) if text else None
+    except (OSError, ValueError):
+        return None
+
+
+names = sorted({f.split(".t")[0] for f in os.listdir(os.path.join(out, "r1", "sparkles")) if f.endswith(".json")})
+rows = []
+for n in names:
+    for t in (1, 4):
+        s, k, sp, kp, sr = [], [], [], [], None
+        for r in rounds:
+            a = load(os.path.join(out, r, "sparkles", f"{n}.t{t}.json"))
+            b = load(os.path.join(out, r, "konclude", f"{n}.t{t}.json"))
+            if a and a.get("classifyMedianMs") is not None:
+                s.append(a["classifyMedianMs"])
+                sp.append(a["readMs"] + a["classifyMs"][0])
+                sr = sr or a
+            else:
+                s.append(None)
+            if b and b.get("classifyMs") and b["classifyMs"][0] is not None:
+                k.append(b["classifyMs"][0])
+                kp.append(b["wallMs"][0])
+            else:
+                k.append(None)
+        ok = all(x is not None for x in s + k)
+        row = {"name": n, "threads": t, "rounds": len(rounds), "sparklesMs": s, "koncludeMs": k}
+        row["sparklesProcessMs"] = sp
+        row["koncludeProcessMs"] = kp
+        if ok:
+            ms, mk = statistics.median(s), statistics.median(k)
+            row["sparklesMedianMs"], row["koncludeMedianMs"] = ms, mk
+            row["ratio"] = ms / mk if mk > 0 else None
+            row["slowerEveryRound"] = all(a > b for a, b in zip(s, k))
+            row["fasterEveryRound"] = all(a < b for a, b in zip(s, k))
+            row["sparklesProcessMedianMs"] = statistics.median(sp)
+            row["koncludeProcessMedianMs"] = statistics.median(kp)
+            row["processRatio"] = row["sparklesProcessMedianMs"] / row["koncludeProcessMedianMs"]
+        if sr:
+            for key in ("classes", "axioms", "complete", "outside", "outsideHorn", "hornOverBudget",
+                        "dlAttemptOver", "conclusions", "peakRssKib", "readMs", "tier"):
+                row[key] = sr.get(key)
+        j = judge.get((n, t), {})
+        row["sparklesOutcome"] = j.get("sparkles", {}).get("outcome")
+        row["koncludeOutcome"] = j.get("konclude", {}).get("outcome")
+        row["reference"] = j.get("reference")
+        rows.append(row)
+
+with open(os.path.join(out, "rows.jsonl"), "w") as f:
+    for row in rows:
+        f.write(json.dumps(row) + "\n")
+
+
+def fmt(x):
+    if x is None:
+        return "–"
+    if x >= 1000:
+        return f"{x:,.0f}"
+    if x >= 100:
+        return f"{x:.0f}"
+    if x >= 10:
+        return f"{x:.1f}"
+    return f"{x:.2f}"
+
+
+for t in (1, 4):
+    rs = [r for r in rows if r["threads"] == t and r.get("ratio")]
+    g = math.exp(sum(math.log(r["ratio"]) for r in rs) / len(rs)) if rs else None
+    gp = math.exp(sum(math.log(r["processRatio"]) for r in rs) / len(rs)) if rs else None
+    print(f"threads={t} files={len(rs)} geomean={g:.3f} median={statistics.median(r['ratio'] for r in rs):.3f}"
+          f" processGeomean={gp:.3f} slowerEveryRound={sum(r['slowerEveryRound'] for r in rs)}"
+          f" fasterEveryRound={sum(r['fasterEveryRound'] for r in rs)}")
+print()
+print("| Ontology | Threads | Sparkles ms | Konclude ms | Ratio | Slower every round | Sparkles process ms | Konclude process ms | Sparkles | Konclude |")
+print("|---|---:|---:|---:|---:|---|---:|---:|---|---|")
+for r in sorted(rows, key=lambda r: (r["name"], r["threads"])):
+    print(f"| `{r['name']}` | {r['threads']} | {fmt(r.get('sparklesMedianMs'))} | {fmt(r.get('koncludeMedianMs'))} | "
+          f"{fmt(r.get('ratio'))} | {'yes' if r.get('slowerEveryRound') else 'no'} | {fmt(r.get('sparklesProcessMedianMs'))} | "
+          f"{fmt(r.get('koncludeProcessMedianMs'))} | {r['sparklesOutcome']} | {r['koncludeOutcome']} |")

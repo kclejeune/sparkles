@@ -20,8 +20,8 @@ use super::merge::{
     at, diff, forbidden_member, merged, parse_path, path_string, prune, remove_at, set_at,
 };
 use super::{
-    KINDS, Kind, Providers, Resolved, SERVER_KINDS, kind, resolve, runtime, server_kind,
-    store_runtime,
+    KINDS, Kind, Providers, Resolved, SERVER_KINDS, kind, resolve_with_index_codec, runtime,
+    server_kind, store_runtime,
 };
 use crate::auth::Principal;
 use crate::http::{AdminBody, ApiResult, blocking, dataset, err, err_body, err_code};
@@ -62,7 +62,7 @@ pub fn routes() -> Router<Arc<AppState>> {
 
 /// A change to a kind's runtime layer.
 pub enum Write {
-    /// make the effective object equal to the body
+    /// replace the runtime layer for `index`, or set the effective object for other kinds
     Put(Bytes),
     /// merge the body into the runtime layer
     Patch(Bytes),
@@ -97,6 +97,9 @@ fn body_object(body: &[u8], kind: &Kind) -> ApiResult<Value> {
             "{f} is not allowed: providers are defined in the server's model configuration only"
         )));
     }
+    if super::index::is(kind) {
+        super::index::validate_layer(&v).map_err(|e| bad(format!("{}: {e}", kind.name)))?;
+    }
     Ok(v)
 }
 
@@ -109,8 +112,8 @@ fn etag_matches(if_match: &str, etag: &str) -> bool {
 }
 
 /// The runtime layer that `op` makes of `cur`'s (§6): `If-Match` checked, a `PUT`
-/// turned into the fields where the body differs from the declared and default layers,
-/// and the locks of §4.1 applied. A write that leaves a locked field alone or restates
+/// interpreted as a complete runtime layer for index settings or as a diff for other
+/// kinds, and the locks of §4.1 applied. A write that leaves a locked field alone or restates
 /// its value stores nothing for it, and any other is refused with `locked-by-config`.
 /// `owner` names the dataset, or the server, in the messages. The caller checks the
 /// effective object after the change and stores the layer.
@@ -162,6 +165,11 @@ pub(crate) fn plan(
             }
             new
         }
+        Op::Put(body) if super::index::is(kind) => {
+            // Keep explicit values even when they match the current base. Omitted
+            // and null values inherit the base again.
+            merged(&Value::Object(Map::new()), &body)
+        }
         Op::Put(mut body) => {
             if kind.name == "assistant"
                 && let Some(m) = body.as_object_mut()
@@ -169,15 +177,45 @@ pub(crate) fn plan(
                 // `GET /$/assistant/{ds}` adds it
                 m.remove("status");
             }
-            // a locked field left out keeps its value
-            for l in &cur.locked {
-                if at(&body, l).is_none()
-                    && let Some(v) = at(&cur.effective, l)
-                {
+            let evidence = super::evidence::is(kind);
+            let mut locked: Vec<_> = cur.locked.iter().collect();
+            let locked_values = if evidence {
+                // An omitted map or named policy inherits the whole value when locked.
+                locked.sort_by_key(|l| l.len());
+                &cur.base
+            } else {
+                &cur.effective
+            };
+            let mut omitted_policies = Vec::new();
+            for l in locked {
+                let Some(v) = at(locked_values, l) else {
+                    continue;
+                };
+                if evidence {
+                    // A field lock alone cannot supply a complete missing policy.
+                    if l.len() == 3 && !at(&body, &l[..2]).is_some_and(Value::is_object) {
+                        omitted_policies.push(path_string(l));
+                        continue;
+                    }
+                    // Leave an explicitly supplied non-object map for validation.
+                    if l.len() == 2 && at(&body, &l[..1]).is_some_and(|m| !m.is_object()) {
+                        continue;
+                    }
+                }
+                if at(&body, l).is_none() {
                     set_at(&mut body, l, v.clone());
                 }
             }
-            let target = (kind.normalize)(&body).map_err(bad)?;
+            if !omitted_policies.is_empty() {
+                return Err(locked_error_of(kind.name, &omitted_policies, owner));
+            }
+            let target = (kind.normalize)(&body).map_err(|e| {
+                if super::evidence::is(kind) {
+                    super::evidence::write_error(e)
+                } else {
+                    bad(e)
+                }
+            })?;
             let base = (kind.normalize)(&cur.base).unwrap_or_else(|_| cur.base.clone());
             diff(&base, &target).unwrap_or_else(|| Value::Object(Map::new()))
         }
@@ -220,7 +258,7 @@ pub(crate) fn plan(
 }
 
 /// The `409` of a write to locked fields of `kind`.
-fn locked_error_of(kind: &str, fields: &[String], owner: &str) -> crate::http::ApiError {
+pub(crate) fn locked_error_of(kind: &str, fields: &[String], owner: &str) -> crate::http::ApiError {
     let shown: Vec<&str> = fields
         .iter()
         .map(|f| if f.is_empty() { kind } else { f.as_str() })
@@ -285,21 +323,46 @@ pub async fn write(
 ) -> ApiResult<Resolved> {
     refuse_read_only(&st)?;
     let if_match = if_match(headers);
+    let ingest_confirmation = headers
+        .get("if-ingest-confirmation")
+        .map(|value| {
+            let value = percent_encoding::percent_decode(value.as_bytes()).decode_utf8_lossy();
+            serde_json::from_str::<Value>(&value)
+                .map_err(|_| bad("invalid If-Ingest-Confirmation header"))
+        })
+        .transpose()?;
+    if ingest_confirmation.is_some()
+        && (kind.name != super::ASSISTANT.name || !matches!(w, Write::Patch(_)))
+    {
+        return Err(bad(
+            "If-Ingest-Confirmation is for PATCH on assistant settings",
+        ));
+    }
     let op = op_of(w, kind)?;
+    let owner_dataset = (super::index::is(kind) && ds.store.is_branch())
+        .then(|| crate::http::main_dataset(&st, &ds.name))
+        .transpose()?;
     blocking(move || {
         let internal = |e: anyhow::Error| err(StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}"));
         let lock = st.settings.write_lock(&ds.name, kind);
         let _g = lock.lock();
+        // The same lock serializes model edits and declared settings reloads.
+        let model_lock = ingest_confirmation.as_ref().map(|_| st.settings.write_lock("", &super::MODELS));
+        let _model_guard = model_lock.as_ref().map(|lock| lock.lock());
         let models = st.models();
         let providers = Providers::Checked(models.as_deref());
         let declared = st.settings.declared();
         let rt = runtime(&st, &ds, kind).map_err(internal)?;
-        let cur = resolve(kind, &declared, &ds.name, rt, providers);
+        let current = super::index::current_codec(kind, &ds);
+        let cur = resolve_with_index_codec(kind, &declared, &ds.name, rt, providers, current);
         let owner = format!("/{}", ds.name);
         let new = plan(&cur, op, if_match.as_deref(), &owner)?;
-        let r = resolve(kind, &declared, &ds.name, new, providers);
+        let r = resolve_with_index_codec(kind, &declared, &ds.name, new, providers, current);
         if let Err(e) = &r.status {
             return Err(bad(format!("{}: {e}", kind.name)));
+        }
+        if let Some(confirmed) = ingest_confirmation {
+            check_ingest_confirmation(&cur, &r, models.as_deref(), &confirmed)?;
         }
         if super::prefixes::is(kind) {
             let n = super::prefixes::entries(&r.runtime);
@@ -311,7 +374,8 @@ pub async fn write(
             }
         }
         if r.runtime != cur.runtime {
-            store_runtime(&st, &ds, kind, &r.runtime).map_err(|e| {
+            let owner_dataset = owner_dataset.as_deref().unwrap_or(&ds);
+            store_runtime(&st, owner_dataset, kind, &r.runtime).map_err(|e| {
                 match e.downcast_ref::<sparkles::Error>() {
                     Some(sparkles::Error::Invalid(m)) => bad(m.clone()),
                     _ => internal(e),
@@ -321,6 +385,47 @@ pub async fn write(
         Ok(r)
     })
     .await
+}
+
+fn check_ingest_confirmation(
+    cur: &Resolved,
+    next: &Resolved,
+    models: Option<&crate::models::Models>,
+    confirmed: &Value,
+) -> ApiResult<()> {
+    let fields = ["enabled", "ingest", "send"].map(|field| {
+        let path = vec![field.to_string()];
+        json!([
+            field,
+            cur.effective[field],
+            cur.sources.get(&path).copied().unwrap_or("default")
+        ])
+    });
+    let mut recipients = Vec::new();
+    if let Some(models) = models
+        && let Ok(s) =
+            serde_json::from_value::<crate::assistant::AssistantSettings>(next.effective.clone())
+        && s.enabled
+        && s.ingest
+    {
+        for p in crate::assistant::configured_extract_pairs(models, &s) {
+            if s.send_to(&p.provider) >= crate::assistant::Send::Documents {
+                recipients.push([p.provider, p.model]);
+            }
+        }
+    }
+    let revision = models.map(|m| m.revision.to_string());
+    if recipients.is_empty()
+        || *confirmed
+            != json!({ "fields": fields, "recipients": recipients, "modelRevision": revision })
+    {
+        return Err(err_code(
+            StatusCode::PRECONDITION_FAILED,
+            "precondition-failed",
+            "the ingestion settings or document recipients changed: review the changes again",
+        ));
+    }
+    Ok(())
 }
 
 /// A settings write on a read-only server (`serve --read-only`) is refused as other
@@ -358,6 +463,49 @@ fn with_etag(r: &Resolved, dataset: &str) -> Response {
     tagged(Json(r.json(dataset)).into_response(), &r.etag)
 }
 
+fn evidence_response(state: super::evidence::EvidenceState, dataset: &str) -> ApiResult<Response> {
+    Ok(tagged(
+        Json(state.json(dataset)?).into_response(),
+        &state.resolved.etag,
+    ))
+}
+
+async fn write_kind(
+    st: Arc<AppState>,
+    ds: Arc<Dataset>,
+    kind: &'static Kind,
+    w: Write,
+    headers: &HeaderMap,
+    principal: &Principal,
+) -> ApiResult<Response> {
+    if super::index::is(kind) && !principal.admin_everywhere(&ds.name) {
+        return Err(err(
+            StatusCode::FORBIDDEN,
+            "changing index settings requires admin on the whole dataset",
+        ));
+    }
+    if super::evidence::is(kind) {
+        refuse_read_only(&st)?;
+        let if_match = if_match(headers);
+        let op = op_of(w, kind)?;
+        return blocking(move || {
+            let state = super::evidence::write_c19(&st, &ds, op, if_match.as_deref())?;
+            evidence_response(state, &ds.name)
+        })
+        .await;
+    }
+    let r = write(st, ds.clone(), kind, w, headers).await?;
+    Ok(with_etag(&r, &ds.name))
+}
+
+/// Whether `p` may read the `evidence` settings of `ds` (C25 decision 7: needs `admin`).
+fn can_read_evidence(p: &Option<Extension<Principal>>, ds: &str) -> bool {
+    match p {
+        None => true,
+        Some(Extension(p)) => p.can(ds, crate::auth::Level::Admin),
+    }
+}
+
 fn tagged(mut resp: Response, etag: &str) -> Response {
     if let Ok(v) = HeaderValue::from_str(etag) {
         resp.headers_mut().insert(header::ETAG, v);
@@ -378,18 +526,26 @@ async fn status(State(st): St) -> Json<Value> {
     Json(st.settings.status_json(&st))
 }
 
-async fn get_all(State(st): St, Path(name): Path<String>) -> ApiResult<Json<Value>> {
+async fn get_all(
+    State(st): St,
+    Path(name): Path<String>,
+    p: Option<Extension<Principal>>,
+) -> ApiResult<Json<Value>> {
     let ds = dataset(&st, &name)?;
+    let allow_evidence = can_read_evidence(&p, &ds.name);
     blocking(move || {
-        let kinds: Map<String, Value> = KINDS
+        let kinds = KINDS
             .iter()
+            .filter(|k| allow_evidence || !super::evidence::is(k))
             .map(|k| {
-                (
-                    k.name.to_string(),
-                    super::resolved(&st, &ds, k).json(&ds.name),
-                )
+                let value = if super::evidence::is(k) {
+                    super::evidence::inspect(&st, &ds).and_then(|state| state.json(&ds.name))?
+                } else {
+                    super::resolved(&st, &ds, k).json(&ds.name)
+                };
+                Ok((k.name.to_string(), value))
             })
-            .collect();
+            .collect::<ApiResult<Map<String, Value>>>()?;
         Ok(Json(json!({ "dataset": ds.name, "kinds": kinds })))
     })
     .await
@@ -402,15 +558,19 @@ async fn get_kind(
     let ds = dataset(&st, &name)?;
     let kind = kind_of(&kind)?;
     blocking(move || {
+        if super::evidence::is(kind) {
+            return evidence_response(super::evidence::inspect(&st, &ds)?, &ds.name);
+        }
         let rt = runtime(&st, &ds, kind)
             .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}")))?;
         let models = st.models();
-        let r = resolve(
+        let r = resolve_with_index_codec(
             kind,
             &st.settings.declared(),
             &ds.name,
             rt,
             Providers::Checked(models.as_deref()),
+            super::index::current_codec(kind, &ds),
         );
         Ok(with_etag(&r, &ds.name))
     })
@@ -421,24 +581,24 @@ async fn put_kind(
     State(st): St,
     Path((name, kind)): Path<(String, String)>,
     headers: HeaderMap,
+    Extension(principal): Extension<Principal>,
     AdminBody(body): AdminBody,
 ) -> ApiResult<Response> {
     let ds = dataset(&st, &name)?;
     let kind = kind_of(&kind)?;
-    let r = write(st, ds.clone(), kind, Write::Put(body), &headers).await?;
-    Ok(with_etag(&r, &ds.name))
+    write_kind(st, ds, kind, Write::Put(body), &headers, &principal).await
 }
 
 async fn patch_kind(
     State(st): St,
     Path((name, kind)): Path<(String, String)>,
     headers: HeaderMap,
+    Extension(principal): Extension<Principal>,
     AdminBody(body): AdminBody,
 ) -> ApiResult<Response> {
     let ds = dataset(&st, &name)?;
     let kind = kind_of(&kind)?;
-    let r = write(st, ds.clone(), kind, Write::Patch(body), &headers).await?;
-    Ok(with_etag(&r, &ds.name))
+    write_kind(st, ds, kind, Write::Patch(body), &headers, &principal).await
 }
 
 #[derive(Deserialize)]
@@ -454,12 +614,12 @@ async fn delete_kind(
     State(st): St,
     Path((name, kind)): Path<(String, String)>,
     headers: HeaderMap,
+    Extension(principal): Extension<Principal>,
     Query(q): Query<FieldParam>,
 ) -> ApiResult<Response> {
     let ds = dataset(&st, &name)?;
     let kind = kind_of(&kind)?;
-    let r = write(st, ds.clone(), kind, Write::Delete(q.field), &headers).await?;
-    Ok(with_etag(&r, &ds.name))
+    write_kind(st, ds, kind, Write::Delete(q.field), &headers, &principal).await
 }
 
 // ------------------------------------------------------ server-wide kinds (§11.3) ------

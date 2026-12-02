@@ -393,6 +393,7 @@ async fn brief_names_expiring_scratch_branches() {
         held: None,
         grant: None,
         preparation: None,
+        stored_writes: None,
     };
     let args = json!({"dataset": "org", "scope": "project", "projectKey": "github.com/acme/shop"});
     let out = tokio::task::block_in_place(|| {
@@ -401,6 +402,7 @@ async fn brief_names_expiring_scratch_branches() {
     let v = match out {
         Ok(Outcome::Structured(v)) => v,
         Ok(Outcome::Text(t)) => panic!("{t}"),
+        Ok(Outcome::Retained(p)) => panic!("{}", p.as_str()),
         Err(e) => panic!("{}", e.message),
     };
     assert!(

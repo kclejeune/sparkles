@@ -1,0 +1,52 @@
+{
+  "axioms": 135031,
+  "classes": 51986,
+  "coldStageMs": [
+    234.345425,
+    218.21424100000002,
+    215.739714,
+    212.067814,
+    212.160723
+  ],
+  "coldTotalMs": [
+    855.288769,
+    789.504952,
+    789.694703,
+    788.301472,
+    784.238036
+  ],
+  "contentFingerprint": "sha256:ef49837442bc4bb1e73e19365d34ab588cf327e192912f02024807536d2a4140",
+  "elOnly": false,
+  "label": "go.ofn",
+  "loadMs": 452.107954,
+  "maxRssKib": 497600,
+  "medianColdStageMs": 215.739714,
+  "medianColdTotalMs": 789.504952,
+  "medianReloadClassifyMs": 517.3474580000001,
+  "medianReloadKeptMs": 15.707586999999998,
+  "nodes": 51988,
+  "parityOk": true,
+  "parseMs": 103.722605,
+  "persistedBytes": 3110298,
+  "quads": 267499,
+  "reloadClassifyMs": [
+    501.575499,
+    517.3474580000001,
+    517.391335,
+    515.679295,
+    518.8153920000001
+  ],
+  "reloadKeptMs": [
+    15.675694,
+    15.93967,
+    15.707586999999998,
+    15.667878,
+    15.713778000000001
+  ],
+  "rounds": 5,
+  "speedupStageVsReloadKept": 13.73474576330534,
+  "speedupTotalVsReloadClassify": 1.5260632671360297,
+  "speedupTotalVsReloadKept": 50.262650272126464,
+  "threads": 8,
+  "unsatisfiable": 0
+}

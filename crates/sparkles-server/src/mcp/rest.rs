@@ -320,6 +320,7 @@ async fn run(
         grant: crate::server_memory::current_grant(),
 
         preparation: None,
+        stored_writes: None,
     };
     let server = McpServer::new(st.clone(), config(&st, mode));
     let out = if mode == Mode::Internal {
@@ -350,5 +351,10 @@ async fn run(
         Ok(Ok(Outcome::Text(t))) => {
             Ok(([(header::CONTENT_TYPE, "application/json")], t).into_response())
         }
+        Ok(Ok(Outcome::Retained(p))) => Ok((
+            [(header::CONTENT_TYPE, "application/json")],
+            p.as_str().to_string(),
+        )
+            .into_response()),
     }
 }

@@ -53,6 +53,7 @@ pub mod syntax;
 mod validate;
 pub mod vocab;
 
+pub use data::with_gate_cancel;
 pub use nodeeval::{eval_expression, eval_expression_in_graph};
 pub use nodeexpr::ExprId;
 pub use path::PropertyPath;
@@ -61,8 +62,8 @@ pub use shapes::{Constraint, GroupInfo, NodeKind, Shape, ShapeInfo, Shapes, Targ
 pub use sparkles_core::io::RdfFormat;
 pub use syntax::ShapesSyntax;
 pub use validate::{
-    TooManyResults, ValidateOptions, shapes_for_class, shapes_for_node, validate, validate_node,
-    validate_nodes,
+    TooManyResults, ValidateOptions, shapes_for_class, shapes_for_node, validate,
+    validate_controlled, validate_node, validate_nodes,
 };
 
 /// Lexical validity of an XSD literal (as used by `sh:datatype`; see [`sparkles_core::xsd`]).

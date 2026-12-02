@@ -630,7 +630,7 @@ impl Drop for Run<'_> {
         }
         s.compaction.reserved.store(0, Ordering::Relaxed);
         if self.dir.is_some() {
-            s.quota.exclude(None);
+            s.quota.exclude(s.dataset_id, None);
         }
         s.compaction.running.store(false, Ordering::Release);
     }
@@ -672,7 +672,7 @@ impl CatchUp {
             .ok_or_else(|| Error::Corrupt(format!("compaction: dangling id {id:?}")))?;
         let n = match self.gen_.vocab.find(&key) {
             Ok(i) => Id::vocab(i),
-            Err(_) => Id::delta(self.gen_.dvocab.insert(&key)?),
+            Err(_) => self.gen_.intern_delta_key(&key)?,
         };
         self.ids.insert(id.0, n);
         Ok(n)
@@ -714,7 +714,7 @@ impl CatchUp {
                     .gen_
                     .perm(Perm::Spo)
                     .contains(&self.cache, &Perm::Spo.to_key(&n))?;
-                apply(&mut self.delta, &n, *op == WAL_INSERT, in_base);
+                apply(&self.gen_, &mut self.delta, &n, *op == WAL_INSERT, in_base);
                 translated.push((*op, n));
             }
             // WAL_FLAG_ANNOTATED is not carried: the commits copied here were durable,
@@ -1168,9 +1168,10 @@ impl Store {
                 tmp,
             )
         };
+        let build = (relink.is_none()).then(|| self.build_options(&snap0.generation));
         if self.root.is_some() {
             run.dir = Some(dir.clone());
-            self.quota.exclude(Some(&dir));
+            self.quota.exclude(self.dataset_id, Some(&dir));
             // Marks the directory as this dataset's unfinished build. Earlier releases
             // remove a marked directory at open, and this one removes every
             // generation newer than CURRENT (see `history::remove_newer_generations`).
@@ -1187,10 +1188,14 @@ impl Store {
             Some((main, source)) => self
                 .build_relinked(main, source, &snap0, &dir, &name, next_bnode, o)
                 .map(|meta| (meta, How::Relink)),
-            None => match &pool {
-                Some(p) => p.install(|| self.build_new(&snap0, &dir, next_bnode, o, mode)),
-                None => self.build_new(&snap0, &dir, next_bnode, o, mode),
-            },
+            None => {
+                let build = build.expect("a rebuild has captured build options");
+                let write = || self.build_new(&snap0, &dir, next_bnode, o, mode, build);
+                match &pool {
+                    Some(p) => p.install(write),
+                    None => write(),
+                }
+            }
         }?;
         let mut build = tb.elapsed();
         self.failpoint("compact-built");
@@ -1200,18 +1205,8 @@ impl Store {
             p(RELINK_CATCHING_UP);
         }
         // the first rebuild of a linked branch adds a full index: refused over the quota
-        if snap0.generation.link.is_some()
-            && let (Some(limit), Some(root)) = (self.quota.limit(), &self.root)
-        {
-            let ds_root = super::link::dataset_root_of(root)?;
-            let projected = dir_size(&ds_root);
-            if projected > limit {
-                return Err(Error::BudgetExceeded(crate::Budget {
-                    kind: crate::BudgetKind::DatasetBytes,
-                    limit,
-                    requested: projected,
-                }));
-            }
+        if snap0.generation.link.is_some() {
+            self.quota.check_linked_compaction(self.dataset_id)?;
         }
         let persistent = self.root.is_some();
         let mut gen_ = match super::link::read_link(&dir)? {
@@ -1358,7 +1353,9 @@ impl Store {
         if cancelled() {
             return Err(Error::Cancelled);
         }
-        cu.sync(&mut w.vocab_sync)?;
+        if let Some(g) = &self.group {
+            cu.sync(&mut g.vocab.lock())?;
+        }
         w.next_bnode = w.next_bnode.max(cu.next_bnode);
         let new_no = commit::generation_number(&name);
         if let Some(root) = &self.root {
@@ -1401,7 +1398,13 @@ impl Store {
                 &mut w,
                 &gen_,
                 NextLog {
-                    wal: cu.wal.take().expect("a persistent store has a log"),
+                    wal: Arc::new(
+                        cu.wal
+                            .take()
+                            .expect("a persistent store has a log")
+                            .into_inner()
+                            .map_err(|e| e.into_error())?,
+                    ),
                     tail: wal::Tail::new(cu.wal_len, cu.wal_len),
                     len: cu.wal_len,
                     index,
@@ -1427,7 +1430,9 @@ impl Store {
         #[cfg(feature = "text")]
         if let Some(job) = self.text_recovery.load_full().filter(|j| j.pending()) {
             job.changed_generation();
-            new_snap.text = Some(job.view(new_snap.commit));
+            if self.text.load().is_none() {
+                new_snap.text = Some(job.view(new_snap.commit));
+            }
         }
         self.switch_geo_locked(&mut new_snap, &view, geo);
         let quads = new_snap.len();
@@ -1492,6 +1497,7 @@ impl Store {
 
     /// Write the generation of `snap` to `dir`: partially when `mode` allows it and the
     /// delta suits it, else in full.
+    #[allow(clippy::too_many_arguments)]
     fn build_new(
         &self,
         snap: &Snapshot,
@@ -1499,15 +1505,24 @@ impl Store {
         next_bnode: u64,
         o: &CompactOptions,
         mode: PartialMode,
+        build: crate::builder::BuildOptions,
     ) -> Result<(IndexMeta, How)> {
         let codec = snap.generation.vocab_codec();
         let why = match mode {
             PartialMode::Off => "partial compaction is off".to_string(),
             // a partial compaction copies the vocabulary as it is
-            _ if self.opts.build.vocab_codec.is_some_and(|c| c != codec) => format!(
+            _ if build.vocab_codec != Some(codec) => format!(
                 "the vocabulary codec changes from {codec} to {}",
-                self.opts.build.vocab_codec.unwrap()
+                build.vocab_codec.expect("the build has a vocabulary codec")
             ),
+            _ if build.patterns
+                && snap.generation.patterns.file.is_none()
+                && (snap.generation.meta.patterns.is_none()
+                    || snap.generation.patterns.missing.as_deref()
+                        == Some(crate::patterns::DISABLED_FOR_BUILD)) =>
+            {
+                "the previous generation has no predicate patterns to update".into()
+            }
             _ => match partial::plan(snap) {
                 Err(why) => why,
                 Ok(plan)
@@ -1531,7 +1546,7 @@ impl Store {
                         dir,
                         next_bnode,
                         self.prefixes(),
-                        self.opts.build.patterns,
+                        build.patterns,
                         &interrupt,
                     )?;
                     interrupt()?;
@@ -1545,7 +1560,7 @@ impl Store {
                 }
             },
         };
-        let meta = self.build_compacted(snap, dir, next_bnode, o)?;
+        let meta = self.build_compacted(snap, dir, next_bnode, o, build)?;
         Ok((meta, How::Full(why)))
     }
 
@@ -1642,12 +1657,9 @@ impl Store {
         dir: &Path,
         next_bnode: u64,
         o: &CompactOptions,
+        mut bopts: crate::builder::BuildOptions,
     ) -> Result<IndexMeta> {
-        let mut bopts = self.opts.build.clone();
         bopts.first_bnode = next_bnode;
-        bopts
-            .vocab_codec
-            .get_or_insert(snap.generation.vocab_codec());
         if let Some(t) = o.threads {
             bopts.threads = t.max(1);
         }
@@ -1751,7 +1763,7 @@ fn relink_id(generation: &Generation, key: &[u8]) -> Result<Id> {
     if let Ok(id) = generation.vocab.find(key) {
         return Ok(Id::vocab(id));
     }
-    Ok(Id::delta(generation.dvocab.insert(key)?))
+    generation.intern_delta_key(key)
 }
 
 /// Read a dataset's `compaction.json` (`None` without one).

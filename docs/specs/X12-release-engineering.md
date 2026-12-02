@@ -1,6 +1,6 @@
 # X12: Distribution and format compatibility
 
-> **Status:** partially implemented (Phase 3 and Phase 4a)
+> **Status:** implemented in part (Phase 3 and Phase 4a)
 >
 > **Phases:** Phase 3 shipped: the on-disk format policy with older-format fixtures,
 > in-place upgrades and `sparkles migrate`. Phase 1 is one release workflow for every
@@ -254,7 +254,8 @@ locking whose semantics differ from `flock`.
 |---|---|---|---|
 | Dataset | `dataset.json` | `format` 1 and `minimumReader`, read up to `DATASET_READER` 5 (`commit.rs`) | primary |
 | Generation index | `gen-*/meta.json` and the index files | `format_version`, must equal `FORMAT_VERSION` 2 (`builder.rs`) | primary |
-| Vocabulary | `vocab.idx` (`SPKVIDX1`), numeric vocabulary (`SPKVNUM2`) | magic | primary |
+| Vocabulary | `vocab.idx` (`SPKVIDX1`) | magic | primary |
+| Numeric vocabulary column | `gen-*/vocab.num` (`SPKVNUM4`) | magic `SPKVNUM4`; another version is ignored so queries decode from the vocabulary, and compaction or `vocab-index` rebuilds it | derived |
 | Delta vocabulary | `delta.vocab` | framed header `\x89SDV`, `VERSION` 2, or legacy without a header | primary |
 | Write-ahead log | `wal.log` | A 33-byte header record starts with `\x89SPKWAL\n` and version 1. Headerless logs are version 0. Commit-record flag bits in byte 27 are added compatibly. A headerless log is strictly framed from the offset in the additive `walStrictFrom` member of its generation's `commit.json`. The member needs no reader version, because a release that ignores it reads the log by its old rules. | primary |
 | Commit catalog | `commits.bin` | magic `SPKCMTS\0`, 64-byte records, flag bits added compatibly | primary |
@@ -393,7 +394,7 @@ at the commit that introduces this test, labelled with that commit.
 |---|---|---|
 | HTTP | Paths, methods, parameters, request and response members, status codes and error `code`s in `docs/openapi.json` | The text of error messages, members marked `x-sparkles-experimental`, the UI's private routes |
 | SPARQL and Fuseki | Behaviour that matches Jena and Fuseki | Deliberate differences listed in COMPARISON.md, which change only with a CHANGELOG entry |
-| CLI | Subcommand names, flags, exit codes, `--format json` output | Human-readable output, hidden flags such as `--no-group-commit-idle-direct` |
+| CLI | Subcommand names, flags, exit codes, explicit machine output such as `--format json` and `--results` | Human-readable output, hidden flags such as `--no-group-commit-idle-direct` |
 | Rust | Public items of `sparkles` and `sparkles-client` | `sparkles-core` and the other internal crates, which are published only as dependencies |
 | Python, JVM, Node | Public API of the packages | Modules and classes whose names start with `_` or are under `internal` |
 | MCP | Tool names, input schemas and output members | Tool descriptions |
@@ -427,8 +428,9 @@ warning on standard error, and the bindings emit their language's deprecation wa
 * **JVM.** The compatibility job (`jvm-bindings.yml`, Java 17 with Jena 5.6.0 and Java 21
   with Jena 6.2.0) stays, and a binary compatibility check of `sparkles-jena` against
   the last release's jar is added.
-* **CLI.** `tests/cli_docs.rs` stores the clap command tree of the last release as JSON
-  and fails on a removed subcommand or flag.
+* **CLI.** A test serializes the standard build's clap command tree for comparison
+  with the last release's tree. Source-build process scenarios in `tests/cli_docs.rs`
+  check machine payloads, stdout and stderr separation, and exit status.
 
 ### 5.4 Wire formats inside the bindings
 
@@ -887,6 +889,14 @@ Phase 4c retains deprecation signals, broader CLI JSON and exit-code coverage, M
 metric release guards and release/install integration. Phase 4 is incomplete, and
 Phases 1 and 2 remain separate release and platform work.
 
+The first item 60 process scenarios record the behavior of
+`295c4455ef6f1c834fe0bc75ea4f70b6de73aa1e`. They cover explicit query formats and
+stream failures, local and remote update receipts and refusals, integrity report
+statuses, and file and stored map runs through the current and legacy spellings.
+Builds without `auth` exercise local operations and check that remote calls refuse
+before sending a request. The [development guide](../DEVELOPMENT.md#implemented-compatibility-checks)
+lists the commands and captured outcomes. The HTTP and CLI tree inventories continue
+to use the separate Phase 4a bootstrap.
 
 The baseline exposed a pre-existing rename-response description error. The successful
 rename body's schema had been placed directly under OpenAPI `content`, where a media

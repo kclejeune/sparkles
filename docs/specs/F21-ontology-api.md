@@ -164,7 +164,7 @@ the binding does not implement `OntModel` natively.
 | `POST /$/ontology/{ds}/check` with `{"graph", "imports", "profiles": ["el","ql","rl"]}` | One report per profile (§6.5). |
 | `POST /$/ontology/{ds}/axioms` with `{"graph", "add": [...], "remove": [...]}` | Applies axioms in JSON form as one commit and answers with the receipt. Takes `dryRun` (C15) and `If-Match`. |
 
-`sparkles ontology summary|axioms|check|edit` runs the same operations against `--loc` or
+`sparkles ontology summary|axioms|entities|entity|check|edit` runs the same operations against `--loc` or
 `--server`, and `sparkles ontology check FILE` checks a file offline. `check` exits with
 status 1 when an ontology is outside a requested profile.
 
@@ -599,6 +599,16 @@ capabilities and remaining work are described by the spec status and Outcome.
 
 ## Outcome
 
+The adopted ontology API includes typed axiom and inferred named-class reads,
+functional and Manchester expression or frame syntax, and term and hierarchy
+operations across the API, CLI and MCP where those operations are exposed. Items
+565 and 578 delivered inferred reads and entity reports on MCP and CLI. Items
+586 and 661 added classification over MCP and DL Query and Manchester parsing
+over MCP and CLI. Full Manchester documents,
+broad refactoring and semantic diffs remain open. The [Wave G roadmap](../ROADMAP.md#wave-g-evidence-gated-breadth-and-distributed-operation)
+assigns locality extraction, semantic SSSOM certification and coverage-aware
+first-order or SMT export to items 1731, 1733 and 1734.
+
 Phase 1 is delivered as roadmap item 71, Phase 2 as roadmap item 537 and Phase 3 as
 roadmap item 538.
 
@@ -617,7 +627,8 @@ and stream bounded lexical pages for classes and object/data properties. Named i
 types include the materialized indirect types, with the existing mapper and admission
 limits. Term statements and axioms retain inferred-graph provenance. These reads do not
 turn F18 fact witnesses into arbitrary-axiom explanations or answer from the class-only
-kept classifier. General classifier-backed entity/axiom reads remain under item 588.
+kept classifier. The kept classifier's named-class entity and axiom reads are item 588's
+`classification=kept` selector, described in F24's Outcome.
 The exact selectors, source metadata and refusal behavior are documented in the
 [ontology API reference](../API.md#ontology).
 
@@ -656,9 +667,10 @@ adds the handle `ds.ontology()`, which opens a snapshot's ontology, checks it, e
 and removes entities. The server builds it by default. `GET /$/ontology/{ds}`,
 `GET /$/ontology/{ds}/axioms`, `POST /$/ontology/{ds}/check` and
 `POST /$/ontology/{ds}/axioms` serve it with the caller's grants through the server's
-`CallerContext`. `sparkles ontology summary|axioms|check|edit` works on a database
+`CallerContext`. `sparkles ontology summary|axioms|entities|entity|check|edit` works on a database
 directory or a server, and `sparkles ontology check FILE` checks a file without a
-database.
+database. Local `--loc` CLI reads do not load a server import map, whereas HTTP and MCP
+reads resolve dataset import-map entries and catalog vocabularies.
 
 The tests cover acceptance examples A1 to A5, the QL half of A6 and the graph-view half
 of A8. `mise run test:owl` reads the 335 W3C OWL 2 test cases that have an RDF/XML
@@ -715,15 +727,18 @@ writes before it commits. `SparklesOnt` also runs the native operations over one
 **Reads with inferences.** A read with `inferences` adds the graph
 `urn:x-sparkles:inferred` to the graphs read while the dataset records a
 materialization. The flag is `OntologyRequest::inferences` in Rust, `inferences=true` on
-the summary, axioms and check routes, and an argument of that name in the bindings. An
-axiom listing about an entity then includes the materialized closure, such as the
+the summary, axioms, entities, entity and check routes, `--inferences` on
+`sparkles ontology summary`, `axioms`, `entities`, `entity` and `check`, `inferences` on
+the MCP tools `ontology_axioms`, `ontology_entities` and `ontology_entity`, and an
+argument of that name in the bindings. An
+axiom listing or entity report then includes the materialized closure, such as the
 transitive superclasses of a class. `Opened::inferences` and the answers' `inferences`
 member give the materialization's profile and the freshness at the state read, which is
 the staleness that the `Sparkles-Inferences` header gives a query. Without a
 materialization the read covers the asserted axioms and says that it included no
 inferences. It never runs the reasoner. An axiom that the inferred graph holds names that
-graph among its origins. Edits and diffs refuse the flag, since they change and compare
-the asserted axioms.
+graph among its origins. Edits, classifications, offline file checks and diffs refuse the
+flag, since they change, classify or compare the asserted axioms.
 
 **The OWL 2 RL warning.** A materialization under `owl-rl` reads the terminology of its
 input graphs and their dataset imports in the state it reads, once it holds the writer
@@ -859,10 +874,12 @@ annotations and, for each kind, the accessors of that kind, with each expression
 functional-style syntax and in its JSON form. With `assertions`, it streams the
 instances of a class and the types, equalities, inequalities and property assertions of
 an individual from the store, at most `limit` of each. Each stream reports an assertion
-once for every graph that holds it. Python's `Dataset.ontology`, Node.js's `dataset.ontology`
-and the JVM's `SparklesOnt` and `DatasetGraphSparkles.ontology()` have both operations.
+once for every graph that holds it. Python's `Dataset.ontology`, Node.js's `dataset.ontology`,
+the JVM's `SparklesOnt` and `DatasetGraphSparkles.ontology()`, the CLI commands
+`sparkles ontology entities` and `sparkles ontology entity`, and the read-only MCP tools
+`ontology_entities` and `ontology_entity` have both operations, with caller-scoped graph
+visibility, result byte budgets on MCP and optional materialized `inferences` reads.
 The JVM's `SparklesOnt` also gains `removeEntity`, which the bindings table now lists.
-The CLI and the MCP tool do not have the two operations, roadmap item 578.
 
 Python's `sparkles.owl` and Node.js's `owl` namespace hold typed constructors named
 after the functional-style forms, one for each of the 37 axiom types and each class
@@ -910,11 +927,13 @@ OWL 2 test cases agree as before, and profile tests cover each datatype and face
 
 ### Classification
 
-Roadmap item 580 adds OWL 2 EL classification to the handle as F24's first phase.
+Item 580 first delivered OWL 2 EL classification through the handle. The current
+classifier selects supported native tiers from the input.
 `OntologyScope::classify` classifies the ontology that `open` reads, and the wire
 operation `classify` and `POST /$/ontology/{ds}/classify` answer it in the same JSON form
-for every surface. The handle keeps one classification per dataset and reuses it
-incrementally when the ontology changes. [F24's Outcome](F24-owl-classification/SPEC.md#outcome)
+for every surface. CLI and MCP expose classification and axiom operations. The
+handle retains four independent slots scoped by assertion inclusion and EL mode,
+reuses compatible state on eligible edits, and reads pinned named-class results. [F24's Outcome](F24-owl-classification/SPEC.md#outcome)
 describes the classifier.
 
 A classification can write its direct taxonomy into a named graph through the handle's
@@ -1088,7 +1107,7 @@ These phases belong to [ROADMAP](../ROADMAP.md) item 457, the ontology workbench
 
 **Module extraction and import refresh.** Extract syntactic locality modules (top, bot, star) and MIREOT term lists into import graphs and refresh them against a new source version. It is the standard OBO way to manage imports. It depends on item 71.
 
-**Ontology release pipeline.** Run checks, reason, produce ODK base, full and simple artifacts in chosen syntaxes, bump the version IRI, take a named snapshot and publish files as a durable job from a branch head. It follows ODK and OBO practice and makes Sparkles the ontology build system. It depends on item 339.
+**Ontology release pipeline.** Run checks, reason, produce ODK base, full and simple artifacts in chosen syntaxes, bump the version IRI, take a named snapshot and publish files as a durable job from a branch head. It follows ODK and OBO practice and needs a specialized consumer of the [durable job substrate](C26-durable-jobs-and-delivery.md#outcome).
 
 **ROBOT templates and DOS-DP patterns.** Read ROBOT template strings and DOS-DP YAML patterns over CSV or TSV to generate axioms, using the Manchester parser. CSVW, Tarql and RML produce triples, not axioms. It depends on item 71.
 

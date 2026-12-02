@@ -199,6 +199,39 @@ mixed. The cursor also holds much less. At 10.5M its ledger peaked at 2.2 MB for
 102.1 MB. A full sort stays eager by default, because the in-memory cursor sort holds its
 whole input with decoded keys, 580 MB in the ledger against 31 MB eagerly.
 
+<a id="charged-distinct-buffers"></a>
+
+#### DISTINCT on charged buffers
+
+DISTINCT keeps its set in `Charged` buffers, which take their charge from their own
+allocations ([X19](../../specs/X19-charged-buffers/SPEC.md#distinct)). This comparison
+ran the build before that change, 74f229b9, as A against 62f72e53 as B on `forge`, at
+1.05M quads with one Rayon thread and no budget that binds. Each mode ran 8 rounds of
+A, B, B, A with a fresh pinned server per process and 20 timed requests per query, both
+passes were valid with a same-binary spread of 1.9% and 2.8%, and both builds returned
+the same answers. The table gives median server execution times and the ratio of B to
+A. A bold ratio was above 1 in every round, or below 1 in every round for a gain.
+
+| 1.05M, ms | Streamed, A | Streamed, B | Ratio | Automatic, A | Automatic, B | Ratio |
+|---|---:|---:|---:|---:|---:|---:|
+| `distinct-one`, DISTINCT of one column | 2.92 | 2.85 | **0.975** | 2.98 | 2.98 | 1.000 |
+| `distinct-two`, DISTINCT of two columns of a join | 6.54 | 6.59 | **1.008** | 7.66 | 7.69 | 1.004 |
+| `distinct-two-wide`, DISTINCT of two columns of a two-hop join | 32.3 | 33.4 | **1.033** | 41.6 | 41.7 | 1.001 |
+| `distinct-join`, DISTINCT of one column of a join | 3.79 | 3.80 | 1.002 | 3.63 | 3.63 | 1.000 |
+| `class-predicate-list`, DISTINCT predicates of a class | 0.935 | 0.903 | **0.965** | 0.938 | 0.906 | **0.965** |
+| `class-predicates`, COUNT(DISTINCT) per predicate of a class | 0.944 | 0.915 | **0.970** | 0.946 | 0.914 | **0.966** |
+
+*Measured on forge.*
+
+Streamed `distinct-two` takes 51 µs longer and streamed `distinct-two-wide` 1.07 ms
+longer, and [roadmap item 1237](../../ROADMAP.md) holds both costs with their recovery.
+In the streamed `distinct-two-wide` pass the processes of B took 32.2 to 33.8 ms by
+median and those of A 31.0 to 33.6 ms, with no trend across the run. The same query
+under automatic execution shows no difference. `distinct-obj` and `predicate-subjects`
+take 4 to 9 µs, below what this harness resolves, and showed no slowdown. The
+[run record](records/charged-distinct-2026-11-20/README.md) holds the samples, the
+answers and the host's frequency and memory readings.
+
 <a id="automatic-exists"></a>
 
 #### Groupings with EXISTS
@@ -306,6 +339,39 @@ except eager `optional-cond`, which was faster on B in every round. With
 `merge_left_join` off both builds hash. Over two rounds, resampling the medians of
 their server processes gave a 95% interval that reaches 1.0 on every query except
 streamed `knows-fail`, 305.3 ms on B against 302.5 ms on A, which item 1143 holds.
+
+With `merge_pair_conditions` on by default, an eligible single-key conditional merge
+OPTIONAL in the cursor tests its condition on the pairs decided by the loaded right batch
+before copying output rows. A quiet comparison on `atlas` measured forced streaming at
+10.5M quads with one Rayon thread, `--result-cache-mb 0`, six A, B, B, A rounds and twelve
+timed requests per query per process, comparing preceding base `fc7b0bb9` against the
+integrated candidate merging `445a7f11` into `fc7b0bb9` (tree `40c5aaaf`), comparing the
+candidate with `merge_pair_conditions` off against on, and checking `fc7b0bb9` against
+itself. All five queries agreed across all three arms across 4,320 timings and 360 answer
+checks, with four distinct answer digests because `class-exists` and `class-fail` return
+the same answer. The [run record](records/conditional-merge-atlas-445a7f11/README.md)
+holds the samples, answers, queries and scripts.
+
+| Forced streaming, 10.5M quads, one Rayon thread | Base (ms) | Cand (ms) | Cand / base | Off (ms) | On (ms) | On / off |
+|---|---:|---:|---:|---:|---:|---:|
+| `class-exists` (control) | 29.37 | 29.47 | 1.0031 | 29.35 | 29.38 | 1.0009 |
+| `class-fail` | 76.12 | 76.71 | 1.0078 | 76.71 | 76.75 | 1.0005 |
+| `knows-exists` | 169.22 | 130.64 | **0.7720** | 165.74 | 130.60 | **0.7880** |
+| `knows-fail` | 197.15 | 145.41 | **0.7375** | 194.07 | 145.37 | **0.7491** |
+| `knows-mixed` | 646.09 | 603.50 | **0.9341** | 641.95 | 602.85 | **0.9391** |
+
+*Measured on `atlas`.*
+
+All three `knows-*` queries improved in every round of both comparisons. The same-binary
+check of `fc7b0bb9` against itself ranged from 0.9991 to 1.0008 across all five queries
+with every round-paired 95% interval containing 1, and `class-exists` included 1 in both
+comparisons. Streamed `class-fail` rose by 0.59 ms or 0.78% against `fc7b0bb9`, with a
+round-paired 95% ratio interval of 1.0060 to 1.0112, while its switch on/off ratio was
+1.0005 with an interval of 0.9976 to 1.0074; item 1143 holds that binary-level cost.
+Because all three arms used forced streaming, item 570 still requires measuring the
+streamed-to-eager ratio on all three `knows-*` queries and, after item 1105 gives
+admission and the cursor build one merge order, admitting eligible EXISTS conditions in
+automatic execution.
 
 Spill was measured with the cursor under a 64 MiB budget and the eager run unlimited, at
 10.5M, with the spill directory on the instance's local disk.

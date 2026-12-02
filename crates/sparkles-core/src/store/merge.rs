@@ -428,6 +428,8 @@ impl Store {
         target: &str,
         o: &MergeOptions,
     ) -> Result<MergeReport> {
+        // before any permit or lock, so a test hook can move a branch here
+        self.failpoint("merge-preview");
         match self.merge_inner(source, target, o, true)? {
             MergeOutcome::UpToDate(r) | MergeOutcome::Merged(r) => Ok(r),
             MergeOutcome::Conflicts(_) => unreachable!("a preview reports conflicts"),
@@ -462,10 +464,19 @@ impl Store {
                 "the target branch identity changed since it was read".into(),
             ));
         }
+        if o.expect_source_id
+            .is_some_and(|expected| expected != src.dataset_id)
+        {
+            return Err(Error::PreconditionFailed(
+                "the source branch identity changed since it was read".into(),
+            ));
+        }
         let (sid, tid) = (src.dataset_id, tgt.dataset_id);
+        let waits = head_waits(o);
         for _attempt in 0..3 {
-            let s_head = src.head_commit().seq;
-            let t_head = tgt.head_commit().seq;
+            // the heads wait for each writer under the merge's own cancel and deadline
+            let s_head = src.head_commit_until(&waits)?.seq;
+            let t_head = tgt.head_commit_until(&waits)?.seq;
             let moved = |which: &str, want: u64, now: u64| {
                 branch::conflict(
                     "head-moved",
@@ -502,6 +513,14 @@ impl Store {
                     b
                 }
                 (None, 1) => bases[0],
+                // a virtual base is never the target's own state, so the topology
+                // already decides, before any change is read
+                (None, n) if n > 1 && o.require_unchanged_target => {
+                    return Err(changed_target(
+                        target,
+                        &format!("it has {n} merge bases with the source"),
+                    ));
+                }
                 (None, n) if n > 1 => {
                     let dopts = DiffOptions {
                         max_quads: o.max_quads,
@@ -551,19 +570,76 @@ impl Store {
                 },
                 virtual_base.is_none().then(|| set.named(base)),
             );
-            if virtual_base.is_none() && base == sc {
+            let ff = virtual_base.is_none() && base == tc;
+            let up_to_date = virtual_base.is_none() && base == sc;
+            let check_base_quad_count = || -> Result<()> {
+                // The counts in the commit records refuse a target of another size
+                // before any change is read.
+                let base_store = self.branch_by_id(base.branch_id)?;
+                let base_quads = self
+                    .resolve_following(&base_store, &At::Commit(base.seq))
+                    .map_err(gone)?
+                    .0
+                    .commit
+                    .quads;
+                drop(base_store);
+                let target_quads = self
+                    .resolve_following(&tgt, &At::Commit(t_head))?
+                    .0
+                    .commit
+                    .quads;
+                if base_quads != target_quads {
+                    return Err(changed_target(
+                        target,
+                        &format!("it holds {target_quads} quads and the merge base {base_quads}"),
+                    ));
+                }
+                Ok(())
+            };
+            if up_to_date {
+                if o.require_unchanged_target && !ff {
+                    check_base_quad_count()?;
+                    // With nothing to merge the target must still hold the base's quads.
+                    let dopts = DiffOptions {
+                        max_quads: o.max_quads,
+                        cancel: o.cancel.clone(),
+                        deadline: o.deadline,
+                        ..Default::default()
+                    };
+                    unchanged_target_toggles(self, &set, base, tc, &dopts, &report)?;
+                }
                 report.up_to_date = true;
                 return Ok(MergeOutcome::UpToDate(report));
             }
-            let ff = virtual_base.is_none() && base == tc;
             if o.ff_only && !ff {
                 return Err(branch::conflict(
                     "not-fast-forward",
                     format!("{target} has moved since the merge base; this is not a fast-forward"),
                 ));
             }
+            if o.require_unchanged_target && !ff {
+                check_base_quad_count()?;
+            }
             report.fast_forward = ff;
             if o.replay {
+                if set.change_requests_by_id(tid) {
+                    return Err(branch::conflict(
+                        "cannot-replay",
+                        format!(
+                            "{target} takes merges through change requests, which merge one \
+                             reviewed source head; merge without replay"
+                        ),
+                    ));
+                }
+                if !set.required_suites_by_id(tid).is_empty() {
+                    return Err(branch::conflict(
+                        "cannot-replay",
+                        format!(
+                            "{target} requires gate suites, which judge one merge commit; \
+                             merge without replay"
+                        ),
+                    ));
+                }
                 if virtual_base.is_some() {
                     return Err(branch::conflict(
                         "cannot-replay",
@@ -675,6 +751,8 @@ impl Store {
         };
         let t_o = if virtual_base.is_none() && base == tc {
             Toggles::default()
+        } else if o.require_unchanged_target {
+            unchanged_target_toggles(self, set, base, tc, &dopts, &report)?
         } else {
             changes_to(tc)?
         };
@@ -683,6 +761,12 @@ impl Store {
         } else {
             changes_to(theirs)?
         };
+        // Run records stay on the branch whose gated merge wrote them (C31): neither
+        // side's changes to the runs graph are merged.
+        let runs = crate::id::iri_key(crate::guard::RUNS_GRAPH);
+        let (mut t_o, mut t_t) = (t_o, t_t);
+        t_o.retain(|k, _| *k[0] != *runs.as_slice());
+        t_t.retain(|k, _| *k[0] != *runs.as_slice());
         let snap = tgt.snapshot();
         o.progress.report(0.5, "finding conflicts");
         let exempt = exempt_keys(set, o);
@@ -734,6 +818,23 @@ impl Store {
             }
             return Ok(Step::Moved);
         }
+        // A caller limited to some graphs never reaches a gate. The requirement is read
+        // under the target's writer, so a suite required after an earlier check still
+        // refuses here, before the candidate is built.
+        if o.whole_access_required && !set.required_suites_by_id(tgt.dataset_id).is_empty() {
+            return Err(gate_needs_whole_access(
+                report.target.branch.as_deref().unwrap_or("the target"),
+            ));
+        }
+        // Change requests (U12, item 627): the requirement is read under the target's
+        // writer, which a change of it also takes, so a merge without an approval never
+        // lands on a branch that requires one. The approval's bindings were checked
+        // against the heads this merge read.
+        if o.approval.is_none() && set.change_requests_by_id(tgt.dataset_id) {
+            return Err(branch::change_request_required(
+                report.target.branch.as_deref().unwrap_or("the target"),
+            ));
+        }
         txn.force = w.force;
         txn.merge = w.record.map(|r| MergeRec {
             resolved: plan.resolved,
@@ -756,9 +857,62 @@ impl Store {
                 None => {}
             }
         }
+        // Gate suites (C31): the required checks judge the candidate under the writer
+        // lock, so the verdict is about the commit that lands. The requirement is read
+        // from the branch table by the target's id, and a missing gate refuses.
+        let required = set.required_suites_by_id(tgt.dataset_id);
+        if !required.is_empty() {
+            let gate = self
+                .merge_gate()
+                .or_else(|| tgt.merge_gate())
+                .ok_or_else(|| {
+                    Error::GateMissing(format!(
+                        "{} requires gate suites, but no merge gate is installed in this \
+                     process (sparkles::gate::install)",
+                        report.target.branch.as_deref().unwrap_or("the target")
+                    ))
+                })?;
+            let base = std::sync::Arc::new(snap.clone());
+            let candidate = std::sync::Arc::new(txn.view());
+            let gate_opts = crate::guard::GateOptions {
+                deadline: o.deadline,
+                cancel: o.cancel.clone(),
+                timeout_per_check: None,
+                limits: o.gate_limits.clone(),
+            };
+            let mut verdict = gate.check(&base, &candidate, &required, &gate_opts)?;
+            verdict.source = Some(report.source.clone());
+            verdict.target = Some(report.target.clone());
+            let verdict = admit_override(verdict, o)?;
+            txn.opts.check()?;
+            let ctx = crate::guard::GateRecordContext {
+                source: report.source.clone(),
+                target: report.target.clone(),
+                at_millis: crate::commit::now_ms(),
+            };
+            let mut labels = std::collections::HashMap::new();
+            for q in gate.record(&verdict, &ctx)? {
+                if !matches!(&q.graph_name, oxrdf::GraphName::NamedNode(g) if g.as_str() == crate::guard::RUNS_GRAPH)
+                {
+                    return Err(Error::invalid(
+                        "a merge gate's run record is written to the runs graph only",
+                    ));
+                }
+                let ids = txn.encode_quad(&q, &mut labels)?;
+                txn.insert(ids)?;
+            }
+            report.gate = Some(verdict);
+        }
         // a cancel that came while the changes were applied publishes nothing
         txn.opts.check()?;
-        let receipt = txn.commit()?;
+        let receipt = match txn.commit() {
+            // a dry run reports the verdict it would merge under with its preview
+            Err(Error::DryRun(mut p)) => {
+                p.gate = report.gate.take();
+                return Err(Error::DryRun(p));
+            }
+            r => r?,
+        };
         o.progress.report(1.0, "committed");
         if !receipt.committed {
             report.up_to_date = true;
@@ -848,6 +1002,11 @@ impl Store {
     ) -> Result<MergeOutcome> {
         let set = self.owned_set()?.clone();
         check_options(o)?;
+        if o.require_unchanged_target {
+            return Err(branch::invalid_merge(
+                "only a merge can require an unchanged target",
+            ));
+        }
         if seq == 0 {
             return Err(branch::invalid_merge(
                 "commit 0 is the dataset's first commit and has no parent",
@@ -861,10 +1020,24 @@ impl Store {
         } else {
             None
         };
-        let (_, owner) = match &captured_target {
-            Some(target) => self.resolve_following(target, &At::Commit(seq))?,
-            None => self.branch_resolve(source, &At::Commit(seq))?,
+        // The source identity a caller pinned is the store its name resolves to here,
+        // or for a revert the captured target, whose commit is its own.
+        let picked;
+        let source_store: &Store = match &captured_target {
+            Some(target) => target,
+            None => {
+                picked = self.branch(source)?;
+                &picked
+            }
         };
+        if o.expect_source_id
+            .is_some_and(|expected| expected != source_store.dataset_id)
+        {
+            return Err(Error::PreconditionFailed(
+                "the source branch identity changed since it was read".into(),
+            ));
+        }
+        let (_, owner) = self.resolve_following(source_store, &At::Commit(seq))?;
         let c = set.normalize(CommitRef {
             branch_id: owner,
             seq,
@@ -897,8 +1070,9 @@ impl Store {
             })?;
         }
         let tid = tgt.dataset_id;
+        let waits = head_waits(o);
         for _attempt in 0..3 {
-            let t_head = tgt.head_commit().seq;
+            let t_head = tgt.head_commit_until(&waits)?.seq;
             if let Some(e) = o.expect_target.filter(|e| *e != t_head) {
                 return Err(branch::conflict(
                     "head-moved",
@@ -948,6 +1122,29 @@ impl Store {
     }
 }
 
+/// The cancel flag and deadline that bound a merge's waits for a branch's writer when it
+/// reads the branch's head.
+fn head_waits(o: &MergeOptions) -> crate::guard::WriteOptions {
+    crate::guard::WriteOptions {
+        cancel: o.cancel.clone().or_else(|| o.write.cancel.clone()),
+        cancellation: o.write.cancellation.clone(),
+        deadline: o.deadline.or(o.write.deadline),
+        ..Default::default()
+    }
+}
+
+/// The refusal of a merge by a caller limited to some graphs into a gated target.
+pub(crate) fn gate_needs_whole_access(target: &str) -> Error {
+    BranchError::error(
+        BranchErrorKind::Forbidden,
+        "forbidden",
+        format!(
+            "branch {target} requires gate suites, and your access is limited to some \
+             graphs or triples: gated merges need access to whole branches"
+        ),
+    )
+}
+
 /// The options every kind of merge checks before it starts.
 pub(crate) fn check_options(o: &MergeOptions) -> Result<()> {
     if matches!(o.on_conflict, Some(Take::Objects(_))) {
@@ -955,7 +1152,127 @@ pub(crate) fn check_options(o: &MergeOptions) -> Result<()> {
             "onConflict takes ours, theirs, union or fail",
         ));
     }
+    if let Some(a) = &o.approval {
+        if o.expect_source.is_none() || o.expect_source_id.is_none() || o.expect_target_id.is_none()
+        {
+            return Err(branch::invalid_merge(
+                "a change-request merge names the reviewed source head and the source and \
+                 target branches (expect.source, expect.sourceId and expect.targetId)",
+            ));
+        }
+        if !o.resolutions.is_empty() || o.on_conflict.is_some() {
+            return Err(branch::invalid_merge(
+                "a change-request merge takes no resolutions or conflict rule: resolve \
+                 conflicts on the source branch, where they are reviewed",
+            ));
+        }
+        if o.squash || o.replay {
+            return Err(branch::invalid_merge(
+                "a change-request merge records the reviewed head as its second parent: it \
+                 neither squashes nor replays",
+            ));
+        }
+        if a.request.trim().is_empty() || a.request.len() > 256 {
+            return Err(branch::invalid_merge(
+                "a change-request merge names its request in 1 to 256 bytes",
+            ));
+        }
+    }
+    if let Some(g) = &o.gate_override {
+        if o.expect_source.is_none()
+            || o.expect_target.is_none()
+            || o.expect_source_id.is_none()
+            || o.expect_target_id.is_none()
+        {
+            return Err(branch::invalid_merge(
+                "a gate override names the source and target branches and heads it was \
+                 given for (expect.source, expect.target, expect.sourceId and \
+                 expect.targetId)",
+            ));
+        }
+        if g.principal.trim().is_empty() || g.reason.trim().is_empty() {
+            return Err(branch::invalid_merge(
+                "a gate override records who overrides and why",
+            ));
+        }
+        if g.principal.len() > 4096 || g.reason.len() > 4096 || g.checks.len() > 4096 {
+            return Err(branch::invalid_merge(
+                "a gate override's principal and reason are each at most 4096 bytes and it \
+                 names at most 4096 checks",
+            ));
+        }
+    }
+    if o.require_unchanged_target && (o.squash || o.replay) {
+        return Err(branch::invalid_merge(
+            "a merge that requires an unchanged target cannot squash or replay",
+        ));
+    }
     Ok(())
+}
+
+/// A verdict that lets the merge through: a passed one, or a failed one that the
+/// merge's override covers. An override covers a failure when every failed suite was
+/// judged (a missing, invalid or changed suite is never overridden) and every blocking
+/// check is named in it. Otherwise [`Error::GateFailed`].
+fn admit_override(
+    mut v: crate::guard::GateVerdict,
+    o: &MergeOptions,
+) -> Result<crate::guard::GateVerdict> {
+    if v.passed {
+        return Ok(v);
+    }
+    let Some(ov) = &o.gate_override else {
+        return Err(Error::GateFailed(Box::new(v)));
+    };
+    let covered = v.suites.iter().filter(|s| !s.passed).all(|s| {
+        s.error.is_none()
+            && !s.blocked.is_empty()
+            && s.blocked.iter().all(|c| ov.checks.iter().any(|n| n == c))
+    });
+    if !covered {
+        return Err(Error::GateFailed(Box::new(v)));
+    }
+    v.overridden = Some(ov.clone());
+    Ok(v)
+}
+
+/// The refusal of a merge whose target changed since the merge base.
+fn changed_target(target: &str, why: &str) -> Error {
+    branch::conflict(
+        "not-fast-forward",
+        format!("{target} has changed since the merge base ({why}); this is not a fast-forward"),
+    )
+}
+
+/// The changes of a target that must hold the merge base's quads, which are empty when
+/// it does. Both walks run from the newest commit the two chains share, and each holds at
+/// most about as many keys as the largest net change of its chain from that commit,
+/// which for a chain that starts empty is the largest state it has had. An interval that
+/// only the change log supplies buffers one entry per logged change before it folds
+/// them, so there the cost follows the interval's churn. A bound is not applied here,
+/// since a chain that once held many more quads than it does now would trip it on
+/// every later merge. The caller's `max_quads` still applies.
+fn unchanged_target_toggles(
+    store: &Store,
+    set: &BranchSet,
+    base: CommitRef,
+    tc: CommitRef,
+    dopts: &DiffOptions,
+    report: &MergeReport,
+) -> Result<Toggles> {
+    let target = report
+        .target
+        .branch
+        .as_deref()
+        .unwrap_or(crate::branch::MAIN);
+    let t = store.toggles(set, base, tc, dopts)?;
+    if t.is_empty() {
+        return Ok(t);
+    }
+    Err(changed_target(
+        target,
+        &format!("{} quads differ by identity", t.len()),
+    ))
 }
 
 /// How the result of a three-way merge is committed.

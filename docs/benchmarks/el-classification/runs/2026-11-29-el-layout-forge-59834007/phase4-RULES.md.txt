@@ -1,0 +1,27 @@
+# wc-722 phase 4 rules (exact-tree Round 2 confirmation, written before any result)
+
+Purpose. Confirm on forge with `MBX_LEARNED_INCREMENTAL=false` exact-tree builds that
+isolating `horn_rules::{sync, succ, flush}` for `Out` (keeping cold `WorldSink` in
+ordinary `.text`) preserves the one-thread speedups and layout stability across cold-code
+perturbations in `worker_disj` (`p1`, `p3`), `dl_rules::drain` (`q1`, `q3`), and
+`WorldSink::reserve_data` (`w1`).
+
+Builds. Boat worker bx_her43qgt (`rustc 1.99.1 (58cf8f9c3 2026-10-13)`, `mbx 1.29.1`,
+`MBX_LEARNED_INCREMENTAL=false mbx build --release -p sparkles-owl --example el_classify`),
+identical `.comment` across all binaries, hashes in SHA256SUMS.
+- base: clean 9390dcc521d5ec019ed441151aa5a25683f93d36. copy: identical binary (A/A).
+- cand: exact Round 2 crates tree (Rules::run_worker split, Sink::horn_{sync,succ,flush}
+  concrete Out dispatch into .text.sparkles_sat, .text.sparkles_idx, pin_page_layout(),
+  and 4-element SIMD has()).
+- cand-p1, cand-p3: cand plus 1 or 3 cold eprintln! lines behind unset env var
+  SPARKLES_WC722_PERTURB in Run::worker_disj.
+- cand-q1, cand-q3: cand plus 1 or 3 cold eprintln! lines behind SPARKLES_WC722_PERTURB
+  in dl_rules::drain.
+- cand-w1: cand plus 3 cold eprintln! lines behind SPARKLES_WC722_PERTURB in
+  WorldSink::reserve_data.
+All 20 pinned symbols (14 in .text.sparkles_sat, 6 in .text.sparkles_idx) keep
+bit-for-bit identical virtual addresses across cand, cand-p1, cand-p3, cand-q1, cand-q3
+and cand-w1, with zero WorldSink symbols in .text.sparkles_sat.
+
+Host, pinning (cpu 2 for 1T, cpus 2,4,6,8 for 4T), 12 GiB scope without swap, perf
+counters, rotating round order (9 rounds), and taxonomy check are as in phase 1 and 2B.

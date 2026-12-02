@@ -545,7 +545,7 @@ export interface paths {
         put?: never;
         /**
          * Write an N-Quads backup file
-         * @description Writes a compressed N-Quads dump to `<data>/backups`.
+         * @description Writes a compressed N-Quads dump to `<data>/backups`. The licence policy can refuse the dump with `403 license-policy-refused`.
          */
         post: operations["backupNquads"];
         delete?: never;
@@ -593,7 +593,7 @@ export interface paths {
         put?: never;
         /**
          * Back up a dataset
-         * @description A JSON body captures the selected branch as a standalone dataset in a repository. Branch restores use a fresh identity. Without a JSON body, this is Fuseki's N-Quads file alias.
+         * @description A JSON body captures the selected branch as a standalone dataset in a repository. Branch restores use a fresh identity. Without a JSON body, this is Fuseki's N-Quads file alias. The licence policy can refuse the backup with `403 license-policy-refused`.
          */
         post: operations["createBackup"];
         delete?: never;
@@ -744,6 +744,94 @@ export interface paths {
         put?: never;
         /** Clear the query result cache and the cache of remote SERVICE results */
         post: operations["clearCache"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/$/change-requests/{ds}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * List change requests
+         * @description The change requests of the dataset whose source and release branches the caller can read, newest first and without their events. A page stops early at its time or scan budget with `partial` and a `next` that continues after the last request it scanned. A request whose branch cannot be read is listed with `unreadable` and its stored status.
+         */
+        get: operations["listChangeRequests"];
+        put?: never;
+        /**
+         * Open a change request
+         * @description Proposes the edits of a source branch to a vocabulary's release branch. Needs the editor role, write on the whole source branch through the branch routes and read on the release branch. A read-only token or grant only reads requests. A source branch has at most one open request per vocabulary (`409 change-request-exists`).
+         */
+        post: operations["createChangeRequest"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/$/change-requests/{ds}/{id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get a change request
+         * @description A change request with its history and its approvals at the source's current head.
+         */
+        get: operations["getChangeRequest"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        /**
+         * Edit or move a change request
+         * @description The author, while an editor, changes the title and description and moves the request between `draft` and `review`, which needs write on the whole source branch. The author withdraws a request and an approver rejects one with `rejected`, which closes it. An approver's rejection needs write on the whole release branch through the merge route. A request merges only through its merge route.
+         */
+        patch: operations["updateChangeRequest"];
+        trace?: never;
+    };
+    "/$/change-requests/{ds}/{id}/merge": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Merge an approved change request
+         * @description Merges the approved source head into the release branch as one merge commit. Needs the approver role and the access of `POST /$/merge/{ds}`. The approvals and the caller's role are checked again as the merge starts, together with its intent, so no review or role change comes between them. The merge is bound to the approved head and to both branch incarnations, takes no resolutions, conflict rule, squash or replay, and meets the branch's required gate suites. It runs to its end when the client goes away, and the request records it. A request that is not approved answers `409 not-approved`, and a merge that conflicts answers `409` with its conflicts, to be resolved on the source and reviewed again. A `dryRun` value that is neither a boolean nor `null` answers `400 invalid-merge`. The answer is a `MergeResult` for a real merge or an already-up-to-date dry run (`upToDate: true`), and a `MergePreview` with the merge report under `merge` when `dryRun` is `true` and changes would be merged.
+         */
+        post: operations["mergeChangeRequest"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/$/change-requests/{ds}/{id}/reviews": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Review a change request
+         * @description Records a comment, an approval or a request for changes at the source's current head. An approval or a request for changes needs the reviewer or approver role and a request in review, and an approval names the head it approves. An approval or a request for changes needs write on the whole release branch through the merge route, and a comment needs write on the source or the release branch. Only an approver's approval counts, and never the author's. An approval through a `group:` or `role:` entry counts only while that membership can be read again, which holds for the caller and for configured users and not for other OIDC or proxy accounts. A request for changes blocks the merge until the same reviewer approves. A new source commit dismisses earlier approvals.
+         */
+        post: operations["reviewChangeRequest"];
         delete?: never;
         options?: never;
         head?: never;
@@ -1009,7 +1097,7 @@ export interface paths {
         put?: never;
         /**
          * Stop protecting an evidence graph
-         * @description Needs `admin` on the dataset. Ordinary writes can change the graph until the settings are recorded again.
+         * @description Needs `admin` on the dataset. Ordinary writes can change the graph until the settings are recorded again. Refused with `409 locked-by-config` when `serve --settings` locks evidence enabled and locks a role or policy requiring the graph.
          */
         post: operations["detachEvidenceGraph"];
         delete?: never;
@@ -1062,6 +1150,66 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/$/evidence/{ds}/identities/rebuild": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Rebuild a resolution map
+         * @description Needs unrestricted `admin` on the dataset or branch. Recomputes the clusters of the matching policy's current authenticated accepted decisions in its current protected identity-graph boundary, rewrites its output graph atomically and records the new protections and boundary in a fresh `ev:ResolutionMap` revision, restoring reviews and reads that answered `503 projection-unavailable`. Refusals write nothing: `400` for a malformed request or unknown matching policy, `403` for a read-only server or missing unrestricted admin grant, `409 policy-changed`, `409 head-changed`, `409 identity-conflict`, `409 idempotency-conflict`, `409 immutable-record-conflict`, `409 unsupported-profile`, `409 evidence-settings-drift`, `422 incomplete-evidence` and `503 authority-changed`.
+         */
+        post: operations["rebuildIdentityMap"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/$/evidence/{ds}/projections/reconcile": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Reconcile a review policy's accepted projection
+         * @description Needs `admin` on the dataset or selected branch, with update grants on the policy's supports and output graphs and unmasked read grants on its decisions, supports and output graphs and on every configured proposal graph. Rebuilds the review policy's output graph strictly from the live acceptance supports that authenticate under the current protections, or empties it when none vouch, and records the new protection nonces in a fresh `ev:Projection` record that supersedes prior unsuperseded projection records of the policy, or reuses the active projection record when the protections and output are already valid. Restores normal reviews, withdrawals and policy reads after a detach and new protection of the policy's decisions, supports or output graph. Refusals write nothing: `400` for a malformed request, unknown policy or matching policy, `403` for a read-only server or missing or masked grants, `409 evidence-settings-drift`, `409 policy-changed`, `409 head-changed`, `409 idempotency-conflict`, `409 immutable-record-conflict`, `409 unsupported-profile` when the profile is disabled or a policy graph is still detached, `422 incomplete-evidence`, `503` for `managed-unavailable`, `projection-unavailable` when the supports, output or conflict mode changed without raising the policy version, `authority-changed`, or temporary query memory pool exhaustion (with `Retry-After`), and `507` when the request exceeds the configured query memory pool.
+         */
+        post: operations["reconcileEvidenceProjection"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/$/evidence/{ds}/reauthenticate": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Re-authenticate evidence records under a graph's current protection
+         * @description Needs `admin` on the dataset and target branch, and requires activated configuration history (`409 configuration-history-inactive` otherwise). Verifies records written under an earlier protection nonce in a protected evidence record graph against their retained, configuration-bound publication views, recorded digests, retained content, passage spans and receipt lineage, and atomically marks the verified records and their receipt operations under the graph's current protection nonce together with an audit operation. Refuses tampered, unretained or mismatched records without writing (`409 immutable-record-conflict`, `409 target-changed`, `422 origin-not-reproduced`, `422 span-mismatch`, `422 evidence-unavailable`, `422 incomplete-evidence`). Returns `409 evidence-settings-drift` while the effective and recorded evidence settings differ, `409 head-changed` for a stale `ifHead`, `409 idempotency-conflict` for a reused key with another payload, `409 unsupported-profile` while the graph is detached or the profile is disabled, and `503 authority-changed` when authorization changes before publication.
+         */
+        post: operations["reauthenticateEvidence"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/$/evidence/{ds}/settings": {
         parameters: {
             query?: never;
@@ -1076,7 +1224,7 @@ export interface paths {
         get: operations["getEvidenceSettings"];
         /**
          * Set the evidence settings
-         * @description Needs `admin` on the dataset. Records complete settings and protects every graph of their roles. A configuration that would stop protecting a graph, or that races with another change, is a `409` that writes nothing.
+         * @description Needs `admin` on the dataset. Records complete settings and protects every graph of their roles. A configuration that would stop protecting a graph, change a field locked by `serve --settings` (`locked-by-config`), or race with another change is a `409` that writes nothing.
          */
         put: operations["putEvidenceSettings"];
         post?: never;
@@ -1166,6 +1314,50 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/$/gate/{ds}/{name}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get a branch's required gate suites
+         * @description The gate suites that merges into the branch must pass, each with the revision the branch pins and its `state` on the branch now: `current`, `changed` when the suite graph holds another revision or a pinned shapes graph another digest, `missing` or `invalid`. Needs read on the branch and grants without graph restrictions.
+         */
+        get: operations["getGate"];
+        /**
+         * Require gate suites on a branch
+         * @description Requires the listed gate suites on every merge into the branch, each pinned at the revision of the suite graph the branch holds now and at the digest of each shapes graph it reads. The suites are read under the branch's writer lock, so a merge in progress publishes under the old requirement first. Each suite is the graph named by its IRI. An empty list removes the requirement. The branch must be protected (`409 branch-not-protected`), so reverts and cherry-picks onto it are refused, and while it requires suites its protection cannot be removed (`409 gate-suites-required`). A suite that is missing or invalid answers `400`. Needs admin on the branch and grants without graph restrictions.
+         */
+        put: operations["setGate"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/$/gate/{ds}/{name}/runs": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * List a branch's gate run records
+         * @description A page of the run records of the gated merges into the branch, oldest first, one per suite of each merge, which the merge commit wrote to the graph `urn:x-sparkles:checks:runs`. A page holds whole merges, at least `limit` records when that many remain, and `next` is the `after` of the next page. A record is `stale` when an input it read, the suite, a shapes graph or a pinned stored query, is different on the branch now, and `staleInputs` names those inputs, a stored query by its check's IRI. Needs read on the branch and grants without graph restrictions.
+         */
+        get: operations["listGateRuns"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/$/geo/convert": {
         parameters: {
             query?: never;
@@ -1216,6 +1408,90 @@ export interface paths {
         put?: never;
         /** Rebuild the spatial index */
         post: operations["rebuildGeoIndex"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/$/git-sync/{ds}/config": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get git sync configuration
+         * @description Needs `admin` on the dataset. Returns `git-sync.json`, which holds secret references only.
+         */
+        get: operations["getGitSyncConfig"];
+        /**
+         * Set git sync configuration
+         * @description Needs `admin` on every branch and graph of the dataset, since webhook runs write the tracking and target branches under Git sync's own authority. Validates and saves `git-sync.json` and registers each remote's `git-import` job definition. Remotes need the server's `--git-sync-root`, and a saved file of an unknown version is not replaced.
+         */
+        put: operations["putGitSyncConfig"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/$/git-sync/{ds}/remotes/{remote}/runs/{id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Inspect a manual git sync run
+         * @description Needs `read` on the dataset. Shows a manual sync's run to the caller who asked for it, recognized by the run's payload digest, and to admins of every branch and graph. Other callers and webhook runs answer `404`.
+         */
+        get: operations["getGitSyncRun"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/$/git-sync/{ds}/remotes/{remote}/sync": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Enqueue a git ref import
+         * @description Needs unrestricted `write` on the dataset and on the tracking branch, and F09's merge grants on the tracking and target branches when the remote's policy merges. The grants are checked again when the run executes, so the credential must be one the server can resolve later. Enqueues a durable `git-import` run that imports an allowed ref onto `git/<remote>/<ref>` and applies the remote's merge policy.
+         */
+        post: operations["triggerGitSync"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/$/git-sync/{ds}/webhook/{remote}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Inbound git sync webhook
+         * @description Authenticated by HMAC-SHA256: GitHub's `X-Hub-Signature-256` over the body, or Standard Webhooks' `webhook-id`, `webhook-timestamp` and `webhook-signature` within the configured timestamp window. Every failure before a verified signature answers the same `401`. A delivery is deduplicated by a key derived from what its signature covers. An allowed push enqueues a `git-import` run of the ref's current tip.
+         */
+        post: operations["gitSyncWebhook"];
         delete?: never;
         options?: never;
         head?: never;
@@ -1696,6 +1972,46 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/$/jobs/{ds}/deliveries": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * List redacted outbox deliveries
+         * @description Needs dataset admin. Returns up to 256 entries in UUID order. Event payloads and lease credentials are excluded.
+         */
+        get: operations["listJobDeliveries"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/$/jobs/{ds}/deliveries/{id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Resolve a paused or dead-lettered delivery
+         * @description Needs dataset admin. Set discard to true to release the stream or to false to resume with the same event ID after checking authorization and uncertain prior sends.
+         */
+        post: operations["resolveJobDelivery"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/$/jobs/{ds}/recover": {
         parameters: {
             query?: never;
@@ -1711,6 +2027,54 @@ export interface paths {
          */
         post: operations["recoverJobs"];
         delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/$/jobs/{ds}/recurring": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * List recurring jobs
+         * @description Needs dataset admin. A schedule restored from a backup reports as paused.
+         */
+        get: operations["listRecurringJobs"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/$/jobs/{ds}/recurring/{name}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        /**
+         * Create or update a recurring job
+         * @description Needs dataset admin. Records an interval or UTC cron schedule and its principal for a registered job definition. Editing starts the revised schedule at the next future slot.
+         */
+        put: operations["putRecurringJob"];
+        /**
+         * Pause or resume a recurring job
+         * @description Needs dataset admin. Resuming starts at the next future slot. This route also resumes restored schedules.
+         */
+        post: operations["pauseRecurringJob"];
+        /**
+         * Delete a recurring job
+         * @description Needs dataset admin. Stops future occurrences. Runs already admitted retain their own lifecycle.
+         */
+        delete: operations["deleteRecurringJob"];
         options?: never;
         head?: never;
         patch?: never;
@@ -1811,7 +2175,7 @@ export interface paths {
         put?: never;
         /**
          * Publish a run's result
-         * @description Needs `write` through the update endpoint, update grants on every graph the result writes and the lease token in `Sparkles-Job-Lease`. Commits the result's quads, the publication record, the checkpoint and the run's completion in one commit of the dataset, so a crash leaves all of them or none. A result that changes no quad makes no commit: its receipt names the head it follows with `committed` false. A repeated `operation` with the same quads and checkpoint answers the original receipt with `replayed`, even after the lease ended, and another result under the same `operation` is `409 publication-conflict`. Refusals write nothing: `400` for malformed quads or more quads than the definition allows, `403` for a graph outside the definition's graphs or the caller's grants, `409 profile-managed-graph` for a managed graph, `409 lease-lost`, `412 precondition-failed` and `401 lease-missing`.
+         * @description Needs `write` through the update endpoint, update grants on every graph the result writes and the lease token in `Sparkles-Job-Lease`. Commits the result's quads, the publication record, the checkpoint, the outbox entries and the run's completion in one commit of the dataset, so a crash leaves all of them or none. A result that changes no quad makes no commit: its receipt names the head it follows with `committed` false. A repeated `operation` with the same quads, checkpoint and deliveries answers the original receipt with `replayed`, even after the lease ended, and another result under the same `operation` is `409 publication-conflict`. Refusals write nothing: `400` for malformed quads or more quads than the definition allows, `403` for a graph outside the definition's graphs or the caller's grants, `409 profile-managed-graph` for a managed graph, `409 lease-lost`, `412 precondition-failed`, `401 lease-missing`, and `503 authority-changed` if the caller's credential or access policy changes before publication or replay.
          */
         post: operations["publishJob"];
         delete?: never;
@@ -1854,6 +2218,146 @@ export interface paths {
          * @description Needs `write` through the update endpoint. Creates a new run from a failed or cancelled one, with its payload, checkpoint and inputs, under the new `idempotencyKey`, and links it to the old run, which stays as evidence. A run in any other state is `409`.
          */
         post: operations["retryJob"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/$/ld": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Resolve a hosted IRI with content negotiation
+         * @description Resolves an IRI under a hosted vocabulary namespace or configured version IRI. Slash IRIs answer `303 See Other` with `Vary: Accept` to `/$/ld/doc`; hash IRIs answer `200 OK` directly. Shows only data the caller is permitted to read.
+         */
+        get: operations["resolveLinkedData"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/$/ld/doc": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get the document representation of a hosted IRI
+         * @description Returns the negotiated HTML or bounded `DESCRIBE` RDF representation of a hosted IRI directly with `200 OK` and `Vary: Accept`. Shows only data the caller is permitted to read.
+         */
+        get: operations["getLinkedDataDocument"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/$/ld/ns/{prefix}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Resolve a hosted namespace root by prefix
+         * @description Resolves the namespace IRI owned by `prefix`. Hash namespaces answer `200 OK` directly; slash namespaces answer `303 See Other` with `Vary: Accept`.
+         */
+        get: operations["resolveHostedNamespace"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/$/ld/ns/{prefix}/": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Resolve a hosted namespace root by prefix with a trailing slash
+         * @description Resolves the namespace IRI owned by `prefix`, matching PURL partial redirects with an empty suffix. Hash namespaces answer `200 OK` directly; slash namespaces answer `303 See Other` with `Vary: Accept`.
+         */
+        get: operations["resolveHostedNamespaceSlash"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/$/ld/ns/{prefix}/{local}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Resolve a term under a hosted namespace prefix
+         * @description Resolves `<namespace_iri><local>` for the hosted namespace owned by `prefix`. Slash IRIs answer `303 See Other` with `Vary: Accept`; hash IRIs answer `200 OK` directly.
+         */
+        get: operations["resolveHostedTerm"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/$/ld/resources/{id}/doc": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get catalog resource documentation
+         * @description Generates self-contained HTML from the asserted RDF the caller can query. The licence policy can refuse publication with `403 license-policy-refused`.
+         */
+        get: operations["getCatalogDocumentation"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/$/ld/search": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Search published terms
+         * @description Searches the caller's readable catalog terms. Facets count every match in each ontology before paging.
+         */
+        get: operations["searchCatalogTerms"];
+        put?: never;
+        post?: never;
         delete?: never;
         options?: never;
         head?: never;
@@ -2180,7 +2684,7 @@ export interface paths {
         put?: never;
         /**
          * Merge a branch
-         * @description Merges `source` into `target` as one commit of kind `merge`: a fast-forward when the target has not moved since the merge base, a three-way merge of quad sets otherwise. With `ff: "replay"` and a target that holds the merge base's state, each commit of the source after the base is replayed as its own commit on the target with its kind, message and author, and records the commit it replays. With `squash: true` the changes are one commit of kind `merge` that records no second parent, so the target does not descend from the source, and a squash that changes nothing makes no commit. Conflicts that resolutions and `onConflict` leave answer `409` with the conflict report, and nothing is written. `dryRun: true` answers the write preview of the merge commit with the merge fields under `merge`.
+         * @description A target that a governed vocabulary's change requests guard answers `403 change-request-required`: it takes merges only through `POST /$/change-requests/{ds}/{id}/merge`. A target that requires gate suites runs them on the merge candidate under the writer lock. A failing suite answers `422 gate-failed` with the verdict under `gate`, which names both branches with their ids and heads, and nothing is written, unless `gateOverride` names every blocking check, `expect` names both heads and both branch ids and the caller has admin on the target. A target without an installed gate answers `501 gate-missing`, and a replay into such a target answers `409 cannot-replay`. `dryRun: true` runs the gate as the merge would and returns its verdict under `merge.gate`, and `GET /$/merge/{ds}` does not run it. Merges `source` into `target` as one commit of kind `merge`: a fast-forward when the target has not moved since the merge base, a three-way merge of quad sets otherwise. With `ff: "replay"` and a target that holds the merge base's state, each commit of the source after the base is replayed as its own commit on the target with its kind, message and author, and records the commit it replays. With `squash: true` the changes are one commit of kind `merge` that records no second parent, so the target does not descend from the source, and a squash that changes nothing makes no commit. Conflicts that resolutions and `onConflict` leave answer `409` with the conflict report, and nothing is written. `dryRun: true` answers the write preview of the merge commit with the merge fields under `merge`.
          */
         post: operations["merge"];
         delete?: never;
@@ -2329,6 +2833,31 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/$/ontology/{ds}/auto": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * The automatic classification
+         * @description The dataset's automatic classification and the checkpoint of the latest successful run of its definition. A caller who does not read every graph sees neither the payload nor the checkpoint.
+         */
+        get: operations["getAutoClassification"];
+        /**
+         * Set the automatic classification
+         * @description Turns the automatic classification on or off. While it is on, the server's worker submits a run of the named `classify` definition once the head has not changed for the debounce, or the maximum delay after the classified commit went stale while writes continue. A definition that is not an enabled `classify` definition, or whose submitters leave out the built-in worker, is `409`.
+         */
+        put: operations["setAutoClassification"];
+        post?: never;
+        /** Turn the automatic classification off */
+        delete: operations["clearAutoClassification"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/$/ontology/{ds}/axioms": {
         parameters: {
             query?: never;
@@ -2338,7 +2867,7 @@ export interface paths {
         };
         /**
          * Ontology axioms
-         * @description The axioms of the ontology with a type in `type` and mentioning `about`, one page at a time, in functional-style syntax and in their JSON form, or as one functional-style document with `format=ofn`. The assertions the store holds are listed with `assertions=true`. `about` an IRI that the ontology neither declares nor uses is `404`.
+         * @description The axioms of the ontology with a type in `type` and mentioning `about`, one page at a time, in functional-style syntax and in their JSON form, or as one functional-style document with `format=ofn`. The assertions the store holds are listed with `assertions=true`. In an asserted listing, `about` an IRI that the ontology neither declares nor uses is `404`. A `classification=kept` listing instead answers `200` with `entity.present: false` and no axioms for a class the kept result does not hold. A kept listing is admitted to the server's query memory pool and counts the rows it builds against the request's memory limit and the pool. A page past the request's limit or the whole pool is `507`, and one that the busy pool cannot take is `503`.
          */
         get: operations["getOntologyAxioms"];
         put?: never;
@@ -2404,9 +2933,57 @@ export interface paths {
         put?: never;
         /**
          * Classify an ontology and optionally project a bounded class frame
-         * @description Classifies the terminology with the OWL 2 EL classifier and answers whether it is consistent, the unsatisfiable classes, the axioms outside OWL 2 EL that the classification left out or used in part, and the run's statistics. `about` adds one class's direct and inferred superclasses and subclasses and its equivalent classes, which is `404` for a class the ontology does not mention, and `nodes` adds the taxonomy one page of nodes at a time. The dataset keeps the last classification and reuses it incrementally when the ontology changes. `target` writes the direct taxonomy into that named graph as one commit with PROV-O provenance on its ontology header, which needs write access, and replaces the taxonomy the graph held. A graph read that changed after the classification is `409`. `format=ofn` answers the direct taxonomy in functional-style syntax. A run past the memory budget is `507` and past its deadline `408`, unless `partial` asks for what a run with the disjunctive rules proved before it stopped. The answer's `complete` is false for such a partial answer, `partial` is true, `incomplete` lists the classes whose superclasses it may miss and `consistency` is `consistent`, `inconsistent` or `unknown`. `tier` names the rules the axioms need, `el`, `horn` or `disjunctive`. `partial` cannot go with `target` or `format=ofn`.
+         * @description Classifies the ontology, its terminology and by default the assertions the store holds, using the OWL 2 EL, Horn or disjunctive rules that the axioms need, and answers whether it is consistent, the unsatisfiable classes, the axioms that the classification left out or used only in part, and the run's statistics. `about` adds one class's direct and inferred superclasses and subclasses, its equivalent classes and whether it is in the incomplete set, which is `404` for a class the ontology does not mention, and `nodes` adds the taxonomy one page of nodes at a time. With `projection` set to `frame`, `about` returns bounded direct parents, equivalents, source samples and exclusion samples instead of the full taxonomy payload. The dataset keeps the last eligible classification and reuses it incrementally when the ontology changes. `target` writes the direct taxonomy into that named graph as one commit with PROV-O provenance on its ontology header, which needs write access, and replaces the taxonomy the graph held. A graph read that changed after the classification is `409`. `format=ofn` answers the direct taxonomy in functional-style syntax. A run past the memory budget is `507` and past its deadline `408`, unless `partial` asks for what the active EL, Horn or disjunctive run proved after saturation began. `complete` is false when the run stopped early, left axioms out or used them only in part, left assertions unread or saw unmapped triples, and `incomplete` lists the classes whose superclasses may be missed while `consistency` is `consistent`, `inconsistent` or `unknown`. A finished run has `partial` false and `completeForTaken` true, and still leaves affected classes in `incomplete` when excluded axioms, unread assertions or unmapped triples could affect them. `tier` names the rules the axioms need, `el`, `horn` or `disjunctive`. `partial` cannot go with `target` or `format=ofn`.
          */
         post: operations["classifyOntology"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/$/ontology/{ds}/coedit/presence": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * List active co-editors on an entity
+         * @description Lists active co-editing sessions for one entity in a dataset, branch and graph. Requires read access to the dataset, branch and graph.
+         */
+        get: operations["getOntologyCoeditPresence"];
+        put?: never;
+        /**
+         * Join or refresh co-editing presence on an entity
+         * @description Registers or refreshes an editor presence session on one entity and broadcasts the update to connected co-editing streams. Setting `mode: "editing"` requires write access to the dataset, branch and graph. Presence carries only viewing or editing mode and no axiom text.
+         */
+        post: operations["updateOntologyCoeditPresence"];
+        /**
+         * Leave co-editing presence on an entity
+         * @description Removes an active presence session owned by the caller (or any session as dataset admin) and broadcasts the departure.
+         */
+        delete: operations["leaveOntologyCoeditPresence"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/$/ontology/{ds}/coedit/stream": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Stream live co-editing presence and entity deltas
+         * @description Opens a Server-Sent Events stream (`text/event-stream`) delivering `presence`, `delta`, `resync` and `error` events for one entity in a dataset, branch and graph. Enforces read grants, masked delta recomputation under graph, triple and evidence restrictions, global and per-principal capacity limits, access revocation and clean shutdown drain.
+         */
+        get: operations["streamOntologyCoedit"];
+        put?: never;
+        post?: never;
         delete?: never;
         options?: never;
         head?: never;
@@ -2447,6 +3024,26 @@ export interface paths {
          * @description Answers the class expression `expression` with its equivalent classes, its direct and inferred superclasses and subclasses, and its instances, as `answers` selects (every one by default). When the expression and every logical axiom of the ontology are in OWL 2 EL, the EL classifier answers it completely by classifying the expression as a fresh class with the dataset's kept classification, incrementally, and leaves the kept taxonomy as it was. Otherwise the OWL 2 RL rules answer it by demand reasoning over a copy of the terminology and the assertions, which can miss class answers. `reasoning` (`auto`, `el` or `rl`) chooses the engine, and `el` keeps to the classifier outside EL, leaving out the axioms it cannot use. The answer's `reasoning` names the engine, why it was chosen, whether the answers are complete, and the axioms outside the profile that can make them incomplete. `syntax` reads a text expression as Manchester syntax (the default) or functional-style syntax, and an object expression is read as the JSON form. A Manchester expression that does not read is `400` as `POST /$/ontology/{ds}/parse` answers it. A caller whose grants limit endpoints needs the `query` endpoint.
          */
         post: operations["dlQueryOntology"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/$/ontology/{ds}/doc": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get dataset ontology documentation
+         * @description Generates self-contained HTML from the asserted RDF the caller can query. The licence policy can refuse publication with `403 license-policy-refused`.
+         */
+        get: operations["getOntologyDocumentation"];
+        put?: never;
+        post?: never;
         delete?: never;
         options?: never;
         head?: never;
@@ -2615,6 +3212,46 @@ export interface paths {
          * @description Reads `text` in OWL 2 Manchester syntax as `as` (`classExpression` by default, or `dataRange`, `individual`, `literal` or `axiom`) and answers its JSON form, its functional-style text and its Manchester rendering. Names are full IRIs in angle brackets, prefixed names with the dataset's prefixes, local names, and labels in single quotes when they hold a space. They resolve against the entities and the `rdfs:label` and `skos:prefLabel` values of the ontology. Text that does not read is `400` with `code` `invalid-manchester`, `reason` (`syntax`, `unknown`, `ambiguous` or `kind`), the span `start` and `end` in UTF-16 code units, and for an ambiguous name the `candidates` with their IRIs, kinds and labels.
          */
         post: operations["parseManchester"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/$/ontology/{ds}/patterns/apply": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Generate and commit axioms from a table
+         * @description Evaluates CSV or TSV spreadsheet rows against a ROBOT-template or DOSDP/Cellfie-style parameterized axiom pattern specification under the writer lock and commits all generated axioms as one atomic ontology edit. Honors dataset write authorization, protected branches, target graph write grants, `If-Match` preconditions (including import-target and dataset prefix binding digest parity), `receipt=true`, and `dryRun=true` preview parity. With `onError: "abort"` (the default), any row diagnostic error refuses the commit with `422` (`pattern-errors`) and writes nothing; `onError: "skip"` discards erroneous rows atomically and commits the axioms from valid rows. Request-wide budget and structural specification errors refuse the commit under either policy.
+         */
+        post: operations["applyOntologyPatterns"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/$/ontology/{ds}/patterns/preview": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Preview axioms generated from a table
+         * @description Evaluates CSV or TSV spreadsheet rows against a ROBOT-template or DOSDP/Cellfie-style parameterized axiom pattern specification using the ontology's vocabulary and prefixes, without modifying the dataset. Returns deduplicated generated axioms (bounded by `limit`, default 200, max 2,000), counts of new and existing axioms matching the store, auto-declarations that `declare=true` would add, estimated RDF triples, and per-row diagnostics. The response carries the pattern preview entity tag (encoding the head commit, import-target digest, and dataset prefix binding digest) and commit headers for `If-Match` on apply.
+         */
+        post: operations["previewOntologyPatterns"];
         delete?: never;
         options?: never;
         head?: never;
@@ -2792,11 +3429,14 @@ export interface paths {
         get: operations["getStoredQuery"];
         /**
          * Store a query
-         * @description Stores the definition as the next version. `If-Match: "v<N>"` stores only over version N, and `If-None-Match: *` only when the query does not exist.
+         * @description Stores the definition as the next version. `If-Match: "v<N>"` stores only over version N, and `If-None-Match: *` only when the query does not exist. Any reader of the dataset keeps private queries of its own, and a dataset-visible definition or an update needs `admin`. A private name is the caller's own, so another owner's query of the same name is neither shown nor changed. A private name that a dataset query has, and a dataset name that another owner's private query has, answer `409`.
          */
         put: operations["putStoredQuery"];
         post?: never;
-        /** Delete a stored query */
+        /**
+         * Delete a stored query
+         * @description Deletes the caller's private query of this name, or else the dataset query, which needs `admin`.
+         */
         delete: operations["deleteStoredQuery"];
         options?: never;
         head?: never;
@@ -3318,6 +3958,26 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/$/resources/{id}/mint/{ds}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Mint a vocabulary IRI
+         * @description Uses the vocabulary's policy and records the reservation in a dedicated graph on main. Needs Query access to the whole dataset and Update access to the reservation graph.
+         */
+        post: operations["mintVocabularyIri"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/$/resources/{id}/notice": {
         parameters: {
             query?: never;
@@ -3330,6 +3990,26 @@ export interface paths {
          * @description The NOTICE of a version as plain text, with each licence, its attribution, its page and the graphs it covers. Needs server `admin`.
          */
         get: operations["getResourceNotice"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/$/resources/{id}/recipes": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Export PURL or w3id redirection recipes
+         * @description Generates Apache `.htaccess` rules (for `w3id.org` or a self-hosted domain) or PURL redirection recipes for a vocabulary resource's hosted namespaces and version IRIs. Representation negotiation is delegated to Sparkles. Returns `text/plain` by default or JSON on `Accept: application/json` or `format=json`. Needs server `admin`.
+         */
+        get: operations["getVocabularyRecipes"];
         put?: never;
         post?: never;
         delete?: never;
@@ -3373,6 +4053,70 @@ export interface paths {
          * @description Removes a version that nothing references (`409 resource-in-use` otherwise). Needs server `admin`.
          */
         delete: operations["deleteResourceVersion"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/$/resources/{id}/versions/{version}/bundle/{ds}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Install pinned vocabulary graphs and prefixes
+         * @description Replaces the named graph of each pinned vocabulary in the bundle and installs its prefixes on main. Needs server admin, Query access and Upload access to every target graph.
+         */
+        post: operations["installVocabularyBundle"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/$/resources/{id}/versions/{version}/lock": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Export a pinned import lock
+         * @description Returns transitive imports in stable order with version record digests. Needs server admin.
+         */
+        get: operations["getSourceImportLock"];
+        put?: never;
+        /**
+         * Verify a pinned import lock
+         * @description Checks the document version, pins and digests against the current catalog. Needs server admin.
+         */
+        post: operations["checkSourceImportLock"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/$/resources/{id}/versions/{version}/recipe": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get a dataset version's recipe
+         * @description Builds a recipe from the version's graph sources. Needs server admin.
+         */
+        get: operations["getCatalogRecipe"];
+        put?: never;
+        post?: never;
+        delete?: never;
         options?: never;
         head?: never;
         patch?: never;
@@ -3685,7 +4429,7 @@ export interface paths {
         };
         /**
          * Get every settings kind
-         * @description Each kind's effective object with its layers, sources and locks.
+         * @description Each kind's effective object with its layers, sources and locks. The `evidence` kind is included only for callers with `admin` on the dataset.
          */
         get: operations["getDatasetSettings"];
         put?: never;
@@ -3705,25 +4449,25 @@ export interface paths {
         };
         /**
          * Get a settings kind
-         * @description The kind's effective object, its declared and runtime layers, the source of each field, the locked fields and whether the effective object is valid. The `ETag` names the runtime layer.
+         * @description The kind's effective object, its declared and runtime layers, the source of each field, the locked fields and whether the effective object is valid. The `ETag` names the runtime layer. The `evidence` kind needs `admin` on the dataset and includes `recorded`. The `index` kind accepts `?branch=NAME` and includes its resolved `base`.
          */
         get: operations["getSettings"];
         /**
          * Set a settings kind
-         * @description Makes the effective object equal to the body, with built-in defaults for the members it leaves out and the current value for locked fields it leaves out. The runtime layer keeps the fields where the body differs from the declared values and the defaults. Needs `admin`.
+         * @description Makes the effective object equal to the body, with built-in defaults for the members it leaves out and the current value for locked fields it leaves out. The runtime layer keeps the fields where the body differs from the declared values and the defaults. For `index`, explicit values including equal ones are stored, and omitted or null fields inherit the resolved base. The `index` kind accepts `?branch=NAME` and requires `admin` on the whole dataset.
          */
         put: operations["putSettings"];
         post?: never;
         /**
          * Reset settings
-         * @description Clears the runtime layer, or with `field` one field of it, so the declared values and the defaults apply. Needs `admin`.
+         * @description Clears the runtime layer, or with `field` one field of it, so the declared values and the defaults apply. Needs `admin` on the whole dataset for `index`, including when `?branch=NAME` selects a branch.
          */
         delete: operations["resetSettings"];
         options?: never;
         head?: never;
         /**
          * Change settings fields
-         * @description Merges the body into the runtime layer as RFC 7396 says. `null` removes a runtime value, so the field falls back to the declared value or the default. A change to a locked field is a `409` with `locked-by-config` and `fields`, and an `endpoint` or `apiKey` anywhere is a `400`. Needs `admin`.
+         * @description Merges the body into the runtime layer as RFC 7396 says. `null` removes a runtime value, so the field falls back to the declared value or the default. A change to a locked field is a `409` with `locked-by-config` and `fields`, and an `endpoint` or `apiKey` anywhere is a `400`. Needs `admin` on the whole dataset for `index`, including when `?branch=NAME` selects a branch.
          */
         patch: operations["patchSettings"];
         trace?: never;
@@ -3782,6 +4526,144 @@ export interface paths {
         post?: never;
         /** Delete a named snapshot */
         delete: operations["deleteSnapshot"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/$/snapshots/{ds}/{name}/text": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        /** Rebuild a named snapshot's full-text index */
+        put: operations["rebuildSnapshotText"];
+        post?: never;
+        /** Drop a named snapshot's full-text index */
+        delete: operations["dropSnapshotText"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/$/sources": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * List catalog sources
+         * @description Lists source resources and their versions. Needs server admin.
+         */
+        get: operations["listCatalogSources"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/$/sources/harvest": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Preview harvested catalog entries
+         * @description Reads supplied metadata and returns source candidates or Qleverfile inputs. Needs server admin.
+         */
+        post: operations["harvestCatalogSources"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/$/sources/plan": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Plan a source load
+         * @description Resolves pinned single-graph distributions without downloading. Needs server admin.
+         */
+        post: operations["planCatalogLoad"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/$/sources/{ds}/load": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Replace graphs from pinned sources
+         * @description Verifies downloads and atomically replaces the recipe's named graphs on main. Needs server admin, Query access and Upload access to every target graph.
+         */
+        post: operations["loadCatalogSources"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/$/sources/{ds}/manifests/{commit}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Read a source load manifest
+         * @description Checks the manifest against its commit annotation. Needs server admin and full Query access on main.
+         */
+        get: operations["getSourceLoadManifest"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/$/sources/{ds}/manifests/{commit}/reload": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Reload graphs from a source manifest
+         * @description Uses the same pins, checksums and graph targets to make a new replacement commit on main. Needs server admin, full Query access and Upload access to every target graph.
+         */
+        post: operations["reloadCatalogSources"];
+        delete?: never;
         options?: never;
         head?: never;
         patch?: never;
@@ -4230,6 +5112,54 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/$/vocabularies/{ds}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * List governed vocabularies
+         * @description The governed vocabularies of the dataset whose release branch the caller can read, each with the roles the caller holds. A governance file that this server cannot read answers `503` with `governance-unavailable` and is left as it is.
+         */
+        get: operations["listVocabularies"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/$/vocabularies/{ds}/{id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get a governed vocabulary
+         * @description A governed vocabulary whose release branch the caller can read.
+         */
+        get: operations["getVocabulary"];
+        /**
+         * Govern a vocabulary
+         * @description Creates or changes a governed vocabulary: its protected release branch, its graphs, the members of its editor, reviewer and approver roles and the approvals a change request needs. Creating one makes the release branch take merges only through approved change requests, which every merge surface enforces (`403 change-request-required`), and the branch keeps its protection while it is governed. A branch has at most one vocabulary. A change of the roles or the required approvals raises the revision, so earlier reviews no longer count. Needs admin on the whole release branch. A server without authentication answers `409 governance-needs-auth`, since every caller there is the server's operator, who cannot approve its own requests.
+         */
+        put: operations["putVocabulary"];
+        post?: never;
+        /**
+         * Stop governing a vocabulary
+         * @description Removes the vocabulary and the release branch's requirement of change requests. Refused with `409 vocabulary-in-use` while the vocabulary has open change requests. Needs admin on the whole release branch.
+         */
+        delete: operations["deleteVocabulary"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/$/watches": {
         parameters: {
             query?: never;
@@ -4374,6 +5304,159 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/ols4/api": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Discover OLS resources */
+        get: operations["getOlsIndex"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/ols4/api/ontologies": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** List OLS ontologies */
+        get: operations["listOlsOntologies"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/ols4/api/ontologies/{id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Get an OLS ontology */
+        get: operations["getOlsOntology"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/ols4/api/ontologies/{id}/terms": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** List OLS terms */
+        get: operations["listOlsTerms"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/ols4/api/ontologies/{id}/terms/{iri}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Get an OLS term */
+        get: operations["getOlsTerm"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/ols4/api/ontologies/{id}/terms/{iri}/{relation}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Browse the asserted OLS hierarchy */
+        get: operations["getOlsTermRelations"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/ols4/api/search": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Search OLS terms */
+        get: operations["searchOlsTerms"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/ols4/api/select": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Select OLS terms */
+        get: operations["selectOlsTerms"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/ols4/api/suggest": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Autocomplete OLS labels and synonyms */
+        get: operations["suggestOlsTerms"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/{ds}": {
         parameters: {
             query?: never;
@@ -4383,7 +5466,7 @@ export interface paths {
         };
         /**
          * Run a SPARQL query (GET)
-         * @description A query with `query=`, an update with `update=` is refused (`405`), and any other GET reads the whole dataset or a graph with the Graph Store Protocol (`graph`, `default`).
+         * @description A query with `query=`, an update with `update=` is refused (`405`), and any other GET reads the whole dataset or a graph with the Graph Store Protocol (`graph`, `default`). The Graph Store response can carry `Sparkles-License-Warning` or refuse under the licence policy.
          */
         get: operations["datasetGet"];
         /**
@@ -4478,7 +5561,7 @@ export interface paths {
         put?: never;
         /**
          * Propose claims with their evidence
-         * @description Needs `write` on the dataset or branch through the update endpoint, update grants on every graph the batch writes, and read access to every record and stored fact it references, decided as `POST /{ds}/claims/resolve` decides it. Counts as an update. Publishes the batch's source revisions, renditions and passages in the evidence settings' source-record graph and its references, claims, links and assessments in the proposal graph, as one commit of the evidence owner. Claims describe their propositions and never assert them. The server sets each record's receipt, creation activity and record digest, a source revision's `firstAvailableAt` and the operation that the authenticated caller is the agent of. A repeated `idempotencyKey` with the same payload answers the first receipt with `replayed` and writes nothing. Refusals write nothing: `400` for a malformed or inconsistent batch, naming its field, `403` for a written graph the caller may not update, `409 head-changed`, `409 idempotency-conflict`, `409 immutable-record-conflict` for a record identity that holds other content or no authenticated record, `409 unsupported-profile`, the reference outcomes of `POST /{ds}/claims/resolve`, and `503 authority-changed` when the caller's credential was revoked or the access policy changed before publication.
+         * @description Needs `write` on the dataset or branch through the update endpoint, update grants on every graph the batch writes, and read access to every record and stored fact it references, decided as `POST /{ds}/claims/resolve` decides it. Counts as an update. Publishes the batch's source revisions, renditions and passages in the evidence settings' source-record graph and its references, claims, links and assessments in the proposal graph, as one commit of the evidence owner. Claims describe their propositions and never assert them. The server sets each record's receipt, creation activity and record digest, a source revision's `firstAvailableAt` and the operation that the authenticated caller is the agent of. A foreign stored fact requires `admin` on every branch and graph of the dataset that serves it. The proposal acquires one hold per referenced dataset before publication. A repeated `idempotencyKey` with the same payload answers the first receipt with `replayed`. A replay found before reference resolution writes nothing. Competing proposals may acquire holds before one finds the receipt at the writer check. A refusal before publication writes no proposal records. A publication storage failure may leave a receipt that recovers when the origin reopens. The proposal answers `400` for a malformed or inconsistent batch, naming its field, `403` for insufficient update grants or foreign-source admin, `409 head-changed`, `409 idempotency-conflict`, `409 immutable-record-conflict`, `409 hold-conflict`, `409 holds-limit`, `409 unsupported-profile`, the reference outcomes of `POST /{ds}/claims/resolve`, `503 holds-unavailable` when a durable hold cannot be confirmed, and `503 authority-changed` when the caller's credential or access policy changed before publication. Returns `409 evidence-settings-drift` while the effective and recorded evidence settings differ.
          */
         post: operations["proposeClaims"];
         delete?: never;
@@ -4497,8 +5580,8 @@ export interface paths {
         get?: never;
         put?: never;
         /**
-         * Find the assessments that depend on changed records
-         * @description Needs `read` on the dataset or branch through the query endpoint, and counts as a query. Answers the authenticated assessments in the proposal graphs the caller can read whose `ev:target` or `prov:used` names one of the changed record identities, and with `transitive` the assessments that depend on those, each once at its smallest depth. A graph the caller cannot read is not searched, and an assessment any of whose triples the caller's view hides is neither reported nor followed, so the answer discloses nothing hidden. A review or withdrawal names its changed identities in `changed`, its decisions and its withdrawals. Refusals: `400` for a malformed request and `422 incomplete-evidence` when more than 10,000 candidate records would be read.
+         * Find the assessments and reports that depend on changed records
+         * @description Needs `read` on the dataset or branch through the query endpoint, and counts as a query. Answers the authenticated assessments in the proposal graphs the caller can read whose `ev:target` or `prov:used` names one of the changed record identities, and the community reports in guarded reports graphs proven for the caller whose activity recorded `prov:used` for one of them (including person-edited reports via `gr:editOf`), and with `transitive` the assessments and reports that depend on those, each once at its smallest depth. A graph the caller cannot read or cannot prove under the disclosure guard is not searched, and a record any of whose triples the caller's view hides is neither reported nor followed, so the answer discloses nothing hidden. A review or withdrawal names its changed identities in `changed`, its decisions and its withdrawals. Refusals: `400` for a malformed request and `422 incomplete-evidence` when more than 10,000 candidate records would be read. Returns `409 evidence-settings-drift` while the effective and recorded evidence settings differ.
          */
         post: operations["listEvidenceDependents"];
         delete?: never;
@@ -4518,7 +5601,7 @@ export interface paths {
         put?: never;
         /**
          * Resolve entities through a resolution map
-         * @description Needs `read` on the dataset or branch through the query endpoint, and read grants on the matching policy's decisions, maps and output graphs and on the identity graphs of its boundary. Counts as a query. Answers what the policy's current resolution map selects for each entity: its representative, the members of its cluster and the current accepted decisions that join it. An entity the map does not name resolves to itself. The map is ordinary RDF in the policy's output graph, `<member> ev:resolvesTo <representative>`, which queries join explicitly. Refusals: `400` for a malformed request or an unknown policy, `403` for a graph the caller may not read, `422 incomplete-evidence` when a cluster's records exceed 10,000, and `503 projection-unavailable` when a graph of the policy was detached and protected again or an identity graph the map was built from left the boundary.
+         * @description Needs `read` on the dataset or branch through the query endpoint, and read grants on the matching policy's decisions, maps and output graphs and on the identity graphs of its boundary. Counts as a query. Answers what the policy's current resolution map selects for each entity: its representative, the members of its cluster and the current accepted decisions that join it. An entity the map does not name resolves to itself. The map is ordinary RDF in the policy's output graph, `<member> ev:resolvesTo <representative>`, which queries join explicitly. Refusals: `400` for a malformed request or an unknown policy, `403` for a graph the caller may not read, `422 incomplete-evidence` when a cluster's records exceed 10,000, and `503 projection-unavailable` when a graph of the policy was detached and protected again or an identity graph the map was built from left the boundary. Returns `409 evidence-settings-drift` while the effective and recorded evidence settings differ.
          */
         post: operations["resolveIdentities"];
         delete?: never;
@@ -4538,7 +5621,7 @@ export interface paths {
         put?: never;
         /**
          * Verify evidence references
-         * @description Needs `read` on the dataset through the query endpoint, and counts as a query. Verifies each reference in order: a stored fact at the exact commit of the branch its identities name, read through the caller's view of that dataset and branch, and a record as an authenticated record of the dataset's protected evidence graphs at the request branch's current state. The first reference that does not verify is answered with its `code` and `reference` key: `422 evidence-unavailable` for a missing, unretained or unreadable reference alike, `422 incomplete-evidence` when the 64 MiB resolution limit or the caller's access policy stops verification, `422 unanchored-evidence`, `422 span-mismatch`, `422 origin-not-reproduced` and `409 immutable-record-conflict`. A malformed reference is a `400` that names its field.
+         * @description Needs `read` on the dataset through the query endpoint, and counts as a query. Verifies each reference in order: a stored fact at the exact commit of the branch its identities name, read through the caller's view of that dataset and branch, and a record as an authenticated record of the dataset's protected evidence graphs at the request branch's current state. The first reference that does not verify is answered with its `code` and `reference` key: `422 evidence-unavailable` for a missing, unretained or unreadable reference alike, `422 incomplete-evidence` when the 64 MiB resolution limit or the caller's access policy stops verification, `422 unanchored-evidence`, `422 span-mismatch`, `422 origin-not-reproduced` and `409 immutable-record-conflict`. A malformed reference is a `400` that names its field. Returns `409 evidence-settings-drift` while the effective and recorded evidence settings differ.
          */
         post: operations["resolveEvidence"];
         delete?: never;
@@ -4558,7 +5641,7 @@ export interface paths {
         put?: never;
         /**
          * Review claims under a policy
-         * @description Needs `write` on the dataset or branch through the update endpoint, update and read grants on the policy's decisions, supports and output graphs, and read access to each target and, for an acceptance, to every evidence link of the target with its reference and what that names and to every negative claim of the same proposition in the policy's evidence boundary. Such a record the caller cannot read answers exactly as an unreadable target, `422 evidence-unavailable`. Counts as an update. Appends one immutable decision per target in the policy's decisions graph as one commit of the evidence owner, with the caller as the reviewer. An acceptance of a positive claim of an admitted kind with the required scope records an acceptance support and projects the claim's proposition into the policy's output graph. A projected triple stays while one live support owns it, and a decision that supersedes an acceptance ends its support. Every read is made at `ifHead`. Under a matching policy the targets are identity proposals and the policy's resolution map follows the decisions: an operation that changes which accepted decisions it follows writes one immutable map revision in the policy's maps graph and rewrites the clusters it changed in the output graph, and needs update and read grants on the decisions, maps and output graphs and read access to every effective proposal of those clusters. Refusals write nothing: `400` for a malformed request or an unknown policy, `403` for a graph the caller may not update or read, `409 policy-changed`, `409 head-changed`, `409 target-changed`, `409 decision-superseded`, `409 target-withdrawn`, `409 evidence-conflict` for contrary evidence under a policy that refuses conflicts, `409 identity-conflict` when an accepted separation would share a cluster, `409 idempotency-conflict`, `422 evidence-unavailable`, `422 incomplete-evidence`, `503 projection-unavailable` when a graph of the policy's projection was detached and protected again, and `503 authority-changed`.
+         * @description Needs `write` on the dataset or branch through the update endpoint, update and read grants on the policy's decisions, supports and output graphs, and read access to each target and, for an acceptance, to every evidence link of the target with its reference and what that names and to every negative claim of the same proposition in the policy's evidence boundary. Such a record the caller cannot read answers exactly as an unreadable target, `422 evidence-unavailable`. Counts as an update. Appends one immutable decision per target in the policy's decisions graph as one commit of the evidence owner, with the caller as the reviewer. An acceptance of a positive claim of an admitted kind with the required scope records an acceptance support and projects the claim's proposition into the policy's output graph. A projected triple stays while one live support owns it, and a decision that supersedes an acceptance ends its support. Every read is made at `ifHead`. Under a matching policy the targets are identity proposals and the policy's resolution map follows the decisions: an operation that changes which accepted decisions it follows writes one immutable map revision in the policy's maps graph and rewrites the clusters it changed in the output graph, and needs update and read grants on the decisions, maps and output graphs and read access to every effective proposal of those clusters. Refusals write nothing: `400` for a malformed request or an unknown policy, `403` for a graph the caller may not update or read, `409 policy-changed`, `409 head-changed`, `409 target-changed`, `409 decision-superseded`, `409 target-withdrawn`, `409 evidence-conflict` for contrary evidence under a policy that refuses conflicts, `409 identity-conflict` when an accepted separation would share a cluster, `409 idempotency-conflict`, `422 evidence-unavailable`, `422 incomplete-evidence`, `503 projection-unavailable` when a graph of the policy's projection was detached and protected again, and `503 authority-changed`. Returns `409 evidence-settings-drift` while the effective and recorded evidence settings differ.
          */
         post: operations["reviewClaims"];
         delete?: never;
@@ -4578,7 +5661,7 @@ export interface paths {
         put?: never;
         /**
          * Withdraw claim occurrences
-         * @description Needs `write` on the dataset or branch through the update endpoint, update grants on each claim's graph, and update and read grants on the output graph and read grants on the decisions and supports graphs of every review policy. Counts as an update. Records a withdrawal with `prov:invalidatedAtTime` in each claim's graph as one commit of the evidence owner, without making a contrary claim. The claims' supports stop being live, and each projected triple left without a live support leaves its output graph. A claim that is already withdrawn is answered as `existing`. Refusals write nothing: `400`, `403`, `409 head-changed`, `409 target-changed`, `409 idempotency-conflict`, `422 evidence-unavailable`, `503 projection-unavailable` and `503 authority-changed`.
+         * @description Needs `write` on the dataset or branch through the update endpoint, update grants on each claim's graph, and update and read grants on the output graph and read grants on the decisions and supports graphs of every review policy. Counts as an update. Records a withdrawal with `prov:invalidatedAtTime` in each claim's graph as one commit of the evidence owner, without making a contrary claim. The claims' supports stop being live, and each projected triple left without a live support leaves its output graph. A claim that is already withdrawn is answered as `existing`. Refusals write nothing: `400`, `403`, `409 head-changed`, `409 target-changed`, `409 idempotency-conflict`, `422 evidence-unavailable`, `503 projection-unavailable` and `503 authority-changed`. Returns `409 evidence-settings-drift` while the effective and recorded evidence settings differ.
          */
         post: operations["withdrawClaims"];
         delete?: never;
@@ -4596,7 +5679,7 @@ export interface paths {
         };
         /**
          * Read a graph
-         * @description Reads a graph, or the whole dataset as N-Quads or TriG when no graph is named. The `ETag` names the commit read.
+         * @description Reads a graph, or the whole dataset as N-Quads or TriG when no graph is named. The `ETag` names the commit read. The licence policy can refuse the read with `403 license-policy-refused`.
          */
         get: operations["gspGet"];
         /** Replace a graph */
@@ -4611,7 +5694,7 @@ export interface paths {
         options?: never;
         /**
          * Read a graph's headers
-         * @description Reads a graph, or the whole dataset as N-Quads or TriG when no graph is named. The `ETag` names the commit read.
+         * @description Reads a graph, or the whole dataset as N-Quads or TriG when no graph is named. The `ETag` names the commit read. The licence policy can refuse the read with `403 license-policy-refused`.
          */
         head: operations["gspHead"];
         patch?: never;
@@ -4710,7 +5793,7 @@ export interface paths {
         };
         /**
          * Read a graph
-         * @description Reads a graph, or the whole dataset as N-Quads or TriG when no graph is named. The `ETag` names the commit read.
+         * @description Reads a graph, or the whole dataset as N-Quads or TriG when no graph is named. The `ETag` names the commit read. The licence policy can refuse the read with `403 license-policy-refused`.
          */
         get: operations["gspReadGet"];
         put?: never;
@@ -4719,7 +5802,7 @@ export interface paths {
         options?: never;
         /**
          * Read a graph's headers
-         * @description Reads a graph, or the whole dataset as N-Quads or TriG when no graph is named. The `ETag` names the commit read.
+         * @description Reads a graph, or the whole dataset as N-Quads or TriG when no graph is named. The `ETag` names the commit read. The licence policy can refuse the read with `403 license-policy-refused`.
          */
         head: operations["gspReadHead"];
         patch?: never;
@@ -4914,13 +5997,13 @@ export interface paths {
         };
         /**
          * Run a stored query
-         * @description The query's parameters are request parameters by name (`minAge=40` or `$minAge=40`). The run takes the parameters of `/{ds}/sparql`, and `version`.
+         * @description The query's parameters are request parameters by name (`minAge=40` or `$minAge=40`), and a list parameter repeats its name or takes a JSON array. The run takes the parameters of `/{ds}/sparql`, and `version`. A stored update runs only with `POST`, and a `GET` of one answers `405`. It needs write through the update endpoint and runs as `/{ds}/update` does, with its `dryRun`, `receipt`, `validate`, `branch` and USING parameters, `ifHead` (the head commit the write expects) and `message`, and it answers as `/{ds}/update` does. A JSON body holds parameter values only, and its limit is `--max-update-body-mb` for a stored update and `--max-query-body-mb` for a query. A form `version` that names a definition of the other kind than the URI's answers `409`.
          */
         get: operations["runStoredQuery"];
         put?: never;
         /**
-         * Run a stored query (POST)
-         * @description The query's parameters are request parameters by name (`minAge=40` or `$minAge=40`). The run takes the parameters of `/{ds}/sparql`, and `version`.
+         * Run a stored query or update (POST)
+         * @description The query's parameters are request parameters by name (`minAge=40` or `$minAge=40`), and a list parameter repeats its name or takes a JSON array. The run takes the parameters of `/{ds}/sparql`, and `version`. A stored update runs only with `POST`, and a `GET` of one answers `405`. It needs write through the update endpoint and runs as `/{ds}/update` does, with its `dryRun`, `receipt`, `validate`, `branch` and USING parameters, `ifHead` (the head commit the write expects) and `message`, and it answers as `/{ds}/update` does. A JSON body holds parameter values only, and its limit is `--max-update-body-mb` for a stored update and `--max-query-body-mb` for a query. A form `version` that names a definition of the other kind than the URI's answers `409`.
          */
         post: operations["runStoredQueryPost"];
         delete?: never;
@@ -4964,7 +6047,7 @@ export interface paths {
         put?: never;
         /**
          * Recall facts
-         * @description The MCP tool `recall` in its JSON format: the facts around the seeds or the entities a search finds, with citations and, when the dataset names agent memory graphs, the review status of each fact.
+         * @description The MCP tool `recall` in its JSON format: the facts around the seeds or the entities a search finds, with citations and, when the dataset names agent memory graphs, the review status of each fact. A request using a review or matching policy returns `409 evidence-settings-drift` while the evidence settings need reconciliation.
          */
         post: operations["recallFacts"];
         delete?: never;
@@ -5188,7 +6271,7 @@ export interface paths {
         };
         /**
          * Read a graph
-         * @description Reads a graph, or the whole dataset as N-Quads or TriG when no graph is named. The `ETag` names the commit read.
+         * @description Reads a graph, or the whole dataset as N-Quads or TriG when no graph is named. The `ETag` names the commit read. The licence policy can refuse the read with `403 license-policy-refused`.
          */
         get: operations["directGraphGet"];
         /** Replace a graph */
@@ -5203,7 +6286,7 @@ export interface paths {
         options?: never;
         /**
          * Read a graph's headers
-         * @description Reads a graph, or the whole dataset as N-Quads or TriG when no graph is named. The `ETag` names the commit read.
+         * @description Reads a graph, or the whole dataset as N-Quads or TriG when no graph is named. The `ETag` names the commit read. The licence policy can refuse the read with `403 license-policy-refused`.
          */
         head: operations["directGraphHead"];
         patch?: never;
@@ -5435,7 +6518,7 @@ export interface components {
             drafts?: number;
             /** @description Explore the data once after a draft without a query or with an empty result. Over the dataset's `repairs.explore`. */
             explore?: boolean;
-            /** @description A matching policy of the dataset's evidence settings, which resolves the linked entities for the claims the summary reads. Not with `mode` `global`. */
+            /** @description A matching policy of the dataset's evidence settings. In local answers, it resolves the linked entities for the claims the summary reads. In global answers, it resolves the entity identities referenced by the selected community reports. */
             matchingPolicy?: string;
             /** @description The rows returned in `result`, 1000 by default. */
             maxRows?: number;
@@ -5449,7 +6532,7 @@ export interface components {
             /** @description At most 2000 characters. */
             question: string;
             reasoning?: boolean;
-            /** @description A review policy of the dataset's evidence settings. The summary reads the claim occurrences about the linked entities with their state under the policy and may cite them in `claimCitations`. Not with `mode` `global`. */
+            /** @description A review policy of the dataset's evidence settings. In local answers, the summary reads the claim occurrences about the linked entities with their state under the policy and may cite them in `claimCitations`. In global answers, only community reports built under that policy are selected. */
             reviewPolicy?: string;
             /** @description Hide the agent memory graphs of the dataset from the query, and use only reviewed community reports. */
             reviewedOnly?: boolean;
@@ -5471,7 +6554,7 @@ export interface components {
             attempts?: {
                 [key: string]: unknown;
             }[];
-            /** @description With `reviewPolicy`, the claim occurrences the summary read, in the `claims` form of `recall`: `version` 1, `policy`, `occurrences` and `truncated`. */
+            /** @description With `reviewPolicy` in a local answer, the claim occurrences the summary read, in the `claims` form of `recall`: `version` 1, `policy`, `occurrences` and `truncated`. */
             claims?: {
                 [key: string]: unknown;
             };
@@ -5484,7 +6567,7 @@ export interface components {
                 code: string;
                 message: string;
             };
-            /** @description In a global answer, the `level`, `ranking`, `reportsGraph`, the `selected` reports and the map `batches`. */
+            /** @description In a global answer, the `level`, `ranking`, `reportsGraph`, the `selected` reports, the map `batches` and, with `reviewPolicy`, the requested `reviewPolicy`. */
             global?: {
                 [key: string]: unknown;
             };
@@ -5509,7 +6592,7 @@ export interface components {
             reports?: {
                 [key: string]: unknown;
             }[];
-            /** @description With `matchingPolicy`, the map revision read, in the `resolution` form of `recall`. */
+            /** @description With `matchingPolicy`, the map revision read (`policy`, `version`, `revision` and `number`), plus `entities` for mapped identities referenced by the returned reports in a global answer. */
             resolution?: {
                 [key: string]: unknown;
             };
@@ -5723,7 +6806,16 @@ export interface components {
                     model: string;
                     provider: string;
                 }[];
+                /** @description The effective `extract` role list for this dataset (dataset override or server list). */
+                extract?: {
+                    model: string;
+                    provider: string;
+                }[];
                 historyDays: number;
+                /** @description Whether server-side document ingestion can extract facts with an `extract` provider. */
+                ingest?: boolean;
+                /** @description Opaque revision of the installed model configuration for ingestion enable confirmation. */
+                modelRevision?: string;
                 models: boolean;
                 reason?: string;
                 /** @description Whether an answer can carry a summary. */
@@ -5745,6 +6837,28 @@ export interface components {
             };
         } & {
             [key: string]: unknown;
+        };
+        /** @description The dataset's automatic classification. A disabled one takes no other member. */
+        AutoClassifyRequest: {
+            debounceSeconds?: number;
+            /** @description The `classify` definition whose runs the worker submits, `classify` by default. */
+            definition?: string;
+            enabled: boolean;
+            maxDelaySeconds?: number;
+            payload?: components["schemas"]["ClassifyPayload"];
+        };
+        /** @description The dataset's automatic classification and the commit its latest run classified. */
+        AutoClassifyStatus: {
+            /** @description False on a read-only server, which runs no automatic classification. */
+            active?: boolean;
+            classified?: components["schemas"]["ClassifyCheckpoint"];
+            debounceSeconds?: number;
+            definition?: string;
+            enabled: boolean;
+            maxDelaySeconds?: number;
+            payload?: components["schemas"]["ClassifyPayload"];
+            /** @description Whether the head moved past the classified commit. */
+            stale?: boolean;
         };
         /** @description The dataset's own setting for automatic re-runs. */
         AutoReasonRequest: {
@@ -5902,6 +7016,8 @@ export interface components {
             ahead?: number;
             behind?: number;
             broken?: boolean;
+            /** @description Merges into the branch need an approved change request of the vocabulary that governs it. */
+            changeRequests?: boolean;
             created?: string;
             /** @description The commit the branch started from (`null` for `main`). */
             from?: {
@@ -6101,6 +7217,8 @@ export interface components {
             entity?: string;
             /** @description The age at which a fact's weight halves, 90 by default. */
             halfLifeDays?: number;
+            /** @description Include readable imports under both the project key and its redacted alias in a project brief. */
+            includeProjectAliases?: boolean;
             includeUnreviewed?: boolean;
             /** @description 500 to 100,000, 8000 by default. */
             maxChars?: number;
@@ -6180,6 +7298,118 @@ export interface components {
             head: components["schemas"]["Commit"];
             /** @description The commit to ask after next. */
             next: number;
+        };
+        /** @description A change request. */
+        ChangeRequest: {
+            approvals: components["schemas"]["ChangeRequestApprovals"];
+            author: string;
+            created?: string;
+            dataset: string;
+            description?: string;
+            eventCount?: number;
+            events?: components["schemas"]["ChangeRequestEvent"][];
+            id: string;
+            mergedCommit?: number | null;
+            merging: boolean;
+            source: string;
+            sourceGone?: boolean;
+            sourceHead?: number | null;
+            sourceId: string;
+            /**
+             * @description `approved` while a request in review has enough approvals at the source's head and no request for changes.
+             * @enum {string}
+             */
+            state: "draft" | "review" | "approved" | "merged" | "rejected";
+            /** @enum {string} */
+            status: "draft" | "review" | "merged" | "rejected";
+            target?: string | null;
+            targetId: string;
+            title: string;
+            /** @description A branch of the request could not be read. The request then shows its stored status and is never approved. */
+            unreadable?: boolean;
+            updated?: string;
+            vocabulary: string;
+            yourRoles: ("editor" | "reviewer" | "approver")[];
+        };
+        /** @description How far a request is from approval at the source's head. */
+        ChangeRequestApprovals: {
+            approved: boolean;
+            approvedBy: string[];
+            changesBy: string[];
+            required: number;
+        };
+        /** @description A new change request. */
+        ChangeRequestCreate: {
+            /** @description At most 16 KiB. */
+            description?: string;
+            /** @description Open the request for review at once instead of as a draft. */
+            review?: boolean;
+            /** @description The branch whose edits the request proposes. */
+            source: string;
+            /** @description 1 to 256 bytes. */
+            title: string;
+            vocabulary: string;
+        };
+        /** @description An entry of a change request's history. */
+        ChangeRequestEvent: {
+            at: string;
+            body?: string;
+            by: string;
+            /** @description The merge commit on the release branch. */
+            commit?: number;
+            /** @description The source head a review is about, or the one a merge took. */
+            head?: number;
+            /** @enum {string} */
+            kind: "created" | "edited" | "status" | "review" | "merged";
+            revision?: number;
+            /** @enum {string} */
+            role?: "editor" | "reviewer" | "approver";
+            /** @enum {string} */
+            status?: "draft" | "review" | "merged" | "rejected";
+            /** @enum {string} */
+            verdict?: "approve" | "changes" | "comment";
+            /** @description The approver entry an approval rested on: the reviewer's identity, or the `group:` or `role:` entry it held the role through. An approval through a group or role counts only while that membership can be read again, for the caller and for configured users. */
+            via?: string;
+        };
+        /** @description A page of change requests, newest first, without their events. */
+        ChangeRequestList: {
+            changeRequests: components["schemas"]["ChangeRequest"][];
+            /** @description The `after` of the next page. */
+            next?: string | null;
+            /** @description The page stopped early at its time or scan budget. It may hold fewer requests than `limit`, and `next` continues after the last request it scanned. */
+            partial?: boolean;
+        };
+        /** @description The options of a change request's merge. */
+        ChangeRequestMerge: {
+            changes?: number;
+            dryRun?: boolean | null;
+            expect?: {
+                target?: number;
+            };
+            /** @description An administrator's override of a failing merge gate, as `POST /$/merge/{ds}` takes it. */
+            gateOverride?: {
+                [key: string]: unknown;
+            };
+            message?: string;
+        };
+        /** @description A change of a change request. */
+        ChangeRequestPatch: {
+            description?: string;
+            /**
+             * @description `review` or `draft` from the author, or `rejected` from the author or an approver.
+             * @enum {string}
+             */
+            status?: "draft" | "review" | "merged" | "rejected";
+            title?: string;
+        };
+        /** @description A review of a change request. */
+        ChangeRequestReview: {
+            /** @description At most 16 KiB. Required for a comment. */
+            body?: string;
+            /** @description The source head the reviewer read. Required for an approval, which is refused with `409 head-moved` when the source moved. */
+            head?: number;
+            /** @enum {string} */
+            verdict: "approve" | "changes" | "comment";
         };
         /** @description A quad added or removed. */
         ChangedQuad: {
@@ -6280,7 +7510,9 @@ export interface components {
         };
         ClassificationExcluded: {
             /** @description An OWL axiom in the public structural JSON form. */
-            axiom: Record<string, never>;
+            axiom: {
+                [key: string]: unknown;
+            };
             gap: {
                 /** @constant */
                 kind: "omitted";
@@ -6316,6 +7548,7 @@ export interface components {
             partial: boolean;
             /** @enum {string} */
             tier: "el" | "horn" | "disjunctive";
+            unmappedCount: number;
         };
         ClassificationParent: {
             equivalenceCount: number;
@@ -6389,6 +7622,42 @@ export interface components {
             message: string;
             ordinal: number;
         };
+        /** @description The checkpoint of a `classify` run, which its record keeps. */
+        ClassifyCheckpoint: {
+            /** @description Whether the run classified the assertions the store holds. */
+            assertions?: boolean;
+            classes: number;
+            /** @description The commit that was classified. */
+            commit: number;
+            /** @description Whether no axiom was left out or used only in part. */
+            complete: boolean;
+            /** @enum {string} */
+            consistency: "consistent" | "inconsistent" | "unknown";
+            elOnly: boolean;
+            /** @description The graph that holds the taxonomy, when the definition names one. */
+            graph?: string;
+            /** @description Whether the dataset kept the classification as its kept classification. */
+            retained: boolean;
+            /** @description Whether the dataset's kept classification of the same state answered. */
+            reused: boolean;
+            unsatisfiable: number;
+        };
+        /** @description The payload of a `classify` run. Every member is optional, and the defaults are those of an interactive classification. */
+        ClassifyPayload: {
+            /** @description Whether the run also classifies the assertions the store holds. */
+            assertions?: boolean;
+            /** @description Whether the run classifies the OWL 2 EL part only. */
+            elOnly?: boolean;
+            /** @enum {string} */
+            expansion?: "cautious" | "eager";
+            /** @description The graph or graphs that hold the ontology, as `POST /$/ontology/{ds}/classify` names them: an IRI, `default` or `union`. */
+            graph?: string | string[];
+            /** @description Whether the run follows `owl:imports`. */
+            imports?: boolean;
+            /** @enum {string} */
+            mode?: "lenient" | "strict";
+            threads?: number;
+        };
         CloneRequest: {
             /** @description A point-in-time selector. */
             at?: string;
@@ -6398,6 +7667,12 @@ export interface components {
              */
             inferences: "copy" | "drop";
             name: string;
+        };
+        /** @description A format 4 list with the guards in evaluation order. */
+        CombinedValidationConfig: {
+            /** @constant */
+            format: 4;
+            guards: components["schemas"]["ValidationConfig"][];
         };
         Commit: {
             bulk: boolean;
@@ -6914,7 +8189,7 @@ export interface components {
         DerivedTableCache: {
             capacityBytes: number;
             enabled: boolean;
-            /** @description The retained-table estimate, counting shared chunks per cached table and excluding caller-held evictions. Neither allocator usage nor RSS. */
+            /** @description The calibrated retained-table estimate across cached tables, deduplicated shared chunks, cache keys, hash-table capacity, and allocator metadata, excluding tables kept alive only by callers. Neither allocator usage nor RSS. */
             estimatedBytes: number;
             hits: number;
             misses: number;
@@ -7248,14 +8523,14 @@ export interface components {
         } & {
             [key: string]: unknown;
         };
-        /** @description Changed evidence records whose dependent assessments to find. */
+        /** @description Changed evidence records whose dependent assessments and community reports to find. */
         EvidenceDependents: {
             /** @description The record identities that changed, such as a withdrawn claim, an ended support or the revision a new map revision follows. */
             changed: string[];
-            /** @description Also find the assessments that depend on a dependent. Defaults to `false`. */
+            /** @description Also find the assessments and community reports that depend on a dependent. Defaults to `false`. */
             transitive?: boolean;
         };
-        /** @description The assessments that depend on the changed records, each once at its smallest depth. */
+        /** @description The assessments and community reports that depend on the changed records, each once at its smallest depth. */
         EvidenceDependentsResult: {
             /** @description The commit the records were read at. */
             commit: number;
@@ -7264,12 +8539,26 @@ export interface components {
                 assessment: string;
                 /** @enum {string} */
                 dependence: "target" | "used";
-                /** @description How many assessments lie between it and a changed record, 0 for a direct dependent. */
+                /** @description How many intermediate dependents lie between it and a changed record, 0 for a direct dependent. */
                 depth: number;
                 /** @description Its proposal graph. */
                 graph: string;
                 /** @description The changed record it depends on, or for a transitive dependent the assessment it depends on. */
                 on: string;
+            }[];
+            reports: {
+                /** @description The community the report summarizes, `null` when not recorded. */
+                community: string | null;
+                /** @enum {string} */
+                dependence: "used";
+                /** @description How many intermediate dependents lie between it and a changed record, 0 for a direct dependent. */
+                depth: number;
+                /** @description Its guarded reports graph. */
+                graph: string;
+                /** @description The changed record its activity used, or for a transitive dependent the assessment or report it depends on. */
+                on: string;
+                /** @description A community report in a guarded reports graph. */
+                report: string;
             }[];
         };
         /** @description The graph to stop protecting. */
@@ -7296,6 +8585,11 @@ export interface components {
              * @description When the hold was acquired.
              */
             created: string;
+            /**
+             * Format: uuid
+             * @description The dataset whose operation acquired this hold, when it differs from this dataset.
+             */
+            forDatasetId?: string;
             /**
              * Format: uuid
              * @description The hold's identity.
@@ -7344,6 +8638,86 @@ export interface components {
             /** @description The name of a matching policy of the evidence settings. */
             policy: string;
         };
+        /** @description Administered rebuild of a matching policy's resolution map in its current boundary. */
+        EvidenceIdentitiesRebuild: {
+            /** @description Check and preview the rebuild without committing it. */
+            dryRun?: boolean;
+            /** @description Makes a retry with the same payload answer the first receipt. */
+            idempotencyKey?: string;
+            /** @description Publish only while this commit is the branch head, else `409 head-changed`. */
+            ifHead?: number;
+            /** @description The commit message. */
+            message?: string;
+            /** @description The name of a matching policy of the evidence settings. */
+            policy: string;
+            /** @description Optional expected policy version, else `409 policy-changed`. */
+            policyVersion?: number;
+        };
+        /** @description The outcome of rebuilding a matching policy's resolution map. */
+        EvidenceIdentitiesRebuildResult: {
+            /** @description The protected identity graphs of the policy's boundary recorded on the revision, sorted. */
+            boundary: string[];
+            /**
+             * Format: uuid
+             * @description The branch the commit published on.
+             */
+            branchId: string;
+            /** @description The supports, projected triples and resolution map the operation changed, for consumers that track dependent results. Empty for a replay. */
+            changed: {
+                inserted: {
+                    /** @description The output graph. */
+                    output: string;
+                    /** @description The projected triple in N-Triples. */
+                    triple: string;
+                }[];
+                /** @description A review under a matching policy that changed which accepted decisions its resolution map follows. */
+                map?: {
+                    decisionsAdded: string[];
+                    decisionsEnded: string[];
+                    /** @description The entities whose selected entity changed. */
+                    entities: string[];
+                    number: number;
+                    /** @description The matching policy. */
+                    policy: string;
+                    /** @description The revision it follows, whose consumers may need review. */
+                    previous: string | null;
+                    /** @description The resolution map revision the operation published. */
+                    revision: string;
+                };
+                removed: {
+                    /** @description The output graph. */
+                    output: string;
+                    /** @description The projected triple in N-Triples. */
+                    triple: string;
+                }[];
+                supportsAdded: string[];
+                supportsEnded: string[];
+            };
+            /** @description The publishing commit, the first one for a replay, or the head for a dry run. */
+            commit: number;
+            /** @description Whether this request published a commit. */
+            committed: boolean;
+            dryRun?: {
+                deleted: number;
+                error: string | null;
+                inserted: number;
+                wouldCommit: boolean;
+            };
+            /** @description The revision number, from 1. */
+            number: number;
+            /** @description The operation, the rebuilt revision's availability receipt. */
+            operation: string;
+            /** @description The matching policy. */
+            policy: string;
+            /** @description The matching policy version recorded on the revision. */
+            policyVersion: number;
+            /** @description The previous authenticated revision it follows, or `null` when none existed or earlier revisions no longer authenticate. */
+            previous: string | null;
+            /** @description Whether the idempotency key had published the same payload, whose receipt this is. */
+            replayed: boolean;
+            /** @description The resolution map revision published by the rebuild, also for a replay. */
+            revision: string;
+        };
         /** @description What the current resolution map selects for each entity. */
         EvidenceIdentitiesResult: {
             /** @description The commit the map was read at. */
@@ -7364,6 +8738,84 @@ export interface components {
             policy: string;
             /** @description The latest resolution map revision, `null` before the first. */
             revision: string | null;
+        };
+        /** @description Reconcile a review policy's accepted projection after a changed protection. */
+        EvidenceProjectionReconcile: {
+            /** @description Check and preview the reconciliation without committing it. */
+            dryRun?: boolean;
+            /** @description Makes a retry with the same payload answer the first receipt. */
+            idempotencyKey?: string;
+            /** @description Publish only while this commit is the branch head, else `409 head-changed`. */
+            ifHead?: number;
+            /** @description The commit message. */
+            message?: string;
+            /** @description The name of a review policy of the evidence settings. */
+            policy: string;
+            /** @description Optional expected policy version, else `409 policy-changed`. */
+            policyVersion?: number;
+        };
+        /** @description The outcome of reconciling a review policy's accepted projection. */
+        EvidenceProjectionReconcileResult: {
+            /**
+             * Format: uuid
+             * @description The branch the commit published on.
+             */
+            branchId: string;
+            /** @description The supports, projected triples and resolution map the operation changed, for consumers that track dependent results. Empty for a replay. */
+            changed: {
+                inserted: {
+                    /** @description The output graph. */
+                    output: string;
+                    /** @description The projected triple in N-Triples. */
+                    triple: string;
+                }[];
+                /** @description A review under a matching policy that changed which accepted decisions its resolution map follows. */
+                map?: {
+                    decisionsAdded: string[];
+                    decisionsEnded: string[];
+                    /** @description The entities whose selected entity changed. */
+                    entities: string[];
+                    number: number;
+                    /** @description The matching policy. */
+                    policy: string;
+                    /** @description The revision it follows, whose consumers may need review. */
+                    previous: string | null;
+                    /** @description The resolution map revision the operation published. */
+                    revision: string;
+                };
+                removed: {
+                    /** @description The output graph. */
+                    output: string;
+                    /** @description The projected triple in N-Triples. */
+                    triple: string;
+                }[];
+                supportsAdded: string[];
+                supportsEnded: string[];
+            };
+            /** @description The publishing commit, the first one for a replay, or the head for a dry run. */
+            commit: number;
+            /** @description Whether this request published a commit. */
+            committed: boolean;
+            dryRun?: {
+                deleted: number;
+                error: string | null;
+                inserted: number;
+                wouldCommit: boolean;
+            };
+            /** @description The reconciliation operation, which is the availability receipt of any fresh projection record it publishes. */
+            operation: string;
+            /** @description The output graph recorded in the projection record. */
+            output: string;
+            /** @description The reconciled review policy. */
+            policy: string;
+            /** @description The policy version recorded in the projection record. */
+            policyVersion: number;
+            /** @description The active projection record carrying the current protections, or the projection record selected by the original operation on a replay. */
+            projection: string;
+            /** @description Whether the idempotency key had published the same payload, whose receipt this is. */
+            replayed: boolean;
+            /** @description The live authenticated acceptance supports vouched for under the current protections, sorted by IRI. Empty on a replay. */
+            vouchedSupports: string[];
         };
         /** @description One batch of evidence records. At most 1,000 claims, 10,000 links, 1,000 identity proposals and 16 MiB of decoded input. */
         EvidenceProposal: {
@@ -7662,7 +9114,7 @@ export interface components {
                         key?: string;
                     };
                 };
-                /** @description A stored fact in the form of `EvidenceResolveRequest`. A fact of this dataset is held for the operation. */
+                /** @description A stored fact in the form of `EvidenceResolveRequest`. Its commit is held for the operation. */
                 storedFact?: Record<string, never>;
                 structured?: {
                     method: {
@@ -7755,6 +9207,13 @@ export interface components {
                 }[];
                 /** @description The upstream version identifier. */
                 upstreamVersion?: string;
+                /** @description The predecessor source revision this revision supersedes, written as `prov:wasRevisionOf`. */
+                wasRevisionOf?: {
+                    /** @description An existing authenticated record, by its IRI. */
+                    iri?: string;
+                    /** @description A record of this batch, by its key. */
+                    key?: string;
+                };
             }[];
             /** @description The source-record graph, needed when the settings name more than one. */
             sourceGraph?: string;
@@ -7778,7 +9237,7 @@ export interface components {
             };
             /** @description The commit's time, the first availability of its source revisions. `null` for a dry run. */
             firstAvailableAt: string | null;
-            /** @description The source hold of the stored facts of this dataset that the batch references. */
+            /** @description The UUID shared by the source holds of this operation in the referenced datasets. */
             hold: string | null;
             /** @description The operation, which is every record's availability receipt. */
             operation: string;
@@ -7795,6 +9254,78 @@ export interface components {
             }[];
             /** @description Whether the idempotency key had published the same payload, whose receipt this is. */
             replayed: boolean;
+        };
+        /** @description Administered re-authentication request for records of an earlier protection. */
+        EvidenceReauthenticateRequest: {
+            /** @description The target branch name. `main` when absent. */
+            branch?: string;
+            /** @description Verify and preview the changes without committing. */
+            dryRun?: boolean;
+            /** @description The protected evidence record graph to reconcile. */
+            graph: string;
+            /** @description Replays the first reconciliation receipt when repeated with the same payload. */
+            idempotencyKey?: string;
+            /** @description Commit only while the target branch head equals this commit. */
+            ifHead?: number;
+            /** @description Optional commit message. */
+            message?: string;
+            /** @description Specific records to verify and re-authenticate. Omit to reconcile every profile record in `graph`. */
+            records?: {
+                /** @description The record IRI to verify and vouch for. */
+                iri: string;
+                /** @description Optional expected `ev:recordDigest` that the record must match. */
+                recordDigest?: string;
+            }[];
+        };
+        /** @description Result of an administered evidence re-authentication reconciliation. */
+        EvidenceReauthenticateResult: {
+            /**
+             * Format: uuid
+             * @description The reconciled branch's UUID.
+             */
+            branchId: string;
+            /** @description The publishing commit, the first commit on a replay, or the branch head on a dry run or no-op. */
+            commit: number;
+            /** @description Whether this call published a commit. */
+            committed: boolean;
+            dryRun?: {
+                deleted: number;
+                error: string | null;
+                inserted: number;
+                wouldCommit: boolean;
+            };
+            /** @description The reconciled evidence record graph. */
+            graph: string;
+            /** @description The audit `ev:Operation` IRI in the reconciled graph. */
+            operation: string;
+            /** @description Every verified record of the reconciliation. */
+            records: {
+                /** @description Whether the record already carried the graph's current protection nonce. */
+                alreadyAuthenticated: boolean;
+                iri: string;
+                /** @enum {string} */
+                kind: "SourceRevision" | "Rendition" | "Passage" | "EvidenceRef" | "Claim" | "EvidenceLink" | "Assessment" | "Note" | "Decision" | "Task" | "ReviewDecision" | "IdentityProposal" | "AcceptanceSupport" | "Withdrawal" | "Projection" | "ResolutionMap";
+                /** @description The record's preserved `ev:availabilityReceipt` operation IRI. */
+                receipt: string;
+                /** @description The verified `ev:recordDigest`. */
+                recordDigest: string;
+            }[];
+            /** @description Whether an earlier idempotent operation's receipt was returned. */
+            replayed: boolean;
+        };
+        /** @description Recorded evidence settings, protection state and drift status. */
+        EvidenceRecordedStatus: {
+            /** @description Role graphs that an administrator detached. */
+            detached: string[];
+            /** @description The SHA-256 digest of `evidence.json`, `null` before the first configuration. */
+            digest: string | null;
+            /** @description Whether the effective settings differ from the recorded ones, refusing typed evidence operations until reconciled. */
+            drift: boolean;
+            /** @description Role graphs that ordinary writes cannot change. */
+            managed: string[];
+            /** @description The revision of the managed-graph registry, 0 when there is none. */
+            revision: number;
+            settings: components["schemas"]["EvidenceSettings"];
         };
         /** @description Evidence references to verify at their exact retained views. */
         EvidenceResolveRequest: {
@@ -8382,6 +9913,98 @@ export interface components {
             };
             derivedTableCache?: components["schemas"]["DerivedTableCache"];
         };
+        /** @description An override of a failing merge gate. It needs admin on the target and `expect` with both heads and both branch ids, and it must name every blocking check. A suite that was not judged cannot be overridden: a missing, invalid or changed suite, changed shapes, a blocking check that timed out, could not run or exceeded a budget before it proved a violation, and a gate past its report budget. An advisory check's error is reported and does not change the verdict, and a blocking check that proved a violation before it stopped is a judged failure. The run record keeps the caller's name and the reason. */
+        GateOverride: {
+            /** @description The IRIs of the blocking checks the override accepts. */
+            checks: string[];
+            reason: string;
+        };
+        /** @description A merge refused by its target's gate (`gate-failed`, with the verdict) or by the write guard (`validation-failed`): the `Error` body with the gate's verdict. */
+        GateRefusal: {
+            /** @description The canonical original selector when a history-gone error cannot resolve its commit. */
+            at?: string;
+            /** @description A machine-readable reason, such as `precondition-failed`, `history-gone`, `dataset-restoring` or a backup error code. */
+            code?: string;
+            /** @description 1-based column of a syntax error, in characters. */
+            column?: number;
+            /** @description The resolved commit for a history-gone error. Omitted when pruned time metadata leaves the sequence unknown. */
+            commit?: number;
+            /** @description The whole message when `error` was cut. */
+            detail?: string;
+            /** @description What went wrong, for people. */
+            error: string;
+            gate?: components["schemas"]["GateVerdict"];
+            /** @description 1-based line of a syntax error. */
+            line?: number;
+            /** @description The response's `X-Request-Id`. */
+            requestId?: string;
+        } & {
+            [key: string]: unknown;
+        };
+        GateRequirement: {
+            /** @description The IRIs of the suites, each stored in the graph of that name. */
+            suites: string[];
+        };
+        GateRuns: {
+            branch: string;
+            /** @description The `after` of the next page, when there is one. */
+            next?: number | null;
+            runs: ({
+                created?: string | null;
+                inputs?: {
+                    [key: string]: string;
+                };
+                overridden?: Record<string, never> | null;
+                passed: boolean;
+                report?: Record<string, never>;
+                revision: string;
+                run: string;
+                source?: Record<string, never>;
+                stale: boolean;
+                staleInputs?: string[];
+                suite: string;
+                target?: Record<string, never>;
+            } & {
+                [key: string]: unknown;
+            })[];
+        };
+        GateSuites: {
+            branch: string;
+            suites: {
+                currentRevision?: string | null;
+                /** @description The digest of each shapes graph the suite reads, pinned with it. */
+                inputs?: {
+                    [key: string]: string;
+                };
+                revision: string;
+                /** @enum {string} */
+                state: "current" | "changed" | "missing" | "invalid";
+                suite: string;
+            }[];
+        };
+        /** @description The verdict of the target's required gate suites on a merge candidate. */
+        GateVerdict: {
+            /** @description The override that let a failed gate merge. */
+            overridden?: Record<string, never> | null;
+            passed: boolean;
+            /** @description The source branch, its `branchId` and head `seq`, which an override names in `expect`. */
+            source?: Record<string, never> | null;
+            suites: ({
+                blocked?: string[];
+                /** @description Why the suite was not judged, such as `suite-missing`, `suite-invalid`, `suite-revision-mismatch`, `suite-input-changed`, `check-timeout`, `budget-exceeded` or `gate-report-too-large`. No override covers it. */
+                error?: string | null;
+                passed?: boolean;
+                report?: Record<string, never>;
+                revision?: string;
+                suite?: string;
+            } & {
+                [key: string]: unknown;
+            })[];
+            /** @description The target branch, its `branchId` and head `seq`, which an override names in `expect`. */
+            target?: Record<string, never> | null;
+        } & {
+            [key: string]: unknown;
+        };
         /** @description A garbage collection of a repository. */
         GcRequest: {
             /** @default false */
@@ -8476,6 +10099,109 @@ export interface components {
             };
             /** @enum {string} */
             state: "ready" | "building" | "failed" | "over-budget";
+        };
+        /** @description A dataset's Git sync configuration (`git-sync.json`). */
+        GitSyncConfig: {
+            /**
+             * @description The version of `git-sync.json`. Other versions are refused.
+             * @constant
+             */
+            formatVersion: 1;
+            /** @description The remotes by name. */
+            remotes?: {
+                [key: string]: components["schemas"]["GitSyncRemote"];
+            };
+        };
+        /** @description The receipt of an accepted sync. */
+        GitSyncReceipt: {
+            /** @description The full ref the run imports. */
+            gitRef: string;
+            remote: string;
+            /** @description Whether the trigger or delivery was already accepted. */
+            replayed: boolean;
+            /**
+             * Format: uuid
+             * @description The durable job run.
+             */
+            run: string;
+            /** @description The `git/<remote>/<ref>` branch the run updates. */
+            trackingBranch: string;
+        };
+        /** @description One remote of a dataset's Git sync configuration. */
+        GitSyncRemote: {
+            /** @description The refs triggers may import. A trailing `*` makes a prefix. When empty, only `defaultRef`. */
+            allowedRefs?: string[];
+            /**
+             * @description The conflict granularity of a `merge`.
+             * @enum {string}
+             */
+            conflictScope?: "cell" | "subject" | "quad";
+            /** @description The ref a trigger imports when it names none (default `main`, meaning `refs/heads/main`). */
+            defaultRef?: string;
+            /** @description The name of a remote configured in that repository, fetched before each import. URLs are refused. */
+            fetchRemote?: string;
+            /**
+             * @description What follows the tracking branch's update. `fast-forward` merges only while the target has no change of its own since the merge base, and `merge` makes an F09 three-way merge.
+             * @enum {string}
+             */
+            mergePolicy?: "none" | "fast-forward" | "merge";
+            /**
+             * @description The rule that settles conflicts. Without it, a conflicting merge fails.
+             * @enum {string}
+             */
+            onConflict?: "ours" | "theirs" | "union";
+            /** @description The repository, relative to the server's `--git-sync-root`, without `.` or `..`. */
+            repoPath: string;
+            /** @description The Sparkles branch merged into (default `main`, and `null` also means `main`). It cannot be a `git/` branch. */
+            targetBranch?: string | null;
+            webhook?: components["schemas"]["GitSyncWebhook"];
+        };
+        /** @description A manual sync of a remote. */
+        GitSyncTrigger: {
+            /** @description The ref to import, which the remote must allow (default its `defaultRef`). */
+            gitRef?: string;
+            /** @description Scoped to the caller and the remote. A repeated key answers the first run. */
+            idempotencyKey?: string;
+        };
+        /** @description A remote's inbound webhook. */
+        GitSyncWebhook: {
+            /** @description Whether deliveries are accepted (default true). */
+            enabled?: boolean;
+            /** @description The durable job definition of the remote's runs (default `git-sync`). */
+            jobDefinition?: string;
+            /** @description The replay window of a Standard Webhooks timestamp (default 300). */
+            maxTimestampSkewSecs?: number;
+            /**
+             * @description GitHub `X-Hub-Signature-256`, Standard Webhooks, or either (default `auto`).
+             * @enum {string}
+             */
+            signatureScheme?: "auto" | "github" | "standard";
+            signingSecret: {
+                /** @description The name of a server secret. Inline secret values are refused. */
+                secret: string;
+            };
+        };
+        /** @description The answer to an authenticated delivery that makes no run: a ping, an event other than a push, a body that is not a push, a deleted ref or a ref outside the allowlist. */
+        GitSyncWebhookAck: {
+            /**
+             * @description A GitHub ping.
+             * @constant
+             */
+            event: "ping";
+            /** @constant */
+            ok: true;
+        } | {
+            /** @description The GitHub event that was ignored. */
+            event?: string;
+            /** @description The ref outside the allowlist. */
+            gitRef?: string;
+            /** @constant */
+            ignored: true;
+            /**
+             * @description Why no run was made. A GitHub delivery makes a run only as a push event whose body names `ref` and `after`.
+             * @enum {string}
+             */
+            reason: "unsupported-event" | "not-a-push" | "ref-deleted" | "ref-not-allowed";
         };
         /** @description A build or a refresh of a dataset's community reports. */
         GraphragBuildRequest: {
@@ -8779,6 +10505,11 @@ export interface components {
             }[];
             snapshots: number;
         };
+        /** @description Vocabulary and predicate pattern settings for future generation builds. Null clears the runtime override in a write. */
+        IndexSettings: {
+            patterns?: boolean | null;
+            vocabCodec?: ("front" | "fsst") | null;
+        };
         /** @description The triple to explain and the limits of the search. */
         InferenceExplainRequest: {
             maxDepth?: number;
@@ -8938,14 +10669,14 @@ export interface components {
             };
             finishedAt?: string;
             id: string;
-            /** @description What was ingested: its name, format, size, URL or source and mode. A maintenance task has `kind` `consolidation` or `retention`, and `scheduled`. */
+            /** @description The request mode, format and size when supplied. A maintenance task has `kind` `consolidation` or `retention`, and `scheduled`. */
             input: {
                 [key: string]: unknown;
             };
             message?: string;
             /** @description From 0 to 1. */
             progress: number;
-            /** @description The outcome (`registered`, `proposed`, `no-facts`, `preview`, `merged`, `approved`, `already-registered`, `already-proposed`, `mapping-draft` or `mapping-drafts`), with the source, rendition, branch, pages, proposals, a table's mapping draft and preview, or a workbook's drafts for each sheet. A `claims` ingestion reports the evidence operation, commit, first availability, revision, records and their counts by kind, the claims, failed facts, flagged entities and `factGuard` `not-run`. A consolidation's outcome is `proposed`, `merged`, `dry-run`, `nothing-to-consolidate`, `no-facts` or `pending-review`, with the branch, the repeated facts, the duplicates and the conflicts. A retention's is `deleted`, `dry-run` or `nothing-to-delete`, with each session graph and why it is kept or deleted. */
+            /** @description The outcome (`registered`, `proposed`, `no-facts`, `preview`, `merged`, `approved`, `already-registered`, `already-proposed`, `mapping-draft` or `mapping-drafts`), with the source, rendition, branch, pages, proposals, `redactions` counts by detector when text was redacted, a table's mapping draft and preview, or a workbook's drafts and redaction counts for each sheet. A `claims` ingestion reports the evidence operation, commit, first availability, revision, records and their counts by kind, the claims, failed facts, flagged entities, `factGuard` `not-run`, and `previousRevision` (the linked prior evidence `SourceRevision` IRI, distinct from the C18 `previousRendition`, omitted when no predecessor evidence revision is linked, when the recorded link is hidden from the caller or on `already-proposed`). A consolidation's outcome is `proposed`, `merged`, `dry-run`, `nothing-to-consolidate`, `no-facts` or `pending-review`, with the branch, the repeated facts, the duplicates and the conflicts. A retention's is `deleted`, `dry-run` or `nothing-to-delete`, with each session graph and why it is kept or deleted. */
             result?: {
                 [key: string]: unknown;
             };
@@ -9038,6 +10769,36 @@ export interface components {
             token: string;
             version: number;
         };
+        JobDeliveries: components["schemas"]["JobDelivery"][];
+        JobDelivery: {
+            attempts: number;
+            commit: number;
+            createdMs: number;
+            destination: string;
+            eventType: string;
+            /**
+             * Format: uuid
+             * @description The stable event id.
+             */
+            id: string;
+            nextEligibleMs: number;
+            payloadDigest: string;
+            possibleDuplicate: boolean;
+            /**
+             * Format: uuid
+             * @description The publishing run.
+             */
+            run: string;
+            schemaVersion: number;
+            /** @enum {string} */
+            state: "pending" | "leased" | "retry-wait" | "paused" | "delivered" | "dead-letter" | "discarded";
+            stream: string | null;
+        };
+        JobDeliveryDecision: {
+            discard: boolean;
+            /** @constant */
+            format?: 1;
+        };
         /** @description A typed failure of an attempt. */
         JobFailure: {
             expectedVersion?: number;
@@ -9080,6 +10841,13 @@ export interface components {
             checkpoint?: string;
             /** @description N-Quads lines, one quad each, in the definition's graphs. */
             delete?: string[];
+            deliveries?: {
+                destination: string;
+                eventType: string;
+                payload: unknown;
+                schemaVersion: number;
+                stream?: string | null;
+            }[];
             expectedVersion?: number;
             /** @constant */
             format?: 1;
@@ -9314,6 +11082,14 @@ export interface components {
                     workers?: string[];
                 };
             };
+            /** @description Application delivery destinations. Requires profile 2. */
+            destinations?: {
+                [key: string]: {
+                    channel: string;
+                    definitions: string[];
+                    recipient: string;
+                };
+            };
             enabled: boolean;
             /** @constant */
             format: 1;
@@ -9321,8 +11097,8 @@ export interface components {
             maxControlBytes?: number;
             /** @description The most runs waiting in `queued` or `retry-wait` at once. Default 1024. */
             maxQueued?: number;
-            /** @constant */
-            profile: 1;
+            /** @enum {integer} */
+            profile: 1 | 2;
         };
         /** @description The settings and the state of the ledger's control keyspace. */
         JobsSettingsStatus: {
@@ -9398,6 +11174,7 @@ export interface components {
             entity: null | {
                 children?: number | null;
                 equivalenceCount?: number | null;
+                incomplete: boolean | null;
                 iri: string;
                 parents?: number | null;
                 present: boolean;
@@ -9682,6 +11459,34 @@ export interface components {
                 /** @description Whether transcripts may be imported (Phase 3m-b). */
                 transcripts?: boolean;
             };
+            /** @description Redaction policy for agent memory imports, `register_source` and server-side document ingestion. Written as `format` 4 of `memory.json`. */
+            redaction?: {
+                /** @description Regular expressions whose matched spans are never redacted. */
+                allow?: string[];
+                /** @description High-entropy token detector for assignments, headers, query parameters and quoted values. Off when omitted. */
+                entropy?: {
+                    /** @description Minimum Shannon entropy in bits per character, 0.0 to 8.0, 4.0 by default. */
+                    minBitsPerChar?: number;
+                    /** @description Minimum token length in characters, 8 to 1024, 20 by default. */
+                    minLength?: number;
+                };
+                /** @description Apply the `secret-detected` check of `register_source` to every graph of the dataset, not only `imports.base`. `false` by default. */
+                everywhere?: boolean;
+                /** @description Enable exact matching against the server secret inventory for server administrators and the local operator, or against sensitive environment variables in the CLI. `true` by default. */
+                knownValues?: boolean;
+                /** @description Extra regular-expression redaction patterns, merged with `imports.secretPatterns`. */
+                patterns?: {
+                    name: string;
+                    regex: string;
+                }[];
+                /** @description Opt-in personal data detectors. */
+                personal?: ("email" | "phone" | "payment-card" | "iban" | "ip")[];
+                /**
+                 * @description How server-side document ingestion handles detected secrets: `redact` replaces them before storage and model calls (default), `refuse` fails the task with `secret-detected`, and `off` leaves text untouched. A stored rendition requiring redaction must be replaced before extraction.
+                 * @enum {string}
+                 */
+                serverIngest?: "redact" | "refuse" | "off";
+            };
             /** @description The retention of session graphs, off without it. */
             retention?: {
                 /** @description The age of a session graph's newest fact after which the graph is deleted, such as `365d` (at least `1d`). */
@@ -9712,6 +11517,46 @@ export interface components {
             deleted?: number;
             inserted?: number;
         };
+        /** @description The write preview of a dry-run merge, with the merge report under `merge`. */
+        MergePreview: {
+            /** @description Sampled candidate quad changes when `changes` is positive. */
+            changes?: {
+                [key: string]: unknown;
+            };
+            code?: string;
+            commit?: {
+                [key: string]: unknown;
+            } | null;
+            committed: boolean;
+            dataset: string;
+            datasetId: string;
+            dryRun: boolean;
+            entailments?: components["schemas"]["EntailmentDiff"] | null;
+            entailmentsUnavailable?: string;
+            error?: string;
+            graphs: {
+                deleted: number;
+                graph: string | null;
+                inserted: number;
+            }[];
+            head: number;
+            merge: components["schemas"]["MergeResult"];
+            /** @enum {string} */
+            outcome: "commit" | "no-change" | "precondition-failed" | "rejected" | "storage-refused";
+            /** @description Precondition outcome, when checked. */
+            precondition?: {
+                [key: string]: unknown;
+            };
+            /** @description Storage quota assessment for the candidate commit. */
+            storage: {
+                [key: string]: unknown;
+            };
+            /** @description Write-guard validation report, when present and visible. */
+            validation?: {
+                [key: string]: unknown;
+            };
+            wouldCommit: boolean;
+        };
         MergeRequest: {
             /** @description The merge base to use among several. */
             base?: Record<string, never>;
@@ -9722,15 +11567,18 @@ export interface components {
             entailments?: boolean;
             /** @description Predicate IRIs whose cells never conflict in this merge, besides the dataset's. */
             exempt?: string[];
-            /** @description The heads the caller saw: `409 head-moved` when either moved. Optional targetId pins the target branch incarnation and returns 412 when it changed. Supplied heads must be unsigned 64-bit integers. A malformed expect object, head or UUID returns 400 invalid-merge; null is invalid. Omitted fields and an empty object are allowed. */
+            /** @description The heads the caller saw: `409 head-moved` when either moved. Optional sourceId and targetId pin the branch incarnations and return 412 when one changed, and a gate override needs all four fields. Supplied heads must be unsigned 64-bit integers. A malformed expect object, head or UUID returns 400 invalid-merge; null is invalid. Omitted fields and an empty object are allowed. */
             expect?: {
                 source?: number;
+                /** Format: uuid */
+                sourceId?: string;
                 target?: number;
                 /** Format: uuid */
                 targetId?: string;
             };
             /** @enum {string} */
             ff?: "auto" | "only" | "replay";
+            gateOverride?: components["schemas"]["GateOverride"];
             geoDefaultGeometry?: boolean;
             /** @enum {string} */
             inferences?: "exclude" | "include";
@@ -9778,6 +11626,10 @@ export interface components {
             entailments?: components["schemas"]["EntailmentDiff"] | null;
             entailmentsUnavailable?: string;
             fastForward: boolean;
+            /** @description The verdict of the target's required gate suites: `passed`, `overridden` and each suite's report. */
+            gate?: {
+                [key: string]: unknown;
+            };
             inferences?: Record<string, never> | null;
             merged: boolean;
             previewOutcome?: string;
@@ -9847,11 +11699,37 @@ export interface components {
                 groupCommit: boolean;
                 name: string;
                 quads: number;
+                queryMemoryPeak: {
+                    /** @description Cumulative counts for `queryMemoryPeakBucketBounds` plus +Inf. The last one equals `count`. */
+                    buckets: number[];
+                    count: number;
+                    sumBytes: number;
+                } | null;
                 /** @description 0 means unlimited. */
                 quotaBytes: number;
                 rateLimited: {
                     [key: string]: number;
                 } | null;
+                rebuilds: {
+                    bulk: {
+                        count: number;
+                        duration: {
+                            /** @description Cumulative counts for `rebuildDurationBucketBounds` plus +Inf. The last one equals `count`. */
+                            buckets: number[];
+                            count: number;
+                            sumSeconds: number;
+                        } | null;
+                    };
+                    compact: {
+                        count: number;
+                        duration: {
+                            /** @description Cumulative counts for `rebuildDurationBucketBounds` plus +Inf. The last one equals `count`. */
+                            buckets: number[];
+                            count: number;
+                            sumSeconds: number;
+                        } | null;
+                    };
+                };
                 resultCache: {
                     bytes: number;
                     capacityBytes: number;
@@ -9861,13 +11739,19 @@ export interface components {
                     misses: number;
                 };
                 resultRows: number;
+                /** @description Rows produced by all operators of queries and updates. */
+                rowsProduced: number;
                 walBytes: number;
             }[];
             /** @constant */
             formatVersion: 1;
             limits: components["schemas"]["Limits"];
             processResidentBytes: number | null;
+            /** @description Upper bounds in bytes of `datasets[*].queryMemoryPeak.buckets`, without +Inf. */
+            queryMemoryPeakBucketBounds: number[];
             ready: boolean;
+            /** @description Upper bounds in seconds of `datasets[*].rebuilds.*.duration.buckets`, without +Inf. */
+            rebuildDurationBucketBounds: number[];
             requests: {
                 /** @description Cumulative counts. The last one, for +Inf, equals `count`. */
                 buckets: number[];
@@ -10589,6 +12473,8 @@ export interface components {
             /** @description `snapshot:NAME`. */
             ref: string;
             seq: number;
+            /** @description Disk bytes held by the snapshot's full-text index. */
+            textBytes?: number;
             /** @description Kept materialized. */
             warm: boolean;
         };
@@ -10899,6 +12785,261 @@ export interface components {
             error: string;
             error_description?: string;
         };
+        OntologyClassification: {
+            class?: {
+                childClasses: string[];
+                children: number;
+                classes: string[];
+                incomplete: boolean;
+                iri: string;
+                node: number;
+                parentClasses: string[];
+                parents: number[];
+                superClasses: string[];
+                unsatisfiable: boolean;
+            };
+            classes: number;
+            classificationSource: components["schemas"]["ClassificationSourceIdentity"];
+            commit: number;
+            /** @description Whether the answer is complete for the whole ontology: false when an axiom is left out or used only in part, or the run stopped. The classes outside `incomplete` have their complete answer either way. */
+            complete: boolean;
+            /** @description Whether the answer is complete for the axioms the run took, as a profile reasoner such as ELK reports it. False only for a partial answer. */
+            completeForTaken: boolean;
+            /** @enum {string} */
+            consistency: "consistent" | "inconsistent" | "unknown";
+            consistent: boolean;
+            dataset: string;
+            excluded: ({
+                /** @description An OWL axiom in the public structural JSON form. */
+                axiom: {
+                    [key: string]: unknown;
+                };
+                message?: string;
+                ofn: string;
+                partial?: string;
+                rule?: string;
+                type: string;
+            } & {
+                [key: string]: unknown;
+            })[];
+            excludedCount: number;
+            graphs: string[];
+            imports: ({
+                graph: string | null;
+                iri: string;
+            } & {
+                [key: string]: unknown;
+            })[];
+            incomplete: string[];
+            incompleteCount: number;
+            /** @enum {string} */
+            mode: "lenient" | "strict";
+            next?: number;
+            nodeCount: number;
+            nodes?: {
+                children: number;
+                classes: string[];
+                node: number;
+                parentClasses: string[];
+                parents: number[];
+            }[];
+            offset?: number;
+            partial: boolean;
+            /** Format: uuid */
+            resultId: string;
+            reused: boolean;
+            stats: {
+                added: number;
+                cleared: number;
+                conclusions: number;
+                contexts: number;
+                coverageMs: number;
+                coverageOver: boolean;
+                coverageStopped: boolean;
+                estimatedBytes: number;
+                incremental: boolean;
+                indexMs: number;
+                removed: number;
+                saturationMs: number;
+                taxonomyMs: number;
+                threads: number;
+                unmapped: number;
+            } & {
+                [key: string]: unknown;
+            };
+            /** @enum {string} */
+            tier: "el" | "horn" | "disjunctive";
+            /** @description The first 100 triples of the input that map to no axiom, in the order the input gave them, as N-Triples terms. Each leaves the answer incomplete, and `stats.unmapped` counts them all. The OWL API calls such triples unparsed. */
+            unmappedTriples: {
+                object: string;
+                predicate: string;
+                subject: string;
+            }[];
+            /** @description Whether `stats.unmapped` counts more triples than `unmappedTriples` lists. */
+            unmappedTruncated: boolean;
+            unsatisfiable: string[];
+            unsatisfiableCount: number;
+            warnings: string[];
+            written?: {
+                absent: string[];
+                added: number;
+                addedAxioms: {
+                    /** @description An OWL axiom in the public structural JSON form. */
+                    axiom: {
+                        [key: string]: unknown;
+                    };
+                    ofn: string;
+                    type: string;
+                }[];
+                axiomsTruncated: boolean;
+                committed: boolean;
+                declared: string[];
+                deleted: number;
+                inserted: number;
+                kept: number;
+                present: number;
+                removed: number;
+                removedAxioms: {
+                    /** @description An OWL axiom in the public structural JSON form. */
+                    axiom: {
+                        [key: string]: unknown;
+                    };
+                    ofn: string;
+                    type: string;
+                }[];
+            } & {
+                [key: string]: unknown;
+            };
+        };
+        OntologyClassificationReceipt: {
+            class?: {
+                childClasses: string[];
+                children: number;
+                classes: string[];
+                incomplete: boolean;
+                iri: string;
+                node: number;
+                parentClasses: string[];
+                parents: number[];
+                superClasses: string[];
+                unsatisfiable: boolean;
+            };
+            classes: number;
+            classificationSource: components["schemas"]["ClassificationSourceIdentity"];
+            commit: components["schemas"]["Commit"];
+            committed: boolean;
+            /** @description Whether the answer is complete for the whole ontology: false when an axiom is left out or used only in part, or the run stopped. The classes outside `incomplete` have their complete answer either way. */
+            complete: boolean;
+            /** @description Whether the answer is complete for the axioms the run took, as a profile reasoner such as ELK reports it. False only for a partial answer. */
+            completeForTaken: boolean;
+            /** @enum {string} */
+            consistency: "consistent" | "inconsistent" | "unknown";
+            consistent: boolean;
+            dataset: string;
+            datasetId: string;
+            excluded: ({
+                /** @description An OWL axiom in the public structural JSON form. */
+                axiom: {
+                    [key: string]: unknown;
+                };
+                message?: string;
+                ofn: string;
+                partial?: string;
+                rule?: string;
+                type: string;
+            } & {
+                [key: string]: unknown;
+            })[];
+            excludedCount: number;
+            graphs: string[];
+            imports: ({
+                graph: string | null;
+                iri: string;
+            } & {
+                [key: string]: unknown;
+            })[];
+            incomplete: string[];
+            incompleteCount: number;
+            /** @enum {string} */
+            mode: "lenient" | "strict";
+            next?: number;
+            nodeCount: number;
+            nodes?: {
+                children: number;
+                classes: string[];
+                node: number;
+                parentClasses: string[];
+                parents: number[];
+            }[];
+            offset?: number;
+            partial: boolean;
+            /** Format: uuid */
+            resultId: string;
+            reused: boolean;
+            stats: {
+                added: number;
+                cleared: number;
+                conclusions: number;
+                contexts: number;
+                coverageMs: number;
+                coverageOver: boolean;
+                coverageStopped: boolean;
+                estimatedBytes: number;
+                incremental: boolean;
+                indexMs: number;
+                removed: number;
+                saturationMs: number;
+                taxonomyMs: number;
+                threads: number;
+                unmapped: number;
+            } & {
+                [key: string]: unknown;
+            };
+            /** @enum {string} */
+            tier: "el" | "horn" | "disjunctive";
+            /** @description The first 100 triples of the input that map to no axiom, in the order the input gave them, as N-Triples terms. Each leaves the answer incomplete, and `stats.unmapped` counts them all. The OWL API calls such triples unparsed. */
+            unmappedTriples: {
+                object: string;
+                predicate: string;
+                subject: string;
+            }[];
+            /** @description Whether `stats.unmapped` counts more triples than `unmappedTriples` lists. */
+            unmappedTruncated: boolean;
+            unsatisfiable: string[];
+            unsatisfiableCount: number;
+            validation?: components["schemas"]["ValidationSummary"];
+            warnings: string[];
+            written: {
+                absent: string[];
+                added: number;
+                addedAxioms: {
+                    /** @description An OWL axiom in the public structural JSON form. */
+                    axiom: {
+                        [key: string]: unknown;
+                    };
+                    ofn: string;
+                    type: string;
+                }[];
+                axiomsTruncated: boolean;
+                committed: boolean;
+                declared: string[];
+                deleted: number;
+                inserted: number;
+                kept: number;
+                present: number;
+                removed: number;
+                removedAxioms: {
+                    /** @description An OWL axiom in the public structural JSON form. */
+                    axiom: {
+                        [key: string]: unknown;
+                    };
+                    ofn: string;
+                    type: string;
+                }[];
+            } & {
+                [key: string]: unknown;
+            };
+        };
         OntologyFrameClassification: {
             classificationSource: components["schemas"]["ClassificationSourceIdentity"];
             commit: number;
@@ -10916,6 +13057,7 @@ export interface components {
                     total: number;
                     truncated: boolean;
                 };
+                incomplete: boolean;
                 iri: string;
                 outcome: components["schemas"]["ClassificationOutcome"];
                 parents: {
@@ -10987,7 +13129,7 @@ export interface components {
             /** @description Include complete candidate entailment changes. Requires dryRun=true. */
             entailments?: boolean;
             exempt?: string[];
-            /** @description The head of the branch written to that the caller saw: `409 head-moved` when it moved. Optional targetId pins the target branch incarnation and returns 412 when it changed. Supplied heads must be unsigned 64-bit integers. A malformed expect object, head or UUID returns 400 invalid-merge; null is invalid. Omitted fields and an empty object are allowed. */
+            /** @description The head of the branch written to that the caller saw: `409 head-moved` when it moved. Optional targetId pins the target branch incarnation and returns 412 when it changed. Supplied heads must be unsigned 64-bit integers. A malformed expect object, head or UUID returns 400 invalid-merge; null is invalid, and source and sourceId return 400 invalid-merge, since the query names the commit. Omitted fields and an empty object are allowed. */
             expect?: {
                 target?: number;
                 /** Format: uuid */
@@ -11698,6 +13840,73 @@ export interface components {
             dataset: string;
             datasetId: string;
         };
+        /** @description Redirection recipes for a hosted vocabulary's namespaces and version IRIs. */
+        RecipeExport: {
+            baseUrl: string;
+            /** @description The generated `.htaccess` or PURL redirection rules. */
+            content: string;
+            /** @enum {string} */
+            kind: "w3id" | "htaccess" | "purl";
+            /** @description Relative `.htaccess` directory mount stripped from `RewriteRule` patterns, when set. */
+            mount?: string;
+            namespaces: {
+                iri: string;
+                prefix: string;
+                /** @enum {string} */
+                style: "slash" | "hash";
+                targetUrl: string;
+            }[];
+            resource: string;
+            versions: {
+                snapshot?: string;
+                targetUrl: string;
+                version: string;
+                versionIri: string;
+            }[];
+        };
+        RecurringJob: {
+            definition: components["schemas"]["RecurringJobDefinition"];
+            name: string;
+            nextMs: number;
+            paused: boolean;
+            /**
+             * Format: uuid
+             * @description The schedule revision.
+             */
+            revision: string;
+            skipped: number;
+            skippedIsLowerBound: boolean;
+            updatedBy: string | null;
+        };
+        RecurringJobDecision: {
+            /** @constant */
+            format?: 1;
+            paused: boolean;
+        };
+        RecurringJobDefinition: {
+            /** @default 1 */
+            catchUp: number;
+            definition: string;
+            /** @enum {string} */
+            overlap?: "skip" | "allow";
+            payload?: unknown;
+            principal: string;
+            schedule: {
+                everyMs: number;
+                /** @constant */
+                kind: "interval";
+            } | {
+                expression: string;
+                /** @constant */
+                kind: "cron";
+            };
+        };
+        RecurringJobRequest: {
+            definition: components["schemas"]["RecurringJobDefinition"];
+            /** @constant */
+            format?: 1;
+        };
+        RecurringJobs: components["schemas"]["RecurringJob"][];
         /** @description The arguments of `register_source` without `dataset`. */
         RegisterSourceRequest: {
             dryRun?: boolean;
@@ -11934,6 +14143,7 @@ export interface components {
             /** @description An absolute IRI. */
             homepage?: string;
             id: string;
+            iriPolicy?: components["schemas"]["VocabularyIriPolicy"];
             /** @enum {string} */
             kind: "source" | "vocabulary" | "dataset";
             /** @description An SPDX licence expression. Absent means no licence is known, which forbids redistribution. */
@@ -11979,6 +14189,7 @@ export interface components {
             homepage?: string;
             /** @description 1 to 64 letters, digits, `.`, `_` and `-`, starting with a letter or digit. */
             id: string;
+            iriPolicy?: components["schemas"]["VocabularyIriPolicy"];
             /** @enum {string} */
             kind: "source" | "vocabulary" | "dataset";
             /** @description An SPDX licence expression. Absent means no licence is known, which forbids redistribution. */
@@ -12023,6 +14234,7 @@ export interface components {
             homepage?: string;
             /** @description The route's id, when given. */
             id?: string;
+            iriPolicy?: components["schemas"]["VocabularyIriPolicy"];
             /** @enum {string} */
             kind: "source" | "vocabulary" | "dataset";
             /** @description An SPDX licence expression. Absent means no licence is known, which forbids redistribution. */
@@ -12082,8 +14294,12 @@ export interface components {
             licenseClass?: "open" | "attribution" | "share-alike" | "restricted";
             licenseUrl?: string;
             notes?: string;
+            /** @description Optional point-in-time selector (`snapshot:NAME`, `commit:N`, `N`, `time:<RFC 3339>` or `head`) pinning reads of this version. */
+            snapshot?: string;
             /** @description 1 to 64 letters, digits, `.`, `_`, `+` and `-`. */
             version: string;
+            /** @description Optional absolute IRI identifying this version, unique across the catalog. */
+            versionIri?: string;
         };
         /** @description A version to add. It never changes once it is added. */
         ResourceVersionInput: {
@@ -12116,8 +14332,12 @@ export interface components {
             licenseClass?: "open" | "attribution" | "share-alike" | "restricted";
             licenseUrl?: string;
             notes?: string;
+            /** @description Optional point-in-time selector (`snapshot:NAME`, `commit:N`, `N`, `time:<RFC 3339>` or `head`) pinning reads of this version. */
+            snapshot?: string;
             /** @description 1 to 64 letters, digits, `.`, `_`, `+` and `-`. */
             version: string;
+            /** @description Optional absolute IRI identifying this version, unique across the catalog. */
+            versionIri?: string;
         };
         /** @description Where and how to restore a backup. */
         RestoreRequest: {
@@ -12436,6 +14656,8 @@ export interface components {
         };
         /** @description One settings kind of a dataset with its layers and sources. */
         SettingsKind: {
+            /** @description The index settings inherited from the selected generation, server invocation and declared settings before runtime overrides. */
+            base?: components["schemas"]["IndexSettings"];
             dataset: string;
             /** @description The settings file's `defaults` and dataset entry for this kind, merged. */
             declared: {
@@ -12448,13 +14670,15 @@ export interface components {
             /** @description The entity tag of the runtime layer, as in the `ETag` header. */
             etag: string;
             /** @enum {string} */
-            kind: "assistant" | "memory" | "ingest" | "prefixes" | "graphrag" | "paths" | "forms";
+            kind: "assistant" | "memory" | "ingest" | "prefixes" | "graphrag" | "paths" | "forms" | "evidence" | "index";
             /** @description The fields the settings file locks. */
             locked: string[];
             /** @description Locked fields whose runtime value is kept in the file but ignored. */
             overridden: string[];
             /** @description The runtime values used in place of a different value of the settings file, one entry per field. Locked fields are left out, since their runtime value is ignored. */
             overrides: components["schemas"]["SettingsOverride"][];
+            /** @description The `evidence` kind only: the recorded evidence settings, protection state and whether they differ from the effective settings. */
+            recorded?: components["schemas"]["EvidenceRecordedStatus"];
             /** @description The runtime layer: the fields changed through the API. `null` removes a declared member. */
             runtime: {
                 [key: string]: unknown;
@@ -12653,8 +14877,54 @@ export interface components {
             /** @description Required, here or in the query string. */
             name?: string;
             note?: string;
+            /** @description Build and keep a full-text index for the snapshot. */
+            text?: boolean | string;
             /** @description Keep the snapshot materialized. */
             warm?: boolean | string;
+        };
+        SourceHarvestPreview: {
+            candidates: {
+                distributions: {
+                    byteSize?: number;
+                    mediaType?: string;
+                    sha256?: string;
+                    url: string;
+                }[];
+                id: string;
+                namespace: string | null;
+                title: string;
+                version: string | null;
+            }[];
+            inputs: {
+                files: string[];
+                graph: string | null;
+                rdfFormat: string;
+            }[];
+        };
+        SourceHarvestRequest: {
+            document: string;
+            /** @enum {string} */
+            kind: "obo-foundry" | "bioregistry" | "lov" | "ckan" | "databus" | "dcat" | "qleverfile";
+        };
+        SourceImportLock: {
+            /** @constant */
+            format: 1;
+            imports: {
+                pin: {
+                    resource: string;
+                    version: string;
+                };
+                sha256: string;
+            }[];
+            /** @constant */
+            kind: "import-lock";
+            root: {
+                pin: {
+                    resource: string;
+                    version: string;
+                };
+                sha256: string;
+            };
         };
         /** @description The sources `list_sources` found. */
         SourceList: {
@@ -12680,6 +14950,66 @@ export interface components {
                 title?: string;
             }[];
             truncated: boolean;
+        };
+        SourceLoadManifest: {
+            by: string;
+            datasetId: string;
+            /** @constant */
+            format: 1;
+            id: string;
+            /** @constant */
+            kind: "load-manifest";
+            plan: components["schemas"]["SourceLoadPlan"];
+            recipe: components["schemas"]["SourceRecipe"];
+            reloadedFrom: number | null;
+        };
+        SourceLoadPlan: {
+            files: {
+                byteSize: number | null;
+                graph: string;
+                rdfFormat: string;
+                sha256: string;
+                source: {
+                    resource: string;
+                    version: string;
+                };
+                url: string;
+            }[];
+            /** @constant */
+            format: 1;
+            /** @constant */
+            kind: "load-plan";
+            prefixes: {
+                [key: string]: string;
+            };
+            recommendedIndexes: {
+                [key: string]: string;
+            };
+        };
+        SourceLoadResult: {
+            manifest: components["schemas"]["SourceLoadManifest"];
+            receipt: components["schemas"]["Receipt"];
+        };
+        SourceRecipe: {
+            /** @constant */
+            format: 1;
+            inputs: {
+                files?: string | null;
+                graph: string;
+                rdfFormat?: string | null;
+                source: {
+                    resource: string;
+                    version: string;
+                };
+            }[];
+            /** @constant */
+            kind: "recipe";
+            prefixes?: {
+                [key: string]: string;
+            };
+            recommendedIndexes?: {
+                [key: string]: string;
+            };
         };
         /** @description `application/x-sparkles+json`, the UI's result format. */
         SparklesResult: {
@@ -12873,27 +15203,31 @@ export interface components {
                 version: number;
             }[];
         };
-        /** @description A stored query definition. A PUT sends `query` and the optional members, and reads add `name`, `dataset`, `kind` and `version`. */
+        /** @description A stored query or update definition, as reads and PUT responses give it, with `name`, `dataset`, `kind`, `owner` and `version`. */
         StoredQuery: {
             /** @description On a PUT: whether a new version was stored. */
             changed?: boolean;
             dataset?: string;
             description?: string;
-            /** @enum {string} */
-            kind?: "SELECT" | "ASK" | "CONSTRUCT" | "DESCRIBE";
+            /**
+             * @description The SPARQL form of the definition.
+             * @enum {string}
+             */
+            kind?: "SELECT" | "ASK" | "CONSTRUCT" | "DESCRIBE" | "UPDATE";
             /** @description Whether the MCP server offers it as a tool. */
             mcp?: boolean;
             name?: string;
-            /** @description The parameters by name, with their types and defaults. */
+            /** @description The owner of a private definition, the caller's name with its kind such as `user:bob`, set by the server from the caller. A PUT ignores it. */
+            owner?: string;
+            /** @description The parameters by name, with their types and defaults. A parameter with `list: true` takes several values, between `minItems` and `maxItems` (at most 1,000 by default). */
             parameters?: {
                 [key: string]: unknown;
             };
             query: string;
             /** @description Example questions the query answers, at most 500 characters each. The MCP tool similar_queries ranks queries by them. */
             questions?: string[];
-            results?: {
-                [key: string]: unknown;
-            };
+            /** @description The format of runs that ask for none: `json`, `xml`, `csv` or `tsv`, or `turtle`, `ntriples`, `jsonld` or `rdfxml` for graphs. Not valid for updates. */
+            results?: string;
             version?: {
                 author?: string;
                 created: string;
@@ -12902,6 +15236,50 @@ export interface components {
                 digest: string;
                 version: number;
             };
+            /**
+             * @description `dataset` (the default) for every reader of the dataset, or `private` for its owner and the dataset's admins.
+             * @enum {string}
+             */
+            visibility?: "dataset" | "private";
+        };
+        /** @description A stored query or update definition as a PUT sends it, with `query` and the optional members. The server sets `name`, `dataset`, `owner` and `version`, and ignores them in the body. */
+        StoredQueryInput: {
+            /** @description On a PUT: whether a new version was stored. */
+            changed?: boolean;
+            dataset?: string;
+            description?: string;
+            /**
+             * @description `query` (the default) or `update`. The SPARQL forms that reads give are accepted too, so a definition read back can be stored again.
+             * @enum {string}
+             */
+            kind?: "query" | "update" | "SELECT" | "ASK" | "CONSTRUCT" | "DESCRIBE" | "UPDATE";
+            /** @description Whether the MCP server offers it as a tool. */
+            mcp?: boolean;
+            name?: string;
+            /** @description The owner of a private definition, the caller's name with its kind such as `user:bob`, set by the server from the caller. A PUT ignores it. */
+            owner?: string;
+            /** @description The parameters by name, with their types and defaults. A parameter with `list: true` takes several values, between `minItems` and `maxItems` (at most 1,000 by default). */
+            parameters?: {
+                [key: string]: unknown;
+            };
+            query: string;
+            /** @description Example questions the query answers, at most 500 characters each. The MCP tool similar_queries ranks queries by them. */
+            questions?: string[];
+            /** @description The format of runs that ask for none: `json`, `xml`, `csv` or `tsv`, or `turtle`, `ntriples`, `jsonld` or `rdfxml` for graphs. Not valid for updates. */
+            results?: string;
+            version?: {
+                author?: string;
+                created: string;
+                datasetCommit?: number;
+                /** @description SHA-256 of the definition. */
+                digest: string;
+                version: number;
+            };
+            /**
+             * @description `dataset` (the default) for every reader of the dataset, or `private` for its owner and the dataset's admins.
+             * @enum {string}
+             */
+            visibility?: "dataset" | "private";
         };
         /** @description A dataset's stored queries, without their text. */
         StoredQueryList: {
@@ -12911,20 +15289,24 @@ export interface components {
                 changed?: boolean;
                 dataset?: string;
                 description?: string;
-                /** @enum {string} */
-                kind: "SELECT" | "ASK" | "CONSTRUCT" | "DESCRIBE";
+                /**
+                 * @description The SPARQL form of the definition.
+                 * @enum {string}
+                 */
+                kind: "SELECT" | "ASK" | "CONSTRUCT" | "DESCRIBE" | "UPDATE";
                 /** @description Whether the MCP server offers it as a tool. */
                 mcp?: boolean;
                 name: string;
-                /** @description The parameters by name, with their types and defaults. */
+                /** @description The owner of a private definition, the caller's name with its kind such as `user:bob`, set by the server from the caller. A PUT ignores it. */
+                owner?: string;
+                /** @description The parameters by name, with their types and defaults. A parameter with `list: true` takes several values, between `minItems` and `maxItems` (at most 1,000 by default). */
                 parameters?: {
                     [key: string]: unknown;
                 };
                 /** @description Example questions the query answers, at most 500 characters each. The MCP tool similar_queries ranks queries by them. */
                 questions?: string[];
-                results?: {
-                    [key: string]: unknown;
-                };
+                /** @description The format of runs that ask for none: `json`, `xml`, `csv` or `tsv`, or `turtle`, `ntriples`, `jsonld` or `rdfxml` for graphs. Not valid for updates. */
+                results?: string;
                 version: {
                     author?: string;
                     created: string;
@@ -12933,6 +15315,11 @@ export interface components {
                     digest: string;
                     version: number;
                 };
+                /**
+                 * @description `dataset` (the default) for every reader of the dataset, or `private` for its owner and the dataset's admins.
+                 * @enum {string}
+                 */
+                visibility?: "dataset" | "private";
             }[];
         };
         /** @description The kept versions of a stored query, newest first. */
@@ -13095,6 +15482,7 @@ export interface components {
                 ms: number;
             };
             message?: string;
+            pendingConfig?: components["schemas"]["TextConfig"];
             segments: number;
             /** @description The commit the index reflects. */
             seq: number;
@@ -13167,12 +15555,12 @@ export interface components {
         } & {
             [key: string]: unknown;
         };
-        /** @description A write-time validation configuration, SHACL or ShEx. */
+        /** @description A standalone SHACL or ShEx guard. */
         ValidationConfig: {
             /** @enum {string} */
             baseline?: "strict" | "grandfather";
             dataGraph?: ("default" | "union") | string[];
-            /** @description 2 for stored SHACL configurations and 3 for stored ShEx configurations. ShEx format 2 is also read. */
+            /** @description 2 for stored SHACL, 3 for standalone ShEx with one source kind, or 4 for ShEx with a file and graphs. Earlier versions remain readable. */
             format?: number;
             includeInferences?: boolean;
             /** @enum {string} */
@@ -13180,7 +15568,7 @@ export interface components {
             /** @enum {string} */
             mode: "reject" | "warn" | "off";
             reportLimit?: number;
-            /** @description ShEx: `{inline, format?, base?, source?}` or `{graphs, prefixes?, base?}`. Copied schemas store `file`, `format`, original-source `sha256` and verified-copy `copySha256`. */
+            /** @description ShEx: set `inline`, `graphs`, or both. Copied schemas store `file`, `format`, original-source `sha256` and verified-copy `copySha256`. Guards in a list keep the copy inline. */
             schema?: {
                 [key: string]: unknown;
             };
@@ -13197,9 +15585,54 @@ export interface components {
             timeoutSeconds?: number;
             updated?: string;
         };
+        /** @description A standalone guard or a format 4 list of guards. */
+        ValidationConfigRequest: {
+            /** @enum {string} */
+            baseline?: "strict" | "grandfather";
+            dataGraph?: ("default" | "union") | string[];
+            /** @description 2 for stored SHACL, 3 for standalone ShEx with one source kind, or 4 for ShEx with a file and graphs. Earlier versions remain readable. */
+            format?: number;
+            guards?: components["schemas"]["ValidationConfig"][];
+            includeInferences?: boolean;
+            /** @enum {string} */
+            language?: "shacl" | "shex";
+            /** @enum {string} */
+            mode?: "reject" | "warn" | "off";
+            reportLimit?: number;
+            /** @description ShEx: set `inline`, `graphs`, or both. Copied schemas store `file`, `format`, original-source `sha256` and verified-copy `copySha256`. Guards in a list keep the copy inline. */
+            schema?: {
+                [key: string]: unknown;
+            };
+            shapeMap?: string | {
+                node: string;
+                shape: string;
+            }[];
+            /** @description SHACL: `{graphs?, inline?, format?}`, stored with `file` and `sha256`. */
+            shapes?: {
+                [key: string]: unknown;
+            };
+            /** @enum {string} */
+            threshold?: "violation" | "warning" | "info";
+            timeoutSeconds?: number;
+            updated?: string;
+        } | components["schemas"]["ValidationConfig"] | components["schemas"]["CombinedValidationConfig"];
         /** @description `{language, config, status}`, or `{config: null}` without validation. */
         ValidationStatus: {
             config: null;
+            unionDefaultGraph?: boolean;
+        } | {
+            config: components["schemas"]["CombinedValidationConfig"];
+            /** @constant */
+            language: "combined";
+            status: {
+                guards: {
+                    /** @enum {string} */
+                    language: "shacl" | "shex";
+                    status: {
+                        [key: string]: unknown;
+                    };
+                }[];
+            };
             unionDefaultGraph?: boolean;
         } | {
             config: components["schemas"]["ValidationConfig"];
@@ -13258,6 +15691,7 @@ export interface components {
             fallback?: string;
             /** @description The focus nodes an incremental validation validated. */
             focusNodes?: number;
+            guards?: components["schemas"]["ValidationSummary"][];
             /** @description Rejections: the commit the write ran against. */
             head?: number;
             /** @description Grandfather mode: the blocking results the write introduced. */
@@ -13265,7 +15699,7 @@ export interface components {
             /** @description Rejections: the kind of the commit the write would have made. */
             kind?: string;
             /** @enum {string} */
-            language: "shacl" | "shex";
+            language: "shacl" | "shex" | "combined";
             limit: number;
             millis: number;
             /** @enum {string} */
@@ -13609,6 +16043,32 @@ export interface components {
             name: string;
             task: string;
         };
+        /** @description A governed vocabulary. */
+        Vocabulary: {
+            approvers?: string[];
+            /** @description The release branch's current name, `null` once it is deleted. */
+            branch?: string | null;
+            branchId: string;
+            /** @description Who created it, and when. */
+            created?: {
+                [key: string]: unknown;
+            };
+            dataset: string;
+            editors?: string[];
+            graphs?: string[];
+            id: string;
+            /** @description Who last changed it, and when. */
+            modified?: {
+                [key: string]: unknown;
+            };
+            requiredApprovals: number;
+            reviewers?: string[];
+            /** @description Counts every change of the roles or the required approvals. Reviews made under an earlier revision no longer count. */
+            revision: number;
+            title: string;
+            /** @description The roles the caller holds. */
+            yourRoles: ("editor" | "reviewer" | "approver")[];
+        };
         /** @description The header of each graph that holds a vocabulary. */
         VocabularyHeader: {
             graphs: {
@@ -13627,6 +16087,69 @@ export interface components {
             }[];
             resource: string;
             version: string | null;
+        };
+        VocabularyIriMintRequest: {
+            label?: string | null;
+        };
+        VocabularyIriPolicy: {
+            namespace: string;
+            rule: {
+                /** @constant */
+                kind: "slug";
+                template: string;
+            } | {
+                /** @constant */
+                kind: "uuid";
+            } | {
+                /** @constant */
+                kind: "ulid";
+            } | {
+                end: number;
+                /** @constant */
+                kind: "sequence";
+                start: number;
+                stem: string;
+                width: number;
+            } | {
+                /** @constant */
+                kind: "obo";
+                ranges: {
+                    [key: string]: {
+                        end: number;
+                        start: number;
+                    };
+                };
+                stem: string;
+                width: number;
+            };
+        };
+        VocabularyIriReservation: {
+            iri: string;
+            receipt: components["schemas"]["Receipt"];
+        };
+        /** @description The governed vocabularies of a dataset the caller can see. */
+        VocabularyList: {
+            vocabularies: components["schemas"]["Vocabulary"][];
+        };
+        /** @description A governed vocabulary's settings. */
+        VocabularyPut: {
+            /** @description The approvers, whose approvals count and who reject and merge: `user:NAME`, `oidc:NAME`, `proxy:NAME`, `group:NAME` for a provider's or proxy's group, `role:NAME` for a configured role, or `local`. At most 64. */
+            approvers?: string[];
+            /** @description The protected release branch. Required when the vocabulary is created, and it cannot change. */
+            branch?: string;
+            /** @description The editors, who open change requests: `user:NAME`, `oidc:NAME`, `proxy:NAME`, `group:NAME` for a provider's or proxy's group, `role:NAME` for a configured role, or `local`. At most 64. */
+            editors?: string[];
+            /** @description The graphs of the release branch that hold the vocabulary, as absolute IRIs. At most 64. */
+            graphs?: string[];
+            /**
+             * @description The approvals a request needs at the source's head.
+             * @default 1
+             */
+            requiredApprovals: number;
+            /** @description The reviewers, who comment and ask for changes: `user:NAME`, `oidc:NAME`, `proxy:NAME`, `group:NAME` for a provider's or proxy's group, `role:NAME` for a configured role, or `local`. At most 64. */
+            reviewers?: string[];
+            /** @description 1 to 256 bytes. The id when absent. */
+            title?: string;
         };
         /** @description A watch of the caller's. */
         Watch: {
@@ -13824,6 +16347,8 @@ export interface components {
                 ETag?: string;
                 /** @description The commit read. */
                 "Sparkles-Commit"?: number;
+                /** @description Present under the warn policy when the exported data could not be cleared for redistribution. */
+                "Sparkles-License-Warning"?: "license-policy-warning";
                 [name: string]: unknown;
             };
             content: {
@@ -14037,6 +16562,8 @@ export interface components {
         changes: number;
         /** @description The name of a notification channel. */
         channel: string;
+        /** @description The commit sequence of the source load. */
+        commit: number;
         /** @description The commit message of the write, at most 1024 bytes of UTF-8. RFC 8187 extended values are accepted. */
         commitMessage: string;
         /** @description The `next` of the previous page. Send the same selection with it. */
@@ -14059,7 +16586,7 @@ export interface components {
         dryRunHeader: boolean;
         /** @description The dataset name. */
         ds: string;
-        /** @description Query execution mode. Streaming consumes bounded SELECT or graph batches with visible, budgeted materialization barriers; ASK stops after a qualifying solution. Auto, the default unless the server runs with `--default-execution eager`, streams immutable SELECT scans expected to return at least a thousand rows and runs every other plan eagerly. Auto runs eagerly for SPARQL Results Thrift and initial bindings, and explicit streaming SELECT does not support Thrift. A streamed answer's query deadline counts computation and excludes waiting for its reader. Finite HTTP bodies separately enforce `--stream-idle-timeout`, defaulting to 60 seconds while application output or its final end is ready but unread, plus an optional absolute `--stream-transfer-timeout`. These limits observe downstream application progress rather than remote socket receipt. A failure after the response has started aborts the body, so only a transfer that completes is a complete answer. `eager` opts out of cursor execution; finite-body limits still apply when its response streams. */
+        /** @description Query execution mode. Streaming consumes bounded SELECT or graph batches with visible, budgeted materialization barriers; ASK stops after a qualifying solution. Auto, the default unless the server runs with `--default-execution eager`, streams immutable SELECT scans expected to return at least a thousand rows and runs every other plan eagerly. Auto runs eagerly for initial bindings. A streamed answer's query deadline counts computation and excludes waiting for its reader. Finite HTTP bodies separately enforce `--stream-idle-timeout`, defaulting to 60 seconds while application output or its final end is ready but unread, plus an optional absolute `--stream-transfer-timeout`. These limits observe downstream application progress rather than remote socket receipt. A failure after the response has started aborts the body, so only a transfer that completes is a complete answer. `eager` opts out of cursor execution; finite-body limits still apply when its response streams. */
         execution: "eager" | "streaming" | "auto";
         /** @description The response format, in place of `Accept`. Fuseki's `output` and `results` are the same parameter. */
         format: string;
@@ -14077,10 +16604,16 @@ export interface components {
         ifMatch: string;
         /** @description Entity tags, or `*`. */
         ifNoneMatch: string;
-        /** @description The settings kind: `assistant`, `memory`, `ingest`, `graphrag` or `forms` of a dataset, or `models` or `notifications` of the server. */
-        kind: "assistant" | "memory" | "ingest" | "graphrag" | "forms" | "models" | "notifications";
+        /** @description The absolute term IRI, percent-encoded twice. */
+        iri: string;
+        /** @description The dataset or server-wide settings kind. */
+        kind: "assistant" | "memory" | "ingest" | "prefixes" | "graphrag" | "paths" | "forms" | "evidence" | "index" | "models" | "notifications" | "connections";
+        /** @description Request enforcement on a Graph Store read. The header cannot relax the server's policy. */
+        licensePolicy: "enforce";
         /** @description The page size. */
         limit: number;
+        /** @description The local path appended to the hosted namespace IRI. */
+        local: string;
         /** @description The most facts `reasoning=demand` may derive for the query, magic facts aside. It never exceeds the server's `--reason-max-derived`. */
         maxDerived: number;
         /** @description A lower budget of the serialized result, in MiB. */
@@ -14099,6 +16632,8 @@ export interface components {
         nocache: boolean;
         /** @description The backup policy. */
         policy: string;
+        /** @description A hosted vocabulary namespace prefix. */
+        prefix: string;
         /** @description `io` adds an `io` object to the metadata of the `application/x-sparkles+json` result, with what the query read from the index and vocabulary files and the time spent doing so. The counters are process-wide, so concurrent queries add to them. Overlapping profiles share at most 65,536 first-admitted pages; pagesTruncated reports cap omissions, not completeness. Page counts describe the retained sample, and broughtIn is its diagnostic nonnegative resident-count delta rather than physical I/O. Numeric mapped loads are observed independently of advice, including hints-off and previously hinted reads. The counters cover the whole process, so the parameter needs the `metrics` permission and answers `403` without it. Any other value answers `400`. */
         profile: "io";
         /** @description `true` or `materialized` reads materialized inferences, the default when the dataset has any. `demand` derives the facts the query needs from the dataset's rules as it runs, without the inferred graph (spec F17). `false` reads the asserted data alone and also turns RDFS on read off. */
@@ -14111,6 +16646,10 @@ export interface components {
         receipt: boolean;
         /** @description A commit: `42`, `commit:42` or `head`. */
         reference: string;
+        /** @description The asserted hierarchy traversal. */
+        relation: "parents" | "children" | "ancestors" | "descendants";
+        /** @description The configured git sync remote name. */
+        remote: string;
         /** @description The backup repository. */
         repo: string;
         /** @description The most rows serialized. Eager native metadata reports the full total; streaming stops production at the prefix and reports a null total unless exhausted. */
@@ -14401,7 +16940,7 @@ export interface operations {
                 timeout?: components["parameters"]["timeout"];
                 /** @description Bypass the query result cache. */
                 nocache?: components["parameters"]["nocache"];
-                /** @description Query execution mode. Streaming consumes bounded SELECT or graph batches with visible, budgeted materialization barriers; ASK stops after a qualifying solution. Auto, the default unless the server runs with `--default-execution eager`, streams immutable SELECT scans expected to return at least a thousand rows and runs every other plan eagerly. Auto runs eagerly for SPARQL Results Thrift and initial bindings, and explicit streaming SELECT does not support Thrift. A streamed answer's query deadline counts computation and excludes waiting for its reader. Finite HTTP bodies separately enforce `--stream-idle-timeout`, defaulting to 60 seconds while application output or its final end is ready but unread, plus an optional absolute `--stream-transfer-timeout`. These limits observe downstream application progress rather than remote socket receipt. A failure after the response has started aborts the body, so only a transfer that completes is a complete answer. `eager` opts out of cursor execution; finite-body limits still apply when its response streams. */
+                /** @description Query execution mode. Streaming consumes bounded SELECT or graph batches with visible, budgeted materialization barriers; ASK stops after a qualifying solution. Auto, the default unless the server runs with `--default-execution eager`, streams immutable SELECT scans expected to return at least a thousand rows and runs every other plan eagerly. Auto runs eagerly for initial bindings. A streamed answer's query deadline counts computation and excludes waiting for its reader. Finite HTTP bodies separately enforce `--stream-idle-timeout`, defaulting to 60 seconds while application output or its final end is ready but unread, plus an optional absolute `--stream-transfer-timeout`. These limits observe downstream application progress rather than remote socket receipt. A failure after the response has started aborts the body, so only a transfer that completes is a complete answer. `eager` opts out of cursor execution; finite-body limits still apply when its response streams. */
                 execution?: components["parameters"]["execution"];
                 /** @description Return only the summary of the run. */
                 summary?: boolean;
@@ -15312,7 +17851,19 @@ export interface operations {
         };
         requestBody?: never;
         responses: {
-            202: components["responses"]["TaskStarted"];
+            /** @description The task was started. Follow it at `/$/tasks/{id}`. */
+            202: {
+                headers: {
+                    /** @description Where to follow the result. */
+                    Location?: string;
+                    /** @description Present under the warn policy when the exported data could not be cleared for redistribution. */
+                    "Sparkles-License-Warning"?: "license-policy-warning";
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Task"];
+                };
+            };
             401: components["responses"]["Unauthorized"];
             403: components["responses"]["Forbidden"];
             404: components["responses"]["NotFound"];
@@ -15416,7 +17967,19 @@ export interface operations {
             };
         };
         responses: {
-            202: components["responses"]["TaskStarted"];
+            /** @description The task was started. Follow it at `/$/tasks/{id}`. */
+            202: {
+                headers: {
+                    /** @description Where to follow the result. */
+                    Location?: string;
+                    /** @description Present under the warn policy when the exported data could not be cleared for redistribution. */
+                    "Sparkles-License-Warning"?: "license-policy-warning";
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Task"];
+                };
+            };
             400: components["responses"]["BadRequest"];
             401: components["responses"]["Unauthorized"];
             403: components["responses"]["Forbidden"];
@@ -15817,6 +18380,218 @@ export interface operations {
             401: components["responses"]["Unauthorized"];
             403: components["responses"]["Forbidden"];
             404: components["responses"]["NotFound"];
+            default: components["responses"]["Error"];
+        };
+    };
+    listChangeRequests: {
+        parameters: {
+            query?: {
+                /** @description Only the requests of this vocabulary. */
+                vocabulary?: string;
+                /** @description Only the requests in this state. `open` is draft, review and approved. */
+                state?: "draft" | "review" | "approved" | "merged" | "rejected" | "open";
+                /** @description The most requests listed. */
+                limit?: number;
+                /** @description The `next` of the previous page. */
+                after?: string;
+            };
+            header?: never;
+            path: {
+                /** @description The dataset name. */
+                ds: components["parameters"]["ds"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The requests. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ChangeRequestList"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            503: components["responses"]["Unavailable"];
+            default: components["responses"]["Error"];
+        };
+    };
+    createChangeRequest: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description The dataset name. */
+                ds: components["parameters"]["ds"];
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ChangeRequestCreate"];
+            };
+        };
+        responses: {
+            /** @description The new request. */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ChangeRequest"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            409: components["responses"]["Conflict"];
+            503: components["responses"]["Unavailable"];
+            default: components["responses"]["Error"];
+        };
+    };
+    getChangeRequest: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description The dataset name. */
+                ds: components["parameters"]["ds"];
+                /** @description The id of the task, token, lock or catalog resource. */
+                id: components["parameters"]["id"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The request. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ChangeRequest"];
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            503: components["responses"]["Unavailable"];
+            default: components["responses"]["Error"];
+        };
+    };
+    updateChangeRequest: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description The dataset name. */
+                ds: components["parameters"]["ds"];
+                /** @description The id of the task, token, lock or catalog resource. */
+                id: components["parameters"]["id"];
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ChangeRequestPatch"];
+            };
+        };
+        responses: {
+            /** @description The request. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ChangeRequest"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            409: components["responses"]["Conflict"];
+            503: components["responses"]["Unavailable"];
+            default: components["responses"]["Error"];
+        };
+    };
+    mergeChangeRequest: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description The dataset name. */
+                ds: components["parameters"]["ds"];
+                /** @description The id of the task, token, lock or catalog resource. */
+                id: components["parameters"]["id"];
+            };
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "application/json": components["schemas"]["ChangeRequestMerge"];
+            };
+        };
+        responses: {
+            /** @description A `MergeResult` for a real merge or an already-up-to-date dry run, or a `MergePreview` when `dryRun` is `true` and changes would be merged. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MergeResult"] | components["schemas"]["MergePreview"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            409: components["responses"]["Conflict"];
+            412: components["responses"]["PreconditionFailed"];
+            422: components["responses"]["Unprocessable"];
+            503: components["responses"]["Unavailable"];
+            default: components["responses"]["Error"];
+        };
+    };
+    reviewChangeRequest: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description The dataset name. */
+                ds: components["parameters"]["ds"];
+                /** @description The id of the task, token, lock or catalog resource. */
+                id: components["parameters"]["id"];
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ChangeRequestReview"];
+            };
+        };
+        responses: {
+            /** @description The request. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ChangeRequest"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            409: components["responses"]["Conflict"];
+            503: components["responses"]["Unavailable"];
             default: components["responses"]["Error"];
         };
     };
@@ -16625,6 +19400,121 @@ export interface operations {
             default: components["responses"]["Error"];
         };
     };
+    rebuildIdentityMap: {
+        parameters: {
+            query?: {
+                /** @description The branch to work on (default `main`). The path form `/{ds}@{branch}/…` chooses one too; the two must agree. */
+                branch?: components["parameters"]["branch"];
+            };
+            header?: never;
+            path: {
+                /** @description The dataset name. */
+                ds: components["parameters"]["ds"];
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["EvidenceIdentitiesRebuild"];
+            };
+        };
+        responses: {
+            /** @description The rebuilt resolution map revision and what changed. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["EvidenceIdentitiesRebuildResult"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            409: components["responses"]["Conflict"];
+            422: components["responses"]["Unprocessable"];
+            503: components["responses"]["Unavailable"];
+            default: components["responses"]["Error"];
+        };
+    };
+    reconcileEvidenceProjection: {
+        parameters: {
+            query?: {
+                /** @description The branch to work on (default `main`). The path form `/{ds}@{branch}/…` chooses one too; the two must agree. */
+                branch?: components["parameters"]["branch"];
+            };
+            header?: never;
+            path: {
+                /** @description The dataset name. */
+                ds: components["parameters"]["ds"];
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["EvidenceProjectionReconcile"];
+            };
+        };
+        responses: {
+            /** @description The reconciled projection, vouched supports and output changes. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["EvidenceProjectionReconcileResult"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            408: components["responses"]["Timeout"];
+            409: components["responses"]["Conflict"];
+            413: components["responses"]["PayloadTooLarge"];
+            422: components["responses"]["Unprocessable"];
+            503: components["responses"]["Unavailable"];
+            507: components["responses"]["InsufficientStorage"];
+            default: components["responses"]["Error"];
+        };
+    };
+    reauthenticateEvidence: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description The dataset name. */
+                ds: components["parameters"]["ds"];
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["EvidenceReauthenticateRequest"];
+            };
+        };
+        responses: {
+            /** @description The reconciliation receipt and verified records. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["EvidenceReauthenticateResult"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            409: components["responses"]["Conflict"];
+            413: components["responses"]["PayloadTooLarge"];
+            422: components["responses"]["Unprocessable"];
+            503: components["responses"]["Unavailable"];
+            default: components["responses"]["Error"];
+        };
+    };
     getEvidenceSettings: {
         parameters: {
             query?: never;
@@ -17033,6 +19923,104 @@ export interface operations {
             default: components["responses"]["Error"];
         };
     };
+    getGate: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description The dataset name. */
+                ds: components["parameters"]["ds"];
+                /** @description The name of the stored query, snapshot, vector index, branch, ingest profile or model secret. */
+                name: components["parameters"]["name"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The required suites. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["GateSuites"];
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            default: components["responses"]["Error"];
+        };
+    };
+    setGate: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description The dataset name. */
+                ds: components["parameters"]["ds"];
+                /** @description The name of the stored query, snapshot, vector index, branch, ingest profile or model secret. */
+                name: components["parameters"]["name"];
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["GateRequirement"];
+            };
+        };
+        responses: {
+            /** @description The required suites. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["GateSuites"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            409: components["responses"]["Conflict"];
+            default: components["responses"]["Error"];
+        };
+    };
+    listGateRuns: {
+        parameters: {
+            query?: {
+                /** @description The fewest records of the page when that many remain. */
+                limit?: number;
+                /** @description The `next` of the previous page: the parent commit of its last merge. */
+                after?: number;
+            };
+            header?: never;
+            path: {
+                /** @description The dataset name. */
+                ds: components["parameters"]["ds"];
+                /** @description The name of the stored query, snapshot, vector index, branch, ingest profile or model secret. */
+                name: components["parameters"]["name"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The run records. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["GateRuns"];
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            default: components["responses"]["Error"];
+        };
+    };
     convertGeometries: {
         parameters: {
             query?: never;
@@ -17158,6 +20146,220 @@ export interface operations {
             403: components["responses"]["Forbidden"];
             404: components["responses"]["NotFound"];
             409: components["responses"]["Conflict"];
+            default: components["responses"]["Error"];
+        };
+    };
+    getGitSyncConfig: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description The dataset name. */
+                ds: components["parameters"]["ds"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The git sync configuration. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["GitSyncConfig"];
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            503: components["responses"]["Unavailable"];
+            default: components["responses"]["Error"];
+        };
+    };
+    putGitSyncConfig: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description The dataset name. */
+                ds: components["parameters"]["ds"];
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["GitSyncConfig"];
+            };
+        };
+        responses: {
+            /** @description The saved git sync configuration. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["GitSyncConfig"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            409: components["responses"]["Conflict"];
+            413: components["responses"]["PayloadTooLarge"];
+            503: components["responses"]["Unavailable"];
+            default: components["responses"]["Error"];
+        };
+    };
+    getGitSyncRun: {
+        parameters: {
+            query: {
+                /** @description The full ref the run imports, as the receipt names it. */
+                ref: string;
+            };
+            header?: never;
+            path: {
+                /** @description The dataset name. */
+                ds: components["parameters"]["ds"];
+                /** @description The configured git sync remote name. */
+                remote: components["parameters"]["remote"];
+                /** @description The id of the task, token, lock or catalog resource. */
+                id: components["parameters"]["id"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The redacted state of the run. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["JobRun"];
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            503: components["responses"]["Unavailable"];
+            default: components["responses"]["Error"];
+        };
+    };
+    triggerGitSync: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description The dataset name. */
+                ds: components["parameters"]["ds"];
+                /** @description The configured git sync remote name. */
+                remote: components["parameters"]["remote"];
+            };
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "application/json": components["schemas"]["GitSyncTrigger"];
+            };
+        };
+        responses: {
+            /** @description The run of a repeated idempotency key. */
+            200: {
+                headers: {
+                    /** @description The route of the run, `/$/git-sync/{ds}/remotes/{remote}/runs/{id}?ref=`, which its requester can read. */
+                    Location?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["GitSyncReceipt"];
+                };
+            };
+            /** @description The durable job receipt. */
+            202: {
+                headers: {
+                    /** @description The route of the run, `/$/git-sync/{ds}/remotes/{remote}/runs/{id}?ref=`, which its requester can read. */
+                    Location?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["GitSyncReceipt"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            409: components["responses"]["Conflict"];
+            429: components["responses"]["TooManyRequests"];
+            503: components["responses"]["Unavailable"];
+            default: components["responses"]["Error"];
+        };
+    };
+    gitSyncWebhook: {
+        parameters: {
+            query?: never;
+            header?: {
+                /** @description GitHub's `sha256=` HMAC of the body. */
+                "X-Hub-Signature-256"?: string;
+                /** @description GitHub's event. A GitHub delivery makes a run only as `push`. */
+                "X-GitHub-Event"?: string;
+                /** @description The Standard Webhooks delivery id, which the signature covers and which deduplicates the delivery. */
+                "webhook-id"?: string;
+                /** @description The Standard Webhooks timestamp, in Unix seconds within the remote's skew window. */
+                "webhook-timestamp"?: string;
+                /** @description The Standard Webhooks `v1,` signatures. */
+                "webhook-signature"?: string;
+            };
+            path: {
+                /** @description The dataset name. */
+                ds: components["parameters"]["ds"];
+                /** @description The configured git sync remote name. */
+                remote: components["parameters"]["remote"];
+            };
+            cookie?: never;
+        };
+        /** @description The GitHub or Standard Webhooks push payload, with `ref`, `after` and `deleted`. A Standard Webhooks body without `ref` syncs the remote's `defaultRef`. */
+        requestBody: {
+            content: {
+                "application/json": {
+                    after?: string;
+                    deleted?: boolean;
+                    ref?: string;
+                };
+            };
+        };
+        responses: {
+            /** @description A replayed delivery's receipt, or the answer to a delivery that makes no run. */
+            200: {
+                headers: {
+                    /** @description The durable job run route, present on a replayed delivery's receipt. */
+                    Location?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["GitSyncReceipt"] | components["schemas"]["GitSyncWebhookAck"];
+                };
+            };
+            /** @description The durable job receipt. */
+            202: {
+                headers: {
+                    /** @description The durable job run route. */
+                    Location?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["GitSyncReceipt"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            413: components["responses"]["PayloadTooLarge"];
+            429: components["responses"]["TooManyRequests"];
+            503: components["responses"]["Unavailable"];
             default: components["responses"]["Error"];
         };
     };
@@ -18259,6 +21461,77 @@ export interface operations {
             default: components["responses"]["Error"];
         };
     };
+    listJobDeliveries: {
+        parameters: {
+            query?: {
+                /** @description The last event UUID from the previous page. */
+                after?: string;
+                /** @description The page size. Defaults to 100. */
+                limit?: number;
+            };
+            header?: never;
+            path: {
+                /** @description The dataset name. */
+                ds: components["parameters"]["ds"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Delivery state and metadata. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["JobDeliveries"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            503: components["responses"]["Unavailable"];
+            default: components["responses"]["Error"];
+        };
+    };
+    resolveJobDelivery: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description The dataset name. */
+                ds: components["parameters"]["ds"];
+                /** @description The id of the task, token, lock or catalog resource. */
+                id: components["parameters"]["id"];
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["JobDeliveryDecision"];
+            };
+        };
+        responses: {
+            /** @description The delivery state. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["JobDelivery"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            409: components["responses"]["Conflict"];
+            429: components["responses"]["TooManyRequests"];
+            503: components["responses"]["Unavailable"];
+            default: components["responses"]["Error"];
+        };
+    };
     recoverJobs: {
         parameters: {
             query?: never;
@@ -18285,6 +21558,136 @@ export interface operations {
                 };
             };
             400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            409: components["responses"]["Conflict"];
+            503: components["responses"]["Unavailable"];
+            default: components["responses"]["Error"];
+        };
+    };
+    listRecurringJobs: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description The dataset name. */
+                ds: components["parameters"]["ds"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Recurring jobs and their cursors. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RecurringJobs"];
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            503: components["responses"]["Unavailable"];
+            default: components["responses"]["Error"];
+        };
+    };
+    putRecurringJob: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description The dataset name. */
+                ds: components["parameters"]["ds"];
+                /** @description The name of the stored query, snapshot, vector index, branch, ingest profile or model secret. */
+                name: components["parameters"]["name"];
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["RecurringJobRequest"];
+            };
+        };
+        responses: {
+            /** @description The recurring job. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RecurringJob"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            409: components["responses"]["Conflict"];
+            429: components["responses"]["TooManyRequests"];
+            503: components["responses"]["Unavailable"];
+            default: components["responses"]["Error"];
+        };
+    };
+    pauseRecurringJob: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description The dataset name. */
+                ds: components["parameters"]["ds"];
+                /** @description The name of the stored query, snapshot, vector index, branch, ingest profile or model secret. */
+                name: components["parameters"]["name"];
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["RecurringJobDecision"];
+            };
+        };
+        responses: {
+            /** @description The recurring job. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RecurringJob"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            409: components["responses"]["Conflict"];
+            503: components["responses"]["Unavailable"];
+            default: components["responses"]["Error"];
+        };
+    };
+    deleteRecurringJob: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description The dataset name. */
+                ds: components["parameters"]["ds"];
+                /** @description The name of the stored query, snapshot, vector index, branch, ingest profile or model secret. */
+                name: components["parameters"]["name"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The recurring job was deleted. */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
             401: components["responses"]["Unauthorized"];
             403: components["responses"]["Forbidden"];
             404: components["responses"]["NotFound"];
@@ -18492,6 +21895,7 @@ export interface operations {
             404: components["responses"]["NotFound"];
             409: components["responses"]["Conflict"];
             412: components["responses"]["PreconditionFailed"];
+            429: components["responses"]["TooManyRequests"];
             503: components["responses"]["Unavailable"];
             default: components["responses"]["Error"];
         };
@@ -18572,6 +21976,560 @@ export interface operations {
             409: components["responses"]["Conflict"];
             429: components["responses"]["TooManyRequests"];
             503: components["responses"]["Unavailable"];
+            default: components["responses"]["Error"];
+        };
+    };
+    resolveLinkedData: {
+        parameters: {
+            query: {
+                /** @description The absolute IRI to resolve. */
+                iri: string;
+                /** @description Override `Accept` negotiation (`html`, `turtle`, `jsonld`, `rdfxml` or `ntriples`). */
+                format?: "html" | "turtle" | "jsonld" | "rdfxml" | "ntriples";
+                /** @description Catalog version name to resolve against its pinned snapshot. */
+                version?: string;
+                /** @description The state to read: `head`, `42`, `commit:42`, `time:<RFC 3339>` or `snapshot:NAME`. */
+                at?: components["parameters"]["at"];
+                /** @description The DESCRIBE mode of this query, over the dataset's setting. */
+                describe?: components["parameters"]["describe"];
+                /** @description Add the labels of the IRIs a DESCRIBE result links to. */
+                "describe-labels"?: components["parameters"]["describeLabels"];
+                /** @description Include the reifiers of described triples. */
+                "describe-reifiers"?: components["parameters"]["describeReifiers"];
+                /** @description A lower limit on the triples of a DESCRIBE result. */
+                "describe-max-triples"?: components["parameters"]["describeMaxTriples"];
+                /** @description A lower limit on the levels a DESCRIBE follows. */
+                "describe-max-depth"?: components["parameters"]["describeMaxDepth"];
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The negotiated HTML or bounded DESCRIBE RDF representation. */
+            200: {
+                headers: {
+                    /** @description Script-free Content Security Policy sent on `text/html` responses. */
+                    "Content-Security-Policy"?: string;
+                    /** @description Alternate representation links (and `rel="original"` for historical snapshots of live IRIs). */
+                    Link?: string;
+                    /** @description HTTP-date timestamp of the resolved historical commit (RFC 7089). */
+                    "Memento-Datetime"?: string;
+                    /** @description Resolved point-in-time selector when reading a single dataset's pinned snapshot or historical state. */
+                    "Sparkles-At"?: string;
+                    /** @description `true` when the bounded DESCRIBE reached its triple or term limit. */
+                    "Sparkles-Describe-Truncated"?: string;
+                    /** @description Current head commit sequence of the resolved dataset when reading a historical state. */
+                    "Sparkles-Head"?: string;
+                    /** @description Present under the warn policy when the exported data could not be cleared for redistribution. */
+                    "Sparkles-License-Warning"?: "license-policy-warning";
+                    /** @description `Accept`. */
+                    Vary?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/ld+json": string;
+                    "application/n-triples": string;
+                    "application/rdf+xml": string;
+                    "text/html": string;
+                    "text/turtle": string;
+                };
+            };
+            /** @description Redirect from a slash IRI to its negotiated document representation. */
+            303: {
+                headers: {
+                    /** @description The document URL for the negotiated representation. */
+                    Location?: string;
+                    /** @description Present under the warn policy when the exported data could not be cleared for redistribution. */
+                    "Sparkles-License-Warning"?: "license-policy-warning";
+                    /** @description `Accept`. */
+                    Vary?: string;
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            /** @description No supported representation matches `Accept`. */
+            406: {
+                headers: {
+                    /** @description `Accept`. */
+                    Vary?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Error"];
+                };
+            };
+            408: components["responses"]["Timeout"];
+            410: components["responses"]["Gone"];
+            503: components["responses"]["Unavailable"];
+            507: components["responses"]["InsufficientStorage"];
+            default: components["responses"]["Error"];
+        };
+    };
+    getLinkedDataDocument: {
+        parameters: {
+            query: {
+                /** @description The absolute IRI to describe. */
+                iri: string;
+                /** @description Override `Accept` negotiation (`html`, `turtle`, `jsonld`, `rdfxml` or `ntriples`). */
+                format?: "html" | "turtle" | "jsonld" | "rdfxml" | "ntriples";
+                /** @description Catalog version name to resolve against its pinned snapshot. */
+                version?: string;
+                /** @description The state to read: `head`, `42`, `commit:42`, `time:<RFC 3339>` or `snapshot:NAME`. */
+                at?: components["parameters"]["at"];
+                /** @description The DESCRIBE mode of this query, over the dataset's setting. */
+                describe?: components["parameters"]["describe"];
+                /** @description Add the labels of the IRIs a DESCRIBE result links to. */
+                "describe-labels"?: components["parameters"]["describeLabels"];
+                /** @description Include the reifiers of described triples. */
+                "describe-reifiers"?: components["parameters"]["describeReifiers"];
+                /** @description A lower limit on the triples of a DESCRIBE result. */
+                "describe-max-triples"?: components["parameters"]["describeMaxTriples"];
+                /** @description A lower limit on the levels a DESCRIBE follows. */
+                "describe-max-depth"?: components["parameters"]["describeMaxDepth"];
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The negotiated HTML or bounded DESCRIBE RDF representation. */
+            200: {
+                headers: {
+                    /** @description Script-free Content Security Policy sent on `text/html` responses. */
+                    "Content-Security-Policy"?: string;
+                    /** @description Alternate representation links (and `rel="original"` for historical snapshots of live IRIs). */
+                    Link?: string;
+                    /** @description HTTP-date timestamp of the resolved historical commit (RFC 7089). */
+                    "Memento-Datetime"?: string;
+                    /** @description Resolved point-in-time selector when reading a single dataset's pinned snapshot or historical state. */
+                    "Sparkles-At"?: string;
+                    /** @description `true` when the bounded DESCRIBE reached its triple or term limit. */
+                    "Sparkles-Describe-Truncated"?: string;
+                    /** @description Current head commit sequence of the resolved dataset when reading a historical state. */
+                    "Sparkles-Head"?: string;
+                    /** @description Present under the warn policy when the exported data could not be cleared for redistribution. */
+                    "Sparkles-License-Warning"?: "license-policy-warning";
+                    /** @description `Accept`. */
+                    Vary?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/ld+json": string;
+                    "application/n-triples": string;
+                    "application/rdf+xml": string;
+                    "text/html": string;
+                    "text/turtle": string;
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            /** @description No supported representation matches `Accept`. */
+            406: {
+                headers: {
+                    /** @description `Accept`. */
+                    Vary?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Error"];
+                };
+            };
+            408: components["responses"]["Timeout"];
+            410: components["responses"]["Gone"];
+            503: components["responses"]["Unavailable"];
+            507: components["responses"]["InsufficientStorage"];
+            default: components["responses"]["Error"];
+        };
+    };
+    resolveHostedNamespace: {
+        parameters: {
+            query?: {
+                /** @description Override `Accept` negotiation (`html`, `turtle`, `jsonld`, `rdfxml` or `ntriples`). */
+                format?: "html" | "turtle" | "jsonld" | "rdfxml" | "ntriples";
+                /** @description Catalog version name to resolve against its pinned snapshot. */
+                version?: string;
+                /** @description The state to read: `head`, `42`, `commit:42`, `time:<RFC 3339>` or `snapshot:NAME`. */
+                at?: components["parameters"]["at"];
+                /** @description The DESCRIBE mode of this query, over the dataset's setting. */
+                describe?: components["parameters"]["describe"];
+                /** @description Add the labels of the IRIs a DESCRIBE result links to. */
+                "describe-labels"?: components["parameters"]["describeLabels"];
+                /** @description Include the reifiers of described triples. */
+                "describe-reifiers"?: components["parameters"]["describeReifiers"];
+                /** @description A lower limit on the triples of a DESCRIBE result. */
+                "describe-max-triples"?: components["parameters"]["describeMaxTriples"];
+                /** @description A lower limit on the levels a DESCRIBE follows. */
+                "describe-max-depth"?: components["parameters"]["describeMaxDepth"];
+            };
+            header?: never;
+            path: {
+                /** @description A hosted vocabulary namespace prefix. */
+                prefix: components["parameters"]["prefix"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The negotiated HTML or bounded DESCRIBE RDF representation. */
+            200: {
+                headers: {
+                    /** @description Script-free Content Security Policy sent on `text/html` responses. */
+                    "Content-Security-Policy"?: string;
+                    /** @description Alternate representation links (and `rel="original"` for historical snapshots of live IRIs). */
+                    Link?: string;
+                    /** @description HTTP-date timestamp of the resolved historical commit (RFC 7089). */
+                    "Memento-Datetime"?: string;
+                    /** @description Resolved point-in-time selector when reading a single dataset's pinned snapshot or historical state. */
+                    "Sparkles-At"?: string;
+                    /** @description `true` when the bounded DESCRIBE reached its triple or term limit. */
+                    "Sparkles-Describe-Truncated"?: string;
+                    /** @description Current head commit sequence of the resolved dataset when reading a historical state. */
+                    "Sparkles-Head"?: string;
+                    /** @description Present under the warn policy when the exported data could not be cleared for redistribution. */
+                    "Sparkles-License-Warning"?: "license-policy-warning";
+                    /** @description `Accept`. */
+                    Vary?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/ld+json": string;
+                    "application/n-triples": string;
+                    "application/rdf+xml": string;
+                    "text/html": string;
+                    "text/turtle": string;
+                };
+            };
+            /** @description Redirect from a slash namespace IRI to its negotiated document representation. */
+            303: {
+                headers: {
+                    /** @description The document URL for the negotiated representation. */
+                    Location?: string;
+                    /** @description Present under the warn policy when the exported data could not be cleared for redistribution. */
+                    "Sparkles-License-Warning"?: "license-policy-warning";
+                    /** @description `Accept`. */
+                    Vary?: string;
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            /** @description No supported representation matches `Accept`. */
+            406: {
+                headers: {
+                    /** @description `Accept`. */
+                    Vary?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Error"];
+                };
+            };
+            408: components["responses"]["Timeout"];
+            410: components["responses"]["Gone"];
+            503: components["responses"]["Unavailable"];
+            507: components["responses"]["InsufficientStorage"];
+            default: components["responses"]["Error"];
+        };
+    };
+    resolveHostedNamespaceSlash: {
+        parameters: {
+            query?: {
+                /** @description Override `Accept` negotiation (`html`, `turtle`, `jsonld`, `rdfxml` or `ntriples`). */
+                format?: "html" | "turtle" | "jsonld" | "rdfxml" | "ntriples";
+                /** @description Catalog version name to resolve against its pinned snapshot. */
+                version?: string;
+                /** @description The state to read: `head`, `42`, `commit:42`, `time:<RFC 3339>` or `snapshot:NAME`. */
+                at?: components["parameters"]["at"];
+                /** @description The DESCRIBE mode of this query, over the dataset's setting. */
+                describe?: components["parameters"]["describe"];
+                /** @description Add the labels of the IRIs a DESCRIBE result links to. */
+                "describe-labels"?: components["parameters"]["describeLabels"];
+                /** @description Include the reifiers of described triples. */
+                "describe-reifiers"?: components["parameters"]["describeReifiers"];
+                /** @description A lower limit on the triples of a DESCRIBE result. */
+                "describe-max-triples"?: components["parameters"]["describeMaxTriples"];
+                /** @description A lower limit on the levels a DESCRIBE follows. */
+                "describe-max-depth"?: components["parameters"]["describeMaxDepth"];
+            };
+            header?: never;
+            path: {
+                /** @description A hosted vocabulary namespace prefix. */
+                prefix: components["parameters"]["prefix"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The negotiated HTML or bounded DESCRIBE RDF representation. */
+            200: {
+                headers: {
+                    /** @description Script-free Content Security Policy sent on `text/html` responses. */
+                    "Content-Security-Policy"?: string;
+                    /** @description Alternate representation links (and `rel="original"` for historical snapshots of live IRIs). */
+                    Link?: string;
+                    /** @description HTTP-date timestamp of the resolved historical commit (RFC 7089). */
+                    "Memento-Datetime"?: string;
+                    /** @description Resolved point-in-time selector when reading a single dataset's pinned snapshot or historical state. */
+                    "Sparkles-At"?: string;
+                    /** @description `true` when the bounded DESCRIBE reached its triple or term limit. */
+                    "Sparkles-Describe-Truncated"?: string;
+                    /** @description Current head commit sequence of the resolved dataset when reading a historical state. */
+                    "Sparkles-Head"?: string;
+                    /** @description Present under the warn policy when the exported data could not be cleared for redistribution. */
+                    "Sparkles-License-Warning"?: "license-policy-warning";
+                    /** @description `Accept`. */
+                    Vary?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/ld+json": string;
+                    "application/n-triples": string;
+                    "application/rdf+xml": string;
+                    "text/html": string;
+                    "text/turtle": string;
+                };
+            };
+            /** @description Redirect from a slash namespace IRI to its negotiated document representation. */
+            303: {
+                headers: {
+                    /** @description The document URL for the negotiated representation. */
+                    Location?: string;
+                    /** @description Present under the warn policy when the exported data could not be cleared for redistribution. */
+                    "Sparkles-License-Warning"?: "license-policy-warning";
+                    /** @description `Accept`. */
+                    Vary?: string;
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            /** @description No supported representation matches `Accept`. */
+            406: {
+                headers: {
+                    /** @description `Accept`. */
+                    Vary?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Error"];
+                };
+            };
+            408: components["responses"]["Timeout"];
+            410: components["responses"]["Gone"];
+            503: components["responses"]["Unavailable"];
+            507: components["responses"]["InsufficientStorage"];
+            default: components["responses"]["Error"];
+        };
+    };
+    resolveHostedTerm: {
+        parameters: {
+            query?: {
+                /** @description Override `Accept` negotiation (`html`, `turtle`, `jsonld`, `rdfxml` or `ntriples`). */
+                format?: "html" | "turtle" | "jsonld" | "rdfxml" | "ntriples";
+                /** @description Catalog version name to resolve against its pinned snapshot. */
+                version?: string;
+                /** @description The state to read: `head`, `42`, `commit:42`, `time:<RFC 3339>` or `snapshot:NAME`. */
+                at?: components["parameters"]["at"];
+                /** @description The DESCRIBE mode of this query, over the dataset's setting. */
+                describe?: components["parameters"]["describe"];
+                /** @description Add the labels of the IRIs a DESCRIBE result links to. */
+                "describe-labels"?: components["parameters"]["describeLabels"];
+                /** @description Include the reifiers of described triples. */
+                "describe-reifiers"?: components["parameters"]["describeReifiers"];
+                /** @description A lower limit on the triples of a DESCRIBE result. */
+                "describe-max-triples"?: components["parameters"]["describeMaxTriples"];
+                /** @description A lower limit on the levels a DESCRIBE follows. */
+                "describe-max-depth"?: components["parameters"]["describeMaxDepth"];
+            };
+            header?: never;
+            path: {
+                /** @description A hosted vocabulary namespace prefix. */
+                prefix: components["parameters"]["prefix"];
+                /** @description The local path appended to the hosted namespace IRI. */
+                local: components["parameters"]["local"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The negotiated HTML or bounded DESCRIBE RDF representation. */
+            200: {
+                headers: {
+                    /** @description Script-free Content Security Policy sent on `text/html` responses. */
+                    "Content-Security-Policy"?: string;
+                    /** @description Alternate representation links (and `rel="original"` for historical snapshots of live IRIs). */
+                    Link?: string;
+                    /** @description HTTP-date timestamp of the resolved historical commit (RFC 7089). */
+                    "Memento-Datetime"?: string;
+                    /** @description Resolved point-in-time selector when reading a single dataset's pinned snapshot or historical state. */
+                    "Sparkles-At"?: string;
+                    /** @description `true` when the bounded DESCRIBE reached its triple or term limit. */
+                    "Sparkles-Describe-Truncated"?: string;
+                    /** @description Current head commit sequence of the resolved dataset when reading a historical state. */
+                    "Sparkles-Head"?: string;
+                    /** @description Present under the warn policy when the exported data could not be cleared for redistribution. */
+                    "Sparkles-License-Warning"?: "license-policy-warning";
+                    /** @description `Accept`. */
+                    Vary?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/ld+json": string;
+                    "application/n-triples": string;
+                    "application/rdf+xml": string;
+                    "text/html": string;
+                    "text/turtle": string;
+                };
+            };
+            /** @description Redirect from a slash IRI to its negotiated document representation. */
+            303: {
+                headers: {
+                    /** @description The document URL for the negotiated representation. */
+                    Location?: string;
+                    /** @description Present under the warn policy when the exported data could not be cleared for redistribution. */
+                    "Sparkles-License-Warning"?: "license-policy-warning";
+                    /** @description `Accept`. */
+                    Vary?: string;
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            /** @description No supported representation matches `Accept`. */
+            406: {
+                headers: {
+                    /** @description `Accept`. */
+                    Vary?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Error"];
+                };
+            };
+            408: components["responses"]["Timeout"];
+            410: components["responses"]["Gone"];
+            503: components["responses"]["Unavailable"];
+            507: components["responses"]["InsufficientStorage"];
+            default: components["responses"]["Error"];
+        };
+    };
+    getCatalogDocumentation: {
+        parameters: {
+            query?: {
+                /** @description Render one term's documentation instead of the whole scope. */
+                iri?: string;
+                /** @description Download a standalone HTML file. */
+                download?: boolean;
+            };
+            header?: never;
+            path: {
+                /** @description The id of the task, token, lock or catalog resource. */
+                id: components["parameters"]["id"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The generated documentation. */
+            200: {
+                headers: {
+                    /** @description Private, with storage prohibited. */
+                    "Cache-Control"?: string;
+                    /** @description Attachment for a static HTML export when download is true. */
+                    "Content-Disposition"?: string;
+                    /** @description Script-free Content Security Policy. */
+                    "Content-Security-Policy"?: string;
+                    /** @description Present under the warn policy when the exported data could not be cleared for redistribution. */
+                    "Sparkles-License-Warning"?: "license-policy-warning";
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/html": string;
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            408: components["responses"]["Timeout"];
+            429: components["responses"]["TooManyRequests"];
+            503: components["responses"]["Unavailable"];
+            507: components["responses"]["InsufficientStorage"];
+            default: components["responses"]["Error"];
+        };
+    };
+    searchCatalogTerms: {
+        parameters: {
+            query: {
+                /** @description The search text, at most 1000 bytes. */
+                q: string;
+                /** @description Ranking or autocomplete mode. The default is hybrid. */
+                mode?: "hybrid" | "lexical" | "vector" | "prefix";
+                /** @description Repeat or pass comma-separated catalog resource ids. */
+                ontology?: string;
+                /** @description Preferred label language. */
+                lang?: string;
+                /** @description The page size, 1 to 100. The default is 20. */
+                limit?: number;
+                /** @description The number of matches to skip. Offset plus limit must be at most 10000. */
+                offset?: number;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Visible matches and ontology facets. */
+            200: {
+                headers: {
+                    /** @description Private, with storage prohibited. */
+                    "Cache-Control"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        facets: {
+                            [key: string]: number;
+                        };
+                        hits: {
+                            documentation: string;
+                            iri: string;
+                            /** @enum {string} */
+                            kind: "class" | "property" | "individual" | "ontology";
+                            label: string;
+                            ontology: string;
+                        }[];
+                        total: number;
+                    };
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            408: components["responses"]["Timeout"];
+            429: components["responses"]["TooManyRequests"];
+            503: components["responses"]["Unavailable"];
+            507: components["responses"]["InsufficientStorage"];
             default: components["responses"]["Error"];
         };
     };
@@ -19374,7 +23332,16 @@ export interface operations {
             };
             410: components["responses"]["Gone"];
             412: components["responses"]["PreconditionFailed"];
-            422: components["responses"]["Unprocessable"];
+            /** @description A required gate suite failed and no override covers it (`gate-failed`, with the verdict under `gate`), or the write guard rejected the merge commit (`validation-failed`). */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["GateRefusal"];
+                };
+            };
+            501: components["responses"]["NotImplemented"];
             507: components["responses"]["InsufficientStorage"];
             default: components["responses"]["Error"];
         };
@@ -19555,6 +23522,8 @@ export interface operations {
                 at?: components["parameters"]["at"];
                 /** @description Also read the materialized inferences while the dataset has them, so that the axioms include the materialized closure. The answer's `inferences` says whether they were read and whether they are stale. */
                 inferences?: boolean;
+                /** @description `full` (the default) or `head`. The head answers the header, the counts of declared entities, the graphs read, the imports and the imports closure from bounded index reads, without mapping the whole graph into axioms, and leaves out `axioms`, `axiomCount`, `triples`, `unmapped`, `diagnostics` and `cached`. Its entity tag also names the commit for an edit's `If-Match`. It refuses `metrics`. */
+                view?: "full" | "head";
                 /** @description Also stream assertions and return scoped axiom counts, distinct signature entities, a conservative containing DL and bounded EL, QL, RL and DL reports in metrics. Refuses scopes over 1000000 mapped axioms and assertion triples or signature entities. Ordinary summaries omit this work. */
                 metrics?: boolean;
             };
@@ -19594,6 +23563,102 @@ export interface operations {
             default: components["responses"]["Error"];
         };
     };
+    getAutoClassification: {
+        parameters: {
+            query?: {
+                /** @description The branch to work on (default `main`). The path form `/{ds}@{branch}/…` chooses one too; the two must agree. */
+                branch?: components["parameters"]["branch"];
+                /** @description A graph read: an IRI or `default` (repeatable). The default graph when none is named. */
+                graph?: string;
+                /** @description Follow `owl:imports` to graphs of the dataset (the default). */
+                imports?: boolean;
+                /** @description How the reverse mapping reads the graphs: `lenient` (the default) types undeclared entities from their use, `strict` keeps every triple outside the mapping unmapped. */
+                mode?: "lenient" | "strict";
+            };
+            header?: never;
+            path: {
+                /** @description The dataset name. */
+                ds: components["parameters"]["ds"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The setting. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AutoClassifyStatus"];
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            default: components["responses"]["Error"];
+        };
+    };
+    setAutoClassification: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description The dataset name. */
+                ds: components["parameters"]["ds"];
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["AutoClassifyRequest"];
+            };
+        };
+        responses: {
+            /** @description The setting. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AutoClassifyStatus"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            409: components["responses"]["Conflict"];
+            default: components["responses"]["Error"];
+        };
+    };
+    clearAutoClassification: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description The dataset name. */
+                ds: components["parameters"]["ds"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The setting. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AutoClassifyStatus"];
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            default: components["responses"]["Error"];
+        };
+    };
     getOntologyAxioms: {
         parameters: {
             query?: {
@@ -19617,10 +23682,16 @@ export interface operations {
                 assertions?: boolean;
                 /** @description `json` (the default) or `ofn`. */
                 format?: "json" | "ofn";
-                /** @description The most axioms listed, from 1 to 10,000 (100 by default). */
+                /** @description The most axioms listed, from 1 to 10,000 (100 by default), or to 1,000 with `classification=kept`. */
                 limit?: number;
-                /** @description The axioms skipped. */
+                /** @description The axioms skipped. With `classification=kept`, a nonzero offset needs `resultId` and `at=commit:N`. */
                 offset?: number;
+                /** @description `kept` lists the axioms that the dataset's kept classification infers instead of the asserted axioms, without classifying on a miss. Each group of several equivalent classes gives an `EquivalentClasses` axiom and each direct parent group a `SubClassOf` axiom between the groups' first classes. The answer has the kept read's `status`, `reason`, `result` and `outcome`, and `axioms` and `total` are null unless the status is `available`. It is `Cache-Control: no-store` and refuses `inferences`, `assertions` and `format=ofn`. */
+                classification?: "kept";
+                /** @description With `classification=kept`, read the kept EL-only classification. */
+                elOnly?: boolean;
+                /** @description With `classification=kept`, the immutable result to read. */
+                resultId?: string;
             };
             header?: never;
             path: {
@@ -19646,6 +23717,8 @@ export interface operations {
             403: components["responses"]["Forbidden"];
             404: components["responses"]["NotFound"];
             408: components["responses"]["Timeout"];
+            503: components["responses"]["Unavailable"];
+            507: components["responses"]["InsufficientStorage"];
             default: components["responses"]["Error"];
         };
     };
@@ -19705,9 +23778,15 @@ export interface operations {
                 "application/json": {
                     add?: (Record<string, never> | string)[];
                     declare?: boolean;
+                    /** @description Optional entity IRI being co-edited, used to scope conflict reports and broadcast delta events. */
+                    entity?: string;
                     /** @description A graph IRI or `default`, or a list of them. */
                     graph?: unknown;
+                    /** @description Base commit sequence for concurrent axiom-level merge when `merge` is true. */
+                    ifHead?: number;
                     imports?: boolean;
+                    /** @description When true, plan a concurrent axiom-level rebase from `ifHead` (or `If-Match`) onto the published head, verify that the opened head still matches under the writer lock, and commit non-conflicting edits (`merged: true`) or return `409` (`coedit-conflict`) if the same axiom or entity was concurrently modified or removed. */
+                    merge?: boolean;
                     message?: string;
                     /** @enum {string} */
                     mode?: "lenient" | "strict";
@@ -19735,12 +23814,26 @@ export interface operations {
                         }[];
                         /** @description Whether `addedAxioms` or `removedAxioms` was cut at 10,000. */
                         axiomsTruncated?: boolean;
+                        /** @description Base commit sequence used for concurrent merge. */
+                        baseCommit?: number;
                         committed?: boolean;
                         declared?: string[];
                         deleted?: number;
                         inserted?: number;
                         kept?: number;
+                        /** @description Whether a concurrent commit was merged under `merge: true`. */
+                        merged?: boolean;
                         present?: number;
+                        remoteAdded?: {
+                            axiom?: unknown;
+                            ofn?: string;
+                        }[];
+                        remoteRemoved?: {
+                            axiom?: unknown;
+                            ofn?: string;
+                        }[];
+                        /** @description Whether `remoteAdded` or `remoteRemoved` was capped. */
+                        remoteTruncated?: boolean;
                         removed?: number;
                         /** @description The axioms the edit wrote or removed, at most 10,000, each with its `type`, its functional-style form `ofn` and its JSON form `axiom`, so that a client can undo the edit. */
                         removedAxioms?: {
@@ -19756,6 +23849,36 @@ export interface operations {
             403: components["responses"]["Forbidden"];
             404: components["responses"]["NotFound"];
             408: components["responses"]["Timeout"];
+            /** @description Concurrent merge conflict (`coedit-conflict`), moved head (`head-moved`) or unavailable merge base (`merge-base-unavailable`). */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        baseCommit?: number;
+                        code: string;
+                        conflicts?: {
+                            axiom?: unknown;
+                            /** @enum {string} */
+                            kind: "axiom-removed-remotely" | "axiom-modified-remotely" | "entity-removed-remotely";
+                            message: string;
+                            ofn?: string;
+                        }[];
+                        error: string;
+                        headCommit?: number;
+                        remoteAdded?: {
+                            axiom?: unknown;
+                            ofn?: string;
+                        }[];
+                        remoteRemoved?: {
+                            axiom?: unknown;
+                            ofn?: string;
+                        }[];
+                        remoteTruncated?: boolean;
+                    };
+                };
+            };
             412: components["responses"]["PreconditionFailed"];
             422: components["responses"]["Unprocessable"];
             507: components["responses"]["InsufficientStorage"];
@@ -19839,6 +23962,10 @@ export interface operations {
                 limit?: number;
                 /** @description Comma-separated preferred label languages, otherwise Accept-Language. */
                 lang?: string;
+                /** @description Read the kept classification with assertions instead of the terminology-only classification (false by default). */
+                assertions?: boolean;
+                /** @description Read the kept EL-only classification instead of the default classification (false by default). */
+                elOnly?: boolean;
                 /** @description The read deadline in milliseconds. */
                 timeout?: number;
             };
@@ -19906,6 +24033,10 @@ export interface operations {
                 threads?: number;
                 /** @description `json` (the default) or `ofn`. */
                 format?: "json" | "ofn";
+                /** @description Classify by the OWL 2 EL rules alone, as ELK does, leaving out every axiom outside OWL 2 EL. Refused if repeated, malformed, or also set in the JSON body. */
+                elOnly?: boolean;
+                /** @description Classify with the assertions the store holds, true by default. `false` classifies the terminology alone, which counts an assertion with logical content as left out. An `assertions` value in the JSON body takes precedence. */
+                assertions?: boolean;
             };
             header?: {
                 /** @description The commit message of the write, at most 1024 bytes of UTF-8. RFC 8187 extended values are accepted. */
@@ -19925,8 +24056,13 @@ export interface operations {
                 "application/json": {
                     /** @description A class IRI to describe. */
                     about?: string;
-                    /** @description Also classify the assertions the store holds, so that they can make the ontology inconsistent. Such a run is not kept. */
+                    /**
+                     * @description Classify with the assertions the store holds (the default), which can make the ontology inconsistent. False classifies the terminology alone, which counts an assertion with logical content as left out. The dataset keeps assertion-inclusive classifications separately from terminology-only runs.
+                     * @default true
+                     */
                     assertions?: boolean;
+                    /** @description Classify by the OWL 2 EL rules alone, as ELK does, leaving out every axiom outside OWL 2 EL. The dataset keeps EL-only classifications separately from default runs. */
+                    elOnly?: boolean;
                     /**
                      * @description The expansion strategy of the disjunctive rules, `cautious` by default. Both give the same answer.
                      * @enum {string}
@@ -19947,13 +24083,15 @@ export interface operations {
                     nodes?: boolean;
                     /** @description The first node listed. */
                     offset?: number;
-                    /** @description Answer what a run with the disjunctive rules proved when its deadline, cancellation or memory budget stops it, instead of failing. Runs of the other rules fail as before. */
+                    /** @description Answer what the active EL, Horn or disjunctive run proved when its deadline, cancellation or memory budget stops it after saturation begins, instead of failing. */
                     partial?: boolean;
                     /**
                      * @description With frame, require about and return bounded direct-parent/equivalence/source/exclusion samples with exact source/outcome. Limit is at most 1,000. False nodes, zero/null offset and null target retain their defaults. Effective nodes, offset, target and OFN output are refused before computing. Ineligible results remain local and advertise no shared continuation. Missing/null projection retains legacy output.
                      * @enum {string|null}
                      */
                     projection?: "frame" | null;
+                    /** @description Refuse with `422` and code `classification-incomplete` when the classifier would leave an axiom out or use one only in part, or the run stopped, so that an answer is always complete for the whole ontology, as HermiT refuses what it does not support. The message names the axioms and the rules they break. */
+                    strict?: boolean;
                     /** @description A named graph outside the graphs read that takes the direct taxonomy. */
                     target?: string;
                     /** @description The worker threads, within the algorithm pool's grant (0 for the grant). */
@@ -19962,17 +24100,14 @@ export interface operations {
             };
         };
         responses: {
-            /** @description The classification, with the receipt when a write asked for one. */
+            /** @description The classification, or the receipt-bearing classification under `application/x-sparkles+json` when a `target` write asks for a receipt. */
             200: {
                 headers: {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": {
-                        classes: number;
-                        complete: boolean;
-                        consistent: boolean;
-                    } | components["schemas"]["OntologyFrameClassification"];
+                    "application/json": components["schemas"]["OntologyClassification"] | components["schemas"]["OntologyFrameClassification"];
+                    "application/x-sparkles+json": components["schemas"]["OntologyClassificationReceipt"];
                     "text/owl-functional": string;
                 };
             };
@@ -19982,7 +24117,196 @@ export interface operations {
             404: components["responses"]["NotFound"];
             408: components["responses"]["Timeout"];
             409: components["responses"]["Conflict"];
+            422: components["responses"]["Unprocessable"];
             507: components["responses"]["InsufficientStorage"];
+            default: components["responses"]["Error"];
+        };
+    };
+    getOntologyCoeditPresence: {
+        parameters: {
+            query: {
+                /** @description The entity IRI. */
+                entity: string;
+                /** @description Optional named graph IRI (defaults to the default graph). */
+                graph?: string;
+            };
+            header?: never;
+            path: {
+                /** @description The dataset name. */
+                ds: components["parameters"]["ds"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Active co-editors and session TTL. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        branch?: string;
+                        dataset?: string;
+                        editors?: {
+                            displayName?: string;
+                            joinedAt?: number;
+                            lastSeen?: number;
+                            /** @enum {string} */
+                            mode?: "viewing" | "editing";
+                            sessionId?: string;
+                            user?: string;
+                        }[];
+                        entity?: string;
+                        graph?: string | null;
+                        sessionId?: string;
+                        ttlSeconds?: number;
+                    };
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            default: components["responses"]["Error"];
+        };
+    };
+    updateOntologyCoeditPresence: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description The dataset name. */
+                ds: components["parameters"]["ds"];
+            };
+            cookie?: never;
+        };
+        /** @description Presence heartbeat payload. */
+        requestBody: {
+            content: {
+                "application/json": {
+                    displayName?: string;
+                    entity: string;
+                    graph?: string | null;
+                    /** @enum {string} */
+                    mode?: "viewing" | "editing";
+                    sessionId: string;
+                };
+            };
+        };
+        responses: {
+            /** @description Updated active co-editors list. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        branch?: string;
+                        dataset?: string;
+                        editors?: {
+                            displayName?: string;
+                            joinedAt?: number;
+                            lastSeen?: number;
+                            /** @enum {string} */
+                            mode?: "viewing" | "editing";
+                            sessionId?: string;
+                            user?: string;
+                        }[];
+                        entity?: string;
+                        graph?: string | null;
+                        sessionId?: string;
+                        ttlSeconds?: number;
+                    };
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            429: components["responses"]["TooManyRequests"];
+            default: components["responses"]["Error"];
+        };
+    };
+    leaveOntologyCoeditPresence: {
+        parameters: {
+            query: {
+                /** @description The entity IRI. */
+                entity: string;
+                /** @description The session identifier to remove. */
+                sessionId: string;
+                /** @description Optional named graph IRI. */
+                graph?: string;
+            };
+            header?: never;
+            path: {
+                /** @description The dataset name. */
+                ds: components["parameters"]["ds"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Whether the session was removed and the remaining editors. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        editors?: {
+                            displayName?: string;
+                            joinedAt?: number;
+                            lastSeen?: number;
+                            /** @enum {string} */
+                            mode?: "viewing" | "editing";
+                            sessionId?: string;
+                            user?: string;
+                        }[];
+                        removed?: boolean;
+                    };
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            default: components["responses"]["Error"];
+        };
+    };
+    streamOntologyCoedit: {
+        parameters: {
+            query: {
+                /** @description The entity IRI. */
+                entity: string;
+                /** @description Optional named graph IRI. */
+                graph?: string;
+                /** @description Optional presence session identifier bound to this stream's lifetime. */
+                sessionId?: string;
+            };
+            header?: never;
+            path: {
+                /** @description The dataset name. */
+                ds: components["parameters"]["ds"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Server-Sent Events stream of co-editing events. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/event-stream": string;
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            429: components["responses"]["TooManyRequests"];
             default: components["responses"]["Error"];
         };
     };
@@ -20058,6 +24382,8 @@ export interface operations {
             content: {
                 "application/json": {
                     answers?: ("equivalents" | "superclasses" | "directSuperclasses" | "subclasses" | "directSubclasses" | "instances")[];
+                    /** @description Classify by the OWL 2 EL rules alone, as ELK does, leaving out every axiom outside OWL 2 EL and using the dataset's EL-only kept saturation. Refused with `reasoning: "rl"` or an expression outside OWL 2 EL. */
+                    elOnly?: boolean;
                     /** @description The class expression: Manchester or functional-style text, or the JSON form. */
                     expression: unknown;
                     /** @description A graph IRI or `default`, or a list of them. */
@@ -20099,6 +24425,51 @@ export interface operations {
             403: components["responses"]["Forbidden"];
             404: components["responses"]["NotFound"];
             408: components["responses"]["Timeout"];
+            507: components["responses"]["InsufficientStorage"];
+            default: components["responses"]["Error"];
+        };
+    };
+    getOntologyDocumentation: {
+        parameters: {
+            query?: {
+                /** @description Render one term's documentation instead of the whole scope. */
+                iri?: string;
+                /** @description Download a standalone HTML file. */
+                download?: boolean;
+            };
+            header?: never;
+            path: {
+                /** @description The dataset name. */
+                ds: components["parameters"]["ds"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The generated documentation. */
+            200: {
+                headers: {
+                    /** @description Private, with storage prohibited. */
+                    "Cache-Control"?: string;
+                    /** @description Attachment for a static HTML export when download is true. */
+                    "Content-Disposition"?: string;
+                    /** @description Script-free Content Security Policy. */
+                    "Content-Security-Policy"?: string;
+                    /** @description Present under the warn policy when the exported data could not be cleared for redistribution. */
+                    "Sparkles-License-Warning"?: "license-policy-warning";
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/html": string;
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            408: components["responses"]["Timeout"];
+            429: components["responses"]["TooManyRequests"];
+            503: components["responses"]["Unavailable"];
             507: components["responses"]["InsufficientStorage"];
             default: components["responses"]["Error"];
         };
@@ -20172,8 +24543,16 @@ export interface operations {
                 kind?: string;
                 /** @description Also read the instances, types and property assertions the store holds. */
                 assertions?: boolean;
-                /** @description The most entries of each streamed list, from 1 to 10,000 (100 by default). */
+                /** @description The most entries of each streamed list, from 1 to 10,000 (100 by default), and of each kept page, from 1 to 1,000, with `classification=kept`. */
                 limit?: number;
+                /** @description `kept` adds a `classification` member read from the dataset's kept classification without classifying on a miss: the read's `status`, `reason`, `result` and `outcome`, the class's `entity` status, and the first pages of its direct `parents`, direct `children` and named `equivalents`, which are null unless the class is present in an available result. It covers named classes only, is `Cache-Control: no-store` and refuses `inferences`. */
+                classification?: "kept";
+                /** @description With `classification=kept`, read the kept EL-only classification. */
+                elOnly?: boolean;
+                /** @description With `classification=kept`, the immutable result to read. */
+                resultId?: string;
+                /** @description With `classification=kept`, comma-separated preferred label languages of the kept pages, otherwise Accept-Language. */
+                lang?: string;
             };
             header?: never;
             path: {
@@ -20947,6 +25326,469 @@ export interface operations {
             default: components["responses"]["Error"];
         };
     };
+    applyOntologyPatterns: {
+        parameters: {
+            query?: {
+                /** @description The branch to work on (default `main`). The path form `/{ds}@{branch}/…` chooses one too; the two must agree. */
+                branch?: components["parameters"]["branch"];
+                /** @description Seconds. Capped at the server's `--max-timeout`. */
+                timeout?: components["parameters"]["timeout"];
+                /** @description Run the write as a preview and roll it back. `dryRun` with no value means true. */
+                dryRun?: components["parameters"]["dryRun"];
+                /** @description With `dryRun`: list up to this many changed quads. */
+                changes?: components["parameters"]["changes"];
+                /** @description Add a commit receipt to the body. */
+                receipt?: components["parameters"]["receipt"];
+                /** @description `false` skips write-time validation when the server allows it (`--allow-unvalidated-writes`). */
+                validate?: components["parameters"]["validate"];
+                /** @description The most validation results reported when a write is rejected. */
+                validationLimit?: number;
+                /** @description Include complete candidate entailment changes in a JSON dry run. Requires dryRun=true. */
+                entailments?: boolean;
+                /** @description The shared reasoning profile. Omit it to use the recorded program. */
+                profile?: string;
+                /** @description Jena rule text for the rules profile. */
+                rules?: string;
+                /** @description JSON AnalysisInputs with dataGraphs, ontologyGraphs, imports and locationMapping. */
+                inputs?: string;
+                /** @description A JSON array of built-in vocabulary names. */
+                vocabularies?: string;
+                /** @description Include GeoSPARQL default geometry inference. */
+                geoDefaultGeometry?: boolean;
+                /** @description The analysis memory allowance in bytes, capped at the server budget. */
+                maxMemory?: number;
+                /** @description The most inferred triples, capped at the server reasoning limit. */
+                maxInferred?: number;
+                /** @description HTTP uses the server reasoning pool. */
+                threads?: number;
+            };
+            header?: {
+                /** @description The commit message of the write, at most 1024 bytes of UTF-8. RFC 8187 extended values are accepted. */
+                "Sparkles-Commit-Message"?: components["parameters"]["commitMessage"];
+                /** @description `true` runs the write as a preview. */
+                "Sparkles-Dry-Run"?: components["parameters"]["dryRunHeader"];
+                /** @description Entity tags. A write needs a tag that names the current head. */
+                "If-Match"?: components["parameters"]["ifMatch"];
+            };
+            path: {
+                /** @description The dataset name. */
+                ds: components["parameters"]["ds"];
+            };
+            cookie?: never;
+        };
+        /** @description The table, pattern specification, and commit options. */
+        requestBody: {
+            content: {
+                "application/json": {
+                    declare?: boolean;
+                    /** @description A graph IRI or `default`, or a list of them. */
+                    graph?: unknown;
+                    imports?: boolean;
+                    message?: string;
+                    /** @enum {string} */
+                    mode?: "lenient" | "strict";
+                    /**
+                     * @description Whether row errors refuse the commit (`abort`, the default) or skip erroneous rows (`skip`).
+                     * @enum {string}
+                     */
+                    onError?: "abort" | "skip";
+                    spec: {
+                        /** @description Optional base IRI for resolving bare local names. */
+                        baseIri?: string | null;
+                        columns?: {
+                            column: string;
+                            directive: string;
+                            split?: string | null;
+                        }[];
+                        declarations?: {
+                            column: string;
+                            /** @enum {string} */
+                            kind: "Class" | "ObjectProperty" | "DataProperty" | "AnnotationProperty" | "NamedIndividual" | "Datatype";
+                            split?: string | null;
+                        }[];
+                        /** @description In `robot` mode, whether row 2 carries the directive strings. */
+                        headerTemplateRow?: boolean;
+                        /**
+                         * @description `robot` for ROBOT-template column directives, or `pattern` for DOSDP/Cellfie-style parameterized axiom rules.
+                         * @enum {string}
+                         */
+                        mode: "robot" | "pattern";
+                        /** @description Extra prefix bindings merged on top of the dataset's prefixes. */
+                        prefixes?: {
+                            [key: string]: string;
+                        };
+                        rules?: {
+                            annotations?: {
+                                datatype?: string | null;
+                                iri?: boolean;
+                                lang?: string | null;
+                                property: string;
+                                value: string;
+                            }[];
+                            name?: string | null;
+                            requiredColumns?: string[];
+                            skipIfEmpty?: boolean;
+                            split?: {
+                                [key: string]: string;
+                            };
+                            /** @enum {string} */
+                            syntax?: "manchester" | "functional";
+                            template: string;
+                        }[];
+                    };
+                    table: {
+                        /** @description CSV or TSV spreadsheet text (at most 2 MiB and 5,000 data rows). */
+                        data: string;
+                        /**
+                         * @description Delimiter selection (`auto` by default).
+                         * @enum {string}
+                         */
+                        format?: "auto" | "csv" | "tsv";
+                    };
+                    /** @description The graph that takes the added axioms. */
+                    target?: string;
+                };
+            };
+        };
+        responses: {
+            /** @description What the commit wrote with pattern counts and diagnostics, a receipt-bearing response when `receipt=true` or `Accept: application/x-sparkles+json`, or a dry-run report (JSON, or RDF Patch when `Accept` prefers `application/rdf-patch`, `text/rdf-patch`, or `application/rdf-patch+thrift`) when `dryRun=true`. */
+            200: {
+                headers: {
+                    /** @description The branch, when it is not `main`. */
+                    "Sparkles-Branch"?: string;
+                    /** @description The branch's id, when it is not `main`. */
+                    "Sparkles-Branch-Id"?: string;
+                    /** @description The commit a read saw, or a write produced. */
+                    "Sparkles-Commit"?: number;
+                    /** @description The dataset id. */
+                    "Sparkles-Dataset-Id"?: string;
+                    /** @description Present and `true` on dry-run responses. */
+                    "Sparkles-Dry-Run"?: boolean;
+                    /** @description The dry-run outcome (`commit`, `no-change`, `precondition-failed`, `rejected`, or `storage-refused`), present on dry-run responses. */
+                    "Sparkles-Dry-Run-Outcome"?: "commit" | "no-change" | "precondition-failed" | "rejected" | "storage-refused";
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        absent?: string[];
+                        added?: number;
+                        /** @description The axioms the edit wrote or removed, at most 10,000, each with its `type`, its functional-style form `ofn` and its JSON form `axiom`, so that a client can undo the edit. */
+                        addedAxioms?: {
+                            axiom?: Record<string, never>;
+                            ofn?: string;
+                            type?: string;
+                        }[];
+                        axiomsTruncated?: boolean;
+                        committed?: boolean;
+                        declared?: string[];
+                        deleted?: number;
+                        inserted?: number;
+                        kept?: number;
+                        pattern?: {
+                            delimiter?: string;
+                            diagnostics?: {
+                                code?: string;
+                                column?: string | null;
+                                message?: string;
+                                /** @description 1-based source line number. */
+                                row?: number;
+                                /** @enum {string} */
+                                severity?: "error" | "warning";
+                            }[];
+                            diagnosticsTruncated?: boolean;
+                            generated?: number;
+                            headers?: string[];
+                            rowsProcessed?: number;
+                            rowsSkipped?: number;
+                            rowsWithErrors?: number;
+                            valid?: boolean;
+                        };
+                        present?: number;
+                        removed?: number;
+                        /** @description The axioms the edit wrote or removed, at most 10,000, each with its `type`, its functional-style form `ofn` and its JSON form `axiom`, so that a client can undo the edit. */
+                        removedAxioms?: {
+                            axiom?: Record<string, never>;
+                            ofn?: string;
+                            type?: string;
+                        }[];
+                    } | components["schemas"]["DryRunReport"];
+                    "application/rdf-patch": string;
+                    "application/rdf-patch+thrift": string;
+                    "application/x-sparkles+json": components["schemas"]["Receipt"] & {
+                        absent?: string[];
+                        added?: number;
+                        /** @description The axioms the edit wrote or removed, at most 10,000, each with its `type`, its functional-style form `ofn` and its JSON form `axiom`, so that a client can undo the edit. */
+                        addedAxioms?: {
+                            axiom?: Record<string, never>;
+                            ofn?: string;
+                            type?: string;
+                        }[];
+                        axiomsTruncated?: boolean;
+                        committed?: boolean;
+                        declared?: string[];
+                        deleted?: number;
+                        inserted?: number;
+                        kept?: number;
+                        pattern?: {
+                            delimiter?: string;
+                            diagnostics?: {
+                                code?: string;
+                                column?: string | null;
+                                message?: string;
+                                /** @description 1-based source line number. */
+                                row?: number;
+                                /** @enum {string} */
+                                severity?: "error" | "warning";
+                            }[];
+                            diagnosticsTruncated?: boolean;
+                            generated?: number;
+                            headers?: string[];
+                            rowsProcessed?: number;
+                            rowsSkipped?: number;
+                            rowsWithErrors?: number;
+                            valid?: boolean;
+                        };
+                        present?: number;
+                        removed?: number;
+                        /** @description The axioms the edit wrote or removed, at most 10,000, each with its `type`, its functional-style form `ofn` and its JSON form `axiom`, so that a client can undo the edit. */
+                        removedAxioms?: {
+                            axiom?: Record<string, never>;
+                            ofn?: string;
+                            type?: string;
+                        }[];
+                    };
+                    "text/rdf-patch": string;
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            408: components["responses"]["Timeout"];
+            /** @description Precondition failed (`If-Match` did not match the current head, import-target digest, or dataset prefix binding digest), or a dry-run precondition failure report. */
+            412: {
+                headers: {
+                    /** @description Present and `true` on dry-run responses. */
+                    "Sparkles-Dry-Run"?: boolean;
+                    /** @description The dry-run outcome (`commit`, `no-change`, `precondition-failed`, `rejected`, or `storage-refused`), present on dry-run responses. */
+                    "Sparkles-Dry-Run-Outcome"?: "commit" | "no-change" | "precondition-failed" | "rejected" | "storage-refused";
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DryRunReport"] | components["schemas"]["Error"];
+                };
+            };
+            413: components["responses"]["PayloadTooLarge"];
+            /** @description Pattern evaluation errors (`pattern-errors`), write validation refusal, or a dry-run validation rejection report. */
+            422: {
+                headers: {
+                    /** @description Present and `true` on dry-run responses. */
+                    "Sparkles-Dry-Run"?: boolean;
+                    /** @description The dry-run outcome (`commit`, `no-change`, `precondition-failed`, `rejected`, or `storage-refused`), present on dry-run responses. */
+                    "Sparkles-Dry-Run-Outcome"?: "commit" | "no-change" | "precondition-failed" | "rejected" | "storage-refused";
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        /** @constant */
+                        code: "pattern-errors";
+                        diagnostics: {
+                            code?: string;
+                            column?: string | null;
+                            message?: string;
+                            /** @description 1-based source line number. */
+                            row?: number;
+                            /** @enum {string} */
+                            severity?: "error" | "warning";
+                        }[];
+                        diagnosticsTruncated: boolean;
+                        error: string;
+                        rowsProcessed: number;
+                        rowsSkipped: number;
+                        rowsWithErrors: number;
+                    } | components["schemas"]["DryRunReport"] | components["schemas"]["Error"];
+                };
+            };
+            /** @description Projected RDF triple or payload budget refusal (`triple-limit`), storage limit refusal, or a dry-run storage refusal report. */
+            507: {
+                headers: {
+                    /** @description Present and `true` on dry-run responses. */
+                    "Sparkles-Dry-Run"?: boolean;
+                    /** @description The dry-run outcome (`commit`, `no-change`, `precondition-failed`, `rejected`, or `storage-refused`), present on dry-run responses. */
+                    "Sparkles-Dry-Run-Outcome"?: "commit" | "no-change" | "precondition-failed" | "rejected" | "storage-refused";
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DryRunReport"] | components["schemas"]["Error"];
+                };
+            };
+            default: components["responses"]["Error"];
+        };
+    };
+    previewOntologyPatterns: {
+        parameters: {
+            query?: {
+                /** @description The branch to work on (default `main`). The path form `/{ds}@{branch}/…` chooses one too; the two must agree. */
+                branch?: components["parameters"]["branch"];
+                /** @description A graph read: an IRI or `default` (repeatable). The default graph when none is named. */
+                graph?: string;
+                /** @description Follow `owl:imports` to graphs of the dataset (the default). */
+                imports?: boolean;
+                /** @description How the reverse mapping reads the graphs: `lenient` (the default) types undeclared entities from their use, `strict` keeps every triple outside the mapping unmapped. */
+                mode?: "lenient" | "strict";
+                /** @description The state to read: `head`, `42`, `commit:42`, `time:<RFC 3339>` or `snapshot:NAME`. */
+                at?: components["parameters"]["at"];
+                /** @description Seconds. Capped at the server's `--max-timeout`. */
+                timeout?: components["parameters"]["timeout"];
+            };
+            header?: never;
+            path: {
+                /** @description The dataset name. */
+                ds: components["parameters"]["ds"];
+            };
+            cookie?: never;
+        };
+        /** @description The table, pattern specification, and preview options. */
+        requestBody: {
+            content: {
+                "application/json": {
+                    /** @description Whether missing entity declarations would be added on apply (true by default). */
+                    declare?: boolean;
+                    /** @description A graph IRI or `default`, or a list of them. */
+                    graph?: unknown;
+                    imports?: boolean;
+                    /** @description The most generated axioms listed in `axioms` (200 by default). */
+                    limit?: number;
+                    /** @enum {string} */
+                    mode?: "lenient" | "strict";
+                    spec: {
+                        /** @description Optional base IRI for resolving bare local names. */
+                        baseIri?: string | null;
+                        columns?: {
+                            column: string;
+                            directive: string;
+                            split?: string | null;
+                        }[];
+                        declarations?: {
+                            column: string;
+                            /** @enum {string} */
+                            kind: "Class" | "ObjectProperty" | "DataProperty" | "AnnotationProperty" | "NamedIndividual" | "Datatype";
+                            split?: string | null;
+                        }[];
+                        /** @description In `robot` mode, whether row 2 carries the directive strings. */
+                        headerTemplateRow?: boolean;
+                        /**
+                         * @description `robot` for ROBOT-template column directives, or `pattern` for DOSDP/Cellfie-style parameterized axiom rules.
+                         * @enum {string}
+                         */
+                        mode: "robot" | "pattern";
+                        /** @description Extra prefix bindings merged on top of the dataset's prefixes. */
+                        prefixes?: {
+                            [key: string]: string;
+                        };
+                        rules?: {
+                            annotations?: {
+                                datatype?: string | null;
+                                iri?: boolean;
+                                lang?: string | null;
+                                property: string;
+                                value: string;
+                            }[];
+                            name?: string | null;
+                            requiredColumns?: string[];
+                            skipIfEmpty?: boolean;
+                            split?: {
+                                [key: string]: string;
+                            };
+                            /** @enum {string} */
+                            syntax?: "manchester" | "functional";
+                            template: string;
+                        }[];
+                    };
+                    table: {
+                        /** @description CSV or TSV spreadsheet text (at most 2 MiB and 5,000 data rows). */
+                        data: string;
+                        /**
+                         * @description Delimiter selection (`auto` by default).
+                         * @enum {string}
+                         */
+                        format?: "auto" | "csv" | "tsv";
+                    };
+                    /** @description The graph that would take the added axioms. */
+                    target?: string;
+                };
+            };
+        };
+        responses: {
+            /** @description The preview of generated axioms, diff summary, and row diagnostics. */
+            200: {
+                headers: {
+                    /** @description A weak entity tag naming the commit, ontology import-target digest, and dataset prefix digest, reusable as `If-Match` on apply. */
+                    ETag?: string;
+                    /** @description The branch, when it is not `main`. */
+                    "Sparkles-Branch"?: string;
+                    /** @description The branch's id, when it is not `main`. */
+                    "Sparkles-Branch-Id"?: string;
+                    /** @description The commit a read saw, or a write produced. */
+                    "Sparkles-Commit"?: number;
+                    /** @description The dataset id. */
+                    "Sparkles-Dataset-Id"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        autoDeclarations?: {
+                            iri?: string;
+                            kind?: string;
+                        }[];
+                        axioms?: {
+                            axiom?: Record<string, never>;
+                            manchester?: string | null;
+                            ofn?: string;
+                            rows?: number[];
+                            /** @enum {string} */
+                            status?: "new" | "existing";
+                            type?: string;
+                        }[];
+                        axiomsTruncated?: boolean;
+                        commit?: number;
+                        dataset?: string;
+                        /** @enum {string} */
+                        delimiter?: "csv" | "tsv";
+                        diagnostics?: {
+                            code?: string;
+                            column?: string | null;
+                            message?: string;
+                            /** @description 1-based source line number. */
+                            row?: number;
+                            /** @enum {string} */
+                            severity?: "error" | "warning";
+                        }[];
+                        diagnosticsTruncated?: boolean;
+                        estimatedTriples?: number;
+                        existingAxioms?: number;
+                        generated?: number;
+                        graphs?: string[];
+                        headers?: string[];
+                        newAxioms?: number;
+                        rowsProcessed?: number;
+                        rowsSkipped?: number;
+                        rowsWithErrors?: number;
+                        target?: string;
+                        valid?: boolean;
+                    };
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            408: components["responses"]["Timeout"];
+            413: components["responses"]["PayloadTooLarge"];
+            507: components["responses"]["InsufficientStorage"];
+            default: components["responses"]["Error"];
+        };
+    };
     searchOntology: {
         parameters: {
             query?: {
@@ -21418,8 +26260,10 @@ export interface operations {
     getStoredQuery: {
         parameters: {
             query?: {
-                /** @description An older version, while it is kept. */
+                /** @description An older version, while it is kept and the caller may see it. */
                 version?: number;
+                /** @description The owner of the private query to reach. Only an admin names another owner. */
+                owner?: string;
             };
             header?: never;
             path: {
@@ -21451,7 +26295,10 @@ export interface operations {
     };
     putStoredQuery: {
         parameters: {
-            query?: never;
+            query?: {
+                /** @description The owner of the private query to reach. Only an admin names another owner. */
+                owner?: string;
+            };
             header?: {
                 /** @description Entity tags. A write needs a tag that names the current head. */
                 "If-Match"?: components["parameters"]["ifMatch"];
@@ -21470,7 +26317,7 @@ export interface operations {
         };
         requestBody: {
             content: {
-                "application/json": components["schemas"]["StoredQuery"];
+                "application/json": components["schemas"]["StoredQueryInput"];
             };
         };
         responses: {
@@ -21503,7 +26350,10 @@ export interface operations {
     };
     deleteStoredQuery: {
         parameters: {
-            query?: never;
+            query?: {
+                /** @description The owner of the private query to reach. Only an admin names another owner. */
+                owner?: string;
+            };
             header?: {
                 /** @description Entity tags. A write needs a tag that names the current head. */
                 "If-Match"?: components["parameters"]["ifMatch"];
@@ -21534,7 +26384,10 @@ export interface operations {
     };
     listStoredQueryVersions: {
         parameters: {
-            query?: never;
+            query?: {
+                /** @description The owner of the private query to reach. Only an admin names another owner. */
+                owner?: string;
+            };
             header?: never;
             path: {
                 /** @description The dataset name. */
@@ -21546,7 +26399,7 @@ export interface operations {
         };
         requestBody?: never;
         responses: {
-            /** @description The kept versions, newest first. */
+            /** @description The kept versions the caller may see, newest first. */
             200: {
                 headers: {
                     [name: string]: unknown;
@@ -22834,6 +27687,50 @@ export interface operations {
             default: components["responses"]["Error"];
         };
     };
+    mintVocabularyIri: {
+        parameters: {
+            query?: never;
+            header?: {
+                /** @description Entity tags. A write needs a tag that names the current head. */
+                "If-Match"?: components["parameters"]["ifMatch"];
+            };
+            path: {
+                /** @description The id of the task, token, lock or catalog resource. */
+                id: components["parameters"]["id"];
+                /** @description The dataset name. */
+                ds: components["parameters"]["ds"];
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["VocabularyIriMintRequest"];
+            };
+        };
+        responses: {
+            /** @description Reserved IRI and commit. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["VocabularyIriReservation"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            408: components["responses"]["Timeout"];
+            409: components["responses"]["Conflict"];
+            412: components["responses"]["PreconditionFailed"];
+            413: components["responses"]["PayloadTooLarge"];
+            502: components["responses"]["BadGateway"];
+            503: components["responses"]["Unavailable"];
+            507: components["responses"]["InsufficientStorage"];
+            default: components["responses"]["Error"];
+        };
+    };
     getResourceNotice: {
         parameters: {
             query?: {
@@ -22861,6 +27758,48 @@ export interface operations {
             401: components["responses"]["Unauthorized"];
             403: components["responses"]["Forbidden"];
             404: components["responses"]["NotFound"];
+            503: components["responses"]["Unavailable"];
+            default: components["responses"]["Error"];
+        };
+    };
+    getVocabularyRecipes: {
+        parameters: {
+            query?: {
+                /** @description Recipe target (`w3id` by default). */
+                kind?: "w3id" | "htaccess" | "purl";
+                /** @description Public `http(s)` base URL of this Sparkles server. */
+                base?: string;
+                /** @description Optional `.htaccess` directory mount to strip from `RewriteRule` patterns (defaults to the shared first path segment for `w3id`, or site root for `htaccess`). */
+                mount?: string;
+                /** @description Response format (`text` by default). */
+                format?: "text" | "json";
+            };
+            header?: never;
+            path: {
+                /** @description The id of the task, token, lock or catalog resource. */
+                id: components["parameters"]["id"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The generated recipe. */
+            200: {
+                headers: {
+                    /** @description `Accept`. */
+                    Vary?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RecipeExport"];
+                    "text/plain": string;
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            409: components["responses"]["Conflict"];
             503: components["responses"]["Unavailable"];
             default: components["responses"]["Error"];
         };
@@ -22926,6 +27865,147 @@ export interface operations {
             403: components["responses"]["Forbidden"];
             404: components["responses"]["NotFound"];
             409: components["responses"]["Conflict"];
+            503: components["responses"]["Unavailable"];
+            default: components["responses"]["Error"];
+        };
+    };
+    installVocabularyBundle: {
+        parameters: {
+            query?: never;
+            header?: {
+                /** @description Entity tags. A write needs a tag that names the current head. */
+                "If-Match"?: components["parameters"]["ifMatch"];
+            };
+            path: {
+                /** @description The id of the task, token, lock or catalog resource. */
+                id: components["parameters"]["id"];
+                /** @description A version of the resource. */
+                version: components["parameters"]["version"];
+                /** @description The dataset name. */
+                ds: components["parameters"]["ds"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Commit and manifest. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SourceLoadResult"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            408: components["responses"]["Timeout"];
+            409: components["responses"]["Conflict"];
+            412: components["responses"]["PreconditionFailed"];
+            413: components["responses"]["PayloadTooLarge"];
+            502: components["responses"]["BadGateway"];
+            503: components["responses"]["Unavailable"];
+            507: components["responses"]["InsufficientStorage"];
+            default: components["responses"]["Error"];
+        };
+    };
+    getSourceImportLock: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description The id of the task, token, lock or catalog resource. */
+                id: components["parameters"]["id"];
+                /** @description A version of the resource. */
+                version: components["parameters"]["version"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Import lock. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SourceImportLock"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            409: components["responses"]["Conflict"];
+            503: components["responses"]["Unavailable"];
+            default: components["responses"]["Error"];
+        };
+    };
+    checkSourceImportLock: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description The id of the task, token, lock or catalog resource. */
+                id: components["parameters"]["id"];
+                /** @description A version of the resource. */
+                version: components["parameters"]["version"];
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["SourceImportLock"];
+            };
+        };
+        responses: {
+            /** @description Verified import lock. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SourceImportLock"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            409: components["responses"]["Conflict"];
+            503: components["responses"]["Unavailable"];
+            default: components["responses"]["Error"];
+        };
+    };
+    getCatalogRecipe: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description The id of the task, token, lock or catalog resource. */
+                id: components["parameters"]["id"];
+                /** @description A version of the resource. */
+                version: components["parameters"]["version"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Dataset recipe. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SourceRecipe"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
             503: components["responses"]["Unavailable"];
             default: components["responses"]["Error"];
         };
@@ -23502,7 +28582,7 @@ export interface operations {
             query?: never;
             header?: never;
             path: {
-                /** @description The settings kind: `assistant`, `memory`, `ingest`, `graphrag` or `forms` of a dataset, or `models` or `notifications` of the server. */
+                /** @description The dataset or server-wide settings kind. */
                 kind: components["parameters"]["kind"];
             };
             cookie?: never;
@@ -23532,7 +28612,7 @@ export interface operations {
                 "If-Match"?: string;
             };
             path: {
-                /** @description The settings kind: `assistant`, `memory`, `ingest`, `graphrag` or `forms` of a dataset, or `models` or `notifications` of the server. */
+                /** @description The dataset or server-wide settings kind. */
                 kind: components["parameters"]["kind"];
             };
             cookie?: never;
@@ -23573,7 +28653,7 @@ export interface operations {
                 "If-Match"?: string;
             };
             path: {
-                /** @description The settings kind: `assistant`, `memory`, `ingest`, `graphrag` or `forms` of a dataset, or `models` or `notifications` of the server. */
+                /** @description The dataset or server-wide settings kind. */
                 kind: components["parameters"]["kind"];
             };
             cookie?: never;
@@ -23606,7 +28686,7 @@ export interface operations {
                 "If-Match"?: string;
             };
             path: {
-                /** @description The settings kind: `assistant`, `memory`, `ingest`, `graphrag` or `forms` of a dataset, or `models` or `notifications` of the server. */
+                /** @description The dataset or server-wide settings kind. */
                 kind: components["parameters"]["kind"];
             };
             cookie?: never;
@@ -23683,17 +28763,21 @@ export interface operations {
             401: components["responses"]["Unauthorized"];
             403: components["responses"]["Forbidden"];
             404: components["responses"]["NotFound"];
+            503: components["responses"]["Unavailable"];
             default: components["responses"]["Error"];
         };
     };
     getSettings: {
         parameters: {
-            query?: never;
+            query?: {
+                /** @description For the index kind, the branch whose generation supplies the inherited codec. The runtime layer is shared by the dataset. */
+                branch?: string;
+            };
             header?: never;
             path: {
                 /** @description The dataset name. */
                 ds: components["parameters"]["ds"];
-                /** @description The settings kind: `assistant`, `memory`, `ingest`, `graphrag` or `forms` of a dataset, or `models` or `notifications` of the server. */
+                /** @description The dataset or server-wide settings kind. */
                 kind: components["parameters"]["kind"];
             };
             cookie?: never;
@@ -23712,12 +28796,16 @@ export interface operations {
             401: components["responses"]["Unauthorized"];
             403: components["responses"]["Forbidden"];
             404: components["responses"]["NotFound"];
+            503: components["responses"]["Unavailable"];
             default: components["responses"]["Error"];
         };
     };
     putSettings: {
         parameters: {
-            query?: never;
+            query?: {
+                /** @description For the index kind, the branch whose generation supplies the inherited codec. The runtime layer is shared by the dataset. */
+                branch?: string;
+            };
             header?: {
                 /** @description The `etag` of the runtime layer the change is based on. */
                 "If-Match"?: string;
@@ -23725,15 +28813,17 @@ export interface operations {
             path: {
                 /** @description The dataset name. */
                 ds: components["parameters"]["ds"];
-                /** @description The settings kind: `assistant`, `memory`, `ingest`, `graphrag` or `forms` of a dataset, or `models` or `notifications` of the server. */
+                /** @description The dataset or server-wide settings kind. */
                 kind: components["parameters"]["kind"];
             };
             cookie?: never;
         };
-        /** @description Fields of the kind: `AssistantSettings`, `MemorySettings`, `IngestSettingsRequest`, or for `prefixes` a map from prefix names to IRIs. */
+        /** @description Fields of the kind: `AssistantSettings`, `MemorySettings`, `IngestSettingsRequest`, `EvidenceSettings`, or for `prefixes` a map from prefix names to IRIs. The `index` kind accepts `IndexSettings`. */
         requestBody: {
             content: {
-                "application/json": Record<string, never>;
+                "application/json": {
+                    [key: string]: unknown;
+                };
             };
         };
         responses: {
@@ -23752,6 +28842,7 @@ export interface operations {
             404: components["responses"]["NotFound"];
             409: components["responses"]["Conflict"];
             412: components["responses"]["PreconditionFailed"];
+            503: components["responses"]["Unavailable"];
             default: components["responses"]["Error"];
         };
     };
@@ -23760,6 +28851,8 @@ export interface operations {
             query?: {
                 /** @description A dotted field such as `historyDays` or `budget.perRequest`. */
                 field?: string;
+                /** @description For the index kind, the branch whose generation supplies the inherited codec. The runtime layer is shared by the dataset. */
+                branch?: string;
             };
             header?: {
                 /** @description The `etag` of the runtime layer the change is based on. */
@@ -23768,7 +28861,7 @@ export interface operations {
             path: {
                 /** @description The dataset name. */
                 ds: components["parameters"]["ds"];
-                /** @description The settings kind: `assistant`, `memory`, `ingest`, `graphrag` or `forms` of a dataset, or `models` or `notifications` of the server. */
+                /** @description The dataset or server-wide settings kind. */
                 kind: components["parameters"]["kind"];
             };
             cookie?: never;
@@ -23790,28 +28883,36 @@ export interface operations {
             404: components["responses"]["NotFound"];
             409: components["responses"]["Conflict"];
             412: components["responses"]["PreconditionFailed"];
+            503: components["responses"]["Unavailable"];
             default: components["responses"]["Error"];
         };
     };
     patchSettings: {
         parameters: {
-            query?: never;
+            query?: {
+                /** @description For the index kind, the branch whose generation supplies the inherited codec. The runtime layer is shared by the dataset. */
+                branch?: string;
+            };
             header?: {
+                /** @description For an assistant ingestion enable patch, percent-encoded JSON naming the approved settings fields, document recipients, and the modelRevision from assistant status. A changed proposal returns 412. */
+                "If-Ingest-Confirmation"?: string;
                 /** @description The `etag` of the runtime layer the change is based on. */
                 "If-Match"?: string;
             };
             path: {
                 /** @description The dataset name. */
                 ds: components["parameters"]["ds"];
-                /** @description The settings kind: `assistant`, `memory`, `ingest`, `graphrag` or `forms` of a dataset, or `models` or `notifications` of the server. */
+                /** @description The dataset or server-wide settings kind. */
                 kind: components["parameters"]["kind"];
             };
             cookie?: never;
         };
-        /** @description Fields of the kind: `AssistantSettings`, `MemorySettings`, `IngestSettingsRequest`, or for `prefixes` a map from prefix names to IRIs. */
+        /** @description Fields of the kind: `AssistantSettings`, `MemorySettings`, `IngestSettingsRequest`, `EvidenceSettings`, or for `prefixes` a map from prefix names to IRIs. The `index` kind accepts `IndexSettings`. */
         requestBody: {
             content: {
-                "application/json": Record<string, never>;
+                "application/json": {
+                    [key: string]: unknown;
+                };
             };
         };
         responses: {
@@ -23830,6 +28931,7 @@ export interface operations {
             404: components["responses"]["NotFound"];
             409: components["responses"]["Conflict"];
             412: components["responses"]["PreconditionFailed"];
+            503: components["responses"]["Unavailable"];
             default: components["responses"]["Error"];
         };
     };
@@ -23901,7 +29003,7 @@ export interface operations {
             };
         };
         responses: {
-            /** @description The name already pins that commit. */
+            /** @description Existing pin meets the request. */
             200: {
                 headers: {
                     [name: string]: unknown;
@@ -23923,8 +29025,12 @@ export interface operations {
             401: components["responses"]["Unauthorized"];
             403: components["responses"]["Forbidden"];
             404: components["responses"]["NotFound"];
+            408: components["responses"]["Timeout"];
             409: components["responses"]["Conflict"];
             410: components["responses"]["Gone"];
+            501: components["responses"]["NotImplemented"];
+            503: components["responses"]["Unavailable"];
+            507: components["responses"]["InsufficientStorage"];
             default: components["responses"]["Error"];
         };
     };
@@ -23981,6 +29087,264 @@ export interface operations {
             401: components["responses"]["Unauthorized"];
             403: components["responses"]["Forbidden"];
             404: components["responses"]["NotFound"];
+            default: components["responses"]["Error"];
+        };
+    };
+    rebuildSnapshotText: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description The dataset name. */
+                ds: components["parameters"]["ds"];
+                /** @description The name of the stored query, snapshot, vector index, branch, ingest profile or model secret. */
+                name: components["parameters"]["name"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The snapshot. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["NamedSnapshot"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            408: components["responses"]["Timeout"];
+            410: components["responses"]["Gone"];
+            501: components["responses"]["NotImplemented"];
+            503: components["responses"]["Unavailable"];
+            507: components["responses"]["InsufficientStorage"];
+            default: components["responses"]["Error"];
+        };
+    };
+    dropSnapshotText: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description The dataset name. */
+                ds: components["parameters"]["ds"];
+                /** @description The name of the stored query, snapshot, vector index, branch, ingest profile or model secret. */
+                name: components["parameters"]["name"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The RDF snapshot is still pinned. */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            default: components["responses"]["Error"];
+        };
+    };
+    listCatalogSources: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Catalog sources. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ResourceList"];
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            503: components["responses"]["Unavailable"];
+            default: components["responses"]["Error"];
+        };
+    };
+    harvestCatalogSources: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["SourceHarvestRequest"];
+            };
+        };
+        responses: {
+            /** @description Harvest preview. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SourceHarvestPreview"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            413: components["responses"]["PayloadTooLarge"];
+            default: components["responses"]["Error"];
+        };
+    };
+    planCatalogLoad: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["SourceRecipe"];
+            };
+        };
+        responses: {
+            /** @description Resolved plan. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SourceLoadPlan"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            503: components["responses"]["Unavailable"];
+            default: components["responses"]["Error"];
+        };
+    };
+    loadCatalogSources: {
+        parameters: {
+            query?: never;
+            header?: {
+                /** @description Entity tags. A write needs a tag that names the current head. */
+                "If-Match"?: components["parameters"]["ifMatch"];
+            };
+            path: {
+                /** @description The dataset name. */
+                ds: components["parameters"]["ds"];
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["SourceRecipe"];
+            };
+        };
+        responses: {
+            /** @description Commit and manifest. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SourceLoadResult"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            408: components["responses"]["Timeout"];
+            409: components["responses"]["Conflict"];
+            412: components["responses"]["PreconditionFailed"];
+            413: components["responses"]["PayloadTooLarge"];
+            502: components["responses"]["BadGateway"];
+            503: components["responses"]["Unavailable"];
+            507: components["responses"]["InsufficientStorage"];
+            default: components["responses"]["Error"];
+        };
+    };
+    getSourceLoadManifest: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description The dataset name. */
+                ds: components["parameters"]["ds"];
+                /** @description The commit sequence of the source load. */
+                commit: components["parameters"]["commit"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Recorded provenance. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SourceLoadManifest"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            503: components["responses"]["Unavailable"];
+            default: components["responses"]["Error"];
+        };
+    };
+    reloadCatalogSources: {
+        parameters: {
+            query?: never;
+            header?: {
+                /** @description Entity tags. A write needs a tag that names the current head. */
+                "If-Match"?: components["parameters"]["ifMatch"];
+            };
+            path: {
+                /** @description The dataset name. */
+                ds: components["parameters"]["ds"];
+                /** @description The commit sequence of the source load. */
+                commit: components["parameters"]["commit"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Commit and manifest. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SourceLoadResult"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            408: components["responses"]["Timeout"];
+            409: components["responses"]["Conflict"];
+            412: components["responses"]["PreconditionFailed"];
+            413: components["responses"]["PayloadTooLarge"];
+            502: components["responses"]["BadGateway"];
+            503: components["responses"]["Unavailable"];
+            507: components["responses"]["InsufficientStorage"];
             default: components["responses"]["Error"];
         };
     };
@@ -24620,7 +29984,7 @@ export interface operations {
         };
         requestBody: {
             content: {
-                "application/json": components["schemas"]["ValidationConfig"];
+                "application/json": components["schemas"]["ValidationConfigRequest"];
             };
         };
         responses: {
@@ -25166,6 +30530,138 @@ export interface operations {
             default: components["responses"]["Error"];
         };
     };
+    listVocabularies: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description The dataset name. */
+                ds: components["parameters"]["ds"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The vocabularies. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["VocabularyList"];
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            503: components["responses"]["Unavailable"];
+            default: components["responses"]["Error"];
+        };
+    };
+    getVocabulary: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description The dataset name. */
+                ds: components["parameters"]["ds"];
+                /** @description The id of the task, token, lock or catalog resource. */
+                id: components["parameters"]["id"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The vocabulary. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Vocabulary"];
+                };
+            };
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            503: components["responses"]["Unavailable"];
+            default: components["responses"]["Error"];
+        };
+    };
+    putVocabulary: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description The dataset name. */
+                ds: components["parameters"]["ds"];
+                /** @description The id of the task, token, lock or catalog resource. */
+                id: components["parameters"]["id"];
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["VocabularyPut"];
+            };
+        };
+        responses: {
+            /** @description The changed vocabulary. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Vocabulary"];
+                };
+            };
+            /** @description The new vocabulary. */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Vocabulary"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            409: components["responses"]["Conflict"];
+            503: components["responses"]["Unavailable"];
+            default: components["responses"]["Error"];
+        };
+    };
+    deleteVocabulary: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description The dataset name. */
+                ds: components["parameters"]["ds"];
+                /** @description The id of the task, token, lock or catalog resource. */
+                id: components["parameters"]["id"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Removed. */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            409: components["responses"]["Conflict"];
+            503: components["responses"]["Unavailable"];
+            default: components["responses"]["Error"];
+        };
+    };
     listWatches: {
         parameters: {
             query?: {
@@ -25419,6 +30915,409 @@ export interface operations {
             default: components["responses"]["Error"];
         };
     };
+    getOlsIndex: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Links to the OLS4-compatible endpoints. */
+            200: {
+                headers: {
+                    /** @description Private, with storage prohibited. */
+                    "Cache-Control"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        [key: string]: unknown;
+                    };
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            408: components["responses"]["Timeout"];
+            429: components["responses"]["TooManyRequests"];
+            503: components["responses"]["Unavailable"];
+            507: components["responses"]["InsufficientStorage"];
+            default: components["responses"]["Error"];
+        };
+    };
+    listOlsOntologies: {
+        parameters: {
+            query?: {
+                /** @description The zero-based page number. */
+                page?: number;
+                /** @description The page size, 1 to 100. The default is 20. */
+                size?: number;
+                /** @description Preferred label language. */
+                lang?: string;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description A page of visible catalog ontologies. */
+            200: {
+                headers: {
+                    /** @description Private, with storage prohibited. */
+                    "Cache-Control"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        [key: string]: unknown;
+                    };
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            408: components["responses"]["Timeout"];
+            429: components["responses"]["TooManyRequests"];
+            503: components["responses"]["Unavailable"];
+            507: components["responses"]["InsufficientStorage"];
+            default: components["responses"]["Error"];
+        };
+    };
+    getOlsOntology: {
+        parameters: {
+            query?: {
+                /** @description Preferred label language. */
+                lang?: string;
+            };
+            header?: never;
+            path: {
+                /** @description The id of the task, token, lock or catalog resource. */
+                id: components["parameters"]["id"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Visible ontology metadata. */
+            200: {
+                headers: {
+                    /** @description Private, with storage prohibited. */
+                    "Cache-Control"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        [key: string]: unknown;
+                    };
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            408: components["responses"]["Timeout"];
+            429: components["responses"]["TooManyRequests"];
+            503: components["responses"]["Unavailable"];
+            507: components["responses"]["InsufficientStorage"];
+            default: components["responses"]["Error"];
+        };
+    };
+    listOlsTerms: {
+        parameters: {
+            query?: {
+                /** @description The zero-based page number. */
+                page?: number;
+                /** @description The page size, 1 to 100. The default is 20. */
+                size?: number;
+                /** @description Preferred label language. */
+                lang?: string;
+                /** @description Filter by an absolute term IRI. */
+                iri?: string;
+                /** @description Filter by the short form. */
+                short_form?: string;
+                /** @description Filter by the OBO identifier. */
+                obo_id?: string;
+            };
+            header?: never;
+            path: {
+                /** @description The id of the task, token, lock or catalog resource. */
+                id: components["parameters"]["id"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description A page of visible ontology terms. */
+            200: {
+                headers: {
+                    /** @description Private, with storage prohibited. */
+                    "Cache-Control"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        [key: string]: unknown;
+                    };
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            408: components["responses"]["Timeout"];
+            429: components["responses"]["TooManyRequests"];
+            503: components["responses"]["Unavailable"];
+            507: components["responses"]["InsufficientStorage"];
+            default: components["responses"]["Error"];
+        };
+    };
+    getOlsTerm: {
+        parameters: {
+            query?: {
+                /** @description Preferred label language. */
+                lang?: string;
+            };
+            header?: never;
+            path: {
+                /** @description The id of the task, token, lock or catalog resource. */
+                id: components["parameters"]["id"];
+                /** @description The absolute term IRI, percent-encoded twice. */
+                iri: components["parameters"]["iri"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The visible term document. */
+            200: {
+                headers: {
+                    /** @description Private, with storage prohibited. */
+                    "Cache-Control"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        [key: string]: unknown;
+                    };
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            408: components["responses"]["Timeout"];
+            429: components["responses"]["TooManyRequests"];
+            503: components["responses"]["Unavailable"];
+            507: components["responses"]["InsufficientStorage"];
+            default: components["responses"]["Error"];
+        };
+    };
+    getOlsTermRelations: {
+        parameters: {
+            query?: {
+                /** @description The zero-based page number. */
+                page?: number;
+                /** @description The page size, 1 to 100. The default is 20. */
+                size?: number;
+                /** @description Preferred label language. */
+                lang?: string;
+            };
+            header?: never;
+            path: {
+                /** @description The id of the task, token, lock or catalog resource. */
+                id: components["parameters"]["id"];
+                /** @description The absolute term IRI, percent-encoded twice. */
+                iri: components["parameters"]["iri"];
+                /** @description The asserted hierarchy traversal. */
+                relation: components["parameters"]["relation"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description A page of visible parents, children, ancestors or descendants. */
+            200: {
+                headers: {
+                    /** @description Private, with storage prohibited. */
+                    "Cache-Control"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        [key: string]: unknown;
+                    };
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            408: components["responses"]["Timeout"];
+            429: components["responses"]["TooManyRequests"];
+            503: components["responses"]["Unavailable"];
+            507: components["responses"]["InsufficientStorage"];
+            default: components["responses"]["Error"];
+        };
+    };
+    searchOlsTerms: {
+        parameters: {
+            query: {
+                /** @description The search text, at most 1000 bytes. */
+                q: string;
+                /** @description The page size, 1 to 100. The default is 10. */
+                rows?: number;
+                /** @description The number of matches to skip. Start plus rows must be at most 10000. */
+                start?: number;
+                /** @description Repeat or pass comma-separated catalog resource ids. */
+                ontology?: string;
+                /** @description Repeat or pass comma-separated entity types. */
+                type?: string;
+                /** @description Preferred label language. */
+                lang?: string;
+                /** @description Comma-separated label, synonym, description or identifier fields. */
+                queryFields?: string;
+                /** @description Include obsolete terms. */
+                obsoletes?: boolean;
+                /** @description Match complete normalized values only. */
+                exact?: boolean;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description An OLS4 search response. */
+            200: {
+                headers: {
+                    /** @description Private, with storage prohibited. */
+                    "Cache-Control"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        [key: string]: unknown;
+                    };
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            408: components["responses"]["Timeout"];
+            429: components["responses"]["TooManyRequests"];
+            503: components["responses"]["Unavailable"];
+            507: components["responses"]["InsufficientStorage"];
+            default: components["responses"]["Error"];
+        };
+    };
+    selectOlsTerms: {
+        parameters: {
+            query: {
+                /** @description The search text, at most 1000 bytes. */
+                q: string;
+                /** @description The page size, 1 to 100. The default is 10. */
+                rows?: number;
+                /** @description The number of matches to skip. Start plus rows must be at most 10000. */
+                start?: number;
+                /** @description Repeat or pass comma-separated catalog resource ids. */
+                ontology?: string;
+                /** @description Repeat or pass comma-separated entity types. */
+                type?: string;
+                /** @description Preferred label language. */
+                lang?: string;
+                /** @description Comma-separated label, synonym, description or identifier fields. */
+                queryFields?: string;
+                /** @description Include obsolete terms. */
+                obsoletes?: boolean;
+                /** @description Match complete normalized values only. */
+                exact?: boolean;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description An OLS4 search response. */
+            200: {
+                headers: {
+                    /** @description Private, with storage prohibited. */
+                    "Cache-Control"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        [key: string]: unknown;
+                    };
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            408: components["responses"]["Timeout"];
+            429: components["responses"]["TooManyRequests"];
+            503: components["responses"]["Unavailable"];
+            507: components["responses"]["InsufficientStorage"];
+            default: components["responses"]["Error"];
+        };
+    };
+    suggestOlsTerms: {
+        parameters: {
+            query: {
+                /** @description The search text, at most 1000 bytes. */
+                q: string;
+                /** @description The page size, 1 to 100. The default is 10. */
+                rows?: number;
+                /** @description The number of matches to skip. Start plus rows must be at most 10000. */
+                start?: number;
+                /** @description Repeat or pass comma-separated catalog resource ids. */
+                ontology?: string;
+                /** @description Repeat or pass comma-separated entity types. */
+                type?: string;
+                /** @description Preferred label language. */
+                lang?: string;
+                /** @description Comma-separated label, synonym, description or identifier fields. */
+                queryFields?: string;
+                /** @description Include obsolete terms. */
+                obsoletes?: boolean;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description An OLS4 search response. */
+            200: {
+                headers: {
+                    /** @description Private, with storage prohibited. */
+                    "Cache-Control"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        [key: string]: unknown;
+                    };
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            401: components["responses"]["Unauthorized"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            408: components["responses"]["Timeout"];
+            429: components["responses"]["TooManyRequests"];
+            503: components["responses"]["Unavailable"];
+            507: components["responses"]["InsufficientStorage"];
+            default: components["responses"]["Error"];
+        };
+    };
     datasetGet: {
         parameters: {
             query?: {
@@ -25444,7 +31343,7 @@ export interface operations {
                 branch?: components["parameters"]["branch"];
                 /** @description The most rows serialized. Eager native metadata reports the full total; streaming stops production at the prefix and reports a null total unless exhausted. */
                 send?: components["parameters"]["send"];
-                /** @description Query execution mode. Streaming consumes bounded SELECT or graph batches with visible, budgeted materialization barriers; ASK stops after a qualifying solution. Auto, the default unless the server runs with `--default-execution eager`, streams immutable SELECT scans expected to return at least a thousand rows and runs every other plan eagerly. Auto runs eagerly for SPARQL Results Thrift and initial bindings, and explicit streaming SELECT does not support Thrift. A streamed answer's query deadline counts computation and excludes waiting for its reader. Finite HTTP bodies separately enforce `--stream-idle-timeout`, defaulting to 60 seconds while application output or its final end is ready but unread, plus an optional absolute `--stream-transfer-timeout`. These limits observe downstream application progress rather than remote socket receipt. A failure after the response has started aborts the body, so only a transfer that completes is a complete answer. `eager` opts out of cursor execution; finite-body limits still apply when its response streams. */
+                /** @description Query execution mode. Streaming consumes bounded SELECT or graph batches with visible, budgeted materialization barriers; ASK stops after a qualifying solution. Auto, the default unless the server runs with `--default-execution eager`, streams immutable SELECT scans expected to return at least a thousand rows and runs every other plan eagerly. Auto runs eagerly for initial bindings. A streamed answer's query deadline counts computation and excludes waiting for its reader. Finite HTTP bodies separately enforce `--stream-idle-timeout`, defaulting to 60 seconds while application output or its final end is ready but unread, plus an optional absolute `--stream-transfer-timeout`. These limits observe downstream application progress rather than remote socket receipt. A failure after the response has started aborts the body, so only a transfer that completes is a complete answer. `eager` opts out of cursor execution; finite-body limits still apply when its response streams. */
                 execution?: components["parameters"]["execution"];
                 /** @description `io` adds an `io` object to the metadata of the `application/x-sparkles+json` result, with what the query read from the index and vocabulary files and the time spent doing so. The counters are process-wide, so concurrent queries add to them. Overlapping profiles share at most 65,536 first-admitted pages; pagesTruncated reports cap omissions, not completeness. Page counts describe the retained sample, and broughtIn is its diagnostic nonnegative resident-count delta rather than physical I/O. Numeric mapped loads are observed independently of advice, including hints-off and previously hinted reads. The counters cover the whole process, so the parameter needs the `metrics` permission and answers `403` without it. Any other value answers `400`. */
                 profile?: components["parameters"]["profile"];
@@ -25479,7 +31378,10 @@ export interface operations {
                 /** @description Name the default graph (`?default`, no value needed). */
                 default?: components["parameters"]["gspDefault"];
             };
-            header?: never;
+            header?: {
+                /** @description Request enforcement on a Graph Store read. The header cannot relax the server's policy. */
+                "Sparkles-License-Policy"?: components["parameters"]["licensePolicy"];
+            };
             path: {
                 /** @description The dataset name. */
                 ds: components["parameters"]["ds"];
@@ -25645,7 +31547,7 @@ export interface operations {
                 at?: components["parameters"]["at"];
                 /** @description The most rows serialized. Eager native metadata reports the full total; streaming stops production at the prefix and reports a null total unless exhausted. */
                 send?: components["parameters"]["send"];
-                /** @description Query execution mode. Streaming consumes bounded SELECT or graph batches with visible, budgeted materialization barriers; ASK stops after a qualifying solution. Auto, the default unless the server runs with `--default-execution eager`, streams immutable SELECT scans expected to return at least a thousand rows and runs every other plan eagerly. Auto runs eagerly for SPARQL Results Thrift and initial bindings, and explicit streaming SELECT does not support Thrift. A streamed answer's query deadline counts computation and excludes waiting for its reader. Finite HTTP bodies separately enforce `--stream-idle-timeout`, defaulting to 60 seconds while application output or its final end is ready but unread, plus an optional absolute `--stream-transfer-timeout`. These limits observe downstream application progress rather than remote socket receipt. A failure after the response has started aborts the body, so only a transfer that completes is a complete answer. `eager` opts out of cursor execution; finite-body limits still apply when its response streams. */
+                /** @description Query execution mode. Streaming consumes bounded SELECT or graph batches with visible, budgeted materialization barriers; ASK stops after a qualifying solution. Auto, the default unless the server runs with `--default-execution eager`, streams immutable SELECT scans expected to return at least a thousand rows and runs every other plan eagerly. Auto runs eagerly for initial bindings. A streamed answer's query deadline counts computation and excludes waiting for its reader. Finite HTTP bodies separately enforce `--stream-idle-timeout`, defaulting to 60 seconds while application output or its final end is ready but unread, plus an optional absolute `--stream-transfer-timeout`. These limits observe downstream application progress rather than remote socket receipt. A failure after the response has started aborts the body, so only a transfer that completes is a complete answer. `eager` opts out of cursor execution; finite-body limits still apply when its response streams. */
                 execution?: components["parameters"]["execution"];
                 /** @description Bypass the query result cache. */
                 nocache?: components["parameters"]["nocache"];
@@ -25874,6 +31776,8 @@ export interface operations {
             header?: {
                 /** @description Entity tags, or `*`. */
                 "If-None-Match"?: components["parameters"]["ifNoneMatch"];
+                /** @description Request enforcement on a Graph Store read. The header cannot relax the server's policy. */
+                "Sparkles-License-Policy"?: components["parameters"]["licensePolicy"];
             };
             path: {
                 /** @description The dataset name. */
@@ -25886,6 +31790,8 @@ export interface operations {
             /** @description The headers of the read. */
             200: {
                 headers: {
+                    /** @description Present under the warn policy when the exported data could not be cleared for redistribution. */
+                    "Sparkles-License-Warning"?: "license-policy-warning";
                     [name: string]: unknown;
                 };
                 content?: never;
@@ -25893,6 +31799,8 @@ export interface operations {
             /** @description Not modified. */
             304: {
                 headers: {
+                    /** @description Present under the warn policy when the exported data could not be cleared for redistribution. */
+                    "Sparkles-License-Warning"?: "license-policy-warning";
                     [name: string]: unknown;
                 };
                 content?: never;
@@ -26071,7 +31979,7 @@ export interface operations {
             };
         };
         responses: {
-            /** @description The dependent assessments. */
+            /** @description The dependent assessments and community reports. */
             200: {
                 headers: {
                     [name: string]: unknown;
@@ -26085,8 +31993,10 @@ export interface operations {
             403: components["responses"]["Forbidden"];
             404: components["responses"]["NotFound"];
             408: components["responses"]["Timeout"];
+            409: components["responses"]["Conflict"];
             413: components["responses"]["PayloadTooLarge"];
             422: components["responses"]["Unprocessable"];
+            503: components["responses"]["Unavailable"];
             default: components["responses"]["Error"];
         };
     };
@@ -26120,6 +32030,7 @@ export interface operations {
             403: components["responses"]["Forbidden"];
             404: components["responses"]["NotFound"];
             408: components["responses"]["Timeout"];
+            409: components["responses"]["Conflict"];
             413: components["responses"]["PayloadTooLarge"];
             422: components["responses"]["Unprocessable"];
             503: components["responses"]["Unavailable"];
@@ -26159,6 +32070,7 @@ export interface operations {
             409: components["responses"]["Conflict"];
             413: components["responses"]["PayloadTooLarge"];
             422: components["responses"]["Unprocessable"];
+            503: components["responses"]["Unavailable"];
             default: components["responses"]["Error"];
         };
     };
@@ -26257,6 +32169,8 @@ export interface operations {
                 "If-None-Match"?: components["parameters"]["ifNoneMatch"];
                 /** @description An HTTP date. Read the last commit at or before it (RFC 7089). */
                 "Accept-Datetime"?: components["parameters"]["acceptDatetime"];
+                /** @description Request enforcement on a Graph Store read. The header cannot relax the server's policy. */
+                "Sparkles-License-Policy"?: components["parameters"]["licensePolicy"];
             };
             path: {
                 /** @description The dataset name. */
@@ -26270,6 +32184,8 @@ export interface operations {
             /** @description Not modified (`If-None-Match`). */
             304: {
                 headers: {
+                    /** @description Present under the warn policy when the exported data could not be cleared for redistribution. */
+                    "Sparkles-License-Warning"?: "license-policy-warning";
                     [name: string]: unknown;
                 };
                 content?: never;
@@ -26593,6 +32509,8 @@ export interface operations {
                 "If-None-Match"?: components["parameters"]["ifNoneMatch"];
                 /** @description An HTTP date. Read the last commit at or before it (RFC 7089). */
                 "Accept-Datetime"?: components["parameters"]["acceptDatetime"];
+                /** @description Request enforcement on a Graph Store read. The header cannot relax the server's policy. */
+                "Sparkles-License-Policy"?: components["parameters"]["licensePolicy"];
             };
             path: {
                 /** @description The dataset name. */
@@ -26606,6 +32524,8 @@ export interface operations {
             /** @description Not modified (`If-None-Match`). */
             304: {
                 headers: {
+                    /** @description Present under the warn policy when the exported data could not be cleared for redistribution. */
+                    "Sparkles-License-Warning"?: "license-policy-warning";
                     [name: string]: unknown;
                 };
                 content?: never;
@@ -26848,6 +32768,8 @@ export interface operations {
                 "If-None-Match"?: components["parameters"]["ifNoneMatch"];
                 /** @description An HTTP date. Read the last commit at or before it (RFC 7089). */
                 "Accept-Datetime"?: components["parameters"]["acceptDatetime"];
+                /** @description Request enforcement on a Graph Store read. The header cannot relax the server's policy. */
+                "Sparkles-License-Policy"?: components["parameters"]["licensePolicy"];
             };
             path: {
                 /** @description The dataset name. */
@@ -26861,6 +32783,8 @@ export interface operations {
             /** @description Not modified (`If-None-Match`). */
             304: {
                 headers: {
+                    /** @description Present under the warn policy when the exported data could not be cleared for redistribution. */
+                    "Sparkles-License-Warning"?: "license-policy-warning";
                     [name: string]: unknown;
                 };
                 content?: never;
@@ -26896,6 +32820,8 @@ export interface operations {
                 "If-None-Match"?: components["parameters"]["ifNoneMatch"];
                 /** @description An HTTP date. Read the last commit at or before it (RFC 7089). */
                 "Accept-Datetime"?: components["parameters"]["acceptDatetime"];
+                /** @description Request enforcement on a Graph Store read. The header cannot relax the server's policy. */
+                "Sparkles-License-Policy"?: components["parameters"]["licensePolicy"];
             };
             path: {
                 /** @description The dataset name. */
@@ -26909,6 +32835,8 @@ export interface operations {
             /** @description Not modified (`If-None-Match`). */
             304: {
                 headers: {
+                    /** @description Present under the warn policy when the exported data could not be cleared for redistribution. */
+                    "Sparkles-License-Warning"?: "license-policy-warning";
                     [name: string]: unknown;
                 };
                 content?: never;
@@ -27741,8 +33669,6 @@ export interface operations {
             query?: {
                 /** @description The response format, in place of `Accept`. Fuseki's `output` and `results` are the same parameter. */
                 format?: components["parameters"]["format"];
-                /** @description Seconds. Capped at the server's `--max-timeout`. */
-                timeout?: components["parameters"]["timeout"];
                 /** @description Include materialized inferences. The default is true when the dataset has any. False also turns RDFS on read off. */
                 reasoning?: components["parameters"]["reasoning"];
                 /** @description Bypass the query result cache. */
@@ -27751,12 +33677,17 @@ export interface operations {
                 at?: components["parameters"]["at"];
                 /** @description The most rows serialized. Eager native metadata reports the full total; streaming stops production at the prefix and reports a null total unless exhausted. */
                 send?: components["parameters"]["send"];
-                /** @description Query execution mode. Streaming consumes bounded SELECT or graph batches with visible, budgeted materialization barriers; ASK stops after a qualifying solution. Auto, the default unless the server runs with `--default-execution eager`, streams immutable SELECT scans expected to return at least a thousand rows and runs every other plan eagerly. Auto runs eagerly for SPARQL Results Thrift and initial bindings, and explicit streaming SELECT does not support Thrift. A streamed answer's query deadline counts computation and excludes waiting for its reader. Finite HTTP bodies separately enforce `--stream-idle-timeout`, defaulting to 60 seconds while application output or its final end is ready but unread, plus an optional absolute `--stream-transfer-timeout`. These limits observe downstream application progress rather than remote socket receipt. A failure after the response has started aborts the body, so only a transfer that completes is a complete answer. `eager` opts out of cursor execution; finite-body limits still apply when its response streams. */
+                /** @description Query execution mode. Streaming consumes bounded SELECT or graph batches with visible, budgeted materialization barriers; ASK stops after a qualifying solution. Auto, the default unless the server runs with `--default-execution eager`, streams immutable SELECT scans expected to return at least a thousand rows and runs every other plan eagerly. Auto runs eagerly for initial bindings. A streamed answer's query deadline counts computation and excludes waiting for its reader. Finite HTTP bodies separately enforce `--stream-idle-timeout`, defaulting to 60 seconds while application output or its final end is ready but unread, plus an optional absolute `--stream-transfer-timeout`. These limits observe downstream application progress rather than remote socket receipt. A failure after the response has started aborts the body, so only a transfer that completes is a complete answer. `eager` opts out of cursor execution; finite-body limits still apply when its response streams. */
                 execution?: components["parameters"]["execution"];
                 /** @description Run an older version. */
                 version?: number;
+                /** @description Seconds. Capped at the server's `--max-timeout`. */
+                timeout?: components["parameters"]["timeout"];
             };
-            header?: never;
+            header?: {
+                /** @description The owner of the private query to run, such as `user:bob`. Only an admin names another owner. */
+                "Sparkles-Query-Owner"?: string;
+            };
             path: {
                 /** @description The dataset name. */
                 ds: components["parameters"]["ds"];
@@ -27796,7 +33727,10 @@ export interface operations {
             401: components["responses"]["Unauthorized"];
             403: components["responses"]["Forbidden"];
             404: components["responses"]["NotFound"];
+            405: components["responses"]["MethodNotAllowed"];
             408: components["responses"]["Timeout"];
+            412: components["responses"]["PreconditionFailed"];
+            422: components["responses"]["Unprocessable"];
             507: components["responses"]["InsufficientStorage"];
             default: components["responses"]["Error"];
         };
@@ -27806,8 +33740,6 @@ export interface operations {
             query?: {
                 /** @description The response format, in place of `Accept`. Fuseki's `output` and `results` are the same parameter. */
                 format?: components["parameters"]["format"];
-                /** @description Seconds. Capped at the server's `--max-timeout`. */
-                timeout?: components["parameters"]["timeout"];
                 /** @description Include materialized inferences. The default is true when the dataset has any. False also turns RDFS on read off. */
                 reasoning?: components["parameters"]["reasoning"];
                 /** @description Bypass the query result cache. */
@@ -27816,12 +33748,67 @@ export interface operations {
                 at?: components["parameters"]["at"];
                 /** @description The most rows serialized. Eager native metadata reports the full total; streaming stops production at the prefix and reports a null total unless exhausted. */
                 send?: components["parameters"]["send"];
-                /** @description Query execution mode. Streaming consumes bounded SELECT or graph batches with visible, budgeted materialization barriers; ASK stops after a qualifying solution. Auto, the default unless the server runs with `--default-execution eager`, streams immutable SELECT scans expected to return at least a thousand rows and runs every other plan eagerly. Auto runs eagerly for SPARQL Results Thrift and initial bindings, and explicit streaming SELECT does not support Thrift. A streamed answer's query deadline counts computation and excludes waiting for its reader. Finite HTTP bodies separately enforce `--stream-idle-timeout`, defaulting to 60 seconds while application output or its final end is ready but unread, plus an optional absolute `--stream-transfer-timeout`. These limits observe downstream application progress rather than remote socket receipt. A failure after the response has started aborts the body, so only a transfer that completes is a complete answer. `eager` opts out of cursor execution; finite-body limits still apply when its response streams. */
+                /** @description Query execution mode. Streaming consumes bounded SELECT or graph batches with visible, budgeted materialization barriers; ASK stops after a qualifying solution. Auto, the default unless the server runs with `--default-execution eager`, streams immutable SELECT scans expected to return at least a thousand rows and runs every other plan eagerly. Auto runs eagerly for initial bindings. A streamed answer's query deadline counts computation and excludes waiting for its reader. Finite HTTP bodies separately enforce `--stream-idle-timeout`, defaulting to 60 seconds while application output or its final end is ready but unread, plus an optional absolute `--stream-transfer-timeout`. These limits observe downstream application progress rather than remote socket receipt. A failure after the response has started aborts the body, so only a transfer that completes is a complete answer. `eager` opts out of cursor execution; finite-body limits still apply when its response streams. */
                 execution?: components["parameters"]["execution"];
                 /** @description Run an older version. */
                 version?: number;
+                /** @description The branch to work on (default `main`). The path form `/{ds}@{branch}/…` chooses one too; the two must agree. */
+                branch?: components["parameters"]["branch"];
+                /** @description Seconds. Capped at the server's `--max-timeout`. */
+                timeout?: components["parameters"]["timeout"];
+                /** @description Run the write as a preview and roll it back. `dryRun` with no value means true. */
+                dryRun?: components["parameters"]["dryRun"];
+                /** @description With `dryRun`: list up to this many changed quads. */
+                changes?: components["parameters"]["changes"];
+                /** @description Add a commit receipt to the body. */
+                receipt?: components["parameters"]["receipt"];
+                /** @description `false` skips write-time validation when the server allows it (`--allow-unvalidated-writes`). */
+                validate?: components["parameters"]["validate"];
+                /** @description The most validation results reported when a write is rejected. */
+                validationLimit?: number;
+                /** @description Include complete candidate entailment changes in a JSON dry run. Requires dryRun=true. */
+                entailments?: boolean;
+                /** @description The shared reasoning profile. Omit it to use the recorded program. */
+                profile?: string;
+                /** @description Jena rule text for the rules profile. */
+                rules?: string;
+                /** @description JSON AnalysisInputs with dataGraphs, ontologyGraphs, imports and locationMapping. */
+                inputs?: string;
+                /** @description A JSON array of built-in vocabulary names. */
+                vocabularies?: string;
+                /** @description Include GeoSPARQL default geometry inference. */
+                geoDefaultGeometry?: boolean;
+                /** @description The analysis memory allowance in bytes, capped at the server budget. */
+                maxMemory?: number;
+                /** @description The most inferred triples, capped at the server reasoning limit. */
+                maxInferred?: number;
+                /** @description HTTP uses the server reasoning pool. */
+                threads?: number;
+                /** @description A lower memory budget, in MiB. */
+                "memory-mb"?: components["parameters"]["memoryMb"];
+                /** @description A lower budget of intermediate rows. */
+                "max-rows"?: components["parameters"]["maxRows"];
+                /** @description A budget of the rows all operators produce. */
+                "max-rows-produced"?: components["parameters"]["maxRowsProduced"];
+                /** @description How the MIN, MAX, AVG and GROUP_CONCAT of this query, or of this update's WHERE clauses, treat errors, over the dataset's setting. */
+                "aggregate-errors"?: components["parameters"]["aggregateErrors"];
+                /** @description A stored update: `USING` graphs. */
+                "using-graph-uri"?: string[];
+                /** @description A stored update: `USING NAMED` graphs. */
+                "using-named-graph-uri"?: string[];
+                /** @description A stored update: write only while this commit is the head. */
+                ifHead?: number;
+                /** @description A stored update: the commit message. */
+                message?: string;
             };
-            header?: never;
+            header?: {
+                /** @description The owner of the private query to run, such as `user:bob`. Only an admin names another owner. */
+                "Sparkles-Query-Owner"?: string;
+                /** @description The commit message of the write, at most 1024 bytes of UTF-8. RFC 8187 extended values are accepted. */
+                "Sparkles-Commit-Message"?: components["parameters"]["commitMessage"];
+                /** @description `true` runs the write as a preview. */
+                "Sparkles-Dry-Run"?: components["parameters"]["dryRunHeader"];
+            };
             path: {
                 /** @description The dataset name. */
                 ds: components["parameters"]["ds"];
@@ -27842,14 +33829,23 @@ export interface operations {
             };
         };
         responses: {
-            /** @description The results. */
+            /** @description A stored query's results, or a stored update's statistics with a receipt or a dry run's report when asked. */
             200: {
                 headers: {
+                    /** @description The branch, when it is not `main`. */
+                    "Sparkles-Branch"?: string;
+                    /** @description The branch's id, when it is not `main`. */
+                    "Sparkles-Branch-Id"?: string;
+                    /** @description The commit a read saw, or a write produced. */
+                    "Sparkles-Commit"?: number;
+                    /** @description The dataset id. */
+                    "Sparkles-Dataset-Id"?: string;
                     /** @description The version run. */
                     "Sparkles-Query-Version"?: number;
                     [name: string]: unknown;
                 };
                 content: {
+                    "application/json": components["schemas"]["UpdateResult"] | components["schemas"]["Receipt"] | components["schemas"]["DryRunReport"];
                     "application/ld+json": string;
                     "application/n-quads": string;
                     "application/n-triples": string;
@@ -27857,11 +33853,12 @@ export interface operations {
                     "application/rdf+protobuf": string;
                     "application/rdf+thrift": string;
                     "application/rdf+xml": string;
+                    "application/rdf-patch": string;
                     "application/sparql-results+json": components["schemas"]["SparqlResults"];
                     "application/sparql-results+thrift": string;
                     "application/sparql-results+xml": string;
                     "application/trig": string;
-                    "application/x-sparkles+json": components["schemas"]["SparklesResult"];
+                    "application/x-sparkles+json": components["schemas"]["SparklesResult"] | components["schemas"]["UpdateResult"];
                     "text/csv": string;
                     "text/tab-separated-values": string;
                     "text/turtle": string;
@@ -27871,7 +33868,14 @@ export interface operations {
             401: components["responses"]["Unauthorized"];
             403: components["responses"]["Forbidden"];
             404: components["responses"]["NotFound"];
+            405: components["responses"]["MethodNotAllowed"];
             408: components["responses"]["Timeout"];
+            409: components["responses"]["Conflict"];
+            412: components["responses"]["PreconditionFailed"];
+            413: components["responses"]["PayloadTooLarge"];
+            415: components["responses"]["UnsupportedMediaType"];
+            422: components["responses"]["Unprocessable"];
+            503: components["responses"]["Unavailable"];
             507: components["responses"]["InsufficientStorage"];
             default: components["responses"]["Error"];
         };
@@ -27901,7 +33905,7 @@ export interface operations {
                 branch?: components["parameters"]["branch"];
                 /** @description The most rows serialized. Eager native metadata reports the full total; streaming stops production at the prefix and reports a null total unless exhausted. */
                 send?: components["parameters"]["send"];
-                /** @description Query execution mode. Streaming consumes bounded SELECT or graph batches with visible, budgeted materialization barriers; ASK stops after a qualifying solution. Auto, the default unless the server runs with `--default-execution eager`, streams immutable SELECT scans expected to return at least a thousand rows and runs every other plan eagerly. Auto runs eagerly for SPARQL Results Thrift and initial bindings, and explicit streaming SELECT does not support Thrift. A streamed answer's query deadline counts computation and excludes waiting for its reader. Finite HTTP bodies separately enforce `--stream-idle-timeout`, defaulting to 60 seconds while application output or its final end is ready but unread, plus an optional absolute `--stream-transfer-timeout`. These limits observe downstream application progress rather than remote socket receipt. A failure after the response has started aborts the body, so only a transfer that completes is a complete answer. `eager` opts out of cursor execution; finite-body limits still apply when its response streams. */
+                /** @description Query execution mode. Streaming consumes bounded SELECT or graph batches with visible, budgeted materialization barriers; ASK stops after a qualifying solution. Auto, the default unless the server runs with `--default-execution eager`, streams immutable SELECT scans expected to return at least a thousand rows and runs every other plan eagerly. Auto runs eagerly for initial bindings. A streamed answer's query deadline counts computation and excludes waiting for its reader. Finite HTTP bodies separately enforce `--stream-idle-timeout`, defaulting to 60 seconds while application output or its final end is ready but unread, plus an optional absolute `--stream-transfer-timeout`. These limits observe downstream application progress rather than remote socket receipt. A failure after the response has started aborts the body, so only a transfer that completes is a complete answer. `eager` opts out of cursor execution; finite-body limits still apply when its response streams. */
                 execution?: components["parameters"]["execution"];
                 /** @description `io` adds an `io` object to the metadata of the `application/x-sparkles+json` result, with what the query read from the index and vocabulary files and the time spent doing so. The counters are process-wide, so concurrent queries add to them. Overlapping profiles share at most 65,536 first-admitted pages; pagesTruncated reports cap omissions, not completeness. Page counts describe the retained sample, and broughtIn is its diagnostic nonnegative resident-count delta rather than physical I/O. Numeric mapped loads are observed independently of advice, including hints-off and previously hinted reads. The counters cover the whole process, so the parameter needs the `metrics` permission and answers `403` without it. Any other value answers `400`. */
                 profile?: components["parameters"]["profile"];
@@ -27978,7 +33982,7 @@ export interface operations {
                 branch?: components["parameters"]["branch"];
                 /** @description The most rows serialized. Eager native metadata reports the full total; streaming stops production at the prefix and reports a null total unless exhausted. */
                 send?: components["parameters"]["send"];
-                /** @description Query execution mode. Streaming consumes bounded SELECT or graph batches with visible, budgeted materialization barriers; ASK stops after a qualifying solution. Auto, the default unless the server runs with `--default-execution eager`, streams immutable SELECT scans expected to return at least a thousand rows and runs every other plan eagerly. Auto runs eagerly for SPARQL Results Thrift and initial bindings, and explicit streaming SELECT does not support Thrift. A streamed answer's query deadline counts computation and excludes waiting for its reader. Finite HTTP bodies separately enforce `--stream-idle-timeout`, defaulting to 60 seconds while application output or its final end is ready but unread, plus an optional absolute `--stream-transfer-timeout`. These limits observe downstream application progress rather than remote socket receipt. A failure after the response has started aborts the body, so only a transfer that completes is a complete answer. `eager` opts out of cursor execution; finite-body limits still apply when its response streams. */
+                /** @description Query execution mode. Streaming consumes bounded SELECT or graph batches with visible, budgeted materialization barriers; ASK stops after a qualifying solution. Auto, the default unless the server runs with `--default-execution eager`, streams immutable SELECT scans expected to return at least a thousand rows and runs every other plan eagerly. Auto runs eagerly for initial bindings. A streamed answer's query deadline counts computation and excludes waiting for its reader. Finite HTTP bodies separately enforce `--stream-idle-timeout`, defaulting to 60 seconds while application output or its final end is ready but unread, plus an optional absolute `--stream-transfer-timeout`. These limits observe downstream application progress rather than remote socket receipt. A failure after the response has started aborts the body, so only a transfer that completes is a complete answer. `eager` opts out of cursor execution; finite-body limits still apply when its response streams. */
                 execution?: components["parameters"]["execution"];
                 /** @description `io` adds an `io` object to the metadata of the `application/x-sparkles+json` result, with what the query read from the index and vocabulary files and the time spent doing so. The counters are process-wide, so concurrent queries add to them. Overlapping profiles share at most 65,536 first-admitted pages; pagesTruncated reports cap omissions, not completeness. Page counts describe the retained sample, and broughtIn is its diagnostic nonnegative resident-count delta rather than physical I/O. Numeric mapped loads are observed independently of advice, including hints-off and previously hinted reads. The counters cover the whole process, so the parameter needs the `metrics` permission and answers `403` without it. Any other value answers `400`. */
                 profile?: components["parameters"]["profile"];
@@ -28062,6 +34066,8 @@ export interface operations {
             403: components["responses"]["Forbidden"];
             404: components["responses"]["NotFound"];
             408: components["responses"]["Timeout"];
+            409: components["responses"]["Conflict"];
+            503: components["responses"]["Unavailable"];
             default: components["responses"]["Error"];
         };
     };
@@ -28294,7 +34300,7 @@ export interface operations {
                 branch?: components["parameters"]["branch"];
                 /** @description The most rows serialized. Eager native metadata reports the full total; streaming stops production at the prefix and reports a null total unless exhausted. */
                 send?: components["parameters"]["send"];
-                /** @description Query execution mode. Streaming consumes bounded SELECT or graph batches with visible, budgeted materialization barriers; ASK stops after a qualifying solution. Auto, the default unless the server runs with `--default-execution eager`, streams immutable SELECT scans expected to return at least a thousand rows and runs every other plan eagerly. Auto runs eagerly for SPARQL Results Thrift and initial bindings, and explicit streaming SELECT does not support Thrift. A streamed answer's query deadline counts computation and excludes waiting for its reader. Finite HTTP bodies separately enforce `--stream-idle-timeout`, defaulting to 60 seconds while application output or its final end is ready but unread, plus an optional absolute `--stream-transfer-timeout`. These limits observe downstream application progress rather than remote socket receipt. A failure after the response has started aborts the body, so only a transfer that completes is a complete answer. `eager` opts out of cursor execution; finite-body limits still apply when its response streams. */
+                /** @description Query execution mode. Streaming consumes bounded SELECT or graph batches with visible, budgeted materialization barriers; ASK stops after a qualifying solution. Auto, the default unless the server runs with `--default-execution eager`, streams immutable SELECT scans expected to return at least a thousand rows and runs every other plan eagerly. Auto runs eagerly for initial bindings. A streamed answer's query deadline counts computation and excludes waiting for its reader. Finite HTTP bodies separately enforce `--stream-idle-timeout`, defaulting to 60 seconds while application output or its final end is ready but unread, plus an optional absolute `--stream-transfer-timeout`. These limits observe downstream application progress rather than remote socket receipt. A failure after the response has started aborts the body, so only a transfer that completes is a complete answer. `eager` opts out of cursor execution; finite-body limits still apply when its response streams. */
                 execution?: components["parameters"]["execution"];
                 /** @description `io` adds an `io` object to the metadata of the `application/x-sparkles+json` result, with what the query read from the index and vocabulary files and the time spent doing so. The counters are process-wide, so concurrent queries add to them. Overlapping profiles share at most 65,536 first-admitted pages; pagesTruncated reports cap omissions, not completeness. Page counts describe the retained sample, and broughtIn is its diagnostic nonnegative resident-count delta rather than physical I/O. Numeric mapped loads are observed independently of advice, including hints-off and previously hinted reads. The counters cover the whole process, so the parameter needs the `metrics` permission and answers `403` without it. Any other value answers `400`. */
                 profile?: components["parameters"]["profile"];
@@ -28371,7 +34377,7 @@ export interface operations {
                 branch?: components["parameters"]["branch"];
                 /** @description The most rows serialized. Eager native metadata reports the full total; streaming stops production at the prefix and reports a null total unless exhausted. */
                 send?: components["parameters"]["send"];
-                /** @description Query execution mode. Streaming consumes bounded SELECT or graph batches with visible, budgeted materialization barriers; ASK stops after a qualifying solution. Auto, the default unless the server runs with `--default-execution eager`, streams immutable SELECT scans expected to return at least a thousand rows and runs every other plan eagerly. Auto runs eagerly for SPARQL Results Thrift and initial bindings, and explicit streaming SELECT does not support Thrift. A streamed answer's query deadline counts computation and excludes waiting for its reader. Finite HTTP bodies separately enforce `--stream-idle-timeout`, defaulting to 60 seconds while application output or its final end is ready but unread, plus an optional absolute `--stream-transfer-timeout`. These limits observe downstream application progress rather than remote socket receipt. A failure after the response has started aborts the body, so only a transfer that completes is a complete answer. `eager` opts out of cursor execution; finite-body limits still apply when its response streams. */
+                /** @description Query execution mode. Streaming consumes bounded SELECT or graph batches with visible, budgeted materialization barriers; ASK stops after a qualifying solution. Auto, the default unless the server runs with `--default-execution eager`, streams immutable SELECT scans expected to return at least a thousand rows and runs every other plan eagerly. Auto runs eagerly for initial bindings. A streamed answer's query deadline counts computation and excludes waiting for its reader. Finite HTTP bodies separately enforce `--stream-idle-timeout`, defaulting to 60 seconds while application output or its final end is ready but unread, plus an optional absolute `--stream-transfer-timeout`. These limits observe downstream application progress rather than remote socket receipt. A failure after the response has started aborts the body, so only a transfer that completes is a complete answer. `eager` opts out of cursor execution; finite-body limits still apply when its response streams. */
                 execution?: components["parameters"]["execution"];
                 /** @description `io` adds an `io` object to the metadata of the `application/x-sparkles+json` result, with what the query read from the index and vocabulary files and the time spent doing so. The counters are process-wide, so concurrent queries add to them. Overlapping profiles share at most 65,536 first-admitted pages; pagesTruncated reports cap omissions, not completeness. Page counts describe the retained sample, and broughtIn is its diagnostic nonnegative resident-count delta rather than physical I/O. Numeric mapped loads are observed independently of advice, including hints-off and previously hinted reads. The counters cover the whole process, so the parameter needs the `metrics` permission and answers `403` without it. Any other value answers `400`. */
                 profile?: components["parameters"]["profile"];
@@ -28861,6 +34867,8 @@ export interface operations {
                 "If-None-Match"?: components["parameters"]["ifNoneMatch"];
                 /** @description An HTTP date. Read the last commit at or before it (RFC 7089). */
                 "Accept-Datetime"?: components["parameters"]["acceptDatetime"];
+                /** @description Request enforcement on a Graph Store read. The header cannot relax the server's policy. */
+                "Sparkles-License-Policy"?: components["parameters"]["licensePolicy"];
             };
             path: {
                 /** @description The dataset name. */
@@ -28876,6 +34884,8 @@ export interface operations {
             /** @description Not modified (`If-None-Match`). */
             304: {
                 headers: {
+                    /** @description Present under the warn policy when the exported data could not be cleared for redistribution. */
+                    "Sparkles-License-Warning"?: "license-policy-warning";
                     [name: string]: unknown;
                 };
                 content?: never;
@@ -29189,6 +35199,8 @@ export interface operations {
                 "If-None-Match"?: components["parameters"]["ifNoneMatch"];
                 /** @description An HTTP date. Read the last commit at or before it (RFC 7089). */
                 "Accept-Datetime"?: components["parameters"]["acceptDatetime"];
+                /** @description Request enforcement on a Graph Store read. The header cannot relax the server's policy. */
+                "Sparkles-License-Policy"?: components["parameters"]["licensePolicy"];
             };
             path: {
                 /** @description The dataset name. */
@@ -29204,6 +35216,8 @@ export interface operations {
             /** @description Not modified (`If-None-Match`). */
             304: {
                 headers: {
+                    /** @description Present under the warn policy when the exported data could not be cleared for redistribution. */
+                    "Sparkles-License-Warning"?: "license-policy-warning";
                     [name: string]: unknown;
                 };
                 content?: never;

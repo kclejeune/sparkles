@@ -1,0 +1,8 @@
+ore_ont_4755 t1 base  sat=   52.11 index=  10.26 tax=  13.04 classify=  140.12 rounds=10
+ore_ont_4755 t1 fin   sat=   57.37 index=   9.82 tax=  13.18 classify=  141.23 rounds=10
+ore_ont_4755 t4 base  sat=   15.32 index=   9.85 tax=   7.62 classify=  100.06 rounds=10
+ore_ont_4755 t4 fin   sat=   16.35 index=   9.75 tax=   7.19 classify=   92.81 rounds=10
+ore_ont_9855 t1 base  sat=  697.10 index=   5.81 tax=  18.42 classify=  731.31 rounds=10
+ore_ont_9855 t1 fin   sat=  709.71 index=   5.80 tax=  17.81 classify=  704.33 rounds=10
+ore_ont_9855 t4 base  sat=  275.64 index=   5.61 tax=  11.49 classify=  290.80 rounds=10
+ore_ont_9855 t4 fin   sat=  278.03 index=   5.51 tax=  11.14 classify=  286.22 rounds=10

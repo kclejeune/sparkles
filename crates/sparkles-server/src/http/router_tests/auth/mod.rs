@@ -43,9 +43,11 @@ mod rename;
 mod server_settings;
 mod sessions;
 mod startup;
+mod stored_queries;
 mod tasks;
 mod tokens;
 pub(super) mod triples;
+mod views;
 
 pub(super) fn tok(c: char) -> String {
     format!("spk_{}", c.to_string().repeat(43))
@@ -1707,6 +1709,7 @@ fn route_coverage() {
         include_str!("../../../auth/handlers.rs"),
         include_str!("../../../backup/http.rs"),
         include_str!("../../../backup/policies.rs"),
+        include_str!("../../../linked_data/http.rs"),
     ];
     let mut body = String::new();
     for src in routers {

@@ -1,16 +1,32 @@
-# OWL 2 EL classification
+# OWL 2 EL and native DL classification
 
-These measurements cover the OWL 2 EL classifier of `sparkles-owl` on two large
-biomedical ontologies, the Gene Ontology and ChEBI, and on the largest ontologies of the
-ORE 2015 EL classification sample, its agreement with the hierarchy
-those ontologies publish and with ELK, the Java EL reasoner, and its time and memory
-beside ELK's. The classifier and its limits are described in
-[F24](../../specs/F24-owl-classification/SPEC.md#outcome) and the
-[reasoning guide](../../reasoning/README.md#owl-2-ontologies).
+The [results](RESULTS.md) report taxonomy agreement, coverage, time and memory.
+GO, ChEBI lite and the ORE 2015 EL sample support the EL comparison with ELK.
+The ORE 2015 DL development, held-out and final splits and generated differential
+suites measure distinct native DL fragments, bounded attempts and reference
+agreement. HermiT and Konclude have their own syntax, consistency and completeness
+contracts. The [run catalog](RUNS.json) indexes retained evidence, and the
+[classification spec](../../specs/F24-owl-classification/SPEC.md#outcome) and
+[reasoning guide](../../reasoning/README.md#owl-2-classification) document supported rules.
 
-Read the [results](RESULTS.md), a
-[manual report](../README.md#evidence-and-generated-reports) of the retained run records,
-and the [run catalog](RUNS.json).
+## Incremental edits and restart
+
+The `incremental_classify` example compares a kept run after seeded removals and
+returns with fresh classification. Compare the taxonomy, excluded axioms and
+fallback status for each edit before timing. Use matched compiler and release
+profiles and record thread count, rule expansion, resource limits, assertion scope
+and default or EL-only mode. Record whether each arm starts a fresh process or
+uses an already-open store. See the [incremental DL results](RESULTS.md#incremental-native-dl-classification)
+and the [EL index and assertion edit results](RESULTS.md#incremental-el-index-and-assertion-edits-item-1365).
+
+The [kept assertion comparison](RESULTS.md#kept-classification-with-assertions)
+measures reuse when assertions change. The [restart comparison](RESULTS.md#kept-classification-reload-after-a-restart)
+reports three measurements. A cold `classify()` opens the ontology and builds
+a new taxonomy. A first `classify()` with a compatible sidecar after reopening
+also opens the ontology, then reuses the reloaded taxonomy. The harness requires
+`reused = true` for that arm. A dedicated kept read after a separate reopen
+verifies and decodes the sidecar without opening the ontology. Dataset reopen
+and initial file parsing are outside these call timings.
 
 ## What is measured
 
@@ -28,16 +44,37 @@ memory of the process after reading and at the end. `--heap` also counts the byt
 the last classification held at once beyond the axioms read, which slows the run and
 checks the estimate. `--taxonomy FILE` writes the direct taxonomy as
 sorted `EQ` and `SUB` lines, so that two runs or two reasoners can be compared.
+Use `--el-only` for an ELK comparison. The example accepts `--expansion cautious`
+or `--expansion eager` and keeps `--eager` as an alias. Set `--max-memory BYTES`
+for memory and `--dl-work` for the counting and rooted work limit. Unrooted attempts
+have their own `--dl-attempt-work` and `--dl-attempt-width` limits.
 
 A classification time starts with the axioms in memory and ends with the taxonomy built.
 It includes the collection of the axioms' references, normalization and indexing,
 saturation and the transitive reduction, and it excludes reading the file. The peak resident memory includes the axioms read, which the
 caller holds in any case, and so it is an upper bound for the classifier.
 
-The inputs are functional-style files that `el_classify --ofn-out` wrote from each
+The EL benchmark inputs are functional-style files that `el_classify --ofn-out` wrote from each
 release's RDF/XML file, with the annotation assertions left out. The classifier ignores
 annotations, so both reasoners read the same logical axioms from a smaller file. The
 records give each file's SHA-256.
+
+The [universal holder census](RESULTS.md#universal-holder-lookup-on-ore-2015-dl-development-files)
+counts processed holder keys on ordinary successor edges in the disjunctive
+classifier. It uses only ORE 2015 DL development files. A separate series runs
+fresh release processes in interleaved orders and compares their classification
+time, taxonomy hashes, completion status and work counters.
+
+The [counting data-attempt comparison](RESULTS.md#data-attempts-in-counting-classification)
+runs release `el_classify` binaries on a Boat worker across the ORE 2015 DL
+development files and the Kepler16b probes. Named comparisons interleave base and
+candidate arms per input and mode (`nocount`, `count`, `nocount-rooted` and
+`count-rooted`) on one thread with three classifications per process. Whole-corpus
+parity sweeps interleave the same builds on four threads with one classification per
+process across all 206 parsable development files. HermiT 1.4.5.519 checks
+consistency, unsatisfiable classes and named-class subsumptions on every newly
+complete answer. Boat timings are approximate development measurements rather than
+benchmark-host numbers.
 
 An end-to-end time is the wall time of one `sparkles ontology classify FILE --format ofn`
 process from its start to its exit, with the taxonomy written to a file, and its peak
@@ -47,6 +84,10 @@ builds in interleaved rounds that alternate which build runs first, through
 `timed.py`, which records the wall time, the peak resident set and the exit status of
 each process. The record keeps the outputs' comparison, which must find them byte for
 byte equal.
+A file classification reads the file's assertions with its terminology by default, and the
+GO and ChEBI files hold none with logical content, so their runs read the same axioms with
+or without `--no-assertions`. A comparison of the terminology alone on a file with
+assertions passes `--no-assertions` to both builds.
 
 ## The reference reasoners
 
@@ -95,6 +136,15 @@ and ROBOT is the OWL API tool that OBO release pipelines classify with.
 
 ## Correctness evidence
 
+The [rooted at-most comparison](RESULTS.md#rooted-at-most-agreement) ran the base and
+repaired builds of `el_classify` on generated ontologies with both expansion strategies.
+The historical invocation recorded in [RUNS.json](RUNS.json) used
+`el_classify --rooted --counting`. The comparison checked the transitive closure of each
+complete named taxonomy with HermiT, including equivalent and unsatisfiable classes and
+the consistency of the ontology. It recorded parse failures and answers outside the work
+bound separately. Ratios of derived conclusions pair the same input, thread count and
+strategy on the two builds and include configurations that finished on both.
+
 The property tests in `crates/sparkles-owl/tests/classify.rs` compare the classifier with
 an independent naive implementation of the EL++ completion rules on random ontologies,
 and compare incremental runs with full runs after random additions and removals.
@@ -123,6 +173,10 @@ functional-style forms with `el_classify --ofn-out FILE INPUT`, and run
 quiet host. For ELK, run `ELK_HEAP=4g scripts/elk-compare/elk.sh run --threads N
 --repeat 5 --taxonomy OUT.ofn INPUT.ofn`, and compare the two taxonomies with
 `scripts/el-oracle.py OUT.ofn OURS.txt`. Each record's `run.sh.txt` is the exact script.
+A run that leaves axioms out, such as one with `--el-only`, also decides which classes keep
+their complete answer, and its `classifyMs` includes that pass, which `coverageMs` reports.
+`--no-coverage` turns the pass off for a comparison with ELK, which has no such pass. A run
+that leaves nothing out takes no pass.
 The ORE 2015 sample is `ore2015_sample.zip` of the ORE 2015 Reasoner Competition
 Corpus, Zenodo record 18578. The 298 ontologies that
 `pool_sample/el/classification/fileorder.txt` lists are functional-style files under

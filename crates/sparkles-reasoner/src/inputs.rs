@@ -11,13 +11,18 @@
 //! keeps them in a model cache).
 
 use crate::INFERRED_GRAPH;
+use crate::budget::{Budget, BudgetFailure, Held, WorkingWarnings, table_bytes, table_grown};
 use anyhow::Context as _;
 use oxrdf::Term;
+use rustc_hash::FxHashSet;
 use serde::{Deserialize, Serialize};
-use sparkles_core::id::Id;
+use sparkles_core::access::GraphAccess;
+use sparkles_core::id::{self, Id, Tag};
+use sparkles_core::incr::footprint::{FGraph, Footprint};
 use sparkles_core::index::Perm;
-use sparkles_core::store::{Snapshot, Store};
-use std::collections::{BTreeMap, BTreeSet};
+use sparkles_core::store::{Chunk, Snapshot, Store, TermKind};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::sync::Arc;
 
 /// `owl:imports`
 pub const OWL_IMPORTS: &str = "http://www.w3.org/2002/07/owl#imports";
@@ -50,14 +55,406 @@ impl GraphRef {
         }
     }
 
+    /// This graph reference as a shared incremental [`FGraph`].
+    pub fn to_fgraph(&self) -> FGraph {
+        match self {
+            GraphRef::Default => FGraph::Default,
+            GraphRef::Named(g) => {
+                FGraph::Graph(Term::NamedNode(oxrdf::NamedNode::new_unchecked(g.clone())))
+            }
+        }
+    }
+
+    /// Recover a [`GraphRef`] from a shared incremental [`FGraph`], when it names a
+    /// concrete default or named graph.
+    pub fn from_fgraph(g: &FGraph) -> Option<GraphRef> {
+        match g {
+            FGraph::Default => Some(GraphRef::Default),
+            FGraph::Graph(Term::NamedNode(n)) => Some(GraphRef::Named(n.as_str().to_string())),
+            _ => None,
+        }
+    }
+
     /// The graph's id in a snapshot, if it has quads there.
     pub fn id(&self, snap: &Snapshot) -> Option<Id> {
+        self.try_id(snap).unwrap_or(None)
+    }
+
+    /// [`id`](Self::id), with an error when the index cannot say whether the graph has
+    /// quads, rather than counting it absent.
+    pub fn try_id(&self, snap: &Snapshot) -> sparkles_core::Result<Option<Id>> {
         match self {
-            GraphRef::Default => Some(Id::DEFAULT_GRAPH),
+            GraphRef::Default => Ok(Some(Id::DEFAULT_GRAPH)),
             GraphRef::Named(g) => {
-                let id = snap.lookup_iri(g)?;
-                (snap.count(Perm::Gspo, &[id.0]).unwrap_or(0) > 0).then_some(id)
+                let Some(id) = snap.lookup_iri(g) else {
+                    return Ok(None);
+                };
+                Ok((snap.count(Perm::Gspo, &[id.0])? > 0).then_some(id))
             }
+        }
+    }
+
+    /// Controlled [`id`](Self::id) that admits IRI lookup scratch against
+    /// `budget` and polls `check`.
+    fn try_id_controlled(&self, snap: &Snapshot, ctrl: &Control<'_>) -> anyhow::Result<Option<Id>> {
+        ctrl.check()?;
+        match self {
+            GraphRef::Default => Ok(Some(Id::DEFAULT_GRAPH)),
+            GraphRef::Named(g) => {
+                let Some(id) = lookup_iri_controlled(snap, g, ctrl)? else {
+                    return Ok(None);
+                };
+                Ok(has_quads_controlled(snap, id, ctrl)?.then_some(id))
+            }
+        }
+    }
+}
+
+struct Control<'a> {
+    budget: &'a Arc<Budget>,
+    check: std::cell::RefCell<&'a mut dyn FnMut() -> anyhow::Result<()>>,
+}
+
+impl Control<'_> {
+    fn check(&self) -> anyhow::Result<()> {
+        (self.check.borrow_mut())()
+    }
+}
+
+fn lookup_iri_controlled(
+    snap: &Snapshot,
+    iri: &str,
+    ctrl: &Control<'_>,
+) -> anyhow::Result<Option<Id>> {
+    ctrl.check()?;
+    let len = iri
+        .len()
+        .checked_add(1)
+        .ok_or_else(|| BudgetFailure::parent(sparkles_budget::ParentRefused::Overflow))?;
+    let mut key_held = match Held::try_new_exact(ctrl.budget, len) {
+        Ok(held) => held,
+        Err(err) => {
+            ctrl.check()?;
+            return Err(err.into());
+        }
+    };
+    let mut key = Vec::with_capacity(len);
+    if key.capacity() > len
+        && let Err(err) = key_held.try_grow(key.capacity() - len)
+    {
+        ctrl.check()?;
+        return Err(err.into());
+    }
+    key.push(b'<');
+    key.extend_from_slice(iri.as_bytes());
+    snap.lookup_key_controlled(&key, |_, _| Ok(()), |_| Ok(()), || ctrl.check())
+}
+
+enum ImportObject {
+    Iri(String),
+    NonIri(Term),
+}
+
+fn admit_string(s: &str, ctrl: &Control<'_>) -> anyhow::Result<(String, Held)> {
+    ctrl.check()?;
+    let len = s.len();
+    let mut held = match Held::try_new_exact(ctrl.budget, len) {
+        Ok(held) => held,
+        Err(err) => {
+            ctrl.check()?;
+            return Err(err.into());
+        }
+    };
+    let mut out = String::with_capacity(len);
+    if out.capacity() > len
+        && let Err(err) = held.try_grow(out.capacity() - len)
+    {
+        ctrl.check()?;
+        return Err(err.into());
+    }
+    out.push_str(s);
+    Ok((out, held))
+}
+
+fn push_warning(
+    warnings: &mut WorkingWarnings,
+    args: std::fmt::Arguments<'_>,
+    ctrl: &Control<'_>,
+) -> anyhow::Result<()> {
+    ctrl.check()?;
+    if let Err(err) = warnings.push_fmt(args) {
+        ctrl.check()?;
+        return Err(err.into());
+    }
+    Ok(())
+}
+
+fn push_vec_controlled<T>(
+    vec: &mut Vec<T>,
+    value: T,
+    held: &mut Held,
+    ctrl: &Control<'_>,
+) -> anyhow::Result<()> {
+    let old_cap = vec.capacity();
+    let elem = std::mem::size_of::<T>();
+    let next_cap = sparkles_budget::sizes::vec_grown(old_cap, vec.len(), 1, elem);
+    if next_cap != old_cap {
+        let next_bytes = next_cap
+            .checked_mul(elem)
+            .ok_or_else(|| BudgetFailure::parent(sparkles_budget::ParentRefused::Overflow))?;
+        let mut grow = match Held::try_new_exact(ctrl.budget, next_bytes) {
+            Ok(h) => h,
+            Err(err) => {
+                ctrl.check()?;
+                return Err(err.into());
+            }
+        };
+        vec.reserve_exact(next_cap - vec.len());
+        let actual = vec
+            .capacity()
+            .checked_mul(elem)
+            .ok_or_else(|| BudgetFailure::parent(sparkles_budget::ParentRefused::Overflow))?;
+        if actual > next_bytes {
+            if let Err(err) = grow.try_grow(actual - next_bytes) {
+                ctrl.check()?;
+                return Err(err.into());
+            }
+        } else {
+            grow.shrink(next_bytes - actual);
+        }
+        held.try_merge(&mut grow)?;
+        held.shrink(old_cap * elem);
+    }
+    vec.push(value);
+    Ok(())
+}
+
+fn push_deque_controlled<T>(
+    deque: &mut VecDeque<T>,
+    value: T,
+    held: &mut Held,
+    ctrl: &Control<'_>,
+) -> anyhow::Result<()> {
+    if deque.len() == deque.capacity() {
+        let old_cap = deque.capacity();
+        let next_cap = old_cap
+            .checked_mul(2)
+            .map(|n| n.max(4))
+            .ok_or_else(|| BudgetFailure::parent(sparkles_budget::ParentRefused::Overflow))?;
+        let next_bytes = next_cap
+            .checked_mul(std::mem::size_of::<T>())
+            .ok_or_else(|| BudgetFailure::parent(sparkles_budget::ParentRefused::Overflow))?;
+        let mut grow = match Held::try_new_exact(ctrl.budget, next_bytes) {
+            Ok(h) => h,
+            Err(err) => {
+                ctrl.check()?;
+                return Err(err.into());
+            }
+        };
+        deque.reserve(1);
+        let actual = deque
+            .capacity()
+            .checked_mul(std::mem::size_of::<T>())
+            .ok_or_else(|| BudgetFailure::parent(sparkles_budget::ParentRefused::Overflow))?;
+        if actual > next_bytes {
+            if let Err(err) = grow.try_grow(actual - next_bytes) {
+                ctrl.check()?;
+                return Err(err.into());
+            }
+        } else {
+            grow.shrink(next_bytes - actual);
+        }
+        held.try_merge(&mut grow)?;
+        held.shrink(old_cap * std::mem::size_of::<T>());
+    }
+    deque.push_back(value);
+    Ok(())
+}
+
+fn insert_id_set_controlled(
+    set: &mut FxHashSet<Id>,
+    id: Id,
+    held: &mut Held,
+    ctrl: &Control<'_>,
+) -> anyhow::Result<bool> {
+    if set.contains(&id) {
+        return Ok(false);
+    }
+    let old_cap = set.capacity();
+    let next_cap = table_grown(old_cap, set.len(), 1);
+    if next_cap != old_cap {
+        let elem = std::mem::size_of::<Id>();
+        let old_bytes = table_bytes(old_cap, elem);
+        let next_bytes = table_bytes(next_cap, elem);
+        let mut grow = match Held::try_new_exact(ctrl.budget, next_bytes) {
+            Ok(h) => h,
+            Err(err) => {
+                ctrl.check()?;
+                return Err(err.into());
+            }
+        };
+        set.reserve(1);
+        let actual = table_bytes(set.capacity(), elem);
+        if actual > next_bytes {
+            if let Err(err) = grow.try_grow(actual - next_bytes) {
+                ctrl.check()?;
+                return Err(err.into());
+            }
+        } else {
+            grow.shrink(next_bytes - actual);
+        }
+        held.try_merge(&mut grow)?;
+        held.shrink(old_bytes);
+    }
+    Ok(set.insert(id))
+}
+
+fn has_quads_controlled(snap: &Snapshot, id: Id, ctrl: &Control<'_>) -> anyhow::Result<bool> {
+    ctrl.check()?;
+    match snap.count(Perm::Gspo, &[id.0]) {
+        Ok(n) => Ok(n > 0),
+        Err(
+            e @ (sparkles_core::Error::Cancelled
+            | sparkles_core::Error::Timeout
+            | sparkles_core::Error::BudgetExceeded(_)),
+        ) => Err(e.into()),
+        Err(_) => Ok(false),
+    }
+}
+
+fn decode_iri_controlled(
+    snap: &Snapshot,
+    id: Id,
+    ctrl: &Control<'_>,
+) -> anyhow::Result<Option<(String, Held)>> {
+    ctrl.check()?;
+    let decode_key = |key: &[u8]| -> anyhow::Result<Option<(String, Held)>> {
+        if let Some(iri_bytes) = key.strip_prefix(b"<")
+            && let Ok(iri) = std::str::from_utf8(iri_bytes)
+        {
+            return admit_string(iri, ctrl).map(Some);
+        }
+        Ok(None)
+    };
+    match id.tag() {
+        Tag::Vocab => {
+            if id.payload() >= snap.generation.vocab.len()
+                || !snap.generation.vocab.is_iri(id.payload())
+            {
+                return Ok(None);
+            }
+            let scratch = std::cell::RefCell::new(Held::new(ctrl.budget));
+            Ok(snap
+                .generation
+                .vocab
+                .get_with_controlled_capacity_checked(
+                    id.payload(),
+                    |old, new| -> anyhow::Result<()> {
+                        if let Err(err) = scratch.borrow_mut().try_set(old.saturating_add(new)) {
+                            ctrl.check()?;
+                            return Err(err.into());
+                        }
+                        Ok(())
+                    },
+                    |capacity| -> anyhow::Result<()> {
+                        if let Err(err) = scratch.borrow_mut().try_set(capacity) {
+                            ctrl.check()?;
+                            return Err(err.into());
+                        }
+                        Ok(())
+                    },
+                    |_| ctrl.check(),
+                    decode_key,
+                )?
+                .flatten())
+        }
+        Tag::Delta => snap.generation.dvocab.with(|vocab| {
+            let Some(key) = vocab.get(id.payload()) else {
+                return Ok(None);
+            };
+            decode_key(key)
+        }),
+        _ => Ok(None),
+    }
+}
+
+fn decode_import_object_controlled(
+    snap: &Snapshot,
+    id: Id,
+    need_non_iri: bool,
+    ctrl: &Control<'_>,
+) -> anyhow::Result<Option<(ImportObject, Held)>> {
+    ctrl.check()?;
+    if !need_non_iri {
+        return Ok(decode_iri_controlled(snap, id, ctrl)?
+            .map(|(iri, held)| (ImportObject::Iri(iri), held)));
+    }
+    let decode_key = |key: &[u8]| -> anyhow::Result<(ImportObject, Held)> {
+        if let Some(iri_bytes) = key.strip_prefix(b"<")
+            && let Ok(iri) = std::str::from_utf8(iri_bytes)
+        {
+            let (s, held) = admit_string(iri, ctrl)?;
+            return Ok((ImportObject::Iri(s), held));
+        }
+        let bytes = usize::try_from(id::key_decode_bytes(key)?).unwrap_or(usize::MAX);
+        let held = match Held::try_new_exact(ctrl.budget, bytes) {
+            Ok(held) => held,
+            Err(err) => {
+                ctrl.check()?;
+                return Err(err.into());
+            }
+        };
+        ctrl.check()?;
+        Ok((ImportObject::NonIri(id::key_to_term(key)), held))
+    };
+    match id.tag() {
+        Tag::Vocab => {
+            let scratch = std::cell::RefCell::new(Held::new(ctrl.budget));
+            snap.generation.vocab.get_with_controlled_capacity_checked(
+                id.payload(),
+                |old, new| -> anyhow::Result<()> {
+                    if let Err(err) = scratch.borrow_mut().try_set(old.saturating_add(new)) {
+                        ctrl.check()?;
+                        return Err(err.into());
+                    }
+                    Ok(())
+                },
+                |capacity| -> anyhow::Result<()> {
+                    if let Err(err) = scratch.borrow_mut().try_set(capacity) {
+                        ctrl.check()?;
+                        return Err(err.into());
+                    }
+                    Ok(())
+                },
+                |_| ctrl.check(),
+                decode_key,
+            )
+        }
+        Tag::Delta => snap.generation.dvocab.with(|vocab| {
+            let Some(key) = vocab.get(id.payload()) else {
+                return Ok(None);
+            };
+            decode_key(key).map(Some)
+        }),
+        _ => {
+            let Some(term) = snap.term(id) else {
+                return Ok(None);
+            };
+            let bytes = match &term {
+                Term::BlankNode(b) => b.as_str().len(),
+                Term::Literal(l) => l.value().len(),
+                Term::NamedNode(n) => n.as_str().len(),
+                Term::Triple(_) => 64,
+            }
+            .saturating_add(std::mem::size_of::<Term>());
+            let held = match Held::try_new_exact(ctrl.budget, bytes) {
+                Ok(held) => held,
+                Err(err) => {
+                    ctrl.check()?;
+                    return Err(err.into());
+                }
+            };
+            Ok(Some((ImportObject::NonIri(term), held)))
         }
     }
 }
@@ -171,6 +568,55 @@ impl LocationMapping {
                 || iri.to_string(),
                 |(p, alt)| format!("{alt}{}", &iri[p.len()..]),
             )
+    }
+
+    /// Mapped location for `iri` only when it differs from `iri`, admitting the
+    /// allocated string against `ctrl.budget` and keeping its credit with the result.
+    fn map_controlled(
+        &self,
+        iri: &str,
+        ctrl: &Control<'_>,
+    ) -> anyhow::Result<Option<(String, Held)>> {
+        ctrl.check()?;
+        if let Some(alt) = self.names.get(iri) {
+            if alt == iri {
+                return Ok(None);
+            }
+            return admit_string(alt, ctrl).map(Some);
+        }
+        if let Some((prefix, alt)) = self
+            .prefixes
+            .iter()
+            .filter(|(p, _)| iri.starts_with(p.as_str()))
+            .max_by_key(|(p, _)| p.len())
+        {
+            if alt == prefix {
+                return Ok(None);
+            }
+            let suffix = &iri[prefix.len()..];
+            let len = alt
+                .len()
+                .checked_add(suffix.len())
+                .ok_or_else(|| BudgetFailure::parent(sparkles_budget::ParentRefused::Overflow))?;
+            let mut held = match Held::try_new_exact(ctrl.budget, len) {
+                Ok(held) => held,
+                Err(err) => {
+                    ctrl.check()?;
+                    return Err(err.into());
+                }
+            };
+            let mut out = String::with_capacity(len);
+            if out.capacity() > len
+                && let Err(err) = held.try_grow(out.capacity() - len)
+            {
+                ctrl.check()?;
+                return Err(err.into());
+            }
+            out.push_str(alt);
+            out.push_str(suffix);
+            return Ok(Some((out, held)));
+        }
+        Ok(None)
     }
 
     /// A Jena location-mapping document (Turtle or another RDF syntax that `format`
@@ -321,6 +767,26 @@ pub struct Resolved {
 }
 
 impl Resolved {
+    /// The footprint of the graphs whose changes make the inferences stale: those read,
+    /// and those an import that did not resolve would be read from, in deterministic
+    /// graph order.
+    pub fn footprint(&self) -> Footprint {
+        let entries = self
+            .watched()
+            .into_iter()
+            .map(|g| sparkles_core::incr::footprint::Entry {
+                g: g.to_fgraph(),
+                s: None,
+                p: None,
+                o: None,
+            })
+            .collect();
+        Footprint {
+            entries,
+            all: false,
+        }
+    }
+
     /// The graphs whose changes make the inferences stale: those read, and those an
     /// import that did not resolve would be read from.
     pub fn watched(&self) -> Vec<GraphRef> {
@@ -354,15 +820,41 @@ impl Resolved {
         ids.dedup();
         ids
     }
+
+    /// The ids of the readable graphs read that have quads in `snap`, checking
+    /// readability by known [`GraphRef`] name before looking up the graph id.
+    pub fn readable_ids(&self, snap: &Snapshot, readable: &dyn Fn(&GraphRef) -> bool) -> Vec<Id> {
+        let mut ids: Vec<Id> = self
+            .graph_set()
+            .into_iter()
+            .filter(|g| readable(g))
+            .filter_map(|g| g.id(snap))
+            .collect();
+        ids.dedup();
+        ids
+    }
 }
 
-/// The `owl:imports` objects in graph `g` of `snap`.
-fn imports_in(snap: &Snapshot, g: Id, warnings: &mut Vec<String>) -> Vec<String> {
+/// The `owl:imports` objects in graph `g` of `snap`. A strict read fails on a scan
+/// error or an object it cannot decode, and a lenient one skips them.
+fn imports_in(
+    snap: &Snapshot,
+    g: Id,
+    warnings: &mut Vec<String>,
+    strict: bool,
+) -> anyhow::Result<Vec<String>> {
     let Some(p) = snap.lookup_iri(OWL_IMPORTS) else {
-        return Vec::new();
+        return Ok(Vec::new());
+    };
+    let keys = match snap.scan_keys(Perm::Pos, &[p.0]) {
+        Ok(keys) => keys,
+        Err(e) if strict => {
+            return Err(anyhow::Error::new(e).context("reading the owl:imports statements"));
+        }
+        Err(_) => Vec::new(),
     };
     let mut out = Vec::new();
-    for k in snap.scan_keys(Perm::Pos, &[p.0]).unwrap_or_default() {
+    for k in keys {
         let q = Perm::Pos.to_quad(&k);
         if q[3] != g {
             continue;
@@ -370,10 +862,15 @@ fn imports_in(snap: &Snapshot, g: Id, warnings: &mut Vec<String>) -> Vec<String>
         match snap.term(q[2]) {
             Some(Term::NamedNode(n)) => out.push(n.into_string()),
             Some(t) => warnings.push(format!("owl:imports {t} is not an IRI and was ignored")),
+            None if strict => {
+                anyhow::bail!(
+                    "the object of an owl:imports statement cannot be decoded: the index is damaged"
+                )
+            }
             None => {}
         }
     }
-    out
+    Ok(out)
 }
 
 /// The graphs `inputs` reads in `snap`, with the imports resolved.
@@ -390,6 +887,328 @@ pub fn resolve_readable(
     readable: &dyn Fn(Id) -> bool,
 ) -> Resolved {
     resolve_closure(snap, inputs, readable, &ImportTargets::default()).0
+}
+
+/// [`resolve_readable`] checking readability by known [`GraphRef`] name without
+/// decoding graph IDs back through `Snapshot::term`.
+pub fn resolve_readable_iri(
+    snap: &Snapshot,
+    inputs: &Inputs,
+    readable: &dyn Fn(&GraphRef) -> bool,
+) -> Resolved {
+    match closure(
+        snap,
+        inputs,
+        ReadableCheck::ByRef(readable),
+        &ImportTargets::default(),
+        false,
+        &|| Ok(()),
+        None,
+    ) {
+        Ok((r, _)) => r,
+        Err(_) => unreachable!("a lenient resolution does not fail"),
+    }
+}
+
+/// Controlled graph and `owl:imports` resolution for a demand session.
+///
+/// Checks readability using known graph IRI names without decoding IDs via
+/// `Snapshot::term`, processes `owl:imports` objects incrementally while keeping
+/// budget credit alive with each decoded name, writes retained warnings directly
+/// into `warnings`, and returns a dedicated [`Held`] that keeps the resolved
+/// graph vector charged for the caller's lifetime.
+pub(crate) fn resolve_session_inputs_controlled(
+    snap: &Snapshot,
+    inputs: &Inputs,
+    readable: Option<&GraphAccess>,
+    warnings: &mut WorkingWarnings,
+    budget: &Arc<Budget>,
+    check: &mut dyn FnMut() -> anyhow::Result<()>,
+) -> anyhow::Result<(Vec<Id>, Held)> {
+    resolve_inputs_controlled_inner(snap, inputs, readable, Some(warnings), None, budget, check)
+}
+
+/// Controlled graph and `owl:imports` resolution returning resolved graph IDs and the
+/// retained heap bytes of the returned vector, bounded by `max_memory` and `check`.
+pub fn resolve_ids_controlled(
+    snap: &Snapshot,
+    inputs: &Inputs,
+    readable: Option<&GraphAccess>,
+    max_memory: Option<usize>,
+    check: &mut dyn FnMut() -> anyhow::Result<()>,
+) -> anyhow::Result<(Vec<Id>, usize)> {
+    resolve_ids_controlled_with_parent(snap, inputs, readable, max_memory, None, check)
+}
+
+/// [`resolve_ids_controlled`], reserving from `memory_parent` when present.
+pub fn resolve_ids_controlled_with_parent(
+    snap: &Snapshot,
+    inputs: &Inputs,
+    readable: Option<&GraphAccess>,
+    max_memory: Option<usize>,
+    memory_parent: Option<crate::ParentHandle>,
+    check: &mut dyn FnMut() -> anyhow::Result<()>,
+) -> anyhow::Result<(Vec<Id>, usize)> {
+    let budget = Budget::with_parent(max_memory, memory_parent);
+    let (graphs, held) =
+        resolve_inputs_controlled_inner(snap, inputs, readable, None, None, &budget, check)?;
+    let bytes = held.bytes();
+    Ok((graphs, bytes))
+}
+
+/// Convert resolved graph IDs (plus any extra [`GraphRef`] entries) into a retained
+/// `Vec<GraphRef>` under `max_memory` and `check`, decoding named graph IRIs without
+/// unchecked `Snapshot::term` calls and returning the retained heap bytes.
+pub fn graph_refs_controlled(
+    snap: &Snapshot,
+    graphs: &[Id],
+    extra: &[GraphRef],
+    max_memory: Option<usize>,
+    check: &mut dyn FnMut() -> anyhow::Result<()>,
+) -> anyhow::Result<(Vec<GraphRef>, usize)> {
+    graph_refs_controlled_with_parent(snap, graphs, extra, max_memory, None, check)
+}
+
+/// [`graph_refs_controlled`], reserving from `memory_parent` when present.
+pub fn graph_refs_controlled_with_parent(
+    snap: &Snapshot,
+    graphs: &[Id],
+    extra: &[GraphRef],
+    max_memory: Option<usize>,
+    memory_parent: Option<crate::ParentHandle>,
+    check: &mut dyn FnMut() -> anyhow::Result<()>,
+) -> anyhow::Result<(Vec<GraphRef>, usize)> {
+    let budget = Budget::with_parent(max_memory, memory_parent);
+    let ctrl = Control {
+        budget: &budget,
+        check: std::cell::RefCell::new(check),
+    };
+    let mut refs: Vec<GraphRef> = Vec::new();
+    let mut held = Held::new(&budget);
+    for &id in graphs {
+        ctrl.check()?;
+        if id == Id::DEFAULT_GRAPH {
+            push_vec_controlled(&mut refs, GraphRef::Default, &mut held, &ctrl)?;
+        } else if let Some((iri, mut iri_held)) = decode_iri_controlled(snap, id, &ctrl)? {
+            push_vec_controlled(&mut refs, GraphRef::Named(iri), &mut held, &ctrl)?;
+            held.try_merge(&mut iri_held)?;
+        }
+    }
+    for graph in extra {
+        ctrl.check()?;
+        match graph {
+            GraphRef::Default => {
+                push_vec_controlled(&mut refs, GraphRef::Default, &mut held, &ctrl)?;
+            }
+            GraphRef::Named(name) => {
+                let (iri, mut iri_held) = admit_string(name, &ctrl)?;
+                push_vec_controlled(&mut refs, GraphRef::Named(iri), &mut held, &ctrl)?;
+                held.try_merge(&mut iri_held)?;
+            }
+        }
+    }
+    let bytes = held.bytes();
+    Ok((refs, bytes))
+}
+
+struct MissingImports {
+    names: Vec<String>,
+    held: Held,
+}
+
+fn resolve_inputs_controlled_inner(
+    snap: &Snapshot,
+    inputs: &Inputs,
+    readable: Option<&GraphAccess>,
+    mut warnings: Option<&mut WorkingWarnings>,
+    mut missing: Option<&mut MissingImports>,
+    budget: &Arc<Budget>,
+    check: &mut dyn FnMut() -> anyhow::Result<()>,
+) -> anyhow::Result<(Vec<Id>, Held)> {
+    let ctrl = Control {
+        budget,
+        check: std::cell::RefCell::new(check),
+    };
+    let allows_ref = |g: &GraphRef| {
+        readable.is_none_or(|a| match g {
+            GraphRef::Default => a.read.default_graph(),
+            GraphRef::Named(iri) => a.read.allows_named_iri(iri),
+        })
+    };
+    let allows_named = |iri: &str| readable.is_none_or(|a| a.read.allows_named_iri(iri));
+
+    ctrl.check()?;
+    let mut state_held = Held::new(budget);
+    let mut graphs_held = Held::new(budget);
+    let mut graphs: Vec<Id> = Vec::new();
+    let mut graph_set: FxHashSet<Id> = FxHashSet::default();
+    let mut queue: VecDeque<Id> = VecDeque::new();
+
+    let mut seen_configured: Vec<&GraphRef> = Vec::new();
+    for g in inputs.data_graphs.iter().chain(&inputs.ontology_graphs) {
+        ctrl.check()?;
+        if seen_configured.contains(&g) {
+            continue;
+        }
+        push_vec_controlled(&mut seen_configured, g, &mut state_held, &ctrl)?;
+        if !allows_ref(g) {
+            continue;
+        }
+        match g.try_id_controlled(snap, &ctrl)? {
+            Some(gid) => {
+                if insert_id_set_controlled(&mut graph_set, gid, &mut state_held, &ctrl)? {
+                    push_vec_controlled(&mut graphs, gid, &mut graphs_held, &ctrl)?;
+                    push_deque_controlled(&mut queue, gid, &mut state_held, &ctrl)?;
+                }
+            }
+            None => {
+                if let Some(warnings) = warnings.as_deref_mut() {
+                    push_warning(
+                        warnings,
+                        format_args!("the input graph <{}> is empty", g.as_str()),
+                        &ctrl,
+                    )?;
+                }
+            }
+        }
+    }
+
+    if inputs.imports != ImportMode::None
+        && !queue.is_empty()
+        && let Some(owl_imports) = lookup_iri_controlled(snap, OWL_IMPORTS, &ctrl)?
+    {
+        let mut seen_iris: FxHashSet<Id> = FxHashSet::default();
+        let mut import_count = 0usize;
+        let mut stopped = false;
+
+        while let Some(g) = queue.pop_front() {
+            ctrl.check()?;
+            let mut objects: Vec<Id> = Vec::new();
+            let mut objects_held = Held::new(budget);
+            let mut scan_err: Option<anyhow::Error> = None;
+            let scan_res = snap.scan(Perm::Pos, &[owl_imports.0], |chunk| {
+                if let Err(err) = ctrl.check() {
+                    scan_err = Some(err);
+                    return Ok(false);
+                }
+                let mut visit = |k: [u64; 4]| -> bool {
+                    let q = Perm::Pos.to_quad(&k);
+                    if q[3] == g
+                        && let Err(err) =
+                            push_vec_controlled(&mut objects, q[2], &mut objects_held, &ctrl)
+                    {
+                        scan_err = Some(err);
+                        return false;
+                    }
+                    true
+                };
+                Ok(match chunk {
+                    Chunk::Block(b, s, e) => (s..e).all(|i| visit(b.key(i))),
+                    Chunk::Row(k) => visit(k),
+                })
+            });
+            if let Some(err) = scan_err {
+                return Err(err);
+            }
+            match scan_res {
+                Ok(()) => {}
+                Err(
+                    e @ (sparkles_core::Error::Cancelled
+                    | sparkles_core::Error::Timeout
+                    | sparkles_core::Error::BudgetExceeded(_)),
+                ) => return Err(e.into()),
+                Err(_) => continue,
+            }
+
+            for obj_id in objects {
+                ctrl.check()?;
+                if seen_iris.contains(&obj_id) {
+                    continue;
+                }
+                if stopped && snap.term_kind(obj_id) == TermKind::Iri {
+                    continue;
+                }
+                let Some((obj, _obj_held)) =
+                    decode_import_object_controlled(snap, obj_id, warnings.is_some(), &ctrl)?
+                else {
+                    continue;
+                };
+                match obj {
+                    ImportObject::NonIri(term) => {
+                        if let Some(warnings) = warnings.as_deref_mut() {
+                            push_warning(
+                                warnings,
+                                format_args!("owl:imports {term} is not an IRI and was ignored"),
+                                &ctrl,
+                            )?;
+                        }
+                    }
+                    ImportObject::Iri(iri) => {
+                        insert_id_set_controlled(&mut seen_iris, obj_id, &mut state_held, &ctrl)?;
+                        if import_count >= MAX_IMPORTS {
+                            if let Some(warnings) = warnings.as_deref_mut() {
+                                push_warning(
+                                    warnings,
+                                    format_args!(
+                                        "more than {MAX_IMPORTS} imports: <{iri}> and later ones were not followed"
+                                    ),
+                                    &ctrl,
+                                )?;
+                            }
+                            stopped = true;
+                            continue;
+                        }
+                        import_count += 1;
+                        let mut resolved_id = None;
+                        if allows_named(&iri) && has_quads_controlled(snap, obj_id, &ctrl)? {
+                            resolved_id = Some(obj_id);
+                        } else if !inputs.location_mapping.is_empty()
+                            && let Some((location, _loc_held)) =
+                                inputs.location_mapping.map_controlled(&iri, &ctrl)?
+                            && allows_named(&location)
+                            && let Some(loc_id) = lookup_iri_controlled(snap, &location, &ctrl)?
+                            && has_quads_controlled(snap, loc_id, &ctrl)?
+                        {
+                            resolved_id = Some(loc_id);
+                        }
+                        if let Some(gid) = resolved_id {
+                            if insert_id_set_controlled(
+                                &mut graph_set,
+                                gid,
+                                &mut state_held,
+                                &ctrl,
+                            )? {
+                                push_vec_controlled(&mut graphs, gid, &mut graphs_held, &ctrl)?;
+                                push_deque_controlled(&mut queue, gid, &mut state_held, &ctrl)?;
+                            }
+                        } else {
+                            if let Some(warnings) = warnings.as_deref_mut() {
+                                push_warning(
+                                    warnings,
+                                    format_args!("owl:imports <{iri}> did not resolve to a graph"),
+                                    &ctrl,
+                                )?;
+                            }
+                            if let Some(missing) = missing.as_deref_mut() {
+                                missing.held.try_grow(iri.capacity())?;
+                                push_vec_controlled(
+                                    &mut missing.names,
+                                    iri,
+                                    &mut missing.held,
+                                    &ctrl,
+                                )?;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    graphs.sort_unstable();
+    graphs.dedup();
+    let graphs_held = graphs_held.split(graphs_held.bytes());
+    Ok((graphs, graphs_held))
 }
 
 /// Which source resolved an import (spec U12, import resolution).
@@ -472,6 +1291,11 @@ pub struct ImportEdge {
     pub cycle: bool,
 }
 
+enum ReadableCheck<'a> {
+    ById(&'a dyn Fn(Id) -> bool),
+    ByRef(&'a dyn Fn(&GraphRef) -> bool),
+}
+
 /// [`resolve_readable`] with `targets`, and the edges of the imports closure. An import
 /// resolves to the import map's graph, else to the graph its IRI (or location mapping)
 /// names, else to the graphs of the vocabulary resources it matches; a candidate counts
@@ -483,36 +1307,205 @@ pub fn resolve_closure(
     readable: &dyn Fn(Id) -> bool,
     targets: &ImportTargets,
 ) -> (Resolved, Vec<ImportEdge>) {
-    let id = |g: &GraphRef| g.id(snap).filter(|i| readable(*i));
+    match closure(
+        snap,
+        inputs,
+        ReadableCheck::ById(readable),
+        targets,
+        false,
+        &|| Ok(()),
+        None,
+    ) {
+        Ok(r) => r,
+        Err(_) => unreachable!("a lenient resolution does not fail"),
+    }
+}
+
+/// [`resolve_closure`] for a caller that must not lose input: an index error while
+/// testing a graph for quads or scanning its `owl:imports`, or an import object that
+/// cannot be decoded, is an error rather than an absent graph or import. `check` runs
+/// before each graph is scanned, for a deadline or a cancellation.
+pub fn try_resolve_closure(
+    snap: &Snapshot,
+    inputs: &Inputs,
+    readable: &dyn Fn(Id) -> bool,
+    targets: &ImportTargets,
+    check: &dyn Fn() -> anyhow::Result<()>,
+) -> anyhow::Result<(Resolved, Vec<ImportEdge>)> {
+    closure(
+        snap,
+        inputs,
+        ReadableCheck::ById(readable),
+        targets,
+        true,
+        check,
+        None,
+    )
+}
+
+/// Resolve an ontology's import edges, checking and admitting work before each
+/// graph or import is collected and before decoding its IRI.
+pub fn resolve_closure_admitted(
+    snap: &Snapshot,
+    inputs: &Inputs,
+    readable: &dyn Fn(Id) -> bool,
+    targets: &ImportTargets,
+    check: &dyn Fn() -> sparkles_core::Result<()>,
+    admit: &dyn Fn(usize) -> sparkles_core::Result<()>,
+) -> anyhow::Result<(Resolved, Vec<ImportEdge>)> {
+    closure(
+        snap,
+        inputs,
+        ReadableCheck::ById(readable),
+        targets,
+        false,
+        &|| check().map_err(Into::into),
+        Some((check, admit)),
+    )
+}
+
+type EdgeAdmission<'a> = (
+    &'a dyn Fn() -> sparkles_core::Result<()>,
+    &'a dyn Fn(usize) -> sparkles_core::Result<()>,
+);
+
+fn imports_in_admitted(
+    snap: &Snapshot,
+    graph: Id,
+    warnings: &mut Vec<String>,
+    (check, admit): EdgeAdmission<'_>,
+) -> sparkles_core::Result<Vec<String>> {
+    let Some(predicate) = snap.lookup_iri(OWL_IMPORTS) else {
+        return Ok(Vec::new());
+    };
+    let mut out = Vec::new();
+    let mut visited = 0usize;
+    let mut visit = |key: [u64; 4]| -> sparkles_core::Result<()> {
+        visited += 1;
+        if visited.is_multiple_of(4096) {
+            check()?;
+        }
+        let quad = Perm::Pos.to_quad(&key);
+        if quad[3] != graph {
+            return Ok(());
+        }
+        let peak = std::cell::Cell::new(0usize);
+        let cover = |bytes: usize| {
+            admit(bytes.saturating_sub(peak.get()))?;
+            peak.set(peak.get().max(bytes));
+            Ok(())
+        };
+        let term = snap.term_controlled_owned(
+            quad[2],
+            &mut |old, new| cover(old.saturating_add(new)),
+            &mut |_| Ok(()),
+            &mut |scratch, key| cover(scratch.saturating_add(256 + key.saturating_mul(8))),
+            &mut || check(),
+        )?;
+        match term {
+            Some(Term::NamedNode(name)) => out.push(name.into_string()),
+            Some(term) => {
+                warnings.push(format!("owl:imports {term} is not an IRI and was ignored"))
+            }
+            None => {}
+        }
+        Ok(())
+    };
+    snap.scan(Perm::Pos, &[predicate.0], |chunk| {
+        check()?;
+        match chunk {
+            Chunk::Block(block, start, end) => {
+                for index in start..end {
+                    visit(block.key(index))?;
+                }
+            }
+            Chunk::Row(key) => visit(key)?,
+        }
+        Ok(true)
+    })?;
+    Ok(out)
+}
+
+fn closure(
+    snap: &Snapshot,
+    inputs: &Inputs,
+    readable: ReadableCheck<'_>,
+    targets: &ImportTargets,
+    strict: bool,
+    check: &dyn Fn() -> anyhow::Result<()>,
+    admission: Option<EdgeAdmission<'_>>,
+) -> anyhow::Result<(Resolved, Vec<ImportEdge>)> {
+    let admit = |bytes: usize| -> anyhow::Result<()> {
+        if let Some((_, admit)) = admission {
+            admit(bytes)?;
+        }
+        Ok(())
+    };
+    let present = |g: &GraphRef| -> anyhow::Result<Option<Id>> {
+        if strict {
+            g.try_id(snap)
+                .with_context(|| format!("testing the graph <{}> for quads", g.as_str()))
+        } else {
+            Ok(g.id(snap))
+        }
+    };
+    let id = |g: &GraphRef| -> anyhow::Result<Option<Id>> {
+        match readable {
+            ReadableCheck::ByRef(allow) => {
+                if !allow(g) {
+                    return Ok(None);
+                }
+                present(g)
+            }
+            ReadableCheck::ById(allow) => Ok(present(g)?.filter(|i| allow(*i))),
+        }
+    };
+    check()?;
+    for graph in inputs.data_graphs.iter().chain(&inputs.ontology_graphs) {
+        admit(256 + graph.as_str().len() * 4)?;
+    }
     let mut r = Resolved {
         graphs: inputs.configured(),
         ..Default::default()
     };
     let mut edges: Vec<ImportEdge> = Vec::new();
     for g in &r.graphs {
-        if g.id(snap).is_none() {
+        check()?;
+        if present(g)?.is_none() {
             r.warnings
                 .push(format!("the input graph <{}> is empty", g.as_str()));
         }
     }
     if inputs.imports == ImportMode::None {
-        return (r, edges);
+        return Ok((r, edges));
     }
-    let exists = |name: &str| id(&GraphRef::Named(name.to_string())).is_some();
+    let exists = |name: &str| -> anyhow::Result<bool> {
+        Ok(id(&GraphRef::Named(name.to_string()))?.is_some())
+    };
     // import IRI → what it resolved to, so a second importer gets the same edge
     let mut seen: BTreeMap<String, (Vec<String>, Option<Via>)> = BTreeMap::new();
     let mut stopped = false;
     let mut i = 0;
     while i < r.graphs.len() {
+        check()?;
+        admit(64 + r.graphs[i].as_str().len())?;
         let from = r.graphs[i].clone();
-        let Some(g) = id(&from) else {
+        let Some(g) = id(&from)? else {
             i += 1;
             continue;
         };
         i += 1;
+        check()?;
         let mut warnings = Vec::new();
-        for iri in imports_in(snap, g, &mut warnings) {
+        let imports = match admission {
+            Some(admission) => imports_in_admitted(snap, g, &mut warnings, admission)?,
+            None => imports_in(snap, g, &mut warnings, strict)?,
+        };
+        for iri in imports {
+            check()?;
+            admit(384 + 4 * from.as_str().len() + 8 * iri.len())?;
             if let Some((graphs, via)) = seen.get(&iri) {
+                admit(graphs.iter().map(|g| 48 + g.len()).sum())?;
                 edges.push(ImportEdge {
                     from: from.clone(),
                     iri,
@@ -541,23 +1534,34 @@ pub fn resolve_closure(
                 continue;
             }
             let location = inputs.location_mapping.map(&iri);
-            let (graphs, via): (Vec<String>, Option<Via>) = match targets.map.get(&iri) {
-                Some(g) if exists(g) => (vec![g.clone()], Some(Via::Map)),
-                _ if exists(&iri) => (vec![iri.clone()], Some(Via::Graph)),
-                _ if location != iri && exists(&location) => {
-                    (vec![location.clone()], Some(Via::Graph))
+            if location != iri {
+                admit(128 + location.len() * 4)?;
+            }
+            let mapped = match targets.map.get(&iri) {
+                Some(g) => {
+                    admit(256 + g.len() * 8)?;
+                    exists(g)?.then(|| g.clone())
                 }
-                _ => {
-                    let found: Vec<String> = targets
-                        .resources
-                        .get(&iri)
-                        .map(|v| v.iter().filter(|g| exists(g)).cloned().collect())
-                        .unwrap_or_default();
-                    if found.is_empty() {
-                        (found, None)
-                    } else {
-                        (found, Some(Via::Resource))
+                _ => None,
+            };
+            let (graphs, via): (Vec<String>, Option<Via>) = if let Some(g) = mapped {
+                (vec![g], Some(Via::Map))
+            } else if exists(&iri)? {
+                (vec![iri.clone()], Some(Via::Graph))
+            } else if location != iri && exists(&location)? {
+                (vec![location.clone()], Some(Via::Graph))
+            } else {
+                let mut found: Vec<String> = Vec::new();
+                for g in targets.resources.get(&iri).into_iter().flatten() {
+                    admit(256 + g.len() * 8)?;
+                    if exists(g)? {
+                        found.push(g.clone());
                     }
+                }
+                if found.is_empty() {
+                    (found, None)
+                } else {
+                    (found, Some(Via::Resource))
                 }
             };
             if graphs.is_empty() {
@@ -586,7 +1590,7 @@ pub fn resolve_closure(
         r.warnings.extend(warnings);
     }
     mark_cycles(&mut edges);
-    (r, edges)
+    Ok((r, edges))
 }
 
 /// Mark the edges whose target graphs reach their importing graph.
@@ -627,6 +1631,31 @@ pub struct Fetched {
     pub warnings: Vec<String>,
 }
 
+fn push_fetch_warning(
+    out: &mut Fetched,
+    held: &mut Held,
+    warning: std::fmt::Arguments<'_>,
+) -> anyhow::Result<()> {
+    use std::fmt::Write;
+    #[derive(Default)]
+    struct Len(usize);
+    impl Write for Len {
+        fn write_str(&mut self, s: &str) -> std::fmt::Result {
+            self.0 = self.0.saturating_add(s.len());
+            Ok(())
+        }
+    }
+    let mut len = Len::default();
+    len.write_fmt(warning)?;
+    // Cover vector growth and temporary copies while the fetch is active.
+    held.try_grow(len.0.saturating_mul(2).saturating_add(128))
+        .map_err(|e| crate::query::memory_error(e, "keeping import warnings"))?;
+    let mut text = String::with_capacity(len.0);
+    text.write_fmt(warning)?;
+    out.warnings.push(text);
+    Ok(())
+}
+
 /// Whether a location is a document `LOAD` can read.
 fn fetchable(location: &str) -> bool {
     ["http://", "https://", "file:"]
@@ -643,70 +1672,500 @@ fn fetchable(location: &str) -> bool {
 /// outbound policy, the file-load rules, the timeouts and the response ceiling of `opts`
 /// apply, and all the fetches share one request budget. A refused destination, a spent
 /// budget, a timeout or a cancellation fails the call; another failure is a warning.
+/// The returned report is owned by the application. Use [`fetch_imports_admitted`]
+/// when an engine operation holds the report while doing additional budgeted work.
 pub fn fetch_imports(
     store: &Store,
     inputs: &Inputs,
     refresh: &[String],
     opts: &sparkles_core::sparql::QueryOptions,
 ) -> anyhow::Result<Fetched> {
+    fetch_imports_admitted(store, inputs, refresh, opts).map(|(fetched, _)| fetched)
+}
+
+/// Live work credit for the backing of a fetch report.
+#[derive(Debug)]
+pub struct FetchMemory {
+    bytes: usize,
+    _lease: Option<sparkles_budget::MemoryLease>,
+}
+
+impl FetchMemory {
+    fn new(fetched: &Fetched, held: Held) -> Self {
+        let bytes = [&fetched.fetched, &fetched.warnings]
+            .into_iter()
+            .map(|strings| {
+                strings.capacity() * size_of::<String>()
+                    + strings.iter().map(String::capacity).sum::<usize>()
+            })
+            .sum();
+        Self {
+            bytes,
+            _lease: held.into_parent_lease(bytes),
+        }
+    }
+
+    pub fn bytes(&self) -> usize {
+        self.bytes
+    }
+}
+
+/// Fetch imports and return their report with the exact credit for its backing.
+/// Hold the credit while using the report in an engine operation.
+pub fn fetch_imports_admitted(
+    store: &Store,
+    inputs: &Inputs,
+    refresh: &[String],
+    opts: &sparkles_core::sparql::QueryOptions,
+) -> anyhow::Result<(Fetched, FetchMemory)> {
+    fetch_imports_with_load(store, inputs, refresh.iter(), opts, |_, update, opts| {
+        sparkles_core::sparql::update::update(store, update, opts).map(|_| ())
+    })
+}
+
+/// Fetch with a caller that tracks the identity of each independent LOAD.
+#[doc(hidden)]
+pub fn fetch_imports_with_load<'a>(
+    store: &Store,
+    inputs: &Inputs,
+    refresh: impl Iterator<Item = &'a String>,
+    opts: &sparkles_core::sparql::QueryOptions,
+    execute: impl FnMut(&str, &str, &sparkles_core::sparql::QueryOptions) -> sparkles_core::Result<()>,
+) -> anyhow::Result<(Fetched, FetchMemory)> {
+    fetch_imports_with_names(store, inputs, refresh, opts, execute)
+}
+
+/// Fetch using names whose backing may be shared with a materialization record.
+#[doc(hidden)]
+pub fn fetch_imports_with_names(
+    store: &Store,
+    inputs: &Inputs,
+    refresh: impl Iterator<Item = impl AsRef<str>>,
+    opts: &sparkles_core::sparql::QueryOptions,
+    mut execute: impl FnMut(
+        &str,
+        &str,
+        &sparkles_core::sparql::QueryOptions,
+    ) -> sparkles_core::Result<()>,
+) -> anyhow::Result<(Fetched, FetchMemory)> {
+    let mut refresh = refresh.peekable();
+    let parent = opts
+        .grant
+        .as_ref()
+        .map(|grant| grant.report_memory_parent())
+        .or_else(|| opts.pool.as_ref().map(|pool| pool.work_parent()));
+    let budget = Budget::with_parent(opts.max_memory_bytes.map(|bytes| bytes as usize), parent);
+    let mut report = Held::new(&budget);
     let mut out = Fetched::default();
     if inputs.imports != ImportMode::Fetch {
-        if !refresh.is_empty() {
-            out.warnings
-                .push("imports are fetched only with imports: fetch; nothing was refreshed".into());
+        if refresh.peek().is_some() {
+            push_fetch_warning(
+                &mut out,
+                &mut report,
+                format_args!("imports are fetched only with imports: fetch; nothing was refreshed"),
+            )?;
         }
-        return Ok(out);
+        drop(budget);
+        let memory = FetchMemory::new(&out, report);
+        return Ok((out, memory));
     }
     let mut opts = opts.clone();
     opts.outbound_budget = Some(sparkles_core::outbound::RequestBudget::new(&opts.outbound));
+    let deadline = opts
+        .timeout
+        .and_then(|timeout| std::time::Instant::now().checked_add(timeout))
+        .into_iter()
+        .chain(opts.deadline)
+        .min();
+    opts.deadline = deadline;
+    let mut check = || -> anyhow::Result<()> {
+        if opts
+            .cancel
+            .as_ref()
+            .is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Relaxed))
+        {
+            return Err(sparkles_core::Error::Cancelled.into());
+        }
+        if let Some(cancellation) = &opts.cancellation {
+            cancellation.check()?;
+        }
+        if deadline.is_some_and(|deadline| std::time::Instant::now() >= deadline) {
+            return Err(sparkles_core::Error::Timeout.into());
+        }
+        Ok(())
+    };
+    let mut held = Held::new(&budget);
     let mut attempted: BTreeSet<String> = BTreeSet::new();
     // `Ok(true)`: a new attempt (whatever its outcome)
     let mut load = |iri: &str, location: &str, replace: bool, out: &mut Fetched| {
-        if !attempted.insert(iri.to_string()) {
+        if attempted.contains(iri) {
             return Ok(false);
         }
+        held.try_grow(iri.len().saturating_mul(3) + 256)
+            .map_err(|e| crate::query::memory_error(e, "tracking fetched imports"))?;
+        attempted.insert(iri.to_string());
+        let _load = Held::try_new_exact(
+            &budget,
+            location.len().saturating_add(iri.len().saturating_mul(3)) + 256,
+        )
+        .map_err(|e| crate::query::memory_error(e, "staging an import load"))?;
         if !fetchable(location) || oxrdf::NamedNode::new(location).is_err() {
-            out.warnings.push(format!(
-                "owl:imports <{iri}>: <{location}> is not an http, https or file URL"
-            ));
+            push_fetch_warning(
+                out,
+                &mut report,
+                format_args!("owl:imports <{iri}>: <{location}> is not an http, https or file URL"),
+            )?;
             return Ok(true);
         }
+        // LOAD commits independently. Reserve the successful report entry and
+        // its vector growth while failure can still leave the graph untouched.
+        let success = Held::try_new_exact(&budget, iri.len().saturating_mul(2) + 128)
+            .map_err(|e| crate::query::memory_error(e, "keeping fetched imports"))?;
         let u = if replace {
             format!("DROP SILENT GRAPH <{iri}> ; LOAD <{location}> INTO GRAPH <{iri}>")
         } else {
             format!("LOAD <{location}> INTO GRAPH <{iri}>")
         };
-        match sparkles_core::sparql::update::update(store, &u, &opts) {
-            Ok(_) => {
+        let load_opts = sparkles_core::sparql::QueryOptions {
+            max_memory_bytes: opts.max_memory_bytes.map(|_| budget.available() as u64),
+            ..opts.clone()
+        };
+        let error = match execute(iri, &u, &load_opts) {
+            Ok(()) => {
                 tracing::info!(import = iri, location, "fetched an import");
+                report.absorb(success);
                 out.fetched.push(iri.to_string());
-                Ok(true)
+                return Ok(true);
             }
-            Err(
-                e @ (sparkles_core::Error::NotPermitted(_)
-                | sparkles_core::Error::BudgetExceeded(_)
-                | sparkles_core::Error::Timeout
-                | sparkles_core::Error::Cancelled),
-            ) => Err(anyhow::Error::new(e).context(format!("fetching owl:imports <{iri}>"))),
-            Err(e) => {
-                out.warnings
-                    .push(format!("owl:imports <{iri}> could not be fetched: {e}"));
+            Err(error) => error,
+        };
+        drop(success);
+        match error {
+            e @ (sparkles_core::Error::NotPermitted(_)
+            | sparkles_core::Error::BudgetExceeded(_)
+            | sparkles_core::Error::Timeout
+            | sparkles_core::Error::Cancelled) => {
+                Err(anyhow::Error::new(e).context(format!("fetching owl:imports <{iri}>")))
+            }
+            e => {
+                push_fetch_warning(
+                    out,
+                    &mut report,
+                    format_args!("owl:imports <{iri}> could not be fetched: {e}"),
+                )?;
                 Ok(true)
             }
         }
     };
     for iri in refresh {
-        let location = inputs.location_mapping.map(iri);
-        load(iri, &location, true, &mut out)?;
+        let iri = iri.as_ref();
+        let ctrl = Control {
+            budget: &budget,
+            check: std::cell::RefCell::new(&mut check),
+        };
+        let mapped = inputs
+            .location_mapping
+            .map_controlled(iri, &ctrl)
+            .map_err(import_discovery_error)?;
+        load(
+            iri,
+            mapped.as_ref().map_or(iri, |(name, _)| name),
+            true,
+            &mut out,
+        )?;
     }
     loop {
-        let r = resolve(&store.snapshot(), inputs);
+        let mut missing = MissingImports {
+            names: Vec::new(),
+            held: Held::new(&budget),
+        };
+        resolve_inputs_controlled_inner(
+            &store.snapshot(),
+            inputs,
+            None,
+            None,
+            Some(&mut missing),
+            &budget,
+            &mut check,
+        )
+        .map_err(import_discovery_error)?;
         let mut tried = false;
-        for i in r.imports.iter().filter(|i| i.graph.is_none()) {
-            tried |= load(&i.iri, i.source(), false, &mut out)?;
+        for iri in &missing.names {
+            let ctrl = Control {
+                budget: &budget,
+                check: std::cell::RefCell::new(&mut check),
+            };
+            let mapped = inputs
+                .location_mapping
+                .map_controlled(iri, &ctrl)
+                .map_err(import_discovery_error)?;
+            tried |= load(
+                iri,
+                mapped.as_ref().map_or(iri, |(name, _)| name),
+                false,
+                &mut out,
+            )?;
         }
         if !tried {
-            return Ok(out);
+            break;
         }
+    }
+    drop(attempted);
+    drop(held);
+    drop(budget);
+    let memory = FetchMemory::new(&out, report);
+    Ok((out, memory))
+}
+
+fn import_discovery_error(error: anyhow::Error) -> anyhow::Error {
+    match BudgetFailure::from_anyhow(&error) {
+        Some(failure) => crate::query::memory_error(failure, "resolving imports").into(),
+        None => error,
+    }
+}
+
+#[cfg(test)]
+mod controlled_budget_tests {
+    use super::*;
+    use crate::budget::{Budget, BudgetFailure, Held, WorkingWarnings, table_bytes};
+
+    #[test]
+    fn admitted_fetch_returns_discovery_and_load_scratch_before_report_drop() {
+        use sparkles_core::sparql::{QueryOptions, pool::QueryPool};
+        let store = Store::in_memory(Default::default());
+        let iri = format!("urn:import:{}", "x".repeat(8192));
+        let seed = format!(
+            "INSERT DATA {{ <urn:source> <http://www.w3.org/2002/07/owl#imports> <{iri}> }}"
+        );
+        sparkles_core::sparql::update::update(&store, &seed, &QueryOptions::default()).unwrap();
+        let mut inputs = Inputs {
+            imports: ImportMode::Fetch,
+            ..Default::default()
+        };
+        inputs
+            .location_mapping
+            .names
+            .insert(iri, "x".repeat(32 << 10));
+        let pool = QueryPool::with_retained_capacity(16 << 20, 1 << 20).unwrap();
+        let opts = QueryOptions {
+            pool: Some(pool.clone()),
+            ..Default::default()
+        };
+
+        let (report, memory) = fetch_imports_admitted(&store, &inputs, &[], &opts).unwrap();
+        assert_eq!(report.warnings.len(), 1);
+        let warning_bytes =
+            report.warnings.capacity() * size_of::<String>() + report.warnings[0].capacity();
+        assert_eq!(memory.bytes(), warning_bytes);
+        assert_eq!(pool.domain_stats().work_reserved, warning_bytes as u64);
+        assert_eq!(pool.domain_stats().retained_reserved, 0);
+        drop(report);
+        drop(memory);
+        assert_eq!(pool.domain_stats().work_reserved, 0);
+    }
+
+    #[test]
+    fn fetched_name_can_refuse_before_load_and_is_available_to_refresh_after_success() {
+        use sparkles_core::{sparql::QueryOptions, store::StoreOptions};
+        let store = Store::in_memory(StoreOptions::default());
+        let iri = format!("urn:import:{}", "x".repeat(8192));
+        let seed = format!(
+            "INSERT DATA {{ <urn:source> <http://www.w3.org/2002/07/owl#imports> <{iri}> }}"
+        );
+        sparkles_core::sparql::update::update(&store, &seed, &QueryOptions::default()).unwrap();
+        let start = store.snapshot().commit;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("import.ttl");
+        std::fs::write(&path, "<urn:s> <urn:p> <urn:first> .").unwrap();
+        let mut inputs = Inputs {
+            imports: ImportMode::Fetch,
+            ..Default::default()
+        };
+        inputs
+            .location_mapping
+            .names
+            .insert(iri.clone(), format!("file://{}", path.display()));
+
+        // Find the first allowance reaching the commit-capable call. The callback
+        // has no side effects, so all probes operate on exactly the same state.
+        let probe = |limit| {
+            let mut called = false;
+            let error = fetch_imports_with_load(
+                &store,
+                &inputs,
+                [].iter(),
+                &QueryOptions {
+                    max_memory_bytes: Some(limit),
+                    ..Default::default()
+                },
+                |_, _, _| {
+                    called = true;
+                    Err(sparkles_core::Error::Cancelled)
+                },
+            )
+            .unwrap_err();
+            (called, error)
+        };
+        let (mut low, mut high) = (0, 1 << 20);
+        assert!(probe(high).0);
+        while high - low > 1 {
+            let mid = (low + high) / 2;
+            if probe(mid).0 {
+                high = mid;
+            } else {
+                low = mid;
+            }
+        }
+        let (called, error) = probe(low);
+        assert!(!called);
+        assert!(
+            format!("{error:#}").contains("keeping fetched imports"),
+            "{error:#}"
+        );
+        assert_eq!(store.snapshot().commit, start);
+        let (report, _) =
+            fetch_imports_admitted(&store, &inputs, &[], &QueryOptions::default()).unwrap();
+        assert_eq!(report.fetched, [iri.as_str()]);
+        assert!(store.snapshot().commit > start);
+
+        std::fs::write(path, "<urn:s> <urn:p> <urn:refreshed> .").unwrap();
+        let (refreshed, _) =
+            fetch_imports_admitted(&store, &inputs, &report.fetched, &QueryOptions::default())
+                .unwrap();
+        assert_eq!(refreshed.fetched, report.fetched);
+        let query = format!("SELECT ?o WHERE {{ GRAPH <{iri}> {{ <urn:s> <urn:p> ?o }} }}");
+        let result =
+            sparkles_core::sparql::query(store.snapshot(), &query, &QueryOptions::default())
+                .unwrap();
+        let rows = result.rows().unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(
+            rows.row(0).unwrap().values()[0]
+                .as_ref()
+                .unwrap()
+                .to_string(),
+            "<urn:refreshed>"
+        );
+    }
+
+    #[test]
+    fn insert_id_set_controlled_uses_hash_table_allocation_sizes() {
+        // First growth (0 -> 3 insertable entries, 4 buckets) requires table_bytes(3, 8) == 52 bytes.
+        let mut set = FxHashSet::default();
+        let tight = Budget::new(Some(51));
+        let mut held = Held::new(&tight);
+        let mut check = || Ok(());
+        let ctrl = Control {
+            budget: &tight,
+            check: std::cell::RefCell::new(&mut check),
+        };
+        let err = insert_id_set_controlled(&mut set, Id(1), &mut held, &ctrl)
+            .expect_err("51-byte budget must refuse 52-byte initial hash table");
+        assert!(BudgetFailure::from_anyhow(&err).is_some());
+        assert_eq!(set.capacity(), 0);
+
+        let exact = Budget::new(Some(52));
+        let mut held = Held::new(&exact);
+        let mut check = || Ok(());
+        let ctrl = Control {
+            budget: &exact,
+            check: std::cell::RefCell::new(&mut check),
+        };
+        assert!(insert_id_set_controlled(&mut set, Id(1), &mut held, &ctrl).unwrap());
+        assert!(insert_id_set_controlled(&mut set, Id(2), &mut held, &ctrl).unwrap());
+        assert!(insert_id_set_controlled(&mut set, Id(3), &mut held, &ctrl).unwrap());
+        assert_eq!(
+            held.bytes(),
+            table_bytes(set.capacity(), std::mem::size_of::<Id>())
+        );
+        assert_eq!(held.bytes(), 52);
+
+        // Second growth (cap 3 -> cap 7, 8 buckets == 88 bytes) must admit both old (52) and
+        // new (88) allocations simultaneously (140 bytes total) before reserving.
+        let mut set_tight2 = FxHashSet::default();
+        let tight2 = Budget::new(Some(139));
+        let mut held2 = Held::new(&tight2);
+        let mut check = || Ok(());
+        let ctrl = Control {
+            budget: &tight2,
+            check: std::cell::RefCell::new(&mut check),
+        };
+        for id in [Id(1), Id(2), Id(3)] {
+            assert!(insert_id_set_controlled(&mut set_tight2, id, &mut held2, &ctrl).unwrap());
+        }
+        let err = insert_id_set_controlled(&mut set_tight2, Id(4), &mut held2, &ctrl)
+            .expect_err("139-byte budget must refuse simultaneous 52 + 88 byte rehash");
+        assert!(BudgetFailure::from_anyhow(&err).is_some());
+        assert_eq!(set_tight2.capacity(), 3);
+
+        let mut set_exact2 = FxHashSet::default();
+        let exact2 = Budget::new(Some(140));
+        let mut held2 = Held::new(&exact2);
+        let mut check = || Ok(());
+        let ctrl = Control {
+            budget: &exact2,
+            check: std::cell::RefCell::new(&mut check),
+        };
+        for id in [Id(1), Id(2), Id(3), Id(4)] {
+            assert!(insert_id_set_controlled(&mut set_exact2, id, &mut held2, &ctrl).unwrap());
+        }
+        assert_eq!(
+            held2.bytes(),
+            table_bytes(set_exact2.capacity(), std::mem::size_of::<Id>())
+        );
+        assert_eq!(held2.bytes(), 88);
+    }
+
+    #[test]
+    fn resolve_session_inputs_retains_graph_vector_credit() {
+        let store = Store::in_memory(Default::default());
+        sparkles_core::sparql::update::update(
+            &store,
+            "INSERT DATA { \
+                <http://ex.org/s> <http://ex.org/p> <http://ex.org/o> . \
+                GRAPH <http://ex.org/g1> { <http://ex.org/s> <http://ex.org/p> <http://ex.org/o> } \
+                GRAPH <http://ex.org/g2> { <http://ex.org/s> <http://ex.org/p> <http://ex.org/o> } \
+                GRAPH <http://ex.org/g3> { <http://ex.org/s> <http://ex.org/p> <http://ex.org/o> } \
+                GRAPH <http://ex.org/g4> { <http://ex.org/s> <http://ex.org/p> <http://ex.org/o> } \
+            }",
+            &Default::default(),
+        )
+        .unwrap();
+        let snap = store.snapshot();
+        let inputs = Inputs {
+            data_graphs: vec![
+                GraphRef::Default,
+                GraphRef::Named("http://ex.org/g1".into()),
+                GraphRef::Named("http://ex.org/g2".into()),
+                GraphRef::Named("http://ex.org/g3".into()),
+                GraphRef::Named("http://ex.org/g4".into()),
+            ],
+            imports: ImportMode::None,
+            ..Default::default()
+        };
+        let budget = Budget::unlimited();
+        let mut warnings = WorkingWarnings::new(&budget);
+        let mut check = || Ok(());
+        let (resolved, graphs_held) = resolve_session_inputs_controlled(
+            &snap,
+            &inputs,
+            None,
+            &mut warnings,
+            &budget,
+            &mut check,
+        )
+        .unwrap();
+        let expected = resolved.capacity() * std::mem::size_of::<Id>();
+        assert!(expected >= 5 * std::mem::size_of::<Id>());
+        assert_eq!(graphs_held.bytes(), expected);
+        assert_eq!(
+            budget.used(),
+            expected,
+            "resolved graph vector lost its budget credit on return (used={}, expected={expected})",
+            budget.used()
+        );
+        drop(resolved);
+        drop(graphs_held);
+        assert_eq!(budget.used(), 0);
     }
 }

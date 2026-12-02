@@ -710,6 +710,8 @@ pub struct TestHooks {
     pub waiting: Option<TestHook>,
     /// when a live query starts coalescing events
     pub coalescing: Option<TestHook>,
+    /// when a co-editing stream has an event to send, before it checks access again
+    pub coedit_emit: Option<TestHook>,
 }
 
 /// The auth state of a server: the current policy, the token and session stores, the
@@ -743,6 +745,9 @@ pub struct Auth {
     pub metrics: AuthMetrics,
     /// seconds added to the clock (tests)
     clock_offset: AtomicI64,
+    /// The fixed wall-clock sample for tests that advance time explicitly.
+    #[cfg(test)]
+    frozen_clock: std::sync::OnceLock<i64>,
     untrusted_warned: Mutex<Option<Instant>>,
     /// interleavings that tests run inside authentication
     #[cfg(test)]
@@ -803,6 +808,8 @@ impl Auth {
             cli: super::grants::CliGrants::open(dir.join("device-grants.json"), now)?,
             metrics: AuthMetrics::default(),
             clock_offset: AtomicI64::new(0),
+            #[cfg(test)]
+            frozen_clock: std::sync::OnceLock::new(),
             untrusted_warned: Mutex::new(None),
             #[cfg(test)]
             hooks: Mutex::new(TestHooks::default()),
@@ -831,6 +838,10 @@ impl Auth {
 
     /// Unix seconds (with the test clock offset).
     pub fn now(&self) -> i64 {
+        #[cfg(test)]
+        if let Some(&now) = self.frozen_clock.get() {
+            return now + self.clock_offset.load(Ordering::Relaxed);
+        }
         store::unix_now() + self.clock_offset.load(Ordering::Relaxed)
     }
 
@@ -881,6 +892,12 @@ impl Auth {
     #[cfg(test)]
     pub fn verifications_per_client(&self) -> usize {
         self.argon.per_client
+    }
+
+    /// Freeze the wall-clock sample so only explicit advances move the clock (tests).
+    #[cfg(test)]
+    pub fn freeze_clock(&self) {
+        self.frozen_clock.get_or_init(store::unix_now);
     }
 
     /// Move the clock forward (tests).
@@ -999,8 +1016,8 @@ impl Auth {
 
     /// The configured user `name` as a principal, without a credential, for work the
     /// server does as that user, such as reading a GraphRAG build's projection as its
-    /// `principal` (spec C22 §6). `None` when the policy has no such user.
-    #[cfg_attr(not(test), allow(dead_code))]
+    /// `principal` (spec C22 §6), or re-checking a vocabulary approver's roles (spec
+    /// U12). `None` when the policy has no such user.
     pub fn user_principal(&self, name: &str) -> Option<Principal> {
         let policy = self.policy.load_full();
         let u = policy.users.get(name)?;
@@ -1017,6 +1034,22 @@ impl Auth {
                 },
             ),
         )
+    }
+
+    /// A configured token by its public identifier for authorization of durable
+    /// effects performed on its behalf. This does not authenticate a request.
+    pub fn configured_token_principal(&self, id: &str) -> Option<Principal> {
+        let policy = self.policy.load();
+        let token = policy.static_tokens.values().find(|token| token.id == id)?;
+        if token.expires.is_some_and(|expires| expires <= self.now()) {
+            return None;
+        }
+        Some(Principal::new(
+            Kind::Token,
+            id,
+            Scheme::None,
+            Access::of(token.grants.clone()),
+        ))
     }
 
     /// The anonymous principal of the current policy.

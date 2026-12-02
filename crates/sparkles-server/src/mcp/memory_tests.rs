@@ -443,7 +443,12 @@ fn put_query(server: &McpServer, ds: &str, name: &str, def: Value) {
     let ds = server.state.datasets()[ds].clone();
     let d: sparkles::stored::Definition = serde_json::from_value(def).unwrap();
     ds.queries
-        .put(name, d, sparkles::stored::Change::default())
+        .put(
+            name,
+            d,
+            sparkles::stored::Change::default(),
+            sparkles::stored::Viewer::TRUSTED,
+        )
         .unwrap();
 }
 
@@ -1338,6 +1343,7 @@ fn link_evidence_counts_and_details_remain_in_the_query_view() {
             grant: None,
 
             preparation: None,
+            stored_writes: None,
         };
         let args = json!({"dataset":"t","mentions":[{"text":"Berlin"}],"evidence":true});
         match server
@@ -1349,7 +1355,7 @@ fn link_evidence_counts_and_details_remain_in_the_query_view() {
             .unwrap()
         {
             Outcome::Structured(value) => value,
-            Outcome::Text(_) => panic!("expected structured link result"),
+            Outcome::Text(_) | Outcome::Retained(_) => panic!("expected structured link result"),
         }
     };
     let full = read(Principal::local());
@@ -1416,10 +1422,11 @@ async fn link_evidence_review_does_not_certify_rdfs_expanded_inventory() {
     )
     .unwrap();
     // MCP enables its query reasoning defaults when materialization is configured.
-    *ds.reasoning.write() = Some(sparkles::reasoning::ReasoningRecord {
+    ds.set_reasoning(Some(sparkles::reasoning::ReasoningRecord {
         profile: "rdfs".into(),
         ..Default::default()
-    });
+    }))
+    .unwrap();
     let mut c = Client::start(server);
     let answer = c.text("sparql_query", json!({"query":r#"ASK { <urn:item> <http://www.w3.org/2000/01/rdf-schema#label> "Berlin"@de }"#})).await;
     assert!(
@@ -1532,6 +1539,7 @@ fn link_evidence_limits_large_term_construction_across_repeated_mentions() {
         grant: None,
 
         preparation: None,
+        stored_writes: None,
     };
     let args = json!({"dataset":"t","mentions":vec![json!({"text":"Berlin"}); MENTIONS],"evidence":true,"timeoutSeconds":600});
     let (result, observation) = crate::mcp::memory::evidence_probe::measure(|| {
@@ -1587,6 +1595,7 @@ fn link_evidence_escaped_terms_keep_identity_and_exact_byte_acceptance() {
             grant: None,
 
             preparation: None,
+            stored_writes: None,
         };
         let args = json!({"dataset":"t","mentions":[{"text":"Berlin"}],"evidence":evidence});
         server
@@ -1597,7 +1606,7 @@ fn link_evidence_escaped_terms_keep_identity_and_exact_byte_acceptance() {
             )
             .map(|outcome| match outcome {
                 Outcome::Structured(value) => value,
-                Outcome::Text(_) => panic!("expected structured evidence"),
+                Outcome::Text(_) | Outcome::Retained(_) => panic!("expected structured evidence"),
             })
     };
     let plain = read(&server, false).unwrap();

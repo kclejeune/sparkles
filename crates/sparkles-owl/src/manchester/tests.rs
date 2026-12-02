@@ -736,3 +736,639 @@ proptest! {
         let _ = data_range(&s, &v);
     }
 }
+
+#[test]
+fn punned_property_choose_prefers_exact_match_over_folded_across_kinds() {
+    // Regression test for R3-1 / R4: `ex:p` is both an object property and a data property;
+    // `right` matches a data property exactly while `RIGHT` matches an object property only
+    // after case folding. Exact match across all candidate property kinds must outrank a
+    // folded object-property match in both unbounded and bounded parsers.
+    let mut v = Vocabulary::new([("ex", "http://ex.org/")]);
+    v.add_entity(Entity::ObjectProperty(ObjectProperty::new(
+        "http://ex.org/p",
+    )));
+    v.add_entity(Entity::DataProperty(DataProperty::new("http://ex.org/p")));
+    v.add_entity(Entity::ObjectProperty(ObjectProperty::new(
+        "http://ex.org/RIGHT",
+    )));
+    v.add_entity(Entity::DataProperty(DataProperty::new(
+        "http://ex.org/right",
+    )));
+
+    let expected = Axiom::new(AxiomKind::SubDataPropertyOf(
+        DataProperty::new("http://ex.org/p"),
+        DataProperty::new("http://ex.org/right"),
+    ));
+    assert_eq!(axiom("ex:p SubPropertyOf right", &v).unwrap(), expected);
+    assert_eq!(
+        axiom_bounded("ex:p SubPropertyOf right", &v, 4096)
+            .unwrap()
+            .0,
+        expected
+    );
+}
+
+#[test]
+fn bounded_diagnostics_omit_candidates_and_bound_long_ontology_labels() {
+    // Regression test for R3-2 / R4: ambiguous and wrong-kind errors in bounded mode must
+    // not copy full ontology labels into the error message or clone them into `candidates`.
+    let mut v = Vocabulary::new([("ex", "http://ex.org/")]);
+    let huge_label_a = format!("Alpha {}", "A".repeat(20_000));
+    let huge_label_b = format!("Beta {}", "B".repeat(20_000));
+    v.add_entity(Entity::Class(Class::new("http://ex.org/a/Dup")));
+    v.add_label("http://ex.org/a/Dup", &huge_label_a);
+    v.add_entity(Entity::Class(Class::new("http://ex.org/b/Dup")));
+    v.add_label("http://ex.org/b/Dup", &huge_label_b);
+    v.add_entity(Entity::ObjectProperty(ObjectProperty::new(
+        "http://ex.org/ObjP",
+    )));
+    v.add_label("http://ex.org/ObjP", &huge_label_a);
+
+    // Unbounded parser retains rich candidates.
+    let rich_err = class_expression("Dup", &v).unwrap_err();
+    assert_eq!(rich_err.kind, ErrorKind::Ambiguous);
+    assert_eq!(rich_err.candidates.len(), 2);
+
+    // Bounded parser bounds message and omits unused candidates.
+    let BoundedError::Parse { error: amb_err, .. } =
+        class_expression_bounded("Dup", &v, 4096).unwrap_err()
+    else {
+        panic!("expected bounded ambiguous parse error");
+    };
+    assert_eq!(amb_err.kind, ErrorKind::Ambiguous);
+    assert!(
+        amb_err.candidates.is_empty(),
+        "bounded diagnostics must omit unused candidates"
+    );
+    assert!(
+        amb_err.message.len() <= 512,
+        "bounded ambiguous message too long: {}",
+        amb_err.message.len()
+    );
+    assert!(
+        amb_err.message.capacity() <= 640,
+        "bounded ambiguous message over-allocated: {}",
+        amb_err.message.capacity()
+    );
+
+    let BoundedError::Parse {
+        error: kind_err, ..
+    } = class_expression_bounded("ObjP", &v, 4096).unwrap_err()
+    else {
+        panic!("expected bounded kind parse error");
+    };
+    assert_eq!(kind_err.kind, ErrorKind::Kind);
+    assert!(
+        kind_err.candidates.is_empty(),
+        "bounded kind diagnostics must omit unused candidates"
+    );
+    assert!(kind_err.message.len() <= 512);
+}
+
+#[test]
+fn bounded_syntax_errors_stay_within_512_byte_limit() {
+    // Regression test for R5-P2: syntax errors (`done`, `expected`, invalid IRI, invalid
+    // number, invalid language tag) must never format unbounded token/IRI/literal text.
+    let mut v = Vocabulary::new([
+        ("ex", "http://ex.org/"),
+        ("bad", &format!("not a valid scheme/{}/", "b".repeat(4_000))),
+    ]);
+    v.add_entity(Entity::Class(Class::new("http://ex.org/Short")));
+    v.add_entity(Entity::AnnotationProperty(AnnotationProperty::new(
+        "http://ex.org/ann",
+    )));
+
+    // 1. Long trailing word in `done()` after resolving only a short class.
+    let long_trailing = format!("Short {}", "w".repeat(10_000));
+    let BoundedError::Parse { error: e_done, .. } =
+        class_expression_bounded(&long_trailing, &v, 256).unwrap_err()
+    else {
+        panic!("expected syntax error for long trailing word");
+    };
+    assert_eq!(e_done.kind, ErrorKind::Syntax);
+    assert!(
+        e_done.message.len() <= 512,
+        "done msg: {}",
+        e_done.message.len()
+    );
+    assert!(
+        e_done.message.capacity() <= 640,
+        "done cap: {}",
+        e_done.message.capacity()
+    );
+    assert!(e_done.message.contains("does not continue"));
+
+    // 2. Long unexpected string literal in `expected()` (also tests debug-escape streaming).
+    let long_str = format!("Short and \"{}\"", "q\n".repeat(5_000));
+    let BoundedError::Parse { error: e_exp, .. } =
+        class_expression_bounded(&long_str, &v, 256).unwrap_err()
+    else {
+        panic!("expected syntax error for long unexpected literal");
+    };
+    assert_eq!(e_exp.kind, ErrorKind::Syntax);
+    assert!(
+        e_exp.message.len() <= 512,
+        "expected msg: {}",
+        e_exp.message.len()
+    );
+    assert!(
+        e_exp.message.capacity() <= 640,
+        "expected cap: {}",
+        e_exp.message.capacity()
+    );
+
+    // 3. Long invalid expanded IRI in `resolve()` and `iri()`.
+    let BoundedError::Parse { error: e_iri, .. } =
+        class_expression_bounded("bad:X", &v, 10_000).unwrap_err()
+    else {
+        panic!("expected syntax error for invalid expanded IRI");
+    };
+    assert_eq!(e_iri.kind, ErrorKind::Syntax);
+    assert!(
+        e_iri.message.len() <= 512,
+        "iri msg: {}",
+        e_iri.message.len()
+    );
+    assert!(e_iri.message.contains("invalid IRI"));
+
+    let BoundedError::Parse {
+        error: e_ann_iri, ..
+    } = axiom_bounded("ann Domain bad:X", &v, 10_000).unwrap_err()
+    else {
+        panic!("expected syntax error for invalid annotation domain IRI");
+    };
+    assert_eq!(e_ann_iri.kind, ErrorKind::Syntax);
+    assert!(
+        e_ann_iri.message.len() <= 512,
+        "ann iri msg: {}",
+        e_ann_iri.message.len()
+    );
+    assert!(e_ann_iri.message.contains("invalid IRI"));
+
+    // 4. Long invalid number literal and long invalid language tag in `literal()`.
+    let long_num = format!("1{}", "a".repeat(5_000));
+    let BoundedError::Parse { error: e_num, .. } = literal_bounded(&long_num, &v, 256).unwrap_err()
+    else {
+        panic!("expected syntax error for long invalid number");
+    };
+    assert_eq!(e_num.kind, ErrorKind::Syntax);
+    assert!(
+        e_num.message.len() <= 512,
+        "num msg: {}",
+        e_num.message.len()
+    );
+
+    let long_lang = format!("\"hi\"@{}", "a".repeat(5_000));
+    let BoundedError::Parse { error: e_lang, .. } =
+        literal_bounded(&long_lang, &v, 256).unwrap_err()
+    else {
+        panic!("expected syntax error for long invalid language tag");
+    };
+    assert_eq!(e_lang.kind, ErrorKind::Syntax);
+    assert!(
+        e_lang.message.len() <= 512,
+        "lang msg: {}",
+        e_lang.message.len()
+    );
+}
+
+#[test]
+fn lookahead_uses_borrowed_prefix_components_across_hash_boundaries() {
+    // Regression test for R5-P2: `Vocabulary::kinds_concat` must match across short,
+    // 64-byte-boundary, and multi-chunk IRIs without allocating prefix expansions during
+    // punned-property lookahead under a long default namespace.
+    let ns_short = "http://ex.org/";
+    let ns_64 = format!("http://ex.org/{}/", "a".repeat(44)); // 14 + 44 + 1 = 59; + "Exact" = 64
+    // Omit a trailing `/`/`#` so `BigDt` is NOT indexed under `self.names` by `local_name`,
+    // forcing both `BigDt` (hit) and `Cls` (miss) through the empty-prefix fallback stage.
+    let ns_long = format!("http://ex.org/{}_", "z".repeat(20_000));
+    let dt_64 = format!("{ns_64}Exact");
+    assert_eq!(dt_64.len(), 64);
+    let dt_long = format!("{ns_long}BigDt");
+
+    let mut v = Vocabulary::new([
+        ("ex", ns_short),
+        ("b64", ns_64.as_str()),
+        ("", ns_long.as_str()),
+    ]);
+    v.add_entity(Entity::ObjectProperty(ObjectProperty::new(
+        "http://ex.org/p",
+    )));
+    v.add_entity(Entity::DataProperty(DataProperty::new("http://ex.org/p")));
+    v.add_entity(Entity::Class(Class::new("http://ex.org/Cls")));
+    v.add_entity(Entity::Datatype(Datatype::new(&dt_64)));
+    v.add_entity(Entity::Datatype(Datatype::new(&dt_long)));
+
+    assert_eq!(v.kinds_concat(ns_short, "Cls"), &[EntityKind::Class]);
+    assert_eq!(v.kinds_concat(&ns_64, "Exact"), &[EntityKind::Datatype]);
+    assert_eq!(v.kinds_concat(&ns_long, "BigDt"), &[EntityKind::Datatype]);
+    assert!(v.kinds_concat(&ns_long, "Missing").is_empty());
+
+    // Punned `p some Cls` with a 20 KiB default namespace: `data_ahead` checks `Cls` as a
+    // datatype via `lookup_kinds` without allocating `<default_ns>Cls`, then resolves `Cls`
+    // as an object restriction within a tight 256-byte budget.
+    let (ce_cls, used_cls) = class_expression_bounded("p some Cls", &v, 256).unwrap();
+    assert_eq!(
+        ce_cls,
+        ClassExpression::some(
+            ObjectProperty::new("http://ex.org/p"),
+            Class::new("http://ex.org/Cls"),
+        )
+    );
+    assert!(
+        used_cls < 128,
+        "lookahead must not charge unexpanded default namespace: used={used_cls}"
+    );
+
+    // Prefixed datatype at the exact 64-byte chunk boundary selects the data restriction.
+    let (ce_b64, _) = class_expression_bounded("p some b64:Exact", &v, 256).unwrap();
+    assert_eq!(
+        ce_b64,
+        ClassExpression::DataSomeValuesFrom(
+            vec![DataProperty::new("http://ex.org/p")],
+            DataRange::Datatype(Datatype::new(&dt_64)),
+        )
+    );
+
+    // Datatype reachable via the 20 KiB default namespace: lookahead identifies it as a
+    // datatype without allocating, and actual resolution enforces the budget.
+    let err = class_expression_bounded("p some BigDt", &v, 256).unwrap_err();
+    assert!(
+        matches!(err, BoundedError::Budget { .. }),
+        "resolving 20 KiB datatype via default prefix must still trip budget: {err:?}"
+    );
+    let (ce_big, used_big) = class_expression_bounded("p some BigDt", &v, 30_000).unwrap();
+    assert_eq!(
+        ce_big,
+        ClassExpression::DataSomeValuesFrom(
+            vec![DataProperty::new("http://ex.org/p")],
+            DataRange::Datatype(Datatype::new(&dt_long)),
+        )
+    );
+    assert!(used_big >= dt_long.len());
+}
+
+#[test]
+fn parse_with_stops_during_lex_parse_and_before_return() {
+    let mut v = Vocabulary::new([("ex", "http://ex.org/")]);
+    for i in 0..80 {
+        let iri = format!("http://ex.org/ns{i}/Dup");
+        v.add_entity(Entity::Class(Class::new(&iri)));
+        v.add_label(&iri, &format!("Label {i}"));
+    }
+    v.add_entity(Entity::Class(Class::new("http://ex.org/A")));
+
+    // 1) Stop during lexing of a long token stream
+    let long_expr = (0..120).map(|_| "A").collect::<Vec<_>>().join(" and ");
+    let mut lex_checks = 0usize;
+    let err = parse_with(
+        &long_expr,
+        What::ClassExpression,
+        &v,
+        || {
+            lex_checks += 1;
+            if lex_checks == 2 {
+                Err("stopped-in-lex")
+            } else {
+                Ok(())
+            }
+        },
+        |_| Ok(()),
+    )
+    .unwrap_err();
+    assert_eq!(err, "stopped-in-lex");
+
+    // 2) Stop during ambiguity candidate materialization (never masks stop behind parse error)
+    let mut amb_checks = 0usize;
+    let err = parse_with(
+        "Dup",
+        What::ClassExpression,
+        &v,
+        || {
+            amb_checks += 1;
+            // After lex checks (2) + whole (1) + resolve (1), trip during candidate loop
+            if amb_checks >= 5 {
+                Err("stopped-in-ambiguity")
+            } else {
+                Ok(())
+            }
+        },
+        |_| Ok(()),
+    )
+    .unwrap_err();
+    assert_eq!(err, "stopped-in-ambiguity");
+
+    // 3) Memory admission refusal during ambiguity candidate materialization
+    let mut admitted = 0usize;
+    let err = parse_with(
+        "Dup",
+        What::ClassExpression,
+        &v,
+        || Ok(()),
+        |bytes| {
+            admitted += bytes;
+            if admitted > 1024 {
+                Err("memory-exceeded")
+            } else {
+                Ok(())
+            }
+        },
+    )
+    .unwrap_err();
+    assert_eq!(err, "memory-exceeded");
+
+    // 4) Stop check right before returning success
+    let mut final_checks = 0usize;
+    let mut total_checks = 0usize;
+    parse_with(
+        "A",
+        What::ClassExpression,
+        &v,
+        || {
+            total_checks += 1;
+            Ok::<(), ()>(())
+        },
+        |_| Ok(()),
+    )
+    .unwrap()
+    .unwrap();
+    assert!(total_checks >= 4);
+    let err = parse_with(
+        "A",
+        What::ClassExpression,
+        &v,
+        || {
+            final_checks += 1;
+            if final_checks == total_checks {
+                Err("stopped-before-return")
+            } else {
+                Ok(())
+            }
+        },
+        |_| Ok(()),
+    )
+    .unwrap_err();
+    assert_eq!(err, "stopped-before-return");
+}
+
+#[test]
+fn parse_with_admits_prefixed_annotation_iri_and_stops_during_bucket_lookup() {
+    let long_ns = format!("http://ex.org/{}/", "n".repeat(16_384));
+    let mut v = Vocabulary::new([("ex", "http://ex.org/"), ("big", long_ns.as_str())]);
+    v.add_entity(Entity::AnnotationProperty(AnnotationProperty::new(
+        "http://ex.org/label",
+    )));
+    for i in 0..128 {
+        let iri = format!("http://ex.org/ns{i}/Dup");
+        v.add_entity(Entity::Class(Class::new(&iri)));
+    }
+
+    // 1) Short prefixed annotation range fits lexer budget (< 2 KiB), but its expanded
+    //    16 KiB IRI is rejected by `Parser::iri` BEFORE allocating the expanded string.
+    let mut admitted = 0usize;
+    let err = parse_with(
+        "ex:label Range big:T",
+        What::Axiom,
+        &v,
+        || Ok(()),
+        |bytes| {
+            admitted += bytes;
+            if admitted > 2048 {
+                Err("iri-budget-exceeded")
+            } else {
+                Ok(())
+            }
+        },
+    )
+    .unwrap_err();
+    assert_eq!(err, "iri-budget-exceeded");
+    assert!(
+        admitted > 16_384,
+        "controller must see the full expanded IRI length before expansion: admitted={admitted}"
+    );
+
+    // 2) Large same-name bucket: stop INSIDE `charge_names_budget` while traversing the
+    //    bucket (well before all 128 entities are allocated or ambiguity formatting runs).
+    let mut bucket_admits = 0usize;
+    let err = parse_with(
+        "Dup",
+        What::ClassExpression,
+        &v,
+        || Ok(()),
+        |bytes| {
+            bucket_admits += 1;
+            if bucket_admits >= 5 {
+                Err("stopped-during-bucket-lookup")
+            } else {
+                let _ = bytes;
+                Ok(())
+            }
+        },
+    )
+    .unwrap_err();
+    assert_eq!(err, "stopped-during-bucket-lookup");
+    assert!(
+        bucket_admits < 10,
+        "must stop early during bucket traversal, not after allocating all 128 entities: {bucket_admits}"
+    );
+
+    // Also verify `check()` stops inside `charge_names_budget` on the 32-entry poll stride.
+    let mut checks = 0usize;
+    let err = parse_with(
+        "Dup",
+        What::ClassExpression,
+        &v,
+        || {
+            checks += 1;
+            // lex start (1) + lex end (2) + whole (3) + resolve (4) + bucket idx 0 (5) + idx 32 (6)
+            if checks == 6 {
+                Err("stopped-in-bucket-check")
+            } else {
+                Ok(())
+            }
+        },
+        |_| Ok(()),
+    )
+    .unwrap_err();
+    assert_eq!(err, "stopped-in-bucket-check");
+}
+
+#[test]
+fn parse_with_counts_overlapping_iri_copies_and_polls_punned_lookahead() {
+    let long_ns = format!("http://ex.org/{}/", "n".repeat(16_384));
+    let long_iri = format!("{long_ns}T");
+    let mut v = Vocabulary::new([("ex", "http://ex.org/"), ("big", long_ns.as_str())]);
+    v.add_entity(Entity::Class(Class::new("http://ex.org/C")));
+    v.add_entity(Entity::AnnotationProperty(AnnotationProperty::new(
+        "http://ex.org/label",
+    )));
+    v.add_entity(Entity::ObjectProperty(ObjectProperty::new(&long_iri)));
+    v.add_entity(Entity::DataProperty(DataProperty::new(&long_iri)));
+    v.add_entity(Entity::ObjectProperty(ObjectProperty::new(
+        "http://ex.org/p",
+    )));
+    v.add_entity(Entity::DataProperty(DataProperty::new("http://ex.org/p")));
+    for i in 0..128 {
+        v.add_entity(Entity::Class(Class::new(format!(
+            "http://ex.org/ns{i}/Dup"
+        ))));
+    }
+
+    // 1) Overlapping copies on a punned prefixed property (`big:T` as ObjectProperty +
+    //    DataProperty): budget covers 1 copy (20 KiB) but not expanded + 2 owned entities
+    //    (~48 KiB) -> refuses before constructing the overlapping copies.
+    let mut admitted = 0usize;
+    let err = parse_with(
+        "big:T Range ex:C",
+        What::Axiom,
+        &v,
+        || Ok(()),
+        |bytes| {
+            admitted += bytes;
+            if admitted > 24_000 {
+                Err("overlap-punned-refused")
+            } else {
+                Ok(())
+            }
+        },
+    )
+    .unwrap_err();
+    assert_eq!(err, "overlap-punned-refused");
+    assert!(
+        admitted >= 48_000,
+        "must charge expanded string + both owned entity copies: admitted={admitted}"
+    );
+
+    // 2) Overlapping copies in `Parser::iri` (`ex:label Range big:T`): budget covers 1 copy
+    //    (20 KiB) but not the expanded string + owned NamedNode (~32 KiB).
+    let mut iri_admitted = 0usize;
+    let err = parse_with(
+        "ex:label Range big:T",
+        What::Axiom,
+        &v,
+        || Ok(()),
+        |bytes| {
+            iri_admitted += bytes;
+            if iri_admitted > 24_000 {
+                Err("overlap-annotation-iri-refused")
+            } else {
+                Ok(())
+            }
+        },
+    )
+    .unwrap_err();
+    assert_eq!(err, "overlap-annotation-iri-refused");
+    assert!(
+        iri_admitted >= 32_000,
+        "Parser::iri must charge both expanded string and owned Iri: {iri_admitted}"
+    );
+
+    // 3) Cancellation observed DURING punned-filler `data_ahead` / `lookup_kinds_with`
+    //    before `resolve` even runs on the `Dup` bucket.
+    let mut lookahead_checks = 0usize;
+    let mut lookahead_admits = 0usize;
+    let err = parse_with(
+        "ex:p some Dup",
+        What::ClassExpression,
+        &v,
+        || {
+            lookahead_checks += 1;
+            // After lex + whole + prop resolve of `ex:p`, `data_ahead` enters `lookup_kinds_with`
+            // on the 128-entry `Dup` bucket and polls every 32 entries without admitting `Dup`.
+            if lookahead_checks == 8 {
+                Err("stopped-in-punned-lookahead")
+            } else {
+                Ok(())
+            }
+        },
+        |bytes| {
+            lookahead_admits += bytes;
+            Ok(())
+        },
+    )
+    .unwrap_err();
+    assert_eq!(err, "stopped-in-punned-lookahead");
+    assert!(
+        lookahead_admits < 4096,
+        "must stop during lookahead before admitting the 128-entry Dup bucket: {lookahead_admits}"
+    );
+
+    // 4) Wrong-kind prefixed IRI (`big:OnlyProp` declared only as ObjectProperty, parsed
+    //    as ClassExpression): `by_iri` does not allocate a wasted `Found::Unknown.iri`
+    //    string when `others` is non-empty, so 2 copies (expanded + 1 Entity) are charged.
+    let only_prop_iri = format!("{long_ns}OnlyProp");
+    v.add_entity(Entity::ObjectProperty(ObjectProperty::new(&only_prop_iri)));
+    let mut wrong_kind_admitted = 0usize;
+    let err = parse_with(
+        "big:OnlyProp",
+        What::ClassExpression,
+        &v,
+        || Ok(()),
+        |bytes| {
+            wrong_kind_admitted += bytes;
+            if wrong_kind_admitted > 24_000 {
+                Err("wrong-kind-2copy-refused")
+            } else {
+                Ok(())
+            }
+        },
+    )
+    .unwrap_err();
+    assert_eq!(err, "wrong-kind-2copy-refused");
+    assert!(
+        wrong_kind_admitted >= 32_000,
+        "wrong-kind prefixed lookup must admit expanded + Entity copy before allocation: {wrong_kind_admitted}"
+    );
+
+    // 5) Name-resolved annotation IRI (`ap Domain 'Destination'` with a 16 KiB IRI behind
+    //    the short label): `Parser::iri` moves the resolved `NamedNode` out of `es` without
+    //    cloning the IRI string or the token, so a single admitted copy suffices.
+    let ap_iri = format!("{EX}ap");
+    let dest_iri = format!("{long_ns}Destination");
+    v.add_entity(Entity::AnnotationProperty(AnnotationProperty::new(&ap_iri)));
+    v.add_entity(Entity::Class(Class::new(&dest_iri)));
+    v.add_label(&dest_iri, "Destination");
+    let mut ann_admitted = 0usize;
+    // The admission callback cannot see an unadmitted clone, so the test allocator
+    // counts every byte the parse requests. Inputs are built before measuring.
+    let (parsed, sample) = crate::classify::measure_allocations(|| {
+        parse_with(
+            "ap Domain 'Destination'",
+            What::Axiom,
+            &v,
+            || Ok(()),
+            |bytes| {
+                ann_admitted += bytes;
+                // Tight enough to fail if a second 16 KiB IRI copy were admitted,
+                // while allowing the single admitted resolution of `Destination`.
+                if ann_admitted > 24_000 {
+                    Err("ann-second-copy-exceeded")
+                } else {
+                    Ok(())
+                }
+            },
+        )
+    });
+    let requested = sample.requested_alloc_bytes + sample.requested_realloc_bytes;
+    assert!(
+        requested < 2 * dest_iri.len(),
+        "annotation domain must allocate one resolved IRI copy, not clone it: {requested} bytes requested for a {} byte IRI",
+        dest_iri.len()
+    );
+    let parsed =
+        parsed.expect("annotation domain with moved IRI must fit within single-copy budget");
+    match parsed {
+        Ok(Parsed::Axiom(ax)) => match ax.kind {
+            AxiomKind::AnnotationPropertyDomain(p, dom) => {
+                assert_eq!(p.0.as_str(), ap_iri);
+                assert_eq!(dom.as_str(), dest_iri);
+            }
+            other => panic!("expected AnnotationPropertyDomain, got {other:?}"),
+        },
+        other => panic!("expected Parsed::Axiom, got {other:?}"),
+    }
+    assert!(
+        (16_000..=24_000).contains(&ann_admitted),
+        "annotation domain must admit one resolved IRI copy: {ann_admitted}"
+    );
+}
