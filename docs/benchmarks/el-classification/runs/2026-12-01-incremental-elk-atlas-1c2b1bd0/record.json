@@ -36,7 +36,7 @@
    "go": "fd3f1a9962e4693bd3d62c8e2a4c8f0fadbdae0d8fd4be583ee813e77c68a375",
    "ore": "775064eb6dfee404d8f0b0e8500974eb420006b656f5cf413e05a9b33c2252e7"
   },
-  "raw_archive_sha256": "5bdb475e044aaf582c8bc94865856e2a4dd316e3a5335554c6d83e36f2337497"
+  "raw_archive_sha256": "6cbda0596576c47a33e674cdc66cf34b8922fdef4f30d29993f9bf31e4380148"
  },
  "settings": {
   "parity": {
@@ -88,10 +88,11 @@
     "benchmark lock",
     "heavy-work lock"
    ],
-   "memory_cap": "MemoryMax=12G, MemorySwapMax=2G, OOMPolicy=continue"
+   "memory_cap": "MemoryMax=12G, MemorySwapMax=2G, OOMPolicy=continue",
+   "load_samples": "Not captured in archived sample logs (default run exited before writing load_start/load_end; --no-coverage runner omitted per-sample host/affinity/load fields). Host execution, lock invocations and scope wall/memory peaks are retained in atlas-scope-journal.txt and atlas-invocations.txt."
   }
  },
- "method": "Strict 300-case parity across 298 ORE 2015 EL files, GO 2026-07-26 and ChEBI lite 256 (0:80 on stanley, 80:300 on atlas) comparing kept and fresh Sparkles against kept and fresh ELK 0.6.0 across initial, changed and restored phases (18 checks per case). Matched-host timing on quiet atlas with separate processes per interleaved round, parse and output outside classification timers, covering default coverage:true across 10 roster cases plus 10-edit GO/ChEBI series and a separate --no-coverage confirmation for GO and ChEBI lite.",
+ "method": "Strict 300-case parity across 298 ORE 2015 EL files, GO 2026-07-26 and ChEBI lite 256 (0:80 on stanley, 80:300 on atlas) comparing kept and fresh Sparkles against kept and fresh ELK 0.6.0 across initial, changed and restored phases (18 checks per case). Matched-host timing on atlas under both host locks and 12 GiB systemd scopes with separate processes per interleaved round, parse and output outside classification timers, covering default coverage:true across 10 roster cases plus 10-edit GO/ChEBI series and a separate --no-coverage confirmation for GO and ChEBI lite. Sparkles resets Linux VmHWM after parsing and before each edit; ELK reports cumulative VmHWM through restore. Endpoint loadavg samples were not captured in the archived logs; scope journal receipts are retained.",
  "verification": {
   "roster_cases": 300,
   "ore_el_cases": 298,
@@ -113,7 +114,9 @@
   "timed_processes_default": 384,
   "timed_processes_nocov": 96,
   "timed_sparkles_incremental_edits": 648,
-  "timed_elk_incremental_edits": 648
+  "timed_elk_incremental_edits": 648,
+  "timed_nocov_sparkles_incremental_edits": 480,
+  "timed_nocov_elk_incremental_edits": 480
  },
  "evidence": {
   "archive": "receipts.tar.gz",
@@ -121,6 +124,8 @@
   "sparkles_timing_driver": "wc793_bench.rs.txt",
   "elk_timing_driver": "ElkEditBench.java.txt",
   "timing_runner": "run_timing.py.txt",
-  "method": "../../RESULTS.md#incremental-classification-against-elk-item-793"
+  "method": "../../RESULTS.md#incremental-classification-against-elk-item-793",
+  "scope_journal": "atlas-scope-journal.txt",
+  "invocations": "atlas-invocations.txt"
  }
 }

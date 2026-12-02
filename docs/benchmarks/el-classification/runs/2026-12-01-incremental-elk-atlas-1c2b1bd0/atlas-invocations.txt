@@ -1,0 +1,39 @@
+# Atlas timing invocations and build configuration (item 793)
+
+## 1. Default timing binary build (atlas)
+Source: commit 1c2b1bd0f1a81cb875ac58a7673c4f49c3a2bb3c (tree 39be323095b28e468849a6831c85015b814ec2a6)
+Overlay: wc793_bench.rs.txt (added as crates/sparkles-owl/examples/wc793_bench.rs; library unchanged)
+Command:
+  flock /home/kclejeune/lanes/.heavy.lock \
+    systemd-run --user --scope --unit=wc793-bench-build \
+      -p MemoryMax=12G -p MemorySwapMax=2G -p OOMPolicy=continue \
+      env MBX_LEARNED_INCREMENTAL=false mbx build --locked --release -p sparkles-owl --example wc793_bench
+Binary SHA-256: d0e8e94f0f6c41ef0699d014d2abc7cbf1838471e526678777392d2f4b7f8bdd
+ELK driver build: Temurin 17.0.20+8 javac against ElkClassify.class and the 67 pinned jars (ElkEditBench.class SHA-256 394deb8cfdda927dc4a89b395790682c36bdb325cbe569625609abec7219d561)
+
+## 2. Default timing suite (384 processes, atlas)
+Command:
+  hc run --bg --no-notify --on atlas --cwd /home/kclejeune/lanes/wc-793-atlas/bench --name wc793-atlas-timing \
+    flock /home/kclejeune/lanes/.heavy.lock \
+    flock /home/kclejeune/lanes/.bench.lock \
+    systemd-run --user --scope --unit=wc793-atlas-timing \
+      -p MemoryMax=12G -p MemorySwapMax=2G -p OOMPolicy=continue \
+      python3 /home/kclejeune/lanes/wc-793-atlas/bench/run_timing.py /home/kclejeune/lanes/wc-793-atlas/bench/timing-01
+Scope invocation ID: 09286bccc26e4d3aa8625d572bea67fe (1h 12m 54.7s wall, 7.7G memory peak; see atlas-scope-journal.txt)
+Note: All 384 sample records completed before run_timing.py exited on os.uname()._asdict() while writing meta.json; start/end /proc/loadavg values were therefore not captured in meta.json.
+
+## 3. Supplementary --no-coverage binary build and ABBA confirmation (96 processes, atlas)
+Delta over wc793_bench.rs.txt: accept optional --no-coverage CLI flag setting `coverage: false` in `Limits { threads, el_only: true, coverage, ..Limits::default() }`.
+Build command:
+  flock /home/kclejeune/lanes/.heavy.lock flock /home/kclejeune/lanes/.bench.lock \
+    systemd-run --user --scope --unit=wc793-nocov-timing \
+      -p MemoryMax=12G -p MemorySwapMax=2G -p OOMPolicy=continue \
+      env MBX_LEARNED_INCREMENTAL=false mbx build --locked --release -p sparkles-owl --example wc793_bench
+Binary SHA-256: 7b5f358bd9147ef2e467c46ef7a00b3157d849a6f1b43e211b7e9643a2068c74 (wc793_bench_nocov)
+Run command:
+  flock /home/kclejeune/lanes/.heavy.lock flock /home/kclejeune/lanes/.bench.lock \
+    systemd-run --user --scope --unit=wc793-nocov-timing \
+      -p MemoryMax=12G -p MemorySwapMax=2G -p OOMPolicy=continue python3 <inline ABBA runner>
+  (GO and ChEBI lite, 10-edit multi10 sidecars + fresh changed.ofn controls, 3 ABBA rounds per cell at threads=1 pinned to CPU 2 and threads=4 pinned to CPUs 2,4,6,8; ELK -Xms4g -Xmx4g -XX:+UseG1GC -Dorg.slf4j.simpleLogger.defaultLogLevel=error)
+Scope invocation ID: 48256d7874a04d5abd088d41df24e25f (12m 51.4s wall, 2.6G memory peak; see atlas-scope-journal.txt)
+Note: The inline --no-coverage runner omitted per-sample host, cpu_list and /proc/loadavg fields from samples.jsonl; host and scope execution are evidenced by atlas-scope-journal.txt and nocov.SHA256SUMS.

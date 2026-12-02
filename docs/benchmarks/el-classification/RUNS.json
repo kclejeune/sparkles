@@ -2455,9 +2455,9 @@
    "metadata_note": "Native Atlas confirmation of item 753's incremental classifier and same-tier rebuild controls."
   },
   {
-   "run_id": "sha256-d696721927ee842e3af569f2c28db08655fbe08fa264abcfeac97e8daf032761",
+   "run_id": "sha256-73af813c21039a9227901be697519e8f6f9c1fcfad50e5cc8e248d481884efb8",
    "path": "runs/2026-12-01-incremental-elk-atlas-1c2b1bd0/record.json",
-   "sha256": "d696721927ee842e3af569f2c28db08655fbe08fa264abcfeac97e8daf032761",
+   "sha256": "73af813c21039a9227901be697519e8f6f9c1fcfad50e5cc8e248d481884efb8",
    "format": "legacy-assessment",
    "context": {
     "suite": "el-classification",
@@ -2541,7 +2541,8 @@
        "benchmark lock",
        "heavy-work lock"
       ],
-      "memory_cap": "MemoryMax=12G, MemorySwapMax=2G, OOMPolicy=continue"
+      "memory_cap": "MemoryMax=12G, MemorySwapMax=2G, OOMPolicy=continue",
+      "load_samples": "Not captured in archived sample logs (default run exited before writing load_start/load_end; --no-coverage runner omitted per-sample host/affinity/load fields). Host execution, lock invocations and scope wall/memory peaks are retained in atlas-scope-journal.txt and atlas-invocations.txt."
      }
     },
     "durability_classes": [],
@@ -2552,11 +2553,11 @@
       "kernel": "Linux atlas 7.3.3 #1-NixOS SMP PREEMPT_DYNAMIC @1793989110 x86_64",
       "parity_first_80_host": "stanley (Linux 7.3.5 x86_64)"
      },
-     "method": "Strict 300-case parity across 298 ORE 2015 EL files, GO 2026-07-26 and ChEBI lite 256 (0:80 on stanley, 80:300 on atlas) comparing kept and fresh Sparkles against kept and fresh ELK 0.6.0 across initial, changed and restored phases (18 checks per case). Matched-host timing on quiet atlas with separate processes per interleaved round, parse and output outside classification timers, covering default coverage:true across 10 roster cases plus 10-edit GO/ChEBI series and a separate --no-coverage confirmation for GO and ChEBI lite.",
+     "method": "Strict 300-case parity across 298 ORE 2015 EL files, GO 2026-07-26 and ChEBI lite 256 (0:80 on stanley, 80:300 on atlas) comparing kept and fresh Sparkles against kept and fresh ELK 0.6.0 across initial, changed and restored phases (18 checks per case). Matched-host timing on atlas under both host locks and 12 GiB systemd scopes with separate processes per interleaved round, parse and output outside classification timers, covering default coverage:true across 10 roster cases plus 10-edit GO/ChEBI series and a separate --no-coverage confirmation for GO and ChEBI lite. Sparkles resets Linux VmHWM after parsing and before each edit; ELK reports cumulative VmHWM through restore. Endpoint loadavg samples were not captured in the archived logs; scope journal receipts are retained.",
      "kind": "measurement"
     }
    },
-   "metadata_note": "Item 793 300-case incremental EL parity gate and quiet Atlas timing comparison against ELK 0.6.0."
+   "metadata_note": "Item 793 300-case incremental EL parity gate and Atlas timing comparison against ELK 0.6.0."
   }
  ]
 }
