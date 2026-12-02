@@ -2073,6 +2073,7 @@ fn verify_replayed_matching_decisions(
     ));
     let op_term = Term::NamedNode(probe_operation_iri.clone());
     let mut out = Vec::with_capacity(decisions.len());
+    let mut decision_graphs = Vec::with_capacity(decisions.len());
     for d in decisions {
         let placeholder_graph = expected_decisions.map(|g| &g.0).unwrap_or(&records[0].0);
         let iri = rv::decision_record(
@@ -2087,7 +2088,7 @@ fn verify_replayed_matching_decisions(
             control,
         )?
         .iri;
-        match state.reads.record(&iri, records)? {
+        let dec_g = match state.reads.record(&iri, records)? {
             sparkles_core::evidence::write::ExistingRecord::Present { graph, .. }
                 if expected_decisions.is_none()
                     && settings.decisions.iter().any(|g| g == graph.as_str())
@@ -2135,6 +2136,7 @@ fn verify_replayed_matching_decisions(
                 {
                     return Err(hidden_or_missing_policy(policy_name));
                 }
+                dec_g
             }
             _ => {
                 return Err(managed(
@@ -2147,7 +2149,8 @@ fn verify_replayed_matching_decisions(
                     ),
                 ));
             }
-        }
+        };
+        decision_graphs.push(dec_g);
         out.push(Decided {
             key: d.key.clone(),
             iri,
@@ -2306,57 +2309,51 @@ fn verify_replayed_matching_decisions(
             ExpectedMap::None
         };
         if matches!(expected, ExpectedMap::None) {
-            for d in decisions {
+            for (d, dec_g) in decisions.iter().zip(&decision_graphs) {
                 let Some(prior) = &d.supersedes else {
                     continue;
                 };
-                match state.reads.record(prior, records)? {
-                    sparkles_core::evidence::write::ExistingRecord::Present { graph, .. }
-                        if expected_decisions.is_none()
-                            && settings.decisions.iter().any(|g| g == graph.as_str())
-                            && visibility.is_some_and(|v| !v.graph_visible(graph.as_str())) =>
-                    {
-                        return Err(hidden_or_missing_policy(policy_name));
+                // Authenticate the superseded decision in the same decisions graph that
+                // holds `d` (matching `identity::review_with_stamp` publication checks),
+                // so unrelated graphs mentioning `prior` never cause ambiguity.
+                if !state
+                    .reads
+                    .authenticated(prior.as_str(), dec_g.0.as_str(), dec_g.1)?
+                    || !state.typed(prior, dec_g, RecordKind::ReviewDecision)?
+                {
+                    expected = ExpectedMap::Unknown;
+                    continue;
+                }
+                let Some(disp_iri) = state.iri(prior, &ev("disposition"), dec_g)? else {
+                    expected = ExpectedMap::Unknown;
+                    continue;
+                };
+                if visibility.is_some()
+                    && (!triple_visible_in_views(
+                        &mut read_seen,
+                        &mut write_seen,
+                        prior.as_str(),
+                        "http://www.w3.org/1999/02/22-rdf-syntax-ns#type",
+                        &decision_class,
+                        dec_g.0.as_str(),
+                    )? || !triple_visible_in_views(
+                        &mut read_seen,
+                        &mut write_seen,
+                        prior.as_str(),
+                        &ev("disposition"),
+                        &Term::NamedNode(disp_iri.clone()),
+                        dec_g.0.as_str(),
+                    )?)
+                {
+                    return Err(hidden_or_missing_policy(policy_name));
+                }
+                match Disposition::from_iri(disp_iri.as_str()) {
+                    Some(Disposition::Accepted) => {
+                        expected = ExpectedMap::Required;
+                        break;
                     }
-                    sparkles_core::evidence::write::ExistingRecord::Present {
-                        graph,
-                        authenticated: true,
-                        ..
-                    } if expected_decisions.map_or_else(
-                        || settings.decisions.iter().any(|g| g == graph.as_str()),
-                        |exp| graph == exp.0,
-                    ) =>
-                    {
-                        let prior_g = (graph.clone(), capability.protection(graph.as_str()));
-                        let disp_iri = state.iri(prior, &ev("disposition"), &prior_g)?;
-                        if let Some(disp_iri) = disp_iri {
-                            if visibility.is_some()
-                                && !triple_visible_in_views(
-                                    &mut read_seen,
-                                    &mut write_seen,
-                                    prior.as_str(),
-                                    &ev("disposition"),
-                                    &Term::NamedNode(disp_iri.clone()),
-                                    prior_g.0.as_str(),
-                                )?
-                            {
-                                return Err(hidden_or_missing_policy(policy_name));
-                            }
-                            match Disposition::from_iri(disp_iri.as_str()) {
-                                Some(Disposition::Accepted) => {
-                                    expected = ExpectedMap::Required;
-                                    break;
-                                }
-                                Some(_) => {}
-                                None => expected = ExpectedMap::Unknown,
-                            }
-                        } else {
-                            expected = ExpectedMap::Unknown;
-                        }
-                    }
-                    _ => {
-                        expected = ExpectedMap::Unknown;
-                    }
+                    Some(_) => {}
+                    None => expected = ExpectedMap::Unknown,
                 }
             }
         }

@@ -5018,7 +5018,7 @@ fn fallback_matching_rejection_replay_preserves_none_map_with_unrelated_detached
     // On inactive-history fallback, retrying the rejection must preserve `map_revision: None`.
     evidence::detach(&ds, UNUSED_ID).expect("detach unused identity graph");
 
-    let mut retry_req = write_all;
+    let mut retry_req = write_all.clone();
     retry_req.precondition.head = HeadPrecondition::at(ds.store().head_commit().seq);
     retry_req.precondition.expected_policy = Some(PolicyTarget::versioned("people", 1));
     retry_req.precondition.idempotency_key = Some("match-reject-none-key".into());
@@ -5035,6 +5035,97 @@ fn fallback_matching_rejection_replay_preserves_none_map_with_unrelated_detached
     assert_eq!(replayed.coordinates.commit, first.coordinates.commit);
     assert!(replayed.payload.map_revision.is_none());
     assert!(replayed.policy.is_none());
+
+    // Publish a second keyed rejection superseding the first rejection (also publishes
+    // no map revision). Then place an unrelated triple whose subject is the first
+    // decision IRI into an unrelated graph outside the policy boundary, add and protect
+    // that graph as an identity-role graph, and verify retrying the second review still
+    // succeeds with `map_revision: None` both while protected and after detaching it.
+    let first_decision_iri = first.payload.decisions[0].iri.clone();
+    let second_rejection = DecisionInput {
+        key: "d-match-reject-2".into(),
+        target: id_rec.iri,
+        target_digest: id_rec.digest,
+        disposition: Disposition::Rejected,
+        supersedes: Some(first_decision_iri.clone()),
+    };
+    let mut second_req = write_all.clone();
+    second_req.precondition.head = HeadPrecondition::at(ds.store().head_commit().seq);
+    second_req.precondition.expected_policy = Some(PolicyTarget::versioned("people", 1));
+    second_req.precondition.idempotency_key = Some("match-reject-supersede-key".into());
+    let second = execute_review(
+        None,
+        &ds,
+        &ds,
+        std::slice::from_ref(&second_rejection),
+        &second_req,
+        &mut read_all,
+    )
+    .expect("second superseding rejecting matching review");
+    assert!(
+        second.payload.map_revision.is_none(),
+        "superseding a rejection with a rejection publishes no map revision"
+    );
+
+    const UNRELATED_ID: &str = "urn:ev:unrelated-subject-graph";
+    ds.update(&format!(
+        "INSERT DATA {{ GRAPH <{UNRELATED_ID}> {{ <{}> <urn:note> \"unrelated\" . }} }}",
+        first_decision_iri.as_str()
+    ))
+    .expect("insert unrelated triple mentioning first decision");
+    let mut s_with_unrelated = settings(1);
+    s_with_unrelated.identity = vec![
+        IDENTITIES.into(),
+        MAPS.into(),
+        UNUSED_ID.into(),
+        UNRELATED_ID.into(),
+    ];
+    evidence::configure(&ds, &s_with_unrelated, &Control::none()).unwrap();
+
+    // 1. Unrelated graph registered and protected as an identity-role graph.
+    let mut retry_second = write_all.clone();
+    retry_second.precondition.head = HeadPrecondition::at(ds.store().head_commit().seq);
+    retry_second.precondition.expected_policy = Some(PolicyTarget::versioned("people", 1));
+    retry_second.precondition.idempotency_key = Some("match-reject-supersede-key".into());
+    let replayed_second = execute_review(
+        None,
+        &ds,
+        &ds,
+        std::slice::from_ref(&second_rejection),
+        &retry_second,
+        &mut read_all,
+    )
+    .expect("protected unrelated graph mentioning superseded rejection must not block replay");
+    assert!(replayed_second.replayed);
+    assert_eq!(
+        replayed_second.coordinates.commit,
+        second.coordinates.commit
+    );
+    assert!(replayed_second.payload.map_revision.is_none());
+    assert!(replayed_second.policy.is_none());
+
+    // 2. Same unrelated graph detached while remaining listed in `settings.identity`.
+    evidence::detach(&ds, UNRELATED_ID).expect("detach unrelated subject graph");
+    let mut retry_second_detached = write_all;
+    retry_second_detached.precondition.head = HeadPrecondition::at(ds.store().head_commit().seq);
+    retry_second_detached.precondition.expected_policy = Some(PolicyTarget::versioned("people", 1));
+    retry_second_detached.precondition.idempotency_key = Some("match-reject-supersede-key".into());
+    let replayed_second_detached = execute_review(
+        None,
+        &ds,
+        &ds,
+        std::slice::from_ref(&second_rejection),
+        &retry_second_detached,
+        &mut read_all,
+    )
+    .expect("detached unrelated graph mentioning superseded rejection must not block replay");
+    assert!(replayed_second_detached.replayed);
+    assert_eq!(
+        replayed_second_detached.coordinates.commit,
+        second.coordinates.commit
+    );
+    assert!(replayed_second_detached.payload.map_revision.is_none());
+    assert!(replayed_second_detached.policy.is_none());
 }
 
 #[test]
