@@ -458,20 +458,20 @@ impl Store {
         let src = self.branch(source)?;
         let tgt = self.branch(target)?;
         if o.expect_target_id
-            .is_some_and(|expected| expected != tgt.dataset_id)
+            .is_some_and(|expected| expected != tgt.dataset_id())
         {
             return Err(Error::PreconditionFailed(
                 "the target branch identity changed since it was read".into(),
             ));
         }
         if o.expect_source_id
-            .is_some_and(|expected| expected != src.dataset_id)
+            .is_some_and(|expected| expected != src.dataset_id())
         {
             return Err(Error::PreconditionFailed(
                 "the source branch identity changed since it was read".into(),
             ));
         }
-        let (sid, tid) = (src.dataset_id, tgt.dataset_id);
+        let (sid, tid) = (src.dataset_id(), tgt.dataset_id());
         let waits = head_waits(o);
         for _attempt in 0..3 {
             // the heads wait for each writer under the merge's own cancel and deadline
@@ -821,7 +821,7 @@ impl Store {
         // A caller limited to some graphs never reaches a gate. The requirement is read
         // under the target's writer, so a suite required after an earlier check still
         // refuses here, before the candidate is built.
-        if o.whole_access_required && !set.required_suites_by_id(tgt.dataset_id).is_empty() {
+        if o.whole_access_required && !set.required_suites_by_id(tgt.dataset_id()).is_empty() {
             return Err(gate_needs_whole_access(
                 report.target.branch.as_deref().unwrap_or("the target"),
             ));
@@ -830,7 +830,7 @@ impl Store {
         // writer, which a change of it also takes, so a merge without an approval never
         // lands on a branch that requires one. The approval's bindings were checked
         // against the heads this merge read.
-        if o.approval.is_none() && set.change_requests_by_id(tgt.dataset_id) {
+        if o.approval.is_none() && set.change_requests_by_id(tgt.dataset_id()) {
             return Err(branch::change_request_required(
                 report.target.branch.as_deref().unwrap_or("the target"),
             ));
@@ -860,7 +860,7 @@ impl Store {
         // Gate suites (C31): the required checks judge the candidate under the writer
         // lock, so the verdict is about the commit that lands. The requirement is read
         // from the branch table by the target's id, and a missing gate refuses.
-        let required = set.required_suites_by_id(tgt.dataset_id);
+        let required = set.required_suites_by_id(tgt.dataset_id());
         if !required.is_empty() {
             let gate = self
                 .merge_gate()
@@ -1031,7 +1031,7 @@ impl Store {
             }
         };
         if o.expect_source_id
-            .is_some_and(|expected| expected != source_store.dataset_id)
+            .is_some_and(|expected| expected != source_store.dataset_id())
         {
             return Err(Error::PreconditionFailed(
                 "the source branch identity changed since it was read".into(),
@@ -1056,7 +1056,7 @@ impl Store {
             None => self.branch(target)?,
         };
         if o.expect_target_id
-            .is_some_and(|expected| expected != tgt.dataset_id)
+            .is_some_and(|expected| expected != tgt.dataset_id())
         {
             return Err(Error::PreconditionFailed(
                 "the target branch identity changed since it was read".into(),
@@ -1069,7 +1069,7 @@ impl Store {
                 Pick::CherryPick => CommitKind::CherryPick,
             })?;
         }
-        let tid = tgt.dataset_id;
+        let tid = tgt.dataset_id();
         let waits = head_waits(o);
         for _attempt in 0..3 {
             let t_head = tgt.head_commit_until(&waits)?.seq;

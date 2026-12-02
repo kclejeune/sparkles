@@ -102,8 +102,8 @@ fn heads(s: &Store) -> MergeOptions {
     MergeOptions {
         expect_source: Some(s.branch("dev").unwrap().head_commit().seq),
         expect_target: Some(s.head_commit().seq),
-        expect_source_id: Some(s.branch("dev").unwrap().dataset_id),
-        expect_target_id: Some(s.dataset_id),
+        expect_source_id: Some(s.branch("dev").unwrap().dataset_id()),
+        expect_target_id: Some(s.dataset_id()),
         ..Default::default()
     }
 }
@@ -624,7 +624,7 @@ fn a_dry_run_returns_the_gate_verdict() {
     };
     let g = p.gate.expect("the dry run's verdict");
     assert!(g.passed);
-    assert_eq!(g.target.as_ref().map(|t| t.branch_id), Some(s.dataset_id));
+    assert_eq!(g.target.as_ref().map(|t| t.branch_id), Some(s.dataset_id()));
     assert_eq!(dump(&s), before, "nothing was merged");
 }
 
@@ -755,7 +755,7 @@ fn a_pick_checks_its_pinned_source_identity() {
     let dev = s.branch("dev").unwrap();
     apply(&dev, "+<urn:c> <urn:p> <urn:x> .");
     let seq = dev.head_commit().seq;
-    let id = dev.dataset_id;
+    let id = dev.dataset_id();
     drop(dev);
     let before = dump(&s);
     let other = MergeOptions {

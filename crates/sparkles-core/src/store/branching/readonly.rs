@@ -280,7 +280,8 @@ pub(in crate::store) fn authenticate_retained_generation(
     )?;
     let physical = commit::read_gen_commit_with(&entry.dir, &mut budget)?;
     if physical.as_ref().is_some_and(|physical| {
-        physical.value.dataset_id != store.dataset_id || physical.value.commit.seq != entry.base.seq
+        physical.value.dataset_id != store.dataset_id()
+            || physical.value.commit.seq != entry.base.seq
     }) {
         return Err(Error::Corrupt(
             "retained primary generation identity differs".into(),
@@ -322,7 +323,7 @@ pub(in crate::store) fn authenticate_retained_generation(
         let vocabulary = cold::head_vocabulary_controlled(&entry.dir, &family_root, &mut budget)?;
         let terms = vocabulary.value.len_with(&budget)?;
         let annotations =
-            crate::annotations::seqs_controlled(&family_root, store.dataset_id, &mut budget)?;
+            crate::annotations::seqs_controlled(&family_root, store.dataset_id(), &mut budget)?;
         let path = entry.dir.join("wal.log");
         let loaded = match budget.buffered(&path) {
             Ok(loaded) => loaded,
@@ -450,7 +451,7 @@ pub(in crate::store) fn authenticate_retained_generation(
     let terms = vocabulary.value.len_with(&budget)?;
     let root = store.root.as_deref().expect("checked persistent root");
     // This variant uses the actual resident family capture, including main.
-    let annotations = crate::annotations::seqs_controlled(root, store.dataset_id, &mut budget)?;
+    let annotations = crate::annotations::seqs_controlled(root, store.dataset_id(), &mut budget)?;
     let path = entry.dir.join("wal.log");
     let loaded = match budget.buffered(&path) {
         Ok(loaded) => loaded,

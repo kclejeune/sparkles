@@ -43,7 +43,7 @@ impl PrimaryReader {
             let header = Header::from_state(
                 &root,
                 store.owner_dataset_id(),
-                store.dataset_id,
+                store.dataset_id(),
                 origin.map(|(seq, origin)| (seq, origin.binding)),
                 state.as_deref(),
                 &temporary,

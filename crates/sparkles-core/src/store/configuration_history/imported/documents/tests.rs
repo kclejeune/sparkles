@@ -46,7 +46,7 @@ impl Candidate {
                 )
                 .unwrap();
         }
-        let family = store.dataset_id;
+        let family = store.dataset_id();
         let branch = if standalone_branch {
             store
                 .create_branch("original", &Default::default())

@@ -181,7 +181,7 @@ impl Store {
         (pin.text_index, pin.text_bytes) = (index, bytes);
         if let Err(error) = crate::history::write_file(
             root,
-            self.dataset_id,
+            self.dataset_id(),
             &history.pins,
             history.retention,
             &history.schedules,

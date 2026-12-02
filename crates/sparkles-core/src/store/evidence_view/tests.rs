@@ -356,12 +356,12 @@ fn history_pair_reader_refuses_missing_unknown_duplicate_and_future_metadata() {
         }
         std::fs::write(&file, serde_json::to_vec_pretty(&altered).unwrap()).unwrap();
         assert!(
-            crate::history::read_file(&path, store.dataset_id).is_err(),
+            crate::history::read_file(&path, store.dataset_id()).is_err(),
             "{kind}"
         );
     }
     std::fs::write(&file, original).unwrap();
-    assert!(crate::history::read_file(&path, store.dataset_id).is_ok());
+    assert!(crate::history::read_file(&path, store.dataset_id()).is_ok());
 }
 
 #[test]

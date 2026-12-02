@@ -39,6 +39,7 @@ pub mod patterns;
 pub mod preview;
 pub mod rank;
 pub mod reifiers;
+pub mod replication;
 pub mod schema;
 pub mod sparql;
 pub mod spill;

@@ -190,7 +190,7 @@ impl Store {
             );
             Ok(())
         };
-        add(self.dataset_id, writer.head.seq)?;
+        add(self.dataset_id(), writer.head.seq)?;
         for (&id, store) in stores.iter() {
             add(id, store.snapshot().commit)?;
         }
@@ -304,7 +304,7 @@ impl Store {
                 commit::read_gen_commit_with(&entry.dir, &mut budget)?.ok_or_else(|| {
                     managed_history::unavailable("retained generation has no commit identity")
                 })?;
-            if physical.value.dataset_id != self.dataset_id
+            if physical.value.dataset_id != self.dataset_id()
                 || physical.value.commit.seq != entry.base.seq
             {
                 return Err(managed_history::unavailable(
@@ -423,7 +423,13 @@ impl Store {
             .as_ref()
             .and_then(|identity| identity.configuration_origin.as_ref())
             .map(|origin| origin.first_bound_own);
-        self.authenticate_configuration_binding(self.dataset_id, seq, binding, cutoff, preparation)
+        self.authenticate_configuration_binding(
+            self.dataset_id(),
+            seq,
+            binding,
+            cutoff,
+            preparation,
+        )
     }
 
     /// Primary family authentication shared by resident and read-only origins.

@@ -21,8 +21,8 @@ fn approved(s: &Store) -> MergeOptions {
     let dev = s.branch("dev").unwrap();
     MergeOptions {
         expect_source: Some(dev.head_commit().seq),
-        expect_source_id: Some(dev.dataset_id),
-        expect_target_id: Some(s.dataset_id),
+        expect_source_id: Some(dev.dataset_id()),
+        expect_target_id: Some(s.dataset_id()),
         approval: Some(MergeApproval {
             request: "cr-1".into(),
         }),

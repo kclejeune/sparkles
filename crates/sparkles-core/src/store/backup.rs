@@ -1176,7 +1176,7 @@ impl CapturedOriginal {
             let pins = super::configuration_history::original_history_document(root, preparation)?;
             crate::history::capture::validate_persistent(
                 pins.as_ref().map(|bytes| bytes.value.as_slice()),
-                store.dataset_id,
+                store.dataset_id(),
                 &history,
                 preparation,
             )?;
@@ -1191,7 +1191,7 @@ impl CapturedOriginal {
                     })?;
                 Some(CapturedBasis {
                     base: entry.base,
-                    physical_owner: store.dataset_id,
+                    physical_owner: store.dataset_id(),
                     dvocab_len: snapshot.dvocab_len,
                     metadata: metadata_fingerprint(&snapshot.generation.meta, preparation)?,
                 })
@@ -1202,7 +1202,7 @@ impl CapturedOriginal {
         } else if let Some(history) = &store.mem_history {
             let history = preparation.lock(history)?;
             let pins =
-                crate::history::capture::encode_memory(store.dataset_id, &history, preparation)?;
+                crate::history::capture::encode_memory(store.dataset_id(), &history, preparation)?;
             (None, Some(pins))
         } else {
             return Err(super::managed_history::unavailable(
@@ -1500,6 +1500,48 @@ impl Store {
         self.backup_capture_with_metadata(label, control, &mut || self.capture_import_journal())
     }
 
+    /// A capture whose generation lease carries an explicit [`LeaseKind`](crate::history::LeaseKind),
+    /// such as [`LeaseKind::Capture`](crate::history::LeaseKind::Capture) for replication captures.
+    pub(super) fn backup_capture_with_kind(
+        &self,
+        label: &str,
+        control: &crate::guard::WriteOptions,
+        lease_kind: crate::history::LeaseKind,
+    ) -> Result<BackupCapture> {
+        if self.root.is_none() || self.history.is_none() {
+            return Err(Error::unsupported(
+                "backups of in-memory datasets are not supported",
+            ));
+        }
+        if self.snapshot().generation.linked().is_some() {
+            return Err(Error::unsupported(
+                "a linked branch needs a materialized backup capture",
+            ));
+        }
+        let mut capture_metadata = || self.capture_import_journal();
+        if let Some((data, _)) = self.capture_once_prepared_kind(
+            label,
+            control,
+            None,
+            lease_kind,
+            &mut capture_metadata,
+        )? {
+            return Ok(data);
+        }
+        match self.capture_once_prepared_kind(
+            label,
+            control,
+            None,
+            lease_kind,
+            &mut capture_metadata,
+        )? {
+            Some((data, _)) => Ok(data),
+            None => Err(Error::Conflict(
+                "the database's generation changed twice during the capture; retry".into(),
+            )),
+        }
+    }
+
     /// Sample facade metadata and take its optional journal file under the writer at each attempted WAL cut.
     #[doc(hidden)]
     pub fn backup_capture_with_metadata(
@@ -1791,7 +1833,7 @@ impl Store {
                         &self.family,
                         self.root.as_deref(),
                         self.owner_dataset_id(),
-                        self.dataset_id,
+                        self.dataset_id(),
                         head.seq,
                         generation,
                         installed,
@@ -1873,7 +1915,7 @@ impl Store {
                         };
                         let origin_files = super::configuration_history::write_memory_clone_origin(
                             dir,
-                            self.dataset_id,
+                            self.dataset_id(),
                             genesis,
                             history.coverage,
                             mem_origin,
@@ -1937,7 +1979,7 @@ impl Store {
         if let (Some(original), Some(preparation)) = (original.as_mut(), preparation) {
             original.native = Some(CapturedBasis {
                 base: commit,
-                physical_owner: self.dataset_id,
+                physical_owner: self.dataset_id(),
                 dvocab_len: 0,
                 metadata: metadata_fingerprint(&meta, preparation)?,
             });
@@ -1945,7 +1987,7 @@ impl Store {
         super::write_synced(
             &gdir.join("commit.json"),
             &crate::commit::gen_commit_bytes_for(
-                self.dataset_id,
+                self.dataset_id(),
                 "memory",
                 &commit,
                 activated,
@@ -1957,7 +1999,7 @@ impl Store {
             super::wal::version_with(activated, control_state.is_some()),
         )?;
         super::sync_dir(&gdir)?;
-        crate::commit::Catalog::create(&dir.join("commits.bin"), self.dataset_id, commit)?;
+        crate::commit::Catalog::create(&dir.join("commits.bin"), self.dataset_id(), commit)?;
         let mut files = Vec::new();
         let mut names: Vec<String> = Vec::new();
         for e in std::fs::read_dir(&gdir)? {
@@ -1999,7 +2041,7 @@ impl Store {
         };
         files.push(meta_file("CURRENT", generation.as_bytes().to_vec()));
         let mut dataset =
-            crate::commit::dataset_file_bytes(self.dataset_id, "memory", commit.timestamp_ms);
+            crate::commit::dataset_file_bytes(self.dataset_id(), "memory", commit.timestamp_ms);
         if !managed.is_empty() {
             dataset = crate::commit::with_reader(&dataset, crate::managed::READER)?;
         }
@@ -2027,7 +2069,12 @@ impl Store {
         if let Some(state) = &control_state {
             files.push(meta_file(
                 crate::control::CHECKPOINT_FILE,
-                super::control_store::capture_checkpoint(state, self.dataset_id, head.seq, label)?,
+                super::control_store::capture_checkpoint(
+                    state,
+                    self.dataset_id(),
+                    head.seq,
+                    label,
+                )?,
             ));
         }
         files.extend(import_journal);
@@ -2077,7 +2124,7 @@ impl Store {
         check_preparation()?;
         Ok((
             BackupCapture {
-                dataset_id: self.dataset_id,
+                dataset_id: self.dataset_id(),
                 commit,
                 generation: generation.to_string(),
                 index_format: meta.format_version,
@@ -2112,7 +2159,7 @@ impl Store {
     fn backup_branch(&self) -> Option<BackupBranch> {
         self.branching.ident.as_ref().map(|i| BackupBranch {
             dataset_id: i.dataset_id,
-            id: self.dataset_id,
+            id: self.dataset_id(),
             name: self.branch_name(),
             next_ordinal: self.branching.next_ordinal.load(Ordering::Relaxed) as u32,
         })
@@ -2172,6 +2219,23 @@ impl Store {
         label: &str,
         control: &crate::guard::WriteOptions,
         preparation: Option<&crate::access::Preparation>,
+        capture_metadata: &mut dyn FnMut() -> Result<Option<CapturedFile>>,
+    ) -> Result<Option<(BackupCapture, Option<CapturedOriginal>)>> {
+        self.capture_once_prepared_kind(
+            label,
+            control,
+            preparation,
+            crate::history::LeaseKind::Backup,
+            capture_metadata,
+        )
+    }
+
+    fn capture_once_prepared_kind(
+        &self,
+        label: &str,
+        control: &crate::guard::WriteOptions,
+        preparation: Option<&crate::access::Preparation>,
+        lease_kind: crate::history::LeaseKind,
         capture_metadata: &mut dyn FnMut() -> Result<Option<CapturedFile>>,
     ) -> Result<Option<(BackupCapture, Option<CapturedOriginal>)>> {
         let check_preparation = || preparation.map_or(Ok(()), |preparation| preparation.check());
@@ -2283,7 +2347,7 @@ impl Store {
         let import_journal = capture_metadata()?;
         self.failpoint("backup-capture-locked");
         check_preparation()?;
-        let lease_id = hist.lock().lease(gen_no, label);
+        let lease_id = hist.lock().lease_kind(gen_no, label, lease_kind);
         drop(w);
         let lock_hold = t0.elapsed();
         // from here on, dropping the guard releases the lease (and any branch staging dir)
@@ -2369,8 +2433,8 @@ impl Store {
                     let (base_seq, retagged) =
                         crate::commit::reidentified_generation_bytes_with_base(
                             &orig_commit_bytes.value,
-                            self.dataset_id,
-                            self.dataset_id,
+                            self.dataset_id(),
+                            self.dataset_id(),
                             &adm_prep,
                         )?;
                     let staging = tempfile::Builder::new()
@@ -2382,7 +2446,7 @@ impl Store {
                         &self.family,
                         Some(root),
                         self.owner_dataset_id(),
-                        self.dataset_id,
+                        self.dataset_id(),
                         head.seq,
                         &generation,
                         installed,
@@ -2474,11 +2538,11 @@ impl Store {
         files.push(meta("CURRENT", current));
         let dataset = std::fs::read(root.join("dataset.json"))?;
         match crate::commit::dataset_id_of(&dataset)? {
-            id if id == self.dataset_id => {}
+            id if id == self.dataset_id() => {}
             id => {
                 return Err(Error::Corrupt(format!(
                     "dataset.json names dataset {id}, not {}",
-                    self.dataset_id
+                    self.dataset_id()
                 )));
             }
         }
@@ -2512,7 +2576,12 @@ impl Store {
         if let Some(state) = &control_state {
             files.push(meta(
                 crate::control::CHECKPOINT_FILE,
-                super::control_store::capture_checkpoint(state, self.dataset_id, head.seq, label)?,
+                super::control_store::capture_checkpoint(
+                    state,
+                    self.dataset_id(),
+                    head.seq,
+                    label,
+                )?,
             ));
         }
         files.extend(import_journal);
@@ -2539,7 +2608,7 @@ impl Store {
         }
         Ok(Some((
             BackupCapture {
-                dataset_id: self.dataset_id,
+                dataset_id: self.dataset_id(),
                 commit: head,
                 generation,
                 index_format: snap.generation.meta.format_version,
@@ -2987,16 +3056,16 @@ mod tests {
             .unwrap();
         let value: serde_json::Value =
             serde_json::from_slice(&capture.original.table.as_ref().unwrap().value).unwrap();
-        assert_eq!(value["datasetId"], store.dataset_id.to_string());
-        assert_ne!(store.dataset_id, child.dataset_id);
-        assert_eq!(value["branches"][0]["id"], child.dataset_id.to_string());
+        assert_eq!(value["datasetId"], store.dataset_id().to_string());
+        assert_ne!(store.dataset_id(), child.dataset_id());
+        assert_eq!(value["branches"][0]["id"], child.dataset_id().to_string());
         assert_eq!(value["branches"][0]["name"], "child");
         assert_eq!(
             value["branches"][0]["from"]["branchId"],
-            store.dataset_id.to_string()
+            store.dataset_id().to_string()
         );
         assert_eq!(value["branches"][0]["from"]["seq"], 1);
-        assert_eq!(capture.original.identities.logical(), child.dataset_id);
+        assert_eq!(capture.original.identities.logical(), child.dataset_id());
         drop(capture);
         assert_eq!(preparation.room(), before);
     }
@@ -3086,7 +3155,7 @@ mod tests {
                 crate::history::capture::canonical_test_history(changed),
             )
             .unwrap();
-            crate::history::read_file(&root, store.dataset_id).unwrap();
+            crate::history::read_file(&root, store.dataset_id()).unwrap();
             assert!(
                 store
                     .configuration_capture("substitution", &Default::default(), &preparation)
@@ -3200,14 +3269,14 @@ mod tests {
         let before_credit = preparation.room();
         let before_owners = Arc::strong_count(&history.pins["selected"].1);
         let document =
-            crate::history::capture::encode_memory(store.dataset_id, &history, &preparation)
+            crate::history::capture::encode_memory(store.dataset_id(), &history, &preparation)
                 .unwrap();
         assert_eq!(
             Arc::strong_count(&history.pins["selected"].1),
             before_owners
         );
         let value: serde_json::Value = serde_json::from_slice(&document.value).unwrap();
-        assert_eq!(value["datasetId"], store.dataset_id.to_string());
+        assert_eq!(value["datasetId"], store.dataset_id().to_string());
         assert_eq!(value["snapshots"][0]["name"], "selected");
         assert_eq!(value["snapshots"][0]["note"], "memory");
         assert_eq!(value["snapshots"][0]["seq"], 1);
@@ -3568,8 +3637,8 @@ mod tests {
             .unwrap();
         assert_eq!(leases(&store), 1);
         assert_eq!(captured.data.lease.label(), "genuine");
-        assert_eq!(captured.original.identities.family(), store.dataset_id);
-        assert_eq!(captured.original.identities.logical(), store.dataset_id);
+        assert_eq!(captured.original.identities.family(), store.dataset_id());
+        assert_eq!(captured.original.identities.logical(), store.dataset_id());
         assert_eq!(
             captured.original.identities.family_document(),
             std::fs::read(root.join("dataset.json")).unwrap()
@@ -3621,19 +3690,19 @@ mod tests {
                 &preparation,
             )
             .unwrap();
-        assert_eq!(captured.original.identities.family(), main.dataset_id);
-        assert_eq!(captured.original.identities.logical(), branch.dataset_id);
+        assert_eq!(captured.original.identities.family(), main.dataset_id());
+        assert_eq!(captured.original.identities.logical(), branch.dataset_id());
         assert_ne!(
             captured.original.identities.family(),
             captured.data.dataset_id
         );
-        assert_eq!(captured.data.dataset_id, branch.dataset_id);
+        assert_eq!(captured.data.dataset_id, branch.dataset_id());
         assert_eq!(captured.data.commit.seq, branch.head_commit().seq);
         let metadata: super::super::branching::BranchFile =
             serde_json::from_slice(captured.original.identities.branch_document().unwrap())
                 .unwrap();
-        assert_eq!(metadata.dataset_id, main.dataset_id);
-        assert_eq!(metadata.id, branch.dataset_id);
+        assert_eq!(metadata.dataset_id, main.dataset_id());
+        assert_eq!(metadata.id, branch.dataset_id());
         assert!(captured.data.materialized);
         assert!(!captured.data.in_memory);
         assert_eq!(std::fs::read_dir(&scratch).unwrap().count(), 1);
@@ -3665,8 +3734,8 @@ mod tests {
                     &preparation,
                 )
                 .unwrap();
-            assert_eq!(captured.original.identities.family(), main.dataset_id);
-            assert_eq!(captured.original.identities.logical(), store.dataset_id);
+            assert_eq!(captured.original.identities.family(), main.dataset_id());
+            assert_eq!(captured.original.identities.logical(), store.dataset_id());
             assert_eq!(captured.data.commit.seq, store.head_commit().seq);
             let family: serde_json::Value =
                 serde_json::from_slice(captured.original.identities.family_document()).unwrap();
@@ -3799,10 +3868,10 @@ mod tests {
         );
         inspect_native_descriptor(&source, &preparation, |value| {
             assert_eq!(value["format"], 1);
-            assert_eq!(value["familyId"], store.dataset_id.to_string());
+            assert_eq!(value["familyId"], store.dataset_id().to_string());
             assert_eq!(
                 value["roots"]["main"]["logicalId"],
-                store.dataset_id.to_string()
+                store.dataset_id().to_string()
             );
             assert_eq!(value["roots"]["main"]["head"], head);
             assert_eq!(value["sources"].as_array().unwrap().len(), 0);
@@ -3877,12 +3946,12 @@ mod tests {
                 assert_eq!(value["familyId"], store.owner_dataset_id().to_string());
                 assert_eq!(
                     value["roots"]["main"]["logicalId"],
-                    store.dataset_id.to_string()
+                    store.dataset_id().to_string()
                 );
                 assert!(value["intervals"].as_array().unwrap().is_empty());
                 assert!(value["sources"].as_array().unwrap().is_empty());
                 if store.is_branch() {
-                    assert_ne!(store.dataset_id, store.owner_dataset_id());
+                    assert_ne!(store.dataset_id(), store.owner_dataset_id());
                     assert!(
                         value["files"]
                             .as_object()
@@ -4720,7 +4789,7 @@ mod tests {
                 &mut budget,
             )
             .unwrap();
-            assert_eq!(loaded.value.dataset_id, store.dataset_id);
+            assert_eq!(loaded.value.dataset_id, store.dataset_id());
             assert_eq!(
                 loaded.value.commit.generation,
                 crate::commit::generation_number(&captured.data.generation)

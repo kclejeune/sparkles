@@ -359,9 +359,9 @@ impl Store {
                 "publication commit is ahead of the pinned branch head",
             ));
         }
-        let owner = if logical.branch_id() == self.dataset_id {
+        let owner = if logical.branch_id() == self.dataset_id() {
             crate::branch::CommitRef {
-                branch_id: self.dataset_id,
+                branch_id: self.dataset_id(),
                 seq: commit,
             }
         } else {
@@ -391,7 +391,7 @@ impl Store {
         if owner.branch_id == logical.branch_id() {
             return self.evidence_view_with_branch(logical, &at, preparation);
         }
-        if owner.branch_id == self.dataset_id {
+        if owner.branch_id == self.dataset_id() {
             return self.evidence_view_with_branch(self, &at, preparation);
         }
         let set = self.owned_set()?;

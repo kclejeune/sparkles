@@ -171,7 +171,7 @@ impl Store {
                 store: BranchStore::Main(self),
                 info: GraphBranch {
                     name: MAIN.into(),
-                    id: self.dataset_id,
+                    id: self.dataset_id(),
                     ordinal: 0,
                     head: self.head_commit(),
                     from: None,

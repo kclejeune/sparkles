@@ -600,7 +600,7 @@ mod tests {
         .unwrap();
         ChangeLog::capture_read_only(
             dir,
-            normal.dataset_id,
+            normal.dataset_id(),
             through,
             head,
             normal.limits,

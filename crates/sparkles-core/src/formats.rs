@@ -896,6 +896,11 @@ pub const SETTINGS: &[SettingsFile] = &[
     ds("jobs.json", crate::jobs::FORMAT),
     // durable source holds (see `crate::holds`): format 2 adds cross-dataset `forDatasetId`
     ds(crate::holds::FILE, crate::holds::FORMAT),
+    // replication role, followers, holds and crash-safe promotion marker (spec F10)
+    ds(
+        crate::replication::REPLICATION_FILE,
+        crate::replication::REPLICATION_FORMAT,
+    ),
     // a view's definition, `views/NAME/view.json`: format 2 is a paused one
     ds("view.json", 2),
     named(ds("graphrag/state.json", 3), "version"),

@@ -111,6 +111,9 @@ mod quota;
 mod replay;
 pub(crate) mod replay_contract;
 pub use replay_contract::{ControlReplayPage, PublicationBaseline, ReplayFence, ReplayPage};
+mod replication;
+pub(crate) use changelog::reidentify_changelog_dir;
+pub use replication::{DEFAULT_APPLY_BATCH, MAX_APPLY_BATCH_BYTES};
 mod schedule;
 mod simulation;
 mod snapshot;
@@ -2701,7 +2704,15 @@ pub struct Store {
     removed_prefixes: Mutex<BTreeSet<String>>,
     /// which prefix names loaded data may bind (spec C20 §3.4), set by the server
     prefix_filter: Mutex<Option<PrefixFilter>>,
-    dataset_id: uuid::Uuid,
+    dataset_id: ArcSwap<uuid::Uuid>,
+    /// replication role (`primary`, `replica`, `demoted`), checked at every write path
+    role: parking_lot::RwLock<crate::replication::Role>,
+    /// prior dataset identities before promotions (spec F10 §4.7)
+    lineage: parking_lot::RwLock<Vec<crate::replication::LineageEntry>>,
+    /// persisted replication metadata and follower holds (spec F10)
+    replication: Mutex<replication::ReplicationRuntime>,
+    /// active read-replica holds shared lock-free with history GC
+    replica_holds: Arc<ArcSwap<Vec<crate::history::ReplicaHold>>>,
     /// `forkedFrom` of an in-memory clone (a persistent one keeps it in `dataset.json`)
     forked_mem: Option<ForkedFrom>,
     catalog: Arc<Mutex<Catalog>>,
@@ -3400,7 +3411,11 @@ impl Store {
             family: family.clone(),
             _close_complete: Arc::new(()),
             private_memory: None,
-            dataset_id,
+            dataset_id: ArcSwap::from_pointee(dataset_id),
+            role: parking_lot::RwLock::new(crate::replication::Role::Primary),
+            lineage: parking_lot::RwLock::new(Vec::new()),
+            replication: Mutex::new(replication::ReplicationRuntime::default()),
+            replica_holds: Arc::new(ArcSwap::from_pointee(Vec::new())),
             forked_mem: forked_from,
             catalog: Arc::new(Mutex::new(Catalog::memory(root, opts.memory_commit_ring))),
             annotations: Mutex::new(crate::annotations::Annotations::memory(opts.commit_digests)),
@@ -3579,6 +3594,17 @@ impl Store {
         // catalog opening, or generation creation so an unsupported version never modifies
         // any file on disk.
         preflight_staged_prefixes(root)?;
+        // Validate `replication.json` version BEFORE modifying any file on disk, clean up
+        // incomplete `.seed-*` staging directories, and finish any interrupted promotion
+        // idempotently (spec F10 §5.3, §6).
+        let rep_file = if ctx.is_none() {
+            let rep = replication::load_and_recover_replication(root)?;
+            replication::cleanup_seed_dirs(root);
+            rep
+        } else {
+            crate::replication::ReplicationFile::primary()
+        };
+        let initial_role = rep_file.role()?;
         let configuration_preparation = managed_history::administrative_preparation()?;
         if ctx.is_none() {
             // Pin import selection before generation creation, replay, recovery
@@ -4075,7 +4101,14 @@ impl Store {
             family: family.clone(),
             _close_complete: Arc::new(()),
             private_memory: None,
-            dataset_id,
+            dataset_id: ArcSwap::from_pointee(dataset_id),
+            role: parking_lot::RwLock::new(initial_role),
+            lineage: parking_lot::RwLock::new(commit::read_dataset_lineage(root)?),
+            replication: Mutex::new(replication::ReplicationRuntime {
+                file: rep_file,
+                hold_ttls: BTreeMap::new(),
+            }),
+            replica_holds: Arc::new(ArcSwap::from_pointee(Vec::new())),
             forked_mem: None,
             catalog: Arc::new(Mutex::new(catalog)),
             annotations: Mutex::new(annotations),
@@ -4123,7 +4156,9 @@ impl Store {
         };
         *store.compaction.settings.lock() = compaction::read_settings(root)?;
         if let Some(hist) = &store.history {
-            hist.lock().replay_fences = Some(store.replay_fences.view());
+            let mut h = hist.lock();
+            h.replay_fences = Some(store.replay_fences.view());
+            h.replica_holds = Some(store.replica_holds.clone());
         }
         if let Some(log) = &store.changelog {
             log.bind_replay_floor(store.replay_fences.floor_atomic());
@@ -4133,7 +4168,7 @@ impl Store {
         // is collected
         if let Some(set) = store.branching.set() {
             let recs = store.branching.merges.lock().recs.clone();
-            set.note_merges(store.dataset_id, &recs, true);
+            set.note_merges(store.dataset_id(), &recs, true);
             store.install_branch_holds(&set);
             if store.branching.ident.is_none() {
                 set.set_main(&store.current);
@@ -4166,9 +4201,9 @@ impl Store {
         Ok(store)
     }
 
-    /// The dataset id (a UUID created with the database).
+    /// The dataset id (a UUID created with the database, or minted on promotion).
     pub fn dataset_id(&self) -> uuid::Uuid {
-        self.dataset_id
+        **self.dataset_id.load()
     }
 
     // ---------------------------------------------------------------- history ------
@@ -4224,7 +4259,7 @@ impl Store {
     /// run without the store).
     fn refresh_branch_holds(&self, h: &mut crate::history::HistoryState) {
         if let Some(set) = self.branching.set() {
-            let (gens, pins) = set.holds_on(self.dataset_id);
+            let (gens, pins) = set.holds_on(self.dataset_id());
             h.branch_gens = gens;
             h.branch_pins = pins;
         }
@@ -5443,7 +5478,7 @@ impl Store {
         h.pins.insert(name.to_string(), pin.clone());
         if let Err(e) = crate::history::write_file(
             root,
-            self.dataset_id,
+            self.dataset_id(),
             &h.pins,
             h.retention,
             &h.schedules,
@@ -5472,7 +5507,7 @@ impl Store {
         };
         if let Err(e) = crate::history::write_file(
             root,
-            self.dataset_id,
+            self.dataset_id(),
             &h.pins,
             h.retention,
             &h.schedules,
@@ -5518,7 +5553,7 @@ impl Store {
             h.retention = r;
             if let Err(e) = crate::history::write_file(
                 root,
-                self.dataset_id,
+                self.dataset_id(),
                 &h.pins,
                 r,
                 &h.schedules,
@@ -5551,7 +5586,7 @@ impl Store {
             h.catalog = c;
             if let Err(e) = crate::history::write_file(
                 root,
-                self.dataset_id,
+                self.dataset_id(),
                 &h.pins,
                 h.retention,
                 &h.schedules,
@@ -5605,9 +5640,9 @@ impl Store {
         let n = self.catalog.lock().prune_before(cutoff)?;
         {
             let mut a = self.annotations.lock();
-            let pruned = a.prune_before(cutoff, self.dataset_id);
+            let pruned = a.prune_before(cutoff, self.dataset_id());
             let (_, now) = a.take_prealloc();
-            self.quota.account_annotations(self.dataset_id, now, None);
+            self.quota.account_annotations(self.dataset_id(), now, None);
             pruned?;
         }
         drop(w);
@@ -5781,19 +5816,19 @@ impl Store {
         let mut a = self.annotations.lock();
         let ann = self.annotation_of(&a, c, message, changes);
         let measures = self.quota.measures();
-        let written = a.append(c.seq, ann.clone(), self.dataset_id, || {
+        let written = a.append(c.seq, ann.clone(), self.dataset_id(), || {
             self.annotation_prealloc()
         });
         let (_, padding) = a.take_prealloc();
         match written {
             Ok(Some(w)) => {
                 self.quota
-                    .account_annotations(self.dataset_id, padding, Some((w.grew, measures)))
+                    .account_annotations(self.dataset_id(), padding, Some((w.grew, measures)))
             }
             Ok(None) => {}
             Err(e) => {
                 self.quota
-                    .account_annotations(self.dataset_id, padding, None);
+                    .account_annotations(self.dataset_id(), padding, None);
                 return Err(e);
             }
         }
@@ -5820,7 +5855,7 @@ impl Store {
         let mut a = self.annotations.lock();
         let undone = a.undo(seq);
         let (_, now) = a.take_prealloc();
-        self.quota.account_annotations(self.dataset_id, now, None);
+        self.quota.account_annotations(self.dataset_id(), now, None);
         undone
     }
 
@@ -5844,11 +5879,13 @@ impl Store {
         };
         let measures = (header > 0).then(|| self.quota.measures());
         // a grouped commit never takes its record back
-        let queued = a.append_queued(c.seq, ann.clone(), self.dataset_id);
+        let queued = a.append_queued(c.seq, ann.clone(), self.dataset_id());
         drop(a);
         if let Some(measures) = measures {
             match &queued {
-                Ok(_) => self.quota.account_append(self.dataset_id, header, measures),
+                Ok(_) => self
+                    .quota
+                    .account_append(self.dataset_id(), header, measures),
                 Err(_) => self.quota.invalidate(),
             }
         }
@@ -5866,7 +5903,7 @@ impl Store {
             changes().map(|(deleted, inserted)| {
                 let parent = c.parent().and_then(|p| a.get(p)).and_then(|p| p.digest);
                 crate::annotations::change_digest(
-                    self.dataset_id,
+                    self.dataset_id(),
                     c,
                     parent.as_ref(),
                     deleted,
@@ -6767,6 +6804,7 @@ impl Store {
     /// metadata: no commit is made. A new prefix past [`StoreOptions::max_prefixes`] is
     /// refused.
     pub fn set_prefix(&self, prefix: &str, iri: &str) -> Result<()> {
+        self.check_writable_role()?;
         crate::sparql::extensions::check_family(self.owner_dataset_id())?;
         check_prefix(prefix, iri)?;
         let mut removed = self.removed_prefixes.lock();
@@ -6800,6 +6838,7 @@ impl Store {
     /// Remove one prefix binding; returns whether it was bound. A removal of the name
     /// (spec C20) is left as it is.
     pub fn remove_prefix(&self, prefix: &str) -> Result<bool> {
+        self.check_writable_role()?;
         crate::sparql::extensions::check_family(self.owner_dataset_id())?;
         let mut cur = self.prefixes.lock();
         if self.prefixes_poisoned.load(Ordering::Acquire) {
@@ -6829,6 +6868,7 @@ impl Store {
         bindings: BTreeMap<String, String>,
         removed: BTreeSet<String>,
     ) -> Result<()> {
+        self.check_writable_role()?;
         crate::sparql::extensions::check_family(self.owner_dataset_id())?;
         for (p, iri) in &bindings {
             check_prefix(p, iri)?;
@@ -6957,6 +6997,7 @@ impl Store {
         kind: CommitKind,
         opts: crate::guard::WriteOptions,
     ) -> Result<WriteTxn<'_>> {
+        self.check_writable_role()?;
         let mut guard = self.raw_writer(&opts)?;
         let idle_group = self.clear_idle_group(&mut guard);
         if idle_group {
@@ -7573,6 +7614,7 @@ impl Store {
         kind: CommitKind,
         o: &crate::guard::WriteOptions,
     ) -> Result<Receipt> {
+        self.check_writable_role()?;
         self.load_with_entry_classified(load_plan::Entry::Load, sources, kind, o, None)
             .map_err(SparqlLoadError::into_inner)
     }
@@ -7588,6 +7630,7 @@ impl Store {
         o: &crate::guard::WriteOptions,
         hook: Option<crate::guard::CommitHook<'_>>,
     ) -> std::result::Result<Receipt, SparqlLoadError> {
+        self.check_writable_role().map_err(SparqlLoadError::Store)?;
         self.load_with_entry_classified(
             load_plan::Entry::SparqlLoad,
             std::slice::from_ref(source),
@@ -7779,6 +7822,7 @@ impl Store {
         hook: Option<crate::guard::CommitHook<'_>>,
         declared_prefixes: BTreeMap<String, String>,
     ) -> Result<(u64, Receipt)> {
+        self.check_writable_role()?;
         if let Some(a) = &o.graphs {
             // the target is checked before it is looked up, so the answer does not
             // depend on whether it exists
@@ -8214,7 +8258,7 @@ impl Store {
         }
         let fits = self
             .check_memory(dir_size(&dir))
-            .and_then(|_| self.quota.check_rebuild(Some(self.dataset_id), old, &dir));
+            .and_then(|_| self.quota.check_rebuild(Some(self.dataset_id()), old, &dir));
         match fits {
             Err(e) if dry.is_some() => storage.refused = Some(e),
             Err(e) => {
@@ -8362,7 +8406,7 @@ impl Store {
                 write_synced(
                     &dir.join("commit.json"),
                     &commit::gen_commit_bytes_for(
-                        self.dataset_id,
+                        self.dataset_id(),
                         "bulk",
                         &head,
                         self.configuration_activated(),
@@ -8760,11 +8804,12 @@ impl Store {
     fn adopt_generation_log(&self, w: &mut WriterState, gen_: &Generation, next: NextLog) {
         // Rebuild and compaction reach this point only after draining the old
         // writer and switching CURRENT successfully, including a control-log switch.
-        self.quota.set_generation_padding(self.dataset_id, 0, None);
+        self.quota
+            .set_generation_padding(self.dataset_id(), 0, None);
         w.trim_wal();
         self.snapshot().generation.dvocab.trim();
         self.quota.set_generation_padding(
-            self.dataset_id,
+            self.dataset_id(),
             next.vocab_preallocated,
             gen_.dir.as_deref(),
         );
@@ -9970,6 +10015,7 @@ impl WriteTxn<'_> {
         hook: Option<crate::guard::CommitHook<'_>>,
         required_prefixes: BTreeSet<String>,
     ) -> Result<Receipt> {
+        self.store.check_writable_role()?;
         self._callback_owner.check()?;
         if self.guard.poisoned
             || (!self.idle_group && self.store.group.as_ref().is_some_and(|g| g.failed()))
@@ -10272,7 +10318,7 @@ impl WriteTxn<'_> {
         if let Some(m) = self.merge
             && let Some(set) = self.store.branching.set()
         {
-            set.note_merges(self.store.dataset_id, &[m], false);
+            set.note_merges(self.store.dataset_id(), &[m], false);
         }
         let mut snap = SnapshotBuilder::after(&self.base, c.seq)
             .delta(std::mem::take(&mut self.delta))
@@ -10935,7 +10981,8 @@ impl Drop for Store {
                 *g.vocab.lock() = Default::default();
             }
             if !w.poisoned {
-                self.quota.set_generation_padding(self.dataset_id, 0, None);
+                self.quota
+                    .set_generation_padding(self.dataset_id(), 0, None);
                 w.trim_wal();
                 let snapshot = self.snapshot();
                 snapshot.generation.dvocab.trim();
@@ -10944,7 +10991,7 @@ impl Drop for Store {
                     tail.alloc.saturating_sub(tail.end)
                 };
                 self.quota.set_generation_padding(
-                    self.dataset_id,
+                    self.dataset_id(),
                     wal_padding + snapshot.generation.dvocab.preallocated(),
                     None,
                 );
@@ -10952,7 +10999,7 @@ impl Drop for Store {
             let mut a = self.annotations.lock();
             a.trim();
             let (_, now) = a.take_prealloc();
-            self.quota.account_annotations(self.dataset_id, now, None);
+            self.quota.account_annotations(self.dataset_id(), now, None);
         }
         if let Some(log) = &self.changelog
             && let Err(e) = log.flush(true).and_then(|()| log.trim())

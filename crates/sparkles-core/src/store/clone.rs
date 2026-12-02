@@ -247,7 +247,7 @@ impl Store {
         let now = self.clone_root_time(snap);
         let root = root_commit(now, built.meta.quads, 1);
         let forked_from = ForkedFrom {
-            id: self.dataset_id,
+            id: self.dataset_id(),
             seq: snap.commit,
         };
         let has_activated = cap.activated.is_some();
@@ -440,7 +440,7 @@ impl Store {
         let id = uuid::Uuid::new_v4();
         let snap = &cap.snap;
         let forked_from = ForkedFrom {
-            id: self.dataset_id,
+            id: self.dataset_id(),
             seq: snap.commit,
         };
         let root = root_commit(self.clone_root_time(snap), built.meta.quads, 0);

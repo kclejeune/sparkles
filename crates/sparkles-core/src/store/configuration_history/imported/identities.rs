@@ -52,7 +52,7 @@ impl Identities {
                 .saturating_add(1024),
         )?;
         let family = store.owner_dataset_id();
-        let logical = store.dataset_id;
+        let logical = store.dataset_id();
         let (backing, family_dataset, branch) = if let Some(root) = &store.root {
             let (family_dataset, branch) = Self::persistent(store, writer, root, preparation)?;
             (IdentityBacking::PersistentDocument, family_dataset, branch)
@@ -102,7 +102,7 @@ impl Identities {
             managed_history::unavailable("original persistent family root is missing")
         })?;
         let family = store.owner_dataset_id();
-        let logical = store.dataset_id;
+        let logical = store.dataset_id();
         let directory = documents::Opened::root(&family_root, preparation)?;
         let family_dataset = directory
             .child("dataset.json", false, preparation)?
@@ -173,7 +173,7 @@ impl Identities {
         let _temporary = preparation.reserve(1024)?;
         let created = crate::commit::rfc3339_ms(store.now_ms());
         let family = store.owner_dataset_id();
-        let logical = store.dataset_id;
+        let logical = store.dataset_id();
         let family_dataset = managed_history::encode(
             &CapturedFamily {
                 format: crate::commit::DATASET_FORMAT,
@@ -266,8 +266,8 @@ mod tests {
             let state = branch.managed_state_shared();
             let captured = Identities::capture(&branch, &writer, &state, &preparation).unwrap();
             assert_eq!(captured.backing, IdentityBacking::PersistentDocument);
-            assert_eq!(captured.family, main.dataset_id);
-            assert_eq!(captured.logical, branch.dataset_id);
+            assert_eq!(captured.family, main.dataset_id());
+            assert_eq!(captured.logical, branch.dataset_id());
             assert_eq!(
                 captured.family_dataset.value,
                 std::fs::read(root.join("dataset.json")).unwrap()
@@ -373,20 +373,20 @@ mod tests {
             let state = branch.managed_state_shared();
             let captured = Identities::capture(&branch, &writer, &state, &preparation).unwrap();
             assert_eq!(captured.backing, IdentityBacking::MemoryCapture);
-            assert_eq!(captured.family, main.dataset_id);
-            assert_eq!(captured.logical, branch.dataset_id);
+            assert_eq!(captured.family, main.dataset_id());
+            assert_eq!(captured.logical, branch.dataset_id());
             let family: serde_json::Value =
                 serde_json::from_slice(&captured.family_dataset.value).unwrap();
             assert_eq!(family["origin"], "memory-capture");
             assert_eq!(family["minimumReader"], 8);
-            assert_eq!(family["id"], main.dataset_id.to_string());
+            assert_eq!(family["id"], main.dataset_id().to_string());
             assert_eq!(captured.branch.is_some(), name != "main");
             if let Some(bytes) = &captured.branch {
                 let metadata: crate::store::branching::BranchFile =
                     serde_json::from_slice(&bytes.value).unwrap();
                 assert_eq!(metadata.name, "renamed");
-                assert_eq!(metadata.id, branch.dataset_id);
-                assert_eq!(metadata.dataset_id, main.dataset_id);
+                assert_eq!(metadata.id, branch.dataset_id());
+                assert_eq!(metadata.dataset_id, main.dataset_id());
                 assert_eq!(
                     metadata.configuration_origin,
                     branch
@@ -588,8 +588,8 @@ mod tests {
             // The candidate parser intentionally has no live-Store authority.
             documents::branch_identity(
                 &forged,
-                main.dataset_id,
-                branch.dataset_id,
+                main.dataset_id(),
+                branch.dataset_id(),
                 writer.head.seq,
                 &preparation,
             )

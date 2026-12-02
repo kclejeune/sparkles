@@ -171,12 +171,12 @@ impl Store {
             }
             // Gate suites required since the replay started refuse it here, under the
             // writer lock that a change of the requirement also takes (C31).
-            if !set.required_suites_by_id(tgt.dataset_id).is_empty() {
+            if !set.required_suites_by_id(tgt.dataset_id()).is_empty() {
                 let done = report.replayed.len();
                 return Err(replay_gated(&target, done, n));
             }
             // a requirement of change requests since the replay started (U12, item 627)
-            if set.change_requests_by_id(tgt.dataset_id) {
+            if set.change_requests_by_id(tgt.dataset_id()) {
                 return Err(branch::change_request_required(&target));
             }
             // The preceding fence released its reservations and may have grown
@@ -249,13 +249,13 @@ impl Store {
         }
         if !self
             .owned_set()?
-            .required_suites_by_id(target.dataset_id)
+            .required_suites_by_id(target.dataset_id())
             .is_empty()
         {
             let name = report.target.branch.as_deref().unwrap_or("the target");
             return Err(replay_gated(name, 0, commits.len()));
         }
-        if self.owned_set()?.change_requests_by_id(target.dataset_id) {
+        if self.owned_set()?.change_requests_by_id(target.dataset_id()) {
             let name = report.target.branch.as_deref().unwrap_or("the target");
             return Err(branch::change_request_required(name));
         }

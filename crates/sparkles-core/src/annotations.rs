@@ -266,6 +266,19 @@ impl Annotations {
         self.digests
     }
 
+    /// Re-open the backing `annotations.bin` handle after an atomic on-disk reidentify.
+    pub(crate) fn reopen_after_reidentify(&mut self, new_id: uuid::Uuid, head: u64) -> Result<()> {
+        let Some(path) = self.path.clone() else {
+            return Ok(());
+        };
+        let Some(root) = path.parent() else {
+            return Ok(());
+        };
+        let reopened = Annotations::open(root, new_id, head, self.digests, self.direct)?;
+        *self = reopened;
+        Ok(())
+    }
+
     pub fn get(&self, seq: u64) -> Option<&Annotation> {
         self.map.get(&seq)
     }

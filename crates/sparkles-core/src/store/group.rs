@@ -813,10 +813,11 @@ impl Store {
         let failed = |_: &Error| {
             // The failed write may have overwritten zeros after the last durable
             // commit. Recovery will settle the files before another writer opens.
-            self.quota.set_generation_padding(self.dataset_id, 0, None);
+            self.quota
+                .set_generation_padding(self.dataset_id(), 0, None);
             if let Some(padding) = ann_prealloc {
                 self.quota
-                    .account_annotations(self.dataset_id, padding, None);
+                    .account_annotations(self.dataset_id(), padding, None);
             }
         };
         let direct = written.inspect_err(failed)?;
@@ -831,7 +832,7 @@ impl Store {
         self.failpoint("group-written");
         io.end = last.wal_end;
         self.quota.written(
-            self.dataset_id,
+            self.dataset_id(),
             batch.iter().map(|p| &p.reserved),
             (io.alloc - alloc_before)
                 + dvocab.allocated().saturating_sub(vocab_before)
@@ -866,7 +867,7 @@ impl Store {
         if let Some(m) = p.merge
             && let Some(set) = self.branching.set()
         {
-            set.note_merges(self.dataset_id, &[m], false);
+            set.note_merges(self.dataset_id(), &[m], false);
         }
         let change = self.change_of_log(
             &c,
@@ -1044,7 +1045,7 @@ impl WriteTxn<'_> {
                 return Err(e);
             }
             store.quota.account_append(
-                self.store.dataset_id,
+                self.store.dataset_id(),
                 branching::MERGE_REC as u64,
                 measures,
             );

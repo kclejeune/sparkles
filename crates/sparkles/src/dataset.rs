@@ -1139,6 +1139,41 @@ impl Dataset {
         self.inner.store.dataset_id()
     }
 
+    /// The dataset's replication role (`Primary`, `Replica`, or `Demoted`).
+    pub fn role(&self) -> crate::replication::Role {
+        self.inner.store.role()
+    }
+
+    /// Set the dataset's replication role durably in `replication.json`.
+    pub fn set_role(&self, role: crate::replication::Role) -> Result<()> {
+        self.inner.store.set_role(role)
+    }
+
+    /// Previous dataset identities recorded across promotions (spec F10 §4.7).
+    pub fn lineage(&self) -> Vec<crate::replication::LineageEntry> {
+        self.inner.store.lineage()
+    }
+
+    /// Apply replicated commits in order with batched WAL fsync (spec F10 §4.2).
+    pub fn apply_replicated(
+        &self,
+        commits: &[crate::replication::ReplicatedCommit],
+    ) -> Result<u64> {
+        self.inner.store.apply_replicated(commits)
+    }
+
+    /// Online adoption of a verified copied generation whose head is at or after this
+    /// replica's head (spec F10 §4.3).
+    pub fn adopt_generation(&self, staged: &std::path::Path) -> Result<CommitInfo> {
+        self.inner.store.adopt_generation(staged)
+    }
+
+    /// Promote a replica dataset to a writable primary, minting a new dataset UUID and
+    /// appending its prior identity to `lineage` (spec F10 §2.7).
+    pub fn promote(&self) -> Result<(uuid::Uuid, crate::replication::LineageEntry)> {
+        self.inner.store.promote()
+    }
+
     /// The latest commit.
     pub fn head_commit(&self) -> CommitInfo {
         self.inner.store.head_commit()

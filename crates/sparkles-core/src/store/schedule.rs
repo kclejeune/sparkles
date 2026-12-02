@@ -50,7 +50,7 @@ impl Store {
         let mut h = hist.lock();
         crate::history::write_file(
             root,
-            self.dataset_id,
+            self.dataset_id(),
             &h.pins,
             h.retention,
             &schedules,
@@ -158,7 +158,7 @@ impl Store {
         }
         crate::history::write_file(
             root,
-            self.dataset_id,
+            self.dataset_id(),
             &pins,
             h.retention,
             &h.schedules,

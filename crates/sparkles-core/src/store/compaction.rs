@@ -630,7 +630,7 @@ impl Drop for Run<'_> {
         }
         s.compaction.reserved.store(0, Ordering::Relaxed);
         if self.dir.is_some() {
-            s.quota.exclude(s.dataset_id, None);
+            s.quota.exclude(s.dataset_id(), None);
         }
         s.compaction.running.store(false, Ordering::Release);
     }
@@ -848,7 +848,7 @@ impl Store {
             let collector = self.collector();
             RelinkSource {
                 segment: Segment {
-                    branch_id: self.dataset_id,
+                    branch_id: self.dataset_id(),
                     generation: generation.name.clone(),
                     path: generation.name.clone(),
                     base_seq: base.seq,
@@ -1171,12 +1171,12 @@ impl Store {
         let build = (relink.is_none()).then(|| self.build_options(&snap0.generation));
         if self.root.is_some() {
             run.dir = Some(dir.clone());
-            self.quota.exclude(self.dataset_id, Some(&dir));
+            self.quota.exclude(self.dataset_id(), Some(&dir));
             // Marks the directory as this dataset's unfinished build. Earlier releases
             // remove a marked directory at open, and this one removes every
             // generation newer than CURRENT (see `history::remove_newer_generations`).
             std::fs::create_dir_all(&dir)?;
-            std::fs::write(dir.join(BUILDING_FILE), self.dataset_id.to_string())?;
+            std::fs::write(dir.join(BUILDING_FILE), self.dataset_id().to_string())?;
         }
         self.failpoint("compact-started");
         let tb = Instant::now();
@@ -1206,7 +1206,7 @@ impl Store {
         }
         // the first rebuild of a linked branch adds a full index: refused over the quota
         if snap0.generation.link.is_some() {
-            self.quota.check_linked_compaction(self.dataset_id)?;
+            self.quota.check_linked_compaction(self.dataset_id())?;
         }
         let persistent = self.root.is_some();
         let mut gen_ = match super::link::read_link(&dir)? {
@@ -1365,7 +1365,7 @@ impl Store {
             write_synced(
                 &dir.join("commit.json"),
                 &commit::gen_commit_bytes_for(
-                    self.dataset_id,
+                    self.dataset_id(),
                     "compaction",
                     &base,
                     self.configuration_activated(),
@@ -1376,7 +1376,7 @@ impl Store {
             sync_dir(root)?;
             self.failpoint("compact-before-current");
             if let Some((main, source)) = &relink {
-                main.add_relink_hold(self.dataset_id, &source.segment)?;
+                main.add_relink_hold(self.dataset_id(), &source.segment)?;
                 self.failpoint("relink-held");
                 if cancelled() {
                     return Err(Error::Cancelled);
@@ -1587,7 +1587,7 @@ impl Store {
                 seq: source.segment.base_seq,
             },
             crate::branch::CommitRef {
-                branch_id: self.dataset_id,
+                branch_id: self.dataset_id(),
                 seq: snapshot.commit,
             },
             &super::diff::DiffOptions {

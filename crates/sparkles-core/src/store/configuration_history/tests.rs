@@ -898,7 +898,7 @@ fn retained_original_header_reauthenticates_its_target_in_each_operation() {
     let mut first = primary::Header::from_state(
         &root,
         store.owner_dataset_id(),
-        store.dataset_id,
+        store.dataset_id(),
         None,
         state.as_deref(),
         &preparation,

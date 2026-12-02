@@ -283,6 +283,10 @@ pub enum Hold {
     Source,
     /// active replay retention fence pinning commits for history, CDC/outbox or replication
     Replay(String),
+    /// active read-replica hold keeping commits after the follower's applied head (F10 §2.3.3)
+    Replica(String),
+    /// active replication capture lease pinning a generation during download (F10 §2.3.2)
+    Capture(String),
 }
 
 impl std::fmt::Display for Hold {
@@ -297,8 +301,18 @@ impl std::fmt::Display for Hold {
             Hold::BranchBase(n) => write!(f, "branch-base:{n}"),
             Hold::Source => write!(f, "source-holds"),
             Hold::Replay(n) => write!(f, "replay:{n}"),
+            Hold::Replica(n) => write!(f, "replica:{n}"),
+            Hold::Capture(n) => write!(f, "capture:{n}"),
         }
     }
+}
+
+/// Active read-replica hold published lock-free to [`HistoryState`] (spec F10 §2.3.3).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ReplicaHold {
+    pub name: String,
+    pub applied: u64,
+    pub expires_ms: i64,
 }
 
 #[derive(Clone, Debug)]
@@ -892,10 +906,14 @@ pub(crate) fn write_file(
     crate::store::write_atomic(&root.join("history.json"), &bytes)
 }
 
-/// Give `history.json` (if any) the dataset id `new` in place of `old` (a restore that
-/// takes a new identity; pins are by commit, which it keeps).
+/// Give `history.json` (if any) the dataset id `new` in place of `old` (a restore or
+/// promotion that takes a new identity; pins are by commit, which it keeps). Idempotent
+/// if `history.json` already carries `new`.
 pub(crate) fn reidentify_file(root: &Path, old: uuid::Uuid, new: uuid::Uuid) -> Result<()> {
     if !root.join("history.json").exists() {
+        return Ok(());
+    }
+    if read_file(root, new).is_ok() {
         return Ok(());
     }
     let mut c = read_file(root, old)?;
@@ -913,6 +931,14 @@ pub(crate) fn reidentify_file(root: &Path, old: uuid::Uuid, new: uuid::Uuid) -> 
     write_file(root, new, &c.pins, c.retention, &c.schedules, c.catalog)
 }
 
+/// Which operation owns an in-memory generation [`Lease`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum LeaseKind {
+    Backup,
+    Clone,
+    Capture,
+}
+
 // ------------------------------------------------------------ generation table ------
 
 /// One generation directory that belongs to this dataset.
@@ -928,15 +954,13 @@ pub(crate) struct GenEntry {
     pub bytes: u64,
 }
 
-/// A backup's or a clone's hold on a generation directory: kept, whatever else needs
-/// it, until the backup has read it or the clone has copied it. In memory only (never
-/// in `history.json`).
+/// A backup's, clone's or replication capture's hold on a generation directory: kept,
+/// whatever else needs it, until released. In memory only (never in `history.json`).
 #[derive(Clone, Debug)]
 pub(crate) struct Lease {
     pub generation: u32,
     pub label: String,
-    /// held by a clone rather than a backup
-    pub clone: bool,
+    pub kind: LeaseKind,
 }
 
 /// A materialized past state in the history cache.
@@ -980,6 +1004,8 @@ pub(crate) struct HistoryState {
     pub(crate) held: Option<crate::holds::HeldView>,
     /// live replay retention fences on this store, read lock-free when collecting
     pub(crate) replay_fences: Option<crate::store::replay_contract::ReplayFenceView>,
+    /// active read-replica holds on this primary, read lock-free when collecting (F10 §2.3.3)
+    pub(crate) replica_holds: Option<Arc<arc_swap::ArcSwap<Vec<ReplicaHold>>>>,
     /// the byte budget the cached states are charged to, shared with other stores when
     /// the server shares its caches. Individual cached snapshots own a
     /// [`BudgetHold`](crate::store::caches::BudgetHold) against this budget so evicted
@@ -1013,6 +1039,7 @@ impl HistoryState {
             branch_pins: Vec::new(),
             held: None,
             replay_fences: None,
+            replica_holds: None,
             budget: Arc::new(crate::store::caches::ByteBudget::new(u64::MAX)),
         }
     }
@@ -1028,6 +1055,7 @@ impl HistoryState {
         h.branch_pins = self.branch_pins.clone();
         h.held = self.held.clone();
         h.replay_fences = self.replay_fences.clone();
+        h.replica_holds = self.replica_holds.clone();
         h
     }
 
@@ -1112,6 +1140,14 @@ impl HistoryState {
                 p.push((seq.min(head), head, Hold::Replay(label)));
             }
         }
+        if let Some(holds) = &self.replica_holds {
+            for h in holds.load().iter() {
+                if h.expires_ms > now_ms && h.applied < head {
+                    let from = h.applied.saturating_add(1).min(head);
+                    p.push((from, head, Hold::Replica(h.name.clone())));
+                }
+            }
+        }
         if let Some(n) = self.retention.keep_commits
             && n > 0
         {
@@ -1137,6 +1173,16 @@ impl HistoryState {
     /// Add a lease on generation `generation` for a backup, or for a clone (`clone`);
     /// returns its id.
     pub(crate) fn lease_for(&mut self, generation: u32, label: &str, clone: bool) -> u64 {
+        let kind = if clone {
+            LeaseKind::Clone
+        } else {
+            LeaseKind::Backup
+        };
+        self.lease_kind(generation, label, kind)
+    }
+
+    /// Add a lease of `kind` on `generation`; returns its id.
+    pub(crate) fn lease_kind(&mut self, generation: u32, label: &str, kind: LeaseKind) -> u64 {
         let id = self.next_lease;
         self.next_lease += 1;
         self.leases.insert(
@@ -1144,7 +1190,7 @@ impl HistoryState {
             Lease {
                 generation,
                 label: label.to_string(),
-                clone,
+                kind,
             },
         );
         id
@@ -1155,12 +1201,10 @@ impl HistoryState {
         self.leases
             .values()
             .filter(move |l| l.generation == no)
-            .map(|l| {
-                if l.clone {
-                    Hold::Clone(l.label.clone())
-                } else {
-                    Hold::Lease(l.label.clone())
-                }
+            .map(|l| match l.kind {
+                LeaseKind::Clone => Hold::Clone(l.label.clone()),
+                LeaseKind::Capture => Hold::Capture(l.label.clone()),
+                LeaseKind::Backup => Hold::Lease(l.label.clone()),
             })
             .chain(
                 self.branch_gens
@@ -1224,10 +1268,13 @@ impl HistoryState {
                 covered.push((b, e));
             }
         }
-        // the window alone may hold at most `max_gens` generations
+        // the retention window and replica holds share `max_gens`; pins and leases always win
         let window_only: Vec<u32> = out
             .iter()
-            .filter(|(_, h)| h.iter().all(|h| *h == Hold::Retention))
+            .filter(|(_, h)| {
+                h.iter()
+                    .all(|h| *h == Hold::Retention || matches!(h, Hold::Replica(_)))
+            })
             .map(|(&no, _)| no)
             .collect();
         let pinned = out.len() - window_only.len();

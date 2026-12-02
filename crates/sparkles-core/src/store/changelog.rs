@@ -1878,6 +1878,38 @@ fn seg_header(dataset_id: uuid::Uuid) -> [u8; SEG_HEADER] {
     h
 }
 
+/// Rewrite the dataset UUID in `<root>/changes/*.log` and `*.idx` headers from `old` to
+/// `new` atomically (idempotent if already `new`; spec F10 §2.7).
+pub(crate) fn reidentify_changelog_dir(
+    root: &Path,
+    old: uuid::Uuid,
+    new: uuid::Uuid,
+) -> Result<()> {
+    let dir = root.join(CHANGES_DIR);
+    let entries = match std::fs::read_dir(&dir) {
+        Ok(e) => e,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e.into()),
+    };
+    for entry in entries {
+        let entry = entry?;
+        let path = entry.path();
+        let ext = path.extension().and_then(|e| e.to_str());
+        let expected_magic = match ext {
+            Some("log") => SEG_MAGIC,
+            Some("idx") => IDX_MAGIC,
+            _ => continue,
+        };
+        let mut buf = std::fs::read(&path)?;
+        if buf.len() >= SEG_HEADER && &buf[0..8] == expected_magic && buf[16..32] == *old.as_bytes()
+        {
+            buf[16..32].copy_from_slice(new.as_bytes());
+            write_atomic(&path, &buf)?;
+        }
+    }
+    sync_dir(&dir)
+}
+
 /// The records of a segment's bytes: (record, offset), stopping at the first torn or
 /// damaged one. Returns the records and the length of the good prefix.
 fn scan_bytes(buf: &[u8]) -> (Vec<(Record, u64)>, usize) {
@@ -1931,7 +1963,7 @@ struct Inner {
 pub struct ChangeLog {
     /// A cold attachment owns descriptors only, never a writer or index sidecar.
     readonly: Option<readonly::ReadOnlyLog>,
-    dataset_id: uuid::Uuid,
+    dataset_id: arc_swap::ArcSwap<uuid::Uuid>,
     /// `<root>/changes` (persistent stores)
     dir: Option<PathBuf>,
     root: Option<PathBuf>,
@@ -2013,7 +2045,7 @@ impl ChangeLog {
         let enabled = settings.enabled.unwrap_or(limits.default_on);
         Arc::new_cyclic(|me| ChangeLog {
             readonly,
-            dataset_id,
+            dataset_id: arc_swap::ArcSwap::from_pointee(dataset_id),
             dir: root.map(|r| r.join(CHANGES_DIR)),
             root: root.map(Path::to_path_buf),
             limits,
@@ -2327,7 +2359,7 @@ impl ChangeLog {
             }
             // A quota walk may have cached the old length after padding was withdrawn.
             if let Some(quota) = &self.quota {
-                quota.account_changes(self.dataset_id, inner.alloc - inner.written_end, None);
+                quota.account_changes(self.dataset_id(), inner.alloc - inner.written_end, None);
             }
             result?;
             inner.file.as_ref().expect("open segment").sync_data()?;
@@ -2335,9 +2367,25 @@ impl ChangeLog {
         Ok(())
     }
 
+    fn dataset_id(&self) -> uuid::Uuid {
+        **self.dataset_id.load()
+    }
+
+    /// Update the live change log's dataset id and reopen its directory after an atomic
+    /// on-disk reidentification (spec F10 §2.7).
+    pub(crate) fn reopen_after_reidentify(&self, new_id: uuid::Uuid) -> Result<()> {
+        let mut inner = self.inner.lock();
+        self.dataset_id.store(Arc::new(new_id));
+        if let Some(dir) = &self.dir {
+            inner.file = None;
+            *inner = Self::open_dir(dir, new_id)?.unwrap_or_else(Inner::empty);
+        }
+        Ok(())
+    }
+
     fn withdraw_padding(&self) {
         if let Some(quota) = &self.quota {
-            quota.account_changes(self.dataset_id, 0, None);
+            quota.account_changes(self.dataset_id(), 0, None);
         }
     }
 
@@ -2414,7 +2462,7 @@ impl ChangeLog {
                 _ => None,
             };
             let padding = after.map_or(0, |(_, alloc)| alloc.saturating_sub(inner.written_end));
-            quota.account_changes(self.dataset_id, padding, growth);
+            quota.account_changes(self.dataset_id(), padding, growth);
         }
         result
     }
@@ -2475,7 +2523,7 @@ impl ChangeLog {
     }
 
     fn start_segment(&self, inner: &mut Inner, first: u64) -> Result<()> {
-        let header = seg_header(self.dataset_id);
+        let header = seg_header(self.dataset_id());
         let mut seg = Segment {
             first,
             last: first.saturating_sub(1),
@@ -2535,7 +2583,7 @@ impl ChangeLog {
             f.set_len(seg.bytes)?;
             inner.alloc = seg.bytes;
             f.sync_data()?;
-            write_synced_atomic(&idx, &ix.encode(self.dataset_id, seg.first, seg.last))?;
+            write_synced_atomic(&idx, &ix.encode(self.dataset_id(), seg.first, seg.last))?;
             if let Some(dir) = &self.dir {
                 sync_dir(dir)?;
             }
@@ -2581,7 +2629,7 @@ impl ChangeLog {
             .expect("a sealed persistent segment");
         let (b, raw_guard) = Self::read_index_with(&path, control, budget)?;
         let (_, _, ix, decoded_guard) =
-            SegIndex::decode_with(&b, self.dataset_id, control, budget)?
+            SegIndex::decode_with(&b, self.dataset_id(), control, budget)?
                 .ok_or_else(|| Error::Corrupt(format!("{}: damaged index", path.display())))?;
         drop(b);
         drop(raw_guard);
@@ -5302,7 +5350,7 @@ mod settings_format_tests {
         assert_eq!(raw_bytes.len() as u64, seg1_idx_len);
         assert!(raw_bytes.capacity() as u64 <= seg1_idx_len);
         let seg1_decoded_bytes = {
-            let (_, _, ix) = SegIndex::decode(&raw_bytes, log.dataset_id).unwrap();
+            let (_, _, ix) = SegIndex::decode(&raw_bytes, log.dataset_id()).unwrap();
             arc_slice_bytes(std::mem::size_of::<SegIndex>())
                 + (ix.recs.len() as u64) * (std::mem::size_of::<RecEntry>() as u64)
                 + (ix.postings.len() as u64) * (std::mem::size_of::<(u64, u32)>() as u64)
@@ -5795,7 +5843,7 @@ mod settings_format_tests {
         };
         let raw_bytes = std::fs::read(&seg0_idx_path).unwrap();
         let seg0_decoded_bytes = {
-            let (_, _, ix) = SegIndex::decode(&raw_bytes, log.dataset_id).unwrap();
+            let (_, _, ix) = SegIndex::decode(&raw_bytes, log.dataset_id()).unwrap();
             arc_slice_bytes(std::mem::size_of::<SegIndex>())
                 + (ix.recs.len() as u64) * (std::mem::size_of::<RecEntry>() as u64)
                 + (ix.postings.len() as u64) * (std::mem::size_of::<(u64, u32)>() as u64)
@@ -5927,7 +5975,7 @@ mod settings_format_tests {
         };
         let raw_bytes = std::fs::read(&seg0_idx_path).unwrap();
         let seg0_decoded_bytes = {
-            let (_, _, ix) = SegIndex::decode(&raw_bytes, log.dataset_id).unwrap();
+            let (_, _, ix) = SegIndex::decode(&raw_bytes, log.dataset_id()).unwrap();
             arc_slice_bytes(std::mem::size_of::<SegIndex>())
                 + (ix.recs.len() as u64) * (std::mem::size_of::<RecEntry>() as u64)
                 + (ix.postings.len() as u64) * (std::mem::size_of::<(u64, u32)>() as u64)

@@ -169,16 +169,16 @@ impl Store {
         let stores = match &set {
             Some(set) => set.hold_stores(&commits)?,
             None => {
-                if let Some(c) = commits.iter().find(|c| c.branch_id != self.dataset_id) {
+                if let Some(c) = commits.iter().find(|c| c.branch_id != self.dataset_id()) {
                     return Err(crate::branch::no_such_branch(&c.branch_id.to_string()));
                 }
-                vec![self.dataset_id; commits.len()]
+                vec![self.dataset_id(); commits.len()]
             }
         };
         // 2. those stores, opened before any lock below is taken
         let mut members: BTreeMap<uuid::Uuid, Option<Arc<Store>>> = BTreeMap::new();
         for s in &stores {
-            if *s != self.dataset_id && !members.contains_key(s) {
+            if *s != self.dataset_id() && !members.contains_key(s) {
                 let set = set.as_ref().expect("a branch store has a set");
                 members.insert(*s, Some(set.open_store(*s)?));
             }
@@ -243,7 +243,7 @@ impl Store {
         let mut undo = Unpublished {
             store: self,
             previous: Some(self.family.holds.index.load_full()),
-            touched: members.keys().copied().chain([self.dataset_id]).collect(),
+            touched: members.keys().copied().chain([self.dataset_id()]).collect(),
         };
         self.family
             .holds
@@ -611,7 +611,7 @@ impl Store {
             if let Some(mem) = &m.mem_history {
                 mem.lock()
                     .held
-                    .retain(|seq, _| index.holds(m.dataset_id, *seq));
+                    .retain(|seq, _| index.holds(m.dataset_id(), *seq));
             }
         });
     }
@@ -626,7 +626,7 @@ impl Store {
     fn each_member(&self, ids: &[uuid::Uuid], f: impl Fn(&Store)) {
         let set = self.branching.set();
         for id in ids {
-            if *id == self.dataset_id {
+            if *id == self.dataset_id() {
                 f(self);
             } else if let Some(m) = set.as_ref().and_then(|s| s.stores.lock().get(id).cloned()) {
                 f(&m);

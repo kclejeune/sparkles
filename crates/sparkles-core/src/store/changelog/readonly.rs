@@ -286,7 +286,7 @@ mod tests {
             })
             .unwrap();
             let loaded =
-                ReadOnlyLog::capture(root.path(), normal.dataset_id, through, 12, &mut budget)
+                ReadOnlyLog::capture(root.path(), normal.dataset_id(), through, 12, &mut budget)
                     .unwrap();
             let reader = &loaded.value;
             for descending in [false, true] {
@@ -407,7 +407,7 @@ mod tests {
             })
             .unwrap();
             let loaded =
-                ReadOnlyLog::capture(root.path(), normal.dataset_id, through, 12, &mut budget)
+                ReadOnlyLog::capture(root.path(), normal.dataset_id(), through, 12, &mut budget)
                     .unwrap();
             for (from, to) in [
                 (0, 3),
@@ -472,7 +472,7 @@ mod tests {
             .unwrap();
             let loaded = ChangeLog::capture_read_only(
                 root.path(),
-                normal.dataset_id,
+                normal.dataset_id(),
                 through,
                 12,
                 normal.limits,

@@ -130,7 +130,9 @@ impl Store {
         };
         if let Some(measures) = measures {
             match catalog_growth {
-                Some(bytes) => self.quota.account_append(self.dataset_id, bytes, measures),
+                Some(bytes) => self
+                    .quota
+                    .account_append(self.dataset_id(), bytes, measures),
                 None => self.quota.invalidate(),
             }
         }

@@ -100,6 +100,16 @@ pub enum Error {
     /// was written.
     #[error("{0}")]
     Managed(Box<crate::managed::ManagedError>),
+    /// A write refused because the dataset is a read replica (spec F10 §2.4).
+    #[error("{}", read_replica_message(primary.as_deref()))]
+    ReadReplica { primary: Option<String> },
+    /// A write refused because the dataset was demoted from primary (spec F10 §2.1, §2.7).
+    #[error("dataset is demoted and refuses writes")]
+    Demoted,
+    /// Replication stopped because the replica's state or record hash chain diverged from
+    /// its primary (spec F10 §4.2, §13.2).
+    #[error("replica diverged: {0}")]
+    Diverged(String),
     /// An error of a component outside the engine (a backup repository, the reasoner,
     /// the GraphQL adapter), with the component's own stable code. Its `source` is the
     /// component's error, which a program can downcast for the details.
@@ -350,6 +360,9 @@ impl Error {
             Error::Component(c) => &c.code,
             Error::Branch(b) => b.code,
             Error::Managed(m) => m.code,
+            Error::ReadReplica { .. } => "read-replica",
+            Error::Demoted => "demoted",
+            Error::Diverged(_) => "diverged",
             Error::GateFailed(_) => "gate-failed",
             Error::GateMissing(_) => "gate-missing",
         }
@@ -364,6 +377,14 @@ impl Error {
     }
     pub fn unsupported(s: impl Into<String>) -> Error {
         Error::Unsupported(s.into())
+    }
+}
+
+/// The message of [`Error::ReadReplica`].
+fn read_replica_message(primary: Option<&str>) -> String {
+    match primary {
+        Some(url) => format!("dataset is a read replica of {url}; send writes to the primary"),
+        None => "dataset is a read replica; send writes to the primary".to_string(),
     }
 }
 

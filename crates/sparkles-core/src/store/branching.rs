@@ -1857,11 +1857,11 @@ impl Store {
         }
         let set = self.branching.set()?;
         let t = set.table.lock();
-        let entry = t.by_id(self.dataset_id)?;
+        let entry = t.by_id(self.dataset_id())?;
         let epoch = set
             .rename_epochs
             .read()
-            .get(&self.dataset_id)
+            .get(&self.dataset_id())
             .copied()
             .unwrap_or(0);
         Some((entry.name.clone(), epoch))
@@ -1869,7 +1869,7 @@ impl Store {
 
     /// The id of this store's branch: the dataset id for `main`.
     pub fn branch_id(&self) -> uuid::Uuid {
-        self.dataset_id
+        self.dataset_id()
     }
 
     /// The id of the dataset the store belongs to (for a branch store, the dataset
@@ -1878,7 +1878,7 @@ impl Store {
         self.branching
             .ident
             .as_ref()
-            .map_or(self.dataset_id, |i| i.dataset_id)
+            .map_or(self.dataset_id(), |i| i.dataset_id)
     }
 
     /// Whether both handles belong to the same open dataset family. A separately
@@ -2055,7 +2055,7 @@ impl Store {
             let needed: HashSet<u64> = t
                 .all()
                 .filter_map(|e| e.base_hold)
-                .filter(|b| b.branch_id == self.dataset_id)
+                .filter(|b| b.branch_id == self.dataset_id())
                 .map(|b| b.seq)
                 .chain(self.branching.ident.as_ref().map(|i| i.from.seq))
                 .collect();
@@ -2063,13 +2063,13 @@ impl Store {
             let mut mem = mem.lock();
             mem.branch_bases = bases
                 .iter()
-                .filter(|((id, seq), _)| *id == self.dataset_id && needed.contains(seq))
+                .filter(|((id, seq), _)| *id == self.dataset_id() && needed.contains(seq))
                 .map(|((_, seq), b)| (*seq, b.clone()))
                 .collect();
             return;
         }
         let Some(h) = &self.history else { return };
-        let (gens, pins) = set.holds_on(self.dataset_id);
+        let (gens, pins) = set.holds_on(self.dataset_id());
         let mut h = h.lock();
         h.branch_gens = gens;
         h.branch_pins = pins;
@@ -2118,7 +2118,7 @@ impl Store {
 
     /// The store of branch id `id`.
     pub(crate) fn branch_by_id(&self, id: uuid::Uuid) -> Result<BranchStore<'_>> {
-        if id == self.dataset_id {
+        if id == self.dataset_id() {
             return Ok(BranchStore::Main(self));
         }
         let set = self.owned_set()?;
@@ -2141,7 +2141,7 @@ impl Store {
         o: &crate::guard::WriteOptions,
     ) -> Result<Option<BranchStore<'_>>> {
         o.check()?;
-        if id == self.dataset_id {
+        if id == self.dataset_id() {
             return Ok(Some(BranchStore::Main(self)));
         }
         let set = self.owned_set()?;
@@ -2170,7 +2170,7 @@ impl Store {
     /// The id of branch `name`.
     pub fn branch_id_of(&self, name: &str) -> Result<uuid::Uuid> {
         if name == MAIN {
-            return Ok(self.dataset_id);
+            return Ok(self.dataset_id());
         }
         Ok(self.owned_set()?.entry(name)?.id)
     }
@@ -2301,7 +2301,7 @@ impl Store {
         options: &crate::guard::WriteOptions,
     ) -> Result<Option<String>> {
         options.check()?;
-        if id == self.dataset_id && !self.is_branch() {
+        if id == self.dataset_id() && !self.is_branch() {
             return Ok(Some(MAIN.to_string()));
         }
         let SetRef::Owner(set) = &self.branching.set else {
@@ -2427,7 +2427,7 @@ impl Store {
     /// Refuse before a branch operation waits for this thread's own transaction.
     /// Other threads retain the ordinary writer-mutex serialization.
     fn check_branch_writer(&self, set: &BranchSet, id: uuid::Uuid) -> Result<()> {
-        let held = if id == self.dataset_id {
+        let held = if id == self.dataset_id() {
             crate::sparql::extensions::owns_writer(self)
         } else {
             set.stores
@@ -2448,7 +2448,7 @@ impl Store {
     /// and then refusing while constructing their return value.
     fn check_branch_info_writers(&self, set: &BranchSet, name: &str) -> Result<()> {
         if name == MAIN {
-            return self.check_branch_writer(set, self.dataset_id);
+            return self.check_branch_writer(set, self.dataset_id());
         }
         let entry = set.entry(name)?;
         if set.broken.lock().contains(&entry.id) {
@@ -2483,7 +2483,7 @@ impl Store {
                 .unwrap_or_else(|| self.catalog.lock().first().map_or(0, |c| c.timestamp_ms));
             return Ok(BranchInfo {
                 name: MAIN.into(),
-                id: self.dataset_id,
+                id: self.dataset_id(),
                 ordinal: 0,
                 head: Some(self.head_commit()),
                 from: None,
@@ -2549,7 +2549,7 @@ impl Store {
             .holds
             .iter()
             .map(|h| {
-                let dir = if h.branch_id == self.dataset_id {
+                let dir = if h.branch_id == self.dataset_id() {
                     self.root.as_ref().map(|r| r.join(&h.generation))
                 } else {
                     Some(set.branch_root(h.branch_id).join(&h.generation))
@@ -2708,7 +2708,7 @@ impl Store {
         let held = tgt.lock_writer(o)?;
         let suites = f(&tgt.snapshot())?;
         check_required_suites(&suites)?;
-        let id = tgt.dataset_id;
+        let id = tgt.dataset_id();
         self.update_entry_in(set, name, |m, e| {
             // The entry is the one whose writer is held: a branch deleted or renamed and
             // another listed under the name meanwhile keeps its own requirement.
@@ -2740,7 +2740,7 @@ impl Store {
 
     /// The name of the listed branch whose id is `id` (the dataset id for `main`).
     pub fn branch_name_of(&self, id: uuid::Uuid) -> Result<Option<String>> {
-        if id == self.dataset_id {
+        if id == self.dataset_id() {
             return Ok(Some(MAIN.to_string()));
         }
         let set = self.owned_set()?;
@@ -2755,7 +2755,7 @@ impl Store {
         o: &crate::guard::WriteOptions,
     ) -> Result<Option<String>> {
         o.check()?;
-        if id == self.dataset_id {
+        if id == self.dataset_id() {
             return Ok(Some(MAIN.to_string()));
         }
         let set = self.owned_set()?;
@@ -2778,7 +2778,7 @@ impl Store {
         o: &crate::guard::WriteOptions,
     ) -> Result<Option<String>> {
         o.check()?;
-        if id == self.dataset_id {
+        if id == self.dataset_id() {
             return Ok(Some(MAIN.to_string()));
         }
         let set = self.owned_set()?;
@@ -2940,7 +2940,7 @@ impl Store {
         self.check_branch_info_writers(set, name)?;
         let tgt = self.branch(name)?;
         let held = tgt.lock_writer(o)?;
-        let incarnation = tgt.dataset_id;
+        let incarnation = tgt.dataset_id();
         if id.is_some_and(|i| i != incarnation) {
             return Err(Error::PreconditionFailed(format!(
                 "branch {name} is not the branch that was read; read it and retry"
@@ -3083,7 +3083,7 @@ impl Store {
             .protected
             .store(protected_main, Ordering::Relaxed);
         for s in set.open_stores() {
-            if let Some(p) = by_id.get(&s.dataset_id) {
+            if let Some(p) = by_id.get(&s.dataset_id()) {
                 s.branching.protected.store(*p, Ordering::Relaxed);
             }
         }
@@ -3208,7 +3208,7 @@ impl Store {
                 id,
                 ordinal,
                 from: FromRef {
-                    branch_id: up_store.dataset_id,
+                    branch_id: up_store.dataset_id(),
                     seq: start.commit.seq,
                 },
                 created: commit::rfc3339_ms(self.now_ms()),
@@ -3227,7 +3227,7 @@ impl Store {
                         .collect()
                 },
                 base_hold: Some(FromRef {
-                    branch_id: up_store.dataset_id,
+                    branch_id: up_store.dataset_id(),
                     seq: start.commit.seq,
                 }),
                 scratch: None,
@@ -3332,7 +3332,7 @@ impl Store {
             // Match BranchInfo::upstream even when a retired store owns the snapshot.
             let facade_source = set
                 .nearest_listed_in(&t, owner_id)
-                .unwrap_or(self.dataset_id);
+                .unwrap_or(self.dataset_id());
             let ordinal = t.next_ordinal as u16;
             t.next_ordinal += 1;
             (ordinal, t.next_ordinal, facade_source)
@@ -3371,7 +3371,7 @@ impl Store {
         store.branching.ident = Some(Ident {
             name: name.into(),
             ordinal,
-            dataset_id: self.dataset_id,
+            dataset_id: self.dataset_id(),
             from: from.into(),
             configuration_origin,
         });
@@ -3478,7 +3478,7 @@ impl Store {
         let r = (|| -> Result<()> {
             let bf = BranchFile {
                 format: if configuration_origin.is_some() { 2 } else { 1 },
-                dataset_id: self.dataset_id,
+                dataset_id: self.dataset_id(),
                 name: e.name.clone(),
                 id: e.id,
                 ordinal: e.ordinal,
@@ -3647,7 +3647,7 @@ impl Store {
             .to_string_lossy()
             .into_owned();
         let seg = Segment {
-            branch_id: self.dataset_id,
+            branch_id: self.dataset_id(),
             generation: entry.name.clone(),
             path: rel,
             base_seq: entry.base.seq,
@@ -3752,7 +3752,7 @@ impl Store {
             let store = set.open_store(e.id)?;
             let head = store.head_commit().seq;
             if head > e.from.seq {
-                let up = set.upstream_of(e.id).unwrap_or(self.dataset_id);
+                let up = set.upstream_of(e.id).unwrap_or(self.dataset_id());
                 self.check_branch_writer(&set, up)?;
                 let up_head = self.branch_by_id(up)?.head_commit().seq;
                 let f = set.frontiers(&[CommitRef {
@@ -4094,7 +4094,7 @@ impl Store {
         }
         {
             let mut t = set.table.lock();
-            let Some(i) = t.branches.iter().position(|e| e.id == self.dataset_id) else {
+            let Some(i) = t.branches.iter().position(|e| e.id == self.dataset_id()) else {
                 return;
             };
             if t.branches[i].holds == holds {
@@ -4325,7 +4325,7 @@ impl Store {
                 }
                 None => Err(e),
             },
-            Ok(r) => Ok((r, store.dataset_id)),
+            Ok(r) => Ok((r, store.dataset_id())),
         }
     }
 }

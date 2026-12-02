@@ -140,7 +140,7 @@ impl Store {
                     s.resolve_under(&At::Commit(seq), limit)
                 }
             };
-            let result = if commit.branch_id == self.dataset_id {
+            let result = if commit.branch_id == self.dataset_id() {
                 resolve_store(self, commit.seq)
                     .map(|resolved| OriginRead::Clock(resolved.commit.timestamp_ms))
             } else {
@@ -420,7 +420,7 @@ impl Store {
                 "a branch is resolved through the dataset's main store",
             ));
         }
-        let (snapshot, resolved, origin, mut charge) = if branch == self.dataset_id {
+        let (snapshot, resolved, origin, mut charge) = if branch == self.dataset_id() {
             self.snapshot_from_limited(
                 PinnedSource::Resident(branching::BranchStore::Main(self)),
                 at,
@@ -471,7 +471,7 @@ impl Store {
                 "a branch is resolved through the dataset's main store",
             ));
         }
-        if branch == self.dataset_id {
+        if branch == self.dataset_id() {
             return self.snapshot_from_limited(
                 PinnedSource::Resident(branching::BranchStore::Main(self)),
                 at,
@@ -605,7 +605,7 @@ impl Store {
                     }
                     hops += 1;
                     let owner = self.owned_set()?.normalize_with(commit, &limit)?;
-                    selected = if owner.branch_id == self.dataset_id {
+                    selected = if owner.branch_id == self.dataset_id() {
                         Source::Resident(branching::BranchStore::Main(self))
                     } else {
                         Source::Cold(owner.branch_id)

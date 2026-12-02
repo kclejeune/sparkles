@@ -1382,7 +1382,7 @@ mod tests {
             .value
             .clone();
         let head = selected.primary.capture.data.commit.seq;
-        let original_id = store.dataset_id;
+        let original_id = store.dataset_id();
         let new = uuid::Uuid::new_v4();
         let prepared = selected.prepare_reidentified(new, &receiving).unwrap();
         let genesis = prepared.genesis.identity;
@@ -2482,9 +2482,9 @@ mod tests {
         let logical: serde_json::Value =
             serde_json::from_slice(&std::fs::read(root.join("source/dataset.json")).unwrap())
                 .unwrap();
-        assert_eq!(family["id"], memory.dataset_id.to_string());
-        assert_eq!(logical["id"], child.dataset_id.to_string());
-        assert_ne!(memory.dataset_id, child.dataset_id);
+        assert_eq!(family["id"], memory.dataset_id().to_string());
+        assert_eq!(logical["id"], child.dataset_id().to_string());
+        assert_ne!(memory.dataset_id(), child.dataset_id());
         assert!(root.join("source/branch.json").is_file());
         assert!(root.join("source/branches.json").is_file());
         assert!(root.join("source/history.json").is_file());

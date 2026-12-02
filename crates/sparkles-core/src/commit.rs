@@ -838,6 +838,8 @@ dataset_file! {
     forked_from: Option<ForkedFrom> => "forkedFrom",
     #[serde(default, skip_serializing_if = "Option::is_none")]
     restored_from: Option<RestoredFrom> => "restoredFrom",
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    lineage: Vec<crate::replication::LineageEntry> => "lineage",
 }
 
 /// Configuration history proofs required independently of the minimum codec reader.
@@ -926,6 +928,44 @@ pub struct RestoredFrom {
 ///
 /// Used by restores whose identity rule mints a new id; the directory must not be open.
 pub fn reidentify(root: &Path, new_id: uuid::Uuid, forked_from: ForkedFrom) -> Result<()> {
+    reidentify_with_origin(root, new_id, forked_from, "restore", None)
+}
+
+/// Reidentify a database directory with an explicit `origin` (`"restore"`, `"promote"`,
+/// `"lineage"`) and optional new [`LineageEntry`](crate::replication::LineageEntry) to
+/// append (or full lineage slice to install).
+///
+/// Idempotent: if `dataset.json` already carries `new_id`, rewrites any remaining files
+/// still stamped with `forked_from.id` and ensures `dataset.json` has the lineage entry,
+/// supporting crash recovery across interrupted promotions (spec F10 §6).
+pub fn reidentify_with_origin(
+    root: &Path,
+    new_id: uuid::Uuid,
+    forked_from: ForkedFrom,
+    origin: &str,
+    append_lineage: Option<crate::replication::LineageEntry>,
+) -> Result<()> {
+    reidentify_with_lineage(
+        root,
+        new_id,
+        forked_from,
+        origin,
+        append_lineage.as_slice(),
+        false,
+    )
+}
+
+/// Reidentify a database directory, either appending `lineage_entries` or replacing the
+/// lineage list when `replace_lineage` is true (used when a replica follows a promoted
+/// primary's lineage).
+pub(crate) fn reidentify_with_lineage(
+    root: &Path,
+    new_id: uuid::Uuid,
+    forked_from: ForkedFrom,
+    origin: &str,
+    lineage_entries: &[crate::replication::LineageEntry],
+    replace_lineage: bool,
+) -> Result<()> {
     // a generation version that this dataset does not admit refuses before any rewrite
     crate::formats::check_configuration_versions(root)?;
     if crate::store::managed_history::activation_recorded(root)? {
@@ -935,8 +975,12 @@ pub fn reidentify(root: &Path, new_id: uuid::Uuid, forked_from: ForkedFrom) -> R
     }
     let mut ds = read_dataset(root)?
         .ok_or_else(|| Error::Invalid(format!("{} has no dataset.json", root.display())))?;
-    let old_id = ds.id;
-    // every generation of the old lineage (a restore has only the current one)
+    let old_id = if ds.id == new_id {
+        forked_from.id
+    } else {
+        ds.id
+    };
+    // every generation of the old lineage
     for e in std::fs::read_dir(root)? {
         let e = e?;
         let name = e.file_name().to_string_lossy().into_owned();
@@ -967,6 +1011,7 @@ pub fn reidentify(root: &Path, new_id: uuid::Uuid, forked_from: ForkedFrom) -> R
                 buf[..REC].copy_from_slice(&encode_header(new_id, first));
                 crate::store::write_atomic(&catalog, &buf)?;
             }
+            Some((id, _)) if id == new_id => {}
             Some((id, _)) => {
                 return Err(Error::Corrupt(format!(
                     "{}: belongs to dataset {id}, not {old_id}",
@@ -981,11 +1026,23 @@ pub fn reidentify(root: &Path, new_id: uuid::Uuid, forked_from: ForkedFrom) -> R
     }
     crate::history::reidentify_file(root, old_id, new_id)?;
     crate::annotations::reidentify(root, old_id, new_id)?;
+    crate::store::reidentify_changelog_dir(root, old_id, new_id)?;
     // dataset.json last: its id is what the other files are checked against
-    ds.id = new_id;
-    ds.origin = "restore".to_string();
-    ds.created = rfc3339_ms(now_ms());
-    ds.forked_from = Some(forked_from);
+    if replace_lineage {
+        ds.lineage = lineage_entries.to_vec();
+    } else {
+        for entry in lineage_entries {
+            if !ds.lineage.iter().any(|e| e.id == entry.id) {
+                ds.lineage.push(*entry);
+            }
+        }
+    }
+    if ds.id != new_id {
+        ds.id = new_id;
+        ds.origin = origin.to_string();
+        ds.created = rfc3339_ms(now_ms());
+        ds.forked_from = Some(forked_from);
+    }
     write_dataset(root, &ds)?;
     crate::store::sync_dir(root)
 }
@@ -1102,6 +1159,11 @@ pub(crate) fn reidentified_dataset_bytes(
     managed_history::encode_pretty(&file, preparation)
 }
 
+/// `lineage` of `<root>/dataset.json` (spec F10 §4.7).
+pub fn read_dataset_lineage(root: &Path) -> Result<Vec<crate::replication::LineageEntry>> {
+    Ok(read_dataset(root)?.map_or_else(Vec::new, |f| f.lineage))
+}
+
 /// `forkedFrom` of `<root>/dataset.json`, if the database is a clone.
 pub(crate) fn read_forked_from(root: &Path) -> Result<Option<ForkedFrom>> {
     Ok(read_dataset(root)?.and_then(|f| f.forked_from))
@@ -1123,6 +1185,7 @@ pub(crate) fn clone_dataset_file_bytes(
         origin: "clone".to_string(),
         forked_from: Some(from),
         restored_from: None,
+        lineage: Vec::new(),
         extra: Default::default(),
     })
     .unwrap()
@@ -1158,6 +1221,7 @@ pub(crate) fn dataset_file_bytes(id: uuid::Uuid, origin: &str, created_ms: i64) 
         origin: origin.to_string(),
         forked_from: None,
         restored_from: None,
+        lineage: Vec::new(),
         extra: Default::default(),
     })
     .unwrap()
@@ -1976,6 +2040,14 @@ impl Catalog {
         }
         if let Some(f) = &self.file {
             f.sync_data()?;
+        }
+        Ok(())
+    }
+
+    /// Re-open the underlying catalog file handle after an atomic on-disk reidentify.
+    pub(crate) fn reopen_after_reidentify(&mut self) -> Result<()> {
+        if let Some(path) = &self.path {
+            self.file = Some(OpenOptions::new().append(true).open(path)?);
         }
         Ok(())
     }

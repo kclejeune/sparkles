@@ -224,6 +224,7 @@ impl Store {
     /// A failed patch applies nothing: a syntax or term error is [`Error::Patch`], and so
     /// is a `prev` header that names a commit of this dataset other than the head.
     pub fn apply_patch(&self, r: impl Read, o: &PatchOptions) -> Result<PatchOutcome> {
+        self.check_writable_role()?;
         let mut reader = PatchReader::new(r, o.binary);
         let mut opts = o.write.clone();
         // the leading headers decide the precondition, the message and the blank nodes
@@ -399,13 +400,20 @@ impl Store {
         })
     }
 
-    /// The commit of this dataset a `prev` value names, if it names one.
+    /// The commit of this dataset (or an ancestor in its promotion lineage) that a `prev`
+    /// value names, if it names one (spec F10 §2.2, §4.7).
     fn own_commit(&self, value: &Term) -> Option<u64> {
         let Term::NamedNode(n) = value else {
             return None;
         };
         parse_commit_iri(n.as_str())
-            .filter(|(id, _)| *id == self.dataset_id)
+            .filter(|(id, seq)| {
+                matches!(
+                    self.check_lineage(*id, *seq),
+                    crate::replication::LineageCheck::Current
+                        | crate::replication::LineageCheck::AncestorCovered(_)
+                )
+            })
             .map(|(_, n)| n)
     }
 
