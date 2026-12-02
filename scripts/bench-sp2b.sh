@@ -98,6 +98,16 @@ for n in "${NAMES[@]}"; do
   cat "$src" > "queries/$n.rq"
 done
 COUNT_ONLY=""
+# Data oracle runs after all answer-check servers stop, before any timing starts.
+sp2b_verify() {
+  local names=() engines=() n e
+  for n in "${NAMES[@]}"; do selected "$n" && names+=("$n"); done
+  for e in $ENGINES; do engines+=("${NAME[$e]}"); done
+  python3 "$ROOT/scripts/bench-sp2b/oracle.py" "$DATAFILE" queries results/sp2b-oracle.json \
+    --answers results/answers.json --validation-out results/answer-validation.json \
+    --names ${names[@]+"${names[@]}"} --engines ${engines[@]+"${engines[@]}"}
+}
+SUITE_VERIFY=sp2b_verify
 DATA_SPECS=("sp2bench-$SCALE=$WORK/$DATAFILE|BSD|SP2Bench v1.01 $PARAMS")
 LICENSE_NOTES=("SP2Bench v1.01 generator and queries: BSD license, fetched at build time")
 

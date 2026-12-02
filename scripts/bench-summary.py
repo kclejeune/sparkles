@@ -97,13 +97,21 @@ for n in names:
                 split.discard(c)
                 if verdict["agrees"] is False:
                     wrong.add(c)
-                notes.append(f"`{n}`: {c} {'passed' if verdict['agrees'] else 'failed'} the independent data oracle")
+                probs = verdict["verification"].get("problems") or []
+                detail = f" ({'; '.join(probs[:3])})" if probs and not verdict["agrees"] else ""
+                notes.append(f"`{n}`: {c} {'passed' if verdict['agrees'] else 'failed'} the independent data oracle{detail}")
         # same values but different RDF terms (lexical forms): footnoted, still ranked
         same = {c: v["exact"] for c, v in ok.items() if c not in wrong and by_value[c] == ref and "exact" in v}
         eref = majority(same)
         lexical = {c for c, v in same.items() if eref is not None and v != eref}
         mark = {c: " †" for c in wrong | split} | {c: " ‡" for c in lexical}
         row(n, rs, bad, err="error", mark=mark, unranked=wrong | split)
+        for c in sorted(bad):
+            fc = an[c].get("failure_class")
+            err_msg = an[c].get("error")
+            if fc or err_msg:
+                detail = f"{fc}: {err_msg}" if fc and err_msg else (fc or err_msg)
+                notes.append(f"`{n}`: {c} answer check failed ({detail})")
         if split:
             notes.append(f"† `{n}`: the answers differ and no answer has a majority (" + ", ".join(f"{c} {an[c]['rows']} rows" for c in sorted(split)) + "); not ranked")
         notes += [f"† `{n}`: {c} returned a different answer ({an[c]['rows']} rows) than the majority; not ranked" for c in sorted(wrong) if not verified.get((n, {"jena-fuseki": "jena", "jena-tdb2": "jena"}.get(c, c)), {}).get("verification")]

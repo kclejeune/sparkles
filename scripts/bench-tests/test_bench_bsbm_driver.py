@@ -283,6 +283,67 @@ bsbm_qmph
         self.assertIn("wall budget", entry["status_reasons"][0])
         self.assertIn("stopped answering", entry["status_reasons"][1])
 
+    def test_driver_log_flag_captures_http_error_and_mix_progress(self):
+        log_fake = self.work / "log_fake.py"
+        log_fake.write_text(
+            "#!/usr/bin/env python3\n"
+            "import sys\n"
+            "print('Thread 1: query mix -1: 0.00ms, total: 50.00ms')\n"
+            "print('Thread 1: query mix 0: 400.00ms, total: 410.00ms')\n"
+            "print('Query execution error:')\n"
+            "print('Server returned HTTP response code: 507 for URL: http://127.0.0.1/sparql', file=sys.stderr)\n"
+            "sys.exit(255)\n"
+        )
+        log_fake.chmod(0o755)
+        log_file = self.work / "driver.log"
+        cmd = [sys.executable, "-I", str(DRIVER), "--timeout", "5", "--grace", "0.2",
+               "--cwd", str(self.work), "--xml", str(self.xml), "--out", str(self.out),
+               "--log", str(log_file), "--engine", "sparkles", "--clients", "1", "--name", "bi-mix",
+               "--", sys.executable, str(log_fake)]
+        proc = subprocess.run(cmd, env=self.env, capture_output=True, text=True, timeout=10)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertTrue(log_file.exists())
+        entry = json.loads(self.out.read_text())["sparkles"]["1"]
+        self.assertEqual(entry["status"], "error")
+        self.assertIsNone(entry["qmph"])
+        self.assertEqual(entry["failure_class"], "http-507-budget")
+        self.assertEqual(entry["completed_warmup_mixes"], 1)
+        self.assertEqual(entry["completed_measured_mixes"], 1)
+        self.assertEqual(entry["last_completed_measured_mix_index"], 0)
+        self.assertIn("507", entry["error_excerpt"])
+
+    def test_rdfxml_refused_distinguishes_unsupported_406_from_transport_and_server_errors(self):
+        source = (ROOT / "scripts/bench-bsbm.sh").read_text()
+        function = source[source.index("rdfxml_refused() {\n"):source.index("\nbsbm_qmph() {\n")]
+        (self.work / "queries").mkdir(exist_ok=True)
+        (self.work / "queries/explore-q9-1.rq").write_text("DESCRIBE <urn:p>")
+        cases = [
+            ("406", "0", "unsupported-response-format|"),
+            ("415", "0", "unsupported-response-format|"),
+            ("000", "28", "timeout|"),
+            ("000", "7", "connection-error|"),
+            ("500", "0", "http-500|"),
+            ("200", "0", ""),
+        ]
+        for code, rc, prefix in cases:
+            with self.subTest(code=code, rc=rc):
+                script = function + f"""
+qform() {{ echo describe; }}
+curl() {{ printf '%s' '{code}'; return {rc}; }}
+declare -A URL=([e]=127.0.0.1:9999/sparql)
+NAMES=(explore-q9-1)
+MAX_TIME=5
+RDFXML_NRS='9 12'
+rdfxml_refused e
+"""
+                proc = subprocess.run(["bash", "-euc", script], cwd=self.work, capture_output=True, text=True, timeout=5)
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+                out = proc.stdout.strip()
+                if prefix:
+                    self.assertTrue(out.startswith(prefix), out)
+                else:
+                    self.assertEqual(out, "")
+
 
 if __name__ == "__main__":
     unittest.main()

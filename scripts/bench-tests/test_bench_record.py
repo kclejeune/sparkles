@@ -267,7 +267,61 @@ class RecordTests(unittest.TestCase):
         self.assertEqual(len(r["samples_ms"]), 6)
         self.assertEqual(r["median_ms"], 3.5)
         self.assertEqual(r["p95_ms"], 6)
+        self.assertEqual(r["min_ms"], 1.0)
+        self.assertEqual(r["max_ms"], 6.0)
+        self.assertEqual(r["p99_ms"], 6.0)
+        self.assertAlmostEqual(r["mean_ms"], 3.5, places=3)
+        self.assertIn("stddev_ms", r)
         self.assertEqual(r["answer"]["rows"], 3)
+
+    def test_latency_distribution_first_last_row_diagnostics_and_resource_limits(self):
+        write(self.res, "q4.json", {"results": [hyperfine("sparkles", [0.010, 0.020, 0.030, 0.040, 0.050])]})
+        write(self.res, "answers.json", {
+            "q4": {
+                "sparkles": {"rows": 2, "exact": "a" * 16, "value": "a" * 16,
+                             "first_row": {"name1": '"Alice"', "name2": '"Bob"'},
+                             "last_row": {"name1": '"Carol"', "name2": '"Dave"'}},
+                "fluree": {"rows": "error", "error": "invalid SPARQL TSV field 'Alice'",
+                           "failure_class": "unsupported-tsv-dialect"},
+            }
+        })
+        write(self.res, "extra.json", {
+            "settings": {
+                "maxTimeSeconds": 600,
+                "serverTimeoutSeconds": 615,
+                "sparklesArgs": "--max-result-mb 4096 --max-rows 500000000",
+                "jenaHeap": "8G",
+                "qleverMemory": "8G",
+                "bsbmMaxTimeSeconds": 1800,
+            }
+        })
+        man = os.path.join(self.tmp.name, "manifest.json")
+        write_path(man, {"host": {"name": "forge"}, "memory_limit": "12G", "data": {}})
+        out = os.path.join(self.tmp.name, "record.json")
+        p = build(self.res, out, manifest=man, **{"max-time": 600})
+        self.assertEqual(p.returncode, 0, p.stderr)
+        rec = jload(out)
+        sp = self.find(rec, "sparkles", "q4", "warm")
+        self.assertEqual((sp["min_ms"], sp["median_ms"], sp["p95_ms"], sp["p99_ms"], sp["max_ms"]),
+                         (10.0, 30.0, 50.0, 50.0, 50.0))
+        self.assertAlmostEqual(sp["mean_ms"], 30.0, places=3)
+        self.assertGreater(sp["stddev_ms"], 0)
+        self.assertEqual(sp["answer"]["first_row"], {"name1": '"Alice"', "name2": '"Bob"'})
+        self.assertEqual(sp["answer"]["last_row"], {"name1": '"Carol"', "name2": '"Dave"'})
+        fl = self.find(rec, "fluree", "q4", "answer")
+        self.assertEqual(fl["status"], "error")
+        self.assertEqual(fl["failure_class"], "unsupported-tsv-dialect")
+        self.assertTrue(any("invalid SPARQL TSV" in x for x in fl["status_reasons"]))
+        limits = rec["settings"]["resourceLimits"]
+        self.assertEqual(limits["serverMemoryMax"], "12G")
+        self.assertEqual(limits["requestTimeoutSeconds"], 600.0)
+        self.assertEqual(limits["serverTimeoutSeconds"], 615)
+        self.assertEqual(limits["driverWallBudgetSeconds"], 1800)
+        self.assertEqual(limits["sparklesMaxResultMb"], 4096)
+        self.assertEqual(limits["sparklesMaxRows"], 500000000)
+        self.assertEqual(limits["jenaHeap"], "8G")
+        self.assertEqual(limits["qleverMemory"], "8G")
+        self.assertEqual(subprocess.run([sys.executable, RECORD, "validate", out], capture_output=True).returncode, 0)
 
     def test_validate_rejects_a_broken_record(self):
         rec, out = self.record()

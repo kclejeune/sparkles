@@ -140,12 +140,35 @@ def term(b):
     return f"<{b['value']}>" if b["type"] == "uri" else b["value"]
 
 
+def parse_fraction(binding, var):
+    cell = binding.get(var)
+    if not isinstance(cell, dict) or "value" not in cell:
+        return None
+    try:
+        return Fraction(cell["value"])
+    except (ValueError, TypeError, ZeroDivisionError):
+        return None
+
+
 def check_q4(rows, order, answer, limit=10):
-    got = [(term(b.get("feature")), Fraction(b["priceRatio"]["value"])) for b in answer["results"]["bindings"]]
+    bindings = (answer.get("results") or {}).get("bindings")
+    if not isinstance(bindings, list):
+        return ["invalid SPARQL JSON results structure"]
     problems = []
+    got = []
+    for b in bindings:
+        if not isinstance(b, dict):
+            problems.append("non-object binding row")
+            continue
+        feat = term(b.get("feature"))
+        val = parse_fraction(b, "priceRatio")
+        if val is None:
+            problems.append(f"{feat}: priceRatio is not a finite number")
+            continue
+        got.append((feat, val))
     want = min(limit, len(order))
-    if len(got) != want:
-        problems.append(f"{len(got)} rows, expected {want}")
+    if len(bindings) != want:
+        problems.append(f"{len(bindings)} rows, expected {want}")
     feats = [f for f, _ in got]
     for f in sorted({f for f in feats if feats.count(f) > 1}, key=str):
         problems.append(f"{f} appears {feats.count(f)} times")
@@ -173,17 +196,32 @@ def check_q4(rows, order, answer, limit=10):
 
 
 def check_q5(rows, answer):
+    bindings = (answer.get("results") or {}).get("bindings")
+    if not isinstance(bindings, list):
+        return ["invalid SPARQL JSON results structure"]
     problems, seen = [], {}
-    for b in answer["results"]["bindings"]:
+    for b in bindings:
+        if not isinstance(b, dict):
+            problems.append("non-object binding row")
+            continue
         key = (term(b.get("country")), term(b.get("product")))
         seen[key] = seen.get(key, 0) + 1
         if key not in rows:
             problems.append(f"{key} is not a country's most reviewed product")
             continue
         n, exact, bound = rows[key]
-        if int(b["nrOfReviews"]["value"]) != n:
-            problems.append(f"{key}: {b['nrOfReviews']['value']} reviews, expected {n}")
-        val = Fraction(b["avgPrice"]["value"])
+        raw_n = (b.get("nrOfReviews") or {}).get("value") if isinstance(b.get("nrOfReviews"), dict) else None
+        try:
+            got_n = int(raw_n)
+        except (ValueError, TypeError):
+            problems.append(f"{key}: nrOfReviews {raw_n!r} is not an integer")
+            got_n = None
+        if got_n is not None and got_n != n:
+            problems.append(f"{key}: {raw_n} reviews, expected {n}")
+        val = parse_fraction(b, "avgPrice")
+        if val is None:
+            problems.append(f"{key}: avgPrice is not a finite number")
+            continue
         if abs(val - exact) > bound:
             problems.append(f"{key}: {float(val)!r} is {float(abs(val - exact) / bound):.1f} bounds from {float(exact)!r}")
     for key, k in seen.items():

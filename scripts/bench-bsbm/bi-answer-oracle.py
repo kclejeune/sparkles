@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""Check BI q6 score intervals and q7 legal LIMIT ties directly from N-Triples.
+"""Check BI q4/q5 float aggregates, q6 score intervals and q7 legal LIMIT ties from N-Triples.
 
-The verdict is numeric equivalence, not identical RDF datatypes, for q6. For q7 it
-accepts every result obtainable by choosing a legal tied inner LIMIT boundary.
-Fingerprints only bind the independently computed verdict to a captured response.
+For q4, q5 and q6 the verdict is binary32 summation-order equivalence, not identical RDF
+datatypes. For q7 it accepts every result obtainable by choosing a legal tied inner LIMIT
+boundary. Fingerprints only bind the independently computed verdict to a captured response.
 """
 import argparse
 from collections import Counter
@@ -19,10 +19,17 @@ V = b"<http://www4.wiwiss.fu-berlin.de/bizer/bsbm/v01/vocabulary/"
 TYPE = b"<http://www.w3.org/1999/02/22-rdf-syntax-ns#type>"
 PRODUCT, VENDOR, COUNTRY, PRODUCER, REVIEW_FOR = [V + x + b">" for x in
                                                [b"product", b"vendor", b"country", b"producer", b"reviewFor"]]
+FEATURE, PRICE = V + b"productFeature>", V + b"price>"
 REVIEWER = b"<http://purl.org/stuff/rev#reviewer>"
 RATINGS = {V + f"rating{i}>".encode() for i in range(1, 5)}
 EPS = Fraction(1, 2**24)
 NUMERIC = {"http://www.w3.org/2001/XMLSchema#" + x for x in ["float", "double", "decimal"]}
+POLICIES = {
+    "q4": "binary32-price-ratio-equivalence",
+    "q5": "binary32-avg-price-equivalence",
+    "q6": "binary32-summation-equivalence",
+    "q7": "legal-inner-limit-ties",
+}
 
 
 def binary32(value):
@@ -45,13 +52,23 @@ def query_shape(text):
 
 
 def parameters(text, kind, *, check_shape=True):
-    if check_shape and query_shape(text) != QUERY_SHAPES[kind]:
+    if check_shape and kind in QUERY_SHAPES and query_shape(text) != QUERY_SHAPES[kind]:
         raise ValueError(f"unsupported BI {kind} query shape")
     def one(pattern):
         values = set(re.findall(pattern, text))
         if len(values) != 1:
             raise ValueError(f"expected one {pattern!r}, found {len(values)}")
         return values.pop()
+    if kind == "q4":
+        if check_shape and any(tok not in text for tok in ("?feature", "?priceRatio", "productFeature", "price")):
+            raise ValueError("unsupported BI q4 query shape")
+        lim = re.findall(r"(?i)\bLIMIT\s+(\d+)", text)
+        return {"type": one(r"<http://www4.wiwiss.fu-berlin.de/bizer/bsbm/v01/instances/ProductType\d+>").encode(),
+                "limit": int(lim[-1]) if lim else 10}
+    if kind == "q5":
+        if check_shape and any(tok not in text for tok in ("?country", "?product", "?nrOfReviews", "?avgPrice", "reviewFor", "price")):
+            raise ValueError("unsupported BI q5 query shape")
+        return {"type": one(r"<http://www4.wiwiss.fu-berlin.de/bizer/bsbm/v01/instances/ProductType\d+>").encode()}
     if kind == "q6":
         return {"producer": one(r"<http://www4.wiwiss.fu-berlin.de/bizer/bsbm/v01/instances/dataFromProducer\d+/Producer\d+>").encode()}
     return {"type": one(r"<http://www4.wiwiss.fu-berlin.de/bizer/bsbm/v01/instances/ProductType\d+>").encode(),
@@ -71,10 +88,21 @@ def triples(path, digest=None):
             yield line.rstrip().removesuffix(b" .").split(b" ", 2)
 
 
+def _literal_value(literal):
+    match = re.fullmatch(rb'"([^"\\]*)"(?:\^\^<[^>]+>)?', literal)
+    if not match:
+        raise ValueError("unsupported BSBM numeric literal")
+    return match[1].decode()
+
+
 def inputs(path, specs):
-    """Three streaming passes, retaining offers and only the selected reviews' scores."""
+    """Streaming passes over N-Triples, retaining only records needed for selected BI queries."""
     producers = {p["producer"] for k, p in specs.values() if k == "q6"}
-    classes = {p["type"] for k, p in specs.values() if k == "q7"}
+    q7_classes = {p["type"] for k, p in specs.values() if k == "q7"}
+    q4_classes = {p["type"] for k, p in specs.values() if k == "q4"}
+    q5_classes = {p["type"] for k, p in specs.values() if k == "q5"}
+    q45_classes = q4_classes | q5_classes
+    classes = q7_classes | q45_classes
     countries = {p["country"] for k, p in specs.values() if k == "q7"}
     products = {p: set() for p in producers}
     members = {t: set() for t in classes}
@@ -88,7 +116,7 @@ def inputs(path, specs):
             products[o].add(s)
         elif p == COUNTRY and o in vendors:
             vendors[o].add(s)
-        elif p == PRODUCT and classes:
+        elif p == PRODUCT and q7_classes:
             previous = offers.setdefault(s, o)
             if previous != o:
                 raise ValueError("BSBM offer has more than one product")
@@ -96,27 +124,50 @@ def inputs(path, specs):
     for producer, items in products.items():
         for product in items:
             product_producers.setdefault(product, set()).add(producer)
-    reviews = {}
+    q4_products = set().union(*(members[t] for t in q4_classes)) if q4_classes else set()
+    q5_products = set().union(*(members[t] for t in q5_classes)) if q5_classes else set()
+    q45_products = q4_products | q5_products
+    reviews, q5_reviews = {}, {}
     excluded = {c: set() for c in countries}
-    for s, p, o in triples(path):
-        if p == REVIEW_FOR and o in product_producers:
-            reviews.setdefault(s, set()).add(o)
-        elif p == VENDOR and s in offers:
-            for country, values in vendors.items():
-                if o in values:
-                    excluded[country].add(offers[s])
-    scores, reviewers = {}, {}
-    if producers:
+    q4_features, q45_offer_product = {}, {}
+    if product_producers or countries or q45_products:
         for s, p, o in triples(path):
-            if s in reviews:
-                if p in RATINGS:
-                    scores.setdefault(s, set()).add((p, o))
-                elif p == REVIEWER:
-                    reviewers.setdefault(s, set()).add(o)
+            if p == REVIEW_FOR:
+                if o in product_producers:
+                    reviews.setdefault(s, set()).add(o)
+                if o in q5_products:
+                    q5_reviews.setdefault(s, set()).add(o)
+            elif p == VENDOR and s in offers:
+                for country, values in vendors.items():
+                    if o in values:
+                        excluded[country].add(offers[s])
+            elif p == FEATURE and s in q4_products:
+                q4_features.setdefault(s, set()).add(o)
+            elif p == PRODUCT and o in q45_products:
+                q45_offer_product[s] = o
+    scores, reviewers, q45_prices = {}, {}, {}
+    if producers or q45_offer_product or q5_reviews:
+        for s, p, o in triples(path):
+            if s in reviews and p in RATINGS:
+                scores.setdefault(s, set()).add((p, o))
+            elif p == REVIEWER and (s in reviews or s in q5_reviews):
+                reviewers.setdefault(s, set()).add(o)
+            elif p == PRICE and s in q45_offer_product:
+                q45_prices[s] = binary32(_literal_value(o))
+    reviewer_countries = {}
+    if q5_reviews:
+        q5_people = set().union(*(reviewers.get(r, set()) for r in q5_reviews)) if q5_reviews else set()
+        if q5_people:
+            for s, p, o in triples(path):
+                if p == COUNTRY and s in q5_people:
+                    reviewer_countries.setdefault(s, set()).add(o)
     return {"source_sha256": digest.hexdigest(), "members": members,
             "counts": Counter(offers.values()), "excluded": excluded,
             "products": product_producers, "reviews": reviews,
-            "scores": scores, "reviewers": reviewers}
+            "scores": scores, "reviewers": reviewers,
+            "q4_features": q4_features, "q45_offer_product": q45_offer_product,
+            "q45_prices": q45_prices, "q5_reviews": q5_reviews,
+            "reviewer_countries": reviewer_countries}
 
 
 class Mean:
@@ -142,6 +193,151 @@ class Mean:
             error = Fraction(0)
         error += EPS * (abs(value) + error)
         return value - error, value + error
+
+
+    def value(self):
+        return self.total / self.n
+
+    def bound(self):
+        lo, hi = self.interval()
+        return max((hi - lo) / 2, EPS * self.mag + EPS * abs(self.value()))
+
+
+def q4_rows(data, ptype, limit=10):
+    products = data["members"][ptype]
+    offers = {}
+    for offer, product in data["q45_offer_product"].items():
+        if product in products and offer in data["q45_prices"]:
+            offers.setdefault(product, []).append(data["q45_prices"][offer])
+    features = set().union(*(data["q4_features"].get(p, set()) for p in products)) if products else set()
+    rows = {}
+    for feat in features:
+        w, wo = Mean(), Mean()
+        for product, prices in offers.items():
+            has = feat in data["q4_features"].get(product, set())
+            for x in prices:
+                (w if has else wo).add(x)
+        if w.n and wo.n and wo.value() != 0:
+            r = w.value() / wo.value()
+            rel = (w.bound() / abs(w.value()) if w.value() != 0 else Fraction(0)) + wo.bound() / abs(wo.value()) + EPS
+            rows[feat] = (r, abs(r) * rel)
+    order = sorted(rows, key=lambda f: (-rows[f][0], f))
+    return rows, order, limit
+
+
+def check_q4(expected, answer):
+    rows, order, limit = expected
+    problems = []
+    if sorted(answer.get("head", {}).get("vars", [])) != ["feature", "priceRatio"]:
+        problems.append("unexpected projected variables")
+    bindings = answer["results"]["bindings"]
+    got = []
+    for b in bindings:
+        feat_node, ratio_node = b.get("feature", {}), b.get("priceRatio", {})
+        feat = ("<" + feat_node.get("value", "") + ">").encode() if feat_node.get("type") == "uri" else None
+        if feat is None:
+            problems.append("feature is not an IRI")
+            continue
+        if ratio_node.get("type") not in ("literal", "typed-literal") or ratio_node.get("datatype") not in NUMERIC:
+            problems.append("priceRatio is not a numeric float, double or decimal")
+            continue
+        try:
+            val = Fraction(ratio_node["value"])
+        except (ValueError, KeyError, TypeError, ZeroDivisionError):
+            problems.append("priceRatio is not a finite number")
+            continue
+        got.append((feat, val))
+    want = min(limit, len(order))
+    if len(bindings) != want:
+        problems.append(f"{len(bindings)} rows, expected {want}")
+    feats = [f for f, _ in got]
+    for f in sorted({f for f in feats if feats.count(f) > 1}):
+        problems.append(f"{f.decode()} appears {feats.count(f)} times")
+    for feat, val in got:
+        if feat not in rows:
+            problems.append(f"{feat.decode()} is not a feature with both averages")
+            continue
+        exact, bound = rows[feat]
+        if abs(val - exact) > bound:
+            problems.append(f"{feat.decode()}: {float(val)!r} is outside binary32 summation bounds around {float(exact)!r}")
+    kept = [f for f in dict.fromkeys(feats) if f in rows]
+    if kept:
+        lowest = min(kept, key=lambda f: rows[f][0] + rows[f][1])
+        floor = rows[lowest][0] + rows[lowest][1]
+        for f in order:
+            if f not in kept and rows[f][0] - rows[f][1] > floor:
+                problems.append(f"{f.decode()} is left out, but it ranks above {lowest.decode()} by more than rounding")
+        for a, b in zip(kept, kept[1:]):
+            if rows[a][0] + rows[a][1] < rows[b][0] - rows[b][1]:
+                problems.append(f"{a.decode()} is ranked above {b.decode()} by more than rounding allows")
+    return problems
+
+
+def q5_rows(data, ptype):
+    products = data["members"][ptype]
+    reviews = {}
+    for review, reviewed in data["q5_reviews"].items():
+        for product in reviewed:
+            if product not in products:
+                continue
+            for person in data["reviewers"].get(review, set()):
+                for country in data["reviewer_countries"].get(person, set()):
+                    reviews[(country, product)] = reviews.get((country, product), 0) + 1
+    best = {}
+    for (country, _), n in reviews.items():
+        best[country] = max(best.get(country, 0), n)
+    prices = {}
+    for offer, product in data["q45_offer_product"].items():
+        if product in products and offer in data["q45_prices"]:
+            prices.setdefault(product, Mean()).add(data["q45_prices"][offer])
+    rows = {}
+    for (country, product), n in reviews.items():
+        if n == best[country] and product in prices:
+            m = prices[product]
+            rows[(country, product)] = (n, m.value(), m.bound())
+    return rows
+
+
+def check_q5(expected, answer):
+    problems, seen = [], {}
+    if sorted(answer.get("head", {}).get("vars", [])) != ["avgPrice", "country", "nrOfReviews", "product"]:
+        problems.append("unexpected projected variables")
+    for b in answer["results"]["bindings"]:
+        c_node, p_node = b.get("country", {}), b.get("product", {})
+        if c_node.get("type") != "uri" or p_node.get("type") != "uri":
+            problems.append("country or product is not an IRI")
+            continue
+        key = (("<" + c_node.get("value", "") + ">").encode(), ("<" + p_node.get("value", "") + ">").encode())
+        seen[key] = seen.get(key, 0) + 1
+        if key not in expected:
+            problems.append(f"{key[0].decode()}/{key[1].decode()} is not a country's most reviewed product")
+            continue
+        n, exact, bound = expected[key]
+        nr_node = b.get("nrOfReviews", {})
+        try:
+            got_n = int(nr_node.get("value", ""))
+        except (ValueError, TypeError):
+            problems.append("nrOfReviews is not an integer")
+            got_n = None
+        if got_n is not None and got_n != n:
+            problems.append(f"{key[0].decode()}/{key[1].decode()}: {got_n} reviews, expected {n}")
+        avg_node = b.get("avgPrice", {})
+        if avg_node.get("type") not in ("literal", "typed-literal") or avg_node.get("datatype") not in NUMERIC:
+            problems.append("avgPrice is not a numeric float, double or decimal")
+            continue
+        try:
+            val = Fraction(avg_node["value"])
+        except (ValueError, KeyError, TypeError, ZeroDivisionError):
+            problems.append("avgPrice is not a finite number")
+            continue
+        if abs(val - exact) > bound:
+            problems.append(f"{key[0].decode()}/{key[1].decode()}: {float(val)!r} is outside binary32 summation bounds around {float(exact)!r}")
+    for key, k in seen.items():
+        if k > 1:
+            problems.append(f"{key[0].decode()}/{key[1].decode()} appears {k} times")
+    for key in set(expected) - set(seen):
+        problems.append(f"{key[0].decode()}/{key[1].decode()} is missing")
+    return problems
 
 
 def q6_rows(data, producer, proof=None):
@@ -255,6 +451,13 @@ def check_q7(expected, answer):
     return problems
 
 
+def query_kind(stem):
+    for kind in ("q4", "q5", "q6", "q7"):
+        if stem.startswith(f"bi-{kind}-"):
+            return kind
+    raise ValueError(f"unsupported BI oracle query {stem!r}")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("data")
@@ -264,11 +467,10 @@ def main():
     parser.add_argument("--names", nargs="*")
     parser.add_argument("--engines", nargs="*")
     args = parser.parse_args()
-    paths = sorted(Path(args.queries).glob("bi-q[67]-*.rq"))
+    paths = sorted(Path(args.queries).glob("bi-q[4567]-*.rq"))
     if args.names is not None:
         paths = [p for p in paths if p.stem in args.names]
-    specs = {p.stem: ("q6" if p.stem.startswith("bi-q6-") else "q7",
-                      parameters(p.read_text(), "q6" if p.stem.startswith("bi-q6-") else "q7")) for p in paths}
+    specs = {p.stem: (query_kind(p.stem), parameters(p.read_text(), query_kind(p.stem))) for p in paths}
     if not specs:
         Path(args.json).write_text(json.dumps({"version": 1, "queries": {}}) + "\n")
         return
@@ -281,12 +483,32 @@ def main():
         name, text = path.stem, path.read_text()
         kind, spec = specs[name]
         proof = {}
-        expected = q6_rows(data, spec["producer"], proof) if kind == "q6" else q7_rows(data, spec)
-        report["expected"][name] = proof if kind == "q6" else {
-            **{k: v for k, v in expected.items() if k not in ("mandatory", "boundary")},
-            "mandatory": sorted(p.decode() for p in expected["mandatory"]),
-            "boundary": sorted(p.decode() for p in expected["boundary"]),
-            "excluded_country": spec["country"].decode()}
+        if kind == "q4":
+            expected = q4_rows(data, spec["type"], spec["limit"])
+            rows, order, limit = expected
+            report["expected"][name] = {
+                "product_type": spec["type"].decode(),
+                "limit": limit,
+                "eligible_features": len(rows),
+                "top_features": [f.decode() for f in order[:limit]],
+            }
+        elif kind == "q5":
+            expected = q5_rows(data, spec["type"])
+            report["expected"][name] = {
+                "product_type": spec["type"].decode(),
+                "rows": len(expected),
+            }
+        elif kind == "q6":
+            expected = q6_rows(data, spec["producer"], proof)
+            report["expected"][name] = proof
+        else:
+            expected = q7_rows(data, spec)
+            report["expected"][name] = {
+                **{k: v for k, v in expected.items() if k not in ("mandatory", "boundary")},
+                "mandatory": sorted(p.decode() for p in expected["mandatory"]),
+                "boundary": sorted(p.decode() for p in expected["boundary"]),
+                "excluded_country": spec["country"].decode(),
+            }
         engines = {}
         for raw in sorted(Path(args.raw).glob(name + ".*.json")):
             engine = raw.name[len(name) + 1:-5]
@@ -313,18 +535,26 @@ def main():
                         or any(not isinstance(row, dict) or any(not isinstance(v, dict) for v in row.values())
                                for row in answer["results"]["bindings"])):
                     raise ValueError("invalid SPARQL JSON result structure")
-                problems = check_q6(expected, answer) if kind == "q6" else check_q7(expected, answer)
+                if kind == "q4":
+                    problems = check_q4(expected, answer)
+                elif kind == "q5":
+                    problems = check_q5(expected, answer)
+                elif kind == "q6":
+                    problems = check_q6(expected, answer)
+                else:
+                    problems = check_q7(expected, answer)
             except (ValueError, TypeError, KeyError, AttributeError):
                 # A fingerprintable response still must have the expected SELECT
                 # shape. Bind its failed verdict so recording and valid peers proceed.
                 problems = ["invalid SPARQL JSON result structure"]
             engines[engine] = {"status": "ok" if not problems else "disagrees", "problems": problems,
-                "policy": "binary32-summation-equivalence" if kind == "q6" else "legal-inner-limit-ties",
+                "policy": POLICIES[kind],
                 "query_sha256": hashlib.sha256(path.read_bytes()).hexdigest(),
                 "raw_sha256": raw_digest,
                 "fingerprint": fingerprint}
-            if kind == "q6" and not problems:
-                engines[engine]["datatypes"] = sorted({b.get("reviewerAvgScore", {}).get("datatype", "")
+            if kind in ("q4", "q5", "q6") and not problems:
+                var = {"q4": "priceRatio", "q5": "avgPrice", "q6": "reviewerAvgScore"}[kind]
+                engines[engine]["datatypes"] = sorted({b.get(var, {}).get("datatype", "")
                     for b in answer["results"]["bindings"]})
         report["queries"][name] = engines
     Path(args.json).write_text(json.dumps(report, indent=1) + "\n")

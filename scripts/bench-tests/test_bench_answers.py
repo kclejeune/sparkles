@@ -420,6 +420,30 @@ class Handler(http.server.BaseHTTPRequestHandler):
         n = int(self.headers.get("Content-Length") or 0)
         sent = self.rfile.read(n).decode()
         Handler.bodies.append((self.path, sent))
+        if self.path == "/http507":
+            body = b"query exceeded intermediate row budget (200000000 rows)"
+            self.send_response(507)
+            self.send_header("Content-Type", "text/plain")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
+        if self.path == "/http406":
+            body = b"Accept: application/rdf+xml is not supported"
+            self.send_response(406)
+            self.send_header("Content-Type", "text/plain")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
+        if self.path == "/tsv-plain":
+            body = b"?name1\t?name2\nAlice\tBob\n"
+            self.send_response(200)
+            self.send_header("Content-Type", "text/tab-separated-values")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
         if self.path in ("/tsv", "/tsv-short", "/tsv-chunked-short"):
             body = b'?x\n"1"\n"2"\n'
             self.send_response(200)
@@ -556,6 +580,34 @@ class RequestTests(unittest.TestCase):
         rec, _ = self.answer("/slow", "SELECT ?x { ?s ?p ?x }", max_time="1", ANSWERS_RAW_DIR=raw)
         self.assertEqual(rec["rows"], "error")
         self.assertEqual(os.listdir(raw), [])
+
+    def test_first_and_last_row_previews_are_recorded_for_select_and_streamed_tsv(self):
+        ordered, _ = self.answer("/ok", "SELECT ?x { ?s ?p ?x } ORDER BY ?x")
+        self.assertEqual(ordered["first_row"], {"x": '"2"'})
+        self.assertEqual(ordered["last_row"], {"x": '"1"'})
+        tsv, _ = self.answer("/tsv", "SELECT ?x {}", flags=("--stream-tsv",))
+        self.assertEqual(tsv["first_row"], {"x": '"1"'})
+        self.assertEqual(tsv["last_row"], {"x": '"2"'})
+
+    def test_http_errors_and_nonconformant_tsv_record_explicit_failure_diagnostics(self):
+        budget, _ = self.answer("/http507", "SELECT ?x {}")
+        self.assertEqual(budget["rows"], "error")
+        self.assertEqual(budget["failure_class"], "http-507-budget")
+        self.assertEqual(budget["http_status"], 507)
+        self.assertIn("200000000", budget["response_snippet"])
+
+        unsupported, _ = self.answer("/http406", "CONSTRUCT { ?s ?p ?o } WHERE { ?s ?p ?o }")
+        self.assertEqual(unsupported["rows"], "error")
+        self.assertEqual(unsupported["failure_class"], "http-406-unsupported-format")
+        self.assertEqual(unsupported["http_status"], 406)
+
+        plain_tsv, _ = self.answer("/tsv-plain", "SELECT ?name1 ?name2 {}", flags=("--stream-tsv",))
+        self.assertEqual(plain_tsv["rows"], "error")
+        self.assertEqual(plain_tsv["failure_class"], "unsupported-tsv-dialect")
+
+        timed_out, _ = self.answer("/slow", "SELECT ?x { ?s ?p ?x }", max_time="1")
+        self.assertEqual(timed_out["rows"], "error")
+        self.assertEqual(timed_out["failure_class"], "timeout")
 
 
 if __name__ == "__main__":

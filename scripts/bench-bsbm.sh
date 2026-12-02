@@ -184,26 +184,40 @@ if [ -n "$RDFXML_NRS" ]; then
   mkdir -p "bsbm/usecases/$USECASE-select"
   echo "querymix=$MIXDIR-select" > "bsbm/usecases/$USECASE-select/sparql.txt"
 fi
-# rdfxml_refused <engine>: prints the HTTP status and the query when the engine refuses the
-# first DESCRIBE or CONSTRUCT instance in the form the driver sends it (GET, Accept:
-# application/rdf+xml), and nothing when it answers them all
+# rdfxml_refused <engine>: prints `<failure_class>|<reason>` when the engine fails the first
+# DESCRIBE or CONSTRUCT instance in the form the driver sends it (GET, Accept:
+# application/rdf+xml), and nothing when it answers them all. Distinguishes unsupported media
+# types (406/415) from transport timeouts (curl exit 28), connection errors and server errors.
 rdfxml_refused() {
-  local n code
+  local n code rc url
+  url=${URL[$1]}
+  case $url in http://* | https://*) ;; *) url="http://$url" ;; esac
   for n in "${NAMES[@]}"; do
     case "$(qform "queries/$n.rq")" in describe | construct) ;; *) continue ;; esac
+    rc=0
     code=$(curl -s -G -o /dev/null -w '%{http_code}' --max-time "$MAX_TIME" -H 'Accept: application/rdf+xml' \
-      --data-urlencode "query@queries/$n.rq" "http://${URL[$1]}") || true
+      --data-urlencode "query@queries/$n.rq" "$url") || rc=$?
     case $code in
       2??) ;;
+      406 | 415)
+        echo "unsupported-response-format|the engine answers with HTTP $code to $n for Accept: application/rdf+xml, the only format the BSBM driver asks for in DESCRIBE and CONSTRUCT queries ($RDFXML_NRS)"
+        return 0
+        ;;
       *)
-        echo "HTTP $code to $n"
+        if [ "$rc" = 28 ]; then
+          echo "timeout|timed out probing $n for Accept: application/rdf+xml (curl exit 28)"
+        elif [ "$code" = "000" ] || [ "$rc" != 0 ]; then
+          echo "connection-error|connection failed probing $n for Accept: application/rdf+xml (HTTP $code, curl exit $rc)"
+        else
+          echo "http-$code|the engine answers with HTTP $code to $n for Accept: application/rdf+xml"
+        fi
         return 0
         ;;
     esac
   done
 }
 bsbm_qmph() {
-  local e c mix ucf sfx out label code
+  local e c mix ucf sfx out label code fail_class fail_reason extra_qmph_args=()
   python3 -I - results/extra.json "$BSBM_MAX_TIME" "$BSBM_KILL_AFTER" "$BSBM_WARMUP" "$BSBM_RUNS" "$CLIENTS" << 'EOF'
 import json, pathlib, sys
 path = pathlib.Path(sys.argv[1])
@@ -232,13 +246,19 @@ EOF
       for c in $CLIENTS; do
         rm -f "results/driver-${NAME[$e]}-$c$sfx.xml"
         if [[ " $DEAD_ENGINES " == *" $e "* ]]; then
-          python3 -I "$ROOT/scripts/bench-bsbm/qmph.py" "results/driver-${NAME[$e]}-$c$sfx.xml" "$out" "${NAME[$e]}" "$c" "$label" 1 \
+          python3 -I "$ROOT/scripts/bench-bsbm/qmph.py" --failure-class server-dead \
+            "results/driver-${NAME[$e]}-$c$sfx.xml" "$out" "${NAME[$e]}" "$c" "$label" 1 \
             "the server did not start again after an earlier failure"
           continue
         fi
         if [ -n "$code" ]; then
-          python3 -I "$ROOT/scripts/bench-bsbm/qmph.py" "results/driver-${NAME[$e]}-$c$sfx.xml" "$out" "${NAME[$e]}" "$c" "$label" 1 \
-            "the engine answers with $code for Accept: application/rdf+xml, the only format the BSBM driver asks for in DESCRIBE and CONSTRUCT queries ($RDFXML_NRS)"
+          fail_class=${code%%|*}
+          fail_reason=${code#*|}
+          extra_qmph_args=(--failure-class "$fail_class")
+          [ "$fail_class" = timeout ] && extra_qmph_args+=(--timed-out)
+          python3 -I "$ROOT/scripts/bench-bsbm/qmph.py" "${extra_qmph_args[@]}" \
+            "results/driver-${NAME[$e]}-$c$sfx.xml" "$out" "${NAME[$e]}" "$c" "$label" 1 \
+            "$fail_reason"
           continue
         fi
         # a new connection per request, as the harness's curl and oha requests make: on a
@@ -246,10 +266,11 @@ EOF
         echo "$e: $label x$c (whole driver wall budget ${BSBM_MAX_TIME}s)"
         python3 -I "$ROOT/scripts/bench-bsbm/driver.py" --timeout "$BSBM_MAX_TIME" --grace "$BSBM_KILL_AFTER" \
           --cwd "$WORK/bsbm" --xml "$WORK/results/driver-${NAME[$e]}-$c$sfx.xml" --out "$out" \
+          --log "$WORK/logs/driver-${NAME[$e]}-$c$sfx.log" \
           --engine "${NAME[$e]}" --clients "$c" --name "$label" \
           -- "$JAVA" -Dhttp.keepAlive=false -Xmx2g -cp ".:lib/*" benchmark.testdriver.TestDriver -runs "$BSBM_RUNS" -w "$BSBM_WARMUP" \
           -mt "$c" -idir td_data -ucf "$ucf" -t "$DRIVER_TIMEOUT_MS" -o "$WORK/results/driver-${NAME[$e]}-$c$sfx.xml" \
-          "http://${URL[$e]}" > "logs/driver-${NAME[$e]}-$c$sfx.log" 2>&1
+          "http://${URL[$e]}"
         # The driver can exit 0 after connection errors, and requests that fail fast would
         # inflate the query mixes per hour. A server that no longer answers fails the cell.
         if ! answering "$e"; then

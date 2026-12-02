@@ -182,6 +182,20 @@ class OracleTests(unittest.TestCase):
         self.assertEqual(oracle.f32("0.1"), oracle.Fraction(f32(0.1)))
         self.assertNotEqual(oracle.f32("0.1"), oracle.Fraction(0.1))
 
+    def test_non_finite_and_malformed_bindings_produce_disagreement_not_crash(self):
+        bad_q4 = {"head": {"vars": ["feature", "priceRatio"]}, "results": {"bindings": [
+            {"feature": {"type": "uri", "value": I + "f1"},
+             "priceRatio": {"type": "literal", "datatype": FLOAT, "value": "NaN"}}]}}
+        bad_q5 = {"head": {"vars": ["country", "product", "nrOfReviews", "avgPrice"]}, "results": {"bindings": [
+            {"country": {"type": "uri", "value": "http://downlode.org/rdf/iso-3166/countries#US"},
+             "product": {"type": "uri", "value": I + "p1"},
+             "nrOfReviews": {"type": "literal", "value": "not-an-int"},
+             "avgPrice": {"type": "literal", "datatype": FLOAT, "value": "INF"}}]}}
+        p, rep = self.run_oracle([("bi-q4-1", "nan", bad_q4), ("bi-q5-1", "bad", bad_q5)])
+        self.assertEqual(p.returncode, 1)
+        self.assertEqual(rep["bi-q4-1"]["nan"]["status"], "disagrees")
+        self.assertEqual(rep["bi-q5-1"]["bad"]["status"], "disagrees")
+
 
 if __name__ == "__main__":
     unittest.main()

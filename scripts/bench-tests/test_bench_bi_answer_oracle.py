@@ -168,3 +168,96 @@ class CaptureTests(unittest.TestCase):
         checked = record.fingerprints(answers, receipt, [receipt["source_sha256"]])
         self.assertEqual(record.status_of([0], [.01], checked["bi-q7-1", "broken"]), "wrong-answer")
         self.assertEqual(record.status_of([0], [.01], checked["bi-q7-1", "valid"]), "ok")
+
+    def test_bi_q4_and_bi_q5_float_oracles_emit_v1_bound_verdicts_and_isolate_bad_captures(self):
+        import struct
+        I = "http://www4.wiwiss.fu-berlin.de/bizer/bsbm/v01/instances/"
+        f32 = lambda x: struct.unpack("<f", struct.pack("<f", x))[0]
+        prices = {"o1": "16777216.00", "o2": "1.00", "o3": "1.00", "o4": "3.50", "o5": "7.25", "o6": "100.10"}
+        offers = {"o1": "p1", "o2": "p1", "o3": "p2", "o4": "p2", "o5": "p3", "o6": "p3"}
+        features = {"p1": ["f1"], "p2": ["f1", "f2"], "p3": ["f2"]}
+        lines = []
+        for p, feats in features.items():
+            lines.append(f"<{I}{p}> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <{I}ProductType1> .")
+            for f in feats:
+                lines.append(f"<{I}{p}> <{V}productFeature> <{I}{f}> .")
+        for o, p in offers.items():
+            lines.append(f"<{I}{o}> <{V}product> <{I}{p}> .")
+            lines.append(f'<{I}{o}> <{V}price> "{prices[o]}"^^<{V}USD> .')
+        lines.append(f"<{I}r1> <{V}reviewFor> <{I}p1> .")
+        lines.append(f"<{I}r1> <http://purl.org/stuff/rev#reviewer> <{I}u1> .")
+        lines.append(f"<{I}u1> <{V}country> <http://downlode.org/rdf/iso-3166/countries#US> .")
+
+        def mean(xs, acc):
+            s = 0.0
+            for x in xs:
+                s = acc(s + f32(float(x)))
+            return acc(s / len(xs))
+
+        def make_q4(acc, rev=False):
+            rows = []
+            for feat in ("f1", "f2"):
+                w = [prices[o] for o, p in offers.items() if feat in features[p]]
+                wo = [prices[o] for o, p in offers.items() if feat not in features[p]]
+                if rev:
+                    w, wo = list(reversed(w)), list(reversed(wo))
+                rows.append((acc(mean(w, acc) / mean(wo, acc)), feat))
+            rows.sort(key=lambda t: (-t[0], t[1]))
+            return {"head": {"vars": ["feature", "priceRatio"]}, "results": {"bindings": [
+                {"feature": {"type": "uri", "value": I + f},
+                 "priceRatio": {"type": "literal", "datatype": XSD + "float", "value": repr(r)}}
+                for r, f in rows]}}
+
+        good_q5 = {"head": {"vars": ["country", "product", "nrOfReviews", "avgPrice"]}, "results": {"bindings": [{
+            "country": {"type": "uri", "value": "http://downlode.org/rdf/iso-3166/countries#US"},
+            "product": {"type": "uri", "value": I + "p1"},
+            "nrOfReviews": {"type": "literal", "datatype": XSD + "integer", "value": "1"},
+            "avgPrice": {"type": "literal", "datatype": XSD + "float", "value": repr(mean([prices["o1"], prices["o2"]], f32))}}]}}
+        bad_q5 = copy.deepcopy(good_q5)
+        bad_q5["results"]["bindings"][0]["avgPrice"]["value"] = "NaN"
+
+        q4_rq = (f"SELECT ?feature ?priceRatio WHERE {{ ?p a <{I}ProductType1> ; <{V}productFeature> ?feature . "
+                 f"?o <{V}price> ?price . BIND(AVG(xsd:float(xsd:string(?price))) AS ?priceRatio) }} LIMIT 10")
+        q5_rq = (f"SELECT ?country ?product ?nrOfReviews ?avgPrice WHERE {{ ?p a <{I}ProductType1> . "
+                 f"?r <{V}reviewFor> ?p ; <http://purl.org/stuff/rev#reviewer> ?u . ?u <{V}country> ?country . "
+                 f"?o <{V}price> ?price . BIND(AVG(xsd:float(xsd:string(?price))) AS ?avgPrice) }}")
+        from unittest.mock import patch
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            (root / "queries").mkdir()
+            (root / "raw").mkdir()
+            (root / "data.nt").write_text("\n".join(lines) + "\n")
+            (root / "queries/bi-q4-1.rq").write_text(q4_rq)
+            (root / "queries/bi-q5-1.rq").write_text(q5_rq)
+            (root / "raw/bi-q4-1.sparkles.json").write_text(json.dumps(make_q4(f32, rev=False)))
+            (root / "raw/bi-q4-1.jena.json").write_text(json.dumps(make_q4(f32, rev=True)))
+            (root / "raw/bi-q4-1.broken.json").write_text("{corrupt")
+            (root / "raw/bi-q5-1.sparkles.json").write_text(json.dumps(good_q5))
+            (root / "raw/bi-q5-1.bad.json").write_text(json.dumps(bad_q5))
+            out = root / "answer-validation.json"
+            argv = [str(SCRIPT), str(root / "data.nt"), str(root / "queries"), str(root / "raw"), "--json", str(out)]
+            with patch("sys.argv", argv):
+                oracle.main()
+            receipt = json.loads(out.read_text())
+        self.assertEqual(receipt["queries"]["bi-q4-1"]["sparkles"]["status"], "ok")
+        self.assertEqual(receipt["queries"]["bi-q4-1"]["jena"]["status"], "ok")
+        self.assertEqual(receipt["queries"]["bi-q4-1"]["sparkles"]["policy"], "binary32-price-ratio-equivalence")
+        self.assertEqual(receipt["queries"]["bi-q4-1"]["broken"]["status"], "capture-error")
+        self.assertEqual(receipt["queries"]["bi-q5-1"]["sparkles"]["status"], "ok")
+        self.assertEqual(receipt["queries"]["bi-q5-1"]["sparkles"]["policy"], "binary32-avg-price-equivalence")
+        self.assertEqual(receipt["queries"]["bi-q5-1"]["bad"]["status"], "disagrees")
+        module = importlib.util.spec_from_file_location("record", SCRIPT.parents[1] / "bench-record.py")
+        record = importlib.util.module_from_spec(module)
+        module.loader.exec_module(record)
+        answers = {
+            "bi-q4-1": {e: {**v["fingerprint"], "query_sha256": v["query_sha256"]}
+                        for e, v in receipt["queries"]["bi-q4-1"].items() if "fingerprint" in v},
+            "bi-q5-1": {e: {**v["fingerprint"], "query_sha256": v["query_sha256"]}
+                        for e, v in receipt["queries"]["bi-q5-1"].items() if "fingerprint" in v},
+        }
+        checked = record.fingerprints(answers, receipt, [receipt["source_sha256"]])
+        self.assertTrue(checked["bi-q4-1", "sparkles"]["agrees"])
+        self.assertTrue(checked["bi-q4-1", "jena"]["agrees"])
+        self.assertTrue(checked["bi-q5-1", "sparkles"]["agrees"])
+        self.assertFalse(checked["bi-q5-1", "bad"]["agrees"])
+        self.assertEqual(record.status_of([0], [.01], checked["bi-q5-1", "bad"]), "wrong-answer")
