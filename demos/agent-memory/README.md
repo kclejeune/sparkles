@@ -83,10 +83,13 @@ demos/agent-memory/harness/walkthrough.sh --dry-run
 
 Pass `--require-cli` to `verify_fixtures.py` to fail if no prebuilt `sparkles` binary is
 present on `PATH`. When `sparkles` is available, the verifier executes `sparkles ontology
-check --profile el,rl`, `sparkles shacl --format json` across all positive and negative
-fixtures (including C25 and C27 profile shapes), `sparkles query --results json` on `Q01`
-through `Q06`, and a scratch-database smoke test of `load`, `branch create`, graph-scoped
-`shacl`, and `diff --format patch`.
+check --profile el,rl`, verifies the complete v1-to-v2 `sparkles ontology axioms` diff
+against `migration/proposal.json`, runs `sparkles shacl --format json` across all positive
+and negative fixtures (including C25 and C27 profile shapes), runs `sparkles query --results
+json` on `Q01` through `Q06`, smoke-tests the printed Step 1 and Step 4 branch migration
+sequence, and executes a forward v2 migration plus atomic inverse RDF Patch rollback in a
+scratch database confirming all ten managed evidence graphs remain unchanged, v2 history is
+retained at the pre-rollback commit, v1 entities conform, and `Q01` through `Q06` pass.
 
 ### Portable invocation for `Q02`, `Q03`, and `Q06`
 
@@ -155,7 +158,7 @@ Live MCP write tools (`propose_claims`, `review_claims`, `withdraw_claims`, `spa
 | 4. Review, supersede, refuse conflicts, and withdraw claims | HTTP `POST /{ds}/claims/review` and `/withdraw` | `review_claims` (`--profile admin`), `withdraw_claims` (`--profile memory`) | HTTP or planned typed handle | `SparklesClient.request()` | Server and MCP runnable today; support-aware output visibility in items 81 and 582 (Wave B) |
 | 5. Run competency queries `Q01` to `Q05` | `sparkles query` | `sparql_query` (`--profile memory`) | `Dataset.query()` | `SparklesClient.select()` | Runnable today; C27 temporal projection helper plugs into item 341 (Wave B) |
 | 6. Verify role-scoped visibility and hidden-vs-missing equivalence (`Q06`) | `sparkles query` and `POST /{ds}/claims/resolve` | `resolve_evidence` (`--profile memory`) | Guarded dataset views | `SparklesClient.request('/{ds}/claims/resolve')` | `/claims/resolve` equivalence runnable today; shared bounded masks in item 395 (Wave B) |
-| 7. Stage v2 ontology migration on branch, run SHACL guard, merge, and roll back | `sparkles branch create`, `sparkles ontology check`, `sparkles shacl --graph ...`, `sparkles diff commit:12 commit:15 --format patch` | `create_branch`, `ontology_axioms`, `validate_shacl`, `merge_branch` | `ds.branches`, `ds.validation`, `ds.ontology`, `ds.history` | `SparklesClient.commits()`, branch routes | Branch dry-run and patch diff runnable today; required gate suites and approval queues plug into items 459 (Wave C) and 462 (Wave B) |
+| 7. Stage v2 ontology migration on branch, run SHACL guard, merge, and roll back | `sparkles branch create`, `sparkles ontology check`, `sparkles update` (`CLEAR`), `sparkles load`, `sparkles dump`, `sparkles shacl`, `sparkles diff --branch ontology-v2-migration commit:3 head --format patch` | `create_branch`, `ontology_axioms`, `validate_shacl`, `merge_branch` | `ds.branches`, `ds.validation`, `ds.ontology`, `ds.history` | `SparklesClient.commits()`, branch routes | Branch dry-run and patch diff runnable today; required gate suites and approval queues plug into items 459 (Wave C) and 462 (Wave B) |
 | 8. Framework adapters and in-process memory APIs | `sparkles memory` | `--profile memory` | LangChain, LlamaIndex, and embedded memory | Vercel AI SDK and LangChain.js | Planned under item 462 (Wave B) |
 
 ### Live execution against a running server

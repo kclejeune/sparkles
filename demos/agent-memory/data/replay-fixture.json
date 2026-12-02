@@ -190,10 +190,12 @@
         "replayed": false,
         "commit": 8,
         "changed": {
+          "supportsAdded": [],
           "supportsEnded": ["urn:x-sparkles:demo:agent-memory:data:sup-001"],
+          "inserted": [],
           "removed": [
             {
-              "graph": "urn:x-sparkles:demo:agent-memory:graph:accepted",
+              "output": "urn:x-sparkles:demo:agent-memory:graph:accepted",
               "triple": "<urn:x-sparkles:demo:agent-memory:data:svc-ledger> <urn:x-sparkles:demo:agent-memory:vocab#ownedBy> <urn:x-sparkles:demo:agent-memory:data:team-platform>"
             }
           ]

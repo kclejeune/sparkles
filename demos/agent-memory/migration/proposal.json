@@ -43,20 +43,33 @@
     "digest": "sha256:098846d67b0cc78f21e26eafd7f4fc8232d66aa052c7f9705937ff8d2f4cff72"
   },
   "axiomChanges": {
+    "inventoryKind": "complete-ofn-axiom-diff",
     "added": [
-      "Declaration(AnnotationProperty(<http://purl.org/dc/terms/isReplacedBy>))",
-      "Declaration(AnnotationProperty(<urn:x-sparkles:demo:agent-memory:vocab#lifecycleStatus>))",
-      "Declaration(Class(<urn:x-sparkles:demo:agent-memory:vocab#TierZeroService>))",
-      "SubClassOf(<urn:x-sparkles:demo:agent-memory:vocab#TierZeroService> <urn:x-sparkles:demo:agent-memory:vocab#CriticalService>)",
-      "Declaration(Class(<urn:x-sparkles:demo:agent-memory:vocab#PrimaryOwner>))",
-      "SubClassOf(<urn:x-sparkles:demo:agent-memory:vocab#PrimaryOwner> <urn:x-sparkles:demo:agent-memory:vocab#Team>)",
-      "Declaration(DataProperty(<urn:x-sparkles:demo:agent-memory:vocab#escalationChannel>))",
-      "DataPropertyDomain(<urn:x-sparkles:demo:agent-memory:vocab#escalationChannel> <urn:x-sparkles:demo:agent-memory:vocab#Team>)",
-      "DataPropertyRange(<urn:x-sparkles:demo:agent-memory:vocab#escalationChannel> xsd:string)",
-      "AnnotationAssertion(<urn:x-sparkles:demo:agent-memory:vocab#lifecycleStatus> <urn:x-sparkles:demo:agent-memory:vocab#escalationEmail> \"deprecated\")",
-      "AnnotationAssertion(<http://purl.org/dc/terms/isReplacedBy> <urn:x-sparkles:demo:agent-memory:vocab#escalationEmail> <urn:x-sparkles:demo:agent-memory:vocab#escalationChannel>)"
+      "AnnotationAssertion(dcterms:isReplacedBy ops:escalationEmail ops:escalationChannel)",
+      "AnnotationAssertion(ops:lifecycleStatus ops:escalationEmail \"deprecated\")",
+      "AnnotationAssertion(rdfs:comment ops:PrimaryOwner \"A team authorized to approve tier-zero and critical service changes.\"@en)",
+      "AnnotationAssertion(rdfs:comment ops:TierZeroService \"A foundational control-plane service whose outage blocks recovery of other services.\"@en)",
+      "AnnotationAssertion(rdfs:comment ops:escalationChannel \"Canonical paging or incident routing handle (for example, pagerduty:platform-core).\"@en)",
+      "AnnotationAssertion(rdfs:comment ops:escalationEmail \"Deprecated in v2.0.0; migrate to ops:escalationChannel handle.\"@en)",
+      "AnnotationAssertion(rdfs:comment ops:lifecycleStatus \"OWL 2 EL compatible string lifecycle marker (such as deprecated) avoiding xsd:boolean.\"@en)",
+      "AnnotationAssertion(rdfs:label ops:PrimaryOwner \"Primary owner team\"@en)",
+      "AnnotationAssertion(rdfs:label ops:TierZeroService \"Tier-zero service\"@en)",
+      "AnnotationAssertion(rdfs:label ops:escalationChannel \"escalation channel\"@en)",
+      "AnnotationAssertion(rdfs:label ops:escalationEmail \"escalation email (deprecated)\"@en)",
+      "AnnotationAssertion(rdfs:label ops:lifecycleStatus \"lifecycle status\"@en)",
+      "DataPropertyDomain(ops:escalationChannel ops:Team)",
+      "DataPropertyRange(ops:escalationChannel xsd:string)",
+      "Declaration(AnnotationProperty(dcterms:isReplacedBy))",
+      "Declaration(AnnotationProperty(ops:lifecycleStatus))",
+      "Declaration(Class(ops:PrimaryOwner))",
+      "Declaration(Class(ops:TierZeroService))",
+      "Declaration(DataProperty(ops:escalationChannel))",
+      "SubClassOf(ops:PrimaryOwner ops:Team)",
+      "SubClassOf(ops:TierZeroService ops:CriticalService)"
     ],
-    "removed": [],
+    "removed": [
+      "AnnotationAssertion(rdfs:label ops:escalationEmail \"escalation email\"@en)"
+    ],
     "changeClass": "major"
   },
   "requiredChecks": [

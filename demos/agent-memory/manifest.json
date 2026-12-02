@@ -245,8 +245,8 @@
   "files": [
     {
       "path": "README.md",
-      "bytes": 15092,
-      "sha256": "sha256:abb7d7193caf640ed17f0b1612091e6e6b8a613fa017ddfca582d9119cd46a8e"
+      "bytes": 15494,
+      "sha256": "sha256:72ee6fa8bab77c05c3d024526bb7ee21b1fb4cbc8a4b208c0f0609a7cb1759af"
     },
     {
       "path": "data/claims-dataset.trig",
@@ -275,8 +275,8 @@
     },
     {
       "path": "data/replay-fixture.json",
-      "bytes": 13488,
-      "sha256": "sha256:9571a2941c2a65761c019f413a5e3ea8ffd6862b8e5635b65bcb3ba4c2df4aae"
+      "bytes": 13546,
+      "sha256": "sha256:868ac89fc928152f9d765d7c78b488a99acbd31b83f75b0d57c9e144518c7c91"
     },
     {
       "path": "data/sources/handover-2026-01.txt",
@@ -335,8 +335,8 @@
     },
     {
       "path": "harness/clients/python_walkthrough.py",
-      "bytes": 5375,
-      "sha256": "sha256:5575bb05a8ea8f43658b9ff4ddfa4704e7d84263cccf5384196d5211011b2ac5"
+      "bytes": 5398,
+      "sha256": "sha256:3ebb4f2f5739d8add6e92bd66d680c60400d369027a90cb61e95f11ba6fb2680"
     },
     {
       "path": "harness/clients/ts_walkthrough.mjs",
@@ -345,13 +345,13 @@
     },
     {
       "path": "harness/verify_fixtures.py",
-      "bytes": 64198,
-      "sha256": "sha256:922e20905157ed260e814814258e3f2394291149a92dc1f8e663f32a10ed0561"
+      "bytes": 76455,
+      "sha256": "sha256:7d4aaa2823bfa11bf2ee7732f8491d5620fae3cd13fa77649a20c4ee029ebe71"
     },
     {
       "path": "harness/walkthrough.sh",
-      "bytes": 13596,
-      "sha256": "sha256:c29ea33306f328ccd9747ed377827d27db6e797b3e4fe68cafc68474db58f333"
+      "bytes": 15030,
+      "sha256": "sha256:751c79f5ca1288cd7abcb2ae0d3d0767c8538d096949cbf96f978bf343d95eb2"
     },
     {
       "path": "migration/failing-candidate.ttl",
@@ -360,8 +360,8 @@
     },
     {
       "path": "migration/proposal.json",
-      "bytes": 4950,
-      "sha256": "sha256:44267c7d83ae003f0747ca26f1de79c04b97731a42a3b2351fc0a37c6145f59c"
+      "bytes": 5673,
+      "sha256": "sha256:e63e91863aee754306490e6d875ceb2509ae78a851d0d0aec8e72763222aecd9"
     },
     {
       "path": "migration/remediation-patch.ttl",

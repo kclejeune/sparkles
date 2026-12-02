@@ -103,10 +103,14 @@ if [ "${MODE}" = "dry-run" ]; then
   echo "==> Step 4 [CLI / Branch, runnable today + Wave C item 459 / Wave B item 462]: Protected ontology v2 migration & rollback"
   echo "    sparkles branch create --loc /tmp/ops-memory-demo ontology-v2-migration --note \"Ontology v2.0.0 migration\""
   echo "    sparkles ontology check ${DEMO_DIR}/ontology/v2/ops-memory.ttl --profile el,rl"
+  echo "    sparkles update --loc /tmp/ops-memory-demo --branch ontology-v2-migration \"CLEAR SILENT GRAPH <urn:x-sparkles:demo:agent-memory:graph:ontology> ; CLEAR SILENT GRAPH <urn:x-sparkles:demo:agent-memory:graph:shapes>\""
+  echo "    sparkles load --loc /tmp/ops-memory-demo --branch ontology-v2-migration --graph urn:x-sparkles:demo:agent-memory:graph:ontology ${DEMO_DIR}/ontology/v2/ops-memory.ttl"
+  echo "    sparkles load --loc /tmp/ops-memory-demo --branch ontology-v2-migration --graph urn:x-sparkles:demo:agent-memory:graph:shapes ${DEMO_DIR}/ontology/v2/shapes.ttl"
   echo "    sparkles load --loc /tmp/ops-memory-demo --branch ontology-v2-migration --graph urn:x-sparkles:demo:agent-memory:graph:entities ${DEMO_DIR}/migration/remediation-patch.ttl"
   echo "    sparkles dump --loc /tmp/ops-memory-demo --branch ontology-v2-migration --graph urn:x-sparkles:demo:agent-memory:graph:entities --format nt > /tmp/entities-v2.nt"
   echo "    sparkles shacl --data /tmp/entities-v2.nt --shapes ${DEMO_DIR}/ontology/v2/shapes.ttl"
-  echo "    sparkles diff --loc /tmp/ops-memory-demo commit:12 commit:15 --format patch"
+  echo "    sparkles diff --loc /tmp/ops-memory-demo --branch ontology-v2-migration commit:3 head --format patch"
+  echo "    (Static receipt/rollback fixtures illustrate post-evidence commits 12 and 15; on this fresh DB main head is commit:3.)"
 
   echo ""
   echo "==> Step 5 [Python & TypeScript offline metadata and error-mapping checks]"
@@ -191,9 +195,19 @@ head_after = json.loads(sys.argv[6]).get("head")
 assert first.get("operation"), f"First response missing operation IRI: {first}"
 assert first.get("committed") is True and first.get("replayed") is False, f"Unexpected first receipt: {first}"
 assert "changed" not in first and "changed" not in replay, "Proposal receipts must not invent a changed field"
-assert replay.get("operation") == first.get("operation"), f"Replay operation mismatch: {replay} vs {first}"
-assert replay.get("commit") == first.get("commit"), f"Replay commit mismatch: {replay} vs {first}"
-assert replay.get("branchId") == first.get("branchId"), f"Replay branchId mismatch: {replay} vs {first}"
+first_recs = {r["key"]: r for r in first.get("records", [])}
+replay_recs = {r["key"]: r for r in replay.get("records", [])}
+assert {"rev-handover", "c-billing-oncall"}.issubset(first_recs.keys()), f"Missing minted records in first receipt: {first_recs}"
+for k in ("rev-handover", "c-billing-oncall"):
+    assert first_recs[k].get("iri") and first_recs[k].get("recordDigest", "").startswith("sha256:")
+    assert first_recs[k].get("existing") is False, f"Expected freshly minted record {k}: {first_recs[k]}"
+assert set(first_recs.keys()) == set(replay_recs.keys()), "Replay changed record key set"
+for k, r1 in first_recs.items():
+    r2 = replay_recs[k]
+    for field in ("key", "kind", "iri", "graph", "recordDigest"):
+        assert r1.get(field) == r2.get(field), f"Replay record {k} field {field} drifted: {r1} vs {r2}"
+for field in ("operation", "commit", "branchId", "firstAvailableAt", "hold"):
+    assert replay.get(field) == first.get(field), f"Replay field {field} mismatch: {replay} vs {first}"
 assert replay.get("committed") is False and replay.get("replayed") is True, f"Unexpected replay receipt: {replay}"
 assert div_status == 409 and div_body.get("code") == "idempotency-conflict", (
     f"Expected 409 idempotency-conflict for divergent payload, got {div_status} {div_body}"

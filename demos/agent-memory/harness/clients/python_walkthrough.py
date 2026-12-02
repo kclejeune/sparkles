@@ -84,7 +84,7 @@ def run_embedded(manifest: dict[str, Any]) -> None:
     assert report.conforms, f"Expected v1 entity SHACL conformance, got {report}"
 
     profile_check = ds.ontology.check(graphs["ontology"], profiles=["el", "rl"])
-    assert profile_check, f"Expected v1 ontology profile check result, got {profile_check}"
+    assert profile_check.get("conforms") is True, f"Expected v1 ontology profile conformance, got {profile_check}"
 
     q01_sql = (DEMO_DIR / "queries/Q01-memory-accepted-retrieval.rq").read_text(encoding="utf-8")
     rows = list(ds.query(q01_sql))

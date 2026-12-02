@@ -540,11 +540,21 @@ def validate_replay_fixture(replay: dict[str, Any], manifest: dict[str, Any], q0
     }
     assert required_ids.issubset(scenarios.keys()), f"Missing replay scenarios: {required_ids - set(scenarios.keys())}"
 
-    # 1. Proposal & replay invariants
+    # 1. Proposal & replay invariants (reject empty proposals and invalid scope terms)
     prop = scenarios["propose-and-replay"]
     req = prop["request"]
     assert isinstance(req.get("idempotencyKey"), str) and req["idempotencyKey"], "propose-and-replay missing idempotencyKey"
-    for claim in req.get("claims", []):
+    revs = req.get("revisions", [])
+    claims = req.get("claims", [])
+    assert isinstance(revs, list) and revs, "propose-and-replay must include at least one revision"
+    assert isinstance(claims, list) and claims, "propose-and-replay must include at least one claim (empty proposal rejected by server)"
+    rev_keys = {r.get("key") for r in revs}
+    assert "rev-handover" in rev_keys, "propose-and-replay must include rev-handover"
+    claim_keys = {c.get("key") for c in claims}
+    assert "c-billing-oncall" in claim_keys, "propose-and-replay must include c-billing-oncall"
+    for claim in claims:
+        assert claim.get("revision", {}).get("key") in rev_keys, f"claim {claim.get('key')} references missing revision"
+        assert isinstance(claim.get("proposition"), str) and claim["proposition"].strip(), "claim missing proposition"
         scope = claim.get("scope", {})
         assert isinstance(scope, dict) and scope, "claim scope must be a non-empty map"
         for pred, vals in scope.items():
@@ -559,6 +569,13 @@ def validate_replay_fixture(replay: dict[str, Any], manifest: dict[str, Any], q0
     div = prop["divergentPayloadRequest"]
     assert div["idempotencyKey"] == req["idempotencyKey"], "divergentPayloadRequest must reuse idempotencyKey"
     assert div != req, "divergentPayloadRequest must differ from initial request"
+    div_rev_keys = {r.get("key") for r in div.get("revisions", [])}
+    div_claims = div.get("claims", [])
+    assert div_rev_keys and div_claims, "divergentPayloadRequest must be a valid non-empty proposal so it reaches idempotency-conflict"
+    for claim in div_claims:
+        assert claim.get("revision", {}).get("key") in div_rev_keys
+        for pred, vals in claim.get("scope", {}).items():
+            assert isinstance(vals, list) and vals
     assert prop["conflictingPayloadResponse"] == {"status": 409, "code": "idempotency-conflict", "headUnchanged": True}
 
     # 2. Conflict refusal carries explicit startingState and supersedes coordinate
@@ -570,10 +587,19 @@ def validate_replay_fixture(replay: dict[str, Any], manifest: dict[str, Any], q0
     )
     assert conflict["expectedResponse"]["status"] == 409 and conflict["expectedResponse"]["code"] == "evidence-conflict"
 
-    # 3. Withdrawal starts from clean pre-withdrawal state and re-acceptance supplies supersedes
+    # 3. Withdrawal starts from clean pre-withdrawal state, validates exact changed schema, and supplies supersedes on re-accept
     wd = scenarios["withdraw-and-refuse-reaccept"]
     assert wd["startingState"]["withdrawalPresent"] is False, "withdrawal scenario must start before withdrawal exists"
     assert wd["startingState"]["currentDecision"] == EX_NS + "dec-001"
+    wd_changed = wd["firstResponse"]["changed"]
+    assert set(wd_changed.keys()) == {"supportsAdded", "supportsEnded", "inserted", "removed"}, (
+        f"Withdrawal firstResponse.changed keys must match server Changed serializer: {set(wd_changed.keys())}"
+    )
+    for bucket in ("inserted", "removed"):
+        for item in wd_changed[bucket]:
+            assert set(item.keys()) == {"output", "triple"}, (
+                f"Withdrawal changed.{bucket} entries must use {{output, triple}}, got {set(item.keys())}"
+            )
     assert wd["replayResponse"]["replayed"] is True and wd["replayResponse"]["changedEmpty"] is True
     reaccept_dec = wd["reacceptRequest"]["decisions"][0]
     assert reaccept_dec.get("supersedes") == wd["startingState"]["currentDecision"], (
@@ -581,11 +607,16 @@ def validate_replay_fixture(replay: dict[str, Any], manifest: dict[str, Any], q0
     )
     assert wd["reacceptAttemptResponse"]["status"] == 409 and wd["reacceptAttemptResponse"]["code"] == "target-withdrawn"
 
-    # 4. Live auth hidden-vs-missing equivalence + positive control
+    # 4. Live auth hidden-vs-missing equivalence + positive control (non-empty setup claim)
     auth = scenarios["auth-hidden-vs-missing-equivalence"]
     setup = auth["liveAuthenticatedSetup"]
     assert setup["callerRole"] == "role:security-reviewer"
-    for claim in setup["request"]["claims"]:
+    sec_revs = {r.get("key") for r in setup["request"].get("revisions", [])}
+    sec_claims = setup["request"].get("claims", [])
+    assert sec_revs and sec_claims, "liveAuthenticatedSetup must include non-empty revisions and claims"
+    assert any(c.get("key") == setup["captureMintedClaimFromRecordKey"] for c in sec_claims)
+    for claim in sec_claims:
+        assert claim.get("revision", {}).get("key") in sec_revs
         for pred, vals in claim["scope"].items():
             assert isinstance(vals, list) and vals, f"liveAuthenticatedSetup scope[{pred}] must be an array"
     assert auth["normalizeFields"] == ["requestId"]
@@ -798,14 +829,47 @@ def run_cli_checks(
     assert pub_hidden == [] and pub_missing == [] and len(sec_hidden) > 0 and sec_missing == []
     results.append(("cli-sparql-competency", "sparkles query verified exact expected results for Q01..Q06 (with outer VALUES and FROM NAMED views)."))
 
-    # 4. Smoke-test copyable CLI diff & branch migration commands in a scratch directory
-    with tempfile.TemporaryDirectory(prefix="sparkles-demo21-") as tmpdir:
+    # 4. Verify exact v1 -> v2 OWL axiom diff matches migration/proposal.json
+    with tempfile.TemporaryDirectory(prefix="sparkles-demo21-axioms-") as tmpdir:
+        d1 = Path(tmpdir) / "v1"
+        d2 = Path(tmpdir) / "v2"
+        _run_cmd([sparkles_bin, "load", "--loc", str(d1), str(ROOT / "ontology/v1/ops-memory.ttl")])
+        _run_cmd([sparkles_bin, "load", "--loc", str(d2), str(ROOT / "ontology/v2/ops-memory.ttl")])
+        a1 = _run_cmd([sparkles_bin, "ontology", "axioms", "--loc", str(d1), "--limit", "500"]).stdout
+        a2 = _run_cmd([sparkles_bin, "ontology", "axioms", "--loc", str(d2), "--limit", "500"]).stdout
+
+        def extract_axioms(raw: str) -> set[str]:
+            return {
+                ln.strip()
+                for ln in raw.splitlines()
+                if ln.strip() and not ln.startswith(("Prefix(", "Ontology(", "Annotation(", ")"))
+            }
+
+        s1, s2 = extract_axioms(a1), extract_axioms(a2)
+        actual_added = sorted(s2 - s1)
+        actual_removed = sorted(s1 - s2)
+        assert actual_added == sorted(proposal["axiomChanges"]["added"]), (
+            f"proposal.json axiomChanges.added mismatch:\n  actual={actual_added}\n  expected={sorted(proposal['axiomChanges']['added'])}"
+        )
+        assert actual_removed == sorted(proposal["axiomChanges"]["removed"]), (
+            f"proposal.json axiomChanges.removed mismatch:\n  actual={actual_removed}\n  expected={sorted(proposal['axiomChanges']['removed'])}"
+        )
+    results.append(("cli-ontology-axiom-diff", f"sparkles ontology axioms verified exact v1->v2 diff ({len(actual_added)} added, {len(actual_removed)} removed)."))
+
+    # 5. Smoke-test the exact printed Step 1 + Step 4 CLI migration sequence on a fresh scratch DB
+    with tempfile.TemporaryDirectory(prefix="sparkles-demo21-mig-") as tmpdir:
         db = Path(tmpdir) / "db"
         _run_cmd([sparkles_bin, "load", "--loc", str(db), "--graph", G_NS + "ontology", str(ROOT / "ontology/v1/ops-memory.ttl")])
         _run_cmd([sparkles_bin, "load", "--loc", str(db), "--graph", G_NS + "shapes", str(v1_shapes)])
         _run_cmd([sparkles_bin, "load", "--loc", str(db), "--graph", G_NS + "entities", str(entities)])
         _run_cmd([sparkles_bin, "shacl", "--loc", str(db), "--graph", G_NS + "entities", "--shapes", str(v1_shapes)])
         _run_cmd([sparkles_bin, "branch", "create", "--loc", str(db), "ontology-v2-migration", "--note", "Ontology v2.0.0 migration"])
+        _run_cmd([
+            sparkles_bin, "update", "--loc", str(db), "--branch", "ontology-v2-migration",
+            f"CLEAR SILENT GRAPH <{G_NS}ontology> ; CLEAR SILENT GRAPH <{G_NS}shapes>",
+        ])
+        _run_cmd([sparkles_bin, "load", "--loc", str(db), "--branch", "ontology-v2-migration", "--graph", G_NS + "ontology", str(ROOT / "ontology/v2/ops-memory.ttl")])
+        _run_cmd([sparkles_bin, "load", "--loc", str(db), "--branch", "ontology-v2-migration", "--graph", G_NS + "shapes", str(v2_shapes)])
         _run_cmd([sparkles_bin, "load", "--loc", str(db), "--branch", "ontology-v2-migration", "--graph", G_NS + "entities", str(remediation)])
         dumped_v2 = Path(tmpdir) / "entities-v2.nt"
         dump_proc = _run_cmd([sparkles_bin, "dump", "--loc", str(db), "--branch", "ontology-v2-migration", "--graph", G_NS + "entities", "--format", "nt"])
@@ -813,7 +877,104 @@ def run_cli_checks(
         _run_cmd([sparkles_bin, "shacl", "--data", str(dumped_v2), "--shapes", str(v2_shapes)])
         diff_proc = _run_cmd([sparkles_bin, "diff", "--loc", str(db), "--branch", "ontology-v2-migration", "commit:3", "head", "--format", "patch"])
         assert "TX ." in diff_proc.stdout and "TC ." in diff_proc.stdout, f"Expected RDF Patch output, got: {diff_proc.stdout}"
-    results.append(("cli-branch-diff-smoke", "Smoke-tested load, branch create, graph-scoped shacl, and positional diff --format patch against a scratch database."))
+        for expected_g in (G_NS + "ontology", G_NS + "shapes", G_NS + "entities"):
+            assert f"<{expected_g}>" in diff_proc.stdout, f"Migration diff missing expected graph <{expected_g}>"
+    results.append(("cli-branch-diff-smoke", "Smoke-tested printed Step 1 + Step 4 migration commands; diff covers ontology, shapes, and entities graphs."))
+
+    # 6. Execute forward migration + atomic inverse RDF Patch rollback in a scratch DB with all 10 managed evidence graphs
+    with tempfile.TemporaryDirectory(prefix="sparkles-demo21-rollback-") as tmpdir:
+        db = Path(tmpdir) / "db"
+        _run_cmd([sparkles_bin, "load", "--loc", str(db), "--graph", G_NS + "ontology", str(ROOT / "ontology/v1/ops-memory.ttl")])
+        _run_cmd([sparkles_bin, "load", "--loc", str(db), "--graph", G_NS + "shapes", str(v1_shapes)])
+        _run_cmd([sparkles_bin, "load", "--loc", str(db), "--graph", G_NS + "entities", str(entities)])
+        _run_cmd([sparkles_bin, "load", "--loc", str(db), str(claims_trig)])  # commit 4: pre-migration baseline
+
+        def dump_graph_lines(graph_iri: str) -> set[str]:
+            out = _run_cmd([sparkles_bin, "dump", "--loc", str(db), "--graph", graph_iri, "--format", "nt"]).stdout
+            return {ln.strip() for ln in out.splitlines() if ln.strip()}
+
+        all_10_ev_graphs = sorted(
+            set(
+                G_NS + name
+                for name in (
+                    "sources-public", "proposals-public", "sources-restricted", "proposals-restricted",
+                    "decisions", "supports", "accepted",
+                    "decisions-restricted", "supports-restricted", "accepted-restricted",
+                )
+            )
+        )
+        baseline_ev = {g: dump_graph_lines(g) for g in all_10_ev_graphs}
+        baseline_entities = dump_graph_lines(G_NS + "entities")
+        baseline_ont = dump_graph_lines(G_NS + "ontology")
+
+        # Forward v2 migration (commits 5..8)
+        _run_cmd([sparkles_bin, "update", "--loc", str(db), f"CLEAR SILENT GRAPH <{G_NS}ontology> ; CLEAR SILENT GRAPH <{G_NS}shapes>"])
+        _run_cmd([sparkles_bin, "load", "--loc", str(db), "--graph", G_NS + "ontology", str(ROOT / "ontology/v2/ops-memory.ttl")])
+        _run_cmd([sparkles_bin, "load", "--loc", str(db), "--graph", G_NS + "shapes", str(v2_shapes)])
+        _run_cmd([sparkles_bin, "load", "--loc", str(db), "--graph", G_NS + "entities", str(remediation)])
+
+        # Compute forward patch commit:4 -> commit:8, invert A/D lines (and pin H prev to commit:8), and apply atomically (commit 9)
+        fwd_patch = _run_cmd([sparkles_bin, "diff", "--loc", str(db), "commit:4", "commit:8", "--format", "patch"]).stdout
+        fwd_id_val: str | None = None
+        for ln in fwd_patch.splitlines():
+            if ln.startswith("H id "):
+                fwd_id_val = ln[len("H id ") :]
+                break
+        inv_lines: list[str] = []
+        for ln in fwd_patch.splitlines():
+            if ln.startswith("H id "):
+                continue
+            elif ln.startswith("H prev "):
+                if fwd_id_val is not None:
+                    inv_lines.append("H prev " + fwd_id_val)
+            elif ln.startswith("A "):
+                inv_lines.append("D " + ln[2:])
+            elif ln.startswith("D "):
+                inv_lines.append("A " + ln[2:])
+            else:
+                inv_lines.append(ln)
+        inv_path = Path(tmpdir) / "rollback.rdfp"
+        inv_path.write_text("\n".join(inv_lines) + "\n", encoding="utf-8")
+        _run_cmd([sparkles_bin, "patch", "--loc", str(db), str(inv_path), "--message", "Rollback ontology v2 to v1"])
+
+        # Assert all 10 evidence graphs are quad-for-quad identical before and after rollback
+        for g in all_10_ev_graphs:
+            assert dump_graph_lines(g) == baseline_ev[g], f"Rollback mutated managed evidence graph <{g}>"
+
+        # Assert v1 ontology and entities restored cleanly and conform to v1 shapes
+        assert dump_graph_lines(G_NS + "entities") == baseline_entities, "Rollback did not restore v1 entities"
+        assert dump_graph_lines(G_NS + "ontology") == baseline_ont, "Rollback did not restore v1 ontology"
+        _run_cmd([sparkles_bin, "shacl", "--loc", str(db), "--graph", G_NS + "entities", "--shapes", str(v1_shapes)])
+
+        # Assert append-only history: commit:8 still holds v2.0.0 while head holds 1.0.0
+        ver_q = f"PREFIX owl: <{OWL_NS}> SELECT ?v WHERE {{ GRAPH <{G_NS}ontology> {{ ?o owl:versionInfo ?v }} }}"
+        v2_at_8 = json.loads(_run_cmd([sparkles_bin, "query", "--loc", str(db), "--at", "commit:8", ver_q, "--results", "json"]).stdout)
+        v1_at_head = json.loads(_run_cmd([sparkles_bin, "query", "--loc", str(db), ver_q, "--results", "json"]).stdout)
+        assert [r["v"]["value"] for r in v2_at_8["results"]["bindings"]] == ["2.0.0"], f"Expected v2.0.0 retained at commit:8, got {v2_at_8}"
+        assert [r["v"]["value"] for r in v1_at_head["results"]["bindings"]] == ["1.0.0"], f"Expected v1.0.0 at head after rollback, got {v1_at_head}"
+
+        # Assert competency query Q01 and Q04 still match expected manifests on the rolled-back DB
+        def run_db_sparql(query_text: str) -> dict[str, Any]:
+            with tempfile.NamedTemporaryFile("w", suffix=".rq", encoding="utf-8", delete=False) as tf:
+                tf.write(query_text)
+                qpath = Path(tf.name)
+            try:
+                proc = _run_cmd([sparkles_bin, "query", "--loc", str(db), "--query", str(qpath), "--results", "json"])
+                return json.loads(proc.stdout)
+            finally:
+                qpath.unlink(missing_ok=True)
+
+        assert _normalize_sparql_json_rows(run_db_sparql((ROOT / "queries/Q01-memory-accepted-retrieval.rq").read_text(encoding="utf-8")), q_expected["Q01"]["vars"]) == q_expected["Q01"]["rows"]
+        for case in q_expected["Q02"]["cases"]:
+            b = case["bindings"]
+            vals = f'VALUES (?asOf ?validAt ?policy) {{ ("{b["asOf"]}"^^xsd:dateTime "{b["validAt"]}"^^xsd:dateTime "{b["policy"]}") }}'
+            assert _normalize_sparql_json_rows(run_db_sparql(_inject_outer_values(q02_src, vals)), q_expected["Q02"]["vars"]) == case["rows"]
+        assert _normalize_sparql_json_rows(run_db_sparql(_inject_outer_values(q03_src, vals3)), q_expected["Q03"]["vars"]) == q_expected["Q03"]["rows"]
+        assert _normalize_sparql_json_rows(run_db_sparql((ROOT / "queries/Q04-citation-and-lineage-accuracy.rq").read_text(encoding="utf-8")), q_expected["Q04"]["vars"], int_vars={"spanStart", "spanEnd"}) == q_expected["Q04"]["rows"]
+        assert _normalize_sparql_json_rows(run_db_sparql((ROOT / "queries/Q05-conflict-and-lifecycle-audit.rq").read_text(encoding="utf-8")), q_expected["Q05"]["vars"]) == q_expected["Q05"]["rows"]
+        for role_name, role_spec in q_expected["Q06"]["roles"].items():
+            assert _normalize_sparql_json_rows(run_db_sparql(_inject_from_named(q06_src, role_spec["authorizedGraphs"])), q_expected["Q06"]["vars"]) == role_spec["rows"]
+    results.append(("cli-rollback-simulation", "Simulated forward v2 migration and inverse RDF Patch rollback: all 10 evidence graphs preserved, v2 retained at commit:8, v1 restored, Q01..Q06 pass."))
 
     return results
 
@@ -875,12 +1036,20 @@ def verify_all(run_cli: bool, require_cli: bool) -> dict[str, Any]:
         if actual != expected_digest:
             raise AssertionError(f"Digest mismatch for {rel}: expected {expected_digest}, got {actual}")
 
-    # Verify rollback linkage, commit coordinates, CLI preview syntax, and all 10 managed evidence graphs
+    # Verify rollback linkage, commit coordinates, history booleans, restored metadata, CLI preview syntax, and all 10 managed evidence graphs
     assert rollback["migrationId"] == proposal["migrationId"] == receipt["migrationId"]
     assert rollback["revertsReceiptIri"] == receipt["receiptIri"]
     assert rollback["ifHead"] == receipt["mergeCommit"]
     assert rollback["restoreFromCommit"] == proposal["targetBranch"]["ifHead"] == receipt["previewedHeads"]["target"]
     assert rollback["rollbackCommit"] > rollback["ifHead"]
+    assert rollback["restoredArtifacts"]["ontologyVersion"] == proposal["fromVersion"]["version"]
+    assert rollback["restoredArtifacts"]["ontologyIri"] == proposal["fromVersion"]["ontologyIri"]
+    assert rollback["preservedInvariants"]["historyAppendOnly"] is True, "rollback must preserve append-only commit history"
+    assert rollback["preservedInvariants"]["commit15RetainedInHistory"] is True, "rollback must retain commit 15 in history"
+    mech = rollback["rollbackMechanism"].lower()
+    assert "append-only" in mech and "intact" in mech and "delete" not in mech and "discard" not in mech, (
+        f"rollbackMechanism contradicts append-only/evidence preservation guarantees: {rollback['rollbackMechanism']!r}"
+    )
     assert "--format patch" in rollback["cliPreviewCommand"] and "--from" not in rollback["cliPreviewCommand"]
 
     ev_cfg = manifest["evidenceSettings"]
