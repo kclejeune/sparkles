@@ -214,6 +214,9 @@ class OracleTests(unittest.TestCase):
         untyped_q4 = {"head": {"vars": ["feature", "priceRatio"]}, "results": {"bindings": [
             {"feature": {"type": "uri", "value": I + "f1"},
              "priceRatio": {"type": "literal", "value": "1"}}]}}
+        neg_int_q5 = q5_answer(good)
+        neg_int_q5["results"]["bindings"][0]["nrOfReviews"] = {
+            "type": "literal", "datatype": "http://www.w3.org/2001/XMLSchema#negativeInteger", "value": "1"}
         p, rep = self.run_oracle([
             ("bi-q4-1", "scalar", scalar_q4),
             ("bi-q4-1", "root", malformed_root),
@@ -222,6 +225,7 @@ class OracleTests(unittest.TestCase):
             ("bi-q4-1", "ok", q4_answer(f32)),
             ("bi-q5-1", "slash", slash_q5),
             ("bi-q5-1", "huge", huge_q5),
+            ("bi-q5-1", "negint", neg_int_q5),
             ("bi-q5-1", "ok", q5_answer(good)),
         ])
         self.assertEqual(p.returncode, 1)
@@ -232,7 +236,21 @@ class OracleTests(unittest.TestCase):
         self.assertEqual(rep["bi-q4-1"]["ok"]["status"], "ok")
         self.assertEqual(rep["bi-q5-1"]["slash"]["status"], "disagrees")
         self.assertEqual(rep["bi-q5-1"]["huge"]["status"], "disagrees")
+        self.assertEqual(rep["bi-q5-1"]["negint"]["status"], "disagrees")
         self.assertEqual(rep["bi-q5-1"]["ok"]["status"], "ok")
+
+        # q4 binary32 single rounding above midpoint: both permutations must behave accurately
+        above_mid = "1.000000059604644775390625000001"
+        rows, order = self.ranked(["1.0", "1.0"])
+        valid_desc_mid = {"results": {"bindings": [
+            {"feature": {"type": "uri", "value": order[1][1:-1]},
+             "priceRatio": {"type": "literal", "datatype": FLOAT, "value": above_mid}},
+            {"feature": {"type": "uri", "value": order[0][1:-1]},
+             "priceRatio": {"type": "literal", "datatype": FLOAT, "value": "1.0"}},
+        ]}}
+        invalid_asc_mid = {"results": {"bindings": list(reversed(valid_desc_mid["results"]["bindings"]))}}
+        self.assertEqual(oracle.check_q4(rows, order, valid_desc_mid), [])
+        self.assertTrue(oracle.check_q4(rows, order, invalid_asc_mid))
 
         # q4 tie-break order (including float32 lexical tie) and decimal grammar
         rows, order = self.ranked(["1.0", "1.0"])

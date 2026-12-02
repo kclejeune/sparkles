@@ -36,9 +36,47 @@ EPS = Fraction(1, 2 ** 24)  # unit roundoff of binary32
 LINE = re.compile(r'^(<[^>]*>|_:\S+) (<[^>]*>) (<[^>]*>|_:\S+|"(?:[^"\\]|\\.)*"(?:\^\^<[^>]*>|@\S+)?) \.$')
 
 
+BINARY32_OVERFLOW = Fraction((1 << 25) - 1) * Fraction(1 << 103)
+
+
+def round_binary32(exact):
+    """Round an exact rational directly to IEEE-754 binary32 (ties-to-even), or None on overflow."""
+    if exact == 0:
+        return Fraction(0)
+    neg = exact < 0
+    ax = -exact if neg else exact
+    if ax >= BINARY32_OVERFLOW:
+        return None
+    num, den = ax.numerator, ax.denominator
+    exp = num.bit_length() - den.bit_length()
+    if exp >= 0:
+        if num < (den << exp):
+            exp -= 1
+        elif num >= (den << (exp + 1)):
+            exp += 1
+    else:
+        if (num << (-exp)) < den:
+            exp -= 1
+        elif (num << (-exp - 1)) >= den:
+            exp += 1
+    shift = max(exp - 23, -149)
+    scaled = ax / (1 << shift) if shift >= 0 else ax * (1 << (-shift))
+    q_int, rem = divmod(scaled.numerator, scaled.denominator)
+    twice = rem * 2
+    if twice > scaled.denominator or (twice == scaled.denominator and (q_int & 1)):
+        q_int += 1
+    res = Fraction(q_int << shift, 1) if shift >= 0 else Fraction(q_int, 1 << (-shift))
+    if res >= (1 << 128):
+        return None
+    return -res if neg else res
+
+
 def f32(text):
     """xsd:float of a decimal lexical form: the nearest binary32, as an exact fraction."""
-    return Fraction(struct.unpack("<f", struct.pack("<f", float(text)))[0])
+    rounded = round_binary32(Fraction(text))
+    if rounded is None:
+        raise ValueError("binary32 overflow")
+    return rounded
 
 
 def load(path, types):
@@ -137,11 +175,22 @@ def q5(d, ptype):
 
 XSD = "http://www.w3.org/2001/XMLSchema#"
 NUMERIC = {XSD + x for x in ("float", "double", "decimal")}
-INTEGER_TYPES = {XSD + x for x in (
-    "integer", "int", "long", "short", "byte",
-    "nonNegativeInteger", "positiveInteger", "negativeInteger", "nonPositiveInteger",
-    "unsignedLong", "unsignedInt", "unsignedShort", "unsignedByte",
-)}
+INTEGER_BOUNDS = {
+    XSD + "integer": (None, None),
+    XSD + "nonPositiveInteger": (None, 0),
+    XSD + "negativeInteger": (None, -1),
+    XSD + "nonNegativeInteger": (0, None),
+    XSD + "positiveInteger": (1, None),
+    XSD + "long": (-(1 << 63), (1 << 63) - 1),
+    XSD + "int": (-(1 << 31), (1 << 31) - 1),
+    XSD + "short": (-(1 << 15), (1 << 15) - 1),
+    XSD + "byte": (-128, 127),
+    XSD + "unsignedLong": (0, (1 << 64) - 1),
+    XSD + "unsignedInt": (0, (1 << 32) - 1),
+    XSD + "unsignedShort": (0, (1 << 16) - 1),
+    XSD + "unsignedByte": (0, 255),
+}
+INTEGER_TYPES = set(INTEGER_BOUNDS)
 XSD_DEC_RE = re.compile(r"^[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)$")
 XSD_FLOAT_RE = re.compile(r"^[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE]([+-]?[0-9]+))?$")
 XSD_INT_RE = re.compile(r"^[+-]?[0-9]+$")
@@ -192,14 +241,11 @@ def parse_fraction(binding, var):
     if m.group(1) is not None and abs(int(m.group(1))) > 308:
         return None
     try:
+        if dt == XSD + "float":
+            return round_binary32(Fraction(raw))
         f64 = float(raw)
         if not math.isfinite(f64):
             return None
-        if dt == XSD + "float":
-            f32_val = struct.unpack("<f", struct.pack("<f", f64))[0]
-            if not math.isfinite(f32_val):
-                return None
-            return Fraction(f32_val)
         return Fraction(f64)
     except (ValueError, TypeError, OverflowError, ZeroDivisionError):
         return None
@@ -210,12 +256,16 @@ def parse_int_literal(binding, var):
     if not isinstance(cell, dict):
         return None
     dt = cell.get("datatype")
-    if cell.get("type") not in ("literal", "typed-literal") or not isinstance(dt, str) or dt not in INTEGER_TYPES:
+    if cell.get("type") not in ("literal", "typed-literal") or not isinstance(dt, str) or dt not in INTEGER_BOUNDS:
         return None
     raw = cell.get("value")
-    if not isinstance(raw, str) or not XSD_INT_RE.fullmatch(raw):
+    if not isinstance(raw, str) or len(raw) > 512 or not XSD_INT_RE.fullmatch(raw):
         return None
-    return int(raw)
+    val = int(raw)
+    lo, hi = INTEGER_BOUNDS[dt]
+    if (lo is not None and val < lo) or (hi is not None and val > hi):
+        return None
+    return val
 
 
 def check_q4(rows, order, answer, limit=10):

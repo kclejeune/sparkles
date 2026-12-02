@@ -198,16 +198,20 @@ def add(xml, out, engine, clients, name, exit_status, reason=None, *, timed_out=
         query_metrics = {}
         for q in root.iter("query"):
             nr = q.get("nr")
-            raw_tc = q.findtext("timeoutcount")
-            if raw_tc is None or not raw_tc.strip():
+            tc_elems = q.findall("timeoutcount")
+            if not tc_elems:
+                tc = 0
+            elif len(tc_elems) > 1:
+                bad_timeout_counter = True
                 tc = 0
             else:
-                parsed_tc = _opt_int(q, "timeoutcount")
-                if parsed_tc is None or parsed_tc < 0:
+                tc_elem = tc_elems[0]
+                raw_tc = (tc_elem.text or "").strip()
+                if list(tc_elem) or not re.fullmatch(r"[0-9]+", raw_tc):
                     bad_timeout_counter = True
                     tc = 0
                 else:
-                    tc = parsed_tc
+                    tc = int(raw_tc)
             timeouts += tc
             if tc > 0 and nr is not None:
                 timed_out_queries.append(nr)

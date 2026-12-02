@@ -26,14 +26,26 @@ RATINGS = {V + f"rating{i}>".encode() for i in range(1, 5)}
 EPS = Fraction(1, 2**24)
 XSD = "http://www.w3.org/2001/XMLSchema#"
 NUMERIC = {XSD + x for x in ["float", "double", "decimal"]}
-INTEGER_TYPES = {XSD + x for x in [
-    "integer", "int", "long", "short", "byte",
-    "nonNegativeInteger", "positiveInteger", "negativeInteger", "nonPositiveInteger",
-    "unsignedLong", "unsignedInt", "unsignedShort", "unsignedByte",
-]}
+INTEGER_BOUNDS = {
+    XSD + "integer": (None, None),
+    XSD + "nonPositiveInteger": (None, 0),
+    XSD + "negativeInteger": (None, -1),
+    XSD + "nonNegativeInteger": (0, None),
+    XSD + "positiveInteger": (1, None),
+    XSD + "long": (-(1 << 63), (1 << 63) - 1),
+    XSD + "int": (-(1 << 31), (1 << 31) - 1),
+    XSD + "short": (-(1 << 15), (1 << 15) - 1),
+    XSD + "byte": (-128, 127),
+    XSD + "unsignedLong": (0, (1 << 64) - 1),
+    XSD + "unsignedInt": (0, (1 << 32) - 1),
+    XSD + "unsignedShort": (0, (1 << 16) - 1),
+    XSD + "unsignedByte": (0, 255),
+}
+INTEGER_TYPES = set(INTEGER_BOUNDS)
 XSD_DEC_RE = re.compile(r"^[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)$")
 XSD_FLOAT_RE = re.compile(r"^[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE]([+-]?[0-9]+))?$")
 XSD_INT_RE = re.compile(r"^[+-]?[0-9]+$")
+BINARY32_OVERFLOW = Fraction((1 << 25) - 1) * Fraction(1 << 103)
 POLICIES = {
     "q4": "binary32-price-ratio-equivalence",
     "q5": "binary32-avg-price-equivalence",
@@ -42,8 +54,51 @@ POLICIES = {
 }
 
 
+def round_binary32(exact):
+    """Round an exact rational directly to IEEE-754 binary32 (ties-to-even), or None on overflow."""
+    if exact == 0:
+        return Fraction(0)
+    neg = exact < 0
+    ax = -exact if neg else exact
+    if ax >= BINARY32_OVERFLOW:
+        return None
+    num, den = ax.numerator, ax.denominator
+    exp = num.bit_length() - den.bit_length()
+    if exp >= 0:
+        if num < (den << exp):
+            exp -= 1
+        elif num >= (den << (exp + 1)):
+            exp += 1
+    else:
+        if (num << (-exp)) < den:
+            exp -= 1
+        elif (num << (-exp - 1)) >= den:
+            exp += 1
+    shift = max(exp - 23, -149)
+    scaled = ax / (1 << shift) if shift >= 0 else ax * (1 << (-shift))
+    q_int, rem = divmod(scaled.numerator, scaled.denominator)
+    twice = rem * 2
+    if twice > scaled.denominator or (twice == scaled.denominator and (q_int & 1)):
+        q_int += 1
+    if shift >= 0:
+        res = Fraction(q_int << shift, 1)
+    else:
+        res = Fraction(q_int, 1 << (-shift))
+    if res >= (1 << 128):
+        return None
+    return -res if neg else res
+
+
 def binary32(value):
-    return Fraction(struct.unpack("<f", struct.pack("<f", float(value)))[0])
+    if isinstance(value, Fraction):
+        rounded = round_binary32(value)
+    elif isinstance(value, str):
+        rounded = round_binary32(Fraction(value))
+    else:
+        rounded = round_binary32(Fraction(value))
+    if rounded is None:
+        raise ValueError("binary32 overflow")
+    return rounded
 
 
 def parse_xsd_number(node, allowed_types=NUMERIC):
@@ -69,30 +124,31 @@ def parse_xsd_number(node, allowed_types=NUMERIC):
     if m.group(1) is not None and abs(int(m.group(1))) > 308:
         return None
     try:
+        if dt == XSD + "float":
+            return round_binary32(Fraction(raw))
         f64 = float(raw)
         if not math.isfinite(f64):
             return None
-        if dt == XSD + "float":
-            f32 = struct.unpack("<f", struct.pack("<f", f64))[0]
-            if not math.isfinite(f32):
-                return None
-            return Fraction(f32)
         return Fraction(f64)
     except (ValueError, OverflowError, ZeroDivisionError):
         return None
 
 
 def parse_xsd_int(node):
-    """Parse an XSD integer literal strictly, refusing blank nodes, URIs and non-integer datatypes."""
+    """Parse an XSD integer literal strictly within its declared datatype's value-space bounds."""
     if not isinstance(node, dict):
         return None
     dt = node.get("datatype")
-    if node.get("type") not in ("literal", "typed-literal") or not isinstance(dt, str) or dt not in INTEGER_TYPES:
+    if node.get("type") not in ("literal", "typed-literal") or not isinstance(dt, str) or dt not in INTEGER_BOUNDS:
         return None
     raw = node.get("value")
-    if not isinstance(raw, str) or not XSD_INT_RE.fullmatch(raw):
+    if not isinstance(raw, str) or len(raw) > 512 or not XSD_INT_RE.fullmatch(raw):
         return None
-    return int(raw)
+    val = int(raw)
+    lo, hi = INTEGER_BOUNDS[dt]
+    if (lo is not None and val < lo) or (hi is not None and val > hi):
+        return None
+    return val
 
 
 def _fmt_num(frac):
@@ -108,36 +164,58 @@ QUERY_SHAPES = {
     "q6": "d709419bd15976bda998a0a786ef5f1c90228d5f3e512349740670b7b9f89412",
     "q7": "8578fb1988308f75b996404145687b68cbfd85d7f14c83d87543c1b671e78dbd",
 }
+PROD_TYPE_PAT = r"<http://www4\.wiwiss\.fu-berlin\.de/bizer/bsbm/v01/instances/ProductType\d+>"
+PRODUCER_PAT = r"<http://www4\.wiwiss\.fu-berlin\.de/bizer/bsbm/v01/instances/dataFromProducer\d+/Producer\d+>"
+COUNTRY_PAT = r"<http://downlode\.org/rdf/iso-3166/countries#[^>]+>"
+LIMIT_PAT = r"(?i)\bLIMIT\s+(\d+)"
+EXPECTED_PARAM_COUNTS = {
+    "q4": (3, 0, 0, 1),
+    "q5": (3, 0, 0, 0),
+    "q6": (0, 2, 0, 0),
+    "q7": (1, 0, 1, 1),
+}
 
 
 def query_shape(text):
     # Pin the generated template, allowing only its documented parameters to vary.
-    text = re.sub(r"<http://www4.wiwiss.fu-berlin.de/bizer/bsbm/v01/instances/dataFromProducer\d+/Producer\d+>|"
-                  r"<http://www4.wiwiss.fu-berlin.de/bizer/bsbm/v01/instances/ProductType\d+>|"
-                  r"<http://downlode.org/rdf/iso-3166/countries#[^>]+>", "<PARAM>", text)
+    text = re.sub(f"{PRODUCER_PAT}|{PROD_TYPE_PAT}|{COUNTRY_PAT}", "<PARAM>", text)
     text = re.sub(r"(?i)\bLIMIT\s+\d+", "limit PARAM", text)
     return hashlib.sha256(" ".join(text.split()).encode()).hexdigest()
 
 
 def parameters(text, kind, *, check_shape=True):
-    if check_shape and kind in QUERY_SHAPES and query_shape(text) != QUERY_SHAPES[kind]:
-        raise ValueError(f"unsupported BI {kind} query shape")
+    if check_shape:
+        if "<PARAM>" in text or re.search(r"(?i)\blimit\s+PARAM\b", text):
+            raise ValueError(f"unsupported BI {kind} query shape")
+        pt = re.findall(PROD_TYPE_PAT, text)
+        pr = re.findall(PRODUCER_PAT, text)
+        co = re.findall(COUNTRY_PAT, text)
+        li = re.findall(LIMIT_PAT, text)
+        exp_pt, exp_pr, exp_co, exp_li = EXPECTED_PARAM_COUNTS[kind]
+        if (len(pt) != exp_pt or len(pr) != exp_pr or len(co) != exp_co or len(li) != exp_li
+                or (exp_pt and len(set(pt)) != 1)
+                or (exp_pr and len(set(pr)) != 1)
+                or (exp_co and len(set(co)) != 1)
+                or (exp_li and len(set(li)) != 1)):
+            raise ValueError(f"unsupported BI {kind} query shape")
+        if kind in QUERY_SHAPES and query_shape(text) != QUERY_SHAPES[kind]:
+            raise ValueError(f"unsupported BI {kind} query shape")
     def one(pattern):
         values = set(re.findall(pattern, text))
         if len(values) != 1:
             raise ValueError(f"expected one {pattern!r}, found {len(values)}")
         return values.pop()
     if kind == "q4":
-        lim = re.findall(r"(?i)\bLIMIT\s+(\d+)", text)
-        return {"type": one(r"<http://www4.wiwiss.fu-berlin.de/bizer/bsbm/v01/instances/ProductType\d+>").encode(),
+        lim = re.findall(LIMIT_PAT, text)
+        return {"type": one(PROD_TYPE_PAT).encode(),
                 "limit": int(lim[-1]) if lim else 10}
     if kind == "q5":
-        return {"type": one(r"<http://www4.wiwiss.fu-berlin.de/bizer/bsbm/v01/instances/ProductType\d+>").encode()}
+        return {"type": one(PROD_TYPE_PAT).encode()}
     if kind == "q6":
-        return {"producer": one(r"<http://www4.wiwiss.fu-berlin.de/bizer/bsbm/v01/instances/dataFromProducer\d+/Producer\d+>").encode()}
-    return {"type": one(r"<http://www4.wiwiss.fu-berlin.de/bizer/bsbm/v01/instances/ProductType\d+>").encode(),
-            "country": one(r"<http://downlode.org/rdf/iso-3166/countries#[^>]+>").encode(),
-            "limit": int(one(r"(?i)\bLIMIT\s+(\d+)"))}
+        return {"producer": one(PRODUCER_PAT).encode()}
+    return {"type": one(PROD_TYPE_PAT).encode(),
+            "country": one(COUNTRY_PAT).encode(),
+            "limit": int(one(LIMIT_PAT))}
 
 
 def triples(path, digest=None):

@@ -547,6 +547,7 @@ _EXPR_TOKEN_RE = re.compile(
     r'\s*(?:'
     r'(<(?:[^<>"{}|^`\\\s]|\\u[0-9A-Fa-f]{4}|\\U[0-9A-Fa-f]{8})*>)'
     r'|("(?:[^"\\]|\\.)*"(?:@[A-Za-z0-9-]+|\^\^<[^>]*>)?|\'(?:[^\'\\]|\\.)*\'(?:@[A-Za-z0-9-]+|\^\^<[^>]*>)?)'
+    r'|(#[^\n]*)'
     r'|([?$][A-Za-z_][A-Za-z_0-9]*)'
     r'|([A-Za-z_][A-Za-z_0-9-]*:[A-Za-z_0-9.-]*)'
     r'|([0-9]+(?:\.[0-9]*)?(?:[eE][+-]?[0-9]+)?|\.[0-9]+(?:[eE][+-]?[0-9]+)?)'
@@ -557,7 +558,8 @@ _EXPR_TOKEN_RE = re.compile(
 
 
 def _expr_tokens(raw_expr):
-    """Tokenize a SPARQL expression while preserving variable case, IRI contents, prefixed names and literals."""
+    """Tokenize a SPARQL expression while skipping comments outside IRIs/literals and preserving
+    variable case, IRI contents, prefixed names and literals."""
     pos, n, out = 0, len(raw_expr), []
     while pos < n:
         if raw_expr[pos].isspace():
@@ -567,7 +569,9 @@ def _expr_tokens(raw_expr):
         if not m or m.end() == pos:
             return None
         pos = m.end()
-        iri, lit, var, pfx, num, word, op = m.groups()
+        iri, lit, comment, var, pfx, num, word, op = m.groups()
+        if comment is not None:
+            continue
         if word is not None:
             # Bare SPARQL keywords/built-ins outside IRIs, prefixed names and variables are case-insensitive.
             out.append(("kw", word.lower()))
@@ -651,12 +655,13 @@ def order_keys(query, head_vars):
                 i += 1
             if depth != 0:
                 return None
-            inner_raw = raw_clause[start:i - 1].strip()
-            vm = re.fullmatch(r"\?(\w+)", inner_raw)
-            if vm:
-                keys.append(vm.group(1))
-                continue
+            inner_raw = raw_clause[start:i - 1]
             toks = _expr_tokens(inner_raw)
+            if toks is None:
+                return None
+            if len(toks) == 1 and toks[0][0] == "var":
+                keys.append(toks[0][1][1:])
+                continue
             if toks in aliases:
                 keys.append(aliases[toks])
                 continue

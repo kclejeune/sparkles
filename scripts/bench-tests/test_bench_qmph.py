@@ -217,20 +217,27 @@ class QmphTests(unittest.TestCase):
         self.assertEqual(to_run["timed_out_queries"], ["1"])
         self.assertIsNone(to_run["qmph"])
 
-        # Malformed or negative timeoutcount must never publish QMpH, while retaining positive timeouts from other queries.
-        for bad_tc in ("broken", "-1"):
-            with self.subTest(bad_tc=bad_tc):
-                bad_tc_xml = os.path.join(self.dir.name, f"badtc-{bad_tc}.xml")
+        # Malformed, empty, child-containing, underscored or negative timeoutcount must never publish QMpH.
+        for label, tc_xml in (
+            ("broken", "<timeoutcount>broken</timeoutcount>"),
+            ("neg", "<timeoutcount>-1</timeoutcount>"),
+            ("empty", "<timeoutcount/>"),
+            ("ws", "<timeoutcount>   </timeoutcount>"),
+            ("child", "<timeoutcount><x/></timeoutcount>"),
+            ("underscore", "<timeoutcount>0_0</timeoutcount>"),
+        ):
+            with self.subTest(bad_tc=label):
+                bad_tc_xml = os.path.join(self.dir.name, f"badtc-{label}.xml")
                 with open(bad_tc_xml, "w") as f:
                     f.write(
                         "<?xml version='1.0'?><bsbm><querymix>"
                         "<qmph>3600.0</qmph><querymixruns>10</querymixruns>"
                         "<actualtotalruntime>3.0</actualtotalruntime></querymix>"
                         f"<queries><query nr='1'><executecount>10</executecount><avgresults>5.0</avgresults>"
-                        f"<timeoutcount>{bad_tc}</timeoutcount></query></queries></bsbm>"
+                        f"{tc_xml}</query></queries></bsbm>"
                     )
-                qm.add(bad_tc_xml, self.out, f"badtc-{bad_tc}", "1", "bi-mix", 0)
-                r = self.result()[f"badtc-{bad_tc}"]["1"]
+                qm.add(bad_tc_xml, self.out, f"badtc-{label}", "1", "bi-mix", 0)
+                r = self.result()[f"badtc-{label}"]["1"]
                 self.assertEqual(r["status"], "error")
                 self.assertEqual(r["failure_class"], "invalid-xml")
                 self.assertIsNone(r["qmph"])

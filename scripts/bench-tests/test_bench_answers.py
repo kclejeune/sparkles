@@ -651,6 +651,13 @@ class RequestTests(unittest.TestCase):
         self.assertIsNone(ba.order_keys(case_diff, ["shown"]))
         iri_diff = "SELECT (<urn:a>(?x) AS ?shown) WHERE { ?x ?p ?o } ORDER BY DESC(<urn:b>(?x))"
         self.assertIsNone(ba.order_keys(iri_diff, ["shown"]))
+        # Inline SPARQL comments inside ORDER BY keys must be treated as whitespace.
+        commented = "SELECT ?x WHERE { VALUES ?x { 1 2 } } ORDER BY DESC(?x # sort descending\n)"
+        self.assertEqual(ba.order_keys(commented, ["x"]), ["x"])
+        up = ba.select_record(commented, result(["x"], [lit("1", "integer")], [lit("2", "integer")]), False)
+        down = ba.select_record(commented, result(["x"], [lit("2", "integer")], [lit("1", "integer")]), False)
+        self.assertIn("order", up)
+        self.assertNotEqual(up["order"], down["order"])
 
 
 if __name__ == "__main__":

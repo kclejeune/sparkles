@@ -369,6 +369,31 @@ class CaptureTests(unittest.TestCase):
         ]}}
         self.assertTrue(oracle.check_q4(expected_q4, float_tie_reversed))
 
+        # q4 binary32 single rounding: "1.000000059604644775390625000001"^^xsd:float rounds directly to 8388609/8388608 (> 1.0)
+        above_mid = "1.000000059604644775390625000001"
+        self.assertEqual(oracle.parse_xsd_number({"type": "literal", "datatype": XSD + "float", "value": above_mid}),
+                         Fraction(8388609, 8388608))
+        valid_desc_mid = {"head": {"vars": ["feature", "priceRatio"]}, "results": {"bindings": [
+            {"feature": {"type": "uri", "value": "urn:b"},
+             "priceRatio": {"type": "literal", "datatype": XSD + "float", "value": above_mid}},
+            {"feature": {"type": "uri", "value": "urn:a"},
+             "priceRatio": {"type": "literal", "datatype": XSD + "float", "value": "1.0"}},
+        ]}}
+        invalid_asc_mid = copy.deepcopy(valid_desc_mid)
+        invalid_asc_mid["results"]["bindings"].reverse()
+        self.assertEqual(oracle.check_q4(expected_q4, valid_desc_mid), [])
+        self.assertTrue(oracle.check_q4(expected_q4, invalid_asc_mid))
+
+        # q5 integer datatype value-space bounds (e.g. "1"^^xsd:negativeInteger must be rejected)
+        neg_int_q5 = copy.deepcopy(good_q5)
+        neg_int_q5["results"]["bindings"][0]["nrOfReviews"] = {
+            "type": "literal", "datatype": XSD + "negativeInteger", "value": "5"}
+        self.assertTrue(oracle.check_q5(expected_q5, neg_int_q5))
+        out_of_range_byte = copy.deepcopy(good_q5)
+        out_of_range_byte["results"]["bindings"][0]["nrOfReviews"] = {
+            "type": "literal", "datatype": XSD + "byte", "value": "200"}
+        self.assertTrue(oracle.check_q5(expected_q5, out_of_range_byte))
+
         # xsd:decimal must reject float scientific notation ("1e0"^^xsd:decimal)
         sci_decimal_q4 = {"head": {"vars": ["feature", "priceRatio"]}, "results": {"bindings": [
             {"feature": {"type": "uri", "value": "urn:a"},
@@ -431,6 +456,9 @@ class CaptureTests(unittest.TestCase):
             q5_real.replace(f"<{V}>", "<urn:wrong:>"),
             q5_real.replace("?reviewer bsbm:country ?country .", "?reviewer bsbm:country ?Country .", 1),
             q5_real.replace("Order By desc(?nrOfReviews) ?country ?product", "Order By ?nrOfReviews ?country ?product"),
+            q5_real.replace(f"<{I}ProductType487>", f"<{I}dataFromProducer1/Producer1>", 1),
+            q5_real.replace(f"<{I}ProductType487>", "<PARAM>", 1),
+            q5_real.replace(f"<{I}ProductType487>", f"<{I}ProductType999>", 1),
             f"SELECT ?country ?product ?nrOfReviews ?avgPrice {{ ?p a <{I}ProductType1> ; <{V}reviewFor> ?r ; <{V}price> ?price }}",
         ):
             with self.subTest(bad_q5=bad_q5[:80]), self.assertRaisesRegex(ValueError, "unsupported"):
