@@ -35,6 +35,7 @@ on:
       - "crates/sparkles-core/**"
       - "crates/sparkles-geometry/**"
       - "crates/sparkles-graphql/**"
+      - "crates/sparkles-incremental/**"
       - "crates/sparkles-mapping/**"
       - "crates/sparkles-ontology/**"
       - "crates/sparkles-py/**"

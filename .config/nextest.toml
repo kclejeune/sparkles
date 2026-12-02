@@ -119,7 +119,7 @@ sparql_query_with_an_unused_registry_(eager|cursor)|\
 sparql::opt_tests::the_numeric_column_answers_as_decoding_does|\
 morsel_filters_and_ordered_top_k_agree_with_eager_on_mixed_terms|\
 memory_stays_bounded|\
-incr::prov_tests::annotations_match_a_brute_force_recomputation_part_[1-4]_of_4|\
+prov_tests::annotations_match_a_brute_force_recomputation_part_[1-4]_of_4|\
 ordered_top_k_dedups_union_graph_rows_across_morsels|\
 sparql::join_tests::flat_hash_joins_give_the_rows_of_per_key_lists_in_the_same_order|\
 sparql::join_tests::flat_hash_joins_give_the_rows_of_a_nested_loop_join_part_[1-4]_of_4|\

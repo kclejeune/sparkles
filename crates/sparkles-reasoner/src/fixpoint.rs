@@ -1,5 +1,5 @@
 //! Forward rules as a program of the fixed-point operator of F13 §4.3
-//! ([`sparkles_core::incr::fixpoint`]), the reasoner's plug-in to the one fixed-point
+//! ([`sparkles_incremental::fixpoint`]), the reasoner's plug-in to the one fixed-point
 //! interface that property paths share.
 //!
 //! [`RuleProgram`] takes forward rules of triple patterns in Jena's syntax, as
@@ -23,13 +23,13 @@ use oxrdf::Term;
 use parking_lot::Mutex;
 use rustc_hash::{FxHashMap, FxHashSet};
 use sparkles_core::id::Id;
-use sparkles_core::incr::fixpoint::{self, FactStore, NewStore, Program, Sink};
-use sparkles_core::incr::pass::Which;
-use sparkles_core::incr::persist::{Reader, Writer};
-use sparkles_core::incr::prov::{Ann, Atom, FactKey, Provenance};
-use sparkles_core::incr::terms::Terms;
 use sparkles_core::store::Snapshot;
 use sparkles_core::task::Control;
+use sparkles_incremental::fixpoint::{self, FactStore, NewStore, Program, Sink};
+use sparkles_incremental::pass::Which;
+use sparkles_incremental::persist::{Reader, Writer};
+use sparkles_incremental::prov::{Ann, Atom, FactKey, Provenance};
+use sparkles_incremental::terms::Terms;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 

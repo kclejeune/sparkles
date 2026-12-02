@@ -56,10 +56,10 @@ use crate::engine::{CHead, CRule, Slot};
 use parking_lot::Mutex;
 use rustc_hash::{FxHashMap, FxHashSet};
 use sparkles_core::id::{Id, Tag};
-use sparkles_core::incr::footprint::Resolved as FootprintResolved;
 use sparkles_core::index::Perm;
 use sparkles_core::store::Chunk;
 use sparkles_core::store::{Delta, Snapshot};
+use sparkles_incremental::footprint::Resolved as FootprintResolved;
 use std::collections::VecDeque;
 use std::sync::Arc;
 

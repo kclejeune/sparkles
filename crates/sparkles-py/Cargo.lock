@@ -2997,6 +2997,7 @@ dependencies = [
  "sparkles-budget",
  "sparkles-core",
  "sparkles-graphql",
+ "sparkles-incremental",
  "sparkles-mapping",
  "sparkles-owl",
  "sparkles-reasoner",
@@ -3154,6 +3155,27 @@ dependencies = [
 ]
 
 [[package]]
+name = "sparkles-incremental"
+version = "0.1.0"
+dependencies = [
+ "hashbrown 0.16.1",
+ "oxiri",
+ "oxrdf",
+ "oxsdatatypes",
+ "parking_lot",
+ "rustc-hash 2.1.3",
+ "serde",
+ "serde_json",
+ "sha2",
+ "spargebra",
+ "sparkles-budget",
+ "sparkles-core",
+ "tokio",
+ "tracing",
+ "uuid",
+]
+
+[[package]]
 name = "sparkles-mapping"
 version = "0.1.0"
 dependencies = [
@@ -3242,6 +3264,7 @@ dependencies = [
  "spargebra",
  "sparkles-budget",
  "sparkles-core",
+ "sparkles-incremental",
  "sparkles-owl",
  "sparkles-shacl",
  "thiserror 2.0.21",

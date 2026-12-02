@@ -30,6 +30,7 @@ on:
       - 'crates/sparkles-fmt/**'
       - 'crates/sparkles-geometry/**'
       - 'crates/sparkles-graphql/**'
+      - 'crates/sparkles-incremental/**'
       - 'crates/sparkles-mapping/**'
       - 'crates/sparkles-memory-import/**'
       - 'crates/sparkles-modelstore/**'

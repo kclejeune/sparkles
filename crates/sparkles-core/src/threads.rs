@@ -21,7 +21,8 @@ pub fn set_start_hook(hook: fn()) -> bool {
 }
 
 /// Run the start hook, if one is set, on the calling thread.
-pub(crate) fn started() {
+#[doc(hidden)]
+pub fn started() {
     if let Some(hook) = START.get() {
         hook();
     }

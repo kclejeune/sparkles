@@ -18,9 +18,9 @@ use rustc_hash::FxHashSet;
 use serde::{Deserialize, Serialize};
 use sparkles_core::access::GraphAccess;
 use sparkles_core::id::{self, Id, Tag};
-use sparkles_core::incr::footprint::{FGraph, Footprint};
 use sparkles_core::index::Perm;
 use sparkles_core::store::{Chunk, Snapshot, Store, TermKind};
+use sparkles_incremental::footprint::{FGraph, Footprint};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::Arc;
 
@@ -774,7 +774,7 @@ impl Resolved {
         let entries = self
             .watched()
             .into_iter()
-            .map(|g| sparkles_core::incr::footprint::Entry {
+            .map(|g| sparkles_incremental::footprint::Entry {
                 g: g.to_fgraph(),
                 s: None,
                 p: None,

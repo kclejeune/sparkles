@@ -52,7 +52,7 @@ pub(crate) const PINNED_SNAPSHOT_HEADER_BYTES: u64 = 4096;
 
 /// Resolved state of support-aware projection visibility configuration for a snapshot.
 #[derive(Clone, Debug)]
-pub(crate) enum EvidenceConfig {
+pub enum EvidenceConfig {
     /// Verified configuration with no active review policies.
     None,
     /// Verified configuration with at least one active review policy.
@@ -63,26 +63,26 @@ pub(crate) enum EvidenceConfig {
 }
 
 impl EvidenceConfig {
-    pub(crate) fn is_none(&self) -> bool {
+    pub fn is_none(&self) -> bool {
         matches!(self, Self::None)
     }
 }
 
 /// Generic fail-closed refusal when evidence visibility configuration cannot be verified.
-pub(crate) fn unavailable_error(reason: &str) -> Error {
+pub fn unavailable_error(reason: &str) -> Error {
     ManagedError::error(ManagedErrorKind::Unavailable, reason.to_string())
 }
 
 /// Resolved review-policy configuration used to compute support-aware projection masks.
 #[derive(Clone, Debug)]
-pub(crate) struct ProjectionConfig {
+pub struct ProjectionConfig {
     /// Stable cache-key fingerprint covering the config identity/revision, settings
     /// digest and graph protection nonces.
-    pub(crate) fingerprint: String,
+    pub fingerprint: String,
     /// Validated, enabled evidence settings with at least one review policy.
-    pub(crate) settings: Settings,
+    pub settings: Settings,
     /// Active protection nonces for graphs currently protected by `OwnerKind::Evidence`.
-    pub(crate) protections: BTreeMap<String, Uuid>,
+    pub protections: BTreeMap<String, Uuid>,
 }
 
 impl ProjectionConfig {
@@ -208,7 +208,7 @@ impl ProjectionConfig {
     }
 
     /// Whether `graph_iri` is the output graph of any active review policy.
-    pub(crate) fn is_output_graph(&self, graph_iri: &str) -> bool {
+    pub fn is_output_graph(&self, graph_iri: &str) -> bool {
         self.settings
             .policies
             .values()
@@ -218,7 +218,7 @@ impl ProjectionConfig {
     /// Whether any review policy in this configuration has an output graph that `access`
     /// is permitted to read (independent of whether `snap` currently holds quads in it).
     /// Used to deterministically include `|ev:<fp>` in mask keys for idempotent re-entry.
-    pub(crate) fn has_readable_policy_output(
+    pub fn has_readable_policy_output(
         &self,
         access: &GraphAccess,
         preparation: &Preparation,
@@ -236,7 +236,7 @@ impl ProjectionConfig {
     }
 
     /// Legacy uncontrolled counterpart of [`Self::has_readable_policy_output`].
-    pub(crate) fn has_readable_policy_output_uncontrolled(&self, access: &GraphAccess) -> bool {
+    pub fn has_readable_policy_output_uncontrolled(&self, access: &GraphAccess) -> bool {
         if access.reads_everything() {
             return false;
         }
@@ -248,7 +248,7 @@ impl ProjectionConfig {
 
     /// Whether any review policy in this configuration has a non-empty output graph in
     /// `snap` that `access` can read, requiring support-aware visibility masking.
-    pub(crate) fn has_applicable_output(
+    pub fn has_applicable_output(
         &self,
         access: &GraphAccess,
         snap: &Snapshot,
@@ -273,7 +273,7 @@ impl ProjectionConfig {
     }
 
     /// Legacy check equivalent to [`Self::has_applicable_output`] without a [`Preparation`].
-    pub(crate) fn has_applicable_output_uncontrolled(
+    pub fn has_applicable_output_uncontrolled(
         &self,
         access: &GraphAccess,
         snap: &Snapshot,

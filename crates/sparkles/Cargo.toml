@@ -10,6 +10,7 @@ sparkles-budget.workspace = true
 sparkles-core.workspace = true
 sparkles-mapping.workspace = true
 sparkles-schema.workspace = true
+sparkles-incremental.workspace = true
 oxrdf.workspace = true
 oxrdfio.workspace = true
 flate2.workspace = true
