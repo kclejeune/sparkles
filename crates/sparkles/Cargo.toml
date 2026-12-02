@@ -22,11 +22,11 @@ serde_json.workspace = true
 sha2 = { workspace = true, optional = true }
 tracing.workspace = true
 anyhow.workspace = true
-libc = "0.2"
+libc.workspace = true
 # the temporary N-Quads files of loads in Jena's syntaxes
 tempfile.workspace = true
 # the cursors of the schema report's lists (base64url JSON)
-base64 = "0.23"
+base64.workspace = true
 # the IRI and language tag checks of `sparkles::terms`
 oxiri.workspace = true
 oxilangtag.workspace = true
@@ -35,7 +35,7 @@ sparkles-reasoner = { workspace = true, optional = true }
 sparkles-owl = { workspace = true, optional = true }
 # the typo-tolerant entity search of the ontology (feature `ontology`): the term automata
 # the full-text index uses for fuzzy terms, and the inline lists of its postings
-levenshtein_automata = { version = "0.2.1", optional = true }
+levenshtein_automata = { workspace = true, optional = true }
 smallvec = { workspace = true, optional = true }
 sparkles-shacl = { workspace = true, optional = true }
 sparkles-shex = { workspace = true, optional = true }
@@ -44,7 +44,7 @@ sparkles-backup = { workspace = true, optional = true }
 sparkles-fmt = { workspace = true, optional = true }
 # the runtime that the blocking backup calls run on (feature `backup`)
 tokio = { workspace = true, optional = true }
-toml = { version = "1", optional = true }
+toml = { workspace = true, optional = true }
 chrono.workspace = true
 croner.workspace = true
 zeroize = { version = "=1.9.0", optional = true }
@@ -72,7 +72,7 @@ rustix = { version = "1", features = ["fs"] }
 # The tests use the test hooks of the `failpoints` feature, such as `Store::set_clock`,
 # whichever packages a test run selects.
 sparkles = { workspace = true, features = ["failpoints"] }
-toml = "1"
+toml.workspace = true
 oxrdfio.workspace = true
 spargebra.workspace = true
 serde_json.workspace = true

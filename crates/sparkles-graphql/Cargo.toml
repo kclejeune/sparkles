@@ -15,7 +15,7 @@ serde_json.workspace = true
 sha2.workspace = true
 parking_lot.workspace = true
 # the parsed-document cache (already in the tree)
-quick_cache = "0.7.0"
+quick_cache.workspace = true
 serde_json_bytes = "0.2"
 
 [dev-dependencies]
