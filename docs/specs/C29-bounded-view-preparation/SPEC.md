@@ -257,3 +257,12 @@ benchmark-host result, confirmed constant 6,400-byte retained preparation for sh
 live and cached stored-fact resolution across 10,000 to 100,000 uncompacted delta
 quads, while uncached private WAL replays refused cleanly with `incomplete-evidence` at
 50,000 and 100,000 quads.
+
+The shared authorized, commit-pinned read contract in `sparkles::access::contract` and
+`sparkles::evidence::contract` prepares bounded views through one shared `Preparation`,
+admitting historical evidence views, pre-decode settings peak and retained allocations,
+opt-in physical fallback snapshots, and `ActiveGrants::prepare_controlled` within one
+combined allowance, and reusing the prepared view, charged `Arc<Settings>`, and ledger in
+review claim reads. Unsupported guard providers and combined budget exhaustion fail closed
+without falling back to unbounded preparation, while retained payloads drop before their
+snapshot, parsed settings, and `PreparedView` reservations release their credits.

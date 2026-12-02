@@ -115,6 +115,22 @@ pub(super) fn view_settings(view: &BoundEvidenceView) -> Result<Settings> {
     }
 }
 
+/// The evidence settings an evidence view's configuration records, parsed and retained
+/// under the shared C29 [`crate::access::Preparation`].
+pub(crate) fn recorded_settings_controlled(
+    view: &BoundEvidenceView,
+    preparation: &crate::access::Preparation,
+) -> Result<(Arc<Settings>, crate::access::Reservation)> {
+    preparation.check()?;
+    match view.owner_settings(OwnerKind::Evidence) {
+        Some(bytes) => super::super::recorded_controlled(bytes, preparation),
+        None => {
+            let held = preparation.reserve(std::mem::size_of::<Settings>() as u64)?;
+            Ok((Arc::new(Settings::default()), held))
+        }
+    }
+}
+
 /// The evidence settings that `view`'s configuration records, or the default settings
 /// when it records none. A reader compares them with the current settings to notice a
 /// configuration change during a long read.
@@ -148,6 +164,55 @@ fn can_read(access: Option<&Arc<GraphAccess>>, g: &str) -> bool {
     access.is_none_or(|a| a.readable(Some(&term)))
 }
 
+/// Check matching policy `name` against already-parsed `settings` without re-decoding
+/// the configuration bytes.
+pub(crate) fn check_matching_policy_in_settings(
+    settings: &Settings,
+    name: &str,
+    access: Option<&Arc<GraphAccess>>,
+) -> Result<u32> {
+    let Some(p) = settings
+        .matching_policies
+        .get(name)
+        .filter(|_| settings.enabled)
+    else {
+        return Err(unknown_matching_policy(name));
+    };
+    if !super::identity::required_graphs(settings, p)
+        .iter()
+        .all(|g| can_read(access, g))
+    {
+        return Err(unknown_matching_policy(name));
+    }
+    Ok(p.version)
+}
+
+/// Check matching policy `name` against already-parsed `settings` using a prepared
+/// view's bound readability checks without escaping its inner policy.
+pub(crate) fn check_matching_policy_in_settings_prepared(
+    settings: &Settings,
+    name: &str,
+    view: &crate::access::PreparedView,
+) -> Result<u32> {
+    let Some(p) = settings
+        .matching_policies
+        .get(name)
+        .filter(|_| settings.enabled)
+    else {
+        return Err(unknown_matching_policy(name));
+    };
+    if !super::identity::required_graphs(settings, p)
+        .iter()
+        .all(|g| {
+            let term = Term::NamedNode(NamedNode::new_unchecked(g));
+            view.readable(Some(&term))
+        })
+    {
+        return Err(unknown_matching_policy(name));
+    }
+    Ok(p.version)
+}
+
 /// The version of the matching policy `name` at `view`. Refuses with
 /// [`unknown_matching_policy`] unless the view's configuration names that matching
 /// policy and the caller may read its decisions, maps and output graphs and the
@@ -161,28 +226,40 @@ pub fn check_matching_policy(
         view.validate_access(a)?;
     }
     let settings = view_settings(view)?;
-    let Some(p) = settings
-        .matching_policies
-        .get(name)
-        .filter(|_| settings.enabled)
-    else {
-        return Err(unknown_matching_policy(name));
-    };
-    if !super::identity::required_graphs(&settings, p)
-        .iter()
-        .all(|g| can_read(access, g))
-    {
-        return Err(unknown_matching_policy(name));
+    check_matching_policy_in_settings(&settings, name, access)
+}
+
+#[derive(Clone)]
+enum AccessCheck<'a> {
+    Policy(Option<Arc<GraphAccess>>),
+    Prepared(&'a crate::access::PreparedView),
+}
+
+impl AccessCheck<'_> {
+    fn readable_iri(&self, g: &str) -> bool {
+        match self {
+            Self::Policy(access) => can_read(access.as_ref(), g),
+            Self::Prepared(view) => {
+                let term = Term::NamedNode(NamedNode::new_unchecked(g));
+                view.readable(Some(&term))
+            }
+        }
     }
-    Ok(p.version)
+
+    fn readable_id(&self, snap: &sparkles_core::store::Snapshot, g: sparkles_core::id::Id) -> bool {
+        match self {
+            Self::Policy(access) => access.as_ref().is_none_or(|a| a.readable_id(snap, g)),
+            Self::Prepared(view) => view.readable_id(snap, g),
+        }
+    }
 }
 
 /// The claims of one review policy at one evidence view, as one caller may see them.
 pub struct PolicyClaims<'a> {
     state: State<'a>,
-    access: Option<Arc<GraphAccess>>,
+    access: AccessCheck<'a>,
     graphs: PolicyGraphs,
-    settings: Settings,
+    settings: Arc<Settings>,
     version: u32,
     control: Control,
 }
@@ -248,10 +325,70 @@ pub fn with_policy_claims<R>(
     };
     let mut claims = PolicyClaims {
         state,
-        access,
+        access: AccessCheck::Policy(access),
         graphs,
         version: p.version,
-        settings: settings.clone(),
+        settings: Arc::new(settings),
+        control: control.clone(),
+    };
+    claims.state.check_projection(&claims.graphs, None)?;
+    f(&mut claims)
+}
+
+/// Read the claims of the review policy `policy` at `view` using an already-prepared
+/// bounded [`crate::access::PreparedView`], already-charged [`Settings`], and shared
+/// [`crate::access::Preparation`], without allocating a second preparation, reparsing
+/// settings, or rebuilding the permission mask (spec C29).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn with_policy_claims_prepared<R>(
+    view: &BoundEvidenceView,
+    settings: Arc<Settings>,
+    prepared_view: &crate::access::PreparedView,
+    preparation: &crate::access::Preparation,
+    policy: &str,
+    control: &Control,
+    f: impl FnOnce(&mut PolicyClaims<'_>) -> Result<R>,
+) -> Result<R> {
+    control.check()?;
+    preparation.check()?;
+    let Some(p) = settings.policies.get(policy).filter(|_| settings.enabled) else {
+        return Err(unknown_policy(policy));
+    };
+    let access = AccessCheck::Prepared(prepared_view);
+    for g in [&p.decisions, &p.supports, &p.output] {
+        if !access.readable_iri(g) {
+            return Err(unknown_policy(policy));
+        }
+    }
+    let owner = view.owner(OwnerKind::Evidence);
+    let nonce = |g: &str| -> Option<Uuid> {
+        owner
+            .filter(|e| e.graphs.iter().any(|x| x == g))
+            .and_then(|e| e.protections.get(g).copied())
+    };
+    let graphs = PolicyGraphs::with_nonces(policy, p, &nonce)?;
+    let claim_graphs: Vec<G> = settings
+        .proposals
+        .iter()
+        .map(|g| (NamedNode::new_unchecked(g), nonce(g)))
+        .collect();
+    let seen = prepared_view
+        .hides_triples()
+        .then(|| Reads::from_prepared(preparation, prepared_view));
+    let state = State {
+        reads: Reads::from_evidence(preparation, view),
+        seen,
+        claim_graphs,
+        superseded: BTreeSet::new(),
+        withdrawn: BTreeSet::new(),
+    };
+    let version = p.version;
+    let mut claims = PolicyClaims {
+        state,
+        access,
+        graphs,
+        version,
+        settings,
         control: control.clone(),
     };
     claims.state.check_projection(&claims.graphs, None)?;
@@ -375,10 +512,10 @@ fn claim_states_live_with_hook(
     };
     let mut policy_claims = PolicyClaims {
         state,
-        access,
+        access: AccessCheck::Policy(access),
         graphs,
         version: p.version,
-        settings,
+        settings: Arc::new(settings),
         control: control.clone(),
     };
     policy_claims
@@ -400,7 +537,7 @@ impl PolicyClaims<'_> {
     }
 
     fn readable(&self, g: &NamedNode) -> bool {
-        can_read(self.access.as_ref(), g.as_str())
+        self.access.readable_iri(g.as_str())
     }
 
     /// Whether the caller sees `s` in `g`: it may read `g` and its view hides no triple
@@ -508,8 +645,9 @@ impl PolicyClaims<'_> {
         let mut source = None;
         if let Some(r) = revision.clone() {
             let mut visible = false;
-            for sg in self.settings.source_records.clone() {
-                let sg = NamedNode::new_unchecked(sg);
+            let settings = Arc::clone(&self.settings);
+            for sg in &settings.source_records {
+                let sg = NamedNode::new_unchecked(sg.as_str());
                 if self
                     .state
                     .reads
@@ -565,7 +703,7 @@ impl PolicyClaims<'_> {
             None => &mut self.state.reads,
         };
         reads.in_some_graph(x.as_str(), RDF_TYPE, &class, |snap, g| {
-            access.as_ref().is_none_or(|a| a.readable_id(snap, g))
+            access.readable_id(snap, g)
         })
     }
 

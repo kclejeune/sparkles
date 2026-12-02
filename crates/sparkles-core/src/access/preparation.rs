@@ -1021,7 +1021,7 @@ impl Preparation {
     }
 
     /// Bytes currently reserved in the active budget.
-    pub(crate) fn used(&self) -> u64 {
+    pub fn used(&self) -> u64 {
         let (counter, _) = self.active_budget();
         counter.load(Ordering::Relaxed)
     }
@@ -2258,7 +2258,8 @@ impl Reservation {
         }
         Ok(())
     }
-    /// Release the allowance above `bytes` once the owner retains no more than that.
+    /// Release the allowance above `bytes` once the owner retains no more than that,
+    /// keeping continuous ownership of the remaining charge.
     pub fn release_to(&mut self, bytes: u64) {
         if bytes < self.bytes {
             self.preparation.release_bytes(self.bytes - bytes);
@@ -2266,7 +2267,7 @@ impl Reservation {
         }
     }
 
-    /// Bytes currently reserved by this owner.
+    /// Bytes currently held by this reservation.
     pub fn bytes(&self) -> u64 {
         self.bytes
     }
@@ -2729,6 +2730,11 @@ impl PreparedView {
     /// Whether the graph named by `term` (the default graph when `None`) is readable.
     pub fn readable(&self, term: Option<&oxrdf::Term>) -> bool {
         self.inner.access.readable(term)
+    }
+
+    /// Whether the graph identified by `graph` in `snap` is readable under this prepared policy.
+    pub fn readable_id(&self, snap: &Snapshot, graph: crate::id::Id) -> bool {
+        self.inner.access.readable_id(snap, graph)
     }
 
     /// Whether the graph named by `iri` is readable under this prepared policy.

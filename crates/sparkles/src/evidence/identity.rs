@@ -28,13 +28,14 @@
 //! rewritten through a map.
 
 use super::{
-    Changed, Decided, Evidence, G, MapChange, Options, ProjectionChange, Reviewed, State,
-    branch_name, caller_view, caller_view_evidence, capability, check_identities, check_store,
-    claim_graphs, hidden, incomplete, operation, publish, readable, record_graph_nonces, replayed,
-    writable,
+    Changed, Decided, Evidence, G, MapChange, Options, PreparedReplayVisibility, ProjectionChange,
+    ReplayedOp, ReviewReceipt, Reviewed, State, caller_view, caller_view_evidence, capability,
+    check_identities, check_store, claim_graphs, hidden, incomplete, operation, policy_iri,
+    publish, readable, record_graph_nonces, replayed, resolve_replay_policy,
+    verify_replayed_matching_decisions, verify_replayed_review_decisions, writable,
 };
 use crate::access::GraphAccess;
-use crate::evidence::propose::{READS_BYTES, managed, settings_of};
+use crate::evidence::propose::{READS_BYTES, check_authority, managed, settings_of};
 use crate::evidence::resolve::{Resolution, unavailable};
 use crate::managed::ManagedErrorKind;
 use crate::task::Control;
@@ -708,6 +709,7 @@ struct Pending {
 /// to every effective proposal of the clusters the operation reads, and an operation
 /// whose final decisions would join two entities that an effective separation keeps
 /// apart answers `identity-conflict`.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(super) fn review(
     catalog: Option<&Catalog>,
@@ -719,6 +721,47 @@ pub(super) fn review(
     read: &mut dyn FnMut(&Dataset, &str) -> Option<Arc<GraphAccess>>,
     control: &Control,
 ) -> Result<Reviewed> {
+    let access = match super::branch_name(main, logical)? {
+        Some(b) => read(main, &b),
+        None => None,
+    };
+    let head = logical.store().snapshot();
+    let mask_preparation =
+        crate::access::Preparation::new(control.clone(), super::super::resolve::MEMORY_BYTES)?;
+    review_with_stamp(
+        catalog,
+        main,
+        logical,
+        r,
+        decisions,
+        options,
+        access,
+        head,
+        &mask_preparation,
+        None,
+        read,
+        control,
+        false,
+    )
+    .map(|receipt| receipt.reviewed)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn review_with_stamp(
+    catalog: Option<&Catalog>,
+    main: &Dataset,
+    logical: &Dataset,
+    r: Request<'_>,
+    decisions: &[DecisionInput],
+    options: &Options,
+    access: Option<Arc<GraphAccess>>,
+    head: Arc<crate::store::Snapshot>,
+    mask_preparation: &crate::access::Preparation,
+    prepared_vis: Option<PreparedReplayVisibility<'_>>,
+    read: &mut dyn FnMut(&Dataset, &str) -> Option<Arc<GraphAccess>>,
+    control: &Control,
+    uniform_policy_refusal: bool,
+) -> Result<ReviewReceipt> {
     debug_assert!(!decisions.is_empty() && decisions.len() <= MAX_DECISIONS);
     if r.policy.version != r.version {
         return Err(managed(
@@ -729,31 +772,42 @@ pub(super) fn review(
             ),
         ));
     }
+    let output = NamedNode::new(r.policy.output.as_str())
+        .map_err(|e| Error::invalid(format!("matching policy output graph: {e}")))?;
+    let resolved_policy = super::super::contract::ResolvedPolicyRef {
+        name: r.name.to_string(),
+        iri: policy_iri(r.name),
+        version: r.policy.version,
+        output,
+        kind: super::super::contract::PolicyKind::Matching,
+    };
     let operation = operation(main, options)?;
     let payload = rv::review_payload_digest(r.name, r.version, decisions, control)?;
-    let access = match branch_name(main, logical)? {
-        Some(b) => read(main, &b),
-        None => None,
-    };
     for g in [&r.policy.decisions, &r.policy.maps, &r.policy.output] {
         let g = NamedNode::new(g.as_str()).map_err(|e| Error::invalid(e.to_string()))?;
-        writable(options.write.as_ref(), &g)?;
-        readable(access.as_ref(), &g)?;
+        if let Some(vis) = prepared_vis.as_ref() {
+            vis.check_writable(&g)?;
+            vis.check_readable(&g)?;
+        } else {
+            writable(options.write.as_ref(), &g)?;
+            readable(access.as_ref(), &g)?;
+        }
     }
     let capability = capability(logical, operation, r.settings_bytes)?;
     let m = MapGraphs::new(r.name, r.policy, r.settings, &|g| capability.protection(g))?;
     // The clusters are read from every identity graph of the boundary, so the caller
     // must be able to read each of them, as for the resolution read.
     for (g, _) in &m.proposals {
-        readable(access.as_ref(), g)?;
+        if let Some(vis) = prepared_vis.as_ref() {
+            vis.check_readable(g)?;
+        } else {
+            readable(access.as_ref(), g)?;
+        }
     }
     let nonces = m.protected()?;
     let store = logical.store();
     let branch = store.branch_id();
-    let head = store.snapshot();
     let preparation = crate::access::Preparation::new(control.clone(), READS_BYTES)?;
-    let mask_preparation =
-        crate::access::Preparation::new(control.clone(), super::super::resolve::MEMORY_BYTES)?;
     let masked;
     let mut state = State {
         reads: Reads::new(&preparation, &head),
@@ -790,85 +844,131 @@ pub(super) fn review(
             records: Vec::new(),
         };
         let found = state.reads.operation(&probe.operation_iri, &records)?;
-        if let Some((commit, recorded_branch)) = replayed(found, &probe)? {
-            let mut out = Vec::with_capacity(decisions.len());
-            for d in decisions {
-                let iri = decided_iri(d)?;
-                match state.reads.record(&iri, &records)? {
-                    sparkles_core::evidence::write::ExistingRecord::Present {
-                        graph,
-                        authenticated: true,
-                        ..
-                    } if graph == m.decisions.0
-                        && state.typed(&iri, &m.decisions, RecordKind::ReviewDecision)? => {}
-                    _ => {
-                        return Err(managed(
-                            ManagedErrorKind::ImmutableRecordConflict,
-                            format!(
-                                "{}: decision <{}> from replayed operation <{}> is not authenticated",
-                                d.key,
-                                iri.as_str(),
-                                probe.operation_iri.as_str()
-                            ),
-                        ));
-                    }
+        if let Some(ReplayedOp {
+            commit,
+            branch: recorded_branch,
+            ended_at_ms,
+        }) = replayed(found, &probe)?
+        {
+            check_authority(options.authority.as_ref())?;
+            let origin_branch = recorded_branch.unwrap_or(branch);
+            if prepared_vis.is_none() {
+                if let Some(a) = access.as_deref() {
+                    a.validate_bound_snapshot(&head)?;
                 }
-                out.push(Decided {
-                    key: d.key.clone(),
-                    iri,
-                    target: d.target.clone(),
-                    disposition: d.disposition,
-                    supersedes: d.supersedes.clone(),
-                    support: None,
-                    not_projected: None,
-                    conflicts: Vec::new(),
-                });
-            }
-            // the revision the first answer published, recorded with its receipt
-            let (published, _) = state.reads.subjects_up_to(
-                &ev("availabilityReceipt"),
-                &Term::NamedNode(probe.operation_iri.clone()),
-                m.maps.0.as_str(),
-                MAX_DECISIONS + 2,
-            )?;
-            let map_class = Term::NamedNode(NamedNode::new_unchecked(
-                sparkles_core::evidence::resolve::kind_iri(RecordKind::ResolutionMap),
-            ));
-            let mut map_revision = None;
-            for s in published {
-                if state.reads.contains(
-                    s.as_str(),
-                    "http://www.w3.org/1999/02/22-rdf-syntax-ns#type",
-                    &map_class,
-                    m.maps.0.as_str(),
-                )? {
-                    if !state
-                        .reads
-                        .authenticated(s.as_str(), m.maps.0.as_str(), m.maps.1)?
-                    {
-                        return Err(managed(
-                            ManagedErrorKind::ImmutableRecordConflict,
-                            format!(
-                                "map revision <{}> from replayed operation <{}> is not authenticated",
-                                s.as_str(),
-                                probe.operation_iri.as_str()
-                            ),
-                        ));
-                    }
-                    map_revision = Some(s);
+                if let Some(w) = options.write.as_deref() {
+                    w.validate_bound_snapshot(&head)?;
                 }
             }
-            return Ok(Reviewed {
-                operation: probe.operation_iri,
-                committed: false,
-                replayed: true,
-                commit,
-                branch: recorded_branch.unwrap_or(branch),
-                decisions: out,
-                changed: Changed::default(),
-                map_revision,
-                preview: None,
-            });
+            let replay_info = if let Some(vis) = prepared_vis.as_ref() {
+                resolve_replay_policy(
+                    main,
+                    logical,
+                    origin_branch,
+                    commit,
+                    r.name,
+                    r.version,
+                    &preparation,
+                    vis,
+                )?
+            } else {
+                None
+            };
+            let (out, map_revision) = match &replay_info {
+                Some(info) if info.policy.kind == super::super::contract::PolicyKind::Review => {
+                    let dec_g = (
+                        info.decisions.clone(),
+                        capability.protection(info.decisions.as_str()),
+                    );
+                    let sup_g = info
+                        .supports
+                        .as_ref()
+                        .map(|sup| (sup.clone(), capability.protection(sup.as_str())));
+                    let out = verify_replayed_review_decisions(
+                        main,
+                        options,
+                        control,
+                        &mut state,
+                        r.settings,
+                        &capability,
+                        &records,
+                        r.name,
+                        r.version,
+                        operation,
+                        &probe.operation_iri,
+                        decisions,
+                        Some(&dec_g),
+                        sup_g.as_ref(),
+                        prepared_vis.as_ref(),
+                    )?;
+                    (out, None)
+                }
+                Some(info) => {
+                    let dec_g = (
+                        info.decisions.clone(),
+                        capability.protection(info.decisions.as_str()),
+                    );
+                    let maps_node = info.maps.clone().unwrap_or_else(|| m.maps.0.clone());
+                    let maps_g = (maps_node.clone(), capability.protection(maps_node.as_str()));
+                    verify_replayed_matching_decisions(
+                        main,
+                        options,
+                        control,
+                        &mut state,
+                        r.settings,
+                        &capability,
+                        &records,
+                        r.name,
+                        r.version,
+                        operation,
+                        &probe.operation_iri,
+                        decisions,
+                        Some(&dec_g),
+                        Some(&maps_g),
+                        &preparation,
+                        prepared_vis.as_ref(),
+                    )?
+                }
+                None => {
+                    let expected_dec = (!uniform_policy_refusal).then_some(&m.decisions);
+                    let expected_maps = (!uniform_policy_refusal).then_some(&m.maps);
+                    verify_replayed_matching_decisions(
+                        main,
+                        options,
+                        control,
+                        &mut state,
+                        r.settings,
+                        &capability,
+                        &records,
+                        r.name,
+                        r.version,
+                        operation,
+                        &probe.operation_iri,
+                        decisions,
+                        expected_dec,
+                        expected_maps,
+                        &preparation,
+                        prepared_vis.as_ref(),
+                    )?
+                }
+            };
+            let receipt = ReviewReceipt {
+                reviewed: Reviewed {
+                    operation: probe.operation_iri,
+                    committed: false,
+                    replayed: true,
+                    commit,
+                    branch: origin_branch,
+                    decisions: out,
+                    changed: Changed::default(),
+                    map_revision,
+                    preview: None,
+                },
+                commit_time_ms: ended_at_ms,
+                policy: replay_info.map(|info| info.policy),
+            };
+            check_authority(options.authority.as_ref())?;
+            return Ok(receipt);
         }
     }
     if head.commit != r.if_head {
@@ -880,15 +980,23 @@ pub(super) fn review(
             ),
         ));
     }
-    if let Some(a) = access.as_deref() {
+    if prepared_vis.is_none()
+        && let Some(a) = access.as_deref()
+    {
         a.validate_bound_snapshot(&head)?;
     }
     let hides_triples = access.as_deref().is_some_and(GraphAccess::hides_triples);
     let previous = latest(&mut state, main.dataset_id(), &m, hides_triples, control)?;
-    masked = caller_view(access.as_ref(), &head, &mask_preparation)?;
+    masked = match prepared_vis {
+        Some(vis) if access.as_deref().is_some_and(|a| !a.reads_everything()) => {
+            vis.into_read_view()
+        }
+        Some(_) => None,
+        None => caller_view(access.as_ref(), &head, mask_preparation)?,
+    };
     state.seen = masked
         .as_ref()
-        .map(|v| Reads::from_prepared(&mask_preparation, v));
+        .map(|v| Reads::from_prepared(mask_preparation, v));
     let mut resolution = Resolution::new(control.clone())?;
     let mut evidence = Evidence {
         resolution: &mut resolution,
@@ -1149,16 +1257,20 @@ pub(super) fn review(
         options,
         control,
     )?;
-    Ok(Reviewed {
-        operation: batch.operation_iri.clone(),
-        committed: committed.committed,
-        replayed: false,
-        commit: committed.commit,
-        branch,
-        decisions: decided,
-        changed,
-        map_revision,
-        preview: committed.preview,
+    Ok(ReviewReceipt {
+        reviewed: Reviewed {
+            operation: batch.operation_iri.clone(),
+            committed: committed.committed,
+            replayed: false,
+            commit: committed.commit,
+            branch,
+            decisions: decided,
+            changed,
+            map_revision,
+            preview: committed.preview,
+        },
+        commit_time_ms: committed.timestamp_ms,
+        policy: Some(resolved_policy),
     })
 }
 
@@ -1751,7 +1863,12 @@ fn rebuild_inner(
             records: Vec::new(),
         };
         let found = state.reads.operation(&probe.operation_iri, &records)?;
-        let Some((commit, recorded_branch)) = replayed(found, &probe)? else {
+        let Some(ReplayedOp {
+            commit,
+            branch: recorded_branch,
+            ..
+        }) = replayed(found, &probe)?
+        else {
             return Ok(None);
         };
         let (published, _) = state.reads.subjects_up_to(

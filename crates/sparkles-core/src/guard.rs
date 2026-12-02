@@ -4,6 +4,9 @@
 //! knows this interface (and reads `mode` from [`config::CONFIG_FILE`]).
 
 pub mod config;
+pub mod precondition;
+
+pub use precondition::{HeadPrecondition, WriteGuardContract};
 
 use crate::commit::{CommitInfo, CommitKind};
 use crate::error::Result;

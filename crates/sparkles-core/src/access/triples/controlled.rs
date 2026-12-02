@@ -36,6 +36,13 @@ pub(crate) fn prepare_selected(
     prepare_input(Input::Selected(selected), preparation, true)
 }
 
+pub(crate) fn prepare_selected_read_only(
+    selected: crate::store::bound_read_source::PreparedRead,
+    preparation: &Preparation,
+) -> Result<PreparedView> {
+    prepare_input(Input::Selected(selected), preparation, false)
+}
+
 pub(crate) fn prepare_evidence(
     evidence: crate::store::BoundEvidenceView,
     policy: Arc<GraphAccess>,

@@ -62,9 +62,9 @@ pub fn routes() -> Router<Arc<AppState>> {
 mod claims;
 mod review;
 
-pub(crate) use claims::principal_iri;
+pub(crate) use claims::{caller_fence, principal_iri};
 #[cfg(feature = "mcp")]
-pub(crate) use claims::{caller_fence, propose_ingested, record_json};
+pub(crate) use claims::{propose_ingested, record_json};
 
 /// The response body: the canonical settings, their digest, the registry revision and
 /// the role graphs that are protected or detached.
@@ -911,25 +911,185 @@ pub(crate) fn policy(
     ds: &sparkles::Dataset,
     branch: &str,
 ) -> Option<Arc<sparkles::access::GraphAccess>> {
-    use crate::auth::{Endpoint, Level, on_branch};
+    use crate::auth::{Endpoint, Level};
     let name = ds.name()?;
     let server = st.get(name)?;
     if server.dataset.dataset_id() != ds.dataset_id() {
         return None;
     }
-    let qualified = on_branch(name, branch);
-    if !p.can_at(&qualified, Endpoint::Query, Level::Read) {
-        return None;
+    p.active_grants(name, branch, Endpoint::Query, Level::Read, None)
+        .map(|grants| grants.access)
+}
+
+/// Resolve `(main, logical)` together with `branch` name so the authorized branch name
+/// and the bound branch UUID always refer to the exact same live branch before any grants
+/// are minted. Refuses cross-dataset handles, sibling branch handles, or unregistered
+/// name/UUID mismatches.
+#[allow(dead_code)]
+fn resolve_branch_target(
+    st: &AppState,
+    main: &crate::state::Dataset,
+    logical: &crate::state::Dataset,
+    branch: &str,
+) -> ApiResult<(uuid::Uuid, uuid::Uuid)> {
+    if main.dataset.store().is_branch() {
+        return Err(err(
+            StatusCode::BAD_REQUEST,
+            "main dataset handle must not be a branch",
+        ));
     }
-    let opts = crate::http::caller::CallerContext::for_caller(st, &server, p).options_on(
+    let dataset_id = main.dataset.dataset_id();
+    if let Some(registered) = st.get(&main.name)
+        && registered.dataset.dataset_id() != dataset_id
+    {
+        return Err(err(
+            StatusCode::BAD_REQUEST,
+            "main dataset handle does not match registered dataset name",
+        ));
+    }
+    if logical.dataset.store().owner_dataset_id() != dataset_id {
+        return Err(err(
+            StatusCode::BAD_REQUEST,
+            "logical branch handle belongs to a different dataset",
+        ));
+    }
+    let logical_branch_id = logical.dataset.store().branch_id();
+    let authorized_branch_id = if branch == sparkles::branch::MAIN {
+        if logical.dataset.store().is_branch() || logical_branch_id != dataset_id {
+            return Err(err(
+                StatusCode::BAD_REQUEST,
+                format!(
+                    "logical branch handle {logical_branch_id} does not match authorized branch '{branch}'"
+                ),
+            ));
+        }
+        dataset_id
+    } else {
+        let resolved = main.dataset.store().branch_id_of(branch)?;
+        if !logical.dataset.store().is_branch() || logical_branch_id != resolved {
+            return Err(err(
+                StatusCode::BAD_REQUEST,
+                format!(
+                    "logical branch handle {logical_branch_id} does not match authorized branch '{branch}' ({resolved})"
+                ),
+            ));
+        }
+        resolved
+    };
+    Ok((dataset_id, authorized_branch_id))
+}
+
+/// Build an authorized, commit-pinned [`sparkles::evidence::ReadContractRequest`] for
+/// `p` on `(main, logical)` / `execution.branch`, resolving the authorized branch name
+/// and UUID together before minting grants and attaching [`caller_fence`].
+#[allow(dead_code, clippy::too_many_arguments)]
+pub(crate) fn read_contract_for(
+    st: &Arc<AppState>,
+    main: &crate::state::Dataset,
+    logical: &crate::state::Dataset,
+    p: &Principal,
+    execution: &Execution,
+    at: sparkles::history::At,
+    policies: sparkles::evidence::PolicySelection,
+    bitemporal: sparkles::evidence::BitemporalSelection,
+) -> ApiResult<sparkles::evidence::ReadContractRequest> {
+    use crate::auth::{Endpoint, Level, on_branch};
+    let (dataset_id, branch_id) = resolve_branch_target(st, main, logical, &execution.branch)?;
+    let Some(grants) = p.active_grants_for_target(
+        &main.name,
+        &execution.branch,
+        dataset_id,
+        branch_id,
+        Endpoint::Query,
+        Level::Read,
+        Some(sparkles::evidence::resolve::MEMORY_BYTES),
+    ) else {
+        return Err(err(
+            StatusCode::FORBIDDEN,
+            format!("read access to /{} required", main.name),
+        ));
+    };
+    let here = on_branch(&main.name, &execution.branch);
+    let opts = crate::http::caller::CallerContext::for_caller(st, logical, p).options_on(
         &crate::http::Params::empty(),
-        &qualified,
+        &here,
         Endpoint::Query,
     );
-    Some(
-        opts.graphs
-            .unwrap_or_else(|| Arc::new(sparkles::access::GraphAccess::all())),
-    )
+    let mut req = sparkles::evidence::ReadContractRequest::new(
+        sparkles::evidence::StatePin::on_branch(sparkles::evidence::BranchPin::id(branch_id), at),
+        grants,
+    );
+    req.authority = Some(caller_fence(st.clone(), main, p.clone())?);
+    req.policies = policies;
+    req.bitemporal = bitemporal;
+    req.control = execution.control(&opts);
+    Ok(req)
+}
+
+/// Build an authorized, commit-preconditioned [`sparkles::evidence::WriteContractRequest`]
+/// for `p` on `(main, logical)` / `execution.branch`, resolving the authorized branch
+/// name and UUID together before minting grants and attaching [`caller_fence`].
+#[allow(dead_code, clippy::too_many_arguments)]
+pub(crate) fn write_contract_for(
+    st: &Arc<AppState>,
+    main: &crate::state::Dataset,
+    logical: &crate::state::Dataset,
+    p: &Principal,
+    execution: &Execution,
+    mut precondition: sparkles::evidence::WritePrecondition,
+    message: Option<String>,
+) -> ApiResult<sparkles::evidence::WriteContractRequest> {
+    use crate::auth::{Endpoint, Level, on_branch};
+    let (dataset_id, branch_id) = resolve_branch_target(st, main, logical, &execution.branch)?;
+    if let Some(expected_ds) = precondition.expected_dataset
+        && expected_ds != dataset_id
+    {
+        return Err(err(
+            StatusCode::PRECONDITION_FAILED,
+            format!("expected dataset {expected_ds}, found {dataset_id}"),
+        ));
+    }
+    if let Some(expected_branch) = precondition.expected_branch
+        && expected_branch != branch_id
+    {
+        return Err(err(
+            StatusCode::PRECONDITION_FAILED,
+            format!("expected branch {expected_branch}, found {branch_id}"),
+        ));
+    }
+    precondition.expected_dataset = Some(dataset_id);
+    precondition.expected_branch = Some(branch_id);
+    let Some(grants) = p.active_grants_for_target(
+        &main.name,
+        &execution.branch,
+        dataset_id,
+        branch_id,
+        Endpoint::Update,
+        Level::Write,
+        None,
+    ) else {
+        return Err(err(
+            StatusCode::FORBIDDEN,
+            format!("write access to /{} required", main.name),
+        ));
+    };
+    let here = on_branch(&main.name, &execution.branch);
+    let opts = crate::http::caller::CallerContext::for_caller(st, logical, p).options_on(
+        &crate::http::Params::empty(),
+        &here,
+        Endpoint::Update,
+    );
+    let mut req = sparkles::evidence::WriteContractRequest::new(
+        principal_iri(p),
+        sparkles::evidence::BranchPin::id(branch_id),
+        grants,
+    );
+    req.authority = Some(caller_fence(st.clone(), main, p.clone())?);
+    req.precondition = precondition;
+    req.message = message.map(Arc::from);
+    req.author = crate::http::author(p);
+    req.control = execution.control(&opts);
+    Ok(req)
 }
 
 /// Transport context captured before entering a blocking worker. Evidence keeps its
@@ -1043,5 +1203,203 @@ async fn run_http(
             Ok((status, Json(body)).into_response())
         }
         Err(error) => Err(error),
+    }
+}
+
+#[cfg(test)]
+mod contract_tests {
+    use super::*;
+    use crate::auth::{Access, Endpoint, Grants, Kind, Level, Restricted, Scheme};
+    use crate::state::DbType;
+    use sparkles::access::AuthorizedTarget;
+    use sparkles::evidence::{BitemporalSelection, BranchPin, PolicySelection, WritePrecondition};
+    use sparkles::history::At;
+    use sparkles::store::StoreOptions;
+    use std::sync::atomic::AtomicBool;
+    use std::time::Duration;
+
+    fn exec_on(branch: &str) -> Execution {
+        Execution {
+            branch: branch.to_string(),
+            cancel: Arc::new(AtomicBool::new(false)),
+            deadline: None,
+            grant: None,
+        }
+    }
+
+    #[test]
+    fn contract_adapters_reject_sibling_branch_handle_for_branch_scoped_principal() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = Arc::new(
+            AppState::new(dir.path(), StoreOptions::default(), Duration::from_secs(30)).unwrap(),
+        );
+        st.attach("wiki", DbType::Persistent, None).unwrap();
+        let main = st.get("wiki").unwrap();
+        main.dataset
+            .create_branch("allowed", &Default::default())
+            .unwrap();
+        main.dataset
+            .create_branch("secret", &Default::default())
+            .unwrap();
+        let allowed_ds = st.branch_dataset(&main, "allowed").unwrap();
+        let secret_ds = st.branch_dataset(&main, "secret").unwrap();
+
+        let grants = Grants {
+            restricted: vec![Restricted {
+                dataset: "wiki".into(),
+                level: Level::Write,
+                graphs: None,
+                endpoints: Some(vec![Endpoint::Query, Endpoint::Update]),
+                lifts: Vec::new(),
+                branches: Some(vec!["allowed".into()]),
+                server_models: false,
+                views: Vec::new(),
+            }],
+            ..Default::default()
+        };
+        let principal = Principal::new(Kind::User, "alice", Scheme::Basic, Access::of(grants));
+
+        // Supplying sibling branch handle `secret_ds` while `execution.branch` names
+        // the authorized branch `"allowed"` must fail closed in BOTH adapters.
+        let bad_read = read_contract_for(
+            &st,
+            &main,
+            &secret_ds,
+            &principal,
+            &exec_on("allowed"),
+            At::Head,
+            PolicySelection::default(),
+            BitemporalSelection::default(),
+        );
+        assert_eq!(
+            bad_read
+                .err()
+                .expect("read_contract_for must reject sibling branch handle mismatch")
+                .into_parts()
+                .0,
+            StatusCode::BAD_REQUEST
+        );
+
+        let bad_write = write_contract_for(
+            &st,
+            &main,
+            &secret_ds,
+            &principal,
+            &exec_on("allowed"),
+            WritePrecondition::default(),
+            None,
+        );
+        assert_eq!(
+            bad_write
+                .err()
+                .expect("write_contract_for must reject sibling branch handle mismatch")
+                .into_parts()
+                .0,
+            StatusCode::BAD_REQUEST
+        );
+
+        // Supplying `main` handle for branch `"allowed"` also fails closed.
+        assert!(
+            read_contract_for(
+                &st,
+                &main,
+                &main,
+                &principal,
+                &exec_on("allowed"),
+                At::Head,
+                PolicySelection::default(),
+                BitemporalSelection::default(),
+            )
+            .is_err()
+        );
+        assert!(
+            write_contract_for(
+                &st,
+                &main,
+                &main,
+                &principal,
+                &exec_on("allowed"),
+                WritePrecondition::default(),
+                None,
+            )
+            .is_err()
+        );
+
+        // Naming `"secret"` directly with `secret_ds` fails authorization (403).
+        let denied_read = read_contract_for(
+            &st,
+            &main,
+            &secret_ds,
+            &principal,
+            &exec_on("secret"),
+            At::Head,
+            PolicySelection::default(),
+            BitemporalSelection::default(),
+        );
+        assert_eq!(
+            denied_read
+                .err()
+                .expect("unauthorized secret branch read")
+                .into_parts()
+                .0,
+            StatusCode::FORBIDDEN
+        );
+
+        let denied_write = write_contract_for(
+            &st,
+            &main,
+            &secret_ds,
+            &principal,
+            &exec_on("secret"),
+            WritePrecondition::default(),
+            None,
+        );
+        assert_eq!(
+            denied_write
+                .err()
+                .expect("unauthorized secret branch write")
+                .into_parts()
+                .0,
+            StatusCode::FORBIDDEN
+        );
+
+        // Matching name `"allowed"` and handle `allowed_ds` succeeds and binds both
+        // target identity and branch pin to `allowed_ds`'s UUID.
+        let expected_target = AuthorizedTarget {
+            dataset_id: main.dataset.dataset_id(),
+            branch_id: allowed_ds.dataset.store().branch_id(),
+        };
+        let ok_read = read_contract_for(
+            &st,
+            &main,
+            &allowed_ds,
+            &principal,
+            &exec_on("allowed"),
+            At::Head,
+            PolicySelection::default(),
+            BitemporalSelection::default(),
+        )
+        .ok()
+        .expect("matching allowed branch read contract");
+        assert_eq!(ok_read.grants.target, Some(expected_target));
+        assert_eq!(ok_read.pin.branch, BranchPin::Id(expected_target.branch_id));
+
+        let ok_write = write_contract_for(
+            &st,
+            &main,
+            &allowed_ds,
+            &principal,
+            &exec_on("allowed"),
+            WritePrecondition::default(),
+            None,
+        )
+        .ok()
+        .expect("matching allowed branch write contract");
+        assert_eq!(ok_write.grants.target, Some(expected_target));
+        assert_eq!(ok_write.branch, BranchPin::Id(expected_target.branch_id));
+        assert_eq!(
+            ok_write.precondition.expected_branch,
+            Some(expected_target.branch_id)
+        );
     }
 }

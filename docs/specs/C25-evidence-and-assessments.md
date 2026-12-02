@@ -2859,6 +2859,32 @@ its vouched supports reuses its active projection record and links the operation
 through `prov:used` so keyed replays return the original receipt. Normal reviews,
 withdrawals and policy reads resume after reconciliation.
 
+### Authorized commit-pinned read and write contract
+
+A unified authorized, commit-pinned read and write contract now shares request and
+response primitives across `sparkles::access::contract`, `sparkles::guard::precondition`,
+`sparkles::evidence::contract`, and `sparkles_server::auth::contract`. Read contracts pin
+a dataset, branch, commit, and historical configuration (or an opt-in bounded physical
+fallback snapshot) under one shared C29 `Preparation`, decode and retain recorded evidence
+settings once within that same allowance, bind active grants to an explicit operation kind
+and resolved dataset and branch identity, verify live authority fences with short holds
+before and after preparation, claim reads, and envelope publication without holding the
+authority registry lock across caller callbacks, resolve named review and matching policies
+against the pinned view's recorded settings, enforce authenticated claim publication and
+source revision availability alongside C27 valid-time verdicts in
+`PreparedReadContract::claim_states`, and retain both fallback and partial notices in
+`CompletenessStatus`. Write contracts refuse read-only or unfenced epoch-bound grants,
+resolve server branch names and branch handles together before minting grants, check
+dataset and branch identity, expected head commits, fail-closed uniform hidden-or-missing
+policy refusal before version disclosure, idempotency keys, dry runs, and shared live
+authority fencing across preflight, replays, dry-run previews, and fresh publications
+through `Auth::verify_principal_authority`. Fresh review writes return bound policy
+metadata and commit timestamps from their capability settings and commit receipts, while
+contract review replays bind policy metadata to the original commit's historical
+configuration after checking full original policy visibility and omit it when historical
+configuration is unavailable (including pre-activation commits). Existing HTTP and MCP
+routes continue to dispatch through their established typed handlers.
+
 ### Scope changes
 
 **Probabilistic reasoning through external engines.** The scope statement in §1 excluded probabilistic reasoning. Probabilistic reasoning through external engines, as integration only, is now planned under [ROADMAP](../ROADMAP.md) item 463 and [F28](F28-ml-and-probabilistic-integration/README.md). Sparkles still defines no probabilistic reasoner of its own.

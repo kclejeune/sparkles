@@ -898,17 +898,11 @@ impl sparkles::evidence::AuthorityFence for CallerFence {
         let declared = self.st.settings.hold_evidence_declarations();
         self.drift.check(&self.st)?;
         #[cfg(feature = "auth")]
-        if let (Some(auth), Some(epoch)) = (&self.st.auth, self.p.access_epoch()) {
-            let hold = auth.authority_registry().begin_hold();
-            if hold.generation() != epoch
-                || auth.credential_expired(&self.p)
-                || !auth.credential_live(&self.p)
-            {
-                return Err(sparkles::managed::ManagedError::error(
-                    sparkles::managed::ManagedErrorKind::AuthorityChanged,
-                    "authorization changed before the proposal published; nothing was written",
-                ));
-            }
+        if let Some(auth) = &self.st.auth
+            && let Some(hold) = auth
+                .verify_principal_authority(&self.p)
+                .map_err(crate::auth::AuthorityFailure::into_managed_error)?
+        {
             return Ok(Box::new((hold, declared)));
         }
         let _ = (&self.st, &self.p);
@@ -928,7 +922,6 @@ pub(crate) fn record_json(r: &sparkles::evidence::ProposedRecord) -> J {
 }
 
 /// The caller's authority and drift fence, for a proposal made outside `POST /{ds}/claims`.
-#[cfg(feature = "mcp")]
 pub(crate) fn caller_fence(
     st: Arc<AppState>,
     main: &crate::state::Dataset,
