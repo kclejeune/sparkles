@@ -758,6 +758,7 @@ pub(super) mod test_hooks {
 
     static BEFORE_CONSUME: OnceLock<Mutex<BTreeMap<String, HookFn>>> = OnceLock::new();
     static AFTER_ABANDON: OnceLock<Mutex<BTreeMap<String, HookFn>>> = OnceLock::new();
+    static ON_ABANDONED_WORKER: OnceLock<Mutex<BTreeMap<String, HookFn>>> = OnceLock::new();
 
     /// Scoped hook invoked on the consumer thread immediately before inspecting
     /// `Handoff::Finished` (and on the non-cancellable path right after `post_json_until`
@@ -816,6 +817,38 @@ pub(super) mod test_hooks {
 
     pub(super) fn run_after_abandon(url: &str) {
         let hook = AFTER_ABANDON
+            .get()
+            .and_then(|map| map.lock().get(url).cloned());
+        if let Some(hook) = hook {
+            hook();
+        }
+    }
+
+    /// Scoped hook invoked on the detached `model-http` worker thread after observing
+    /// `Handoff::Abandoned`, while the worker still owns `on_abandoned` (before calling
+    /// or dropping it). Removed automatically on drop.
+    pub(crate) struct OnAbandonedWorkerHook {
+        url: String,
+    }
+
+    impl OnAbandonedWorkerHook {
+        pub(crate) fn install(url: String, hook: impl Fn() + Send + Sync + 'static) -> Self {
+            let mut map = ON_ABANDONED_WORKER.get_or_init(Default::default).lock();
+            map.insert(url.clone(), Arc::new(hook));
+            Self { url }
+        }
+    }
+
+    impl Drop for OnAbandonedWorkerHook {
+        fn drop(&mut self) {
+            if let Some(map) = ON_ABANDONED_WORKER.get() {
+                map.lock().remove(&self.url);
+            }
+        }
+    }
+
+    pub(super) fn run_on_abandoned_worker(url: &str) {
+        let hook = ON_ABANDONED_WORKER
             .get()
             .and_then(|map| map.lock().get(url).cloned());
         if let Some(hook) = hook {
@@ -1009,6 +1042,10 @@ fn post_json_cancellable(
             drop(g);
             // Caller already abandoned (cancelled or timed out): settle admission and
             // record any provider-reported usage BEFORE releasing the provider slot.
+            #[cfg(test)]
+            if on_abandoned.is_some() {
+                test_hooks::run_on_abandoned_worker(&url_str);
+            }
             if let Ok(posted) = res {
                 let body_usage = serde_json::from_slice::<Value>(&posted.body)
                     .ok()

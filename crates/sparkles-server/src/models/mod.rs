@@ -33,6 +33,8 @@ mod structured;
 
 #[cfg(test)]
 pub use client::body_bytes;
+#[cfg(test)]
+pub(crate) use client::test_hooks::OnAbandonedWorkerHook;
 pub use client::{CallError, ChatRequest, Message, Part};
 pub use config::{
     CacheTtl, DEFAULT_CONTEXT_TOKENS, Kind, Level, ModelsConfig, PROVIDER_MEMBERS, Pair,
