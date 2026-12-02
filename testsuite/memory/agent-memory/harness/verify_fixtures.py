@@ -24,10 +24,10 @@ Python dependencies, zero Rust builds):
      PATH (required when --require-cli is passed).
 
 Usage:
-  python3 -B demos/agent-memory/harness/verify_fixtures.py --check
-  python3 -B demos/agent-memory/harness/verify_fixtures.py --check --require-cli
-  python3 -B demos/agent-memory/harness/verify_fixtures.py --update-manifest
-  python3 -B demos/agent-memory/harness/verify_fixtures.py --check --json
+  python3 -B testsuite/memory/agent-memory/harness/verify_fixtures.py --check
+  python3 -B testsuite/memory/agent-memory/harness/verify_fixtures.py --check --require-cli
+  python3 -B testsuite/memory/agent-memory/harness/verify_fixtures.py --update-manifest
+  python3 -B testsuite/memory/agent-memory/harness/verify_fixtures.py --check --json
 """
 
 from __future__ import annotations
@@ -48,7 +48,7 @@ import tempfile
 from typing import Any
 
 ROOT = Path(__file__).resolve().parent.parent
-REPO_ROOT = ROOT.parent.parent
+REPO_ROOT = ROOT.parent.parent.parent
 
 RDF_NS = "http://www.w3.org/1999/02/22-rdf-syntax-ns#"
 RDFS_NS = "http://www.w3.org/2000/01/rdf-schema#"

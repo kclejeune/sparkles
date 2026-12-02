@@ -2,12 +2,12 @@
 
 This directory holds the deterministic pre-release fixture pack, versioned ontology and
 SHACL assets, frozen competency queries, and contract harness for Flagship Demo 2.1 under
-[roadmap item 462](../../docs/ROADMAP.md) and
-[C33](../../docs/specs/C33-agent-platform-controls/SPEC.md).
+[roadmap item 462](../../../docs/ROADMAP.md) and
+[C33](../../../docs/specs/C33-agent-platform-controls/SPEC.md).
 
 The pack verifies without compiling Rust or calling external models. Its TriG records use
-the [C25 evidence profile](../../docs/specs/C25-evidence-and-assessments.md) (`ev:`) and
-the [C27 valid-time profile](../../docs/specs/C27-valid-time-profiles.md) (`vt:`).
+the [C25 evidence profile](../../../docs/specs/C25-evidence-and-assessments.md) (`ev:`) and
+the [C27 valid-time profile](../../../docs/specs/C27-valid-time-profiles.md) (`vt:`).
 Availability receipts, protection nonces, and commit numbers in the static files are fixed
 offline fixture coordinates rather than runtime-authenticated records.
 
@@ -77,8 +77,8 @@ visibility boundaries.
 Run the contract harness from the repository root with Python 3:
 
 ```sh
-python3 -B demos/agent-memory/harness/verify_fixtures.py --check
-demos/agent-memory/harness/walkthrough.sh --dry-run
+python3 -B testsuite/memory/agent-memory/harness/verify_fixtures.py --check
+testsuite/memory/agent-memory/harness/walkthrough.sh --dry-run
 ```
 
 Pass `--require-cli` to `verify_fixtures.py` to fail if no prebuilt `sparkles` binary is
@@ -168,7 +168,7 @@ exact replay, and `409 idempotency-conflict` steps against a local Sparkles serv
 initialized dataset named `ops-memory-demo`:
 
 ```sh
-demos/agent-memory/harness/walkthrough.sh --live --server http://127.0.0.1:3030 --dataset ops-memory-demo
+testsuite/memory/agent-memory/harness/walkthrough.sh --live --server http://127.0.0.1:3030 --dataset ops-memory-demo
 ```
 
 Pass `SPARKLES_TOKEN` when authentication is enabled. To also run the authenticated

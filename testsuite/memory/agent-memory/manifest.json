@@ -245,8 +245,8 @@
   "files": [
     {
       "path": "README.md",
-      "bytes": 15494,
-      "sha256": "sha256:72ee6fa8bab77c05c3d024526bb7ee21b1fb4cbc8a4b208c0f0609a7cb1759af"
+      "bytes": 15539,
+      "sha256": "sha256:d7775126d70624f7e95c17b83a265c884029a9b35acaa197311dc6811e067da1"
     },
     {
       "path": "data/claims-dataset.trig",
@@ -335,23 +335,23 @@
     },
     {
       "path": "harness/clients/python_walkthrough.py",
-      "bytes": 5398,
-      "sha256": "sha256:3ebb4f2f5739d8add6e92bd66d680c60400d369027a90cb61e95f11ba6fb2680"
+      "bytes": 5420,
+      "sha256": "sha256:4cc75fe9ffa9fa66ab9bae47b2bffef4e516775af8cb604d1f18a85414953c3d"
     },
     {
       "path": "harness/clients/ts_walkthrough.mjs",
-      "bytes": 3466,
-      "sha256": "sha256:57477a846900fc7bd15408875d1cc74fe47ac12d17e6386cde4d8e0b3d4128d1"
+      "bytes": 3477,
+      "sha256": "sha256:6067232b6ddd8a45483f8b604290cdfcbc05ccfafc6a38a2c80480302ba732d6"
     },
     {
       "path": "harness/verify_fixtures.py",
-      "bytes": 86854,
-      "sha256": "sha256:43d2d46a31246eeafe0c8ae59b6944513af0b07b65be7594c93d45a8bd23f2a3"
+      "bytes": 86905,
+      "sha256": "sha256:11b84432dedab281756fa13179ed689bd332f6cef9c2f24febae68161ae5a8f0"
     },
     {
       "path": "harness/walkthrough.sh",
-      "bytes": 15391,
-      "sha256": "sha256:27203c9919ae3b2b294000263ea6c332ab947aaa0616002812a8205c268d510c"
+      "bytes": 15413,
+      "sha256": "sha256:002f5a6ef522f40f62fe895c4a0fc9bc43a02e4cf5b9a681c98785f71a5b7329"
     },
     {
       "path": "migration/failing-candidate.ttl",

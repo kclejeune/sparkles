@@ -121,6 +121,6 @@ records the implementation and offline test coverage.
 The other phases are not built, and [item 462](../../ROADMAP.md) tracks them. A
 pre-release deterministic fixture pack and offline contract harness for Agent Memory and
 Reviewed Ontology Evolution lives under
-[demos/agent-memory](../../../demos/agent-memory/README.md) to fix shared IDs, error
+[testsuite/memory/agent-memory](../../../testsuite/memory/agent-memory/README.md) to fix shared IDs, error
 codes, replay semantics, competency queries and ontology-migration expectations ahead of
 cross-surface integration.

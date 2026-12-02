@@ -3,8 +3,8 @@
 # Deterministic end-to-end contract walkthrough across CLI, MCP, HTTP, Python, and TypeScript.
 #
 # Usage:
-#   demos/agent-memory/harness/walkthrough.sh --dry-run
-#   demos/agent-memory/harness/walkthrough.sh --live --server http://127.0.0.1:3030 --dataset ops-memory-demo
+#   testsuite/memory/agent-memory/harness/walkthrough.sh --dry-run
+#   testsuite/memory/agent-memory/harness/walkthrough.sh --live --server http://127.0.0.1:3030 --dataset ops-memory-demo
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"

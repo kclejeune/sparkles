@@ -6,10 +6,10 @@ Validation, Branches, Snapshots, History) share dataset/branch/graph IDs,
 error semantics, and fixture assets with the HTTP/MCP evidence APIs.
 
 Run offline metadata and error-mapping checks without installing the native wheel:
-  python3 -B demos/agent-memory/harness/clients/python_walkthrough.py --dry-run
+  python3 -B testsuite/memory/agent-memory/harness/clients/python_walkthrough.py --dry-run
 
 Run embedded local checks when `sparkles` is installed in the environment:
-  python3 -B demos/agent-memory/harness/clients/python_walkthrough.py --embedded
+  python3 -B testsuite/memory/agent-memory/harness/clients/python_walkthrough.py --embedded
 """
 
 from __future__ import annotations

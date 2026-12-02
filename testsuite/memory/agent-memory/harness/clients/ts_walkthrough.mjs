@@ -7,7 +7,7 @@
  * `WriteRejectedError`, `PermissionDeniedError`, `NotFoundError`).
  *
  * Run offline metadata and error-mapping checks (no server or build required):
- *   node demos/agent-memory/harness/clients/ts_walkthrough.mjs --dry-run
+ *   node testsuite/memory/agent-memory/harness/clients/ts_walkthrough.mjs --dry-run
  */
 
 import fs from 'node:fs';
