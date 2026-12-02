@@ -1,17 +1,22 @@
 //! The stricter per-agent policies of C18 §8.8 and C33:
 //! - With `conversationFacts: "review"` in the agent's entry of `memory.json`, an
-//!   `assert_facts` call of that agent on `main` runs on its branch
-//!   `proposals.{agent}.inbox` instead, which is created when needed.
+//!   `assert_facts` call of that agent on `main` runs on its review branch
+//!   (`proposals.{agent}.inbox`, or `proposals.{role}.{principal}.inbox` for a role-matched
+//!   policy), created when needed and bound by `Scratch.review_queue`.
 //! - With `sparqlUpdates: "review"`, a `sparql_update` call (SPARQL Update or RDF Patch)
-//!   of that agent on `main` runs on its branch `proposals.{agent}.updates` instead,
-//!   leaving `main` unchanged until a person merges the branch (C33 approval queue).
+//!   of that agent on `main` runs on its review branch (`proposals.{agent}.updates`, or
+//!   `proposals.{role}.{principal}.updates` for a role-matched policy), leaving `main`
+//!   unchanged until another reviewer accepts and merges it (C33 approval queue).
 
+use crate::assist::{ConversationFacts, matched_agent_policy, try_memory_settings};
 use crate::auth::Principal;
 use crate::mcp::errors::ToolError;
 use crate::mcp::tools::Tools;
 use crate::mcp::{Call, McpServer, Outcome};
+use crate::state::Dataset;
 use serde_json::{Map, Value, json};
-use sparkles::branch::MAIN;
+use sparkles::branch::{MAIN, ReviewQueue};
+use std::sync::Arc;
 
 /// A redirected tool call together with the metadata attached to its structured result.
 pub(crate) struct Redirect {
@@ -21,31 +26,83 @@ pub(crate) struct Redirect {
     pub review_branch: Option<String>,
 }
 
-/// The agent of `memory.json` whose policy matches `pred` and that `p` is: its user name
-/// or one of its roles.
-fn matched_agent(
-    p: &Principal,
-    settings: &crate::assist::MemorySettings,
-    pred: impl Fn(&crate::assist::AgentPolicy) -> bool,
-) -> Option<String> {
-    let c = p.caller();
-    std::iter::once(c.user.clone())
-        .flatten()
-        .chain(c.roles.iter().cloned())
-        .find(|n| settings.agents.get(n).is_some_and(&pred))
+/// A resolved `sparql_update` approval-queue plan (read-only: creates no branch).
+pub(crate) struct UpdateQueuePlan {
+    pub branch: String,
+    pub queue: ReviewQueue,
+    pub note: String,
+    pub notice_dry_run: String,
+    pub notice_commit: String,
 }
 
-/// The branch of an agent's held conversation facts.
+fn fnv1a_32(s: &str) -> u32 {
+    let mut h: u32 = 0x811c_9dc5;
+    for b in s.as_bytes() {
+        h ^= *b as u32;
+        h = h.wrapping_mul(0x0100_0193);
+    }
+    h
+}
+
+/// A deterministic, branch-safe slug for `principal` when a role-based policy isolates
+/// each matching principal onto its own queue branch under `proposals.{role}.*`.
+fn principal_slug(p: &Principal) -> String {
+    let raw = p.caller().user.clone().unwrap_or_else(|| p.id());
+    let mut slug: String = raw
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-') {
+                c
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    let trimmed = slug.trim_matches(|c| !matches!(c, 'A'..='Z' | 'a'..='z' | '0'..='9'));
+    slug = trimmed.to_string();
+    if slug.is_empty() || !slug.bytes().any(|b| b.is_ascii_alphabetic()) {
+        slug = format!("p{:08x}", fnv1a_32(&p.id()));
+    }
+    slug
+}
+
+/// Compute the queue branch name for `(agent, by_role, suffix)` (staying within the
+/// 64-byte branch name limit and matching `proposals.{agent}.*` grants).
+fn queue_branch_name(p: &Principal, agent: &str, by_role: bool, suffix: &str) -> String {
+    if !by_role {
+        return format!("proposals.{agent}.{suffix}");
+    }
+    let slug = principal_slug(p);
+    let candidate = format!("proposals.{agent}.{slug}.{suffix}");
+    if candidate.len() <= 64 && sparkles::branch::valid_name(&candidate) {
+        return candidate;
+    }
+    let hash = format!("{:08x}", fnv1a_32(&p.id()));
+    let fixed_len = "proposals.".len() + agent.len() + 1 + 1 + hash.len() + 1 + suffix.len();
+    if fixed_len < 64 {
+        let keep = (64 - fixed_len).min(slug.len());
+        let short = &slug[..keep];
+        let trimmed = format!("proposals.{agent}.{short}-{hash}.{suffix}");
+        if trimmed.len() <= 64 && sparkles::branch::valid_name(&trimmed) {
+            return trimmed;
+        }
+    }
+    format!("proposals.{agent}.p{hash}.{suffix}")
+}
+
+/// The branch of an agent's held conversation facts (user-matched default name).
+#[allow(dead_code)]
 pub(crate) fn inbox_branch(agent: &str) -> String {
     format!("proposals.{agent}.inbox")
 }
 
-/// The branch of an agent's held `sparql_update` writes (C33 approval queue).
+/// The branch of an agent's held `sparql_update` writes (user-matched default name).
+#[allow(dead_code)]
 pub(crate) fn update_branch(agent: &str) -> String {
     format!("proposals.{agent}.updates")
 }
 
-fn call_on_branch(call: &Call, branch: Option<&str>) -> Call {
+pub(crate) fn call_on_branch(call: &Call, branch: Option<&str>) -> Call {
     Call {
         arrived: call.arrived,
         cancel: call.cancel.clone(),
@@ -59,40 +116,81 @@ fn call_on_branch(call: &Call, branch: Option<&str>) -> Call {
     }
 }
 
-fn ensure_branch(
+/// Verify that an existing branch at `branch` genuinely belongs to this review queue
+/// (same dataset `main` base, scratch mark owned by `p`, matching `ReviewQueue` binding).
+pub(crate) fn verify_queue_branch(
+    ds: &Dataset,
+    branch: &str,
+    p: &Principal,
+    expected: &ReviewQueue,
+) -> Result<(), ToolError> {
+    let info = ds.store.branch_info(branch).map_err(|e| {
+        ToolError::new(
+            e.code(),
+            409,
+            format!("cannot inspect review branch {branch}: {e}"),
+        )
+    })?;
+    let from_main = info
+        .from
+        .as_ref()
+        .is_some_and(|f| f.branch_id == ds.store.dataset_id());
+    let matches_scratch = info
+        .scratch
+        .as_ref()
+        .is_some_and(|s| s.creator == p.id() && s.review_queue.as_ref() == Some(expected));
+    if !from_main || !matches_scratch {
+        return Err(ToolError::new(
+            "branch-exists",
+            409,
+            format!(
+                "review branch {branch} is already occupied by a branch that does not belong to this {} review queue for {}; nothing was written",
+                expected.kind, expected.agent
+            ),
+        ));
+    }
+    Ok(())
+}
+
+/// Ensure the policy-bound queue branch exists and matches `expected`. Returns `Ok(Some(id))`
+/// when this call created the branch, or `Ok(None)` when an already-existing verified queue
+/// branch was reused.
+pub(crate) fn ensure_queue_branch(
     server: &McpServer,
     call: &Call,
-    ds: &std::sync::Arc<crate::state::Dataset>,
+    ds: &Arc<Dataset>,
     branch: &str,
     note: String,
-) -> Result<(), ToolError> {
-    if server.state.branch_dataset(ds, branch).is_ok() {
-        return Ok(());
+    expected: &ReviewQueue,
+) -> Result<Option<uuid::Uuid>, ToolError> {
+    if ds.store.branch_info(branch).is_ok() {
+        verify_queue_branch(ds, branch, &call.principal, expected)?;
+        return Ok(None);
     }
     let t = Tools { server, call };
     let mut a = Map::new();
     a.insert("dataset".into(), ds.name.clone().into());
     a.insert("name".into(), branch.to_string().into());
     a.insert("note".into(), note.into());
-    match t.create_branch(a) {
-        Ok(_) => Ok(()),
-        // created meanwhile by another call
-        Err(e) if server.state.branch_dataset(ds, branch).is_ok() => {
+    match t.create_branch_with_queue(a, Some(expected.clone())) {
+        Ok((_, id)) => Ok(Some(id)),
+        // created meanwhile by another call: verify its identity before reusing it
+        Err(e) if ds.store.branch_info(branch).is_ok() => {
             tracing::debug!(target: "sparkles::mcp::memory::policy", "{branch}: {}", e.message);
-            Ok(())
+            verify_queue_branch(ds, branch, &call.principal, expected)?;
+            Ok(None)
         }
         Err(e) => Err(e),
     }
 }
 
 /// For `assert_facts` on `main` by an agent under the `review` policy: the call on its
-/// inbox branch, created when needed, and the notice for its result.
+/// verified inbox branch, created when needed, and the notice for its result.
 pub(crate) fn redirect(
     server: &McpServer,
     args: &Map<String, Value>,
     call: &Call,
 ) -> Result<Option<Redirect>, ToolError> {
-    use crate::assist::ConversationFacts;
     if call.principal.branch.as_deref().is_some_and(|b| b != MAIN) {
         return Ok(None);
     }
@@ -101,22 +199,40 @@ pub(crate) fn redirect(
         // the tool reports the unknown dataset itself
         return Ok(None);
     };
-    let settings = crate::assist::memory_settings(&server.state, &ds);
-    let Some(agent) = matched_agent(&call.principal, &settings, |a| {
+    let settings = try_memory_settings(&server.state, &ds).map_err(|msg| {
+        ToolError::new(
+            "invalid-settings",
+            500,
+            format!("cannot enforce memory review policy: {msg}"),
+        )
+    })?;
+    let Some((agent, by_role)) = matched_agent_policy(&call.principal, &settings, |a| {
         a.conversation_facts == ConversationFacts::Review
     }) else {
         return Ok(None);
     };
-    let branch = inbox_branch(&agent);
+    let branch = queue_branch_name(&call.principal, &agent, by_role, "inbox");
     if !sparkles::branch::valid_name(&branch) {
-        return Ok(None);
+        return Err(ToolError::new(
+            "invalid-branch",
+            400,
+            format!(
+                "conversationFacts is review for {agent}, but its review branch name '{branch}' is invalid; nothing was written to main"
+            ),
+        ));
     }
-    ensure_branch(
+    let queue = ReviewQueue {
+        kind: "conversationFacts".into(),
+        agent: agent.clone(),
+        target: MAIN.into(),
+    };
+    ensure_queue_branch(
         server,
         call,
         &ds,
         &branch,
         format!("Conversation facts of {agent} held for review"),
+        &queue,
     )?;
     let notice = format!(
         "conversationFacts is review for {agent}: the facts were written to branch {branch}, not main, for a person to review. Pass branch \"{branch}\" to recall to read them."
@@ -129,30 +245,29 @@ pub(crate) fn redirect(
     }))
 }
 
-/// For `sparql_update` on `main` by an agent under `sparqlUpdates: "review"`: the call on
-/// its review branch `proposals.{agent}.updates`, leaving `main` unchanged until a person
-/// accepts and merges it (C33 approval queue). A `dryRun` never creates a branch.
-pub(crate) fn redirect_update(
+/// Resolve whether `sparql_update` on `ds` (when called on `main`) is redirected to an
+/// approval queue, without creating any branch or touching the inbox (C33).
+pub(crate) fn plan_update_redirect(
     server: &McpServer,
-    args: &Map<String, Value>,
+    ds: &Arc<Dataset>,
     call: &Call,
-) -> Result<Option<Redirect>, ToolError> {
-    use crate::assist::ConversationFacts;
+) -> Result<Option<UpdateQueuePlan>, ToolError> {
     if call.principal.branch.as_deref().is_some_and(|b| b != MAIN) {
         return Ok(None);
     }
-    let name = args.get("dataset").and_then(Value::as_str);
-    let Ok(ds) = server.dataset(&call.principal, name) else {
-        // the tool reports the unknown dataset itself
-        return Ok(None);
-    };
-    let settings = crate::assist::memory_settings(&server.state, &ds);
-    let Some(agent) = matched_agent(&call.principal, &settings, |a| {
+    let settings = try_memory_settings(&server.state, ds).map_err(|msg| {
+        ToolError::new(
+            "invalid-settings",
+            500,
+            format!("cannot enforce sparqlUpdates review policy: {msg}"),
+        )
+    })?;
+    let Some((agent, by_role)) = matched_agent_policy(&call.principal, &settings, |a| {
         a.sparql_updates == ConversationFacts::Review
     }) else {
         return Ok(None);
     };
-    let branch = update_branch(&agent);
+    let branch = queue_branch_name(&call.principal, &agent, by_role, "updates");
     if !sparkles::branch::valid_name(&branch) {
         return Err(ToolError::new(
             "invalid-branch",
@@ -162,34 +277,21 @@ pub(crate) fn redirect_update(
             ),
         ));
     }
-    let dry_run = args.get("dryRun") == Some(&Value::Bool(true));
-    let (target_call, notice) = if dry_run {
-        let existing = server.state.branch_dataset(&ds, &branch).is_ok();
-        let notice = format!(
-            "sparqlUpdates is review for {agent}: committing this update will write to review branch {branch}, not main, until a person accepts and merges it."
-        );
-        (
-            call_on_branch(call, existing.then_some(branch.as_str())),
-            notice,
-        )
-    } else {
-        ensure_branch(
-            server,
-            call,
-            &ds,
-            &branch,
-            format!("SPARQL updates of {agent} held for review"),
-        )?;
-        let notice = format!(
-            "sparqlUpdates is review for {agent}: the update was written to review branch {branch}, not main, and awaits review and merge."
-        );
-        (call_on_branch(call, Some(&branch)), notice)
+    let queue = ReviewQueue {
+        kind: "sparqlUpdates".into(),
+        agent: agent.clone(),
+        target: MAIN.into(),
     };
-    Ok(Some(Redirect {
-        call: target_call,
-        notice,
-        review_required: true,
-        review_branch: Some(branch),
+    Ok(Some(UpdateQueuePlan {
+        notice_dry_run: format!(
+            "sparqlUpdates is review for {agent}: committing this update will write to review branch {branch}, not main, until another reviewer accepts and merges it."
+        ),
+        notice_commit: format!(
+            "sparqlUpdates is review for {agent}: the update was written to review branch {branch}, not main, and awaits review and merge by another reviewer."
+        ),
+        note: format!("SPARQL updates of {agent} held for review"),
+        branch,
+        queue,
     }))
 }
 

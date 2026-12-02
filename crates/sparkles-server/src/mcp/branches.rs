@@ -421,6 +421,78 @@ impl Tools<'_> {
     }
 
     pub(super) fn create_branch(&self, args: Map<String, Value>) -> Result<Outcome, ToolError> {
+        self.create_branch_with_queue(args, None)
+            .map(|(out, _)| out)
+    }
+
+    /// Check whether the caller has grants and scratch-branch quota to create `name` on `ds`
+    /// from `main`, without creating any branch (used by approval-queue dry runs and preflight).
+    pub(super) fn check_can_create_scratch_branch(
+        &self,
+        ds: &Dataset,
+        name: &str,
+    ) -> Result<(), ToolError> {
+        let p = self.caller();
+        let rid = &self.call.request_id;
+        if name == MAIN || !sparkles::branch::valid_name(name) {
+            return Err(ToolError::new(
+                "invalid-branch",
+                400,
+                format!(
+                    "invalid branch name '{name}': letters, digits, '.', '_' and '-', at most 64, starting with a letter or digit"
+                ),
+            ));
+        }
+        if p.level(&on_branch(&ds.name, MAIN)).is_none() {
+            return Err(no_such_branch(MAIN));
+        }
+        let new = on_branch(&ds.name, name);
+        if p.level_at(&new, Endpoint::Branches)
+            .is_none_or(|l| l < Level::Write)
+        {
+            return Err(forbidden(format!(
+                "write access to branch {name} of dataset {} required",
+                ds.name
+            )));
+        }
+        if (p.restricted(&on_branch(&ds.name, MAIN)) || p.restricted(&new))
+            && !writes_some_graph(&p, &new)
+        {
+            return Err(forbidden(format!(
+                "creating branch {name} of dataset {} needs write access to some graph on it",
+                ds.name
+            )));
+        }
+        let max = crate::assist::memory_settings(&self.server.state, ds)
+            .scratch_branches
+            .and_then(|s| s.max_per_principal);
+        if let Some(max) = max {
+            let mine = ds
+                .store
+                .branches()
+                .map_err(|e| store_error(e, rid))?
+                .iter()
+                .filter(|b| b.scratch.as_ref().is_some_and(|s| s.creator == p.id()))
+                .count();
+            if mine >= max as usize {
+                return Err(ToolError::new(
+                    "scratch-branch-limit",
+                    409,
+                    format!(
+                        "you have {mine} scratch branches in dataset {}, the most its memory.scratchBranches.maxPerPrincipal allows: delete one first, after merging it if its writes should stay, or ask an administrator to clear its scratch mark",
+                        ds.name
+                    ),
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn create_branch_with_queue(
+        &self,
+        args: Map<String, Value>,
+        review_queue: Option<sparkles::branch::ReviewQueue>,
+    ) -> Result<(Outcome, uuid::Uuid), ToolError> {
         let a: CreateArgs = parse(args)?;
         let p = self.caller();
         let ds = self.server.main_dataset(&p, a.dataset.as_deref())?;
@@ -515,6 +587,7 @@ impl Tools<'_> {
                 creator: p.id(),
                 keep,
                 shared_with: Vec::new(),
+                review_queue,
             }),
         );
         let info = match marked {
@@ -566,7 +639,7 @@ impl Tools<'_> {
             j["expires"] =
                 sparkles::commit::rfc3339_ms(info.created_ms + t.as_millis() as i64).into();
         }
-        Ok(Outcome::Structured(j))
+        Ok((Outcome::Structured(j), info.id))
     }
 
     pub(super) fn merge_branch(&self, args: Map<String, Value>) -> Result<Outcome, ToolError> {
@@ -607,6 +680,16 @@ impl Tools<'_> {
             )));
         }
         let rid = &self.call.request_id;
+        let source_info = ds
+            .store
+            .branch_info(&source)
+            .map_err(|e| store_error(e, rid))?;
+        // C33 approval queue (P1-1): enforce reviewer eligibility before publishing to main
+        // so a reviewed principal cannot self-approve its own queued update.
+        if target == MAIN {
+            crate::assist::check_publish_to_main(&self.server.state, &ds, &p, Some(&source_info))
+                .map_err(|(status, code, msg)| ToolError::new(code, status, msg))?;
+        }
         let restricted = p.restricted(&sq) || p.restricted(&tq);
         let deadline = self.call.arrived + timeout;
         let mut o = MergeOptions {
@@ -615,6 +698,7 @@ impl Tools<'_> {
             cancel: Some(self.call.cancel.clone()),
             squash: a.squash.unwrap_or(false),
             gate_limits: crate::http::branches::gate_limits(&self.server.state),
+            expect_source_id: Some(source_info.id),
             ..Default::default()
         };
         if restricted {
@@ -634,13 +718,9 @@ impl Tools<'_> {
                     ds.name
                 )));
             }
-            // C17 §5.7 & C33: only its own or handed-off scratch branches, and only into
-            // graphs it may write
-            let info = ds
-                .store
-                .branch_info(&source)
-                .map_err(|e| store_error(e, rid))?;
-            if info
+            // C17 §5.7 & C33: only its own or handed-off scratch branches, only changes
+            // readable on the source, and only into graphs it may write on the target
+            if source_info
                 .scratch
                 .as_ref()
                 .is_none_or(|s| !s.allows_participant(&p.id()))
@@ -650,10 +730,77 @@ impl Tools<'_> {
                     ds.name
                 )));
             }
+            // P1-2: enforce source visibility over every transferred change
+            o.source_graphs = p.view(&sq, Endpoint::Merge);
             o.write.graphs = Some(
                 p.view(&tq, Endpoint::Merge)
                     .unwrap_or_else(|| Arc::new(sparkles::access::GraphAccess::all())),
             );
+        }
+        // P1-3 & P1-1: re-verify live source branch UUID, scratch handoff membership
+        // (guarding against concurrent revocation), and reviewer eligibility on main
+        // right before commit publication under the target writer lock.
+        if restricted || target == MAIN {
+            let check_ds = ds.clone();
+            let check_st = self.server.state.clone();
+            let check_principal = p.clone();
+            let source_id = source_info.id;
+            let check_main = target == MAIN;
+            let check_restricted = restricted;
+            o.write.before_publish = Some(sparkles::guard::PublishHook::new(move || {
+                #[cfg(test)]
+                if let Some(hook) = BEFORE_MERGE_PUBLISH.lock().as_ref() {
+                    hook(&check_ds, source_id);
+                }
+                let live_scratch = check_ds.store.branch_scratch_by_id(source_id)?;
+                let Some(scratch) = live_scratch else {
+                    return Err(Error::PreconditionFailed(
+                        "source branch no longer exists under its authorized identity".into(),
+                    ));
+                };
+                if check_restricted
+                    && scratch
+                        .as_ref()
+                        .is_none_or(|s| !s.allows_participant(&check_principal.id()))
+                {
+                    return Err(Error::NotPermitted(
+                        "scratch branch authorization was revoked before merge publication".into(),
+                    ));
+                }
+                if check_main {
+                    let settings = crate::assist::try_memory_settings(&check_st, &check_ds)
+                        .map_err(|msg| {
+                            Error::invalid(format!("cannot enforce sparqlUpdates policy: {msg}"))
+                        })?;
+                    if crate::assist::matched_agent_policy(&check_principal, &settings, |a| {
+                        a.sparql_updates == crate::assist::ConversationFacts::Review
+                    })
+                    .is_some()
+                    {
+                        return Err(Error::NotPermitted(
+                            "sparqlUpdates review policy requires another reviewer to merge into main"
+                                .into(),
+                        ));
+                    }
+                    if let Some(s) = &scratch
+                        && let Some(q) = &s.review_queue
+                        && q.kind == "sparqlUpdates"
+                        && q.target == MAIN
+                        && !check_principal.is_local()
+                        && (s.creator == check_principal.id()
+                            || crate::assist::principal_matches_agent_key(
+                                &check_principal,
+                                &q.agent,
+                            ))
+                    {
+                        return Err(Error::NotPermitted(
+                            "another reviewer must approve and merge this review queue into main"
+                                .into(),
+                        ));
+                    }
+                }
+                Ok(())
+            }));
         }
         o.write.message = self.commit_message(a.message.as_deref())?;
         o.write.author = crate::http::author(&p);
@@ -663,9 +810,16 @@ impl Tools<'_> {
         o.expect_source = expect.source;
         o.expect_target = expect.target;
         let refused = |e: Error| match e {
-            Error::NotPermitted(_) if restricted => forbidden(format!(
-                "branch {source} changes graphs you may not write on {target}; nothing was merged"
-            )),
+            Error::NotPermitted(msg) if restricted => {
+                if msg.contains("revoked") || msg.contains("reviewer") {
+                    forbidden(msg)
+                } else {
+                    forbidden(format!(
+                        "branch {source} changes graphs or triples outside your read access on {source} or write access on {target}; nothing was merged"
+                    ))
+                }
+            }
+            Error::NotPermitted(msg) => forbidden(msg),
             e => store_error(e, rid),
         };
         let st = &self.server.state;
@@ -812,6 +966,9 @@ impl Tools<'_> {
         }
         let rid = &self.call.request_id;
         let actor = crate::audit::Actor::tool(&p, rid);
+        // P1-3: bind authorization and deletion to the branch's live UUID under the lock
+        // so a concurrent rename/recreation cannot inherit the caller's authorization.
+        let _marks = crate::assist::SCRATCH_MARKS.lock();
         let info = ds.store.branch_info(&name).map_err(|e| {
             if !p.restricted(&q) {
                 actor.failed_branch("branch_deleted", Some(&ds.name), &name, e.code());
@@ -834,10 +991,10 @@ impl Tools<'_> {
                 ds.name
             )));
         }
-        let _marks = crate::assist::SCRATCH_MARKS.lock();
         ds.dataset
-            .delete_branch_with(
+            .delete_branch_with_id(
                 &name,
+                info.id,
                 &DeleteOptions {
                     force: a.force.unwrap_or(false),
                     reparent: false,
@@ -855,6 +1012,7 @@ impl Tools<'_> {
             &actor,
             crate::audit::Fields {
                 branch: Some(&name),
+                branch_id: Some(info.id),
                 ..Default::default()
             },
         );
@@ -895,39 +1053,63 @@ impl Tools<'_> {
         }
         let rid = &self.call.request_id;
         let actor = crate::audit::Actor::tool(&p, rid);
-        let info = ds
-            .store
-            .branch_info(&name)
-            .map_err(|e| store_error(e, rid))?;
-        let Some(mut scratch) = info.scratch else {
-            return Err(ToolError::new(
-                "invalid-branch",
-                400,
-                format!("branch {name} is not a scratch branch"),
-            ));
-        };
         let is_admin = p.level(&q).is_some_and(|l| l >= Level::Admin);
-        if scratch.creator != p.id() && !is_admin {
-            return Err(forbidden(format!(
-                "only creator {} or an admin may hand off scratch branch {name} of dataset {}",
-                scratch.creator, ds.name
-            )));
-        }
-        scratch.shared_with = recipients;
-        if let Some(keep) = a.keep {
-            scratch.keep = keep;
-        }
+        let caller_id = p.id();
+        let note_update = a.note.map(|n| {
+            let trimmed = n.trim().to_string();
+            (!trimmed.is_empty()).then_some(trimmed)
+        });
+        let keep_update = a.keep;
+        // P1-3: authorize and mutate under the scratch-marks lock, bound to the branch's
+        // live UUID so a concurrent rename/recreation cannot inherit authorization or
+        // overwrite the replacement branch's creator/mark.
         let updated = {
             let _marks = crate::assist::SCRATCH_MARKS.lock();
-            if let Some(note) = a.note {
-                let note = note.trim().to_string();
-                ds.store
-                    .set_branch_note(&name, (!note.is_empty()).then_some(note))
-                    .map_err(|e| store_error(e, rid))?;
+            let info = ds
+                .store
+                .branch_info(&name)
+                .map_err(|e| store_error(e, rid))?;
+            let Some(scratch) = info.scratch else {
+                return Err(ToolError::new(
+                    "invalid-branch",
+                    400,
+                    format!("branch {name} is not a scratch branch"),
+                ));
+            };
+            if scratch.creator != caller_id && !is_admin {
+                return Err(forbidden(format!(
+                    "only creator {} or an admin may hand off scratch branch {name} of dataset {}",
+                    scratch.creator, ds.name
+                )));
             }
             ds.store
-                .set_branch_scratch(&name, Some(scratch.clone()))
-                .map_err(|e| store_error(e, rid))?
+                .update_branch_scratch_id(&name, info.id, note_update, |slot| {
+                    let Some(s) = slot.as_mut() else {
+                        return Err(sparkles::branch::BranchError::error(
+                            sparkles::branch::BranchErrorKind::Invalid,
+                            "invalid-branch",
+                            format!("branch {name} is not a scratch branch"),
+                        ));
+                    };
+                    if s.creator != caller_id && !is_admin {
+                        return Err(Error::NotPermitted(format!(
+                            "only creator {} or an admin may hand off scratch branch {name}",
+                            s.creator
+                        )));
+                    }
+                    s.shared_with = recipients.clone();
+                    if let Some(keep) = keep_update {
+                        s.keep = keep;
+                    }
+                    Ok(())
+                })
+                .map_err(|e| match e {
+                    Error::NotPermitted(msg) => forbidden(msg),
+                    other => store_error(other, rid),
+                })?
+        };
+        let Some(updated_scratch) = &updated.scratch else {
+            return Err(ToolError::internal(rid));
         };
         crate::audit::dataset(
             "branch_handoff",
@@ -944,9 +1126,9 @@ impl Tools<'_> {
             "dataset": ds.name,
             "name": updated.name,
             "head": updated.head.as_ref().map(|h| h.seq),
-            "creator": scratch.creator,
-            "sharedWith": scratch.shared_with,
-            "keep": scratch.keep,
+            "creator": updated_scratch.creator,
+            "sharedWith": updated_scratch.shared_with,
+            "keep": updated_scratch.keep,
         });
         if let Some(n) = &updated.note {
             j["note"] = crate::mcp::render::label_text(n).into();
@@ -1024,7 +1206,7 @@ pub(super) fn tool_defs(cfg: &McpConfig) -> Vec<ToolDef> {
             input: json!({"type":"object","additionalProperties":false,"required":["name","to"],"properties":{
                 "dataset": ds(),
                 "name": {"type":"string","description":"The scratch branch to hand off"},
-                "to": {"type":"array","maxItems":MAX_HANDOFF_RECIPIENTS,"items":{"type":"string","minLength":1,"maxLength":200},"description":"Principal IDs to share the scratch branch with (replaces the current handoff list)"},
+                "to": {"type":"array","maxItems":MAX_HANDOFF_RECIPIENTS,"items":{"type":"string","minLength":1,"maxLength":200,"pattern":"^(local|anonymous|(user|token|oidc|proxy):[^\\x00-\\x1f\\x7f]+)$"},"description":"Canonical principal IDs (such as user:<name>, token:<id>, oidc:<sub-or-email>, proxy:<name>, anonymous, or local) to share the scratch branch with (replaces the current handoff list)"},
                 "note": {"type":"string","maxLength":1024,"description":"Optional handoff note recorded on the branch"},
                 "keep": {"type":"boolean","description":"Optional keep flag to protect the branch from scratch expiry while awaiting review"}}}),
             output: Some(
@@ -1104,6 +1286,14 @@ pub(crate) static BEFORE_EXPIRY: parking_lot::Mutex<Option<BeforeExpiry>> =
 /// A test's step between the expiry's second check and its deletion, under the lock.
 #[cfg(test)]
 pub(crate) static AFTER_RECHECK: parking_lot::Mutex<Option<BeforeExpiry>> =
+    parking_lot::Mutex::new(None);
+
+/// A test's step right before a restricted or main-targeting merge publishes its commit,
+/// used to test concurrent handoff revocation deterministically.
+#[cfg(test)]
+pub(crate) type BeforeMergePublish = Box<dyn Fn(&Dataset, uuid::Uuid) + Send>;
+#[cfg(test)]
+pub(crate) static BEFORE_MERGE_PUBLISH: parking_lot::Mutex<Option<BeforeMergePublish>> =
     parking_lot::Mutex::new(None);
 
 /// Scratch branches the expiry deleted.

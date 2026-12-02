@@ -254,15 +254,16 @@ impl TableFile {
         let kept = self
             .branches
             .iter()
+            .chain(&self.retired)
             .any(|e| e.scratch.as_ref().is_some_and(|s| s.keep));
         let has_requests =
             self.main.change_requests || self.branches.iter().any(|e| e.change_requests);
-        let has_handoff = self.branches.iter().any(|e| {
+        let has_v7 = self.branches.iter().chain(&self.retired).any(|e| {
             e.scratch
                 .as_ref()
-                .is_some_and(|s| !s.shared_with.is_empty())
+                .is_some_and(branch::Scratch::uses_format_7)
         });
-        if has_handoff {
+        if has_v7 {
             7
         } else if has_requests {
             6
@@ -2645,11 +2646,38 @@ impl Store {
     /// requires gate suites stays protected until its requirement is removed, since its
     /// gate checks merges only.
     pub fn set_branch_protected(&self, name: &str, on: bool) -> Result<BranchInfo> {
+        self.set_branch_protected_checked(name, None, on)
+    }
+
+    fn set_branch_protected_checked(
+        &self,
+        name: &str,
+        expected_id: Option<uuid::Uuid>,
+        on: bool,
+    ) -> Result<BranchInfo> {
         self.try_update_entry(name, |m, e| {
-            let (protected, suites, requests) = match e {
-                Some(e) => (&mut e.protected, &e.required_suites, e.change_requests),
-                None => (&mut m.protected, &m.required_suites, m.change_requests),
+            let (id, protected, suites, requests) = match e {
+                Some(e) => (
+                    e.id,
+                    &mut e.protected,
+                    &e.required_suites,
+                    e.change_requests,
+                ),
+                None => (
+                    self.dataset_id,
+                    &mut m.protected,
+                    &m.required_suites,
+                    m.change_requests,
+                ),
             };
+            if let Some(want) = expected_id
+                && id != want
+            {
+                return Err(branch::conflict(
+                    "branch-changed",
+                    format!("branch {name} changed before update; check it and retry"),
+                ));
+            }
             if !on && requests {
                 return Err(branch::conflict(
                     "change-requests-required",
@@ -3036,6 +3064,96 @@ impl Store {
         self.branch_info(name)
     }
 
+    /// The live scratch mark of branch `id` (`Ok(None)` when no live branch has `id`).
+    /// Takes only the branch table lock, so it is safe to call from a target writer's
+    /// `before_publish` hook.
+    pub fn branch_scratch_by_id(&self, id: uuid::Uuid) -> Result<Option<Option<branch::Scratch>>> {
+        let set = self.owned_set()?;
+        let t = set.table.lock();
+        Ok(t.by_id(id).map(|e| e.scratch.clone()))
+    }
+
+    /// Update the scratch mark (and optionally the note) of branch `name` atomically
+    /// under the branch table lock, only while `name` still resolves to `expected_id`.
+    pub fn update_branch_scratch_id(
+        &self,
+        name: &str,
+        expected_id: uuid::Uuid,
+        note: Option<Option<String>>,
+        f: impl Fn(&mut Option<branch::Scratch>) -> Result<()>,
+    ) -> Result<BranchInfo> {
+        if name == MAIN {
+            return Err(branch::invalid_branch("main cannot be a scratch branch"));
+        }
+        if let Some(Some(n)) = &note
+            && n.len() > 1024
+        {
+            return Err(branch::invalid_branch("the note is longer than 1024 bytes"));
+        }
+        self.try_update_entry(name, |_, e| {
+            let e = e.ok_or_else(|| branch::no_such_branch(name))?;
+            if e.id != expected_id {
+                return Err(branch::conflict(
+                    "branch-changed",
+                    format!("branch {name} changed before update; check it and retry"),
+                ));
+            }
+            f(&mut e.scratch)?;
+            if let Some(n) = &note {
+                e.note = n.clone();
+            }
+            Ok(())
+        })?;
+        self.branch_info(name)
+    }
+
+    /// Change the note of branch `name`, refusing if `name` no longer resolves to
+    /// `expected_id`.
+    pub fn set_branch_note_id(
+        &self,
+        name: &str,
+        expected_id: uuid::Uuid,
+        note: Option<String>,
+    ) -> Result<BranchInfo> {
+        if note.as_ref().is_some_and(|n| n.len() > 1024) {
+            return Err(branch::invalid_branch("the note is longer than 1024 bytes"));
+        }
+        self.try_update_entry(name, |m, e| match e {
+            Some(e) => {
+                if e.id != expected_id {
+                    return Err(branch::conflict(
+                        "branch-changed",
+                        format!("branch {name} changed before update; check it and retry"),
+                    ));
+                }
+                e.note = note.clone();
+                Ok(())
+            }
+            None => {
+                if self.dataset_id != expected_id {
+                    return Err(branch::conflict(
+                        "branch-changed",
+                        format!("branch {name} changed before update; check it and retry"),
+                    ));
+                }
+                m.note = note.clone();
+                Ok(())
+            }
+        })?;
+        self.branch_info(name)
+    }
+
+    /// Change `protected` on branch `name`, refusing if `name` no longer resolves to
+    /// `expected_id`.
+    pub fn set_branch_protected_id(
+        &self,
+        name: &str,
+        expected_id: uuid::Uuid,
+        on: bool,
+    ) -> Result<BranchInfo> {
+        self.set_branch_protected_checked(name, Some(expected_id), on)
+    }
+
     fn update_entry(
         &self,
         name: &str,
@@ -3271,22 +3389,28 @@ impl Store {
             undo(&set);
             return Err(e);
         }
-        // the commit point: the table names the branch
-        let t = set.table.lock().clone();
-        if let Err(e) = write_table(&root, &t) {
-            undo(&set);
-            let _ = std::fs::remove_dir_all(set.branch_root(id));
-            return Err(e);
-        }
+        self.failpoint("branch-create-before-table-write");
+        // the commit point: hold `set.table` across the write so a concurrent metadata
+        // save (such as a handoff or revocation) cannot be overwritten by a stale snapshot
+        let next_ordinal = {
+            let t = set.table.lock();
+            if let Err(e) = write_table(&root, &t) {
+                drop(t);
+                undo(&set);
+                let _ = std::fs::remove_dir_all(set.branch_root(id));
+                return Err(e);
+            }
+            t.next_ordinal
+        };
         drop(opening);
         self.failpoint("branch-create-committed");
         self.branching
             .next_ordinal
-            .fetch_max(t.next_ordinal as u64, Ordering::Relaxed);
+            .fetch_max(next_ordinal as u64, Ordering::Relaxed);
         for s in set.open_stores() {
             s.branching
                 .next_ordinal
-                .fetch_max(t.next_ordinal as u64, Ordering::Relaxed);
+                .fetch_max(next_ordinal as u64, Ordering::Relaxed);
         }
         drop(up_store);
         tracing::info!(target: "sparkles::store::branching",
@@ -3724,6 +3848,26 @@ impl Store {
     /// `o.release_holds`, which releases those holds durably first (see
     /// [`crate::holds`]).
     pub fn delete_branch_with(&self, name: &str, o: &branch::DeleteOptions) -> Result<()> {
+        self.delete_branch_with_checked_id(name, None, o)
+    }
+
+    /// Delete branch `name` only while it still resolves to `expected_id`, refusing with
+    /// `branch-changed` if another branch took the name in the meantime.
+    pub fn delete_branch_with_id(
+        &self,
+        name: &str,
+        expected_id: uuid::Uuid,
+        o: &branch::DeleteOptions,
+    ) -> Result<()> {
+        self.delete_branch_with_checked_id(name, Some(expected_id), o)
+    }
+
+    fn delete_branch_with_checked_id(
+        &self,
+        name: &str,
+        expected_id: Option<uuid::Uuid>,
+        o: &branch::DeleteOptions,
+    ) -> Result<()> {
         let _family = self.shared_family(&Default::default())?;
         if name == MAIN {
             return Err(branch::invalid_branch("branch main cannot be deleted"));
@@ -3731,6 +3875,12 @@ impl Store {
         let set = self.owned_set()?.clone();
         let root = set.root.clone();
         let e = set.entry(name)?;
+        if expected_id.is_some_and(|want| e.id != want) {
+            return Err(branch::conflict(
+                "branch-changed",
+                format!("branch {name} changed before deletion; check it and retry"),
+            ));
+        }
         // the branches that start from it or read its files
         let (children, kept) = {
             let t = set.table.lock();
@@ -3861,7 +4011,11 @@ impl Store {
         let mut next = t.clone();
         next.branches.retain(|b| b.id != e.id);
         if retire {
-            next.retired.push(e.clone());
+            // A retired branch is deleted read-only history for its children; clear its
+            // active scratch/handoff/queue mark so stale handoffs are never retained.
+            let mut retired_entry = e.clone();
+            retired_entry.scratch = None;
+            next.retired.push(retired_entry);
         } else {
             next.deleted.push(Tombstone {
                 name: e.name.clone(),
@@ -3974,6 +4128,25 @@ impl Store {
     /// open store, and the branches created from it keep it as their upstream. Requests
     /// that name the old name answer `404 no-such-branch` afterwards.
     pub fn rename_branch(&self, name: &str, new: &str) -> Result<BranchInfo> {
+        self.rename_branch_checked_id(name, None, new)
+    }
+
+    /// Rename branch `name` to `new` only while `name` still resolves to `expected_id`.
+    pub fn rename_branch_id(
+        &self,
+        name: &str,
+        expected_id: uuid::Uuid,
+        new: &str,
+    ) -> Result<BranchInfo> {
+        self.rename_branch_checked_id(name, Some(expected_id), new)
+    }
+
+    fn rename_branch_checked_id(
+        &self,
+        name: &str,
+        expected_id: Option<uuid::Uuid>,
+        new: &str,
+    ) -> Result<BranchInfo> {
         let _family = self.shared_family(&Default::default())?;
         if name == MAIN {
             return Err(branch::invalid_branch("branch main cannot be renamed"));
@@ -3994,6 +4167,12 @@ impl Store {
                 .iter_mut()
                 .find(|e| e.name == name)
                 .ok_or_else(|| branch::no_such_branch(name))?;
+            if expected_id.is_some_and(|want| e.id != want) {
+                return Err(branch::conflict(
+                    "branch-changed",
+                    format!("branch {name} changed before rename; check it and retry"),
+                ));
+            }
             // The returned BranchInfo reads these heads after publication. Refuse
             // this thread's writer before changing metadata, without waiting for
             // another thread's writer or releasing the validated table snapshot.

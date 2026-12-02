@@ -1842,3 +1842,1222 @@ async fn demo21_c33_approval_queue_handoff_resources_and_ontology_v2_rollback() 
         "rollback must leave all 10 managed C25 evidence graphs untouched"
     );
 }
+
+/// P1-1 + fail-closed policy read: a reviewed principal retaining target merge write cannot
+/// self-approve its own queued update via MCP `merge_branch`, HTTP `POST /$/merge`, or HTTP
+/// `POST /$/cherry-pick`, and unreadable/future `memory.json` fails closed instead of
+/// reverting to immediate mode.
+#[tokio::test(flavor = "multi_thread")]
+async fn demo21_r1_p1_1_self_approval_refused_across_mcp_and_http() {
+    let s = demo_server(vec!["--mcp-allow-update"]);
+    let mem_put = http_json(
+        &s,
+        "PUT",
+        &format!("/$/memory/{DS}"),
+        "reviewer-claire",
+        Some(&json!({
+            "agents": {
+                "agent-ingester": {
+                    "sparqlUpdates": "review"
+                }
+            }
+        })),
+    )
+    .await;
+    assert_eq!(mem_put.status, StatusCode::OK, "{}", mem_put.text());
+
+    let head_before = head(&s, DS);
+    let held = mcp_ok(
+        &s,
+        "agent-ingester",
+        "sparql_update",
+        json!({
+            "update": format!(
+                "INSERT DATA {{ GRAPH <{G_ENTITIES}> {{ <urn:x-sparkles:demo:agent-memory:data:svc-ledger> <urn:x-sparkles:demo:agent-memory:vocab#selfApproveProbe> \"v1\" }} }}"
+            ),
+            "message": "Queued candidate"
+        }),
+    )
+    .await;
+    assert_eq!(held["branch"], "proposals.agent-ingester.updates", "{held}");
+    let queued_commit = held["commit"].as_u64().unwrap();
+    assert_eq!(head(&s, DS), head_before);
+
+    // 1. Worker attempts MCP merge_branch (dryRun true and false) -> 403 forbidden.
+    for dry_run in [true, false] {
+        let mut args = json!({
+            "source": "proposals.agent-ingester.updates",
+            "dryRun": dry_run
+        });
+        if !dry_run {
+            args["expect"] = json!({"source": queued_commit, "target": head_before});
+        }
+        let denied = mcp_call(&s, "agent-ingester", "merge_branch", args).await;
+        assert_eq!(denied["isError"], true, "dryRun={dry_run}: {denied}");
+        assert_eq!(
+            tool_error(&denied),
+            "forbidden",
+            "dryRun={dry_run}: {denied}"
+        );
+        assert_eq!(head(&s, DS), head_before, "main must stay unchanged");
+    }
+
+    // 2. Worker attempts HTTP POST /$/merge/{DS} -> 403 forbidden.
+    let http_merge = http_json(
+        &s,
+        "POST",
+        &format!("/$/merge/{DS}"),
+        "agent-ingester",
+        Some(&json!({"source": "proposals.agent-ingester.updates"})),
+    )
+    .await;
+    assert_eq!(
+        http_merge.status,
+        StatusCode::FORBIDDEN,
+        "{}",
+        http_merge.text()
+    );
+    assert_eq!(head(&s, DS), head_before);
+
+    // 3. Worker attempts HTTP POST /$/cherry-pick/{DS} -> 403 forbidden.
+    let http_pick = http_json(
+        &s,
+        "POST",
+        &format!(
+            "/$/cherry-pick/{DS}?source=proposals.agent-ingester.updates&commit={queued_commit}"
+        ),
+        "agent-ingester",
+        Some(&json!({})),
+    )
+    .await;
+    assert_eq!(
+        http_pick.status,
+        StatusCode::FORBIDDEN,
+        "{}",
+        http_pick.text()
+    );
+    assert_eq!(head(&s, DS), head_before);
+
+    // 4. Fail-closed policy check: an unsupported future format in `memory.json` must
+    // refuse writes and merges instead of falling back to immediate mode.
+    let mem_path = s
+        .state
+        .get(DS)
+        .unwrap()
+        .store
+        .root()
+        .unwrap()
+        .join("memory.json");
+    let saved_mem = std::fs::read(&mem_path).unwrap();
+    std::fs::write(&mem_path, br#"{"format":99,"agents":{}}"#).unwrap();
+    let fail_closed_update = mcp_call(
+        &s,
+        "agent-ingester",
+        "sparql_update",
+        json!({
+            "update": format!(
+                "INSERT DATA {{ GRAPH <{G_ENTITIES}> {{ <urn:x:fc> <urn:x:p> \"no\" }} }}"
+            )
+        }),
+    )
+    .await;
+    assert_eq!(fail_closed_update["isError"], true, "{fail_closed_update}");
+    assert_eq!(
+        head(&s, DS),
+        head_before,
+        "fail-closed must not write to main"
+    );
+    std::fs::write(&mem_path, saved_mem).unwrap();
+
+    // 5. Eligible reviewer approves and merges -> main advances.
+    let preview = mcp_ok(
+        &s,
+        "reviewer-claire",
+        "merge_branch",
+        json!({"source": "proposals.agent-ingester.updates", "dryRun": true}),
+    )
+    .await;
+    let merged = mcp_ok(
+        &s,
+        "reviewer-claire",
+        "merge_branch",
+        json!({
+            "source": "proposals.agent-ingester.updates",
+            "dryRun": false,
+            "expect": preview["expect"]
+        }),
+    )
+    .await;
+    assert_eq!(merged["committed"], true, "{merged}");
+    assert!(
+        head(&s, DS) > head_before,
+        "main must advance after reviewer approval"
+    );
+}
+
+/// P1-2: a handed-off recipient with narrower read grants on the source branch and wider
+/// write grants on the target branch cannot copy source-hidden data into the target.
+#[tokio::test(flavor = "multi_thread")]
+async fn demo21_r1_p1_2_handoff_asymmetric_source_hidden_data_refused() {
+    let hash = |u: &str| hash_password_with(&format!("{u}-pw"), 8, 1, 1).unwrap();
+    let g_pub = "urn:x-sparkles:asym:public";
+    let g_sec = "urn:x-sparkles:asym:secret";
+    let s = build(Fixture {
+        mcp: Some(vec!["--mcp-allow-update"]),
+        extra: format!(
+            r#"
+[[users]]
+name = "creator"
+password = "{creator}"
+datasets = {{ "asym" = "admin" }}
+
+[[users]]
+name = "recipient"
+password = "{recipient}"
+[[users.grants]]
+dataset = "asym"
+branches = ["main"]
+level = "write"
+graphs = ["{g_pub}", "{g_sec}"]
+[[users.grants]]
+dataset = "asym"
+branches = ["scratch-*"]
+level = "read"
+graphs = ["{g_pub}"]
+"#,
+            creator = hash("creator"),
+            recipient = hash("recipient"),
+        ),
+        ..Default::default()
+    });
+    let _ds = s.state.attach("asym", DbType::Persistent, None).unwrap();
+
+    // Creator writes secret data on scratch-secret and hands it off to recipient.
+    let created = tool(
+        &s.app,
+        "create_branch",
+        json!({"dataset": "asym", "name": "scratch-secret"}),
+        &[("authorization", &b("creator"))],
+    )
+    .await;
+    assert_eq!(created["isError"], false, "{created}");
+    let wrote_sec = tool(
+        &s.app,
+        "sparql_update",
+        json!({
+            "dataset": "asym",
+            "branch": "scratch-secret",
+            "update": format!("INSERT DATA {{ GRAPH <{g_sec}> {{ <urn:x:s> <urn:x:p> \"classified\" }} }}")
+        }),
+        &[("authorization", &b("creator"))],
+    )
+    .await;
+    assert_eq!(wrote_sec["isError"], false, "{wrote_sec}");
+    let handed = tool(
+        &s.app,
+        "handoff_branch",
+        json!({"dataset": "asym", "name": "scratch-secret", "to": ["user:recipient"]}),
+        &[("authorization", &b("creator"))],
+    )
+    .await;
+    assert_eq!(handed["isError"], false, "{handed}");
+
+    let ds = s.state.get("asym").unwrap();
+    let src_head = ds
+        .store
+        .branch_info("scratch-secret")
+        .unwrap()
+        .head
+        .unwrap()
+        .seq;
+    let main_head = ds.store.head_commit().seq;
+
+    // Recipient has write on g_sec on main, but CANNOT read g_sec on scratch-secret:
+    // both dryRun true and dryRun false must be refused!
+    let dry = tool(
+        &s.app,
+        "merge_branch",
+        json!({"dataset": "asym", "source": "scratch-secret", "target": "main", "dryRun": true, "changes": 10}),
+        &[("authorization", &b("recipient"))],
+    )
+    .await;
+    assert_eq!(
+        dry["isError"], true,
+        "dryRun must refuse source-hidden data: {dry}"
+    );
+    assert_eq!(tool_error(&dry), "forbidden", "{dry}");
+
+    let commit = tool(
+        &s.app,
+        "merge_branch",
+        json!({
+            "dataset": "asym",
+            "source": "scratch-secret",
+            "target": "main",
+            "dryRun": false,
+            "expect": {"source": src_head, "target": main_head}
+        }),
+        &[("authorization", &b("recipient"))],
+    )
+    .await;
+    assert_eq!(
+        commit["isError"], true,
+        "commit must refuse source-hidden data: {commit}"
+    );
+    assert_eq!(tool_error(&commit), "forbidden", "{commit}");
+    assert_eq!(ds.store.head_commit().seq, main_head);
+
+    // Positive control: a branch modifying only g_pub CAN be merged by recipient.
+    let created_pub = tool(
+        &s.app,
+        "create_branch",
+        json!({"dataset": "asym", "name": "scratch-pub"}),
+        &[("authorization", &b("creator"))],
+    )
+    .await;
+    assert_eq!(created_pub["isError"], false, "{created_pub}");
+    let wrote_pub = tool(
+        &s.app,
+        "sparql_update",
+        json!({
+            "dataset": "asym",
+            "branch": "scratch-pub",
+            "update": format!("INSERT DATA {{ GRAPH <{g_pub}> {{ <urn:x:s> <urn:x:p> \"public\" }} }}")
+        }),
+        &[("authorization", &b("creator"))],
+    )
+    .await;
+    assert_eq!(wrote_pub["isError"], false, "{wrote_pub}");
+    let handed_pub = tool(
+        &s.app,
+        "handoff_branch",
+        json!({"dataset": "asym", "name": "scratch-pub", "to": ["user:recipient"]}),
+        &[("authorization", &b("creator"))],
+    )
+    .await;
+    assert_eq!(handed_pub["isError"], false, "{handed_pub}");
+    let ok_dry = tool(
+        &s.app,
+        "merge_branch",
+        json!({"dataset": "asym", "source": "scratch-pub", "target": "main", "dryRun": true}),
+        &[("authorization", &b("recipient"))],
+    )
+    .await;
+    assert_eq!(ok_dry["isError"], false, "{ok_dry}");
+    let ok_merge = tool(
+        &s.app,
+        "merge_branch",
+        json!({
+            "dataset": "asym",
+            "source": "scratch-pub",
+            "target": "main",
+            "dryRun": false,
+            "expect": ok_dry["structuredContent"]["expect"]
+        }),
+        &[("authorization", &b("recipient"))],
+    )
+    .await;
+    assert_eq!(ok_merge["isError"], false, "{ok_merge}");
+    assert_eq!(
+        ok_merge["structuredContent"]["committed"], true,
+        "{ok_merge}"
+    );
+}
+
+/// P1-3 + P2-8: concurrent handoff revocation before merge publication refuses the merge
+/// without touching main, and both HTTP PATCH and MCP `handoff_branch` enforce canonical
+/// principal IDs, deduplication, and the 16-recipient limit.
+#[tokio::test(flavor = "multi_thread")]
+async fn demo21_r1_p1_3_p2_8_revocation_and_handoff_validation() {
+    let hash = |u: &str| hash_password_with(&format!("{u}-pw"), 8, 1, 1).unwrap();
+    let g_pub = "urn:x-sparkles:rev:public";
+    let s = build(Fixture {
+        mcp: Some(vec!["--mcp-allow-update"]),
+        extra: format!(
+            r#"
+[[users]]
+name = "creator"
+password = "{creator}"
+datasets = {{ "rev" = "admin" }}
+
+[[users]]
+name = "reviewer"
+password = "{reviewer}"
+[[users.grants]]
+dataset = "rev"
+level = "write"
+graphs = ["{g_pub}"]
+"#,
+            creator = hash("creator"),
+            reviewer = hash("reviewer"),
+        ),
+        ..Default::default()
+    });
+    let ds = s.state.attach("rev", DbType::Persistent, None).unwrap();
+
+    let created = tool(
+        &s.app,
+        "create_branch",
+        json!({"dataset": "rev", "name": "scratch-rev"}),
+        &[("authorization", &b("creator"))],
+    )
+    .await;
+    assert_eq!(created["isError"], false, "{created}");
+    let wrote = tool(
+        &s.app,
+        "sparql_update",
+        json!({
+            "dataset": "rev",
+            "branch": "scratch-rev",
+            "update": format!("INSERT DATA {{ GRAPH <{g_pub}> {{ <urn:x:a> <urn:x:b> \"v1\" }} }}")
+        }),
+        &[("authorization", &b("creator"))],
+    )
+    .await;
+    assert_eq!(wrote["isError"], false, "{wrote}");
+
+    // P2-8: test invalid, duplicate, and over-limit entries on both MCP and HTTP PATCH.
+    for bad in ["", "unqualified", "user:", "user:   ", "badkind:alice"] {
+        let mcp_bad = tool(
+            &s.app,
+            "handoff_branch",
+            json!({"dataset": "rev", "name": "scratch-rev", "to": [bad]}),
+            &[("authorization", &b("creator"))],
+        )
+        .await;
+        assert_eq!(
+            mcp_bad["isError"], true,
+            "MCP must reject {bad:?}: {mcp_bad}"
+        );
+        let http_bad = http_json(
+            &s,
+            "PATCH",
+            "/$/branches/rev/scratch-rev",
+            "creator",
+            Some(&json!({"sharedWith": [bad]})),
+        )
+        .await;
+        assert_eq!(
+            http_bad.status,
+            StatusCode::BAD_REQUEST,
+            "HTTP PATCH must reject {bad:?}: {}",
+            http_bad.text()
+        );
+    }
+    let over_limit: Vec<String> = (0..17).map(|i| format!("user:r{i}")).collect();
+    let mcp_over = tool(
+        &s.app,
+        "handoff_branch",
+        json!({"dataset": "rev", "name": "scratch-rev", "to": over_limit}),
+        &[("authorization", &b("creator"))],
+    )
+    .await;
+    assert_eq!(mcp_over["isError"], true, "{mcp_over}");
+    let http_over = http_json(
+        &s,
+        "PATCH",
+        "/$/branches/rev/scratch-rev",
+        "creator",
+        Some(&json!({"sharedWith": over_limit})),
+    )
+    .await;
+    assert_eq!(
+        http_over.status,
+        StatusCode::BAD_REQUEST,
+        "{}",
+        http_over.text()
+    );
+
+    // HTTP PATCH deduplicates and persists canonical principal IDs; non-creator is refused.
+    let http_denied = http_json(
+        &s,
+        "PATCH",
+        "/$/branches/rev/scratch-rev",
+        "reviewer",
+        Some(&json!({"sharedWith": ["user:reviewer"]})),
+    )
+    .await;
+    assert_eq!(
+        http_denied.status,
+        StatusCode::FORBIDDEN,
+        "{}",
+        http_denied.text()
+    );
+
+    let http_ok = http_json(
+        &s,
+        "PATCH",
+        "/$/branches/rev/scratch-rev",
+        "creator",
+        Some(&json!({"sharedWith": ["user:reviewer", " user:reviewer "]})),
+    )
+    .await;
+    assert_eq!(http_ok.status, StatusCode::OK, "{}", http_ok.text());
+    assert_eq!(
+        http_ok.json()["scratch"]["sharedWith"],
+        json!(["user:reviewer"])
+    );
+
+    // P1-3: preview succeeds, then creator revokes handoff right before merge publication.
+    let preview = tool(
+        &s.app,
+        "merge_branch",
+        json!({"dataset": "rev", "source": "scratch-rev", "dryRun": true}),
+        &[("authorization", &b("reviewer"))],
+    )
+    .await;
+    assert_eq!(preview["isError"], false, "{preview}");
+    let head_before = ds.store.head_commit().seq;
+
+    let revoker_handle: std::sync::Arc<parking_lot::Mutex<Option<std::thread::JoinHandle<()>>>> =
+        std::sync::Arc::new(parking_lot::Mutex::new(None));
+    {
+        let handle_slot = revoker_handle.clone();
+        let ds_for_hook = ds.clone();
+        let mut slot = crate::mcp::branches::BEFORE_MERGE_PUBLISH.lock();
+        *slot = Some(Box::new(move |target_ds, src_id| {
+            // Revoke recipient handoff from a concurrent thread while the merge holds
+            // `main`'s write transaction, right before `before_publish` checks live
+            // membership. Wait until the table update commits (its trailing `branch_info`
+            // finishes once the refused merge releases `main`'s writer lock).
+            let ds_rev = ds_for_hook.clone();
+            let h = std::thread::spawn(move || {
+                ds_rev
+                    .store
+                    .update_branch_scratch_id("scratch-rev", src_id, None, |sc| {
+                        if let Some(s) = sc.as_mut() {
+                            s.shared_with.clear();
+                        }
+                        Ok(())
+                    })
+                    .unwrap();
+            });
+            *handle_slot.lock() = Some(h);
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while target_ds
+                .store
+                .branch_scratch_by_id(src_id)
+                .unwrap()
+                .flatten()
+                .is_some_and(|s| !s.shared_with.is_empty())
+            {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "timed out waiting for concurrent handoff revocation"
+                );
+                std::thread::yield_now();
+            }
+        }));
+    }
+    let merge_res = tool(
+        &s.app,
+        "merge_branch",
+        json!({
+            "dataset": "rev",
+            "source": "scratch-rev",
+            "dryRun": false,
+            "expect": preview["structuredContent"]["expect"]
+        }),
+        &[("authorization", &b("reviewer"))],
+    )
+    .await;
+    *crate::mcp::branches::BEFORE_MERGE_PUBLISH.lock() = None;
+    if let Some(h) = revoker_handle.lock().take() {
+        h.join().expect("revoker thread should finish cleanly");
+    }
+
+    assert_eq!(
+        merge_res["isError"], true,
+        "revoked handoff must refuse merge before commit: {merge_res}"
+    );
+    assert_eq!(tool_error(&merge_res), "forbidden", "{merge_res}");
+    assert_eq!(
+        ds.store.head_commit().seq,
+        head_before,
+        "revoked merge must leave main unchanged"
+    );
+}
+
+/// P1-4 + P2-3 + P2-4 + P3-1 + P3-2:
+/// - Stored-query eligibility excludes `NOW()`, parameterized queries, and updates from
+///   listing, reading, watching, and completion; hidden-only commits emit zero notifications.
+/// - Subscription URI bounds and deduplication are enforced.
+/// - Restricted callers with evidence visibility receive graph edits beyond row 64 and
+///   entity predicate-position edits while hidden-only edits stay silent.
+/// - Graph template completion returns `"default"` (when readable) and percent-encoded IRIs.
+/// - Restricted callers never see the unfiltered `commit` field in resource reads.
+#[tokio::test(flavor = "multi_thread")]
+async fn demo21_r1_p1_4_p2_3_p2_4_p3_1_p3_2_resources_notify_and_completion() {
+    let s = demo_server(vec!["--mcp-allow-update"]);
+    configure_evidence_from_manifest(&s).await;
+
+    // P2-3: verify subscription URI bounds and deduplication.
+    let too_many: Vec<String> = (0..=crate::mcp::notify::MAX_WATCH_URIS)
+        .map(|i| format!("sparkles://{DS}/graphs/urn%3Ax%3A{i}"))
+        .collect();
+    assert!(crate::mcp::notify::validate_watch_uris(&too_many).is_err());
+    let too_long = vec![format!("sparkles://{DS}/graphs/{}", "a".repeat(2100))];
+    assert!(crate::mcp::notify::validate_watch_uris(&too_long).is_err());
+    let deduped = crate::mcp::notify::validate_watch_uris(&[
+        format!("sparkles://{DS}/prefixes"),
+        format!("sparkles://{DS}/schema"),
+        format!("sparkles://{DS}/prefixes"),
+    ])
+    .unwrap();
+    assert_eq!(deduped.len(), 2);
+
+    // Register 4 stored operations: deterministic unordered SELECT, NOW() SELECT,
+    // parameterized SELECT, and stored UPDATE.
+    for (qname, body) in [
+        (
+            "unordered_services",
+            json!({
+                "description": "Unordered deterministic services query",
+                "query": format!("SELECT ?s WHERE {{ GRAPH <{G_ENTITIES}> {{ ?s a <urn:x-sparkles:demo:agent-memory:vocab#Service> }} }}")
+            }),
+        ),
+        (
+            "nondet_now",
+            json!({
+                "description": "Nondeterministic NOW() query",
+                "query": "SELECT (NOW() AS ?t) WHERE { }"
+            }),
+        ),
+        (
+            "param_svc",
+            json!({
+                "description": "Parameterized query",
+                "query": format!("SELECT ?p ?o WHERE {{ GRAPH <{G_ENTITIES}> {{ ?svc ?p ?o }} }}"),
+                "parameters": {"svc": {"type": "iri", "required": true}}
+            }),
+        ),
+        (
+            "stored_upd",
+            json!({
+                "kind": "update",
+                "description": "Stored update",
+                "query": format!("INSERT DATA {{ GRAPH <{G_ENTITIES}> {{ <urn:x:u> <urn:x:p> \"1\" }} }}")
+            }),
+        ),
+    ] {
+        let r = http_json(
+            &s,
+            "PUT",
+            &format!("/$/queries/{DS}/{qname}"),
+            "reviewer-claire",
+            Some(&body),
+        )
+        .await;
+        assert!(
+            r.status == StatusCode::OK || r.status == StatusCode::CREATED,
+            "{qname}: {}",
+            r.text()
+        );
+    }
+
+    // P1-4 & P3-1: NOW(), parameterized, and update definitions are excluded from
+    // `resources/read` and `completion/complete` for `queries/{query}/results`.
+    for bad_q in ["nondet_now", "param_svc", "stored_upd"] {
+        let r = modern(
+            &s.app,
+            "resources/read",
+            json!({"uri": format!("sparkles://{DS}/queries/{bad_q}/results")}),
+            &[("authorization", &b("reviewer-claire"))],
+        )
+        .await;
+        assert!(
+            r.rpc().get("error").is_some(),
+            "ineligible stored query {bad_q} must be refused on results read: {}",
+            r.body
+        );
+    }
+    let comp_qr = modern(
+        &s.app,
+        "completion/complete",
+        json!({
+            "ref": {"type": "ref/resource", "uri": "sparkles://{dataset}/queries/{query}/results"},
+            "argument": {"name": "query", "value": ""},
+            "context": {"arguments": {"dataset": DS}}
+        }),
+        &[("authorization", &b("reviewer-claire"))],
+    )
+    .await;
+    let comp_qr_rpc = comp_qr.rpc();
+    let qr_vals: Vec<&str> = comp_qr_rpc["result"]["completion"]["values"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap())
+        .collect();
+    assert!(qr_vals.contains(&"unordered_services"), "{qr_vals:?}");
+    for excluded in ["nondet_now", "param_svc", "stored_upd"] {
+        assert!(
+            !qr_vals.contains(&excluded),
+            "{excluded} must not appear in results completion: {qr_vals:?}"
+        );
+    }
+
+    // P3-1: Graph template completion returns `"default"` (when readable) and percent-encoded IRIs.
+    let comp_g = modern(
+        &s.app,
+        "completion/complete",
+        json!({
+            "ref": {"type": "ref/resource", "uri": "sparkles://{dataset}/graphs/{graph}"},
+            "argument": {"name": "graph", "value": ""},
+            "context": {"arguments": {"dataset": DS}}
+        }),
+        &[("authorization", &b("reviewer-claire"))],
+    )
+    .await;
+    let comp_g_rpc = comp_g.rpc();
+    let g_vals: Vec<&str> = comp_g_rpc["result"]["completion"]["values"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap())
+        .collect();
+    assert!(g_vals.contains(&"default"), "{g_vals:?}");
+    assert!(
+        g_vals.contains(&pct_encode(G_ENTITIES).as_str()),
+        "graph template completion must percent-encode named graph IRIs: {g_vals:?}"
+    );
+
+    // P2-4: Insert 70 triples into G_ENTITIES (past the old 64-row sample) before watching.
+    let mut bulk = String::from("INSERT DATA { GRAPH <");
+    bulk.push_str(G_ENTITIES);
+    bulk.push_str("> { ");
+    for i in 0..70 {
+        bulk.push_str(&format!("<urn:x:zitem:{i:03}> <urn:x:val> \"{i}\" . "));
+    }
+    bulk.push_str("} }");
+    let _ = mcp_ok(
+        &s,
+        "reviewer-claire",
+        "sparql_update",
+        json!({"update": bulk}),
+    )
+    .await;
+
+    let entities_graph_uri = format!("sparkles://{DS}/graphs/{}", pct_encode(G_ENTITIES));
+    let pred_iri = "urn:x-sparkles:pred-probe";
+    let pred_entity_uri = format!("sparkles://{DS}/entities/{}", pct_encode(pred_iri));
+    let qr_uri = format!("sparkles://{DS}/queries/unordered_services/results");
+
+    // P3-2: Restricted caller reads graph, entity (hidden vs missing), and query results
+    // BEFORE a hidden-only commit -> no `"commit"` field present!
+    let read_res = |uri: &str| {
+        let app = s.app.clone();
+        let uri = uri.to_string();
+        async move {
+            let r = modern(
+                &app,
+                "resources/read",
+                json!({"uri": uri}),
+                &[("authorization", &b("public-agent"))],
+            )
+            .await;
+            serde_json::from_str::<J>(r.rpc()["result"]["contents"][0]["text"].as_str().unwrap())
+                .unwrap()
+        }
+    };
+    let g_before = read_res(&entities_graph_uri).await;
+    let qr_before = read_res(&qr_uri).await;
+    assert!(
+        g_before.get("commit").is_none(),
+        "restricted graph read must omit commit: {g_before}"
+    );
+    assert!(
+        qr_before.get("commit").is_none(),
+        "restricted query result must omit commit: {qr_before}"
+    );
+
+    // Start admitted watcher for restricted `public-agent` (subject to evidence visibility!).
+    let mcp_srv = McpServer::new(
+        s.state.clone(),
+        McpConfig {
+            allow_update: true,
+            watch_interval: Duration::from_millis(20),
+            ..McpConfig::default()
+        },
+    );
+    let auth = s.state.auth.as_ref().unwrap();
+    let pub_grants = auth
+        .policy()
+        .identity_grants(&Identity {
+            kind: AuthKind::User,
+            name: "public-agent".to_string(),
+            display_name: None,
+            groups: Vec::new(),
+        })
+        .unwrap();
+    let pub_p = Principal::new(
+        AuthKind::User,
+        "public-agent",
+        Scheme::Basic,
+        Access::of(pub_grants),
+    );
+    let mut watcher = mcp_srv
+        .watcher_async(
+            pub_p,
+            Watch {
+                tools: false,
+                resources: false,
+                uris: vec![
+                    entities_graph_uri.clone(),
+                    pred_entity_uri.clone(),
+                    qr_uri.clone(),
+                ],
+            },
+        )
+        .await
+        .expect("admitted watcher");
+
+    // Hidden-only commit (in G_PROPOSALS_RES, via C25 claims):
+    // must NOT trigger ANY notification (graph, entity, or stored query) AND restricted
+    // resource reads before/after must be identical!
+    let replay: J = serde_json::from_str(REPLAY_JSON).unwrap();
+    let sec_req = &replay["scenarios"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|x| x["id"] == "auth-hidden-vs-missing-equivalence")
+        .unwrap()["liveAuthenticatedSetup"]["request"];
+    let sec_mint = http_json(
+        &s,
+        "POST",
+        &format!("/{DS}/claims"),
+        "security-reviewer",
+        Some(sec_req),
+    )
+    .await;
+    assert_eq!(sec_mint.status, StatusCode::OK, "{}", sec_mint.text());
+
+    let leaked = tokio::time::timeout(Duration::from_millis(200), watcher.next()).await;
+    assert!(
+        leaked.is_err(),
+        "hidden-only commit must not notify graph, entity, or stored-query watchers: {leaked:?}"
+    );
+    let g_after = read_res(&entities_graph_uri).await;
+    let mut qr_before_cmp = qr_before.clone();
+    let mut qr_after_cmp = read_res(&qr_uri).await;
+    if let Some(obj) = qr_before_cmp.as_object_mut() {
+        obj.remove("elapsedMs");
+    }
+    if let Some(obj) = qr_after_cmp.as_object_mut() {
+        obj.remove("elapsedMs");
+    }
+    assert_eq!(
+        g_before, g_after,
+        "restricted graph read must be unchanged after hidden commit"
+    );
+    assert_eq!(
+        qr_before_cmp, qr_after_cmp,
+        "restricted query read must be unchanged after hidden commit"
+    );
+
+    // Hidden-only entity vs missing entity equivalence (no `commit`, identical structure).
+    let minted_iri = record_by_key(&sec_mint.json(), "c-security-escalation")["iri"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let mut hidden_ent = read_res(&format!(
+        "sparkles://{DS}/entities/{}",
+        pct_encode(&minted_iri)
+    ))
+    .await;
+    let mut missing_ent = read_res(&format!(
+        "sparkles://{DS}/entities/{}",
+        pct_encode("urn:uuid:00000000-2100-4a10-8000-999999999999")
+    ))
+    .await;
+    assert!(hidden_ent.get("commit").is_none() && missing_ent.get("commit").is_none());
+    assert_eq!(hidden_ent["exists"], false);
+    hidden_ent.as_object_mut().unwrap().remove("iri");
+    missing_ent.as_object_mut().unwrap().remove("iri");
+    assert_eq!(hidden_ent, missing_ent);
+
+    // P2-4: Equal-count edit at triple #69 (beyond row 64!) MUST fire for `entities_graph_uri`!
+    let _ = mcp_ok(
+        &s,
+        "reviewer-claire",
+        "sparql_update",
+        json!({
+            "update": format!(
+                "DELETE DATA {{ GRAPH <{G_ENTITIES}> {{ <urn:x:zitem:069> <urn:x:val> \"69\" }} }} ; \
+                 INSERT DATA {{ GRAPH <{G_ENTITIES}> {{ <urn:x:zitem:069> <urn:x:val> \"69-edited\" }} }}"
+            )
+        }),
+    )
+    .await;
+    let ev = tokio::time::timeout(Duration::from_secs(5), watcher.next())
+        .await
+        .expect("restricted caller must receive graph edit past row 64");
+    assert_eq!(ev, Change::Updated(entities_graph_uri.clone()));
+
+    // P2-4: Predicate-position edit on `pred_iri` MUST fire for `pred_entity_uri`!
+    let _ = mcp_ok(
+        &s,
+        "reviewer-claire",
+        "sparql_update",
+        json!({
+            "update": format!(
+                "INSERT DATA {{ GRAPH <{G_ENTITIES}> {{ <urn:x:s-pred> <{pred_iri}> \"ok\" }} }}"
+            )
+        }),
+    )
+    .await;
+    let mut saw_pred = false;
+    for _ in 0..3 {
+        if let Ok(Change::Updated(u)) =
+            tokio::time::timeout(Duration::from_secs(3), watcher.next()).await
+        {
+            if u == pred_entity_uri {
+                saw_pred = true;
+                break;
+            }
+        } else {
+            break;
+        }
+    }
+    assert!(
+        saw_pred,
+        "restricted caller must receive entity predicate-position edit"
+    );
+}
+
+/// P2-1 + P2-2:
+/// - First dry run uses the eventual review branch's access view, not `main`'s.
+/// - Invalid or unauthorized writes do not allocate the queue branch or touch the inbox.
+/// - Occupied non-queue branch at the review branch name is refused without writing.
+/// - Role-based `sparqlUpdates: "review"` isolates two principals onto distinct branches.
+#[tokio::test(flavor = "multi_thread")]
+async fn demo21_r1_p2_1_p2_2_approval_queue_dry_run_validation_and_role_isolation() {
+    let hash = |u: &str| hash_password_with(&format!("{u}-pw"), 8, 1, 1).unwrap();
+    let g_main_only = "urn:x-sparkles:qtest:main-only";
+    let g_queue_only = "urn:x-sparkles:qtest:queue-only";
+    let s = build(Fixture {
+        mcp: Some(vec!["--mcp-allow-update"]),
+        extra: format!(
+            r#"
+[roles.writers]
+[[roles.writers.grants]]
+dataset = "qds"
+branches = ["main", "proposals.writers.*"]
+level = "write"
+
+[[users]]
+name = "admin"
+password = "{admin}"
+datasets = {{ "qds" = "admin" }}
+
+[[users]]
+name = "worker-a"
+password = "{worker_a}"
+[[users.grants]]
+dataset = "qds"
+branches = ["main"]
+level = "write"
+graphs = ["{g_main_only}"]
+[[users.grants]]
+dataset = "qds"
+branches = ["proposals.worker-a.*"]
+level = "write"
+graphs = ["{g_queue_only}"]
+
+[[users]]
+name = "role-w1"
+password = "{w1}"
+roles = ["writers"]
+
+[[users]]
+name = "role-w2"
+password = "{w2}"
+roles = ["writers"]
+"#,
+            admin = hash("admin"),
+            worker_a = hash("worker-a"),
+            w1 = hash("role-w1"),
+            w2 = hash("role-w2"),
+        ),
+        ..Default::default()
+    });
+    let ds = s.state.attach("qds", DbType::Persistent, None).unwrap();
+
+    let put = http_json(
+        &s,
+        "PUT",
+        "/$/memory/qds",
+        "admin",
+        Some(&json!({
+            "agents": {
+                "worker-a": {"sparqlUpdates": "review"},
+                "writers": {"sparqlUpdates": "review"}
+            }
+        })),
+    )
+    .await;
+    assert_eq!(put.status, StatusCode::OK, "{}", put.text());
+
+    // P2-1: First dry run writing to `g_main_only` (allowed on main, forbidden on queue)
+    // MUST be refused, proving the dry run evaluates under the queue's access view!
+    let dry_main_only = tool(
+        &s.app,
+        "sparql_update",
+        json!({
+            "dataset": "qds",
+            "dryRun": true,
+            "update": format!("INSERT DATA {{ GRAPH <{g_main_only}> {{ <urn:x:a> <urn:x:b> \"no\" }} }}")
+        }),
+        &[("authorization", &b("worker-a"))],
+    )
+    .await;
+    assert_eq!(
+        dry_main_only["isError"], true,
+        "first dry run must use queue grants, not main's: {dry_main_only}"
+    );
+    assert!(ds.store.branch_info("proposals.worker-a.updates").is_err());
+
+    // First dry run writing to `g_queue_only` (forbidden on main, allowed on queue) MUST succeed
+    // without creating `proposals.worker-a.updates`!
+    let dry_queue_only = tool(
+        &s.app,
+        "sparql_update",
+        json!({
+            "dataset": "qds",
+            "dryRun": true,
+            "update": format!("INSERT DATA {{ GRAPH <{g_queue_only}> {{ <urn:x:a> <urn:x:b> \"yes\" }} }}")
+        }),
+        &[("authorization", &b("worker-a"))],
+    )
+    .await;
+    assert_eq!(dry_queue_only["isError"], false, "{dry_queue_only}");
+    assert_eq!(
+        dry_queue_only["structuredContent"]["reviewBranch"],
+        "proposals.worker-a.updates"
+    );
+    assert!(ds.store.branch_info("proposals.worker-a.updates").is_err());
+
+    // Invalid SPARQL syntax or unauthorized write with dryRun=false must NOT allocate the queue.
+    for bad_update in [
+        "NOT VALID SPARQL".to_string(),
+        format!("INSERT DATA {{ GRAPH <{g_main_only}> {{ <urn:x:a> <urn:x:b> \"no\" }} }}"),
+    ] {
+        let fail = tool(
+            &s.app,
+            "sparql_update",
+            json!({"dataset": "qds", "update": bad_update}),
+            &[("authorization", &b("worker-a"))],
+        )
+        .await;
+        assert_eq!(fail["isError"], true, "{fail}");
+        assert!(
+            ds.store.branch_info("proposals.worker-a.updates").is_err(),
+            "failed write must not leave an allocated queue branch"
+        );
+    }
+
+    // P2-2: Pre-occupy `proposals.worker-a.updates` with an ordinary non-scratch branch ->
+    // `worker-a`'s update must be refused with `branch-exists` without writing!
+    let occ = http_json(
+        &s,
+        "POST",
+        "/$/branches/qds",
+        "admin",
+        Some(&json!({"name": "proposals.worker-a.updates"})),
+    )
+    .await;
+    assert_eq!(occ.status, StatusCode::CREATED, "{}", occ.text());
+    let occupied_head = ds
+        .store
+        .branch_info("proposals.worker-a.updates")
+        .unwrap()
+        .head
+        .unwrap()
+        .seq;
+    let refused_occ = tool(
+        &s.app,
+        "sparql_update",
+        json!({
+            "dataset": "qds",
+            "update": format!("INSERT DATA {{ GRAPH <{g_queue_only}> {{ <urn:x:a> <urn:x:b> \"blocked\" }} }}")
+        }),
+        &[("authorization", &b("worker-a"))],
+    )
+    .await;
+    assert_eq!(refused_occ["isError"], true, "{refused_occ}");
+    assert_eq!(tool_error(&refused_occ), "branch-exists", "{refused_occ}");
+    assert_eq!(
+        ds.store
+            .branch_info("proposals.worker-a.updates")
+            .unwrap()
+            .head
+            .unwrap()
+            .seq,
+        occupied_head
+    );
+
+    // P2-2: Two principals matching role `writers` each receive their own isolated queue branch!
+    let w1_out = tool(
+        &s.app,
+        "sparql_update",
+        json!({"dataset": "qds", "update": "INSERT DATA { <urn:x:w1> <urn:x:p> \"1\" }"}),
+        &[("authorization", &b("role-w1"))],
+    )
+    .await;
+    assert_eq!(w1_out["isError"], false, "{w1_out}");
+    let w2_out = tool(
+        &s.app,
+        "sparql_update",
+        json!({"dataset": "qds", "update": "INSERT DATA { <urn:x:w2> <urn:x:p> \"2\" }"}),
+        &[("authorization", &b("role-w2"))],
+    )
+    .await;
+    assert_eq!(w2_out["isError"], false, "{w2_out}");
+    let b1 = w1_out["structuredContent"]["reviewBranch"]
+        .as_str()
+        .unwrap();
+    let b2 = w2_out["structuredContent"]["reviewBranch"]
+        .as_str()
+        .unwrap();
+    assert_ne!(
+        b1, b2,
+        "two principals in one role must get distinct queue branches"
+    );
+    assert!(
+        b1.starts_with("proposals.writers.") && b1.ends_with(".updates"),
+        "{b1}"
+    );
+    assert!(
+        b2.starts_with("proposals.writers.") && b2.ends_with(".updates"),
+        "{b2}"
+    );
+    assert_eq!(
+        ds.store.branch_info(b1).unwrap().scratch.unwrap().creator,
+        "user:role-w1"
+    );
+    assert_eq!(
+        ds.store.branch_info(b2).unwrap().scratch.unwrap().creator,
+        "user:role-w2"
+    );
+}
+
+/// P2-7: a read-only handoff recipient (without branch write/create access, and even under
+/// `--mcp-profile explore` omitting `create_branch`) lists, reads, and watches
+/// `sparkles://{ds}/branches`, while merge and delete remain gated by write grants.
+#[tokio::test(flavor = "multi_thread")]
+async fn demo21_r1_p2_7_readonly_recipient_uses_branches_resource() {
+    let s = demo_server(vec!["--mcp-allow-update"]);
+    let created = mcp_ok(
+        &s,
+        "agent-ingester",
+        "create_branch",
+        json!({"name": "ro-handoff-branch"}),
+    )
+    .await;
+    assert_eq!(created["scratch"], true);
+
+    // Start watcher for read-only `public-agent` on `sparkles://{DS}/branches` BEFORE handoff,
+    // using `--mcp-profile explore` (which omits `create_branch` completely).
+    let explore_srv = McpServer::new(
+        s.state.clone(),
+        McpConfig {
+            profiles: vec!["explore".to_string()],
+            watch_interval: Duration::from_millis(20),
+            ..McpConfig::default()
+        },
+    );
+    let auth = s.state.auth.as_ref().unwrap();
+    let pub_grants = auth
+        .policy()
+        .identity_grants(&Identity {
+            kind: AuthKind::User,
+            name: "public-agent".to_string(),
+            display_name: None,
+            groups: Vec::new(),
+        })
+        .unwrap();
+    let pub_p = Principal::new(
+        AuthKind::User,
+        "public-agent",
+        Scheme::Basic,
+        Access::of(pub_grants),
+    );
+    let branches_uri = format!("sparkles://{DS}/branches");
+    let mut ro_watcher = explore_srv
+        .watcher_async(
+            pub_p.clone(),
+            Watch {
+                tools: false,
+                resources: false,
+                uris: vec![branches_uri.clone()],
+            },
+        )
+        .await
+        .expect("read-only watcher");
+
+    // Hand off the scratch branch to read-only `user:public-agent`.
+    let handed = mcp_ok(
+        &s,
+        "agent-ingester",
+        "handoff_branch",
+        json!({"name": "ro-handoff-branch", "to": ["user:public-agent"]}),
+    )
+    .await;
+    assert_eq!(handed["sharedWith"], json!(["user:public-agent"]));
+
+    // Read-only recipient receives the update notification even under `explore` profile!
+    let ev = tokio::time::timeout(Duration::from_secs(5), ro_watcher.next())
+        .await
+        .expect("read-only recipient must receive branches update");
+    assert_eq!(ev, Change::Updated(branches_uri.clone()));
+
+    // Read-only recipient sees `sparkles://{DS}/branches` in `resources/list` and reads it.
+    let listed = modern(
+        &s.app,
+        "resources/list",
+        json!({}),
+        &[("authorization", &b("public-agent"))],
+    )
+    .await;
+    assert!(listed.body.contains(&branches_uri), "{}", listed.body);
+    let read = modern(
+        &s.app,
+        "resources/read",
+        json!({"uri": branches_uri}),
+        &[("authorization", &b("public-agent"))],
+    )
+    .await;
+    let body: J = serde_json::from_str(
+        read.rpc()["result"]["contents"][0]["text"]
+            .as_str()
+            .unwrap(),
+    )
+    .unwrap();
+    let entry = body["branches"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|x| x["name"] == "ro-handoff-branch")
+        .unwrap_or_else(|| panic!("handed-off branch missing for read-only recipient: {body}"));
+    assert_eq!(entry["handedOff"], true, "{entry}");
+
+    // Merge and delete remain refused for the read-only recipient.
+    let merge_denied = mcp_call(
+        &s,
+        "public-agent",
+        "merge_branch",
+        json!({"source": "ro-handoff-branch", "dryRun": true}),
+    )
+    .await;
+    assert_eq!(merge_denied["isError"], true, "{merge_denied}");
+    assert_eq!(tool_error(&merge_denied), "forbidden", "{merge_denied}");
+    let del_denied = mcp_call(
+        &s,
+        "public-agent",
+        "delete_branch",
+        json!({"name": "ro-handoff-branch"}),
+    )
+    .await;
+    assert_eq!(del_denied["isError"], true, "{del_denied}");
+    assert_eq!(tool_error(&del_denied), "forbidden", "{del_denied}");
+}

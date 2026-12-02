@@ -754,7 +754,16 @@ pub(super) fn schemas() -> Map<String, J> {
                     "properties": {
                         "creator": { "type": "string" },
                         "keep": { "type": "boolean" },
-                        "sharedWith": { "type": "array", "items": { "type": "string" } },
+                        "sharedWith": {
+                            "type": "array",
+                            "maxItems": sparkles::branch::MAX_HANDOFF_RECIPIENTS,
+                            "items": {
+                                "type": "string",
+                                "minLength": 1,
+                                "maxLength": 200,
+                                "pattern": "^(local|anonymous|(user|token|oidc|proxy):[^\\x00-\\x1f\\x7f]+)$",
+                            },
+                        },
                     },
                 },
                 "storage": {
@@ -892,7 +901,17 @@ pub(super) fn schemas() -> Map<String, J> {
                 "protected": { "type": "boolean" },
                 "note": { "type": ["string", "null"] },
                 "scratch": { "type": "boolean", "enum": [false], "description": "`false` clears the scratch mark, so the branch becomes an ordinary branch that never expires and that only grants without graph restrictions merge or delete. Needs `admin` on the branch." },
-                "sharedWith": { "type": "array", "items": { "type": "string" }, "description": "Principal IDs to hand a scratch branch off to for review (C33). Creator or branch `admin` only; cannot be combined with `scratch: false`." },
+                "sharedWith": {
+                    "type": "array",
+                    "maxItems": sparkles::branch::MAX_HANDOFF_RECIPIENTS,
+                    "items": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": 200,
+                        "pattern": "^(local|anonymous|(user|token|oidc|proxy):[^\\x00-\\x1f\\x7f]+)$",
+                    },
+                    "description": "Canonical principal IDs (user:<name>, token:<id>, oidc:<sub-or-email>, proxy:<name>, anonymous, or local; at most 16) to hand a scratch branch off to for review (C33). Creator or branch `admin` only; cannot be combined with `scratch: false`.",
+                },
             }),
         ),
     );

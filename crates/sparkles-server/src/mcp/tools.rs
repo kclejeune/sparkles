@@ -42,11 +42,11 @@ pub fn run(
     };
     let on_branch = super::branches::branch_call(server, as_tool, &mut args, call)?;
     let call = on_branch.as_ref().unwrap_or(call);
-    // C18 §8.8 & C33: an agent whose conversation facts or SPARQL updates wait for review
-    // writes on its review branch instead of main
+    // C18 §8.8: an agent whose conversation facts wait for review writes on its inbox
+    // branch instead of main. C33 `sparql_update` redirection is planned and applied
+    // inside `Tools::sparql_update` after argument parsing, cancellation and branch auth.
     let held = match name {
         "assert_facts" => super::memory::policy::redirect(server, &args, call)?,
-        "sparql_update" => super::memory::policy::redirect_update(server, &args, call)?,
         _ => None,
     };
     let call = match &held {

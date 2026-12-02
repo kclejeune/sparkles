@@ -104,13 +104,13 @@ impl Kind {
                 "A stored query of the dataset: its text, parameters and version, and the tool that runs it."
             }
             Kind::QueryResults => {
-                "Bounded caller-authorized results of a stored query at the head commit; notifies subscribers when visible results change."
+                "Bounded caller-authorized results of a deterministic parameterless stored query; notifies subscribers when visible results change."
             }
             Kind::Graph => {
                 "Bounded caller-authorized summary of a named graph (percent-encoded IRI) or `default`; notifies subscribers when visible quads in that graph change."
             }
             Kind::Entity => {
-                "Bounded caller-authorized describe_resource summary of an entity (percent-encoded IRI); notifies subscribers when visible triples mentioning that entity change."
+                "Bounded caller-authorized describe_resource summary of an entity (free-text percent-encoded IRI); notifies subscribers when visible triples mentioning that entity change."
             }
             Kind::Review => {
                 "What waits for a person's review in the dataset's agent memory: unreviewed facts and open review branches, with the oldest of each kind."
@@ -163,6 +163,19 @@ fn prefix_lines(ds: &Dataset) -> String {
         s.push_str(&format!("PREFIX {k}: <{v}>\n"));
     }
     s
+}
+
+/// Percent-encode a URI path segment (RFC 3986 unreserved characters pass through).
+pub(super) fn percent_encode(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for b in raw.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
 }
 
 /// Decode a percent-encoded URI path segment (RFC 3986).
@@ -273,15 +286,15 @@ impl McpServer {
                 });
             }
         }
-        if self.allows(&call.principal, "create_branch") {
-            // every dataset where the caller may read some branch, as create_branch takes
-            for ds in self.visible_any_branch(&call.principal.clone().on_branch(None)) {
-                out.push(Resource {
-                    uri: format!("{SCHEME}{}/{}", ds.name, Kind::Branches.path()),
-                    name: format!("{} scratch branches", ds.name),
-                    kind: Kind::Branches,
-                });
-            }
+        // P2-7: any caller that may read at least one branch of a dataset gets its
+        // scratch-branches resource (including read-only handoff recipients and profiles
+        // that omit `create_branch`). Merge and delete stay gated by their write grants.
+        for ds in self.visible_any_branch(&call.principal.clone().on_branch(None)) {
+            out.push(Resource {
+                uri: format!("{SCHEME}{}/{}", ds.name, Kind::Branches.path()),
+                name: format!("{} scratch branches", ds.name),
+                kind: Kind::Branches,
+            });
         }
         for t in self.stored_tools(&call.principal) {
             out.push(Resource {
@@ -289,13 +302,7 @@ impl McpServer {
                 name: format!("{} query {}", t.dataset.name, t.query),
                 kind: Kind::Query,
             });
-            let no_required_params = t
-                .stored
-                .definition
-                .parameters
-                .values()
-                .all(|param| !param.required.unwrap_or(param.default.is_none()));
-            if t.kind != sparkles::stored::Kind::Update && no_required_params {
+            if t.is_result_eligible() {
                 out.push(Resource {
                     uri: format!("{SCHEME}{}/queries/{}/results", t.dataset.name, t.query),
                     name: format!("{} query {} results", t.dataset.name, t.query),
@@ -363,20 +370,30 @@ impl McpServer {
             }
             Kind::QueryResults => {
                 let t = self.stored(&call, &ds, query.unwrap_or_default())?;
-                if t.kind == sparkles::stored::Kind::Update {
+                if !t.is_result_eligible() {
                     return Err(ContextError::InvalidParams(format!(
-                        "stored update {} has no query results resource",
+                        "stored query {} is not eligible as a results resource (must be a deterministic, local, read-only query with no required parameters)",
                         t.query
                     )));
                 }
+                let restricted = call.principal.restricted(&ds.name);
                 let mut args = Map::new();
                 if !t.stored.definition.parameters.contains_key("format") {
                     args.insert("format".into(), json!("json"));
                 }
-                match self.run(&t.name, args, call).await {
-                    Ok(Outcome::Structured(v)) => Ok((kind, v.to_string())),
-                    Ok(Outcome::Text(s)) => Ok((kind, s)),
-                    Ok(Outcome::Retained(p)) => Ok((kind, p.as_str().to_string())),
+                // Bind the checked definition directly rather than re-resolving by tool name.
+                match self.run_stored_query_def(t, args, call).await {
+                    Ok(Outcome::Structured(mut v)) => {
+                        if restricted && let Some(obj) = v.as_object_mut() {
+                            obj.remove("commit");
+                        }
+                        Ok((kind, v.to_string()))
+                    }
+                    Ok(Outcome::Text(s)) => Ok((kind, strip_commit_if_restricted(s, restricted))),
+                    Ok(Outcome::Retained(p)) => Ok((
+                        kind,
+                        strip_commit_if_restricted(p.as_str().to_string(), restricted),
+                    )),
                     Err(e) => Err(ContextError::Tool(e)),
                 }
             }
@@ -420,9 +437,6 @@ impl McpServer {
                 }
             }
             Kind::Branches => {
-                if !self.allows(&call.principal, "create_branch") {
-                    return Err(unknown());
-                }
                 let (st, p) = (self.state.clone(), call.principal.clone());
                 let default = self.shared.cfg.scratch_ttl;
                 let read = tokio::task::spawn_blocking(move || {
@@ -825,15 +839,19 @@ fn read_graph_resource(
             }));
         }
     }
-    Ok(json!({
+    let mut out = json!({
         "dataset": ds.name,
         "graph": graph_label,
-        "commit": commit,
         "quadCount": quad_count,
         "triples": triples,
         "truncated": truncated,
         "prefixes": terms.used(),
-    }))
+    });
+    // P3-2: omit the dataset-wide unfiltered head sequence for restricted callers.
+    if !call.principal.restricted(&ds.name) {
+        out["commit"] = json!(commit);
+    }
+    Ok(out)
 }
 
 /// Read a caller-authorized summary of `iri` across the default graph and all
@@ -923,10 +941,9 @@ fn read_entity_resource(
         }
     }
     let exists = !outgoing.is_empty() || !incoming.is_empty();
-    Ok(json!({
+    let mut out = json!({
         "dataset": ds.name,
         "iri": iri_rendered,
-        "commit": commit,
         "exists": exists,
         "outgoing": {
             "triples": outgoing,
@@ -937,5 +954,23 @@ fn read_entity_resource(
             "truncated": in_truncated,
         },
         "prefixes": terms.used(),
-    }))
+    });
+    // P3-2: omit the dataset-wide unfiltered head sequence for restricted callers.
+    if !call.principal.restricted(&ds.name) {
+        out["commit"] = json!(commit);
+    }
+    Ok(out)
+}
+
+fn strip_commit_if_restricted(raw: String, restricted: bool) -> String {
+    if !restricted {
+        return raw;
+    }
+    if let Ok(mut v) = serde_json::from_str::<Value>(&raw) {
+        if let Some(obj) = v.as_object_mut() {
+            obj.remove("commit");
+        }
+        return v.to_string();
+    }
+    raw
 }

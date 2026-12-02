@@ -868,11 +868,18 @@ async fn a28_resources_and_prompts() {
         .iter()
         .map(|r| r["uri"].as_str().unwrap())
         .collect();
-    assert_eq!(uris, ["sparkles://t/prefixes", "sparkles://t/schema"]);
+    assert_eq!(
+        uris,
+        [
+            "sparkles://t/branches",
+            "sparkles://t/prefixes",
+            "sparkles://t/schema"
+        ]
+    );
     assert_eq!(list["cacheScope"], "private");
     let r = modern(&s.app, "resources/templates/list", json!({}), &[]).await;
     let templates = r.rpc()["result"]["resourceTemplates"].clone();
-    assert_eq!(templates.as_array().unwrap().len(), 5, "{templates}");
+    assert_eq!(templates.as_array().unwrap().len(), 8, "{templates}");
     // the schema resource is the describe_schema summary
     let r = modern(
         &s.app,
@@ -1156,9 +1163,9 @@ mod auth {
             !text.contains("secret,") && !text.contains(", secret"),
             "{text}"
         );
-        // resources and prompts follow the same rules
+        // resources and prompts follow the same rules (public yields branches, prefixes, schema)
         let r = modern(&s.app, "resources/list", json!({}), &[]).await;
-        assert_eq!(r.rpc()["result"]["resources"].as_array().unwrap().len(), 2);
+        assert_eq!(r.rpc()["result"]["resources"].as_array().unwrap().len(), 3);
         let r = modern(
             &s.app,
             "resources/read",

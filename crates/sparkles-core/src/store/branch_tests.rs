@@ -2193,6 +2193,7 @@ fn scratch_marks_persist() {
         creator: "user:agent-7".into(),
         keep: false,
         shared_with: Vec::new(),
+        review_queue: None,
     };
     let info = s.set_branch_scratch("try", Some(mark.clone())).unwrap();
     assert_eq!(info.scratch.as_ref().unwrap().creator, "user:agent-7");
@@ -2269,6 +2270,7 @@ fn kept_scratch_marks_need_table_format_three() {
         creator: "user:agent-7".into(),
         keep,
         shared_with: Vec::new(),
+        review_queue: None,
     };
     s.set_branch_scratch("try", Some(mark(false))).unwrap();
     assert_eq!(table()["format"], 1, "a scratch mark alone is format 1");
@@ -2292,6 +2294,7 @@ fn kept_scratch_marks_need_table_format_three() {
         creator: "user:agent-7".into(),
         keep: true,
         shared_with: vec!["user:reviewer".into()],
+        review_queue: None,
     };
     let info = s.set_branch_scratch("try", Some(handoff)).unwrap();
     assert_eq!(
@@ -2317,6 +2320,219 @@ fn kept_scratch_marks_need_table_format_three() {
     // clearing the mark returns the table to format 1
     s.set_branch_scratch("try", None).unwrap();
     assert_eq!(table()["format"], 1);
+}
+
+/// P2-5: reparent-deleting a handed-off scratch branch with a child clears its scratch
+/// mark on retirement and never serializes format-7 fields under an older table format.
+#[test]
+fn scratch_marks_reparent_delete_clears_handoff_and_keeps_format_valid() {
+    let (dir, s) = setup();
+    let table = || -> serde_json::Value {
+        serde_json::from_slice(&std::fs::read(dir.path().join("ds").join(BRANCHES_FILE)).unwrap())
+            .unwrap()
+    };
+    s.create_branch("parent", &BranchOptions::default())
+        .unwrap();
+    s.set_branch_scratch(
+        "parent",
+        Some(crate::branch::Scratch {
+            creator: "user:worker".into(),
+            keep: true,
+            shared_with: vec!["user:reviewer".into()],
+            review_queue: Some(crate::branch::ReviewQueue {
+                kind: "sparqlUpdates".into(),
+                agent: "worker".into(),
+                target: "main".into(),
+            }),
+        }),
+    )
+    .unwrap();
+    assert_eq!(table()["format"], 7);
+    s.create_branch(
+        "child",
+        &BranchOptions {
+            from: "parent".into(),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    s.delete_branch_with(
+        "parent",
+        &crate::branch::DeleteOptions {
+            force: true,
+            reparent: true,
+            release_holds: false,
+        },
+    )
+    .unwrap();
+    let t = table();
+    assert_eq!(t["retired"].as_array().unwrap().len(), 1, "{t}");
+    assert!(
+        t["retired"][0].get("scratch").is_none(),
+        "retired branch must clear active scratch/handoff mark: {t}"
+    );
+    assert_eq!(
+        t["format"], 2,
+        "retired without format-7 fields stays format 2: {t}"
+    );
+    crate::formats::check_settings(BRANCHES_FILE, &t).unwrap();
+    drop(s);
+    let s = Store::open(&dir.path().join("ds"), StoreOptions::default()).unwrap();
+    assert!(s.branch_info("child").is_ok());
+    assert!(s.branch_info("parent").is_err());
+}
+
+/// P2-6: a handoff or revocation concurrent with branch creation must not be overwritten
+/// on disk by a stale branch-table clone.
+#[test]
+fn scratch_marks_handoff_concurrent_with_branch_create_persists() {
+    let (dir, s) = setup();
+    s.create_branch("handed", &BranchOptions::default())
+        .unwrap();
+    s.set_branch_scratch(
+        "handed",
+        Some(crate::branch::Scratch {
+            creator: "user:worker".into(),
+            keep: false,
+            shared_with: Vec::new(),
+            review_queue: None,
+        }),
+    )
+    .unwrap();
+    s.set_failpoint(
+        "branch-create-before-table-write",
+        Some(std::sync::Arc::new(|s_hook| {
+            // Persist a handoff while `create_branch` is about to write `branches.json`.
+            s_hook
+                .set_branch_scratch(
+                    "handed",
+                    Some(crate::branch::Scratch {
+                        creator: "user:worker".into(),
+                        keep: true,
+                        shared_with: vec!["user:reviewer".into()],
+                        review_queue: None,
+                    }),
+                )
+                .unwrap();
+        })),
+    );
+    s.create_branch("other", &BranchOptions::default()).unwrap();
+    s.set_failpoint("branch-create-before-table-write", None);
+    drop(s);
+    let reopened = Store::open(&dir.path().join("ds"), StoreOptions::default()).unwrap();
+    assert!(reopened.branch_info("other").is_ok());
+    let handed = reopened.branch_info("handed").unwrap().scratch.unwrap();
+    assert!(handed.keep);
+    assert_eq!(handed.shared_with, vec!["user:reviewer"]);
+}
+
+/// P2-8: canonical principal ID validation for `Scratch::validate_shared_with`.
+#[test]
+fn scratch_marks_validate_shared_with_canonical_ids() {
+    use crate::branch::Scratch;
+    let ok = Scratch::validate_shared_with(&[
+        "user:claire".into(),
+        " token:tok_1 ".into(),
+        "user:claire".into(),
+        "oidc:alice@example.org".into(),
+        "proxy:svc".into(),
+        "anonymous".into(),
+        "local".into(),
+    ])
+    .unwrap();
+    assert_eq!(
+        ok,
+        vec![
+            "anonymous",
+            "local",
+            "oidc:alice@example.org",
+            "proxy:svc",
+            "token:tok_1",
+            "user:claire",
+        ]
+    );
+    for bad in [
+        "",
+        "   ",
+        "claire",
+        "user:",
+        "user:   ",
+        "user: leading",
+        "unknown:bob",
+        "anonymous:extra",
+        "local:extra",
+        "user:bad\nline",
+        &format!("user:{}", "a".repeat(200)),
+    ] {
+        assert!(
+            Scratch::validate_shared_with(&[bad.to_string()]).is_err(),
+            "expected invalid principal id: {bad:?}"
+        );
+    }
+    let too_many: Vec<String> = (0..=crate::branch::MAX_HANDOFF_RECIPIENTS)
+        .map(|i| format!("user:u{i}"))
+        .collect();
+    assert!(Scratch::validate_shared_with(&too_many).is_err());
+}
+
+/// P1-3 (core): UUID-bound scratch update and delete refuse a replacement branch.
+#[test]
+fn scratch_marks_uuid_bound_update_and_delete_refuse_replacement() {
+    let (_dir, s) = setup();
+    let orig = s
+        .create_branch("ephemeral", &BranchOptions::default())
+        .unwrap();
+    s.set_branch_scratch(
+        "ephemeral",
+        Some(crate::branch::Scratch {
+            creator: "user:alice".into(),
+            keep: false,
+            shared_with: Vec::new(),
+            review_queue: None,
+        }),
+    )
+    .unwrap();
+    // Replace branch under the same name.
+    s.delete_branch("ephemeral", true).unwrap();
+    let replacement = s
+        .create_branch("ephemeral", &BranchOptions::default())
+        .unwrap();
+    assert_ne!(orig.id, replacement.id);
+    s.set_branch_scratch(
+        "ephemeral",
+        Some(crate::branch::Scratch {
+            creator: "user:bob".into(),
+            keep: false,
+            shared_with: Vec::new(),
+            review_queue: None,
+        }),
+    )
+    .unwrap();
+    let err = s
+        .update_branch_scratch_id("ephemeral", orig.id, None, |sc| {
+            if let Some(sc) = sc {
+                sc.shared_with = vec!["user:evil".into()];
+            }
+            Ok(())
+        })
+        .unwrap_err();
+    assert_eq!(code(&err), "branch-changed");
+    let err_del = s
+        .delete_branch_with_id(
+            "ephemeral",
+            orig.id,
+            &crate::branch::DeleteOptions {
+                force: true,
+                ..Default::default()
+            },
+        )
+        .unwrap_err();
+    assert_eq!(code(&err_del), "branch-changed");
+    // Bob's replacement branch is untouched.
+    let current = s.branch_info("ephemeral").unwrap();
+    assert_eq!(current.id, replacement.id);
+    assert_eq!(current.scratch.as_ref().unwrap().creator, "user:bob");
+    assert!(current.scratch.as_ref().unwrap().shared_with.is_empty());
 }
 
 // Run potentially self-deadlocking operations in a child so the failing control

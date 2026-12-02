@@ -140,6 +140,26 @@ impl Store {
                 }
                 changes.push((k.clone(), op == DiffOp::Add));
             }
+            if o.source_graphs
+                .as_ref()
+                .is_some_and(|a| !a.reads_everything())
+                && !changes.is_empty()
+            {
+                let toggles: super::merge::Toggles = changes.iter().cloned().collect();
+                self.check_source_visibility(
+                    CommitRef {
+                        branch_id: bid,
+                        seq,
+                    },
+                    CommitRef {
+                        branch_id: bid,
+                        seq: seq - 1,
+                    },
+                    false,
+                    &toggles,
+                    o,
+                )?;
+            }
             let ins = changes.iter().filter(|c| c.1).count() as u64;
             report.inserted += ins;
             report.deleted += changes.len() as u64 - ins;
@@ -287,6 +307,29 @@ impl Store {
             let changes = source
                 .diff(&At::Commit(seq - 1), &At::Commit(seq), diff_options)
                 .map_err(super::merge::gone)?;
+            if options
+                .source_graphs
+                .as_ref()
+                .is_some_and(|a| !a.reads_everything())
+            {
+                let toggles: super::merge::Toggles = changes
+                    .keys()
+                    .filter(|(_, k)| {
+                        k[0] != runs && (options.include_inferences || k[0] != inferred)
+                    })
+                    .map(|(op, k)| (k.clone(), op == DiffOp::Add))
+                    .collect();
+                self.check_source_visibility(
+                    CommitRef { branch_id, seq },
+                    CommitRef {
+                        branch_id,
+                        seq: seq - 1,
+                    },
+                    false,
+                    &toggles,
+                    options,
+                )?;
+            }
             let mut before = txn.view();
             before.commit = report.target.seq + index as u64;
             let before = Arc::new(before);

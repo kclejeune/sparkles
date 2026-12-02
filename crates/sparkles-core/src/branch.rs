@@ -154,6 +154,18 @@ pub struct BranchInfo {
     pub scratch: Option<Scratch>,
 }
 
+/// What approval queue a scratch branch serves (spec C18 §8.8, C33).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReviewQueue {
+    /// Queue kind: `"sparqlUpdates"` or `"conversationFacts"`.
+    pub kind: String,
+    /// The configured agent key in `memory.json` (user name or role name).
+    pub agent: String,
+    /// The target branch this queue buffers writes for (always `"main"`).
+    pub target: String,
+}
+
 /// The mark of a scratch branch (spec C17 §5.7, C33): a branch that an agent created
 /// through the MCP server's `create_branch` tool. Its creator — and any principal it was
 /// handed off to in `shared_with` — may merge and delete it even with grants limited to
@@ -169,15 +181,41 @@ pub struct Scratch {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub keep: bool,
     /// principals this scratch branch has been handed off to for review (C33); a table
-    /// with any non-empty `shared_with` is format 7 of `branches.json`
+    /// with any non-empty `shared_with` or `review_queue` is format 7 of `branches.json`
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub shared_with: Vec<String>,
+    /// set when the branch was provisioned as a policy-bound approval queue (C18 §8.8, C33)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub review_queue: Option<ReviewQueue>,
 }
 
 /// Most principals a single scratch branch may be handed off to (C33).
 pub const MAX_HANDOFF_RECIPIENTS: usize = 16;
 
+/// Canonical `Principal::id` validation for scratch-branch handoff recipients.
+///
+/// Accepts `"local"`, `"anonymous"`, or `"<kind>:<identity>"` where `<kind>` is one of
+/// `"user"`, `"token"`, `"oidc"`, or `"proxy"` and `<identity>` is non-empty, has no
+/// leading/trailing whitespace, and contains no control characters (total length <= 200).
+pub fn is_valid_principal_id(id: &str) -> bool {
+    if id.is_empty() || id.len() > 200 || id.chars().any(|c| c.is_control()) {
+        return false;
+    }
+    if matches!(id, "local" | "anonymous") {
+        return true;
+    }
+    let Some((kind, rest)) = id.split_once(':') else {
+        return false;
+    };
+    matches!(kind, "user" | "token" | "oidc" | "proxy") && !rest.is_empty() && rest.trim() == rest
+}
+
 impl Scratch {
+    /// Whether this scratch mark carries format-7 fields (`sharedWith` or `reviewQueue`).
+    pub fn uses_format_7(&self) -> bool {
+        !self.shared_with.is_empty() || self.review_queue.is_some()
+    }
+
     /// Whether `principal_id` is the branch's creator or an explicit handoff recipient.
     pub fn allows_participant(&self, principal_id: &str) -> bool {
         self.creator == principal_id || self.shared_with.iter().any(|p| p == principal_id)
@@ -193,10 +231,9 @@ impl Scratch {
         let mut out = Vec::with_capacity(raw.len());
         for entry in raw {
             let trimmed = entry.trim();
-            if trimmed.is_empty() || trimmed.len() > 200 || trimmed.chars().any(|c| c.is_control())
-            {
+            if !is_valid_principal_id(trimmed) {
                 return Err(format!(
-                    "invalid principal id {entry:?}: must be 1 to 200 non-control characters"
+                    "invalid principal id {entry:?}: expected user:<name>, token:<id>, oidc:<sub-or-email>, proxy:<name>, anonymous, or local (1 to 200 non-control characters)"
                 ));
             }
             out.push(trimmed.to_string());
@@ -370,6 +407,11 @@ pub struct MergeOptions {
     pub include_inferences: bool,
     /// the commit's message and the write's options (guard, deadline, dry run)
     pub write: crate::guard::WriteOptions,
+    /// Optional caller read view on the source branch (C33 handoff confidentiality).
+    /// When set, every source change transferred or inspected during the merge or its
+    /// preview/dry-run must be readable under this view, preventing a caller with
+    /// narrower source grants and wider target grants from copying source-hidden data.
+    pub source_graphs: Option<Arc<crate::access::GraphAccess>>,
     /// the most quads the two change sets may hold (0: no limit)
     pub max_quads: u64,
     /// the most conflict cells a report lists (0: 100)

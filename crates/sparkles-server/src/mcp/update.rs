@@ -137,30 +137,39 @@ impl Tools<'_> {
         if changes > 0 && !dry_run {
             return Err(ToolError::bad_argument("changes needs dryRun"));
         }
-        let ds = self.dataset(a.dataset.as_deref())?;
-        let p = &self.call.principal;
+        let main_ds = self.dataset(a.dataset.as_deref())?;
+        let plan = super::memory::policy::plan_update_redirect(self.server, &main_ds, self.call)?;
+        let effective_call = plan
+            .as_ref()
+            .map(|p| super::memory::policy::call_on_branch(self.call, Some(&p.branch)));
+        let auth_call = effective_call.as_ref().unwrap_or(self.call);
+        let auth_tools = Tools {
+            server: self.server,
+            call: auth_call,
+        };
+        let p = &auth_call.principal;
         let endpoint = if is_patch {
             Endpoint::Patch
         } else {
             Endpoint::Update
         };
-        if !p.can(&ds.name, Level::Write) || !p.can_at(&ds.name, endpoint, Level::Write) {
+        if !p.can(&main_ds.name, Level::Write) || !p.can_at(&main_ds.name, endpoint, Level::Write) {
             return Err(ToolError::new(
                 "forbidden",
                 403,
                 format!(
                     "write access to the {} endpoint of dataset {} required",
                     endpoint.as_str(),
-                    ds.name
+                    main_ds.name
                 ),
             )
             .hint("this caller may only read the dataset"));
         }
         let message = self.commit_message(a.message.as_deref())?;
-        let prefix_map = dataset_prefixes(&ds);
+        let prefix_map = dataset_prefixes(&main_ds);
         let prefixes = Prefixes::new(&prefix_map);
         let names = prefixes.names();
-        let ctx = self.ctx(&names, timeout.as_secs_f64());
+        let ctx = auth_tools.ctx(&names, timeout.as_secs_f64());
         let pv: Vec<(String, String)> = prefix_map
             .iter()
             .map(|(k, v)| (k.clone(), v.clone()))
@@ -186,12 +195,58 @@ impl Tools<'_> {
         }
         let t0 = Instant::now();
         let deadline = self.call.arrived + timeout;
-        let mut opts = self
-            .query_options(&ds.name, endpoint, false, deadline, &prefix_map)
+        let mut opts = auth_tools
+            .query_options(&main_ds.name, endpoint, false, deadline, &prefix_map)
             .map_err(|e| ctx.engine(e))?;
         // the engine refuses LOAD too, should the check above not have parsed the update
         opts.forbid_remote_load = true;
         opts.forbid_file_load = true;
+        if !is_patch && plan.is_some() {
+            // Reject syntax errors before allocating a review branch.
+            sparkles::sparql::update::parse_update(text, &opts).map_err(|e| ctx.engine(e))?;
+        }
+        let mut branch_existed = false;
+        let mut created_id: Option<uuid::Uuid> = None;
+        let target_ds = if let Some(plan) = &plan {
+            if self.call.cancel.load(std::sync::atomic::Ordering::Relaxed) {
+                return Err(ctx.engine(sparkles::Error::Cancelled));
+            }
+            if main_ds.store.branch_info(&plan.branch).is_ok() {
+                super::memory::policy::verify_queue_branch(
+                    &main_ds,
+                    &plan.branch,
+                    &self.call.principal,
+                    &plan.queue,
+                )?;
+                branch_existed = true;
+                self.server
+                    .state
+                    .branch_dataset(&main_ds, &plan.branch)
+                    .map_err(|e| ctx.engine(e))?
+            } else {
+                // Verify branch-creation grants and limits before either a first dry run
+                // or a committing write so both see the same admission contract.
+                self.check_can_create_scratch_branch(&main_ds, &plan.branch)?;
+                if dry_run {
+                    main_ds.clone()
+                } else {
+                    created_id = super::memory::policy::ensure_queue_branch(
+                        self.server,
+                        self.call,
+                        &main_ds,
+                        &plan.branch,
+                        plan.note.clone(),
+                        &plan.queue,
+                    )?;
+                    self.server
+                        .state
+                        .branch_dataset(&main_ds, &plan.branch)
+                        .map_err(|e| ctx.engine(e))?
+                }
+            }
+        } else {
+            main_ds.clone()
+        };
         opts.write = sparkles::guard::WriteOptions {
             bypass_validation: false,
             deadline: Some(deadline),
@@ -199,10 +254,10 @@ impl Tools<'_> {
             cancellation: None,
             report_limit: None,
             message: message.clone(),
-            author: crate::http::author(&self.call.principal),
+            author: crate::http::author(&auth_call.principal),
             precondition: a.if_head.map(if_head),
             no_wait: false,
-            preview_as_new_branch: false,
+            preview_as_new_branch: dry_run && plan.is_some() && !branch_existed,
             before_publish: None,
             graphs: opts.graphs.clone(),
             dry_run: dry_run.then_some(sparkles::preview::DryRun {
@@ -215,33 +270,67 @@ impl Tools<'_> {
         };
         // a caller limited to some graphs learns that the guard refused, not its results
         let restricted = opts.graphs.is_some();
-        let refused = |e: sparkles::Error| match e {
-            sparkles::Error::Rejected(_) if restricted => ToolError::new(
-                "validation-failed",
-                422,
-                format!(
-                    "the {what} does not conform to the dataset's validation guard; nothing was written"
+        let cleanup_created = || {
+            if let (Some(plan), Some(id)) = (&plan, created_id) {
+                let _marks = crate::assist::SCRATCH_MARKS.lock();
+                if let Ok(info) = main_ds.store.branch_info(&plan.branch)
+                    && info.id == id
+                    && info.ahead == 0
+                {
+                    let _ = main_ds.dataset.delete_branch_with_id(
+                        &plan.branch,
+                        id,
+                        &sparkles::branch::DeleteOptions {
+                            force: true,
+                            reparent: false,
+                            release_holds: false,
+                        },
+                    );
+                    main_ds.branches.lock().remove(&plan.branch);
+                }
+            }
+        };
+        let refused = |e: sparkles::Error| {
+            cleanup_created();
+            match e {
+                sparkles::Error::Rejected(_) if restricted => ToolError::new(
+                    "validation-failed",
+                    422,
+                    format!(
+                        "the {what} does not conform to the dataset's validation guard; nothing was written"
+                    ),
                 ),
-            ),
-            e => ctx.engine(e),
+                e => ctx.engine(e),
+            }
         };
         let elapsed = || (t0.elapsed().as_secs_f64() * 1000.0 * 1000.0).round() / 1000.0;
+        let attach_dry_plan = |mut doc: Value| {
+            if let Some(plan) = &plan {
+                doc["notice"] = json!(plan.notice_dry_run);
+                doc["reviewRequired"] = json!(true);
+                doc["reviewBranch"] = json!(plan.branch);
+                if branch_existed {
+                    doc["branch"] = json!(plan.branch);
+                }
+            }
+            doc
+        };
         // (receipt, inserted, deleted, the patch's own counts)
         let (receipt, inserted, deleted, patch) = if is_patch {
             let po = PatchOptions {
                 write: opts.write.clone(),
                 binary: false,
             };
-            match ds.store.apply_patch(text.as_bytes(), &po) {
+            match target_ds.store.apply_patch(text.as_bytes(), &po) {
                 Err(sparkles::Error::DryRun(p)) => {
-                    return Ok(Outcome::Structured(preview_json(
-                        &ds.name,
+                    return Ok(Outcome::Structured(attach_dry_plan(preview_json(
+                        &target_ds.name,
                         &p,
                         &prefixes,
                         restricted,
                         changes,
                         elapsed(),
-                    )));
+                    ))));
                 }
                 Err(e) => return Err(refused(e)),
                 Ok(o) => {
@@ -256,20 +345,26 @@ impl Tools<'_> {
                 }
             }
         } else {
-            match sparkles::sparql::update::update_as(&ds.store, text, &opts, CommitKind::Update) {
+            match sparkles::sparql::update::update_as(
+                &target_ds.store,
+                text,
+                &opts,
+                CommitKind::Update,
+            ) {
                 Err(sparkles::Error::DryRun(p)) => {
-                    return Ok(Outcome::Structured(preview_json(
-                        &ds.name,
+                    return Ok(Outcome::Structured(attach_dry_plan(preview_json(
+                        &target_ds.name,
                         &p,
                         &prefixes,
                         restricted,
                         changes,
                         elapsed(),
-                    )));
+                    ))));
                 }
                 Err(e) => return Err(refused(e)),
                 Ok(stats) => {
                     let Some(receipt) = stats.commit else {
+                        cleanup_created();
                         return Err(ToolError::internal(&self.call.request_id));
                     };
                     (receipt, stats.inserted, stats.deleted, None)
@@ -277,7 +372,7 @@ impl Tools<'_> {
             }
         };
         let mut out = write_outcome(
-            &ds.name,
+            &target_ds.name,
             &receipt,
             inserted,
             deleted,
@@ -287,6 +382,12 @@ impl Tools<'_> {
         );
         if let Some(counts) = patch {
             out["patch"] = counts;
+        }
+        if let Some(plan) = &plan {
+            out["branch"] = json!(plan.branch);
+            out["notice"] = json!(plan.notice_commit);
+            out["reviewRequired"] = json!(true);
+            out["reviewBranch"] = json!(plan.branch);
         }
         Ok(Outcome::Structured(out))
     }

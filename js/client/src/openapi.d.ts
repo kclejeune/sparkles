@@ -7076,7 +7076,7 @@ export interface components {
              * @enum {boolean}
              */
             scratch?: false;
-            /** @description Principal IDs to hand a scratch branch off to for review (C33). Creator or branch `admin` only; cannot be combined with `scratch: false`. */
+            /** @description Canonical principal IDs (user:<name>, token:<id>, oidc:<sub-or-email>, proxy:<name>, anonymous, or local; at most 16) to hand a scratch branch off to for review (C33). Creator or branch `admin` only; cannot be combined with `scratch: false`. */
             sharedWith?: string[];
         };
         /** @description What a review branch proposes and retracts, its new entities and the text of the sources it cites. */

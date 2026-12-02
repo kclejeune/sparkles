@@ -150,6 +150,38 @@ pub(crate) fn quad_ids(txn: &mut WriteTxn<'_>, k: &QuadKey, add: bool) -> Result
     Ok(Some(ids))
 }
 
+fn snapshot_key_id(snap: &Snapshot, key: &[u8]) -> Result<Option<Id>> {
+    match key.first() {
+        None => Ok(Some(Id::DEFAULT_GRAPH)),
+        Some(b'_') => {
+            let b: [u8; 8] = key
+                .get(1..9)
+                .and_then(|b| b.try_into().ok())
+                .ok_or_else(|| Error::Corrupt("a blank node key of the wrong length".into()))?;
+            Ok(Some(Id::new(crate::id::Tag::BNode, u64::from_be_bytes(b))))
+        }
+        Some(b'"') => {
+            let t = crate::id::key_to_term(key);
+            if let Some(id) = crate::id::inline_id(&t) {
+                return Ok(Some(id));
+            }
+            Ok(snap.lookup_key(key))
+        }
+        Some(_) => Ok(snap.lookup_key(key)),
+    }
+}
+
+fn snapshot_contains_key(snap: &Snapshot, k: &QuadKey) -> Result<bool> {
+    let mut ids = [Id::UNDEF; 4];
+    for (i, slot) in [3usize, 0, 1, 2].into_iter().enumerate() {
+        match snapshot_key_id(snap, &k[i])? {
+            Some(id) => ids[slot] = id,
+            None => return Ok(false),
+        }
+    }
+    snap.contains(&ids)
+}
+
 /// The toggles of ours and theirs in one group.
 type Sides = (Vec<(QuadKey, bool)>, Vec<(QuadKey, bool)>);
 
@@ -767,6 +799,7 @@ impl Store {
         let (mut t_o, mut t_t) = (t_o, t_t);
         t_o.retain(|k, _| *k[0] != *runs.as_slice());
         t_t.retain(|k, _| *k[0] != *runs.as_slice());
+        self.check_source_visibility(theirs, base, virtual_base.is_some(), &t_t, o)?;
         let snap = tgt.snapshot();
         o.progress.report(0.5, "finding conflicts");
         let exempt = exempt_keys(set, o);
@@ -921,6 +954,94 @@ impl Store {
         report.merged = true;
         report.commit = Some(receipt);
         Ok(Step::Done(MergeOutcome::Merged(report)))
+    }
+
+    /// Enforce `o.source_graphs` (caller read visibility on the source branch) over
+    /// every transferred source toggle before conflict reporting, dry-run output, or commit.
+    pub(crate) fn check_source_visibility(
+        &self,
+        theirs: CommitRef,
+        base: CommitRef,
+        is_virtual_base: bool,
+        t_t: &Toggles,
+        o: &MergeOptions,
+    ) -> Result<()> {
+        let Some(acc) = o.source_graphs.as_ref().filter(|a| !a.reads_everything()) else {
+            return Ok(());
+        };
+        if t_t.is_empty() {
+            return Ok(());
+        }
+        let inferred = (!o.include_inferences).then(|| crate::id::iri_key(INFERRED_GRAPH));
+        let mut memo = FxHashMap::default();
+        let mut checked_any = false;
+        for k in t_t.keys() {
+            if inferred.as_deref().is_some_and(|inf| *k[0] == *inf) {
+                continue;
+            }
+            checked_any = true;
+            if !diff::visible_key(acc, &mut memo, k) {
+                return Err(Error::NotPermitted(
+                    "source branch changes graphs or triples hidden from caller".into(),
+                ));
+            }
+        }
+        if !checked_any {
+            return Ok(());
+        }
+        let src_store = self.branch_by_id(theirs.branch_id)?;
+        let state_dependent = acc
+            .triples
+            .as_ref()
+            .is_some_and(|t| t.hides() && !t.state_independent())
+            || src_store.has_evidence_visibility_for_access(acc);
+        if !state_dependent {
+            return Ok(());
+        }
+        let hopts = crate::history::HistoryOptions {
+            cancel: o.cancel.clone(),
+            deadline: o.deadline,
+        };
+        let (src_snap, _) = src_store
+            .snapshot_at(&At::Commit(theirs.seq), &hopts)
+            .map_err(gone)?;
+        let src_masked = acc.bound(&src_snap).masked(&src_snap)?;
+        let mut base_masked: Option<Arc<Snapshot>> = None;
+        for (k, added) in t_t {
+            if inferred.as_deref().is_some_and(|inf| *k[0] == *inf) {
+                continue;
+            }
+            if *added {
+                if !snapshot_contains_key(&src_masked, k)? {
+                    return Err(Error::NotPermitted(
+                        "source branch changes graphs or triples hidden from caller".into(),
+                    ));
+                }
+            } else {
+                if is_virtual_base {
+                    return Err(Error::NotPermitted(
+                        "source branch changes graphs or triples hidden from caller".into(),
+                    ));
+                }
+                let masked = match &base_masked {
+                    Some(m) => m,
+                    None => {
+                        let base_store = self.branch_by_id(base.branch_id)?;
+                        let (bs, _) = base_store
+                            .snapshot_at(&At::Commit(base.seq), &hopts)
+                            .map_err(gone)?;
+                        let m = acc.bound(&bs).masked(&bs)?;
+                        base_masked.insert(m)
+                    }
+                };
+                if !snapshot_contains_key(masked, k)? {
+                    return Err(Error::NotPermitted(
+                        "source branch changes graphs or triples hidden from caller".into(),
+                    ));
+                }
+            }
+        }
+        Ok(())
     }
 }
 

@@ -332,6 +332,7 @@ async fn brief_names_expiring_scratch_branches() {
                     creator: creator.into(),
                     keep: false,
                     shared_with: Vec::new(),
+                    review_queue: None,
                 }),
             )
             .unwrap();
@@ -426,6 +427,7 @@ async fn brief_names_expiring_scratch_branches() {
                     creator: "local".into(),
                     keep: false,
                     shared_with: Vec::new(),
+                    review_queue: None,
                 }),
             )
             .unwrap();

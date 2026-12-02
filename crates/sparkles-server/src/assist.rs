@@ -750,6 +750,83 @@ pub fn memory_settings(st: &AppState, ds: &Dataset) -> MemorySettings {
     crate::settings::effective(st, ds, &crate::settings::MEMORY)
 }
 
+/// Fail-closed memory settings read for review-policy enforcement: refuses when
+/// `memory.json` is unreadable, corrupt, invalid, or stamped with an unsupported future
+/// format instead of reverting to immediate mode.
+pub fn try_memory_settings(
+    st: &AppState,
+    ds: &Dataset,
+) -> std::result::Result<MemorySettings, String> {
+    crate::settings::try_effective(st, ds, &crate::settings::MEMORY)
+}
+
+/// The agent key in `memory.json` matching `p` (user name first, then roles) whose policy
+/// satisfies `pred`, along with whether the match came from a role (`true`) or user (`false`).
+pub fn matched_agent_policy(
+    p: &Principal,
+    settings: &MemorySettings,
+    pred: impl Fn(&AgentPolicy) -> bool,
+) -> Option<(String, bool)> {
+    let c = p.caller();
+    if let Some(user) = &c.user
+        && settings.agents.get(user).is_some_and(&pred)
+    {
+        return Some((user.clone(), false));
+    }
+    c.roles
+        .iter()
+        .find(|role| settings.agents.get(*role).is_some_and(&pred))
+        .map(|role| (role.clone(), true))
+}
+
+/// Whether `p` matches `agent_key` as its user name or one of its roles.
+pub fn principal_matches_agent_key(p: &Principal, agent_key: &str) -> bool {
+    let c = p.caller();
+    c.user.as_deref() == Some(agent_key) || c.roles.iter().any(|r| r == agent_key)
+}
+
+/// Enforce reviewer eligibility when publishing (merging or cherry-picking) changes into
+/// `main` (C33 approval queue). Refuses self-approval by any principal subject to
+/// `sparqlUpdates: "review"`, or by the creator/agent of a `sparqlUpdates` review-queue
+/// branch, and fails closed if `memory.json` cannot be read.
+pub fn check_publish_to_main(
+    st: &AppState,
+    ds: &Dataset,
+    p: &Principal,
+    source_info: Option<&sparkles::branch::BranchInfo>,
+) -> std::result::Result<(), (u16, &'static str, String)> {
+    let settings = try_memory_settings(st, ds).map_err(|msg| (500, "invalid-settings", msg))?;
+    if let Some((agent, _)) = matched_agent_policy(p, &settings, |a| {
+        a.sparql_updates == ConversationFacts::Review
+    }) {
+        return Err((
+            403,
+            "forbidden",
+            format!(
+                "sparqlUpdates is review for {agent}: another reviewer must approve and merge changes into main"
+            ),
+        ));
+    }
+    if let Some(info) = source_info
+        && let Some(scratch) = &info.scratch
+        && let Some(queue) = &scratch.review_queue
+        && queue.kind == "sparqlUpdates"
+        && queue.target == sparkles::branch::MAIN
+        && !p.is_local()
+        && (scratch.creator == p.id() || principal_matches_agent_key(p, &queue.agent))
+    {
+        return Err((
+            403,
+            "forbidden",
+            format!(
+                "branch {} is a sparqlUpdates review queue for {}: another reviewer must approve and merge it into main",
+                info.name, queue.agent
+            ),
+        ));
+    }
+    Ok(())
+}
+
 pub fn routes() -> Router<Arc<AppState>> {
     Router::new()
         .route("/$/memory/{ds}", get(get_memory).put(put_memory))

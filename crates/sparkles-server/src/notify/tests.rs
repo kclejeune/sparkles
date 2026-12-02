@@ -546,6 +546,7 @@ async fn expiring_scratch_branches_with_commits_notify() {
                     creator: "user:agent-7".into(),
                     keep,
                     shared_with: Vec::new(),
+                    review_queue: None,
                 }),
             )
             .unwrap();

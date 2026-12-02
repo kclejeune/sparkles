@@ -1264,41 +1264,16 @@ pub(crate) async fn patch_branch(
     } else {
         check(&p, &name, &branch, Level::Write, Some(Endpoint::Branches))?;
     }
-    if shared_with.is_some() {
-        if branch == MAIN {
-            return Err(invalid(
-                "invalid-branch",
-                "main is not a scratch branch and cannot be handed off",
-            ));
-        }
-        let info = ds.store.branch_info(&branch)?;
-        let Some(s) = info.scratch else {
-            return Err(invalid(
-                "invalid-branch",
-                format!("branch {branch} is not a scratch branch"),
-            ));
-        };
-        let is_admin = p
-            .level(&on_branch(&name, &branch))
-            .is_some_and(|l| l >= Level::Admin);
-        if s.creator != p.id() && !is_admin {
-            return Err(forbidden(format!(
-                "only creator {} or an admin may update sharedWith on scratch branch {branch}",
-                s.creator
-            )));
-        }
+    if shared_with.is_some() && branch == MAIN {
+        return Err(invalid(
+            "invalid-branch",
+            "main is not a scratch branch and cannot be handed off",
+        ));
     }
     if let Some(new) = &rename {
         // a rename moves the branch out of the grants of its old name and into those of
-        // the new one: write on both, admin for a protected branch, whole datasets
-        if ds
-            .store
-            .branch_info(&branch)
-            .map(|i| i.protected)
-            .unwrap_or(false)
-        {
-            check(&p, &name, &branch, Level::Admin, None)?;
-        }
+        // the new one: write on both, whole datasets (protected admin is rechecked under
+        // the scratch-marks lock below against the live branch UUID)
         let q = on_branch(&name, new);
         if p.level_at(&q, Endpoint::Branches)
             .is_none_or(|l| l < Level::Write)
@@ -1310,15 +1285,42 @@ pub(crate) async fn patch_branch(
         whole(&p, &name, &branch)?;
         whole(&p, &name, new)?;
     }
+    let is_admin = p
+        .level(&on_branch(&name, &branch))
+        .is_some_and(|l| l >= Level::Admin);
+    let caller_id = p.id();
     let d = ds.clone();
     let st_ren = st.clone();
+    let p_check = p.clone();
+    let ds_name = name.clone();
     let (b, r) = (branch.clone(), rename.clone());
     let info = blocking(move || {
-        // a rename and a cleared mark take the lock the scratch-branch expiry deletes under
+        // P1-3: read live branch info, authorize against it, and bind every mutation to
+        // its UUID under SCRATCH_MARKS so a concurrent rename/recreation cannot inherit
+        // creator/admin authorization or overwrite a replacement branch.
         let _marks = crate::assist::SCRATCH_MARKS.lock();
+        let initial = d.store.branch_info(&b)?;
+        let expected_id = initial.id;
+        if r.is_some() && initial.protected {
+            check(&p_check, &ds_name, &b, Level::Admin, None)?;
+        }
+        if shared_with.is_some() {
+            let Some(s) = &initial.scratch else {
+                return Err(invalid(
+                    "invalid-branch",
+                    format!("branch {b} is not a scratch branch"),
+                ));
+            };
+            if s.creator != caller_id && !is_admin {
+                return Err(forbidden(format!(
+                    "only creator {} or an admin may update sharedWith on scratch branch {b}",
+                    s.creator
+                )));
+            }
+        }
         let b = match &r {
             Some(new) => {
-                let renamed = d.dataset.rename_branch(&b, new)?.name;
+                let renamed = d.dataset.rename_branch_id(&b, expected_id, new)?.name;
                 // Publish the renamed handle immediately beside the committed rename so a
                 // cancelled request or a failing subsequent metadata update cannot leave
                 // the server's branch map stale.
@@ -1328,23 +1330,40 @@ pub(crate) async fn patch_branch(
             None => b,
         };
         if let Some(on) = protected {
-            d.store.set_branch_protected(&b, on)?;
+            d.store.set_branch_protected_id(&b, expected_id, on)?;
         }
         if let Some(note) = note {
-            d.store.set_branch_note(&b, note)?;
+            d.store.set_branch_note_id(&b, expected_id, note)?;
         }
         if unscratch && b != sparkles::branch::MAIN {
-            d.store.set_branch_scratch(&b, None)?;
+            d.store
+                .update_branch_scratch_id(&b, expected_id, None, |slot| {
+                    *slot = None;
+                    Ok(())
+                })?;
         }
         if let Some(recipients) = shared_with {
-            let mut scratch = d.store.branch_info(&b)?.scratch.ok_or_else(|| {
-                invalid(
-                    "invalid-branch",
-                    format!("branch {b} is not a scratch branch"),
-                )
-            })?;
-            scratch.shared_with = recipients;
-            d.store.set_branch_scratch(&b, Some(scratch))?;
+            let recipients_clone = recipients.clone();
+            let caller_id_clone = caller_id.clone();
+            let b_err = b.clone();
+            d.store
+                .update_branch_scratch_id(&b, expected_id, None, move |slot| {
+                    let Some(s) = slot.as_mut() else {
+                        return Err(sparkles::branch::BranchError::error(
+                            sparkles::branch::BranchErrorKind::Invalid,
+                            "invalid-branch",
+                            format!("branch {b_err} is not a scratch branch"),
+                        ));
+                    };
+                    if s.creator != caller_id_clone && !is_admin {
+                        return Err(Error::NotPermitted(format!(
+                            "only creator {} or an admin may update sharedWith on scratch branch {b_err}",
+                            s.creator
+                        )));
+                    }
+                    s.shared_with = recipients_clone.clone();
+                    Ok(())
+                })?;
         }
         Ok(d.store.branch_info(&b)?)
     })
@@ -1418,29 +1437,44 @@ async fn delete_branch_inner(
             "releasing source holds needs admin on every branch and graph of /{name}"
         )));
     }
-    if branch != MAIN {
-        let info = ds.store.branch_info(&branch).ok();
-        if info.as_ref().is_some_and(|i| i.protected) {
-            check(&p, &name, &branch, Level::Admin, None)?;
-        }
-        // the rule of creation and merges, relaxed as in C17 §5.7 & C33: grants limited to
-        // some graphs delete only scratch branches their holder created or was handed off to
-        let own = info
-            .and_then(|i| i.scratch)
-            .is_some_and(|s| s.allows_participant(&p.id()));
-        if !own {
-            whole(&p, &name, &branch)?;
-        }
-    }
-    // Authorization is complete. The following work and its record stay owned by
-    // the blocking worker, including after the request future is dropped.
+    // P1-3: bind protected/scratch-participant authorization and deletion to the branch's
+    // live UUID under SCRATCH_MARKS inside the blocking worker so a concurrent replacement
+    // cannot inherit authorization from a prior branch of the same name.
     let actor = actor.clone();
     let identity = ds.store.dataset_id();
     blocking(move || {
+        let mut deleted_id = None;
+        let mut authorized = false;
         let result = (|| -> ApiResult {
             {
                 let _marks = crate::assist::SCRATCH_MARKS.lock();
-                ds.dataset.delete_branch_with(&branch, &o)?;
+                if branch != MAIN {
+                    let info = match ds.store.branch_info(&branch) {
+                        Ok(info) => info,
+                        Err(e) => {
+                            whole(&p, &name, &branch)?;
+                            return Err(e.into());
+                        }
+                    };
+                    if info.protected {
+                        check(&p, &name, &branch, Level::Admin, None)?;
+                    }
+                    // the rule of creation and merges, relaxed as in C17 §5.7 & C33: grants limited to
+                    // some graphs delete only scratch branches their holder created or was handed off to
+                    let own = info
+                        .scratch
+                        .as_ref()
+                        .is_some_and(|s| s.allows_participant(&p.id()));
+                    if !own {
+                        whole(&p, &name, &branch)?;
+                    }
+                    authorized = true;
+                    deleted_id = Some(info.id);
+                    ds.dataset.delete_branch_with_id(&branch, info.id, &o)?;
+                } else {
+                    authorized = true;
+                    ds.dataset.delete_branch_with(&branch, &o)?;
+                }
             }
             ds.branches.lock().remove(&branch);
             #[cfg(feature = "mcp")]
@@ -1452,12 +1486,13 @@ async fn delete_branch_inner(
                 &actor,
                 crate::audit::Fields {
                     branch: Some(&branch),
+                    branch_id: deleted_id,
                     ..Default::default()
                 },
             );
             Ok(StatusCode::NO_CONTENT.into_response())
         })();
-        if let Err(error) = &result {
+        if authorized && let Err(error) = &result {
             actor.failed_branch("branch_deleted", Some(&name), &branch, error.audit_code());
         }
         result
@@ -2210,6 +2245,60 @@ pub(crate) async fn execute(
             audit_override_refused(name, op.target(), g, api_code(&e));
         }
         return Err(e);
+    }
+    // C33 approval queue (P1-1): enforce reviewer eligibility on every HTTP merge and
+    // cherry-pick publishing to main (including async tasks and governance merges).
+    if matches!(op, Op::Merge { .. } | Op::CherryPick { .. }) && op.target() == MAIN {
+        let source_info = ds.store.branch_info(op.source()).ok();
+        if let Err((status, code, msg)) =
+            crate::assist::check_publish_to_main(st, &ds, p, source_info.as_ref())
+        {
+            let sc = StatusCode::from_u16(status).unwrap_or(StatusCode::FORBIDDEN);
+            let e = err_code(sc, code, msg);
+            return Err(refused_override(name, &op, &o, dry_run, e));
+        }
+        if let Some(info) = source_info {
+            o.expect_source_id.get_or_insert(info.id);
+            let check_st = st.clone();
+            let check_ds = ds.clone();
+            let check_p = p.clone();
+            let source_id = info.id;
+            let prev = o.write.before_publish.take();
+            o.write.before_publish = Some(sparkles::guard::PublishHook::new(move || {
+                if let Some(prev) = &prev {
+                    (prev.0)()?;
+                }
+                let live_scratch = check_ds.store.branch_scratch_by_id(source_id)?;
+                let settings =
+                    crate::assist::try_memory_settings(&check_st, &check_ds).map_err(|msg| {
+                        Error::invalid(format!("cannot enforce sparqlUpdates policy: {msg}"))
+                    })?;
+                if crate::assist::matched_agent_policy(&check_p, &settings, |a| {
+                    a.sparql_updates == crate::assist::ConversationFacts::Review
+                })
+                .is_some()
+                {
+                    return Err(Error::NotPermitted(
+                        "sparqlUpdates review policy requires another reviewer to merge into main"
+                            .into(),
+                    ));
+                }
+                if let Some(Some(s)) = live_scratch
+                    && let Some(q) = &s.review_queue
+                    && q.kind == "sparqlUpdates"
+                    && q.target == MAIN
+                    && !check_p.is_local()
+                    && (s.creator == check_p.id()
+                        || crate::assist::principal_matches_agent_key(&check_p, &q.agent))
+                {
+                    return Err(Error::NotPermitted(
+                        "another reviewer must approve and merge this review queue into main"
+                            .into(),
+                    ));
+                }
+                Ok(())
+            }));
+        }
     }
     if let Some(a) = p.log_name() {
         o.write.author = Some(a.into());

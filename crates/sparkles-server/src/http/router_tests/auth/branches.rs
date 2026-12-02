@@ -379,6 +379,7 @@ async fn a16_grants_limited_to_branches() {
                 creator: "user:devs".into(),
                 keep: false,
                 shared_with: Vec::new(),
+                review_queue: None,
             }),
         )
         .unwrap();
@@ -398,6 +399,7 @@ async fn a16_grants_limited_to_branches() {
                 creator: "user:graphy".into(),
                 keep: false,
                 shared_with: Vec::new(),
+                review_queue: None,
             }),
         )
         .unwrap();

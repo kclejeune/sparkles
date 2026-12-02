@@ -320,6 +320,27 @@ impl Dataset {
         Ok(info)
     }
 
+    /// Rename branch `name` to `new` only while `name` resolves to `expected_id`.
+    pub fn rename_branch_id(
+        &self,
+        name: &str,
+        expected_id: uuid::Uuid,
+        new: &str,
+    ) -> Result<crate::branch::BranchInfo> {
+        let _use = self
+            .inner
+            .reference
+            .link
+            .enter()
+            .ok_or_else(|| crate::Error::invalid("the dataset is closed"))?;
+        let info = self.store().rename_branch_id(name, expected_id, new)?;
+        let mut branches = self.state().branches.lock();
+        if let Some(ds) = branches.remove(name) {
+            branches.insert(new.to_string(), ds);
+        }
+        Ok(info)
+    }
+
     /// Delete branch `name` with options, which can re-parent the branches created from
     /// it (see [`Store::delete_branch_with`](crate::store::Store::delete_branch_with)).
     pub fn delete_branch_with(&self, name: &str, o: &crate::branch::DeleteOptions) -> Result<()> {
@@ -330,6 +351,24 @@ impl Dataset {
             .enter()
             .ok_or_else(|| crate::Error::invalid("the dataset is closed"))?;
         self.store().delete_branch_with(name, o)?;
+        self.state().branches.lock().remove(name);
+        Ok(())
+    }
+
+    /// Delete branch `name` only while it resolves to `expected_id`.
+    pub fn delete_branch_with_id(
+        &self,
+        name: &str,
+        expected_id: uuid::Uuid,
+        o: &crate::branch::DeleteOptions,
+    ) -> Result<()> {
+        let _use = self
+            .inner
+            .reference
+            .link
+            .enter()
+            .ok_or_else(|| crate::Error::invalid("the dataset is closed"))?;
+        self.store().delete_branch_with_id(name, expected_id, o)?;
         self.state().branches.lock().remove(name);
         Ok(())
     }

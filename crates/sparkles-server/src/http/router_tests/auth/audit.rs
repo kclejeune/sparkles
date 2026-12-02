@@ -341,6 +341,7 @@ fn item62_audit_scratch_expiry_uses_system_actor_after_actual_deletion() {
                     creator: "user:alice".into(),
                     keep: false,
                     shared_with: Vec::new(),
+                    review_queue: None,
                 }),
             )
             .unwrap();

@@ -3674,8 +3674,12 @@
               },
               "sharedWith": {
                 "items": {
+                  "maxLength": 200,
+                  "minLength": 1,
+                  "pattern": "^(local|anonymous|(user|token|oidc|proxy):[^\\x00-\\x1f\\x7f]+)$",
                   "type": "string"
                 },
+                "maxItems": 16,
                 "type": "array"
               }
             },
@@ -3795,10 +3799,14 @@
             "type": "boolean"
           },
           "sharedWith": {
-            "description": "Principal IDs to hand a scratch branch off to for review (C33). Creator or branch `admin` only; cannot be combined with `scratch: false`.",
+            "description": "Canonical principal IDs (user:<name>, token:<id>, oidc:<sub-or-email>, proxy:<name>, anonymous, or local; at most 16) to hand a scratch branch off to for review (C33). Creator or branch `admin` only; cannot be combined with `scratch: false`.",
             "items": {
+              "maxLength": 200,
+              "minLength": 1,
+              "pattern": "^(local|anonymous|(user|token|oidc|proxy):[^\\x00-\\x1f\\x7f]+)$",
               "type": "string"
             },
+            "maxItems": 16,
             "type": "array"
           }
         },
