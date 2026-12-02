@@ -587,18 +587,34 @@ def validate_replay_fixture(replay: dict[str, Any], manifest: dict[str, Any], q0
     )
     assert conflict["expectedResponse"]["status"] == 409 and conflict["expectedResponse"]["code"] == "evidence-conflict"
 
-    # 3. Withdrawal starts from clean pre-withdrawal state, validates exact changed schema, and supplies supersedes on re-accept
+    # 3. Withdrawal starts from clean pre-withdrawal state, validates exact changed schema & contents, and supplies supersedes on re-accept
     wd = scenarios["withdraw-and-refuse-reaccept"]
     assert wd["startingState"]["withdrawalPresent"] is False, "withdrawal scenario must start before withdrawal exists"
     assert wd["startingState"]["currentDecision"] == EX_NS + "dec-001"
     wd_changed = wd["firstResponse"]["changed"]
-    assert set(wd_changed.keys()) == {"supportsAdded", "supportsEnded", "inserted", "removed"}, (
-        f"Withdrawal firstResponse.changed keys must match server Changed serializer: {set(wd_changed.keys())}"
+    assert isinstance(wd_changed, dict) and set(wd_changed.keys()) == {"supportsAdded", "supportsEnded", "inserted", "removed"}, (
+        f"Withdrawal firstResponse.changed keys must match server Changed serializer: {wd_changed!r}"
+    )
+    for k in ("supportsAdded", "supportsEnded", "inserted", "removed"):
+        assert isinstance(wd_changed[k], list), f"Withdrawal changed.{k} must be a JSON array, got {type(wd_changed[k]).__name__}"
+    assert wd_changed["supportsAdded"] == [], f"Withdrawal should not add supports: {wd_changed['supportsAdded']}"
+    assert wd_changed["inserted"] == [], f"Withdrawal should not insert projected triples: {wd_changed['inserted']}"
+    assert wd_changed["supportsEnded"] == [wd["startingState"]["liveSupport"]], (
+        f"Withdrawal changed.supportsEnded must equal [startingState.liveSupport]: {wd_changed['supportsEnded']}"
+    )
+    expected_removed = [
+        {
+            "output": manifest["sharedIds"]["graphs"]["accepted"],
+            "triple": wd["startingState"]["projectedTripleInAccepted"],
+        }
+    ]
+    assert wd_changed["removed"] == expected_removed, (
+        f"Withdrawal changed.removed mismatch:\n  actual={wd_changed['removed']}\n  expected={expected_removed}"
     )
     for bucket in ("inserted", "removed"):
         for item in wd_changed[bucket]:
-            assert set(item.keys()) == {"output", "triple"}, (
-                f"Withdrawal changed.{bucket} entries must use {{output, triple}}, got {set(item.keys())}"
+            assert isinstance(item, dict) and set(item.keys()) == {"output", "triple"}, (
+                f"Withdrawal changed.{bucket} entries must use {{output, triple}}, got {item!r}"
             )
     assert wd["replayResponse"]["replayed"] is True and wd["replayResponse"]["changedEmpty"] is True
     reaccept_dec = wd["reacceptRequest"]["decisions"][0]
@@ -856,30 +872,54 @@ def run_cli_checks(
         )
     results.append(("cli-ontology-axiom-diff", f"sparkles ontology axioms verified exact v1->v2 diff ({len(actual_added)} added, {len(actual_removed)} removed)."))
 
-    # 5. Smoke-test the exact printed Step 1 + Step 4 CLI migration sequence on a fresh scratch DB
+    # 5. Execute the exact printed Step 1 + Step 4 CLI migration commands parsed from walkthrough.sh
+    import shlex
+
+    wt_text = (ROOT / "harness/walkthrough.sh").read_text(encoding="utf-8")
+    readme_text = (ROOT / "README.md").read_text(encoding="utf-8")
+    emitted_cmds: list[str] = []
+    in_step = False
+    for raw_ln in wt_text.splitlines():
+        s_ln = raw_ln.strip()
+        if s_ln.startswith('echo "==> Step 1 ') or s_ln.startswith('echo "==> Step 4 '):
+            in_step = True
+            continue
+        if s_ln.startswith('echo "==> Step ') or s_ln == "exit 0":
+            in_step = False
+            continue
+        if in_step:
+            m = re.match(r'^echo\s+"    (sparkles .*)"$', s_ln)
+            if m:
+                cmd_str = m.group(1).replace('\\"', '"').replace("${DEMO_DIR}", str(ROOT))
+                emitted_cmds.append(cmd_str)
+    assert len(emitted_cmds) == 14, f"Expected 14 printed Step 1 + Step 4 sparkles commands in walkthrough.sh, found {len(emitted_cmds)}"
+    assert "sparkles diff --branch ontology-v2-migration commit:3 head --format patch" in readme_text, (
+        "README.md Step 7 must match the fresh-DB branch diff coordinates printed by walkthrough.sh"
+    )
+
     with tempfile.TemporaryDirectory(prefix="sparkles-demo21-mig-") as tmpdir:
         db = Path(tmpdir) / "db"
-        _run_cmd([sparkles_bin, "load", "--loc", str(db), "--graph", G_NS + "ontology", str(ROOT / "ontology/v1/ops-memory.ttl")])
-        _run_cmd([sparkles_bin, "load", "--loc", str(db), "--graph", G_NS + "shapes", str(v1_shapes)])
-        _run_cmd([sparkles_bin, "load", "--loc", str(db), "--graph", G_NS + "entities", str(entities)])
-        _run_cmd([sparkles_bin, "shacl", "--loc", str(db), "--graph", G_NS + "entities", "--shapes", str(v1_shapes)])
-        _run_cmd([sparkles_bin, "branch", "create", "--loc", str(db), "ontology-v2-migration", "--note", "Ontology v2.0.0 migration"])
-        _run_cmd([
-            sparkles_bin, "update", "--loc", str(db), "--branch", "ontology-v2-migration",
-            f"CLEAR SILENT GRAPH <{G_NS}ontology> ; CLEAR SILENT GRAPH <{G_NS}shapes>",
-        ])
-        _run_cmd([sparkles_bin, "load", "--loc", str(db), "--branch", "ontology-v2-migration", "--graph", G_NS + "ontology", str(ROOT / "ontology/v2/ops-memory.ttl")])
-        _run_cmd([sparkles_bin, "load", "--loc", str(db), "--branch", "ontology-v2-migration", "--graph", G_NS + "shapes", str(v2_shapes)])
-        _run_cmd([sparkles_bin, "load", "--loc", str(db), "--branch", "ontology-v2-migration", "--graph", G_NS + "entities", str(remediation)])
         dumped_v2 = Path(tmpdir) / "entities-v2.nt"
-        dump_proc = _run_cmd([sparkles_bin, "dump", "--loc", str(db), "--branch", "ontology-v2-migration", "--graph", G_NS + "entities", "--format", "nt"])
-        dumped_v2.write_text(dump_proc.stdout, encoding="utf-8")
-        _run_cmd([sparkles_bin, "shacl", "--data", str(dumped_v2), "--shapes", str(v2_shapes)])
-        diff_proc = _run_cmd([sparkles_bin, "diff", "--loc", str(db), "--branch", "ontology-v2-migration", "commit:3", "head", "--format", "patch"])
-        assert "TX ." in diff_proc.stdout and "TC ." in diff_proc.stdout, f"Expected RDF Patch output, got: {diff_proc.stdout}"
+        last_diff_stdout = ""
+        for raw_cmd in emitted_cmds:
+            sub_cmd = raw_cmd.replace("/tmp/ops-memory-demo", str(db)).replace("/tmp/entities-v2.nt", str(dumped_v2))
+            redir_path: Path | None = None
+            if " > " in sub_cmd:
+                left, right = sub_cmd.split(" > ", 1)
+                sub_cmd = left.strip()
+                redir_path = Path(right.strip())
+            argv = shlex.split(sub_cmd)
+            assert argv[0] == "sparkles"
+            argv[0] = sparkles_bin
+            proc = _run_cmd(argv)
+            if redir_path is not None:
+                redir_path.write_text(proc.stdout, encoding="utf-8")
+            if len(argv) > 1 and argv[1] == "diff":
+                last_diff_stdout = proc.stdout
+        assert "TX ." in last_diff_stdout and "TC ." in last_diff_stdout, f"Expected RDF Patch output from printed diff, got: {last_diff_stdout}"
         for expected_g in (G_NS + "ontology", G_NS + "shapes", G_NS + "entities"):
-            assert f"<{expected_g}>" in diff_proc.stdout, f"Migration diff missing expected graph <{expected_g}>"
-    results.append(("cli-branch-diff-smoke", "Smoke-tested printed Step 1 + Step 4 migration commands; diff covers ontology, shapes, and entities graphs."))
+            assert f"<{expected_g}>" in last_diff_stdout, f"Printed migration diff missing expected graph <{expected_g}>"
+    results.append(("cli-branch-diff-smoke", f"Executed all {len(emitted_cmds)} printed Step 1 + Step 4 commands from walkthrough.sh; diff covers ontology, shapes, and entities."))
 
     # 6. Execute forward migration + atomic inverse RDF Patch rollback in a scratch DB with all 10 managed evidence graphs
     with tempfile.TemporaryDirectory(prefix="sparkles-demo21-rollback-") as tmpdir:
@@ -892,6 +932,11 @@ def run_cli_checks(
         def dump_graph_lines(graph_iri: str) -> set[str]:
             out = _run_cmd([sparkles_bin, "dump", "--loc", str(db), "--graph", graph_iri, "--format", "nt"]).stdout
             return {ln.strip() for ln in out.splitlines() if ln.strip()}
+
+        def normalize_bnode_multiset(lines: set[str]) -> list[str]:
+            # Replace concrete blank-node labels with a canonical placeholder so structural multiset
+            # comparisons stay exact across commits while detecting any added, removed, or altered triple.
+            return sorted(re.sub(r"_:[A-Za-z0-9_.\-]+", "_:BN", ln) for ln in lines)
 
         all_10_ev_graphs = sorted(
             set(
@@ -906,6 +951,8 @@ def run_cli_checks(
         baseline_ev = {g: dump_graph_lines(g) for g in all_10_ev_graphs}
         baseline_entities = dump_graph_lines(G_NS + "entities")
         baseline_ont = dump_graph_lines(G_NS + "ontology")
+        baseline_shapes = dump_graph_lines(G_NS + "shapes")
+        baseline_shapes_norm = normalize_bnode_multiset(baseline_shapes)
 
         # Forward v2 migration (commits 5..8)
         _run_cmd([sparkles_bin, "update", "--loc", str(db), f"CLEAR SILENT GRAPH <{G_NS}ontology> ; CLEAR SILENT GRAPH <{G_NS}shapes>"])
@@ -941,19 +988,35 @@ def run_cli_checks(
         for g in all_10_ev_graphs:
             assert dump_graph_lines(g) == baseline_ev[g], f"Rollback mutated managed evidence graph <{g}>"
 
-        # Assert v1 ontology and entities restored cleanly and conform to v1 shapes
+        # Assert v1 ontology, shapes, and entities are all restored to baseline
         assert dump_graph_lines(G_NS + "entities") == baseline_entities, "Rollback did not restore v1 entities"
         assert dump_graph_lines(G_NS + "ontology") == baseline_ont, "Rollback did not restore v1 ontology"
-        _run_cmd([sparkles_bin, "shacl", "--loc", str(db), "--graph", G_NS + "entities", "--shapes", str(v1_shapes)])
+        restored_shapes = dump_graph_lines(G_NS + "shapes")
+        assert len(restored_shapes) == len(baseline_shapes), (
+            f"Rollback shapes triple count mismatch: head={len(restored_shapes)} vs baseline={len(baseline_shapes)}"
+        )
+        assert normalize_bnode_multiset(restored_shapes) == baseline_shapes_norm, "Rollback did not restore v1 shapes graph"
 
-        # Assert append-only history: commit:8 still holds v2.0.0 while head holds 1.0.0
+        # Validate entities AND v1-only failing-candidate against the STORED restored shapes graph (fails if v2 shapes remain!)
+        restored_shapes_path = Path(tmpdir) / "restored-shapes.nt"
+        restored_shapes_path.write_text("\n".join(sorted(restored_shapes)) + "\n", encoding="utf-8")
+        _run_cmd([sparkles_bin, "shacl", "--loc", str(db), "--graph", G_NS + "entities", "--shapes", str(restored_shapes_path)])
+        _run_cmd([sparkles_bin, "shacl", "--data", str(failing), "--shapes", str(restored_shapes_path)])
+
+        # Assert append-only history: commit:8 retains v2 ontology (2.0.0) AND v2 shapes (ops:escalationChannel), while head has v1 (1.0.0) and zero escalationChannel shapes
         ver_q = f"PREFIX owl: <{OWL_NS}> SELECT ?v WHERE {{ GRAPH <{G_NS}ontology> {{ ?o owl:versionInfo ?v }} }}"
         v2_at_8 = json.loads(_run_cmd([sparkles_bin, "query", "--loc", str(db), "--at", "commit:8", ver_q, "--results", "json"]).stdout)
         v1_at_head = json.loads(_run_cmd([sparkles_bin, "query", "--loc", str(db), ver_q, "--results", "json"]).stdout)
         assert [r["v"]["value"] for r in v2_at_8["results"]["bindings"]] == ["2.0.0"], f"Expected v2.0.0 retained at commit:8, got {v2_at_8}"
         assert [r["v"]["value"] for r in v1_at_head["results"]["bindings"]] == ["1.0.0"], f"Expected v1.0.0 at head after rollback, got {v1_at_head}"
 
-        # Assert competency query Q01 and Q04 still match expected manifests on the rolled-back DB
+        sh_v2_q = f"PREFIX sh: <http://www.w3.org/ns/shacl#> PREFIX ops: <{OPS_NS}> SELECT (COUNT(*) AS ?c) WHERE {{ GRAPH <{G_NS}shapes> {{ ?n sh:path ops:escalationChannel }} }}"
+        sh_cnt_at_8 = int(json.loads(_run_cmd([sparkles_bin, "query", "--loc", str(db), "--at", "commit:8", sh_v2_q, "--results", "json"]).stdout)["results"]["bindings"][0]["c"]["value"])
+        sh_cnt_at_head = int(json.loads(_run_cmd([sparkles_bin, "query", "--loc", str(db), sh_v2_q, "--results", "json"]).stdout)["results"]["bindings"][0]["c"]["value"])
+        assert sh_cnt_at_8 == 1, f"Expected v2 shapes (escalationChannel) retained at commit:8, got count={sh_cnt_at_8}"
+        assert sh_cnt_at_head == 0, f"Expected v2 shapes removed from head after rollback, got count={sh_cnt_at_head}"
+
+        # Assert competency queries Q01..Q06 match expected manifests on the rolled-back DB
         def run_db_sparql(query_text: str) -> dict[str, Any]:
             with tempfile.NamedTemporaryFile("w", suffix=".rq", encoding="utf-8", delete=False) as tf:
                 tf.write(query_text)
@@ -974,7 +1037,7 @@ def run_cli_checks(
         assert _normalize_sparql_json_rows(run_db_sparql((ROOT / "queries/Q05-conflict-and-lifecycle-audit.rq").read_text(encoding="utf-8")), q_expected["Q05"]["vars"]) == q_expected["Q05"]["rows"]
         for role_name, role_spec in q_expected["Q06"]["roles"].items():
             assert _normalize_sparql_json_rows(run_db_sparql(_inject_from_named(q06_src, role_spec["authorizedGraphs"])), q_expected["Q06"]["vars"]) == role_spec["rows"]
-    results.append(("cli-rollback-simulation", "Simulated forward v2 migration and inverse RDF Patch rollback: all 10 evidence graphs preserved, v2 retained at commit:8, v1 restored, Q01..Q06 pass."))
+    results.append(("cli-rollback-simulation", "Simulated forward v2 migration and inverse RDF Patch rollback: all 10 evidence graphs preserved, v2 ontology & shapes retained at commit:8, v1 ontology/shapes/entities restored, Q01..Q06 pass."))
 
     return results
 
@@ -1047,8 +1110,12 @@ def verify_all(run_cli: bool, require_cli: bool) -> dict[str, Any]:
     assert rollback["preservedInvariants"]["historyAppendOnly"] is True, "rollback must preserve append-only commit history"
     assert rollback["preservedInvariants"]["commit15RetainedInHistory"] is True, "rollback must retain commit 15 in history"
     mech = rollback["rollbackMechanism"].lower()
-    assert "append-only" in mech and "intact" in mech and "delete" not in mech and "discard" not in mech, (
-        f"rollbackMechanism contradicts append-only/evidence preservation guarantees: {rollback['rollbackMechanism']!r}"
+    assert (
+        all(tok in mech for tok in ("ontology", "shapes", "entities", "append-only", "intact"))
+        and "delete" not in mech
+        and "discard" not in mech
+    ), (
+        f"rollbackMechanism must cover ontology, shapes, and entities while preserving append-only history and evidence graphs: {rollback['rollbackMechanism']!r}"
     )
     assert "--format patch" in rollback["cliPreviewCommand"] and "--from" not in rollback["cliPreviewCommand"]
 

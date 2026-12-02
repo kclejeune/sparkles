@@ -345,8 +345,8 @@
     },
     {
       "path": "harness/verify_fixtures.py",
-      "bytes": 76455,
-      "sha256": "sha256:7d4aaa2823bfa11bf2ee7732f8491d5620fae3cd13fa77649a20c4ee029ebe71"
+      "bytes": 80028,
+      "sha256": "sha256:bc1ec3bb3515a87e79c09f15d9122652c47cf34617036e1fe8f87f2188cf46a7"
     },
     {
       "path": "harness/walkthrough.sh",
