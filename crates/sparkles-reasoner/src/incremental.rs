@@ -698,6 +698,7 @@ pub(crate) struct AttemptedWork {
     pub held_beside: usize,
     pub max_held: Option<usize>,
     pub delete_micros: u64,
+    pub insert_micros: u64,
     pub peak_bytes: u64,
 }
 
@@ -729,13 +730,26 @@ pub(crate) fn update_with_bounds<'a>(
         out: Update::default(),
         started: std::time::Instant::now(),
     };
+    let mut attempted_out = attempted_out;
     let changes = {
         let store = TierStore::new(c, budget);
         let mut fp = FixedPoint::with_store(TierProgram::default(), store);
         match fp.advance(&mut cx, None) {
-            Ok(ch) => ch,
+            Ok(ch) => {
+                if let Some(work) = attempted_out.as_deref_mut() {
+                    work.checked = cx.out.checked;
+                    work.visited = cx.out.visited;
+                    work.max_visits = cx.out.max_visits;
+                    work.held_beside = cx.out.held_beside;
+                    work.max_held = cx.out.max_held;
+                    work.delete_micros = cx.out.delete_micros;
+                    work.insert_micros = cx.out.insert_micros;
+                    work.peak_bytes = work.peak_bytes.max(budget.peak() as u64);
+                }
+                ch
+            }
             Err(e) => {
-                if let Some(work) = attempted_out {
+                if let Some(work) = attempted_out.as_deref_mut() {
                     work.checked = cx.out.checked;
                     work.visited = cx.out.visited;
                     work.max_visits = cx.out.max_visits;
@@ -746,6 +760,7 @@ pub(crate) fn update_with_bounds<'a>(
                     } else {
                         cx.started.elapsed().as_micros() as u64
                     };
+                    work.insert_micros = cx.out.insert_micros;
                     if let Some(d) = &fp.program.del {
                         work.checked = work.checked.max(d.search.checked);
                         if let Some(b) = &d.bound {
@@ -755,7 +770,7 @@ pub(crate) fn update_with_bounds<'a>(
                             work.max_held = Some(b.max_held());
                         }
                     }
-                    work.peak_bytes = budget.peak() as u64;
+                    work.peak_bytes = work.peak_bytes.max(budget.peak() as u64);
                 }
                 return Err(e);
             }
@@ -764,17 +779,23 @@ pub(crate) fn update_with_bounds<'a>(
     let mut out = cx.out;
     // the operator released its charge of the changes with the pass, and they stay
     // allocated until the removed facts are copied out of them
-    let change_bytes = changes.capacity() * size_of::<Change<Triple>>();
-    let mut held = Held::try_new(budget, change_bytes)?;
-    // the removed facts stay with the update, charged before their buffer is allocated
-    let n = changes.iter().filter(|ch| ch.weight < 0).count();
-    held.try_grow(n * size_of::<Triple>())?;
-    out.deleted.reserve_exact(n);
-    out.deleted
-        .extend(changes.iter().filter(|ch| ch.weight < 0).map(|ch| ch.fact));
-    drop(changes);
-    held.shrink(change_bytes);
-    out.held = Some(held);
+    let copy_deleted = (|| -> anyhow::Result<Held> {
+        let change_bytes = changes.capacity() * size_of::<Change<Triple>>();
+        let mut held = Held::try_new(budget, change_bytes)?;
+        // the removed facts stay with the update, charged before their buffer is allocated
+        let n = changes.iter().filter(|ch| ch.weight < 0).count();
+        held.try_grow(n * size_of::<Triple>())?;
+        out.deleted.reserve_exact(n);
+        out.deleted
+            .extend(changes.iter().filter(|ch| ch.weight < 0).map(|ch| ch.fact));
+        drop(changes);
+        held.shrink(change_bytes);
+        Ok(held)
+    })();
+    if let Some(work) = attempted_out {
+        work.peak_bytes = work.peak_bytes.max(budget.peak() as u64);
+    }
+    out.held = Some(copy_deleted?);
     Ok(out)
 }
 

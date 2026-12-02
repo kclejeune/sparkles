@@ -106,116 +106,186 @@ impl RuleCx<'_> {
 }
 
 /// Memory reservation tracker attached to an [`IndexedStore`] during a maintained pass.
-#[derive(Debug, Default)]
+///
+/// Charges all store growth and operator scratch reservations against a shared
+/// [`crate::budget::Budget`] so simultaneous allocations (prior sets, staged clones,
+/// operator scratch, and output sets) obey one hard byte ceiling, while isolating
+/// `max_deletion_held_bytes` strictly to the deletion phase.
+#[derive(Debug)]
 pub(crate) struct StoreBudgetTracker {
-    store_bytes: AtomicU64,
+    budget: Arc<crate::budget::Budget>,
+    store_held: Mutex<Option<crate::budget::Held>>,
     live_reserved: AtomicU64,
-    peak_reserved: AtomicU64,
-    peak_total: AtomicU64,
-    max_held_bytes: Option<u64>,
-    max_total_bytes: Option<u64>,
+    deletion_live_reserved: AtomicU64,
+    peak_deletion_reserved: AtomicU64,
+    in_deletion_phase: AtomicBool,
+    max_deletion_held_bytes: Option<u64>,
     tripped_held: AtomicBool,
     tripped_held_bytes: AtomicU64,
 }
 
+impl Drop for StoreBudgetTracker {
+    fn drop(&mut self) {
+        let rem = self.live_reserved.swap(0, Ordering::Relaxed);
+        if rem > 0 {
+            self.budget.release(rem as usize);
+        }
+    }
+}
+
+fn budget_failure_to_core(e: crate::budget::BudgetFailure, requested: u64) -> sparkles_core::Error {
+    if let Some(core) = e.core_error() {
+        return core;
+    }
+    let limit = match e {
+        crate::budget::BudgetFailure::Local(m) => m.limit as u64,
+        crate::budget::BudgetFailure::Parent { .. } => 0,
+    };
+    sparkles_core::Error::BudgetExceeded(sparkles_core::Budget {
+        kind: sparkles_core::BudgetKind::Memory,
+        limit,
+        requested,
+    })
+}
+
 impl StoreBudgetTracker {
     pub(crate) fn new(
-        initial_store_bytes: u64,
-        max_held_bytes: Option<u64>,
-        max_total_bytes: Option<u64>,
+        budget: Arc<crate::budget::Budget>,
+        initial_store_held: crate::budget::Held,
+        max_deletion_held_bytes: Option<u64>,
+        in_deletion_phase: bool,
     ) -> Arc<StoreBudgetTracker> {
         Arc::new(StoreBudgetTracker {
-            store_bytes: AtomicU64::new(initial_store_bytes),
+            budget,
+            store_held: Mutex::new(Some(initial_store_held)),
             live_reserved: AtomicU64::new(0),
-            peak_reserved: AtomicU64::new(0),
-            peak_total: AtomicU64::new(initial_store_bytes),
-            max_held_bytes,
-            max_total_bytes,
+            deletion_live_reserved: AtomicU64::new(0),
+            peak_deletion_reserved: AtomicU64::new(0),
+            in_deletion_phase: AtomicBool::new(in_deletion_phase),
+            max_deletion_held_bytes,
             tripped_held: AtomicBool::new(false),
             tripped_held_bytes: AtomicU64::new(0),
         })
     }
 
+    pub(crate) fn set_deletion_phase(&self, active: bool) {
+        self.in_deletion_phase.store(active, Ordering::Relaxed);
+    }
+
+    /// Extract the store's [`crate::budget::Held`] charge when detaching the tracker so
+    /// the surviving [`IndexedStore`] remains charged in the shared budget for its full
+    /// lifetime.
+    pub(crate) fn take_store_held(&self) -> Option<crate::budget::Held> {
+        self.store_held.lock().take()
+    }
+
+    fn admit_store_bytes(&self, bytes: u64) -> sparkles_core::Result<()> {
+        let mut guard = self.store_held.lock();
+        let Some(held) = guard.as_mut() else {
+            return Ok(());
+        };
+        let want = bytes as usize;
+        if want > held.bytes() {
+            let delta = want - held.bytes();
+            held.try_grow(delta).map_err(|e| {
+                budget_failure_to_core(e, self.budget.used().saturating_add(delta) as u64)
+            })?;
+        }
+        Ok(())
+    }
+
     fn update_store_bytes(&self, bytes: u64) -> sparkles_core::Result<()> {
-        self.store_bytes.store(bytes, Ordering::Relaxed);
-        let live = self.live_reserved.load(Ordering::Relaxed);
-        let total = bytes.saturating_add(live);
-        self.peak_total.fetch_max(total, Ordering::Relaxed);
-        if let Some(limit) = self.max_total_bytes
-            && total > limit
-        {
-            return Err(sparkles_core::Error::BudgetExceeded(
-                sparkles_core::Budget {
-                    kind: sparkles_core::BudgetKind::Memory,
-                    limit,
-                    requested: total,
-                },
-            ));
+        let mut guard = self.store_held.lock();
+        let Some(held) = guard.as_mut() else {
+            return Ok(());
+        };
+        let want = bytes as usize;
+        if want > held.bytes() {
+            let delta = want - held.bytes();
+            held.try_grow(delta).map_err(|e| {
+                budget_failure_to_core(e, self.budget.used().saturating_add(delta) as u64)
+            })?;
+        } else if want < held.bytes() {
+            held.shrink(held.bytes() - want);
         }
         Ok(())
     }
 
     fn reserve(&self, bytes: u64) -> sparkles_core::Result<()> {
-        let live = self
-            .live_reserved
-            .fetch_add(bytes, Ordering::Relaxed)
-            .saturating_add(bytes);
-        self.peak_reserved.fetch_max(live, Ordering::Relaxed);
-        let total = self
-            .store_bytes
-            .load(Ordering::Relaxed)
-            .saturating_add(live);
-        self.peak_total.fetch_max(total, Ordering::Relaxed);
-        if let Some(limit) = self.max_held_bytes
-            && live > limit
-        {
-            self.live_reserved.fetch_sub(bytes, Ordering::Relaxed);
-            self.tripped_held.store(true, Ordering::Relaxed);
-            self.tripped_held_bytes.fetch_max(live, Ordering::Relaxed);
-            return Err(sparkles_core::Error::BudgetExceeded(
-                sparkles_core::Budget {
-                    kind: sparkles_core::BudgetKind::Memory,
-                    limit,
-                    requested: live,
-                },
+        let deleting = self.in_deletion_phase.load(Ordering::Relaxed);
+        if deleting {
+            let del_live = self
+                .deletion_live_reserved
+                .fetch_add(bytes, Ordering::Relaxed)
+                .saturating_add(bytes);
+            self.peak_deletion_reserved
+                .fetch_max(del_live, Ordering::Relaxed);
+            if let Some(limit) = self.max_deletion_held_bytes
+                && del_live > limit
+            {
+                self.deletion_live_reserved
+                    .fetch_sub(bytes, Ordering::Relaxed);
+                self.tripped_held.store(true, Ordering::Relaxed);
+                self.tripped_held_bytes
+                    .fetch_max(del_live, Ordering::Relaxed);
+                return Err(sparkles_core::Error::BudgetExceeded(
+                    sparkles_core::Budget {
+                        kind: sparkles_core::BudgetKind::Memory,
+                        limit,
+                        requested: del_live,
+                    },
+                ));
+            }
+        }
+        if let Err(e) = self.budget.try_charge(bytes as usize) {
+            if deleting {
+                let _ = self.deletion_live_reserved.try_update(
+                    Ordering::Relaxed,
+                    Ordering::Relaxed,
+                    |cur| Some(cur.saturating_sub(bytes)),
+                );
+            }
+            return Err(budget_failure_to_core(
+                e,
+                self.budget.used().saturating_add(bytes as usize) as u64,
             ));
         }
-        if let Some(limit) = self.max_total_bytes
-            && total > limit
-        {
-            self.live_reserved.fetch_sub(bytes, Ordering::Relaxed);
-            return Err(sparkles_core::Error::BudgetExceeded(
-                sparkles_core::Budget {
-                    kind: sparkles_core::BudgetKind::Memory,
-                    limit,
-                    requested: total,
-                },
-            ));
-        }
+        self.live_reserved.fetch_add(bytes, Ordering::Relaxed);
         Ok(())
     }
 
     fn release(&self, bytes: u64) {
+        let mut released = 0u64;
         let _ = self
             .live_reserved
             .try_update(Ordering::Relaxed, Ordering::Relaxed, |cur| {
-                Some(cur.saturating_sub(bytes))
+                let take = cur.min(bytes);
+                released = take;
+                Some(cur - take)
             });
+        if released > 0 {
+            self.budget.release(released as usize);
+        }
+        let _ =
+            self.deletion_live_reserved
+                .try_update(Ordering::Relaxed, Ordering::Relaxed, |cur| {
+                    Some(cur.saturating_sub(bytes))
+                });
     }
 
-    pub(crate) fn peak_reserved(&self) -> u64 {
-        self.peak_reserved.load(Ordering::Relaxed)
+    pub(crate) fn peak_deletion_reserved(&self) -> u64 {
+        self.peak_deletion_reserved.load(Ordering::Relaxed)
     }
 
     pub(crate) fn peak_total(&self) -> u64 {
-        self.peak_total.load(Ordering::Relaxed)
+        self.budget.peak() as u64
     }
 
     pub(crate) fn tripped_held(&self) -> Option<(usize, usize)> {
         if self.tripped_held.load(Ordering::Relaxed) {
             Some((
                 self.tripped_held_bytes.load(Ordering::Relaxed) as usize,
-                self.max_held_bytes.unwrap_or(0) as usize,
+                self.max_deletion_held_bytes.unwrap_or(0) as usize,
             ))
         } else {
             None
@@ -223,36 +293,60 @@ impl StoreBudgetTracker {
     }
 }
 
+/// Typed limit tripped inside [`RuleRunGuard`].
+#[derive(Clone, Debug)]
+pub(crate) enum TrippedRuleLimit {
+    Inferred(crate::InferredLimitExceeded),
+    Iterations { limit: usize },
+}
+
 /// Per-pass work-limit and telemetry guard attached to [`RuleProgram`].
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub(crate) struct RuleRunGuard {
     pub max_inferred: usize,
     pub max_iterations: usize,
     pub max_deletion_visits: Option<u64>,
-    pub existing_derived: usize,
-    pub derived_seen: FxHashSet<Triple>,
+    pub live_initialized: bool,
+    pub live_derived: FxHashSet<Triple>,
     pub wave_of: FxHashMap<Triple, usize>,
+    pub guard_held: crate::budget::Held,
+    pub tracker: Option<Arc<StoreBudgetTracker>>,
     pub iterations: usize,
     pub deletion_visits: u64,
     pub checked_facts: u64,
     pub tripped_fallback: Option<crate::contract::FallbackReason>,
-    pub tripped_limit: Option<String>,
+    pub tripped_limit: Option<TrippedRuleLimit>,
 }
 
 impl RuleRunGuard {
     pub(crate) fn new(
+        budget: &Arc<crate::budget::Budget>,
+        tracker: Option<Arc<StoreBudgetTracker>>,
         max_inferred: usize,
         max_iterations: usize,
         max_deletion_visits: Option<u64>,
-        existing_derived: usize,
     ) -> Arc<Mutex<RuleRunGuard>> {
         Arc::new(Mutex::new(RuleRunGuard {
             max_inferred,
             max_iterations,
             max_deletion_visits,
-            existing_derived,
-            ..Default::default()
+            live_initialized: false,
+            live_derived: FxHashSet::default(),
+            wave_of: FxHashMap::default(),
+            guard_held: crate::budget::Held::new(budget),
+            tracker,
+            iterations: 0,
+            deletion_visits: 0,
+            checked_facts: 0,
+            tripped_fallback: None,
+            tripped_limit: None,
         }))
+    }
+
+    fn end_deletion_phase(&self) {
+        if let Some(t) = &self.tracker {
+            t.set_deletion_phase(false);
+        }
     }
 
     fn record_deletion_visit(&mut self, n: u64) -> sparkles_core::Result<()> {
@@ -270,34 +364,66 @@ impl RuleRunGuard {
         Ok(())
     }
 
+    fn charge_guard(&mut self, bytes: usize) -> sparkles_core::Result<()> {
+        self.guard_held
+            .try_grow(bytes)
+            .map_err(|e| budget_failure_to_core(e, bytes as u64))
+    }
+
     fn record_derivation(
         &mut self,
+        store: &IndexedStore,
+        held: &dyn Fn(&Triple) -> bool,
         premise: &Triple,
         derived: &Triple,
     ) -> sparkles_core::Result<()> {
+        if !self.live_initialized {
+            let mut err: Option<sparkles_core::Error> = None;
+            store.for_each(&mut |f, r| {
+                if err.is_some() || r.is_explicit() || !held(f) {
+                    return;
+                }
+                if !self.live_derived.contains(f) {
+                    if let Err(e) = self.charge_guard(size_of::<Triple>() + 8) {
+                        err = Some(e);
+                        return;
+                    }
+                    self.live_derived.insert(*f);
+                }
+            });
+            if let Some(e) = err {
+                return Err(e);
+            }
+            self.live_initialized = true;
+        }
         let wave = self.wave_of.get(premise).copied().unwrap_or(0) + 1;
-        self.wave_of.entry(*derived).or_insert(wave);
+        if !self.wave_of.contains_key(derived) {
+            self.charge_guard(size_of::<Triple>() + size_of::<usize>() + 8)?;
+            self.wave_of.insert(*derived, wave);
+        }
         if wave > self.iterations {
             self.iterations = wave;
         }
         if self.iterations > self.max_iterations {
-            let msg = format!(
+            self.tripped_limit = Some(TrippedRuleLimit::Iterations {
+                limit: self.max_iterations,
+            });
+            return Err(sparkles_core::Error::invalid(format!(
                 "iteration limit ({}) exceeded during rule evaluation",
                 self.max_iterations
-            );
-            self.tripped_limit = Some(msg.clone());
-            return Err(sparkles_core::Error::invalid(msg));
+            )));
         }
-        self.derived_seen.insert(*derived);
-        let total = self
-            .existing_derived
-            .saturating_add(self.derived_seen.len());
-        if total > self.max_inferred {
-            let msg = format!(
-                "inferred triple limit ({}) exceeded ({total} inferred)",
-                self.max_inferred
-            );
-            self.tripped_limit = Some(msg.clone());
+        if !self.live_derived.contains(derived) {
+            self.charge_guard(size_of::<Triple>() + 8)?;
+            self.live_derived.insert(*derived);
+        }
+        if self.live_derived.len() > self.max_inferred {
+            let err = crate::InferredLimitExceeded {
+                limit: self.max_inferred,
+                context: " (record fixed-point evaluation)".into(),
+            };
+            let msg = err.to_string();
+            self.tripped_limit = Some(TrippedRuleLimit::Inferred(err));
             return Err(sparkles_core::Error::invalid(msg));
         }
         Ok(())
@@ -467,6 +593,12 @@ impl FactStore<Triple, Record> for IndexedStore {
         if self.facts.contains_key(&f) {
             return Ok(false);
         }
+        if let Some(t) = &self.tracker
+            && self.facts.len() >= self.facts.capacity()
+        {
+            let projected_cap = (self.facts.capacity().max(4)).saturating_mul(2);
+            t.admit_store_bytes(projected_cap as u64 * (24 + 40 + 8 + 3 * 24))?;
+        }
         self.facts.insert(f, r);
         self.index(&f, true);
         if let Some(t) = &self.tracker {
@@ -476,6 +608,13 @@ impl FactStore<Triple, Record> for IndexedStore {
     }
 
     fn set_record(&mut self, f: Triple, r: Record) -> sparkles_core::Result<()> {
+        if !self.facts.contains_key(&f)
+            && let Some(t) = &self.tracker
+            && self.facts.len() >= self.facts.capacity()
+        {
+            let projected_cap = (self.facts.capacity().max(4)).saturating_mul(2);
+            t.admit_store_bytes(projected_cap as u64 * (24 + 40 + 8 + 3 * 24))?;
+        }
         if self.facts.insert(f, r).is_none() {
             self.index(&f, true);
         }
@@ -815,11 +954,11 @@ impl RuleProgram {
                         if let Some(t) = Self::instance(h, vars) {
                             if let Some(guard) = &self.run_guard
                                 && matches!(w, Which::New)
-                                && !store.contains(&t)
+                                && !held(&t)
                                 && (t.iter().any(|id| id.tag() == sparkles_core::id::Tag::Local)
                                     || !Self::explicit(cx, Which::New, &t)?)
                             {
-                                guard.lock().record_derivation(f, &t)?;
+                                guard.lock().record_derivation(store, held, f, &t)?;
                             }
                             out.push((t, rec))?;
                         }
@@ -963,6 +1102,9 @@ impl Program for RuleProgram {
         _held: &dyn Fn(&Triple) -> bool,
         out: &mut Sink<'_, (Triple, Record), sparkles_core::Error>,
     ) -> sparkles_core::Result<()> {
+        if let Some(guard) = &self.run_guard {
+            guard.lock().end_deletion_phase();
+        }
         for t in cx.added {
             out.push((*t, Record::EXPLICIT))?;
         }

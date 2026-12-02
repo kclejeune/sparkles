@@ -97,7 +97,6 @@ fn invoke_finish(
         method: Method::Full,
         fallback: None,
         changes: None,
-        prior_receipt: None,
     };
     let exec = pool::Exec::admit(Some(1), None, None)?;
     finish(
@@ -115,6 +114,7 @@ fn invoke_finish(
         Instant::now(),
         done,
         Laps::new(Instant::now()),
+        None,
     )
     .map(|o| o.report)
 }

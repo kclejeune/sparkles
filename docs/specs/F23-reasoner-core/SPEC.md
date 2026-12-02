@@ -690,19 +690,25 @@ edits are detected explicitly and freshness separates `Current`, `Stale` and `Un
 states without advancing across history gaps or generation boundaries. `MaintenanceMode`
 selects incremental maintenance with bounded full-recomputation fallback, pinned full
 recomputation for [F22](../F22-analysis-lifecycle.md) Phase 1, or strict incremental-only
-execution that refuses fallback with `FallbackRefused` while leaving prior cache and
-record state usable. Every fallback carries a typed `FallbackReason` with a stable code
-and preserves the existing `ReasonReport::fallback` text, while `BudgetReport` records
-peak memory, deletion visit and scratch-memory bounds, checked facts, scans and stage
-timings across incremental updates and fallbacks. `ParityConfig` provides an atomic
-pre-commit parity-verification hook that compares maintained derived output (preserving
-input blank-node identity and comparing freshly generated blank nodes up to graph
-isomorphism) and strict non-duplicate signed Z-set transitions against an independent
-bounded full recomputation at the locked snapshot. `ReasonerMaintainer` wires this
-contract directly into the exact-mode `FixedPoint<TierProgram>` materialization path
-without changing existing public APIs, translating Z-set IDs across generation-rebuilding
-bulk commits or reporting unavailability explicitly, and `RuleProgramMaintainer` provides
-a staged, rollback-safe adapter over record-based `FixedPoint<RuleProgram>` with a
-derived-only output relation. OWL classification in
+execution that refuses fallback with `FallbackRefused` while preserving prior cache
+witnesses, relation rebuild markers and record state across aborts and error paths. Every
+fallback carries a typed `FallbackReason` with a stable code and preserves the existing
+`ReasonReport::fallback` text, while `BudgetReport` records peak memory, deletion-only
+visit and scratch-memory bounds, checked facts, scans and stage timings across
+incremental updates, post-advance write failures and fallbacks. `ParityConfig` provides an
+atomic pre-commit parity-verification hook that reads the staged inferred graph
+independently from the transaction (including buffered bulk inserts), compares it against
+an independent bounded full recomputation under one shared memory budget (preserving input
+blank-node identity, placing freshly generated reference blank nodes in a disjoint
+namespace and comparing them up to depth- and step-bounded graph isomorphism) and
+validates strict non-duplicate signed Z-set transitions both pre-commit and against the
+published snapshot returned atomically by `WriteTxn::commit_with_snapshot`.
+`ReasonerMaintainer` wires this contract directly into exact-mode
+`FixedPoint<TierProgram>` materialization and SHACL-AF (enforcing total iteration ceilings
+in both maintenance and parity passes) without changing existing public APIs, translating
+Z-set IDs across generation-rebuilding bulk commits or reporting unavailability
+explicitly, and `RuleProgramMaintainer` provides a staged, rollback-safe adapter over
+record-based `FixedPoint<RuleProgram>` with live derived-only output, shared pass memory
+admission and net derived delta reporting across rebuilds. OWL classification in
 [F24](../F24-owl-classification/README.md) remains decoupled from this rule core through
 the [F21](../F21-ontology-api.md) axiom model.

@@ -280,6 +280,14 @@ pub(crate) fn derive(
         };
         let mut round = 0usize;
         loop {
+            if rounds >= opts.max_iterations {
+                bail!(
+                    "SHACL rule evaluation did not reach a fixed point within {} total iterations \
+                     ({} triples derived so far)",
+                    opts.max_iterations,
+                    g.derived_len()
+                );
+            }
             if round == cfg.max_rounds {
                 bail!(
                     "the SHACL rules of order {order} did not reach a fixed point within {} \

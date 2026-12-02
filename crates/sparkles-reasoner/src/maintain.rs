@@ -291,10 +291,14 @@ pub(crate) struct Kept {
     generalized: FxHashSet<Triple>,
     /// the generalized facts as saved with the dataset for `commit`
     saved: Option<SavedMeta>,
+    /// `true` when this entry was reconstructed from RDF triples after an abort and
+    /// therefore lacks internal relation facts; the next incremental pass must rebuild
+    /// relation facts from the program's relation part before deletion.
+    needs_relation_rebuild: bool,
 }
 
-/// Lightweight receipt allowing [`Cache`] restoration on a pre-commit abort or strict
-/// refusal after a kept closure was taken out for in-place update.
+/// Receipt allowing [`Cache`] restoration on a pre-commit abort or strict refusal after
+/// a kept closure was taken out for in-place update.
 pub(crate) struct PriorCacheReceipt {
     dataset_id: uuid::Uuid,
     branch_id: uuid::Uuid,
@@ -303,16 +307,19 @@ pub(crate) struct PriorCacheReceipt {
     inputs: Vec<GraphRef>,
     snap: Arc<Snapshot>,
     generalized_keys: Vec<[Vec<u8>; 3]>,
+    defaults: Option<crate::incremental::Defaults>,
+    witnesses: Option<Witnesses>,
     saved: Option<SavedMeta>,
 }
 
 /// Restore a prior in-memory cache entry at `receipt.snap` after an aborted update or
-/// pre-commit verification failure so a subsequent strict retry stays usable.
-pub(crate) fn restore_prior(cache: Option<&Cache>, receipt: PriorCacheReceipt) {
+/// pre-commit verification failure so a subsequent strict retry stays usable, preserving
+/// witnesses and GeoSPARQL defaults and marking internal relation facts for rebuild.
+pub(crate) fn restore_prior(cache: Option<&Cache>, mut receipt: PriorCacheReceipt) {
     let Some(cache) = cache else {
         return;
     };
-    let budget = Budget::new(None);
+    let unlimited = Budget::unlimited();
     let terms = Terms::new(receipt.snap.clone());
     let mut generalized = FxHashSet::default();
     for k in &receipt.generalized_keys {
@@ -334,15 +341,19 @@ pub(crate) fn restore_prior(cache: Option<&Cache>, receipt: PriorCacheReceipt) {
         &Changes::default(),
         &generalized,
         &ids,
-        &budget,
+        &unlimited,
     ) else {
         return;
     };
+    closure.defaults = receipt.defaults;
     if closure.settle().is_err() {
         return;
     }
     let _ = closure.graph.ensure_index(true, true);
     let _ = closure.graph.ensure_index(false, true);
+    if let Some(w) = receipt.witnesses.as_mut() {
+        let _ = w.set_budget(&unlimited);
+    }
     cache.put(Kept {
         dataset_id: receipt.dataset_id,
         branch_id: receipt.branch_id,
@@ -351,10 +362,25 @@ pub(crate) fn restore_prior(cache: Option<&Cache>, receipt: PriorCacheReceipt) {
         inputs: receipt.inputs,
         snap: receipt.snap,
         closure,
-        witnesses: None,
+        witnesses: receipt.witnesses,
         generalized,
         saved: receipt.saved,
+        needs_relation_rebuild: true,
     });
+}
+
+/// Park an unmutated `Kept` back into `cache` after resetting its budget charges to
+/// unlimited so the aborted run's budget is not pinned in the cache.
+fn return_unmutated(cache: Option<&Cache>, mut k: Kept) {
+    let Some(cache) = cache else {
+        return;
+    };
+    let unlimited = Budget::unlimited();
+    let _ = k.closure.set_budget(&unlimited);
+    if let Some(w) = k.witnesses.as_mut() {
+        let _ = w.set_budget(&unlimited);
+    }
+    cache.put(k);
 }
 
 /// The changes of the union of the input graphs and of the inferred graph between two
@@ -385,6 +411,8 @@ pub(crate) struct Previous {
     pub held: Held,
     /// rollback receipt when the closure was taken from an in-memory [`Cache`]
     pub prior_receipt: Option<PriorCacheReceipt>,
+    /// `true` when internal relation facts must be rebuilt before deletion
+    pub needs_relation_rebuild: bool,
 }
 
 /// Find the closure of the materialization at commit `since`, and the changes from
@@ -503,6 +531,38 @@ pub(crate) fn previous(
         Taken::Kept(k) => Some(*k),
     };
     if let Some(k) = kept {
+        let raw = match raw {
+            Ok(r) => r,
+            Err(reason) => {
+                if preserve_cache_on_mismatch {
+                    return_unmutated(cache, k);
+                }
+                return Err(
+                    Fallback(crate::contract::FallbackReason::DeltaUnavailable { reason }).into(),
+                );
+            }
+        };
+        let mut held = Held::new(budget);
+        if let Err(e) = held.grow(set_bytes(&k.generalized)) {
+            if preserve_cache_on_mismatch {
+                return_unmutated(cache, k);
+            }
+            return Err(e.into());
+        }
+        let cloned_witnesses = if preserve_cache_on_mismatch {
+            match k.witnesses.as_ref() {
+                Some(w) => match w.try_clone_with_budget(budget) {
+                    Ok(copy) => Some(copy),
+                    Err(e) => {
+                        return_unmutated(cache, k);
+                        return Err(e.into());
+                    }
+                },
+                None => None,
+            }
+        } else {
+            None
+        };
         let Kept {
             dataset_id: kept_ds,
             branch_id: kept_branch,
@@ -514,6 +574,7 @@ pub(crate) fn previous(
             mut witnesses,
             mut generalized,
             saved,
+            needs_relation_rebuild,
         } = k;
         let prior_receipt = preserve_cache_on_mismatch.then(|| {
             let generalized_keys: Vec<[Vec<u8>; 3]> = generalized
@@ -534,27 +595,11 @@ pub(crate) fn previous(
                 inputs: kept_inputs,
                 snap: kept_snap,
                 generalized_keys,
+                defaults: closure.defaults.clone(),
+                witnesses: cloned_witnesses,
                 saved: saved.clone(),
             }
         });
-        let raw = match raw {
-            Ok(r) => r,
-            Err(reason) => {
-                if let Some(r) = prior_receipt {
-                    restore_prior(cache, r);
-                }
-                return Err(
-                    Fallback(crate::contract::FallbackReason::DeltaUnavailable { reason }).into(),
-                );
-            }
-        };
-        let mut held = Held::new(budget);
-        if let Err(e) = held.grow(set_bytes(&generalized)) {
-            if let Some(r) = prior_receipt {
-                restore_prior(cache, r);
-            }
-            return Err(e.into());
-        }
         let moved = match closure.terms.rebase(snap.clone()) {
             Ok(m) => m,
             Err(e) => {
@@ -643,6 +688,7 @@ pub(crate) fn previous(
             saved,
             held,
             prior_receipt,
+            needs_relation_rebuild,
         });
     }
     let Some(root) = store.root() else {
@@ -693,6 +739,7 @@ pub(crate) fn previous(
         saved: Some(meta),
         held,
         prior_receipt: None,
+        needs_relation_rebuild: true,
     })
 }
 
@@ -1210,6 +1257,7 @@ pub(crate) fn keep(
         witnesses,
         generalized,
         saved,
+        needs_relation_rebuild: false,
     });
     Ok(true)
 }

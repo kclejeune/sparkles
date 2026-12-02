@@ -23,21 +23,23 @@
 //! `FixedPoint<RuleProgram>`.
 
 use crate::budget::{Budget, Held};
-use crate::fixpoint::{self, Record, RuleCx, RuleProgram, RuleRunGuard, StoreBudgetTracker};
+use crate::fixpoint::{
+    self, Record, RuleCx, RuleProgram, RuleRunGuard, StoreBudgetTracker, TrippedRuleLimit,
+};
 use crate::inputs::{GraphRef, Inputs, Resolved};
 use crate::parser::Rule;
 use crate::{
-    Cache, DEFAULT_MAX_INFERRED, Extras, INFERRED_GRAPH, InspectFn, Method, Profile, ProgressFn,
-    ReasonOptions, ReasonReport, ReasoningPool, WitnessReport,
+    Cache, DEFAULT_MAX_INFERRED, Extras, INFERRED_GRAPH, InferredLimitExceeded, InspectFn, Method,
+    Profile, ProgressFn, ReasonOptions, ReasonReport, ReasoningPool, WitnessReport,
 };
 use oxrdf::{BlankNode, GraphName, NamedNode, NamedOrBlankNode, Quad, Term, Triple};
 use sparkles_core::id::{Id, Tag};
 use sparkles_core::incr::DeltaSet;
-use sparkles_core::incr::fixpoint::FixedPoint;
+use sparkles_core::incr::fixpoint::{FactStore, FixedPoint};
 use sparkles_core::incr::footprint::{Entry as FootprintEntry, FGraph, Footprint};
 use sparkles_core::incr::prov::Provenance;
 use sparkles_core::index::Perm;
-use sparkles_core::store::{Snapshot, Store, StoreOptions};
+use sparkles_core::store::{Snapshot, Store, StoreOptions, WriteTxn};
 use sparkles_core::task::Control;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt;
@@ -353,6 +355,33 @@ pub struct TermTripleDelta {
     pub removed: Vec<Triple>,
 }
 
+/// Recursively seed `labels` with any existing allocated stored blank nodes appearing
+/// inside `term` (including nested RDF 1.2 triple terms) so `WriteTxn::encode_quad`
+/// preserves their identities across remove-and-replace edits.
+fn seed_existing_bnodes(
+    term: &Term,
+    snap: &Snapshot,
+    txn: &WriteTxn<'_>,
+    labels: &mut HashMap<String, Id>,
+) {
+    match term {
+        Term::BlankNode(b) => {
+            if !labels.contains_key(b.as_str())
+                && let Some(id) = snap.lookup_term(term)
+                && txn.bnode_allocated(id)
+            {
+                labels.insert(b.as_str().to_string(), id);
+            }
+        }
+        Term::Triple(inner) => {
+            let s_term: Term = inner.subject.clone().into();
+            seed_existing_bnodes(&s_term, snap, txn, labels);
+            seed_existing_bnodes(&inner.object, snap, txn, labels);
+        }
+        _ => {}
+    }
+}
+
 impl TermTripleDelta {
     pub fn is_empty(&self) -> bool {
         self.added.is_empty() && self.removed.is_empty()
@@ -360,10 +389,11 @@ impl TermTripleDelta {
 
     /// Apply this edit delta to `graph` of `store` in one write transaction.
     ///
-    /// Removal terms — including existing stored blank nodes decoded from `store` — are
-    /// resolved against the locked pre-edit snapshot without minting fresh blank-node
-    /// IDs, and any existing stored blank node referenced in `removed` or `added` keeps
-    /// its stored blank-node identity so remove-and-replace edits stay coherent.
+    /// Removal terms — including existing stored blank nodes decoded from `store`, whether
+    /// top-level or nested inside RDF 1.2 triple terms — are resolved against the locked
+    /// pre-edit snapshot without minting fresh blank-node IDs, and any existing stored
+    /// blank node referenced in `removed` or `added` keeps its stored blank-node identity
+    /// so remove-and-replace edits stay coherent.
     pub fn apply_to_graph(
         &self,
         store: &Store,
@@ -385,42 +415,22 @@ impl TermTripleDelta {
         for t in &self.removed {
             let s_term: Term = t.subject.clone().into();
             let p_term: Term = t.predicate.clone().into();
+            seed_existing_bnodes(&s_term, &snap, &txn, &mut labels);
+            seed_existing_bnodes(&t.object, &snap, &txn, &mut labels);
             let s_id = snap.lookup_term(&s_term);
             let p_id = snap.lookup_term(&p_term);
             let o_id = snap.lookup_term(&t.object);
-            if let Some(id) = s_id
-                && let Term::BlankNode(b) = &s_term
-                && txn.bnode_allocated(id)
-            {
-                labels.entry(b.as_str().to_string()).or_insert(id);
-            }
-            if let Some(id) = o_id
-                && let Term::BlankNode(b) = &t.object
-                && txn.bnode_allocated(id)
-            {
-                labels.entry(b.as_str().to_string()).or_insert(id);
-            }
             if let (Some(s), Some(p), Some(o), Some(g)) = (s_id, p_id, o_id, graph_id) {
                 txn.delete([s, p, o, g])?;
             }
         }
 
         for t in &self.added {
-            // Preserve existing stored blank nodes if referenced directly in `added`.
-            if let NamedOrBlankNode::BlankNode(b) = &t.subject
-                && !labels.contains_key(b.as_str())
-                && let Some(id) = snap.lookup_term(&Term::BlankNode(b.clone()))
-                && txn.bnode_allocated(id)
-            {
-                labels.insert(b.as_str().to_string(), id);
-            }
-            if let Term::BlankNode(b) = &t.object
-                && !labels.contains_key(b.as_str())
-                && let Some(id) = snap.lookup_term(&Term::BlankNode(b.clone()))
-                && txn.bnode_allocated(id)
-            {
-                labels.insert(b.as_str().to_string(), id);
-            }
+            // Preserve existing stored blank nodes (top-level or nested inside triple
+            // terms) when referenced in `added`.
+            let s_term: Term = t.subject.clone().into();
+            seed_existing_bnodes(&s_term, &snap, &txn, &mut labels);
+            seed_existing_bnodes(&t.object, &snap, &txn, &mut labels);
             let q = Quad::new(
                 t.subject.clone(),
                 t.predicate.clone(),
@@ -917,27 +927,44 @@ enum BNodeIso {
     Isomorphic,
     NotIsomorphic,
     StepBoundExceeded,
+    DepthBoundExceeded,
 }
 
 const MAX_BNODE_ISO_STEPS: usize = 100_000;
+const MAX_BNODE_ISO_DEPTH: usize = 256;
 
-fn triple_fresh_bnodes<'a>(
-    t: &'a Triple,
+fn collect_term_fresh_bnodes<'a>(
+    term: &'a Term,
     fixed_bnodes: &HashSet<BlankNode>,
-) -> impl Iterator<Item = &'a BlankNode> {
-    let s = match &t.subject {
-        NamedOrBlankNode::BlankNode(b) if !fixed_bnodes.contains(b) => Some(b),
-        _ => None,
-    };
-    let o = match &t.object {
-        Term::BlankNode(b) if !fixed_bnodes.contains(b) => Some(b),
-        _ => None,
-    };
-    s.into_iter().chain(o)
+    out: &mut Vec<&'a BlankNode>,
+) {
+    match term {
+        Term::BlankNode(b) if !fixed_bnodes.contains(b) => out.push(b),
+        Term::Triple(inner) => {
+            if let NamedOrBlankNode::BlankNode(b) = &inner.subject
+                && !fixed_bnodes.contains(b)
+            {
+                out.push(b);
+            }
+            collect_term_fresh_bnodes(&inner.object, fixed_bnodes, out);
+        }
+        _ => {}
+    }
+}
+
+fn triple_fresh_bnodes<'a>(t: &'a Triple, fixed_bnodes: &HashSet<BlankNode>) -> Vec<&'a BlankNode> {
+    let mut out = Vec::new();
+    if let NamedOrBlankNode::BlankNode(b) = &t.subject
+        && !fixed_bnodes.contains(b)
+    {
+        out.push(b);
+    }
+    collect_term_fresh_bnodes(&t.object, fixed_bnodes, &mut out);
+    out
 }
 
 fn triple_has_fresh_bnode(t: &Triple, fixed_bnodes: &HashSet<BlankNode>) -> bool {
-    triple_fresh_bnodes(t, fixed_bnodes).next().is_some()
+    !triple_fresh_bnodes(t, fixed_bnodes).is_empty()
 }
 
 /// Signature of a fresh blank node based only on ground (non-fresh) neighbours.
@@ -948,11 +975,42 @@ enum SigSlot {
     Ground(String),
 }
 
+fn term_sig_slot(term: &Term, b: &BlankNode, fixed_bnodes: &HashSet<BlankNode>) -> SigSlot {
+    match term {
+        Term::BlankNode(tb) if !fixed_bnodes.contains(tb) => {
+            if tb == b {
+                SigSlot::FreshSelf
+            } else {
+                SigSlot::FreshOther
+            }
+        }
+        Term::Triple(inner) => {
+            let mut fresh = Vec::new();
+            if let NamedOrBlankNode::BlankNode(sb) = &inner.subject
+                && !fixed_bnodes.contains(sb)
+            {
+                fresh.push(sb);
+            }
+            collect_term_fresh_bnodes(&inner.object, fixed_bnodes, &mut fresh);
+            if fresh.is_empty() {
+                SigSlot::Ground(term.to_string())
+            } else if fresh.contains(&b) {
+                SigSlot::FreshSelf
+            } else {
+                SigSlot::FreshOther
+            }
+        }
+        other => SigSlot::Ground(other.to_string()),
+    }
+}
+
+type BNodeSig = Vec<(SigSlot, String, SigSlot)>;
+
 fn bnode_ground_signature(
     b: &BlankNode,
     triples: &[&Triple],
     fixed_bnodes: &HashSet<BlankNode>,
-) -> Vec<(SigSlot, String, SigSlot)> {
+) -> BNodeSig {
     let mut sig = Vec::new();
     for t in triples {
         let s_slot = match &t.subject {
@@ -965,22 +1023,53 @@ fn bnode_ground_signature(
             }
             other => SigSlot::Ground(other.to_string()),
         };
-        let o_slot = match &t.object {
-            Term::BlankNode(ob) if !fixed_bnodes.contains(ob) => {
-                if ob == b {
-                    SigSlot::FreshSelf
-                } else {
-                    SigSlot::FreshOther
-                }
-            }
-            other => SigSlot::Ground(other.to_string()),
-        };
+        let o_slot = term_sig_slot(&t.object, b, fixed_bnodes);
         if s_slot == SigSlot::FreshSelf || o_slot == SigSlot::FreshSelf {
             sig.push((s_slot, t.predicate.as_str().to_string(), o_slot));
         }
     }
     sig.sort();
     sig
+}
+
+fn sig_approx_bytes(sig: &BNodeSig) -> usize {
+    size_of::<BNodeSig>()
+        + sig
+            .iter()
+            .map(|(s, p, o)| {
+                size_of::<(SigSlot, String, SigSlot)>()
+                    + p.len()
+                    + match s {
+                        SigSlot::Ground(g) => g.len(),
+                        _ => 0,
+                    }
+                    + match o {
+                        SigSlot::Ground(g) => g.len(),
+                        _ => 0,
+                    }
+            })
+            .sum::<usize>()
+}
+
+fn map_term(term: &Term, mapping: &HashMap<&BlankNode, &BlankNode>) -> Term {
+    match term {
+        Term::BlankNode(b) => match mapping.get(b) {
+            Some(mapped) => Term::BlankNode((*mapped).clone()),
+            None => term.clone(),
+        },
+        Term::Triple(inner) => {
+            let s = match &inner.subject {
+                NamedOrBlankNode::BlankNode(b) => match mapping.get(b) {
+                    Some(mapped) => NamedOrBlankNode::BlankNode((*mapped).clone()),
+                    None => inner.subject.clone(),
+                },
+                other => other.clone(),
+            };
+            let o = map_term(&inner.object, mapping);
+            Term::Triple(Box::new(Triple::new(s, inner.predicate.clone(), o)))
+        }
+        other => other.clone(),
+    }
 }
 
 fn map_triple(t: &Triple, mapping: &HashMap<&BlankNode, &BlankNode>) -> Option<Triple> {
@@ -991,32 +1080,39 @@ fn map_triple(t: &Triple, mapping: &HashMap<&BlankNode, &BlankNode>) -> Option<T
         },
         other => other.clone(),
     };
-    let o = match &t.object {
-        Term::BlankNode(b) => match mapping.get(b) {
-            Some(mapped) => Term::BlankNode((*mapped).clone()),
-            None => t.object.clone(),
-        },
-        other => other.clone(),
-    };
+    let o = map_term(&t.object, mapping);
     Some(Triple::new(s, t.predicate.clone(), o))
 }
 
-fn check_bnode_isomorphism(
+fn charge_opt(held: &mut Option<Held>, bytes: usize) -> anyhow::Result<()> {
+    if let Some(h) = held.as_mut() {
+        h.try_grow(bytes)?;
+    }
+    Ok(())
+}
+
+fn check_bnode_isomorphism_budgeted(
     maintained: &[&Triple],
     reference: &[&Triple],
     fixed_bnodes: &HashSet<BlankNode>,
-) -> BNodeIso {
+    budget: Option<&Arc<Budget>>,
+) -> anyhow::Result<BNodeIso> {
     if maintained.is_empty() && reference.is_empty() {
-        return BNodeIso::Isomorphic;
+        return Ok(BNodeIso::Isomorphic);
     }
     if maintained.len() != reference.len() {
-        return BNodeIso::NotIsomorphic;
+        return Ok(BNodeIso::NotIsomorphic);
     }
+    let mut iso_held = budget.map(Held::new);
+
     let m_nodes: Vec<&BlankNode> = {
         let mut s = HashSet::new();
         for t in maintained {
             for b in triple_fresh_bnodes(t, fixed_bnodes) {
-                s.insert(b);
+                if !s.contains(b) {
+                    charge_opt(&mut iso_held, size_of::<&BlankNode>() * 2 + 16)?;
+                    s.insert(b);
+                }
             }
         }
         let mut v: Vec<&BlankNode> = s.into_iter().collect();
@@ -1027,7 +1123,10 @@ fn check_bnode_isomorphism(
         let mut s = HashSet::new();
         for t in reference {
             for b in triple_fresh_bnodes(t, fixed_bnodes) {
-                s.insert(b);
+                if !s.contains(b) {
+                    charge_opt(&mut iso_held, size_of::<&BlankNode>() * 2 + 16)?;
+                    s.insert(b);
+                }
             }
         }
         let mut v: Vec<&BlankNode> = s.into_iter().collect();
@@ -1035,43 +1134,74 @@ fn check_bnode_isomorphism(
         v
     };
     if m_nodes.len() != r_nodes.len() {
-        return BNodeIso::NotIsomorphic;
+        return Ok(BNodeIso::NotIsomorphic);
+    }
+    if m_nodes.len() > MAX_BNODE_ISO_DEPTH {
+        return Ok(BNodeIso::DepthBoundExceeded);
     }
 
-    let mut r_by_sig: BTreeMap<Vec<(SigSlot, String, SigSlot)>, Vec<&BlankNode>> = BTreeMap::new();
+    // Group reference blank nodes by ground signature into an indexed table so each
+    // maintained node references its candidate group by index (O(N) space, never cloning
+    // shared candidate lists per maintained node).
+    let mut sig_to_group: BTreeMap<BNodeSig, usize> = BTreeMap::new();
+    let mut r_groups: Vec<Vec<&BlankNode>> = Vec::new();
     for &rb in &r_nodes {
         let sig = bnode_ground_signature(rb, reference, fixed_bnodes);
-        r_by_sig.entry(sig).or_default().push(rb);
+        if let Some(&gid) = sig_to_group.get(&sig) {
+            charge_opt(&mut iso_held, size_of::<&BlankNode>())?;
+            r_groups[gid].push(rb);
+        } else {
+            charge_opt(
+                &mut iso_held,
+                sig_approx_bytes(&sig) + size_of::<Vec<&BlankNode>>() + size_of::<&BlankNode>(),
+            )?;
+            let gid = r_groups.len();
+            sig_to_group.insert(sig, gid);
+            r_groups.push(vec![rb]);
+        }
     }
 
-    let mut m_order: Vec<(&BlankNode, Vec<&BlankNode>)> = Vec::with_capacity(m_nodes.len());
+    charge_opt(
+        &mut iso_held,
+        m_nodes.len() * size_of::<(&BlankNode, usize)>(),
+    )?;
+    let mut m_order: Vec<(&BlankNode, usize)> = Vec::with_capacity(m_nodes.len());
     for &mb in &m_nodes {
         let sig = bnode_ground_signature(mb, maintained, fixed_bnodes);
-        let Some(cands) = r_by_sig.get(&sig) else {
-            return BNodeIso::NotIsomorphic;
+        let Some(&gid) = sig_to_group.get(&sig) else {
+            return Ok(BNodeIso::NotIsomorphic);
         };
-        m_order.push((mb, cands.clone()));
+        m_order.push((mb, gid));
     }
+    drop(sig_to_group);
     // Assign most-constrained blank nodes first to minimize branching.
-    m_order.sort_by_key(|(_, cands)| cands.len());
+    m_order.sort_by_key(|(_, gid)| r_groups[*gid].len());
 
-    // Precompute incident triples for each maintained fresh blank node.
+    // Precompute incident triples for each maintained fresh blank node, charging scratch.
     let mut incident: HashMap<&BlankNode, Vec<&Triple>> = HashMap::new();
     for &t in maintained {
         for b in triple_fresh_bnodes(t, fixed_bnodes) {
+            charge_opt(&mut iso_held, size_of::<&Triple>() + 8)?;
             incident.entry(b).or_default().push(t);
         }
     }
+    charge_opt(
+        &mut iso_held,
+        reference.len() * (size_of::<&Triple>() + 8)
+            + m_order.len()
+                * (size_of::<(&BlankNode, &BlankNode)>() + size_of::<&BlankNode>() + 16),
+    )?;
     let ref_set: HashSet<&Triple> = reference.iter().copied().collect();
 
-    let mut mapping: HashMap<&BlankNode, &BlankNode> = HashMap::new();
-    let mut used_ref: HashSet<&BlankNode> = HashSet::new();
+    let mut mapping: HashMap<&BlankNode, &BlankNode> = HashMap::with_capacity(m_order.len());
+    let mut used_ref: HashSet<&BlankNode> = HashSet::with_capacity(m_order.len());
     let mut steps = 0usize;
 
     #[allow(clippy::too_many_arguments)]
     fn dfs<'a>(
         idx: usize,
-        m_order: &[(&'a BlankNode, Vec<&'a BlankNode>)],
+        m_order: &[(&'a BlankNode, usize)],
+        r_groups: &[Vec<&'a BlankNode>],
         incident: &HashMap<&'a BlankNode, Vec<&'a Triple>>,
         ref_set: &HashSet<&'a Triple>,
         fixed_bnodes: &HashSet<BlankNode>,
@@ -1082,8 +1212,11 @@ fn check_bnode_isomorphism(
         if idx == m_order.len() {
             return BNodeIso::Isomorphic;
         }
-        let (mb, cands) = &m_order[idx];
-        for &rb in cands {
+        if idx >= MAX_BNODE_ISO_DEPTH {
+            return BNodeIso::DepthBoundExceeded;
+        }
+        let (mb, gid) = m_order[idx];
+        for &rb in &r_groups[gid] {
             if used_ref.contains(rb) {
                 continue;
             }
@@ -1097,8 +1230,9 @@ fn check_bnode_isomorphism(
             let mut consistent = true;
             if let Some(inc) = incident.get(mb) {
                 for &t in inc {
-                    let all_mapped =
-                        triple_fresh_bnodes(t, fixed_bnodes).all(|b| mapping.contains_key(b));
+                    let all_mapped = triple_fresh_bnodes(t, fixed_bnodes)
+                        .iter()
+                        .all(|b| mapping.contains_key(b));
                     if all_mapped
                         && let Some(mt) = map_triple(t, mapping)
                         && !ref_set.contains(&mt)
@@ -1112,6 +1246,7 @@ fn check_bnode_isomorphism(
                 match dfs(
                     idx + 1,
                     m_order,
+                    r_groups,
                     incident,
                     ref_set,
                     fixed_bnodes,
@@ -1121,6 +1256,7 @@ fn check_bnode_isomorphism(
                 ) {
                     BNodeIso::Isomorphic => return BNodeIso::Isomorphic,
                     BNodeIso::StepBoundExceeded => return BNodeIso::StepBoundExceeded,
+                    BNodeIso::DepthBoundExceeded => return BNodeIso::DepthBoundExceeded,
                     BNodeIso::NotIsomorphic => {}
                 }
             }
@@ -1130,16 +1266,19 @@ fn check_bnode_isomorphism(
         BNodeIso::NotIsomorphic
     }
 
-    dfs(
+    let result = dfs(
         0,
         &m_order,
+        &r_groups,
         &incident,
         &ref_set,
         fixed_bnodes,
         &mut mapping,
         &mut used_ref,
         &mut steps,
-    )
+    );
+    drop(iso_held);
+    Ok(result)
 }
 
 /// Compare two decoded RDF graphs (`maintained` vs `reference`) for exact parity,
@@ -1156,6 +1295,37 @@ pub fn verify_rdf_graph_parity(
     max_diff_samples: usize,
     zset_mismatch: Option<String>,
 ) -> ParityReport {
+    verify_rdf_graph_parity_budgeted(
+        maintained,
+        reference,
+        fixed_bnodes,
+        reported_count,
+        reference_epoch,
+        reference_budget,
+        max_diff_samples,
+        zset_mismatch,
+        None,
+    )
+    .expect("unbudgeted parity comparison cannot fail memory admission")
+}
+
+#[allow(clippy::too_many_arguments)]
+fn verify_rdf_graph_parity_budgeted(
+    maintained: &HashSet<Triple>,
+    reference: &HashSet<Triple>,
+    fixed_bnodes: &HashSet<BlankNode>,
+    reported_count: u64,
+    reference_epoch: DerivationEpoch,
+    reference_budget: BudgetReport,
+    max_diff_samples: usize,
+    zset_mismatch: Option<String>,
+    budget: Option<&Arc<Budget>>,
+) -> anyhow::Result<ParityReport> {
+    let mut scratch_held = budget.map(Held::new);
+    charge_opt(
+        &mut scratch_held,
+        (maintained.len() + reference.len()) * (size_of::<&Triple>() + 8),
+    )?;
     let mut m_ground: HashSet<&Triple> = HashSet::new();
     let mut m_fresh: Vec<&Triple> = Vec::new();
     for t in maintained {
@@ -1193,7 +1363,7 @@ pub fn verify_rdf_graph_parity(
     }
 
     let mut unsupported_reason = None;
-    match check_bnode_isomorphism(&m_fresh, &r_fresh, fixed_bnodes) {
+    match check_bnode_isomorphism_budgeted(&m_fresh, &r_fresh, fixed_bnodes, budget)? {
         BNodeIso::Isomorphic => {}
         BNodeIso::NotIsomorphic => {
             for t in &m_fresh {
@@ -1216,7 +1386,15 @@ pub fn verify_rdf_graph_parity(
                 r_fresh.len()
             ));
         }
+        BNodeIso::DepthBoundExceeded => {
+            unsupported_reason = Some(format!(
+                "blank-node graph isomorphism exceeded {MAX_BNODE_ISO_DEPTH} recursion depth ({} maintained, {} reference fresh-bnode triples)",
+                m_fresh.len(),
+                r_fresh.len()
+            ));
+        }
     }
+    drop(scratch_held);
 
     let maintained_count = maintained.len() as u64;
     let reference_count = reference.len() as u64;
@@ -1237,14 +1415,14 @@ pub fn verify_rdf_graph_parity(
         count_mismatch,
         zset_mismatch,
     });
-    ParityReport {
+    Ok(ParityReport {
         checked: true,
         passed,
         reference_epoch,
         reference_budget,
         mismatch,
         unsupported_reason,
-    }
+    })
 }
 
 fn triple_approx_bytes(t: &Triple) -> usize {
@@ -1265,29 +1443,157 @@ fn triple_approx_bytes(t: &Triple) -> usize {
 /// Read the triples currently materialized in [`INFERRED_GRAPH`] at `snap` as decoded
 /// [`Triple`] values.
 pub fn read_inferred_triples_typed(snap: &Snapshot) -> anyhow::Result<HashSet<Triple>> {
-    read_inferred_triples_budgeted(snap, None)
+    Ok(read_inferred_triples_budgeted(snap, None)?.0)
 }
 
 pub(crate) fn read_inferred_triples_budgeted(
     snap: &Snapshot,
     budget: Option<&Arc<Budget>>,
-) -> anyhow::Result<HashSet<Triple>> {
-    let Some(g) = snap.lookup_iri(INFERRED_GRAPH) else {
-        return Ok(HashSet::new());
-    };
+) -> anyhow::Result<(HashSet<Triple>, Option<Held>)> {
     let mut held = budget.map(Held::new);
+    let Some(g) = snap.lookup_iri(INFERRED_GRAPH) else {
+        return Ok((HashSet::new(), held));
+    };
     let mut out = HashSet::new();
     for k in snap.scan_keys(Perm::Gspo, &[g.0])? {
         let q = snap
             .quad_to_terms(&Perm::Gspo.to_quad(&k))
             .ok_or_else(|| anyhow::anyhow!("inferred quad could not be decoded at snapshot"))?;
         let t = Triple::new(q.subject, q.predicate, q.object);
-        if let Some(h) = held.as_mut() {
-            h.try_grow(triple_approx_bytes(&t))?;
+        if !out.contains(&t) {
+            charge_opt(&mut held, triple_approx_bytes(&t))?;
+            out.insert(t);
         }
-        out.insert(t);
     }
-    Ok(out)
+    Ok((out, held))
+}
+
+/// Independently read the staged [`INFERRED_GRAPH`] triples directly from `txn`,
+/// combining `txn.view()` (base + transactional delta) with any buffered bulk inserts in
+/// `txn.staged_bulk_quads()`, and returning the [`Held`] guard so the set stays charged
+/// for its full lifetime.
+pub(crate) fn read_staged_inferred_triples_budgeted(
+    txn: &WriteTxn<'_>,
+    budget: Option<&Arc<Budget>>,
+) -> anyhow::Result<(HashSet<Triple>, Option<Held>)> {
+    let view = txn.view();
+    let mut held = budget.map(Held::new);
+    let Some(g) = view.lookup_iri(INFERRED_GRAPH) else {
+        return Ok((HashSet::new(), held));
+    };
+    let mut out = HashSet::new();
+    for k in view.scan_keys(Perm::Gspo, &[g.0])? {
+        let q = view
+            .quad_to_terms(&Perm::Gspo.to_quad(&k))
+            .ok_or_else(|| anyhow::anyhow!("staged inferred quad could not be decoded"))?;
+        let t = Triple::new(q.subject, q.predicate, q.object);
+        if !out.contains(&t) {
+            charge_opt(&mut held, triple_approx_bytes(&t))?;
+            out.insert(t);
+        }
+    }
+    for q_ids in txn.staged_bulk_quads() {
+        if q_ids[3] != g {
+            continue;
+        }
+        let q = view
+            .quad_to_terms(q_ids)
+            .ok_or_else(|| anyhow::anyhow!("staged bulk inferred quad could not be decoded"))?;
+        let t = Triple::new(q.subject, q.predicate, q.object);
+        if !out.contains(&t) {
+            charge_opt(&mut held, triple_approx_bytes(&t))?;
+            out.insert(t);
+        }
+    }
+    Ok((out, held))
+}
+
+/// Validate that every emitted snapshot-ID Z-set entry decodes cleanly in `snap`, matches
+/// `expected` one-to-one with no duplicates, and agrees with `INFERRED_GRAPH` membership
+/// in `snap` (`+1` present, `-1` absent).
+pub(crate) fn validate_emitted_zset_in_snapshot(
+    snap: &Snapshot,
+    zset: &[TripleZSetEntry],
+    expected: &[(Triple, i64)],
+) -> anyhow::Result<Option<String>> {
+    if zset.len() != expected.len() {
+        return Ok(Some(format!(
+            "emitted zset length {} does not match verified transition length {}",
+            zset.len(),
+            expected.len()
+        )));
+    }
+    let expected_map: HashMap<&Triple, i64> = expected.iter().map(|(t, w)| (t, *w)).collect();
+    let inferred_g = snap.lookup_iri(INFERRED_GRAPH);
+    let mut seen: HashSet<Triple> = HashSet::with_capacity(zset.len());
+    for &(ids, weight) in zset {
+        let Some(s_term) = snap.term(ids[0]) else {
+            return Ok(Some(format!(
+                "emitted zset subject id {:?} missing from published generation",
+                ids[0]
+            )));
+        };
+        let Some(p_term) = snap.term(ids[1]) else {
+            return Ok(Some(format!(
+                "emitted zset predicate id {:?} missing from published generation",
+                ids[1]
+            )));
+        };
+        let Some(o_term) = snap.term(ids[2]) else {
+            return Ok(Some(format!(
+                "emitted zset object id {:?} missing from published generation",
+                ids[2]
+            )));
+        };
+        let s = match s_term {
+            Term::NamedNode(n) => NamedOrBlankNode::NamedNode(n),
+            Term::BlankNode(b) => NamedOrBlankNode::BlankNode(b),
+            other => {
+                return Ok(Some(format!(
+                    "emitted zset triple has non-subject term {other}"
+                )));
+            }
+        };
+        let Term::NamedNode(p) = p_term else {
+            return Ok(Some(format!(
+                "emitted zset triple has non-IRI predicate {p_term}"
+            )));
+        };
+        let triple = Triple::new(s, p, o_term);
+        if !seen.insert(triple.clone()) {
+            return Ok(Some(format!(
+                "emitted zset contained duplicate triple {triple} in published generation"
+            )));
+        }
+        match expected_map.get(&triple).copied() {
+            Some(ew) if ew == weight => {}
+            Some(ew) => {
+                return Ok(Some(format!(
+                    "emitted zset weight {weight} for {triple} did not match verified weight {ew}"
+                )));
+            }
+            None => {
+                return Ok(Some(format!(
+                    "emitted zset triple {triple} (weight {weight}) was not in verified transition"
+                )));
+            }
+        }
+        let present = match inferred_g {
+            Some(g) => snap.contains(&[ids[0], ids[1], ids[2], g])?,
+            None => false,
+        };
+        if weight == 1 && !present {
+            return Ok(Some(format!(
+                "emitted zset +1 triple {triple} is absent from published INFERRED_GRAPH"
+            )));
+        }
+        if weight == -1 && present {
+            return Ok(Some(format!(
+                "emitted zset -1 triple {triple} is still present in published INFERRED_GRAPH"
+            )));
+        }
+    }
+    Ok(None)
 }
 
 /// Read the triples currently materialized in [`INFERRED_GRAPH`] at `snap` as canonical
@@ -1309,38 +1615,60 @@ pub fn verify_triple_zset_transition(
     post: &HashSet<Triple>,
     zset: &[(Triple, i64)],
 ) -> Option<String> {
-    let mut expected = pre.clone();
+    verify_triple_zset_transition_budgeted(pre, post, zset, None)
+        .expect("unbudgeted zset transition check cannot fail memory admission")
+}
+
+fn verify_triple_zset_transition_budgeted(
+    pre: &HashSet<Triple>,
+    post: &HashSet<Triple>,
+    zset: &[(Triple, i64)],
+    budget: Option<&Arc<Budget>>,
+) -> anyhow::Result<Option<String>> {
+    let mut scratch = budget.map(Held::new);
+    let mut expected = HashSet::with_capacity(pre.len());
+    for t in pre {
+        charge_opt(&mut scratch, triple_approx_bytes(t))?;
+        expected.insert(t.clone());
+    }
     let mut seen: HashSet<Triple> = HashSet::new();
     for (t, weight) in zset {
-        if !seen.insert(t.clone()) {
-            return Some(format!("zset emitted duplicate transition for {t}"));
+        if !seen.contains(t) {
+            charge_opt(&mut scratch, triple_approx_bytes(t))?;
+            seen.insert(t.clone());
+        } else {
+            return Ok(Some(format!("zset emitted duplicate transition for {t}")));
         }
         match *weight {
             1 => {
-                if !expected.insert(t.clone()) {
-                    return Some(format!(
+                if expected.contains(t) {
+                    return Ok(Some(format!(
                         "zset added triple already present before update: {t}"
-                    ));
+                    )));
                 }
+                charge_opt(&mut scratch, triple_approx_bytes(t))?;
+                expected.insert(t.clone());
             }
             -1 => {
                 if !expected.remove(t) {
-                    return Some(format!("zset removed triple absent before update: {t}"));
+                    return Ok(Some(format!(
+                        "zset removed triple absent before update: {t}"
+                    )));
                 }
             }
             w => {
-                return Some(format!("zset emitted unexpected weight {w} for {t}"));
+                return Ok(Some(format!("zset emitted unexpected weight {w} for {t}")));
             }
         }
     }
     if expected != *post {
         let extra = expected.difference(post).count();
         let missing = post.difference(&expected).count();
-        return Some(format!(
+        return Ok(Some(format!(
             "zset transition diverged from inferred graph (extra={extra}, missing={missing})"
-        ));
+        )));
     }
-    None
+    Ok(None)
 }
 
 /// Check that applying `zset` (weights `+1` and `-1` decoded at `snap`) to `pre` yields
@@ -1415,11 +1743,38 @@ pub fn verify_zset_transition(
     Ok(None)
 }
 
-fn collect_input_bnodes(
+fn collect_term_bnodes(
+    term: &Term,
+    out: &mut HashSet<BlankNode>,
+    held: &mut Option<Held>,
+) -> anyhow::Result<()> {
+    match term {
+        Term::BlankNode(b) => {
+            if !out.contains(b) {
+                charge_opt(held, size_of::<BlankNode>() + b.as_str().len() + 16)?;
+                out.insert(b.clone());
+            }
+        }
+        Term::Triple(inner) => {
+            if let NamedOrBlankNode::BlankNode(b) = &inner.subject
+                && !out.contains(b)
+            {
+                charge_opt(held, size_of::<BlankNode>() + b.as_str().len() + 16)?;
+                out.insert(b.clone());
+            }
+            collect_term_bnodes(&inner.object, out, held)?;
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+fn collect_input_bnodes_budgeted(
     snap: &Snapshot,
     inputs: &Inputs,
     profile: &Profile,
-) -> anyhow::Result<HashSet<BlankNode>> {
+    budget: Option<&Arc<Budget>>,
+) -> anyhow::Result<(HashSet<BlankNode>, Option<Held>)> {
     let resolved = crate::inputs::resolve(snap, inputs);
     let mut graphs = resolved.watched();
     if let Profile::ShaclAf(cfg) = profile {
@@ -1434,44 +1789,74 @@ fn collect_input_bnodes(
             }
         }
     }
+    let mut held = budget.map(Held::new);
     let mut out = HashSet::new();
     for g in &graphs {
         if let Some(gid) = g.id(snap) {
             for k in snap.scan_keys(Perm::Gspo, &[gid.0])? {
                 let q = Perm::Gspo.to_quad(&k);
                 for id in [q[0], q[2]] {
-                    if id.tag() == Tag::BNode
-                        && let Some(Term::BlankNode(b)) = snap.term(id)
+                    if matches!(id.tag(), Tag::BNode | Tag::Vocab | Tag::Delta)
+                        && let Some(term) = snap.term(id)
+                        && matches!(term, Term::BlankNode(_) | Term::Triple(_))
                     {
-                        out.insert(b);
+                        collect_term_bnodes(&term, &mut out, &mut held)?;
                     }
                 }
             }
         }
     }
-    Ok(out)
+    Ok((out, held))
 }
 
-fn remap_triple_bnodes(t: Triple, map: &HashMap<String, BlankNode>) -> Triple {
+fn remap_term_bnodes(term: Term, map: &HashMap<String, BlankNode>, fresh_prefix: &str) -> Term {
+    match term {
+        Term::BlankNode(b) => match map.get(b.as_str()) {
+            Some(orig) => Term::BlankNode(orig.clone()),
+            None => Term::BlankNode(BlankNode::new_unchecked(format!(
+                "{fresh_prefix}{}",
+                b.as_str()
+            ))),
+        },
+        Term::Triple(inner) => {
+            let inner = *inner;
+            let s = match inner.subject {
+                NamedOrBlankNode::BlankNode(b) => match map.get(b.as_str()) {
+                    Some(orig) => NamedOrBlankNode::BlankNode(orig.clone()),
+                    None => NamedOrBlankNode::BlankNode(BlankNode::new_unchecked(format!(
+                        "{fresh_prefix}{}",
+                        b.as_str()
+                    ))),
+                },
+                other => other,
+            };
+            let o = remap_term_bnodes(inner.object, map, fresh_prefix);
+            Term::Triple(Box::new(Triple::new(s, inner.predicate, o)))
+        }
+        other => other,
+    }
+}
+
+fn remap_triple_bnodes(t: Triple, map: &HashMap<String, BlankNode>, fresh_prefix: &str) -> Triple {
     let s = match t.subject {
         NamedOrBlankNode::BlankNode(b) => match map.get(b.as_str()) {
             Some(orig) => NamedOrBlankNode::BlankNode(orig.clone()),
-            None => NamedOrBlankNode::BlankNode(b),
+            None => NamedOrBlankNode::BlankNode(BlankNode::new_unchecked(format!(
+                "{fresh_prefix}{}",
+                b.as_str()
+            ))),
         },
         other => other,
     };
-    let o = match t.object {
-        Term::BlankNode(b) => match map.get(b.as_str()) {
-            Some(orig) => Term::BlankNode(orig.clone()),
-            None => Term::BlankNode(b),
-        },
-        other => other,
-    };
+    let o = remap_term_bnodes(t.object, map, fresh_prefix);
     Triple::new(s, t.predicate, o)
 }
 
 /// Compute the independent bounded full-recomputation reference triple set and budget at
-/// `snap`, charging copy and reference set allocations against `limits.max_memory_bytes`.
+/// `snap`, charging input blank nodes, SHACL-AF isolated copies, reference derivation
+/// (against remaining `ref_budget` headroom), and the returned triple set so every live
+/// owner stays charged for its full lifetime.
+#[allow(clippy::type_complexity)]
 fn compute_reference_triples(
     exec: Option<&crate::pool::Exec>,
     snap: &Arc<Snapshot>,
@@ -1480,23 +1865,25 @@ fn compute_reference_triples(
     inputs: &Inputs,
     limits: &ParityLimits,
     ref_budget: &Arc<Budget>,
-) -> anyhow::Result<(HashSet<Triple>, BudgetReport, HashSet<BlankNode>)> {
-    let fixed_bnodes = collect_input_bnodes(snap, inputs, profile)?;
-    let opts = ReasonOptions {
-        inputs: inputs.clone(),
-        max_memory: limits.max_memory_bytes,
-        max_inferred: limits.max_inferred,
-        max_iterations: limits.max_iterations,
-        ..ReasonOptions::default()
-    };
-    let mut ref_held = Held::new(ref_budget);
-    let (reference, ref_report) = match profile {
+) -> anyhow::Result<(
+    HashSet<Triple>,
+    Held,
+    BudgetReport,
+    HashSet<BlankNode>,
+    Option<Held>,
+)> {
+    let (fixed_bnodes, fixed_held) =
+        collect_input_bnodes_budgeted(snap, inputs, profile, Some(ref_budget))?;
+    let (reference, ref_held, ref_report) = match profile {
         Profile::ShaclAf(cfg) => {
             // SHACL-AF materializes inside a write transaction to intern computed terms;
             // isolate the reference recomputation in a private in-memory store copied
             // from the exact watched graphs of `snap`, charging copied quads to
-            // `ref_budget` and preserving original input blank-node identities via the
-            // reverse label map.
+            // `ref_budget` while the isolated store is live, preserving input blank-node
+            // identities via the reverse label map, and placing freshly generated
+            // reference blank nodes into a namespace guaranteed disjoint from preserved
+            // input labels.
+            let mut iso_held = Held::new(ref_budget);
             let isolated = Store::in_memory(StoreOptions::default());
             let resolved = crate::inputs::resolve(snap, inputs);
             let mut graphs = resolved.watched();
@@ -1518,7 +1905,7 @@ fn compute_reference_triples(
                         let q = snap.quad_to_terms(&Perm::Gspo.to_quad(&k)).ok_or_else(|| {
                             anyhow::anyhow!("input quad could not be decoded at snapshot")
                         })?;
-                        ref_held.try_grow(size_of::<Quad>() + 64)?;
+                        iso_held.try_grow(size_of::<Quad>() + 64)?;
                         let encoded = txn.encode_quad(&q, &mut labels)?;
                         txn.insert(encoded)?;
                     }
@@ -1534,36 +1921,75 @@ fn compute_reference_triples(
                     )
                 })
                 .collect();
+            // Share the single `ref_budget` ceiling by passing only remaining headroom
+            // into the reference derivation pass.
+            let remaining_mem = limits.max_memory_bytes.map(|_| ref_budget.available());
+            let opts = ReasonOptions {
+                inputs: inputs.clone(),
+                max_memory: remaining_mem,
+                max_inferred: limits.max_inferred,
+                max_iterations: limits.max_iterations,
+                ..ReasonOptions::default()
+            };
             let rep = match exec {
                 Some(exec) => {
                     crate::materialize_with_exec(exec, &isolated, profile, extras, &opts)?
                 }
                 None => crate::materialize_with(&isolated, profile, extras, &opts)?,
             };
-            let raw_triples =
+            let (raw_triples, raw_held) =
                 read_inferred_triples_budgeted(&isolated.snapshot(), Some(ref_budget))?;
-            let mapped: HashSet<Triple> = raw_triples
-                .into_iter()
-                .map(|t| remap_triple_bnodes(t, &reverse_bnodes))
-                .collect();
-            (mapped, rep)
+            drop(isolated);
+            drop(iso_held);
+            let mut fresh_prefix = String::from("__sparkles_ref_fresh_");
+            while fixed_bnodes
+                .iter()
+                .any(|b| b.as_str().starts_with(&fresh_prefix))
+            {
+                fresh_prefix.push('_');
+            }
+            let mut mapped_held = Held::new(ref_budget);
+            let mut mapped = HashSet::with_capacity(raw_triples.len());
+            for t in raw_triples {
+                let remapped = remap_triple_bnodes(t, &reverse_bnodes, &fresh_prefix);
+                if !mapped.contains(&remapped) {
+                    mapped_held.try_grow(triple_approx_bytes(&remapped))?;
+                    mapped.insert(remapped);
+                }
+            }
+            drop(raw_held);
+            (mapped, mapped_held, rep)
         }
         _ => {
+            let remaining_mem = limits.max_memory_bytes.map(|_| ref_budget.available());
+            let opts = ReasonOptions {
+                inputs: inputs.clone(),
+                max_memory: remaining_mem,
+                max_inferred: limits.max_inferred,
+                max_iterations: limits.max_iterations,
+                ..ReasonOptions::default()
+            };
             let (triples, rep) = match exec {
                 Some(exec) => crate::infer_with_exec(exec, snap.clone(), profile, extras, &opts)?,
                 None => crate::infer_with_extras(snap.clone(), profile, extras, &opts)?,
             };
-            let mut set = HashSet::new();
+            let mut set_held = Held::new(ref_budget);
+            let mut set = HashSet::with_capacity(triples.len());
             for t in triples {
-                ref_held.try_grow(triple_approx_bytes(&t))?;
-                set.insert(t);
+                if !set.contains(&t) {
+                    set_held.try_grow(triple_approx_bytes(&t))?;
+                    set.insert(t);
+                }
             }
-            (set, rep)
+            (set, set_held, rep)
         }
     };
     ref_budget.check_peak()?;
     let ref_budget_report = BudgetReport {
-        peak_memory_bytes: ref_report.peak_bytes.max(ref_budget.peak() as u64),
+        peak_memory_bytes: ref_report
+            .peak_bytes
+            .saturating_add(ref_budget.used() as u64)
+            .max(ref_budget.peak() as u64),
         memory_limit_bytes: limits.max_memory_bytes.map(|b| b as u64),
         iterations: ref_report.iterations,
         base_scans: ref_report.base_scans,
@@ -1571,94 +1997,136 @@ fn compute_reference_triples(
         total_millis: ref_report.millis,
         ..BudgetReport::default()
     };
-    Ok((reference, ref_budget_report, fixed_bnodes))
+    Ok((
+        reference,
+        ref_held,
+        ref_budget_report,
+        fixed_bnodes,
+        fixed_held,
+    ))
 }
 
 /// Pre-commit parity verification invoked from `finish()` while the writer lock is still
-/// held, verifying the exact staged output and optional incremental Z-set against bounded
-/// full recomputation on the exact locked `snap`.
+/// held. Reads the staged [`INFERRED_GRAPH`] independently from `txn` (including buffered
+/// bulk inserts), verifies the signed incremental Z-set against that independent staged
+/// graph, and compares it against bounded full recomputation on the exact locked `snap`.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn verify_precommit_parity(
     exec: &crate::pool::Exec,
     store: &Store,
+    txn: &WriteTxn<'_>,
     snap: &Arc<Snapshot>,
     profile: &Profile,
     extras: &Extras,
     inputs: &Inputs,
     reported_count: u64,
     method: Method,
-    staged_triples: Option<&[Triple]>,
     change_triples: Option<&[(Triple, i64)]>,
+    orig_id_change: Option<&[TripleZSetEntry]>,
     parity_cfg: &ParityConfig,
 ) -> anyhow::Result<ParityReport> {
-    let ref_budget = Budget::new(parity_cfg.limits.max_memory_bytes);
-    let mut held = Held::new(&ref_budget);
-    let (maintained, zset_mismatch) = match method {
-        Method::Full => {
-            let staged = staged_triples
-                .ok_or_else(|| anyhow::anyhow!("pre-commit parity missing staged full output"))?;
-            let mut set = HashSet::new();
-            for t in staged {
-                held.try_grow(triple_approx_bytes(t))?;
-                set.insert(t.clone());
-            }
-            (set, None)
-        }
-        Method::Incremental => {
-            let pre = read_inferred_triples_budgeted(snap, Some(&ref_budget))?;
-            let changes = change_triples
-                .ok_or_else(|| anyhow::anyhow!("pre-commit parity missing staged delta output"))?;
-            let mut post = pre.clone();
-            let mut zset_err = None;
-            let mut seen = HashSet::new();
-            for (t, w) in changes {
-                if !seen.insert(t.clone()) {
-                    zset_err = Some(format!("zset emitted duplicate transition for {t}"));
-                    break;
-                }
-                match *w {
-                    1 => {
-                        held.try_grow(triple_approx_bytes(t))?;
-                        if !post.insert(t.clone()) {
-                            zset_err = Some(format!(
-                                "zset added triple already present before update: {t}"
-                            ));
-                            break;
-                        }
-                    }
-                    -1 => {
-                        if !post.remove(t) {
-                            zset_err =
-                                Some(format!("zset removed triple absent before update: {t}"));
-                            break;
-                        }
-                    }
-                    other => {
-                        zset_err = Some(format!("zset emitted unexpected weight {other} for {t}"));
-                        break;
-                    }
-                }
-            }
-            let reported_zset_err = if parity_cfg.verify_zset {
-                zset_err
-            } else {
-                None
-            };
-            (post, reported_zset_err)
-        }
-    };
-    ref_budget.check_peak()?;
-    let (reference, ref_budget_report, fixed_bnodes) = compute_reference_triples(
+    verify_staged_txn_parity_inner(
         Some(exec),
+        store,
+        txn,
         snap,
         profile,
         extras,
         inputs,
-        &parity_cfg.limits,
-        &ref_budget,
-    )?;
-    drop(held);
-    Ok(verify_rdf_graph_parity(
+        reported_count,
+        method,
+        change_triples,
+        orig_id_change,
+        parity_cfg,
+    )
+}
+
+/// Verify a staged [`WriteTxn`] before commit against an independent bounded full
+/// recomputation at `txn.base()`, reading the staged [`INFERRED_GRAPH`] directly from
+/// `txn` (`view()` plus buffered bulk quads) and validating any supplied incremental Z-set
+/// transition against that independent staged graph.
+#[allow(clippy::too_many_arguments)]
+pub fn verify_staged_txn_parity(
+    store: &Store,
+    txn: &WriteTxn<'_>,
+    profile: &Profile,
+    extras: &Extras,
+    inputs: &Inputs,
+    reported_count: u64,
+    method: Method,
+    change_triples: Option<&[(Triple, i64)]>,
+    parity_cfg: &ParityConfig,
+) -> anyhow::Result<ParityReport> {
+    let snap = txn.base().clone();
+    verify_staged_txn_parity_inner(
+        None,
+        store,
+        txn,
+        &snap,
+        profile,
+        extras,
+        inputs,
+        reported_count,
+        method,
+        change_triples,
+        None,
+        parity_cfg,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn verify_staged_txn_parity_inner(
+    exec: Option<&crate::pool::Exec>,
+    store: &Store,
+    txn: &WriteTxn<'_>,
+    snap: &Arc<Snapshot>,
+    profile: &Profile,
+    extras: &Extras,
+    inputs: &Inputs,
+    reported_count: u64,
+    method: Method,
+    change_triples: Option<&[(Triple, i64)]>,
+    orig_id_change: Option<&[TripleZSetEntry]>,
+    parity_cfg: &ParityConfig,
+) -> anyhow::Result<ParityReport> {
+    let ref_budget = Budget::new(parity_cfg.limits.max_memory_bytes);
+    // Read the staged INFERRED_GRAPH independently from `txn` (base + delta + bulk),
+    // keeping `_maintained_held` alive for the entire parity comparison.
+    let (maintained, _maintained_held) =
+        read_staged_inferred_triples_budgeted(txn, Some(&ref_budget))?;
+    let zset_mismatch = if method == Method::Incremental && parity_cfg.verify_zset {
+        let changes = change_triples
+            .ok_or_else(|| anyhow::anyhow!("pre-commit parity missing staged delta output"))?;
+        let (pre, pre_held) = read_inferred_triples_budgeted(snap, Some(&ref_budget))?;
+        let mut zset_err =
+            verify_triple_zset_transition_budgeted(&pre, &maintained, changes, Some(&ref_budget))?;
+        // For non-bulk commits (same generation), also validate emitted IDs against
+        // `txn.view()` before commit so undecodable or mismatched IDs abort atomically.
+        if zset_err.is_none()
+            && txn.staged_bulk_quads().is_empty()
+            && let Some(orig) = orig_id_change
+        {
+            let view = txn.view();
+            zset_err = validate_emitted_zset_in_snapshot(&view, orig, changes)?;
+        }
+        drop(pre);
+        drop(pre_held);
+        zset_err
+    } else {
+        None
+    };
+    ref_budget.check_peak()?;
+    let (reference, _ref_held, ref_budget_report, fixed_bnodes, _fixed_held) =
+        compute_reference_triples(
+            exec,
+            snap,
+            profile,
+            extras,
+            inputs,
+            &parity_cfg.limits,
+            &ref_budget,
+        )?;
+    verify_rdf_graph_parity_budgeted(
         &maintained,
         &reference,
         &fixed_bnodes,
@@ -1667,7 +2135,8 @@ pub(crate) fn verify_precommit_parity(
         ref_budget_report,
         parity_cfg.limits.max_diff_samples,
         zset_mismatch,
-    ))
+        Some(&ref_budget),
+    )
 }
 
 /// Verify that [`INFERRED_GRAPH`] at `snap` matches an independent bounded full
@@ -1707,7 +2176,7 @@ pub fn verify_store_parity_for_branch(
     zset_check: Option<(&BTreeSet<String>, &[TripleZSetEntry])>,
 ) -> anyhow::Result<ParityReport> {
     let ref_budget = Budget::new(limits.max_memory_bytes);
-    let maintained = read_inferred_triples_budgeted(snap, Some(&ref_budget))?;
+    let (maintained, _maintained_held) = read_inferred_triples_budgeted(snap, Some(&ref_budget))?;
     let zset_mismatch = match zset_check {
         Some((pre, zset)) => {
             let maintained_strings: BTreeSet<String> =
@@ -1716,9 +2185,9 @@ pub fn verify_store_parity_for_branch(
         }
         None => None,
     };
-    let (reference, ref_budget_report, fixed_bnodes) =
+    let (reference, _ref_held, ref_budget_report, fixed_bnodes, _fixed_held) =
         compute_reference_triples(None, snap, profile, extras, inputs, limits, &ref_budget)?;
-    Ok(verify_rdf_graph_parity(
+    verify_rdf_graph_parity_budgeted(
         &maintained,
         &reference,
         &fixed_bnodes,
@@ -1727,7 +2196,8 @@ pub fn verify_store_parity_for_branch(
         ref_budget_report,
         limits.max_diff_samples,
         zset_mismatch,
-    ))
+        Some(&ref_budget),
+    )
 }
 
 // -------------------------------------- request, report & shared trait ----
@@ -2211,6 +2681,7 @@ pub struct RuleProgramMaintainer {
     rules: Vec<Rule>,
     program_digest: u64,
     fp: Option<FixedPoint<RuleProgram>>,
+    prior_snap: Option<Arc<Snapshot>>,
     state: Option<DerivationStateId>,
     provenance: ProvenanceMode,
 }
@@ -2228,6 +2699,7 @@ impl RuleProgramMaintainer {
             rules,
             program_digest: digest,
             fp: None,
+            prior_snap: None,
             state: None,
             provenance: ProvenanceMode::DerivationRecord,
         })
@@ -2238,7 +2710,7 @@ impl RuleProgramMaintainer {
         let Some(fp) = &self.fp else {
             return Ok(HashSet::new());
         };
-        collect_derived_triples(snap, fp, None)
+        Ok(collect_derived_triples_held(snap, fp, None)?.0)
     }
 
     /// Render the currently held derived (non-explicit) triples at `snap` as canonical
@@ -2297,34 +2769,66 @@ fn is_derived_only(snap: &Snapshot, t: &fixpoint::Triple, rec: Record) -> anyhow
     Ok(!snap.contains(&[t[0], t[1], t[2], Id::DEFAULT_GRAPH])?)
 }
 
-/// Collect derived-only (non-explicit) triples from `fp`, failing closed on any
-/// undecodable ID and optionally charging heap space to `budget`.
-fn collect_derived_triples(
+/// Stream derived-only (non-explicit) triples directly from `fp.store()` without
+/// allocating an intermediate `FixedPoint::facts()` vector, failing closed on any
+/// undecodable ID and returning the [`Held`] guard so the set stays charged in `budget`
+/// for its full lifetime.
+fn collect_derived_triples_held(
     snap: &Snapshot,
     fp: &FixedPoint<RuleProgram>,
     budget: Option<&Arc<Budget>>,
-) -> anyhow::Result<HashSet<Triple>> {
+) -> anyhow::Result<(HashSet<Triple>, Option<Held>)> {
     let mut held = budget.map(Held::new);
     let mut out = HashSet::new();
-    for (t, rec) in fp.facts() {
-        if !is_derived_only(snap, &t, rec)? {
-            continue;
+    let mut err: Option<anyhow::Error> = None;
+    fp.store().for_each(&mut |t, rec| {
+        if err.is_some() {
+            return;
         }
-        let decoded = decode_program_triple(snap, &fp.program, &t)?;
-        if let Some(h) = held.as_mut() {
-            h.try_grow(triple_approx_bytes(&decoded))?;
+        match is_derived_only(snap, t, *rec) {
+            Ok(false) => return,
+            Ok(true) => {}
+            Err(e) => {
+                err = Some(e);
+                return;
+            }
         }
-        out.insert(decoded);
+        let decoded = match decode_program_triple(snap, &fp.program, t) {
+            Ok(d) => d,
+            Err(e) => {
+                err = Some(e);
+                return;
+            }
+        };
+        if !out.contains(&decoded) {
+            if let Err(e) = charge_opt(&mut held, triple_approx_bytes(&decoded)) {
+                err = Some(e);
+                return;
+            }
+            out.insert(decoded);
+        }
+    });
+    if let Some(e) = err {
+        return Err(e);
     }
-    Ok(out)
+    Ok((out, held))
 }
 
 fn count_derived_facts(snap: &Snapshot, fp: &FixedPoint<RuleProgram>) -> anyhow::Result<usize> {
     let mut count = 0usize;
-    for (t, rec) in fp.facts() {
-        if is_derived_only(snap, &t, rec)? {
-            count += 1;
+    let mut err: Option<anyhow::Error> = None;
+    fp.store().for_each(&mut |t, rec| {
+        if err.is_some() {
+            return;
         }
+        match is_derived_only(snap, t, *rec) {
+            Ok(true) => count += 1,
+            Ok(false) => {}
+            Err(e) => err = Some(e),
+        }
+    });
+    if let Some(e) = err {
+        return Err(e);
     }
     Ok(count)
 }
@@ -2453,7 +2957,12 @@ impl MaintainedDerivation for RuleProgramMaintainer {
             }
         };
 
+        let pass_budget = Budget::new(request.limits.max_memory_bytes);
         let mut staged_fp: Option<FixedPoint<RuleProgram>> = None;
+        let mut staged_fp_held: Option<Held> = None;
+        let mut pre_derived_held: Option<Held> = None;
+        let mut decoded_zset_held: Option<Held> = None;
+        let mut emitted_zset_held: Option<Held> = None;
 
         if try_incremental {
             let prev = previous_state.as_ref().expect("checked");
@@ -2496,138 +3005,213 @@ impl MaintainedDerivation for RuleProgramMaintainer {
                 }
 
                 if !ratio_blocked {
-                    // Stage a clean clone so any rebase refusal, limit error, or parity
-                    // failure leaves `self.fp` and `self.state` completely untouched.
+                    // Stage a clean clone under `pass_budget` so any rebase refusal,
+                    // admission failure, limit error, or parity failure leaves `self.fp`
+                    // and `self.state` completely untouched.
                     let prior_fp = self.fp.as_ref().expect("checked");
-                    let prior_derived_set = collect_derived_triples(&old_snap, prior_fp, None)?;
-                    let existing_derived = prior_derived_set.len();
-                    let mut candidate = prior_fp.clone();
+                    let prior_res =
+                        collect_derived_triples_held(&old_snap, prior_fp, Some(&pass_budget));
+                    let clone_res = prior_res.and_then(|(prior_set, prior_held)| {
+                        let clone_held = Held::try_new(&pass_budget, prior_fp.bytes() as usize)?;
+                        Ok((prior_set, prior_held, clone_held))
+                    });
+                    match clone_res {
+                        Err(e) if e.downcast_ref::<crate::budget::MemoryExceeded>().is_some() => {
+                            let me = e
+                                .downcast_ref::<crate::budget::MemoryExceeded>()
+                                .expect("checked");
+                            peak_memory_bytes = peak_memory_bytes.max(pass_budget.peak() as u64);
+                            fallback_reason = Some(FallbackReason::MemoryBoundExceeded {
+                                held_bytes: (pass_budget.peak()).max(me.limit.saturating_add(1)),
+                                limit_bytes: me.limit,
+                            });
+                        }
+                        Err(e) => return Err(e),
+                        Ok((prior_derived_set, prior_held, clone_held)) => {
+                            let mut candidate = prior_fp.clone();
 
-                    let mut cx = RuleCx {
-                        new: target_snap.clone(),
-                        old: old_snap.clone(),
-                        added: &added,
-                        removed: &removed,
-                        control: &control,
-                    };
-                    if candidate.program.begin(&cx) {
-                        fallback_reason = Some(FallbackReason::VocabularyRebased);
-                    } else {
-                        let visit_limit = request.limits.max_deletion_visits.unwrap_or_else(|| {
-                            (candidate.len() as u64)
-                                .saturating_mul(crate::incremental::DEFAULT_VISITS_PER_FACT)
-                                .max(1 << 20)
-                        });
-                        let held_limit = request
-                            .limits
-                            .max_deletion_held_bytes
-                            .unwrap_or_else(|| (candidate.bytes() as usize).max(64 << 20));
-                        deletion_visit_limit = Some(visit_limit);
-                        deletion_held_limit_bytes = Some(held_limit as u64);
+                            let mut cx = RuleCx {
+                                new: target_snap.clone(),
+                                old: old_snap.clone(),
+                                added: &added,
+                                removed: &removed,
+                                control: &control,
+                            };
+                            if candidate.program.begin(&cx) {
+                                drop(clone_held);
+                                pre_derived = Some(prior_derived_set);
+                                pre_derived_held = prior_held;
+                                fallback_reason = Some(FallbackReason::VocabularyRebased);
+                            } else {
+                                let visit_limit =
+                                    request.limits.max_deletion_visits.unwrap_or_else(|| {
+                                        (candidate.len() as u64)
+                                            .saturating_mul(
+                                                crate::incremental::DEFAULT_VISITS_PER_FACT,
+                                            )
+                                            .max(1 << 20)
+                                    });
+                                let held_limit = request
+                                    .limits
+                                    .max_deletion_held_bytes
+                                    .unwrap_or_else(|| (candidate.bytes() as usize).max(64 << 20));
+                                deletion_visit_limit = Some(visit_limit);
+                                deletion_held_limit_bytes = Some(held_limit as u64);
 
-                        let tracker = StoreBudgetTracker::new(
-                            candidate.bytes(),
-                            Some(held_limit as u64),
-                            max_bytes,
-                        );
-                        let guard = RuleRunGuard::new(
-                            request.limits.max_inferred,
-                            request.limits.max_iterations,
-                            Some(visit_limit),
-                            existing_derived,
-                        );
-                        candidate.store_mut().set_tracker(Some(tracker.clone()));
-                        candidate.program.set_run_guard(Some(guard.clone()));
+                                let tracker = StoreBudgetTracker::new(
+                                    pass_budget.clone(),
+                                    clone_held,
+                                    Some(held_limit as u64),
+                                    !removed.is_empty(),
+                                );
+                                let guard = RuleRunGuard::new(
+                                    &pass_budget,
+                                    Some(tracker.clone()),
+                                    request.limits.max_inferred,
+                                    request.limits.max_iterations,
+                                    Some(visit_limit),
+                                );
+                                candidate.store_mut().set_tracker(Some(tracker.clone()));
+                                candidate.program.set_run_guard(Some(guard.clone()));
 
-                        let adv_res = candidate.advance(&mut cx, max_bytes);
+                                let adv_cap = request.limits.max_memory_bytes.map(|_| {
+                                    (pass_budget.available() as u64)
+                                        .saturating_add(candidate.bytes())
+                                });
+                                let adv_res = candidate.advance(&mut cx, adv_cap);
 
-                        candidate.store_mut().set_tracker(None);
-                        candidate.program.set_run_guard(None);
+                                candidate.store_mut().set_tracker(None);
+                                candidate.program.set_run_guard(None);
+                                let surviving_held = tracker.take_store_held();
 
-                        let g = guard.lock();
-                        deletion_visits = g.deletion_visits;
-                        checked_facts = g.checked_facts;
-                        iterations = g.iterations;
-                        deletion_peak_held_bytes = tracker.peak_reserved();
-                        peak_memory_bytes = tracker.peak_total().max(candidate.bytes());
-                        let tripped_fallback = g.tripped_fallback.clone();
-                        let tripped_limit = g.tripped_limit.clone();
-                        drop(g);
+                                let g = guard.lock();
+                                deletion_visits = g.deletion_visits;
+                                checked_facts = g.checked_facts;
+                                iterations = g.iterations;
+                                deletion_peak_held_bytes = tracker.peak_deletion_reserved();
+                                peak_memory_bytes = peak_memory_bytes
+                                    .max(tracker.peak_total())
+                                    .max(pass_budget.peak() as u64);
+                                let tripped_fallback = g.tripped_fallback.clone();
+                                let tripped_limit = g.tripped_limit.clone();
+                                drop(g);
 
-                        match adv_res {
-                            Ok(_raw_changes) => {
-                                // Enforce lowered `max_inferred` even on no-op or deletion.
-                                let post_derived_count =
-                                    count_derived_facts(&target_snap, &candidate)?;
-                                if post_derived_count > request.limits.max_inferred {
-                                    anyhow::bail!(
-                                        "inferred triple limit ({}) exceeded ({} inferred)",
-                                        request.limits.max_inferred,
-                                        post_derived_count
-                                    );
-                                }
-                                // Compute exact derived-only membership delta.
-                                let post_derived_set =
-                                    collect_derived_triples(&target_snap, &candidate, None)?;
-                                let mut term_delta: Vec<(Triple, i64)> = Vec::new();
-                                for t in prior_derived_set.difference(&post_derived_set) {
-                                    term_delta.push((t.clone(), -1));
-                                    derived_removed += 1;
-                                }
-                                for t in post_derived_set.difference(&prior_derived_set) {
-                                    term_delta.push((t.clone(), 1));
-                                    derived_added += 1;
-                                }
-                                // Map derived-only delta into target_snap IDs (failing closed
-                                // when any triple uses a rule-local constant absent from
-                                // target_snap's vocabulary).
-                                if request.emit_zset {
-                                    let mut id_zset = Vec::with_capacity(term_delta.len());
-                                    let mut all_stored = true;
-                                    for (t, w) in &term_delta {
-                                        let s_term: Term = t.subject.clone().into();
-                                        let p_term: Term = t.predicate.clone().into();
-                                        if let (Some(s), Some(p), Some(o)) = (
-                                            target_snap.lookup_term(&s_term),
-                                            target_snap.lookup_term(&p_term),
-                                            target_snap.lookup_term(&t.object),
-                                        ) {
-                                            id_zset.push(([s, p, o], *w));
+                                match adv_res {
+                                    Ok(_raw_changes) => {
+                                        // Enforce lowered `max_inferred` even on no-op or deletion.
+                                        let post_derived_count =
+                                            count_derived_facts(&target_snap, &candidate)?;
+                                        if post_derived_count > request.limits.max_inferred {
+                                            return Err(InferredLimitExceeded {
+                                                limit: request.limits.max_inferred,
+                                                context: format!(
+                                                    " ({post_derived_count} inferred in record fixed point)"
+                                                ),
+                                            }
+                                            .into());
+                                        }
+                                        // Compute exact derived-only membership delta, charging
+                                        // live sets and deltas against `pass_budget`.
+                                        let (post_derived_set, post_held) =
+                                            collect_derived_triples_held(
+                                                &target_snap,
+                                                &candidate,
+                                                Some(&pass_budget),
+                                            )?;
+                                        let mut term_delta: Vec<(Triple, i64)> = Vec::new();
+                                        let mut td_held = Held::new(&pass_budget);
+                                        for t in prior_derived_set.difference(&post_derived_set) {
+                                            td_held.try_grow(triple_approx_bytes(t) + 8)?;
+                                            term_delta.push((t.clone(), -1));
+                                            derived_removed += 1;
+                                        }
+                                        for t in post_derived_set.difference(&prior_derived_set) {
+                                            td_held.try_grow(triple_approx_bytes(t) + 8)?;
+                                            term_delta.push((t.clone(), 1));
+                                            derived_added += 1;
+                                        }
+                                        drop(post_derived_set);
+                                        drop(post_held);
+                                        // Map derived-only delta into target_snap IDs (failing
+                                        // closed when any triple uses a rule-local constant
+                                        // absent from target_snap's vocabulary).
+                                        if request.emit_zset {
+                                            let mut ez_held = Held::try_new(
+                                                &pass_budget,
+                                                term_delta.len() * size_of::<TripleZSetEntry>(),
+                                            )?;
+                                            let mut id_zset = Vec::with_capacity(term_delta.len());
+                                            let mut all_stored = true;
+                                            for (t, w) in &term_delta {
+                                                let s_term: Term = t.subject.clone().into();
+                                                let p_term: Term = t.predicate.clone().into();
+                                                if let (Some(s), Some(p), Some(o)) = (
+                                                    target_snap.lookup_term(&s_term),
+                                                    target_snap.lookup_term(&p_term),
+                                                    target_snap.lookup_term(&t.object),
+                                                ) {
+                                                    id_zset.push(([s, p, o], *w));
+                                                } else {
+                                                    all_stored = false;
+                                                    break;
+                                                }
+                                            }
+                                            if all_stored {
+                                                emitted_zset = Some(id_zset);
+                                                emitted_zset_held = Some(ez_held);
+                                            } else {
+                                                ez_held.shrink(ez_held.bytes());
+                                                zset_unavailable_reason = Some(
+                                                    "derived triple contains a rule-local constant absent from the target snapshot vocabulary".into(),
+                                                );
+                                            }
+                                        }
+                                        pre_derived = Some(prior_derived_set);
+                                        pre_derived_held = prior_held;
+                                        decoded_zset = Some(term_delta);
+                                        decoded_zset_held = Some(td_held);
+                                        staged_fp = Some(candidate);
+                                        staged_fp_held = surviving_held;
+                                        executed_method = Method::Incremental;
+                                    }
+                                    Err(e) => {
+                                        drop(surviving_held);
+                                        drop(candidate);
+                                        pre_derived = Some(prior_derived_set);
+                                        pre_derived_held = prior_held;
+                                        if let Some(reason) = tripped_fallback {
+                                            fallback_reason = Some(reason);
+                                        } else if let Some((held_b, lim_b)) = tracker.tripped_held()
+                                        {
+                                            fallback_reason =
+                                                Some(FallbackReason::MemoryBoundExceeded {
+                                                    held_bytes: held_b,
+                                                    limit_bytes: lim_b,
+                                                });
+                                        } else if let Some(limit) = tripped_limit {
+                                            match limit {
+                                                TrippedRuleLimit::Inferred(ie) => {
+                                                    return Err(ie.into());
+                                                }
+                                                TrippedRuleLimit::Iterations { limit } => {
+                                                    anyhow::bail!(
+                                                        "iteration limit ({limit}) exceeded during rule evaluation"
+                                                    );
+                                                }
+                                            }
+                                        } else if is_memory_error(&e) {
+                                            fallback_reason =
+                                                Some(FallbackReason::MemoryBoundExceeded {
+                                                    held_bytes: peak_memory_bytes as usize,
+                                                    limit_bytes: request
+                                                        .limits
+                                                        .max_memory_bytes
+                                                        .unwrap_or(0),
+                                                });
                                         } else {
-                                            all_stored = false;
-                                            break;
+                                            return Err(e.into());
                                         }
                                     }
-                                    if all_stored {
-                                        emitted_zset = Some(id_zset);
-                                    } else {
-                                        zset_unavailable_reason = Some(
-                                            "derived triple contains a rule-local constant absent from the target snapshot vocabulary".into(),
-                                        );
-                                    }
-                                }
-                                pre_derived = Some(prior_derived_set);
-                                decoded_zset = Some(term_delta);
-                                staged_fp = Some(candidate);
-                                executed_method = Method::Incremental;
-                            }
-                            Err(e) => {
-                                if let Some(reason) = tripped_fallback {
-                                    fallback_reason = Some(reason);
-                                } else if let Some((held_b, lim_b)) = tracker.tripped_held() {
-                                    fallback_reason = Some(FallbackReason::MemoryBoundExceeded {
-                                        held_bytes: held_b,
-                                        limit_bytes: lim_b,
-                                    });
-                                } else if let Some(msg) = tripped_limit {
-                                    anyhow::bail!("{msg}");
-                                } else if is_memory_error(&e) {
-                                    fallback_reason = Some(FallbackReason::MemoryBoundExceeded {
-                                        held_bytes: peak_memory_bytes as usize,
-                                        limit_bytes: request.limits.max_memory_bytes.unwrap_or(0),
-                                    });
-                                } else {
-                                    return Err(e.into());
                                 }
                             }
                         }
@@ -2647,14 +3231,34 @@ impl MaintainedDerivation for RuleProgramMaintainer {
                 let reason = fallback_reason.unwrap_or(FallbackReason::NoPriorEpoch);
                 return Err(FallbackRefused(reason).into());
             }
+            // Collect prior derived output when a prior state exists on the same dataset
+            // and branch so full rebuilds report exact net (added, removed) counts instead
+            // of claiming every surviving derived fact was newly added.
+            let has_prior_same_branch = self.fp.is_some()
+                && previous_state.as_ref().is_some_and(|prev| {
+                    prev.epoch.dataset_id == target_epoch.dataset_id
+                        && prev.epoch.branch_id == target_epoch.branch_id
+                });
+            if pre_derived.is_none()
+                && has_prior_same_branch
+                && let (Some(prior_fp), Some(prior_snap)) = (&self.fp, &self.prior_snap)
+                && let Ok((prior_set, prior_held)) =
+                    collect_derived_triples_held(prior_snap, prior_fp, Some(&pass_budget))
+            {
+                pre_derived = Some(prior_set);
+                pre_derived_held = prior_held;
+            }
+
             let mut candidate = FixedPoint::new(RuleProgram::new(&self.rules)?);
             candidate.set_provenance(Provenance::None);
-            let tracker = StoreBudgetTracker::new(0, None, max_bytes);
+            let tracker =
+                StoreBudgetTracker::new(pass_budget.clone(), Held::new(&pass_budget), None, false);
             let guard = RuleRunGuard::new(
+                &pass_budget,
+                Some(tracker.clone()),
                 request.limits.max_inferred,
                 request.limits.max_iterations,
                 None,
-                0,
             );
             candidate.store_mut().set_tracker(Some(tracker.clone()));
             candidate.program.set_run_guard(Some(guard.clone()));
@@ -2667,58 +3271,95 @@ impl MaintainedDerivation for RuleProgramMaintainer {
                 control: &control,
             };
             candidate.program.begin(&cx);
-            let build_res = candidate.build(&mut cx, max_bytes);
+            let build_cap = request
+                .limits
+                .max_memory_bytes
+                .map(|_| pass_budget.available() as u64);
+            let build_res = candidate.build(&mut cx, build_cap);
 
             candidate.store_mut().set_tracker(None);
             candidate.program.set_run_guard(None);
+            let surviving_held = tracker.take_store_held();
 
             let g = guard.lock();
             let tripped_limit = g.tripped_limit.clone();
             iterations = g.iterations;
             peak_memory_bytes = peak_memory_bytes
                 .max(tracker.peak_total())
-                .max(candidate.bytes());
+                .max(pass_budget.peak() as u64);
             drop(g);
 
             if let Err(e) = build_res {
-                if let Some(msg) = tripped_limit {
-                    anyhow::bail!("{msg}");
+                if let Some(limit) = tripped_limit {
+                    match limit {
+                        TrippedRuleLimit::Inferred(ie) => return Err(ie.into()),
+                        TrippedRuleLimit::Iterations { limit } => {
+                            anyhow::bail!(
+                                "iteration limit ({limit}) exceeded during rule evaluation"
+                            );
+                        }
+                    }
                 }
                 return Err(e.into());
             }
 
             let derived_count = count_derived_facts(&target_snap, &candidate)?;
             if derived_count > request.limits.max_inferred {
-                anyhow::bail!(
-                    "inferred triple limit ({}) exceeded ({} inferred)",
-                    request.limits.max_inferred,
-                    derived_count
-                );
+                return Err(InferredLimitExceeded {
+                    limit: request.limits.max_inferred,
+                    context: format!(" ({derived_count} inferred in record fixed point)"),
+                }
+                .into());
             }
-            derived_added = derived_count as u64;
             staged_fp = Some(candidate);
+            staged_fp_held = surviving_held;
         }
 
         let candidate = staged_fp.expect("staged fixed point built");
-        let maintained_set = collect_derived_triples(&target_snap, &candidate, None)?;
+        let (maintained_set, _maintained_held) =
+            collect_derived_triples_held(&target_snap, &candidate, Some(&pass_budget))?;
         let inferred_total = maintained_set.len() as u64;
 
+        // Compute exact net derived delta for full rebuilds against prior derived output.
+        if executed_method == Method::Full {
+            if let Some(prior) = pre_derived.as_ref() {
+                derived_removed = prior.difference(&maintained_set).count() as u64;
+                derived_added = maintained_set.difference(prior).count() as u64;
+            } else {
+                derived_added = inferred_total;
+                derived_removed = 0;
+            }
+        }
+        peak_memory_bytes = peak_memory_bytes.max(pass_budget.peak() as u64);
+        pass_budget.check_peak()?;
+
         // Exact parity verification against a fresh bounded FixedPoint::build on `target_snap`
-        // BEFORE publishing `self.fp` or `self.state`.
+        // BEFORE publishing `self.fp`, `self.prior_snap`, or `self.state`. All live sets,
+        // reference store state, and isomorphism scratch share one `ref_budget`.
         let parity = match request.parity.mode {
             ParityMode::Off => None,
             ParityMode::CompareAgainstBoundedFull => {
                 let ref_t0 = Instant::now();
                 let ref_max_bytes = request.parity.limits.max_memory_bytes.map(|b| b as u64);
                 let ref_budget = Budget::new(request.parity.limits.max_memory_bytes);
+                let mut maintained_ref_held = Held::new(&ref_budget);
+                for t in &maintained_set {
+                    maintained_ref_held.try_grow(triple_approx_bytes(t))?;
+                }
                 let mut ref_fp = FixedPoint::new(RuleProgram::new(&self.rules)?);
                 ref_fp.set_provenance(Provenance::None);
-                let ref_tracker = StoreBudgetTracker::new(0, None, ref_max_bytes);
+                let ref_tracker = StoreBudgetTracker::new(
+                    ref_budget.clone(),
+                    Held::new(&ref_budget),
+                    None,
+                    false,
+                );
                 let ref_guard = RuleRunGuard::new(
+                    &ref_budget,
+                    Some(ref_tracker.clone()),
                     request.parity.limits.max_inferred,
                     request.parity.limits.max_iterations,
                     None,
-                    0,
                 );
                 ref_fp.store_mut().set_tracker(Some(ref_tracker.clone()));
                 ref_fp.program.set_run_guard(Some(ref_guard.clone()));
@@ -2730,32 +3371,46 @@ impl MaintainedDerivation for RuleProgramMaintainer {
                     control: &control,
                 };
                 ref_fp.program.begin(&ref_cx);
-                let ref_build = ref_fp.build(&mut ref_cx, ref_max_bytes);
+                let ref_remaining = request
+                    .parity
+                    .limits
+                    .max_memory_bytes
+                    .map(|_| ref_budget.available() as u64);
+                let ref_build = ref_fp.build(&mut ref_cx, ref_remaining);
                 ref_fp.store_mut().set_tracker(None);
                 ref_fp.program.set_run_guard(None);
+                let ref_store_held = ref_tracker.take_store_held();
                 let ref_g = ref_guard.lock();
                 let ref_tripped = ref_g.tripped_limit.clone();
                 let ref_iters = ref_g.iterations;
                 drop(ref_g);
                 if let Err(e) = ref_build {
-                    if let Some(msg) = ref_tripped {
-                        anyhow::bail!("parity reference failed: {msg}");
+                    if let Some(limit) = ref_tripped {
+                        match limit {
+                            TrippedRuleLimit::Inferred(ie) => return Err(ie.into()),
+                            TrippedRuleLimit::Iterations { limit } => {
+                                anyhow::bail!(
+                                    "parity reference exceeded iteration limit ({limit})"
+                                );
+                            }
+                        }
                     }
                     return Err(e.into());
                 }
 
-                let reference_set =
-                    collect_derived_triples(&target_snap, &ref_fp, Some(&ref_budget))?;
+                let (reference_set, _ref_set_held) =
+                    collect_derived_triples_held(&target_snap, &ref_fp, Some(&ref_budget))?;
+                drop(ref_fp);
+                drop(ref_store_held);
                 if reference_set.len() > request.parity.limits.max_inferred {
-                    anyhow::bail!(
-                        "parity reference exceeded max_inferred ({} > {})",
-                        reference_set.len(),
-                        request.parity.limits.max_inferred
-                    );
-                }
-                let mut maintained_held = Held::new(&ref_budget);
-                for t in &maintained_set {
-                    maintained_held.try_grow(triple_approx_bytes(t))?;
+                    return Err(InferredLimitExceeded {
+                        limit: request.parity.limits.max_inferred,
+                        context: format!(
+                            " (parity reference derived {} triples)",
+                            reference_set.len()
+                        ),
+                    }
+                    .into());
                 }
                 ref_budget.check_peak()?;
 
@@ -2765,36 +3420,44 @@ impl MaintainedDerivation for RuleProgramMaintainer {
                     executed_method,
                 ) {
                     (Some(pre), Some(zset), Method::Incremental) if request.parity.verify_zset => {
-                        verify_triple_zset_transition(pre, &maintained_set, zset)
+                        verify_triple_zset_transition_budgeted(
+                            pre,
+                            &maintained_set,
+                            zset,
+                            Some(&ref_budget),
+                        )?
                     }
                     _ => None,
                 };
-                let fixed_bnodes = collect_input_bnodes(
+                let (fixed_bnodes, _fixed_held) = collect_input_bnodes_budgeted(
                     &target_snap,
                     &Inputs::default(),
                     &Profile::Rules(String::new()),
+                    Some(&ref_budget),
                 )?;
-                let ref_budget_report = BudgetReport {
-                    peak_memory_bytes: ref_tracker
-                        .peak_total()
-                        .max(ref_fp.bytes())
-                        .max(ref_budget.peak() as u64),
-                    memory_limit_bytes: ref_max_bytes,
-                    iterations: ref_iters,
-                    threads: 1,
-                    total_millis: ref_t0.elapsed().as_millis() as u64,
-                    ..BudgetReport::default()
-                };
-                let report = verify_rdf_graph_parity(
+                let mut report = verify_rdf_graph_parity_budgeted(
                     &maintained_set,
                     &reference_set,
                     &fixed_bnodes,
                     inferred_total,
                     target_epoch,
-                    ref_budget_report,
+                    BudgetReport {
+                        peak_memory_bytes: ref_tracker.peak_total().max(ref_budget.peak() as u64),
+                        memory_limit_bytes: ref_max_bytes,
+                        iterations: ref_iters,
+                        threads: 1,
+                        total_millis: ref_t0.elapsed().as_millis() as u64,
+                        ..BudgetReport::default()
+                    },
                     request.parity.limits.max_diff_samples,
                     zset_mismatch,
-                );
+                    Some(&ref_budget),
+                )?;
+                report.reference_budget.peak_memory_bytes = report
+                    .reference_budget
+                    .peak_memory_bytes
+                    .max(ref_budget.peak() as u64);
+                drop(maintained_ref_held);
                 if let Some(hook) = &request.parity.hook {
                     hook(&report)?;
                 }
@@ -2808,8 +3471,14 @@ impl MaintainedDerivation for RuleProgramMaintainer {
             }
         };
 
-        // Publish staged fixed point and state atomically ONLY after all checks pass.
+        drop(pre_derived_held);
+        drop(decoded_zset_held);
+        drop(emitted_zset_held);
+        drop(staged_fp_held);
+
+        // Publish staged fixed point, snapshot, and state atomically ONLY after all checks pass.
         self.fp = Some(candidate);
+        self.prior_snap = Some(target_snap);
         self.state = Some(target_state.clone());
 
         Ok(MaintenanceReport {

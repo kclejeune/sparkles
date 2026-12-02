@@ -717,7 +717,7 @@ impl WriteTxn<'_> {
     pub(super) fn publish_grouped(
         &mut self,
         validation: Option<Arc<crate::guard::ValidationSummary>>,
-    ) -> Result<Receipt> {
+    ) -> Result<(Receipt, Arc<Snapshot>)> {
         let store = self.store;
         let group = store.group.as_ref().expect("grouped admission enabled");
         let message = match &self.opts.message {
@@ -860,7 +860,7 @@ impl WriteTxn<'_> {
             _family: family,
         };
         w.head = c;
-        w.staged = Some(snapshot);
+        w.staged = Some(snapshot.clone());
         if let Err(e) = group.enqueue(pending) {
             w.poisoned = true;
             return Err(e);
@@ -873,13 +873,16 @@ impl WriteTxn<'_> {
         let queued = std::time::Instant::now();
         group.wait(store, &ticket)?;
         store.commit_stats.waited(queued.elapsed());
-        Ok(Receipt {
-            dataset_id: store.owner_dataset_id(),
-            committed: true,
-            commit: c,
-            validation,
-            annotation,
-        })
+        Ok((
+            Receipt {
+                dataset_id: store.owner_dataset_id(),
+                committed: true,
+                commit: c,
+                validation,
+                annotation,
+            },
+            snapshot,
+        ))
     }
 }
 

@@ -1406,10 +1406,6 @@ fn materialize_admitted(
         .as_ref()
         .and_then(|r| r.as_ref().ok())
         .map_or(0, |r| r.base_moved() as u64);
-    let capture_parity = controls
-        .parity
-        .as_ref()
-        .is_some_and(|p| p.mode == contract::ParityMode::CompareAgainstBoundedFull);
     let inspected = match &opts.inspect {
         Some(f) => {
             // the first progress report says the run holds the lock, so that a waiting
@@ -1459,7 +1455,7 @@ fn materialize_admitted(
                     "the shacl-af profile keeps no witnesses of its inferences"
                 ))?;
             }
-            let w = write_full(&mut txn, &snap, &d, opts, capture_parity)?;
+            let w = write_full(&mut txn, &snap, &d, opts)?;
             laps.lap("write");
             Ok((d, groups, warnings, w))
         })();
@@ -1500,11 +1496,10 @@ fn materialize_admitted(
             method: Method::Full,
             fallback: fallback_reason.as_ref().map(ToString::to_string),
             changes: None,
-            prior_receipt: None,
         };
         let finished = finish(
             exec, store, txn, &snap, profile, extras, digest, &resolved, inc, opts, controls, t0,
-            done, laps,
+            done, laps, None,
         )?;
         return Ok(contract::MaterializeOutcome {
             report: finished.report,
@@ -1527,7 +1522,10 @@ fn materialize_admitted(
             zset_unavailable_reason: finished.zset_unavailable_reason,
         });
     }
-    let mut prior_receipt_for_fallback: Option<maintain::PriorCacheReceipt> = None;
+    // RAII guard ensures any taken prior cache entry is restored on EVERY error or
+    // pre-commit abort path (including warning allocation errors, fallbacks, or observer
+    // rejections) and is disarmed only after `commit_with_snapshot()` succeeds.
+    let mut cache_guard = CacheRestoreGuard::new(inc.cache);
     match controls.mode {
         contract::MaintenanceMode::PinnedFullRecompute => {
             fallback_reason = Some(contract::FallbackReason::ForcedFullRecompute);
@@ -1538,7 +1536,6 @@ fn materialize_admitted(
         _ => {
             if let (Some(since), Some(raw)) = (inc.since, raw) {
                 let mut attempted = incremental::AttemptedWork::default();
-                let mut fallback_receipt: Option<maintain::PriorCacheReceipt> = None;
                 match update_closure(
                     exec,
                     store,
@@ -1551,17 +1548,30 @@ fn materialize_admitted(
                     &resolved,
                     inc,
                     raw,
+                    &inspected,
                     opts,
                     controls,
                     &mut laps,
                     &mut attempted,
-                    &mut fallback_receipt,
+                    &mut cache_guard.receipt,
                 ) {
-                    Ok((mut done, telemetry)) => {
-                        done.warnings.extend_borrowed(&inspected)?;
+                    Ok((done, telemetry)) => {
                         let finished = finish(
-                            exec, store, txn, &snap, profile, extras, digest, &resolved, inc, opts,
-                            controls, t0, done, laps,
+                            exec,
+                            store,
+                            txn,
+                            &snap,
+                            profile,
+                            extras,
+                            digest,
+                            &resolved,
+                            inc,
+                            opts,
+                            controls,
+                            t0,
+                            done,
+                            laps,
+                            Some(&mut cache_guard),
                         )?;
                         return Ok(contract::MaterializeOutcome {
                             report: finished.report,
@@ -1597,22 +1607,15 @@ fn materialize_admitted(
                                         limit_bytes: me.limit,
                                     }
                                 } else {
-                                    if let Some(r) = fallback_receipt.take() {
-                                        maintain::restore_prior(inc.cache, r);
-                                    }
                                     return Err(other);
                                 }
                             }
                         };
                         if controls.mode == contract::MaintenanceMode::IncrementalOnly {
-                            if let Some(r) = fallback_receipt.take() {
-                                maintain::restore_prior(inc.cache, r);
-                            }
                             return Err(contract::FallbackRefused(reason).into());
                         }
                         tracing::info!(reason = %reason, code = reason.code(), "materializing in full");
                         fallback_reason = Some(reason);
-                        prior_receipt_for_fallback = fallback_receipt;
                         attempted_telemetry = UpdateTelemetry {
                             base_added: raw_base_added,
                             base_removed: raw_base_removed,
@@ -1623,7 +1626,7 @@ fn materialize_admitted(
                             deletion_peak_held_bytes: attempted.held_beside as u64,
                             deletion_held_limit_bytes: attempted.max_held.map(|b| b as u64),
                             delete_micros: attempted.delete_micros,
-                            insert_micros: 0,
+                            insert_micros: attempted.insert_micros,
                             peak_bytes: attempted.peak_bytes,
                         };
                     }
@@ -1631,35 +1634,19 @@ fn materialize_admitted(
             }
         }
     }
-    let d = match derive(
+    let d = derive(
         exec,
         snap.clone(),
         profile,
         extras,
         &resolved.ids(&snap),
         opts,
-    ) {
-        Ok(d) => d,
-        Err(e) => {
-            if let Some(r) = prior_receipt_for_fallback.take() {
-                maintain::restore_prior(inc.cache, r);
-            }
-            return Err(e);
-        }
-    };
+    )?;
     laps.lap("derive");
     progress(opts, 0.8, "writing inferred graph");
     let mut warnings = WorkingWarnings::try_clone_from(d.warnings.as_slice(), &d.budget)?;
     warnings.extend_borrowed(&inspected)?;
-    let w = match write_full(&mut txn, &snap, &d, opts, capture_parity) {
-        Ok(w) => w,
-        Err(e) => {
-            if let Some(r) = prior_receipt_for_fallback.take() {
-                maintain::restore_prior(inc.cache, r);
-            }
-            return Err(e);
-        }
-    };
+    let w = write_full(&mut txn, &snap, &d, opts)?;
     laps.lap("write");
     if w.generalized > 0 {
         warnings.push_fmt(format_args!(
@@ -1700,11 +1687,23 @@ fn materialize_admitted(
         method: Method::Full,
         fallback: fallback_reason.as_ref().map(ToString::to_string),
         changes: None,
-        prior_receipt: prior_receipt_for_fallback,
     };
     let finished = finish(
-        exec, store, txn, &snap, profile, extras, digest, &resolved, inc, opts, controls, t0, done,
+        exec,
+        store,
+        txn,
+        &snap,
+        profile,
+        extras,
+        digest,
+        &resolved,
+        inc,
+        opts,
+        controls,
+        t0,
+        done,
         laps,
+        Some(&mut cache_guard),
     )?;
     Ok(contract::MaterializeOutcome {
         report: finished.report,
@@ -1866,6 +1865,34 @@ fn build_witnesses(
     witness::Witnesses::build(c, &compiled, max, &witness_limits(budget, opts))
 }
 
+/// RAII guard that restores a taken in-memory cache entry on any pre-commit abort,
+/// refusal, or error, and is disarmed only after `commit_with_snapshot()` succeeds.
+struct CacheRestoreGuard<'a> {
+    cache: Option<&'a Cache>,
+    receipt: Option<maintain::PriorCacheReceipt>,
+}
+
+impl<'a> CacheRestoreGuard<'a> {
+    fn new(cache: Option<&'a Cache>) -> Self {
+        Self {
+            cache,
+            receipt: None,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.receipt = None;
+    }
+}
+
+impl Drop for CacheRestoreGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(r) = self.receipt.take() {
+            maintain::restore_prior(self.cache, r);
+        }
+    }
+}
+
 /// A run's result before its commit.
 struct Done {
     /// the groups of a `shacl-af` run
@@ -1888,8 +1915,6 @@ struct Done {
     method: Method,
     fallback: Option<String>,
     changes: Option<Changes>,
-    /// receipt to restore the prior in-memory cache entry if pre-commit checks fail
-    prior_receipt: Option<maintain::PriorCacheReceipt>,
 }
 
 /// What a run wrote to the inferred graph.
@@ -1906,8 +1931,6 @@ struct Written {
     /// the change written, when the run reports it ([`ReasonOptions::inferred_change`]),
     /// with its charge
     change: Option<(InferredChange, Held)>,
-    /// decoded triples staged for a full write, captured only when pre-commit parity runs
-    staged_triples: Option<Vec<Triple>>,
     /// decoded signed triple deltas for an incremental write, captured for pre-commit
     /// parity and post-commit generation-change Z-set translation
     change_triples: Option<Vec<(Triple, i64)>>,
@@ -1960,11 +1983,11 @@ fn finish(
     opts: &ReasonOptions,
     controls: &contract::ContractControls,
     t0: Instant,
-    mut done: Done,
+    done: Done,
     mut laps: Laps,
+    cache_guard: Option<&mut CacheRestoreGuard<'_>>,
 ) -> anyhow::Result<FinishOutcome> {
     let mut txn = txn;
-    let prior_receipt = done.prior_receipt.take();
     let checked = (|| -> anyhow::Result<(WorkingWarnings, Option<contract::ParityReport>)> {
         if opts
             .cancel
@@ -1993,22 +2016,24 @@ fn finish(
         done.budget.check_peak()?;
 
         // Atomic pre-commit parity verification: runs while holding the writer lock
-        // against the exact locked `snap` and the exact staged output, so any mismatch,
-        // reference budget error, or observer error aborts before `txn.commit()`.
+        // against the exact locked `snap` and the independently read staged `txn` graph
+        // (including buffered bulk quads), so any mismatch, reference budget error, or
+        // observer error aborts before `txn.commit_with_snapshot()`.
         let parity = if let Some(parity_cfg) = &controls.parity
             && parity_cfg.mode == contract::ParityMode::CompareAgainstBoundedFull
         {
             let report = contract::verify_precommit_parity(
                 exec,
                 store,
+                &txn,
                 snap,
                 profile,
                 extras,
                 &opts.inputs,
                 done.written.inferred,
                 done.method,
-                done.written.staged_triples.as_deref(),
                 done.written.change_triples.as_deref(),
+                done.written.change.as_ref().map(|(c, _)| c.as_slice()),
                 parity_cfg,
             )?;
             if let Some(hook) = &parity_cfg.hook {
@@ -2026,7 +2051,7 @@ fn finish(
         };
         Ok((warnings, parity))
     })();
-    let (warnings, parity) = match checked {
+    let (warnings, mut parity) = match checked {
         Ok(ok) => ok,
         Err(e) => {
             // a shacl-af run interned the terms its rules computed: nothing commits them
@@ -2035,33 +2060,16 @@ fn finish(
             {
                 tracing::error!("a failed shacl-af run could not remove its terms: {r}");
             }
-            if let Some(r) = prior_receipt {
-                maintain::restore_prior(inc.cache, r);
-            }
             return Err(e);
         }
     };
     laps.lap("checks");
-    let receipt = txn.commit()?;
+    // Capture the exact published snapshot atomically before the writer lock is released.
+    let (receipt, committed_snap) = txn.commit_with_snapshot()?;
+    if let Some(guard) = cache_guard {
+        guard.disarm();
+    }
     laps.lap("commit");
-    // Pin the exact committed snapshot BEFORE firing the post-commit progress callback so
-    // a concurrent writer triggered by the callback cannot skew the epoch or cache.
-    let committed_snap = if receipt.committed {
-        let live = store.snapshot();
-        if live.commit == receipt.commit.seq {
-            live
-        } else {
-            store
-                .snapshot_at(
-                    &sparkles_core::history::At::Commit(receipt.commit.seq),
-                    &sparkles_core::history::HistoryOptions::default(),
-                )
-                .map(|(s, _)| s)
-                .unwrap_or(live)
-        }
-    } else {
-        snap.clone()
-    };
     let committed_epoch = contract::DerivationEpoch::from_store(store, &committed_snap);
     // If a bulk insert rebuilt the storage generation on commit, translate emitted Z-set
     // IDs into the new generation (or report unavailability if removed terms disappeared).
@@ -2104,6 +2112,41 @@ fn finish(
     } else {
         None
     };
+
+    // Validate emitted Z-set IDs directly against the published generation `committed_snap`.
+    if let Some(parity_cfg) = &controls.parity
+        && parity_cfg.mode == contract::ParityMode::CompareAgainstBoundedFull
+        && parity_cfg.verify_zset
+        && let Some(zset) = inferred_change.as_deref()
+        && let Some(change_triples) = done.written.change_triples.as_deref()
+        && let Some(err_msg) =
+            contract::validate_emitted_zset_in_snapshot(&committed_snap, zset, change_triples)?
+        && let Some(ref mut rep) = parity
+    {
+        rep.passed = false;
+        match &mut rep.mismatch {
+            Some(m) => m.zset_mismatch = Some(err_msg),
+            None => {
+                rep.mismatch = Some(contract::ParityMismatch {
+                    extra_in_maintained: Vec::new(),
+                    missing_from_maintained: Vec::new(),
+                    extra_count: 0,
+                    missing_count: 0,
+                    maintained_count: done.written.inferred,
+                    reference_count: done.written.inferred,
+                    reported_count: done.written.inferred,
+                    count_mismatch: false,
+                    zset_mismatch: Some(err_msg),
+                });
+            }
+        }
+        if parity_cfg.fail_on_mismatch {
+            return Err(contract::ParityViolation {
+                report: Box::new(rep.clone()),
+            }
+            .into());
+        }
+    }
 
     let graphs = resolved.graph_set();
     let mut kept = false;
@@ -2241,7 +2284,6 @@ fn write_full(
     snap: &Snapshot,
     d: &Derivation,
     opts: &ReasonOptions,
-    capture_staged: bool,
 ) -> anyhow::Result<Written> {
     let mut w = Written::default();
     let fact = size_of::<[Id; 3]>();
@@ -2319,15 +2361,6 @@ fn write_full(
         txn.insert_bulk(added)?;
     }
     w.inferred = new_set.len() as u64;
-    if capture_staged {
-        let mut decode_snap = snap.clone();
-        decode_snap.dvocab_len = u64::MAX;
-        let mut staged = Vec::with_capacity(new_set.len());
-        for ids in &new_set {
-            staged.push(decode_txn_triple(&decode_snap, *ids)?);
-        }
-        w.staged_triples = Some(staged);
-    }
     drop(held);
     Ok(w)
 }
@@ -2347,6 +2380,7 @@ fn update_closure(
     resolved: &Resolved,
     inc: Incremental<'_>,
     raw: Result<maintain::RawChanges, String>,
+    inspected: &[String],
     opts: &ReasonOptions,
     controls: &contract::ContractControls,
     laps: &mut Laps,
@@ -2428,9 +2462,11 @@ fn update_closure(
     };
     let mut warnings = WorkingWarnings::new(&budget);
     let compiled = RunRules::new(&rules, &closure.terms, &mut warnings)?;
-    // a closure read back from the dataset has no relation facts, which the update
-    // rebuilds first (item 839's plan, §12.2)
-    let rebuild = (prev.source != "memory").then(|| compiled.part()).flatten();
+    // a closure read back from the dataset or restored from RDF triples after an abort
+    // lacks internal relation facts, which the update rebuilds first (item 839's plan, §12.2)
+    let rebuild = (prev.source != "memory" || prev.needs_relation_rebuild)
+        .then(|| compiled.part())
+        .flatten();
     let limits = engine::Limits {
         max_iterations: opts.max_iterations,
         max_inferred: opts.max_inferred,
@@ -2478,156 +2514,176 @@ fn update_closure(
         (up, rayon::current_num_threads())
     });
     let up = up?;
-    laps.add("delete", up.delete_micros);
-    laps.add("insert", up.insert_micros);
-    laps.lap("update");
-    let mut base_scans = base.scans();
-    drop(base);
-    let mut generalized = prev.generalized;
-    let mut gen_changes = maintain::GeneralizedChanges::default();
-    for t in &up.deleted {
-        if closure.graph.position(t).is_none() && generalized.remove(t) {
-            gen_changes.removed.push(*t);
-        }
+    // Immediately preserve completed `advance` counters and budget peak in `attempted_out`
+    // so any later memory admission failure (witnesses, inferred-graph write, or warnings)
+    // retains the work already performed during fallback telemetry reporting.
+    attempted_out.checked = attempted_out.checked.max(up.checked);
+    attempted_out.visited = attempted_out.visited.max(up.visited);
+    if up.max_visits.is_some() {
+        attempted_out.max_visits = up.max_visits;
     }
-    let _added_held = Held::try_new(
-        &budget,
-        (closure.graph.len() - up.added_from) as usize * size_of::<[u64; 3]>(),
-    )?;
-    let added: Vec<[u64; 3]> = up.added(&closure).collect();
-    for t in &added {
-        if !closure.explicit_held(t)
-            && !closure.terms.valid(t)
-            && !ir::lower::is_key(t[1])
-            && generalized.insert(*t)
-        {
-            gen_changes.added.push(*t);
-        }
+    attempted_out.held_beside = attempted_out.held_beside.max(up.held_beside);
+    if up.max_held.is_some() {
+        attempted_out.max_held = up.max_held;
     }
-    let witnesses = match wanted {
-        None => None,
-        Some(max) => {
-            progress(opts, 0.75, "updating witnesses");
-            let updated = match (prior, prepared) {
-                (Some(mut w), Some(p)) => {
-                    let ok = exec.install(|| {
-                        w.update(
-                            &mut closure,
-                            &compiled,
-                            &wl,
-                            p,
-                            &ch.base_added,
-                            &ch.base_removed,
-                            &up.deleted,
-                            &added,
-                            &touched,
-                        )
-                    })?;
-                    ok.then_some(w)
-                }
-                _ => None,
-            };
-            match updated {
-                Some(w) => Some(w),
-                None => Some(
-                    exec.install(|| witness::Witnesses::build(&mut closure, &compiled, max, &wl))?,
-                ),
+    attempted_out.delete_micros = attempted_out.delete_micros.max(up.delete_micros);
+    attempted_out.insert_micros = attempted_out.insert_micros.max(up.insert_micros);
+    attempted_out.peak_bytes = attempted_out.peak_bytes.max(budget.peak() as u64);
+
+    let post_advance = (|| -> anyhow::Result<(Done, UpdateTelemetry)> {
+        laps.add("delete", up.delete_micros);
+        laps.add("insert", up.insert_micros);
+        laps.lap("update");
+        let mut base_scans = base.scans();
+        drop(base);
+        let mut generalized = prev.generalized;
+        let mut gen_changes = maintain::GeneralizedChanges::default();
+        for t in &up.deleted {
+            if closure.graph.position(t).is_none() && generalized.remove(t) {
+                gen_changes.removed.push(*t);
             }
         }
-    };
-    // the witness pass reads the input graphs too
-    if witnesses.is_some()
-        && let Some(b) = closure.graph.base()
-    {
-        base_scans = base_scans.max(b.scans());
-    }
-    laps.lap("witnesses");
-    progress(opts, 0.8, "writing inferred graph");
-    let candidates = up
-        .deleted
-        .iter()
-        .chain(&added)
-        .chain(&ch.base_added)
-        .chain(&ch.base_removed)
-        .chain(&ch.inferred_added)
-        .chain(&ch.inferred_removed)
-        .chain(&touched);
-    let capture_parity = controls
-        .parity
-        .as_ref()
-        .is_some_and(|p| p.mode == contract::ParityMode::CompareAgainstBoundedFull);
-    let written = write_changes(
-        exec,
-        txn,
-        snap,
-        &closure,
-        candidates,
-        &budget,
-        opts.inferred_change,
-        opts.inferred_change || capture_parity,
-    )?;
-    if written.inferred as usize > opts.max_inferred {
-        anyhow::bail!(
-            "inferred triple limit ({}) exceeded ({} inferred)",
-            opts.max_inferred,
-            written.inferred
+        let _added_held = Held::try_new(
+            &budget,
+            (closure.graph.len() - up.added_from) as usize * size_of::<[u64; 3]>(),
+        )?;
+        let added: Vec<[u64; 3]> = up.added(&closure).collect();
+        for t in &added {
+            if !closure.explicit_held(t)
+                && !closure.terms.valid(t)
+                && !ir::lower::is_key(t[1])
+                && generalized.insert(*t)
+            {
+                gen_changes.added.push(*t);
+            }
+        }
+        let witnesses = match wanted {
+            None => None,
+            Some(max) => {
+                progress(opts, 0.75, "updating witnesses");
+                let updated = match (prior, prepared) {
+                    (Some(mut w), Some(p)) => {
+                        let ok = exec.install(|| {
+                            w.update(
+                                &mut closure,
+                                &compiled,
+                                &wl,
+                                p,
+                                &ch.base_added,
+                                &ch.base_removed,
+                                &up.deleted,
+                                &added,
+                                &touched,
+                            )
+                        })?;
+                        ok.then_some(w)
+                    }
+                    _ => None,
+                };
+                match updated {
+                    Some(w) => Some(w),
+                    None => Some(exec.install(|| {
+                        witness::Witnesses::build(&mut closure, &compiled, max, &wl)
+                    })?),
+                }
+            }
+        };
+        // the witness pass reads the input graphs too
+        if witnesses.is_some()
+            && let Some(b) = closure.graph.base()
+        {
+            base_scans = base_scans.max(b.scans());
+        }
+        laps.lap("witnesses");
+        progress(opts, 0.8, "writing inferred graph");
+        let candidates = up
+            .deleted
+            .iter()
+            .chain(&added)
+            .chain(&ch.base_added)
+            .chain(&ch.base_removed)
+            .chain(&ch.inferred_added)
+            .chain(&ch.inferred_removed)
+            .chain(&touched);
+        let capture_parity = controls
+            .parity
+            .as_ref()
+            .is_some_and(|p| p.mode == contract::ParityMode::CompareAgainstBoundedFull);
+        let written = write_changes(
+            exec,
+            txn,
+            snap,
+            &closure,
+            candidates,
+            &budget,
+            opts.inferred_change,
+            opts.inferred_change || capture_parity,
+        )?;
+        if written.inferred as usize > opts.max_inferred {
+            return Err(InferredLimitExceeded {
+                limit: opts.max_inferred,
+                context: format!(" ({} inferred after incremental update)", written.inferred),
+            }
+            .into());
+        }
+        laps.lap("write");
+        let changes = Changes {
+            base_added: ch.base_added.len() as u64,
+            base_removed: ch.base_removed.len() as u64,
+            checked: up.checked,
+            removed: up.deleted.len() as u64,
+            derived: added.len() as u64,
+            source: prev.source.to_string(),
+        };
+        tracing::debug!(
+            ?changes,
+            visited = up.visited,
+            held_beside = up.held_beside,
+            "incremental update"
         );
-    }
-    laps.lap("write");
-    let changes = Changes {
-        base_added: ch.base_added.len() as u64,
-        base_removed: ch.base_removed.len() as u64,
-        checked: up.checked,
-        removed: up.deleted.len() as u64,
-        derived: added.len() as u64,
-        source: prev.source.to_string(),
-    };
-    tracing::debug!(
-        ?changes,
-        visited = up.visited,
-        held_beside = up.held_beside,
-        "incremental update"
-    );
-    if !generalized.is_empty() {
-        warnings.push_fmt(format_args!(
-            "{} derived generalized triples (literal subjects or non-IRI predicates) were not written",
-            generalized.len()
-        ))?;
-    }
-    let telemetry = UpdateTelemetry {
-        base_added: ch.base_added.len() as u64,
-        base_removed: ch.base_removed.len() as u64,
-        base_moved: ch.base_moved.len() as u64,
-        checked_facts: up.checked,
-        deletion_visits: up.visited,
-        deletion_visit_limit: up.max_visits,
-        deletion_peak_held_bytes: up.held_beside as u64,
-        deletion_held_limit_bytes: up.max_held.map(|b| b as u64),
-        delete_micros: up.delete_micros,
-        insert_micros: up.insert_micros,
-        peak_bytes: budget.peak() as u64,
-    };
-    Ok((
-        Done {
-            rule_groups: Vec::new(),
-            budget,
-            base_scans,
-            threads,
-            closure: Some(ClosureState::Ready(closure)),
-            witnesses,
-            generalized_saved: prev.saved.map(|m| (m, gen_changes)),
-            generalized,
-            written,
-            rules: compiled.len(),
-            iterations: up.iterations,
-            warnings,
-            method: Method::Incremental,
-            fallback: None,
-            changes: Some(changes),
-            prior_receipt: prior_receipt_out.take(),
-        },
-        telemetry,
-    ))
+        if !generalized.is_empty() {
+            warnings.push_fmt(format_args!(
+                "{} derived generalized triples (literal subjects or non-IRI predicates) were not written",
+                generalized.len()
+            ))?;
+        }
+        warnings.extend_borrowed(inspected)?;
+        let telemetry = UpdateTelemetry {
+            base_added: ch.base_added.len() as u64,
+            base_removed: ch.base_removed.len() as u64,
+            base_moved: ch.base_moved.len() as u64,
+            checked_facts: up.checked,
+            deletion_visits: up.visited,
+            deletion_visit_limit: up.max_visits,
+            deletion_peak_held_bytes: up.held_beside as u64,
+            deletion_held_limit_bytes: up.max_held.map(|b| b as u64),
+            delete_micros: up.delete_micros,
+            insert_micros: up.insert_micros,
+            peak_bytes: budget.peak() as u64,
+        };
+        Ok((
+            Done {
+                rule_groups: Vec::new(),
+                budget: budget.clone(),
+                base_scans,
+                threads,
+                closure: Some(ClosureState::Ready(closure)),
+                witnesses,
+                generalized_saved: prev.saved.map(|m| (m, gen_changes)),
+                generalized,
+                written,
+                rules: compiled.len(),
+                iterations: up.iterations,
+                warnings,
+                method: Method::Incremental,
+                fallback: None,
+                changes: Some(changes),
+            },
+            telemetry,
+        ))
+    })();
+    attempted_out.peak_bytes = attempted_out.peak_bytes.max(budget.peak() as u64);
+    post_advance
 }
 
 /// Candidates of [`write_changes`] from which their probes of the inferred graph run in
