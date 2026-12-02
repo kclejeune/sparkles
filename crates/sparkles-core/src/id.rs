@@ -401,24 +401,25 @@ pub fn unpack_date_time(p: u64, date_only: bool) -> String {
     s
 }
 
+fn tight_literal(mut lex: String, datatype: oxrdf::NamedNodeRef<'_>) -> Literal {
+    lex.shrink_to_fit();
+    Literal::new_typed_literal(lex, datatype)
+}
+
 /// Decode an inline id back into a literal.
 pub fn inline_to_literal(id: Id) -> Option<Literal> {
     Some(match id.tag() {
         Tag::Bool => {
             Literal::new_typed_literal(if id.as_bool() { "true" } else { "false" }, xsd::BOOLEAN)
         }
-        Tag::Int => Literal::new_typed_literal(id.as_i64().to_string(), xsd::INTEGER),
-        Tag::Double => Literal::new_typed_literal(
+        Tag::Int => tight_literal(id.as_i64().to_string(), xsd::INTEGER),
+        Tag::Double => tight_literal(
             oxsdatatypes::Double::from(id.as_f64()).to_string(),
             xsd::DOUBLE,
         ),
-        Tag::Decimal => {
-            Literal::new_typed_literal(unpack_decimal(id.payload()).to_string(), xsd::DECIMAL)
-        }
-        Tag::DateTime => {
-            Literal::new_typed_literal(unpack_date_time(id.payload(), false), xsd::DATE_TIME)
-        }
-        Tag::Date => Literal::new_typed_literal(unpack_date_time(id.payload(), true), xsd::DATE),
+        Tag::Decimal => tight_literal(unpack_decimal(id.payload()).to_string(), xsd::DECIMAL),
+        Tag::DateTime => tight_literal(unpack_date_time(id.payload(), false), xsd::DATE_TIME),
+        Tag::Date => tight_literal(unpack_date_time(id.payload(), true), xsd::DATE),
         _ => return None,
     })
 }

@@ -315,7 +315,12 @@ impl<'a> Reader<'a> {
             if next_ids_bytes > r.ids_lease.bytes() {
                 r.ids_lease.try_set(next_ids_bytes)?;
             }
-            let id = terms.intern_key_budgeted(snap, k, |delta| r.charge_state(delta))?;
+            let id = terms.intern_key_budgeted(
+                snap,
+                k,
+                |delta| r.charge_state(delta),
+                |delta| r.release_state(delta),
+            )?;
             r.ids.push(id);
         }
         Ok(r)
@@ -664,4 +669,96 @@ pub fn write_as(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::incr::budget::ViewBudget;
+    use crate::store::{Store, StoreOptions};
+    use oxrdf::{NamedNode, Term};
+
+    #[test]
+    fn r6_p2_reader_releases_displaced_terms_buffers_across_resizes() {
+        let store = Store::in_memory(StoreOptions::default());
+        let snap = store.snapshot();
+
+        let mut src_terms = Terms::default();
+        let mut src_ids = Vec::new();
+        for i in 0..250usize {
+            let term = Term::NamedNode(NamedNode::new_unchecked(format!("http://ex.org/ck{i}")));
+            src_ids.push(src_terms.intern(&snap, &term));
+        }
+        assert_eq!(src_terms.len(), 250);
+
+        let mut w = Writer::new(&snap, &src_terms);
+        for id in &src_ids {
+            w.id(*id).unwrap();
+        }
+        let body = w.finish();
+
+        // Calibrate exact peak across repeated resizes (0->4->...->512 buckets and
+        // 0->4->...->256 pointer slots).
+        let probe_budget = ViewBudget::new(None, None);
+        let mut probe_terms = Terms::default();
+        let probe_reader =
+            Reader::with_budget(&body, &snap, &mut probe_terms, Some(probe_budget.handle()))
+                .expect("unbounded checkpoint vocabulary load succeeds");
+        assert_eq!(probe_terms.len(), 250);
+        assert_eq!(
+            probe_budget.pass_bytes(),
+            probe_terms.bytes(),
+            "Reader::with_budget must release displaced vocabulary buffers after each resize"
+        );
+        let tight_cap = probe_budget.peak_bytes();
+        let live_after = probe_terms.bytes() + probe_reader.ids_lease.bytes();
+        assert!(
+            tight_cap > live_after,
+            "resize peak ({tight_cap}) must exceed settled live charge ({live_after}) once displaced buffers are released"
+        );
+        drop(probe_reader);
+
+        // Under a tight finite budget set to the exact resize peak, loading 250 keys
+        // succeeds and leaves full freed displaced-buffer headroom for follow-on operator
+        // state admission on the same live budget.
+        let finite_budget = ViewBudget::new(Some(tight_cap), None);
+        let mut loaded_terms = Terms::default();
+        let mut reader = Reader::with_budget(
+            &body,
+            &snap,
+            &mut loaded_terms,
+            Some(finite_budget.handle()),
+        )
+        .expect("finite-budget checkpoint load must not accumulate replaced buffers");
+        assert_eq!(loaded_terms.len(), 250);
+        assert_eq!(finite_budget.pass_bytes(), loaded_terms.bytes());
+
+        let headroom = finite_budget
+            .handle()
+            .remaining_local()
+            .expect("finite budget reports remaining headroom");
+        assert!(
+            headroom >= 3072,
+            "expected >= 3072 B follow-on headroom after releasing displaced resize buffers, got {headroom}"
+        );
+        assert!(
+            tight_cap < loaded_terms.bytes() + reader.ids_lease.bytes() + 10_000,
+            "resize peak ({tight_cap}) must not accumulate ~12,924 B of displaced map buffers above settled ({})",
+            loaded_terms.bytes() + reader.ids_lease.bytes()
+        );
+        reader
+            .charge_state(headroom)
+            .expect("follow-on admission up to remaining headroom must succeed without false OOM");
+        assert!(
+            matches!(reader.charge_state(1), Err(Error::BudgetExceeded(_))),
+            "follow-on admission past the finite cap must still be refused"
+        );
+
+        // Decode all 250 encoded IDs to verify reader state integrity.
+        for _ in 0..250 {
+            let id = reader.id().unwrap();
+            assert_eq!(id.tag(), crate::id::Tag::Local);
+        }
+        assert!(reader.done());
+    }
 }

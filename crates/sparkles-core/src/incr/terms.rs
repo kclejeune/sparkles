@@ -42,7 +42,14 @@ const KEY_PUBLICATION_BYTES: u64 = (std::mem::size_of::<PublishedBytes>() + 16) 
 
 impl Key {
     fn storage_bytes(len: usize) -> u64 {
-        (len + std::mem::size_of::<Self>() + 32) as u64
+        // `Arc::from(key)` allocates `ArcInner<[u8]>` (two `usize` refcounts + `len`
+        // padded to `align_of::<usize>()`), and `Arc::new(Key { .. })` allocates
+        // `ArcInner<Key>` (two `usize` refcounts + `size_of::<Key>()`).
+        let align = std::mem::align_of::<usize>();
+        let arc_header = 2 * std::mem::size_of::<usize>();
+        let slice_alloc = len.saturating_add(arc_header).next_multiple_of(align);
+        let key_alloc = arc_header.saturating_add(std::mem::size_of::<Self>());
+        slice_alloc.saturating_add(key_alloc) as u64
     }
 
     fn retained_bytes(&self) -> u64 {
@@ -118,13 +125,34 @@ fn hashtable_bytes<T>(buckets: usize) -> Option<u64> {
         .checked_add(HASH_GROUP_WIDTH as u64)
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Debug, Default)]
 pub struct Terms {
     // Drop the lookup table's aliases before releasing the keys' backing.
     index: FxHashMap<Arc<[u8]>, u64>,
+    /// High-water mark of `self.index.capacity()` for the current hash-table allocation.
+    /// Updated on inserts/rehashes and preserved across removals (`absorbed`) that leave
+    /// tombstones in place.
+    index_alloc_cap: usize,
     keys: Vec<Arc<Key>>,
     key_bytes: u64,
     detached_bytes: u64,
+}
+
+impl Clone for Terms {
+    fn clone(&self) -> Self {
+        let index = self.index.clone();
+        // `hashbrown::RawTable::clone` allocates `self.table.buckets()` and copies
+        // control bytes verbatim (including tombstones), so preserve the retained
+        // allocation capacity high-water mark alongside `index.capacity()`.
+        let index_alloc_cap = self.index_alloc_cap.max(index.capacity());
+        Self {
+            index,
+            index_alloc_cap,
+            keys: self.keys.clone(),
+            key_bytes: self.key_bytes,
+            detached_bytes: self.detached_bytes,
+        }
+    }
 }
 
 /// An immutable term table frozen with one view version so streaming cursors can decode
@@ -264,13 +292,19 @@ impl Terms {
         self.index.get(key).copied()
     }
 
+    #[inline]
+    fn index_alloc_cap(&self) -> usize {
+        self.index_alloc_cap.max(self.index.capacity())
+    }
+
     /// Conservative physical heap bytes currently held by `keys` and `index` container
-    /// buffers (`Vec<Arc<Key>>` capacity plus `FxHashMap<Arc<[u8]>, u64>` hash table).
+    /// buffers (`Vec<Arc<Key>>` capacity plus `FxHashMap<Arc<[u8]>, u64>` hash table,
+    /// accounting for tombstones retained after removals).
     pub fn table_bytes(&self) -> u64 {
         let keys_bytes =
             (self.keys.capacity() as u64).saturating_mul(std::mem::size_of::<Arc<Key>>() as u64);
         let map_bytes =
-            hashtable_bytes::<(Arc<[u8]>, u64)>(hashtable_buckets(self.index.capacity()))
+            hashtable_bytes::<(Arc<[u8]>, u64)>(hashtable_buckets(self.index_alloc_cap()))
                 .unwrap_or(u64::MAX);
         keys_bytes.saturating_add(map_bytes)
     }
@@ -281,18 +315,16 @@ impl Terms {
         let ptr_size = u64::try_from(std::mem::size_of::<Arc<Key>>()).ok()?;
         let cur_keys_cap = self.keys.capacity();
         let keys_peak = if self.keys.len() >= cur_keys_cap {
-            let next_cap = if cur_keys_cap == 0 {
-                4
-            } else {
-                cur_keys_cap.checked_mul(2)?
-            };
+            // Rust's `RawVec::MIN_NON_ZERO_CAP` is 4 for `size_of::<Arc<Key>>() <= 1024`,
+            // so a cloned 1-key `Vec` grows `1 -> 4`, not `1 -> 2`.
+            let next_cap = cur_keys_cap.checked_mul(2)?.max(4);
             u64::try_from(cur_keys_cap.checked_add(next_cap)?)
                 .ok()?
                 .checked_mul(ptr_size)?
         } else {
             u64::try_from(cur_keys_cap).ok()?.checked_mul(ptr_size)?
         };
-        let cur_map_buckets = hashtable_buckets(self.index.capacity());
+        let cur_map_buckets = hashtable_buckets(self.index_alloc_cap());
         let cur_map_bytes = hashtable_bytes::<(Arc<[u8]>, u64)>(cur_map_buckets)?;
         let map_peak = if self.index.len() >= self.index.capacity() {
             let next_buckets = if cur_map_buckets == 0 {
@@ -418,12 +450,14 @@ impl Terms {
     }
 
     /// Like [`intern_key`](Self::intern_key), pre-admitting any newly inserted local key
-    /// via `reserve` before allocating and inserting it.
+    /// and container-growth peak via `reserve` before allocating and inserting it, then
+    /// releasing displaced old container buffer credit via `release` once settled.
     pub(crate) fn intern_key_budgeted(
         &mut self,
         snap: &Snapshot,
         key: &[u8],
         mut reserve: impl FnMut(u64) -> crate::error::Result<()>,
+        mut release: impl FnMut(u64),
     ) -> crate::error::Result<Id> {
         let t = id::key_to_term(key);
         if let Term::BlankNode(b) = &t
@@ -447,8 +481,21 @@ impl Terms {
         let peak = self
             .insert_peak_bytes(encoded.len())
             .ok_or_else(|| super::budget::budget_error(sparkles_budget::ParentRefused::Overflow))?;
-        reserve(peak.saturating_sub(before))?;
-        Ok(self.local(&encoded))
+        let peak_delta = peak.saturating_sub(before);
+        reserve(peak_delta)?;
+        let id = self.local(&encoded);
+        let after = self.bytes();
+        let settled_delta = after.saturating_sub(before);
+        debug_assert!(
+            settled_delta <= peak_delta,
+            "insert_peak_bytes must cover settled local vocabulary capacities (settled={settled_delta}, peak={peak_delta})"
+        );
+        if peak_delta > settled_delta {
+            release(peak_delta - settled_delta);
+        } else if settled_delta > peak_delta {
+            reserve(settled_delta - peak_delta)?;
+        }
+        Ok(id)
     }
 
     /// The id of `t`: the store's when `snap` holds it, else a local one.
@@ -580,6 +627,7 @@ impl Terms {
             publication: Mutex::new(KeyPublication::default()),
         }));
         self.index.insert(bytes, n);
+        self.index_alloc_cap = self.index_alloc_cap.max(self.index.capacity());
         self.key_bytes = self.key_bytes.saturating_add(Key::storage_bytes(key.len()));
         Id::local(n)
     }
@@ -667,7 +715,7 @@ impl Terms {
 mod tests {
     use super::*;
     use crate::store::{Store, StoreOptions};
-    use oxrdf::{Literal, NamedNode};
+    use oxrdf::{GraphName, Literal, NamedNode, Quad};
 
     #[test]
     fn r5_p1_intern_budgeted_tracks_settled_table_capacities_and_inline_scratch() {
@@ -857,5 +905,234 @@ mod tests {
         assert_eq!(inlined_id.tag(), Tag::Double);
         assert_eq!(enough_temp_live, 0);
         assert_eq!(enough_temp_peak, id::INLINE_DOUBLE_DECODE_PEAK_BYTES);
+    }
+
+    #[test]
+    fn r6_p1_cloned_one_key_terms_admits_min_growth_before_mutation() {
+        let store = Store::in_memory(StoreOptions::default());
+        let snap = store.snapshot();
+        let mut terms = Terms::default();
+
+        let t0 = Term::NamedNode(NamedNode::new_unchecked("http://ex.org/k0"));
+        let id0 = terms.intern(&snap, &t0);
+        assert_eq!(id0.tag(), Tag::Local);
+
+        // Cloning a 1-key `Terms` produces `keys.capacity() == 1`, whose next push grows
+        // to `MIN_NON_ZERO_CAP == 4` pointers (32 B), while `index` still has room.
+        let mut cloned = terms.clone();
+        assert_eq!(cloned.keys.len(), 1);
+        assert_eq!(cloned.keys.capacity(), 1);
+        assert!(
+            cloned.index.capacity() > cloned.index.len(),
+            "cloned 1-key map must have spare capacity so only keys Vec grows"
+        );
+
+        let t1 = Term::NamedNode(NamedNode::new_unchecked("http://ex.org/k1"));
+        let k1_bytes = Key::storage_bytes(id::term_key(&t1).len());
+        let ptr_size = std::mem::size_of::<Arc<Key>>() as u64;
+        let before_bytes = cloned.bytes();
+
+        // Cap covers 1 -> 2 growth (`2 * ptr_size` + 8 B slack) but NOT 1 -> 4 (`4 * ptr_size`).
+        let under_min_cap = (before_bytes + k1_bytes + 2 * ptr_size + ptr_size) as usize;
+        let mut temp_live = 0usize;
+        let mut retained_live = before_bytes as usize;
+        let refused = cloned.intern_budgeted(
+            &snap,
+            &t1,
+            |admit, n| -> Result<(), &'static str> {
+                if admit {
+                    temp_live += n;
+                } else {
+                    temp_live -= n;
+                }
+                Ok(())
+            },
+            |admit, n| -> Result<(), &'static str> {
+                if admit {
+                    if retained_live + n > under_min_cap {
+                        return Err("memory");
+                    }
+                    retained_live += n;
+                } else {
+                    retained_live -= n;
+                }
+                Ok(())
+            },
+            || "overflow",
+        );
+        assert_eq!(refused, Err("memory"));
+        assert_eq!(temp_live, 0);
+        assert_eq!(cloned.len(), 1);
+        assert_eq!(cloned.key_count(), 1);
+        assert_eq!(cloned.keys.capacity(), 1);
+        assert_eq!(cloned.bytes(), before_bytes);
+        assert_eq!(retained_live as u64, before_bytes);
+
+        // Cap covering exact 1 -> 4 peak (`4 * ptr_size` + key storage) succeeds cleanly,
+        // settles to `cloned.bytes()`, and releases the displaced 1-pointer buffer.
+        let exact_cap = (before_bytes + k1_bytes + 4 * ptr_size) as usize;
+        let mut retained_peak = retained_live;
+        let id1 = cloned
+            .intern_budgeted(
+                &snap,
+                &t1,
+                |admit, n| -> Result<(), &'static str> {
+                    if admit {
+                        temp_live += n;
+                    } else {
+                        temp_live -= n;
+                    }
+                    Ok(())
+                },
+                |admit, n| -> Result<(), &'static str> {
+                    if admit {
+                        if retained_live + n > exact_cap {
+                            return Err("memory");
+                        }
+                        retained_live += n;
+                        retained_peak = retained_peak.max(retained_live);
+                    } else {
+                        retained_live -= n;
+                    }
+                    Ok(())
+                },
+                || "overflow",
+            )
+            .expect("cloned 1-key table grows 1 -> 4 cleanly when full peak is admitted");
+        assert_eq!(id1.tag(), Tag::Local);
+        assert_eq!(temp_live, 0);
+        assert_eq!(cloned.keys.len(), 2);
+        assert_eq!(cloned.keys.capacity(), 4);
+        assert_eq!(retained_peak, exact_cap);
+        assert_eq!(retained_live as u64, cloned.bytes());
+        assert_eq!(
+            retained_peak - retained_live,
+            ptr_size as usize,
+            "displaced 1-pointer old buffer must be released after settling"
+        );
+    }
+
+    #[test]
+    fn r6_p1_absorbed_tombstones_retain_physical_map_accounting() {
+        let store = Store::in_memory(StoreOptions::default());
+        let snap0 = store.snapshot();
+        let mut terms = Terms::default();
+        let count = 448usize;
+        for i in 0..count {
+            let term = Term::NamedNode(NamedNode::new_unchecked(format!("http://ex.org/k{i}")));
+            let id = terms.intern(&snap0, &term);
+            assert_eq!(id.tag(), Tag::Local);
+        }
+        assert_eq!(terms.len(), count);
+        let cap_before_absorb = terms.index.capacity();
+        assert!(cap_before_absorb >= count);
+
+        // Commit all 448 keys into the store so `Terms::absorbed` removes them from `index`,
+        // leaving tombstones in the same 512-bucket allocation.
+        {
+            let mut txn = store.write();
+            let mut labels = std::collections::HashMap::new();
+            let pred = NamedNode::new_unchecked("http://ex.org/p");
+            let obj = Term::NamedNode(NamedNode::new_unchecked("http://ex.org/o"));
+            for i in 0..count {
+                let q = Quad::new(
+                    NamedNode::new_unchecked(format!("http://ex.org/k{i}")),
+                    pred.clone(),
+                    obj.clone(),
+                    GraphName::DefaultGraph,
+                );
+                let enc = txn.encode_quad(&q, &mut labels).unwrap();
+                txn.insert(enc).unwrap();
+            }
+            txn.commit().unwrap();
+        }
+        let snap1 = store.snapshot();
+
+        // Keep a second copy for testing post-tombstone `intern_budgeted`, then drop it
+        // before probing `cloned`'s full retained heap so `cloned` uniquely owns its keys.
+        let mut partial_terms = terms.clone();
+        let absorbed_partial = partial_terms.absorbed(&snap1, 0);
+        assert_eq!(absorbed_partial.len(), count);
+        let mut retained_live = partial_terms.bytes() as usize;
+        let mut temp_live = 0usize;
+        for i in 0..16usize {
+            let fresh = Term::NamedNode(NamedNode::new_unchecked(format!(
+                "http://ex.org/post_tombstone_{i}"
+            )));
+            partial_terms
+                .intern_budgeted(
+                    &snap1,
+                    &fresh,
+                    |admit, n| -> Result<(), &'static str> {
+                        if admit {
+                            temp_live += n;
+                        } else {
+                            temp_live -= n;
+                        }
+                        Ok(())
+                    },
+                    |admit, n| -> Result<(), &'static str> {
+                        if admit {
+                            retained_live += n;
+                        } else {
+                            retained_live -= n;
+                        }
+                        Ok(())
+                    },
+                    || "overflow",
+                )
+                .expect("insert after tombstones must stay balanced");
+            assert_eq!(temp_live, 0);
+            assert_eq!(retained_live as u64, partial_terms.bytes());
+        }
+        drop(partial_terms);
+
+        let absorbed = terms.absorbed(&snap1, 0);
+        assert_eq!(absorbed.len(), count);
+        assert!(terms.is_empty());
+        assert!(
+            terms.index.capacity() < cap_before_absorb,
+            "removing 448 keys must leave tombstones that lower HashMap::capacity() ({} vs {})",
+            terms.index.capacity(),
+            cap_before_absorb
+        );
+        assert_eq!(terms.index_alloc_cap, cap_before_absorb);
+
+        let table_bytes_after = terms.table_bytes();
+        let vec_bytes = (terms.keys.capacity() * std::mem::size_of::<Arc<Key>>()) as u64;
+        let map_bytes_reported = table_bytes_after - vec_bytes;
+
+        // Clone before dropping `terms.index` so we also verify cloned tombstone tables
+        // preserve physical allocation accounting.
+        let cloned = terms.clone();
+        let cloned_bytes_reported = cloned.bytes();
+        assert_eq!(cloned.index_alloc_cap, cap_before_absorb);
+
+        // Physically probe the bytes freed when the tombstone-laden map is dropped.
+        let ((), map_drop_stats) =
+            crate::test_alloc::record_alloc_stats(|| drop(std::mem::take(&mut terms.index)));
+        let physical_map_bytes = (-map_drop_stats.net_live).max(0) as u64;
+        assert!(
+            physical_map_bytes >= 12_816,
+            "expected >= 12,816 retained physical map bytes at 448 keys, got {physical_map_bytes}"
+        );
+        assert!(
+            map_bytes_reported >= physical_map_bytes,
+            "reported map bytes ({map_bytes_reported}) must cover physical retained map bytes ({physical_map_bytes}) after tombstones"
+        );
+        assert!(
+            table_bytes_after >= physical_map_bytes + vec_bytes,
+            "Terms::table_bytes ({table_bytes_after}) must cover physical map ({physical_map_bytes}) + vec ({vec_bytes})"
+        );
+
+        // Drop `terms` first so `cloned` uniquely owns all `Arc<Key>` backings + containers,
+        // then physically probe total freed bytes of `cloned`.
+        drop(terms);
+        let ((), cloned_drop_stats) = crate::test_alloc::record_alloc_stats(|| drop(cloned));
+        let physical_cloned_bytes = (-cloned_drop_stats.net_live).max(0) as u64;
+        assert!(
+            cloned_bytes_reported >= physical_cloned_bytes,
+            "cloned Terms::bytes ({cloned_bytes_reported}) must cover physical retained bytes ({physical_cloned_bytes})"
+        );
     }
 }

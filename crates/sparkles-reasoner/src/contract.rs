@@ -5422,4 +5422,320 @@ mod tests {
             .begin_budgeted(&dcx, &mut exact_dbl_held)
             .expect("inline double resolution fits at exact measured peak");
     }
+
+    #[test]
+    fn r6_p1_inline_double_shrunk_capacity_and_multi_triple_reference_output() {
+        let _ = rayon::current_num_threads();
+        let store = Store::in_memory(StoreOptions::default());
+        let pos_subnormal = oxsdatatypes::Double::from(f64::from_bits(0x10));
+        let neg_subnormal = oxsdatatypes::Double::from(-f64::from_bits(0x10));
+        let pos_term = Term::Literal(oxrdf::Literal::new_typed_literal(
+            pos_subnormal.to_string(),
+            oxrdf::vocab::xsd::DOUBLE,
+        ));
+        let neg_term = Term::Literal(oxrdf::Literal::new_typed_literal(
+            neg_subnormal.to_string(),
+            oxrdf::vocab::xsd::DOUBLE,
+        ));
+        let pos_id =
+            sparkles_core::id::inline_id(&pos_term).expect("f64::from_bits(0x10) must inline");
+        let neg_id =
+            sparkles_core::id::inline_id(&neg_term).expect("-f64::from_bits(0x10) must inline");
+        assert_eq!(pos_id.tag(), Tag::Double);
+        assert_eq!(neg_id.tag(), Tag::Double);
+
+        let p_in = NamedNode::new_unchecked("http://ex.org/p");
+        let subjects_per_sign = 64usize;
+        {
+            let mut txn = store.write();
+            let mut labels = std::collections::HashMap::new();
+            for i in 0..subjects_per_sign {
+                for (prefix, term, expected_id) in
+                    [("pos", &pos_term, pos_id), ("neg", &neg_term, neg_id)]
+                {
+                    let q = Quad::new(
+                        NamedNode::new_unchecked(format!("http://ex.org/{prefix}_{i}")),
+                        p_in.clone(),
+                        term.clone(),
+                        GraphName::DefaultGraph,
+                    );
+                    let enc = txn.encode_quad(&q, &mut labels).unwrap();
+                    assert_eq!(enc[2], expected_id);
+                    txn.insert(enc).unwrap();
+                }
+            }
+            txn.commit().unwrap();
+        }
+        let snap = store.snapshot();
+        let terms = crate::terms::Terms::new(snap.clone());
+
+        // 1. Live-term + guard physical allocator probe for both positive and negative
+        //    subnormal inline doubles across both `decode_snapshot_term_admitted` and
+        //    `Terms::term_admitted`.
+        let bound = Budget::new(Some(sparkles_core::id::INLINE_DOUBLE_DECODE_PEAK_BYTES));
+        for (label, id, expected) in [
+            ("positive subnormal", pos_id, &pos_term),
+            ("negative subnormal", neg_id, &neg_term),
+        ] {
+            let before_snap = crate::alloc_probe::live_bytes();
+            let ((decoded_snap, held_snap), peak_snap, _) =
+                crate::alloc_probe::peak_and_largest_of(|| {
+                    decode_snapshot_term_admitted(&snap, id, Some(&bound)).unwrap()
+                });
+            let live_snap = (crate::alloc_probe::live_bytes() - before_snap).max(0) as usize;
+            let charged_snap = held_snap.as_ref().unwrap().bytes();
+            assert_eq!(decoded_snap.as_ref(), Some(expected));
+            assert!(
+                peak_snap <= sparkles_core::id::INLINE_DOUBLE_DECODE_PEAK_BYTES,
+                "{label} snapshot decode peak ({peak_snap}) exceeded 1024 B bound"
+            );
+            assert!(
+                live_snap <= charged_snap,
+                "{label} snapshot decode retained {live_snap} live heap bytes while guard only holds {charged_snap} bytes"
+            );
+            drop((decoded_snap, held_snap));
+
+            let before_term = crate::alloc_probe::live_bytes();
+            let ((decoded_term, held_term), peak_term, _) =
+                crate::alloc_probe::peak_and_largest_of(|| {
+                    terms.term_admitted(id.0, &bound).unwrap()
+                });
+            let live_term = (crate::alloc_probe::live_bytes() - before_term).max(0) as usize;
+            let charged_term = held_term.bytes();
+            assert_eq!(decoded_term.as_ref(), Some(expected));
+            assert!(
+                peak_term <= sparkles_core::id::INLINE_DOUBLE_DECODE_PEAK_BYTES,
+                "{label} reasoner decode peak ({peak_term}) exceeded 1024 B bound"
+            );
+            assert!(
+                live_term <= charged_term,
+                "{label} reasoner decode retained {live_term} live heap bytes while guard only holds {charged_term} bytes"
+            );
+            drop((decoded_term, held_term));
+        }
+
+        // 2. Multi-triple reference output (`(?s ex:p ?o) -> (?s ex:q ?o)` over 128 distinct
+        //    subjects with subnormal double objects) under a tight finite cap that would
+        //    expose cumulative 203 B/triple undercharging (~26 KiB across 128 triples).
+        let expected_triples = subjects_per_sign * 2;
+        let profile = Profile::Rules(
+            "@prefix ex: <http://ex.org/> . [r: (?s ex:p ?o) -> (?s ex:q ?o)]".to_string(),
+        );
+        let probe_opts = ReasonOptions {
+            max_memory: Some(2 << 20),
+            ..ReasonOptions::default()
+        };
+
+        // Calibrate `infer_set_with_extras` peak, then run under that exact tight cap and
+        // probe live physical bytes while BOTH `out_set` and `set_held` remain live.
+        let cal_budget = Budget::new(Some(2 << 20));
+        let (cal_set, cal_held, cal_rep) = crate::infer_set_with_extras(
+            snap.clone(),
+            &profile,
+            &Extras::default(),
+            &probe_opts,
+            &cal_budget,
+        )
+        .unwrap();
+        assert_eq!(cal_set.len(), expected_triples);
+        let tight_set_cap = cal_rep.peak_bytes as usize;
+        drop((cal_set, cal_held, cal_rep));
+
+        let tight_set_budget = Budget::new(Some(tight_set_cap));
+        let tight_set_opts = ReasonOptions {
+            max_memory: Some(tight_set_cap),
+            ..ReasonOptions::default()
+        };
+        let before_set = crate::alloc_probe::live_bytes();
+        let (out_set, set_held, rep_set) = crate::infer_set_with_extras(
+            snap.clone(),
+            &profile,
+            &Extras::default(),
+            &tight_set_opts,
+            &tight_set_budget,
+        )
+        .unwrap();
+        assert_eq!(out_set.len(), expected_triples);
+        drop(rep_set);
+        let live_set = (crate::alloc_probe::live_bytes() - before_set).max(0) as usize;
+        assert!(
+            live_set <= set_held.bytes(),
+            "multi-triple reference set retained {live_set} physical bytes vs {} settled guard bytes",
+            set_held.bytes()
+        );
+        let remaining_set = tight_set_budget.available();
+        let follow_set = Held::try_new_exact(&tight_set_budget, remaining_set).unwrap();
+        assert!(
+            live_set + follow_set.bytes() <= tight_set_cap,
+            "physical live set ({live_set}) + follow-on admission ({}) must not exceed cap ({tight_set_cap})",
+            follow_set.bytes()
+        );
+        drop((follow_set, out_set, set_held));
+
+        // Verify `infer_with_extras` vector output stays physically within its tight cap
+        // and refuses cleanly just below its exact peak.
+        let (_, cal_vec_rep) =
+            crate::infer_with_extras(snap.clone(), &profile, &Extras::default(), &probe_opts)
+                .unwrap();
+        let cal_vec_cap = cal_vec_rep.peak_bytes as usize;
+        let tight_vec_ok_opts = ReasonOptions {
+            max_memory: Some(cal_vec_cap),
+            ..ReasonOptions::default()
+        };
+        let before_vec = crate::alloc_probe::live_bytes();
+        let (out_vec, rep_vec) = crate::infer_with_extras(
+            snap.clone(),
+            &profile,
+            &Extras::default(),
+            &tight_vec_ok_opts,
+        )
+        .unwrap();
+        assert_eq!(out_vec.len(), expected_triples);
+        let vec_peak = rep_vec.peak_bytes as usize;
+        drop(rep_vec);
+        let live_vec = (crate::alloc_probe::live_bytes() - before_vec).max(0) as usize;
+        assert!(
+            live_vec <= vec_peak,
+            "multi-triple reference vector retained {live_vec} physical bytes above reported peak {vec_peak}"
+        );
+        drop(out_vec);
+
+        let tight_vec_opts = ReasonOptions {
+            max_memory: Some(vec_peak.saturating_sub(256)),
+            ..ReasonOptions::default()
+        };
+        let err_vec = crate::infer_with_extras(snap, &profile, &Extras::default(), &tight_vec_opts)
+            .unwrap_err();
+        assert!(
+            err_vec
+                .downcast_ref::<crate::budget::MemoryExceeded>()
+                .is_some(),
+            "multi-triple infer_with_extras under tight cap must return MemoryExceeded, got: {err_vec:#}"
+        );
+    }
+
+    #[test]
+    fn r6_p1_cloned_one_key_rule_program_and_live_guard_follow_on() {
+        let control = Control::none();
+
+        // 1. Cloned 1-key `RuleProgram`: resolve at `snap1` (where `ex:p` is stored and only
+        //    `ex:c0` is local -> 1 local key), clone (`keys.capacity() == 1`), then resolve at
+        //    empty `snap2` where `ex:p` becomes the 2nd local key (`Vec` grows 1 -> 4).
+        let store1 = Store::in_memory(StoreOptions::default());
+        {
+            let mut txn = store1.write();
+            let mut labels = std::collections::HashMap::new();
+            let q = Quad::new(
+                NamedNode::new_unchecked("http://ex.org/seed"),
+                NamedNode::new_unchecked("http://ex.org/p"),
+                Term::NamedNode(NamedNode::new_unchecked("http://ex.org/v")),
+                GraphName::DefaultGraph,
+            );
+            let enc = txn.encode_quad(&q, &mut labels).unwrap();
+            txn.insert(enc).unwrap();
+            txn.commit().unwrap();
+        }
+        let snap1 = store1.snapshot();
+        let cx1 = RuleCx {
+            new: snap1.clone(),
+            old: snap1.clone(),
+            added: &[],
+            removed: &[],
+            control: &control,
+        };
+        let one_key_rules =
+            crate::parse_rules("@prefix ex: <http://ex.org/> . [r: (?x ex:p ?y) -> (?x ex:c0 ?y)]")
+                .unwrap();
+        let (mut base_prog, mut base_held) =
+            RuleProgram::new_budgeted(&one_key_rules, &Budget::unlimited()).unwrap();
+        base_prog.begin_budgeted(&cx1, &mut base_held).unwrap();
+        assert_eq!(base_prog.terms_key_count(), 1);
+
+        let store2 = Store::in_memory(StoreOptions::default());
+        let snap2 = store2.snapshot();
+        let cx2 = RuleCx {
+            new: snap2.clone(),
+            old: snap2.clone(),
+            added: &[],
+            removed: &[],
+            control: &control,
+        };
+
+        // Calibrate exact peak on a 16 KiB budget (1-byte `Budget` step).
+        let mut probe_cloned = base_prog.clone();
+        let probe_b = Budget::new(Some(16 << 10));
+        let mut probe_h = Held::try_new(&probe_b, probe_cloned.heap_bytes()).unwrap();
+        probe_cloned.begin_budgeted(&cx2, &mut probe_h).unwrap();
+        assert_eq!(probe_cloned.terms_key_count(), 2);
+        let exact_peak = probe_b.peak();
+
+        // A cap of `exact_peak - 8` covers 1 -> 2 (+16 B) plus 8 B, but NOT 1 -> 4 (+32 B),
+        // so `begin_budgeted` must refuse cleanly BEFORE mutating `cloned.terms`.
+        let mut cloned = base_prog.clone();
+        let tight_b = Budget::new(Some(exact_peak.saturating_sub(8)));
+        let mut tight_h = Held::try_new(&tight_b, cloned.heap_bytes()).unwrap();
+        let res = cloned.begin_budgeted(&cx2, &mut tight_h);
+        assert!(
+            res.unwrap_err()
+                .downcast_ref::<crate::budget::MemoryExceeded>()
+                .is_some(),
+            "cloned 1-key RuleProgram must refuse when budget covers 1 -> 2 but not 1 -> 4"
+        );
+        assert_eq!(
+            cloned.terms_key_count(),
+            1,
+            "cloned 1-key RuleProgram must not mutate local vocabulary on refusal"
+        );
+
+        let exact_b = Budget::new(Some(exact_peak));
+        let mut exact_h = Held::try_new(&exact_b, cloned.heap_bytes()).unwrap();
+        cloned
+            .begin_budgeted(&cx2, &mut exact_h)
+            .expect("cloned 1-key RuleProgram succeeds when full 1 -> 4 peak is available");
+        assert_eq!(cloned.terms_key_count(), 2);
+        assert_eq!(exact_h.bytes(), cloned.heap_bytes());
+
+        // 2. Follow-on allocation against the ORIGINAL live 230-key `RuleProgram` guard on
+        //    the same finite budget.
+        let mut many_const_rules = String::from("@prefix ex: <http://ex.org/> .\n");
+        for i in 0..230usize {
+            many_const_rules.push_str(&format!("[r{i}: (?x ex:p ?y) -> (?x ex:k{i} ?y)]\n"));
+        }
+        let parsed = crate::parse_rules(&many_const_rules).unwrap();
+
+        let cal_b = Budget::new(Some(512 << 10));
+        let (mut cal_prog, mut cal_held) = RuleProgram::new_budgeted(&parsed, &cal_b).unwrap();
+        cal_prog.begin_budgeted(&cx2, &mut cal_held).unwrap();
+        let cap = cal_b.peak();
+        drop((cal_prog, cal_held));
+
+        let live_budget = Budget::new(Some(cap));
+        let before_prog = crate::alloc_probe::live_bytes();
+        let (mut prog, mut held) = RuleProgram::new_budgeted(&parsed, &live_budget).unwrap();
+        prog.begin_budgeted(&cx2, &mut held).unwrap();
+        let physical_prog = (crate::alloc_probe::live_bytes() - before_prog).max(0) as usize;
+
+        assert!(prog.terms_key_count() >= 225);
+        assert!(prog.terms_table_bytes() >= 14_864);
+        assert_eq!(held.bytes(), prog.heap_bytes());
+        assert!(
+            physical_prog <= held.bytes(),
+            "live 230-key RuleProgram physical heap ({physical_prog}) must not exceed its live guard ({})",
+            held.bytes()
+        );
+
+        let avail = live_budget.available();
+        assert!(
+            Held::try_new(&live_budget, avail + 64).is_err(),
+            "follow-on allocation past remaining headroom on the original live RuleProgram budget must fail"
+        );
+        let follow = Held::try_new_exact(&live_budget, avail).unwrap();
+        assert!(
+            physical_prog + follow.bytes() <= cap,
+            "physical RuleProgram heap ({physical_prog}) + follow-on admission ({}) must fit within cap ({cap})",
+            follow.bytes()
+        );
+        drop((follow, prog, held));
+        assert_eq!(live_budget.used(), 0);
+    }
 }
