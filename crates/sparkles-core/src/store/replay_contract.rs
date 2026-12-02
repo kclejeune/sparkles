@@ -137,14 +137,17 @@ pub(super) struct WalControlEntry {
     pub prev_point: super::wal::WalPoint,
 }
 
-/// Incremental per-generation control-frame index over `wal.log` so repeated or late
-/// control replay pages resume from the last scanned WAL offset and skip irrelevant older
-/// sealed generations without preparing or re-authenticating them.
+/// Incremental per-generation control-frame index over `wal.log` so repeated, early, or
+/// late control replay pages resume from the last scanned WAL offset without cloning the
+/// full entry vector or preparing irrelevant generations.
 #[derive(Clone, Debug)]
 pub(super) struct GenControlIndex {
     pub base_seq: u64,
     pub dir: std::path::PathBuf,
-    pub authenticated: bool,
+    /// Highest commit through which this generation has been authenticated as a sealed
+    /// generation via `history_generation_limited`. Always `None` while live so compaction
+    /// never bypasses sealed-generation authentication.
+    pub sealed_authenticated_through: Option<u64>,
     pub indexed_point: super::wal::WalPoint,
     pub entries: Vec<WalControlEntry>,
 }
@@ -163,6 +166,7 @@ pub(crate) struct ReplayFences {
     control_wal_txns_scanned: AtomicU64,
     control_frames_materialized: AtomicU64,
     control_gens_prepared: AtomicU64,
+    control_index_entries_copied: AtomicU64,
     /// Leaf cache of incremental per-generation WAL control indices (never locked while
     /// holding `history`, `writer`, `state`, or `catalog`).
     control_wal_index: Mutex<BTreeMap<u32, GenControlIndex>>,
@@ -178,6 +182,7 @@ impl Default for ReplayFences {
             control_wal_txns_scanned: AtomicU64::new(0),
             control_frames_materialized: AtomicU64::new(0),
             control_gens_prepared: AtomicU64::new(0),
+            control_index_entries_copied: AtomicU64::new(0),
             control_wal_index: Mutex::new(BTreeMap::new()),
         }
     }
@@ -215,6 +220,14 @@ impl ReplayFences {
         self.control_gens_prepared.fetch_add(1, Ordering::Relaxed);
     }
 
+    #[inline]
+    pub(crate) fn record_control_index_entries_copied(&self, count: u64) {
+        if count > 0 {
+            self.control_index_entries_copied
+                .fetch_add(count, Ordering::Relaxed);
+        }
+    }
+
     pub(crate) fn control_scan_stats(&self) -> (u64, u64) {
         (
             self.control_wal_txns_scanned.load(Ordering::Relaxed),
@@ -224,6 +237,10 @@ impl ReplayFences {
 
     pub(crate) fn control_gens_prepared(&self) -> u64 {
         self.control_gens_prepared.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn control_index_entries_copied(&self) -> u64 {
+        self.control_index_entries_copied.load(Ordering::Relaxed)
     }
 
     pub(super) fn control_wal_index(&self) -> &Mutex<BTreeMap<u32, GenControlIndex>> {
@@ -545,6 +562,13 @@ impl Store {
     #[doc(hidden)]
     pub fn control_gens_prepared(&self) -> u64 {
         self.replay_fences.control_gens_prepared()
+    }
+
+    /// Cumulative number of `WalControlEntry` items copied out of or appended into the
+    /// per-generation WAL control index (diagnostics / regression tests).
+    #[doc(hidden)]
+    pub fn control_index_entries_copied(&self) -> u64 {
+        self.replay_fences.control_index_entries_copied()
     }
 
     /// Capture a consistent [`RetainedWindow`] of what this store retains right now,
@@ -968,6 +992,8 @@ impl Store {
         }
         self.visit_retained_wal_control_frames(
             head_commit,
+            head_ctrl,
+            head_follows,
             req_ctrl,
             req_ctrl,
             false,
@@ -1073,6 +1099,8 @@ impl Store {
                 if let Some(w_min) = wal_min {
                     self.visit_retained_wal_control_frames(
                         head_commit,
+                        head_ctrl,
+                        head_follows,
                         w_min,
                         wal_max,
                         false,
@@ -2119,6 +2147,8 @@ impl Store {
         {
             self.visit_retained_wal_control_frames(
                 window.head_commit,
+                head_ctrl,
+                head_follows,
                 w_min,
                 wal_max,
                 true,

@@ -1180,16 +1180,18 @@ impl Store {
     /// Stream control frames embedded in retained generation WALs whose `frame.seq` lies
     /// in `min_seq..=max_seq` in ascending sequence order.
     ///
-    /// Probes generations newest-to-oldest using an incremental per-generation control
-    /// index so late pages stop as soon as a newer generation covers `min_seq` without
-    /// opening or authenticating irrelevant older sealed generations, and consecutive
-    /// pages resume from the last indexed WAL offset rather than rescanning from byte 0.
-    /// Sealed generation authentication passes the caller's cancellation and deadline
-    /// controls (`options`), and `options.check()?` is polled per generation and per WAL
-    /// transaction.
+    /// Caps eligible generations by `head_follows` (skipping newer business-only WALs with
+    /// zero I/O), narrows the candidate list using trusted cached generation bounds, probes
+    /// from the closer end (ascending for early pages, descending for late pages), requires
+    /// explicit sealed-generation authentication through `capped_end` before trusting or
+    /// serving any sealed generation's cached or newly scanned entries, and appends newly
+    /// scanned entries in place without cloning the cached `Vec<WalControlEntry>`.
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn visit_retained_wal_control_frames(
         &self,
         head_commit: u64,
+        head_ctrl: u64,
+        head_follows: u64,
         min_seq: u64,
         max_seq: u64,
         need_payload: bool,
@@ -1200,7 +1202,7 @@ impl Store {
         use std::collections::BTreeMap;
 
         options.check()?;
-        if min_seq > max_seq {
+        if min_seq > max_seq || head_ctrl == 0 || head_follows == 0 {
             return Ok(());
         }
         let Some(hist) = &self.history else {
@@ -1221,9 +1223,13 @@ impl Store {
             predecoded: BTreeMap<u64, crate::control::Frame>,
         }
 
+        // Every WAL-embedded control frame with `seq <= head_ctrl` rides on a commit
+        // `c == frame.follows <= head_follows` (C26 §7.1), so commits above `head_follows`
+        // (and any generations whose `base_seq >= head_follows`) cannot carry one.
+        let effective_head = head_commit.min(head_follows);
         let live = self.snapshot();
         let current = commit::generation_number(&live.generation.name);
-        let (gens, live_gen_nos): (Vec<EligibleGen>, Vec<u32>) = {
+        let (mut gens, live_gen_nos): (Vec<EligibleGen>, Vec<u32>) = {
             let h = hist.lock();
             let all_nos: Vec<u32> = h.gens.keys().copied().collect();
             let eligible = h
@@ -1231,7 +1237,7 @@ impl Store {
                 .iter()
                 .filter_map(|(&no, g)| {
                     let end = if no == current { head_commit } else { g.end };
-                    let capped_end = end.min(head_commit);
+                    let capped_end = end.min(effective_head);
                     (capped_end > g.base.seq).then(|| EligibleGen {
                         no,
                         base_seq: g.base.seq,
@@ -1243,10 +1249,61 @@ impl Store {
             (eligible, all_nos)
         };
 
-        // Prune cached indices for generations that have already been collected.
+        // Prune collected generations and narrow candidate generations using already-trusted
+        // cached bounds (never trusting an unauthenticated sealed cache entry).
         {
             let mut cache = self.replay_fences.control_wal_index().lock();
             cache.retain(|no, _| live_gen_nos.binary_search(no).is_ok());
+
+            let mut skip_before = 0usize;
+            let mut keep_until = gens.len();
+            let mut known_empty: Vec<bool> = vec![false; gens.len()];
+            for (i, g) in gens.iter().enumerate() {
+                let Some(c) = cache
+                    .get(&g.no)
+                    .filter(|c| c.base_seq == g.base_seq && c.dir == g.dir)
+                else {
+                    continue;
+                };
+                let trusted = g.no == current
+                    || c.sealed_authenticated_through
+                        .is_some_and(|t| t >= g.capped_end);
+                if !trusted {
+                    continue;
+                }
+                if c.entries
+                    .first()
+                    .is_some_and(|first| first.frame_seq > max_seq)
+                {
+                    keep_until = keep_until.min(i);
+                    break;
+                }
+                if c.indexed_point.seq >= g.capped_end {
+                    if c.entries.is_empty() {
+                        known_empty[i] = true;
+                    } else if c
+                        .entries
+                        .last()
+                        .is_some_and(|last| last.frame_seq < min_seq)
+                    {
+                        skip_before = i + 1;
+                    }
+                }
+            }
+            if skip_before >= keep_until {
+                return Ok(());
+            }
+            gens = gens
+                .into_iter()
+                .enumerate()
+                .filter_map(|(i, g)| {
+                    (i >= skip_before && i < keep_until && !known_empty[i]).then_some(g)
+                })
+                .collect();
+        }
+
+        if gens.is_empty() {
+            return Ok(());
         }
 
         let history_options = crate::history::HistoryOptions {
@@ -1259,8 +1316,14 @@ impl Store {
             held: 0,
         };
 
-        // Phase 1: Probe generations newest-to-oldest so late pages never prepare or
-        // authenticate older sealed generations whose frames precede `min_seq`.
+        // Probe from the closer end of the control sequence space so both cold early pages
+        // and cold late pages stop as soon as the target range is bounded.
+        let ascending = min_seq.saturating_sub(1) <= head_ctrl.saturating_sub(max_seq);
+        if !ascending {
+            gens.reverse();
+        }
+
+        // Phase 1: Probe candidate generations without cloning cached entry vectors.
         let mut matched_gens: Vec<MatchedGen> = Vec::new();
 
         for EligibleGen {
@@ -1268,36 +1331,57 @@ impl Store {
             base_seq,
             capped_end,
             dir,
-        } in gens.into_iter().rev()
+        } in gens
         {
             options.check()?;
 
-            let mut idx = {
+            // Read only scan cursor, bounds, sealed-proof watermark, and the matching slice
+            // under a short cache lock (never cloning the full `Vec<WalControlEntry>`).
+            let (
+                mut sealed_authenticated_through,
+                mut indexed_point,
+                mut first_seq,
+                mut last_seq,
+                mut matched,
+            ) = {
                 let cache = self.replay_fences.control_wal_index().lock();
-                cache
+                if let Some(c) = cache
                     .get(&no)
                     .filter(|c| c.base_seq == base_seq && c.dir == dir)
-                    .cloned()
-                    .unwrap_or_else(|| GenControlIndex {
-                        base_seq,
-                        dir: dir.clone(),
-                        authenticated: no == current,
-                        indexed_point: super::wal::WalPoint {
+                {
+                    let start_i = c.entries.partition_point(|e| e.frame_seq < min_seq);
+                    let end_i = c.entries.partition_point(|e| e.frame_seq <= max_seq);
+                    let slice = c.entries[start_i..end_i].to_vec();
+                    self.replay_fences
+                        .record_control_index_entries_copied(slice.len() as u64);
+                    (
+                        c.sealed_authenticated_through,
+                        c.indexed_point,
+                        c.entries.first().map(|e| e.frame_seq),
+                        c.entries.last().map(|e| e.frame_seq),
+                        slice,
+                    )
+                } else {
+                    (
+                        None,
+                        super::wal::WalPoint {
                             seq: base_seq,
                             offset: 0,
                         },
-                        entries: Vec::new(),
-                    })
+                        None,
+                        None,
+                        Vec::new(),
+                    )
+                }
             };
 
-            let need_more_scan = idx.indexed_point.seq < capped_end
-                && idx
-                    .entries
-                    .last()
-                    .is_none_or(|last| last.frame_seq < max_seq);
+            let need_sealed_auth = no != current
+                && sealed_authenticated_through.is_none_or(|through| through < capped_end);
+            let need_more_scan =
+                indexed_point.seq < capped_end && last_seq.is_none_or(|last| last < max_seq);
 
             let mut predecoded: BTreeMap<u64, crate::control::Frame> = BTreeMap::new();
-            if need_more_scan {
+            if need_sealed_auth || need_more_scan {
                 let opened_file: Option<File> = {
                     let mut h = hist.lock();
                     let Some(entry) = h
@@ -1308,7 +1392,7 @@ impl Store {
                     else {
                         continue;
                     };
-                    if no != current && !idx.authenticated {
+                    if need_sealed_auth {
                         self.replay_fences.record_control_gen_prepared();
                         self.history_generation_limited(
                             &mut h,
@@ -1318,105 +1402,164 @@ impl Store {
                             &read_limit,
                             capped_end,
                         )?;
-                        idx.authenticated = true;
+                        sealed_authenticated_through = Some(
+                            sealed_authenticated_through
+                                .map_or(capped_end, |cur| cur.max(capped_end)),
+                        );
                     }
-                    match File::open(entry.dir.join("wal.log")) {
-                        Ok(f) => Some(f),
-                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
-                        Err(e) => return Err(e.into()),
+                    if need_more_scan {
+                        match File::open(entry.dir.join("wal.log")) {
+                            Ok(f) => Some(f),
+                            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+                            Err(e) => return Err(e.into()),
+                        }
+                    } else {
+                        None
                     }
                 };
 
-                if let Some(file) = opened_file {
-                    let path = dir.join("wal.log");
-                    let mut cursor = super::wal::WalCursor::new(file, &path, idx.indexed_point)?;
-                    cursor.capture_control(true);
-                    while idx.indexed_point.seq < capped_end {
-                        let prev_point = cursor.position();
-                        let Some((seq, _txn)) = cursor.next()? else {
-                            break;
-                        };
-                        self.replay_fences.record_wal_control_txn();
-                        self.failpoint("replay-wal-control-scan");
-                        options.check()?;
-                        if seq > capped_end {
-                            break;
-                        }
-                        let payload = cursor.control_payload();
-                        let mut stop_at_max = false;
-                        if !payload.is_empty() {
-                            if payload.len() < crate::control::FRAME_HEADER
-                                || payload[0] != crate::control::FRAME_VERSION
-                            {
-                                let _ = crate::control::Frame::from_chunks(payload)?;
+                let mut new_entries: Vec<WalControlEntry> = Vec::new();
+                if need_more_scan {
+                    if let Some(file) = opened_file {
+                        let path = dir.join("wal.log");
+                        let mut cursor = super::wal::WalCursor::new(file, &path, indexed_point)?;
+                        cursor.capture_control(true);
+                        while indexed_point.seq < capped_end {
+                            let prev_point = cursor.position();
+                            let Some((seq, _txn)) = cursor.next()? else {
+                                break;
+                            };
+                            self.replay_fences.record_wal_control_txn();
+                            self.failpoint("replay-wal-control-scan");
+                            options.check()?;
+                            if seq > capped_end {
+                                break;
                             }
-                            let frame_seq = u64::from_le_bytes(payload[5..13].try_into().unwrap());
-                            let frame_follows =
-                                u64::from_le_bytes(payload[13..21].try_into().unwrap());
-                            idx.entries.push(WalControlEntry {
-                                frame_seq,
-                                follows: frame_follows,
-                                commit_seq: seq,
-                                prev_point,
-                            });
-                            if need_payload && frame_seq >= min_seq && frame_seq <= max_seq {
-                                let frame = crate::control::Frame::from_chunks(payload)?;
-                                self.replay_fences.record_control_frame_materialized();
-                                predecoded.insert(frame_seq, frame);
+                            let payload = cursor.control_payload();
+                            let mut stop_at_max = false;
+                            if !payload.is_empty() {
+                                if payload.len() < crate::control::FRAME_HEADER
+                                    || payload[0] != crate::control::FRAME_VERSION
+                                {
+                                    let _ = crate::control::Frame::from_chunks(payload)?;
+                                }
+                                let frame_seq =
+                                    u64::from_le_bytes(payload[5..13].try_into().unwrap());
+                                let frame_follows =
+                                    u64::from_le_bytes(payload[13..21].try_into().unwrap());
+                                new_entries.push(WalControlEntry {
+                                    frame_seq,
+                                    follows: frame_follows,
+                                    commit_seq: seq,
+                                    prev_point,
+                                });
+                                if need_payload && frame_seq >= min_seq && frame_seq <= max_seq {
+                                    let frame = crate::control::Frame::from_chunks(payload)?;
+                                    self.replay_fences.record_control_frame_materialized();
+                                    predecoded.insert(frame_seq, frame);
+                                }
+                                if frame_seq >= max_seq {
+                                    stop_at_max = true;
+                                }
                             }
-                            if frame_seq >= max_seq {
-                                stop_at_max = true;
+                            indexed_point = cursor.position();
+                            if stop_at_max || seq >= capped_end {
+                                break;
                             }
                         }
-                        idx.indexed_point = cursor.position();
-                        if stop_at_max || seq >= capped_end {
-                            break;
-                        }
+                    } else {
+                        indexed_point.seq = capped_end;
                     }
-                } else {
-                    idx.indexed_point.seq = capped_end;
                 }
 
-                // Store updated index unless another thread already advanced further.
-                let mut cache = self.replay_fences.control_wal_index().lock();
-                let replace = match cache.get(&no) {
-                    Some(cur) if cur.base_seq == base_seq && cur.dir == dir => {
-                        idx.indexed_point.seq > cur.indexed_point.seq
-                            || (idx.authenticated && !cur.authenticated)
+                // Append newly scanned entries and update the sealed-proof watermark IN PLACE.
+                {
+                    let mut cache = self.replay_fences.control_wal_index().lock();
+                    let entry = cache
+                        .entry(no)
+                        .and_modify(|cur| {
+                            if cur.base_seq != base_seq || cur.dir != dir {
+                                *cur = GenControlIndex {
+                                    base_seq,
+                                    dir: dir.clone(),
+                                    sealed_authenticated_through: None,
+                                    indexed_point: super::wal::WalPoint {
+                                        seq: base_seq,
+                                        offset: 0,
+                                    },
+                                    entries: Vec::new(),
+                                };
+                            }
+                        })
+                        .or_insert_with(|| GenControlIndex {
+                            base_seq,
+                            dir: dir.clone(),
+                            sealed_authenticated_through: None,
+                            indexed_point: super::wal::WalPoint {
+                                seq: base_seq,
+                                offset: 0,
+                            },
+                            entries: Vec::new(),
+                        });
+
+                    if let Some(auth_through) = sealed_authenticated_through {
+                        entry.sealed_authenticated_through = Some(
+                            entry
+                                .sealed_authenticated_through
+                                .map_or(auth_through, |cur| cur.max(auth_through)),
+                        );
                     }
-                    _ => true,
-                };
-                if replace {
-                    cache.insert(no, idx.clone());
+                    if need_more_scan {
+                        let skip = new_entries
+                            .partition_point(|e| e.commit_seq <= entry.indexed_point.seq);
+                        if skip < new_entries.len() {
+                            let added = new_entries.len() - skip;
+                            entry.entries.extend_from_slice(&new_entries[skip..]);
+                            self.replay_fences
+                                .record_control_index_entries_copied(added as u64);
+                        }
+                        if indexed_point.seq > entry.indexed_point.seq {
+                            entry.indexed_point = indexed_point;
+                        }
+                        let start_i = entry.entries.partition_point(|e| e.frame_seq < min_seq);
+                        let end_i = entry.entries.partition_point(|e| e.frame_seq <= max_seq);
+                        matched = entry.entries[start_i..end_i].to_vec();
+                        self.replay_fences
+                            .record_control_index_entries_copied(matched.len() as u64);
+                    }
+                    first_seq = entry.entries.first().map(|e| e.frame_seq);
+                    last_seq = entry.entries.last().map(|e| e.frame_seq);
                 }
             }
 
-            let start_i = idx.entries.partition_point(|e| e.frame_seq < min_seq);
-            let end_i = idx.entries.partition_point(|e| e.frame_seq <= max_seq);
-            if start_i < end_i {
+            if !matched.is_empty() {
                 matched_gens.push(MatchedGen {
                     no,
                     base_seq,
                     dir,
-                    entries: idx.entries[start_i..end_i].to_vec(),
+                    entries: matched,
                     predecoded,
                 });
             }
 
-            // Monotonicity across generations: every older generation has strictly smaller
-            // frame_seq than `idx.entries[0]`, so once `idx.entries[0].frame_seq <= min_seq`
-            // no older generation can overlap `min_seq..=max_seq`.
-            if idx
-                .entries
-                .first()
-                .is_some_and(|first| first.frame_seq <= min_seq)
-            {
+            // Monotonicity across generations:
+            // - Ascending probe: once `last_seq >= max_seq`, every newer generation has
+            //   strictly larger `frame_seq > max_seq`.
+            // - Descending probe: once `first_seq <= min_seq`, every older generation has
+            //   strictly smaller `frame_seq < min_seq`.
+            if ascending {
+                if last_seq.is_some_and(|last| last >= max_seq) {
+                    break;
+                }
+            } else if first_seq.is_some_and(|first| first <= min_seq) {
                 break;
             }
         }
 
         // Phase 2: Deliver matching entries in ascending sequence order.
-        matched_gens.reverse();
+        if !ascending {
+            matched_gens.reverse();
+        }
         for MatchedGen {
             no,
             base_seq,

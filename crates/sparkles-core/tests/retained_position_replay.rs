@@ -2141,14 +2141,17 @@ fn late_control_page_skips_irrelevant_sealed_generations_and_avoids_quadratic_re
     );
 
     // 4. Consecutive 1-frame page in sealed gen-3 (frame 12) reuses the authenticated
-    //    index and resumes from offset after frame 11 (0 preparations, 1 WAL txn scanned).
+    //    index and resumes from offset after frame 11 (0 preparations, 1 WAL txn scanned,
+    //    O(1) index entries copied).
     let gens_b4 = store.control_gens_prepared();
     let (wal_b4, mat_b4) = store.control_scan_stats();
+    let copies_b4 = store.control_index_entries_copied();
     let p12 = store
         .replay_control_frames(&p11.next_cursor, 1, &policy, Some(1))
         .unwrap();
     let gens_a4 = store.control_gens_prepared();
     let (wal_a4, mat_a4) = store.control_scan_stats();
+    let copies_a4 = store.control_index_entries_copied();
     assert_eq!(p12.frames.len(), 1);
     assert_eq!(p12.frames[0].seq, 12);
     assert_eq!(
@@ -2161,6 +2164,271 @@ fn late_control_page_skips_irrelevant_sealed_generations_and_avoids_quadratic_re
         wal_a4 - wal_b4,
         1,
         "consecutive 1-frame page in sealed gen-3 must scan only 1 WAL txn"
+    );
+    assert!(
+        copies_a4 - copies_b4 <= 2,
+        "consecutive 1-frame page must append/slice in place rather than cloning cached Vec (copied {})",
+        copies_a4 - copies_b4
+    );
+
+    // 5. Full 1-frame-at-a-time catch-up over 20 WAL-embedded control frames in one live
+    //    generation must perform O(N) WAL scans AND O(N) index entry copies (not Θ(N²)).
+    let dir2 = tempfile::tempdir().unwrap();
+    let store2 = Store::open(dir2.path(), persistent_opts(false, false)).unwrap();
+    store2.enable_control().unwrap();
+    let cap2 = store2.control_writer(ControlOwner::Jobs).unwrap();
+    for i in 1..=20 {
+        let mut txn = store2.write_with(CommitKind::Transaction, Default::default());
+        txn.set_control(cap2).unwrap();
+        let q = Quad::new(
+            NamedNode::new(format!("urn:lin:s{i}")).unwrap(),
+            NamedNode::new("urn:p").unwrap(),
+            NamedNode::new(format!("urn:lin:o{i}")).unwrap(),
+            GraphName::DefaultGraph,
+        );
+        let ids = txn.encode_quad(&q, &mut Default::default()).unwrap();
+        assert!(txn.insert(ids).unwrap());
+        txn.control_put(
+            format!("jobs/lin{i}").as_bytes(),
+            Arc::from(b"v".as_slice()),
+        )
+        .unwrap();
+        txn.commit().unwrap();
+    }
+    let mut cur = ReplayCursor::new(
+        ReplayDomain::ChangeDelivery,
+        RetainedPosition::at_commit(store2.position_epoch(Some(1)), 20).with_control_seq(0),
+    );
+    let (wal_b5, mat_b5) = store2.control_scan_stats();
+    let copies_b5 = store2.control_index_entries_copied();
+    for expected in 1..=20u64 {
+        let page = store2
+            .replay_control_frames(&cur, 1, &policy, Some(1))
+            .unwrap();
+        assert_eq!(page.frames.len(), 1);
+        assert_eq!(page.frames[0].seq, expected);
+        cur = page.next_cursor;
+    }
+    let (wal_a5, mat_a5) = store2.control_scan_stats();
+    let copies_a5 = store2.control_index_entries_copied();
+    assert_eq!(wal_a5 - wal_b5, 20);
+    assert_eq!(mat_a5 - mat_b5, 20);
+    assert!(
+        copies_a5 - copies_b5 <= 40,
+        "20 consecutive 1-frame pages must copy O(N) index entries (<= 40), not Θ(N²) (copied {})",
+        copies_a5 - copies_b5
+    );
+}
+
+#[test]
+fn early_control_page_skips_newer_business_only_generations_and_live_wal() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(dir.path(), persistent_opts(false, false)).unwrap();
+    store.enable_control().unwrap();
+    store
+        .set_retention(sparkles_core::history::Retention {
+            keep_commits: Some(100),
+            ..Default::default()
+        })
+        .unwrap();
+    let cap = store.control_writer(ControlOwner::Jobs).unwrap();
+
+    // Commit 1 + control frame 1 in gen-1, then seal gen-1.
+    {
+        let mut txn = store.write_with(CommitKind::Transaction, Default::default());
+        txn.set_control(cap).unwrap();
+        let q = Quad::new(
+            NamedNode::new("urn:early:s1").unwrap(),
+            NamedNode::new("urn:p").unwrap(),
+            NamedNode::new("urn:early:o1").unwrap(),
+            GraphName::DefaultGraph,
+        );
+        let ids = txn.encode_quad(&q, &mut Default::default()).unwrap();
+        assert!(txn.insert(ids).unwrap());
+        txn.control_put(b"jobs/e1", Arc::from(b"ok".as_slice()))
+            .unwrap();
+        txn.commit().unwrap();
+    }
+    store.compact().unwrap(); // seals gen-1 [0, 1]
+
+    // Sealed business-only gen-2 (10 commits, no control frames), then live business-only
+    // gen-3 (20 commits, no control frames).
+    for i in 2..=11 {
+        insert_quad(&store, &format!("biz-gen2-{i}"));
+    }
+    store.compact().unwrap(); // seals gen-2 [1, 11]
+    for i in 12..=31 {
+        insert_quad(&store, &format!("biz-gen3-{i}"));
+    }
+    assert_eq!(store.history().generations.len(), 3);
+
+    let policy = ReplayPolicy::change_delivery();
+    let c0 = ReplayCursor::new(
+        ReplayDomain::ChangeDelivery,
+        RetainedPosition::at_commit(store.position_epoch(Some(1)), 31).with_control_seq(0),
+    );
+    let gens_before = store.control_gens_prepared();
+    let (wal_before, mat_before) = store.control_scan_stats();
+    let p1 = store
+        .replay_control_frames(&c0, 1, &policy, Some(1))
+        .unwrap();
+    let gens_after = store.control_gens_prepared();
+    let (wal_after, mat_after) = store.control_scan_stats();
+    assert_eq!(p1.frames.len(), 1);
+    assert_eq!(p1.frames[0].seq, 1);
+    assert!(p1.caught_up);
+    assert_eq!(
+        gens_after - gens_before,
+        1,
+        "cold early page must prepare only gen-1, not sealed business-only gen-2"
+    );
+    assert_eq!(
+        wal_after - wal_before,
+        1,
+        "cold early page must scan only commit 1 in gen-1, not the 30 newer business-only commits"
+    );
+    assert_eq!(mat_after - mat_before, 1);
+
+    // Also verify a cold reopen when a newer control frame (seq 2) exists at the end of
+    // live gen-3: a cold early 1-frame page for seq 1 must still probe ascending and touch
+    // ONLY gen-1 without preparing gen-2 or scanning gen-3's business-only prefix.
+    {
+        let mut txn = store.write_with(CommitKind::Transaction, Default::default());
+        txn.set_control(cap).unwrap();
+        let q = Quad::new(
+            NamedNode::new("urn:early:s32").unwrap(),
+            NamedNode::new("urn:p").unwrap(),
+            NamedNode::new("urn:early:o32").unwrap(),
+            GraphName::DefaultGraph,
+        );
+        let ids = txn.encode_quad(&q, &mut Default::default()).unwrap();
+        assert!(txn.insert(ids).unwrap());
+        txn.control_put(b"jobs/e2", Arc::from(b"ok".as_slice()))
+            .unwrap();
+        txn.commit().unwrap();
+    }
+    drop(store);
+
+    let reopened = Store::open(dir.path(), persistent_opts(false, false)).unwrap();
+    let c0_reopen = ReplayCursor::new(
+        ReplayDomain::ChangeDelivery,
+        RetainedPosition::at_commit(reopened.position_epoch(Some(1)), 32).with_control_seq(0),
+    );
+    let gens_b2 = reopened.control_gens_prepared();
+    let (wal_b2, mat_b2) = reopened.control_scan_stats();
+    let p1_reopen = reopened
+        .replay_control_frames(&c0_reopen, 1, &policy, Some(1))
+        .unwrap();
+    let gens_a2 = reopened.control_gens_prepared();
+    let (wal_a2, mat_a2) = reopened.control_scan_stats();
+    assert_eq!(p1_reopen.frames.len(), 1);
+    assert_eq!(p1_reopen.frames[0].seq, 1);
+    assert!(!p1_reopen.caught_up);
+    assert_eq!(
+        gens_a2 - gens_b2,
+        1,
+        "cold early page after reopen must prepare only gen-1, skipping gen-2"
+    );
+    assert_eq!(
+        wal_a2 - wal_b2,
+        1,
+        "cold early page after reopen must scan only commit 1, skipping gen-2 and gen-3"
+    );
+    assert_eq!(mat_a2 - mat_b2, 1);
+}
+
+#[test]
+fn live_cached_control_index_still_authenticates_after_compaction() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(dir.path(), persistent_opts(false, false)).unwrap();
+    store.enable_control().unwrap();
+    store
+        .set_retention(sparkles_core::history::Retention {
+            keep_commits: Some(20),
+            ..Default::default()
+        })
+        .unwrap();
+    let cap = store.control_writer(ControlOwner::Jobs).unwrap();
+
+    // Write commit 1 + control frame 1 in live gen-1 and read it so gen-1 is cached while live.
+    {
+        let mut txn = store.write_with(CommitKind::Transaction, Default::default());
+        txn.set_control(cap).unwrap();
+        let q = Quad::new(
+            NamedNode::new("urn:auth:s1").unwrap(),
+            NamedNode::new("urn:p").unwrap(),
+            NamedNode::new("urn:auth:o1").unwrap(),
+            GraphName::DefaultGraph,
+        );
+        let ids = txn.encode_quad(&q, &mut Default::default()).unwrap();
+        assert!(txn.insert(ids).unwrap());
+        txn.control_put(b"jobs/a1", Arc::from(b"v1".as_slice()))
+            .unwrap();
+        txn.commit().unwrap();
+    }
+    let policy = ReplayPolicy::change_delivery();
+    let epoch = store.position_epoch(Some(1));
+    let c0_live = ReplayCursor::new(
+        ReplayDomain::ChangeDelivery,
+        RetainedPosition::at_commit(epoch, 1).with_control_seq(0),
+    );
+    let p1 = store
+        .replay_control_frames(&c0_live, 1, &policy, Some(1))
+        .unwrap();
+    assert_eq!(p1.frames.len(), 1);
+    assert_eq!(p1.frames[0].seq, 1);
+
+    // Write commit 2 + control frame 2 in gen-1, then compact so gen-1 becomes sealed.
+    {
+        let mut txn = store.write_with(CommitKind::Transaction, Default::default());
+        txn.set_control(cap).unwrap();
+        let q = Quad::new(
+            NamedNode::new("urn:auth:s2").unwrap(),
+            NamedNode::new("urn:p").unwrap(),
+            NamedNode::new("urn:auth:o2").unwrap(),
+            GraphName::DefaultGraph,
+        );
+        let ids = txn.encode_quad(&q, &mut Default::default()).unwrap();
+        assert!(txn.insert(ids).unwrap());
+        txn.control_put(b"jobs/a2", Arc::from(b"v2".as_slice()))
+            .unwrap();
+        txn.commit().unwrap();
+    }
+    store.compact().unwrap();
+
+    // Corrupt retained gen-0001/commit.json with a mismatching datasetId.
+    let commit_json_path = dir.path().join("gen-0001").join("commit.json");
+    let orig = std::fs::read_to_string(&commit_json_path).unwrap();
+    let old_id = epoch.dataset_id.to_string();
+    let bogus_id = uuid::Uuid::new_v4().to_string();
+    assert_ne!(old_id, bogus_id);
+    assert!(orig.contains(&old_id));
+    std::fs::write(&commit_json_path, orig.replace(&old_id, &bogus_id)).unwrap();
+
+    // Requesting frame 2 (unscanned suffix) AND requesting frame 1 (cached while live) must
+    // BOTH run sealed-generation authentication and reject the tampered datasetId.
+    let c1_sealed = ReplayCursor::new(
+        ReplayDomain::ChangeDelivery,
+        RetainedPosition::at_commit(epoch, 2).with_control_seq(1),
+    );
+    assert!(
+        matches!(
+            store.replay_control_frames(&c1_sealed, 1, &policy, Some(1)),
+            Err(Error::Corrupt(_))
+        ),
+        "sealed gen-0001 with corrupted datasetId must reject frame 2 even after live caching"
+    );
+
+    let c0_sealed = ReplayCursor::new(
+        ReplayDomain::ChangeDelivery,
+        RetainedPosition::at_commit(epoch, 2).with_control_seq(0),
+    );
+    assert!(
+        matches!(
+            store.replay_control_frames(&c0_sealed, 1, &policy, Some(1)),
+            Err(Error::Corrupt(_))
+        ),
+        "sealed gen-0001 with corrupted datasetId must reject cached frame 1 until authenticated"
     );
 }
 
