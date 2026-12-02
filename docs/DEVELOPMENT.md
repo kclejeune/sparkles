@@ -305,10 +305,11 @@ ordinary library. A debug test build still performs two heavy compiles of the se
 implementation, one for the `cfg(test)` library unit-test harness and one for the ordinary
 library linked by the `sparkles` binary. Each rustc process peaks at about 10 GB of memory,
 mostly while collecting monomorphized items, so running both at once needs about 20 GB.
-`mise run test` and CI therefore schedule the two server compiles in separate steps,
-running `mbx test --workspace --no-run --lib` to build the library unit-test harnesses
-first and running nextest afterwards. That keeps peak memory near 10 GB and avoids
-overlapping the two server compiles.
+`mise run test` and the CI `Build tests` archive job therefore schedule the two server
+compiles in separate steps, running `mbx test --workspace --no-run --lib` to build the
+library unit-test harnesses first and running nextest afterwards. That keeps peak memory
+near 10 GB and avoids overlapping the two server compiles (the optional Linux arm64 and
+macOS CI jobs invoke nextest directly).
 
 No single test should dominate a run, since nextest ends only when its slowest test does.
 A test that loops over independent configurations, such as the crash images of each
