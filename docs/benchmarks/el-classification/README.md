@@ -145,7 +145,7 @@ the consistency of the ontology. It recorded parse failures and answers outside 
 bound separately. Ratios of derived conclusions pair the same input, thread count and
 strategy on the two builds and include configurations that finished on both.
 
-The property tests in `crates/sparkles-owl/tests/classify.rs` compare the classifier with
+The property tests in `crates/sparkles-owl/tests/integration/classify.rs` compare the classifier with
 an independent naive implementation of the EL++ completion rules on random ontologies,
 and compare incremental runs with full runs after random additions and removals.
 

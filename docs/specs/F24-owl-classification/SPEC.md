@@ -4218,7 +4218,7 @@ the crate takes 25 to 27 s to compile instead of 9 to 12 s ([code layout
 results](../../benchmarks/el-classification/RESULTS.md#code-layout)). The [benchmark
 report](../../benchmarks/el-classification/RESULTS.md) has the numbers and the records.
 
-**Testing.** Tests in `crates/sparkles-owl/tests/classify.rs` cover worked examples of
+**Testing.** Tests in `crates/sparkles-owl/tests/integration/classify.rs` cover worked examples of
 each construct, the reports of excluded axioms, the bounds, incremental runs, a
 comparison with an independent naive completion procedure for EL++ on random ontologies
 of up to twenty axioms, incremental against full runs on random changes for both

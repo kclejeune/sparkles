@@ -7,8 +7,7 @@
 //! Set `SPARKLES_W3C_DIR` to the `rdf-tests-cg/sparql` directory; the test is skipped
 //! when the suite is absent.
 
-mod corpus;
-
+use crate::corpus;
 use sparkles_fmt::check::{comments, sparql_equivalent, sparql_reference};
 use sparkles_fmt::lex::{LexMode, lex};
 use sparkles_fmt::sparql::parse::parse;

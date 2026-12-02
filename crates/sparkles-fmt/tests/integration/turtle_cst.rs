@@ -10,9 +10,7 @@
 //! The suites come from `SPARKLES_RDF_TESTS_DIR` (or next to `SPARKLES_W3C_DIR`) and
 //! `SPARKLES_SHACL_TESTS`; those tests are skipped without them.
 
-mod corpus;
-
-use corpus::rdf;
+use crate::corpus::rdf;
 use sparkles_fmt::Language;
 use sparkles_fmt::check::graph;
 use sparkles_fmt::lex::{LexMode, TokenKind, lex};

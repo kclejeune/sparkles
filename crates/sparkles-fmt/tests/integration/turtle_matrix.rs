@@ -12,8 +12,7 @@
 //! The documents go through the pipeline with the language set (`check::run` with
 //! [`Turtle`]), as `format()` does for `.ttl` and `.trig` files.
 
-mod corpus;
-
+use crate::corpus;
 use sparkles_fmt::turtle::Turtle;
 use sparkles_fmt::{DirectiveStyle, Language, Options, QuoteStyle, TurtleLayout, check, options};
 use std::path::Path;

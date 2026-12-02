@@ -7,7 +7,7 @@ use sparkles_core::schema::draft_shapes;
 use sparkles_core::store::Store;
 use sparkles_shex::{NoImports, ResultMap, ShapeMap, Status, ValidateOptions};
 
-#[path = "../../sparkles-shacl/tests/draft_fixture/mod.rs"]
+#[path = "../../../sparkles-shacl/tests/draft_fixture/mod.rs"]
 mod draft_fixture;
 use draft_fixture::{EX, extended, fixture, random_data, store};
 

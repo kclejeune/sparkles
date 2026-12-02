@@ -10,8 +10,7 @@
 //!
 //! `PROPTEST_CASES` sets the number of cases (default 64).
 
-mod corpus;
-
+use crate::corpus;
 use proptest::prelude::*;
 use proptest::sample::Index;
 use sparkles_fmt::lex::{LexMode, TokenKind, lex};

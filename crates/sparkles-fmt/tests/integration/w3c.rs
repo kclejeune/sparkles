@@ -15,9 +15,7 @@
 //! suite); without it the default sibling checkout is used, and the tests are skipped
 //! when that is absent.
 
-mod corpus;
-
-use corpus::{Case, Kind};
+use crate::corpus::{self, Case, Kind};
 use sparkles_fmt::check::{sparql_equivalent, sparql_reference};
 use sparkles_fmt::lex::{LexMode, lex};
 use sparkles_fmt::{FormatError, Language, Options, format};

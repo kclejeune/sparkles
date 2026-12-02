@@ -9,9 +9,8 @@
 //! Documented exceptions are listed in `tests/fmt-known-failures.txt` under the path
 //! below the suite directory; listed ones that pass are reported so the list can shrink.
 
-mod corpus;
-
-use corpus::rdf::{self, RdfCase, RdfKind};
+use crate::corpus;
+use crate::corpus::rdf::{self, RdfCase, RdfKind};
 use sparkles_fmt::check::{comments, graph};
 use sparkles_fmt::lex::LexMode;
 use sparkles_fmt::lines::scan::{LineKind, scan};

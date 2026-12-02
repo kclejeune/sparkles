@@ -10,9 +10,8 @@
 //! `tests/fmt-known-failures.txt` under `reference:` keys; listed ones that pass are
 //! reported so the list can shrink.
 
-mod corpus;
-
-use corpus::rdf::{self, RdfCase, RdfKind};
+use crate::corpus;
+use crate::corpus::rdf::{self, RdfCase, RdfKind};
 use oxrdf::{GraphName, Quad};
 use sparkles_fmt::check::graph::{isomorphic, parse};
 use sparkles_fmt::{FormatError, Language};

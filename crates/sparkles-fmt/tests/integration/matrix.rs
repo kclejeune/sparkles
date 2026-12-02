@@ -8,8 +8,7 @@
 //! - the W3C corpus with every key flipped from its default;
 //! - with `SPARKLES_FMT_MATRIX=1`, the W3C corpus under the whole SPARQL matrix (slow).
 
-mod corpus;
-
+use crate::corpus;
 use sparkles_fmt::{
     DirectiveStyle, Language, OperatorPosition, Options, QuoteStyle, TurtleLayout, format, options,
 };

@@ -1,9 +1,7 @@
 //! Backends that fail, race and misbehave: concurrent writers, cancellation, failing
 //! and retried requests, conditional-write support, repository markers.
 
-mod common;
-
-use common::*;
+use crate::common::*;
 use object_store::memory::InMemory;
 use object_store::path::Path as Key;
 use object_store::{ObjectStore, ObjectStoreExt, PutPayload};

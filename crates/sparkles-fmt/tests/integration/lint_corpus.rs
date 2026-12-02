@@ -6,10 +6,8 @@
 //! suites, SHACLC over Jena's `shaclc-valid` files, and JSON-LD over the Jena and
 //! Oxigraph JSON-LD files.
 
-mod corpus;
-
-use corpus::rdf::{self, RdfKind};
-use corpus::{Kind, cases, par_map, suite_dir};
+use crate::corpus::rdf::{self, RdfKind};
+use crate::corpus::{self, Kind, cases, par_map, suite_dir};
 use sparkles_fmt::Language;
 use sparkles_fmt::lint::{LintOptions, Severity, fix, lint};
 

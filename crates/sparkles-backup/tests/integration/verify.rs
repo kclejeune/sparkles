@@ -1,8 +1,6 @@
 //! Verifying backups at every level, and restoring what `create` wrote.
 
-mod common;
-
-use common::*;
+use crate::common::*;
 use object_store::path::Path as Key;
 use object_store::{ObjectStoreExt, PutPayload};
 use sparkles_backup::{

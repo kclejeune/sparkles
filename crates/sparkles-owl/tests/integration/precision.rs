@@ -21,7 +21,7 @@ fn fixture(name: &str) -> Vec<Axiom> {
         .axioms
 }
 fn manifest() -> serde_json::Value {
-    serde_json::from_str(include_str!("fixtures/precision663/manifest.json")).unwrap()
+    serde_json::from_str(include_str!("../fixtures/precision663/manifest.json")).unwrap()
 }
 
 #[test]
