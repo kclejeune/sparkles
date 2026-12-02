@@ -123,7 +123,7 @@ async fn refused_access_tokens() {
     let hs = jsonwebtoken::encode(
         &Header::new(Algorithm::HS256),
         &c,
-        &EncodingKey::from_secret(&public_key),
+        &EncodingKey::from_secret(&public_key).unwrap(),
     )
     .unwrap();
     let mut crit = Header::new(Algorithm::RS256);

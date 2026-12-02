@@ -77,7 +77,7 @@ flate2 = "1"
 bzip2 = "0.6"
 liblzma = { version = "0.4", default-features = false, features = ["static"] }
 zstd = { version = "0.14", features = ["zstdmt"] }
-brotli = "8"
+brotli = "9"
 chrono = "0.4"
 # backup repositories (crates/sparkles-backup)
 object_store = { version = "0.14.2", default-features = false }
@@ -86,6 +86,13 @@ chrono-tz = "0.10"
 futures = "0.3"
 bytes = "1"
 async-trait = "0.1"
+base64 = "0.23"
+quick-xml = "0.37"
+quick_cache = "0.7.0"
+ipnet = "2"
+httpdate = "1"
+libc = "0.2"
+levenshtein_automata = "0.2.1"
 # the formatter (crates/sparkles-fmt, `sparkles fmt`)
 unicode-width = "0.2"
 ignore = "0.4"
