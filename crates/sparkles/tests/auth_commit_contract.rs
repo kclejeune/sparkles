@@ -2862,6 +2862,231 @@ fn mid_replay_authority_change_refuses_proposal_review_and_matching_replays() {
             "{mode}: direct matching replay must recheck authority before returning"
         );
         assert_eq!(enters.load(Ordering::SeqCst), 1);
+
+        // Under-writer proposal replay path (`propose.rs:685`): reference an existing
+        // revision so `resolution.all` invokes our `read` callback strictly AFTER the
+        // first snapshot probe (where the idempotency key is absent) and BEFORE the
+        // writer lock's second probe. Inside `read`, publish the competing identical
+        // proposal so execution hits the under-writer replay path directly.
+        let existing_rev_iri = proposed
+            .payload
+            .records
+            .iter()
+            .find(|r| r.key == "rev")
+            .unwrap()
+            .iri
+            .clone();
+        let make_race_batch = |tag: &str| EvidenceInput {
+            claims: vec![ClaimInput {
+                version: RecordVersion::V1,
+                key: key("claim"),
+                occurrence_key: key(tag),
+                proposition: Triple::new(
+                    iri("https://example.org/subject"),
+                    iri("https://example.org/status"),
+                    Literal::new_simple_literal(tag),
+                ),
+                kind: ClaimKind::Reported,
+                polarity: Polarity::Positive,
+                revision: RecordRef::Existing(existing_rev_iri.clone()),
+                attributed_author: iri("urn:x-sparkles:author:alice"),
+                scope: BTreeMap::new(),
+                confidence: Default::default(),
+                validity: None,
+            }],
+            ..EvidenceInput::default()
+        };
+
+        // First confirm the race setup genuinely hits the under-writer replay path when
+        // authority stays valid (only once on the first arm).
+        if !advance_epoch {
+            let ok_key = "mid-rep-under-writer-ok";
+            let ok_batch = make_race_batch("occ-under-writer-ok");
+            let fired = Arc::new(AtomicBool::new(false));
+            let fired_ref = fired.clone();
+            let ds_comp = ds.clone();
+            let principal_comp = principal.clone();
+            let batch_comp = ok_batch.clone();
+            let mut racing_read = move |_: &Dataset, _: &str| {
+                if !fired_ref.swap(true, Ordering::SeqCst) {
+                    let mut comp_req = WriteContractRequest::new(
+                        principal_comp.clone(),
+                        BranchPin::main(),
+                        ActiveGrants::unrestricted(),
+                    );
+                    comp_req.precondition.idempotency_key = Some(ok_key.into());
+                    let mut inner_read = |_: &Dataset, _: &str| Some(Arc::new(GraphAccess::all()));
+                    let comp = execute_propose(
+                        None,
+                        &ds_comp,
+                        &ds_comp,
+                        &batch_comp,
+                        &comp_req,
+                        None,
+                        None,
+                        None,
+                        None,
+                        &mut inner_read,
+                    )
+                    .expect("competing proposal commits during reference resolution");
+                    assert!(comp.committed);
+                }
+                Some(Arc::new(GraphAccess::all()))
+            };
+            let mut ok_req = WriteContractRequest::new(
+                principal.clone(),
+                BranchPin::main(),
+                ActiveGrants::unrestricted(),
+            );
+            ok_req.precondition.idempotency_key = Some(ok_key.into());
+            let under_writer = execute_propose(
+                None,
+                &ds,
+                &ds,
+                &ok_batch,
+                &ok_req,
+                None,
+                None,
+                None,
+                None,
+                &mut racing_read,
+            )
+            .expect("under-writer replay succeeds while authority is live");
+            assert!(fired.load(Ordering::SeqCst));
+            assert!(under_writer.replayed && !under_writer.committed);
+        }
+
+        // Contract under-writer proposal replay: entry 0 = preflight, entry 1 = under-writer
+        // pre-replay (mutates), entry 2 = under-writer post-reconstruction (MUST refuse).
+        {
+            let tag = if advance_epoch {
+                "occ-uw-contract-drift"
+            } else {
+                "occ-uw-contract-revoke"
+            };
+            let uw_key = format!("key-{tag}");
+            let uw_batch = make_race_batch(tag);
+            let fired = Arc::new(AtomicBool::new(false));
+            let fired_ref = fired.clone();
+            let ds_comp = ds.clone();
+            let principal_comp = principal.clone();
+            let batch_comp = uw_batch.clone();
+            let key_comp = uw_key.clone();
+            let mut racing_read = move |_: &Dataset, _: &str| {
+                if !fired_ref.swap(true, Ordering::SeqCst) {
+                    let mut comp_req = WriteContractRequest::new(
+                        principal_comp.clone(),
+                        BranchPin::main(),
+                        ActiveGrants::unrestricted(),
+                    );
+                    comp_req.precondition.idempotency_key = Some(key_comp.clone());
+                    let mut inner_read = |_: &Dataset, _: &str| Some(Arc::new(GraphAccess::all()));
+                    execute_propose(
+                        None,
+                        &ds_comp,
+                        &ds_comp,
+                        &batch_comp,
+                        &comp_req,
+                        None,
+                        None,
+                        None,
+                        None,
+                        &mut inner_read,
+                    )
+                    .expect("competing proposal");
+                }
+                Some(Arc::new(GraphAccess::all()))
+            };
+            let (g, f, enters) = make_fence(1);
+            let mut req = WriteContractRequest::new(principal.clone(), BranchPin::main(), g);
+            req.authority = Some(f);
+            req.precondition.idempotency_key = Some(uw_key);
+            assert!(
+                matches!(
+                    execute_propose(
+                        None,
+                        &ds,
+                        &ds,
+                        &uw_batch,
+                        &req,
+                        None,
+                        None,
+                        None,
+                        None,
+                        &mut racing_read,
+                    ),
+                    Err(Error::Managed(m)) if m.kind == ManagedErrorKind::AuthorityChanged
+                ),
+                "{mode}: contract under-writer proposal replay must recheck authority after receipt reads"
+            );
+            assert!(fired.load(Ordering::SeqCst));
+            assert_eq!(enters.load(Ordering::SeqCst), 2);
+        }
+
+        // Direct under-writer proposal replay: entry 0 = under-writer pre-replay (mutates),
+        // entry 1 = under-writer post-reconstruction (MUST refuse).
+        {
+            let tag = if advance_epoch {
+                "occ-uw-direct-drift"
+            } else {
+                "occ-uw-direct-revoke"
+            };
+            let uw_key = format!("key-{tag}");
+            let uw_batch = make_race_batch(tag);
+            let fired = Arc::new(AtomicBool::new(false));
+            let fired_ref = fired.clone();
+            let ds_comp = ds.clone();
+            let principal_comp = principal.clone();
+            let batch_comp = uw_batch.clone();
+            let key_comp = uw_key.clone();
+            let mut racing_read = move |_: &Dataset, _: &str| {
+                if !fired_ref.swap(true, Ordering::SeqCst) {
+                    let mut comp_req = WriteContractRequest::new(
+                        principal_comp.clone(),
+                        BranchPin::main(),
+                        ActiveGrants::unrestricted(),
+                    );
+                    comp_req.precondition.idempotency_key = Some(key_comp.clone());
+                    let mut inner_read = |_: &Dataset, _: &str| Some(Arc::new(GraphAccess::all()));
+                    execute_propose(
+                        None,
+                        &ds_comp,
+                        &ds_comp,
+                        &batch_comp,
+                        &comp_req,
+                        None,
+                        None,
+                        None,
+                        None,
+                        &mut inner_read,
+                    )
+                    .expect("competing proposal");
+                }
+                Some(Arc::new(GraphAccess::all()))
+            };
+            let (g, f, enters) = make_fence(0);
+            let mut req = WriteContractRequest::new(principal.clone(), BranchPin::main(), g);
+            req.authority = Some(f);
+            req.precondition.idempotency_key = Some(uw_key);
+            let direct_opts = req.to_propose_options(None, None, None, None);
+            assert!(
+                matches!(
+                    evidence::propose(
+                        None,
+                        &ds,
+                        &ds,
+                        &uw_batch,
+                        &direct_opts,
+                        &mut racing_read,
+                        &Control::none(),
+                    ),
+                    Err(Error::Managed(m)) if m.kind == ManagedErrorKind::AuthorityChanged
+                ),
+                "{mode}: direct under-writer proposal replay must recheck authority after receipt reads"
+            );
+            assert!(fired.load(Ordering::SeqCst));
+            assert_eq!(enters.load(Ordering::SeqCst), 1);
+        }
     }
 }
 
@@ -3354,41 +3579,336 @@ fn short_iri_settings_decode_peak_is_bounded_by_shared_preparation() {
         ..Settings::default()
     };
     evidence::configure(&ds, &compact_short, &Control::none()).unwrap();
+    let canonical = compact_short
+        .canonical(&Control::none())
+        .expect("canonical compact short-IRI settings");
+    let json_bytes = canonical.bytes().len() as u64;
 
-    // Measure minimum cap needed by evidence_view alone vs full read contract decoding
-    // the compact short-IRI settings under the shared Preparation.
-    let find_min = |pred: &dyn Fn(u64) -> bool| -> u64 {
-        let mut lo = 1024u64;
-        let mut hi = 32u64 << 20;
-        assert!(pred(hi), "32 MiB must fit");
-        while lo < hi {
-            let mid = lo + (hi - lo) / 2;
-            if pred(mid) {
-                hi = mid;
-            } else {
-                lo = mid + 1;
-            }
-        }
-        lo
-    };
+    // 1. Measure baseline retained usage of `evidence_view` alone on a shared ledger.
+    let probe_cap = 32u64 << 20;
+    let view_prep = Preparation::new(Control::none(), probe_cap).unwrap();
+    let _ev_view = ds
+        .store()
+        .evidence_view_with_branch(ds.store(), &At::Head, &view_prep)
+        .unwrap();
+    let view_used = view_prep.used();
 
-    let contract_fits = |cap: u64| -> sparkles::Result<()> {
-        let mut req = ReadContractRequest::new(
-            StatePin::head(),
-            ActiveGrants::read_only(None, Arc::new(GraphAccess::all()), None, Some(cap)),
-        );
-        req.preparation_bytes = cap;
-        req.policies.review_policy = Some(PolicyTarget::versioned("main", 1));
-        let prepared = prepare_read_contract(&ds, &ds, &req)?;
-        assert_eq!(
-            prepared.metadata().review_policy.as_ref().unwrap().version,
-            1
-        );
-        Ok(())
-    };
-    let min_contract = find_min(&|cap| contract_fits(cap).is_ok());
+    // 2. A cap that covers `evidence_view` plus only the naive 2x JSON size must fail
+    // closed with `BudgetExceeded` because short-IRI Vec<String> capacity + validation
+    // decode peak exceeds 2x the raw JSON length.
+    let mut naive_req = ReadContractRequest::new(
+        StatePin::head(),
+        ActiveGrants::read_only(
+            None,
+            Arc::new(GraphAccess::all()),
+            None,
+            Some(view_used + json_bytes * 2 + 4096),
+        ),
+    );
+    naive_req.preparation_bytes = view_used + json_bytes * 2 + 4096;
+    naive_req.policies.review_policy = Some(PolicyTarget::versioned("main", 1));
     assert!(matches!(
-        contract_fits(min_contract - 1024),
+        prepare_read_contract(&ds, &ds, &naive_req),
         Err(Error::BudgetExceeded(_))
     ));
+
+    // 3. With sufficient cap for the decode peak, `prepare_read_contract` succeeds AND
+    // releases unused pre-decode headroom back to the shared `Preparation` ledger so
+    // retained usage reflects actual retained allocations (Vec capacities + strings +
+    // BTreeMap node + Arc<Settings>) rather than leaving worst-case pre-decode bounds
+    // pinned for subsequent `claim_states` work.
+    let mut ok_req = ReadContractRequest::new(
+        StatePin::head(),
+        ActiveGrants::read_only(None, Arc::new(GraphAccess::all()), None, Some(probe_cap)),
+    );
+    ok_req.preparation_bytes = probe_cap;
+    ok_req.policies.review_policy = Some(PolicyTarget::versioned("main", 1));
+    let mut prepared = prepare_read_contract(&ds, &ds, &ok_req).expect("bounded policy read");
+    assert_eq!(
+        prepared.metadata().review_policy.as_ref().unwrap().version,
+        1
+    );
+    let contract_used = prepared.preparation().used();
+    let settings_retained_delta = contract_used.saturating_sub(view_used);
+    // 1,019 nine-byte IRIs -> Vec capacity 1024*24 (24,576) + 1019*(9+16) (25,475) +
+    // BTreeMap leaf node (~2.8 KiB) + Arc<Settings> ≈ 54 KiB retained (well below the
+    // ~175 KiB worst-case pre-decode retained_bound and ~413 KiB total decode peak).
+    assert!(
+        settings_retained_delta >= 50 * 1024,
+        "retained settings charge ({settings_retained_delta}) must cover actual Vec capacities, strings, BTreeMap node, and Arc<Settings>"
+    );
+    assert!(
+        settings_retained_delta < 100 * 1024,
+        "unused pre-decode credit must be released after parsing (retained delta {settings_retained_delta} should stay near actual ~54 KiB, not worst-case ~175 KiB)"
+    );
+    // Subsequent claim_states runs cleanly inside the shared ledger without leaking credit.
+    let empty_states = prepared
+        .claim_states(&[])
+        .expect("claim_states on shared ledger");
+    assert!(empty_states.is_empty());
+    assert_eq!(prepared.preparation().used(), contract_used);
+
+    // Released headroom is genuinely available to subsequent reservations on the same
+    // shared Preparation.
+    let shared_prep = prepared.preparation().clone();
+    let remaining_after = probe_cap.saturating_sub(contract_used);
+    let extra = shared_prep
+        .reserve(remaining_after)
+        .expect("released decode headroom must be available on the shared ledger");
+    drop(extra);
+    drop(prepared);
+    // Dropping `PreparedReadContract` drops `recorded_settings` and `evidence_view`
+    // before releasing their reservations back to the shared `Preparation`.
+    assert!(shared_prep.used() < view_used);
+}
+
+#[test]
+fn same_version_policy_kind_change_enforces_original_visibility_and_kind_on_replay() {
+    const DECISIONS_B: &str = "urn:ev:decisions-b";
+    const OUTPUT_B: &str = "urn:ev:accepted-b";
+
+    // Initial settings: "shared" is an ordinary review policy v1 on DECISIONS / SUPPORTS / OUTPUT.
+    let initial_settings = || -> Settings {
+        let mut s = settings(1);
+        s.decisions = vec![DECISIONS.into(), DECISIONS_B.into()];
+        s.projections = vec![OUTPUT.into(), OUTPUT_B.into(), MAP.into()];
+        s.policies.clear();
+        s.matching_policies.clear();
+        s.policies.insert(
+            "shared".to_string(),
+            Policy {
+                version: 1,
+                admitted_kinds: vec![ClaimKind::Reported],
+                required_scope: Vec::new(),
+                conflicts: ConflictMode::AdmitLabelled,
+                boundary: vec![SOURCES.into(), CLAIMS.into()],
+                decisions: DECISIONS.into(),
+                supports: SUPPORTS.into(),
+                output: OUTPUT.into(),
+            },
+        );
+        s.policies.insert(
+            "alt-rev".to_string(),
+            Policy {
+                version: 1,
+                admitted_kinds: vec![ClaimKind::Reported],
+                required_scope: Vec::new(),
+                conflicts: ConflictMode::AdmitLabelled,
+                boundary: vec![SOURCES.into(), CLAIMS.into()],
+                decisions: DECISIONS_B.into(),
+                supports: SUPPORTS.into(),
+                output: OUTPUT_B.into(),
+            },
+        );
+        s.matching_policies.insert(
+            "alt-match".to_string(),
+            MatchingPolicy {
+                version: 1,
+                boundary: vec![IDENTITIES.into()],
+                decisions: DECISIONS_B.into(),
+                maps: MAPS.into(),
+                output: MAP.into(),
+            },
+        );
+        s
+    };
+
+    // Reconfigured settings: "shared" keeps version 1 but changes kind from Review to
+    // Matching (using DECISIONS_B, MAPS, MAP), while DECISIONS and SUPPORTS stay managed
+    // and "alt-rev" keeps OUTPUT/OUTPUT_B in projections.
+    let swapped_settings = || -> Settings {
+        let mut s = settings(1);
+        s.decisions = vec![DECISIONS.into(), DECISIONS_B.into()];
+        s.projections = vec![OUTPUT.into(), OUTPUT_B.into(), MAP.into()];
+        s.policies.clear();
+        s.matching_policies.clear();
+        s.policies.insert(
+            "alt-rev-a".to_string(),
+            Policy {
+                version: 1,
+                admitted_kinds: vec![ClaimKind::Reported],
+                required_scope: Vec::new(),
+                conflicts: ConflictMode::AdmitLabelled,
+                boundary: vec![SOURCES.into(), CLAIMS.into()],
+                decisions: DECISIONS_B.into(),
+                supports: SUPPORTS.into(),
+                output: OUTPUT.into(),
+            },
+        );
+        s.policies.insert(
+            "alt-rev-b".to_string(),
+            Policy {
+                version: 1,
+                admitted_kinds: vec![ClaimKind::Reported],
+                required_scope: Vec::new(),
+                conflicts: ConflictMode::AdmitLabelled,
+                boundary: vec![SOURCES.into(), CLAIMS.into()],
+                decisions: DECISIONS_B.into(),
+                supports: SUPPORTS.into(),
+                output: OUTPUT_B.into(),
+            },
+        );
+        s.matching_policies.insert(
+            "shared".to_string(),
+            MatchingPolicy {
+                version: 1,
+                boundary: vec![IDENTITIES.into()],
+                decisions: DECISIONS_B.into(),
+                maps: MAPS.into(),
+                output: MAP.into(),
+            },
+        );
+        s
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    {
+        let ds = Dataset::open(dir.path()).unwrap();
+        evidence::configure(&ds, &initial_settings(), &Control::none()).unwrap();
+    }
+    sparkles::migrate::activate_configuration_history(dir.path(), false, &prep_64m()).unwrap();
+    let ds = Dataset::open(dir.path()).unwrap();
+
+    let principal = iri("urn:x-sparkles:principal:alice");
+    let mut read_all = |_: &Dataset, _: &str| Some(Arc::new(GraphAccess::all()));
+    let write_all = WriteContractRequest::new(
+        principal.clone(),
+        BranchPin::main(),
+        ActiveGrants::unrestricted(),
+    );
+
+    let prop = execute_propose(
+        None,
+        &ds,
+        &ds,
+        &claim_batch("src-kind-swap", "occ-kind-swap", None),
+        &write_all,
+        None,
+        None,
+        None,
+        None,
+        &mut read_all,
+    )
+    .expect("proposal");
+    let claim_rec = prop
+        .payload
+        .records
+        .iter()
+        .find(|r| r.key == "claim")
+        .unwrap()
+        .clone();
+    let decision = DecisionInput {
+        key: "d-kind-swap".into(),
+        target: claim_rec.iri.clone(),
+        target_digest: claim_rec.digest,
+        disposition: Disposition::Accepted,
+        supersedes: None,
+    };
+
+    let mut first_req = write_all;
+    first_req.precondition.head = HeadPrecondition::at(ds.store().head_commit().seq);
+    first_req.precondition.expected_policy = Some(PolicyTarget::versioned("shared", 1));
+    first_req.precondition.idempotency_key = Some("kind-swap-idem".into());
+    let first = execute_review(
+        None,
+        &ds,
+        &ds,
+        std::slice::from_ref(&decision),
+        &first_req,
+        &mut read_all,
+    )
+    .expect("initial ordinary review under shared v1");
+    assert_eq!(first.policy.as_ref().unwrap().kind, PolicyKind::Review);
+    assert_eq!(first.policy.as_ref().unwrap().output, iri(OUTPUT));
+
+    // Replace ordinary review policy "shared" v1 with matching policy "shared" v1.
+    evidence::configure(&ds, &swapped_settings(), &Control::none()).unwrap();
+
+    // 1. Restricted caller authorized for EVERY graph of the new matching policy
+    // (DECISIONS_B, MAPS, MAP, IDENTITIES) plus SUPPORTS/OUTPUT/CLAIMS/SOURCES, but NOT
+    // the original hidden DECISIONS graph, MUST receive uniform Invalid refusal rather
+    // than bypassing original review policy visibility via the retry-time matching path.
+    let restricted_access = Arc::new(GraphAccess::graphs(
+        Graphs::Only(GraphRule::new(
+            [
+                SOURCES,
+                CLAIMS,
+                DECISIONS_B,
+                SUPPORTS,
+                OUTPUT,
+                OUTPUT_B,
+                IDENTITIES,
+                MAPS,
+                MAP,
+            ],
+            &[],
+        )),
+        Graphs::Only(GraphRule::new(
+            [
+                SOURCES,
+                CLAIMS,
+                DECISIONS_B,
+                SUPPORTS,
+                OUTPUT,
+                OUTPUT_B,
+                IDENTITIES,
+                MAPS,
+                MAP,
+            ],
+            &[],
+        )),
+    ));
+    let mut read_restricted = |_: &Dataset, _: &str| Some(restricted_access.clone());
+    let mut restricted_req = WriteContractRequest::new(
+        principal,
+        BranchPin::main(),
+        ActiveGrants::read_write(
+            Some("user:bob".into()),
+            restricted_access.clone(),
+            None,
+            None,
+        ),
+    );
+    restricted_req.precondition.head = HeadPrecondition::at(ds.store().head_commit().seq);
+    restricted_req.precondition.expected_policy = Some(PolicyTarget::versioned("shared", 1));
+    restricted_req.precondition.idempotency_key = Some("kind-swap-idem".into());
+    let err = execute_review(
+        None,
+        &ds,
+        &ds,
+        std::slice::from_ref(&decision),
+        &restricted_req,
+        &mut read_restricted,
+    )
+    .unwrap_err();
+    assert!(
+        matches!(err, Error::Invalid(_)),
+        "restricted caller lacking original review DECISIONS graph must get uniform Invalid refusal across kind change, got {err:?}"
+    );
+
+    // 2. Full-access caller receives the replay with the ORIGINAL historical kind
+    // (`PolicyKind::Review`) and original output (`OUTPUT`), not `Matching` / `MAP` / `None`.
+    first_req.precondition.head = HeadPrecondition::at(ds.store().head_commit().seq);
+    let full_replay = execute_review(
+        None,
+        &ds,
+        &ds,
+        std::slice::from_ref(&decision),
+        &first_req,
+        &mut read_all,
+    )
+    .expect("full-access replay across same-version kind change");
+    assert!(full_replay.replayed);
+    assert_eq!(full_replay.coordinates.commit, first.coordinates.commit);
+    assert_eq!(
+        full_replay.coordinates.commit_time_ms,
+        first.coordinates.commit_time_ms
+    );
+    let policy = full_replay
+        .policy
+        .as_ref()
+        .expect("historical configuration proves original review policy");
+    assert_eq!(policy.kind, PolicyKind::Review);
+    assert_eq!(policy.version, 1);
+    assert_eq!(policy.output, iri(OUTPUT));
 }

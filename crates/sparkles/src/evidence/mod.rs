@@ -202,13 +202,31 @@ fn vec_string_bytes(v: &Vec<String>) -> u64 {
     let slots = (v.capacity() as u64).saturating_mul(std::mem::size_of::<String>() as u64);
     let chars: u64 = v
         .iter()
-        .map(|s| s.capacity() as u64)
+        .map(|s| {
+            let cap = s.capacity() as u64;
+            if cap > 0 { cap.saturating_add(16) } else { 0 }
+        })
         .fold(0u64, u64::saturating_add);
     slots.saturating_add(chars)
 }
 
+fn btree_map_node_bytes<K, V>(len: usize) -> u64 {
+    if len == 0 {
+        return 0;
+    }
+    // Rust's BTreeMap uses B=6 (up to 11 entries per leaf/internal node, minimum 5 in
+    // non-root nodes); reserving one full 11-entry node + metadata per 5 entries bounds
+    // leaf and internal node allocations conservatively.
+    let nodes = (len as u64).div_ceil(5);
+    let entry = (std::mem::size_of::<K>() as u64).saturating_add(std::mem::size_of::<V>() as u64);
+    nodes.saturating_mul(entry.saturating_mul(11).saturating_add(128))
+}
+
 pub(crate) fn settings_retained_bytes(s: &Settings) -> u64 {
-    let mut bytes = std::mem::size_of::<Settings>() as u64;
+    // Arc<Settings> inner allocation: strong + weak counters + Settings struct + allocator slack.
+    let mut bytes = (std::mem::size_of::<Settings>() as u64)
+        .saturating_add((std::mem::size_of::<usize>() as u64).saturating_mul(2))
+        .saturating_add(64);
     for v in [
         &s.source_records,
         &s.proposals,
@@ -219,32 +237,34 @@ pub(crate) fn settings_retained_bytes(s: &Settings) -> u64 {
     ] {
         bytes = bytes.saturating_add(vec_string_bytes(v));
     }
+    bytes = bytes.saturating_add(btree_map_node_bytes::<
+        String,
+        sparkles_core::evidence::Policy,
+    >(s.policies.len()));
     for (name, p) in &s.policies {
         bytes =
             bytes
-                .saturating_add(64)
-                .saturating_add(std::mem::size_of::<String>() as u64)
-                .saturating_add(name.capacity() as u64)
-                .saturating_add(std::mem::size_of::<sparkles_core::evidence::Policy>() as u64)
+                .saturating_add((name.capacity() as u64).saturating_add(16))
                 .saturating_add((p.admitted_kinds.capacity() as u64).saturating_mul(
                     std::mem::size_of::<sparkles_core::evidence::ClaimKind>() as u64,
                 ))
                 .saturating_add(vec_string_bytes(&p.required_scope))
                 .saturating_add(vec_string_bytes(&p.boundary))
-                .saturating_add(p.decisions.capacity() as u64)
-                .saturating_add(p.supports.capacity() as u64)
-                .saturating_add(p.output.capacity() as u64);
+                .saturating_add((p.decisions.capacity() as u64).saturating_add(16))
+                .saturating_add((p.supports.capacity() as u64).saturating_add(16))
+                .saturating_add((p.output.capacity() as u64).saturating_add(16));
     }
+    bytes = bytes.saturating_add(btree_map_node_bytes::<
+        String,
+        sparkles_core::evidence::MatchingPolicy,
+    >(s.matching_policies.len()));
     for (name, p) in &s.matching_policies {
         bytes = bytes
-            .saturating_add(64)
-            .saturating_add(std::mem::size_of::<String>() as u64)
-            .saturating_add(name.capacity() as u64)
-            .saturating_add(std::mem::size_of::<sparkles_core::evidence::MatchingPolicy>() as u64)
+            .saturating_add((name.capacity() as u64).saturating_add(16))
             .saturating_add(vec_string_bytes(&p.boundary))
-            .saturating_add(p.decisions.capacity() as u64)
-            .saturating_add(p.maps.capacity() as u64)
-            .saturating_add(p.output.capacity() as u64);
+            .saturating_add((p.decisions.capacity() as u64).saturating_add(16))
+            .saturating_add((p.maps.capacity() as u64).saturating_add(16))
+            .saturating_add((p.output.capacity() as u64).saturating_add(16));
     }
     bytes
 }
@@ -268,14 +288,14 @@ fn settings_decode_bounds(input_len: usize) -> (u64, u64) {
         std::mem::size_of::<Policy>().max(std::mem::size_of::<MatchingPolicy>()) as u64;
 
     // Retained bound covers up to 2x Vec<String> capacity slack + decoded string bytes +
-    // per-string allocation slack + BTreeMap policy entries.
+    // per-string allocation slack + BTreeMap policy nodes + Arc<Settings> overhead.
     let retained_bound = (std::mem::size_of::<Settings>() as u64)
         .saturating_add(input)
         .saturating_add(
             max_strings.saturating_mul(string_slot.saturating_mul(2).saturating_add(16)),
         )
         .saturating_add(max_policies.saturating_mul(policy_struct.saturating_add(256)))
-        .saturating_add(1024);
+        .saturating_add(4096);
 
     // Transient decode + validation peak covers Vec<String> old-buffer doubling overlap,
     // validation BTreeSet/BTreeMap workspaces, Serde scratch, and nesting scanner state.
@@ -289,16 +309,17 @@ fn settings_decode_bounds(input_len: usize) -> (u64, u64) {
 
 /// Decode and retain recorded settings `bytes` under the shared C29 `preparation`,
 /// reserving conservative decode and validation peak headroom before deserializing,
-/// releasing transient scratch afterward, and retaining the charged [`Settings`] credit
-/// while honoring cancellation and deadlines.
+/// then resizing the single continuous reservation down to the conservative actual
+/// retained [`Arc<Settings>`] estimate so unused decode credit returns to the shared
+/// ledger while honoring cancellation and deadlines.
 pub(crate) fn recorded_controlled(
     bytes: &[u8],
     preparation: &crate::access::Preparation,
 ) -> Result<(std::sync::Arc<Settings>, crate::access::Reservation)> {
     preparation.check()?;
     let (retained_bound, transient_peak) = settings_decode_bounds(bytes.len());
-    let mut held = preparation.reserve(retained_bound)?;
-    let scratch = preparation.reserve(transient_peak)?;
+    let peak = retained_bound.saturating_add(transient_peak);
+    let mut held = preparation.reserve(peak)?;
     let settings = Settings::from_slice(bytes, preparation.control()).map_err(|e| match e {
         Error::Cancelled | Error::Timeout | Error::BudgetExceeded(_) => e,
         other => unavailable(format!(
@@ -306,9 +327,12 @@ pub(crate) fn recorded_controlled(
             OwnerKind::Evidence.settings_file()
         )),
     })?;
-    drop(scratch);
     let retained = settings_retained_bytes(&settings);
-    held.grow_to(retained)?;
+    if retained > held.bytes() {
+        held.grow_to(retained)?;
+    } else {
+        held.release_to(retained);
+    }
     Ok((std::sync::Arc::new(settings), held))
 }
 
@@ -582,7 +606,9 @@ mod decode_budget_tests {
             recorded_controlled(bytes, &tight),
             Err(Error::BudgetExceeded(_))
         ));
-        // Cap covering retained_bound + transient_peak + preparation context succeeds.
+        // Cap covering retained_bound + transient_peak + preparation context succeeds,
+        // and unused pre-decode headroom is released back to the shared ledger while
+        // retaining the actual Arc<Settings> + BTreeMap node charge.
         let sufficient = crate::access::Preparation::new(
             Control::none(),
             retained_bound
@@ -590,7 +616,22 @@ mod decode_budget_tests {
                 .saturating_add(64 * 1024),
         )
         .expect("prep");
-        let (decoded, _held) = recorded_controlled(bytes, &sufficient).expect("bounded decode");
+        let base_used = sufficient.used();
+        let (decoded, held) = recorded_controlled(bytes, &sufficient).expect("bounded decode");
         assert_eq!(decoded.source_records.len(), 1019);
+        assert_eq!(held.bytes(), actual_retained);
+        assert_eq!(
+            sufficient.used(),
+            base_used.saturating_add(actual_retained),
+            "unused decode credit must be released back to the shared Preparation ledger"
+        );
+        assert!(
+            held.bytes() < retained_bound,
+            "retained charge ({}) must shrink below worst-case pre-decode retained_bound ({retained_bound})",
+            held.bytes()
+        );
+        drop(decoded);
+        drop(held);
+        assert_eq!(sufficient.used(), base_used);
     }
 }

@@ -466,6 +466,11 @@ impl Preparation {
         &self.inner.used
     }
 
+    /// Bytes currently reserved against this preparation's shared allowance.
+    pub fn used(&self) -> u64 {
+        self.inner.used.load(Ordering::Relaxed)
+    }
+
     /// The allowance not yet reserved. Other clones may reserve it at any moment, so
     /// this only sizes work; storage still needs a [`reserve`](Self::reserve).
     pub(crate) fn room(&self) -> u64 {
@@ -1461,15 +1466,17 @@ impl Reservation {
         }
         Ok(())
     }
-    /// Release the allowance above `bytes` once the owner retains no more than that.
-    pub(crate) fn release_to(&mut self, bytes: u64) {
+    /// Release the allowance above `bytes` once the owner retains no more than that,
+    /// keeping continuous ownership of the remaining charge.
+    pub fn release_to(&mut self, bytes: u64) {
         if bytes < self.bytes {
             self.preparation.release_bytes(self.bytes - bytes);
             self.bytes = bytes;
         }
     }
 
-    pub(crate) fn bytes(&self) -> u64 {
+    /// Bytes currently held by this reservation.
+    pub fn bytes(&self) -> u64 {
         self.bytes
     }
 

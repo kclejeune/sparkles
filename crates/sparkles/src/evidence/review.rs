@@ -1140,12 +1140,15 @@ fn hidden_or_missing_policy(name: &str) -> Error {
 /// Resolve the original policy metadata for a contract review replay from the bound
 /// historical configuration at `(origin_branch, At::Commit(commit))`.
 ///
-/// Proves full original policy visibility across every required graph of the historical
-/// policy (refusing with `hidden_or_missing_policy` if any required original graph is
-/// hidden from the caller). When historical configuration is unavailable (pruned,
-/// inactive, `LegacyUnbound` pre-activation commit, or foreign lineage), omits the
-/// optional policy reference (`Ok(None)`) rather than returning unproved metadata or
-/// reading unmasked records, while preserving the authenticated replay itself.
+/// Looks up `policy_name` and `policy_version` across both historical policy maps
+/// (`policies` and `matching_policies`) so the original policy kind is determined by the
+/// historical configuration rather than the retry-time configuration. Proves full
+/// original policy visibility across every required graph of the historical policy
+/// (refusing with `hidden_or_missing_policy` if any required original graph is hidden
+/// from the caller). When historical configuration is unavailable (pruned, inactive,
+/// `LegacyUnbound` pre-activation commit, or foreign lineage), omits the optional policy
+/// reference (`Ok(None)`) rather than returning unproved metadata or reading unmasked
+/// records, while preserving the authenticated replay itself.
 #[allow(clippy::too_many_arguments)]
 fn resolve_replay_policy(
     main: &Dataset,
@@ -1154,7 +1157,6 @@ fn resolve_replay_policy(
     commit: u64,
     policy_name: &str,
     policy_version: u32,
-    kind: super::contract::PolicyKind,
     preparation: &crate::access::Preparation,
     access: Option<&Arc<GraphAccess>>,
     write_access: Option<&Arc<GraphAccess>>,
@@ -1180,61 +1182,52 @@ fn resolve_replay_policy(
             if !orig_settings.enabled {
                 return Ok(None);
             }
-            match kind {
-                super::contract::PolicyKind::Review => {
-                    let Some(orig_policy) = orig_settings.policies.get(policy_name) else {
-                        return Ok(None);
-                    };
-                    if orig_policy.version != policy_version {
-                        return Ok(None);
-                    }
-                    for g in [
-                        &orig_policy.decisions,
-                        &orig_policy.supports,
-                        &orig_policy.output,
-                    ] {
-                        if !can_read_branch_iri(access, g)
-                            || !can_read_write_view_iri(write_access, g)
-                        {
-                            return Err(hidden_or_missing_policy(policy_name));
-                        }
-                    }
-                    let output = NamedNode::new(orig_policy.output.as_str())
-                        .map_err(|e| Error::invalid(format!("policy output graph: {e}")))?;
-                    Ok(Some(super::contract::ResolvedPolicyRef {
-                        name: policy_name.to_string(),
-                        iri: policy_iri(policy_name),
-                        version: orig_policy.version,
-                        output,
-                        kind,
-                    }))
+            if let Some(orig_policy) = orig_settings.policies.get(policy_name) {
+                if orig_policy.version != policy_version {
+                    return Ok(None);
                 }
-                super::contract::PolicyKind::Matching => {
-                    let Some(orig_mp) = orig_settings.matching_policies.get(policy_name) else {
-                        return Ok(None);
-                    };
-                    if orig_mp.version != policy_version {
-                        return Ok(None);
+                for g in [
+                    &orig_policy.decisions,
+                    &orig_policy.supports,
+                    &orig_policy.output,
+                ] {
+                    if !can_read_branch_iri(access, g) || !can_read_write_view_iri(write_access, g)
+                    {
+                        return Err(hidden_or_missing_policy(policy_name));
                     }
-                    for g in identity::required_graphs(&orig_settings, orig_mp) {
-                        if !can_read_branch_iri(access, &g)
-                            || !can_read_write_view_iri(write_access, &g)
-                        {
-                            return Err(hidden_or_missing_policy(policy_name));
-                        }
-                    }
-                    let output = NamedNode::new(orig_mp.output.as_str()).map_err(|e| {
-                        Error::invalid(format!("matching policy output graph: {e}"))
-                    })?;
-                    Ok(Some(super::contract::ResolvedPolicyRef {
-                        name: policy_name.to_string(),
-                        iri: policy_iri(policy_name),
-                        version: orig_mp.version,
-                        output,
-                        kind,
-                    }))
                 }
+                let output = NamedNode::new(orig_policy.output.as_str())
+                    .map_err(|e| Error::invalid(format!("policy output graph: {e}")))?;
+                return Ok(Some(super::contract::ResolvedPolicyRef {
+                    name: policy_name.to_string(),
+                    iri: policy_iri(policy_name),
+                    version: orig_policy.version,
+                    output,
+                    kind: super::contract::PolicyKind::Review,
+                }));
             }
+            if let Some(orig_mp) = orig_settings.matching_policies.get(policy_name) {
+                if orig_mp.version != policy_version {
+                    return Ok(None);
+                }
+                for g in identity::required_graphs(&orig_settings, orig_mp) {
+                    if !can_read_branch_iri(access, &g)
+                        || !can_read_write_view_iri(write_access, &g)
+                    {
+                        return Err(hidden_or_missing_policy(policy_name));
+                    }
+                }
+                let output = NamedNode::new(orig_mp.output.as_str())
+                    .map_err(|e| Error::invalid(format!("matching policy output graph: {e}")))?;
+                return Ok(Some(super::contract::ResolvedPolicyRef {
+                    name: policy_name.to_string(),
+                    iri: policy_iri(policy_name),
+                    version: orig_mp.version,
+                    output,
+                    kind: super::contract::PolicyKind::Matching,
+                }));
+            }
+            Ok(None)
         }
         Err(Error::HistoryGone(_)) => Ok(None),
         Err(Error::Managed(m))
@@ -1522,7 +1515,6 @@ fn review_inner(
                     commit,
                     policy_name,
                     policy_version,
-                    super::contract::PolicyKind::Review,
                     &preparation,
                     access.as_ref(),
                     options.write.as_ref(),

@@ -788,7 +788,6 @@ pub(super) fn review_with_stamp(
                     commit,
                     r.name,
                     r.version,
-                    super::super::contract::PolicyKind::Matching,
                     &preparation,
                     access.as_ref(),
                     options.write.as_ref(),
