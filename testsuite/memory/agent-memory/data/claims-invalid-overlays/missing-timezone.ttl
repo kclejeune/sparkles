@@ -1,0 +1,11 @@
+@prefix ev: <urn:x-sparkles:evidence:> .
+@prefix prov: <http://www.w3.org/ns/prov#> .
+@prefix xsd: <http://www.w3.org/2001/XMLSchema#> .
+@prefix ex: <urn:x-sparkles:demo:agent-memory:data:> .
+
+# Negative control: ev:publishedAt omits an explicit timezone offset, which ev:SourceRevisionShape refuses.
+ex:rev-invalid-no-tz a ev:SourceRevision ;
+    prov:specializationOf ex:src-handover ;
+    ev:sourceKey "invalid/no-tz" ;
+    ev:contentDigest "sha256:3726be62587b4f14f835911b8d3c51fd30dde4ddebad938517562e047e6f2c42" ;
+    ev:publishedAt "2026-01-10T08:30:00"^^xsd:dateTime .

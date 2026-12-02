@@ -1,0 +1,19 @@
+#!/usr/bin/env bash
+# pipeline5.sh: parity and counts of the composed-link fix (binary fix) after the round 1 review.
+D=$HOME/lanes/wc-1025
+bash $D/gsweep.sh chainF fin SPARKLES_HORN_RULES=2 fin X=1 genchain
+bash $D/gsweep.sh chainX fix SPARKLES_HORN_RULES=2 fix X=1 genchain
+bash $D/gsweep.sh chainB base X=1 fix X=1 genchain
+bash $D/gsweep.sh gen692x base X=1 fix X=1 gen692
+bash $D/gsweep.sh gen1025x base X=1 fix X=1 gen1025
+bash $D/sweep.sh sweep3 base X=1 fix X=1
+bash $D/fsweep.sh fix3 base fix
+O=$D/out/counts-fix.txt; : > $O
+for f in ore_ont_4510 ore_ont_12901 ore_ont_14375 ore_ont_10951 ore_ont_3914 ore_ont_4572 ore_ont_9654 ore_ont_9151 ore_ont_11378; do
+  for arm in "X=1 fin" "X=1 fix" "SPARKLES_HORN_RULES=2 fix" "SPARKLES_HORN_RULES=3 fix"; do
+    set -- $arm
+    c=$(env $1 $D/bin/$2 --threads 1 $D/data/dev/$f.owl 2>/dev/null | grep '^{' | jq -c '[.conclusions]')
+    echo "$f $2 $1 conclusions=$c" >> $O
+  done
+done
+echo PIPELINE5-DONE > $D/out/pipeline5.done

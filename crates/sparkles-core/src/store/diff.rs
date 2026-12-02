@@ -77,6 +77,8 @@ pub struct DiffOptions {
     /// hold (0: no limit). Beyond it the diff fails with a `rows` budget error.
     pub max_quads: u64,
     pub cancel: Option<Arc<AtomicBool>>,
+    /// Additional cancellation sources, intersected with `cancel` at work checks.
+    pub cancellation: Option<crate::task::Cancellation>,
     pub deadline: Option<Instant>,
     /// The graphs the caller may read (`None`: every graph). Changes in other graphs are
     /// left out before they count against `max_quads`.
@@ -104,6 +106,9 @@ impl DiffOptions {
             .is_some_and(|c| c.load(Ordering::Relaxed))
         {
             return Err(Error::Cancelled);
+        }
+        if let Some(c) = &self.cancellation {
+            c.check()?;
         }
         if self.deadline.is_some_and(|t| Instant::now() > t) {
             return Err(Error::Timeout);
@@ -243,13 +248,19 @@ fn graph_id(g: &Generation, name: &GraphName) -> Option<Id> {
 /// Turns one generation's ids into vocabulary keys, remembering the ones it has seen.
 pub(super) struct Keys<'a> {
     generation: &'a Generation,
+    admission: Option<DiffAdmission<'a>>,
     seen: FxHashMap<Id, Arc<[u8]>>,
 }
 
 impl<'a> Keys<'a> {
     pub(super) fn new(generation: &'a Generation) -> Keys<'a> {
-        Keys {
+        Self::with_admission(generation, None)
+    }
+
+    fn with_admission(generation: &'a Generation, admission: Option<DiffAdmission<'a>>) -> Self {
+        Self {
             generation,
+            admission,
             seen: FxHashMap::default(),
         }
     }
@@ -259,15 +270,34 @@ impl<'a> Keys<'a> {
             return Ok(k.clone());
         }
         let g = self.generation;
-        let key: Vec<u8> = match id.tag() {
-            Tag::Vocab => g.vocab.get(id.payload()).ok_or_else(|| dangling(id))?,
-            Tag::Delta => g.dvocab.get(id.payload()).ok_or_else(|| dangling(id))?,
-            Tag::BNode => {
+        if let Some(admit) = self.admission {
+            admit(160)?;
+        }
+        let key: Vec<u8> = match (id.tag(), self.admission) {
+            (Tag::Vocab, Some(admit)) => g
+                .vocab
+                .get_with_checked(
+                    id.payload(),
+                    |scratch| admit(scratch as u64),
+                    |key| {
+                        admit(key.len() as u64 * 2)?;
+                        Ok::<_, Error>(key.to_vec())
+                    },
+                )?
+                .ok_or_else(|| dangling(id))??,
+            (Tag::Delta, Some(admit)) => g.dvocab.with(|v| {
+                let key = v.get(id.payload()).ok_or_else(|| dangling(id))?;
+                admit(key.len() as u64 * 2)?;
+                Ok::<_, Error>(key.to_vec())
+            })?,
+            (Tag::Vocab, None) => g.vocab.get(id.payload()).ok_or_else(|| dangling(id))?,
+            (Tag::Delta, None) => g.dvocab.get(id.payload()).ok_or_else(|| dangling(id))?,
+            (Tag::BNode, _) => {
                 let mut k = vec![b'_'];
                 k.extend_from_slice(&id.payload().to_be_bytes());
                 k
             }
-            Tag::Special if id == Id::DEFAULT_GRAPH => Vec::new(),
+            (Tag::Special, _) if id == Id::DEFAULT_GRAPH => Vec::new(),
             _ => {
                 let l = crate::id::inline_to_literal(id).ok_or_else(|| dangling(id))?;
                 let mut k = Vec::new();
@@ -300,7 +330,10 @@ fn dangling(id: Id) -> Error {
 }
 
 /// The net changes found so far: each effective change toggles its quad.
+type DiffAdmission<'a> = &'a dyn Fn(u64) -> Result<()>;
+
 struct Net<'o> {
+    admission: Option<DiffAdmission<'o>>,
     map: FxHashMap<QuadKey, bool>,
     opts: &'o DiffOptions,
     /// whether each graph (by key) is readable, under `opts.graphs`
@@ -354,6 +387,10 @@ pub(crate) fn visible_key(
 }
 
 impl Net<'_> {
+    fn grow(&self, bytes: usize) -> Result<()> {
+        self.admission.map_or(Ok(()), |admit| admit(bytes as u64))
+    }
+
     fn toggle(&mut self, k: QuadKey, added: bool) -> Result<()> {
         if let Some(a) = self.opts.graphs.as_ref().filter(|a| !a.reads_everything())
             && !visible_key(a, &mut self.readable, &k)
@@ -365,6 +402,9 @@ impl Net<'_> {
             && !t.contains(&*k[3])
         {
             return Ok(());
+        }
+        if self.admission.is_some() && !self.map.contains_key(&k) {
+            self.grow(256 + k.iter().map(|key| key.len()).sum::<usize>())?;
         }
         match self.map.entry(k) {
             Entry::Occupied(e) => {
@@ -463,31 +503,339 @@ fn walk_wal(
     o: &DiffOptions,
     f: &mut dyn FnMut(u8, [Id; 4]) -> Result<()>,
 ) -> Result<u64> {
+    walk_wal_with(c, after, through, o, &crate::budgeted::Unlimited, f)
+}
+
+fn walk_wal_with<C: crate::budgeted::Control>(
+    c: &mut super::wal::WalCursor,
+    after: u64,
+    through: u64,
+    o: &DiffOptions,
+    limit: &C,
+    f: &mut dyn FnMut(u8, [Id; 4]) -> Result<()>,
+) -> Result<u64> {
     if after >= through {
+        o.check()?;
         return Ok(0);
     }
     let mut changes = 0u64;
+    let mut txns = 0u64;
     loop {
-        let Some((seq, txn)) = c.next()? else {
+        if C::ACCOUNTS || txns & 0x3FF == 0 {
+            o.check()?;
+        }
+        txns += 1;
+        let Some((seq, txn, _)) = c.next_with(limit, 0)? else {
             return Err(Error::Corrupt(format!(
                 "{}: the log ends before commit {through}",
                 c.path().display()
             )));
         };
         if seq > after && seq <= through {
-            for d in txn.as_chunks::<WAL_REC>().0 {
+            for (i, d) in txn.as_chunks::<WAL_REC>().0.iter().enumerate() {
+                if C::ACCOUNTS && i & 0xFFF == 0 {
+                    o.check()?;
+                }
                 if !wal_is_quad(d[0]) {
                     continue;
                 }
                 f(d[0], super::wal::record_quad(d))?;
                 changes += 1;
-                if changes & 0xFFFF == 0 {
+                if changes & 0xFFF == 0 {
                     o.check()?;
                 }
             }
         }
         if seq >= through {
+            o.check()?;
             return Ok(changes);
+        }
+    }
+}
+
+/// Accounting control for [`Store::changed_ids_metered`]: enforces cancellation,
+/// deadline, bounded lock waits, and delta-based admission/release of WAL cursor
+/// buffers (I/O buffer and old/new transaction backings during growth).
+struct DiffCursorControl<'a> {
+    opts: &'a DiffOptions,
+    admission: Option<DiffAdmission<'a>>,
+    release: &'a dyn Fn(u64),
+    charged: std::cell::Cell<u64>,
+    temp_charged: std::cell::Cell<u64>,
+    external_token: std::cell::Cell<Option<crate::access::preparation::ExternalBudgetToken>>,
+}
+
+impl<'a> DiffCursorControl<'a> {
+    fn new(
+        opts: &'a DiffOptions,
+        admission: Option<DiffAdmission<'a>>,
+        release: &'a dyn Fn(u64),
+    ) -> Self {
+        Self {
+            opts,
+            admission,
+            release,
+            charged: std::cell::Cell::new(0),
+            temp_charged: std::cell::Cell::new(0),
+            external_token: std::cell::Cell::new(None),
+        }
+    }
+
+    fn release_all(&self) {
+        let held = self
+            .charged
+            .replace(0)
+            .saturating_add(self.temp_charged.replace(0));
+        if held > 0 && self.admission.is_some() {
+            (self.release)(held);
+        }
+    }
+
+    fn with_external_scope<R>(&self, f: impl FnOnce() -> R) -> R {
+        if self.admission.is_none() {
+            return f();
+        }
+        crate::access::preparation::with_external_budget(self, |token| {
+            struct ClearToken<'a, 'b>(
+                &'b DiffCursorControl<'a>,
+                Option<crate::access::preparation::ExternalBudgetToken>,
+            );
+            impl Drop for ClearToken<'_, '_> {
+                fn drop(&mut self) {
+                    self.0.external_token.set(self.1);
+                }
+            }
+            let prev = self.external_token.replace(Some(token));
+            let _clear = ClearToken(self, prev);
+            f()
+        })
+    }
+
+    fn choose_io_capacity(&self) -> Result<usize> {
+        self.opts.check()?;
+        let Some(admit) = self.admission else {
+            let cap = 64usize << 10;
+            self.charged.set(cap as u64);
+            return Ok(cap);
+        };
+        const INITIAL: u64 = 4 << 10;
+        match admit(INITIAL) {
+            Ok(()) => {
+                self.charged.set(INITIAL);
+                Ok(INITIAL as usize)
+            }
+            Err(Error::BudgetExceeded(b))
+                if matches!(
+                    b.kind,
+                    crate::BudgetKind::Memory | crate::BudgetKind::ServerMemory
+                ) =>
+            {
+                let used = b.requested.saturating_sub(INITIAL);
+                let remaining = b.limit.saturating_sub(used);
+                let scaled = remaining.saturating_div(8).min(INITIAL).max(WAL_REC as u64);
+                if scaled < INITIAL && scaled > WAL_REC as u64 {
+                    match admit(scaled) {
+                        Ok(()) => {
+                            self.charged.set(scaled);
+                            return Ok(scaled as usize);
+                        }
+                        Err(Error::BudgetExceeded(b2))
+                            if matches!(
+                                b2.kind,
+                                crate::BudgetKind::Memory | crate::BudgetKind::ServerMemory
+                            ) => {}
+                        Err(e) => return Err(e),
+                    }
+                }
+                admit(WAL_REC as u64)?;
+                self.charged.set(WAL_REC as u64);
+                Ok(WAL_REC)
+            }
+            Err(e) => Err(e),
+        }
+    }
+}
+
+impl Drop for DiffCursorControl<'_> {
+    fn drop(&mut self) {
+        self.release_all();
+    }
+}
+
+impl crate::budgeted::Control for DiffCursorControl<'_> {
+    const CHECKS: bool = true;
+    const ACCOUNTS: bool = true;
+
+    #[inline]
+    fn check(&self, bytes: u64) -> Result<()> {
+        self.opts.check()?;
+        let cur = self.charged.get();
+        if bytes > cur {
+            if let Some(admit) = self.admission {
+                admit(bytes - cur)?;
+            }
+            self.charged.set(bytes);
+        } else if bytes < cur {
+            if self.admission.is_some() {
+                (self.release)(cur - bytes);
+            }
+            self.charged.set(bytes);
+        }
+        Ok(())
+    }
+
+    #[inline]
+    fn remaining(&self) -> u64 {
+        u64::MAX
+    }
+
+    #[inline]
+    fn lock<'m, T>(
+        &self,
+        mutex: &'m parking_lot::Mutex<T>,
+    ) -> Result<parking_lot::MutexGuard<'m, T>> {
+        loop {
+            self.opts.check()?;
+            if let Some(guard) = mutex.try_lock_for(std::time::Duration::from_millis(10)) {
+                self.opts.check()?;
+                return Ok(guard);
+            }
+        }
+    }
+
+    #[inline]
+    fn read_lock<'m, T>(
+        &self,
+        lock: &'m parking_lot::RwLock<T>,
+    ) -> Result<parking_lot::RwLockReadGuard<'m, T>> {
+        loop {
+            self.opts.check()?;
+            if let Some(guard) = lock.try_read_for(std::time::Duration::from_millis(10)) {
+                self.opts.check()?;
+                return Ok(guard);
+            }
+        }
+    }
+
+    #[inline]
+    fn read_limit(&self) -> crate::history::ReadLimit<'_> {
+        crate::history::ReadLimit {
+            options: self,
+            memory: None,
+            held: self.charged.get(),
+        }
+    }
+}
+
+impl crate::access::preparation::ExternalBudget for DiffCursorControl<'_> {
+    fn admit_external(&self, bytes: u64) -> Result<()> {
+        if bytes == 0 {
+            return Ok(());
+        }
+        if let Some(admit) = self.admission {
+            let next = self.temp_charged.get().checked_add(bytes).ok_or_else(|| {
+                Error::BudgetExceeded(crate::Budget {
+                    kind: crate::BudgetKind::Memory,
+                    limit: u64::MAX,
+                    requested: u64::MAX,
+                })
+            })?;
+            admit(bytes)?;
+            self.temp_charged.set(next);
+        }
+        Ok(())
+    }
+
+    fn release_external(&self, bytes: u64) {
+        if bytes == 0 || self.admission.is_none() {
+            return;
+        }
+        let cur = self.temp_charged.get();
+        debug_assert!(bytes <= cur);
+        let released = bytes.min(cur);
+        if released > 0 {
+            self.temp_charged.set(cur - released);
+            (self.release)(released);
+        }
+    }
+}
+
+impl crate::history::ReadControl for DiffCursorControl<'_> {
+    fn check_read(&self) -> Result<()> {
+        self.opts.check()
+    }
+
+    fn admit_read_bytes(&self, bytes: u64) -> Result<()> {
+        let cur = self.charged.get();
+        if bytes > cur {
+            if let Some(admit) = self.admission {
+                admit(bytes - cur)?;
+            }
+            self.charged.set(bytes);
+        }
+        Ok(())
+    }
+
+    fn sync_read_bytes(&self, bytes: u64) {
+        let cur = self.charged.get();
+        if bytes < cur {
+            if self.admission.is_some() {
+                (self.release)(cur - bytes);
+            }
+            self.charged.set(bytes);
+        }
+    }
+
+    fn adopt_temporary_bytes(&self, new_total: u64, bytes: u64) -> Result<()> {
+        if self.admission.is_none() {
+            return Ok(());
+        }
+        let cur_temp = self.temp_charged.get();
+        debug_assert!(bytes <= cur_temp);
+        let moved = bytes.min(cur_temp);
+        let cur_charged = self.charged.get();
+        let combined = cur_charged.saturating_add(moved);
+        if new_total > combined {
+            if let Some(admit) = self.admission {
+                admit(new_total - combined)?;
+            }
+            self.temp_charged.set(cur_temp - moved);
+            self.charged.set(new_total);
+        } else {
+            self.temp_charged.set(cur_temp - moved);
+            if new_total < combined {
+                (self.release)(combined - new_total);
+            }
+            self.charged.set(new_total);
+        }
+        Ok(())
+    }
+
+    fn temporary(&self, memory_bytes: u64) -> Result<crate::access::Preparation> {
+        self.opts.check()?;
+        let control = crate::task::Control {
+            cancel: self
+                .opts
+                .cancel
+                .clone()
+                .map(crate::task::Cancel::from_flag)
+                .unwrap_or_default(),
+            deadline: self.opts.deadline,
+            ..Default::default()
+        };
+        let prep = if let Some(token) = self.external_token.get() {
+            crate::access::Preparation::new_with_external(control, memory_bytes, token)?
+        } else {
+            crate::access::Preparation::new(control, memory_bytes)?
+        };
+        if let Some(cancellation) = &self.opts.cancellation {
+            prep.with_query_controls(
+                self.opts.cancel.clone(),
+                Some(cancellation.clone()),
+                self.opts.deadline,
+            )
+        } else {
+            Ok(prep)
         }
     }
 }
@@ -517,8 +865,8 @@ fn compare_states(a: &Snapshot, b: &Snapshot, net: &mut Net<'_>) -> Result<u64> 
             prefix_b = Vec::new();
         }
     }
-    let mut keys_a = Keys::new(ga);
-    let mut keys_b = Keys::new(gb);
+    let mut keys_a = Keys::with_admission(ga, net.admission);
+    let mut keys_b = Keys::with_admission(gb, net.admission);
     // a's quads in b's ids, as GSPO keys; quads with a term b does not know are removed
     let mut map: FxHashMap<Id, Option<Id>> = FxHashMap::default();
     let mut sorted: Vec<Key> = Vec::new();
@@ -527,6 +875,7 @@ fn compare_states(a: &Snapshot, b: &Snapshot, net: &mut Net<'_>) -> Result<u64> 
     let mut err: Option<Error> = None;
     a.scan(Perm::Gspo, &prefix_a, |c| {
         let mut visit = |k: &Key| -> Result<()> {
+            net.grow(256)?;
             read += 1;
             if read & 0xFFFF == 0 {
                 opts.check()?;
@@ -539,8 +888,12 @@ fn compare_states(a: &Snapshot, b: &Snapshot, net: &mut Net<'_>) -> Result<u64> 
                     let m = match map.get(&id) {
                         Some(m) => *m,
                         None => {
-                            let key = a.key(id).ok_or_else(|| dangling(id))?;
-                            let m = b.lookup_key(&key);
+                            let m = if net.admission.is_some() {
+                                b.lookup_key(&keys_a.key(id)?)
+                            } else {
+                                let key = a.key(id).ok_or_else(|| dangling(id))?;
+                                b.lookup_key(&key)
+                            };
                             if map.len() >= 1 << 22 {
                                 map.clear();
                             }
@@ -636,6 +989,7 @@ pub(super) fn compare_changes(
     o: &DiffOptions,
 ) -> Result<Vec<(DiffOp, Quad)>> {
     let mut net = Net {
+        admission: None,
         map: FxHashMap::default(),
         opts: o,
         readable: FxHashMap::default(),
@@ -663,7 +1017,7 @@ fn compare_deltas(a: &Snapshot, b: &Snapshot, net: &mut Net<'_>) -> Result<u64> 
         },
         None => None,
     };
-    let mut keys = Keys::new(&a.generation);
+    let mut keys = Keys::with_admission(&a.generation, net.admission);
     let mut seen: rustc_hash::FxHashSet<Key> = Default::default();
     let mut read = 0u64;
     let sets = [
@@ -675,9 +1029,11 @@ fn compare_deltas(a: &Snapshot, b: &Snapshot, net: &mut Net<'_>) -> Result<u64> 
     for set in sets {
         for k in set.iter() {
             read += 1;
-            if !seen.insert(*k) {
+            if seen.contains(k) {
                 continue;
             }
+            net.grow(128)?;
+            seen.insert(*k);
             let q = Perm::Spo.to_quad(k);
             if gid.is_some_and(|g| q[3] != g) {
                 continue;
@@ -732,6 +1088,11 @@ impl Store {
         to: &Snapshot,
         o: &DiffOptions,
     ) -> Result<Option<Diff>> {
+        if o.graphs.as_ref().is_some_and(|a| !a.reads_everything())
+            && self.has_potential_evidence_visibility()
+        {
+            return Ok(None);
+        }
         let Some(generation) = mark.generation.upgrade() else {
             return Ok(None);
         };
@@ -749,9 +1110,11 @@ impl Store {
             delta: mark.delta.clone(),
             dvocab_len: mark.dvocab_len,
             commit: mark.commit,
+            history_charge: None,
             ..to.clone()
         };
         let mut net = Net {
+            admission: None,
             map: FxHashMap::default(),
             opts: o,
             readable: FxHashMap::default(),
@@ -783,36 +1146,67 @@ impl Store {
     /// between the two commits; across a bulk commit, a gap in the retained history, or
     /// in an in-memory store it compares the two states.
     pub fn diff(&self, from: &At, to: &At, o: &DiffOptions) -> Result<Diff> {
+        self.diff_with_admission(from, to, o, None)
+    }
+
+    /// Run a diff with a caller that admits the staging it keeps alive.
+    pub fn diff_with_admission(
+        &self,
+        from: &At,
+        to: &At,
+        o: &DiffOptions,
+        admission: Option<DiffAdmission<'_>>,
+    ) -> Result<Diff> {
         let head = self.head_commit();
         let rf = self.resolve_with(from, head)?;
         let rt = self.resolve_with(to, head)?;
         let (a, b) = (rf.commit.seq, rt.commit.seq);
         let (lo, hi) = (a.min(b), a.max(b));
         let mut net = Net {
+            admission,
             map: FxHashMap::default(),
             opts: o,
             readable: FxHashMap::default(),
         };
         let (mut log_changes, mut compared) = (0u64, 0u64);
         let mut method = DiffMethod::Same;
-        // protections that depend on the data: the difference of the two states as the
-        // view sees them, so that triples whose visibility changed count too
+        // protections that depend on the data (classes, patterns, or support-aware
+        // projection visibility): the difference of the two states as the view sees
+        // them, so that triples whose visibility changed count too
+        let evidence_vis = self.has_potential_evidence_visibility();
         let data_view = o.graphs.as_ref().filter(|a| {
             a.triples
                 .as_ref()
                 .is_some_and(|t| t.hides() && !t.state_independent())
+                || (evidence_vis && !a.reads_everything())
         });
-        if lo != hi
-            && let Some(view) = data_view
+        if let Some(view) = data_view
+            && (lo != hi || evidence_vis)
         {
-            for (r, at) in [(&rf, from), (&rt, to)] {
-                self.check_readable(r, at)?;
+            let (at_lo, at_hi) = if a <= b { (from, to) } else { (to, from) };
+            if lo == hi {
+                let (sa, _) = self.snapshot_at(at_lo, &self.history_opts(o))?;
+                let (sb, _) = self.snapshot_at(at_hi, &self.history_opts(o))?;
+                let ka = sa.evidence_visibility_key();
+                let kb = sb.evidence_visibility_key();
+                if ka != kb || ka.as_deref() == Some("unavailable") {
+                    for (r, at) in [(&rf, from), (&rt, to)] {
+                        self.check_readable(r, at)?;
+                    }
+                    method = DiffMethod::Compare;
+                    let (sa, sb) = (view.bound(&sa).masked(&sa)?, view.bound(&sb).masked(&sb)?);
+                    compared += compare_states(&sa, &sb, &mut net)?;
+                }
+            } else {
+                for (r, at) in [(&rf, from), (&rt, to)] {
+                    self.check_readable(r, at)?;
+                }
+                method = DiffMethod::Compare;
+                let (sa, _) = self.snapshot_at(at_lo, &self.history_opts(o))?;
+                let (sb, _) = self.snapshot_at(at_hi, &self.history_opts(o))?;
+                let (sa, sb) = (view.bound(&sa).masked(&sa)?, view.bound(&sb).masked(&sb)?);
+                compared += compare_states(&sa, &sb, &mut net)?;
             }
-            method = DiffMethod::Compare;
-            let (sa, _) = self.snapshot_at(&At::Commit(lo), &self.history_opts(o))?;
-            let (sb, _) = self.snapshot_at(&At::Commit(hi), &self.history_opts(o))?;
-            let (sa, sb) = (view.masked(&sa)?, view.masked(&sb)?);
-            compared += compare_states(&sa, &sb, &mut net)?;
         } else if lo != hi
             && let Some(n) = self.diff_via_change_log(&rf, from, &rt, to, o, &mut net)?
         {
@@ -899,6 +1293,58 @@ impl Store {
         graphs: &[Id],
         o: &DiffOptions,
     ) -> Result<Option<Vec<IdChange>>> {
+        self.changed_ids_with_admission(after, to, graphs, o, None)
+    }
+
+    /// Read changed IDs while the caller admits the high-water mark of live staging.
+    pub fn changed_ids_with_admission(
+        &self,
+        after: u64,
+        to: &Snapshot,
+        graphs: &[Id],
+        o: &DiffOptions,
+        admission: Option<DiffAdmission<'_>>,
+    ) -> Result<Option<Vec<IdChange>>> {
+        let Some(admit) = admission else {
+            return self.changed_ids_metered(after, to, graphs, o, None, &|_| {});
+        };
+        let live = std::cell::Cell::new(0u64);
+        let peak = std::cell::Cell::new(0u64);
+        let admit_peak = |bytes: u64| -> Result<()> {
+            let next = live.get().checked_add(bytes).ok_or_else(|| {
+                Error::BudgetExceeded(crate::Budget {
+                    kind: crate::BudgetKind::Memory,
+                    limit: u64::MAX,
+                    requested: u64::MAX,
+                })
+            })?;
+            let high = peak.get();
+            if next > high {
+                admit(next - high)?;
+                peak.set(next);
+            }
+            live.set(next);
+            Ok(())
+        };
+        let release_live = |bytes: u64| {
+            live.set(live.get().saturating_sub(bytes));
+        };
+        self.changed_ids_metered(after, to, graphs, o, Some(&admit_peak), &release_live)
+    }
+
+    /// Read changed IDs with admission for simultaneous allocations and return
+    /// temporary table credit as each backing is freed. The caller owns the
+    /// remaining vector credit and releases it on error or after consuming the result.
+    #[doc(hidden)]
+    pub fn changed_ids_metered(
+        &self,
+        after: u64,
+        to: &Snapshot,
+        graphs: &[Id],
+        o: &DiffOptions,
+        admission: Option<DiffAdmission<'_>>,
+        release: &dyn Fn(u64),
+    ) -> Result<Option<Vec<IdChange>>> {
         if self.history.is_none() || after > to.commit {
             return Ok(None);
         }
@@ -912,47 +1358,143 @@ impl Store {
             after,
             through: to.commit,
         };
-        // the plan and the open share one hold of the history lock, so a collection
-        // cannot remove the generation between them
-        let opened = {
+        let control = DiffCursorControl::new(o, admission, release);
+        // The plan and the open share one hold of the history lock, so a collection
+        // cannot remove the generation between them. Read `live.commit` directly from
+        // the lock-free published snapshot so immutable snapshot readers never block
+        // or deadlock on the writer mutex.
+        let (generation, entry, file) = {
             let hist = self.history.as_ref().expect("checked above");
             let live = self.snapshot();
             let current = commit::generation_number(&live.generation.name);
-            let head = self.head_commit().seq;
-            let mut h = hist.lock();
+            let head = live.commit;
+            let mut h = crate::budgeted::Control::lock(&control, hist)?;
             if plan(&retained_logs(&h, current, head), after, to.commit) != [whole] {
                 return Ok(None);
             }
-            self.retained_log(&mut h, no, current, &live)?
+            let Some(entry) = h.gens.get(&no).cloned() else {
+                return Ok(None);
+            };
+            let generation = if no == current {
+                if !Arc::ptr_eq(&live.generation, &to.generation) {
+                    return Ok(None);
+                }
+                live.generation.clone()
+            } else {
+                // Only an already-open retained generation can match `to.generation` by
+                // pointer; return `None` before authenticating or opening from disk when
+                // the range cannot be reused.
+                let Some(pos) = h
+                    .open
+                    .iter()
+                    .position(|(n, g)| *n == no && Arc::ptr_eq(g, &to.generation))
+                else {
+                    return Ok(None);
+                };
+                control.with_external_scope(|| {
+                    branching::readonly::authenticate_retained_generation(
+                        self,
+                        &entry,
+                        &crate::budgeted::Control::read_limit(&control),
+                        to.commit,
+                    )
+                })?;
+                // Authentication buffers have dropped; return any remaining auth credit.
+                control.release_all();
+                let e = h.open.remove(pos);
+                let g = e.1.clone();
+                h.open.insert(0, e);
+                crate::budgeted::Control::check(&control, 0)?;
+                g
+            };
+            let file = File::open(entry.dir.join("wal.log"))?;
+            (generation, entry, file)
         };
-        let Some(opened) = opened else {
-            return Ok(None);
+        let path = entry.dir.join("wal.log");
+        // Look up the starting WAL position under the caller's controls; never trigger
+        // an unlimited `WalIndex::scan` on a missing index.
+        let from = {
+            let ix = crate::budgeted::Control::lock(&control, &generation.wal_index)?;
+            ix.as_ref()
+                .map(|ix| ix.floor(after))
+                .unwrap_or(super::wal::WalPoint {
+                    seq: entry.base.seq,
+                    offset: 0,
+                })
         };
-        let (generation, mut cursor) = self.log_cursor(opened, after)?;
-        if !Arc::ptr_eq(&generation, &to.generation) {
-            return Ok(None);
+        let io_cap = control.choose_io_capacity()?;
+        let mut cursor = super::wal::WalCursor::from_file_with_capacity(file, &path, from, io_cap)?;
+        debug_assert_eq!(cursor.buffer_bytes(), control.charged.get());
+
+        struct TableCreditGuard<'a> {
+            release: &'a dyn Fn(u64),
+            bytes: u64,
         }
-        let mut net: FxHashMap<[Id; 4], bool> = FxHashMap::default();
-        walk_wal(&mut cursor, after, to.commit, o, &mut |op, q| {
-            if !graphs.contains(&q[3]) {
+        impl Drop for TableCreditGuard<'_> {
+            fn drop(&mut self) {
+                if self.bytes > 0 {
+                    (self.release)(self.bytes);
+                }
+            }
+        }
+        let mut table_credit = TableCreditGuard { release, bytes: 0 };
+        let mut net: hashbrown::HashMap<[Id; 4], bool, rustc_hash::FxBuildHasher> =
+            hashbrown::HashMap::default();
+        let mut table_capacity = 0;
+        walk_wal_with(&mut cursor, after, to.commit, o, &control, &mut |op, q| {
+            if !graphs.contains(&q[3]) || net.remove(&q).is_some() {
                 return Ok(());
             }
-            match net.entry(q) {
-                Entry::Occupied(e) => {
-                    e.remove();
-                }
-                Entry::Vacant(e) => {
-                    e.insert(op == WAL_INSERT);
-                    if net.len() & 0xFFFF == 0 {
-                        o.over(net.len() as u64)?;
+            if let Some(admit) = admission
+                && net.len() == net.capacity()
+            {
+                use sparkles_budget::sizes::{table_bytes_for, table_grown};
+                // Hashbrown reports live entries plus remaining insertion growth.
+                // Keep the full backing capacity separately because deletes can
+                // leave tombstones and reduce the reported capacity.
+                let wanted = net.len() + 1;
+                // Hashbrown clears tombstones in place when the live entries plus
+                // this insert fit in half the allocated table.
+                if wanted <= table_capacity / 2 {
+                    net.reserve(1);
+                } else {
+                    let capacity = table_grown(table_capacity, table_capacity, 1);
+                    let needed = table_bytes_for::<IdChange>(capacity) as u64;
+                    admit(needed)?;
+                    net.reserve(1);
+                    debug_assert_eq!(net.capacity(), capacity);
+                    let old_bytes = std::mem::replace(&mut table_credit.bytes, needed);
+                    if old_bytes > 0 {
+                        release(old_bytes);
                     }
+                    table_capacity = capacity;
                 }
+            }
+            net.insert(q, op == WAL_INSERT);
+            if net.len() & 0xFFFF == 0 {
+                o.over(net.len() as u64)?;
             }
             Ok(())
         })?;
+        drop(cursor);
+        control.release_all();
+        o.check()?;
         o.over(net.len() as u64)?;
-        let mut changes: Vec<IdChange> = net.into_iter().collect();
+        let vec_bytes = (net.len() as u64).saturating_mul(size_of::<IdChange>() as u64);
+        if let Some(admit) = admission {
+            admit(vec_bytes)?;
+        }
+        let mut vec_credit = TableCreditGuard {
+            release,
+            bytes: if admission.is_some() { vec_bytes } else { 0 },
+        };
+        let mut changes = Vec::with_capacity(net.len());
+        changes.extend(net);
+        drop(table_credit);
+        o.check()?;
         changes.sort_unstable_by_key(|(q, added)| (*added, [q[3].0, q[0].0, q[1].0, q[2].0]));
+        o.check()?;
+        vec_credit.bytes = 0;
         Ok(Some(changes))
     }
 
@@ -1004,13 +1546,25 @@ impl Store {
             n += 1;
             if n & 0xFF == 0 { o.check() } else { Ok(()) }
         };
-        let holes = log.scan(lo + 1, hi, &filter, false, &mut check, &mut |_, add, k| {
-            found.push((k.clone(), add));
-            if found.len() & 0xFFFF == 0 {
-                o.over(found.len() as u64)?;
-            }
-            Ok(true)
-        })?;
+        let holes = log.scan(
+            lo + 1,
+            hi,
+            &filter,
+            false,
+            true,
+            false,
+            None,
+            &mut check,
+            None,
+            &mut |_, add, k| {
+                net.grow(160 + k.iter().map(|key| key.len()).sum::<usize>())?;
+                found.push((k.clone(), add));
+                if found.len() & 0xFFFF == 0 {
+                    o.over(found.len() as u64)?;
+                }
+                Ok(true)
+            },
+        )?;
         if !holes.is_empty() {
             return Ok(None);
         }
@@ -1140,6 +1694,9 @@ impl Store {
                 return Ok(());
             }
             let added = op == WAL_INSERT;
+            if net.admission.is_some() && !local.contains_key(&q) {
+                net.grow(160)?;
+            }
             match local.entry(q) {
                 Entry::Occupied(e) => {
                     e.remove();
@@ -1153,7 +1710,7 @@ impl Store {
             }
             Ok(())
         })?;
-        let mut keys = Keys::new(&generation);
+        let mut keys = Keys::with_admission(&generation, net.admission);
         for (q, added) in local {
             net.toggle(keys.quad(&q)?, added)?;
         }
@@ -1201,5 +1758,1071 @@ mod tests {
         // an empty log at the end of a generation
         let gens = [(1, 0, 5), (2, 5, 5)];
         assert_eq!(plan(&gens, 4, 5), [log(1, 4, 5)]);
+    }
+
+    #[test]
+    fn changed_ids_metered_cancels_mid_wal_crc_and_before_after_without_index() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(
+            &dir.path().join("db"),
+            StoreOptions {
+                bulk_threshold: 100_000,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let mut body = String::from("INSERT DATA { ");
+        for i in 0..4_500 {
+            body.push_str(&format!("<urn:s{i}> <urn:p> <urn:o{i}> . "));
+        }
+        body.push('}');
+        crate::sparql::update::update(&store, &body, &Default::default()).unwrap();
+        let after = store.snapshot().commit;
+        crate::sparql::update::update(
+            &store,
+            "INSERT DATA { <urn:after> <urn:p> <urn:o> }",
+            &Default::default(),
+        )
+        .unwrap();
+        let head = store.snapshot();
+        // Force the missing-index path so commit 1 (before `after`) is read while seeking.
+        *head.generation.wal_index.lock() = None;
+
+        let flag = Arc::new(AtomicBool::new(false));
+        let chunks = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let diff_opts = DiffOptions {
+            cancellation: Some(crate::task::Cancellation::from_flags([flag.clone()])),
+            ..Default::default()
+        };
+        let observer = {
+            let flag = flag.clone();
+            let chunks = chunks.clone();
+            Arc::new(move |seq: u64, _processed: usize, _total: usize| {
+                if seq == after {
+                    chunks.fetch_add(1, Ordering::Relaxed);
+                    flag.store(true, Ordering::Relaxed);
+                }
+            })
+        };
+        let res = commit::with_wal_crc_observer(observer, || {
+            store.changed_ids_metered(
+                after,
+                &head,
+                &[Id::DEFAULT_GRAPH],
+                &diff_opts,
+                None,
+                &|_| {},
+            )
+        });
+        assert!(
+            matches!(res, Err(Error::Cancelled)),
+            "expected mid-CRC cancellation before `after`, got {res:?}"
+        );
+        assert_eq!(
+            chunks.load(Ordering::Relaxed),
+            1,
+            "CRC verification must stop after the first 64 KiB chunk once cancelled"
+        );
+    }
+
+    #[test]
+    fn changed_ids_metered_honors_cancellation_waiting_for_wal_index_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(Store::open(&dir.path().join("db"), StoreOptions::default()).unwrap());
+        let before = store.snapshot().commit;
+        crate::sparql::update::update(
+            &store,
+            "INSERT DATA { <urn:s> <urn:p> <urn:o> }",
+            &Default::default(),
+        )
+        .unwrap();
+        let head = store.snapshot();
+
+        let (locked_tx, locked_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let generation = head.generation.clone();
+        let holder = std::thread::spawn(move || {
+            let _guard = generation.wal_index.lock();
+            let _ = locked_tx.send(());
+            let _ = release_rx.recv_timeout(std::time::Duration::from_secs(10));
+        });
+        locked_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .unwrap();
+
+        let (res_tx, res_rx) = std::sync::mpsc::channel();
+        let store_c = Arc::clone(&store);
+        let head_c = head.clone();
+        std::thread::spawn(move || {
+            let opts = DiffOptions {
+                deadline: Some(Instant::now() + std::time::Duration::from_millis(50)),
+                ..Default::default()
+            };
+            let res = store_c.changed_ids_metered(
+                before,
+                &head_c,
+                &[Id::DEFAULT_GRAPH],
+                &opts,
+                None,
+                &|_| {},
+            );
+            let _ = res_tx.send(res);
+        });
+        let got = res_rx.recv_timeout(std::time::Duration::from_secs(2));
+        let _ = release_tx.send(());
+        holder.join().unwrap();
+        let res = got.expect("changed_ids_metered must not hang on held wal_index mutex");
+        assert!(
+            matches!(res, Err(Error::Timeout)),
+            "expected Timeout while waiting for wal_index, got {res:?}"
+        );
+    }
+
+    #[test]
+    fn changed_ids_metered_honors_cancel_and_admission_in_retained_auth() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(
+            &dir.path().join("db"),
+            StoreOptions {
+                bulk_threshold: 100_000,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        store
+            .set_retention(crate::history::Retention {
+                keep_commits: Some(100),
+                keep_age_ms: None,
+                max_bytes: None,
+            })
+            .unwrap();
+        crate::sparql::update::update(
+            &store,
+            "INSERT DATA { <urn:a> <urn:p> 1 }",
+            &Default::default(),
+        )
+        .unwrap();
+        let after = store.snapshot().commit;
+        crate::sparql::update::update(
+            &store,
+            "INSERT DATA { <urn:b> <urn:p> 2 }",
+            &Default::default(),
+        )
+        .unwrap();
+        let pre_compact_snap = store.snapshot();
+        crate::sparql::update::update(
+            &store,
+            "INSERT DATA { <urn:c> <urn:p> 3 }",
+            &Default::default(),
+        )
+        .unwrap();
+        store.compact().unwrap();
+        crate::sparql::update::update(
+            &store,
+            "INSERT DATA { <urn:d> <urn:p> 4 }",
+            &Default::default(),
+        )
+        .unwrap();
+        // Materialize commit 2 (strictly before gen 2's base at commit 3) so the
+        // retained non-current generation sits in `h.open`.
+        let (retained_snap, _) = store
+            .snapshot_at(&At::Commit(pre_compact_snap.commit), &Default::default())
+            .unwrap();
+        assert_ne!(
+            commit::generation_number(&retained_snap.generation.name),
+            commit::generation_number(&store.snapshot().generation.name),
+            "retained_snap must belong to a retained non-current generation"
+        );
+        let gen_no = commit::generation_number(&retained_snap.generation.name);
+        let gen_dir = store
+            .history
+            .as_ref()
+            .unwrap()
+            .lock()
+            .gens
+            .get(&gen_no)
+            .unwrap()
+            .dir
+            .clone();
+
+        // 1. Healthy retained snapshot succeeds and returns exact live credit.
+        let live = std::cell::Cell::new(0u64);
+        let admit = |bytes: u64| {
+            live.set(live.get().saturating_add(bytes));
+            Ok(())
+        };
+        let release = |bytes: u64| live.set(live.get().saturating_sub(bytes));
+        let ok_changes = store
+            .changed_ids_metered(
+                after,
+                &retained_snap,
+                &[Id::DEFAULT_GRAPH],
+                &DiffOptions::default(),
+                Some(&admit),
+                &release,
+            )
+            .unwrap()
+            .expect("retained open generation should serve changed_ids_metered");
+        assert_eq!(ok_changes.len(), 1);
+        assert_eq!(
+            live.get(),
+            (ok_changes.capacity() * size_of::<IdChange>()) as u64
+        );
+
+        // Tamper commit.json so any uncontrolled entry into authenticate_retained_generation
+        // fails with Error::Corrupt instead of honoring memory/cancellation controls.
+        let commit_path = gen_dir.join("commit.json");
+        let saved_commit = std::fs::read(&commit_path).unwrap();
+        std::fs::write(&commit_path, b"{corrupt").unwrap();
+
+        // 2. Tight memory admission must reject inside retained auth before reading commit.json.
+        let tight_live = std::cell::Cell::new(0u64);
+        let tight_limit = 512u64;
+        let tight_admit = |bytes: u64| {
+            let next = tight_live.get().saturating_add(bytes);
+            if next > tight_limit {
+                return Err(Error::BudgetExceeded(crate::Budget {
+                    kind: crate::BudgetKind::Memory,
+                    limit: tight_limit,
+                    requested: next,
+                }));
+            }
+            tight_live.set(next);
+            Ok(())
+        };
+        let tight_release = |bytes: u64| tight_live.set(tight_live.get().saturating_sub(bytes));
+        let budget_err = store
+            .changed_ids_metered(
+                after,
+                &retained_snap,
+                &[Id::DEFAULT_GRAPH],
+                &DiffOptions::default(),
+                Some(&tight_admit),
+                &tight_release,
+            )
+            .expect_err("tight memory cap must reject inside retained generation auth");
+        assert!(
+            matches!(budget_err, Error::BudgetExceeded(ref b) if b.kind == crate::BudgetKind::Memory),
+            "expected Memory BudgetExceeded in retained auth, got {budget_err:?}"
+        );
+        assert_eq!(tight_live.get(), 0);
+
+        // 3. Cancellation triggered during retained auth's first admission must stop before commit.json.
+        let flag = Arc::new(AtomicBool::new(false));
+        let cancel_live = std::cell::Cell::new(0u64);
+        let cancel_admit = |bytes: u64| {
+            cancel_live.set(cancel_live.get().saturating_add(bytes));
+            flag.store(true, Ordering::Relaxed);
+            Ok(())
+        };
+        let cancel_release = |bytes: u64| cancel_live.set(cancel_live.get().saturating_sub(bytes));
+        let cancel_opts = DiffOptions {
+            cancellation: Some(crate::task::Cancellation::from_flags([flag.clone()])),
+            ..Default::default()
+        };
+        let cancel_err = store
+            .changed_ids_metered(
+                after,
+                &retained_snap,
+                &[Id::DEFAULT_GRAPH],
+                &cancel_opts,
+                Some(&cancel_admit),
+                &cancel_release,
+            )
+            .expect_err("cancellation inside retained auth must fail with Cancelled");
+        assert!(
+            matches!(cancel_err, Error::Cancelled),
+            "expected Cancelled inside retained auth, got {cancel_err:?}"
+        );
+        assert_eq!(cancel_live.get(), 0);
+
+        // 4. A pre-compaction snapshot whose Arc is not in `h.open` returns Ok(None) without
+        //    entering retained authentication.
+        let pre_res = store
+            .changed_ids_metered(
+                after,
+                &pre_compact_snap,
+                &[Id::DEFAULT_GRAPH],
+                &DiffOptions::default(),
+                Some(&tight_admit),
+                &tight_release,
+            )
+            .expect("unreusable pre-compaction snapshot must return Ok(None), not authenticate");
+        assert!(pre_res.is_none());
+        assert_eq!(tight_live.get(), 0);
+
+        std::fs::write(&commit_path, saved_commit).unwrap();
+    }
+
+    #[test]
+    fn changed_ids_metered_cancels_after_crc_of_final_short_transaction() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(
+            &dir.path().join("db"),
+            StoreOptions {
+                bulk_threshold: 100_000,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let before = store.snapshot().commit;
+        crate::sparql::update::update(
+            &store,
+            "INSERT DATA { <urn:s1> <urn:p> 1 . <urn:s2> <urn:p> 2 }",
+            &Default::default(),
+        )
+        .unwrap();
+        let head = store.snapshot();
+
+        let flag = Arc::new(AtomicBool::new(false));
+        let live = std::cell::Cell::new(0u64);
+        let saw_crc = Arc::new(AtomicBool::new(false));
+        let observer = {
+            let saw_crc = saw_crc.clone();
+            Arc::new(move |_seq: u64, processed: usize, total: usize| {
+                if processed == total {
+                    saw_crc.store(true, Ordering::Relaxed);
+                }
+            })
+        };
+        let admit = |bytes: u64| {
+            live.set(live.get().saturating_add(bytes));
+            // Trigger cancellation only after the final transaction's CRC has completed
+            // (when `net` admits its first hash table backing for the 2 remaining quads).
+            if saw_crc.load(Ordering::Relaxed) {
+                flag.store(true, Ordering::Relaxed);
+            }
+            Ok(())
+        };
+        let release = |bytes: u64| live.set(live.get().saturating_sub(bytes));
+        let opts = DiffOptions {
+            cancellation: Some(crate::task::Cancellation::from_flags([flag.clone()])),
+            ..Default::default()
+        };
+        let res = commit::with_wal_crc_observer(observer, || {
+            store.changed_ids_metered(
+                before,
+                &head,
+                &[Id::DEFAULT_GRAPH],
+                &opts,
+                Some(&admit),
+                &release,
+            )
+        });
+        assert!(
+            matches!(res, Err(Error::Cancelled)),
+            "expected Cancelled after final short transaction CRC, got {res:?}"
+        );
+        assert_eq!(live.get(), 0);
+    }
+
+    #[test]
+    fn changed_ids_metered_releases_temporary_credit_between_retained_config_checks() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("db");
+        let opts = StoreOptions {
+            bulk_threshold: 100_000,
+            ..Default::default()
+        };
+        drop(Store::open(&root, opts.clone()).unwrap());
+        let prep = crate::access::Preparation::new(crate::task::Control::none(), 64 << 20).unwrap();
+        crate::migrate::activate_configuration_history(&root, false, &prep).unwrap();
+
+        let store = Store::open(&root, opts).unwrap();
+        store
+            .set_retention(crate::history::Retention {
+                keep_commits: Some(100),
+                keep_age_ms: None,
+                max_bytes: None,
+            })
+            .unwrap();
+        let publish = |label: &str| {
+            let settings = crate::evidence::Settings {
+                enabled: true,
+                source_records: vec![format!("urn:cfg:src:{label}")],
+                proposals: vec![format!("urn:cfg:prop:{label}")],
+                ..Default::default()
+            };
+            let canonical = settings.canonical(&crate::task::Control::none()).unwrap();
+            store
+                .enable_managed(
+                    crate::managed::OwnerKind::Evidence,
+                    crate::managed::OwnerEntry::for_settings(
+                        1,
+                        settings.managed_graphs(),
+                        canonical.bytes(),
+                    ),
+                    canonical.bytes(),
+                )
+                .unwrap();
+        };
+
+        publish("v1");
+        crate::sparql::update::update(
+            &store,
+            "INSERT DATA { <urn:a> <urn:p> 1 }",
+            &Default::default(),
+        )
+        .unwrap();
+        let after = store.snapshot().commit;
+
+        publish("v2");
+        crate::sparql::update::update(
+            &store,
+            "INSERT DATA { <urn:b> <urn:p> 2 }",
+            &Default::default(),
+        )
+        .unwrap();
+        let target_commit = store.snapshot().commit;
+
+        crate::sparql::update::update(
+            &store,
+            "INSERT DATA { <urn:c> <urn:p> 3 }",
+            &Default::default(),
+        )
+        .unwrap();
+        store.compact().unwrap();
+        crate::sparql::update::update(
+            &store,
+            "INSERT DATA { <urn:d> <urn:p> 4 }",
+            &Default::default(),
+        )
+        .unwrap();
+
+        let (retained_snap, _) = store
+            .snapshot_at(&At::Commit(target_commit), &Default::default())
+            .unwrap();
+        assert_ne!(
+            commit::generation_number(&retained_snap.generation.name),
+            commit::generation_number(&store.snapshot().generation.name),
+            "retained_snap must belong to a retained non-current generation"
+        );
+
+        // A 1 MiB cap fits proof buffers plus one publication check at a time;
+        // successive cache misses must not accumulate dropped temporary credit.
+        let cap = 1u64 << 20;
+        let live = std::cell::Cell::new(0u64);
+        let peak = std::cell::Cell::new(0u64);
+        let admit = |bytes: u64| {
+            let next = live.get().saturating_add(bytes);
+            if next > cap {
+                return Err(Error::BudgetExceeded(crate::Budget {
+                    kind: crate::BudgetKind::Memory,
+                    limit: cap,
+                    requested: next,
+                }));
+            }
+            live.set(next);
+            peak.set(peak.get().max(next));
+            Ok(())
+        };
+        let release = |bytes: u64| live.set(live.get().saturating_sub(bytes));
+        let changes = store
+            .changed_ids_metered(
+                after,
+                &retained_snap,
+                &[Id::DEFAULT_GRAPH],
+                &DiffOptions::default(),
+                Some(&admit),
+                &release,
+            )
+            .expect("1 MiB cap should fit successive retained configuration checks")
+            .expect("retained open generation should serve changed_ids_metered");
+        assert_eq!(changes.len(), 1);
+        assert_eq!(
+            live.get(),
+            (changes.capacity() * size_of::<IdChange>()) as u64
+        );
+        assert!(
+            peak.get() < cap,
+            "expected live peak below 1 MiB, got {}",
+            peak.get()
+        );
+
+        // A cap strictly below the single-check live peak must still refuse cleanly.
+        let tight_cap = peak.get().saturating_sub(1);
+        let tight_live = std::cell::Cell::new(0u64);
+        let tight_admit = |bytes: u64| {
+            let next = tight_live.get().saturating_add(bytes);
+            if next > tight_cap {
+                return Err(Error::BudgetExceeded(crate::Budget {
+                    kind: crate::BudgetKind::Memory,
+                    limit: tight_cap,
+                    requested: next,
+                }));
+            }
+            tight_live.set(next);
+            Ok(())
+        };
+        let tight_release = |bytes: u64| tight_live.set(tight_live.get().saturating_sub(bytes));
+        let err = store
+            .changed_ids_metered(
+                after,
+                &retained_snap,
+                &[Id::DEFAULT_GRAPH],
+                &DiffOptions::default(),
+                Some(&tight_admit),
+                &tight_release,
+            )
+            .expect_err("cap below single-check live peak must refuse");
+        assert!(
+            matches!(err, Error::BudgetExceeded(ref b) if b.kind == crate::BudgetKind::Memory),
+            "expected Memory BudgetExceeded under tight cap, got {err:?}"
+        );
+        assert_eq!(tight_live.get(), 0);
+    }
+
+    #[test]
+    fn changed_ids_metered_allows_retained_config_publication_over_one_mib() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("db");
+        let opts = StoreOptions {
+            bulk_threshold: 100_000,
+            ..Default::default()
+        };
+        drop(Store::open(&root, opts.clone()).unwrap());
+        let prep = crate::access::Preparation::new(crate::task::Control::none(), 64 << 20).unwrap();
+        crate::migrate::activate_configuration_history(&root, false, &prep).unwrap();
+
+        let store = Store::open(&root, opts).unwrap();
+        store
+            .set_retention(crate::history::Retention {
+                keep_commits: Some(100),
+                keep_age_ms: None,
+                max_bytes: None,
+            })
+            .unwrap();
+
+        // Build a valid canonical configuration document larger than 32 KiB so
+        // managed_history::decode reserves 32 * len + 4 KiB > 1 MiB.
+        let settings = crate::evidence::Settings {
+            enabled: true,
+            source_records: (0..900)
+                .map(|k| format!("urn:sparkles:test:large-publication:source:{k:05}"))
+                .collect(),
+            proposals: vec!["urn:sparkles:test:large-publication:prop:0".into()],
+            ..Default::default()
+        };
+        let canonical = settings.canonical(&crate::task::Control::none()).unwrap();
+        assert!(
+            canonical.bytes().len() > 32 * 1024,
+            "expected canonical settings > 32 KiB, got {}",
+            canonical.bytes().len()
+        );
+        store
+            .enable_managed(
+                crate::managed::OwnerKind::Evidence,
+                crate::managed::OwnerEntry::for_settings(
+                    1,
+                    settings.managed_graphs(),
+                    canonical.bytes(),
+                ),
+                canonical.bytes(),
+            )
+            .unwrap();
+
+        crate::sparql::update::update(
+            &store,
+            "INSERT DATA { <urn:a> <urn:p> 1 }",
+            &Default::default(),
+        )
+        .unwrap();
+        let after = store.snapshot().commit;
+        crate::sparql::update::update(
+            &store,
+            "INSERT DATA { <urn:b> <urn:p> 2 }",
+            &Default::default(),
+        )
+        .unwrap();
+        let target_commit = store.snapshot().commit;
+        crate::sparql::update::update(
+            &store,
+            "INSERT DATA { <urn:c> <urn:p> 3 }",
+            &Default::default(),
+        )
+        .unwrap();
+        store.compact().unwrap();
+        crate::sparql::update::update(
+            &store,
+            "INSERT DATA { <urn:d> <urn:p> 4 }",
+            &Default::default(),
+        )
+        .unwrap();
+
+        let (retained_snap, _) = store
+            .snapshot_at(&At::Commit(target_commit), &Default::default())
+            .unwrap();
+        assert_ne!(
+            commit::generation_number(&retained_snap.generation.name),
+            commit::generation_number(&store.snapshot().generation.name),
+            "retained_snap must belong to a retained non-current generation"
+        );
+
+        // Caller can admit 8 MiB: the >1 MiB publication decode must succeed
+        // instead of hitting an artificial 1 MiB per-check cap.
+        let cap = 8u64 << 20;
+        let live = std::cell::Cell::new(0u64);
+        let peak = std::cell::Cell::new(0u64);
+        let admit = |bytes: u64| {
+            let next = live.get().saturating_add(bytes);
+            if next > cap {
+                return Err(Error::BudgetExceeded(crate::Budget {
+                    kind: crate::BudgetKind::Memory,
+                    limit: cap,
+                    requested: next,
+                }));
+            }
+            live.set(next);
+            peak.set(peak.get().max(next));
+            Ok(())
+        };
+        let release = |bytes: u64| live.set(live.get().saturating_sub(bytes));
+        let changes = store
+            .changed_ids_metered(
+                after,
+                &retained_snap,
+                &[Id::DEFAULT_GRAPH],
+                &DiffOptions::default(),
+                Some(&admit),
+                &release,
+            )
+            .expect("8 MiB caller budget must admit >1 MiB publication decode")
+            .expect("retained open generation should serve changed_ids_metered");
+        assert_eq!(changes.len(), 1);
+        assert!(
+            peak.get() > (1u64 << 20),
+            "expected publication decode peak > 1 MiB, got {}",
+            peak.get()
+        );
+        assert_eq!(
+            live.get(),
+            (changes.capacity() * size_of::<IdChange>()) as u64
+        );
+
+        // A 1 MiB cap genuinely cannot fit this publication and must fail cleanly.
+        let small_cap = 1u64 << 20;
+        let small_live = std::cell::Cell::new(0u64);
+        let small_admit = |bytes: u64| {
+            let next = small_live.get().saturating_add(bytes);
+            if next > small_cap {
+                return Err(Error::BudgetExceeded(crate::Budget {
+                    kind: crate::BudgetKind::Memory,
+                    limit: small_cap,
+                    requested: next,
+                }));
+            }
+            small_live.set(next);
+            Ok(())
+        };
+        let small_release = |bytes: u64| small_live.set(small_live.get().saturating_sub(bytes));
+        let err = store
+            .changed_ids_metered(
+                after,
+                &retained_snap,
+                &[Id::DEFAULT_GRAPH],
+                &DiffOptions::default(),
+                Some(&small_admit),
+                &small_release,
+            )
+            .expect_err("1 MiB cap must refuse >1 MiB publication decode");
+        assert!(
+            matches!(err, Error::BudgetExceeded(ref b) if b.kind == crate::BudgetKind::Memory),
+            "expected Memory BudgetExceeded under 1 MiB cap, got {err:?}"
+        );
+        assert_eq!(small_live.get(), 0);
+    }
+
+    #[test]
+    fn changed_ids_metered_transfers_imported_closure_without_double_charging() {
+        let dir = tempfile::tempdir().unwrap();
+        let src_root = dir.path().join("src");
+        let opts = StoreOptions {
+            bulk_threshold: 100_000,
+            ..Default::default()
+        };
+        drop(Store::open(&src_root, opts.clone()).unwrap());
+        let prep = crate::access::Preparation::new(crate::task::Control::none(), 64 << 20).unwrap();
+        crate::migrate::activate_configuration_history(&src_root, false, &prep).unwrap();
+
+        let src = Store::open(&src_root, opts.clone()).unwrap();
+        for i in 0..3 {
+            let settings = crate::evidence::Settings {
+                enabled: true,
+                source_records: vec![format!("urn:imp:src:{i}")],
+                proposals: vec![format!("urn:imp:prop:{i}")],
+                ..Default::default()
+            };
+            let canonical = settings.canonical(&crate::task::Control::none()).unwrap();
+            src.enable_managed(
+                crate::managed::OwnerKind::Evidence,
+                crate::managed::OwnerEntry::for_settings(
+                    1,
+                    settings.managed_graphs(),
+                    canonical.bytes(),
+                ),
+                canonical.bytes(),
+            )
+            .unwrap();
+            crate::sparql::update::update(
+                &src,
+                &format!("INSERT DATA {{ <urn:imp:{i}> <urn:p> {i} }}"),
+                &Default::default(),
+            )
+            .unwrap();
+        }
+        let imported_seq = src.head_commit().seq;
+        let src_id = src.dataset_id();
+        let cap = src.backup_capture("b-diff-import").unwrap();
+        drop(src);
+
+        let dst_root = dir.path().join("dst");
+        cap.write_to(&dst_root).unwrap();
+        crate::store::configuration_history::reidentify_activated_dir(
+            &dst_root,
+            uuid::Uuid::new_v4(),
+            commit::ForkedFrom {
+                id: src_id,
+                seq: imported_seq,
+            },
+            &crate::task::Control::none(),
+        )
+        .unwrap();
+
+        let dst = Store::open(&dst_root, opts).unwrap();
+        dst.set_retention(crate::history::Retention {
+            keep_commits: Some(100),
+            keep_age_ms: None,
+            max_bytes: None,
+        })
+        .unwrap();
+        crate::sparql::update::update(
+            &dst,
+            "INSERT DATA { <urn:dst:1> <urn:p> 10 }",
+            &Default::default(),
+        )
+        .unwrap();
+        let target_commit = dst.snapshot().commit;
+        crate::sparql::update::update(
+            &dst,
+            "INSERT DATA { <urn:dst:2> <urn:p> 11 }",
+            &Default::default(),
+        )
+        .unwrap();
+        dst.compact().unwrap();
+        crate::sparql::update::update(
+            &dst,
+            "INSERT DATA { <urn:dst:3> <urn:p> 12 }",
+            &Default::default(),
+        )
+        .unwrap();
+
+        let (retained_snap, _) = dst
+            .snapshot_at(&At::Commit(target_commit), &Default::default())
+            .unwrap();
+        assert_ne!(
+            commit::generation_number(&retained_snap.generation.name),
+            commit::generation_number(&dst.snapshot().generation.name),
+            "retained_snap must belong to a retained imported generation"
+        );
+
+        // A 1 MiB cap fits closure + proof + one imported publication check at a time.
+        let limit = 1u64 << 20;
+        let live = std::cell::Cell::new(0u64);
+        let peak = std::cell::Cell::new(0u64);
+        let admit = |bytes: u64| {
+            let next = live.get().saturating_add(bytes);
+            if next > limit {
+                return Err(Error::BudgetExceeded(crate::Budget {
+                    kind: crate::BudgetKind::Memory,
+                    limit,
+                    requested: next,
+                }));
+            }
+            live.set(next);
+            peak.set(peak.get().max(next));
+            Ok(())
+        };
+        let release = |bytes: u64| live.set(live.get().saturating_sub(bytes));
+        let changes = dst
+            .changed_ids_metered(
+                imported_seq - 1,
+                &retained_snap,
+                &[Id::DEFAULT_GRAPH],
+                &DiffOptions::default(),
+                Some(&admit),
+                &release,
+            )
+            .expect("1 MiB cap should fit imported retained generation auth with closure transfer")
+            .expect("retained open imported generation should serve changed_ids_metered");
+        assert_eq!(changes.len(), 2);
+        assert_eq!(
+            live.get(),
+            (changes.capacity() * size_of::<IdChange>()) as u64
+        );
+        assert!(
+            peak.get() < limit,
+            "expected imported auth live peak below 1 MiB, got {}",
+            peak.get()
+        );
+
+        // Tighter cap strictly below peak refuses cleanly and returns all credit.
+        let tight_limit = peak.get().saturating_sub(1);
+        let tight_live = std::cell::Cell::new(0u64);
+        let tight_admit = |bytes: u64| {
+            let next = tight_live.get().saturating_add(bytes);
+            if next > tight_limit {
+                return Err(Error::BudgetExceeded(crate::Budget {
+                    kind: crate::BudgetKind::Memory,
+                    limit: tight_limit,
+                    requested: next,
+                }));
+            }
+            tight_live.set(next);
+            Ok(())
+        };
+        let tight_release = |bytes: u64| tight_live.set(tight_live.get().saturating_sub(bytes));
+        let err = dst
+            .changed_ids_metered(
+                imported_seq - 1,
+                &retained_snap,
+                &[Id::DEFAULT_GRAPH],
+                &DiffOptions::default(),
+                Some(&tight_admit),
+                &tight_release,
+            )
+            .expect_err("cap below imported retained auth peak must refuse");
+        assert!(
+            matches!(err, Error::BudgetExceeded(ref b) if b.kind == crate::BudgetKind::Memory),
+            "expected Memory BudgetExceeded on tight imported cap, got {err:?}"
+        );
+        assert_eq!(tight_live.get(), 0);
+    }
+
+    #[test]
+    fn changed_ids_metered_keeps_imported_creation_commit_charged_during_digest() {
+        let dir = tempfile::tempdir().unwrap();
+        let origin_root = dir.path().join("origin");
+        let opts = StoreOptions {
+            bulk_threshold: 100_000,
+            ..Default::default()
+        };
+        drop(Store::open(&origin_root, opts.clone()).unwrap());
+        let prep = crate::access::Preparation::new(crate::task::Control::none(), 64 << 20).unwrap();
+        crate::migrate::activate_configuration_history(&origin_root, false, &prep).unwrap();
+
+        let origin = Store::open(&origin_root, opts.clone()).unwrap();
+        let settings = crate::evidence::Settings {
+            enabled: true,
+            source_records: vec!["urn:origin:src:0".to_owned()],
+            proposals: vec!["urn:origin:prop:0".to_owned()],
+            ..Default::default()
+        };
+        let canonical = settings.canonical(&crate::task::Control::none()).unwrap();
+        origin
+            .enable_managed(
+                crate::managed::OwnerKind::Evidence,
+                crate::managed::OwnerEntry::for_settings(
+                    1,
+                    settings.managed_graphs(),
+                    canonical.bytes(),
+                ),
+                canonical.bytes(),
+            )
+            .unwrap();
+        crate::sparql::update::update(
+            &origin,
+            "INSERT DATA { <urn:origin:1> <urn:p> 1 }",
+            &Default::default(),
+        )
+        .unwrap();
+
+        // Clone origin so the intermediate source has a format-2 destination origin
+        // with a creation_commit pin on its gen-0001 creation root.
+        let clone_root = dir.path().join("clone");
+        origin.clone_to(&clone_root, &Default::default()).unwrap();
+        drop(origin);
+
+        let clone = Store::open(&clone_root, opts.clone()).unwrap();
+        crate::sparql::update::update(
+            &clone,
+            "INSERT DATA { <urn:clone:1> <urn:p> 2 }",
+            &Default::default(),
+        )
+        .unwrap();
+        crate::sparql::update::update(
+            &clone,
+            "INSERT DATA { <urn:clone:2> <urn:p> 3 }",
+            &Default::default(),
+        )
+        .unwrap();
+        let clone_seq = clone.head_commit().seq;
+        let clone_id = clone.dataset_id();
+        let cap = clone.backup_capture("b-diff-clone-origin").unwrap();
+        drop(clone);
+
+        let dst_root = dir.path().join("dst");
+        cap.write_to(&dst_root).unwrap();
+        crate::store::configuration_history::reidentify_activated_dir(
+            &dst_root,
+            uuid::Uuid::new_v4(),
+            commit::ForkedFrom {
+                id: clone_id,
+                seq: clone_seq,
+            },
+            &crate::task::Control::none(),
+        )
+        .unwrap();
+
+        let dst = Store::open(&dst_root, opts).unwrap();
+        dst.set_retention(crate::history::Retention {
+            keep_commits: Some(100),
+            keep_age_ms: None,
+            max_bytes: None,
+        })
+        .unwrap();
+        crate::sparql::update::update(
+            &dst,
+            "INSERT DATA { <urn:dst:1> <urn:p> 10 }",
+            &Default::default(),
+        )
+        .unwrap();
+        let target_commit = dst.snapshot().commit;
+        crate::sparql::update::update(
+            &dst,
+            "INSERT DATA { <urn:dst:2> <urn:p> 11 }",
+            &Default::default(),
+        )
+        .unwrap();
+        dst.compact().unwrap();
+        crate::sparql::update::update(
+            &dst,
+            "INSERT DATA { <urn:dst:3> <urn:p> 12 }",
+            &Default::default(),
+        )
+        .unwrap();
+
+        let (retained_snap, _) = dst
+            .snapshot_at(&At::Commit(target_commit), &Default::default())
+            .unwrap();
+        assert_ne!(
+            commit::generation_number(&retained_snap.generation.name),
+            commit::generation_number(&dst.snapshot().generation.name),
+            "retained_snap must belong to a retained imported generation"
+        );
+
+        let live = std::cell::Cell::new(0u64);
+        // (is_admit, bytes, live_before, live_after)
+        let events = std::cell::RefCell::new(Vec::<(bool, u64, u64, u64)>::new());
+        let admit = |bytes: u64| {
+            let before = live.get();
+            let after = before.saturating_add(bytes);
+            live.set(after);
+            events.borrow_mut().push((true, bytes, before, after));
+            Ok(())
+        };
+        let release = |bytes: u64| {
+            let before = live.get();
+            let after = before.saturating_sub(bytes);
+            live.set(after);
+            events.borrow_mut().push((false, bytes, before, after));
+        };
+        let changes = dst
+            .changed_ids_metered(
+                clone_seq - 1,
+                &retained_snap,
+                &[Id::DEFAULT_GRAPH],
+                &DiffOptions::default(),
+                Some(&admit),
+                &release,
+            )
+            .expect("retained imported generation with format-2 clone source must authenticate")
+            .expect("retained open imported generation should serve changed_ids_metered");
+        assert_eq!(changes.len(), 2);
+        assert_eq!(
+            live.get(),
+            (changes.capacity() * size_of::<IdChange>()) as u64
+        );
+
+        let trace = events.borrow();
+        let digest_idx = trace
+            .iter()
+            .position(|&(is_admit, bytes, _, _)| is_admit && bytes == (16 << 10))
+            .expect("format-2 clone source must reach creation_origin 16 KiB digest admission");
+        let parse_idx = trace[..digest_idx]
+            .iter()
+            .rposition(|&(is_admit, _, _, _)| is_admit)
+            .expect("commit decode must admit parse scratch before creation_origin digest");
+        assert!(
+            trace[parse_idx].1 > (16 << 10),
+            "expected commit decode parse scratch > 16 KiB, got {}",
+            trace[parse_idx].1
+        );
+
+        let live_before_parse = trace[parse_idx].2;
+        let live_before_digest = trace[digest_idx].2;
+        let min_commit_charge = size_of::<commit::RetainedGenerationCommit>() as u64;
+        let retained_during_digest = live_before_digest.saturating_sub(live_before_parse);
+        assert!(
+            retained_during_digest >= min_commit_charge,
+            "decoded creation commit must stay charged during creation_origin digest admission \
+             (live_before_parse={live_before_parse}, live_before_digest={live_before_digest}, \
+             min_commit_charge={min_commit_charge})"
+        );
+
+        // Digest temporary buffer drops first, then the decoded commit's credit is released.
+        assert_eq!(
+            trace.get(digest_idx + 1).map(|&(a, b, _, _)| (a, b)),
+            Some((false, 16 << 10)),
+            "expected 16 KiB digest temporary release immediately after digest admission"
+        );
+        assert_eq!(
+            trace
+                .get(digest_idx + 2)
+                .map(|&(a, b, _, after)| (a, b, after)),
+            Some((false, retained_during_digest, live_before_parse)),
+            "expected decoded creation commit credit release only after creation_origin returns"
+        );
+
+        // A shared-budget caller with only live_before_parse + 16 KiB available at digest
+        // admission must see BudgetExceeded rather than reusing the live commit's credit.
+        let digest_admit_ordinal = trace[..=digest_idx].iter().filter(|e| e.0).count();
+        let tight_limit = live_before_parse.saturating_add(16 << 10);
+        let tight_live = std::cell::Cell::new(0u64);
+        let tight_admits = std::cell::Cell::new(0usize);
+        let tight_admit = |bytes: u64| {
+            let ordinal = tight_admits.get() + 1;
+            tight_admits.set(ordinal);
+            let next = tight_live.get().saturating_add(bytes);
+            if ordinal == digest_admit_ordinal {
+                assert_eq!(bytes, 16 << 10);
+                if next > tight_limit {
+                    return Err(Error::BudgetExceeded(crate::Budget {
+                        kind: crate::BudgetKind::Memory,
+                        limit: tight_limit,
+                        requested: next,
+                    }));
+                }
+            }
+            tight_live.set(next);
+            Ok(())
+        };
+        let tight_release = |bytes: u64| tight_live.set(tight_live.get().saturating_sub(bytes));
+        let err = dst
+            .changed_ids_metered(
+                clone_seq - 1,
+                &retained_snap,
+                &[Id::DEFAULT_GRAPH],
+                &DiffOptions::default(),
+                Some(&tight_admit),
+                &tight_release,
+            )
+            .expect_err(
+                "shared budget excluding live creation commit must refuse digest admission",
+            );
+        assert!(
+            matches!(err, Error::BudgetExceeded(ref b) if b.kind == crate::BudgetKind::Memory),
+            "expected Memory BudgetExceeded when digest admission exceeds shared budget, got {err:?}"
+        );
+        assert_eq!(tight_live.get(), 0);
     }
 }

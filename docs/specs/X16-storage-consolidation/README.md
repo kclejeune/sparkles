@@ -1,8 +1,14 @@
-# Storage consolidation
+# X16: Storage consolidation
 
-This spec covers a first-release format cutoff, budgeted readers through one Control trait, a shared commit publish tail, one load plan, partitioned vocabularies with per-range generations, and the remaining replica, clone and format-policy work. It is planned, and
-[roadmap item 455](../../ROADMAP.md) holds the work. Items 479, 484 and 830 to 833 hold
-the phases that are ready to start.
+> Phases 1 through 5, the unified WAL commit path of Phase 6, and items 846, 1062 and
+> 1152 have shipped.
+
+This spec covers a first-release format cutoff, budgeted readers through one Control
+trait, a shared commit publish tail, one load plan, partitioned vocabularies with
+per-range generations, and the remaining replica, clone and format-policy work.
+[Roadmap item 455](../../ROADMAP.md) tracks the remaining work. The
+[writes benchmark](../../benchmarks/writes/RESULTS.md#serial-latency-of-the-unified-wal-path)
+records Phase 6's Intel measurements.
 
 Read the [design](SPEC.md), its ordered [plan](SPEC.md#plan), its later
 [candidate phases](SPEC.md#candidate-phases), its [decisions](SPEC.md#decisions)

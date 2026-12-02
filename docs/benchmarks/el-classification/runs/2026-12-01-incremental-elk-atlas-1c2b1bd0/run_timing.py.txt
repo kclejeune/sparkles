@@ -1,0 +1,296 @@
+#!/usr/bin/env python3
+"""Item 793 matched-host incremental timing suite on quiet atlas."""
+
+import hashlib
+import json
+import os
+import re
+import statistics
+import subprocess
+import sys
+import time
+from datetime import datetime, timezone
+from pathlib import Path
+
+ROOT = Path("/home/kclejeune/lanes/wc-793-atlas")
+PACKET = ROOT / "packet"
+ROSTER = PACKET / "corpus-format-02/edit-roster.jsonl"
+ORE = ROOT / "data/ore2015_sample.zip"
+GO = Path("/home/kclejeune/lanes/el-cost-720/data/go.ofn")
+CHEBI = Path("/home/kclejeune/lanes/el-cost-720/data/chebi_lite.ofn")
+BENCH = ROOT / "bench"
+SPARKLES_BIN = BENCH / "wc793_bench"
+JAVA = Path("/home/kclejeune/.local/share/mise/installs/java/temurin-17.0.20+8/bin/java")
+ELK_CP = f"{BENCH / 'classes'}:{(ROOT / 'elk-closure/classpath.txt').read_text().strip()}"
+
+ABBA_CASES = ["go", "chebi_lite", "ore_ont_14499", "ore_ont_2129"]
+LARGE_ORE_CASES = [
+    "ore_ont_13482",
+    "ore_ont_868",
+    "ore_ont_1559",
+    "ore_ont_15059",
+    "ore_ont_3524",
+    "ore_ont_3836",
+]
+ALL_CASES = ABBA_CASES + LARGE_ORE_CASES
+THREADS = [1, 4]
+AFFINITY = {1: "2", 4: "2,4,6,8"}
+ELK_HEAP = "4g"
+
+
+def sha256(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def loadavg() -> str:
+    return Path("/proc/loadavg").read_text().strip()
+
+
+def run_cmd(cmd, cpu_list, env=None):
+    full = ["taskset", "--cpu-list", cpu_list, *map(str, cmd)]
+    t0 = time.monotonic()
+    res = subprocess.run(full, capture_output=True, text=True, env=env, check=False)
+    wall_ms = (time.monotonic() - t0) * 1e3
+    if res.returncode != 0:
+        raise RuntimeError(
+            f"Command failed (rc={res.returncode}): {full}\nSTDOUT:\n{res.stdout}\nSTDERR:\n{res.stderr}"
+        )
+    data = json.loads(res.stdout.strip().splitlines()[-1])
+    data["wall_ms"] = round(wall_ms, 3)
+    return data, res.stderr
+
+
+def materialize_cases(cases_dir: Path, by_name: dict):
+    cases_dir.mkdir(parents=True, exist_ok=True)
+    for case in ALL_CASES:
+        cdir = cases_dir / case
+        if (cdir / "edit.json").is_file():
+            continue
+        entry = by_name[case]
+        container = ORE if "zip_member" in entry else (GO if case == "go" else CHEBI)
+        subprocess.run(
+            [
+                sys.executable,
+                str(PACKET / "packet.py"),
+                "materialize",
+                str(ROSTER),
+                case,
+                str(container),
+                str(cdir),
+            ],
+            check=True,
+        )
+        edit = json.loads((cdir / "edit.json").read_text())
+        assert sha256(cdir / "initial.ofn") == edit["initial_sha256"]
+        assert sha256(cdir / "changed.ofn") == edit["changed_sha256"]
+
+
+def build_multi_edit_sidecars(cases_dir: Path, case: str, count: int = 10):
+    cdir = cases_dir / case
+    multi_dir = cdir / "multi10"
+    if multi_dir.is_dir() and len(list(multi_dir.glob("axiom_*.ofn"))) == count:
+        return sorted(multi_dir.glob("axiom_*.ofn"))
+    multi_dir.mkdir(parents=True, exist_ok=True)
+    edit = json.loads((cdir / "edit.json").read_text())
+    roster_ax = edit["axiom_ofn"]
+    # Extract exact prefix block from roster axiom.ofn
+    ax_bytes = (cdir / "axiom.ofn").read_text(encoding="utf-8")
+    prefix_block, sep, _ = ax_bytes.rpartition("\nOntology(\n")
+    assert sep
+    # Scan initial.ofn for standalone unannotated named SubClassOf axioms
+    pat = re.compile(r"^SubClassOf\(<[^>]+> <[^>]+>\)$")
+    lines = (cdir / "initial.ofn").read_text(encoding="utf-8").splitlines()
+    counts = {}
+    ordered = []
+    for ln in lines:
+        s = ln.strip()
+        if pat.match(s):
+            counts[s] = counts.get(s, 0) + 1
+            if counts[s] == 1:
+                ordered.append(s)
+    unique = [s for s in ordered if counts[s] == 1 and s != roster_ax]
+    assert len(unique) >= count - 1
+    step = max(1, len(unique) // (count - 1))
+    picked = [roster_ax] + [unique[i * step] for i in range(count - 1)]
+    paths = []
+    for idx, ax in enumerate(picked):
+        p = multi_dir / f"axiom_{idx:02d}.ofn"
+        p.write_text(f"{prefix_block}\nOntology(\n{ax}\n)\n", encoding="utf-8")
+        paths.append(p)
+    (multi_dir / "axioms.json").write_text(json.dumps(picked, indent=2) + "\n")
+    return paths
+
+
+def main():
+    out_dir = Path(sys.argv[1])
+    out_dir.mkdir(parents=True, exist_ok=False)
+    cases_dir = BENCH / "cases"
+    by_name = {
+        r["case"]: r
+        for r in (json.loads(l) for l in ROSTER.read_text().splitlines() if l.strip())
+    }
+    materialize_cases(cases_dir, by_name)
+    multi_paths = {
+        "go": build_multi_edit_sidecars(cases_dir, "go", 10),
+        "chebi_lite": build_multi_edit_sidecars(cases_dir, "chebi_lite", 10),
+    }
+
+    clean_env = dict(os.environ)
+    for k in ("JAVA_TOOL_OPTIONS", "JDK_JAVA_OPTIONS", "_JAVA_OPTIONS"):
+        clean_env.pop(k, None)
+
+    elk_base = [
+        str(JAVA),
+        f"-Xms{ELK_HEAP}",
+        f"-Xmx{ELK_HEAP}",
+        "-XX:+UseG1GC",
+        "-Dorg.slf4j.simpleLogger.defaultLogLevel=error",
+        "-cp",
+        ELK_CP,
+        "ElkEditBench",
+    ]
+
+    started = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    start_load = loadavg()
+    samples_path = out_dir / "samples.jsonl"
+    raw_dir = out_dir / "raw"
+    raw_dir.mkdir()
+
+    def record(sample, tag, stderr_text):
+        with samples_path.open("a", encoding="utf-8") as f:
+            f.write(json.dumps(sample, sort_keys=True) + "\n")
+        if stderr_text:
+            (raw_dir / f"{tag}.stderr").write_text(stderr_text, encoding="utf-8")
+
+    # 1. Single-edit roster timing (all 10 cases x {1, 4} threads)
+    for case in ALL_CASES:
+        cdir = cases_dir / case
+        edit = json.loads((cdir / "edit.json").read_text())
+        first_op = edit["first_operation"]
+        initial = cdir / "initial.ofn"
+        changed = cdir / "changed.ofn"
+        axiom = cdir / "axiom.ofn"
+        is_abba = case in ABBA_CASES
+
+        for threads in THREADS:
+            cpu = AFFINITY[threads]
+            for rnd in range(3):
+                if is_abba:
+                    order = [
+                        ("sparkles", "kept", 0),
+                        ("elk", "kept", 0),
+                        ("sparkles", "fresh", 0),
+                        ("elk", "fresh", 0),
+                        ("elk", "fresh", 1),
+                        ("sparkles", "fresh", 1),
+                        ("elk", "kept", 1),
+                        ("sparkles", "kept", 1),
+                    ]
+                else:
+                    fwd = [
+                        ("sparkles", "kept", 0),
+                        ("elk", "kept", 0),
+                        ("sparkles", "fresh", 0),
+                        ("elk", "fresh", 0),
+                    ]
+                    order = fwd if rnd % 2 == 0 else list(reversed(fwd))
+
+                for pos, (engine, arm, rep) in enumerate(order):
+                    if engine == "sparkles" and arm == "kept":
+                        cmd = [SPARKLES_BIN, "kept", initial, threads, first_op, axiom]
+                    elif engine == "sparkles" and arm == "fresh":
+                        cmd = [SPARKLES_BIN, "fresh", changed, threads]
+                    elif engine == "elk" and arm == "kept":
+                        cmd = [*elk_base, "kept", initial, threads, first_op, axiom]
+                    else:
+                        cmd = [*elk_base, "fresh", changed, threads]
+                    data, err = run_cmd(cmd, cpu, clean_env)
+                    data.update(
+                        {
+                            "benchmark": "roster_single",
+                            "case": case,
+                            "edit_kind": edit["edit_kind"],
+                            "first_operation": first_op,
+                            "round": rnd,
+                            "position": pos,
+                            "rep": rep,
+                            "cpu_list": cpu,
+                        }
+                    )
+                    tag = f"single_{case}_t{threads}_r{rnd}_p{pos}_{engine}_{arm}"
+                    record(data, tag, err)
+            print(
+                f"[done] single {case} t={threads} ({'ABBAx3' if is_abba else '3x'})",
+                flush=True,
+            )
+
+    # 2. 10-edit multi-edit series for GO and ChEBI lite x {1, 4} threads (3 ABBA rounds)
+    for case in ("go", "chebi_lite"):
+        cdir = cases_dir / case
+        initial = cdir / "initial.ofn"
+        axioms = multi_paths[case]
+        for threads in THREADS:
+            cpu = AFFINITY[threads]
+            for rnd in range(3):
+                order = [
+                    ("sparkles", "kept", 0),
+                    ("elk", "kept", 0),
+                    ("elk", "kept", 1),
+                    ("sparkles", "kept", 1),
+                ]
+                for pos, (engine, arm, rep) in enumerate(order):
+                    if engine == "sparkles":
+                        cmd = [SPARKLES_BIN, "kept", initial, threads, "remove", *axioms]
+                    else:
+                        cmd = [*elk_base, "kept", initial, threads, "remove", *axioms]
+                    data, err = run_cmd(cmd, cpu, clean_env)
+                    data.update(
+                        {
+                            "benchmark": "multi10",
+                            "case": case,
+                            "edit_kind": "named_subclass_10",
+                            "first_operation": "remove",
+                            "round": rnd,
+                            "position": pos,
+                            "rep": rep,
+                            "cpu_list": cpu,
+                        }
+                    )
+                    tag = f"multi10_{case}_t{threads}_r{rnd}_p{pos}_{engine}_{arm}"
+                    record(data, tag, err)
+            print(f"[done] multi10 {case} t={threads} (ABBAx3)", flush=True)
+
+    ended = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    end_load = loadavg()
+    meta = {
+        "schema": "wc793.timing.v1",
+        "started": started,
+        "ended": ended,
+        "load_start": start_load,
+        "load_end": end_load,
+        "host": os.uname()._asdict(),
+        "affinity": AFFINITY,
+        "elk_heap": ELK_HEAP,
+        "java": str(JAVA),
+        "java_sha256": sha256(JAVA),
+        "sparkles_bin_sha256": sha256(SPARKLES_BIN),
+        "elk_bench_class_sha256": sha256(BENCH / "classes/ElkEditBench.class"),
+        "roster_sha256": sha256(ROSTER),
+        "inputs": {
+            "ore": sha256(ORE),
+            "go": sha256(GO),
+            "chebi_lite": sha256(CHEBI),
+        },
+        "abba_cases": ABBA_CASES,
+        "large_ore_cases": LARGE_ORE_CASES,
+    }
+    (out_dir / "meta.json").write_text(json.dumps(meta, indent=2, sort_keys=True) + "\n")
+    print("TIMING SUITE COMPLETE", flush=True)
+
+
+if __name__ == "__main__":
+    main()

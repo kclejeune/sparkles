@@ -1,0 +1,10 @@
+#!/usr/bin/env bash
+# build.sh NAME: release el_classify of ~/lanes/wc-1025/wt into ~/lanes/wc-1025/bin/NAME (run on the worker)
+set -eu
+export PATH=$HOME/.local/share/mise/installs/mr-boxington/1.29.1:$HOME/.cargo/bin:$PATH
+cd ~/lanes/wc-1025/wt
+mkdir -p ~/lanes/wc-1025/bin
+systemd-run --user --scope -q -p MemoryMax=12G -p MemorySwapMax=2G -p OOMPolicy=continue \
+  mbx build --release -p sparkles-owl --example el_classify > /tmp/build.log 2>&1 || { tail -30 /tmp/build.log; exit 1; }; tail -2 /tmp/build.log
+cp target/release/examples/el_classify ~/lanes/wc-1025/bin/$1
+echo "$1 $(git rev-parse HEAD) dirty=$(git status --porcelain | wc -l) $(sha256sum ~/lanes/wc-1025/bin/$1 | cut -c1-16)" | tee -a ~/lanes/wc-1025/bin/BUILDS

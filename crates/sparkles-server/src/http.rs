@@ -7,7 +7,7 @@ use axum::body::Bytes;
 use axum::extract::{DefaultBodyLimit, Extension, Multipart, Path, State};
 use axum::http::{HeaderMap, Method, StatusCode, Uri, header};
 use axum::response::{IntoResponse, Redirect, Response};
-use axum::routing::{any, get, post};
+use axum::routing::{any, get, post, put};
 use axum::{Json, Router};
 use caller::CallerContext;
 use oxrdfio::{RdfFormat, RdfSerializer};
@@ -32,9 +32,10 @@ mod changes;
 mod commit_graph;
 mod conditional;
 mod cursor;
-mod describe;
+pub(crate) mod describe;
 mod diff;
 mod dry_run;
+pub(crate) use dry_run::preview_json;
 mod entailments;
 mod explain;
 #[cfg(feature = "fmt")]
@@ -88,6 +89,12 @@ mod ontology {
     pub(super) use self::summary as imports_fetch;
     pub(super) use self::summary as imports_get;
     pub(super) use self::summary as imports_patch;
+    pub(super) use self::summary as patterns_apply;
+    pub(super) use self::summary as patterns_preview;
+    pub(super) use self::summary as coedit_presence_get;
+    pub(super) use self::summary as coedit_presence_post;
+    pub(super) use self::summary as coedit_presence_delete;
+    pub(super) use self::summary as coedit_stream;
 
     pub(super) async fn axioms() -> ApiResult {
         not_built()
@@ -106,8 +113,8 @@ mod ontology {
     }
 }
 mod patch;
-mod queries;
-mod views;
+pub(crate) mod queries;
+pub(crate) mod views;
 pub(crate) use views::start as start_views;
 pub(crate) mod schema;
 pub(crate) use schema::constraints::ShapesRequest;
@@ -155,6 +162,7 @@ pub fn router(state: Arc<AppState>) -> Router {
         header::HeaderName::from_static(changes::SPARKLES_CHANGES_NEXT),
         header::HeaderName::from_static(queries::SPARKLES_QUERY_VERSION),
         header::HeaderName::from_static(describe::SPARKLES_DESCRIBE_TRUNCATED),
+        header::HeaderName::from_static(crate::resources::export::WARNING_HEADER),
         header::CONTENT_LOCATION,
         header::VARY,
         header::LINK,
@@ -235,6 +243,24 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route(
             "/$/ontology/{ds}/imports/fetch",
             post(ontology::imports_fetch),
+        )
+        .route(
+            "/$/ontology/{ds}/patterns/preview",
+            post(ontology::patterns_preview),
+        )
+        .route(
+            "/$/ontology/{ds}/patterns/apply",
+            post(ontology::patterns_apply),
+        )
+        .route(
+            "/$/ontology/{ds}/coedit/presence",
+            get(ontology::coedit_presence_get)
+                .post(ontology::coedit_presence_post)
+                .delete(ontology::coedit_presence_delete),
+        )
+        .route(
+            "/$/ontology/{ds}/coedit/stream",
+            get(ontology::coedit_stream),
         )
         .route("/$/graph/{ds}/groups", post(graph::groups))
         .route("/$/graph/{ds}/facets", post(graph::facets))
@@ -350,6 +376,11 @@ pub fn router(state: Arc<AppState>) -> Router {
         )
         .route("/$/branches/{ds}/{name}/relink", post(branches::relink))
         .route(
+            "/$/gate/{ds}/{name}",
+            get(branches::get_gate).put(branches::put_gate),
+        )
+        .route("/$/gate/{ds}/{name}/runs", get(branches::gate_runs))
+        .route(
             "/$/merge/{ds}",
             get(branches::preview).post(branches::merge),
         )
@@ -404,6 +435,10 @@ pub fn router(state: Arc<AppState>) -> Router {
             get(history::get_snapshot).delete(history::delete_snapshot),
         )
         .route(
+            "/$/snapshots/{ds}/{name}/text",
+            put(history::rebuild_snapshot_text).delete(history::drop_snapshot_text),
+        )
+        .route(
             "/$/history/{ds}",
             get(history::get_history).put(history::put_history),
         )
@@ -419,6 +454,8 @@ pub fn router(state: Arc<AppState>) -> Router {
     let app = app.merge(crate::evidence::routes());
     // durable jobs (`/$/jobs`)
     let app = app.merge(crate::jobs::routes());
+    // git ref sync and inbound webhooks (`/$/git-sync`, F25 Phase 3)
+    let app = app.merge(crate::git_sync::routes());
     // the GraphQL endpoint (`/{ds}/graphql`, `/$/graphql`)
     #[cfg(feature = "graphql")]
     let app = app.merge(graphql::routes());
@@ -438,9 +475,11 @@ pub fn router(state: Arc<AppState>) -> Router {
     let app = app.merge(crate::assist::routes());
     let app = app.merge(crate::settings::http::routes());
     let app = app.merge(crate::resources::http::routes());
+    let app = app.merge(crate::linked_data::http::routes());
     // outbound notifications: status and test sends (C21)
     let app = app.merge(crate::notify::http::routes());
     let app = app.merge(crate::watches::http::routes());
+    let app = app.merge(crate::governance::http::routes());
     // assistant settings, ask history and usage (C18 §3.5, §5.5, §6.4)
     let app = app.merge(crate::assistant::routes());
     // the asking pipeline (C18 §5)
@@ -550,6 +589,9 @@ pub fn router(state: Arc<AppState>) -> Router {
         ))
         // outermost, so that a request counts as active from its first byte to the end
         // of its response body (see `alloc`)
+        .layer(axum::middleware::from_fn(
+            crate::resources::manager::no_store,
+        ))
         .layer(axum::middleware::from_fn(crate::alloc::track))
 }
 
@@ -717,11 +759,14 @@ pub(crate) struct ErrorJson(pub(crate) J);
 async fn security_headers(req: axum::extract::Request, next: axum::middleware::Next) -> Response {
     use header::HeaderValue;
     // Outside authentication/admission too: an availability read can change at
-    // the same data commit, including a previously denied or failed request.
+    // the same data commit, including a previously denied or failed request. An axiom
+    // or entity read that names `classification` reads the kept result too, and its
+    // refusals by authentication, the rate limiter and the pool are not cached either,
+    // while the asserted reads of those routes keep their own caching.
     let kept_read = req
         .extensions()
         .get::<axum::extract::MatchedPath>()
-        .is_some_and(|p| p.as_str() == "/$/ontology/{ds}/classification");
+        .is_some_and(|p| kept_route(p.as_str(), req.method(), req.uri()));
     let mut resp = next.run(req).await;
     let h = resp.headers_mut();
     if kept_read {
@@ -738,6 +783,38 @@ async fn security_headers(req: axum::extract::Request, next: axum::middleware::N
             "default-src 'none'; frame-ancestors 'none'",
         ));
     resp
+}
+
+/// Whether a request to `route`, a route such as `/$/ontology/{ds}/axioms`, reads the
+/// kept classification, whose answers and refusals are never cached.
+fn kept_route(route: &str, method: &Method, uri: &Uri) -> bool {
+    match route {
+        "/$/ontology/{ds}/classification" => true,
+        "/$/ontology/{ds}/axioms" | "/$/ontology/{ds}/entity" => {
+            matches!(*method, Method::GET | Method::HEAD)
+                && Params::from_query(uri).get("classification").is_some()
+        }
+        _ => false,
+    }
+}
+
+/// [`kept_route`] for a request that has not been routed, from its path, for the
+/// refusals of the branch selection that runs before routing.
+pub(crate) fn kept_request(method: &Method, uri: &Uri) -> bool {
+    let Some((ds, tail)) = uri
+        .path()
+        .strip_prefix("/$/ontology/")
+        .and_then(|rest| rest.split_once('/'))
+    else {
+        return false;
+    };
+    let route = match tail {
+        "classification" => "/$/ontology/{ds}/classification",
+        "axioms" => "/$/ontology/{ds}/axioms",
+        "entity" => "/$/ontology/{ds}/entity",
+        _ => return false,
+    };
+    !ds.is_empty() && kept_route(route, method, uri)
 }
 
 /// Add the request's id to JSON error bodies (`requestId`), so an error shown by a
@@ -948,7 +1025,8 @@ impl From<Error> for ApiError {
             Error::HistoryUnsupported(_) => StatusCode::NOT_IMPLEMENTED,
             Error::Conflict(_) | Error::Locked { .. } => StatusCode::CONFLICT,
             Error::Rejected(_) => StatusCode::UNPROCESSABLE_ENTITY,
-            Error::GuardMissing(_) => StatusCode::NOT_IMPLEMENTED,
+            Error::GuardMissing(_) | Error::GateMissing(_) => StatusCode::NOT_IMPLEMENTED,
+            Error::GateFailed(_) => StatusCode::UNPROCESSABLE_ENTITY,
             Error::PreconditionFailed(_) => StatusCode::PRECONDITION_FAILED,
             Error::Patch(p) if p.kind == sparkles::patch::PatchErrorKind::PrevMismatch => {
                 StatusCode::PRECONDITION_FAILED
@@ -970,6 +1048,8 @@ impl From<Error> for ApiError {
             {
                 StatusCode::UNPROCESSABLE_ENTITY
             }
+            // a strict classification whose answer would not be complete
+            Error::Component(c) if c.component == "classifier" => StatusCode::UNPROCESSABLE_ENTITY,
             // a write handler answers a dry run with its preview before errors are mapped
             _ => StatusCode::INTERNAL_SERVER_ERROR,
         };
@@ -982,6 +1062,10 @@ impl From<Error> for ApiError {
             Error::PreconditionFailed(_) => json!({ "error": msg, "code": "precondition-failed" }),
             Error::Patch(p) => json!({ "error": msg, "code": p.kind.code() }),
             Error::Branch(b) => branches::error_body(&b),
+            Error::GateFailed(v) => {
+                json!({ "error": msg, "code": "gate-failed", "gate": v.to_json() })
+            }
+            Error::GateMissing(_) => json!({ "error": msg, "code": "gate-missing" }),
             Error::Managed(m) => json!({ "error": m.message, "code": m.code }),
             Error::Component(c) if c.component == "views" => {
                 json!({ "error": c.message, "code": c.code })
@@ -996,6 +1080,9 @@ impl From<Error> for ApiError {
                 "requested": b.requested,
             }),
             Error::Component(c) if c.component == "reasoner" => {
+                json!({ "error": msg, "code": c.code })
+            }
+            Error::Component(c) if c.component == "classifier" => {
                 json!({ "error": msg, "code": c.code })
             }
             #[cfg(feature = "ontology")]
@@ -1066,6 +1153,20 @@ pub(crate) fn main_dataset(st: &AppState, name: &str) -> ApiResult<Arc<Dataset>>
             StatusCode::NOT_FOUND,
             format!("no such dataset: /{name}"),
         )),
+    }
+}
+
+/// The dataset `name` on the branch the request chose, as [`dataset`] resolves it for
+/// the handler, without recording it as the request's serving source. `None` when it
+/// does not resolve, which the handler then reports. The auth layer resolves a stored
+/// run's definition through it, so that admission reads the catalog the run reads.
+pub(crate) fn selected_dataset(st: &AppState, name: &str) -> Option<Arc<Dataset>> {
+    let crate::state::Lookup::Open(ds) = st.lookup(name) else {
+        return None;
+    };
+    match branches::current() {
+        Some(b) if b != sparkles::branch::MAIN => st.branch_dataset(&ds, &b).ok(),
+        _ => Some(ds),
     }
 }
 
@@ -1142,8 +1243,8 @@ pub(crate) async fn blocking<T: Send + 'static>(
 
 // ------------------------------------------------------------------ params ------
 
-#[derive(Default, Debug)]
-pub(crate) struct Params(Vec<(String, String)>);
+#[derive(Clone, Default, Debug)]
+pub(crate) struct Params(pub(crate) Vec<(String, String)>);
 
 impl Params {
     /// No parameters, for a route whose options come from the server alone.
@@ -1161,7 +1262,7 @@ impl Params {
     fn extend_form(&mut self, body: &[u8]) {
         self.0.extend(form_urlencoded::parse(body).into_owned());
     }
-    fn get(&self, k: &str) -> Option<&str> {
+    pub(crate) fn get(&self, k: &str) -> Option<&str> {
         self.0.iter().find(|(a, _)| a == k).map(|(_, v)| v.as_str())
     }
     fn has(&self, k: &str) -> bool {
@@ -1290,6 +1391,13 @@ enum OutFormat {
 }
 
 impl OutFormat {
+    fn format(self) -> results::Format {
+        match self {
+            OutFormat::Rdf(f) => results::Format::Rdf(f),
+            OutFormat::Jena(j) => results::Format::Jena(j),
+        }
+    }
+
     fn file_extension(self) -> &'static str {
         match self {
             OutFormat::Rdf(f) => f.file_extension(),
@@ -1443,7 +1551,7 @@ pub(crate) fn cancel_on_drop() -> (Arc<AtomicBool>, CancelOnDrop) {
 /// parameter (capped at `--max-timeout`, else `--update-timeout`), and cancellation
 /// when the client disconnects (keep the returned guard in the handler's future). The
 /// deadline starts with [`WriteDeadline::start`], once the body has been received.
-fn body_write_options(
+pub(crate) fn body_write_options(
     st: &AppState,
     params: &Params,
     headers: &HeaderMap,
@@ -1455,6 +1563,13 @@ fn body_write_options(
     let (cancel, guard) = cancel_on_drop();
     opts.cancel = Some(cancel);
     Ok((WriteDeadline { opts, timeout }, guard))
+}
+
+pub(crate) fn dataset_write_precondition(
+    headers: &HeaderMap,
+    id: sparkles::commit::DatasetId,
+) -> Option<sparkles::guard::Precondition> {
+    conditional::write_precondition(headers, id, &Target::Dataset)
 }
 
 /// The author a write records in the change log: the authenticated caller (its
@@ -1471,13 +1586,13 @@ pub(crate) fn author(p: &Principal) -> Option<Arc<str>> {
 }
 
 /// Write options whose deadline is not set yet (see [`body_write_options`]).
-struct WriteDeadline {
+pub(crate) struct WriteDeadline {
     opts: sparkles::guard::WriteOptions,
     timeout: Option<Duration>,
 }
 
 impl WriteDeadline {
-    fn start(mut self) -> (sparkles::guard::WriteOptions, Option<Duration>) {
+    pub(crate) fn start(mut self) -> (sparkles::guard::WriteOptions, Option<Duration>) {
         self.opts.deadline = self.timeout.map(|t| std::time::Instant::now() + t);
         (self.opts, self.timeout)
     }
@@ -1496,6 +1611,15 @@ pub(crate) fn with_timeout(mut e: ApiError, timeout: Option<Duration>) -> ApiErr
 /// The options of a query request (see [`caller::request_options`]).
 fn query_options(st: &AppState, ds: &Dataset, params: &Params) -> QueryOptions {
     caller::request_options(st, ds, params)
+}
+
+#[cfg(test)]
+pub(super) fn query_options_for_test(st: &AppState, ds: &Dataset) -> (QueryOptions, CancelOnDrop) {
+    let params = Params(Vec::new());
+    let mut options = query_options(st, ds, &params);
+    let (cancel, guard) = cancel_on_drop();
+    options.cancel = Some(cancel);
+    (options, guard)
 }
 
 /// The reasoning mode a request's `reasoning` parameter names. An unknown value reads
@@ -1574,12 +1698,12 @@ pub(crate) fn demand_view(
     profile: Option<&str>,
     max_derived: Option<usize>,
 ) -> ApiResult<Option<sparkles::reasoning::InferenceView>> {
-    use sparkles::reasoning::ReasoningMode;
     if mode.demand().is_none() {
         return Ok(None);
     }
     #[cfg(feature = "reasoning")]
     {
+        use sparkles::reasoning::ReasoningMode;
         let profile = match profile {
             None => None,
             Some(p) => Some(p.parse::<sparkles_reasoner::Profile>().map_err(|e| {
@@ -1760,7 +1884,7 @@ async fn query_endpoint(
         return Err(err(StatusCode::BAD_REQUEST, "missing 'query' parameter"));
     }
     crate::obs::log_query_text(&query);
-    run_query(st, ds, p, uri, headers, params, query, Vec::new()).await
+    run_query(st, ds, p, uri, headers, params, query, Default::default()).await
 }
 
 /// The query of the startup warm-up ([`crate::warm`]) on `ds`, run as `/{ds}/sparql`
@@ -1781,7 +1905,7 @@ pub(crate) async fn warm_up_query(
         headers,
         params,
         query,
-        Vec::new(),
+        Default::default(),
     )
     .await
 }
@@ -1845,7 +1969,7 @@ pub(crate) async fn run_query(
     headers: HeaderMap,
     params: Params,
     query: String,
-    bindings: Vec<(String, oxrdf::Term)>,
+    bindings: sparkles::stored::Bindings,
 ) -> ApiResult {
     let io = io_profile(&params, &p)?;
     let requested = match params.get("execution") {
@@ -1883,14 +2007,12 @@ pub(crate) async fn run_query(
     // otherwise name for nobody (item 180).
     opts.no_plan_patterns = sfmt != SolutionsFormat::Sparkles && !params_wants_sparkles(&headers);
     // Automatic execution decides once the query is planned, and a plan it keeps eager
-    // continues below exactly as an eager request does. The policy runs some requests
-    // eagerly without asking, since SPARQL Results Thrift has no cursor writer and
-    // initial bindings rule out every automatic plan.
+    // continues below exactly as an eager request does. The policy runs a request with
+    // initial bindings eagerly without asking, since they rule out every automatic plan.
     let execution = sparkles::sparql::choose_execution(&sparkles::sparql::Consumer {
         requested,
         default: st.default_execution,
-        cursor_format: !thrift,
-        initial_bindings: !bindings.is_empty(),
+        initial_bindings: !bindings.initial.is_empty() || !bindings.lists.is_empty(),
         ..Default::default()
     })
     .map_err(|e| err(StatusCode::BAD_REQUEST, e.message()))?;
@@ -1898,7 +2020,8 @@ pub(crate) async fn run_query(
     if execution == sparkles::sparql::ExecutionMode::Streaming {
         let rdf_format = rdf_format(&params, &headers, false);
         let native_graph = params_wants_sparkles(&headers);
-        opts.initial_bindings = bindings;
+        opts.initial_bindings = bindings.initial;
+        opts.list_bindings = bindings.lists;
         let prefixes = crate::settings::prefixes::bound(&st, &ds);
         return cursor::run(
             ds,
@@ -1931,10 +2054,24 @@ pub(crate) async fn run_query(
     let quick_key = if bindings.is_empty() {
         inline::QuickQueries::key(&ds.name, &query)
     } else {
-        let values: Vec<String> = bindings.iter().map(|(k, v)| format!("{k}={v}")).collect();
-        inline::QuickQueries::key(&ds.name, &format!("{query}\n{}", values.join("\n")))
+        let mut parts: Vec<String> = bindings
+            .initial
+            .iter()
+            .map(|(k, v)| format!("{k}={v}"))
+            .collect();
+        for (k, vs) in &bindings.lists {
+            parts.push(format!(
+                "{k}=[{}]",
+                vs.iter()
+                    .map(|v| v.to_string())
+                    .collect::<Vec<_>>()
+                    .join(",")
+            ));
+        }
+        inline::QuickQueries::key(&ds.name, &format!("{query}\n{}", parts.join("\n")))
     };
-    opts.initial_bindings = bindings;
+    opts.initial_bindings = bindings.initial;
+    opts.list_bindings = bindings.lists;
     // A graph-algorithm call can take milliseconds on a cached projection and much
     // longer after a commit, and work in place cannot stop when its client goes away.
     // The first run of a query decides from its parsed algebra whether it has a SERVICE
@@ -1987,46 +2124,65 @@ pub(crate) async fn run_query(
     let auto = auto
         && !trial
         && (first_run || !in_place || quick == Some(inline::QuickExecution::PreserveAuto));
-    // the error body of the Sparkles format carries the plan as far as it ran
-    let failed_plan = sfmt == SolutionsFormat::Sparkles;
-    let run = {
-        let ds = ds.clone();
-        let claim = claim.clone();
-        move || {
-            let _claim = claim;
-            let t = std::time::Instant::now();
-            let t0 = crate::otel::start();
-            let (snap, resolved) = history::snapshot_for(&ds, at.as_ref(), &opts)?;
-            let seq = snap.commit;
-            let automatic = |snap, opts: &sparkles::sparql::QueryOptions| {
-                sparkles::sparql::query_execution_with_plan(
-                    snap,
-                    &query,
-                    opts,
-                    &Default::default(),
-                    sparkles::sparql::ExecutionMode::Auto,
-                )
-                .map(|execution| match execution {
-                    sparkles::sparql::QueryExecution::Eager(r) => Ran::Eager(r.into_result()),
-                    cursor => Ran::Cursor(Box::new(cursor)),
-                })
-            };
-            let ran = if auto {
-                automatic(snap, &opts)
-            } else if trial {
-                // An eager trial that outgrows its memory budget runs again with automatic
-                // execution, as an eager run that automatic execution chose would, and its
-                // text is not tried eagerly again. The two runs count as one request: they
-                // share one deadline, one count of rows produced and one outbound budget.
-                let shared = one_request(&opts);
-                match sparkles::sparql::query_with_plan(snap.clone(), &query, &shared) {
-                    Err(f) if outgrew_memory(&f.error) => {
-                        QUICK.record_eager_failure(quick_key);
-                        automatic(snap, &shared)
-                    }
-                    ran => ran.map(Ran::Eager),
-                }
-            } else {
+    #[cfg(test)]
+    let force_pool = {
+        let probe = algo::probe::current();
+        probe.completion.is_some() || probe.after_write.is_some()
+    };
+    #[cfg(not(test))]
+    let force_pool = false;
+    let (r, seq, resolved, t0, _began, cancel_guard, prefixes) = if auto || trial {
+        let native_graph = params_wants_sparkles(&headers);
+        let auto_req = cursor::AutoRequest {
+            timeouts: stream_timeouts(&st),
+            query,
+            options: opts,
+            at,
+            params: &params,
+            uri: &uri,
+            guard: _cancel_on_drop,
+            limit,
+            format: sfmt,
+            thrift,
+            rdf_format: rfmt,
+            native_graph,
+            prefixes,
+            io: io.clone(),
+            quick_key,
+            auto,
+            trial,
+            claim: claim.clone(),
+        };
+        let outcome = if in_place && !force_pool {
+            inline::note_in_place(quick_key);
+            cursor::run_in_place(ds.clone(), auto_req).await?
+        } else {
+            cursor::run_auto_pool(ds.clone(), auto_req).await?
+        };
+        match outcome {
+            cursor::AutoOutcome::Responded(resp) => return Ok(resp),
+            cursor::AutoOutcome::Eager {
+                result,
+                seq,
+                resolved,
+                t0,
+                began,
+                guard,
+                prefixes,
+            } => (result, seq, resolved, t0, began, guard, prefixes),
+        }
+    } else {
+        // Eager execution (either explicit `execution=eager` or quick eager shortcut).
+        let failed_plan = sfmt == SolutionsFormat::Sparkles;
+        let run = {
+            let ds = ds.clone();
+            let claim = claim.clone();
+            move || {
+                let _claim = claim;
+                let t = std::time::Instant::now();
+                let t0 = crate::otel::start();
+                let (snap, resolved) = history::snapshot_for(&ds, at.as_ref(), &opts)?;
+                let seq = snap.commit;
                 let ran = sparkles::sparql::query_with_plan(snap, &query, &opts);
                 if let Err(f) = &ran
                     && outgrew_memory(&f.error)
@@ -2034,69 +2190,39 @@ pub(crate) async fn run_query(
                     // a cursor that keeps to the budget stays the text's mode
                     QUICK.record_eager_failure(quick_key);
                 }
-                ran.map(Ran::Eager)
-            };
-            let r = match ran {
-                Ok(Ran::Cursor(cursor)) => return Ok((Ran::Cursor(cursor), seq, resolved, t0, t)),
-                Ok(Ran::Eager(r)) => r,
-                Err(f) => {
-                    let mut e: ApiError = f.error.into();
-                    if failed_plan && let (Some(plan), Some(body)) = (f.plan, e.1.as_object_mut()) {
-                        // writing the plan and dropping it recurse as deep as the plan
-                        let value = sparkles::sparql::depth::with_stack(plan.depth(), move || {
-                            serde_json::to_value(&plan).unwrap_or_default()
-                        });
-                        body.insert("plan".into(), value);
-                        body.insert("commit".into(), seq.into());
+                let r = match ran {
+                    Ok(r) => r,
+                    Err(f) => {
+                        let mut e: ApiError = f.error.into();
+                        if failed_plan
+                            && let (Some(plan), Some(body)) = (f.plan, e.1.as_object_mut())
+                        {
+                            let value =
+                                sparkles::sparql::depth::with_stack(plan.depth(), move || {
+                                    serde_json::to_value(&plan).unwrap_or_default()
+                                });
+                            body.insert("plan".into(), value);
+                            body.insert("commit".into(), seq.into());
+                        }
+                        return Err(e);
                     }
-                    return Err(e);
-                }
-            };
-            tracing::debug!("query executed in {:?} ({} results)", t.elapsed(), r.len());
-            Ok((Ran::Eager(r), seq, resolved, t0, t))
+                };
+                tracing::debug!("query executed in {:?} ({} results)", t.elapsed(), r.len());
+                Ok((r, seq, resolved, t0, t))
+            }
+        };
+        let ran = if in_place {
+            inline::note_in_place(quick_key);
+            inline::run(run).and_then(|r| r)
+        } else {
+            blocking(run).await
+        };
+        if ran.is_err() {
+            // a query that failed (a timeout, say) is not known to be quick any more
+            QUICK.record(quick_key, f64::INFINITY);
         }
-    };
-    let ran = if in_place {
-        inline::note_in_place(quick_key);
-        inline::run(run).and_then(|r| r)
-    } else {
-        blocking(run).await
-    };
-    if ran.is_err() {
-        // a query that failed (a timeout, say) is not known to be quick any more
-        QUICK.record(quick_key, f64::INFINITY);
-    }
-    // `began` is when the run started on its thread, after any hop to the blocking pool,
-    // as the eager path's query and serialization times count
-    let (r, seq, resolved, t0, began) = ran.map_err(|e| with_timeout(e, timeout))?;
-    let r = match r {
-        Ran::Eager(r) => r,
-        Ran::Cursor(cursor) => {
-            return cursor::serve(
-                ds,
-                *cursor,
-                seq,
-                resolved,
-                cursor::Serve {
-                    timeouts: stream_timeouts(&st),
-                    params,
-                    uri,
-                    guard: _cancel_on_drop,
-                    limit,
-                    format: sfmt,
-                    thrift,
-                    rdf_format: rfmt,
-                    native_graph: params_wants_sparkles(&headers),
-                    prefixes,
-                    io,
-                    timeout,
-                    with_extra,
-                    t0,
-                    quick: Some((quick_key, began)),
-                },
-            )
-            .await;
-        }
+        let (r, seq, resolved, t0, began) = ran.map_err(|e| with_timeout(e, timeout))?;
+        (r, seq, resolved, t0, began, _cancel_on_drop, prefixes)
     };
     let algorithmic = r.uses_algorithms();
     let metadata = r.clone();
@@ -2125,6 +2251,11 @@ pub(crate) async fn run_query(
     }
     // SPARQL Results Thrift is written for SELECT; ASK falls back to the negotiated format
     let thrift = thrift && r.kind == QueryKind::Select && !sparkles_doc;
+    let solutions_format = if thrift {
+        results::Format::ResultsThrift
+    } else {
+        results::Format::Solutions(sfmt)
+    };
     let ct: String = if sparkles_doc {
         SolutionsFormat::Sparkles.media_type().into()
     } else if is_graph {
@@ -2159,28 +2290,23 @@ pub(crate) async fn run_query(
     // The retained answer decodes under the query's own cancel flag, so the request's
     // cancel guard must outlive the handler while a streamed body is written. The
     // response body holds it, so a client that leaves still cancels the writer.
-    let cancel_guard = _cancel_on_drop;
     let write = move |w: &mut LimitedWriter<stream::SwitchWriter>| -> sparkles::Result<()> {
         let ts = std::time::Instant::now();
-        let sent = std::cell::Cell::new(0);
-        let written = if thrift {
-            write_thrift_results(&r, w, send, &sent)
-        } else {
-            serialize_result(
-                &r,
-                w,
-                sparkles_doc,
-                is_graph,
-                sfmt,
-                rfmt,
-                send,
-                &prefixes,
-                seq,
-                &dataset_id,
-                io.as_deref(),
-                &sent,
-            )
-        };
+        let sent = results::RowCount::with_ledger(w.get_ref().ledger());
+        let written = serialize_result(
+            &r,
+            w,
+            sparkles_doc,
+            is_graph,
+            solutions_format,
+            rfmt,
+            send,
+            &prefixes,
+            seq,
+            &dataset_id,
+            io.as_deref(),
+            &sent,
+        );
         rows_written.store(sent.get(), std::sync::atomic::Ordering::Relaxed);
         // phase spans once serialization has ended (the request span is current here)
         attempted_ms.set(attempted_ms.get() + ts.elapsed().as_secs_f64() * 1000.0);
@@ -2198,11 +2324,12 @@ pub(crate) async fn run_query(
     let on_stream_end = move |end: stream::StreamEnd| {
         stream_end_log("query", &end);
         let (outcome, budget) = end.outcome();
-        let rows = if end.error.is_some() {
-            Some(sent_rows.load(std::sync::atomic::Ordering::Relaxed))
-        } else {
-            streamed_base.rows
-        };
+        // the same rule as the cursor route's, which a pre-commit failure never reaches
+        // here today, since its error response is logged from its own report
+        let rows = end.reported_rows(
+            Some(sent_rows.load(std::sync::atomic::Ordering::Relaxed)),
+            streamed_base.rows,
+        );
         stream_report.producer_done(RequestReport {
             outcome,
             budget,
@@ -2313,61 +2440,53 @@ pub(crate) fn io_profile(
 static QUICK: std::sync::LazyLock<inline::QuickQueries> =
     std::sync::LazyLock::new(Default::default);
 
-/// Serialize a query result: the Sparkles JSON document, an RDF graph or solutions.
+/// Serialize a query result: the Sparkles JSON document, an RDF graph or solutions in
+/// `solutions`, a SPARQL result format or SPARQL Results Thrift.
 #[allow(clippy::too_many_arguments)]
 fn serialize_result(
     r: &sparkles::sparql::QueryResult,
     w: &mut LimitedWriter<stream::SwitchWriter>,
     sparkles_doc: bool,
     is_graph: bool,
-    sfmt: SolutionsFormat,
+    solutions: results::Format,
     rfmt: OutFormat,
     send: Option<usize>,
     prefixes: &std::collections::BTreeMap<String, String>,
     seq: u64,
     dataset_id: &str,
     io: Option<&sparkles::ioacct::Profile>,
-    sent: &std::cell::Cell<u64>,
+    sent: &results::RowCount,
 ) -> sparkles::Result<()> {
-    if sparkles_doc {
-        results::write_native_json_counted(
-            r,
-            w,
+    let prefix_list: Vec<(String, String)>;
+    let options = if sparkles_doc {
+        results::WriteOptions {
             send,
-            Some(results::NativeJsonMetadata {
+            metadata: Some(results::NativeJsonMetadata {
                 commit: seq,
                 dataset_id,
                 io,
             }),
-            sent,
-        )
+            ..results::WriteOptions::new(
+                results::Format::Solutions(SolutionsFormat::Sparkles),
+                sent,
+            )
+        }
     } else if is_graph {
-        match rfmt {
-            OutFormat::Rdf(f) => results::write_graph_counted(r, f, prefixes, w, sent),
-            OutFormat::Jena(j) => results::write_jena_graph_counted(r, j, w, sent),
+        prefix_list = prefixes
+            .iter()
+            .map(|(p, ns)| (p.clone(), ns.clone()))
+            .collect();
+        results::WriteOptions {
+            prefixes: &prefix_list,
+            ..results::WriteOptions::new(rfmt.format(), sent)
         }
     } else {
-        results::write_solutions_counted(r, sfmt, w, send, sent)
-    }
-}
-
-/// SELECT results in SPARQL Results Thrift, `send` rows at most, counting in `sent` the
-/// rows written whole.
-fn write_thrift_results(
-    r: &sparkles::sparql::QueryResult,
-    w: &mut LimitedWriter<stream::SwitchWriter>,
-    send: Option<usize>,
-    sent: &std::cell::Cell<u64>,
-) -> sparkles::Result<()> {
-    let mut out = jena_formats::ThriftResults::new(w, r.variables())?;
-    let n = send.map_or(r.len(), |s| s.min(r.len()));
-    for i in 0..n {
-        let row = r.row(i)?;
-        out.row(row.values())?;
-        sent.set(sent.get() + 1);
-    }
-    out.finish()?;
-    Ok(())
+        results::WriteOptions {
+            send,
+            ..results::WriteOptions::new(solutions, sent)
+        }
+    };
+    results::write(results::Source::Result(r), options, w).map(drop)
 }
 
 /// Log how a streamed response ended (its bytes are counted in the metrics).
@@ -2628,21 +2747,35 @@ fn write_response(
     wanted: bool,
     restricted: bool,
 ) -> Response {
+    write_response_with_receipt_map(ds, status, body, receipt, None, wanted, restricted)
+}
+
+fn write_response_with_receipt_map(
+    ds: &Dataset,
+    status: StatusCode,
+    body: Option<J>,
+    receipt: &sparkles::commit::Receipt,
+    receipt_override: Option<serde_json::Map<String, J>>,
+    wanted: bool,
+    restricted: bool,
+) -> Response {
     crate::otel::commit(receipt);
     let validation = receipt.validation.clone().filter(|_| !restricted);
     let r = if wanted {
         let mut doc = body.unwrap_or_else(|| json!({}));
-        if let (Some(m), Ok(J::Object(mut rm))) =
-            (doc.as_object_mut(), serde_json::to_value(receipt))
-        {
-            if restricted {
-                rm.remove("validation");
-                if let Some(c) = rm.get_mut("commit") {
-                    redact_commit_json(c);
+        if let Some(m) = doc.as_object_mut() {
+            if let Some(rm) = receipt_override {
+                m.extend(rm);
+            } else if let Ok(J::Object(mut rm)) = serde_json::to_value(receipt) {
+                if restricted {
+                    rm.remove("validation");
+                    if let Some(c) = rm.get_mut("commit") {
+                        redact_commit_json(c);
+                    }
                 }
+                m.insert("dataset".into(), ds.name.clone().into());
+                m.extend(rm);
             }
-            m.insert("dataset".into(), ds.name.clone().into());
-            m.extend(rm);
         }
         let status = if status == StatusCode::NO_CONTENT {
             StatusCode::OK
@@ -2696,6 +2829,10 @@ pub(crate) fn write_error(e: Error, restricted: bool) -> ApiError {
                 "head": r.head,
             }),
         ),
+        Error::GuardMissing(_) if restricted => Error::GuardMissing(
+            "the dataset requires a validation guard; contact a dataset administrator".into(),
+        )
+        .into(),
         e => e.into(),
     }
 }
@@ -2928,6 +3065,23 @@ async fn update_endpoint(
     if update.trim().is_empty() {
         return Err(err(StatusCode::BAD_REQUEST, "missing 'update' parameter"));
     }
+    execute_update(st, ds, p, params, headers, update, |_| Ok(())).await
+}
+
+/// Run SPARQL Update `update` on `ds` for `p` as `/{ds}/update` does: the server's
+/// outbound and file-load policy, the protocol's USING graphs, the update timeout and
+/// budgets, the caller's graph view, in-process SERVICE, the write options of `params`
+/// and `headers`, dry runs and the receipt. `adjust` changes the options last, as a stored
+/// update binds its parameters.
+pub(crate) async fn execute_update(
+    st: Arc<AppState>,
+    ds: Arc<Dataset>,
+    p: Principal,
+    params: Params,
+    headers: HeaderMap,
+    update: String,
+    adjust: impl FnOnce(&mut QueryOptions) -> ApiResult<()>,
+) -> ApiResult {
     crate::obs::log_query_text(&update);
     let mut opts = QueryOptions {
         allow_service: st.allow_service,
@@ -2955,6 +3109,7 @@ async fn update_endpoint(
     opts.write = validation::write_options(&st, &params, &headers, opts.timeout)?;
     opts.write.graphs = opts.graphs.clone();
     opts.write.author = author(&p);
+    adjust(&mut opts)?;
     // a client that disconnects drops this future: the update stops at its next check
     // (or while it waits for the writer lock) and commits nothing
     let (cancel, _cancel_on_drop) = cancel_on_drop();
@@ -3214,6 +3369,21 @@ async fn read_body(body: axum::body::Body, limit: Option<u64>, flag: &str) -> Ap
     Ok(first.unwrap_or_else(|| buf.into()))
 }
 
+/// Read an admin request body capped at the smaller of the route's own `cap` and the
+/// server's `--max-admin-body-mb` limit, enforcing the ceiling on both declared lengths
+/// and streamed chunks before buffering past it.
+pub(crate) async fn read_admin_body_capped(
+    body: axum::body::Body,
+    limits: &crate::state::Limits,
+    cap: u64,
+    what: &str,
+) -> ApiResult<Bytes> {
+    match limits.max_admin_body_bytes {
+        Some(admin) if admin <= cap => read_body(body, Some(admin), "--max-admin-body-mb").await,
+        _ => read_body(body, Some(cap), what).await,
+    }
+}
+
 /// Body extractors with the ceiling of their request class. Only the Graph Store and
 /// upload endpoints stream bodies of any size.
 macro_rules! limited_body {
@@ -3261,7 +3431,7 @@ const DISK_CHECK_EVERY: u64 = 64 << 20;
 /// The ceilings of a streamed request body (Graph Store writes, uploads): its size
 /// after decoding (`--max-upload-mb`), and the free space its temporary files leave on
 /// disk (`--min-free-disk-mb`).
-struct BodyBudget {
+pub(crate) struct BodyBudget {
     max: Option<u64>,
     reserve: Option<u64>,
     read: u64,
@@ -3270,7 +3440,7 @@ struct BodyBudget {
 }
 
 impl BodyBudget {
-    fn new(limits: &crate::state::Limits) -> BodyBudget {
+    pub(crate) fn new(limits: &crate::state::Limits) -> BodyBudget {
         BodyBudget {
             max: limits.max_upload_bytes,
             reserve: limits.min_free_disk_bytes,
@@ -3280,7 +3450,7 @@ impl BodyBudget {
     }
 
     /// Count `n` more bytes of the body: `413` past `--max-upload-mb`.
-    fn read(&mut self, n: usize) -> ApiResult<()> {
+    pub(crate) fn read(&mut self, n: usize) -> ApiResult<()> {
         self.read += n as u64;
         match self.max {
             Some(max) if self.read > max => Err(err(
@@ -3297,7 +3467,7 @@ impl BodyBudget {
     /// Before writing `n` bytes to a file in `dir`: `507` when the free space there
     /// would come within [`DISK_CHECK_EVERY`] of the reserve. Checked on the first write
     /// and then every [`DISK_CHECK_EVERY`] bytes.
-    fn disk(&mut self, dir: &std::path::Path, n: usize) -> ApiResult<()> {
+    pub(crate) fn disk(&mut self, dir: &std::path::Path, n: usize) -> ApiResult<()> {
         let Some(reserve) = self.reserve else {
             return Ok(());
         };
@@ -3623,6 +3793,7 @@ async fn gsp_on(
     }
     match method {
         Method::GET | Method::HEAD => {
+            use crate::resources::export::{self, DatasetCut, Versions};
             let quads = matches!(target, Target::Dataset);
             let fmt = rdf_format(&params, &headers, quads);
             let head = method == Method::HEAD;
@@ -3653,7 +3824,10 @@ async fn gsp_on(
             if hidden(&view, &target) && !target_is_guarded(&target) {
                 return Err(missing(&target));
             }
-            let (snap, what, resolved, view) = blocking({
+            let policy = export::requested_policy(st.license_policy, &headers);
+            let (cancel, _cancel_guard) = cancel_on_drop();
+            let (snap, what, resolved, view, warning) = blocking({
+                let st = st.clone();
                 let ds = ds.clone();
                 let read_view = view.clone();
                 move || {
@@ -3686,7 +3860,45 @@ async fn gsp_on(
                         Target::Union => Export::Union,
                         Target::Dataset => Export::Dataset,
                     };
-                    Ok((snap, what, resolved, view))
+                    let main = ds.main();
+                    let cut = DatasetCut {
+                        name: &ds.name,
+                        main: &main.as_deref().unwrap_or(&ds).store,
+                        selected: &ds.store,
+                        commit: snap.commit,
+                        versions: if resolved.as_ref().is_some_and(|r| r.historical) {
+                            Versions::Historical
+                        } else {
+                            Versions::Current
+                        },
+                    };
+                    let selected = match &what {
+                        Export::Graph(target) => {
+                            export::GraphSelection::Only(std::slice::from_ref(target))
+                        }
+                        Export::Union => export::GraphSelection::Named,
+                        Export::Dataset => export::GraphSelection::All,
+                    };
+                    let target_graphs =
+                        export::selection_graph_count(&snap, view.as_deref(), selected)?;
+                    let control = export::CheckControl {
+                        cancel: Some(&cancel),
+                        deadline: opts
+                            .deadline
+                            .or_else(|| opts.timeout.map(|t| std::time::Instant::now() + t)),
+                    };
+                    let mut includes = export::snapshot_coverage(&snap, view.as_deref(), selected);
+                    let catalog = export::read(&st.resources);
+                    let blocked = cut.blocked_with(
+                        &st.resources,
+                        catalog.as_deref(),
+                        &mut includes,
+                        target_graphs,
+                        control,
+                    )?;
+                    let warning = export::http(policy, blocked, "graph-store")?;
+                    drop(includes);
+                    Ok((snap, what, resolved, view, warning))
                 }
             })
             .await?;
@@ -3716,7 +3928,11 @@ async fn gsp_on(
                     response
                 }
             };
-            let resp = with_commit(conditional::with_etag(resp, &tag, negotiated), &ds, seq);
+            let mut resp = with_commit(conditional::with_etag(resp, &tag, negotiated), &ds, seq);
+            resp.headers_mut().append(
+                header::VARY,
+                header::HeaderValue::from_static(export::POLICY_HEADER),
+            );
             let resp = match (&resolved, datetime) {
                 (Some(r), Some(_)) => history::memento_headers(resp, r, &uri),
                 (None, _) => {
@@ -3729,7 +3945,7 @@ async fn gsp_on(
                 }
                 (Some(_), None) => history::history_headers(resp, resolved.as_ref(), &uri),
             };
-            Ok(report.attach(resp))
+            Ok(report.attach(warning.response(resp)))
         }
         // a CSV or TSV table, mapped into the graph (F19 §2.3)
         Method::PUT | Method::POST | Method::DELETE
@@ -4971,7 +5187,7 @@ async fn clear_cache(State(st): St, Path(name): Path<String>) -> ApiResult<Json<
     let (entries, bytes) = (c.entries(), c.bytes());
     let (s_entries, s_bytes) = (c.service.entries(), c.service.bytes());
     c.clear();
-    c.service.clear();
+    c.service.clear().map_err(Error::from)?;
     Ok(Json(json!({
         "cleared": entries,
         "bytes": bytes,
@@ -5187,6 +5403,7 @@ impl<W: std::io::Write> std::io::Write for GuardedFile<W> {
 /// One per dataset at a time; `507` when the data directory's file system keeps less
 /// than `--min-free-disk-mb` free, and the task fails once writing would go below it.
 pub(crate) async fn backup(State(st): St, Path(name): Path<String>, uri: Uri) -> ApiResult {
+    use crate::resources::export::{self, DatasetCut, Versions};
     use sparkles::codec::{Codec, Level};
     let ds = dataset(&st, &name)?;
     let params = Params::from_query(&uri);
@@ -5195,20 +5412,48 @@ pub(crate) async fn backup(State(st): St, Path(name): Path<String>, uri: Uri) ->
         None => Codec::dump_default(),
     };
     let level = backup_level(codec, params.get("level"))?.map(Level);
-    // a past state: resolved (and checked readable) before the task starts
-    let at = match history::at_param(&params)? {
-        Some(a) => {
-            let ds = ds.clone();
-            Some(
-                blocking(move || {
-                    let (_, r) = ds.store.snapshot_at(&a, &Default::default())?;
-                    Ok(sparkles::history::At::Commit(r.commit.seq))
-                })
-                .await?,
-            )
+    let at = history::at_param(&params)?;
+    let (cancel, _cancel_guard) = cancel_on_drop();
+    let (snap, historical, warning) = blocking({
+        let st = st.clone();
+        let ds = ds.clone();
+        move || {
+            let opts = query_options(&st, &ds, &params);
+            let (snap, resolved) = history::snapshot_for(&ds, at.as_ref(), &opts)?;
+            let main = ds.main();
+            let cut = DatasetCut {
+                name: &ds.name,
+                main: &main.as_deref().unwrap_or(&ds).store,
+                selected: &ds.store,
+                commit: snap.commit,
+                versions: if resolved.as_ref().is_some_and(|r| r.historical) {
+                    Versions::Historical
+                } else {
+                    Versions::Current
+                },
+            };
+            let control = export::CheckControl {
+                cancel: Some(&cancel),
+                deadline: opts
+                    .deadline
+                    .or_else(|| opts.timeout.map(|t| std::time::Instant::now() + t)),
+            };
+            let catalog = export::read(&st.resources);
+            let blocked = cut.blocked_with(
+                &st.resources,
+                catalog.as_deref(),
+                &mut export::snapshot_coverage(&snap, None, export::GraphSelection::All),
+                None,
+                control,
+            )?;
+            Ok((
+                snap,
+                at.is_some(),
+                export::http(st.license_policy, blocked, "backup-nquads")?,
+            ))
         }
-        None => None,
-    };
+    })
+    .await?;
     task_start_check(&st, Some("backup"), &name)?;
     let dir = st.data_dir.join("backups");
     let reserve = st.limits.min_free_disk_bytes;
@@ -5237,9 +5482,10 @@ pub(crate) async fn backup(State(st): St, Path(name): Path<String>, uri: Uri) ->
         let t = std::time::Instant::now();
         std::fs::create_dir_all(&dir)?;
         let ts = sparkles::builder::now_rfc3339().replace(':', "-");
-        let at_part = match &at {
-            Some(sparkles::history::At::Commit(n)) => format!("_commit-{n}"),
-            _ => String::new(),
+        let at_part = if historical {
+            format!("_commit-{}", snap.commit)
+        } else {
+            String::new()
         };
         let path = dir.join(format!("{}_{ts}{at_part}.nq{}", ds.name, codec.extension()));
         // written under a temporary name, so a failed backup leaves no partial file
@@ -5255,10 +5501,7 @@ pub(crate) async fn backup(State(st): St, Path(name): Path<String>, uri: Uri) ->
         };
         let written = (|| -> sparkles::Result<()> {
             let mut w = codec.writer(out, level, threads)?;
-            match &at {
-                Some(a) => ds.store.dump_nquads_at(a, &mut w)?,
-                None => ds.store.dump_nquads(&mut w)?,
-            };
+            sparkles::store::dump_snapshot(&snap.without_cache_fill(), &mut w)?;
             w.finish()?;
             Ok(())
         })();
@@ -5274,7 +5517,7 @@ pub(crate) async fn backup(State(st): St, Path(name): Path<String>, uri: Uri) ->
             t.elapsed().as_secs_f64()
         ))
     });
-    Ok((StatusCode::ACCEPTED, Json(task)).into_response())
+    Ok(warning.response((StatusCode::ACCEPTED, Json(task)).into_response()))
 }
 
 #[cfg(feature = "reasoning")]
@@ -5411,10 +5654,9 @@ async fn reason(
     let full = full || query.get("full").is_some_and(truthy);
     let recorded = if rerun {
         // the recorded profile, including its custom rules, extras and input graphs
-        let info = ds
-            .reasoning
-            .read()
-            .clone()
+        let record = ds.read_reasoning();
+        let info = record
+            .as_ref()
             .ok_or_else(|| err(StatusCode::CONFLICT, "no recorded reasoning to re-run"))?;
         let conflict = |e: sparkles::Error| err(StatusCode::CONFLICT, e.to_string());
         Some((
@@ -5557,7 +5799,7 @@ async fn set_auto(
         return Err(err(StatusCode::FORBIDDEN, "server is read-only"));
     }
     let ds = dataset(st, name)?;
-    let Some(mut info) = ds.reasoning.read().clone() else {
+    let Some(mut info) = ds.read_reasoning().clone() else {
         return Err(err(
             StatusCode::CONFLICT,
             "no recorded reasoning: materialize inferences first",
@@ -5891,6 +6133,25 @@ fn task_visible(st: &AppState, p: &Principal, t: &crate::state::Task) -> bool {
     }
     // a task acts on a whole dataset: hidden from callers who see only some of its graphs
     let sees = |ds: &str| p.can(ds, Level::Read) && !p.restricted(ds);
+    // A task whose detail shows branches, such as a merge's gate verdict and conflicts,
+    // is visible only to callers who may read each of those branches whole. A grant on
+    // a name follows the branch listed under it now, so once the dataset or a branch
+    // was replaced or renamed, only server admins see the task.
+    if !t.branches.is_empty() {
+        let same = st.get(&t.dataset).is_some_and(|ds| {
+            Some(ds.store.owner_dataset_id()) == t.dataset_id
+                && t.branches
+                    .iter()
+                    .all(|(b, id)| ds.store.branch_id_of(b).is_ok_and(|now| now == *id))
+        });
+        if !same {
+            return p.has(crate::auth::ServerPerm::ServerAdmin);
+        }
+        return t.branches.iter().all(|(b, _)| {
+            let q = crate::auth::on_branch(&t.dataset, b);
+            p.level(&q).is_some_and(|l| l >= Level::Read) && !p.restricted(&q)
+        });
+    }
     sees(&t.dataset) || t.target.as_deref().is_some_and(sees)
 }
 
@@ -6098,27 +6359,23 @@ async fn shacl(
             "storedBlankNodes needs RDF with explicit blank labels, not SHACLC",
         ));
     }
-    let guard_shapes = match source.as_deref() {
-        None => None,
-        Some("guard") => {
-            if params.has("graph") {
-                return Err(err(
-                    StatusCode::BAD_REQUEST,
-                    "shapes=guard validates the guard's data graph: leave out graph",
-                ));
-            }
-            match ds.validation.read().clone() {
-                Some(crate::write_validation::Validation::Shacl(g)) => Some(g),
-                #[cfg(feature = "shex")]
-                Some(crate::write_validation::Validation::Shex(_)) => {
+    let guard_shapes =
+        match source.as_deref() {
+            None => None,
+            Some("guard") => {
+                if params.has("graph") {
                     return Err(err(
                         StatusCode::BAD_REQUEST,
-                        format!(
-                            "the write-time guard of /{} validates ShEx: use /{}/shex?schema=guard",
-                            ds.name, ds.name
-                        ),
+                        "shapes=guard validates the guard's data graph: leave out graph",
                     ));
                 }
+                match ds.validation.read().as_ref() {
+                Some(g) => Some(g.shacl().cloned().ok_or_else(|| {
+                    err(StatusCode::BAD_REQUEST, format!(
+                            "the write-time guard of /{} validates ShEx: use /{}/shex?schema=guard",
+                            ds.name, ds.name
+                        ))
+                })?),
                 None => {
                     return Err(err(
                         StatusCode::NOT_FOUND,
@@ -6126,17 +6383,17 @@ async fn shacl(
                     ));
                 }
             }
-        }
-        Some(iri) => {
-            oxrdf::NamedNode::new(iri).map_err(|e| {
-                err(
-                    StatusCode::BAD_REQUEST,
-                    format!("invalid shapes '{iri}' (guard or a graph IRI): {e}"),
-                )
-            })?;
-            None
-        }
-    };
+            }
+            Some(iri) => {
+                oxrdf::NamedNode::new(iri).map_err(|e| {
+                    err(
+                        StatusCode::BAD_REQUEST,
+                        format!("invalid shapes '{iri}' (guard or a graph IRI): {e}"),
+                    )
+                })?;
+                None
+            }
+        };
     let shapes_graph = source.filter(|s| s != "guard");
     let graph = GraphParam::parse(params.get("graph").unwrap_or("default"))
         .map_err(|e| err(StatusCode::BAD_REQUEST, format!("{e:#}")))?;
@@ -6175,7 +6432,7 @@ async fn shacl(
         }
     };
     let use_inferred = reasoning_mode(&ds, &params).reads_inferences();
-    let has_inferred = ds.reasoning.read().is_some();
+    let has_inferred = ds.read_reasoning().is_some();
     let timeout = timeout_param(&st, &params);
     let at = history::at_param(&params)?;
     // a client that disconnects stops the validation at its next check
@@ -6424,6 +6681,8 @@ mod stream_idle_tests;
 mod text_tests;
 #[cfg(all(test, feature = "shacl"))]
 mod validation_tests;
+#[cfg(test)]
+mod writer_goldens_tests;
 
 #[cfg(test)]
 mod spool_tests {

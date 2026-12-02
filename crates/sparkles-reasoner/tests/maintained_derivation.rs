@@ -252,10 +252,13 @@ fn typed_fallbacks_and_bounded_fallback_triggers() {
     assert_eq!(r.fallback_reason.as_ref().unwrap().code(), "rule-blocker");
     assert!(r.parity.as_ref().expect("parity").passed);
 
-    // 4. ListMutation fallback under OWL 2 RL.
+    // 4. ListMutation fallback under OWL 2 RL (deriving an RDF list triple).
     let mut owl = ReasonerMaintainer::new(Profile::OwlRl, Extras::default(), Inputs::default());
     owl.maintain(&store, &req).unwrap();
-    load_ttl(&store, "ex:U owl:unionOf (ex:A ex:Q) .");
+    load_ttl(
+        &store,
+        "ex:myFirst rdfs:subPropertyOf rdf:first . ex:listCell ex:myFirst ex:A .",
+    );
     let r = owl.maintain(&store, &req).unwrap();
     assert_eq!(r.executed_method, Method::Full);
     assert!(matches!(
@@ -2473,37 +2476,50 @@ fn r2_p2_2_term_triple_delta_preserves_blank_node_only_inside_rdf12_triple_term(
 
 #[test]
 fn r2_p2_3_post_advance_write_phase_memory_fallback_retains_deletion_telemetry() {
-    // Delete `ex:root a ex:Trigger` (completing incremental deletion work in `advance`)
-    // while adding 12,000 unrelated triples in the same commit: `write_changes` must
-    // materialize `seen` + `cands` for all 12,000 candidates on top of the live closure,
-    // pushing the overall incremental peak strictly into the write phase. Falling back to
-    // a full recompute derives 0 triples and fits easily within the ceiling.
+    // Derive 3,000 facts with long IRIs gated by `ex:root a ex:Trigger`, then delete ONLY
+    // `ex:root a ex:Trigger` (1 base triple -> negligible staging memory). Incremental
+    // `advance` deletes the 3,000 ID-space triples (recording deletion telemetry), and then
+    // `prepare_changes` decodes all 3,000 removed triples into `change_triples` + Z-set on
+    // top of the live closure, pushing the overall incremental peak strictly into the write
+    // phase. Falling back to a full recompute derives 0 triples and fits easily under the cap.
+    let pad = "p".repeat(220);
     let build_fixture = || {
         let store = Store::in_memory(StoreOptions::default());
         let rules = Profile::Rules(
             "@prefix ex: <http://ex.org/> .
              @prefix rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#> .
-             [r: (ex:root rdf:type ex:Trigger) -> (ex:root rdf:type ex:Derived)]"
+             [r: (ex:root rdf:type ex:Trigger), (?x ex:tag ex:T) -> (?x rdf:type ex:Derived)]"
                 .into(),
         );
-        load_ttl(&store, "ex:root a ex:Trigger .");
-        let mut m = ReasonerMaintainer::new(rules, Extras::default(), Inputs::default());
-        m.maintain(&store, &MaintenanceRequest::default()).unwrap();
-        let mut added = Vec::with_capacity(12_000);
-        for i in 0..12_000 {
-            added.push(triple(
-                &format!("{EX}u{i}"),
-                &format!("{EX}other"),
-                &format!("{EX}v{i}"),
+        let mut init_added = Vec::with_capacity(3_001);
+        init_added.push(triple(
+            &format!("{EX}root"),
+            &format!("{RDF}type"),
+            &format!("{EX}Trigger"),
+        ));
+        for i in 0..3_000 {
+            init_added.push(triple(
+                &format!("{EX}item_{i}_{pad}"),
+                &format!("{EX}tag"),
+                &format!("{EX}T"),
             ));
         }
+        TermTripleDelta {
+            added: init_added,
+            removed: vec![],
+        }
+        .apply_to_graph(&store, &GraphRef::Default)
+        .unwrap();
+        let mut m = ReasonerMaintainer::new(rules, Extras::default(), Inputs::default());
+        let first = m.maintain(&store, &MaintenanceRequest::default()).unwrap();
+        assert_eq!(first.inferred_total, 3_000);
         TermTripleDelta {
             removed: vec![triple(
                 &format!("{EX}root"),
                 &format!("{RDF}type"),
                 &format!("{EX}Trigger"),
             )],
-            added,
+            added: vec![],
         }
         .apply_to_graph(&store, &GraphRef::Default)
         .unwrap();

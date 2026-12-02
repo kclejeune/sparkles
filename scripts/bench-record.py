@@ -74,6 +74,7 @@ import math
 import os
 import platform
 import re
+import shlex
 import statistics
 import subprocess
 import sys
@@ -97,8 +98,9 @@ LICENSES = {
 DURABILITY = {"sparkles": "synced", "jena": "synced", "oxigraph": "written", "qlever": "memory", "fluree": "synced"}
 STATUSES = {"ok", "timeout", "error", "oom", "answer-disagreement", "wrong-answer"}
 MODES = {"warm", "cold", "update", "throughput", "qmph", "load", "answer", "longrun"}
-AUX = {"load", "load-details", "answers", "answer-validation", "mem", "rss", "rss-probe", "churn", "mixed", "cold", "cold-runs",
-       "qmph", "extra", "manifest", "record", "update-latency", "inference", "longwrite", "restarts"}
+AUX = {"load", "load-details", "answers", "answer-validation", "sp2b-oracle", "mem", "rss", "rss-probe", "churn", "mixed",
+       "cold", "cold-runs", "qmph", "extra", "manifest", "record", "update-latency", "inference", "longwrite", "restarts"}
+SP2B_ORACLE_QUERIES = {"q4", "q5a", "q6", "q8", "q12b"}
 CURL_TIMEOUT = 28
 MAX_TIME_S = None  # the harness's request limit in seconds, set by `build --max-time`
 
@@ -281,15 +283,57 @@ def answer_algorithm(answer):
     return explicit or inferred
 
 
-def compatible_fingerprints(answers):
+def _validate_bound_verdict(q, e, v, verdict, validation, source_hashes, allowed_statuses):
+    matched = verdict.get("fingerprint", {})
+    policy = expected_oracle_policy(q)
+    if ((validation or {}).get("source_sha256") not in source_hashes
+            or not v.get("query_sha256")
+            or verdict.get("query_sha256") != v["query_sha256"]
+            or any(matched.get(k) != v.get(k) for k in ("rows", "exact", "value", "order"))
+            or verdict.get("status") not in allowed_statuses
+            or policy is None or verdict.get("policy") != policy):
+        raise ValueError(f"stale or invalid data-oracle verdict for {q}/{e}")
+
+
+def is_bound_algorithm_mismatch(q, e, v, validation=None, source_hashes=()):
+    """Return True when a cryptographically bound oracle receipt marks this capture as an algorithm mismatch."""
+    verdict = ((validation or {}).get("queries", {}).get(q) or {}).get(e)
+    if verdict is None or verdict.get("status") != "algorithm-mismatch":
+        return False
+    _validate_bound_verdict(q, e, v, verdict, validation, source_hashes, {"algorithm-mismatch"})
+    return True
+
+
+def compatible_fingerprints(answers, validation=None, source_hashes=()):
     """Refuse retained captures with different algorithms before any majority vote."""
+    if validation is not None and validation.get("version") != 1:
+        raise ValueError("unknown answer-validation version")
     for query, per in (answers or {}).items():
-        algorithms = {answer_algorithm(value) for value in per.values()
-                      if value.get("rows") != "error" and value.get("exact") != "unchecked"
-                      and value.get("value") != "unchecked"}
+        algorithms = {
+            answer_algorithm(value)
+            for engine, value in per.items()
+            if value.get("rows") != "error"
+            and value.get("exact") != "unchecked"
+            and value.get("value") != "unchecked"
+            and not is_bound_algorithm_mismatch(query, engine, value, validation, source_hashes)
+        }
         if len(algorithms) > 1:
             raise ValueError(f"{query}: incompatible fingerprint algorithms {sorted(algorithms)}; "
                              "rerun answer checks for every engine")
+
+
+def expected_oracle_policy(query):
+    if query.startswith("bi-q4-"):
+        return "binary32-price-ratio-equivalence"
+    if query.startswith("bi-q5-"):
+        return "binary32-avg-price-equivalence"
+    if query.startswith("bi-q6-"):
+        return "binary32-summation-equivalence"
+    if query.startswith("bi-q7-"):
+        return "legal-inner-limit-ties"
+    if query in SP2B_ORACLE_QUERIES:
+        return "sp2bench-source-triple-reconstruction-v1"
+    return None
 
 
 def fingerprints(answers, validation=None, source_hashes=()):
@@ -297,13 +341,19 @@ def fingerprints(answers, validation=None, source_hashes=()):
     that answered, on the digest by value; None when there is no majority. A bound data oracle overrides this screen."""
     if validation is not None and validation.get("version") != 1:
         raise ValueError("unknown answer-validation version")
-    compatible_fingerprints(answers)
+    compatible_fingerprints(answers, validation, source_hashes)
     out = {}
     for q, per in (answers or {}).items():
         # The DESCRIBE sentinel records an intentionally skipped comparison. It
         # must neither become a fingerprint nor vote for a majority.
-        ok = {e: v for e, v in per.items() if v.get("rows") != "error"
-              and v.get("exact") != "unchecked" and v.get("value") != "unchecked"}
+        # Bound algorithm-mismatch cells are also excluded before voting.
+        ok = {
+            e: v for e, v in per.items()
+            if v.get("rows") != "error"
+            and v.get("exact") != "unchecked"
+            and v.get("value") != "unchecked"
+            and not is_bound_algorithm_mismatch(q, e, v, validation, source_hashes)
+        }
         digest = {e: (v.get("value") or v.get("exact") or str(v.get("rows"))) + ("/" + v["order"] if v.get("order") else "")
                   for e, v in ok.items()}
         vals = list(digest.values())
@@ -321,23 +371,138 @@ def fingerprints(answers, validation=None, source_hashes=()):
                 out[q, en] = None
             else:
                 agrees = None if ref is None or len(vals) == 1 else digest[e] == ref
-                out[q, en] = {"rows": v["rows"], "hash": digest[e], "agrees": agrees, "algorithm": answer_algorithm(v)}
+                entry = {"rows": v["rows"], "hash": digest[e], "agrees": agrees, "algorithm": answer_algorithm(v)}
+                if "first_row" in v:
+                    entry["first_row"] = v["first_row"]
+                if "last_row" in v:
+                    entry["last_row"] = v["last_row"]
+                out[q, en] = entry
                 verdict = ((validation or {}).get("queries", {}).get(q) or {}).get(e)
                 if verdict is not None:
-                    matched = verdict.get("fingerprint", {})
-                    policy = ("binary32-summation-equivalence" if q.startswith("bi-q6-") else
-                              "legal-inner-limit-ties" if q.startswith("bi-q7-") else None)
-                    if ((validation or {}).get("source_sha256") not in source_hashes
-                            or not v.get("query_sha256")
-                            or verdict.get("query_sha256") != v["query_sha256"]
-                            or any(matched.get(k) != v.get(k) for k in ("rows", "exact", "value", "order"))
-                            or verdict.get("status") not in {"ok", "disagrees"}
-                            or policy is None or verdict.get("policy") != policy):
-                        raise ValueError(f"stale or invalid data-oracle verdict for {q}/{e}")
+                    _validate_bound_verdict(q, e, v, verdict, validation, source_hashes, {"ok", "disagrees"})
                     out[q, en]["agrees"] = verdict["status"] == "ok"
-                    out[q, en]["verification"] = {"method": "data-oracle", "policy": verdict["policy"],
+                    verification = {"method": "data-oracle", "policy": verdict["policy"],
                         "source_sha256": validation["source_sha256"], "query_sha256": verdict["query_sha256"]}
+                    if verdict["status"] == "disagrees" and verdict.get("problems"):
+                        verification["problems"] = verdict["problems"][:5]
+                    out[q, en]["verification"] = verification
     return out
+
+
+def answer_error_extra(answers, query, engine, validation=None, source_hashes=()):
+    """Extract structured failure diagnostics from answers.json or validated algorithm-mismatch receipts."""
+    per = (answers or {}).get(query) or {}
+    raw_key = engine if engine in per else next((e for e in per if engine_name(e) == engine), None)
+    raw = per.get(raw_key) if raw_key is not None else None
+    if isinstance(raw, dict) and raw.get("rows") == "error":
+        extra = {}
+        if raw.get("failure_class"):
+            extra["failure_class"] = raw["failure_class"]
+        if raw.get("http_status") is not None:
+            extra["http_status"] = raw["http_status"]
+        reasons = []
+        if raw.get("error"):
+            reasons.append(raw["error"])
+        if raw.get("response_snippet"):
+            reasons.append(raw["response_snippet"])
+        if reasons:
+            extra["status_reasons"] = reasons
+        return extra
+    if (isinstance(raw, dict) and raw.get("exact") != "unchecked" and raw.get("value") != "unchecked"
+            and is_bound_algorithm_mismatch(query, raw_key, raw, validation, source_hashes)):
+        verdict = ((validation or {}).get("queries", {}).get(query) or {}).get(raw_key) or {}
+        extra = {"failure_class": "fingerprint-algorithm-mismatch"}
+        if verdict.get("problems"):
+            extra["status_reasons"] = list(verdict["problems"][:5])
+        return extra
+    return {}
+
+
+def _finite_number(x):
+    return isinstance(x, (int, float)) and not isinstance(x, bool) and math.isfinite(x)
+
+
+def latency_stats(samples_ms):
+    if not samples_ms:
+        return {"min_ms": None, "median_ms": None, "p95_ms": None, "p99_ms": None,
+                "max_ms": None, "mean_ms": None, "stddev_ms": None}
+    if any(not _finite_number(x) for x in samples_ms):
+        raise ValueError("latency samples must be finite numbers")
+    return {
+        "min_ms": round(min(samples_ms), 3),
+        "median_ms": round(statistics.median(samples_ms), 3),
+        "p95_ms": round(percentile(samples_ms, 0.95), 3),
+        "p99_ms": round(percentile(samples_ms, 0.99), 3),
+        "max_ms": round(max(samples_ms), 3),
+        "mean_ms": round(statistics.mean(samples_ms), 3),
+        "stddev_ms": round(statistics.stdev(samples_ms) if len(samples_ms) > 1 else 0.0, 3),
+    }
+
+
+def _parse_cli_flag(arg_string, flag):
+    if not arg_string:
+        return None
+    try:
+        parts = shlex.split(arg_string)
+    except ValueError:
+        parts = arg_string.split()
+    found = None
+    for i, part in enumerate(parts):
+        if part == flag and i + 1 < len(parts):
+            found = parts[i + 1]
+        elif part.startswith(flag + "="):
+            found = part.split("=", 1)[1]
+    return found
+
+
+def build_resource_limits(manifest, settings, max_time_s):
+    limits = {}
+    mem_limit = (manifest or {}).get("memory_limit")
+    if mem_limit:
+        limits["serverMemoryMax"] = mem_limit
+    req_timeout = max_time_s if max_time_s is not None else settings.get("maxTimeSeconds")
+    if req_timeout is not None:
+        try:
+            val = float(req_timeout)
+            if math.isfinite(val):
+                limits["requestTimeoutSeconds"] = val
+        except (ValueError, TypeError):
+            pass
+    for src, dst in (
+        ("serverTimeoutSeconds", "serverTimeoutSeconds"),
+        ("bsbmMaxTimeSeconds", "driverWallBudgetSeconds"),
+        ("bsbmKillAfterSeconds", "driverKillAfterSeconds"),
+        ("jenaHeap", "jenaHeap"),
+        ("jenaStack", "jenaStack"),
+        ("qleverMemory", "qleverMemory"),
+    ):
+        val = settings.get(src)
+        if val is not None and val != "":
+            limits[dst] = val
+    sp_args = settings.get("sparklesArgs")
+    if isinstance(sp_args, str) and sp_args.strip():
+        for flag, dst, conv in (
+            ("--query-memory-mb", "sparklesQueryMemoryMb", int),
+            ("--total-query-memory-mb", "sparklesTotalQueryMemoryMb", int),
+            ("--query-admission-wait", "sparklesQueryAdmissionWaitSeconds", float),
+            ("--spill", "sparklesSpill", str),
+            ("--spill-max-mb", "sparklesSpillMaxMb", int),
+            ("--query-spill-mb", "sparklesQuerySpillMb", int),
+            ("--max-result-mb", "sparklesMaxResultMb", int),
+            ("--max-rows", "sparklesMaxRows", int),
+            ("--max-rows-produced", "sparklesMaxRowsProduced", int),
+            ("--memory-profile", "sparklesMemoryProfile", str),
+        ):
+            raw = _parse_cli_flag(sp_args, flag)
+            if raw is not None:
+                try:
+                    parsed = conv(raw)
+                    if isinstance(parsed, float) and not math.isfinite(parsed):
+                        continue
+                    limits[dst] = parsed
+                except ValueError:
+                    limits[dst] = raw
+    return limits
 
 
 def status_of(codes, samples_s, answer):
@@ -359,6 +524,7 @@ def status_of(codes, samples_s, answer):
 def result(engine, query, mode, samples_s, codes, answer, clients=1, **extra):
     ok = [s * 1000 for s, c in zip(samples_s, codes or [0] * len(samples_s)) if c == 0]
     st = status_of(codes, samples_s, answer)
+    stats = latency_stats(ok)
     r = {
         "engine": engine,
         "query": query,
@@ -366,8 +532,7 @@ def result(engine, query, mode, samples_s, codes, answer, clients=1, **extra):
         "clients": clients,
         "durability": DURABILITY.get(engine) if mode in ("update",) else None,
         "samples_ms": [round(x, 3) for x in ok],
-        "median_ms": round(statistics.median(ok), 3) if ok else None,
-        "p95_ms": round(percentile(ok, 0.95), 3) if ok else None,
+        **stats,
         "answer": answer,
         "status": st,
     }
@@ -380,13 +545,18 @@ def load_hyperfine(d, name):
     return bench_hyperfine.load(os.path.join(d, name))
 
 
-def hyperfine_results(d, name, mode, fps, clients=1, query=None):
+def hyperfine_results(d, name, mode, fps, clients=1, query=None, answers=None, validation=None, source_hashes=()):
     j = load_hyperfine(d, name + ".json")
     out = []
     for r in (j or {}).get("results", []):
         en = engine_name(r["command"])
         q = query or name
-        out.append(result(en, q, mode, r.get("times", []), r.get("exit_codes"), fps.get((q, en)), clients))
+        extra = (answer_error_extra(answers, q, en, validation=validation, source_hashes=source_hashes)
+                 if fps.get((q, en)) is None else {})
+        row = result(en, q, mode, r.get("times", []), r.get("exit_codes"), fps.get((q, en)), clients, **extra)
+        if extra.get("failure_class") == "fingerprint-algorithm-mismatch" and row["status"] == "ok":
+            row["status"] = "error"
+        out.append(row)
     return out
 
 
@@ -417,16 +587,26 @@ def pool(results):
                 raise ValueError(f"{template}: incompatible fingerprint algorithms across instances")
             answer = {"rows": sum(x["rows"] for x in answers), "hash": h, "agrees": agrees, "instances": len(rs),
                       "algorithm": next(iter(algorithms))}
+            if "first_row" in pairs[0][2]:
+                answer["first_row"] = pairs[0][2]["first_row"]
+            if "last_row" in pairs[-1][2]:
+                answer["last_row"] = pairs[-1][2]["last_row"]
             if all(x.get("verification", {}).get("method") == "data-oracle" for x in answers):
                 answer["verification"] = {"method": "data-oracle",
                     "instances": {name: a["verification"] for _, name, a in pairs}}
-        out.append({
+        entry = {
             "engine": engine, "query": template, "mode": mode, "clients": clients,
             "durability": None, "samples_ms": samples,
-            "median_ms": round(statistics.median(samples), 3) if samples else None,
-            "p95_ms": round(percentile(samples, 0.95), 3) if samples else None,
+            **latency_stats(samples),
             "answer": answer, "status": max((r["status"] for r in rs), key=order.get), "instances": len(rs),
-        })
+        }
+        reasons = list(dict.fromkeys(reason for r in rs for reason in r.get("status_reasons", [])))
+        if reasons:
+            entry["status_reasons"] = reasons[:10]
+        fclasses = list(dict.fromkeys(r["failure_class"] for r in rs if r.get("failure_class")))
+        if fclasses:
+            entry["failure_class"] = fclasses[0]
+        out.append(entry)
     return out
 
 
@@ -477,15 +657,16 @@ def cmd_build(a):
     d = a.results
     man = json.load(open(a.manifest)) if a.manifest else {}
     answers = load_json(d, "answers.json")
+    validation = load_json(d, "answer-validation.json")
     source_hashes = {v.get("sha256") for v in man.get("data", {}).values() if v.get("sha256")}
-    fps = fingerprints(answers, load_json(d, "answer-validation.json"), source_hashes)
+    fps = fingerprints(answers, validation, source_hashes)
     names = a.queries if a.queries is not None else sorted({f[:-5] for f in os.listdir(d)
                                  if f.endswith(".json") and f[:-5] not in AUX and not f.startswith("throughput")
                                  and not f.startswith("run-") and not f.startswith("qmph-")
                                  and not f.endswith((".new.json", ".hf.json"))} | set(answers or {}))
     results = []
     for n in names:
-        results += hyperfine_results(d, n, "warm", fps)
+        results += hyperfine_results(d, n, "warm", fps, answers=answers, validation=validation, source_hashes=source_hashes)
     # a query that was answer-checked and not timed (ANSWERS_ONLY) still gets its fingerprint
     timed = {(r["engine"], r["query"]) for r in results}
     for q in names:
@@ -494,10 +675,18 @@ def cmd_build(a):
             if (en, q) in timed:
                 continue
             fp = fps.get((q, en))
-            st = "error" if v.get("rows") == "error" else status_of([], [], fp)
-            results.append({"engine": en, "query": q, "mode": "answer", "clients": 1, "durability": None,
-                            "samples_ms": [], "median_ms": None, "p95_ms": None, "answer": fp, "status": st})
-    results += hyperfine_results(d, "update-latency", "update", fps)
+            diag = answer_error_extra(answers, q, en, validation=validation, source_hashes=source_hashes)
+            if v.get("rows") == "error":
+                st = "timeout" if v.get("failure_class") == "timeout" else "error"
+            elif diag.get("failure_class") == "fingerprint-algorithm-mismatch":
+                st = "error"
+            else:
+                st = status_of([], [], fp)
+            row = {"engine": en, "query": q, "mode": "answer", "clients": 1, "durability": None,
+                   "samples_ms": [], **latency_stats([]), "answer": fp, "status": st}
+            row.update(diag)
+            results.append(row)
+    results += hyperfine_results(d, "update-latency", "update", fps, answers=answers, validation=validation, source_hashes=source_hashes)
     for f in sorted(os.listdir(d)):
         if f.startswith("throughput") and f.endswith(".json") and not f.endswith((".new.json", ".hf.json")):
             j = load_hyperfine(d, f)
@@ -519,9 +708,13 @@ def cmd_build(a):
             runs = cold_runs.get(e, {}).get(q, {})
             times = runs.get("times") or ([med] if med != "error" else ["error"])
             num = [isinstance(t, (int, float)) for t in times]
+            extra = (answer_error_extra(answers, q, en, validation=validation, source_hashes=source_hashes)
+                     if fps.get((q, en)) is None else {})
             rec = result(en, q, "cold", [t if n else 0 for t, n in zip(times, num)],
                          [0 if n else (CURL_TIMEOUT if t == "timeout" else 1) for t, n in zip(times, num)],
-                         fps.get((q, en)))
+                         fps.get((q, en)), **extra)
+            if extra.get("failure_class") == "fingerprint-algorithm-mismatch" and rec["status"] == "ok":
+                rec["status"] = "error"
             if runs.get("ready"):
                 rec["ready_s"] = runs["ready"]
             results.append(rec)
@@ -535,7 +728,9 @@ def cmd_build(a):
                     "durability": None, "samples_ms": [], "median_ms": None, "p95_ms": None, "answer": None,
                     "status": v.get("status", "ok"), "qmph": v.get("qmph"),
                     **{k: v[k] for k in ("qps", "runs", "timeouts", "seconds", "disagreeing_queries", "driver_status",
-                                         "status_reasons") if k in v},
+                                         "status_reasons", "failure_class", "error_excerpt", "completed_warmup_mixes",
+                                         "completed_measured_mixes", "last_completed_measured_mix_index",
+                                         "mix_latency_ms", "query_metrics", "timed_out_queries") if k in v},
                 })
     results += longrun_results(load_json(d, "longwrite.json"))
     if a.pool_instances:
@@ -546,13 +741,18 @@ def cmd_build(a):
             r["reused"] = True
     extra = load_json(d, "extra.json") or {}
     results += extra.get("results", [])
+    settings = {"warmup": a.warmup, "runs": a.runs, "timer": a.timer, "resultCache": False,
+                **extra.get("settings", {})}
+    if "resourceLimits" not in settings:
+        limits = build_resource_limits(man, settings, MAX_TIME_S)
+        if limits:
+            settings["resourceLimits"] = limits
     rec = {
         "record": RECORD,
         "suite": a.suite,
         "scale": a.scale,
         "manifest": man,
-        "settings": {"warmup": a.warmup, "runs": a.runs, "timer": a.timer, "resultCache": False,
-                     **extra.get("settings", {})},
+        "settings": settings,
         "results": results,
     }
     load = load_json(d, "load-details.json")
@@ -573,7 +773,7 @@ def cmd_build(a):
     problems = check(rec)
     if problems:
         sys.exit("the record does not conform: " + "; ".join(problems[:5]))
-    json.dump(rec, open(a.out, "w"), indent=1)
+    json.dump(rec, open(a.out, "w"), indent=1, allow_nan=False)
     print(f"{a.out}: {len(results)} results")
 
 
@@ -642,12 +842,12 @@ def check(rec):
             p.append(f"{w}.durability is not synced, written, memory or null")
         if not isinstance(r.get("clients"), int):
             p.append(f"{w}.clients must be an integer")
-        for k in ("median_ms", "p95_ms"):
-            if k in r and r[k] is not None and not isinstance(r[k], (int, float)):
-                p.append(f"{w}.{k} must be a number or null")
+        for k in ("min_ms", "median_ms", "p95_ms", "p99_ms", "max_ms", "mean_ms", "stddev_ms"):
+            if k in r and r[k] is not None and not _finite_number(r[k]):
+                p.append(f"{w}.{k} must be a finite number or null")
         s = r.get("samples_ms", [])
-        if not isinstance(s, list) or not all(isinstance(x, (int, float)) for x in s):
-            p.append(f"{w}.samples_ms must be a list of numbers")
+        if not isinstance(s, list) or not all(_finite_number(x) for x in s):
+            p.append(f"{w}.samples_ms must be a list of finite numbers")
         ans = r.get("answer")
         if ans is not None and not (isinstance(ans, dict) and {"rows", "hash", "agrees"} <= set(ans)):
             p.append(f"{w}.answer must have rows, hash and agrees")

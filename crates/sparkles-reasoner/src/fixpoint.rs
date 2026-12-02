@@ -357,6 +357,7 @@ impl RuleRunGuard {
             let reason = crate::contract::FallbackReason::VisitBoundExceeded {
                 visited: self.deletion_visits,
                 limit,
+                estimated: false,
             };
             self.tripped_fallback = Some(reason.clone());
             return Err(sparkles_core::Error::invalid(reason.to_string()));

@@ -1,0 +1,40 @@
+#!/usr/bin/env bash
+# mutate.sh: on the worker, breaks each pruning in turn and runs the tests that must catch it,
+# then restores the checkout. Reports the failing tests for each mutation.
+set -u
+cd ~/lanes/wc-1025/wt
+export PATH=$HOME/.local/share/mise/installs/mr-boxington/1.29.1:$HOME/.cargo/bin:$PATH
+cp crates/sparkles-owl/src/classify/horn_rules.rs /tmp/hr.rs; cp crates/sparkles-owl/src/classify/saturate.rs /tmp/sat.rs
+run() {
+  systemd-run --user --scope -q -p MemoryMax=10G -p MemorySwapMax=1G -p OOMPolicy=continue \
+    mbx test -j 6 -p sparkles-owl --lib horn_delivery_tests > /tmp/m-unit.log 2>&1
+  echo "  unit exit $?: $(grep -E '^test .*FAILED' /tmp/m-unit.log | sed 's/test classify::saturate::horn_delivery_tests:://' | tr '\n' ' ')"
+  systemd-run --user --scope -q -p MemoryMax=10G -p MemorySwapMax=1G -p OOMPolicy=continue \
+    mbx test -j 6 -p sparkles-owl --test horn_individuals > /tmp/m-hi.log 2>&1
+  echo "  horn_individuals exit $?: $(grep -E '^test .*FAILED' /tmp/m-hi.log | sed 's/^test //' | tr '\n' ' ')"
+}
+echo "M1: real_back_along filters every role"
+python3 - <<'PY'
+p='crates/sparkles-owl/src/classify/horn_rules.rs'; s=open(p).read()
+s=s.replace("spare() < 3 || ix.horn.as_ref().is_none_or(|h| h.counts_back(r))","spare() < 3 || (ix.horn.is_none() && r == r)"); open(p,'w').write(s)
+PY
+run; cp /tmp/hr.rs crates/sparkles-owl/src/classify/horn_rules.rs
+echo "M2: the global run sends no Real from the existential rule to any context"
+python3 - <<'PY'
+p='crates/sparkles-owl/src/classify/saturate.rs'; s=open(p).read()
+s=s.replace("""            && (n == TOP || matches!(ix.head(n).node, Node::Nominal(_)))
+    }""","""            && (n == n || matches!(ix.head(n).node, Node::Nominal(_)))
+    }"""); open(p,'w').write(s)
+PY
+run; cp /tmp/sat.rs crates/sparkles-owl/src/classify/saturate.rs
+echo "M3: the narrowed singular propagation tells no one"
+python3 - <<'PY'
+p='crates/sparkles-owl/src/classify/horn_rules.rs'; s=open(p).read()
+s=s.replace("""            if hs(st).told_singular.insert(m) {
+                out.send(m, Concl::Singular);
+            }
+            return;""","""            let _ = m;
+            return;"""); open(p,'w').write(s)
+PY
+run; cp /tmp/hr.rs crates/sparkles-owl/src/classify/horn_rules.rs
+git diff --stat | tail -1

@@ -78,6 +78,12 @@ pub(super) struct Budget {
     /// An insertion exceeded its preallocation plan. Retained storage stays counted,
     /// and no later operation may request another grant from this build.
     bound_miss: AtomicUsize,
+    /// the bytes of the axioms and the chain ranges beside the interner while a
+    /// normalization outside OWL 2 EL admits pairs of disjoint properties, `usize::MAX`
+    /// outside one
+    pair_base: AtomicUsize,
+    /// the bytes that normalization holds outside the baseline, held as scratch
+    pair_held: AtomicUsize,
     #[cfg(test)]
     pub polls: AtomicUsize,
     #[cfg(test)]
@@ -90,6 +96,53 @@ struct Held {
     peak: usize,
 }
 impl Budget {
+    pub(super) fn memory_limit(&self) -> usize {
+        self.limits.max_memory.unwrap_or(usize::MAX)
+    }
+
+    /// Whether an admission can be refused, by the caller's limit or its pool.
+    pub(super) fn may_refuse(&self) -> bool {
+        self.limits.max_memory.is_some() || self.limits.charge.is_some()
+    }
+
+    /// Starts a normalization outside OWL 2 EL whose pair checks refresh the baseline to
+    /// the interner and `outside`, the bytes of the axioms and the chain ranges.
+    pub(super) fn begin_pairs(&self, outside: usize) {
+        self.pair_base.store(outside, AtomicOrdering::Relaxed);
+    }
+
+    /// The bytes beside the interner that the normalization's baseline holds, inside one.
+    pub(super) fn pair_base(&self) -> Option<usize> {
+        Some(self.pair_base.load(AtomicOrdering::Relaxed)).filter(|&m| m != usize::MAX)
+    }
+
+    /// Holds `bytes` that the normalization keeps outside the baseline, such as its
+    /// lists of pairs, as scratch in place of what it held before. They were admitted
+    /// before they were allocated, so holding them refuses nothing, and later admissions
+    /// see them.
+    pub(super) fn hold_pairs(&self, bytes: usize) {
+        let mut h = self.held.lock();
+        let old = self.pair_held.swap(bytes, AtomicOrdering::Relaxed);
+        h.scratch = h.scratch.saturating_sub(old).saturating_add(bytes);
+    }
+
+    /// Ends the normalization, whose kept lists the next baseline holds.
+    pub(super) fn end_pairs(&self) {
+        self.hold_pairs(0);
+        self.pair_base.store(usize::MAX, AtomicOrdering::Relaxed);
+    }
+
+    /// Replaces the pair estimate with the measured live output, including any
+    /// returned flags still in use. Other scratch reservations remain live.
+    pub(super) fn finish_pairs(&self, base: usize) -> Result<(), Error> {
+        let mut h = self.held.lock();
+        let base = add(self.floor, base)?;
+        h.scratch -= self.pair_held.swap(0, AtomicOrdering::Relaxed);
+        h.base = base;
+        self.pair_base.store(usize::MAX, AtomicOrdering::Relaxed);
+        self.account(&mut h, 0)
+    }
+
     #[cfg(test)]
     pub fn set_hook(&self, hook: Arc<TestHook>) {
         *self.hook.lock() = Some(hook);
@@ -114,6 +167,8 @@ impl Budget {
                 ..Held::default()
             }),
             bound_miss: AtomicUsize::new(0),
+            pair_base: AtomicUsize::new(usize::MAX),
+            pair_held: AtomicUsize::new(0),
             #[cfg(test)]
             polls: AtomicUsize::new(0),
             #[cfg(test)]
@@ -201,6 +256,32 @@ impl Budget {
             bytes,
         })
     }
+    /// Reserve temporary scratch bytes without adding a redundant public cancellation poll.
+    /// Enforces `max_memory` and the caller's pool grant, updates `peak`, and latches nothing.
+    pub fn charge_scratch(&self, bytes: usize) -> Result<(), Error> {
+        if bytes == 0 {
+            return Ok(());
+        }
+        let mut h = self.held.lock();
+        self.account(&mut h, bytes)?;
+        h.scratch = add(h.scratch, bytes)?;
+        Ok(())
+    }
+    /// Release temporary scratch bytes previously charged with [`Budget::charge_scratch`].
+    pub fn release_scratch(&self, bytes: usize) {
+        if bytes != 0 {
+            let mut h = self.held.lock();
+            h.scratch = h.scratch.saturating_sub(bytes);
+        }
+    }
+    /// A scoped scratch tracker backed by this budget. Releases all charged bytes on drop
+    /// while leaving [`Budget::peak`] intact.
+    pub fn scratch_guard(self: &Arc<Self>) -> ScratchGuard {
+        ScratchGuard {
+            budget: self.clone(),
+            bytes: 0,
+        }
+    }
     fn token(&self, bytes: usize) -> Result<Token, Error> {
         let mut h = self.held.lock();
         let header = if self.ledger.lock().is_none() {
@@ -248,6 +329,64 @@ impl Drop for Reservation {
     fn drop(&mut self) {
         if self.bytes != 0 {
             self.budget.held.lock().scratch -= self.bytes;
+        }
+    }
+}
+
+/// A growable temporary scratch reservation on a [`Budget`].
+pub struct ScratchGuard {
+    budget: Arc<Budget>,
+    bytes: usize,
+}
+
+impl ScratchGuard {
+    pub fn bytes(&self) -> usize {
+        self.bytes
+    }
+
+    pub fn grow(&mut self, more: usize) -> Result<(), Error> {
+        if more == 0 {
+            return Ok(());
+        }
+        self.budget.charge_scratch(more)?;
+        self.bytes = self.bytes.saturating_add(more);
+        Ok(())
+    }
+
+    pub fn release(&mut self, less: usize) {
+        let drop_bytes = less.min(self.bytes);
+        if drop_bytes != 0 {
+            self.bytes -= drop_bytes;
+            self.budget.release_scratch(drop_bytes);
+        }
+    }
+
+    /// Release `less` temporary scratch bytes without reducing [`Budget::peak`].
+    pub fn shrink(&mut self, less: usize) {
+        self.release(less);
+    }
+
+    /// Atomically transfers `retained` bytes from this scratch guard into the budget's
+    /// retained baseline and releases any remaining scratch bytes, without polling
+    /// cancellation or leaving an uncharged window.
+    pub fn commit_retained(mut self, retained: usize) -> Result<(), Error> {
+        let mut h = self.budget.held.lock();
+        let excess = retained.saturating_sub(self.bytes);
+        if excess > 0 {
+            self.budget.account(&mut h, excess)?;
+        }
+        h.scratch = h.scratch.saturating_sub(self.bytes);
+        h.base = add(h.base, retained)?;
+        self.bytes = 0;
+        Ok(())
+    }
+}
+
+impl Drop for ScratchGuard {
+    fn drop(&mut self) {
+        if self.bytes != 0 {
+            self.budget.release_scratch(self.bytes);
+            self.bytes = 0;
         }
     }
 }

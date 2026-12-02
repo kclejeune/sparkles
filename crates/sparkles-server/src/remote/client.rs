@@ -289,7 +289,7 @@ fn ds_path(ds: &str) -> String {
 }
 
 /// The `Accept` of `query --results F`.
-fn accept_for(results: &str) -> Result<&'static str> {
+pub(crate) fn accept_for(results: &str) -> Result<&'static str> {
     Ok(match results {
         "text" => "text/tab-separated-values, text/turtle;q=0.9",
         "json" => "application/sparql-results+json, application/ld+json;q=0.9",
@@ -308,21 +308,19 @@ fn accept_for(results: &str) -> Result<&'static str> {
 }
 
 /// `sparkles query --server URL --dataset DS`: the response body goes to stdout.
-#[allow(clippy::too_many_arguments)]
 pub fn query(
-    server: Option<&str>,
-    insecure: bool,
-    dataset: &str,
+    target: crate::cli_target::RemoteTarget,
     query: &str,
-    results: &str,
+    accept: Option<&str>,
     timeout: Option<f64>,
-    explain: bool,
     params: &[(&str, String)],
 ) -> Result<()> {
-    let r = Remote::open(server, insecure)?;
+    let crate::cli_target::RemoteTarget { base, dataset } = target;
+    let r = Remote::open_base(base)?;
+    let explain = accept.is_none();
     let mut path = format!(
         "/{}/{}",
-        ds_path(dataset),
+        ds_path(&dataset),
         if explain { "explain" } else { "sparql" }
     );
     let mut q = form_urlencoded::Serializer::new(String::new());
@@ -337,7 +335,12 @@ pub fn query(
         path.push('?');
         path.push_str(&q);
     }
-    let req = if explain {
+    let req = if let Some(accept) = accept {
+        r.req(Method::POST, &path)
+            .header("content-type", "application/sparql-query")
+            .header("accept", accept)
+            .body(query.to_string())
+    } else {
         r.req(Method::POST, &path)
             .header("content-type", "application/x-www-form-urlencoded")
             .body(
@@ -345,13 +348,8 @@ pub fn query(
                     .append_pair("query", query)
                     .finish(),
             )
-    } else {
-        r.req(Method::POST, &path)
-            .header("content-type", "application/sparql-query")
-            .header("accept", accept_for(results)?)
-            .body(query.to_string())
     };
-    let mut resp = r.check(req.send(), Some(dataset))?;
+    let mut resp = r.check(req.send(), Some(&dataset))?;
     let mut out = std::io::stdout().lock();
     if explain {
         let j = resp.json_value()?;
@@ -393,14 +391,13 @@ fn with_message(
 
 /// `sparkles update --server URL --dataset DS`: prints the stats JSON.
 pub fn update(
-    server: Option<&str>,
-    insecure: bool,
+    base: String,
     dataset: &str,
     update: &str,
     message: Option<&str>,
     aggregate_errors: Option<&str>,
 ) -> Result<()> {
-    let r = Remote::open(server, insecure)?;
+    let r = Remote::open_base(base)?;
     // the reading is one of the three names, which need no escaping
     let params = aggregate_errors
         .map(|m| format!("?aggregate-errors={m}"))

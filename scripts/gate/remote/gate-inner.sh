@@ -108,6 +108,8 @@ fi
 export PATH="$G/py-venv/bin:$HOME/.local/bin:$PATH"
 export CARGO_BUILD_JOBS=${GATE_CARGO_JOBS:-4}
 export CARGO_INCREMENTAL=0
+# The server test binary can exhaust linker memory with full debug info.
+export CARGO_PROFILE_TEST_DEBUG=${CARGO_PROFILE_TEST_DEBUG:-0}
 # py:test fails, and does not skip, the stub test on the oldest supported Python without uv.
 export SPARKLES_PY_OLDEST=required
 set -a
@@ -220,7 +222,7 @@ if [ "$part" != conformance ]; then
   # leaves the pass/fail run and runs alone afterwards (mise run test:timing-cohort).
   # A commit whose changed-crates.py predates the variable runs the group as before.
   export SPARKLES_TEST_EXCLUDE_GROUP=host-timing
-  step ci scripts/ci.sh "${force[@]}" --jobs "$jobs" "${ci_args[@]}"
+  step ci env SPARKLES_CI_GATE_RUN="$name" scripts/ci.sh "${force[@]}" --jobs "$jobs" "${ci_args[@]}"
   # New CI revisions retain actual JUnit under their original lease. Copy only that
   # retained evidence here, after ci.sh has returned; never recover it from a target.
   # shellcheck disable=SC2329 # step invokes the function passed as its command.
@@ -232,7 +234,7 @@ if [ "$part" != conformance ]; then
       cp -a target/ci/. "$out/ci-receipts/" || return
     fi
     if [ -f scripts/ci-retain-junit.py ]; then
-      python3 scripts/ci-retain-junit.py verify --directory "$out/ci-receipts/junit"
+      SPARKLES_CI_GATE_RUNS="$G/out" python3 scripts/ci-retain-junit.py verify --directory "$out/ci-receipts/junit"
     else
       echo 'legacy source does not provide JUnit retention' > "$out/ci-receipts/junit-unsupported.txt"
     fi
@@ -250,6 +252,12 @@ if [ "$part" != conformance ]; then
       log "ci forgiven: $(wc -l < "$out/ci.forgiven") flaky tests passed alone"
       printf '%-20s FLAKY          %s\n' ci "$(tr '\n' ';' < "$out/ci.forgiven")" >> "$out/steps.txt"
     fi
+  fi
+  # The full gate also runs the script tests serially and fails when that verdict or its
+  # counts differ from the parallel runner's, since the runner rests on assumptions about
+  # the tests that it does not check. A commit without the comparison skips it.
+  if [ "${GATE_FULL:-0}" = 1 ] && [ -f scripts/unittest-compare.py ]; then
+    step bench-scripts-compare mise run test:bench-scripts:compare
   fi
 fi
 if [ "$part" != ci ]; then

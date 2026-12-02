@@ -158,10 +158,22 @@ impl ConfigurationRecords {
     }
 }
 
+const WAL_CONTROL_POLL_STRIDE: usize = 2048;
+
 pub(crate) fn configuration_records(
     data: &[u8],
     version: u32,
     flags: u8,
+) -> Result<Option<crate::evidence::Sha256Digest>> {
+    configuration_records_with(data, version, flags, &Unlimited, 0)
+}
+
+pub(crate) fn configuration_records_with<C: Control>(
+    data: &[u8],
+    version: u32,
+    flags: u8,
+    limit: &C,
+    held: u64,
 ) -> Result<Option<crate::evidence::Sha256Digest>> {
     if !data.len().is_multiple_of(WAL_REC) {
         return Err(Error::Corrupt(
@@ -169,8 +181,14 @@ pub(crate) fn configuration_records(
         ));
     }
     let mut records = ConfigurationRecords::default();
-    for record in data.as_chunks::<WAL_REC>().0 {
+    for (i, record) in data.as_chunks::<WAL_REC>().0.iter().enumerate() {
+        if C::ACCOUNTS && i & (WAL_CONTROL_POLL_STRIDE - 1) == 0 {
+            limit.check(held)?;
+        }
         records.data(record);
+    }
+    if C::ACCOUNTS {
+        limit.check(held)?;
     }
     records.finish(version, flags)
 }
@@ -482,6 +500,15 @@ pub(crate) fn open_for_append(path: &Path, version: u32) -> std::io::Result<File
 /// The smallest preallocation step: a small log grows by this much at a time.
 const PREALLOC_MIN: u64 = 64 << 10;
 
+/// The file length after a write ending at `end`, including any new zero tail.
+pub(super) fn allocation_after_write(alloc: u64, end: u64, prealloc: u64) -> u64 {
+    if end <= alloc || prealloc == 0 {
+        return alloc.max(end);
+    }
+    let step = alloc.max(PREALLOC_MIN).min(prealloc);
+    (end + step).next_multiple_of(4096).min(end + prealloc)
+}
+
 /// Write a transaction's records `data` at byte `at` of the log file, its logical end,
 /// without syncing. `alloc` is the file's length. With preallocation (`prealloc` above 0,
 /// the largest step), a write past `alloc` also writes zero bytes after the records, so
@@ -505,8 +532,7 @@ pub(crate) fn write_commit(
         *alloc = end;
         return Ok(());
     }
-    let step = (*alloc).max(PREALLOC_MIN).min(prealloc);
-    let to = (end + step).next_multiple_of(4096).min(end + prealloc);
+    let to = allocation_after_write(*alloc, end, prealloc);
     let zeros = vec![0u8; ((to - end) as usize).min(1 << 20)];
     let mut pos = end;
     while pos < to {
@@ -904,16 +930,60 @@ impl WalIndex {
     }
 }
 
+#[cfg(test)]
+pub(crate) mod cursor_stats {
+    use std::cell::Cell;
+
+    thread_local! {
+        static LIVE: Cell<usize> = const { Cell::new(0) };
+        static PEAK: Cell<usize> = const { Cell::new(0) };
+    }
+
+    pub(crate) fn reset() {
+        LIVE.with(|l| l.set(0));
+        PEAK.with(|p| p.set(0));
+    }
+
+    pub(crate) fn peak() -> usize {
+        PEAK.with(Cell::get)
+    }
+
+    pub(super) fn on_open() {
+        LIVE.with(|l| {
+            let next = l.get() + 1;
+            l.set(next);
+            PEAK.with(|p| {
+                if next > p.get() {
+                    p.set(next);
+                }
+            });
+        });
+    }
+
+    pub(super) fn on_drop() {
+        LIVE.with(|l| l.set(l.get().saturating_sub(1)));
+    }
+}
+
 /// Reads the transactions of a log forward from a [`WalPoint`].
 pub(crate) struct WalCursor {
     r: BufReader<File>,
     path: PathBuf,
     /// after the last complete transaction read
     at: WalPoint,
+    /// byte offset where the last complete transaction started
+    last_start_offset: u64,
     /// the data records of the transaction last read
     txn: Vec<u8>,
     version: u32,
     configuration: Option<crate::evidence::Sha256Digest>,
+}
+
+#[cfg(test)]
+impl Drop for WalCursor {
+    fn drop(&mut self) {
+        cursor_stats::on_drop();
+    }
 }
 
 impl WalCursor {
@@ -949,14 +1019,26 @@ impl WalCursor {
     fn new_with(mut file: File, path: &Path, from: WalPoint, capacity: usize) -> Result<WalCursor> {
         let version = descriptor_version(&mut file, path)?;
         file.seek(SeekFrom::Start(from.offset))?;
+        #[cfg(test)]
+        cursor_stats::on_open();
         Ok(WalCursor {
             r: BufReader::with_capacity(capacity, file),
             path: path.to_path_buf(),
             at: from,
+            last_start_offset: from.offset,
             txn: Vec::new(),
             version,
             configuration: None,
         })
+    }
+
+    pub(crate) fn from_file_with_capacity(
+        file: File,
+        path: &Path,
+        from: WalPoint,
+        capacity: usize,
+    ) -> Result<WalCursor> {
+        Self::new_with(file, path, from, capacity)
     }
 
     pub(crate) fn buffer_bytes(&self) -> u64 {
@@ -980,6 +1062,11 @@ impl WalCursor {
     /// Where the cursor stands: after the last transaction read.
     pub fn position(&self) -> WalPoint {
         self.at
+    }
+
+    /// Byte offset where the last complete transaction read by `next`/`next_with` started.
+    pub(crate) fn last_start_offset(&self) -> u64 {
+        self.last_start_offset
     }
 
     pub(crate) fn configuration(&self) -> Option<crate::evidence::Sha256Digest> {
@@ -1010,6 +1097,7 @@ impl WalCursor {
         self.configuration = None;
         let mut rec = [0u8; WAL_REC];
         let mut offset = self.at.offset;
+        let mut txn_start = offset;
         loop {
             if C::ACCOUNTS {
                 limit.check(held.saturating_add(self.buffer_bytes()))?;
@@ -1032,6 +1120,8 @@ impl WalCursor {
                         self.txn
                             .try_reserve_exact(next - self.txn.len())
                             .map_err(|_| limit.refused())?;
+                        // Release any old-backing overlap credit once relocation finishes.
+                        limit.check(held.saturating_add(self.buffer_bytes()))?;
                     }
                     self.txn.extend_from_slice(&rec);
                 }
@@ -1047,6 +1137,7 @@ impl WalCursor {
                         ));
                     }
                     self.version = found;
+                    txn_start = offset;
                 }
                 // the log's end: its preallocated space, or a torn last transaction
                 _ if is_zero_record(&rec) => return Ok(None),
@@ -1060,22 +1151,19 @@ impl WalCursor {
             }
         }
         let prev = self.at.seq;
+        let held_total = held.saturating_add(self.buffer_bytes());
         let metadata = if C::ACCOUNTS {
             commit::open_wal_commit_with_crc(
                 &rec,
-                replay_crc_limited(
-                    &rec,
-                    &self.txn,
-                    limit,
-                    held.saturating_add(self.buffer_bytes()),
-                )?,
+                replay_crc_limited(&rec, &self.txn, limit, held_total)?,
             )
         } else {
             commit::open_wal_commit(&rec, &self.txn)
         };
         let seq = match metadata {
             Some(Ok((seq, _, _, flags))) => {
-                self.configuration = configuration_records(&self.txn, self.version, flags)?;
+                self.configuration =
+                    configuration_records_with(&self.txn, self.version, flags, limit, held_total)?;
                 if flags & commit::WAL_FLAG_CONTROL != 0 {
                     // The control frame was sealed with the quads and checked above. The
                     // cursor's readers decode quads, so it hands them the transaction
@@ -1083,11 +1171,19 @@ impl WalCursor {
                     let n = self.txn.len() / WAL_REC;
                     let mut kept = 0;
                     for r in 0..n {
+                        if C::ACCOUNTS && r & (WAL_CONTROL_POLL_STRIDE - 1) == 0 {
+                            limit.check(held_total)?;
+                        }
                         if self.txn[r * WAL_REC] != WAL_CONTROL {
-                            self.txn
-                                .copy_within(r * WAL_REC..(r + 1) * WAL_REC, kept * WAL_REC);
+                            if kept != r {
+                                self.txn
+                                    .copy_within(r * WAL_REC..(r + 1) * WAL_REC, kept * WAL_REC);
+                            }
                             kept += 1;
                         }
+                    }
+                    if C::ACCOUNTS {
+                        limit.check(held_total)?;
                     }
                     self.txn.truncate(kept * WAL_REC);
                 }
@@ -1096,6 +1192,9 @@ impl WalCursor {
                         "{}: commit {seq} follows commit {prev}",
                         self.path.display()
                     )));
+                }
+                if C::ACCOUNTS {
+                    limit.check(held_total)?;
                 }
                 seq
             }
@@ -1114,6 +1213,7 @@ impl WalCursor {
                 )));
             }
         };
+        self.last_start_offset = txn_start;
         self.at = WalPoint { seq, offset };
         Ok(Some((seq, &self.txn, self.buffer_bytes())))
     }
@@ -1204,17 +1304,31 @@ pub(crate) fn apply_forward<C: Control>(
                 continue;
             }
             let q = record_quad(rec);
-            let in_base = if C::ACCOUNTS {
-                // Each changed quad can add one key to every permutation. Check before
-                // mutation, while the validated transaction remains in memory.
+            let held = if C::ACCOUNTS {
+                // Each changed quad can add one key to every permutation plus up to two
+                // keys to `reifiers_ins`. Check before mutation, while the validated
+                // transaction remains in memory.
                 let held = super::history_limited::preparation_mutation_bytes(delta)
                     .saturating_add(buffers);
                 limit.check(held)?;
-                spo.contains_limited(cache, &Perm::Spo.to_key(&q), &limit.read_limit(), held)?
+                held
+            } else {
+                0
+            };
+            let in_base = if C::ACCOUNTS {
+                spo.contains_with(cache, &Perm::Spo.to_key(&q), limit, held)?
             } else {
                 spo.contains(cache, &Perm::Spo.to_key(&q))?
             };
-            apply(delta, &q, rec[0] == WAL_INSERT, in_base);
+            apply_with(
+                generation,
+                delta,
+                &q,
+                rec[0] == WAL_INSERT,
+                in_base,
+                limit,
+                held,
+            )?;
             records += 1;
             if Stride::<0x1_0000>::due::<C>(records) {
                 limit.check_delta(delta)?;
@@ -1324,7 +1438,15 @@ pub(crate) fn apply_backward<C: Control>(
         };
         match opened {
             Some(Ok((s, _, _, flags))) if s == *seq => {
-                configuration_records(&fwd, version, flags)?;
+                configuration_records_with(
+                    &fwd,
+                    version,
+                    flags,
+                    limit,
+                    delta_bytes(delta)
+                        .saturating_add(held_buffers)
+                        .saturating_add(fwd.capacity() as u64),
+                )?;
             }
             Some(Ok((s, _, _, _))) => {
                 return Err(corrupt(format!("found commit {s} where {seq} ends")));
@@ -1345,16 +1467,29 @@ pub(crate) fn apply_backward<C: Control>(
                 continue;
             }
             let q = record_quad(r);
-            let in_base = if C::ACCOUNTS {
+            let held = if C::ACCOUNTS {
                 let held = super::history_limited::preparation_mutation_bytes(delta)
                     .saturating_add(held_buffers)
                     .saturating_add(fwd.capacity() as u64);
                 limit.check(held)?;
-                spo.contains_limited(cache, &Perm::Spo.to_key(&q), &limit.read_limit(), held)?
+                held
+            } else {
+                0
+            };
+            let in_base = if C::ACCOUNTS {
+                spo.contains_with(cache, &Perm::Spo.to_key(&q), limit, held)?
             } else {
                 spo.contains(cache, &Perm::Spo.to_key(&q))?
             };
-            apply(delta, &q, r[0] != WAL_INSERT, in_base);
+            apply_with(
+                generation,
+                delta,
+                &q,
+                r[0] != WAL_INSERT,
+                in_base,
+                limit,
+                held,
+            )?;
             records += 1;
             if Stride::<0x1_0000>::due::<C>(records) {
                 limit.check_delta(delta)?;
@@ -1845,7 +1980,6 @@ mod tests {
             {
                 let mut history = store.history.as_ref().unwrap().lock();
                 history.cache.clear();
-                history.settle();
             }
             let (ordinary, expected) = store.snapshot_at(&at, &Default::default()).unwrap();
             let mut ordinary_quads = Vec::new();
@@ -2184,5 +2318,129 @@ mod tests {
         )
         .unwrap();
         assert_eq!(n, total);
+    }
+
+    #[test]
+    fn wal_cursor_next_with_polls_post_crc_configuration_and_control_compaction() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        struct PostCrcControl {
+            options: crate::history::HistoryOptions,
+            after_crc: Arc<AtomicBool>,
+            post_crc_checks: AtomicUsize,
+            cancel_on_post_crc_check: Option<usize>,
+        }
+
+        impl Control for PostCrcControl {
+            const CHECKS: bool = true;
+            const ACCOUNTS: bool = true;
+
+            fn check(&self, _bytes: u64) -> Result<()> {
+                if self.after_crc.load(Ordering::Relaxed) {
+                    let n = self.post_crc_checks.fetch_add(1, Ordering::Relaxed) + 1;
+                    if self.cancel_on_post_crc_check.is_some_and(|at| n >= at) {
+                        return Err(Error::Cancelled);
+                    }
+                }
+                Ok(())
+            }
+
+            fn remaining(&self) -> u64 {
+                u64::MAX
+            }
+
+            fn read_limit(&self) -> crate::history::ReadLimit<'_> {
+                crate::history::ReadLimit {
+                    options: &self.options,
+                    memory: None,
+                    held: 0,
+                }
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("wal.log");
+        let log = open_for_append(&path, crate::formats::WAL_CONTROL_VERSION).unwrap();
+        let ops: Vec<(u8, [Id; 4])> = (0..5_000u64)
+            .map(|i| (WAL_INSERT, [Id(i + 1), Id(2), Id(3), Id::DEFAULT_GRAPH]))
+            .collect();
+        let frame = crate::control::Frame {
+            seq: 1,
+            follows: 1,
+            time_ms: 0,
+            ops: vec![crate::control::Op::Put(
+                b"jobs/a".to_vec().into(),
+                b"1".to_vec().into(),
+            )],
+        }
+        .encode()
+        .unwrap();
+        let seal = Seal {
+            seq: 1,
+            timestamp_ms: 100,
+            kind: CommitKind::Update,
+            flags: 0,
+            unfenced: 0,
+        };
+        let encoded = encode_txn_with_control(
+            &ops,
+            &frame,
+            crate::history::ConfigurationBinding::LegacyUnbound,
+            0,
+            seal,
+        )
+        .unwrap();
+        let mut alloc = WAL_REC as u64;
+        write_commit(&log, WAL_REC as u64, &mut alloc, &encoded, 64 << 10).unwrap();
+        log.sync_data().unwrap();
+
+        let run = |cancel_on: Option<usize>| {
+            let after_crc = Arc::new(AtomicBool::new(false));
+            let observer = {
+                let after_crc = after_crc.clone();
+                Arc::new(move |_seq: u64, processed: usize, total: usize| {
+                    if processed == total {
+                        after_crc.store(true, Ordering::Relaxed);
+                    }
+                })
+            };
+            let ctl = PostCrcControl {
+                options: Default::default(),
+                after_crc,
+                post_crc_checks: AtomicUsize::new(0),
+                cancel_on_post_crc_check: cancel_on,
+            };
+            let mut cursor = WalCursor::open_with(&path, p(0, 0), &ctl, 0).unwrap();
+            let res = commit::with_wal_crc_observer(observer, || {
+                cursor
+                    .next_with(&ctl, 0)
+                    .map(|opt| opt.map(|(s, d, _)| (s, d.len())))
+            });
+            (res, ctl.post_crc_checks.load(Ordering::Relaxed))
+        };
+
+        // `replay_crc_limited` performs 2 checks after the final `observe_wal_crc` chunk.
+        // With 5,000 quad records + control records, the post-CRC configuration scan and
+        // control compaction passes must add multiple bounded-stride polls beyond those 2.
+        let (ok_res, total_post_crc_checks) = run(None);
+        assert_eq!(ok_res.unwrap(), Some((1, ops.len() * WAL_REC)));
+        assert!(
+            total_post_crc_checks >= 8,
+            "expected bounded-stride polls across both post-CRC passes, saw {total_post_crc_checks}"
+        );
+
+        // Cancelling on the 3rd check after final CRC chunk hits `configuration_records_with`.
+        let (cfg_cancel, _) = run(Some(3));
+        assert!(
+            matches!(cfg_cancel, Err(Error::Cancelled)),
+            "expected Cancelled during post-CRC configuration scan, got {cfg_cancel:?}"
+        );
+
+        // Cancelling on the last post-CRC check hits the control-compaction pass / completion.
+        let (compact_cancel, _) = run(Some(total_post_crc_checks));
+        assert!(
+            matches!(compact_cancel, Err(Error::Cancelled)),
+            "expected Cancelled during post-CRC control compaction, got {compact_cancel:?}"
+        );
     }
 }

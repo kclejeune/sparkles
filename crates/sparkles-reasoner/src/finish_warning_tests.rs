@@ -57,67 +57,69 @@ fn invoke_finish(
     resolved_warnings: Vec<String>,
     opts: &ReasonOptions,
 ) -> anyhow::Result<ReasonReport> {
-    let mut txn = store.write();
-    let snap = txn.base().clone();
-    let mut resolved = inputs::resolve(&snap, &Inputs::default());
-    resolved.warnings = resolved_warnings;
-    let mut ids = [Id::UNDEF; 4];
-    for (slot, iri) in ids
-        .iter_mut()
-        .zip(["urn:new", "urn:q", "urn:b", INFERRED_GRAPH])
-    {
-        *slot = txn
-            .intern(&Term::NamedNode(NamedNode::new_unchecked(iri)))
-            .unwrap();
-    }
-    assert!(
-        txn.insert(ids).unwrap(),
-        "an actual new inference is pending"
-    );
-    let prior = snap
-        .lookup_iri(INFERRED_GRAPH)
-        .map_or(0, |g| snap.scan_keys(Perm::Gspo, &[g.0]).unwrap().len());
-    let done = Done {
-        rule_groups: Vec::new(),
-        closure: None,
-        witnesses: None,
-        budget: budget.clone(),
-        base_scans: 0,
-        threads: 1,
-        generalized: FxHashSet::default(),
-        generalized_saved: None,
-        written: Written {
-            added: 1,
-            inferred: prior as u64 + 1,
-            ..Default::default()
-        },
-        rules: 1,
-        iterations: 1,
-        warnings,
-        final_warnings: None,
-        method: Method::Full,
-        fallback: None,
-        changes: None,
-    };
-    let exec = pool::Exec::admit(Some(1), None, None)?;
-    finish(
-        &exec,
-        store,
-        txn,
-        &snap,
-        &Profile::RdfsSimple,
-        &Extras::default(),
-        0,
-        &resolved,
-        Incremental { since: None, cache },
-        opts,
-        &contract::ContractControls::default(),
-        Instant::now(),
-        done,
-        Laps::new(Instant::now()),
-        None,
-    )
-    .map(|o| o.report)
+    run_materialization(opts, |exec| {
+        let mut txn = store.write();
+        let snap = txn.base().clone();
+        let mut resolved = inputs::resolve(&snap, &Inputs::default());
+        resolved.warnings = resolved_warnings;
+        let mut ids = [Id::UNDEF; 4];
+        for (slot, iri) in ids
+            .iter_mut()
+            .zip(["urn:new", "urn:q", "urn:b", INFERRED_GRAPH])
+        {
+            *slot = txn
+                .intern(&Term::NamedNode(NamedNode::new_unchecked(iri)))
+                .unwrap();
+        }
+        assert!(
+            txn.insert(ids).unwrap(),
+            "an actual new inference is pending"
+        );
+        let prior = snap
+            .lookup_iri(INFERRED_GRAPH)
+            .map_or(0, |g| snap.scan_keys(Perm::Gspo, &[g.0]).unwrap().len());
+        let done = Done {
+            rule_groups: Vec::new(),
+            closure: None,
+            witnesses: None,
+            budget: budget.clone(),
+            base_scans: 0,
+            threads: 1,
+            generalized: FxHashSet::default(),
+            generalized_saved: None,
+            written: Written {
+                added: 1,
+                inferred: prior as u64 + 1,
+                ..Default::default()
+            },
+            rules: 1,
+            iterations: 1,
+            warnings,
+            final_warnings: None,
+            method: Method::Full,
+            fallback: None,
+            changes: None,
+        };
+        finish(
+            exec,
+            store,
+            txn,
+            &snap,
+            &Profile::RdfsSimple,
+            &Extras::default(),
+            0,
+            &resolved,
+            Incremental { since: None, cache },
+            opts,
+            &contract::ContractControls::default(),
+            Instant::now(),
+            done,
+            Laps::new(Instant::now()),
+            None,
+            |_, _, _| Ok(()),
+        )
+        .map(|o| o.report)
+    })
 }
 
 fn assert_unpublished(

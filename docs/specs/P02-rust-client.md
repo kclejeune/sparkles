@@ -49,7 +49,7 @@ cannot use. This spec adds `crates/sparkles-client`, a library that speaks the S
 5. **Authentication as the server accepts it.** The client sends HTTP Basic, API tokens,
    OIDC access tokens and the token saved by `sparkles auth login`
    ([C09](C09-dataset-access-control.md)).
-6. **Robust by default.** Requests are retried with backoff when the server says so, as
+6. **Retries and timeouts by default.** Requests are retried with backoff when the server says so, as
    `Retry-After` and the RateLimit fields of the rate limiter tell it to. A write is
    retried only when the server refused it before doing any work. Calls take a deadline
    and a cancellation token.
@@ -376,7 +376,7 @@ code.
 ## 7. Testing
 
 - **Contract.** The test of §2 against `docs/openapi.json`.
-- **Against a server.** `crates/sparkles-server/tests/rust_client.rs` starts `sparkles
+- **Against a server.** `crates/sparkles-server/tests/integration/rust_client.rs` starts `sparkles
   serve` on a port in 5540–5559, as `cli_tools.rs` does, and runs the acceptance
   examples below through the async API and the blocking facade. It lives in the server
   crate because that is where the binary is built. The client crate is only a
@@ -525,7 +525,7 @@ layout of §3.
 - `tests/retries.rs` runs A11 and the other rules of §4.8 against an axum mock on a port
   in 5550–5559, together with deadlines and cancellation of a stalled result stream and
   the token refresh after a `401`.
-- `crates/sparkles-server/tests/rust_client.rs` runs A1 to A10 through the async API
+- `crates/sparkles-server/tests/integration/rust_client.rs` runs A1 to A10 through the async API
   against `sparkles serve` on a port in 5540–5544, and A9 and A12 through the blocking
   facade against a server with an auth configuration on a port in 5545–5549.
 - `tests/cli_auth.rs` passes unchanged with the shared credentials module.

@@ -1,6 +1,6 @@
 # C30: Resource catalog
 
-> **Status:** partially implemented (Phase 1).
+> **Status:** implemented in part (Phases 1 and 2).
 >
 > **Roadmap:** [item 458](../../ROADMAP.md) holds this work. Each candidate phase below gets
 > its own numbered roadmap item when it is ready to start, and the items already numbered
@@ -61,7 +61,7 @@ Vocabularies are per server.
 
 **Overlays on mirrors.** Let an owned dataset pin a mirror and add graphs, first as a branch of the mirror upgraded by merging the new upstream, later as a union view over a multi-base reference. It allows local additions without forking upstream.
 
-**Source update monitoring.** Check ETag, Last-Modified or Databus and OBO version IRIs on a schedule, notify through C21 and optionally fetch under a pin policy. It keeps catalogued sources current. It depends on item 339.
+**Source update monitoring.** Check ETag, Last-Modified or Databus and OBO version IRIs on a schedule, notify through C21 and optionally fetch under a pin policy. It keeps catalogued sources current. It uses the [delivered job and schedule substrate](../C26-durable-jobs-and-delivery.md#outcome) and needs a catalog-specific consumer.
 
 **Per-server vocabulary scope.** Record in a spec Outcome why a vocabulary shared across datasets is not adopted (lifecycle coupling, renumbering, term-existence leak, format blast radius). Sharing one vocabulary across datasets would couple their lifecycles, force renumbering, leak which terms exist and widen the reach of a format change, so each dataset keeps its own.
 
@@ -124,7 +124,8 @@ route.
 
 Obligations propagate through references. The obligations of a version are its own
 licence and, transitively, the licences of the versions it imports. Each graph of a
-dataset version adds the obligations of its source versions. The class of a graph is the
+dataset version adds the obligations of its source versions. The dataset's own
+obligations apply to every graph, including the default graph. The class of a graph is the
 most restrictive class among its obligations, in the order open, attribution,
 share-alike, restricted and unknown. `GET /$/resources/{id}/license` reports the
 obligations of a version for each graph, whether the data is redistributable and the
@@ -134,9 +135,38 @@ text, with each licence, its attribution, its URL and the graphs it covers.
 The gate is `serve --license-policy`, which is `warn` by default. Under `warn`, a version
 that is not redistributable gets the verdict `warn`. Only `enforce`, which the operator
 sets explicitly, gives the verdict `refuse`. A restricted resource without acceptance is
-always reported. The export and publication surfaces apply this verdict in item 525,
-since the dump, Graph Store downloads, shared backups, git export in item 460 and
-linked-data publication in item 461 each need their own refusal.
+always reported. Acceptance permits a restricted source to be loaded. Its
+redistribution verdict remains restricted. Open, attribution and share-alike records
+allow redistribution with their recorded obligations. Attribution text is optional
+in the catalog and, when supplied, appears in the administrator's NOTICE.
+
+The gate covers Graph Store downloads, N-Quads dumps, repository backup creation,
+Git export and canonical tree writes, hosted IRI negotiation, and ontology and resource
+HTML documentation and static export. HTTP responses in warn mode carry
+`Sparkles-License-Warning: license-policy-warning`. Enforce mode answers
+`403` with code `license-policy-refused`. The response gives no catalog identifiers.
+Offline commands accept the same two policies and write one warning to standard error.
+A Graph Store client can request enforcement with `Sparkles-License-Policy: enforce`.
+Backup policy runs apply the verdict to each dataset they capture.
+
+Read routes apply permissions before checking the data they can send. They combine
+matching catalog declarations with pins from the latest verified whole-graph source
+replacement at the selected snapshot. A later load of another graph leaves those pins
+in force. A fork uses its ancestor cut from main, and a branch that merges or replays
+after its fork checks retained main manifests through main's head. At a merge or replay,
+any graph with a retained source manifest at or before the break has unknown provenance
+until a new verified replacement settles it. Read routes need a verified manifest to
+attribute source terms to a graph. If pruning or in-memory commit-ring eviction removes the commit annotation, the gate
+can still apply catalog declarations, and item 1391 tracks retaining source provenance
+past pruning. If a retained manifest sidecar is unreadable before the selected graphs are
+settled, the server logs a warning and fails closed on unresolved visible data instead of
+falling back to an older manifest. Per-commit Git exports check the selected range.
+Repository backup creation also checks older source manifests because a backup can
+carry earlier data and source records.
+
+Catalog search and the OLS4 JSON discovery routes follow item 1470. Offline
+repository-to-repository copies follow item 1471. Those copies currently check neither
+catalog declarations nor Phase 2 manifests retained inside a backup.
 
 ### Description in DCAT 3, PROV-O, SPDX, VANN and VoID
 
@@ -209,9 +239,63 @@ format test writes a file of format 2 and checks that every route refuses it and
 the file is unchanged. The OpenAPI description, the generated client types and
 `api-compat.py --check-manifest` cover the new routes.
 
-The phase meets the third acceptance gate for the verdict. Licence verdicts warn by
-default and refuse only under `--license-policy enforce`, and the surfaces that act on
-the verdict are item 525. The first two gates need the source store and stay open.
+The phase meets the third acceptance gate for the verdict. Item 525 adds router and
+CLI coverage for warning, refusal and permissive data. The tests also check that a
+graph outside the authorized response cannot affect the verdict, and that an earlier
+source remains relevant on a fork and in an exported history. The first two gates
+need the source store and stay open.
+
+## Phase 2: verified source loads and vocabulary policies
+
+A versioned recipe resolves pinned catalog records and file patterns into a sorted
+load plan. Each distribution has a raw SHA-256 digest and may have a byte size. The
+server stages downloads under the data directory using its outbound destination and
+redirect checks. It enforces a six-hour and 64 GiB limit on the downloads of one
+request alongside any lower update deadline and upload ceiling. The request yields
+between chunks and cancel or shutdown aborts a pending network read. Startup removes
+abandoned staging files. A load refuses restricted terms without recorded acceptance,
+including restrictions inherited from the selected versions' imports.
+
+Recipes target named graphs outside `urn:x-sparkles:` and accept single-graph RDF
+formats only. Each load verifies every source before starting a replace-mode write.
+The writer applies validation, storage admission and graph protection and publishes
+the listed replacements in one commit. Explicit prefix bindings use the same prefix
+layer, locks and limits as loads. An existing different binding refuses the load.
+
+The commit records a digest of its load manifest. The versioned manifest names the
+authoring dataset, the recipe, the resolved distribution URLs and digests and the
+original commit on reload. The manifest is persisted before publication, and only a
+commit with its matching annotation exposes it. Persistent backups capture manifests
+through their commit cut. Startup sweeps files with no retained annotation. The reader
+refuses unrecognized manifest formats before interpreting their fields. A reload
+recalculates the plan from the catalog and verifies the original checksums again.
+
+An import lock gives the root and a sorted set of transitive pins. Version digest
+format 1 hashes UTF-8 compact JSON. The tuple contains the tag
+`sparkles-version-digest-1`, version string, a four-element tuple of version IRI,
+snapshot, issue date and notes, a three-element tuple of licence expression, class
+and URL, sorted distributions as URL, media type, size and raw digest tuples, sorted
+resource/version import pairs, and sorted graph/source-pin pairs. Absent scalar fields
+are JSON null. Stamps and mutable resource descriptions are outside the digest. A
+diamond that pins distinct versions of one resource reports a conflict. The lock
+verifier compares the complete closure and each digest.
+
+The dataset manager previews public metadata supplied by the operator. It reads OBO
+Foundry and Bioregistry JSON, LOV vocabulary metadata, CKAN package metadata, Databus
+SPARQL SELECT results, DCAT Turtle and the declarative file and graph fields of a
+Qleverfile. It treats metadata and Qleverfile strings as data and registers sources
+only through a separate catalog write. Versioned example records are kept in the
+[curated catalog](../../examples/resource-catalog/README.md).
+
+A bundle assigns each pinned vocabulary version its own stable graph and includes the
+namespaces of its imported vocabularies. Vocabulary policies mint IRIs by a label
+slug, UUID, ULID or a padded sequence, with per-principal ranges for OBO identifiers.
+The main-branch writer tests for the IRI in its term dictionary while holding the
+write lock and records it in the vocabulary's dedicated reservation graph. The
+dictionary can retain a deleted term until compaction, so that term can still block
+a mint. A reservation that remains in the graph survives compaction. Item 81 provides
+the managed-graph protection needed to reserve identifiers against general graph
+edits and deletions.
 
 ## Dependencies
 
@@ -257,24 +341,48 @@ List identifiers and checksum terms. The licence table classifies SPDX License L
 identifiers by the terms of their licence texts. No Fluree source or documentation was
 used, and no code from another project is copied.
 
+The Phase 2 harvesters use the published OBO Foundry and Bioregistry registry exports,
+LOV vocabulary API, CKAN Action API, Databus data-download guide, DCAT 3 and Qleverfile
+settings documentation. The curated records link their publisher sources.
+
 ## Outcome
 
-Phase 1 has shipped. [Item 458](../../ROADMAP.md) keeps the remaining phases.
+[Catalog model and vocabulary policies](#phase-1-catalog-model-licences-and-vocabularies)
+and [verified source loads](#phase-2-verified-source-loads-and-vocabulary-policies)
+are available. [Item 458](../../ROADMAP.md) keeps the source store, mirrors and
+monitoring open. The [X18 compose path](../X18-fragment-composition/README.md)
+remains planned.
+Phase 2 meets the reproducible load gate for the supported pinned URL sources. It uses
+the outbound policy and verifies raw digests. Interrupted transfers restart from
+byte zero under item 1390, so the download-resume acceptance gate remains open.
+Load manifests follow the dataset's retained commit annotations. Item 1391 tracks
+a current manifest that remains available after pruning. Declarations and accepted
+restricted terms are checked before fetching and rechecked before the writer starts.
 
-The server keeps the catalog in `resources.json`, format 1, which `sparkles::formats`
-registers as a server settings file. The code is `crates/sparkles-server/src/resources`.
+The content-addressed source store, automated updates, immutable mirrors and fragment
+composition follow items 61, 339, 81 and 455. The source manager accepts registered
+HTTP and HTTPS distributions. Credentialed provider ingestion, storage accounting,
+cross-dataset term usage, full deprecation lifecycle and branch proposals with gate
+results remain under item 458 and its dependencies.
+
+The server keeps the catalog in `resources.json`, which `sparkles::formats`
+registers as a server settings file. Basic records use format 1, version IRI or
+snapshot fields use format 2, and IRI policies use format 3. The code is `crates/sparkles-server/src/resources`.
 The model, the licences, the propagation of obligations, the NOTICE, the DCAT
 description, the vocabulary header read and the prefix install follow the plan above.
 The header read runs through `CallerContext::read_options`, so it meets the server's
 query timeout and budgets. The install writes through the prefixes settings kind. The
-catalog reads its file on each request under one lock, which keeps it current after an
-operator edits the file and costs one parse of at most 16 MiB per request. That is
-small for an administrative catalog of at most 4,096 resources.
+administrative routes read the file under one lock and parse at most 16 MiB per
+request. Export checks on Unix reuse one parsed catalog while the file's identity
+and timestamps match, so they also pick up operator edits. Commit catalogs index the
+sequence numbers of retained merges, cherry-picks and reverts in memory, adding one
+sequence number per break. Replays are found through the merge records the store
+already keeps in memory.
 
-A version of a dataset resource records its graphs and their sources by hand in this
-phase. Recording them when data is loaded, and reloading from sources, belong to the load
-manifest phase, which needs the source store for reload. The licence gate reports its
-verdict, and the export and publication routes apply it under item 525. The Croissant
+A version of a dataset resource can record its graphs and their sources by hand.
+Phase 2 can also load that record as a recipe and record its provenance automatically.
+Item 525 applies the licence verdict to dumps, downloads, repository backup creation,
+Git export and linked-data documents. The Croissant
 export is item 526. Only server administrators read the catalog, and a filtered read
 for dataset administrators belongs to the dataset manager phase.
 

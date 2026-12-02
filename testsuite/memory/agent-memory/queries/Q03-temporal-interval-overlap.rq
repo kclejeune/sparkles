@@ -1,0 +1,55 @@
+# Q03: Half-open valid-time interval overlap query over [?validFrom, ?validTo)
+# following C27 temporal-overlapping-claims.rq semantics with an offline ?asOf cutoff.
+#
+# Portable invocation: prepend an outer VALUES clause inside WHERE, for example:
+#   VALUES (?asOf ?validFrom ?validTo ?policy) {
+#     ("2026-03-05T00:00:00Z"^^xsd:dateTime
+#      "2026-02-01T00:00:00Z"^^xsd:dateTime
+#      "2026-03-01T00:00:00Z"^^xsd:dateTime
+#      "all")
+#   }
+# Note: Static ev:firstAvailableAt filtering is an offline fixture model. Live C27
+# as-known execution selects a retained commit and authenticates availability there.
+PREFIX ev: <urn:x-sparkles:evidence:>
+PREFIX vt: <urn:x-sparkles:valid-time:>
+PREFIX g: <urn:x-sparkles:demo:agent-memory:graph:>
+PREFIX prov: <http://www.w3.org/ns/prov#>
+PREFIX xsd: <http://www.w3.org/2001/XMLSchema#>
+
+SELECT ?claim ?revision ?verdict ?normalizationStatus
+WHERE {
+  FILTER(?validFrom < ?validTo)
+  FILTER(REGEX(STR(?asOf), "(Z|[+-][0-9]{2}:[0-9]{2})$"))
+  FILTER(REGEX(STR(?validFrom), "(Z|[+-][0-9]{2}:[0-9]{2})$"))
+  FILTER(REGEX(STR(?validTo), "(Z|[+-][0-9]{2}:[0-9]{2})$"))
+  GRAPH g:sources-public {
+    ?revision a ev:SourceRevision ;
+      ev:firstAvailableAt ?firstAvailableAt .
+  }
+  FILTER(?firstAvailableAt <= ?asOf)
+  GRAPH g:proposals-public {
+    ?claim a ev:Claim ;
+      prov:wasDerivedFrom ?revision .
+    OPTIONAL {
+      ?claim vt:validDuring ?interval .
+      OPTIONAL { ?interval vt:normalization/vt:status ?status }
+      OPTIONAL { ?interval vt:start/vt:kind ?sk }
+      OPTIONAL { ?interval vt:end/vt:kind ?ek }
+      OPTIONAL { ?interval vt:start/vt:earliest ?s0 }
+      OPTIONAL { ?interval vt:start/vt:latest ?s1 }
+      OPTIONAL { ?interval vt:end/vt:earliest ?e0 }
+      OPTIONAL { ?interval vt:end/vt:latest ?e1 }
+    }
+  }
+  BIND(COALESCE(?status, vt:Missing) AS ?normalizationStatus)
+  BIND(IF(?normalizationStatus != vt:Normalized, "unknown",
+    IF(COALESCE((?sk = vt:Known && ?s0 >= ?validTo) || (?ek = vt:Known && ?e1 <= ?validFrom), false), "outside",
+      IF(!BOUND(?sk) || !BOUND(?ek) || ?sk = vt:Unknown || ?ek = vt:Unknown, "unknown",
+        IF(COALESCE((?sk = vt:Unbounded || (?sk = vt:Known && ?s1 < ?validTo)) && (?ek = vt:Unbounded || (?ek = vt:Known && ?validFrom < ?e0)), false), "definite", "possible")))) AS ?verdict)
+  FILTER(?policy = "all" ||
+    (?policy = "definiteOnly" && ?verdict = "definite") ||
+    (?policy = "possibleOrDefinite" && ?verdict IN ("possible", "definite")) ||
+    (?policy = "outsideOnly" && ?verdict = "outside") ||
+    (?policy = "unknownOnly" && ?verdict = "unknown"))
+}
+ORDER BY ?claim

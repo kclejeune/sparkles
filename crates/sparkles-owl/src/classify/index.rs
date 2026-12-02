@@ -11,14 +11,29 @@
 //! incremental run can keep the contexts it does not touch.
 
 use super::data::{DataVal, Ranges};
+use super::dtcheck::atoms::{DtKey, DtRun, DtTable};
+use super::dtcheck::range::{Ranges as DtRanges, Rid};
 use crate::model::*;
 use crate::vocab;
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::cell::Cell;
 use std::collections::BTreeSet;
 
+mod patch;
+#[cfg(test)]
+pub(super) use patch::{
+    CHECK_CHANGED, COUNTS_BUILD_REFUSALS, PATCH_ADMITTED, PATCH_BUDGET_REFUSALS, PATCH_MISS,
+    PATCH_POLLS, PATCH_REFUSE, PREFLIGHT_POLLS, REREAD_POLLS, REREAD_REFUSE,
+};
+pub(super) use patch::{Edit, Miss, Patched};
+
 /// An interned class expression.
 pub type Ex = u32;
+
+/// The bytes that [`Interner::core_bytes`] counts for each slot of the node table, with
+/// its entry in the map.
+pub const NODE_BYTES: usize = 40;
+
 /// An interned role: an object property, a data property or a role the chain
 /// normalization introduces.
 pub type Role = u32;
@@ -44,6 +59,13 @@ pub enum Node {
     /// [`Interner::vals`]. A data value has no successors, so it needs no context: the
     /// index gives a positive restriction its consequences as told subsumers.
     DataSome(Role, u32),
+    /// a data restriction over a property of a checker component, by its index in the
+    /// atoms of [`Interner::dt`] (F24, "The datatype checker")
+    DtAtom(u32),
+    /// a told subsumer of the checker's body atoms, by its expression, which the index
+    /// tells the subsumer so that a context re-evaluates the atoms' components when it
+    /// gains the subsumer
+    DtFire(Ex),
     /// Only in the interner of a chunk of a parallel normalization: an intersection, by
     /// its index in [`Interner::ands`]. Its binary form depends on the order of the
     /// operands' ids, so it waits for the ids of the merged interner.
@@ -168,6 +190,29 @@ impl<T: Named> Names<T> {
             + self.table.capacity() * 5
     }
 
+    /// Logical input-size measure of the table, independent of allocator capacities.
+    pub fn logical_bytes(&self) -> usize {
+        self.items.len() * (std::mem::size_of::<T>() + 8 + 5)
+    }
+
+    /// Exact retained heap bytes of this table, including the hashbrown bucket allocation.
+    #[cfg(test)]
+    pub fn exact_bytes(&self) -> usize {
+        self.items
+            .capacity()
+            .saturating_mul(std::mem::size_of::<T>())
+            .saturating_add(
+                self.hashes
+                    .capacity()
+                    .saturating_mul(std::mem::size_of::<u64>()),
+            )
+            .saturating_add(super::dl_clause::hash_table_bytes(
+                self.table.capacity(),
+                std::mem::size_of::<u32>(),
+            ))
+            .saturating_add(self.name_bytes)
+    }
+
     /// Takes the entities and their hashes out, leaving the table empty.
     pub fn take(&mut self) -> (Vec<T>, Vec<u64>) {
         self.table.clear();
@@ -215,6 +260,25 @@ pub type Mapped = (Vec<Ex>, Vec<Role>);
 /// The names and expressions a merge of chunks takes between two calls of its poll.
 pub const POLL_MERGE: usize = if cfg!(test) { 64 } else { 65_536 };
 
+/// The hash of a role's name that [`Interner`] keys by, which [`object_hash`] gives an
+/// object property from its IRI alone.
+fn role_hash(r: &RoleName) -> u64 {
+    use std::hash::BuildHasher;
+    let fx = rustc_hash::FxBuildHasher;
+    match r {
+        RoleName::Object(p) => object_hash(p.as_str()),
+        RoleName::Data(p) => fx.hash_one((1u8, p.as_str())),
+        RoleName::Fresh(n) => fx.hash_one((2u8, *n)),
+        RoleName::Inverse(p) => fx.hash_one((3u8, p.as_str())),
+    }
+}
+
+#[inline]
+fn object_hash(iri: &str) -> u64 {
+    use std::hash::BuildHasher;
+    rustc_hash::FxBuildHasher.hash_one((0u8, iri))
+}
+
 /// The name of a role.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum RoleName {
@@ -242,6 +306,8 @@ pub struct Interner {
     /// the signature
     pub met: Vec<bool>,
     pub individuals: Names<NamedIndividual>,
+    /// for each individual, whether the run's normalization met it
+    pub met_individuals: Vec<bool>,
     /// the data ranges, as lattice elements
     pub vals: Vec<DataVal>,
     val_ids: FxHashMap<DataVal, u32>,
@@ -249,8 +315,17 @@ pub struct Interner {
     val_opaque_bytes: usize,
     /// the opaque data atoms and the datatype definitions of the run
     pub ranges: Ranges,
+    /// the checker's data atoms, kept across runs like [`Interner::vals`]
+    pub dt: DtTable,
+    /// the run's checker components and definitions, while it normalizes, when one
+    /// component is the checker's
+    pub dt_run: Option<Box<DtRun>>,
     pub roles: Vec<RoleName>,
-    role_ids: FxHashMap<RoleName, Role>,
+    /// the id of each name in [`Interner::roles`], by [`role_hash`], so that an object
+    /// property is looked up without a copy of its IRI
+    role_ids: hashbrown::HashTable<Role>,
+    /// owned heap IRI bytes across `RoleName::Object`, `RoleName::Data`, and `RoleName::Inverse`
+    role_name_bytes: usize,
     fresh: u32,
     /// the fresh classes of the Horn normalization
     fresh_classes: u32,
@@ -284,6 +359,84 @@ pub struct Interner {
     and_ids: FxHashMap<(Vec<Ex>, bool), u32>,
     /// the operands of [`Interner::ands`], counted twice, once for the table's key
     and_ops: usize,
+    /// Optional canonical individual map shared across the main interner and parallel
+    /// chunk interners via `Arc` (item 1061 phase 2 constant merging).
+    pub canon: Option<std::sync::Arc<CanonMap>>,
+}
+
+/// Exact heap allocation size of an `Arc<T>`'s `ArcInner<T>` control block and payload,
+/// accounting for both atomic reference counts and target alignment.
+#[cfg(test)]
+pub fn arc_payload_bytes<T>() -> Option<usize> {
+    let header = std::alloc::Layout::array::<std::sync::atomic::AtomicUsize>(2).ok()?;
+    let (layout, _) = header.extend(std::alloc::Layout::new::<T>()).ok()?;
+    Some(layout.pad_to_align().size())
+}
+
+/// Clones `n` into a fresh `NamedIndividual` whose backing `String` has exact capacity
+/// equal to its byte length.
+pub fn exact_individual(n: &NamedIndividual) -> NamedIndividual {
+    NamedIndividual::new(n.as_str().to_owned())
+}
+
+/// Immutable canonical individual map shared across the main `Interner` and parallel
+/// chunk interners via `Arc`, carrying exact retained and logical byte sizes for
+/// Item 1291 memory accounting. Each representative string is stored once in `reps`.
+pub struct CanonMap {
+    reps: Vec<NamedIndividual>,
+    map: FxHashMap<NamedIndividual, u32>,
+    generated_hub: Option<NamedIndividual>,
+    owned_bytes: usize,
+    logical_bytes: usize,
+}
+
+impl CanonMap {
+    #[cfg(test)]
+    pub fn new_from_parts(
+        reps: Vec<NamedIndividual>,
+        map: FxHashMap<NamedIndividual, u32>,
+        generated_hub: Option<NamedIndividual>,
+        owned_bytes: usize,
+        logical_bytes: usize,
+    ) -> Self {
+        Self {
+            reps,
+            map,
+            generated_hub,
+            owned_bytes,
+            logical_bytes,
+        }
+    }
+
+    #[inline]
+    pub fn generated_hub(&self) -> Option<&NamedIndividual> {
+        self.generated_hub.as_ref()
+    }
+
+    #[inline]
+    pub fn get(&self, i: &NamedIndividual) -> Option<&NamedIndividual> {
+        self.map.get(i).map(|&r| &self.reps[r as usize])
+    }
+
+    #[inline]
+    #[cfg(test)]
+    pub fn len(&self) -> usize {
+        self.map.len()
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = (&NamedIndividual, &NamedIndividual)> + '_ {
+        self.map.iter().map(|(k, &r)| (k, &self.reps[r as usize]))
+    }
+
+    #[inline]
+    pub fn owned_bytes(&self) -> usize {
+        self.owned_bytes
+    }
+
+    #[inline]
+    pub fn logical_bytes(&self) -> usize {
+        self.logical_bytes
+    }
 }
 
 /// What a run of fresh classes is made for, which names them across the runs over one
@@ -309,7 +462,55 @@ pub enum Scope {
 const SCOPE_BYTES: usize = 48;
 
 /// The expressions that [`Index::changed`] compares between two polls of its stop.
-const POLL_CHANGED: usize = 4096;
+pub(super) const POLL_CHANGED: usize = 4096;
+
+#[inline]
+pub(super) fn tick_changed(ticks: &mut usize, stop: &dyn Fn() -> bool) -> bool {
+    *ticks += 1;
+    if *ticks >= POLL_CHANGED {
+        *ticks = 0;
+        stop()
+    } else {
+        false
+    }
+}
+
+pub(super) fn slice_eq_poll<T: PartialEq>(
+    a: &[T],
+    b: &[T],
+    ticks: &mut usize,
+    stop: &dyn Fn() -> bool,
+) -> Option<bool> {
+    slice_eq_with_poll(a, b, ticks, &|| if stop() { Err(()) } else { Ok(()) }).ok()
+}
+
+pub(super) fn slice_eq_with_poll<T: PartialEq, E>(
+    a: &[T],
+    b: &[T],
+    ticks: &mut usize,
+    poll: &impl Fn() -> Result<(), E>,
+) -> Result<bool, E> {
+    if a.len() != b.len() {
+        return Ok(false);
+    }
+    let mut i = 0;
+    while i < a.len() {
+        let step = POLL_CHANGED.saturating_sub(*ticks).max(1);
+        let end = (i + step).min(a.len());
+        // Charge the chunk even if it differs near the end.
+        let equal = a[i..end] == b[i..end];
+        *ticks += end - i;
+        i = end;
+        if *ticks >= POLL_CHANGED {
+            *ticks = 0;
+            poll()?;
+        }
+        if !equal {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
 
 struct ValueInsertionPlan {
     vector_capacity: usize,
@@ -326,11 +527,21 @@ fn next_value_capacity(len: usize, capacity: usize) -> Option<usize> {
 }
 
 impl Interner {
+    /// Bytes allocated by [`Interner::ensure_top_bottom`] (`nodes` initial capacity 4 × 40).
+    pub const EMPTY_INIT_BYTES: usize = 4 * 40;
+
     pub fn new() -> Interner {
         let mut i = Interner::default();
-        i.node(Node::Top);
-        i.node(Node::Bottom);
+        i.ensure_top_bottom();
         i
+    }
+
+    /// Initialises `Node::Top` and `Node::Bottom` on a zero-allocation default interner.
+    pub fn ensure_top_bottom(&mut self) {
+        if self.nodes.is_empty() {
+            self.node(Node::Top);
+            self.node(Node::Bottom);
+        }
     }
 
     /// The interner of a chunk of a parallel normalization, with the datatype
@@ -347,6 +558,23 @@ impl Interner {
         self.checked_data_bytes().unwrap_or(usize::MAX)
     }
 
+    /// Logical data-value storage estimate, independent of allocator capacities.
+    pub fn logical_data_bytes(&self) -> usize {
+        let vector = self
+            .vals
+            .len()
+            .saturating_mul(std::mem::size_of::<DataVal>());
+        let table =
+            super::saturate::table_bytes(self.val_ids.len(), std::mem::size_of::<(DataVal, u32)>());
+        let opaque: usize = self
+            .vals
+            .iter()
+            .map(DataVal::logical_owned_bytes)
+            .sum::<usize>()
+            .saturating_mul(2);
+        vector.saturating_add(table).saturating_add(opaque)
+    }
+
     fn checked_data_bytes(&self) -> Option<usize> {
         let vector = self
             .vals
@@ -360,32 +588,81 @@ impl Interner {
             / 7;
         vector
             .checked_add(table)?
-            .checked_add(self.val_opaque_bytes)
+            .checked_add(self.val_opaque_bytes)?
+            .checked_add(self.dt.bytes())
     }
 
-    /// The bytes the interner takes, roughly: each expression with its entry in the
-    /// table, the names with their IRIs, and a chunk's intersections.
-    pub fn bytes(&self) -> usize {
+    /// Exact retained bytes of the shared canonical individual map on the main interner
+    /// (`0` on parallel chunk interners that share the same `Arc`).
+    pub fn canon_bytes(&self) -> usize {
+        if self.chunk {
+            0
+        } else {
+            self.canon.as_ref().map_or(0, |c| c.owned_bytes())
+        }
+    }
+
+    /// O(1) bytes of the interner excluding [`Interner::dt_run`].
+    pub fn core_bytes(&self) -> usize {
         self.data_bytes()
-            + self.nodes.capacity() * 40
+            + self.nodes.capacity() * NODE_BYTES
             + self.classes.bytes()
             + self.classes.name_bytes()
             + self.met.capacity()
             + self.class_nodes.capacity() * 4
             + self.individuals.bytes()
             + self.individuals.name_bytes()
+            + self.met_individuals.capacity()
             + self.individual_nodes.capacity() * 4
             + self.roles.capacity() * 48
+            + self.role_name_bytes
             + self.ands.len() * 80
             + self.and_ops * 4
             + self.scope_bytes()
             + self.prefix_roles.capacity() * 16
     }
 
+    /// Bytes of the immutable `dt_run` tables (`comps` and `defs.map`).
+    pub fn dt_run_static_bytes(&self) -> usize {
+        self.dt_run.as_ref().map_or(0, |r| r.static_bytes())
+    }
+
+    /// Like [`Interner::dt_run_static_bytes`], polling `tick` across component keys,
+    /// datatype definitions and definition range nodes.
+    pub fn dt_run_static_bytes_poll<E>(
+        &self,
+        tick: &mut impl FnMut() -> Result<(), E>,
+    ) -> Result<usize, E> {
+        match &self.dt_run {
+            Some(r) => r.static_bytes_poll(tick),
+            None => Ok(0),
+        }
+    }
+
+    /// O(1) bytes of the mutable `dt_run` conversion memo table.
+    pub fn dt_run_memo_bytes(&self) -> usize {
+        self.dt_run.as_ref().map_or(0, |r| r.memo_bytes())
+    }
+
+    /// The bytes the interner takes, roughly: each expression with its entry in the
+    /// table, the names with their IRIs, and a chunk's intersections.
+    pub fn bytes(&self) -> usize {
+        self.bytes_poll(&mut |_| Ok::<(), std::convert::Infallible>(()))
+            .unwrap_or_else(|e| match e {})
+    }
+
+    /// Like [`Interner::bytes`], polling `tick` across any retained `dt_run` component and
+    /// definition tables.
+    pub fn bytes_poll<E>(&self, tick: &mut impl FnMut(usize) -> Result<(), E>) -> Result<usize, E> {
+        Ok(self.core_bytes()
+            + self.dt_run.as_ref().map_or(Ok(0), |r| r.bytes_poll(tick))?
+            + self.canon_bytes())
+    }
+
     /// Whether a chunk met data ranges or literals, whose ids its merge does not map, so
     /// that the run normalizes on one thread instead.
     pub fn chunk_has_data(&self) -> bool {
-        !self.vals.is_empty() || !self.ranges.opaque.is_empty()
+        !self.vals.is_empty() || !self.ranges.opaque.is_empty() || !self.dt.is_empty()
     }
 
     /// An intersection kept whole in a chunk's interner.
@@ -444,6 +721,11 @@ impl Interner {
             chunks.iter_mut().map(|c| c.individuals.take()).collect(),
             &mut || poll(before),
         )?;
+        for ids in &individuals {
+            for &id in ids {
+                self.mark_met_individual(id);
+            }
+        }
         // the work since the last poll, over all the chunks
         let mut work = 0usize;
         let mut out = Vec::with_capacity(chunks.len());
@@ -477,7 +759,9 @@ impl Interner {
                     Node::Conj(a, b) => self.conj(map[a as usize], map[b as usize]),
                     Node::Exist(r, f) => self.node(Node::Exist(roles[r as usize], map[f as usize])),
                     Node::SelfLoop(r) => self.node(Node::SelfLoop(roles[r as usize])),
-                    Node::DataSome(..) => unreachable!("a chunk with data merges on one thread"),
+                    Node::DataSome(..) | Node::DtAtom(_) | Node::DtFire(_) => {
+                        unreachable!("a chunk with data merges on one thread")
+                    }
                     Node::Forall(..) | Node::AtMost1(..) | Node::Fresh(_) => {
                         unreachable!("the Horn normalization runs on the merged interner")
                     }
@@ -519,26 +803,168 @@ impl Interner {
     }
 
     #[inline]
-    fn mark_met(&mut self, id: u32) {
+    pub(super) fn mark_met(&mut self, id: u32) {
         if self.met.len() <= id as usize {
             self.met.resize(id as usize + 1, false);
         }
         self.met[id as usize] = true;
     }
 
+    #[inline]
+    fn mark_met_individual(&mut self, id: u32) {
+        if self.met_individuals.len() <= id as usize {
+            self.met_individuals.resize(id as usize + 1, false);
+        }
+        self.met_individuals[id as usize] = true;
+    }
+
     fn individual_id(&mut self, i: &NamedIndividual) -> u32 {
-        self.individuals.id(i)
+        let i = self.canon.as_ref().and_then(|m| m.get(i)).unwrap_or(i);
+        let id = self.individuals.id(i);
+        self.mark_met_individual(id);
+        id
     }
 
     /// The role of a name, if the interner has it.
     pub fn role_id(&self, name: &RoleName) -> Option<Role> {
-        self.role_ids.get(name).copied()
+        self.role_ids
+            .find(role_hash(name), |&id| self.roles[id as usize] == *name)
+            .copied()
     }
 
     pub fn len(&self) -> usize {
         self.nodes.len()
     }
 
+    /// Peak additional storage to intern a generic node that has no direct ID table.
+    pub(super) fn generic_node_growth(&self, node: &Node) -> Option<usize> {
+        use super::dl_clause::{next_hash_table_bytes, vec_grow_bound};
+        if self.map.contains_key(node) {
+            return Some(0);
+        }
+        let nodes = vec_grow_bound(&self.nodes)?;
+        let map = if self.map.len() == self.map.capacity() {
+            next_hash_table_bytes(self.map.capacity(), std::mem::size_of::<(Node, Ex)>())?
+        } else {
+            0
+        };
+        nodes.checked_add(map)
+    }
+
+    /// Peak additional storage (covering both physical reallocation overlap and the
+    /// `NODE_BYTES` core-memory model) when inserting one new generic node.
+    pub(super) fn new_node_growth(&self) -> Option<usize> {
+        use super::dl_clause::{next_hash_table_bytes, next_vec_cap, vec_grow_bound};
+        let nodes = if self.nodes.len() == self.nodes.capacity() {
+            let phys = vec_grow_bound(&self.nodes)?;
+            let next = next_vec_cap(self.nodes.capacity(), std::mem::size_of::<Node>())?;
+            let model = next
+                .saturating_sub(self.nodes.capacity())
+                .checked_mul(NODE_BYTES)?;
+            phys.max(model)
+        } else {
+            0
+        };
+        let map = if self.map.len() == self.map.capacity() {
+            next_hash_table_bytes(self.map.capacity(), std::mem::size_of::<(Node, Ex)>())?
+        } else {
+            0
+        };
+        nodes.checked_add(map)
+    }
+
+    /// Peak additional storage to intern `node` (0 when already present in `self.map`).
+    pub(super) fn node_growth_checked(&self, node: &Node) -> Option<usize> {
+        if self.map.contains_key(node) {
+            return Some(0);
+        }
+        self.new_node_growth()
+    }
+
+    /// Peak additional storage for the next [`Interner::fresh_class`] call, including
+    /// active-scope vector growth when the scope allocates a new slot.
+    pub(super) fn fresh_class_growth(&self) -> Option<usize> {
+        if let Some((scope, at)) = self.scope {
+            if let Some(&n) = self.scopes.get(&scope).and_then(|(made, _)| made.get(at)) {
+                return self.node_growth_checked(&Node::Fresh(n));
+            }
+            let made_grow = self
+                .scopes
+                .get(&scope)
+                .map_or(Some(4 * std::mem::size_of::<u32>()), |(made, _)| {
+                    super::dl_clause::vec_grow_bound(made)
+                })?;
+            let scope_grow = made_grow.checked_add(std::mem::size_of::<u32>())?;
+            return scope_grow.checked_add(self.new_node_growth()?);
+        }
+        self.new_node_growth()
+    }
+
+    /// Peak additional storage for [`Interner::scope_axiom`] and [`Interner::begin_scope`]
+    /// on `k` (0 when `k` already owns a scope entry in this interner).
+    pub(super) fn scope_axiom_growth(&self, k: &AxiomKind) -> Option<usize> {
+        use super::dl_clause::next_hash_table_bytes;
+        if self.scope_axioms.contains_key(k) {
+            return Some(0);
+        }
+        let entry = super::held_bytes_of(k)
+            .checked_add(16)?
+            .checked_add(SCOPE_BYTES)?;
+        let ax_map = if self.scope_axioms.len() == self.scope_axioms.capacity() {
+            next_hash_table_bytes(
+                self.scope_axioms.capacity(),
+                std::mem::size_of::<(AxiomKind, (u32, u32))>(),
+            )?
+        } else {
+            0
+        };
+        let sc_map = if self.scopes.len() == self.scopes.capacity() {
+            next_hash_table_bytes(
+                self.scopes.capacity(),
+                std::mem::size_of::<(Scope, (Vec<u32>, u32))>(),
+            )?
+        } else {
+            0
+        };
+        entry.checked_add(ax_map)?.checked_add(sc_map)
+    }
+
+    /// The bytes of the new buffers that [`Interner::reserve_nodes`] makes for `n` more
+    /// nodes, the node table's and its map's, which live beside the old ones while their
+    /// entries move, or `None` on overflow.
+    pub fn nodes_growth_bytes(&self, n: usize) -> Option<usize> {
+        let end = self.nodes.len().checked_add(n)?;
+        let table = if end > self.nodes.capacity() {
+            end.checked_mul(std::mem::size_of::<Node>())?
+        } else {
+            0
+        };
+        let map = super::dl_clause::hash_table_grow_bound(
+            self.map.len(),
+            self.map.capacity(),
+            n,
+            std::mem::size_of::<(Node, Ex)>(),
+        )?;
+        table.checked_add(map)
+    }
+
+    /// Makes room for `n` more nodes in the node table and its map, so that interning
+    /// them moves neither.
+    pub fn reserve_nodes(&mut self, n: usize) {
+        self.nodes.reserve_exact(n);
+        self.map.reserve(n);
+    }
+
+    /// Leaves the node table and its map without spare capacity, so that the next node
+    /// grows both.
+    #[cfg(test)]
+    pub fn shrink_nodes(&mut self) {
+        self.nodes.shrink_to_fit();
+        self.map.shrink_to_fit();
+    }
+
+    // SAFETY: `.text.sparkles_idx` is a valid Linux ELF executable `.text.*` input section.
+    #[cfg_attr(target_os = "linux", unsafe(link_section = ".text.sparkles_idx"))]
     pub fn node(&mut self, n: Node) -> Ex {
         let slot = match n {
             Node::Class(id) => Some((&mut self.class_nodes, id)),
@@ -606,6 +1032,8 @@ impl Interner {
         }
     }
 
+    // SAFETY: `.text.sparkles_idx` is a valid Linux ELF executable `.text.*` input section.
+    #[cfg_attr(target_os = "linux", unsafe(link_section = ".text.sparkles_idx"))]
     pub fn class(&mut self, c: &Class) -> Ex {
         match c.as_str() {
             vocab::OWL_THING => return TOP,
@@ -634,9 +1062,11 @@ impl Interner {
         self.classes.get(c).is_some_and(|id| self.met[id as usize])
     }
 
-    /// Forgets which classes the normalization met, before a run normalizes the axioms.
+    /// Forgets which classes and individuals the normalization met, before a run
+    /// normalizes the axioms.
     pub fn clear_met(&mut self) {
         self.met.iter_mut().for_each(|m| *m = false);
+        self.met_individuals.iter_mut().for_each(|m| *m = false);
     }
 
     /// Takes the classes whose IRIs start with `prefix` out of the signature, which the
@@ -661,6 +1091,21 @@ impl Interner {
     pub fn nominal(&mut self, i: &NamedIndividual) -> Ex {
         let id = self.individual_id(i);
         self.node(Node::Nominal(id))
+    }
+
+    /// The nominal of a named or an anonymous individual. An anonymous individual is a
+    /// fresh individual of the run (roadmap item 1281): in OWL 2 an ontology holds when
+    /// some element stands for each of its anonymous individuals, so the classifier names
+    /// each one, and the entailments that do not name it are those of the ontology. Its
+    /// label is the one of the read, which names one individual wherever it occurs among
+    /// the run's axioms, as it makes equal axioms one. Its name in the interner is
+    /// `_:label`, which no IRI starts with, since the scheme of an IRI starts with a
+    /// letter ([`is_anonymous`]).
+    pub fn individual(&mut self, i: &Individual) -> Ex {
+        match i {
+            Individual::Named(n) => self.nominal(n),
+            Individual::Anonymous(a) => self.nominal(&anon_individual(a)),
+        }
     }
 
     /// The id of a data range.
@@ -769,14 +1214,77 @@ impl Interner {
         (0..self.individuals.len() as u32).filter_map(|i| self.get(&Node::Nominal(i)))
     }
 
+    /// The expressions of the individuals the run's normalization met, sorted.
+    pub fn met_nominals(&self) -> Vec<Ex> {
+        let mut v: Vec<Ex> = self
+            .met_individuals
+            .iter()
+            .enumerate()
+            .filter(|(_, m)| **m)
+            .filter_map(|(i, _)| self.get(&Node::Nominal(i as u32)))
+            .collect();
+        v.sort_unstable();
+        v
+    }
+
+    /// The expressions of the anonymous individuals the run's normalization met, sorted.
+    pub fn met_anonymous_nominals(&self) -> Vec<Ex> {
+        let mut v: Vec<Ex> = self
+            .met_individuals
+            .iter()
+            .enumerate()
+            .filter(|(i, m)| **m && is_anonymous(&self.individuals[*i]))
+            .filter_map(|(i, _)| self.get(&Node::Nominal(i as u32)))
+            .collect();
+        v.sort_unstable();
+        v
+    }
+
+    /// The expressions of the anonymous individuals ([`Interner::individual`]), sorted.
+    pub fn anonymous_nominals(&self) -> Vec<Ex> {
+        let mut v: Vec<Ex> = self
+            .individuals
+            .iter()
+            .enumerate()
+            .filter(|(_, n)| is_anonymous(n))
+            .filter_map(|(i, _)| self.get(&Node::Nominal(i as u32)))
+            .collect();
+        v.sort_unstable();
+        v
+    }
+
     pub fn role(&mut self, r: RoleName) -> Role {
-        if let Some(&id) = self.role_ids.get(&r) {
+        if let Some(id) = self.role_id(&r) {
             return id;
         }
         let id = self.roles.len() as Role;
-        self.roles.push(r.clone());
-        self.role_ids.insert(r, id);
+        let h = role_hash(&r);
+        let name_len = match &r {
+            RoleName::Object(p) | RoleName::Inverse(p) => p.as_str().len(),
+            RoleName::Data(p) => p.as_str().len(),
+            RoleName::Fresh(_) => 0,
+        };
+        self.role_name_bytes = self.role_name_bytes.saturating_add(name_len);
+        self.roles.push(r);
+        let roles = &self.roles;
+        self.role_ids
+            .insert_unique(h, id, |&i| role_hash(&roles[i as usize]));
         id
+    }
+
+    pub(super) fn object_role_id(&self, p: &ObjectProperty) -> Option<Role> {
+        self.role_ids
+            .find(
+                object_hash(p.as_str()),
+                |&id| matches!(&self.roles[id as usize], RoleName::Object(q) if q == p),
+            )
+            .copied()
+    }
+
+    /// The role of an object property, which copies its IRI only when it is new.
+    pub fn object_role(&mut self, p: &ObjectProperty) -> Role {
+        self.object_role_id(p)
+            .unwrap_or_else(|| self.role(RoleName::Object(p.clone())))
     }
 
     pub fn fresh_role(&mut self) -> Role {
@@ -824,6 +1332,10 @@ impl Interner {
     /// marks of the universals that automata made.
     pub fn scope_bytes(&self) -> usize {
         self.scope_bytes + self.made_universals.capacity() * 5
+    }
+
+    pub fn logical_scope_bytes(&self) -> usize {
+        self.scope_bytes + self.made_universals.len() * 5
     }
 
     /// Starts a run's normalization: the scopes it opens are those the run keeps.
@@ -887,6 +1399,86 @@ impl Interner {
         self.scope_bytes = self.scope_bytes.saturating_sub(freed);
     }
 
+    /// Whether the run's checker takes the data property's component.
+    pub fn dt_checker(&self, d: &DataProperty) -> bool {
+        self.dt_run.as_ref().is_some_and(|r| r.comps.checker(d))
+    }
+
+    /// The checker's atom `≥ n d.R` or `≤ n d.R` over a property of a checker component,
+    /// with the forms that always or never hold folded to `owl:Thing` and `owl:Nothing`.
+    /// Only the interned empty range folds, since another empty form can have another id.
+    pub fn dt_node(&mut self, d: &DataProperty, at_least: bool, n: u64, range: Rid) -> Ex {
+        match (at_least, n, range) {
+            (true, 0, _) => return TOP,
+            (true, _, DtRanges::EMPTY) => return BOTTOM,
+            (false, _, DtRanges::EMPTY) | (false, u64::MAX, _) => return TOP,
+            _ => {}
+        }
+        let role = self.role(RoleName::Data(d.clone()));
+        let key = DtKey {
+            role,
+            at_least,
+            n,
+            range,
+        };
+        let id = if let Some(run) = self.dt_run.as_deref_mut() {
+            match run.atom_id(&mut self.dt, key) {
+                Some(id) => id,
+                None => return TOP,
+            }
+        } else {
+            self.dt.id(key)
+        };
+        self.node(Node::DtAtom(id))
+    }
+
+    /// The checker's range of a data range, with the run's definitions.
+    pub fn dt_range(&mut self, r: &DataRange) -> Result<Rid, &'static str> {
+        let run = self
+            .dt_run
+            .as_deref_mut()
+            .expect("a checker range in a run with checker components");
+        run.range(&mut self.dt, r)
+    }
+
+    /// The checker's point range of a literal.
+    pub fn dt_literal(&mut self, l: &Literal) -> Result<Rid, &'static str> {
+        let run = self
+            .dt_run
+            .as_deref_mut()
+            .expect("a checker literal in a run with checker components");
+        run.literal(&mut self.dt, l)
+    }
+
+    /// `∀d.R`, which is `≤ 0 d.¬R`.
+    pub fn dt_universal(&mut self, d: &DataProperty, r: &DataRange) -> Result<Ex, &'static str> {
+        let x = self.dt_range(r)?;
+        let run = self
+            .dt_run
+            .as_deref_mut()
+            .expect("a checker universal in a run with checker components");
+        let not = run.not(&mut self.dt, x)?;
+        Ok(self.dt_node(d, false, 0, not))
+    }
+
+    /// Whether a checker range conversion has latched a stop or memory halt.
+    pub fn dt_stopped(&self) -> bool {
+        self.dt_run.as_ref().is_some_and(|r| r.stopped.is_some())
+    }
+
+    /// Returns the latched checker stop or memory halt, if any.
+    pub fn check_dt_stop(&self, limits: &super::Limits) -> Result<(), super::Error> {
+        match self.dt_run.as_ref().and_then(|r| r.stopped) {
+            Some(super::dtcheck::atoms::Halted::Timeout) => Err(super::Error::Timeout),
+            Some(super::dtcheck::atoms::Halted::Cancelled) => Err(super::Error::Cancelled),
+            Some(super::dtcheck::atoms::Halted::Memory(used)) => Err(super::Error::Memory {
+                limit: limits.max_memory.unwrap_or(usize::MAX),
+                used,
+            }),
+            None => Ok(()),
+        }
+    }
+
     /// The binary intersection of two expressions, with its operands ordered.
     pub fn conj(&mut self, a: Ex, b: Ex) -> Ex {
         if a == b {
@@ -902,6 +1494,7 @@ impl Interner {
 
 /// The rules of the role hierarchy, the chains and the ranges.
 #[derive(Default, PartialEq)]
+#[cfg_attr(test, derive(Clone))]
 pub struct Roles {
     /// for each role, its superroles with itself, sorted
     pub sup: Vec<Vec<Role>>,
@@ -921,6 +1514,8 @@ pub struct Roles {
     pub data_range: Vec<Option<u32>>,
     /// for each data role, its functional superroles, itself included
     pub functional: Vec<Vec<Role>>,
+    /// whether any data role has a functional superrole
+    pub any_functional: bool,
     /// roles under the bottom object or data property, which relate nothing
     pub empty: Vec<bool>,
     /// whether any role is empty
@@ -931,23 +1526,50 @@ pub struct Roles {
     /// first and a role under the second between the same pair is a clash, which
     /// disjoint and asymmetric roles give
     pub clash: Vec<(Role, Role)>,
+    /// for each role, whether its chains compose left-linearly
+    /// ([`Roles::finish_chains`], roadmap item 956)
+    pub linear: Vec<bool>,
+    /// for each pair of [`Roles::comp`], what the source of the composed links takes:
+    /// the roles of those it keeps as forward links, and [`NO_ROLE`] for each that is
+    /// empty, in the order of the composition table
+    pub comp_fwd: FxHashMap<(Role, Role), Vec<Role>>,
 }
 
 /// No role, in [`Roles::inv`].
 pub const NO_ROLE: Role = Role::MAX;
 
 impl Roles {
-    /// The bytes the tables take, roughly.
-    pub fn bytes(&self) -> usize {
-        self.sup
-            .iter()
-            .map(|v| 24 + v.capacity() * 4)
-            .sum::<usize>()
-            + self
-                .comp
-                .values()
-                .map(|v| 40 + v.capacity() * 4)
-                .sum::<usize>()
+    /// The bytes the tables take, roughly, polling `tick` across each per-role table walk.
+    pub fn bytes_poll<E>(&self, tick: &mut impl FnMut(usize) -> Result<(), E>) -> Result<usize, E> {
+        let mut total = self.right.len()
+            + self.left.len()
+            + self.reflexive.len() * 4
+            + self.range.len() * 8
+            + self.data_range.len() * 8
+            + self.empty.len()
+            + self.linear.len();
+        for v in &self.sup {
+            tick(1)?;
+            total += 24 + v.capacity() * 4;
+        }
+        for v in self.comp.values() {
+            tick(1)?;
+            total += 40 + v.capacity() * 4;
+        }
+        for v in &self.functional {
+            tick(1)?;
+            total += 24 + v.capacity() * 4;
+        }
+        for v in self.comp_fwd.values() {
+            tick(1)?;
+            total += 40 + v.capacity() * 4;
+        }
+        Ok(total)
+    }
+
+    pub fn logical_bytes(&self) -> usize {
+        self.sup.iter().map(|v| 24 + v.len() * 4).sum::<usize>()
+            + self.comp.values().map(|v| 40 + v.len() * 4).sum::<usize>()
             + self.right.len()
             + self.left.len()
             + self.reflexive.len() * 4
@@ -956,9 +1578,15 @@ impl Roles {
             + self
                 .functional
                 .iter()
-                .map(|v| 24 + v.capacity() * 4)
+                .map(|v| 24 + v.len() * 4)
                 .sum::<usize>()
             + self.empty.len()
+            + self.linear.len()
+            + self
+                .comp_fwd
+                .values()
+                .map(|v| 40 + v.len() * 4)
+                .sum::<usize>()
     }
 
     /// The functional superroles of a data role, itself included.
@@ -996,6 +1624,151 @@ impl Roles {
         self.right.get(r as usize).copied().unwrap_or(false)
     }
 
+    /// What the source of the links that [`Roles::comp`] composes takes, one message
+    /// each: a forward link by each role that keeps them, less the left-linear
+    /// compositions of [`Roles::finish_chains`], and the bottom, as [`NO_ROLE`], for each
+    /// empty role.
+    #[inline]
+    pub fn comp_fwd(&self, r1: Role, r2: Role) -> &[Role] {
+        if !self.left.get(r1 as usize).copied().unwrap_or(false) {
+            return &[];
+        }
+        self.comp_fwd.get(&(r1, r2)).map_or(&[], |v| v.as_slice())
+    }
+
+    /// Composes every chain as before roadmap item 956, with every composed link kept as
+    /// a forward link where its role keeps them, for tests that compare the two.
+    #[cfg(test)]
+    pub fn without_linear(&mut self) {
+        self.linear.iter_mut().for_each(|l| *l = false);
+        let (right, empty) = (&self.right, &self.empty);
+        self.comp_fwd = self
+            .comp
+            .iter()
+            .map(|(&k, v)| {
+                let kept = v
+                    .iter()
+                    .flat_map(|&t| {
+                        let fwd = right.get(t as usize).copied().unwrap_or(false).then_some(t);
+                        let bottom = empty
+                            .get(t as usize)
+                            .copied()
+                            .unwrap_or(false)
+                            .then_some(NO_ROLE);
+                        fwd.into_iter().chain(bottom)
+                    })
+                    .collect();
+                (k, kept)
+            })
+            .collect();
+    }
+
+    /// Whether `r` and `s` are equivalent roles.
+    fn equivalent(&self, r: Role, s: Role) -> bool {
+        self.sub(r, s) && self.sub(s, r)
+    }
+
+    /// Decides which roles compose left-linearly and fills [`Roles::comp_fwd`], once the
+    /// composition table is final (roadmap item 956).
+    ///
+    /// A role `t` is linear when every pair of roles equivalent to `t` composes into the
+    /// roles that `t` with itself does, and every role `s` that composes with a link by
+    /// `t` on its right composes alike with the roles equivalent to `t`, into roles `V`
+    /// each of which some role of `V` composed with `t` gives again. A link by `t` that
+    /// a chain composes from two links by roles equivalent to `t` then needs no forward
+    /// link at its source. A link `(w, s, x)` that would meet such a link `(x, t, z)`,
+    /// composed from `(x, a, y)` and `(y, b, z)`, gives `(w, u, y)` for every `u` of `V`
+    /// with `(x, a, y)`, directly or by induction on the composition when that link is one
+    /// of them too, and these with `(y, b, z)` give every role of `V` again. So the
+    /// saturation stores the same backward links, a middle context pairs its backward
+    /// links only with the forward links that are not such compositions, and the
+    /// transitive closure of a role is derived once for each link that ends in a link
+    /// the axioms give, rather than once for each intermediate context.
+    /// `grow` takes the bytes of the tables it adds before it adds them.
+    pub fn finish_chains<E>(
+        &mut self,
+        mut grow: impl FnMut(usize) -> Result<(), E>,
+    ) -> Result<(), E> {
+        let n = self.sup.len();
+        let mut linear = vec![false; n];
+        // the roles that two of their own links compose into, and the pairs with a link
+        // by each of them on the right, which one pass over the table finds
+        let mut right_of: FxHashMap<Role, Vec<Role>> = FxHashMap::default();
+        for t in 0..n as Role {
+            if self.keeps_forward(t) && self.comp(t, t).contains(&t) {
+                right_of.insert(t, Vec::new());
+            }
+        }
+        if !right_of.is_empty() {
+            for (&(s, b), v) in &self.comp {
+                if let Some(l) = right_of.get_mut(&b)
+                    && !v.is_empty()
+                    && self.left[s as usize]
+                {
+                    l.push(s);
+                }
+            }
+        }
+        for (&t, lefts) in &right_of {
+            let class: Vec<Role> = self.sup[t as usize]
+                .iter()
+                .copied()
+                .filter(|&s| self.sub(s, t))
+                .collect();
+            let sorted = |v: &[Role]| {
+                let mut v = v.to_vec();
+                v.sort_unstable();
+                v
+            };
+            let tt = sorted(self.comp(t, t));
+            // every pair of roles equivalent to t composes as t with itself
+            let uniform = class
+                .iter()
+                .all(|&a| class.iter().all(|&b| sorted(self.comp(a, b)) == tt));
+            // a role that composes with a link by t on its right does so alike with the
+            // roles equivalent to t, and each role it composes into comes again from one
+            // of them composed with a further link by t
+            let covered = lefts.iter().all(|&s| {
+                let st = sorted(self.comp(s, t));
+                class.iter().all(|&a| sorted(self.comp(s, a)) == st)
+                    && st
+                        .iter()
+                        .all(|w| st.iter().any(|&u| self.comp(u, t).contains(w)))
+            });
+            linear[t as usize] = uniform && covered;
+        }
+        self.linear = linear;
+        grow(n)?;
+        // a pair whose source takes nothing has no entry, and each entry is charged
+        // before it is made
+        let mut comp_fwd: FxHashMap<(Role, Role), Vec<Role>> = FxHashMap::default();
+        for (&(r1, r2), v) in &self.comp {
+            let products = |t: Role| {
+                let fwd = self.keeps_composed(r1, r2, t).then_some(t);
+                let bottom = self.is_empty_role(t).then_some(NO_ROLE);
+                fwd.into_iter().chain(bottom)
+            };
+            let len = v.iter().map(|&t| products(t).count()).sum::<usize>();
+            if len == 0 {
+                continue;
+            }
+            grow(40 + len * 4)?;
+            comp_fwd.insert((r1, r2), v.iter().flat_map(|&t| products(t)).collect());
+        }
+        self.comp_fwd = comp_fwd;
+        Ok(())
+    }
+
+    /// Whether the source of a link by `t` that a chain composes from links by `r1` and
+    /// `r2` keeps it as a forward link ([`Roles::comp_fwd`]).
+    #[inline]
+    pub fn keeps_composed(&self, r1: Role, r2: Role, t: Role) -> bool {
+        self.keeps_forward(t)
+            && !(self.linear.get(t as usize).copied().unwrap_or(false)
+                && self.equivalent(r1, t)
+                && self.equivalent(r2, t))
+    }
+
     /// The inverse of a role, when the run has one.
     #[inline]
     pub fn inv(&self, r: Role) -> Option<Role> {
@@ -1023,11 +1796,22 @@ pub enum Gap {
 /// A key: the named instances of the class that share a named individual for every
 /// object role and a data value for every data role are one individual (Structural
 /// Specification §9.5, Direct Semantics Table 9).
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Key {
     pub class: Ex,
     pub objects: Vec<Role>,
     pub data: Vec<Role>,
+}
+
+impl Key {
+    pub fn bytes(&self) -> usize {
+        std::mem::size_of::<Key>().saturating_add(
+            self.objects
+                .capacity()
+                .saturating_add(self.data.capacity())
+                .saturating_mul(std::mem::size_of::<Role>()),
+        )
+    }
 }
 
 /// The normalized logical content of the EL axioms.
@@ -1048,6 +1832,10 @@ pub struct Axioms {
     pub data_ranges: Vec<(Role, u32)>,
     /// the functional data roles
     pub functional: Vec<Role>,
+    /// `range(d) = R`, for a data role of a checker component and the checker's range
+    pub dt_ranges: Vec<(Role, Rid)>,
+    /// the pairs of disjoint data roles of checker components
+    pub dt_disjoint: Vec<(Role, Role)>,
     /// `HasKey(c (p…) (d…))`
     pub keys: Vec<Key>,
     /// the individuals of assertions, which classification checks for consistency
@@ -1067,7 +1855,11 @@ impl Axioms {
     pub fn append_mapped(&mut self, chunk: Axioms, nodes: &[Ex], roles: &[Role]) {
         let n = |e: Ex| nodes[e as usize];
         let r = |x: Role| roles[x as usize];
-        debug_assert!(chunk.data_ranges.is_empty());
+        debug_assert!(
+            chunk.data_ranges.is_empty()
+                && chunk.dt_ranges.is_empty()
+                && chunk.dt_disjoint.is_empty()
+        );
         self.subs
             .extend(chunk.subs.into_iter().map(|(a, b)| (n(a), n(b))));
         for mut d in chunk.disjoint {
@@ -1119,6 +1911,8 @@ impl Axioms {
             + self.reflexive.capacity() * 4
             + self.ranges.capacity() * 8
             + self.data_ranges.capacity() * 8
+            + self.dt_ranges.capacity() * 8
+            + self.dt_disjoint.capacity() * 8
             + self.functional.capacity() * 4
             + self.keys.capacity() * 72
             + self.individuals.capacity() * 4
@@ -1127,32 +1921,77 @@ impl Axioms {
 
     /// The bytes the normalized axioms take.
     pub fn bytes(&self) -> usize {
-        self.subs.capacity() * 8
-            + self
-                .disjoint
-                .iter()
-                .map(|d| 24 + d.capacity() * 4)
-                .sum::<usize>()
+        self.bytes_poll(&mut |_| Ok::<(), std::convert::Infallible>(()))
+            .unwrap_or_else(|e| match e {})
+    }
+
+    /// Like [`Axioms::bytes`], polling `tick` across variable-length tables.
+    pub fn bytes_poll<E>(&self, tick: &mut impl FnMut(usize) -> Result<(), E>) -> Result<usize, E> {
+        let mut total = self.subs.capacity() * 8
             + self.disjoint.capacity() * 24
             + self.role_subs.capacity() * 8
-            + self
-                .chains
-                .iter()
-                .map(|(c, _)| 32 + c.capacity() * 4)
-                .sum::<usize>()
+            + self.chains.capacity() * std::mem::size_of::<(Vec<Role>, Role)>()
             + self.reflexive.capacity() * 4
             + self.ranges.capacity() * 8
             + self.data_ranges.capacity() * 8
+            + self.dt_ranges.capacity() * 8
+            + self.dt_disjoint.capacity() * 8
             + self.functional.capacity() * 4
+            + self.keys.capacity() * std::mem::size_of::<Key>()
+            + self.individuals.capacity() * 4
+            + self.classes.capacity() * 4;
+        for d in &self.disjoint {
+            tick(1)?;
+            total += 24 + d.capacity() * 4;
+        }
+        for (c, _) in &self.chains {
+            tick(1)?;
+            total += c.capacity() * std::mem::size_of::<Role>();
+        }
+        for k in &self.keys {
+            tick(1)?;
+            total += (k.objects.capacity() + k.data.capacity()) * std::mem::size_of::<Role>();
+        }
+        if let Some(h) = &self.horn {
+            total += h.bytes_poll(tick)?;
+        }
+        if let Some(d) = &self.dl {
+            total += d.bytes_poll(tick)?;
+        }
+        Ok(total)
+    }
+
+    /// Logical input-size measure of the normalized axioms, independent of vector
+    /// capacities.
+    pub fn logical_bytes(&self) -> usize {
+        self.subs.len() * 8
+            + self
+                .disjoint
+                .iter()
+                .map(|d| 24 + d.len() * 4)
+                .sum::<usize>()
+            + self.disjoint.len() * 24
+            + self.role_subs.len() * 8
+            + self
+                .chains
+                .iter()
+                .map(|(c, _)| 32 + c.len() * 4)
+                .sum::<usize>()
+            + self.reflexive.len() * 4
+            + self.ranges.len() * 8
+            + self.data_ranges.len() * 8
+            + self.dt_ranges.len() * 8
+            + self.dt_disjoint.len() * 8
+            + self.functional.len() * 4
             + self
                 .keys
                 .iter()
                 .map(|k| 56 + (k.objects.len() + k.data.len()) * 4)
                 .sum::<usize>()
-            + self.individuals.capacity() * 4
-            + self.classes.capacity() * 4
-            + self.horn.as_ref().map_or(0, |h| h.bytes())
-            + self.dl.as_ref().map_or(0, |d| d.bytes())
+            + self.individuals.len() * 4
+            + self.classes.len() * 4
+            + self.horn.as_ref().map_or(0, |h| h.logical_bytes())
+            + self.dl.as_ref().map_or(0, |d| d.logical_bytes())
     }
 }
 
@@ -1179,14 +2018,144 @@ pub fn normalize(ax: &AxiomKind, it: &mut Interner, out: &mut Axioms) -> Option<
     partial
 }
 
-/// Interns the classes of an axiom's signature.
-pub fn intern_signature(ax: &AxiomKind, it: &mut Interner) {
-    let mut sig = crate::model::Signature::default();
-    sig.axiom(ax);
-    for e in &sig.0 {
-        if let Entity::Class(c) = e {
-            it.class(c);
+/// Whether the axiom is an inclusion in the top object property or the top data
+/// property, `r ⊑ U`, whatever its subproperty expression: it holds of every ontology,
+/// and the role table puts every role below a top property that another axiom names
+/// (roadmap item 1282). The classifier takes it as an axiom of OWL 2 EL that adds
+/// nothing, and does not intern the top property for it, so that it keeps no run from
+/// the tiers that the top property closes.
+pub fn top_inclusion(ax: &AxiomKind) -> bool {
+    match ax {
+        AxiomKind::SubObjectPropertyOf(_, sup) => {
+            sup.named().as_str() == vocab::OWL_TOP_OBJECT_PROPERTY
         }
+        AxiomKind::SubDataPropertyOf(_, sup) => sup.as_str() == vocab::OWL_TOP_DATA_PROPERTY,
+        _ => false,
+    }
+}
+
+/// The start of the interner's name for an anonymous individual ([`Interner::individual`]).
+pub const ANONYMOUS: &str = "_:";
+
+/// The interner's canonical `NamedIndividual` spelling for an anonymous individual,
+/// allocated with exact string capacity.
+pub fn anon_individual(a: &AnonymousIndividual) -> NamedIndividual {
+    let mut s = String::with_capacity(ANONYMOUS.len() + a.label().len());
+    s.push_str(ANONYMOUS);
+    s.push_str(a.label());
+    NamedIndividual::new(s)
+}
+
+/// Whether the interner's individual stands for an anonymous individual, which no answer
+/// names.
+pub fn is_anonymous(i: &NamedIndividual) -> bool {
+    i.as_str().starts_with(ANONYMOUS)
+}
+
+/// Whether the axiom holds an individual outside its annotations, named or anonymous
+/// (roadmap item 1281).
+#[cfg(test)]
+pub fn holds_individual(ax: &AxiomKind) -> bool {
+    crate::model::Signature::names_individual(ax)
+        || crate::profiles::individuals(ax)
+            .iter()
+            .any(|i| matches!(i, Individual::Anonymous(_)))
+}
+
+/// Whether the axiom holds an individual outside its annotations, named or anonymous
+/// (roadmap item 1281), calling `tick` on the axiom and on every class expression visited
+/// without allocating a signature set or individual list.
+pub fn holds_individual_poll<E>(
+    ax: &AxiomKind,
+    tick: &mut impl FnMut() -> Result<(), E>,
+) -> Result<bool, E> {
+    fn ce<E>(c: &ClassExpression, tick: &mut impl FnMut() -> Result<(), E>) -> Result<bool, E> {
+        tick()?;
+        use ClassExpression as C;
+        match c {
+            C::ObjectIntersectionOf(cs) | C::ObjectUnionOf(cs) => {
+                for c in cs {
+                    if ce(c, tick)? {
+                        return Ok(true);
+                    }
+                }
+                Ok(false)
+            }
+            C::ObjectComplementOf(f)
+            | C::ObjectSomeValuesFrom(_, f)
+            | C::ObjectAllValuesFrom(_, f)
+            | C::ObjectMinCardinality(_, _, Some(f))
+            | C::ObjectMaxCardinality(_, _, Some(f))
+            | C::ObjectExactCardinality(_, _, Some(f)) => ce(f, tick),
+            C::ObjectOneOf(is) => Ok(!is.is_empty()),
+            C::ObjectHasValue(..) => Ok(true),
+            _ => Ok(false),
+        }
+    }
+    tick()?;
+    use AxiomKind as K;
+    match ax {
+        K::Declaration(Entity::NamedIndividual(_)) => Ok(true),
+        K::SubClassOf(a, b) => Ok(ce(a, tick)? || ce(b, tick)?),
+        K::EquivalentClasses(cs) => {
+            for c in cs {
+                if ce(c, tick)? {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
+        }
+        K::DisjointClasses(cs) | K::DisjointUnion(_, cs) => {
+            for c in cs.as_slice() {
+                if ce(c, tick)? {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
+        }
+        K::ObjectPropertyDomain(_, c)
+        | K::ObjectPropertyRange(_, c)
+        | K::DataPropertyDomain(_, c)
+        | K::HasKey(c, _, _) => ce(c, tick),
+        K::ClassAssertion(..)
+        | K::ObjectPropertyAssertion(..)
+        | K::NegativeObjectPropertyAssertion(..)
+        | K::DataPropertyAssertion(..)
+        | K::NegativeDataPropertyAssertion(..) => Ok(true),
+        K::SameIndividual(is) => Ok(!is.is_empty()),
+        K::DifferentIndividuals(is) => Ok(!is.is_empty()),
+        _ => Ok(false),
+    }
+}
+
+/// Interns the classes of an axiom's signature, in the order of the classes and once
+/// each. The classes are collected as borrowed names, so a class the axiom repeats costs
+/// no copy of its IRI. A full collection is sorted and deduplicated in place before the
+/// vector grows, and it grows only while more than half of it holds distinct classes, so
+/// the collection stays within four times the axiom's distinct classes, and never above
+/// one entry for each time the axiom names a class (roadmap item 1254).
+pub fn intern_signature(ax: &AxiomKind, it: &mut Interner) {
+    let mut classes: Vec<&Class> = Vec::new();
+    crate::model::Signature::visit_classes_and_individuals(
+        ax,
+        &mut |c| {
+            let cap = classes.capacity();
+            if classes.len() == cap && cap > 0 {
+                classes.sort_unstable();
+                classes.dedup();
+                if classes.len() > cap / 2 {
+                    // the doubling that a push into the full vector takes
+                    classes.reserve(cap + 1 - classes.len());
+                }
+            }
+            classes.push(c);
+        },
+        &mut |_| {},
+    );
+    classes.sort_unstable();
+    classes.dedup();
+    for c in classes {
+        it.class(c);
     }
 }
 
@@ -1199,6 +2168,9 @@ fn normalize_axiom(
     out: &mut Axioms,
 ) -> Result<(Option<&'static str>, bool), &'static str> {
     use AxiomKind as K;
+    if top_inclusion(ax) {
+        return Ok((None, true));
+    }
     let mut partial: Option<&'static str> = None;
     let mut whole = true;
     fn ce(
@@ -1241,30 +2213,24 @@ fn normalize_axiom(
                 .map(|c| ce(c, it, &mut partial))
                 .collect::<Result<_, _>>()?;
             es.sort_unstable();
-            let before = es.len();
-            es.dedup();
-            if es.len() < before {
-                // two operands that normalize to one expression make it unsatisfiable
-                let mut seen = FxHashSet::default();
-                for c in cs {
-                    let e = ce(c, it, &mut partial)?;
-                    if !seen.insert(e) {
-                        out.subs.push((e, BOTTOM));
-                    }
+            for w in es.windows(2) {
+                if w[0] == w[1] {
+                    out.subs.push((w[0], BOTTOM));
                 }
             }
+            es.dedup();
             if es.len() >= 2 {
                 out.disjoint.push(es);
             }
         }
         K::SubObjectPropertyOf(sub, sup) => {
             let Some(s) = object_role(sup, it) else {
-                return Err("inverse properties");
+                return Err(INVERSE_PROPERTIES);
             };
             match sub {
                 SubObjectPropertyExpression::Expression(p) => {
                     let Some(r) = object_role(p, it) else {
-                        return Err("inverse properties");
+                        return Err(INVERSE_PROPERTIES);
                     };
                     out.role_subs.push((r, s));
                 }
@@ -1272,7 +2238,7 @@ fn normalize_axiom(
                     let mut rs = Vec::with_capacity(ps.len());
                     for p in ps {
                         let Some(r) = object_role(p, it) else {
-                            return Err("inverse properties");
+                            return Err(INVERSE_PROPERTIES);
                         };
                         rs.push(r);
                     }
@@ -1332,6 +2298,62 @@ fn normalize_axiom(
                 whole = false;
             }
         }
+        K::SubDataPropertyOf(a, b)
+            if (b.as_str() == vocab::OWL_BOTTOM_DATA_PROPERTY && it.dt_checker(a))
+                || (a.as_str() == vocab::OWL_TOP_DATA_PROPERTY && it.dt_checker(b)) =>
+        {
+            return Err(DT_TOP);
+        }
+        K::EquivalentDataProperties(ps)
+            if it.dt_run.is_some()
+                && ps.iter().any(|p| it.dt_checker(p))
+                && ps.iter().any(|p| {
+                    matches!(
+                        p.as_str(),
+                        vocab::OWL_TOP_DATA_PROPERTY | vocab::OWL_BOTTOM_DATA_PROPERTY
+                    )
+                }) =>
+        {
+            return Err(DT_TOP);
+        }
+        K::DataPropertyDomain(d, _)
+        | K::DataPropertyRange(d, _)
+        | K::FunctionalDataProperty(d)
+        | K::DataPropertyAssertion(d, _, _)
+        | K::NegativeDataPropertyAssertion(d, _, _)
+            if it.dt_run.is_some() && d.as_str() == vocab::OWL_TOP_DATA_PROPERTY =>
+        {
+            return Err(DT_TOP);
+        }
+        K::DataPropertyDomain(d, c) if it.dt_checker(d) => {
+            let c = ce(c, it, &mut partial)?;
+            let e = it.dt_node(d, true, 1, DtRanges::FULL);
+            out.subs.push((e, c));
+        }
+        K::DataPropertyRange(d, range) if it.dt_checker(d) => {
+            let x = it.dt_range(range)?;
+            let r = it.role(RoleName::Data(d.clone()));
+            out.dt_ranges.push((r, x));
+        }
+        K::FunctionalDataProperty(d) if it.dt_checker(d) => {
+            let r = it.role(RoleName::Data(d.clone()));
+            out.functional.push(r);
+        }
+        K::DataPropertyAssertion(d, a, v) if it.dt_checker(d) => {
+            let x = it.dt_literal(v)?;
+            let e = it.dt_node(d, true, 1, x);
+            let a = it.individual(a);
+            out.individuals.push(a);
+            out.subs.push((a, e));
+        }
+        // ¬d(a, v) is `{a} ⊑ ∀d.¬{v}`, which is `{a} ⊑ ≤ 0 d.{v}`
+        K::NegativeDataPropertyAssertion(d, a, v) if it.dt_checker(d) => {
+            let x = it.dt_literal(v)?;
+            let e = it.dt_node(d, false, 0, x);
+            let a = it.individual(a);
+            out.individuals.push(a);
+            out.subs.push((a, e));
+        }
         K::SubDataPropertyOf(a, b) => {
             let a = it.role(RoleName::Data(a.clone()));
             let b = it.role(RoleName::Data(b.clone()));
@@ -1374,7 +2396,14 @@ fn normalize_axiom(
         }
         // the definitions are read before the axioms, and the data ranges that name a
         // defined datatype stand for its definition
-        K::DatatypeDefinition(_, range) => {
+        K::DatatypeDefinition(d, range) => {
+            if it
+                .dt_run
+                .as_ref()
+                .is_some_and(|run| run.defs.map().get(d).map(std::sync::Arc::as_ref) != Some(range))
+            {
+                partial = Some(DT_SUPERSEDED);
+            }
             if it.ranges.range(range).1 {
                 partial = Some(OPAQUE);
             }
@@ -1382,10 +2411,14 @@ fn normalize_axiom(
         }
         K::HasKey(c, ops, dps) => {
             let class = ce(c, it, &mut partial)?;
+            // the keys read the lattice's values, not the checker's atoms
+            if dps.iter().any(|d| it.dt_checker(d)) {
+                partial = Some(DT_KEY);
+            }
             let mut objects = Vec::with_capacity(ops.len());
             for p in ops {
                 let Some(r) = object_role(p, it) else {
-                    return Err("inverse properties");
+                    return Err(INVERSE_PROPERTIES);
                 };
                 objects.push(r);
             }
@@ -1399,16 +2432,16 @@ fn normalize_axiom(
                 data,
             });
         }
-        K::ClassAssertion(c, Individual::Named(i)) => {
+        K::ClassAssertion(c, i) => {
             let c = ce(c, it, &mut partial)?;
-            let n = it.nominal(i);
+            let n = it.individual(i);
             out.individuals.push(n);
             out.subs.push((n, c));
         }
-        K::ObjectPropertyAssertion(p, Individual::Named(a), Individual::Named(b)) => {
+        K::ObjectPropertyAssertion(p, a, b) => {
             if let Some(r) = object_role(p, it) {
-                let a = it.nominal(a);
-                let b = it.nominal(b);
+                let a = it.individual(a);
+                let b = it.individual(b);
                 let e = it.node(Node::Exist(r, b));
                 out.individuals.push(a);
                 out.individuals.push(b);
@@ -1416,21 +2449,21 @@ fn normalize_axiom(
             }
         }
         // ¬p(a, b) is {a} ⊓ ∃p.{b} ⊑ ⊥
-        K::NegativeObjectPropertyAssertion(p, Individual::Named(a), Individual::Named(b)) => {
+        K::NegativeObjectPropertyAssertion(p, a, b) => {
             let Some(r) = object_role(p, it) else {
-                return Err("inverse properties");
+                return Err(INVERSE_PROPERTIES);
             };
-            let a = it.nominal(a);
-            let b = it.nominal(b);
+            let a = it.individual(a);
+            let b = it.individual(b);
             let e = it.node(Node::Exist(r, b));
             let both = it.conj(a, e);
             out.individuals.push(a);
             out.individuals.push(b);
             out.subs.push((both, BOTTOM));
         }
-        K::DataPropertyAssertion(d, Individual::Named(a), v) => {
+        K::DataPropertyAssertion(d, a, v) => {
             let r = it.role(RoleName::Data(d.clone()));
-            let a = it.nominal(a);
+            let a = it.individual(a);
             let (v, opaque) = it.ranges.literal(v);
             it.ranges.check().map_err(|_| NUMERIC_HALTED)?;
             if opaque {
@@ -1442,9 +2475,9 @@ fn normalize_axiom(
             out.individuals.push(a);
             out.subs.push((a, e));
         }
-        K::NegativeDataPropertyAssertion(d, Individual::Named(a), v) => {
+        K::NegativeDataPropertyAssertion(d, a, v) => {
             let r = it.role(RoleName::Data(d.clone()));
-            let a = it.nominal(a);
+            let a = it.individual(a);
             let (v, opaque) = it.ranges.literal(v);
             it.ranges.check().map_err(|_| NUMERIC_HALTED)?;
             if opaque {
@@ -1458,13 +2491,7 @@ fn normalize_axiom(
             out.subs.push((both, BOTTOM));
         }
         K::SameIndividual(is) => {
-            let es: Vec<Ex> = is
-                .iter()
-                .filter_map(|i| match i {
-                    Individual::Named(n) => Some(it.nominal(n)),
-                    Individual::Anonymous(_) => None,
-                })
-                .collect();
+            let es: Vec<Ex> = is.iter().map(|i| it.individual(i)).collect();
             out.individuals.extend(es.iter().copied());
             for w in 0..es.len() {
                 let next = es[(w + 1) % es.len()];
@@ -1474,16 +2501,17 @@ fn normalize_axiom(
             }
         }
         K::DifferentIndividuals(is) => {
-            let mut es: Vec<Ex> = is
-                .iter()
-                .filter_map(|i| match i {
-                    Individual::Named(n) => Some(it.nominal(n)),
-                    Individual::Anonymous(_) => None,
-                })
-                .collect();
-            out.individuals.extend(es.iter().copied());
+            let mut es: Vec<Ex> = is.iter().map(|i| it.individual(i)).collect();
             es.sort_unstable();
+            let mut prev_dup: Option<Ex> = None;
+            for w in es.windows(2) {
+                if w[0] == w[1] && prev_dup != Some(w[0]) {
+                    out.subs.push((w[0], BOTTOM));
+                    prev_dup = Some(w[0]);
+                }
+            }
             es.dedup();
+            out.individuals.extend(es.iter().copied());
             if es.len() >= 2 {
                 out.disjoint.push(es);
             }
@@ -1493,8 +2521,7 @@ fn normalize_axiom(
         | K::SubAnnotationPropertyOf(..)
         | K::AnnotationPropertyDomain(..)
         | K::AnnotationPropertyRange(..) => {}
-        // the profile check leaves the remaining types out of OWL 2 EL, anonymous
-        // individuals among them
+        // the profile check leaves the remaining types out of OWL 2 EL
         _ => whole = false,
     }
     Ok((partial, whole))
@@ -1502,27 +2529,47 @@ fn normalize_axiom(
 
 /// Why an axiom with a chain through the top object property is used in part: the
 /// classifier composes links, and the top property links every pair.
-const TOP_CHAIN: &str = "property chains through the top object property";
+pub(super) const TOP_CHAIN: &str = "property chains through the top object property";
 /// Why an axiom with a literal or a datatype that the classifier cannot compare is used
 /// in part: it is an atom that only equals itself.
 pub const OPAQUE: &str = "literals and datatypes without values the classifier compares";
 
 fn object_role(p: &ObjectPropertyExpression, it: &mut Interner) -> Option<Role> {
     match p {
-        ObjectPropertyExpression::Property(p) => Some(it.role(RoleName::Object(p.clone()))),
+        ObjectPropertyExpression::Property(p) => Some(it.object_role(p)),
         ObjectPropertyExpression::InverseOf(_) => None,
     }
 }
 
 /// The deepest nesting of class expressions that normalization follows, as the reverse
 /// mapping bounds it.
-const MAX_DEPTH: usize = 256;
+pub(super) const MAX_DEPTH: usize = 256;
 const NUMERIC_HALTED: &str = "numeric construction halted";
+/// A restriction over the top data property, or an axiom that makes a checker property
+/// universal or empty, in a run with checker components. The top data property
+/// reaches each component, which the checker reads one at a time.
+pub const DT_TOP: &str =
+    "a data restriction or axiom over the top or bottom data property beside the datatype checker";
+/// A key over a property of a checker component, whose values the worlds do not compare.
+pub const DT_KEY: &str = "a key over a data property that the datatype checker takes";
+/// A duplicate datatype definition superseded by another definition of the same datatype.
+pub(super) const DT_SUPERSEDED: &str =
+    "another definition of the same datatype supersedes this one";
+/// A class expression exceeding [`MAX_DEPTH`].
+pub(super) const NESTED_TOO_DEEPLY: &str = "class expressions nested too deeply";
+/// An object property expression using an inverse property outside OWL 2 EL.
+pub(super) const INVERSE_PROPERTIES: &str = "inverse properties";
+/// An empty nominal enumeration.
+pub(super) const EMPTY_ENUMERATION: &str = "an empty enumeration";
+/// A class expression outside OWL 2 EL.
+pub(super) const OUTSIDE_EL_EXPRESSION: &str = "a class expression outside OWL 2 EL";
 
 /// The interned form of a class expression and, when the classifier may miss some of
 /// its consequences, why. An expression the classifier cannot represent is an error
 /// with the reason, and the axiom that holds it is left out: no stand-in for it is sound
 /// on both sides of a subsumption.
+// SAFETY: `.text.sparkles_idx` is a valid Linux ELF executable `.text.*` input section.
+#[cfg_attr(target_os = "linux", unsafe(link_section = ".text.sparkles_idx"))]
 pub fn class_expression(
     c: &ClassExpression,
     it: &mut Interner,
@@ -1530,7 +2577,7 @@ pub fn class_expression(
 ) -> Result<(Ex, Option<&'static str>), &'static str> {
     use ClassExpression as C;
     if depth > MAX_DEPTH {
-        return Err("class expressions nested too deeply");
+        return Err(NESTED_TOO_DEEPLY);
     }
     Ok(match c {
         C::Class(c) => (it.class(c), None),
@@ -1566,35 +2613,52 @@ pub fn class_expression(
                     (BOTTOM, partial)
                 }
                 ObjectPropertyExpression::Property(p) => {
-                    let r = it.role(RoleName::Object(p.clone()));
+                    let r = it.object_role(p);
                     if f == BOTTOM {
                         return Ok((BOTTOM, partial));
                     }
                     (it.node(Node::Exist(r, f)), partial)
                 }
-                ObjectPropertyExpression::InverseOf(_) => return Err("inverse properties"),
+                ObjectPropertyExpression::InverseOf(_) => return Err(INVERSE_PROPERTIES),
             }
         }
         C::ObjectHasValue(p, i) => {
-            let f = match i {
-                Individual::Named(i) => it.nominal(i),
-                Individual::Anonymous(_) => return Err("anonymous individuals"),
-            };
+            let f = it.individual(i);
             match p {
                 ObjectPropertyExpression::Property(p) => {
-                    let r = it.role(RoleName::Object(p.clone()));
+                    let r = it.object_role(p);
                     (it.node(Node::Exist(r, f)), None)
                 }
-                ObjectPropertyExpression::InverseOf(_) => return Err("inverse properties"),
+                ObjectPropertyExpression::InverseOf(_) => return Err(INVERSE_PROPERTIES),
             }
         }
         C::ObjectOneOf(is) if is.len() == 1 => match is.iter().next() {
-            Some(Individual::Named(i)) => (it.nominal(i), None),
-            _ => return Err("anonymous individuals"),
+            Some(i) => (it.individual(i), None),
+            None => return Err(EMPTY_ENUMERATION),
         },
         C::ObjectHasSelf(ObjectPropertyExpression::Property(p)) => {
-            let r = it.role(RoleName::Object(p.clone()));
+            let r = it.object_role(p);
             (it.node(Node::SelfLoop(r)), None)
+        }
+        C::DataSomeValuesFrom(ps, _) | C::DataAllValuesFrom(ps, _)
+            if ps.len() == 1
+                && it.dt_run.is_some()
+                && ps[0].as_str() == vocab::OWL_TOP_DATA_PROPERTY =>
+        {
+            return Err(DT_TOP);
+        }
+        C::DataHasValue(d, _)
+            if it.dt_run.is_some() && d.as_str() == vocab::OWL_TOP_DATA_PROPERTY =>
+        {
+            return Err(DT_TOP);
+        }
+        C::DataSomeValuesFrom(ps, r) if ps.len() == 1 && it.dt_checker(&ps[0]) => {
+            let x = it.dt_range(r)?;
+            (it.dt_node(&ps[0], true, 1, x), None)
+        }
+        C::DataHasValue(d, l) if it.dt_checker(d) => {
+            let x = it.dt_literal(l)?;
+            (it.dt_node(d, true, 1, x), None)
         }
         C::DataSomeValuesFrom(ps, r) if ps.len() == 1 => {
             let role = it.role(RoleName::Data(ps[0].clone()));
@@ -1613,7 +2677,7 @@ pub fn class_expression(
             (it.node(Node::DataSome(role, v)), opaque.then_some(OPAQUE))
         }
         // outside OWL 2 EL: the profile check has already left the axiom out
-        _ => return Err("a class expression outside OWL 2 EL"),
+        _ => return Err(OUTSIDE_EL_EXPRESSION),
     })
 }
 
@@ -1650,6 +2714,7 @@ pub struct Head {
 /// The rules each expression triggers.
 #[derive(Default)]
 pub struct Index {
+    pub(super) top_chain: Option<super::top_chain::Rules>,
     /// Keeps the numeric accounting root alive without billing each alias.
     pub(super) numeric_ledger: Option<std::sync::Arc<super::numeric::NumericLedger>>,
     /// by expression
@@ -1675,6 +2740,9 @@ pub struct Index {
     pub keys: Vec<Key>,
     /// the expressions of the individuals
     pub nominals: Vec<Ex>,
+    /// the expressions of the anonymous individuals among them, sorted, which a key does
+    /// not bind (roadmap item 1281)
+    pub anonymous: Vec<Ex>,
     /// whether a link to an individual can close a loop that a negative `ObjectHasSelf`
     /// reads
     pub nominal_selfs: bool,
@@ -1684,6 +2752,12 @@ pub struct Index {
     pub horn: Option<Box<super::horn::HornIx>>,
     /// what the rules of Tier D read, when the run takes disjunctive axioms
     pub dl: Option<Box<super::dl_rules::DlIx>>,
+    /// what the checker's rule reads, when the run has checker components, whose atoms
+    /// no other run's contexts read
+    pub dt: Option<Box<super::dt_sat::DtIx>>,
+    /// the occurrence counts that let a kept OWL 2 EL run patch the index in place
+    /// (roadmap item 1365), kept only beside the run's normalized axioms
+    pub(super) counts: Option<Box<patch::Counts>>,
 }
 
 impl Index {
@@ -1691,10 +2765,20 @@ impl Index {
     pub fn is_universal(&self, r: Role) -> bool {
         self.tops.iter().flatten().any(|&t| self.roles.sub(t, r))
     }
+
+    /// Whether `e` is the expression of a named individual, which a key binds: a nominal
+    /// that is not an anonymous individual's.
+    pub fn named_nominal(&self, e: Ex) -> bool {
+        matches!(self.head(e).node, Node::Nominal(_)) && self.anonymous.binary_search(&e).is_err()
+    }
 }
 
 #[cfg(test)]
 impl Index {
+    pub(super) fn head_count(&self) -> usize {
+        self.heads.len()
+    }
+
     /// The fixture may replace only key records after a production index build.
     pub(super) fn assert_key_fixture_equivalent(&self, expected: &Index) {
         let Index {
@@ -1711,10 +2795,14 @@ impl Index {
             universal: a_universal,
             keys: a_keys,
             nominals: a_nominals,
+            anonymous: a_anonymous,
             nominal_selfs: a_nominal_selfs,
             tops: a_tops,
             horn: a_horn,
             dl: a_dl,
+            dt: a_dt,
+            top_chain: a_top_chain,
+            counts: _,
         } = self;
         let Index {
             numeric_ledger: b_ledger,
@@ -1730,11 +2818,17 @@ impl Index {
             universal: b_universal,
             keys: b_keys,
             nominals: b_nominals,
+            anonymous: b_anonymous,
             nominal_selfs: b_nominal_selfs,
             tops: b_tops,
             horn: b_horn,
             dl: b_dl,
+            dt: b_dt,
+            top_chain: b_top_chain,
+            counts: _,
         } = expected;
+        assert!(a_top_chain.is_none() && b_top_chain.is_none());
+        assert_eq!(a_dt.is_some(), b_dt.is_some());
         match (a_ledger, b_ledger) {
             (None, None) => {}
             (Some(a), Some(b)) => {
@@ -1791,10 +2885,13 @@ impl Index {
             range: a_range,
             data_range: a_data_range,
             functional: a_functional,
+            any_functional: a_any_functional,
             empty: a_empty,
             any_empty: a_any_empty,
             inv: a_inv,
             clash: a_clash,
+            linear: a_linear,
+            comp_fwd: a_comp_fwd,
         } = a_roles;
         let Roles {
             sup: b_sup,
@@ -1805,11 +2902,15 @@ impl Index {
             range: b_range,
             data_range: b_data_range,
             functional: b_functional,
+            any_functional: b_any_functional,
             empty: b_empty,
             any_empty: b_any_empty,
             inv: b_inv,
             clash: b_clash,
+            linear: b_linear,
+            comp_fwd: b_comp_fwd,
         } = b_roles;
+        assert_eq!(a_any_functional, b_any_functional, "fixture any_functional");
         assert_eq!(
             (
                 a_sup,
@@ -1841,11 +2942,17 @@ impl Index {
             ),
             "fixture role content"
         );
+        assert_eq!(
+            (a_linear, a_comp_fwd),
+            (b_linear, b_comp_fwd),
+            "fixture linear chains"
+        );
         assert_eq!(a_vals, b_vals, "fixture values");
         assert_eq!(a_neg_data, b_neg_data, "fixture negative data");
         assert_eq!(a_universal, b_universal, "fixture universal facts");
         assert_eq!(a_keys, b_keys, "fixture original keys including duplicates");
         assert_eq!(a_nominals, b_nominals, "fixture nominals");
+        assert_eq!(a_anonymous, b_anonymous, "fixture anonymous individuals");
         assert_eq!(a_nominal_selfs, b_nominal_selfs, "fixture nominal selfs");
         assert_eq!(a_tops, b_tops, "fixture top roles");
         assert!(
@@ -1868,33 +2975,139 @@ const NO_HEAD: Head = Head {
     disj: Span { start: 0, len: 0 },
 };
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::classify) enum SpanGuard {
+    DisjointSets,
+    DisjointMembers,
+    GroupTable,
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Synthetic extra entries added to a selected full-build flat-array length guard so
+    /// tests can exercise a specific `u32` overflow refusal through [`Index::build_counted`]
+    /// and the patch-fallback path without allocating 4 GiB+ of pairs.
+    pub(in crate::classify) static BUILD_SPAN_EXTRA: Cell<Option<(SpanGuard, usize)>> =
+        const { Cell::new(None) };
+    /// Records which span length guard last refused a layout during tests.
+    pub(in crate::classify) static LAST_SPAN_REFUSAL: Cell<Option<SpanGuard>> =
+        const { Cell::new(None) };
+}
+
+fn span_overflow(guard: SpanGuard) -> Halt {
+    #[cfg(not(test))]
+    let _ = guard;
+    #[cfg(test)]
+    LAST_SPAN_REFUSAL.with(|c| c.set(Some(guard)));
+    Halt::Memory(usize::MAX)
+}
+
+/// Checks that `len` flat-array entries fit within 32-bit [`Span`] addressing
+/// (`start + len <= u32::MAX`), returning a controlled size refusal otherwise.
+fn checked_span_len(len: usize, guard: SpanGuard) -> Result<u32, Halt> {
+    #[cfg(test)]
+    let len = {
+        let extra = BUILD_SPAN_EXTRA
+            .with(Cell::get)
+            .and_then(|(target, n)| (target == guard).then_some(n))
+            .unwrap_or(0);
+        let Some(v) = len.checked_add(extra) else {
+            return Err(span_overflow(guard));
+        };
+        v
+    };
+    let Ok(len) = u32::try_from(len) else {
+        return Err(span_overflow(guard));
+    };
+    Ok(len)
+}
+
+/// Sums entry counts and refuses totals that cannot be addressed by 32-bit [`Span`]
+/// offsets (`> u32::MAX`) with `Halt::Memory(usize::MAX)`. Polls `stop` every
+/// [`patch::POLL_STEP`] items and returns `Halt::Stopped` when cancelled.
+fn checked_span_total(
+    lengths: impl IntoIterator<Item = usize>,
+    stop: &dyn Fn() -> bool,
+) -> Result<usize, Halt> {
+    let mut total = 0usize;
+    for (i, len) in lengths.into_iter().enumerate() {
+        if i.is_multiple_of(patch::POLL_STEP) && stop() {
+            return Err(Halt::Stopped);
+        }
+        let Some(next) = total.checked_add(len) else {
+            return Err(span_overflow(SpanGuard::DisjointMembers));
+        };
+        total = next;
+    }
+    checked_span_len(total, SpanGuard::DisjointMembers)?;
+    Ok(total)
+}
+
+/// Converts per-head entry counts into checked 32-bit [`Span`] offsets and rewrites
+/// `counts` in place to each head's write cursor. Returns `Err(Halt::Memory(usize::MAX))`
+/// if any cumulative offset would exceed `u32::MAX`.
+fn assign_group_spans(
+    counts: &mut [u32],
+    span: impl Fn(&mut Head) -> &mut Span,
+    heads: &mut [Head],
+) -> Result<u32, Halt> {
+    let mut at = 0u32;
+    for (k, c) in counts.iter_mut().enumerate() {
+        let end = at.checked_add(*c).ok_or(Halt::Memory(usize::MAX))?;
+        *span(&mut heads[k]) = Span {
+            start: if *c == 0 { 0 } else { at },
+            len: *c,
+        };
+        let start = at;
+        at = end;
+        *c = start;
+    }
+    Ok(at)
+}
+
 /// Groups `(key, value)` pairs by key into one flat array, in the order of the pairs
-/// within a key, and sets each key's span.
+/// within a key, and sets each key's span. Refuses layouts whose flat array cannot be
+/// addressed by 32-bit [`Span`] offsets.
 fn group<T: Copy>(
     pairs: &[(Ex, T)],
     span: impl Fn(&mut Head) -> &mut Span,
     heads: &mut [Head],
-) -> Vec<T> {
+) -> Result<Vec<T>, Halt> {
+    checked_span_len(pairs.len(), SpanGuard::GroupTable)?;
     let Some(&(_, fill)) = pairs.first() else {
-        return Vec::new();
+        return Ok(Vec::new());
     };
     let mut next = vec![0u32; heads.len()];
     for &(k, _) in pairs {
-        next[k as usize] += 1;
+        next[k as usize] = next[k as usize]
+            .checked_add(1)
+            .ok_or(Halt::Memory(usize::MAX))?;
     }
-    let mut at = 0u32;
-    for (k, c) in next.iter_mut().enumerate() {
-        *span(&mut heads[k]) = Span { start: at, len: *c };
-        let start = at;
-        at += *c;
-        *c = start;
-    }
+    assign_group_spans(&mut next, span, heads)?;
     let mut out = vec![fill; pairs.len()];
     for &(k, v) in pairs {
         out[next[k as usize] as usize] = v;
         next[k as usize] += 1;
     }
-    out
+    Ok(out)
+}
+
+/// Like [`group`], sorting each key's slice in place so [`Index::changed`] can compare
+/// per-head rule lists without allocating temporary copies.
+fn group_sorted<T: Copy + Ord>(
+    pairs: &[(Ex, T)],
+    span: impl Fn(&mut Head) -> &mut Span,
+    heads: &mut [Head],
+) -> Result<Vec<T>, Halt> {
+    let mut out = group(pairs, &span, heads)?;
+    for h in heads.iter_mut() {
+        let s = *span(h);
+        if s.len > 1 {
+            let start = s.start as usize;
+            out[start..start + s.len as usize].sort_unstable();
+        }
+    }
+    Ok(out)
 }
 
 impl Index {
@@ -1917,9 +3130,6 @@ impl Index {
     #[inline]
     pub fn disjoint_of(&self, h: &Head) -> &[u32] {
         h.disj.of(&self.disjoint)
-    }
-    pub fn exist(&self, e: Ex) -> &[(Role, Ex)] {
-        self.exist_of(self.head(e))
     }
     pub fn disjoint(&self, e: Ex) -> &[u32] {
         self.disjoint_of(self.head(e))
@@ -1951,144 +3161,354 @@ impl Index {
     }
 
     /// Whether a later run may compare this index with its own
-    /// ([`Index::same_tables`]): it has no data, individuals, universal roles or keys,
-    /// with which that comparison always fails. A run over such an index keeps no
-    /// contexts for the next, which then holds no last index beside its own.
+    /// ([`Index::same_tables`]): it has no individuals, universal roles, keys, or top
+    /// data property, with which that comparison fails. Data restrictions (both the EL
+    /// lattice, including functional data properties, and Item 972's datatype checker)
+    /// are comparable across runs (roadmap item 753).
     pub fn comparable(&self) -> bool {
-        self.roles.data_range.iter().all(|r| r.is_none())
-            && self.roles.functional.iter().all(|f| f.is_empty())
-            && self.vals.is_empty()
-            && self.neg_data.is_empty()
-            && self.universal.is_empty()
+        self.universal.is_empty()
             && self.keys.is_empty()
             && self.nominals.is_empty()
             && !self.nominal_selfs
+            && self.tops[1].is_none()
     }
 
     /// Whether a context that a run over `old` saturated reads the same tables here
     /// when it holds none of the expressions that [`Index::changed`] lists (roadmap
     /// item 753): the tables that no expression keys are equal on the roles of `old`,
-    /// neither index has individuals, universal roles, keys or data, and both have the
-    /// Horn rules or neither, and Tier D or neither, where Tier D's tables are those
-    /// its expressions key ([`DlIx::keyed_by_expressions`](super::dl_rules::DlIx)).
+    /// neither index has individuals, universal roles or keys, both agree on `plain` /
+    /// `dominate` parity and datatype-checker mode assignment for every old data
+    /// property, and both have the Horn rules or neither, and Tier D or neither, where
+    /// Tier D's tables are those its expressions key
+    /// ([`DlIx::keyed_by_expressions`](super::dl_rules::DlIx)).
     /// Roles that `old` lacks may be new here, since a kept context holds no link by
     /// them.
+    #[allow(dead_code)]
     pub fn same_tables(&self, old: &Index) -> bool {
+        self.same_tables_with_stop(old, &|| false).unwrap_or(false)
+    }
+
+    /// Cooperative polling variant of [`Index::same_tables`]; returns `None` when `stop`
+    /// signals cancellation or deadline expiry.
+    pub fn same_tables_with_stop(&self, old: &Index, stop: &dyn Fn() -> bool) -> Option<bool> {
+        self.same_tables_inner(old, false, stop)
+    }
+
+    /// Like [`Index::same_tables_with_stop`], for OWL 2 EL and Horn runs that track
+    /// individuals, keys, merges, universal roles, and conditional worlds incrementally
+    /// (roadmap items 664 and 753).
+    pub fn same_tables_el_with_stop(&self, old: &Index, stop: &dyn Fn() -> bool) -> Option<bool> {
+        self.same_tables_inner(old, true, stop)
+    }
+
+    fn same_tables_inner(
+        &self,
+        old: &Index,
+        el_individuals: bool,
+        stop: &dyn Fn() -> bool,
+    ) -> Option<bool> {
         let (a, b) = (&old.roles, &self.roles);
         let n = a.sup.len();
-        let prefix = |x: &[bool], y: &[bool]| y.len() >= x.len() && y[..x.len()] == *x;
-        let sorted = |v: &[(Role, Ex)]| {
-            let mut v = v.to_vec();
-            v.sort_unstable();
-            v
-        };
-        let comp_within = |x: &FxHashMap<(Role, Role), Vec<Role>>,
-                           y: &FxHashMap<(Role, Role), Vec<Role>>| {
-            x.iter()
-                .filter(|(k, _)| (k.0 as usize) < n && (k.1 as usize) < n)
-                .all(|(k, v)| y.get(k) == Some(v))
-        };
-        b.sup.len() >= n
-            && b.sup[..n] == a.sup[..]
-            && comp_within(&a.comp, &b.comp)
-            && comp_within(&b.comp, &a.comp)
-            && prefix(&a.right, &b.right)
-            && prefix(&a.left, &b.left)
-            && a.reflexive == b.reflexive
-            && b.range.len() >= a.range.len()
-            && b.range[..a.range.len()] == a.range[..]
-            && a.data_range.iter().all(|r| r.is_none())
-            && b.data_range.iter().all(|r| r.is_none())
-            && a.functional.iter().all(|f| f.is_empty())
-            && b.functional.iter().all(|f| f.is_empty())
-            && prefix(&a.empty, &b.empty)
-            && b.inv.len() >= a.inv.len()
-            && b.inv[..a.inv.len()] == a.inv[..]
-            && a.clash == b.clash
-            && sorted(&old.selfs) == sorted(&self.selfs)
-            && old.vals.is_empty()
-            && self.vals.is_empty()
-            && old.neg_data.is_empty()
-            && self.neg_data.is_empty()
-            && old.universal.is_empty()
-            && self.universal.is_empty()
-            && old.keys.is_empty()
-            && self.keys.is_empty()
-            && old.nominals.is_empty()
-            && self.nominals.is_empty()
-            && !old.nominal_selfs
-            && !self.nominal_selfs
-            && old.tops == self.tops
-            && old.horn.is_some() == self.horn.is_some()
-            && match (&old.dl, &self.dl) {
-                (None, None) => true,
-                (Some(a), Some(b)) => a.keyed_by_expressions() && b.keyed_by_expressions(),
-                _ => false,
+        if b.sup.len() < n
+            || b.right.len() < a.right.len()
+            || b.left.len() < a.left.len()
+            || a.reflexive.len() != b.reflexive.len()
+            || b.range.len() < a.range.len()
+            || b.data_range.len() < a.data_range.len()
+            || b.functional.len() < a.functional.len()
+            || b.empty.len() < a.empty.len()
+            || b.linear.len() < a.linear.len()
+            || b.inv.len() < a.inv.len()
+            || a.clash.len() != b.clash.len()
+            || old.selfs.len() != self.selfs.len()
+            || old.horn.as_ref().map(|h| h.dominate) != self.horn.as_ref().map(|h| h.dominate)
+            || old.dt.is_some() != self.dt.is_some()
+        {
+            return Some(false);
+        }
+        if el_individuals {
+            if old.dl.is_some()
+                || self.dl.is_some()
+                || old.nominal_selfs != self.nominal_selfs
+                || (old.tops[0].is_some() && old.tops[0] != self.tops[0])
+                || (old.tops[1].is_some() && old.tops[1] != self.tops[1])
+                || (self.dt.is_some() && self.tops[1].is_some())
+            {
+                return Some(false);
             }
+        } else if super::saturate::plain(old) != super::saturate::plain(self)
+            || !old.universal.is_empty()
+            || !self.universal.is_empty()
+            || !old.keys.is_empty()
+            || !self.keys.is_empty()
+            || !old.nominals.is_empty()
+            || !self.nominals.is_empty()
+            || old.nominal_selfs
+            || self.nominal_selfs
+            || old.tops != self.tops
+            || self.tops[1].is_some()
+        {
+            return Some(false);
+        }
+        match (&old.dl, &self.dl) {
+            (None, None) => {}
+            (Some(da), Some(db)) => {
+                if !db.same_tables_with_stop(da, stop)? {
+                    return Some(false);
+                }
+            }
+            _ => return Some(false),
+        }
+        let mut ticks = 0usize;
+        for (sa, sb) in a.sup.iter().zip(&b.sup[..n]) {
+            if tick_changed(&mut ticks, stop) {
+                return None;
+            }
+            if !slice_eq_poll(sa, sb, &mut ticks, stop)? {
+                return Some(false);
+            }
+        }
+        for (x, y) in [(&a.comp, &b.comp), (&b.comp, &a.comp)] {
+            for (k, v) in x {
+                if tick_changed(&mut ticks, stop) {
+                    return None;
+                }
+                if (k.0 as usize) < n && (k.1 as usize) < n {
+                    let Some(yv) = y.get(k) else {
+                        return Some(false);
+                    };
+                    if !slice_eq_poll(v, yv, &mut ticks, stop)? {
+                        return Some(false);
+                    }
+                }
+            }
+        }
+        if !slice_eq_poll(&a.right, &b.right[..a.right.len()], &mut ticks, stop)?
+            || !slice_eq_poll(&a.left, &b.left[..a.left.len()], &mut ticks, stop)?
+            || !slice_eq_poll(&a.reflexive, &b.reflexive, &mut ticks, stop)?
+            || !slice_eq_poll(&a.range, &b.range[..a.range.len()], &mut ticks, stop)?
+        {
+            return Some(false);
+        }
+        for (va, vb) in a.data_range.iter().zip(&b.data_range[..a.data_range.len()]) {
+            if tick_changed(&mut ticks, stop) {
+                return None;
+            }
+            let same = match (va, vb) {
+                (None, None) => true,
+                (Some(va), Some(vb)) => old.vals.get(*va as usize) == self.vals.get(*vb as usize),
+                _ => false,
+            };
+            if !same {
+                return Some(false);
+            }
+        }
+        for (fa, fb) in a.functional.iter().zip(&b.functional[..a.functional.len()]) {
+            if tick_changed(&mut ticks, stop) {
+                return None;
+            }
+            if !slice_eq_poll(fa, fb, &mut ticks, stop)? {
+                return Some(false);
+            }
+        }
+        if !slice_eq_poll(&a.empty, &b.empty[..a.empty.len()], &mut ticks, stop)?
+            || !slice_eq_poll(&a.linear, &b.linear[..a.linear.len()], &mut ticks, stop)?
+            || !slice_eq_poll(&a.inv, &b.inv[..a.inv.len()], &mut ticks, stop)?
+            || !slice_eq_poll(&a.clash, &b.clash, &mut ticks, stop)?
+            || !slice_eq_poll(&old.selfs, &self.selfs, &mut ticks, stop)?
+        {
+            return Some(false);
+        }
+        if let (Some(ha), Some(hb)) = (&old.horn, &self.horn) {
+            if !slice_eq_poll(&ha.top_atmost, &hb.top_atmost, &mut ticks, stop)? {
+                return Some(false);
+            }
+            for r in 0..n as Role {
+                if tick_changed(&mut ticks, stop) {
+                    return None;
+                }
+                if ha.counts_back(r) != hb.counts_back(r) {
+                    return Some(false);
+                }
+            }
+        }
+        if let (Some(a_dt), Some(b_dt)) = (&old.dt, &self.dt)
+            && !b_dt.modes_compatible_with_stop(a_dt, n, stop)?
+        {
+            return Some(false);
+        }
+        Some(true)
+    }
+
+    fn disjoint_set_count<E>(&self, poll: &impl Fn() -> Result<(), E>) -> Result<usize, E> {
+        let mut max_set = None;
+        for memberships in self.disjoint.chunks(POLL_CHANGED) {
+            poll()?;
+            max_set = max_set.max(memberships.iter().copied().max());
+        }
+        Ok(max_set.map_or(0, |s| s as usize + 1))
     }
 
     /// For each expression of `old`, whether a context that holds it reads other rules
     /// here than a run over `old` gave it (roadmap item 753): another successor, told
     /// superexpressions, conjunctions, negative existential restrictions or
     /// disjointness sets, as sets, or other flags of the Horn rules, on the expression
-    /// or, for a universal restriction, on its filler, and in a run of Tier D other
-    /// clauses with the expression in their body or another hypothetical successor.
-    /// `stop` is asked before each [`POLL_CHANGED`] expressions, and the answer is `None`
-    /// once it says to stop.
-    pub fn changed(&self, old: &Index, stop: &dyn Fn() -> bool) -> Option<Vec<bool>> {
+    /// or, for a universal restriction, on its filler, changed EL data ranges or
+    /// negative data restrictions, changed datatype-checker components or refire
+    /// triggers, and in a run of Tier D other clauses with the expression in their body
+    /// or another hypothetical successor. `poll` can stop disjointness numbering and
+    /// the scan of the old expressions.
+    #[allow(dead_code)]
+    pub fn changed<E>(
+        &self,
+        old: &Index,
+        poll: &impl Fn() -> Result<(), E>,
+    ) -> Result<Vec<bool>, E> {
+        self.changed_with_dt(old, None, poll)
+    }
+
+    /// [`Index::changed`], incorporating pre-aligned [`DtIx`](super::dt_sat::DtIx)
+    /// component changes when datatype-checker components are active.
+    pub fn changed_with_dt<E>(
+        &self,
+        old: &Index,
+        dt_align: Option<&super::dt_sat::DtAlign>,
+        poll: &impl Fn() -> Result<(), E>,
+    ) -> Result<Vec<bool>, E> {
         let n = old.heads.len();
         debug_assert!(self.heads.len() >= n);
-        // the disjointness sets of each index by their members, which name them in both
-        let members = |ix: &Index| -> Vec<Vec<Ex>> {
-            let mut sets: Vec<Vec<Ex>> = Vec::new();
-            for (e, h) in ix.heads.iter().enumerate() {
-                for &s in ix.disjoint_of(h) {
-                    if sets.len() <= s as usize {
-                        sets.resize(s as usize + 1, Vec::new());
-                    }
-                    sets[s as usize].push(e as Ex);
+        poll()?;
+        // Scope the disjointness numbering table so it drops before `changed` is allocated.
+        let (old_sets, new_sets) = if old.disjoint.is_empty() && self.disjoint.is_empty() {
+            (Vec::new(), Vec::new())
+        } else {
+            let old_n = old.disjoint_set_count(poll)?;
+            let new_n = self.disjoint_set_count(poll)?;
+            // The disjointness sets of each index by their members, pre-sized to avoid
+            // amortized doubling during the comparison.
+            let members = |ix: &Index, n_sets: usize| -> Result<Vec<Vec<Ex>>, E> {
+                if n_sets == 0 {
+                    return Ok(Vec::new());
                 }
-            }
-            sets
-        };
-        // each set has one number in both indexes, so that an expression's sets compare
-        // without their members
-        let mut numbers: FxHashMap<Vec<Ex>, u32> = FxHashMap::default();
-        let mut numbered = |sets: Vec<Vec<Ex>>| -> Vec<u32> {
-            sets.into_iter()
-                .map(|members| {
+                let mut counts = vec![0u32; n_sets];
+                for memberships in ix.disjoint.chunks(POLL_CHANGED) {
+                    poll()?;
+                    for &s in memberships {
+                        counts[s as usize] += 1;
+                    }
+                }
+                let mut sets: Vec<Vec<Ex>> = Vec::with_capacity(n_sets);
+                for counts in counts.chunks(POLL_CHANGED) {
+                    poll()?;
+                    sets.extend(counts.iter().map(|&c| Vec::with_capacity(c as usize)));
+                }
+                drop(counts);
+                let mut memberships = 0usize;
+                for (e, h) in ix.heads.iter().enumerate() {
+                    if e.is_multiple_of(POLL_CHANGED) {
+                        poll()?;
+                    }
+                    for &s in ix.disjoint_of(h) {
+                        sets[s as usize].push(e as Ex);
+                        memberships += 1;
+                        if memberships.is_multiple_of(POLL_CHANGED) {
+                            poll()?;
+                        }
+                    }
+                }
+                Ok(sets)
+            };
+            // Each set has one number in both indexes, so that an expression's sets compare
+            // without their members.
+            let mut numbers: FxHashMap<Vec<Ex>, u32> = FxHashMap::with_capacity_and_hasher(
+                old_n.saturating_add(new_n),
+                Default::default(),
+            );
+            let mut numbered = |sets: Vec<Vec<Ex>>| -> Result<Vec<u32>, E> {
+                let mut out = Vec::with_capacity(sets.len());
+                for (i, members) in sets.into_iter().enumerate() {
+                    if i.is_multiple_of(POLL_CHANGED) {
+                        poll()?;
+                    }
                     let next = numbers.len() as u32;
-                    *numbers.entry(members).or_insert(next)
-                })
-                .collect()
+                    out.push(*numbers.entry(members).or_insert(next));
+                }
+                Ok(out)
+            };
+            let old_sets = numbered(members(old, old_n)?)?;
+            let new_sets = numbered(members(self, new_n)?)?;
+            (old_sets, new_sets)
         };
-        let old_sets = numbered(members(old));
-        let new_sets = numbered(members(self));
         let flag = |ix: &Index, e: usize| -> u8 {
             ix.horn
                 .as_ref()
                 .and_then(|h| h.flags.get(e).copied())
                 .unwrap_or(0)
         };
-        fn same<T: Copy + Ord>(a: &[T], b: &[T]) -> bool {
-            if a.len() != b.len() {
-                return false;
+        // Data roles of `old` whose negative data restrictions changed (as sets of
+        // `(DataVal, Ex)` pairs). Any `DataSome(r, _)` with a superrole in this set
+        // must be marked changed so functional data groups re-run `data_matches`.
+        // Each `neg_data` list is canonicalized during `Index::build`, so comparison
+        // is a zero-allocation linear scan with cooperative stop polling, and both
+        // role sets are pre-sized to avoid transient rehash memory.
+        let mut changed_neg_roles: FxHashSet<Role> = FxHashSet::default();
+        if !old.neg_data.is_empty() || !self.neg_data.is_empty() {
+            let old_roles = old.roles.sup.len();
+            let max_roles = (old.neg_data.len() + self.neg_data.len()).min(old_roles);
+            let mut seen_roles: FxHashSet<Role> =
+                FxHashSet::with_capacity_and_hasher(max_roles, Default::default());
+            changed_neg_roles = FxHashSet::with_capacity_and_hasher(max_roles, Default::default());
+            #[cfg(test)]
+            let (seen_init_cap, changed_init_cap) =
+                (seen_roles.capacity(), changed_neg_roles.capacity());
+            let mut ticks = 0usize;
+            for &r in old.neg_data.keys().chain(self.neg_data.keys()) {
+                ticks += 1;
+                if ticks >= POLL_CHANGED {
+                    ticks = 0;
+                    poll()?;
+                }
+                if (r as usize) >= old_roles || !seen_roles.insert(r) {
+                    continue;
+                }
+                let old_v = old.neg_data.get(&r).map_or(&[][..], Vec::as_slice);
+                let new_v = self.neg_data.get(&r).map_or(&[][..], Vec::as_slice);
+                let mut same_neg = old_v.len() == new_v.len();
+                if same_neg {
+                    for (&(wa, xa), &(wb, xb)) in old_v.iter().zip(new_v) {
+                        ticks += 1;
+                        if ticks >= POLL_CHANGED {
+                            ticks = 0;
+                            poll()?;
+                        }
+                        if xa != xb || old.vals[wa as usize] != self.vals[wb as usize] {
+                            same_neg = false;
+                            break;
+                        }
+                    }
+                }
+                if !same_neg {
+                    changed_neg_roles.insert(r);
+                }
             }
-            if a == b {
-                return true;
-            }
-            let (mut a, mut b) = (a.to_vec(), b.to_vec());
-            a.sort_unstable();
-            b.sort_unstable();
-            a == b
+            #[cfg(test)]
+            neg_role_set_record(
+                seen_init_cap,
+                seen_roles.capacity(),
+                changed_init_cap,
+                changed_neg_roles.capacity(),
+            );
         }
         let mut changed = vec![false; n];
         for (e, changed) in changed.iter_mut().enumerate() {
-            if e % POLL_CHANGED == 0 && stop() {
-                return None;
+            if e.is_multiple_of(POLL_CHANGED) {
+                poll()?;
             }
             let (a, b) = (&old.heads[e], &self.heads[e]);
             debug_assert_eq!(a.node, b.node);
+            debug_assert!(old.told_of(a).is_sorted() && self.told_of(b).is_sorted());
+            debug_assert!(old.conj_of(a).is_sorted() && self.conj_of(b).is_sorted());
+            debug_assert!(old.exist_of(a).is_sorted() && self.exist_of(b).is_sorted());
             let sets = |ix: &Index, h: &Head, sets: &[u32]| -> Vec<u32> {
                 let mut v: Vec<u32> = ix
                     .disjoint_of(h)
@@ -2102,59 +3522,265 @@ impl Index {
                 Node::Forall(_, f) => flag(old, f as usize) != flag(self, f as usize),
                 _ => false,
             };
+            let succ_changed = match a.node {
+                Node::DataSome(..) => {
+                    a.succ != b.succ
+                        && old.vals.get(a.succ as usize) != self.vals.get(b.succ as usize)
+                }
+                _ => a.succ != b.succ,
+            };
+            let data_changed =
+                match a.node {
+                    Node::DataSome(r, _) => {
+                        !changed_neg_roles.is_empty()
+                            && old.roles.sup.get(r as usize).is_some_and(|sup| {
+                                sup.iter().any(|g| changed_neg_roles.contains(g))
+                            })
+                    }
+                    Node::DtAtom(id) => match (&old.dt, dt_align) {
+                        (Some(old_dt), Some(align)) => old_dt
+                            .keys
+                            .get(id as usize)
+                            .and_then(|k| old_dt.roles.get(&k.role))
+                            .and_then(|ri| align.changed_comps.get(ri.comp as usize).copied())
+                            .unwrap_or(true),
+                        _ => false,
+                    },
+                    _ => false,
+                };
             *changed = a.node != b.node
-                || a.succ != b.succ
+                || succ_changed
+                || data_changed
                 || filler
                 || flag(old, e) != flag(self, e)
-                || !same(old.told_of(a), self.told_of(b))
-                || !same(old.conj_of(a), self.conj_of(b))
-                || !same(old.exist_of(a), self.exist_of(b))
-                || (a.disj.len != 0 || b.disj.len != 0)
-                    && sets(old, a, &old_sets) != sets(self, b, &new_sets);
+                || old.told_of(a) != self.told_of(b)
+                || old.conj_of(a) != self.conj_of(b)
+                || old.exist_of(a) != self.exist_of(b)
+                || a.disj.len != b.disj.len
+                || (a.disj.len != 0 && sets(old, a, &old_sets) != sets(self, b, &new_sets));
         }
-        if stop() {
-            return None;
+        if let (Some(old_dt), Some(new_dt), Some(align)) = (&old.dt, &self.dt, dt_align) {
+            let mut ticks = 0usize;
+            for e in 0..n {
+                ticks += 1;
+                if ticks >= POLL_CHANGED {
+                    ticks = 0;
+                    poll()?;
+                }
+                if let Node::DtFire(t) = old.heads[e].node {
+                    let refire_same = match (old_dt.refire_of(t), new_dt.refire_of(t)) {
+                        (None, None) => true,
+                        (Some(old_cs), Some(new_cs)) if old_cs.len() == new_cs.len() => {
+                            let mut same = true;
+                            for &oc in old_cs {
+                                ticks += 1;
+                                if ticks >= POLL_CHANGED {
+                                    ticks = 0;
+                                    poll()?;
+                                }
+                                let mapped = align.comp_map.get(oc as usize).copied().flatten();
+                                if !mapped.is_some_and(|nc| new_cs.binary_search(&nc).is_ok()) {
+                                    same = false;
+                                    break;
+                                }
+                            }
+                            same
+                        }
+                        _ => false,
+                    };
+                    if !refire_same {
+                        changed[e] = true;
+                        if (t as usize) < n {
+                            changed[t as usize] = true;
+                        }
+                    }
+                }
+            }
         }
+        drop(old_sets);
+        drop(new_sets);
+        poll()?;
         if let (Some(a), Some(b)) = (&old.dl, &self.dl) {
-            b.changed(a, &mut changed);
+            b.changed(a, &mut changed, poll)?;
         }
-        Some(changed)
+        Ok(changed)
     }
 
-    /// The bytes that [`Index::changed`] allocates for the comparison with `old`,
-    /// roughly: a mark for each expression, the members of the disjointness sets of
-    /// both indexes with their lists, their entries in the table that numbers them and
-    /// their numbers, which for sets of two members is 48 bytes a member, and the keys
-    /// of the clauses of Tier D.
-    pub fn changed_scratch(&self, old: &Index) -> usize {
-        old.heads.len()
-            + (old.disjoint.len() + self.disjoint.len()) * 48
-            + match (&old.dl, &self.dl) {
-                (Some(a), Some(b)) => b.changed_scratch(a),
-                _ => 0,
+    /// The bytes of the `Vec<bool>` returned by [`Index::changed`] for this `old` index.
+    pub fn changed_bytes(&self) -> usize {
+        self.heads.len()
+    }
+
+    /// Upper bound on peak scratch bytes that [`Index::changed_with_dt`] and
+    /// [`DtIx::align`](super::dt_sat::DtIx::align) allocate for the comparison with
+    /// `old`: disjointness set numbering (dropped before `changed`), the `changed` mark
+    /// vector with per-head disjointness comparison and negative-data role tables
+    /// (dropped before Tier D), datatype-checker alignment tables, and the `changed` mark
+    /// vector with Tier D's clause-key sets. Per-head `told`, `conj` and `exist` slices
+    /// are pre-sorted in [`Index::build`] and compared without allocation.
+    pub fn changed_scratch<E>(
+        &self,
+        old: &Index,
+        poll: &impl Fn() -> Result<(), E>,
+    ) -> Result<usize, E> {
+        let neg_roles = (old.neg_data.len() + self.neg_data.len()).min(old.roles.sup.len());
+        let neg_tables = if neg_roles > 0 {
+            super::dtcheck::range::map_buckets_for(neg_roles)
+                .saturating_mul((std::mem::size_of::<Role>() + 1) * 2)
+                .saturating_add(64)
+        } else {
+            0
+        };
+        let dt_scratch = match (&old.dt, &self.dt) {
+            (Some(a), Some(b)) => b.align_scratch(a),
+            _ => 0,
+        };
+        let old_sets = old.disjoint_set_count(poll)?;
+        let new_sets = self.disjoint_set_count(poll)?;
+        let sets = old_sets.saturating_add(new_sets);
+        let memberships = old.disjoint.len().saturating_add(self.disjoint.len());
+        let numbering_bytes = sets.saturating_mul(std::mem::size_of::<u32>());
+        let disj_phase =
+            super::dl_clause::hash_table_bytes(sets, std::mem::size_of::<(Vec<Ex>, u32)>())
+                .saturating_add(memberships.saturating_mul(std::mem::size_of::<Ex>()))
+                .saturating_add(numbering_bytes)
+                .saturating_add(
+                    old_sets
+                        .max(new_sets)
+                        .saturating_mul(std::mem::size_of::<Vec<Ex>>()),
+                )
+                .saturating_add(dt_scratch);
+        // Only equal-length spans can allocate both comparison buffers.
+        let mut max_span = 0;
+        if old_sets != 0 && new_sets != 0 {
+            let chunks = old
+                .heads
+                .chunks(POLL_CHANGED)
+                .zip(self.heads.chunks(POLL_CHANGED));
+            #[cfg(test)]
+            let chunks = chunks
+                .enumerate()
+                .inspect(|&(i, _)| {
+                    super::admission_test::hit(
+                        super::admission_test::Point::CompareScratchHeadChunk(i),
+                    );
+                })
+                .map(|(_, pair)| pair);
+            for (old_heads, new_heads) in chunks {
+                poll()?;
+                for (a, b) in old_heads.iter().zip(new_heads) {
+                    if a.disj.len == b.disj.len {
+                        max_span = max_span.max(a.disj.len as usize);
+                    }
+                }
             }
+        }
+        let scan_phase = old
+            .heads
+            .len()
+            .saturating_add(numbering_bytes)
+            .saturating_add(max_span.saturating_mul(2 * std::mem::size_of::<u32>()))
+            .saturating_add(neg_tables)
+            .saturating_add(dt_scratch);
+        let dl_phase =
+            old.heads
+                .len()
+                .saturating_add(dt_scratch)
+                .saturating_add(match (&old.dl, &self.dl) {
+                    (Some(a), Some(b)) => b.changed_scratch(a, poll)?,
+                    _ => 0,
+                });
+        poll()?;
+        Ok(disj_phase.max(scan_phase).max(dl_phase))
     }
 
     /// The bytes the index takes, roughly, the role table included.
     pub fn bytes(&self) -> usize {
-        self.heads.capacity() * std::mem::size_of::<Head>()
+        self.bytes_poll(&mut |_| Ok::<(), std::convert::Infallible>(()))
+            .unwrap_or_else(|e| match e {})
+    }
+
+    /// Like [`Index::bytes`], polling `tick` across variable-length tables and the Tier D index.
+    pub fn bytes_poll<E>(&self, tick: &mut impl FnMut(usize) -> Result<(), E>) -> Result<usize, E> {
+        let mut total = self.top_chain.as_ref().map_or(0, |rules| rules.bytes())
+            + self.counts.as_ref().map_or(0, |c| c.bytes())
+            + self.heads.capacity() * std::mem::size_of::<Head>()
             + self.told.capacity() * 4
             + self.conj.capacity() * 8
             + self.exist.capacity() * 8
             + self.disjoint.capacity() * 4
             + self.selfs.capacity() * 8
             + self.vals.capacity() * std::mem::size_of::<DataVal>()
-            + self.vals.iter().map(DataVal::owned_bytes).sum::<usize>()
+            + self.universal.capacity() * 8
+            + self.nominals.capacity() * 4
+            + self.anonymous.capacity() * 4
+            + self
+                .keys
+                .capacity()
+                .saturating_mul(std::mem::size_of::<Key>())
+            + self.horn.as_ref().map_or(0, |h| h.bytes())
+            + self.dt.as_ref().map_or(Ok(0), |d| d.bytes_poll(tick))?;
+        for k in &self.keys {
+            tick(1)?;
+            total = total.saturating_add(
+                k.objects
+                    .capacity()
+                    .saturating_add(k.data.capacity())
+                    .saturating_mul(std::mem::size_of::<Role>()),
+            );
+        }
+        for v in &self.vals {
+            tick(1)?;
+            total += v.owned_bytes();
+        }
+        for v in self.neg_data.values() {
+            tick(1)?;
+            total += 48 + v.capacity() * 8;
+        }
+        total += self.roles.bytes_poll(tick)?;
+        if let Some(d) = &self.dl {
+            total += d.bytes_poll(tick)?;
+        }
+        Ok(total)
+    }
+
+    /// Logical input-size measure of the index, independent of allocator capacities.
+    pub fn logical_bytes(&self) -> usize {
+        self.heads.len() * std::mem::size_of::<Head>()
+            + (self.told.len() - self.spilled()[0]) * 4
+            + (self.conj.len() - self.spilled()[1]) * 8
+            + (self.exist.len() - self.spilled()[2]) * 8
+            + self.disjoint.len() * 4
+            + self.selfs.len() * 8
+            + self.vals.len() * std::mem::size_of::<DataVal>()
+            + self
+                .vals
+                .iter()
+                .map(DataVal::logical_owned_bytes)
+                .sum::<usize>()
             + self
                 .neg_data
                 .values()
-                .map(|v| 48 + v.capacity() * 8)
+                .map(|v| 48 + v.len() * 8)
                 .sum::<usize>()
-            + self.universal.capacity() * 8
-            + self.nominals.capacity() * 4
-            + self.roles.bytes()
-            + self.horn.as_ref().map_or(0, |h| h.bytes())
-            + self.dl.as_ref().map_or(0, |d| d.bytes())
+            + self.universal.len() * 8
+            + self.nominals.len() * 4
+            + self.anonymous.len() * 4
+            + self.keys.len().saturating_mul(std::mem::size_of::<Key>())
+            + self
+                .keys
+                .iter()
+                .map(|k| {
+                    k.objects
+                        .len()
+                        .saturating_add(k.data.len())
+                        .saturating_mul(std::mem::size_of::<Role>())
+                })
+                .sum::<usize>()
+            + self.roles.logical_bytes()
+            + self.horn.as_ref().map_or(0, |h| h.logical_bytes())
+            + self.dl.as_ref().map_or(0, |d| d.logical_bytes())
+            + self.dt.as_ref().map_or(0, |d| d.logical_bytes())
     }
 
     /// Builds the index of normalized axioms. It may intern new expressions: the
@@ -2162,12 +3788,32 @@ impl Index {
     ///
     /// The property closure can grow with the square of the properties, so it stops with
     /// the bytes it reached when they pass `limit`, and when `stop` asks it to.
+    #[cfg(test)]
     pub fn build(
         ax: &Axioms,
         it: &mut Interner,
         limit: Option<usize>,
         stop: &dyn Fn() -> bool,
     ) -> Result<Index, Halt> {
+        Self::build_counted(ax, it, limit, stop, false)
+    }
+
+    /// [`Index::build`], which with `counted` also keeps the occurrence counts that let
+    /// a kept OWL 2 EL run patch the index (roadmap item 1365), when the index has no
+    /// rules of the Horn tier, Tier D or the datatype checker and no universal role.
+    // SAFETY: `.text.sparkles_idx` is a valid Linux ELF executable `.text.*` input section.
+    #[cfg_attr(target_os = "linux", unsafe(link_section = ".text.sparkles_idx"))]
+    #[inline(never)]
+    pub fn build_counted(
+        ax: &Axioms,
+        it: &mut Interner,
+        limit: Option<usize>,
+        stop: &dyn Fn() -> bool,
+        counted: bool,
+    ) -> Result<Index, Halt> {
+        super::saturate::pin_page_layout();
+        let counted = counted && ax.horn.is_none() && ax.dl.is_none() && it.dt_run.is_none();
+        let interner_before = if counted { it.bytes() } else { 0 };
         let mut ix = Index {
             roles: roles(ax, it, limit, stop)?,
             ..Index::default()
@@ -2177,8 +3823,10 @@ impl Index {
         // the negative occurrences first, so that the data restrictions that occur
         // positively find every negative one they meet
         for &(a, _) in &ax.subs {
-            b.negative(a, it);
+            b.negative_as(a, it, true);
         }
+        checked_span_len(ax.disjoint.len(), SpanGuard::DisjointSets)?;
+        checked_span_total(ax.disjoint.iter().map(Vec::len), stop)?;
         let mut disj: Vec<(Ex, u32)> = Vec::new();
         for (s, set) in ax.disjoint.iter().enumerate() {
             for &e in set {
@@ -2201,11 +3849,26 @@ impl Index {
                     b.negative(e, it);
                 }
             }
+            for (guard, _, _, _, _) in &d.lazy {
+                if let Some(g) = *guard {
+                    b.negative(g, it);
+                }
+            }
         }
         for &(r, w, x) in &b.neg_data {
             ix.neg_data.entry(r).or_default().push((w, x));
         }
         ix.vals = it.copy_values()?;
+        for ns in ix.neg_data.values_mut() {
+            ns.sort_unstable_by(|&(w1, x1), &(w2, x2)| {
+                ix.vals[w1 as usize]
+                    .cmp(&ix.vals[w2 as usize])
+                    .then_with(|| x1.cmp(&x2))
+            });
+            ns.dedup_by(|(w1, x1), (w2, x2)| {
+                *x1 == *x2 && ix.vals[*w1 as usize] == ix.vals[*w2 as usize]
+            });
+        }
         ix.numeric_ledger = it.ranges.ledger.clone();
         // An individual has an instance in every model, so a told `{a} ⊑ ∃r.{b}`, which
         // a property assertion `r(a, b)` is, puts `b` in the range of `r`. The index
@@ -2234,22 +3897,47 @@ impl Index {
                     b.positive(e, it, &mut ix);
                 }
             }
+            for (_, _, _, _, head) in &d.lazy {
+                for &e in head {
+                    b.positive(e, it, &mut ix);
+                }
+            }
+        }
+        // A loop by a role is a link from a context to itself, so the context takes the
+        // role's range (saturate.rs, `Concl::Loop`). Loops come from self restrictions,
+        // from chains that compose loops, from individuals linked to themselves and from
+        // the Horn rules, by roles that need not occur in any positive existential, so
+        // every range occurs positively (roadmap item 1262). A range that no context
+        // takes still costs its index entries, such as the intersections of the fillers
+        // of its existentials with their roles' ranges, their heads and successor
+        // entries and the told subsumers of its data restrictions, but no context is
+        // saturated for it.
+        let ranges: Vec<Ex> = ix.roles.range.iter().flatten().copied().collect();
+        for c in ranges {
+            b.positive(c, it, &mut ix);
         }
         // a reflexive role links every individual to itself, and a universal role every
         // individual to every one, so their ranges hold everywhere
-        let mut everywhere: Vec<Ex> = ix
-            .roles
-            .reflexive
-            .iter()
-            .filter_map(|&r| ix.roles.range[r as usize])
-            .collect();
+        let mut everywhere: Vec<Ex> = Vec::new();
+        for (i, &r) in ix.roles.reflexive.iter().enumerate() {
+            if i.is_multiple_of(patch::POLL_STEP) && stop() {
+                return Err(Halt::Stopped);
+            }
+            if let Some(c) = ix.roles.range[r as usize] {
+                everywhere.push(c);
+            }
+        }
+        let reflexive_range_count = everywhere.len();
         let top = it.role_id(&RoleName::Object(ObjectProperty::top()));
         if let Some(t) = top
             && let Some(c) = ix.roles.range[t as usize]
         {
             everywhere.push(c);
         }
-        for c in everywhere {
+        for (i, c) in everywhere.into_iter().enumerate() {
+            if i.is_multiple_of(patch::POLL_STEP) && stop() {
+                return Err(Halt::Stopped);
+            }
             b.positive(c, it, &mut ix);
             told.push((TOP, c));
         }
@@ -2331,10 +4019,26 @@ impl Index {
                 told.push((TOP, BOTTOM));
             }
         }
+        // the told subsumers of the checker's body atoms re-evaluate the atoms'
+        // components, whichever of a subsumer and an atom a context gains first. The
+        // markers are interned before the Horn index, whose conjunctions' contexts take
+        // the ids above every expression
+        let run = it.dt_run.take();
+        let (refire, refire_guard) = match run.as_deref() {
+            Some(r) => match dt_fires(it, r, &b, &mut told) {
+                Ok(out) => out,
+                Err(e) => {
+                    it.dt_run = run;
+                    return Err(e);
+                }
+            },
+            None => (RefireMap::default(), None),
+        };
+        it.dt_run = run;
         if let Some(h) = &ax.horn {
             // the run takes the Horn rules only when one can fire: without universals,
             // at-most restrictions, loops or role clashes the EL rules derive all
-            let hi = horn_index(ax, h, it, &mut ix, &mut b, &mut told);
+            let hi = horn_index(ax, h, it, &mut ix, &mut b, &mut told, limit, stop)?;
             let fires = !ix.roles.clash.is_empty()
                 || !ix.roles.reflexive.is_empty()
                 || it
@@ -2364,19 +4068,308 @@ impl Index {
         // told superexpressions, sorted and without duplicates
         told.sort_unstable();
         told.dedup();
-        ix.told = group(&told, |h| &mut h.told, &mut ix.heads);
-        ix.conj = group(&b.conj, |h| &mut h.conj, &mut ix.heads);
-        ix.exist = group(&b.exist, |h| &mut h.exist, &mut ix.heads);
-        ix.disjoint = group(&disj, |h| &mut h.disj, &mut ix.heads);
-        ix.nominal_selfs = !b.selfs.is_empty() && !it.individuals.is_empty();
-        ix.selfs = b.selfs;
+        // Keep the live backing capacity of `hi.top_atmost` charged through the rest
+        // of `Index::build` (including `copy_values` and `dt_index` admission) and
+        // release it right before returning so callers do not double-count `ix.bytes()`.
+        let mut top_atmost_guard: Option<super::numeric::ScratchGuard> = None;
+        // Lift at-most restrictions told directly of `owl:Thing` (and appearing as no
+        // premise in the index) into `HornIx::top_atmost`, so contexts read them from
+        // the index instead of copying each restriction into every context's subsumers,
+        // Horn state and pending merges (roadmap item 1620, level 5).
+        if ax.dl.is_none()
+            && let Some(hi) = ix.horn.as_mut()
+        {
+            let mut work = 0usize;
+            let mut poll = || -> Result<(), Halt> {
+                work += 1;
+                if work.is_multiple_of(POLL_WORK) && stop() {
+                    return Err(Halt::Stopped);
+                }
+                Ok(())
+            };
+            let mut scratch = IndexScratch::new(ax, it, limit);
+            let mut cand: Vec<(Ex, Role, Ex)> = Vec::new();
+            for &(a, c) in &told {
+                poll()?;
+                if a != TOP {
+                    break;
+                }
+                if let Node::AtMost1(s, filler) = it.nodes[c as usize]
+                    && !hi.is(c, super::horn::HornIx::FILLER)
+                    && told.binary_search_by_key(&c, |&(lhs, _)| lhs).is_err()
+                {
+                    scratch.push_vec(&mut cand, (c, s, filler), it)?;
+                }
+            }
+            if !cand.is_empty() {
+                let used_bytes = cand.len();
+                scratch.grow(used_bytes, it)?;
+                let mut used = vec![false; cand.len()];
+                for &(lhs, _) in &b.conj {
+                    poll()?;
+                    if let Ok(pos) = cand.binary_search_by_key(&lhs, |&(d, _, _)| d) {
+                        used[pos] = true;
+                    }
+                }
+                for &(lhs, _) in &b.exist {
+                    poll()?;
+                    if let Ok(pos) = cand.binary_search_by_key(&lhs, |&(d, _, _)| d) {
+                        used[pos] = true;
+                    }
+                }
+                for &(lhs, _) in &disj {
+                    poll()?;
+                    if let Ok(pos) = cand.binary_search_by_key(&lhs, |&(d, _, _)| d) {
+                        used[pos] = true;
+                    }
+                }
+                for &(lhs, _) in &ix.universal {
+                    poll()?;
+                    if let Ok(pos) = cand.binary_search_by_key(&lhs, |&(d, _, _)| d) {
+                        used[pos] = true;
+                    }
+                }
+                let mut lifted: Vec<Ex> = Vec::new();
+                let mut top_atmost: Vec<(Role, Ex)> = Vec::new();
+                for ((d, s, filler), is_used) in cand.iter().copied().zip(used.iter().copied()) {
+                    poll()?;
+                    if !is_used {
+                        scratch.push_vec(&mut top_atmost, (s, filler), it)?;
+                        scratch.push_vec(&mut lifted, d, it)?;
+                    }
+                }
+                let cand_bytes = cand
+                    .capacity()
+                    .saturating_mul(std::mem::size_of::<(Ex, Role, Ex)>());
+                drop(cand);
+                scratch.release(cand_bytes);
+                drop(used);
+                scratch.release(used_bytes);
+                if !lifted.is_empty() {
+                    top_atmost.sort_unstable();
+                    top_atmost.dedup();
+                    top_atmost.shrink_to_fit();
+                    let top_atmost_bytes = top_atmost
+                        .capacity()
+                        .checked_mul(std::mem::size_of::<(Role, Ex)>())
+                        .ok_or(Halt::Memory(usize::MAX))?;
+                    hi.top_atmost = top_atmost;
+                    let mut write = 0usize;
+                    for read in 0..told.len() {
+                        poll()?;
+                        let pair = told[read];
+                        if pair.0 == TOP && lifted.binary_search(&pair.1).is_ok() {
+                            continue;
+                        }
+                        if write != read {
+                            told[write] = pair;
+                        }
+                        write += 1;
+                    }
+                    told.truncate(write);
+                    drop(lifted);
+                    scratch.sync_to(top_atmost_bytes, it)?;
+                    top_atmost_guard = scratch.into_guard();
+                }
+            }
+        }
+        ix.told = group(&told, |h| &mut h.told, &mut ix.heads)?;
+        ix.conj = group_sorted(&b.conj, |h| &mut h.conj, &mut ix.heads)?;
+        ix.exist = group_sorted(&b.exist, |h| &mut h.exist, &mut ix.heads)?;
+        ix.disjoint = group(&disj, |h| &mut h.disj, &mut ix.heads)?;
+        ix.selfs = std::mem::take(&mut b.selfs);
+        ix.selfs.sort_unstable();
+        drop(told);
+        drop(disj);
+        drop(data_succ);
         ix.keys = ax.keys.clone();
-        ix.nominals = it.nominals().collect();
+        if ax.horn.is_none() && ax.dl.is_none() {
+            let nominals = it.met_nominals();
+            let anonymous = it.met_anonymous_nominals();
+            ix.nominal_selfs = !ix.selfs.is_empty() && !nominals.is_empty();
+            ix.nominals = nominals;
+            ix.anonymous = anonymous;
+        } else {
+            ix.nominal_selfs = !ix.selfs.is_empty() && !it.individuals.is_empty();
+            ix.nominals = it.nominals().collect();
+            ix.anonymous = it.anonymous_nominals();
+        }
         ix.vals = it.copy_values()?;
         ix.numeric_ledger = it.ranges.ledger.clone();
         if let Some(d) = &ax.dl {
-            let dx = super::dl_rules::DlIx::new(d, &ax.disjoint, &ix, it.nodes.len());
+            let mut dx = super::dl_rules::DlIx::new(d, &ax.disjoint, &ix, it.nodes.len());
+            let mut reads = 0usize;
+            let mut tick = |n: usize| {
+                reads += n;
+                if reads >= 128 {
+                    reads = 0;
+                    if stop() {
+                        return Err(Halt::Stopped);
+                    }
+                }
+                Ok(())
+            };
+            let halt = |e| match e {
+                super::Error::Memory { used, .. } => Halt::Memory(used),
+                _ => Halt::Stopped,
+            };
+            let mut dl_committed = 0usize;
+            if dx.root.is_some() {
+                if stop() {
+                    return Err(Halt::Stopped);
+                }
+                let mut charge = it.ranges.budget.as_ref().map(|b| b.scratch_guard());
+                let mut pair_budget = super::horn::PairBudget::new(limit, ax);
+                if charge.is_some() || limit.is_some() {
+                    let base_index = ix
+                        .bytes_poll(&mut tick)?
+                        .checked_add(dx.bytes_poll(&mut tick)?)
+                        .ok_or(Halt::Memory(usize::MAX))?;
+                    if let Some(g) = &mut charge {
+                        g.grow(base_index).map_err(halt)?;
+                    } else {
+                        pair_budget.init_baseline_poll(it, &mut tick)?;
+                        pair_budget.set_fixed(base_index);
+                        pair_budget.check(it, 0)?;
+                    }
+                }
+                let mut live_scratch = 0usize;
+                let mut admit = |bytes: usize, grow: bool| -> Result<(), Halt> {
+                    if bytes == 0 {
+                        return Ok(());
+                    }
+                    if grow {
+                        live_scratch = live_scratch
+                            .checked_add(bytes)
+                            .ok_or(Halt::Memory(usize::MAX))?;
+                        if let Some(g) = &mut charge {
+                            g.grow(bytes).map_err(halt)?;
+                        } else if pair_budget.is_bounded() {
+                            pair_budget.check(it, live_scratch)?;
+                        }
+                    } else {
+                        let drop_bytes = bytes.min(live_scratch);
+                        live_scratch -= drop_bytes;
+                        if let Some(g) = &mut charge {
+                            g.release(drop_bytes);
+                        }
+                    }
+                    Ok(())
+                };
+                let retained = dx.build_top_universals(&ix, &mut tick, &mut admit, &stop)?;
+                if let Some(g) = charge {
+                    g.commit_retained(retained).map_err(halt)?;
+                    dl_committed = retained;
+                }
+            }
             ix.dl = Some(Box::new(dx));
+            if !d.irreflexive.is_empty() {
+                let count = ix.roles.sup.len();
+                if stop() {
+                    return Err(Halt::Stopped);
+                }
+                let mut charge = it.ranges.budget.as_ref().map(|b| b.scratch_guard());
+                if charge.is_some() || limit.is_some() {
+                    let index_bytes = ix
+                        .bytes_poll(&mut tick)?
+                        .saturating_sub(dl_committed)
+                        .saturating_add(count);
+                    if let Some(g) = &mut charge {
+                        g.grow(index_bytes).map_err(halt)?;
+                    } else {
+                        super::horn::PairBudget::new(limit, ax).check(it, index_bytes)?;
+                    }
+                }
+                let mut irreflexive = vec![false; count];
+                for &r in &d.irreflexive {
+                    tick(1)?;
+                    irreflexive[r as usize] = true;
+                    if let Some(i) = ix.roles.inv(r) {
+                        irreflexive[i as usize] = true;
+                    }
+                }
+                // The hierarchy is transitively closed. Roles marked during this
+                // pass are also irreflexive, so they can serve as superroles.
+                for (r, sup) in ix.roles.sup.iter().enumerate() {
+                    tick(1)?;
+                    if irreflexive[r] {
+                        continue;
+                    }
+                    for &s in sup {
+                        tick(1)?;
+                        if irreflexive[s as usize] {
+                            irreflexive[r] = true;
+                            break;
+                        }
+                    }
+                }
+                if let Some(g) = charge {
+                    g.commit_retained(count).map_err(halt)?;
+                    dl_committed = dl_committed.saturating_add(count);
+                }
+                ix.dl.as_mut().expect("Tier D index").irreflexive = irreflexive;
+            }
+            let need_nom = ix
+                .dl
+                .as_deref()
+                .is_some_and(|dx| dx.root.is_some() && dx.counting && !dx.atmosts.is_empty());
+            if need_nom {
+                let reads = std::cell::Cell::new(0usize);
+                let tick = |n: usize| {
+                    let next = reads.get() + n;
+                    if next >= 128 {
+                        reads.set(0);
+                        if stop() {
+                            return Err(Halt::Stopped);
+                        }
+                    } else {
+                        reads.set(next);
+                    }
+                    Ok(())
+                };
+                if stop() {
+                    return Err(Halt::Stopped);
+                }
+                let mut consts = 0u32;
+                for &(u, _) in &ix.dl.as_deref().expect("Tier D index").consts {
+                    tick(1)?;
+                    consts = consts.max(u.saturating_add(1));
+                }
+                let mut charge = it.ranges.budget.as_ref().map(|b| b.scratch_guard());
+                let nom = {
+                    let dx = ix.dl.as_deref().expect("Tier D index");
+                    let mut admit = |peak_bytes: usize| -> Result<(), Halt> {
+                        if charge.is_some() || limit.is_some() {
+                            let mut tick_admit = |n: usize| tick(n);
+                            let index_bytes = ix
+                                .bytes_poll(&mut tick_admit)?
+                                .checked_add(peak_bytes)
+                                .ok_or(Halt::Memory(usize::MAX))?;
+                            if let Some(g) = &mut charge {
+                                g.grow(index_bytes.saturating_sub(dl_committed))
+                                    .map_err(halt)?;
+                            } else {
+                                super::horn::PairBudget::new(limit, ax).check(it, index_bytes)?;
+                            }
+                        }
+                        Ok(())
+                    };
+                    let mut tick_build = |n: usize| tick(n);
+                    super::dl_rules::NomIx::build(
+                        consts,
+                        dx.atmosts.iter().map(|&(_, n, q)| (q, n)),
+                        super::dl_rules::nom_depth(),
+                        &mut admit,
+                        &mut tick_build,
+                        || Halt::Memory(usize::MAX),
+                    )?
+                };
+                let retained = nom.bytes();
+                if let Some(g) = charge {
+                    g.commit_retained(retained).map_err(halt)?;
+                }
+                ix.dl.as_mut().expect("Tier D index").nom = Some(Box::new(nom));
+            }
         }
         // the Horn rules pass over dominated successors when no context's conclusions
         // depend on its predecessors (item 710)
@@ -2384,7 +4377,1062 @@ impl Index {
         if let Some(h) = ix.horn.as_mut() {
             h.dominate = plain;
         }
+        if ax.dl.is_none()
+            && let Some(run) = it.dt_run.as_deref()
+        {
+            ix.dt = Some(Box::new(dt_index(
+                ax,
+                it,
+                run,
+                &ix,
+                &b,
+                refire,
+                refire_guard,
+            )?));
+        }
+        drop(top_atmost_guard);
+        let extra_told = std::mem::take(&mut b.told);
+        drop(b);
+        if counted && ix.tops.iter().all(Option::is_none) && ix.dt.is_none() {
+            if stop() {
+                return Err(Halt::Stopped);
+            }
+            // Optional occurrence counts are pre-admitted on the build budget while the
+            // built index, any handed-back index in the budget floor, and `extra_told`
+            // are live. A budget or pool refusal leaves the index usable without counts.
+            let max_extra = reflexive_range_count.checked_add(extra_told.len());
+            let counts_bytes =
+                max_extra.and_then(|n| patch::Counts::build_bytes(it.nodes.len(), n));
+            let extra_told_bytes = extra_told
+                .capacity()
+                .checked_mul(std::mem::size_of::<(Ex, Ex)>());
+            let mut since_poll = 0usize;
+            let ix_bytes = ix.bytes_poll(&mut |work| {
+                since_poll = since_poll.saturating_add(work);
+                if since_poll >= POLL_CHANGED {
+                    since_poll = 0;
+                    if stop() {
+                        return Err(Halt::Stopped);
+                    }
+                }
+                Ok(())
+            })?;
+            let interner_growth = it.bytes().saturating_sub(interner_before);
+            let total_admit = counts_bytes
+                .and_then(|c| extra_told_bytes.and_then(|e| c.checked_add(e)))
+                .and_then(|n| n.checked_add(ix_bytes))
+                .and_then(|n| n.checked_add(interner_growth));
+            let mut guard = it.ranges.budget.as_ref().map(|b| b.scratch_guard());
+            let admitted = match (guard.as_mut(), total_admit) {
+                (Some(g), Some(bytes)) => match g.grow(bytes) {
+                    Ok(()) => true,
+                    Err(super::Error::Memory { .. }) => {
+                        #[cfg(test)]
+                        patch::COUNTS_BUILD_REFUSALS.with(|c| c.set(c.get() + 1));
+                        false
+                    }
+                    Err(_) => return Err(Halt::Stopped),
+                },
+                (Some(_), None) => {
+                    #[cfg(test)]
+                    patch::COUNTS_BUILD_REFUSALS.with(|c| c.set(c.get() + 1));
+                    false
+                }
+                (None, Some(bytes)) => !limit.is_some_and(|m| bytes > m),
+                (None, None) => false,
+            };
+            if admitted {
+                ix.counts = patch::Counts::of(ax, &ix, it, &extra_told, stop)?.map(Box::new);
+            }
+            drop(guard);
+        }
         Ok(ix)
+    }
+}
+
+/// What the checker's rule reads: the roles of the checker components with their
+/// superroles, ranges and functionality, and the body atoms with their told subsumers,
+/// from the atoms this run's axioms reach, never from the interner's whole table.
+fn dt_index(
+    ax: &Axioms,
+    it: &Interner,
+    run: &DtRun,
+    ix: &Index,
+    b: &Builder,
+    refire: RefireMap,
+    refire_guard: Option<super::numeric::ScratchGuard>,
+) -> Result<super::dt_sat::DtIx, Halt> {
+    use super::dt_sat::{Body, DtIx, RoleIx};
+    use super::dtcheck::range::map_buckets_for;
+    let checker_comp = |r: Role| -> Option<u32> {
+        match it.roles.get(r as usize) {
+            Some(RoleName::Data(d)) if run.comps.checker(d) => run.comps.component(d),
+            _ => None,
+        }
+    };
+    let mut n_checker_roles = 0usize;
+    let mut exact_supers = 0usize;
+    for r in 0..it.roles.len() {
+        let role = r as Role;
+        if let Some(comp) = checker_comp(role) {
+            n_checker_roles += 1;
+            if let Some(sup) = ix.roles.sup.get(r) {
+                exact_supers = exact_supers.saturating_add(
+                    sup.iter()
+                        .filter(|&&s| s != role && checker_comp(s) == Some(comp))
+                        .count(),
+                );
+            }
+        }
+    }
+    let exact_ranges = ax
+        .dt_ranges
+        .iter()
+        .filter(|&&(r, _)| checker_comp(r).is_some())
+        .count();
+    let exact_disjoint = ax
+        .dt_disjoint
+        .iter()
+        .filter(|&&(a, b)| checker_comp(a).is_some() && checker_comp(b).is_some())
+        .count();
+    let roles_backing = if n_checker_roles == 0 {
+        0
+    } else {
+        map_buckets_for(n_checker_roles)
+            .saturating_mul(std::mem::size_of::<(Role, RoleIx)>() + 1)
+            .saturating_add(16)
+    };
+    // Pushing `k` items into `Vec::new()` reaches capacity <= 4*k (including min-4 for k=1)
+    // and peak growth <= 4*k for every k >= 0; `supers` is preallocated to exact length.
+    let roles_est = roles_backing
+        .saturating_add(n_checker_roles.saturating_mul(std::mem::size_of::<Role>()))
+        .saturating_add(exact_supers.saturating_mul(std::mem::size_of::<Role>()))
+        .saturating_add(
+            exact_ranges
+                .saturating_mul(4)
+                .saturating_mul(std::mem::size_of::<super::dtcheck::range::Rid>()),
+        );
+    let told_bytes: usize = b
+        .dt_body
+        .iter()
+        .map(|&e| ix.told_of(ix.head(e)).len().saturating_mul(4))
+        .sum();
+    let ncomps = run.comps.len();
+    let body_est = ncomps
+        .saturating_mul(std::mem::size_of::<Vec<Body>>() + 1)
+        .saturating_add(
+            b.dt_body
+                .len()
+                .saturating_mul(4)
+                .saturating_mul(std::mem::size_of::<Body>()),
+        )
+        .saturating_add(told_bytes);
+    let disjoint_est = exact_disjoint.saturating_mul(std::mem::size_of::<(Role, Role)>());
+    let clone_est = std::mem::size_of::<DtIx>()
+        .saturating_add(
+            it.dt
+                .atoms
+                .len()
+                .saturating_mul(std::mem::size_of::<DtKey>()),
+        )
+        .saturating_add(
+            it.dt
+                .ranges()
+                .map_or_else(super::dtcheck::range::Ranges::default_bytes, |r| r.bytes()),
+        )
+        .saturating_add(run.comps.bytes());
+    let total_est = roles_est
+        .saturating_add(body_est)
+        .saturating_add(disjoint_est)
+        .saturating_add(clone_est)
+        .saturating_add(refire.bytes())
+        .saturating_add(256);
+    let mut guard = refire_guard.or_else(|| it.ranges.budget.as_ref().map(|b| b.scratch_guard()));
+    if let Some(g) = guard.as_mut() {
+        let extra = total_est.saturating_sub(g.bytes());
+        g.grow(extra).map_err(|e| match e {
+            super::Error::Memory { used, .. } => Halt::Memory(used),
+            _ => Halt::Stopped,
+        })?;
+    }
+    let mut roles: FxHashMap<Role, RoleIx> =
+        FxHashMap::with_capacity_and_hasher(n_checker_roles, Default::default());
+    for (r, name) in it.roles.iter().enumerate() {
+        if let RoleName::Data(d) = name
+            && run.comps.checker(d)
+            && let Some(comp) = run.comps.component(d)
+        {
+            roles.insert(
+                r as Role,
+                RoleIx {
+                    comp,
+                    supers: Vec::new(),
+                    ranges: Vec::new(),
+                    functional: false,
+                },
+            );
+        }
+    }
+    let ids: Vec<Role> = roles.keys().copied().collect();
+    for r in ids {
+        let comp = roles[&r].comp;
+        let sup_slice = ix
+            .roles
+            .sup
+            .get(r as usize)
+            .map_or(&[][..], |v| v.as_slice());
+        let nsup = sup_slice
+            .iter()
+            .filter(|&&s| s != r && roles.get(&s).is_some_and(|x| x.comp == comp))
+            .count();
+        let mut supers = Vec::with_capacity(nsup);
+        for &s in sup_slice {
+            if s != r && roles.get(&s).is_some_and(|x| x.comp == comp) {
+                supers.push(s);
+            }
+        }
+        if let Some(x) = roles.get_mut(&r) {
+            x.supers = supers;
+        }
+    }
+    for &(r, x) in &ax.dt_ranges {
+        if let Some(ri) = roles.get_mut(&r) {
+            ri.ranges.push(x);
+        }
+    }
+    for &r in &ax.functional {
+        if let Some(ri) = roles.get_mut(&r) {
+            ri.functional = true;
+        }
+    }
+    let mut body: Vec<Vec<Body>> = (0..ncomps).map(|_| Vec::new()).collect();
+    for &e in &b.dt_body {
+        let Node::DtAtom(id) = it.nodes[e as usize] else {
+            continue;
+        };
+        let key = it.dt.atoms[id as usize];
+        let Some(comp) = roles.get(&key.role).map(|r| r.comp) else {
+            continue;
+        };
+        // an atom the Horn rules also read as a filler has more than its told uses
+        let other = b.dt_other.contains(&e)
+            || ix
+                .horn
+                .as_ref()
+                .is_some_and(|h| h.is(e, super::horn::HornIx::FILLER));
+        // a told subsumer that has no marker for the atom's component, such as one the
+        // Horn index tells after the markers are made, would make the rule's answer
+        // depend on the order of the conclusions, so the atom has more than its told uses
+        let told: Option<Box<[Ex]>> = (!other)
+            .then(|| {
+                let raw = ix.told_of(ix.head(e));
+                let ntold = raw
+                    .iter()
+                    .filter(|&&t| !matches!(it.nodes[t as usize], Node::DtFire(_)))
+                    .count();
+                let mut v = Vec::with_capacity(ntold);
+                for &t in raw {
+                    if !matches!(it.nodes[t as usize], Node::DtFire(_)) {
+                        v.push(t);
+                    }
+                }
+                v.into_boxed_slice()
+            })
+            .filter(|ts| {
+                ts.iter().all(|&t| {
+                    t == TOP
+                        || refire
+                            .get(&t)
+                            .is_some_and(|cs| cs.binary_search(&comp).is_ok())
+                })
+            });
+        debug_assert!(
+            key.at_least,
+            "a body atom of the Horn tier is an at-least atom"
+        );
+        body[comp as usize].push(Body { e, told });
+    }
+    // Canonicalize body order by expression id so reordering unchanged axioms does not
+    // alter `DtIx::align` or cache keys.
+    for v in &mut body {
+        v.sort_unstable_by_key(|b| b.e);
+    }
+    let mut disjoint: Vec<(Role, Role)> = Vec::with_capacity(exact_disjoint);
+    for &(a, b) in &ax.dt_disjoint {
+        if roles.contains_key(&a) && roles.contains_key(&b) {
+            disjoint.push((a, b));
+        }
+    }
+    disjoint.sort_unstable();
+    disjoint.dedup();
+    let dt_ix = DtIx::new(
+        it.dt.atoms.clone(),
+        roles,
+        body,
+        disjoint,
+        it.dt.ranges().cloned().unwrap_or_default(),
+        run.comps.clone(),
+        refire,
+    );
+    let retained = dt_ix.bytes();
+    debug_assert!(
+        total_est >= retained,
+        "dt_index upfront estimate {total_est} must cover retained DtIx::bytes() {retained}"
+    );
+    if let Some(g) = guard {
+        g.commit_retained(retained).map_err(|e| match e {
+            super::Error::Memory { used, .. } => Halt::Memory(used),
+            _ => Halt::Stopped,
+        })?;
+    }
+    Ok(dt_ix)
+}
+
+/// The component of a checker atom, by its role, when the run's axioms reach it.
+fn dt_comp(it: &Interner, run: &DtRun, e: Ex) -> Option<u32> {
+    let Node::DtAtom(id) = it.nodes[e as usize] else {
+        return None;
+    };
+    let role = it.dt.atoms[id as usize].role;
+    match &it.roles[role as usize] {
+        RoleName::Data(d) if run.comps.checker(d) => run.comps.component(d),
+        _ => None,
+    }
+}
+
+/// The low bits record whether the vector is sorted and whether it has resumed after
+/// a deferred growth. A target indexes `Interner::nodes`, whose entries are at least
+/// two bytes and whose backing is bounded by `isize::MAX` bytes.
+struct RefireEntry {
+    target_and_flags: usize,
+    components: Vec<u32>,
+}
+
+const _: () = assert!(std::mem::size_of::<RefireEntry>() == std::mem::size_of::<(Ex, Vec<u32>)>());
+const _: () = assert!(std::mem::size_of::<Node>() >= 2);
+
+impl RefireEntry {
+    const SORTED: usize = 1;
+    const RESUMED: usize = 2;
+
+    fn target(&self) -> Ex {
+        (self.target_and_flags >> 2) as Ex
+    }
+
+    fn sorted(&self) -> bool {
+        self.target_and_flags & Self::SORTED != 0
+    }
+
+    fn resumed(&self) -> bool {
+        self.target_and_flags & Self::RESUMED != 0
+    }
+
+    fn set_sorted(&mut self) {
+        self.target_and_flags |= Self::SORTED;
+    }
+
+    fn resume(&mut self) {
+        self.target_and_flags = (self.target_and_flags & !Self::SORTED) | Self::RESUMED;
+    }
+}
+
+#[derive(Default)]
+pub(super) struct RefireMap {
+    table: hashbrown::HashTable<RefireEntry>,
+}
+
+const _: () =
+    assert!(std::mem::size_of::<RefireMap>() == std::mem::size_of::<FxHashMap<Ex, Vec<u32>>>());
+
+impl RefireMap {
+    #[inline]
+    fn hash(target: Ex) -> u64 {
+        use std::hash::BuildHasher;
+        rustc_hash::FxBuildHasher.hash_one(target)
+    }
+
+    pub(super) fn get(&self, target: &Ex) -> Option<&Vec<u32>> {
+        self.table
+            .find(Self::hash(*target), |entry| entry.target() == *target)
+            .map(|entry| &entry.components)
+    }
+
+    /// Inserts an absent target that indexes the interner's node vector.
+    pub(super) fn insert(&mut self, target: Ex, components: Vec<u32>) {
+        debug_assert!(target as usize <= usize::MAX >> 2);
+        self.table.insert_unique(
+            Self::hash(target),
+            RefireEntry {
+                target_and_flags: (target as usize) << 2,
+                components,
+            },
+            |entry| Self::hash(entry.target()),
+        );
+    }
+
+    fn table_bytes(&self) -> usize {
+        super::dtcheck::range::table_backing_bytes::<RefireEntry>(self.table.capacity())
+    }
+
+    pub(super) fn bytes(&self) -> usize {
+        self.bytes_poll(&mut |_| Ok::<(), std::convert::Infallible>(()))
+            .unwrap_or_else(|e| match e {})
+    }
+
+    pub(super) fn bytes_poll<E>(
+        &self,
+        tick: &mut impl FnMut(usize) -> Result<(), E>,
+    ) -> Result<usize, E> {
+        let mut total = self.table_bytes();
+        for entry in self.table.iter() {
+            tick(1)?;
+            total = total.saturating_add(
+                entry
+                    .components
+                    .capacity()
+                    .saturating_mul(std::mem::size_of::<u32>()),
+            );
+        }
+        Ok(total)
+    }
+
+    pub(super) fn logical_bytes(&self) -> usize {
+        self.table
+            .len()
+            .saturating_mul(std::mem::size_of::<RefireEntry>())
+            .saturating_add(
+                self.table
+                    .iter()
+                    .map(|entry| {
+                        entry
+                            .components
+                            .len()
+                            .saturating_mul(std::mem::size_of::<u32>())
+                    })
+                    .sum::<usize>(),
+            )
+    }
+}
+
+/// Doubles a refire component vector's capacity through `refire_guard`, admitting the full
+/// destination allocation while the old backing is still charged and releasing the old
+/// backing charge immediately afterward.
+fn dt_fires_grow_vec(
+    cs: &mut Vec<u32>,
+    refire_guard: &mut Option<super::numeric::ScratchGuard>,
+    map_charged: usize,
+    vec_charged: &mut usize,
+) -> Result<(), Halt> {
+    let old_bytes = cs.capacity().saturating_mul(std::mem::size_of::<u32>());
+    let next_cap = cs.capacity().saturating_mul(2).max(4);
+    let next_bytes = next_cap.saturating_mul(std::mem::size_of::<u32>());
+    if let Some(g) = refire_guard.as_mut() {
+        g.grow(next_bytes).map_err(dt_fires_halt)?;
+    }
+    cs.reserve_exact(next_cap - cs.len());
+    let new_bytes = cs.capacity().saturating_mul(std::mem::size_of::<u32>());
+    *vec_charged = vec_charged
+        .saturating_sub(old_bytes)
+        .saturating_add(new_bytes);
+    if let Some(g) = refire_guard.as_mut() {
+        let target = map_charged.saturating_add(*vec_charged);
+        if g.bytes() > target {
+            g.shrink(g.bytes() - target);
+        } else if target > g.bytes() {
+            g.grow(target - g.bytes()).map_err(dt_fires_halt)?;
+        }
+    }
+    Ok(())
+}
+
+type RefireScratch = (RefireMap, Option<super::numeric::ScratchGuard>);
+
+enum RefireGrowth {
+    Deferred { skipped: bool },
+    Eager,
+}
+
+/// Tells each told subsumer of a body atom whose occurrences are all told its
+/// [`Node::DtFire`] marker, and gives for each subsumer the components it re-evaluates
+/// alongside the live scratch reservation covering the returned `refire` map.
+fn dt_fires(
+    it: &mut Interner,
+    run: &DtRun,
+    b: &Builder,
+    told: &mut Vec<(Ex, Ex)>,
+) -> Result<RefireScratch, Halt> {
+    let mut growth = RefireGrowth::Deferred { skipped: false };
+    match dt_fires_attempt(it, run, b, told, &mut growth) {
+        Ok(Some(result)) => return Ok(result),
+        Ok(None) => {}
+        // Deferral can reorder overlapping allocations across targets.
+        Err(Halt::Memory(_)) if matches!(growth, RefireGrowth::Deferred { skipped: true }) => {}
+        Err(error) => return Err(error),
+    }
+    // The first scan dropped its scratch before publishing markers. Replay in the
+    // original growth order under the same budget and its already paid peak.
+    if let Some(budget) = &it.ranges.budget {
+        budget.poll().map_err(dt_fires_halt)?;
+    }
+    Ok(
+        dt_fires_attempt(it, run, b, told, &mut RefireGrowth::Eager)?
+            .expect("eager scan completes without replay"),
+    )
+}
+
+fn dt_fires_halt(error: super::Error) -> Halt {
+    match error {
+        super::Error::Memory { used, .. } => Halt::Memory(used),
+        _ => Halt::Stopped,
+    }
+}
+
+fn dt_fires_attempt(
+    it: &mut Interner,
+    run: &DtRun,
+    b: &Builder,
+    told: &mut Vec<(Ex, Ex)>,
+    growth: &mut RefireGrowth,
+) -> Result<Option<RefireScratch>, Halt> {
+    use super::dtcheck::range::table_growth;
+    let n_eligible = b
+        .dt_body
+        .iter()
+        .filter(|&&e| !b.dt_other.contains(&e) && dt_comp(it, run, e).is_some())
+        .count();
+    if n_eligible == 0 {
+        return Ok(Some((RefireMap::default(), None)));
+    }
+    let mut eligible_guard = it.ranges.budget.as_ref().map(|b| b.scratch_guard());
+    if let Some(g) = eligible_guard.as_mut() {
+        g.grow(n_eligible.saturating_mul(std::mem::size_of::<(Ex, u32)>()))
+            .map_err(dt_fires_halt)?;
+    }
+    let mut eligible: Vec<(Ex, u32)> = Vec::with_capacity(n_eligible);
+    for &e in &b.dt_body {
+        if b.dt_other.contains(&e) {
+            continue;
+        }
+        if let Some(comp) = dt_comp(it, run, e) {
+            eligible.push((e, comp));
+        }
+    }
+    eligible.sort_unstable_by_key(|&(e, _)| e);
+    eligible.dedup();
+    let mut refire_guard = it.ranges.budget.as_ref().map(|b| b.scratch_guard());
+    let mut map_charged = 0usize;
+    let mut vec_charged = 0usize;
+    let mut refire = RefireMap::default();
+    for &(a, c) in told.iter().chain(&b.told) {
+        if c == TOP || !matches!(it.nodes[a as usize], Node::DtAtom(_)) {
+            continue;
+        }
+        let Ok(pos) = eligible.binary_search_by_key(&a, |&(e, _)| e) else {
+            continue;
+        };
+        let comp = eligible[pos].1;
+        let hash = RefireMap::hash(c);
+        let matches_target = |entry: &RefireEntry| entry.target() == c;
+        if refire.table.find(hash, matches_target).is_none() {
+            let table_growth =
+                table_growth::<RefireEntry>(refire.table.len(), refire.table.capacity());
+            if let Some(g) = refire_guard.as_mut() {
+                g.grow(table_growth).map_err(dt_fires_halt)?;
+            }
+            refire.insert(c, Vec::new());
+            let new_map_bytes = refire.table_bytes();
+            if let Some(g) = refire_guard.as_mut() {
+                let target = vec_charged.saturating_add(new_map_bytes);
+                if g.bytes() > target {
+                    g.shrink(g.bytes() - target);
+                } else if target > g.bytes() {
+                    g.grow(target - g.bytes()).map_err(dt_fires_halt)?;
+                }
+            }
+            map_charged = new_map_bytes;
+        }
+        let entry = refire
+            .table
+            .find_mut(hash, matches_target)
+            .expect("inserted above");
+        let sorted = entry.sorted();
+        let resumed = entry.resumed();
+        let cs = &mut entry.components;
+        if cs.last() == Some(&comp) {
+            continue;
+        }
+        if sorted {
+            if cs.binary_search(&comp).is_ok() {
+                continue;
+            }
+            // The first deferred growth is one the eager scan already took. After
+            // resuming, grow only when the new distinct component cannot fit at all.
+            if resumed && cs.len() < cs.capacity() {
+                return Ok(None);
+            }
+            dt_fires_grow_vec(cs, &mut refire_guard, map_charged, &mut vec_charged)?;
+            cs.push(comp);
+            entry.resume();
+            continue;
+        }
+        if cs.len() == cs.capacity() {
+            if !cs.is_empty() {
+                #[cfg(test)]
+                dt_fires_record_compaction(cs.len());
+                cs.sort_unstable();
+                cs.dedup();
+            }
+            let dense = cs.len() == cs.capacity()
+                || cs.len().saturating_mul(4) > cs.capacity().saturating_mul(3);
+            let duplicate = cs.binary_search(&comp).is_ok();
+            if dense
+                && duplicate
+                && let RefireGrowth::Deferred { skipped } = growth
+            {
+                entry.set_sorted();
+                *skipped = true;
+                continue;
+            }
+            if dense {
+                // Suppressed duplicates changed the compaction points. A near-full
+                // vector could grow here and reach dt_index larger than in eager order.
+                if resumed && cs.len() < cs.capacity() {
+                    return Ok(None);
+                }
+                dt_fires_grow_vec(cs, &mut refire_guard, map_charged, &mut vec_charged)?;
+            }
+            if duplicate {
+                continue;
+            }
+        }
+        cs.push(comp);
+    }
+    drop(eligible);
+    drop(eligible_guard);
+    for entry in &mut refire.table {
+        if !entry.sorted() {
+            entry.components.sort_unstable();
+            entry.components.dedup();
+        }
+    }
+    let mut ts_guard = it.ranges.budget.as_ref().map(|b| b.scratch_guard());
+    if let Some(g) = ts_guard.as_mut() {
+        g.grow(refire.table.len().saturating_mul(std::mem::size_of::<Ex>()))
+            .map_err(dt_fires_halt)?;
+    }
+    let mut ts: Vec<Ex> = Vec::with_capacity(refire.table.len());
+    ts.extend(refire.table.iter().map(RefireEntry::target));
+    ts.sort_unstable();
+    for t in ts {
+        let f = it.node(Node::DtFire(t));
+        told.push((t, f));
+    }
+    drop(ts_guard);
+    #[cfg(debug_assertions)]
+    if let Some(g) = refire_guard.as_ref() {
+        debug_assert_eq!(
+            g.bytes(),
+            refire.bytes(),
+            "refire_guard bytes must match live refire backing"
+        );
+    }
+    Ok(Some((refire, refire_guard)))
+}
+
+#[cfg(test)]
+thread_local! {
+    static RANGE_LOOKUP_VISITS: Cell<usize> = const { Cell::new(0) };
+}
+
+#[cfg(test)]
+fn reset_range_lookup_visits() {
+    RANGE_LOOKUP_VISITS.with(|c| c.set(0));
+}
+
+#[cfg(test)]
+fn range_lookup_visits() -> usize {
+    RANGE_LOOKUP_VISITS.with(Cell::get)
+}
+
+#[cfg(test)]
+#[inline]
+fn record_range_lookup_visit() {
+    RANGE_LOOKUP_VISITS.with(|c| c.set(c.get() + 1));
+}
+
+/// Tracks temporary scratch allocations in [`Index::build`] through the active
+/// [`super::numeric::Budget`] scratch guard (or [`super::horn::PairBudget`] when only a
+/// raw byte `limit` was passed).
+struct IndexScratch<'a> {
+    guard: Option<super::numeric::ScratchGuard>,
+    fallback: Option<super::horn::PairBudget<'a>>,
+    live: usize,
+}
+
+impl<'a> IndexScratch<'a> {
+    fn new(ax: &'a Axioms, it: &Interner, limit: Option<usize>) -> Self {
+        let guard = it.ranges.budget.as_ref().map(|b| b.scratch_guard());
+        let fallback =
+            (guard.is_none() && limit.is_some()).then(|| super::horn::PairBudget::new(limit, ax));
+        Self {
+            guard,
+            fallback,
+            live: 0,
+        }
+    }
+
+    fn grow(&mut self, more: usize, it: &Interner) -> Result<(), Halt> {
+        if more == 0 {
+            return Ok(());
+        }
+        let target = self
+            .live
+            .checked_add(more)
+            .ok_or(Halt::Memory(usize::MAX))?;
+        if let Some(g) = self.guard.as_mut() {
+            g.grow(more).map_err(dt_fires_halt)?;
+        } else if let Some(fb) = self.fallback.as_mut() {
+            fb.check(it, target)?;
+        }
+        self.live = target;
+        Ok(())
+    }
+
+    fn sync_to(&mut self, target: usize, it: &Interner) -> Result<(), Halt> {
+        if target > self.live {
+            self.grow(target - self.live, it)?;
+        } else if self.live > target {
+            let less = self.live - target;
+            if let Some(g) = self.guard.as_mut() {
+                g.shrink(less);
+            }
+            self.live = target;
+        }
+        Ok(())
+    }
+
+    fn release(&mut self, bytes: usize) {
+        let drop_bytes = bytes.min(self.live);
+        if drop_bytes != 0 {
+            if let Some(g) = self.guard.as_mut() {
+                g.shrink(drop_bytes);
+            }
+            self.live -= drop_bytes;
+        }
+    }
+
+    fn into_guard(self) -> Option<super::numeric::ScratchGuard> {
+        self.guard
+    }
+
+    fn push_vec<T>(&mut self, v: &mut Vec<T>, val: T, it: &Interner) -> Result<(), Halt> {
+        if v.len() == v.capacity() {
+            let elem = std::mem::size_of::<T>();
+            let old_bytes = v
+                .capacity()
+                .checked_mul(elem)
+                .ok_or(Halt::Memory(usize::MAX))?;
+            let next_cap = v
+                .capacity()
+                .checked_mul(2)
+                .ok_or(Halt::Memory(usize::MAX))?
+                .max(4);
+            let next_bytes = next_cap.checked_mul(elem).ok_or(Halt::Memory(usize::MAX))?;
+            self.grow(next_bytes, it)?;
+            v.reserve_exact(next_cap - v.len());
+            let new_bytes = v
+                .capacity()
+                .checked_mul(elem)
+                .ok_or(Halt::Memory(usize::MAX))?;
+            let target = self
+                .live
+                .saturating_sub(next_bytes)
+                .saturating_sub(old_bytes)
+                .checked_add(new_bytes)
+                .ok_or(Halt::Memory(usize::MAX))?;
+            self.sync_to(target, it)?;
+        }
+        v.push(val);
+        Ok(())
+    }
+
+    fn insert_map<K: Eq + std::hash::Hash, V>(
+        &mut self,
+        m: &mut FxHashMap<K, V>,
+        k: K,
+        v: V,
+        it: &Interner,
+    ) -> Result<Option<V>, Halt> {
+        use super::dtcheck::range::{map_backing_bytes, map_growth};
+        if let Some(slot) = m.get_mut(&k) {
+            return Ok(Some(std::mem::replace(slot, v)));
+        }
+        let old_bytes = map_backing_bytes(m);
+        let growth = map_growth(m);
+        if growth > 0 {
+            self.grow(growth, it)?;
+        }
+        let prev = m.insert(k, v);
+        let new_bytes = map_backing_bytes(m);
+        let target = self
+            .live
+            .saturating_sub(growth)
+            .saturating_sub(old_bytes)
+            .checked_add(new_bytes)
+            .ok_or(Halt::Memory(usize::MAX))?;
+        self.sync_to(target, it)?;
+        Ok(prev)
+    }
+
+    fn insert_set<T: Eq + std::hash::Hash>(
+        &mut self,
+        s: &mut FxHashSet<T>,
+        val: T,
+        it: &Interner,
+    ) -> Result<bool, Halt> {
+        use super::dtcheck::range::{table_backing_bytes, table_growth};
+        if s.contains(&val) {
+            return Ok(false);
+        }
+        let old_bytes = table_backing_bytes::<T>(s.capacity());
+        let growth = table_growth::<T>(s.len(), s.capacity());
+        if growth > 0 {
+            self.grow(growth, it)?;
+        }
+        let inserted = s.insert(val);
+        let new_bytes = table_backing_bytes::<T>(s.capacity());
+        let target = self
+            .live
+            .saturating_sub(growth)
+            .saturating_sub(old_bytes)
+            .checked_add(new_bytes)
+            .ok_or(Halt::Memory(usize::MAX))?;
+        self.sync_to(target, it)?;
+        Ok(inserted)
+    }
+}
+
+/// Indexed scratch state for Level 6 range-inverse deduplication (roadmap item 1620).
+/// Restricts cover checks to `min(|imply(c)|, |sup(i)|)` candidates, indexes equivalent
+/// `Node::Exist(r, TOP)` nodes by canonical equivalence-class representative, polls inside
+/// preparation and lookups, and admits simultaneous scratch capacity through [`IndexScratch`].
+struct RangeDedup<'a> {
+    top_by_role: FxHashMap<Role, Ex>,
+    equiv_exist: FxHashMap<Role, (Role, Ex)>,
+    top_told: FxHashSet<(Ex, Ex)>,
+    top_imply: FxHashMap<Ex, Vec<Role>>,
+    rep_cache: FxHashMap<Role, Role>,
+    scratch: IndexScratch<'a>,
+}
+
+impl<'a> RangeDedup<'a> {
+    fn new(
+        ax: &'a Axioms,
+        roles: &Roles,
+        it: &Interner,
+        b: &Builder,
+        told: &[(Ex, Ex)],
+        limit: Option<usize>,
+        tick: &mut impl FnMut(usize) -> Result<(), Halt>,
+    ) -> Result<Self, Halt> {
+        let mut dedup = Self {
+            top_by_role: FxHashMap::default(),
+            equiv_exist: FxHashMap::default(),
+            top_told: FxHashSet::default(),
+            top_imply: FxHashMap::default(),
+            rep_cache: FxHashMap::default(),
+            scratch: IndexScratch::new(ax, it, limit),
+        };
+        let mut ex_to_role: FxHashMap<Ex, Role> = FxHashMap::default();
+        for &(f, (r, e)) in &b.exist {
+            tick(1)?;
+            if f != TOP || dedup.top_by_role.contains_key(&r) {
+                continue;
+            }
+            dedup.scratch.insert_map(&mut dedup.top_by_role, r, e, it)?;
+            dedup.scratch.insert_map(&mut ex_to_role, e, r, it)?;
+            if matches!(it.nodes[e as usize], Node::Exist(r2, TOP) if r2 == r) {
+                let rep = dedup.equiv_rep(roles, r, it, tick)?;
+                if !dedup.equiv_exist.contains_key(&rep) {
+                    dedup
+                        .scratch
+                        .insert_map(&mut dedup.equiv_exist, rep, (r, e), it)?;
+                }
+            }
+            dedup.add_imply(e, r, it)?;
+        }
+        if !ex_to_role.is_empty() {
+            for &(a, c) in told.iter().chain(&b.told) {
+                tick(1)?;
+                if let Some(&r) = ex_to_role.get(&a)
+                    && dedup.scratch.insert_set(&mut dedup.top_told, (a, c), it)?
+                    && c != a
+                {
+                    dedup.add_imply(c, r, it)?;
+                }
+            }
+        }
+        let ex_bytes = super::dtcheck::range::map_backing_bytes(&ex_to_role);
+        drop(ex_to_role);
+        dedup.scratch.release(ex_bytes);
+        #[cfg(debug_assertions)]
+        debug_assert_eq!(dedup.scratch.live, dedup.live_bytes());
+        Ok(dedup)
+    }
+
+    #[cfg(debug_assertions)]
+    fn live_bytes(&self) -> usize {
+        use super::dtcheck::range::{map_backing_bytes, table_backing_bytes};
+        let imply_vecs: usize = self
+            .top_imply
+            .values()
+            .map(|v| v.capacity().saturating_mul(std::mem::size_of::<Role>()))
+            .sum();
+        map_backing_bytes(&self.top_by_role)
+            .saturating_add(map_backing_bytes(&self.equiv_exist))
+            .saturating_add(table_backing_bytes::<(Ex, Ex)>(self.top_told.capacity()))
+            .saturating_add(map_backing_bytes(&self.top_imply))
+            .saturating_add(imply_vecs)
+            .saturating_add(map_backing_bytes(&self.rep_cache))
+    }
+
+    fn add_imply(&mut self, target: Ex, role: Role, it: &Interner) -> Result<(), Halt> {
+        if !self.top_imply.contains_key(&target) {
+            self.scratch
+                .insert_map(&mut self.top_imply, target, Vec::new(), it)?;
+        }
+        let rs = self.top_imply.get_mut(&target).expect("inserted above");
+        self.scratch.push_vec(rs, role, it)
+    }
+
+    /// Smallest role in `r`'s equivalence class under `roles.sub`.
+    fn equiv_rep(
+        &mut self,
+        roles: &Roles,
+        r: Role,
+        it: &Interner,
+        tick: &mut impl FnMut(usize) -> Result<(), Halt>,
+    ) -> Result<Role, Halt> {
+        let sup = roles.sup.get(r as usize).map_or(&[][..], Vec::as_slice);
+        if sup.is_empty() || (sup.len() == 1 && sup[0] == r) {
+            return Ok(r);
+        }
+        if let Some(&rep) = self.rep_cache.get(&r) {
+            return Ok(rep);
+        }
+        let mut rep = r;
+        for &s in sup {
+            if s >= r {
+                break;
+            }
+            tick(1)?;
+            #[cfg(test)]
+            record_range_lookup_visit();
+            if roles.sub(s, r) {
+                rep = s;
+                break;
+            }
+        }
+        self.scratch.insert_map(&mut self.rep_cache, r, rep, it)?;
+        Ok(rep)
+    }
+
+    fn is_covered(
+        &self,
+        roles: &Roles,
+        i: Role,
+        c: Ex,
+        tick: &mut impl FnMut(usize) -> Result<(), Halt>,
+    ) -> Result<bool, Halt> {
+        let Some(imply_roles) = self.top_imply.get(&c) else {
+            return Ok(false);
+        };
+        let sup = roles.sup.get(i as usize).map_or(&[][..], Vec::as_slice);
+        let sup_count = sup.len().max(1);
+        if imply_roles.len() <= sup_count {
+            for &r in imply_roles {
+                tick(1)?;
+                #[cfg(test)]
+                record_range_lookup_visit();
+                if roles.sub(i, r) {
+                    return Ok(true);
+                }
+            }
+        } else {
+            let mut check_role = |r: Role| -> Result<bool, Halt> {
+                tick(1)?;
+                #[cfg(test)]
+                record_range_lookup_visit();
+                Ok(self
+                    .top_by_role
+                    .get(&r)
+                    .is_some_and(|&e_r| e_r == c || self.top_told.contains(&(e_r, c))))
+            };
+            if sup.is_empty() {
+                if check_role(i)? {
+                    return Ok(true);
+                }
+            } else {
+                let mut saw_i = false;
+                for &r in sup {
+                    if r == i {
+                        saw_i = true;
+                    }
+                    if check_role(r)? {
+                        return Ok(true);
+                    }
+                }
+                if !saw_i && check_role(i)? {
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
+    }
+
+    fn add_range(
+        &mut self,
+        range: (Role, Ex),
+        roles: &Roles,
+        it: &mut Interner,
+        b: &mut Builder,
+        told: &mut Vec<(Ex, Ex)>,
+        tick: &mut impl FnMut(usize) -> Result<(), Halt>,
+    ) -> Result<(), Halt> {
+        let (i, c) = range;
+        // If an existing negative `∃r.⊤` already covers `i` (`i ⊑ r`) and already implies
+        // `c`, every link under `i` already derives `c` through it.
+        if self.is_covered(roles, i, c, tick)? {
+            return Ok(());
+        }
+        // If an existing negative `∃r.⊤` has an equivalent role (`i ≡ r`), reuse `e_r`
+        // instead of creating a duplicate `Node::Exist(i, TOP)` and duplicate backward
+        // links into `TOP` (roadmap item 1620, level 6).
+        let rep = self.equiv_rep(roles, i, it, tick)?;
+        if let Some(&(r_eq, e_r)) = self.equiv_exist.get(&rep) {
+            told.push((e_r, c));
+            if self.scratch.insert_set(&mut self.top_told, (e_r, c), it)? && c != e_r {
+                self.add_imply(c, r_eq, it)?;
+            }
+            return Ok(());
+        }
+        let e = it.node(Node::Exist(i, TOP));
+        b.negative(e, it);
+        told.push((e, c));
+        if !self.top_by_role.contains_key(&i) {
+            self.scratch.insert_map(&mut self.top_by_role, i, e, it)?;
+            self.add_imply(e, i, it)?;
+        }
+        if !self.equiv_exist.contains_key(&rep)
+            && matches!(it.nodes[e as usize], Node::Exist(r2, TOP) if r2 == i)
+        {
+            self.scratch
+                .insert_map(&mut self.equiv_exist, rep, (i, e), it)?;
+        }
+        if self.scratch.insert_set(&mut self.top_told, (e, c), it)? && c != e {
+            self.add_imply(c, i, it)?;
+        }
+        Ok(())
     }
 }
 
@@ -2392,6 +5440,7 @@ impl Index {
 /// the universals that the negative existential restrictions stand for where links run
 /// against them, the negative existentials that the ranges stand for, the automata of the
 /// universals on roles that chains reach, and the fillers of the at-most restrictions.
+#[allow(clippy::too_many_arguments)]
 fn horn_index(
     ax: &Axioms,
     h: &super::horn::HornAx,
@@ -2399,7 +5448,9 @@ fn horn_index(
     ix: &mut Index,
     b: &mut Builder,
     told: &mut Vec<(Ex, Ex)>,
-) -> super::horn::HornIx {
+    limit: Option<usize>,
+    stop: &dyn Fn() -> bool,
+) -> Result<super::horn::HornIx, Halt> {
     let roles = &ix.roles;
     // the roles of the links the saturation creates: those of the positive existential
     // restrictions, and the inverses of those that an at-most restriction on an inverse
@@ -2458,18 +5509,41 @@ fn horn_index(
         .map(|(&r, a)| (r, a.trans.iter().any(|t| t.1.is_some_and(linked))))
         .collect();
     // a range of s holds of the predecessors of the links that run against s
-    let mut news: Vec<(Ex, Ex)> = Vec::new();
+    let mut range_work = 0usize;
+    let mut range_tick = |w: usize| -> Result<(), Halt> {
+        let before = range_work;
+        range_work += w;
+        if before / POLL_WORK != range_work / POLL_WORK && stop() {
+            return Err(Halt::Stopped);
+        }
+        Ok(())
+    };
+    let mut range_dedup = if !ax.ranges.is_empty() {
+        Some(RangeDedup::new(
+            ax,
+            roles,
+            it,
+            b,
+            told,
+            limit,
+            &mut range_tick,
+        )?)
+    } else {
+        None
+    };
     for &(s, c) in &ax.ranges {
+        range_tick(1)?;
         if let Some(i) = roles.inv(s)
             && linked(i)
         {
-            let e = it.node(Node::Exist(i, TOP));
-            news.push((e, c));
+            if let Some(dedup) = range_dedup.as_mut() {
+                dedup.add_range((i, c), roles, it, b, told, &mut range_tick)?;
+            } else {
+                let e = it.node(Node::Exist(i, TOP));
+                b.negative(e, it);
+                told.push((e, c));
+            }
         }
-    }
-    for &(e, c) in &news {
-        b.negative(e, it);
-        told.push((e, c));
     }
     // ∃r.F ⊑ G is F ⊑ ∀r⁻.G, which the backward links propagate as for EL, and which the
     // successors of F's contexts by roles under r⁻ need too. A filler ⊤ is a domain, which
@@ -2517,6 +5591,8 @@ fn horn_index(
     });
     let mut unfold: Vec<(Ex, Role, Ex)> = Vec::new();
     let mut alls: Vec<(Ex, Ex)> = Vec::new();
+    let mut direct_gone: Vec<Ex> = Vec::new();
+    let drop_direct = ax.dl.is_none();
     for &(f, (r, e)) in &b.exist {
         if f == TOP {
             continue;
@@ -2535,10 +5611,19 @@ fn horn_index(
             None if linked(i) => {
                 let fa = it.node(Node::Forall(i, e));
                 alls.push((f, fa));
+                // `fa = ∀i.e` is neither unfolded nor global and `inv(i) == r`, so R4
+                // on `fa` pushes the same `(r, e)` propagation that `b.exist` did
+                // (roadmap item 1620, level 7).
+                if drop_direct && !ix.is_universal(i) && roles.inv(i) == Some(r) {
+                    direct_gone.push(e);
+                }
             }
             None => {}
         }
     }
+    // the negative existentials that the automata unfold, which leave the table of
+    // existentials below when their automaton keeps the word of one letter
+    let unfolded = unfold.len();
     for (f, fa) in alls {
         told.push((f, fa));
         b.positive(fa, it, ix);
@@ -2546,6 +5631,62 @@ fn horn_index(
     for &(_, _, e) in &unfold {
         b.positive(e, it, ix);
     }
+    // The negative existentials that the universals above give a context are positive now,
+    // so their roles have links too, and a range of s holds of the sources of those that
+    // run against s as of the others. The range universals that the Horn normalization
+    // leaves out rely on it (roadmap item 693).
+    let later: Vec<Role> = {
+        let roles = &ix.roles;
+        let mut v: Vec<Role> = b
+            .succ
+            .iter()
+            .filter_map(|&(e, _)| match it.nodes[e as usize] {
+                Node::Exist(r, _) => Some(r),
+                _ => None,
+            })
+            .filter(|r| links.binary_search(r).is_err())
+            .collect();
+        v.sort_unstable();
+        v.dedup();
+        let back: Vec<Role> = v
+            .iter()
+            .filter(|&&l| {
+                counts(l)
+                    || roles
+                        .sup
+                        .get(l as usize)
+                        .is_some_and(|s| s.iter().any(|&s| counts(s)))
+            })
+            .filter_map(|&l| roles.inv(l))
+            .collect();
+        v.extend(back);
+        v.sort_unstable();
+        v.dedup();
+        v
+    };
+    if !later.is_empty() && !ax.ranges.is_empty() {
+        let over_later = roles_over(&ix.roles, &later);
+        for &(s, c) in &ax.ranges {
+            range_tick(1)?;
+            if let Some(i) = ix.roles.inv(s)
+                && !linked(i)
+                && over_later.get(i as usize).copied().unwrap_or(false)
+            {
+                if let Some(dedup) = range_dedup.as_mut() {
+                    dedup.add_range((i, c), &ix.roles, it, b, told, &mut range_tick)?;
+                } else {
+                    let e = it.node(Node::Exist(i, TOP));
+                    b.negative(e, it);
+                    told.push((e, c));
+                }
+            }
+        }
+    }
+    #[cfg(debug_assertions)]
+    if let Some(dedup) = range_dedup.as_ref() {
+        debug_assert_eq!(dedup.scratch.live, dedup.live_bytes());
+    }
+    drop(range_dedup);
     // the universals on roles that chains reach, unfolded by the automata, each state a
     // fresh class; the universals the automata make are not unfolded again, in this
     // run or in a later one over the same interner
@@ -2563,8 +5704,10 @@ fn horn_index(
     }
     // each state of an automaton without ε-transitions is a class: the holder for the
     // start when no transition enters it, the filler for a final state that none leaves,
-    // and a fresh class otherwise
-    let mut autos: FxHashMap<Role, super::horn::EpsFree> = FxHashMap::default();
+    // and a fresh class otherwise. Beside each reduced automaton, once a negative
+    // existential over its role can leave the table below, whether it keeps a transition
+    // from its start into a final state by a role above its own that is not universal.
+    let mut autos: FxHashMap<Role, (super::horn::EpsFree, Option<bool>)> = FxHashMap::default();
     // the universals the transitions make, which the rules apply even when one is a
     // universal that is unfolded too
     let mut made: Vec<Ex> = Vec::new();
@@ -2603,7 +5746,18 @@ fn horn_index(
     let longest = ix.roles.sup.iter().map(Vec::len).max().unwrap_or(0);
     let sub_cost = super::horn::log_steps(longest);
     let mut dead: Vec<Role> = Vec::new();
-    for (holder, r, f) in unfold {
+    // The unfolded negative existentials `∃t.F ⊑ G` whose entry leaves the table of
+    // existentials, by the existential node that is their conclusion (roadmap item 693).
+    // The entry's EL rule gives a link's source the node when the link's role is under
+    // `t` and its target holds F. The unfolding gives F the universal `∀l.q` of each
+    // transition from the start, and the rule for a universal on an inverse gives the
+    // source of every link under `l⁻` the state q. When the reduced automaton keeps a
+    // transition from its start by a role `l` above `t⁻` into a final state, every link
+    // that the entry reads is under `l⁻` and q's told subsumers give the node, so the
+    // entry repeats what the universal sends, at the first holder and at each later link.
+    let drop_exist = super::horn::unfolded_exist() == super::horn::UnfoldedExist::Dropped;
+    let mut gone: Vec<Ex> = Vec::new();
+    for (k, (holder, r, f)) in unfold.into_iter().enumerate() {
         let a = autos.entry(r).or_insert_with(|| {
             // R3 reads a universal on `l` at the links under `l`, and R4 at the links
             // and loops under its inverse. A universal role relates every pair.
@@ -2614,14 +5768,35 @@ fn horn_index(
                     ix.is_universal(l) || under(l) || ix.roles.inv(l).is_some_and(under)
                 }
             });
-            reduced(
+            let a = reduced(
                 &h.autos[&r],
                 &ix.roles,
                 sub_cost,
                 live.as_ref().map(|f| f as &dyn Fn(Role) -> bool),
                 &mut dead,
-            )
+            );
+            (a, None)
         });
+        // the role's first negative existential that can leave the table scans the
+        // automaton, and the role's later ones read the result
+        if drop_exist && k < unfolded {
+            let (a, one_letter) = &mut *a;
+            // a universal on a universal role is a fact that R4 passes over, which a
+            // later build over the same interner marks on a universal that an automaton
+            // made, so such a transition keeps the entry
+            let one_letter = *one_letter.get_or_insert_with(|| {
+                a.trans.iter().any(|&(p, l, q)| {
+                    p == a.start
+                        && a.finals[q as usize]
+                        && ix.roles.sub(r, l)
+                        && !ix.is_universal(l)
+                })
+            });
+            if one_letter {
+                gone.push(f);
+            }
+        }
+        let a = &a.0;
         // a universal's holder is the universal, and a negative existential
         // restriction's is its filler, which restrictions over other roles share, so
         // the restriction names the scope
@@ -2659,6 +5834,13 @@ fn horn_index(
             }
         }
     }
+    gone.extend(direct_gone);
+    if !gone.is_empty() {
+        gone.sort_unstable();
+        gone.dedup();
+        b.exist
+            .retain(|&(_, (_, e))| gone.binary_search(&e).is_err());
+    }
     flags.resize(it.nodes.len(), 0);
     for x in made {
         flags[x as usize] &= !super::horn::HornIx::UNFOLDED;
@@ -2672,16 +5854,77 @@ fn horn_index(
         ix.roles.comp = sel.comp;
         ix.roles.left = sel.left;
         ix.roles.right = sel.right;
+        // the selection keeps some of the chains, so its table is no larger than the
+        // one the role table's build charged
+        let _ = ix.roles.finish_chains(|_| Ok::<(), ()>(()));
     }
     dead.sort_unstable();
     dead.dedup();
     dead.shrink_to_fit();
-    super::horn::HornIx {
+    let uncounted = uncounted_roles(&ix.roles, counts, !most.is_empty(), stop)?;
+    Ok(super::horn::HornIx {
         flags,
         base: it.nodes.len() as Ex,
         dominate: false,
         dead,
+        uncounted,
+        top_atmost: Vec::new(),
+    })
+}
+
+/// For each role, whether no at-most restriction counts a predecessor linked by it
+/// (roadmap item 1025), which [`super::horn::HornIx::uncounted`] keeps. A link by `r` is
+/// counted when the inverse of `r`, or a role above it, is a role that `counts` answers
+/// for, the role of an at-most restriction. R7 keeps the realness of a predecessor by the
+/// predecessor alone, and a link that a chain composes carries none, so when the result
+/// of a composition is a counted role the realness of its source may come only along an
+/// uncounted link, and the table is empty, so that every role counts. Without at-most
+/// restrictions, which `any` says, no role counts. The scan reads the superrole lists and
+/// the composition table, which can grow with the square of the roles, and polls `stop`
+/// every [`POLL_WORK`] steps.
+fn uncounted_roles(
+    roles: &Roles,
+    counts: impl Fn(Role) -> bool,
+    any: bool,
+    stop: &dyn Fn() -> bool,
+) -> Result<Vec<bool>, Halt> {
+    let n = roles.sup.len().max(roles.inv.len());
+    if !any {
+        return Ok(vec![true; n]);
     }
+    let mut work = 0usize;
+    let mut tick = |w: usize| -> Result<(), Halt> {
+        let before = work;
+        work += w;
+        if before / POLL_WORK != work / POLL_WORK && stop() {
+            return Err(Halt::Stopped);
+        }
+        Ok(())
+    };
+    let mut v = Vec::with_capacity(n);
+    for r in 0..n as Role {
+        let counted = match roles.inv(r) {
+            Some(i) => {
+                let sup = roles.sup.get(i as usize).map_or(&[][..], |l| l.as_slice());
+                tick(1 + sup.len())?;
+                counts(i) || sup.iter().any(|&s| counts(s))
+            }
+            None => {
+                tick(1)?;
+                false
+            }
+        };
+        v.push(!counted);
+    }
+    // a role past the end of the table counts
+    let counts_back = |t: Role| !v.get(t as usize).copied().unwrap_or(false);
+    for results in roles.comp.values() {
+        tick(1 + results.len())?;
+        if results.iter().any(|&t| counts_back(t)) {
+            return Ok(Vec::new());
+        }
+    }
+    Ok(v)
 }
 
 /// For each role, whether a role of `v` is under it, the roles of `v` included. The table
@@ -2911,14 +6154,31 @@ struct Builder {
     /// the existential restrictions `∃r.{b}` that are told of an individual, over a
     /// role with a range
     asserted: FxHashSet<Ex>,
+    /// the checker's atoms in negative positions, in the order first met
+    dt_body: Vec<Ex>,
+    /// those with an occurrence other than as the left side of a told subsumption
+    dt_other: FxHashSet<Ex>,
 }
 
 impl Builder {
     /// Registers a negative occurrence: the rules that build the expression from its
     /// parts.
     fn negative(&mut self, e: Ex, it: &Interner) {
-        let mut stack = vec![e];
+        self.negative_as(e, it, false)
+    }
+
+    /// [`Builder::negative`], where `told` says that `e` is the left side of a told
+    /// subsumption, the one occurrence of a checker atom whose truth the rule can leave
+    /// to the subsumer.
+    fn negative_as(&mut self, root: Ex, it: &Interner, told: bool) {
+        let mut stack = vec![root];
         while let Some(e) = stack.pop() {
+            // marked before the dedup, since every occurrence counts
+            if let Node::DtAtom(_) = it.nodes[e as usize]
+                && !(told && e == root)
+            {
+                self.dt_other.insert(e);
+            }
             if !self.neg_seen.insert(e) {
                 continue;
             }
@@ -2935,6 +6195,7 @@ impl Builder {
                 }
                 Node::SelfLoop(r) => self.selfs.push((r, e)),
                 Node::DataSome(r, v) => self.neg_data.push((r, v, e)),
+                Node::DtAtom(_) => self.dt_body.push(e),
                 _ => {}
             }
         }
@@ -3091,14 +6352,14 @@ fn roles(
     }
     // every object property is a subproperty of the top object property, and every
     // data property of the top data property
-    if let Some(&top) = it.role_ids.get(&RoleName::Object(ObjectProperty::top())) {
+    if let Some(top) = it.role_id(&RoleName::Object(ObjectProperty::top())) {
         for (r, name) in it.roles.iter().enumerate() {
             if matches!(name, RoleName::Object(_)) && r as Role != top {
                 direct[r].push(top);
             }
         }
     }
-    if let Some(&top) = it.role_ids.get(&RoleName::Data(DataProperty::top())) {
+    if let Some(top) = it.role_id(&RoleName::Data(DataProperty::top())) {
         for (r, name) in it.roles.iter().enumerate() {
             if matches!(name, RoleName::Data(_)) && r as Role != top {
                 direct[r].push(top);
@@ -3186,6 +6447,7 @@ fn roles(
         is_functional[r as usize] = true;
     }
     let mut functional: Vec<Vec<Role>> = vec![Vec::new(); n];
+    let mut any_functional = false;
     for r in 0..n {
         if !matches!(it.roles[r], RoleName::Data(_)) {
             continue;
@@ -3202,6 +6464,7 @@ fn roles(
             }
             if is_functional[s as usize] {
                 functional[r].push(s);
+                any_functional = true;
             }
         }
         if let Some(v) = acc {
@@ -3215,7 +6478,7 @@ fn roles(
         RoleName::Object(ObjectProperty::bottom()),
         RoleName::Data(DataProperty::bottom()),
     ] {
-        if let Some(&b) = it.role_ids.get(&bottom) {
+        if let Some(b) = it.role_id(&bottom) {
             for (r, ss) in sup.iter().enumerate() {
                 if ss.binary_search(&b).is_ok() {
                     empty[r] = true;
@@ -3248,10 +6511,13 @@ fn roles(
         range,
         data_range,
         functional,
+        any_functional,
         any_empty: false,
         empty,
         inv,
         clash,
+        linear: Vec::new(),
+        comp_fwd: FxHashMap::default(),
     };
     if !roles.clash.is_empty() {
         for r in 0..n as Role {
@@ -3261,6 +6527,8 @@ fn roles(
         }
     }
     roles.any_empty = roles.empty.contains(&true);
+    // the products of the chains read the empty roles
+    roles.finish_chains(grow)?;
     Ok(roles)
 }
 
@@ -3268,6 +6536,45 @@ fn roles(
 #[cfg(test)]
 thread_local! {
     static A1_ACCOUNTING_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    // Last `(seen_init_cap, seen_final_cap, changed_init_cap, changed_final_cap)` observed
+    // by `Index::changed_with_dt`'s negative-role comparison loop.
+    static NEG_ROLE_SET_STATS: std::cell::Cell<Option<(usize, usize, usize, usize)>> =
+        const { std::cell::Cell::new(None) };
+    // `(compactions, entries_inspected)` recorded inside `dt_fires`'s compaction branch.
+    static DT_FIRES_COMPACT_STATS: std::cell::Cell<(usize, usize)> =
+        const { std::cell::Cell::new((0, 0)) };
+}
+#[cfg(test)]
+fn dt_fires_record_compaction(entries: usize) {
+    DT_FIRES_COMPACT_STATS.with(|s| {
+        let (count, inspected) = s.get();
+        s.set((count + 1, inspected + entries));
+    });
+}
+#[cfg(test)]
+fn reset_dt_fires_compaction_stats() {
+    DT_FIRES_COMPACT_STATS.with(|s| s.set((0, 0)));
+}
+#[cfg(test)]
+fn dt_fires_compaction_stats() -> (usize, usize) {
+    DT_FIRES_COMPACT_STATS.with(std::cell::Cell::get)
+}
+#[cfg(test)]
+fn neg_role_set_record(
+    seen_init: usize,
+    seen_final: usize,
+    changed_init: usize,
+    changed_final: usize,
+) {
+    NEG_ROLE_SET_STATS.with(|s| s.set(Some((seen_init, seen_final, changed_init, changed_final))));
+}
+#[cfg(test)]
+pub(super) fn reset_neg_role_set_stats() {
+    NEG_ROLE_SET_STATS.with(|s| s.set(None));
+}
+#[cfg(test)]
+pub(super) fn neg_role_set_stats() -> Option<(usize, usize, usize, usize)> {
+    NEG_ROLE_SET_STATS.with(std::cell::Cell::get)
 }
 #[cfg(test)]
 fn a1_record_accounting_visit() {
@@ -3361,5 +6668,2120 @@ mod minimal_roles_tests {
         );
         assert_eq!(r, Err(()));
         assert_eq!(calls, 3);
+    }
+
+    #[test]
+    fn dt_fires_reserves_sort_vector_through_build_budget() {
+        use super::super::Limits;
+        use super::super::dtcheck::{
+            atoms::{DtKey, DtRun, Stop},
+            comp::Comps,
+            range::{Defs, Ranges as DtRanges},
+        };
+        use super::super::numeric::Budget;
+        use super::{Builder, Ex, Halt, Interner, Node, RoleName, dt_fires};
+        use crate::model::{AxiomKind, Class, ClassExpression, DataProperty, DataRange, Datatype};
+        use crate::vocab;
+
+        let n_atoms = 4000usize;
+        let dp = DataProperty::new("urn:dt:p");
+        let target_cls = Class::new("urn:dt:Target");
+        let ax = AxiomKind::SubClassOf(
+            ClassExpression::Class(target_cls.clone()),
+            ClassExpression::DataAllValuesFrom(
+                vec![dp.clone()],
+                DataRange::Datatype(Datatype::new(vocab::XSD_INTEGER)),
+            ),
+        );
+        let comps = Comps::of(&[&ax], &Defs::default(), &|| false).expect("checker comp");
+        assert!(comps.checker(&dp));
+        let mut it = Interner::new();
+        let role = it.role(RoleName::Data(dp));
+        let target = it.class(&target_cls);
+        let mut b = Builder::default();
+        let mut told_base: Vec<(Ex, Ex)> = Vec::with_capacity(n_atoms);
+        for i in 0..n_atoms {
+            let id = it.dt.id(DtKey {
+                role,
+                at_least: true,
+                n: (i + 1) as u64,
+                range: DtRanges::FULL,
+            });
+            let e = it.node(Node::DtAtom(id));
+            b.dt_body.push(e);
+            told_base.push((e, target));
+        }
+        let run = DtRun {
+            comps,
+            defs: Defs::default(),
+            stop: Stop::default(),
+            budget: None,
+            stopped: None,
+        };
+        let expected_eligible_bytes = n_atoms * std::mem::size_of::<(Ex, u32)>();
+
+        // 1. Uncapped run must charge `eligible` + live `refire` against `it.ranges.budget`,
+        //    keep `refire` charged via its returned guard, and release scratch once dropped.
+        let uncap = Budget::new(&Limits::default(), 0, None);
+        it.ranges.begin(uncap.clone());
+        let mut told = told_base.clone();
+        let (refire, refire_guard) = dt_fires(&mut it, &run, &b, &mut told).expect("uncapped");
+        assert_eq!(refire.table.len(), 1);
+        assert_eq!(refire.get(&target).map(Vec::len), Some(1));
+        assert!(
+            uncap.peak() >= expected_eligible_bytes,
+            "expected dt_fires peak {} >= eligible bytes {expected_eligible_bytes}",
+            uncap.peak()
+        );
+        let refire1_bytes = refire.bytes();
+        assert_eq!(
+            refire_guard.as_ref().expect("live refire guard").bytes(),
+            refire1_bytes,
+            "carried refire guard must match exact final live backing"
+        );
+        assert_eq!(
+            uncap.retained_storage().1,
+            refire1_bytes,
+            "live refire guard must keep exact refire bytes charged until consumed or dropped"
+        );
+        drop((refire, refire_guard));
+        it.ranges.end();
+        assert_eq!(uncap.retained_storage().1, 0, "scratch must be released");
+
+        // Tight cap below `eligible` must refuse before allocating `eligible`.
+        let tight = Budget::new(
+            &Limits {
+                max_memory: Some(expected_eligible_bytes - 1),
+                ..Limits::default()
+            },
+            0,
+            None,
+        );
+        it.ranges.begin(tight);
+        let mut told = told_base;
+        let err = dt_fires(&mut it, &run, &b, &mut told);
+        it.ranges.end();
+        assert!(
+            matches!(err, Err(Halt::Memory(_))),
+            "expected Halt::Memory under tight cap, got {:?}",
+            err.err()
+        );
+
+        // 2. Overlapping `eligible` + multi-target `refire` growth must both be charged
+        //    concurrently, and alternating duplicate components must stay bounded.
+        let dp0 = DataProperty::new("urn:dt:p0");
+        let dp1 = DataProperty::new("urn:dt:p1");
+        let ax0 = AxiomKind::SubClassOf(
+            ClassExpression::Class(Class::new("urn:dt:A0")),
+            ClassExpression::DataAllValuesFrom(
+                vec![dp0.clone()],
+                DataRange::Datatype(Datatype::new(vocab::XSD_INTEGER)),
+            ),
+        );
+        let ax1 = AxiomKind::SubClassOf(
+            ClassExpression::Class(Class::new("urn:dt:A1")),
+            ClassExpression::DataAllValuesFrom(
+                vec![dp1.clone()],
+                DataRange::Datatype(Datatype::new(vocab::XSD_INTEGER)),
+            ),
+        );
+        let comps2 = Comps::of(&[&ax0, &ax1], &Defs::default(), &|| false).expect("2 comps");
+        let c0 = comps2.component(&dp0).expect("comp 0");
+        let c1 = comps2.component(&dp1).expect("comp 1");
+        assert_ne!(c0, c1);
+        let mut it2 = Interner::new();
+        let r0 = it2.role(RoleName::Data(dp0));
+        let r1 = it2.role(RoleName::Data(dp1));
+        let alt = it2.class(&Class::new("urn:dt:Alt"));
+        let m = 1000usize;
+        let mut b2 = Builder::default();
+        let mut told2_base: Vec<(Ex, Ex)> = Vec::with_capacity(m * 2);
+        for i in 0..m {
+            let role = if i % 2 == 0 { r0 } else { r1 };
+            let id = it2.dt.id(DtKey {
+                role,
+                at_least: true,
+                n: (i + 1) as u64,
+                range: DtRanges::FULL,
+            });
+            let e = it2.node(Node::DtAtom(id));
+            let t = it2.class(&Class::new(format!("urn:dt:T{i}")));
+            b2.dt_body.push(e);
+            told2_base.push((e, t));
+            told2_base.push((e, alt));
+        }
+        let run2 = DtRun {
+            comps: comps2,
+            defs: Defs::default(),
+            stop: Stop::default(),
+            budget: None,
+            stopped: None,
+        };
+        let eligible2_bytes = m * std::mem::size_of::<(Ex, u32)>();
+
+        let uncap2 = Budget::new(&Limits::default(), 0, None);
+        it2.ranges.begin(uncap2.clone());
+        let mut told2 = told2_base.clone();
+        let (refire2, guard2) = dt_fires(&mut it2, &run2, &b2, &mut told2).expect("uncapped 2");
+        assert_eq!(refire2.table.len(), m + 1);
+        let alt_comps = refire2.get(&alt).expect("alt refire");
+        let mut expected_alt = vec![c0, c1];
+        expected_alt.sort_unstable();
+        assert_eq!(alt_comps.as_slice(), expected_alt.as_slice());
+        assert!(
+            alt_comps.capacity() <= 4,
+            "alternating duplicates must not bloat component vec capacity, got {}",
+            alt_comps.capacity()
+        );
+        let refire2_bytes = refire2.bytes();
+        assert_eq!(
+            guard2.as_ref().expect("live refire2 guard").bytes(),
+            refire2_bytes,
+            "carried refire2 guard must release superseded map rehashes and match final backing"
+        );
+        assert_eq!(uncap2.retained_storage().1, refire2_bytes);
+        assert!(
+            uncap2.peak() >= eligible2_bytes + refire2_bytes,
+            "peak {} must cover overlapping eligible ({eligible2_bytes}) + refire ({refire2_bytes})",
+            uncap2.peak()
+        );
+        drop((refire2, guard2));
+        it2.ranges.end();
+        assert_eq!(uncap2.retained_storage().1, 0);
+
+        // A cap at the true live peak must succeed (cumulative historical rehash charges would
+        // exceed it and spuriously fail).
+        let exact2 = Budget::new(
+            &Limits {
+                max_memory: Some(uncap2.peak()),
+                ..Limits::default()
+            },
+            0,
+            None,
+        );
+        it2.ranges.begin(exact2);
+        let mut told2 = told2_base.clone();
+        let (refire2_exact, guard2_exact) =
+            dt_fires(&mut it2, &run2, &b2, &mut told2).expect("live-peak cap must succeed");
+        assert_eq!(guard2_exact.as_ref().expect("guard").bytes(), refire2_bytes);
+        drop((refire2_exact, guard2_exact));
+        it2.ranges.end();
+
+        // Cap strictly above `eligible2_bytes` (which would pass an `items`-only guard) must
+        // refuse while `refire` grows alongside live `eligible`.
+        let tight2 = Budget::new(
+            &Limits {
+                max_memory: Some(eligible2_bytes + 1),
+                ..Limits::default()
+            },
+            0,
+            None,
+        );
+        it2.ranges.begin(tight2);
+        let mut told2 = told2_base;
+        let err2 = dt_fires(&mut it2, &run2, &b2, &mut told2);
+        it2.ranges.end();
+        assert!(
+            matches!(err2, Err(Halt::Memory(_))),
+            "expected Halt::Memory when refire overlaps live eligible, got {:?}",
+            err2.err()
+        );
+    }
+
+    #[test]
+    fn dt_fires_near_full_compaction_avoids_quadratic_resorting() {
+        use super::super::dtcheck::{
+            atoms::{DtKey, DtRun, Stop},
+            comp::Comps,
+            range::{Defs, Ranges as DtRanges},
+        };
+        use super::{
+            Builder, Ex, Interner, Node, RoleName, dt_fires, dt_fires_compaction_stats,
+            reset_dt_fires_compaction_stats,
+        };
+        use crate::model::{AxiomKind, Class, ClassExpression, DataProperty, DataRange, Datatype};
+        use crate::vocab;
+
+        let k = 128usize;
+        let tail = 1000usize;
+        let props: Vec<DataProperty> = (0..k)
+            .map(|i| DataProperty::new(format!("urn:dt:nf_p{i}")))
+            .collect();
+        let axioms: Vec<AxiomKind> = props
+            .iter()
+            .enumerate()
+            .map(|(i, dp)| {
+                AxiomKind::SubClassOf(
+                    ClassExpression::Class(Class::new(format!("urn:dt:NF_A{i}"))),
+                    ClassExpression::DataAllValuesFrom(
+                        vec![dp.clone()],
+                        DataRange::Datatype(Datatype::new(vocab::XSD_INTEGER)),
+                    ),
+                )
+            })
+            .collect();
+        let refs: Vec<&AxiomKind> = axioms.iter().collect();
+        let comps = Comps::of(&refs, &Defs::default(), &|| false).expect("k comps");
+
+        // Cover both `K - 1` (near-full at capacity K) and `K` (full at capacity K) distinct
+        // components followed by a long alternating duplicate tail over the first two components.
+        for distinct in [k - 1, k] {
+            let mut it = Interner::new();
+            let mut role_comps: Vec<(Role, u32)> = props
+                .iter()
+                .map(|dp| {
+                    let c = comps.component(dp).expect("checker comp");
+                    (it.role(RoleName::Data(dp.clone())), c)
+                })
+                .collect();
+            role_comps.sort_unstable_by_key(|&(_, c)| c);
+            let target = it.class(&Class::new("urn:dt:NFTarget"));
+            let mut b = Builder::default();
+            let mut told: Vec<(Ex, Ex)> = Vec::with_capacity(distinct + tail);
+            for (idx, &(role, _)) in role_comps.iter().take(distinct).enumerate() {
+                let id = it.dt.id(DtKey {
+                    role,
+                    at_least: true,
+                    n: (idx + 1) as u64,
+                    range: DtRanges::FULL,
+                });
+                let e = it.node(Node::DtAtom(id));
+                b.dt_body.push(e);
+                told.push((e, target));
+            }
+            let r0 = role_comps[0].0;
+            let r1 = role_comps[1].0;
+            for j in 0..tail {
+                let role = if j % 2 == 0 { r0 } else { r1 };
+                let id = it.dt.id(DtKey {
+                    role,
+                    at_least: true,
+                    n: (distinct + j + 1) as u64,
+                    range: DtRanges::FULL,
+                });
+                let e = it.node(Node::DtAtom(id));
+                b.dt_body.push(e);
+                told.push((e, target));
+            }
+            let run = DtRun {
+                comps: comps.clone(),
+                defs: Defs::default(),
+                stop: Stop::default(),
+                budget: None,
+                stopped: None,
+            };
+            reset_dt_fires_compaction_stats();
+            let (refire, _guard) = dt_fires(&mut it, &run, &b, &mut told).expect("dt_fires");
+            let (compactions, inspected) = dt_fires_compaction_stats();
+            let cs = refire.get(&target).expect("target refire");
+            let expected: Vec<u32> = role_comps.iter().take(distinct).map(|&(_, c)| c).collect();
+            assert_eq!(cs.as_slice(), expected.as_slice());
+            assert!(
+                cs.capacity() <= 2 * k,
+                "distinct={distinct}: capacity {} must stay bounded within 2*K ({})",
+                cs.capacity(),
+                2 * k
+            );
+            assert!(
+                compactions <= 20,
+                "distinct={distinct}: expected O(T/K) compactions (<= 20), got {compactions}"
+            );
+            assert!(
+                inspected <= 4 * (distinct + tail),
+                "distinct={distinct}: expected linear inspected entries (<= {}), got {inspected}",
+                4 * (distinct + tail)
+            );
+        }
+    }
+
+    #[test]
+    fn dt_fires_releases_superseded_vector_growth_charges() {
+        use super::super::Limits;
+        use super::super::dtcheck::{
+            atoms::{DtKey, DtRun, Stop},
+            comp::Comps,
+            range::{Defs, Ranges as DtRanges},
+        };
+        use super::super::numeric::Budget;
+        use super::{Builder, Ex, Halt, Interner, Node, RoleName, dt_fires};
+        use crate::model::{AxiomKind, Class, ClassExpression, DataProperty, DataRange, Datatype};
+        use crate::vocab;
+
+        // 1,024 distinct components targeting one class grows the component vector from
+        // 4 -> 8 -> ... -> 1,024. The live old+new overlap peak is 512 + 1,024 = 1,536 entries,
+        // while cumulative historical growth would charge 2,044 entries.
+        let k = 1024usize;
+        let props: Vec<DataProperty> = (0..k)
+            .map(|i| DataProperty::new(format!("urn:dt:vg_p{i}")))
+            .collect();
+        let axioms: Vec<AxiomKind> = props
+            .iter()
+            .enumerate()
+            .map(|(i, dp)| {
+                AxiomKind::SubClassOf(
+                    ClassExpression::Class(Class::new(format!("urn:dt:VG_A{i}"))),
+                    ClassExpression::DataAllValuesFrom(
+                        vec![dp.clone()],
+                        DataRange::Datatype(Datatype::new(vocab::XSD_INTEGER)),
+                    ),
+                )
+            })
+            .collect();
+        let refs: Vec<&AxiomKind> = axioms.iter().collect();
+        let comps = Comps::of(&refs, &Defs::default(), &|| false).expect("1024 comps");
+        let mut it = Interner::new();
+        let target = it.class(&Class::new("urn:dt:VGTarget"));
+        let mut b = Builder::default();
+        let mut told_base: Vec<(Ex, Ex)> = Vec::with_capacity(k);
+        for (i, dp) in props.iter().enumerate() {
+            let role = it.role(RoleName::Data(dp.clone()));
+            let id = it.dt.id(DtKey {
+                role,
+                at_least: true,
+                n: (i + 1) as u64,
+                range: DtRanges::FULL,
+            });
+            let e = it.node(Node::DtAtom(id));
+            b.dt_body.push(e);
+            told_base.push((e, target));
+        }
+        let run = DtRun {
+            comps,
+            defs: Defs::default(),
+            stop: Stop::default(),
+            budget: None,
+            stopped: None,
+        };
+        let eligible_bytes = k * std::mem::size_of::<(Ex, u32)>();
+
+        let uncap = Budget::new(&Limits::default(), 0, None);
+        it.ranges.begin(uncap.clone());
+        let mut told = told_base.clone();
+        let (refire, guard) = dt_fires(&mut it, &run, &b, &mut told).expect("uncapped");
+        let cs = refire.get(&target).expect("target refire");
+        assert_eq!(cs.len(), k);
+        assert_eq!(cs.capacity(), k);
+        let map_bytes = refire.table_bytes();
+        let final_refire_bytes = map_bytes + k * std::mem::size_of::<u32>();
+        assert_eq!(
+            guard.as_ref().expect("guard").bytes(),
+            final_refire_bytes,
+            "carried refire guard must match live final backing"
+        );
+        assert_eq!(uncap.retained_storage().1, final_refire_bytes);
+        let expected_live_peak =
+            eligible_bytes + map_bytes + (k / 2 + k) * std::mem::size_of::<u32>();
+        let cumulative_peak = eligible_bytes + map_bytes + (2 * k - 4) * std::mem::size_of::<u32>();
+        assert!(expected_live_peak < cumulative_peak);
+        assert_eq!(
+            uncap.peak(),
+            expected_live_peak,
+            "peak must cover eligible + map + 512..1024 overlap without accumulating prior backings"
+        );
+        drop((refire, guard));
+        it.ranges.end();
+        assert_eq!(uncap.retained_storage().1, 0);
+
+        // Cap at the true live peak succeeds (would fail under cumulative growth accounting).
+        let live_cap = Budget::new(
+            &Limits {
+                max_memory: Some(expected_live_peak),
+                ..Limits::default()
+            },
+            0,
+            None,
+        );
+        it.ranges.begin(live_cap);
+        let mut told = told_base.clone();
+        let (refire_ok, guard_ok) =
+            dt_fires(&mut it, &run, &b, &mut told).expect("live-peak cap must succeed");
+        assert_eq!(
+            guard_ok.as_ref().expect("guard").bytes(),
+            final_refire_bytes
+        );
+        drop((refire_ok, guard_ok));
+        it.ranges.end();
+
+        // Cap one byte below the 512 + 1,024 overlap peak must still refuse.
+        let under_cap = Budget::new(
+            &Limits {
+                max_memory: Some(expected_live_peak - 1),
+                ..Limits::default()
+            },
+            0,
+            None,
+        );
+        it.ranges.begin(under_cap);
+        let mut told = told_base;
+        let err = dt_fires(&mut it, &run, &b, &mut told);
+        it.ranges.end();
+        assert!(
+            matches!(err, Err(Halt::Memory(_))),
+            "expected Halt::Memory one byte below live overlap peak, got {:?}",
+            err.err()
+        );
+    }
+
+    #[test]
+    fn dt_fires_single_target_fits_under_prior_peak() {
+        dt_fires_at_prior_peak(&[1], &[], 4, 4);
+    }
+
+    #[test]
+    fn dt_fires_reversed_growth_fits_under_prior_peak() {
+        // A and B grew on their duplicate edges, in that order. Growing on the
+        // fresh components instead would reverse the order and need 512 slots.
+        // Replay uses the prior growth order, which peaks at 448.
+        dt_fires_at_prior_peak(&[128, 64], &[(1, 64), (0, 128)], 448, 384);
+    }
+
+    #[test]
+    fn dt_fires_retained_vectors_fit_under_prior_index_peak() {
+        use super::super::Limits;
+        use super::super::dtcheck::{
+            atoms::{DtKey, DtRun, Stop},
+            comp::Comps,
+            range::{Defs, Ranges as DtRanges},
+        };
+        use super::super::numeric::Budget;
+        use super::{Axioms, Halt, Index, Interner, Node, RoleName};
+        use crate::model::{AxiomKind, Class, ClassExpression, DataProperty, DataRange, Datatype};
+        use crate::vocab;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let class = Class::new("urn:dt:RefireIndexTarget");
+        let mut props: Vec<_> = (0..8)
+            .map(|i| DataProperty::new(format!("urn:dt:RefireIndexP{i}")))
+            .collect();
+        let axioms: Vec<_> = props
+            .iter()
+            .map(|dp| {
+                AxiomKind::SubClassOf(
+                    ClassExpression::Class(class.clone()),
+                    ClassExpression::DataAllValuesFrom(
+                        vec![dp.clone()],
+                        DataRange::Datatype(Datatype::new(vocab::XSD_INTEGER)),
+                    ),
+                )
+            })
+            .collect();
+        let comps = Comps::of(
+            &axioms.iter().collect::<Vec<_>>(),
+            &Defs::default(),
+            &|| false,
+        )
+        .expect("checker components");
+        props.sort_unstable_by_key(|dp| comps.component(dp).expect("component"));
+        let sequence = [0, 1, 2, 3, 0, 1, 0, 1, 4, 0, 5, 6, 7];
+        let build = |group_duplicates, limits: &Limits| {
+            let mut it = Interner::new();
+            let target = it.class(&class);
+            let roles: Vec<_> = props
+                .iter()
+                .map(|dp| it.role(RoleName::Data(dp.clone())))
+                .collect();
+            let mut edges: Vec<_> = sequence
+                .iter()
+                .enumerate()
+                .map(|(i, &comp)| {
+                    let id = it.dt.id(DtKey {
+                        role: roles[comp],
+                        at_least: true,
+                        n: (i + 1) as u64,
+                        range: DtRanges::FULL,
+                    });
+                    (comp, (it.node(Node::DtAtom(id)), target))
+                })
+                .collect();
+            if group_duplicates {
+                // Adjacent duplicates are skipped in both growth orders. The eight
+                // distinct components then finish at capacity eight in both scans.
+                edges.sort_unstable_by_key(|&(comp, _)| comp);
+            }
+            let ax = Axioms {
+                subs: edges.into_iter().map(|(_, edge)| edge).collect(),
+                ..Axioms::default()
+            };
+            it.dt_run = Some(Box::new(DtRun {
+                comps: comps.clone(),
+                defs: Defs::default(),
+                stop: Stop::default(),
+                budget: None,
+                stopped: None,
+            }));
+            let budget = Budget::new(limits, 0, None);
+            it.ranges.begin(budget.clone());
+            let result = Index::build(&ax, &mut it, None, &|| false);
+            it.ranges.end();
+            assert_eq!(budget.retained_storage().1, 0);
+            result.map(|ix| {
+                let told = ix.told_of(ix.head(target));
+                assert_eq!(told.len(), 1);
+                assert_eq!(it.nodes[told[0] as usize], Node::DtFire(target));
+                let dt = ix.dt.expect("datatype index");
+                assert_eq!(dt.refire_of(target), Some(&[0, 1, 2, 3, 4, 5, 6, 7][..]));
+                (budget.peak(), dt.bytes())
+            })
+        };
+        let (cap, retained) = build(true, &Limits::default()).expect("grouped control");
+        let capped = |limit| Limits {
+            max_memory: Some(limit),
+            ..Limits::default()
+        };
+        assert!(matches!(
+            build(false, &capped(cap - 1)),
+            Err(Halt::Memory(_))
+        ));
+        assert_eq!(
+            build(false, &capped(cap)).expect("prior index peak must fit"),
+            (cap, retained)
+        );
+        let paid = Arc::new(AtomicUsize::new(0));
+        let pool = paid.clone();
+        let pooled = Limits {
+            charge: Some(Arc::new(move |more| {
+                pool.try_update(Ordering::Relaxed, Ordering::Relaxed, |paid| {
+                    paid.checked_add(more).filter(|&total| total <= cap)
+                })
+                .is_ok()
+            })),
+            ..Limits::default()
+        };
+        assert_eq!(
+            build(false, &pooled).expect("prior index pool peak must fit"),
+            (cap, retained)
+        );
+        assert_eq!(paid.load(Ordering::Relaxed), cap);
+    }
+
+    fn dt_fires_at_prior_peak(
+        distinct: &[usize],
+        appends: &[(usize, usize)],
+        peak_slots: usize,
+        retained_slots: usize,
+    ) {
+        use super::super::Limits;
+        use super::super::dtcheck::{
+            atoms::{DtKey, DtRun, Stop},
+            comp::Comps,
+            range::{Defs, Ranges as DtRanges, map_buckets_for},
+        };
+        use super::super::numeric::Budget;
+        use super::{Builder, Ex, Halt, Interner, Node, RoleName, dt_fires};
+        use crate::model::{AxiomKind, Class, ClassExpression, DataProperty, DataRange, Datatype};
+        use crate::vocab;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let n_props = distinct[0] + usize::from(!appends.is_empty());
+        let props: Vec<_> = (0..n_props)
+            .map(|i| DataProperty::new(format!("urn:dt:PriorCapP{i}")))
+            .collect();
+        let axioms: Vec<_> = props
+            .iter()
+            .map(|dp| {
+                AxiomKind::SubClassOf(
+                    ClassExpression::Class(Class::new("urn:dt:PriorCapBody")),
+                    ClassExpression::DataAllValuesFrom(
+                        vec![dp.clone()],
+                        DataRange::Datatype(Datatype::new(vocab::XSD_INTEGER)),
+                    ),
+                )
+            })
+            .collect();
+        let refs: Vec<_> = axioms.iter().collect();
+        let run = DtRun {
+            comps: Comps::of(&refs, &Defs::default(), &|| false).expect("checker components"),
+            defs: Defs::default(),
+            stop: Stop::default(),
+            budget: None,
+            stopped: None,
+        };
+        let mut it = Interner::new();
+        let targets: Vec<_> = (0..distinct.len())
+            .map(|i| it.class(&Class::new(format!("urn:dt:PriorCapT{i}"))))
+            .collect();
+        let mut b = Builder::default();
+        let mut atoms: Vec<_> = props
+            .iter()
+            .map(|dp| {
+                let role = it.role(RoleName::Data(dp.clone()));
+                let id = it.dt.id(DtKey {
+                    role,
+                    at_least: true,
+                    n: 1,
+                    range: DtRanges::FULL,
+                });
+                (
+                    run.comps.component(dp).expect("component"),
+                    role,
+                    it.node(Node::DtAtom(id)),
+                )
+            })
+            .collect();
+        atoms.sort_unstable();
+        b.dt_body.extend(atoms.iter().map(|&(_, _, atom)| atom));
+        let mut told = Vec::new();
+        for (&target, &n) in targets.iter().zip(distinct) {
+            told.extend(atoms[..n].iter().map(|&(_, _, atom)| (atom, target)));
+        }
+        if !appends.is_empty() {
+            let duplicate = it.dt.id(DtKey {
+                role: atoms[0].1,
+                at_least: true,
+                n: 2,
+                range: DtRanges::FULL,
+            });
+            let duplicate = it.node(Node::DtAtom(duplicate));
+            b.dt_body.push(duplicate);
+            told.extend(targets.iter().map(|&target| (duplicate, target)));
+            b.told
+                .extend(appends.iter().map(|&(t, c)| (atoms[c].2, targets[t])));
+        }
+        let eligible_bytes = b.dt_body.len() * std::mem::size_of::<(Ex, u32)>();
+        let map_bytes =
+            map_buckets_for(targets.len()) * (std::mem::size_of::<(Ex, Vec<u32>)>() + 1) + 16;
+        let cap = eligible_bytes + map_bytes + peak_slots * std::mem::size_of::<u32>();
+        let retained = map_bytes + retained_slots * std::mem::size_of::<u32>();
+        let n_told = told.len();
+        let pooled_bytes = Arc::new(AtomicUsize::new(0));
+        let pooled = pooled_bytes.clone();
+        let pool_limit = Limits {
+            charge: Some(Arc::new(move |more| {
+                pooled
+                    .try_update(Ordering::Relaxed, Ordering::Relaxed, |paid| {
+                        paid.checked_add(more).filter(|&total| total <= cap)
+                    })
+                    .is_ok()
+            })),
+            ..Limits::default()
+        };
+        let capped = |limit| Limits {
+            max_memory: Some(limit),
+            ..Limits::default()
+        };
+        for limits in [capped(cap - 1), capped(cap), pool_limit] {
+            let n_nodes = it.nodes.len();
+            let budget = Budget::new(&limits, 0, None);
+            it.ranges.begin(budget.clone());
+            let result = dt_fires(&mut it, &run, &b, &mut told);
+            if limits.max_memory == Some(cap - 1) {
+                assert!(matches!(result, Err(Halt::Memory(_))));
+                assert_eq!(it.nodes.len(), n_nodes);
+                assert_eq!(told.len(), n_told);
+            } else {
+                let (refire, guard) = result.expect("prior peak must fit");
+                assert_eq!(budget.peak(), cap);
+                assert_eq!(budget.retained_storage().1, retained);
+                assert_eq!(guard.as_ref().expect("refire guard").bytes(), retained);
+                let markers = &told[n_told..];
+                assert_eq!(markers.len(), targets.len());
+                for ((&target, &n), &(from, to)) in targets.iter().zip(distinct).zip(markers) {
+                    let cs = refire.get(&target).expect("target refire");
+                    let len = n + usize::from(!appends.is_empty());
+                    assert!(
+                        cs.iter()
+                            .copied()
+                            .eq(atoms[..len].iter().map(|&(c, _, _)| c))
+                    );
+                    assert_eq!(cs.capacity(), (2 * n).max(4));
+                    assert_eq!(
+                        (from, it.nodes[to as usize]),
+                        (target, Node::DtFire(target))
+                    );
+                }
+            }
+            it.ranges.end();
+            assert_eq!(budget.retained_storage().1, 0);
+            told.truncate(n_told);
+        }
+        assert_eq!(pooled_bytes.load(Ordering::Relaxed), cap);
+    }
+
+    #[test]
+    fn dt_fires_two_full_targets_fit_under_prior_peak() {
+        use super::super::Limits;
+        use super::super::dtcheck::{
+            atoms::{DtKey, DtRun, Stop},
+            comp::Comps,
+            range::{Defs, Ranges as DtRanges, map_buckets_for},
+        };
+        use super::super::numeric::Budget;
+        use super::{Builder, Ex, Interner, Node, RoleName, dt_fires};
+        use crate::model::{AxiomKind, Class, ClassExpression, DataProperty, DataRange, Datatype};
+        use crate::vocab;
+
+        let props: Vec<_> = (0..4)
+            .map(|i| DataProperty::new(format!("urn:dt:cap_p{i}")))
+            .collect();
+        let axioms: Vec<_> = props
+            .iter()
+            .map(|dp| {
+                AxiomKind::SubClassOf(
+                    ClassExpression::Class(Class::new("urn:dt:CapBody")),
+                    ClassExpression::DataAllValuesFrom(
+                        vec![dp.clone()],
+                        DataRange::Datatype(Datatype::new(vocab::XSD_INTEGER)),
+                    ),
+                )
+            })
+            .collect();
+        let refs: Vec<_> = axioms.iter().collect();
+        let run = DtRun {
+            comps: Comps::of(&refs, &Defs::default(), &|| false).expect("checker components"),
+            defs: Defs::default(),
+            stop: Stop::default(),
+            budget: None,
+            stopped: None,
+        };
+        let mut it = Interner::new();
+        let targets = [
+            it.class(&Class::new("urn:dt:CapA")),
+            it.class(&Class::new("urn:dt:CapB")),
+        ];
+        let mut b = Builder::default();
+        let mut told = Vec::new();
+        // The fifth atom repeats the first component with a distinct cardinality.
+        for (i, dp) in props.iter().chain(&props[..1]).enumerate() {
+            let role = it.role(RoleName::Data(dp.clone()));
+            let id = it.dt.id(DtKey {
+                role,
+                at_least: true,
+                n: (i + 1) as u64,
+                range: DtRanges::FULL,
+            });
+            let e = it.node(Node::DtAtom(id));
+            b.dt_body.push(e);
+            told.extend(targets.map(|t| (e, t)));
+        }
+        let eligible_bytes = b.dt_body.len() * std::mem::size_of::<(Ex, u32)>();
+        let map_bytes =
+            map_buckets_for(targets.len()) * (std::mem::size_of::<(Ex, Vec<u32>)>() + 1) + 16;
+        // The prior implementation grew both vectors. The second growth admitted a new
+        // capacity-8 vector while the first capacity-8 and second capacity-4 were live.
+        let cap = eligible_bytes + map_bytes + (8 + 4 + 8) * std::mem::size_of::<u32>();
+        let budget = Budget::new(
+            &Limits {
+                max_memory: Some(cap),
+                ..Limits::default()
+            },
+            0,
+            None,
+        );
+        it.ranges.begin(budget.clone());
+        let n_told = told.len();
+        let (refire, guard) = dt_fires(&mut it, &run, &b, &mut told).expect("prior peak must fit");
+        let mut expected: Vec<_> = props
+            .iter()
+            .map(|dp| run.comps.component(dp).expect("component"))
+            .collect();
+        expected.sort_unstable();
+        for t in targets {
+            assert_eq!(refire.get(&t).expect("target refire"), &expected);
+        }
+        let markers = &told[n_told..];
+        assert_eq!(markers.len(), targets.len());
+        for (&(from, to), target) in markers.iter().zip(targets) {
+            assert_eq!(from, target);
+            assert_eq!(it.nodes[to as usize], Node::DtFire(target));
+        }
+        let refire_bytes = refire.table_bytes() + 8 * std::mem::size_of::<u32>();
+        assert_eq!(budget.peak(), eligible_bytes + refire_bytes);
+        assert_eq!(budget.retained_storage().1, refire_bytes);
+        drop((refire, guard));
+        it.ranges.end();
+        assert_eq!(budget.retained_storage().1, 0);
+    }
+
+    #[test]
+    fn dt_fires_full_duplicate_tail_does_not_grow_or_exceed_cap() {
+        use super::super::Limits;
+        use super::super::dtcheck::{
+            atoms::{DtKey, DtRun, Stop},
+            comp::Comps,
+            range::{Defs, Ranges as DtRanges, map_buckets_for},
+        };
+        use super::super::numeric::Budget;
+        use super::{
+            Builder, Ex, Halt, Interner, Node, RoleName, dt_fires, dt_fires_compaction_stats,
+            reset_dt_fires_compaction_stats,
+        };
+        use crate::model::{AxiomKind, Class, ClassExpression, DataProperty, DataRange, Datatype};
+        use crate::vocab;
+
+        // 1. Feed one target 1,024 distinct components in order (filling capacity 1,024),
+        //    followed by a 1,000-edge alternating duplicate tail starting with component 0.
+        //    The duplicate tail must not double capacity to 2,048, must not raise the
+        //    512 + 1,024 overlap peak, must fit under the live-overlap cap, and must avoid
+        //    quadratic re-compaction.
+        let k = 1024usize;
+        let tail = 1000usize;
+        let props: Vec<DataProperty> = (0..k)
+            .map(|i| DataProperty::new(format!("urn:dt:dup_p{i}")))
+            .collect();
+        let axioms: Vec<AxiomKind> = props
+            .iter()
+            .enumerate()
+            .map(|(i, dp)| {
+                AxiomKind::SubClassOf(
+                    ClassExpression::Class(Class::new(format!("urn:dt:DUP_A{i}"))),
+                    ClassExpression::DataAllValuesFrom(
+                        vec![dp.clone()],
+                        DataRange::Datatype(Datatype::new(vocab::XSD_INTEGER)),
+                    ),
+                )
+            })
+            .collect();
+        let refs: Vec<&AxiomKind> = axioms.iter().collect();
+        let comps = Comps::of(&refs, &Defs::default(), &|| false).expect("1024 comps");
+        let mut it = Interner::new();
+        let mut role_comps: Vec<(Role, u32)> = props
+            .iter()
+            .map(|dp| {
+                let c = comps.component(dp).expect("checker comp");
+                (it.role(RoleName::Data(dp.clone())), c)
+            })
+            .collect();
+        role_comps.sort_unstable_by_key(|&(_, c)| c);
+        let target = it.class(&Class::new("urn:dt:DupTarget"));
+        let mut b = Builder::default();
+        let mut atoms = Vec::with_capacity(k);
+        let mut told_base: Vec<(Ex, Ex)> = Vec::with_capacity(k + tail);
+        for (idx, &(role, _)) in role_comps.iter().enumerate() {
+            let id = it.dt.id(DtKey {
+                role,
+                at_least: true,
+                n: (idx + 1) as u64,
+                range: DtRanges::FULL,
+            });
+            let e = it.node(Node::DtAtom(id));
+            b.dt_body.push(e);
+            atoms.push(e);
+            told_base.push((e, target));
+        }
+        for j in 0..tail {
+            told_base.push((atoms[j % 2], target));
+        }
+        let run = DtRun {
+            comps,
+            defs: Defs::default(),
+            stop: Stop::default(),
+            budget: None,
+            stopped: None,
+        };
+        let expected: Vec<u32> = role_comps.iter().map(|&(_, c)| c).collect();
+        let eligible_bytes = k * std::mem::size_of::<(Ex, u32)>();
+
+        let uncap = Budget::new(&Limits::default(), 0, None);
+        it.ranges.begin(uncap.clone());
+        let mut told = told_base.clone();
+        reset_dt_fires_compaction_stats();
+        let (refire, guard) = dt_fires(&mut it, &run, &b, &mut told).expect("uncapped");
+        let (compactions, inspected) = dt_fires_compaction_stats();
+        let cs = refire.get(&target).expect("target refire");
+        assert_eq!(cs.as_slice(), expected.as_slice());
+        assert_eq!(
+            cs.capacity(),
+            k,
+            "duplicate-only tail on full vec must preserve capacity {k}, got {}",
+            cs.capacity()
+        );
+        let map_bytes = refire.table_bytes();
+        let final_refire_bytes = map_bytes + k * std::mem::size_of::<u32>();
+        assert_eq!(
+            guard.as_ref().expect("guard").bytes(),
+            final_refire_bytes,
+            "carried refire guard must match un-doubled live backing"
+        );
+        assert_eq!(uncap.retained_storage().1, final_refire_bytes);
+        let expected_live_peak =
+            eligible_bytes + map_bytes + (k / 2 + k) * std::mem::size_of::<u32>();
+        assert_eq!(
+            uncap.peak(),
+            expected_live_peak,
+            "duplicate tail must not trigger a 1024 + 2048 growth overlap peak"
+        );
+        assert!(
+            compactions <= 20,
+            "expected bounded compactions (<= 20), got {compactions}"
+        );
+        assert!(
+            inspected <= 4 * (k + tail),
+            "expected linear inspected entries (<= {}), got {inspected}",
+            4 * (k + tail)
+        );
+        drop((refire, guard));
+        it.ranges.end();
+        assert_eq!(uncap.retained_storage().1, 0);
+
+        // Must succeed at the exact 512 + 1,024 live-overlap cap (strictly below both
+        // cumulative historical charges and a spurious 1,024 + 2,048 duplicate-triggered growth).
+        let live_cap = Budget::new(
+            &Limits {
+                max_memory: Some(expected_live_peak),
+                ..Limits::default()
+            },
+            0,
+            None,
+        );
+        it.ranges.begin(live_cap);
+        let mut told = told_base.clone();
+        let (refire_ok, guard_ok) =
+            dt_fires(&mut it, &run, &b, &mut told).expect("live-peak cap must succeed");
+        let cs_ok = refire_ok.get(&target).expect("target refire");
+        assert_eq!(cs_ok.capacity(), k);
+        assert_eq!(
+            guard_ok.as_ref().expect("guard").bytes(),
+            final_refire_bytes
+        );
+        drop((refire_ok, guard_ok));
+        it.ranges.end();
+
+        // One byte below the true 512 + 1,024 overlap peak must still refuse.
+        let under_cap = Budget::new(
+            &Limits {
+                max_memory: Some(expected_live_peak - 1),
+                ..Limits::default()
+            },
+            0,
+            None,
+        );
+        it.ranges.begin(under_cap);
+        let mut told = told_base;
+        let err = dt_fires(&mut it, &run, &b, &mut told);
+        it.ranges.end();
+        assert!(
+            matches!(err, Err(Halt::Memory(_))),
+            "expected Halt::Memory one byte below live overlap peak, got {:?}",
+            err.err()
+        );
+
+        // 2. Exercise both full targets at the prior peak for real growth. A second new
+        //    component on t0 also checks that its first append cleared sorted mode.
+        let m = 128usize;
+        let mut it2 = Interner::new();
+        let t0 = it2.class(&Class::new("urn:dt:MultiDupT0"));
+        let t1 = it2.class(&Class::new("urn:dt:MultiDupT1"));
+        let mut b2 = Builder::default();
+        let mut atoms2 = Vec::with_capacity(m + 2);
+        for (idx, dp) in props.iter().take(m + 2).enumerate() {
+            let role = it2.role(RoleName::Data(dp.clone()));
+            let id = it2.dt.id(DtKey {
+                role,
+                at_least: true,
+                n: (idx + 1) as u64,
+                range: DtRanges::FULL,
+            });
+            let e = it2.node(Node::DtAtom(id));
+            b2.dt_body.push(e);
+            atoms2.push((e, run.comps.component(dp).expect("comp")));
+        }
+        atoms2.sort_unstable_by_key(|&(_, c)| c);
+        let mut told2 = Vec::new();
+        for &(e, _) in atoms2.iter().take(m) {
+            told2.push((e, t0));
+            told2.push((e, t1));
+        }
+        // Interleaved alternating duplicates across both full targets.
+        for j in 0..500usize {
+            let e = atoms2[j % 2].0;
+            told2.push((e, t0));
+            told2.push((e, t1));
+        }
+        // Append the two new components in descending order on t0.
+        told2.push((atoms2[m + 1].0, t0));
+        told2.push((atoms2[m].0, t0));
+        told2.push((atoms2[m].0, t1));
+        for j in 0..500usize {
+            let e = atoms2[j % 2].0;
+            told2.push((e, t0));
+            told2.push((e, t1));
+        }
+        let eligible2_bytes = b2.dt_body.len() * std::mem::size_of::<(Ex, u32)>();
+        let map2_bytes = map_buckets_for(2) * (std::mem::size_of::<(Ex, Vec<u32>)>() + 1) + 16;
+        let peak2 = eligible2_bytes + map2_bytes + 5 * m * std::mem::size_of::<u32>();
+        let cap2 = Budget::new(
+            &Limits {
+                max_memory: Some(peak2),
+                ..Limits::default()
+            },
+            0,
+            None,
+        );
+        it2.ranges.begin(cap2.clone());
+        reset_dt_fires_compaction_stats();
+        let total_edges = told2.len();
+        let (refire2, guard2) = dt_fires(&mut it2, &run, &b2, &mut told2).expect("multi-target");
+        let (compactions2, inspected2) = dt_fires_compaction_stats();
+        let cs0 = refire2.get(&t0).expect("t0 refire");
+        let cs1 = refire2.get(&t1).expect("t1 refire");
+        let expected0: Vec<u32> = atoms2.iter().map(|&(_, c)| c).collect();
+        let expected1: Vec<u32> = atoms2.iter().take(m + 1).map(|&(_, c)| c).collect();
+        assert_eq!(cs0.as_slice(), expected0.as_slice());
+        assert_eq!(cs1.as_slice(), expected1.as_slice());
+        assert_eq!(cs0.capacity(), 2 * m);
+        assert_eq!(cs1.capacity(), 2 * m);
+        let expected_refire2_bytes = map2_bytes + 4 * m * std::mem::size_of::<u32>();
+        assert_eq!(
+            guard2.as_ref().expect("guard2").bytes(),
+            expected_refire2_bytes,
+            "refire guard must match live backing"
+        );
+        assert_eq!(cap2.retained_storage().1, expected_refire2_bytes);
+        assert_eq!(cap2.peak(), peak2);
+        assert!(
+            compactions2 <= 30,
+            "expected bounded multi-target compactions (<= 30), got {compactions2}"
+        );
+        assert!(
+            inspected2 <= 4 * total_edges,
+            "expected linear multi-target inspected entries (<= {}), got {inspected2}",
+            4 * total_edges
+        );
+        drop((refire2, guard2));
+        it2.ranges.end();
+        assert_eq!(cap2.retained_storage().1, 0);
+    }
+
+    #[test]
+    fn nom_ix_construction_admits_memory_and_polls_cancellation() {
+        use super::super::Limits;
+        use super::super::dl_norm::DlAx;
+        use super::super::numeric::Budget;
+        use super::{Axioms, Halt, Index, Interner, RoleName, TOP};
+        use crate::model::{Class, NamedIndividual, ObjectProperty};
+        use std::cell::Cell;
+
+        let make = |counting: bool,
+                    limits: &Limits,
+                    stop: &dyn Fn() -> bool|
+         -> Result<(usize, usize), Halt> {
+            let mut it = Interner::new();
+            let root = it.fresh_class();
+            let _o = it.nominal(&NamedIndividual::new("urn:t:o"));
+            let guard = it.class(&Class::new("urn:t:G"));
+            let mut dl = DlAx {
+                root: Some(root),
+                counting,
+                ..DlAx::default()
+            };
+            let roles: Vec<_> = (0..64)
+                .map(|i| it.role(RoleName::Object(ObjectProperty::new(format!("urn:t:r{i}")))))
+                .collect();
+            for rep in 1..=8u32 {
+                for &r in roles.iter().rev() {
+                    dl.atmost.push((guard, rep, r, TOP));
+                }
+            }
+            let ax = Axioms {
+                dl: Some(Box::new(dl)),
+                ..Axioms::default()
+            };
+            let budget = Budget::new(limits, 0, None);
+            it.ranges.begin(budget.clone());
+            let res = Index::build(&ax, &mut it, limits.max_memory, stop);
+            it.ranges.end();
+            res.map(|ix| {
+                assert_eq!(
+                    ix.dl.as_ref().and_then(|d| d.nom.as_ref()).is_some(),
+                    counting
+                );
+                (budget.peak(), budget.retained_storage().0)
+            })
+        };
+
+        let (peak, retained) = make(true, &Limits::default(), &|| false).expect("uncapped NomIx");
+        assert!(peak > 0, "NomIx construction must charge peak memory");
+        assert!(retained > 0, "NomIx construction must retain its bytes");
+        assert!(
+            peak > retained,
+            "peak ({peak}) must exceed retained ({retained}) due to index + temporary buffer"
+        );
+
+        let tight = Limits {
+            max_memory: Some(peak - 1),
+            ..Limits::default()
+        };
+        assert!(
+            matches!(make(true, &tight, &|| false), Err(Halt::Memory(_))),
+            "NomIx construction must fail memory admission below peak"
+        );
+        let exact = Limits {
+            max_memory: Some(peak),
+            ..Limits::default()
+        };
+        assert!(
+            make(true, &exact, &|| false).is_ok(),
+            "NomIx construction must succeed at exact peak"
+        );
+        assert!(
+            matches!(make(true, &Limits::default(), &|| true), Err(Halt::Stopped)),
+            "NomIx construction must honor immediate cancellation"
+        );
+
+        // Measure stop polls before NomIx (counting = false) versus with NomIx (counting = true).
+        let polls_before = Cell::new(0usize);
+        make(false, &Limits::default(), &|| {
+            polls_before.set(polls_before.get() + 1);
+            false
+        })
+        .expect("counting=false build");
+        let base_polls = polls_before.get();
+
+        let polls_with = Cell::new(0usize);
+        make(true, &Limits::default(), &|| {
+            polls_with.set(polls_with.get() + 1);
+            false
+        })
+        .expect("counting=true build");
+        let nom_polls = polls_with.get() - base_polls;
+        // Linear passes over 512 entries + 64 distinct roles take at most ~15 polls (at 128 ticks/poll);
+        // polling the O(N log N) role sort pushes total NomIx polls well past 30.
+        assert!(
+            nom_polls > 30,
+            "NomIx construction including role sorting must poll stop() repeatedly (nom_polls={nom_polls})"
+        );
+
+        // Trigger cancellation mid-way through NomIx construction (during the ordering step).
+        let stop_on_poll = base_polls + 25;
+        assert!(stop_on_poll < polls_with.get());
+        let seen = Cell::new(0usize);
+        let mid_stop = make(true, &Limits::default(), &|| {
+            let next = seen.get() + 1;
+            seen.set(next);
+            next >= stop_on_poll
+        });
+        assert!(
+            matches!(mid_stop, Err(Halt::Stopped)),
+            "NomIx construction must stop when cancelled mid-build (during sorting)"
+        );
+        assert_eq!(
+            seen.get(),
+            stop_on_poll,
+            "cancellation during NomIx build must stop on the triggering poll"
+        );
+    }
+}
+
+#[cfg(test)]
+mod uncounted_roles_tests {
+    use super::{Halt, POLL_WORK, Role, Roles, uncounted_roles};
+    use std::cell::Cell;
+
+    /// Roles 0 and 1 are each other's inverses, as are 2 and 3, and 1 is under 4, the
+    /// role of the only at-most restriction.
+    fn roles() -> Roles {
+        Roles {
+            sup: vec![vec![0], vec![1, 4], vec![2], vec![3], vec![4]],
+            inv: vec![1, 0, 3, 2, super::NO_ROLE],
+            ..Roles::default()
+        }
+    }
+
+    #[test]
+    fn a_link_counts_when_its_inverse_is_under_an_at_most_role() {
+        let r = roles();
+        let t = uncounted_roles(&r, |s| s == 4, true, &|| false).unwrap();
+        assert_eq!(t, vec![false, true, true, true, true]);
+        let none = uncounted_roles(&r, |s| s == 4, false, &|| false).unwrap();
+        assert_eq!(
+            none,
+            vec![true; 5],
+            "without at-most restrictions no link counts"
+        );
+    }
+
+    #[test]
+    fn a_chain_whose_result_counts_makes_every_role_count() {
+        let mut r = roles();
+        // a chain composes into 2, whose inverse 3 is under no at-most role
+        r.comp.insert((2, 2), vec![2]);
+        let t = uncounted_roles(&r, |s| s == 4, true, &|| false).unwrap();
+        assert_eq!(
+            t,
+            vec![false, true, true, true, true],
+            "an uncounted result keeps the table"
+        );
+        // and one composes into 0, whose inverse 1 is under 4
+        r.comp.insert((2, 3), vec![0]);
+        let t = uncounted_roles(&r, |s| s == 4, true, &|| false).unwrap();
+        assert!(t.is_empty(), "a counted result empties the table");
+        // a result past the end of the table counts
+        r.comp.remove(&(2, 3));
+        r.comp.insert((3, 3), vec![Role::MAX - 2]);
+        assert!(
+            uncounted_roles(&r, |s| s == 4, true, &|| false)
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn the_scan_polls_the_stop_over_many_roles_and_chains() {
+        let n = POLL_WORK as Role;
+        let mut r = Roles {
+            sup: (0..n).map(|i| vec![i]).collect(),
+            inv: (0..n).map(|i| i ^ 1).collect(),
+            ..Roles::default()
+        };
+        let polls = Cell::new(0usize);
+        let stop = || {
+            polls.set(polls.get() + 1);
+            true
+        };
+        assert_eq!(
+            uncounted_roles(&r, |s| s == 0, true, &stop),
+            Err(Halt::Stopped)
+        );
+        assert_eq!(polls.get(), 1, "the role scan polled");
+        // few roles and many chains: the composition table's scan polls too
+        r.sup.truncate(2);
+        r.inv.truncate(2);
+        for i in 0..n {
+            // results that no restriction counts, so that the scan reads every entry
+            r.comp.insert((i, i), vec![0]);
+        }
+        polls.set(0);
+        assert_eq!(
+            uncounted_roles(&r, |s| s == 0, true, &stop),
+            Err(Halt::Stopped)
+        );
+        assert_eq!(polls.get(), 1, "the composition scan polled");
+        assert!(
+            uncounted_roles(&r, |s| s == 0, true, &|| false)
+                .unwrap()
+                .len()
+                == 2
+        );
+    }
+}
+
+#[cfg(test)]
+mod full_build_guard_tests {
+    use super::*;
+    use std::cell::Cell;
+
+    struct ResetSpanGuard {
+        prev_extra: Option<(SpanGuard, usize)>,
+        prev_refusal: Option<SpanGuard>,
+    }
+
+    impl ResetSpanGuard {
+        fn set(guard: SpanGuard, extra: usize) -> Self {
+            let prev_extra = BUILD_SPAN_EXTRA.with(|c| c.replace(Some((guard, extra))));
+            let prev_refusal = LAST_SPAN_REFUSAL.with(|c| c.replace(None));
+            Self {
+                prev_extra,
+                prev_refusal,
+            }
+        }
+    }
+
+    impl Drop for ResetSpanGuard {
+        fn drop(&mut self) {
+            BUILD_SPAN_EXTRA.with(|c| c.set(self.prev_extra));
+            LAST_SPAN_REFUSAL.with(|c| c.set(self.prev_refusal));
+        }
+    }
+
+    #[test]
+    fn full_build_group_rejects_u32_span_overflow() {
+        let max = u32::MAX as usize;
+        // Exact total boundary fits; any sum above u32::MAX or usize::MAX is refused.
+        assert_eq!(checked_span_total([max - 32, 32], &|| false), Ok(max));
+        assert_eq!(
+            checked_span_total([max - 15, 32], &|| false),
+            Err(Halt::Memory(usize::MAX))
+        );
+        assert_eq!(
+            checked_span_total([max, 1], &|| false),
+            Err(Halt::Memory(usize::MAX))
+        );
+        assert_eq!(
+            checked_span_total([usize::MAX - 4, 8], &|| false),
+            Err(Halt::Memory(usize::MAX))
+        );
+        if let Some(above_max) = max.checked_add(1) {
+            assert_eq!(
+                checked_span_total([above_max], &|| false),
+                Err(Halt::Memory(usize::MAX))
+            );
+        }
+
+        let mut heads = [NO_HEAD; 3];
+        // Exact boundary: cumulative total == u32::MAX fits and empty spans normalize start to 0.
+        let mut counts = [u32::MAX - 32, 0, 32];
+        assert_eq!(
+            assign_group_spans(&mut counts, |h| &mut h.disj, &mut heads),
+            Ok(u32::MAX)
+        );
+        assert_eq!((heads[0].disj.start, heads[0].disj.len), (0, u32::MAX - 32));
+        assert_eq!((heads[1].disj.start, heads[1].disj.len), (0, 0));
+        assert_eq!(
+            (heads[2].disj.start, heads[2].disj.len),
+            (u32::MAX - 32, 32)
+        );
+        assert_eq!(counts, [0, u32::MAX - 32, u32::MAX - 32]);
+
+        // Crossing u32::MAX must return a controlled size refusal instead of panicking or wrapping.
+        let mut heads = [NO_HEAD; 2];
+        let mut overflow_counts = [u32::MAX - 15, 32];
+        assert_eq!(
+            assign_group_spans(&mut overflow_counts, |h| &mut h.disj, &mut heads),
+            Err(Halt::Memory(usize::MAX))
+        );
+
+        let mut heads = [NO_HEAD; 2];
+        let mut one_past = [u32::MAX, 1];
+        assert_eq!(
+            assign_group_spans(&mut one_past, |h| &mut h.disj, &mut heads),
+            Err(Halt::Memory(usize::MAX))
+        );
+
+        // Synthetic length overflow through `Index::build_counted` distinguishes the
+        // disjointness set-count guard, the early disjointness membership guard, and the
+        // per-table grouping guard.
+        let make_disj = || {
+            let mut it = Interner::new();
+            let a = it.class(&Class::new("urn:span:A"));
+            let b = it.class(&Class::new("urn:span:B"));
+            let mut ax = Axioms::default();
+            ax.disjoint.push(vec![a, b]);
+            (it, ax)
+        };
+
+        let (mut it_sets, ax_sets) = make_disj();
+        {
+            let _guard = ResetSpanGuard::set(SpanGuard::DisjointSets, max);
+            let res_sets = Index::build_counted(&ax_sets, &mut it_sets, None, &|| false, true);
+            assert_eq!(
+                res_sets.err(),
+                Some(Halt::Memory(usize::MAX)),
+                "oversized disjointness set count must refuse in full build"
+            );
+            assert_eq!(
+                LAST_SPAN_REFUSAL.with(Cell::get),
+                Some(SpanGuard::DisjointSets),
+                "disjointness set-count guard must report its own refusal"
+            );
+        }
+
+        let (mut it_disj, ax_disj) = make_disj();
+        {
+            let _guard = ResetSpanGuard::set(SpanGuard::DisjointMembers, max);
+            let res_disj = Index::build_counted(&ax_disj, &mut it_disj, None, &|| false, true);
+            assert_eq!(
+                res_disj.err(),
+                Some(Halt::Memory(usize::MAX)),
+                "oversized disjointness memberships must refuse in full build"
+            );
+            assert_eq!(
+                LAST_SPAN_REFUSAL.with(Cell::get),
+                Some(SpanGuard::DisjointMembers),
+                "early disjointness membership guard must fire without being masked by set-count guard"
+            );
+        }
+
+        let mut it_told = Interner::new();
+        let c = it_told.class(&Class::new("urn:span:C"));
+        let d = it_told.class(&Class::new("urn:span:D"));
+        let mut ax_told = Axioms::default();
+        ax_told.subs.push((c, d));
+        {
+            let _guard = ResetSpanGuard::set(SpanGuard::GroupTable, max);
+            let res_told = Index::build_counted(&ax_told, &mut it_told, None, &|| false, true);
+            assert_eq!(
+                res_told.err(),
+                Some(Halt::Memory(usize::MAX)),
+                "oversized told table must refuse in full build"
+            );
+            assert_eq!(
+                LAST_SPAN_REFUSAL.with(Cell::get),
+                Some(SpanGuard::GroupTable),
+                "grouping table guard must report its own refusal"
+            );
+        }
+    }
+
+    #[test]
+    fn counted_build_reflexive_scan_polls_cancellation() {
+        let make = || {
+            let mut it = Interner::new();
+            let mut ax = Axioms::default();
+            let n_roles = 200usize;
+            let n_ranged = 100usize;
+            for i in 0..n_roles {
+                let role = it.role(RoleName::Object(ObjectProperty::new(format!(
+                    "urn:refl:r{i}"
+                ))));
+                ax.reflexive.push(role);
+                if i < n_ranged {
+                    let c = it.class(&Class::new(format!("urn:refl:C{i}")));
+                    ax.ranges.push((role, c));
+                }
+            }
+            (it, ax, n_ranged)
+        };
+
+        // First establish the uncancelled baseline to measure the roles-only size and
+        // confirm the counted build records every reflexive-role range entry.
+        let (mut it_ok, ax_ok, n_ranged) = make();
+        let baseline = Index::build_counted(&ax_ok, &mut it_ok, None, &|| false, true)
+            .expect("uncancelled counted build succeeds");
+        let counts = baseline.counts.as_deref().expect("baseline keeps counts");
+        assert_eq!(counts.extra.len(), n_ranged);
+
+        // Choose a limit above `roles()` bytes but below `ix.bytes() + counts.bytes()` so
+        // `Counts` admission will refuse and `Counts::of` will never run.
+        let roles_bytes = baseline
+            .roles
+            .bytes_poll(&mut |_| Ok::<(), std::convert::Infallible>(()))
+            .unwrap();
+        let tight_limit = roles_bytes + 1024;
+        assert!(
+            tight_limit < baseline.bytes(),
+            "tight limit ({tight_limit}) must sit below full index bytes ({})",
+            baseline.bytes()
+        );
+
+        // Uncancelled build under the tight limit succeeds without optional counts.
+        let (mut it_refuse, ax_refuse, _) = make();
+        let refused = Index::build_counted(
+            &ax_refuse,
+            &mut it_refuse,
+            Some(tight_limit),
+            &|| false,
+            true,
+        )
+        .expect("tight limit refuses optional counts without failing build");
+        assert!(refused.counts.is_none(), "optional counts must be refused");
+
+        // Cancellation under the same tight limit must stop cooperatively during the
+        // reflexive-role scan before finishing all roles or reaching count admission.
+        let (mut it, ax, _) = make();
+        let polls = Cell::new(0usize);
+        let stop = || {
+            let next = polls.get() + 1;
+            polls.set(next);
+            next >= 3
+        };
+        let res = Index::build_counted(&ax, &mut it, Some(tight_limit), &stop, true);
+        assert!(
+            matches!(res, Err(Halt::Stopped)),
+            "expected Halt::Stopped during reflexive-role scan under tight cap, got {:?}",
+            res.err()
+        );
+        assert_eq!(
+            polls.get(),
+            3,
+            "must stop on the 3rd cooperative poll instead of completing the scan"
+        );
+    }
+
+    #[test]
+    fn full_build_disjoint_sizing_polls_cancellation() {
+        let n_sets = 6 * patch::POLL_STEP;
+
+        // Directly verify `checked_span_total` stops on the 3rd cooperative poll instead of
+        // draining the rest of the set headers.
+        let visited = Cell::new(0usize);
+        let direct_polls = Cell::new(0usize);
+        let direct_stop = || {
+            let next = direct_polls.get() + 1;
+            direct_polls.set(next);
+            next >= 3
+        };
+        let direct = checked_span_total(
+            (0..n_sets).map(|_| {
+                visited.set(visited.get() + 1);
+                2usize
+            }),
+            &direct_stop,
+        );
+        assert_eq!(direct, Err(Halt::Stopped));
+        assert_eq!(direct_polls.get(), 3);
+        assert_eq!(visited.get(), 2 * patch::POLL_STEP + 1);
+
+        let make = || {
+            let mut it = Interner::new();
+            let a = it.class(&Class::new("urn:disj-poll:A"));
+            let b = it.class(&Class::new("urn:disj-poll:B"));
+            let mut ax = Axioms::default();
+            for _ in 0..n_sets {
+                ax.disjoint.push(vec![a, b]);
+            }
+            (it, ax)
+        };
+
+        let (mut it_ok, ax_ok) = make();
+        let baseline = Index::build_counted(&ax_ok, &mut it_ok, None, &|| false, false)
+            .expect("uncancelled build succeeds");
+        assert_eq!(baseline.disjoint.len(), 2 * n_sets);
+
+        // With `counted = false` and no roles, cancellation during the disjointness
+        // membership sizing pass is the only place `stop` is polled.
+        let (mut it, ax) = make();
+        let polls = Cell::new(0usize);
+        let stop = || {
+            let next = polls.get() + 1;
+            polls.set(next);
+            next >= 3
+        };
+        let res = Index::build_counted(&ax, &mut it, None, &stop, false);
+        assert!(
+            matches!(res, Err(Halt::Stopped)),
+            "expected Halt::Stopped during disjointness sizing pass, got {:?}",
+            res.err()
+        );
+        assert_eq!(
+            polls.get(),
+            3,
+            "must stop on the 3rd cooperative poll during disjointness sizing"
+        );
+
+        // With the membership overflow guard armed on a counted build, stopping mid-sizing
+        // must return `Halt::Stopped` before the total check fires or memberships materialize.
+        let (mut it_ovf, ax_ovf) = make();
+        {
+            let _guard = ResetSpanGuard::set(SpanGuard::DisjointMembers, u32::MAX as usize);
+            let ovf_polls = Cell::new(0usize);
+            let ovf_stop = || {
+                let next = ovf_polls.get() + 1;
+                ovf_polls.set(next);
+                next >= 3
+            };
+            let res_ovf = Index::build_counted(&ax_ovf, &mut it_ovf, None, &ovf_stop, true);
+            assert!(
+                matches!(res_ovf, Err(Halt::Stopped)),
+                "cancellation must preempt the end-of-sizing membership overflow check, got {:?}",
+                res_ovf.err()
+            );
+            assert_eq!(ovf_polls.get(), 3);
+            assert_eq!(
+                LAST_SPAN_REFUSAL.with(Cell::get),
+                None,
+                "sizing loop must stop before reaching the final span total check"
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod horn_subsumers_index_tests {
+    use super::*;
+    use crate::ofn_read;
+
+    fn build_index(body: &str) -> Index {
+        let doc = ofn_read::parse(&format!(
+            "Prefix(:=<http://ex.org/>)\nPrefix(owl:=<http://www.w3.org/2002/07/owl#>)\nOntology(\n{body}\n)"
+        ))
+        .unwrap();
+        let ks: Vec<&AxiomKind> = doc.axioms.iter().map(|a| &a.kind).collect();
+        super::super::tests::horn_index_of_kinds(&ks).expect("a run with the Horn rules")
+    }
+
+    #[test]
+    fn top_atmost_lifts_functional_property_and_same_tables_detects_change() {
+        let ix1 = build_index(
+            "FunctionalObjectProperty(:f)
+             ObjectPropertyAssertion(:f :a :b)",
+        );
+        let h1 = ix1.horn.as_ref().expect("Horn index");
+        assert_eq!(h1.top_atmost.len(), 1, "functional :f lifted to top_atmost");
+        assert!(
+            !ix1.told_of(ix1.head(TOP))
+                .iter()
+                .any(|&e| matches!(ix1.head(e).node, Node::AtMost1(..))),
+            "lifted AtMost1 must leave told_of(TOP)"
+        );
+
+        let ix2 = build_index(
+            "FunctionalObjectProperty(:f)
+             FunctionalObjectProperty(:g)
+             ObjectPropertyAssertion(:f :a :b)
+             ObjectPropertyAssertion(:g :a :b)",
+        );
+        assert!(!ix2.same_tables(&ix1));
+    }
+
+    #[test]
+    fn range_inverse_dedup_reuses_equivalent_domain_existential() {
+        let ix = build_index(
+            "InverseObjectProperties(:p :q)
+             EquivalentObjectProperties(:q :q2)
+             ObjectPropertyDomain(:q2 :D)
+             ObjectPropertyRange(:p :D)
+             ObjectPropertyRange(:p :E)
+             ObjectPropertyAssertion(:p :a :b)
+             ObjectPropertyAssertion(:q :b :a)
+             SubClassOf(:Trigger ObjectAllValuesFrom(:other :C))",
+        );
+        let top_ex = ix.exist_of(ix.head(TOP));
+        assert_eq!(
+            top_ex.len(),
+            1,
+            "Range(:p, :D) and Range(:p, :E) reuse equivalent Domain(:q2, :D)'s single Exist(:q2, TOP), got {top_ex:?}"
+        );
+        let (_, e_q) = top_ex[0];
+        assert!(
+            ix.told_of(ix.head(e_q)).len() >= 2,
+            "reused Exist(:q2, TOP) carries both :D and :E"
+        );
+    }
+
+    #[test]
+    fn direct_forall_drops_duplicate_exist_entry_when_unfolded_not_used() {
+        let (ax, mut it) = normalize_horn(
+            "InverseObjectProperties(:r :ri)
+             SubClassOf(ObjectSomeValuesFrom(:r :F) :G)
+             ObjectPropertyAssertion(:r :a :b)
+             ObjectPropertyAssertion(:ri :b :a)
+             ClassAssertion(:F :b)
+             SubClassOf(:Trigger ObjectAllValuesFrom(:other :C))",
+        );
+        let f_ex = it.class(&Class::new("http://ex.org/F"));
+        let ix = Index::build(&ax, &mut it, None, &|| false).expect("index builds");
+        assert!(
+            ix.told_of(ix.head(f_ex))
+                .iter()
+                .any(|&t| matches!(ix.head(t).node, Node::Forall(..))),
+            ":F must receive the direct Forall(r⁻, e) rule"
+        );
+        assert!(
+            ix.exist_of(ix.head(f_ex)).is_empty(),
+            "direct Forall(r⁻, e) drops the duplicate entry from exist_of(:F)"
+        );
+    }
+
+    fn normalize_horn(body: &str) -> (Axioms, Interner) {
+        let doc = ofn_read::parse(&format!(
+            "Prefix(:=<http://ex.org/>)\nPrefix(owl:=<http://www.w3.org/2002/07/owl#>)\nOntology(\n{body}\n)"
+        ))
+        .unwrap();
+        let mut it = Interner::new();
+        let mut ax = Axioms::default();
+        let mut out_el = Vec::new();
+        for a in &doc.axioms {
+            if super::super::el_break(&a.kind).is_some() {
+                out_el.push(&a.kind);
+            } else {
+                normalize(&a.kind, &mut it, &mut ax);
+            }
+        }
+        super::super::horn::normalize(&out_el, &mut it, &mut ax, None, &|| false).unwrap();
+        ax.classes.extend(it.met_classes());
+        (ax, it)
+    }
+
+    #[test]
+    fn level6_wide_sparse_roles_avoid_quadratic_scan_and_poll_inner_lookup() {
+        // 1. N unrelated inverse-role pairs, each with its own domain, range and asserted link.
+        let n = 256usize;
+        let mut distinct = String::from("SubClassOf(:Trigger ObjectAllValuesFrom(:other :C))\n");
+        let mut shared = String::from("SubClassOf(:Trigger ObjectAllValuesFrom(:other :C))\n");
+        for k in 0..n {
+            let pair = format!(
+                "InverseObjectProperties(:p{k} :q{k})\n\
+                 ObjectPropertyDomain(:q{k} :D{k})\n\
+                 ObjectPropertyAssertion(:q{k} :a :b)\n"
+            );
+            distinct.push_str(&pair);
+            distinct.push_str(&format!("ObjectPropertyRange(:p{k} :R{k})\n"));
+            shared.push_str(&pair);
+            shared.push_str(&format!("ObjectPropertyRange(:p{k} :SharedR)\n"));
+        }
+
+        let (ax_d, mut it_d) = normalize_horn(&distinct);
+        reset_range_lookup_visits();
+        let _ = Index::build(&ax_d, &mut it_d, None, &|| false).unwrap();
+        let visits_d = range_lookup_visits();
+        assert!(
+            visits_d <= 2 * n,
+            "wide sparse distinct ranges must stay linear, got {visits_d} visits for {n} roles"
+        );
+
+        let (ax_s, mut it_s) = normalize_horn(&shared);
+        reset_range_lookup_visits();
+        let _ = Index::build(&ax_s, &mut it_s, None, &|| false).unwrap();
+        let visits_s = range_lookup_visits();
+        assert!(
+            visits_s <= 4 * n,
+            "wide sparse shared-target ranges must stay linear (each inverse pair has 2 equivalent roles), got {visits_s} visits for {n} roles"
+        );
+
+        // 2. Stop injected strictly during the inner cover lookup (both |imply(Target)| and
+        //    |sup(i_j)| are large, so the inner loop must poll and halt before finishing).
+        let k_side = 300usize;
+        let m_ranges = 250usize;
+        let mut deep = String::from("SubClassOf(:Trigger ObjectAllValuesFrom(:other :C))\n");
+        for k in 0..k_side {
+            deep.push_str(&format!(
+                "ObjectPropertyDomain(:u{k} :Target)\n\
+                 SubObjectPropertyOf(:base :v{k})\n"
+            ));
+        }
+        for j in 0..m_ranges {
+            deep.push_str(&format!(
+                "SubObjectPropertyOf(:i{j} :base)\n\
+                 InverseObjectProperties(:s{j} :i{j})\n\
+                 ObjectPropertyRange(:s{j} :Target)\n\
+                 ObjectPropertyAssertion(:i{j} :a :b)\n"
+            ));
+        }
+        let (ax_stop, mut it_stop) = normalize_horn(&deep);
+        reset_range_lookup_visits();
+        let res = Index::build(&ax_stop, &mut it_stop, None, &|| range_lookup_visits() > 0);
+        assert_eq!(
+            res.err(),
+            Some(Halt::Stopped),
+            "stop injected during inner range lookup must halt Index::build"
+        );
+        let stopped_visits = range_lookup_visits();
+        assert!(
+            stopped_visits > 0 && stopped_visits < k_side * m_ranges,
+            "inner lookup must stop before visiting the full product ({}), got {stopped_visits}",
+            k_side * m_ranges
+        );
+    }
+
+    #[test]
+    fn level6_range_dedup_admits_scratch_and_skips_when_ranges_empty() {
+        use super::super::Limits;
+        use super::super::numeric::Budget;
+
+        let n = 128usize;
+        let mut body = String::from("SubClassOf(:Trigger ObjectAllValuesFrom(:other :C))\n");
+        for k in 0..n {
+            body.push_str(&format!(
+                "InverseObjectProperties(:p{k} :q{k})\n\
+                 ObjectPropertyDomain(:q{k} :D{k})\n\
+                 ObjectPropertyRange(:p{k} :R{k})\n\
+                 ObjectPropertyAssertion(:q{k} :a :b)\n"
+            ));
+        }
+
+        let uncap = Budget::new(&Limits::default(), 0, None);
+        let (ax, mut it_uncap) = normalize_horn(&body);
+        it_uncap.ranges.begin(uncap.clone());
+        let _ = Index::build(&ax, &mut it_uncap, None, &|| false).expect("uncapped build");
+        it_uncap.ranges.end();
+        let peak = uncap.peak();
+        assert!(
+            peak > 0,
+            "level 6 range-dedup scratch must be charged to the index budget"
+        );
+        assert_eq!(
+            uncap.retained_storage().1,
+            0,
+            "temporary level 6 scratch must be released after Index::build"
+        );
+
+        let exact = Budget::new(
+            &Limits {
+                max_memory: Some(peak),
+                ..Limits::default()
+            },
+            0,
+            None,
+        );
+        let (ax_exact, mut it_exact) = normalize_horn(&body);
+        it_exact.ranges.begin(exact);
+        assert!(
+            Index::build(&ax_exact, &mut it_exact, None, &|| false).is_ok(),
+            "cap at exact level 6 scratch peak ({peak}) must succeed"
+        );
+        it_exact.ranges.end();
+
+        let under = Budget::new(
+            &Limits {
+                max_memory: Some(peak - 1),
+                ..Limits::default()
+            },
+            0,
+            None,
+        );
+        let (ax_under, mut it_under) = normalize_horn(&body);
+        it_under.ranges.begin(under);
+        let err = Index::build(&ax_under, &mut it_under, None, &|| false);
+        it_under.ranges.end();
+        assert!(
+            matches!(err, Err(Halt::Memory(_))),
+            "cap one byte below level 6 scratch peak ({}) must fail with Halt::Memory, got {:?}",
+            peak - 1,
+            err.err()
+        );
+
+        // With empty ranges, level 6 skips preparation and needs zero range-dedup scratch,
+        // so the same tight cap succeeds.
+        let uncap_empty = Budget::new(&Limits::default(), 0, None);
+        let (mut ax_no_ranges, mut it_empty) = normalize_horn(&body);
+        ax_no_ranges.ranges.clear();
+        it_empty.ranges.begin(uncap_empty.clone());
+        assert!(Index::build(&ax_no_ranges, &mut it_empty, None, &|| false).is_ok());
+        it_empty.ranges.end();
+        assert_eq!(
+            uncap_empty.peak(),
+            0,
+            "empty ax.ranges must skip level 6 scratch preparation"
+        );
+
+        let under_empty = Budget::new(
+            &Limits {
+                max_memory: Some(peak - 1),
+                ..Limits::default()
+            },
+            0,
+            None,
+        );
+        let (mut ax_no_ranges2, mut it_empty_cap) = normalize_horn(&body);
+        ax_no_ranges2.ranges.clear();
+        it_empty_cap.ranges.begin(under_empty);
+        assert!(
+            Index::build(&ax_no_ranges2, &mut it_empty_cap, None, &|| false).is_ok(),
+            "same cap must succeed without ranges, proving refusal came from level 6 scratch"
+        );
+        it_empty_cap.ranges.end();
+    }
+
+    #[test]
+    fn level5_top_atmost_admits_scratch_and_polls_filtering() {
+        use super::super::Limits;
+        use super::super::numeric::Budget;
+
+        let mut body = String::new();
+        for k in 0..64usize {
+            body.push_str(&format!(
+                "FunctionalObjectProperty(:f{k})\n\
+                 ObjectPropertyAssertion(:f{k} :a :b)\n"
+            ));
+        }
+        let uncap = Budget::new(&Limits::default(), 0, None);
+        let (ax, mut it_uncap) = normalize_horn(&body);
+        it_uncap.ranges.begin(uncap.clone());
+        let ix = Index::build(&ax, &mut it_uncap, None, &|| false).expect("uncapped level 5");
+        it_uncap.ranges.end();
+        assert_eq!(ix.horn.as_ref().expect("Horn index").top_atmost.len(), 64);
+        let peak = uncap.peak();
+        assert!(peak > 0, "level 5 scratch must be charged to the budget");
+        assert_eq!(
+            uncap.retained_storage().1,
+            0,
+            "temporary level 5 scratch must be released after Index::build"
+        );
+
+        let under = Budget::new(
+            &Limits {
+                max_memory: Some(peak - 1),
+                ..Limits::default()
+            },
+            0,
+            None,
+        );
+        let (ax_under, mut it_under) = normalize_horn(&body);
+        it_under.ranges.begin(under);
+        let err = Index::build(&ax_under, &mut it_under, None, &|| false);
+        it_under.ranges.end();
+        assert!(
+            matches!(err, Err(Halt::Memory(_))),
+            "cap below level 5 scratch peak must fail with Halt::Memory, got {:?}",
+            err.err()
+        );
+
+        // Polling during level 5 candidate collection.
+        let mut it = Interner::new();
+        let mut ax_poll = Axioms {
+            horn: Some(Box::default()),
+            ..Axioms::default()
+        };
+        let r = it.object_role(&ObjectProperty::new("http://ex.org/f"));
+        let atmost = it.node(Node::AtMost1(r, TOP));
+        ax_poll.subs.push((TOP, atmost));
+        for k in 0..POLL_WORK {
+            let c = it.class(&Class::new(format!("http://ex.org/C{k}")));
+            ax_poll.subs.push((TOP, c));
+        }
+        let polls = Cell::new(0usize);
+        let err = Index::build(&ax_poll, &mut it, None, &|| {
+            polls.set(polls.get() + 1);
+            true
+        });
+        assert_eq!(
+            err.err(),
+            Some(Halt::Stopped),
+            "level 5 candidate scan must poll stop"
+        );
+        assert!(polls.get() >= 1);
+
+        // Polling during the final level 5 `told` filtering scan: keep the `TOP` prefix
+        // shorter than `POLL_WORK` (just one lifted `AtMost1` entry) and follow it with
+        // more than `POLL_WORK` class-to-class `told` entries so candidate collection,
+        // premise scans and candidate selection finish well below `POLL_WORK` and the
+        // first checkpoint falls inside the final filtering loop.
+        let mut it_filter = Interner::new();
+        let mut ax_filter = Axioms {
+            horn: Some(Box::default()),
+            ..Axioms::default()
+        };
+        let r_filter = it_filter.object_role(&ObjectProperty::new("http://ex.org/f"));
+        let atmost_filter = it_filter.node(Node::AtMost1(r_filter, TOP));
+        ax_filter.subs.push((TOP, atmost_filter));
+        let classes: Vec<Ex> = (0..257usize)
+            .map(|k| it_filter.class(&Class::new(format!("http://ex.org/F{k}"))))
+            .collect();
+        for &a in &classes {
+            for &b in &classes {
+                if a != b {
+                    ax_filter.subs.push((a, b));
+                }
+            }
+        }
+        assert!(ax_filter.subs.len() > POLL_WORK);
+        let filter_polls = Cell::new(0usize);
+        let err = Index::build(&ax_filter, &mut it_filter, None, &|| {
+            filter_polls.set(filter_polls.get() + 1);
+            true
+        });
+        assert_eq!(
+            err.err(),
+            Some(Halt::Stopped),
+            "level 5 final told filtering loop must poll stop"
+        );
+        assert_eq!(
+            filter_polls.get(),
+            1,
+            "first stop poll must occur inside the final filtering loop"
+        );
+    }
+
+    #[test]
+    fn level5_top_atmost_keeps_charge_through_dt_index_admission() {
+        use super::super::Limits;
+        use super::super::dtcheck::{
+            atoms::{DtKey, DtRun, Stop},
+            comp::Comps,
+            range::{Defs, Ranges as DtRanges},
+        };
+        use super::super::numeric::Budget;
+        use crate::model::{AxiomKind, Class, ClassExpression, DataProperty, DataRange, Datatype};
+        use crate::vocab;
+
+        let trigger = Class::new("http://ex.org/Trigger");
+        let dp = DataProperty::new("http://ex.org/dp");
+        let dt_axiom = AxiomKind::SubClassOf(
+            ClassExpression::Class(trigger.clone()),
+            ClassExpression::DataAllValuesFrom(
+                vec![dp.clone()],
+                DataRange::Datatype(Datatype::new(vocab::XSD_INTEGER)),
+            ),
+        );
+        let comps = Comps::of(&[&dt_axiom], &Defs::default(), &|| false).expect("checker comps");
+        assert!(comps.checker(&dp), "fixture property must use checker");
+
+        let mut atmost_body = String::new();
+        for k in 0..64usize {
+            atmost_body.push_str(&format!(
+                "FunctionalObjectProperty(:f{k})\n\
+                 ObjectPropertyAssertion(:f{k} :a :b)\n"
+            ));
+        }
+        let horn_only_body = "SubClassOf(:Trigger ObjectAllValuesFrom(:other :C))\n";
+
+        let run = |with_atmost: bool, with_dt: bool, limits: &Limits| {
+            let (mut ax, mut it) = normalize_horn(if with_atmost {
+                &atmost_body
+            } else {
+                horn_only_body
+            });
+            if with_dt {
+                let target = it.class(&trigger);
+                let role = it.role(RoleName::Data(dp.clone()));
+                let atom = it.dt.id(DtKey {
+                    role,
+                    at_least: true,
+                    n: 2,
+                    range: DtRanges::FULL,
+                });
+                ax.subs.push((it.node(Node::DtAtom(atom)), target));
+                it.dt_run = Some(Box::new(DtRun {
+                    comps: comps.clone(),
+                    defs: Defs::default(),
+                    stop: Stop::default(),
+                    budget: None,
+                    stopped: None,
+                }));
+            }
+            let budget = Budget::new(limits, 0, None);
+            it.ranges.begin(budget.clone());
+            let res = Index::build(&ax, &mut it, None, &|| false);
+            it.ranges.end();
+            assert_eq!(
+                budget.retained_storage().1,
+                0,
+                "level 5 top_atmost scratch guard must drop when Index::build returns"
+            );
+            res.map(|ix| {
+                let top_bytes = ix.horn.as_ref().map_or(0, |h| {
+                    h.top_atmost.capacity() * std::mem::size_of::<(Role, Ex)>()
+                });
+                let dt_bytes = ix.dt.as_ref().map(|d| d.bytes());
+                (budget.peak(), top_bytes, dt_bytes)
+            })
+        };
+
+        let (l5_peak, top_bytes, l5_dt) =
+            run(true, false, &Limits::default()).expect("uncapped level 5 alone");
+        assert!(top_bytes > 0, "level 5 must lift non-empty top_atmost");
+        assert!(l5_dt.is_none());
+
+        let (dt_peak, dt_only_top, dt_bytes) =
+            run(false, true, &Limits::default()).expect("uncapped dt_index alone");
+        assert_eq!(dt_only_top, 0);
+        assert!(dt_bytes.is_some_and(|b| b > 0));
+
+        let (both_peak, both_top_bytes, both_dt_bytes) =
+            run(true, true, &Limits::default()).expect("uncapped level 5 + dt_index");
+        assert_eq!(both_top_bytes, top_bytes);
+        assert!(both_dt_bytes.is_some());
+        let single_phase_cap = l5_peak.max(dt_peak);
+        assert!(
+            both_peak >= dt_peak + top_bytes,
+            "dt_index admission must overlap live top_atmost capacity ({top_bytes}): \
+             dt_peak={dt_peak}, l5_peak={l5_peak}, both_peak={both_peak}"
+        );
+        assert!(
+            both_peak > single_phase_cap,
+            "combined peak ({both_peak}) must exceed each individual phase ({single_phase_cap})"
+        );
+
+        let capped = |max_memory| Limits {
+            max_memory: Some(max_memory),
+            ..Limits::default()
+        };
+        assert!(
+            run(true, false, &capped(single_phase_cap)).is_ok(),
+            "cap {single_phase_cap} must admit level 5 individually"
+        );
+        assert!(
+            run(false, true, &capped(single_phase_cap)).is_ok(),
+            "cap {single_phase_cap} must admit dt_index individually"
+        );
+        let overlap = run(true, true, &capped(single_phase_cap));
+        assert!(
+            matches!(overlap, Err(Halt::Memory(_))),
+            "cap {single_phase_cap} must refuse simultaneous top_atmost + dt_index overlap, got {:?}",
+            overlap.err()
+        );
+        let tight = run(true, true, &capped(both_peak - 1));
+        assert!(
+            matches!(tight, Err(Halt::Memory(_))),
+            "cap one byte below combined peak ({}) must fail with Halt::Memory, got {:?}",
+            both_peak - 1,
+            tight.err()
+        );
+        assert!(
+            run(true, true, &capped(both_peak)).is_ok(),
+            "cap at exact combined peak ({both_peak}) must succeed"
+        );
     }
 }

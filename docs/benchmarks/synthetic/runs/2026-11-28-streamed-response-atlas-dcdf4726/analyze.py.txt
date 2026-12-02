@@ -1,0 +1,151 @@
+#!/usr/bin/env python3
+"""Item 534 atlas analysis over the archived cells.
+
+usage: analyze.py ATLAS_DIR > analysis.md
+
+For each cell (12t, 1t) and each tip-against-base pair (streaming A,B, default C,D,
+eager E,F), and for the wall and execution times, it prints the base and tip medians,
+the ratio of medians, the 95% percentile bootstrap interval of the median per-round
+ratio (rounds alternate which binary leads, so the median over all rounds cancels the
+position bias), the median added time and the Intel-rule class. A query is slower when
+the lower end of the interval is above 1 and more than 0.5 us is added, faster when the
+upper end is below 1, and noise otherwise. In the 12-thread cell a query that the rerun
+timed takes its rerun numbers. It also prints the streamed-over-eager gap of each build
+from pairs E,A (base streaming over base eager) and F,B (tip) and F,D (tip default over
+tip eager), and the validity and answer checks of every summary.
+"""
+import json
+import math
+import random
+import statistics
+import sys
+from pathlib import Path
+
+PAIRS = {"A-B": "streaming", "C-D": "default (auto)", "E-F": "eager"}
+GAPS = {"E-A": "base streaming / base eager", "F-B": "tip streaming / tip eager", "F-D": "tip default / tip eager"}
+FAST = ["count-all", "distinct-obj", "employee-docs", "minus", "path-plus", "predicate-counts",
+        "predicate-subjects", "star-lookup", "subquery-agg", "types-grouped", "values-star"]
+
+
+def interval(ratios, n=10000):
+    if len(ratios) < 2:
+        return float("nan"), float("nan")
+    rng = random.Random(42)
+    boots = sorted(statistics.median(rng.choices(ratios, k=len(ratios))) for _ in range(n))
+    return boots[int(0.025 * n)], boots[int(0.975 * n) - 1]
+
+
+def load(cell, pair):
+    p = cell / f"summary-{pair}.json"
+    return json.loads(p.read_text()) if p.exists() else None
+
+
+def klass(s):
+    low, high = interval(s["rounds"])
+    added_us = (s["b"] - s["a"]) * 1000
+    if low > 1.0 and added_us > 0.5:
+        c = "slower"
+    elif high < 1.0:
+        c = "faster"
+    else:
+        c = "noise"
+    return low, high, added_us, c
+
+
+def main():
+    root = Path(sys.argv[1])
+    cells = root / "cells"
+    out = []
+    w = out.append
+    w("# Item 534 atlas confirmation: 5369883f (base) against dcdf4726 (tip)\n")
+    w("Arms A base-streaming, B tip-streaming, C base-default, D tip-default, E base-eager, F tip-eager. "
+      "1.05M triples, native JSON (`application/x-sparkles+json`), curl client.\n")
+    verdict = {"slower": [], "faster": [], "noise": 0}
+    for name in ("12t", "1t", "12t-rerun"):
+        c = cells / name
+        if not c.is_dir():
+            continue
+        w(f"\n## Cell {name}\n")
+        for f in ("manifest.txt", "run.env"):
+            if (c / f).exists():
+                w(f"<details><summary>{f}</summary>\n\n```\n{(c / f).read_text().strip()}\n```\n</details>\n")
+        for pair in list(PAIRS) + list(GAPS):
+            s = load(c, pair)
+            if s:
+                v = s.get("validity", {})
+                ans = s.get("answers", {})
+                bad = {q: st for q, st in ans.items() if st != "same"} if isinstance(ans, dict) else ans
+                w(f"- pair {pair}: validity {json.dumps(v, sort_keys=True)}; answers not same: {bad or 'none'}; "
+                  f"errors: {s.get('errors') or 'none'}; missing: {s.get('missing') or 'none'}")
+    for name, threads in (("12t", 12), ("1t", 1)):
+        c = cells / name
+        if not c.is_dir():
+            continue
+        rerun = cells / "12t-rerun" if name == "12t" else None
+        for pair, label in PAIRS.items():
+            s = load(c, pair)
+            if not s:
+                continue
+            r = load(rerun, pair) if rerun and rerun.is_dir() else None
+            for metric in ("wall_ms", "exec_ms"):
+                w(f"\n### {threads} thread(s), {label}, {metric}\n")
+                w("| query | base ms | tip ms | ratio | 95% interval | added us | class | source |")
+                w("|---|--:|--:|--:|---|--:|---|---|")
+                logs = []
+                for q in sorted(s["queries"]):
+                    src = "pass1"
+                    m = s["queries"][q].get(metric)
+                    if r and q in r["queries"] and r["queries"][q].get(metric):
+                        m, src = r["queries"][q][metric], "rerun"
+                    if not m:
+                        continue
+                    low, high, added, cl = klass(m)
+                    logs.append(math.log(m["ratio"]))
+                    w(f"| {q} | {m['a']:.4f} | {m['b']:.4f} | {m['ratio']:.4f} | {low:.4f} to {high:.4f} | "
+                      f"{added:+.1f} | {cl} | {src} |")
+                    tag = f"{threads}t {label} {metric} {q}: {m['ratio']:.4f}x ({low:.4f} to {high:.4f}), {added:+.1f} us"
+                    if cl == "noise":
+                        verdict["noise"] += 1
+                    else:
+                        verdict[cl].append(tag)
+                if logs:
+                    w(f"| **geomean** | | | {math.exp(sum(logs) / len(logs)):.4f} | | | | |")
+        for pair, label in GAPS.items():
+            s = load(c, pair)
+            if not s:
+                continue
+            w(f"\n### {threads} thread(s), gap {label}, wall_ms\n")
+            w("| query | eager-side ms | other ms | ratio | added ms |")
+            w("|---|--:|--:|--:|--:|")
+            for q in sorted(s["queries"]):
+                m = s["queries"][q].get("wall_ms")
+                if m:
+                    w(f"| {q} | {m['a']:.4f} | {m['b']:.4f} | {m['ratio']:.4f} | {m['b'] - m['a']:+.4f} |")
+        # the saving per request on the queries under 1 ms, streamed and default
+        for pair, label in (("A-B", "streaming"), ("C-D", "default (auto)")):
+            s = load(c, pair)
+            if not s:
+                continue
+            r = load(rerun, pair) if rerun and rerun.is_dir() else None
+            w(f"\n### {threads} thread(s), {label}: saving per request on the queries under 1 ms (wall)\n")
+            for q in FAST:
+                m = s["queries"].get(q, {}).get("wall_ms")
+                if r and q in r["queries"] and r["queries"][q].get("wall_ms"):
+                    m = r["queries"][q]["wall_ms"]
+                if m:
+                    low, high, added, cl = klass(m)
+                    w(f"- {q}: {m['a']:.4f} -> {m['b']:.4f} ms, {-added:+.1f} us saved, ratio {m['ratio']:.4f} "
+                      f"({low:.4f} to {high:.4f}), {cl}")
+    w("\n## Summary\n")
+    w(f"- noise metrics: {verdict['noise']}")
+    w(f"- faster metrics: {len(verdict['faster'])}")
+    for t in verdict["faster"]:
+        w(f"  - {t}")
+    w(f"- slower metrics (lower end above 1 and more than 0.5 us added): {len(verdict['slower'])}")
+    for t in verdict["slower"]:
+        w(f"  - {t}")
+    print("\n".join(out))
+
+
+if __name__ == "__main__":
+    main()

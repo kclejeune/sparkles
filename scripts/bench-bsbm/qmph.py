@@ -30,8 +30,12 @@ that failed keeps its `error` or `timeout`, and every check starts again from `d
 a label from an earlier check does not stay.
 """
 
+import argparse
 import json
+import math
 import os
+import re
+import statistics
 import sys
 import xml.etree.ElementTree as ET
 
@@ -45,33 +49,283 @@ def load(path):
 
 def save(path, d):
     with open(path, "w") as f:
-        json.dump(d, f, indent=1)
+        json.dump(d, f, indent=1, allow_nan=False)
 
 
-def add(xml, out, engine, clients, name, exit_status, reason=None, *, timed_out=False):
+def _percentile(xs, q):
+    ordered = sorted(xs)
+    return ordered[max(0, math.ceil(q * len(ordered)) - 1)]
+
+
+MIX_LINE_RE = re.compile(
+    r"Thread\s+\d+:\s+query mix\s+(-?\d+):\s+([0-9.]+)ms,\s+total:\s+([0-9.]+)ms"
+)
+HTTP_CODE_RE = re.compile(
+    r"(?:HTTP response code|status code|HTTP/1\.[01])[:\s]+(\d{3})", re.IGNORECASE
+)
+
+
+def _classify_http(code):
+    if code == 507:
+        return "http-507-budget"
+    if code == 503:
+        return "http-503-pool"
+    if code in (406, 415):
+        return "http-406-unsupported-format"
+    if code in (408, 504):
+        return "query-timeout"
+    if code == 500:
+        return "http-500-server-error"
+    return f"http-{code}"
+
+
+def parse_driver_log(log_path):
+    """Extract mix progress, mix latency distribution, failure class and error snippet from a driver log."""
+    if not log_path or not os.path.exists(log_path):
+        return {}
+    warmup = 0
+    measured_ms = []
+    last_measured = None
+    error_lines = []
+    in_error = False
+    http_code = None
+    has_connect_refused = False
+    has_socket_timeout = False
+    has_conn_reset = False
+    has_query_exec_error = False
+    try:
+        with open(log_path, encoding="utf-8", errors="replace") as f:
+            for raw in f:
+                line = raw.strip()
+                if not line:
+                    continue
+                m = MIX_LINE_RE.search(line)
+                if m:
+                    idx = int(m.group(1))
+                    mix_ms = float(m.group(2))
+                    if idx < 0:
+                        warmup += 1
+                    else:
+                        if math.isfinite(mix_ms):
+                            measured_ms.append(mix_ms)
+                        last_measured = idx if last_measured is None else max(last_measured, idx)
+                    continue
+                if line.startswith("at ") or line.startswith("\tat "):
+                    continue
+                if http_code is None:
+                    hm = HTTP_CODE_RE.search(line)
+                    if hm:
+                        http_code = int(hm.group(1))
+                low = line.lower()
+                if "connectexception" in low or "connection refused" in low:
+                    has_connect_refused = True
+                if "sockettimeoutexception" in low or "read timed out" in low or "connect timed out" in low:
+                    has_socket_timeout = True
+                if "connection reset" in low or "unexpected end of file" in low or "eofexception" in low:
+                    has_conn_reset = True
+                if "query execution error" in low:
+                    has_query_exec_error = True
+                if ("query execution error" in low or "exception" in low or "error" in low
+                        or "http response code" in low or "status code" in low):
+                    in_error = True
+                if in_error and len(error_lines) < 4:
+                    error_lines.append(line)
+    except OSError:
+        return {}
+    info = {}
+    if warmup or measured_ms:
+        info["completed_warmup_mixes"] = warmup
+        info["completed_measured_mixes"] = len(measured_ms)
+        if last_measured is not None:
+            info["last_completed_measured_mix_index"] = last_measured
+    if measured_ms:
+        info["mix_latency_ms"] = {
+            "count": len(measured_ms),
+            "min_ms": round(min(measured_ms), 3),
+            "median_ms": round(statistics.median(measured_ms), 3),
+            "p95_ms": round(_percentile(measured_ms, 0.95), 3),
+            "p99_ms": round(_percentile(measured_ms, 0.99), 3),
+            "max_ms": round(max(measured_ms), 3),
+            "mean_ms": round(statistics.mean(measured_ms), 3),
+            "stddev_ms": round(statistics.stdev(measured_ms) if len(measured_ms) > 1 else 0.0, 3),
+        }
+    if http_code is not None:
+        info["failure_class"] = _classify_http(http_code)
+    elif has_connect_refused:
+        info["failure_class"] = "connection-refused"
+    elif has_socket_timeout:
+        info["failure_class"] = "query-timeout"
+    elif has_conn_reset:
+        info["failure_class"] = "connection-reset"
+    elif has_query_exec_error:
+        info["failure_class"] = "driver-query-error"
+    if error_lines:
+        info["error_excerpt"] = " | ".join(error_lines)[:300]
+    return info
+
+
+def _opt_float(elem, tag):
+    text = elem.findtext(tag)
+    if text is None or not text.strip():
+        return None
+    try:
+        val = float(text)
+    except (ValueError, TypeError):
+        return None
+    return val if math.isfinite(val) else None
+
+
+def _opt_int(elem, tag):
+    text = elem.findtext(tag)
+    if text is None or not text.strip():
+        return None
+    try:
+        return int(text)
+    except (ValueError, TypeError):
+        return None
+
+
+def add(xml, out, engine, clients, name, exit_status, reason=None, *, timed_out=False, log_path=None, failure_class=None):
     entry = {"query": name, "status": "error", "driver_status": "error", "qmph": None}
+    xml_ok = False
+    timed_out_queries = []
+    timeouts = 0
+    bad_timeout_counter = False
     try:
         root = ET.parse(xml).getroot()
         mix = root.find("querymix")
-        timeouts = sum(int(q.findtext("timeoutcount") or 0) for q in root.iter("query"))
+        avg = {}
+        query_metrics = {}
+        for q in root.iter("query"):
+            nr = q.get("nr")
+            tc_elems = q.findall("timeoutcount")
+            if not tc_elems:
+                tc = 0
+            elif len(tc_elems) > 1:
+                bad_timeout_counter = True
+                tc = 0
+            else:
+                tc_elem = tc_elems[0]
+                raw_tc = (tc_elem.text or "").strip()
+                if list(tc_elem) or not re.fullmatch(r"[0-9]+", raw_tc):
+                    bad_timeout_counter = True
+                    tc = 0
+                else:
+                    try:
+                        tc = int(raw_tc)
+                    except ValueError:
+                        bad_timeout_counter = True
+                        tc = 0
+            timeouts += tc
+            if tc > 0 and nr is not None:
+                timed_out_queries.append(nr)
+            execs = _opt_int(q, "executecount") or 0
+            if execs > 0 and nr is not None:
+                avg_val = _opt_float(q, "avgresults")
+                if avg_val is not None:
+                    avg[nr] = avg_val
+                qm = {"executecount": execs, "timeoutcount": tc}
+                for xml_tag, field, scale in (
+                    ("aqet", "aqet_ms", 1000.0),
+                    ("aqetg", "aqetg_ms", 1000.0),
+                    ("minqet", "min_ms", 1000.0),
+                    ("maxqet", "max_ms", 1000.0),
+                    ("qps", "qps", 1.0),
+                    ("avgresults", "avgresults", 1.0),
+                ):
+                    v = _opt_float(q, xml_tag)
+                    if v is not None and math.isfinite(v * scale):
+                        qm[field] = round(v * scale, 3)
+                for xml_tag in ("minresults", "maxresults"):
+                    v = _opt_int(q, xml_tag)
+                    if v is not None:
+                        qm[xml_tag] = v
+                query_metrics[nr] = qm
+        if timeouts:
+            entry["timeouts"] = timeouts
+            if timed_out_queries:
+                entry["timed_out_queries"] = sorted(timed_out_queries, key=lambda x: int(x) if x.isdigit() else x)
+        if bad_timeout_counter:
+            raise ValueError("malformed or negative timeoutcount in driver XML")
+        if mix is None:
+            raise ValueError("missing querymix element")
         qmph = float(mix.findtext("qmph"))
         runs = int(mix.findtext("querymixruns"))
         seconds = float(mix.findtext("actualtotalruntime") or mix.findtext("totalruntime"))
-        avg = {q.get("nr"): float(q.findtext("avgresults")) for q in root.iter("query")
-               if q.findtext("avgresults") is not None and int(q.findtext("executecount") or 0) > 0}
+        if not (math.isfinite(qmph) and qmph >= 0 and math.isfinite(seconds)):
+            raise ValueError("non-finite or negative querymix metric")
+        if not timeouts and not exit_status and not timed_out and (runs <= 0 or seconds <= 0):
+            raise ValueError("successful driver run must have positive runs and runtime")
         status = "timeout" if timeouts else "ok"
         if exit_status:
             status = "error"
         entry = {"query": name, "status": status, "driver_status": status, "qmph": qmph, "runs": runs, "seconds": seconds,
                  "timeouts": timeouts, "avgresults": avg}
+        xml_mix_lat = {}
+        for xml_tag, field in (
+            ("minquerymixruntime", "min_ms"),
+            ("maxquerymixruntime", "max_ms"),
+            ("cqet", "mean_ms"),
+            ("cqetg", "geomean_ms"),
+        ):
+            v = _opt_float(mix, xml_tag)
+            if v is not None and math.isfinite(v * 1000.0):
+                xml_mix_lat[field] = round(v * 1000.0, 3)
+        if xml_mix_lat:
+            entry["mix_latency_ms"] = xml_mix_lat
+        if query_metrics:
+            entry["query_metrics"] = query_metrics
+        if timed_out_queries:
+            entry["timed_out_queries"] = sorted(timed_out_queries, key=lambda x: int(x) if x.isdigit() else x)
+        xml_ok = True
     except (OSError, ET.ParseError, AttributeError, ValueError, TypeError):
-        pass
+        if timeouts:
+            entry["status"] = entry["driver_status"] = "timeout"
+
+    log_info = parse_driver_log(log_path)
+    for k in ("completed_warmup_mixes", "completed_measured_mixes", "last_completed_measured_mix_index", "error_excerpt"):
+        if k in log_info:
+            entry[k] = log_info[k]
+    if "mix_latency_ms" in log_info:
+        merged = dict(log_info["mix_latency_ms"])
+        if "mix_latency_ms" in entry:
+            merged.update(entry["mix_latency_ms"])
+        entry["mix_latency_ms"] = merged
+
+    log_failure = log_info.get("failure_class")
     if timed_out:
         entry["status"] = entry["driver_status"] = "timeout"
-    if timed_out or exit_status:
+    elif log_failure and entry["status"] == "ok":
+        entry["status"] = entry["driver_status"] = "timeout" if log_failure == "query-timeout" else "error"
+    if timed_out or exit_status or entry.get("timeouts", 0) > 0 or log_failure:
         entry["qmph"] = None
+
+    if failure_class:
+        entry["failure_class"] = failure_class
+    elif timed_out:
+        entry["failure_class"] = "wall-budget-timeout"
+    elif entry.get("timeouts", 0) > 0:
+        entry["failure_class"] = "query-timeout"
+    elif log_failure:
+        entry["failure_class"] = log_failure
+    elif entry["status"] != "ok":
+        if exit_status:
+            entry["failure_class"] = "driver-error"
+        elif not xml_ok:
+            entry["failure_class"] = "invalid-xml"
+
+    reasons = []
     if reason:
-        entry["status_reasons"] = [reason]
+        reasons.append(reason)
+    elif entry.get("timeouts", 0) > 0:
+        qlist = ", ".join(entry.get("timed_out_queries", []))
+        detail = f" on queries {qlist}" if qlist else ""
+        reasons.append(f"{entry['timeouts']} driver query timeout(s){detail}")
+    elif log_failure:
+        excerpt = f": {log_info['error_excerpt']}" if log_info.get("error_excerpt") else ""
+        reasons.append(f"driver log reported {log_failure}{excerpt}")
+    if reasons:
+        entry["status_reasons"] = reasons
     d = load(out)
     d.setdefault(engine, {})[clients] = entry
     save(out, d)
@@ -161,6 +415,7 @@ def unanswered(out, engine, clients, reason):
     if entry.get("driver_status", entry.get("status")) == "ok":
         entry["status"] = entry["driver_status"] = "error"
     entry["qmph"] = None
+    entry.setdefault("failure_class", "server-unanswered")
     entry["status_reasons"] = entry.get("status_reasons", []) + [reason]
     save(out, d)
     print(f"{engine} x{clients}: {entry['status']}, {reason}")
@@ -172,6 +427,12 @@ if __name__ == "__main__":
     elif sys.argv[1] == "--unanswered":
         unanswered(*sys.argv[2:6])
     else:
-        xml, out, engine, clients, name = sys.argv[1:6]
-        add(xml, out, engine, clients, name, int(sys.argv[6]) if len(sys.argv) > 6 else 0,
-            sys.argv[7] if len(sys.argv) > 7 else None)
+        ap = argparse.ArgumentParser(add_help=False)
+        ap.add_argument("--log", default=None)
+        ap.add_argument("--failure-class", default=None)
+        ap.add_argument("--timed-out", action="store_true")
+        opts, pos = ap.parse_known_args(sys.argv[1:])
+        xml, out, engine, clients, name = pos[:5]
+        add(xml, out, engine, clients, name, int(pos[5]) if len(pos) > 5 else 0,
+            pos[6] if len(pos) > 6 else None, timed_out=opts.timed_out,
+            log_path=opts.log, failure_class=opts.failure_class)

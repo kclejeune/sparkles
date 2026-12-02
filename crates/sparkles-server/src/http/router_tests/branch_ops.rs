@@ -1499,3 +1499,28 @@ async fn authoring_consult_protected_picks_keep_identity_and_preview_contracts()
         target.dataset_id().to_string()
     );
 }
+
+/// C31: a revert or a cherry-pick names its commit in the query, so `expect.sourceId` is
+/// refused like `expect.source`, and nothing is written.
+#[tokio::test]
+async fn picks_refuse_a_source_identity() {
+    let dir = tempfile::tempdir().unwrap();
+    let (st, app) = setup(dir.path()).await;
+    let ds = st.get("ds").unwrap();
+    ds.store
+        .create_branch("source", &sparkles::branch::BranchOptions::default())
+        .unwrap();
+    let (r, _) = update(&app, "ds@source", "INSERT DATA { <urn:s> <urn:p> 1 }").await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    let head = ds.store.branch("source").unwrap().head_commit().seq;
+    let id = ds.store.branch_id_of("source").unwrap();
+    for uri in [
+        format!("/$/revert/ds?branch=source&commit={head}"),
+        format!("/$/cherry-pick/ds?source=source&branch=main&commit={head}"),
+    ] {
+        let (r, _) = json_req(&app, "POST", &uri, json!({ "expect": { "sourceId": id } })).await;
+        assert_eq!(r.status, StatusCode::BAD_REQUEST, "{uri}: {}", r.text());
+        assert_eq!(r.json()["code"], "invalid-merge", "{uri}");
+    }
+    assert_eq!(ds.store.branch("source").unwrap().head_commit().seq, head);
+}

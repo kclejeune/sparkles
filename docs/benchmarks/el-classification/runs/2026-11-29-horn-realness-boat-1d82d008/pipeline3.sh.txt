@@ -1,0 +1,5 @@
+#!/usr/bin/env bash
+D=$HOME/lanes/wc-1025
+until [ -f $D/out/pipeline2.done ]; do sleep 30; done
+bash $D/two7192.sh
+echo PIPELINE3-DONE > $D/out/pipeline3.done

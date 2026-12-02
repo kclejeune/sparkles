@@ -1,0 +1,26 @@
+--- a/scripts/bench-indexed-commit.py
++++ b/scripts/bench-indexed-commit.py
+@@ -290,0 +291,2 @@
++    if index == "none":
++        return None
+@@ -1243 +1245,3 @@
+-    if index in ("text", "geo"):
++    if index == "none":
++        command = None
++    elif index in ("text", "geo"):
+@@ -1265 +1269,2 @@
+-    run_command(command, root / "index.log")
++    if command is not None:
++        run_command(command, root / "index.log")
+@@ -1284 +1289 @@
+-        else:
++        elif index != "none":
+@@ -1747 +1752,2 @@
+-        a, b = ("A", binary, True), ("B", args.compare_binary, True)
++        grouped = not args.compare_ungrouped
++        a, b = ("A", binary, grouped), ("B", args.compare_binary, grouped)
+@@ -1931,0 +1938 @@
++    p.add_argument("--compare-ungrouped", action="store_true")
+@@ -1940 +1947 @@
+-        choices=["text", "geo", "embed"],
++        choices=["none", "text", "geo", "embed"],

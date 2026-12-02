@@ -746,18 +746,21 @@ impl Forms {
         let empty = || Arc::new(Shapes::default());
         match settings.shapes {
             ShapesSource::Guard => match self.ds.write_guard() {
-                Some(crate::write_guard::WriteGuard::Shacl(g)) => {
+                Some(guard) => {
+                    let Some(g) = guard.shacl() else {
+                        return Ok((
+                            empty(),
+                            vopts,
+                            Some(
+                                "the write-time guard validates ShEx, and forms read SHACL".into(),
+                            ),
+                        ));
+                    };
                     let Some(o) = g.data_graph_options(snap) else {
                         return Ok((g.shapes(), vopts, None));
                     };
                     Ok((g.shapes(), o, None))
                 }
-                #[cfg(feature = "shex")]
-                Some(crate::write_guard::WriteGuard::Shex(_)) => Ok((
-                    empty(),
-                    vopts,
-                    Some("the write-time guard validates ShEx, and forms read SHACL".into()),
-                )),
                 None => Ok((
                     empty(),
                     vopts,
@@ -901,6 +904,7 @@ impl Built {
         Ok(Reader {
             snap: self.snap.clone(),
             access: self.access.as_deref(),
+            bound: None,
             masked: self.masked,
             limits: self.limits.clone(),
         })
@@ -1534,6 +1538,7 @@ fn value_constraints_json(
 struct Reader<'a> {
     snap: Arc<Snapshot>,
     access: Option<&'a GraphAccess>,
+    bound: Option<Arc<GraphAccess>>,
     /// `snap` is masked already
     masked: bool,
     limits: Limits,
@@ -1541,16 +1546,28 @@ struct Reader<'a> {
 
 impl<'a> Reader<'a> {
     fn new(snap: &Arc<Snapshot>, access: Option<&'a GraphAccess>) -> Result<Reader<'a>> {
-        match access.filter(|a| a.hides_triples()) {
-            Some(a) => Ok(Reader {
-                snap: a.masked(snap)?,
-                access,
-                masked: true,
-                limits: Limits::default(),
-            }),
+        match access.filter(|a| !a.reads_everything()) {
+            Some(a) => {
+                let (bound, masked_snap) = if a.read.undecided() || a.write.undecided() {
+                    let b = Arc::new(a.clone()).bound(snap);
+                    let m = b.masked(snap)?;
+                    (Some(b), m)
+                } else {
+                    (None, a.masked(snap)?)
+                };
+                let masked = masked_snap.has_mask();
+                Ok(Reader {
+                    snap: masked_snap,
+                    access,
+                    bound,
+                    masked,
+                    limits: Limits::default(),
+                })
+            }
             None => Ok(Reader {
                 snap: snap.clone(),
                 access,
+                bound: None,
                 masked: false,
                 limits: Limits::default(),
             }),
@@ -1591,7 +1608,10 @@ impl<'a> Reader<'a> {
     }
 
     fn readable(&self, g: Option<&Term>) -> bool {
-        self.access.is_none_or(|a| a.readable(g))
+        self.bound
+            .as_deref()
+            .or(self.access)
+            .is_none_or(|a| a.readable(g))
     }
 
     /// The quads whose key in `perm` starts with `prefix`.

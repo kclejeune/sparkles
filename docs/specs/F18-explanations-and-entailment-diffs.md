@@ -552,6 +552,10 @@ capabilities and remaining work are described by the spec status and Outcome.
 
 ## Outcome
 
+Item 1732 tracks commit-pinned offline certificate export and independent
+verification. This Outcome records the existing online explanation and witness
+contracts that the proposed work can build on.
+
 Phase 1 extends the `why` mode of `POST /$/reason/{ds}/explain` shipped first with
 [U10 Phase 3](U10-canvas-lenses.md#phase-3-2026-10-24), and Phase 3 remains
 [ROADMAP](../ROADMAP.md) item 18.
@@ -759,7 +763,7 @@ Phase 1 can keep the answer types and `finish` in `crates/sparkles-core/src/expl
 the route and its access and budget answers, and every surface above. It adds `whyNot`
 behind the same route and puts its demand engine in place of the search in
 `crates/sparkles-reasoner/src/explain.rs`. The tests in
-`crates/sparkles-reasoner/tests/explain.rs` check well-foundedness and visible leaves on
+`crates/sparkles-reasoner/tests/integration/explain.rs` check well-foundedness and visible leaves on
 any tree, so they can compare the two engines on the same closures. The limits U10 left
 are ROADMAP items 135 to 137, a partial tree when the budget runs out, derivations through
 generalized triples and default geometries, and the builtins and bindings of a rule in the

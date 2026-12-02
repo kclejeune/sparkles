@@ -1,0 +1,12 @@
+?n	?w
+12	0
+
+
+parse 0.25 ms · plan 0.29 ms · exec 43.97 ms · total 44.51 ms
+Project ?n ?w  [1 rows (est 1), 43.96 ms]
+  Bind ?w := ?5179c4aac281ab36b5e4c62d0b4f2b0f  [1 rows (est 1), 43.96 ms]
+    Bind ?n := ?5958e7e5bfd1c4b38a0d30d7c02cb89b  [1 rows (est 1), 43.96 ms]
+      GroupBy by  aggs ?5958e7e5bfd1c4b38a0d30d7c02cb89b=Count ?5179c4aac281ab36b5e4c62d0b4f2b0f=Count [incremental]  [1 rows (est 1), 43.95 ms]
+        OptionalJoin filter EXISTS{…} [flat hash table: 11 keys in 256 parts] [EXISTS decorrelated on ?x: 0 keys from 0 solutions, 1520000 rows probed, 0 per row]  [12 rows (est 1064012), 43.94 ms]
+          IndexScan PSO ?c rdfs:label ?l [decodes SOG]  [12 rows (est 12), 0.07 ms]
+          IndexScan PSO ?x rdf:type ?c [decodes SOG]  [1520017 rows (est 1520017), 12.21 ms]

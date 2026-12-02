@@ -13,7 +13,10 @@ use clap::{Args, Subcommand};
 use serde_json::{Value as J, json};
 use sparkles::handles::ontology::classify::ClassifyRequest;
 use sparkles::handles::ontology::file::OntologyFile;
-use sparkles::handles::ontology::wire::{ClassificationView, classification_body, reports_body};
+use sparkles::handles::ontology::wire::{
+    ClassificationView, EntityQuery, classification_body, entities_body, entity_body, opened_json,
+    parse_entity_kinds, reports_body,
+};
 use sparkles::handles::ontology::{
     self as onto, CheckRequest, EditRequest, OntologyRequest, check_opened,
 };
@@ -31,6 +34,9 @@ pub enum OntologyCmd {
         at: Target,
         #[command(flatten)]
         read: Read,
+        /// Also read the materialized inferences in urn:x-sparkles:inferred
+        #[arg(long)]
+        inferences: bool,
         /// text or json
         #[arg(long, default_value = "text")]
         format: String,
@@ -41,6 +47,9 @@ pub enum OntologyCmd {
         at: Target,
         #[command(flatten)]
         read: Read,
+        /// Also read the materialized inferences in urn:x-sparkles:inferred
+        #[arg(long)]
+        inferences: bool,
         /// Axiom types, comma separated (SubClassOf,EquivalentClasses,…)
         #[arg(long = "type", value_name = "TYPES")]
         types: Option<String>,
@@ -55,8 +64,54 @@ pub enum OntologyCmd {
         limit: usize,
         #[arg(long, default_value_t = 0)]
         offset: usize,
-        /// ofn (a functional-style document) or json
+        /// ofn, owx, omn, obo, obographs or json
         #[arg(long, default_value = "ofn")]
+        format: String,
+    },
+    /// The entities declared or, in a lenient read, typed by use
+    Entities {
+        #[command(flatten)]
+        at: Target,
+        #[command(flatten)]
+        read: Read,
+        /// Also read the materialized inferences in urn:x-sparkles:inferred
+        #[arg(long)]
+        inferences: bool,
+        /// Entity kinds, comma separated (Class,ObjectProperty,DataProperty,AnnotationProperty,Datatype,NamedIndividual)
+        #[arg(long)]
+        kind: Option<String>,
+        /// The most entities listed
+        #[arg(long, default_value_t = 100)]
+        limit: usize,
+        /// Skip this many entities
+        #[arg(long, default_value_t = 0)]
+        offset: usize,
+        /// text or json
+        #[arg(long, default_value = "text")]
+        format: String,
+    },
+    /// What the ontology says about one entity IRI
+    Entity {
+        /// The entity IRI (or prefixed name with the dataset's prefixes)
+        iri: String,
+        #[command(flatten)]
+        at: Target,
+        #[command(flatten)]
+        read: Read,
+        /// Also read the materialized inferences in urn:x-sparkles:inferred
+        #[arg(long)]
+        inferences: bool,
+        /// Answer one entity kind only (Class, ObjectProperty, DataProperty, AnnotationProperty, Datatype or NamedIndividual)
+        #[arg(long)]
+        kind: Option<String>,
+        /// Also stream the assertions the store holds (instances, types, equalities, property assertions)
+        #[arg(long)]
+        assertions: bool,
+        /// The most entries each streamed assertion list holds
+        #[arg(long, default_value_t = 100)]
+        limit: usize,
+        /// text or json
+        #[arg(long, default_value = "text")]
         format: String,
     },
     /// Check the OWL 2 profiles; exits with status 1 when the ontology is outside one
@@ -72,6 +127,9 @@ pub enum OntologyCmd {
         at: Target,
         #[command(flatten)]
         read: Read,
+        /// Also read the materialized inferences in urn:x-sparkles:inferred
+        #[arg(long)]
+        inferences: bool,
         /// The profiles: el, ql, rl, dl or all, comma separated
         #[arg(long, default_value = "dl")]
         profile: String,
@@ -104,9 +162,17 @@ pub enum OntologyCmd {
         at: Target,
         #[command(flatten)]
         read: Read,
-        /// Also classify with the assertions the store holds
-        #[arg(long)]
+        /// Classify the terminology alone, not the assertions, which a classification
+        /// reads by default
+        #[arg(long, conflicts_with = "assertions")]
+        no_assertions: bool,
+        /// Classify with the assertions, as the default does
+        #[arg(long, hide = true)]
         assertions: bool,
+        /// Classify by the OWL 2 EL rules alone, as ELK does, leaving out every axiom
+        /// outside OWL 2 EL
+        #[arg(long)]
+        el_only: bool,
         /// Write the taxonomy to this named graph in one commit
         #[arg(long)]
         target: Option<String>,
@@ -127,15 +193,21 @@ pub enum OntologyCmd {
         /// Stop the run after this many seconds (fractions allowed)
         #[arg(long)]
         timeout: Option<f64>,
-        /// When the deadline stops a run with the disjunctive rules, answer what it
-        /// proved, with the classes it left open and the consistency it knows, and exit
-        /// with status 2. Not with --target, --format ofn or a chain
+        /// When the deadline, cancellation or memory budget stops a classification after
+        /// saturation begins, answer what the active EL, Horn or disjunctive tier proved,
+        /// with the classes it left open and the consistency it knows, and exit with
+        /// status 2. Not with --target, --format ofn or a chain
         #[arg(long)]
         partial: bool,
+        /// Refuse with an error, as HermiT does, when the classifier would leave an
+        /// axiom out or use one only in part, so that the answer is complete for the
+        /// whole ontology or there is none. The error names the axioms and the rules
+        #[arg(long)]
+        strict: bool,
         /// The expansion strategy of the disjunctive rules: cautious or eager
         #[arg(long, default_value = "cautious")]
         expansion: String,
-        /// ofn (the taxonomy as a functional-style document), json or text
+        /// ofn, owx, omn, obo, obographs, json or text
         #[arg(long, default_value = "ofn")]
         format: String,
         /// The commands that follow in a chain
@@ -157,6 +229,64 @@ pub enum OntologyCmd {
     /// other commands can follow in one chain. Exits with status 1 when the ontology is
     /// inconsistent or has an unsatisfiable class or property
     Materialize(ontology_chain::MaterializeArgs),
+    /// Evaluate a DL query class expression (Manchester syntax by default, functional-style
+    /// or JSON) for equivalent classes, superclasses, subclasses and instances
+    DlQuery {
+        /// The class expression to query
+        expression: String,
+        /// An ontology file to query without a database
+        #[arg(long)]
+        file: Option<PathBuf>,
+        #[command(flatten)]
+        at: Target,
+        #[command(flatten)]
+        read: Read,
+        /// Syntax of EXPRESSION: manchester, functional or json
+        #[arg(long, default_value = "manchester")]
+        syntax: String,
+        /// Reasoning engine: auto, el or rl
+        #[arg(long, default_value = "auto")]
+        reasoning: String,
+        /// Run the EL classifier in EL-only mode (ELK)
+        #[arg(long)]
+        el_only: bool,
+        /// Answers to compute, comma separated (equivalents,superclasses,directSuperclasses,subclasses,directSubclasses,instances)
+        #[arg(long)]
+        answers: Option<String>,
+        /// Maximum entries per answer list
+        #[arg(long, default_value_t = 1000)]
+        limit: usize,
+        /// Worker threads for EL classification (0: the algorithm pool's share)
+        #[arg(long, default_value_t = 0)]
+        threads: usize,
+        /// Maximum derived facts for OWL 2 RL demand reasoning
+        #[arg(long)]
+        max_derived: Option<usize>,
+        /// Stop the query after this many seconds (fractions allowed)
+        #[arg(long)]
+        timeout: Option<f64>,
+        /// text or json
+        #[arg(long, default_value = "text")]
+        format: String,
+    },
+    /// Parse OWL 2 Manchester syntax against an ontology's vocabulary and prefixes
+    Parse {
+        /// The Manchester syntax text to parse
+        text: String,
+        /// An ontology file providing vocabulary and prefixes without a database
+        #[arg(long)]
+        file: Option<PathBuf>,
+        #[command(flatten)]
+        at: Target,
+        #[command(flatten)]
+        read: Read,
+        /// Grammar production: classExpression, dataRange, individual, literal or axiom
+        #[arg(long = "as", default_value = "classExpression")]
+        as_: String,
+        /// text, ofn, omn or json
+        #[arg(long, default_value = "text")]
+        format: String,
+    },
     /// Add and remove axioms in one commit
     Edit {
         #[command(flatten)]
@@ -263,21 +393,34 @@ impl Read {
 /// Run a command; the exit status of `check` is 1 when a report does not conform.
 pub fn run(cmd: OntologyCmd, opts: StoreOptions) -> Result<()> {
     match cmd {
-        OntologyCmd::Summary { at, read, format } => {
+        OntologyCmd::Summary {
+            at,
+            read,
+            inferences,
+            format,
+        } => {
             let j = match local(&at)? {
                 Some(loc) => {
                     let ds = crate::open_dataset(loc, opts)?;
-                    let req = read.request()?;
+                    let mut req = read.request()?;
+                    req.inferences = inferences;
                     let o = ds.ontology().open(&req, &Default::default())?;
                     summary_body(&name_of(loc), &o, &req, &renderer(&ds))
                 }
-                None => remote_get(&at, "", &read.query())?,
+                None => {
+                    let mut q = read.query();
+                    if inferences {
+                        q.push(("inferences".into(), "true".into()));
+                    }
+                    remote_get(&at, "", &q)?
+                }
             };
             print_summary(&j, &format)
         }
         OntologyCmd::Axioms {
             at,
             read,
+            inferences,
             types,
             about,
             assertions,
@@ -285,13 +428,14 @@ pub fn run(cmd: OntologyCmd, opts: StoreOptions) -> Result<()> {
             offset,
             format,
         } => {
-            if format != "ofn" && format != "json" {
-                bail!("unknown --format {format}: ofn or json");
+            if !["ofn", "owx", "omn", "obo", "obographs", "json"].contains(&format.as_str()) {
+                bail!("unknown --format {format}: ofn, owx, omn, obo, obographs or json");
             }
             match local(&at)? {
                 Some(loc) => {
                     let ds = crate::open_dataset(loc, opts)?;
-                    let req = read.request()?;
+                    let mut req = read.request()?;
+                    req.inferences = inferences;
                     let o = ds.ontology().open(&req, &Default::default())?;
                     let q = AxiomQuery {
                         types: types.as_deref().map(onto::parse_axiom_types).transpose()?,
@@ -308,16 +452,7 @@ pub fn run(cmd: OntologyCmd, opts: StoreOptions) -> Result<()> {
                         bail!("the ontology neither declares nor uses <{a}>");
                     }
                     let r = renderer(&ds);
-                    if format == "ofn" {
-                        print!(
-                            "{}",
-                            owl::ofn::document(
-                                &r,
-                                &o.ontology.header,
-                                page.items.iter().map(|(a, _)| a)
-                            )
-                        );
-                    } else {
+                    if format == "json" {
                         println!(
                             "{}",
                             serde_json::to_string_pretty(&page_body(
@@ -328,10 +463,27 @@ pub fn run(cmd: OntologyCmd, opts: StoreOptions) -> Result<()> {
                                 &page
                             ))?
                         );
+                    } else {
+                        if inferences
+                            && let Some(inf) =
+                                format_inferences(&opened_json(&name_of(loc), &o, &req))
+                        {
+                            eprintln!("inferences: {inf}");
+                        }
+                        let doc = render_ontology_doc(
+                            &format,
+                            &r,
+                            &o.ontology.header,
+                            page.items.iter().map(|(a, _)| a),
+                        )?;
+                        print!("{doc}");
                     }
                 }
                 None => {
                     let mut q = read.query();
+                    if inferences {
+                        q.push(("inferences".into(), "true".into()));
+                    }
                     if let Some(t) = types {
                         q.push(("type".into(), t));
                     }
@@ -343,29 +495,174 @@ pub fn run(cmd: OntologyCmd, opts: StoreOptions) -> Result<()> {
                     }
                     q.push(("limit".into(), limit.to_string()));
                     q.push(("offset".into(), offset.to_string()));
-                    q.push(("format".into(), format.clone()));
-                    let text = remote_text(&at, "/axioms", &q)?;
+                    let wire_fmt = if format == "json" { "json" } else { "ofn" };
+                    q.push(("format".into(), wire_fmt.to_string()));
+                    let (text, inf_hdr) = remote_text_with_inferences(&at, "/axioms", &q)?;
                     if format == "json" {
                         let j: J = serde_json::from_str(&text)?;
                         println!("{}", serde_json::to_string_pretty(&j)?);
                     } else {
-                        print!("{text}");
+                        if inferences {
+                            eprintln!(
+                                "inferences: {}",
+                                format_inferences_header(inf_hdr.as_deref())
+                            );
+                        }
+                        if format == "ofn" {
+                            print!("{text}");
+                        } else {
+                            let parsed = owl::ofn_read::parse(&text)?;
+                            let r = Renderer::new(parsed.prefixes);
+                            let doc = render_ontology_doc(
+                                &format,
+                                &r,
+                                &parsed.header,
+                                parsed.axioms.iter(),
+                            )?;
+                            print!("{doc}");
+                        }
                     }
                 }
             }
             Ok(())
+        }
+        OntologyCmd::Entities {
+            at,
+            read,
+            inferences,
+            kind,
+            limit,
+            offset,
+            format,
+        } => {
+            if !["text", "json"].contains(&format.as_str()) {
+                bail!("unknown --format {format}: text or json");
+            }
+            if limit == 0 || limit > MAX_LIMIT {
+                bail!("--limit must be an integer from 1 to {MAX_LIMIT}");
+            }
+            let j = match local(&at)? {
+                Some(loc) => {
+                    let ds = crate::open_dataset(loc, opts)?;
+                    let mut req = read.request()?;
+                    req.inferences = inferences;
+                    let kinds = kind.as_deref().map(parse_entity_kinds).transpose()?;
+                    let o = ds.ontology().open(&req, &Default::default())?;
+                    entities_body(&name_of(loc), &o, &req, kinds.as_ref(), limit, offset)
+                }
+                None => {
+                    let mut q = read.query();
+                    if inferences {
+                        q.push(("inferences".into(), "true".into()));
+                    }
+                    if let Some(k) = kind {
+                        q.push(("kind".into(), k));
+                    }
+                    q.push(("limit".into(), limit.to_string()));
+                    q.push(("offset".into(), offset.to_string()));
+                    remote_get(&at, "/entities", &q)?
+                }
+            };
+            print_entities(&j, &format)
+        }
+        OntologyCmd::Entity {
+            iri,
+            at,
+            read,
+            inferences,
+            kind,
+            assertions,
+            limit,
+            format,
+        } => {
+            if !["text", "json"].contains(&format.as_str()) {
+                bail!("unknown --format {format}: text or json");
+            }
+            if limit == 0 || limit > MAX_LIMIT {
+                bail!("--limit must be an integer from 1 to {MAX_LIMIT}");
+            }
+            let parsed_kind = match &kind {
+                None => None,
+                Some(k) => Some(owl::EntityKind::parse(k).ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "--kind must be one of {}, not '{k}'",
+                        owl::EntityKind::ALL.map(|k| k.name()).join(", ")
+                    )
+                })?),
+            };
+            let trimmed = iri
+                .strip_prefix('<')
+                .and_then(|s| s.strip_suffix('>'))
+                .unwrap_or(iri.as_str());
+            if trimmed.is_empty() {
+                bail!("entity IRI must not be empty");
+            }
+            let j = match local(&at)? {
+                Some(loc) => {
+                    let ds = crate::open_dataset(loc, opts)?;
+                    let expanded = crate::http::ontology::expand_iri_arg(&iri, &ds.prefixes());
+                    let mut req = read.request()?;
+                    req.inferences = inferences;
+                    let o = ds.ontology().open(&req, &Default::default())?;
+                    let q = EntityQuery {
+                        iri: expanded,
+                        kind: parsed_kind,
+                        assertions,
+                        limit,
+                    };
+                    entity_body(
+                        &name_of(loc),
+                        &o,
+                        &req,
+                        &renderer(&ds),
+                        &q,
+                        &Default::default(),
+                    )?
+                }
+                None => {
+                    let resolved_iri = if !(iri.starts_with('<') && iri.ends_with('>'))
+                        && !iri.contains("://")
+                        && iri.contains(':')
+                    {
+                        let prefixes = remote_prefixes(&at)?;
+                        crate::http::ontology::expand_iri_arg(&iri, &prefixes)
+                    } else {
+                        trimmed.to_string()
+                    };
+                    let mut q = read.query();
+                    if inferences {
+                        q.push(("inferences".into(), "true".into()));
+                    }
+                    q.push(("iri".into(), resolved_iri));
+                    if let Some(k) = kind {
+                        q.push(("kind".into(), k));
+                    }
+                    if assertions {
+                        q.push(("assertions".into(), "true".into()));
+                    }
+                    q.push(("limit".into(), limit.to_string()));
+                    remote_get(&at, "/entity", &q)?
+                }
+            };
+            print_entity(&j, &format)
         }
         OntologyCmd::Check {
             file,
             output,
             at,
             read,
+            inferences,
             profile,
             no_assertions,
             max_violations,
             format,
             rest,
         } => {
+            if file.is_some() && inferences {
+                bail!(
+                    "--inferences reads a database's materialized inferences: name --loc or --server, not a FILE"
+                );
+            }
             let chain = chain_head(&file, &at, &rest, &output)?;
             let profiles = onto::parse_profiles(&profile)?;
             if profiles.is_empty() {
@@ -392,7 +689,8 @@ pub fn run(cmd: OntologyCmd, opts: StoreOptions) -> Result<()> {
                 (Some(f), None) => check_file(&f, &read, &check)?,
                 (None, Some(loc)) => {
                     let ds = crate::open_dataset(loc, opts.clone())?;
-                    let req = read.request()?;
+                    let mut req = read.request()?;
+                    req.inferences = inferences;
                     let o = ds.ontology().open(&req, &Default::default())?;
                     let reports = check_opened(&o, &check, &Default::default())?;
                     check_body(
@@ -406,6 +704,9 @@ pub fn run(cmd: OntologyCmd, opts: StoreOptions) -> Result<()> {
                 }
                 (None, None) => {
                     let mut body = read.body();
+                    if inferences {
+                        body["inferences"] = json!(true);
+                    }
                     body["profiles"] =
                         json!(profiles.iter().map(|p| p.as_str()).collect::<Vec<_>>());
                     body["assertions"] = json!(!no_assertions);
@@ -425,7 +726,9 @@ pub fn run(cmd: OntologyCmd, opts: StoreOptions) -> Result<()> {
             output,
             at,
             read,
-            assertions,
+            no_assertions,
+            assertions: _,
+            el_only,
             target,
             message,
             about,
@@ -433,13 +736,16 @@ pub fn run(cmd: OntologyCmd, opts: StoreOptions) -> Result<()> {
             allow_unsatisfiable,
             timeout,
             partial,
+            strict,
             expansion,
             format,
             rest,
         } => {
-            if !["ofn", "json", "text"].contains(&format.as_str()) {
-                bail!("unknown --format {format}: ofn, json or text");
+            if !["ofn", "owx", "omn", "obo", "obographs", "json", "text"].contains(&format.as_str())
+            {
+                bail!("unknown --format {format}: ofn, owx, omn, obo, obographs, json or text");
             }
+            let assertions = !no_assertions;
             let chain = chain_head(&file, &at, &rest, &output)?;
             if chain.is_some() && target.is_some() {
                 bail!("--target writes to a database: a chain from a FILE writes files");
@@ -449,23 +755,19 @@ pub fn run(cmd: OntologyCmd, opts: StoreOptions) -> Result<()> {
                     "--partial answers in part, which a chain does not transform: leave out --partial"
                 );
             }
-            if partial && format == "ofn" {
+            if partial && is_doc_format(&format) {
                 bail!(
-                    "--format ofn has no place to say that an answer is partial: name --format json or text"
+                    "--format {format} has no place to say that an answer is partial: name --format json or text"
                 );
             }
             if partial && target.is_some() {
                 bail!("--target writes a complete taxonomy: leave out --partial");
             }
-            if let Some(t) = timeout
-                && !(t.is_finite() && t > 0.0)
-            {
-                bail!("--timeout: a positive number of seconds");
-            }
+            let timeout_dur = checked_timeout(timeout)?;
             let expansion = sparkles::handles::ontology::wire::expansion_of(Some(&expansion))
                 .map_err(|e| anyhow::anyhow!("--{e}"))?;
             let qopts = sparkles::sparql::QueryOptions {
-                timeout: timeout.map(std::time::Duration::from_secs_f64),
+                timeout: timeout_dur,
                 ..Default::default()
             };
             let about = about
@@ -483,8 +785,10 @@ pub fn run(cmd: OntologyCmd, opts: StoreOptions) -> Result<()> {
                     .transpose()?,
                 message: message.clone(),
                 about: about.clone(),
-                el_only: false,
+                el_only,
                 partial,
+                strict,
+                skip_coverage: false,
                 expansion,
             };
             let q = ClassifyQuery {
@@ -505,11 +809,16 @@ pub fn run(cmd: OntologyCmd, opts: StoreOptions) -> Result<()> {
                 let out = ds.ontology().classify(&req, &c, &qopts)?;
                 let r = renderer(ds);
                 let j = classify_body(name, &out, &req, &r, &q)?;
-                let doc = owl::ofn::document(
-                    &r,
-                    &owl::Header::default(),
-                    out.classification.taxonomy.axioms().iter(),
-                );
+                let doc = if is_doc_format(&format) {
+                    render_ontology_doc(
+                        &format,
+                        &r,
+                        &owl::Header::default(),
+                        out.classification.taxonomy.axioms().iter(),
+                    )?
+                } else {
+                    String::new()
+                };
                 Ok((j, doc))
             };
             let (j, doc) = match (file, loc) {
@@ -528,7 +837,7 @@ pub fn run(cmd: OntologyCmd, opts: StoreOptions) -> Result<()> {
                     match OntologyFile::read(&f, &req, 0)? {
                         // the file's axioms, read without a database
                         Some(file) => {
-                            classify_body_of_file(&file, &c, &read, about.clone(), &qopts)?
+                            classify_body_of_file(&file, &c, &read, about.clone(), &format, &qopts)?
                         }
                         None => {
                             let ds = sparkles::Dataset::memory();
@@ -553,6 +862,12 @@ pub fn run(cmd: OntologyCmd, opts: StoreOptions) -> Result<()> {
                     if partial {
                         body["partial"] = json!(true);
                     }
+                    if el_only {
+                        body["elOnly"] = json!(true);
+                    }
+                    if strict {
+                        body["strict"] = json!(true);
+                    }
                     if c.expansion == sparkles::owl::classify::Expansion::Eager {
                         body["expansion"] = json!("eager");
                     }
@@ -570,7 +885,7 @@ pub fn run(cmd: OntologyCmd, opts: StoreOptions) -> Result<()> {
                         None => "/classify".to_string(),
                     };
                     let j = remote_post(&at, &path, &body)?;
-                    let doc = if format == "ofn" {
+                    let doc = if is_doc_format(&format) {
                         // the kept classification answers the second request
                         if let Some(o) = body.as_object_mut() {
                             o.remove("target");
@@ -578,7 +893,15 @@ pub fn run(cmd: OntologyCmd, opts: StoreOptions) -> Result<()> {
                             o.remove("about");
                         }
                         let sep = if path.contains('?') { '&' } else { '?' };
-                        remote_post_text(&at, &format!("{path}{sep}format=ofn"), &body)?
+                        let ofn_text =
+                            remote_post_text(&at, &format!("{path}{sep}format=ofn"), &body)?;
+                        if format == "ofn" {
+                            ofn_text
+                        } else {
+                            let parsed = owl::ofn_read::parse(&ofn_text)?;
+                            let r = Renderer::new(parsed.prefixes);
+                            render_ontology_doc(&format, &r, &parsed.header, parsed.axioms.iter())?
+                        }
                     } else {
                         String::new()
                     };
@@ -598,6 +921,189 @@ pub fn run(cmd: OntologyCmd, opts: StoreOptions) -> Result<()> {
         OntologyCmd::Relax(a) => ontology_chain::run(ontology_chain::Step::Relax(a), opts),
         OntologyCmd::Materialize(a) => {
             ontology_chain::run(ontology_chain::Step::Materialize(a), opts)
+        }
+        OntologyCmd::DlQuery {
+            expression,
+            file,
+            at,
+            read,
+            syntax,
+            reasoning,
+            el_only,
+            answers,
+            limit,
+            threads,
+            max_derived,
+            timeout,
+            format,
+        } => {
+            if !["text", "json"].contains(&format.as_str()) {
+                bail!("unknown --format {format}: text or json");
+            }
+            if !["manchester", "functional", "json"].contains(&syntax.as_str()) {
+                bail!("unknown --syntax {syntax}: manchester, functional or json");
+            }
+            if file.is_some() && at.loc.is_some() {
+                bail!("query a --file or a database (--loc), not both");
+            }
+            if file.is_some() && at.dataset.is_some() {
+                bail!("query a --file or a dataset on --server, not both");
+            }
+            let timeout_dur = checked_timeout(timeout)?;
+            let expr_val = if syntax == "json" {
+                let v: J = serde_json::from_str(&expression)
+                    .context("EXPRESSION: invalid JSON class expression")?;
+                if !v.is_object() {
+                    bail!("EXPRESSION: JSON class expression must be an object");
+                }
+                v
+            } else {
+                J::String(expression)
+            };
+            let mut wire = serde_json::Map::new();
+            wire.insert("expression".into(), expr_val.clone());
+            if syntax != "json" {
+                wire.insert("syntax".into(), J::String(syntax.clone()));
+            }
+            wire.insert("reasoning".into(), J::String(reasoning.clone()));
+            if el_only {
+                wire.insert("elOnly".into(), json!(true));
+            }
+            if let Some(a) = &answers {
+                wire.insert("answers".into(), J::String(a.clone()));
+            }
+            wire.insert("limit".into(), json!(limit));
+            wire.insert("threads".into(), json!(threads));
+            if let Some(m) = max_derived {
+                wire.insert("maxDerived".into(), json!(m));
+            }
+            let qopts = sparkles::sparql::QueryOptions {
+                timeout: timeout_dur,
+                ..Default::default()
+            };
+            let run_local = |ds: &sparkles::Dataset, name: &str| -> Result<J> {
+                let req = read.request()?;
+                let (q, limit) = onto::wire::dl_query_of(&wire)?;
+                let handle = ds.ontology();
+                let opts = handle.anchored(&qopts)?;
+                let opened = handle.open(&req, &opts)?;
+                let prefixes: Vec<(String, String)> = ds.prefixes().into_iter().collect();
+                let (q, parsed_vocab) = onto::wire::dl_expression_with_vocabulary(
+                    &handle, &opened, &wire, q, &prefixes, &opts,
+                )
+                .map_err(|e| format_manchester_cli_err(e, &format))?;
+                let dl_opts = match &parsed_vocab {
+                    Some(v) => sparkles::sparql::QueryOptions {
+                        max_memory_bytes: opts
+                            .max_memory_bytes
+                            .map(|limit| limit.saturating_sub(v.admitted_bytes())),
+                        ..opts.clone()
+                    },
+                    None => opts.clone(),
+                };
+                let out = handle.dl_query_opened_admitted(opened, &req, &q, &dl_opts)?;
+                let vocab = match parsed_vocab {
+                    Some(v) => v,
+                    None => {
+                        let vocab_opts = sparkles::sparql::QueryOptions {
+                            max_memory_bytes: opts
+                                .max_memory_bytes
+                                .map(|limit| limit.saturating_sub(out.admitted_bytes())),
+                            ..opts.clone()
+                        };
+                        handle.vocabulary_admitted(&out.opened, &vocab_opts)?
+                    }
+                };
+                Ok(onto::wire::dl_query_body(
+                    name,
+                    &out,
+                    &req,
+                    &renderer(ds),
+                    &vocab,
+                    limit,
+                ))
+            };
+            let j = if let Some(f) = file {
+                let ds = load_file_dataset(&f)?;
+                run_local(&ds, &f.display().to_string())?
+            } else {
+                match local(&at)? {
+                    Some(loc) => {
+                        let ds = crate::open_dataset(loc, opts)?;
+                        run_local(&ds, &name_of(loc))?
+                    }
+                    None => {
+                        let mut body = read.body();
+                        if let Some(obj) = body.as_object_mut() {
+                            for (k, v) in wire {
+                                obj.insert(k, v);
+                            }
+                        }
+                        let path = match timeout {
+                            Some(t) => format!("/dl-query?timeout={t}"),
+                            None => "/dl-query".to_string(),
+                        };
+                        remote_post(&at, &path, &body)?
+                    }
+                }
+            };
+            print_dl_query(&j, &format)
+        }
+        OntologyCmd::Parse {
+            text,
+            file,
+            at,
+            read,
+            as_,
+            format,
+        } => {
+            if !["text", "ofn", "omn", "json"].contains(&format.as_str()) {
+                bail!("unknown --format {format}: text, ofn, omn or json");
+            }
+            if file.is_some() && at.loc.is_some() {
+                bail!("parse against a --file or a database (--loc), not both");
+            }
+            if file.is_some() && at.dataset.is_some() {
+                bail!("parse against a --file or a dataset on --server, not both");
+            }
+            let what = onto::wire::what_of(Some(&as_))?;
+            let run_local = |ds: &sparkles::Dataset, name: &str| -> Result<J> {
+                let req = read.request()?;
+                let handle = ds.ontology();
+                let qopts = sparkles::sparql::QueryOptions::default();
+                let opts = handle.anchored(&qopts)?;
+                let opened = handle.open(&req, &opts)?;
+                let (parsed, vocab) = handle
+                    .parse_manchester_with_vocabulary(&opened, &text, what, &opts)
+                    .map_err(|e| format_manchester_cli_err(e, &format))?;
+                Ok(onto::wire::parse_body(
+                    name,
+                    &opened,
+                    &req,
+                    &renderer(ds),
+                    &vocab,
+                    what,
+                    &parsed,
+                ))
+            };
+            let j = if let Some(f) = file {
+                let ds = load_file_dataset(&f)?;
+                run_local(&ds, &f.display().to_string())?
+            } else {
+                match local(&at)? {
+                    Some(loc) => {
+                        let ds = crate::open_dataset(loc, opts)?;
+                        run_local(&ds, &name_of(loc))?
+                    }
+                    None => {
+                        let mut body = read.body();
+                        body["text"] = json!(text);
+                        body["as"] = json!(as_);
+                        remote_post(&at, "/parse", &body)?
+                    }
+                }
+            };
+            print_parse(&j, &format)
         }
         OntologyCmd::Edit {
             at,
@@ -704,13 +1210,81 @@ fn not_a_chain(f: &Path) -> Result<()> {
     Ok(())
 }
 
+fn is_doc_format(format: &str) -> bool {
+    matches!(format, "ofn" | "owx" | "omn" | "obo" | "obographs")
+}
+
+fn render_ontology_doc<'a>(
+    format: &str,
+    r: &Renderer,
+    header: &owl::Header,
+    axioms: impl IntoIterator<Item = &'a Axiom>,
+) -> Result<String> {
+    match format {
+        "ofn" => Ok(owl::ofn::document(r, header, axioms)),
+        "owx" => Ok(owl::owx::document(r, header, axioms)?),
+        "omn" => {
+            let (s, rep) =
+                owl::manchester::document(r, header, axioms, owl::WriteOptions::default())?;
+            if rep.skipped_count > 0 {
+                eprintln!(
+                    "WARN --format omn omitted {} axioms that Manchester syntax cannot represent",
+                    rep.skipped_count
+                );
+            }
+            if rep.skipped_header_count > 0 {
+                eprintln!(
+                    "WARN --format omn omitted {} header annotations that Manchester syntax cannot represent",
+                    rep.skipped_header_count
+                );
+            }
+            Ok(s)
+        }
+        "obo" => {
+            let (s, rep) = owl::obo::document(r, header, axioms, owl::WriteOptions::default())?;
+            if rep.skipped_count > 0 {
+                eprintln!(
+                    "WARN --format obo omitted {} axioms that OBO 1.4 cannot represent",
+                    rep.skipped_count
+                );
+            }
+            if rep.skipped_header_count > 0 {
+                eprintln!(
+                    "WARN --format obo omitted {} header annotations that OBO 1.4 cannot represent",
+                    rep.skipped_header_count
+                );
+            }
+            Ok(s)
+        }
+        "obographs" => {
+            let (s, rep) =
+                owl::obographs::document(r, header, axioms, owl::WriteOptions::default())?;
+            if rep.skipped_count > 0 {
+                eprintln!(
+                    "WARN --format obographs omitted {} axioms that OBO Graphs JSON cannot represent",
+                    rep.skipped_count
+                );
+            }
+            if rep.skipped_header_count > 0 {
+                eprintln!(
+                    "WARN --format obographs omitted {} header annotations that OBO Graphs JSON cannot represent",
+                    rep.skipped_header_count
+                );
+            }
+            Ok(s)
+        }
+        f => bail!("unknown --format {f}: ofn, owx, omn, obo, obographs, json or text"),
+    }
+}
+
 /// The classification of an ontology file read without a database, as the answer's
-/// JSON body and the taxonomy as a functional-style document.
+/// JSON body and the taxonomy in the requested ontology document syntax.
 pub(crate) fn classify_body_of_file(
     file: &OntologyFile,
     c: &ClassifyRequest,
     read: &Read,
     about: Option<String>,
+    format: &str,
     opts: &sparkles::sparql::QueryOptions,
 ) -> Result<(J, String)> {
     let req = read.request()?;
@@ -738,11 +1312,16 @@ pub(crate) fn classify_body_of_file(
         &r,
         &q,
     )?;
-    let doc = owl::ofn::document(
-        &r,
-        &owl::Header::default(),
-        out.classification.taxonomy.axioms().iter(),
-    );
+    let doc = if is_doc_format(format) {
+        render_ontology_doc(
+            format,
+            &r,
+            &owl::Header::default(),
+            out.classification.taxonomy.axioms().iter(),
+        )?
+    } else {
+        String::new()
+    };
     Ok((j, doc))
 }
 
@@ -756,14 +1335,28 @@ pub(crate) fn finish_classify(
     allow_unsatisfiable: bool,
 ) -> Result<bool> {
     match format {
-        "ofn" => print!("{doc}"),
+        "ofn" | "owx" | "omn" | "obo" | "obographs" => print!("{doc}"),
         "json" => println!("{}", serde_json::to_string_pretty(j)?),
         "text" => print_classify(j),
-        f => bail!("unknown --format {f}: ofn, json or text"),
+        f => bail!("unknown --format {f}: ofn, owx, omn, obo, obographs, json or text"),
     }
     if j["partial"].as_bool() == Some(true) {
         eprintln!(
             "partial answer: the run stopped before it finished, {} classes may miss superclasses, consistency {}",
+            j["incompleteCount"].as_u64().unwrap_or(0),
+            j["consistency"].as_str().unwrap_or("unknown"),
+        );
+    } else if j["stats"]["coverageStopped"].as_bool() == Some(true) {
+        eprintln!(
+            "incomplete answer: a deadline, a cancellation or the memory budget stopped the check of which classes keep their answer, so all {} classes may miss entailments. Consistency is unknown.",
+            j["incompleteCount"].as_u64().unwrap_or(0),
+        );
+    } else if j["complete"].as_bool() == Some(false) {
+        // as ELK warns of the axioms outside its fragment
+        eprintln!(
+            "incomplete answer: {} axioms left out or used in part, {} triples that map to no axiom, {} classes may miss entailments, consistency {}; --strict refuses instead",
+            j["excludedCount"].as_u64().unwrap_or(0),
+            j["stats"]["unmapped"].as_u64().unwrap_or(0),
             j["incompleteCount"].as_u64().unwrap_or(0),
             j["consistency"].as_str().unwrap_or("unknown"),
         );
@@ -799,6 +1392,63 @@ fn name_of(loc: &Path) -> String {
 
 fn renderer(ds: &sparkles::Dataset) -> Renderer {
     Renderer::new(ds.prefixes())
+}
+
+fn load_file_dataset(f: &Path) -> Result<sparkles::Dataset> {
+    let ds = sparkles::Dataset::memory();
+    let source = sparkles::io::Source::from_path(f, None)
+        .with_context(|| format!("cannot read {}", f.display()))?;
+    ds.store()
+        .load(&[source])
+        .with_context(|| format!("cannot read {}", f.display()))?;
+    Ok(ds)
+}
+
+fn checked_timeout(timeout: Option<f64>) -> Result<Option<std::time::Duration>> {
+    match timeout {
+        None => Ok(None),
+        Some(t) if !(t.is_finite() && t > 0.0) => bail!("--timeout: a positive number of seconds"),
+        Some(t) => std::time::Duration::try_from_secs_f64(t)
+            .map(Some)
+            .map_err(|_| anyhow::anyhow!("--timeout: value out of range")),
+    }
+}
+
+fn format_manchester_cli_err(e: sparkles::Error, format: &str) -> anyhow::Error {
+    if let sparkles::Error::Component(c) = &e
+        && c.component == "owl"
+        && let Some(f) = c
+            .source
+            .as_ref()
+            .and_then(|s| s.downcast_ref::<onto::dl_query::ManchesterFailure>())
+    {
+        let j = f.json();
+        if format == "json" {
+            return anyhow::anyhow!(
+                "{}",
+                serde_json::to_string_pretty(&j).unwrap_or_else(|_| j.to_string())
+            );
+        }
+        let reason = j["reason"].as_str().unwrap_or("syntax");
+        let start = j["start"].as_u64().unwrap_or(0);
+        let end = j["end"].as_u64().unwrap_or(start);
+        let mut msg = format!("{e} (reason: {reason}, span: {start}..{end})");
+        if let Some(cands) = j["candidates"].as_array().filter(|a| !a.is_empty()) {
+            let list: Vec<String> = cands
+                .iter()
+                .map(|c| {
+                    let iri = c["iri"].as_str().unwrap_or("");
+                    match c["label"].as_str() {
+                        Some(l) => format!("{iri} ({l})"),
+                        None => iri.to_string(),
+                    }
+                })
+                .collect();
+            msg.push_str(&format!("; candidates: {}", list.join(", ")));
+        }
+        return anyhow::anyhow!(msg);
+    }
+    e.into()
 }
 
 /// The axioms of JSON files, each a list of axioms or one axiom.
@@ -870,7 +1520,11 @@ fn remote(at: &Target) -> Result<(crate::remote::Remote, String)> {
 }
 
 #[cfg(feature = "auth")]
-fn remote_text(at: &Target, path: &str, query: &[(String, String)]) -> Result<String> {
+fn remote_text_with_inferences(
+    at: &Target,
+    path: &str,
+    query: &[(String, String)],
+) -> Result<(String, Option<String>)> {
     let (r, ds) = remote(at)?;
     let enc = |v: &str| {
         percent_encoding::utf8_percent_encode(v, percent_encoding::NON_ALPHANUMERIC).to_string()
@@ -883,7 +1537,33 @@ fn remote_text(at: &Target, path: &str, query: &[(String, String)]) -> Result<St
         reqwest::Method::GET,
         &format!("/$/ontology/{ds}{path}?{}", q.join("&")),
     );
-    Ok(r.check(req.send(), Some(&ds))?.text()?)
+    let resp = r.check(req.send(), Some(&ds))?;
+    let inf = resp
+        .headers()
+        .get("sparkles-inferences")
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string);
+    Ok((resp.text()?, inf))
+}
+
+#[cfg(feature = "auth")]
+fn remote_text(at: &Target, path: &str, query: &[(String, String)]) -> Result<String> {
+    Ok(remote_text_with_inferences(at, path, query)?.0)
+}
+
+#[cfg(feature = "auth")]
+fn remote_prefixes(at: &Target) -> Result<std::collections::BTreeMap<String, String>> {
+    use crate::remote::JsonBody;
+    let (r, ds) = remote(at)?;
+    let req = r.req(reqwest::Method::GET, &format!("/$/prefixes/{ds}"));
+    let j = r.check(req.send(), Some(&ds))?.json_value()?;
+    let map = j["prefixes"].as_object().ok_or_else(|| {
+        anyhow::anyhow!("invalid /$/prefixes/{ds} response: missing prefixes object")
+    })?;
+    Ok(map
+        .iter()
+        .filter_map(|(k, v)| v.as_str().map(|s| (k.clone(), s.to_string())))
+        .collect())
 }
 
 #[cfg(feature = "auth")]
@@ -918,8 +1598,22 @@ fn remote_post_text(_: &Target, _: &str, _: &J) -> Result<String> {
 }
 
 #[cfg(not(feature = "auth"))]
+fn remote_text_with_inferences(
+    _: &Target,
+    _: &str,
+    _: &[(String, String)],
+) -> Result<(String, Option<String>)> {
+    bail!("--server: built without the remote client (cargo feature \"auth\")")
+}
+
+#[cfg(not(feature = "auth"))]
 fn remote_text(_: &Target, _: &str, _: &[(String, String)]) -> Result<String> {
     bail!("--server: built without the remote client (cargo feature \"auth\")")
+}
+
+#[cfg(not(feature = "auth"))]
+fn remote_prefixes(_: &Target) -> Result<std::collections::BTreeMap<String, String>> {
+    Ok(std::collections::BTreeMap::new())
 }
 
 #[cfg(not(feature = "auth"))]
@@ -930,6 +1624,47 @@ fn remote_get(_: &Target, _: &str, _: &[(String, String)]) -> Result<J> {
 #[cfg(not(feature = "auth"))]
 fn remote_post(_: &Target, _: &str, _: &J) -> Result<J> {
     bail!("--server: built without the remote client (cargo feature \"auth\")")
+}
+
+fn format_inferences_header(hdr: Option<&str>) -> String {
+    match hdr.map(str::trim) {
+        Some("none") => "none included".to_string(),
+        Some(h) if !h.is_empty() => h.to_string(),
+        _ => "freshness unavailable (server did not send Sparkles-Inferences header)".to_string(),
+    }
+}
+
+fn format_inferences(j: &J) -> Option<String> {
+    let inf = j.get("inferences")?.as_object()?;
+    if inf.get("included").and_then(J::as_bool) != Some(true) {
+        return Some("none included".to_string());
+    }
+    let profile = inf.get("profile").and_then(J::as_str).unwrap_or("unknown");
+    let graph = inf
+        .get("graph")
+        .and_then(J::as_str)
+        .unwrap_or("urn:x-sparkles:inferred");
+    let reason = inf
+        .get("reason")
+        .and_then(J::as_str)
+        .filter(|r| !r.is_empty());
+    let freshness = match inf.get("stale").and_then(J::as_bool) {
+        Some(false) => "fresh".to_string(),
+        Some(true) => {
+            let commits = inf.get("commitsSince").and_then(J::as_u64);
+            match (commits, reason) {
+                (Some(n), Some(r)) => format!("stale, {n} commits since ({r})"),
+                (Some(n), None) => format!("stale, {n} commits since"),
+                (None, Some(r)) => format!("stale ({r})"),
+                (None, None) => "stale".to_string(),
+            }
+        }
+        None => match reason {
+            Some(r) => format!("freshness unknown ({r})"),
+            None => "freshness unknown".to_string(),
+        },
+    };
+    Some(format!("{profile} ({freshness}, {graph})"))
 }
 
 fn print_summary(j: &J, format: &str) -> Result<()> {
@@ -951,6 +1686,9 @@ fn print_summary(j: &J, format: &str) -> Result<()> {
                 .filter_map(J::as_str)
                 .collect();
             println!("graphs:    {}", graphs.join(" "));
+            if let Some(inf) = format_inferences(j) {
+                println!("inferences: {inf}");
+            }
             println!("axioms:    {}", j["axiomCount"]);
             for (t, n) in j["axioms"].as_object().into_iter().flatten() {
                 println!("  {t:<32} {n}");
@@ -985,10 +1723,188 @@ fn print_summary(j: &J, format: &str) -> Result<()> {
     Ok(())
 }
 
+fn print_entities(j: &J, format: &str) -> Result<()> {
+    match format {
+        "json" => println!("{}", serde_json::to_string_pretty(j)?),
+        "text" => {
+            if let Some(inf) = format_inferences(j) {
+                println!("inferences: {inf}");
+            }
+            let list = j["entities"].as_array().map(Vec::as_slice).unwrap_or(&[]);
+            for e in list {
+                println!(
+                    "{:<20} {}",
+                    e["kind"].as_str().unwrap_or(""),
+                    e["iri"].as_str().unwrap_or("")
+                );
+            }
+            if let Some(next) = j["next"].as_u64() {
+                println!(
+                    "({} of {} shown; next --offset {})",
+                    list.len(),
+                    j["total"].as_u64().unwrap_or(list.len() as u64),
+                    next
+                );
+            }
+        }
+        f => bail!("unknown --format {f}: text or json"),
+    }
+    Ok(())
+}
+
+fn format_literal(l: &J) -> String {
+    let val = l["@value"].as_str().unwrap_or("");
+    if let Some(lang) = l["@language"].as_str() {
+        format!("\"{val}\"@{lang}")
+    } else if let Some(ty) = l["@type"].as_str() {
+        format!("\"{val}\"^^<{ty}>")
+    } else {
+        format!("\"{val}\"")
+    }
+}
+
+fn print_ofn_list(heading: &str, arr: &J) {
+    let items: Vec<&str> = arr
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|x| x["ofn"].as_str().or_else(|| x.as_str()))
+        .collect();
+    if !items.is_empty() {
+        println!("  {heading}:");
+        for item in items {
+            println!("    {item}");
+        }
+    }
+}
+
+fn print_entity(j: &J, format: &str) -> Result<()> {
+    match format {
+        "json" => println!("{}", serde_json::to_string_pretty(j)?),
+        "text" => {
+            println!("entity:     {}", j["iri"].as_str().unwrap_or(""));
+            let kinds: Vec<&str> = j["kinds"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(J::as_str)
+                .collect();
+            println!("kinds:      {}", kinds.join(", "));
+            if let Some(inf) = format_inferences(j) {
+                println!("inferences: {inf}");
+            }
+            let labels = j["labels"].as_array().map(Vec::as_slice).unwrap_or(&[]);
+            if !labels.is_empty() {
+                println!("labels:");
+                for l in labels {
+                    println!("  {}", format_literal(l));
+                }
+            }
+            let anns = j["annotations"]
+                .as_array()
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
+            if !anns.is_empty() {
+                println!("annotations:");
+                for a in anns {
+                    println!("  {}", a["ofn"].as_str().unwrap_or(""));
+                }
+            }
+            if let Some(c) = j.get("class").filter(|v| v.is_object()) {
+                println!("class:");
+                print_ofn_list("superClasses", &c["superClasses"]);
+                print_ofn_list("subClasses", &c["subClasses"]);
+                print_ofn_list("equivalentClasses", &c["equivalentClasses"]);
+                print_ofn_list("disjointClasses", &c["disjointClasses"]);
+                if let Some(dus) = c["disjointUnions"].as_array().filter(|a| !a.is_empty()) {
+                    println!("  disjointUnions:");
+                    for du in dus {
+                        let members: Vec<&str> = du
+                            .as_array()
+                            .into_iter()
+                            .flatten()
+                            .filter_map(|x| x["ofn"].as_str())
+                            .collect();
+                        println!("    {}", members.join(", "));
+                    }
+                }
+                if let Some(keys) = c["keys"].as_array().filter(|a| !a.is_empty()) {
+                    println!("  keys:");
+                    for k in keys {
+                        let ops: Vec<&str> = k["objectProperties"]
+                            .as_array()
+                            .into_iter()
+                            .flatten()
+                            .filter_map(|x| x["ofn"].as_str())
+                            .collect();
+                        let dps: Vec<&str> = k["dataProperties"]
+                            .as_array()
+                            .into_iter()
+                            .flatten()
+                            .filter_map(J::as_str)
+                            .collect();
+                        println!("    object=[{}] data=[{}]", ops.join(", "), dps.join(", "));
+                    }
+                }
+                print_ofn_list("instances", &c["instances"]);
+            }
+            if let Some(p) = j.get("objectProperty").filter(|v| v.is_object()) {
+                println!("objectProperty:");
+                print_ofn_list("domains", &p["domains"]);
+                print_ofn_list("ranges", &p["ranges"]);
+                print_ofn_list("superProperties", &p["superProperties"]);
+                print_ofn_list("subProperties", &p["subProperties"]);
+                print_ofn_list("equivalentProperties", &p["equivalentProperties"]);
+                print_ofn_list("disjointProperties", &p["disjointProperties"]);
+                print_ofn_list("inverseProperties", &p["inverseProperties"]);
+                print_ofn_list("characteristics", &p["characteristics"]);
+            }
+            if let Some(p) = j.get("dataProperty").filter(|v| v.is_object()) {
+                println!("dataProperty:");
+                print_ofn_list("domains", &p["domains"]);
+                print_ofn_list("ranges", &p["ranges"]);
+                print_ofn_list("superProperties", &p["superProperties"]);
+                print_ofn_list("subProperties", &p["subProperties"]);
+                print_ofn_list("equivalentProperties", &p["equivalentProperties"]);
+                print_ofn_list("disjointProperties", &p["disjointProperties"]);
+                if p["functional"].as_bool() == Some(true) {
+                    println!("  functional: true");
+                }
+            }
+            if let Some(p) = j.get("annotationProperty").filter(|v| v.is_object()) {
+                println!("annotationProperty:");
+                print_ofn_list("superProperties", &p["superProperties"]);
+                print_ofn_list("subProperties", &p["subProperties"]);
+                print_ofn_list("domains", &p["domains"]);
+                print_ofn_list("ranges", &p["ranges"]);
+            }
+            if let Some(d) = j.get("datatype").filter(|v| v.is_object()) {
+                println!("datatype:");
+                print_ofn_list("definitions", &d["definitions"]);
+            }
+            if let Some(i) = j.get("namedIndividual").filter(|v| v.is_object()) {
+                println!("namedIndividual:");
+                print_ofn_list("types", &i["types"]);
+                print_ofn_list("sameIndividuals", &i["sameIndividuals"]);
+                print_ofn_list("differentIndividuals", &i["differentIndividuals"]);
+                print_ofn_list("assertions", &i["assertions"]);
+            }
+            if j["truncated"].as_bool() == Some(true) {
+                println!("truncated:  yes");
+            }
+        }
+        f => bail!("unknown --format {f}: text or json"),
+    }
+    Ok(())
+}
+
 fn print_check(j: &J, format: &str) -> Result<()> {
     match format {
         "json" => println!("{}", serde_json::to_string_pretty(j)?),
         "text" => {
+            if let Some(inf) = format_inferences(j) {
+                println!("inferences: {inf}");
+            }
             for r in j["reports"].as_array().into_iter().flatten() {
                 let title = r["title"].as_str().unwrap_or("");
                 if r["conforms"].as_bool() == Some(true) {
@@ -1064,14 +1980,48 @@ fn print_classify(j: &J) {
             println!("  {why}\n    {}", e["ofn"].as_str().unwrap_or(""));
         }
     }
+    let unmapped = j["stats"]["unmapped"].as_u64().unwrap_or(0);
+    if j["complete"].as_bool() != Some(true) && unmapped > 0 {
+        println!("incomplete: {unmapped} triples of the input map to no axiom");
+        let listed = j["unmappedTriples"]
+            .as_array()
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        for t in listed.iter().take(10) {
+            let term = |k: &str| t[k].as_str().unwrap_or("").to_string();
+            println!(
+                "  {} {} {} .",
+                term("subject"),
+                term("predicate"),
+                term("object")
+            );
+        }
+        if unmapped as usize > listed.len().min(10) {
+            println!("  and {} more", unmapped as usize - listed.len().min(10));
+        }
+    }
+    if j["complete"].as_bool() != Some(true)
+        && j["partial"].as_bool() != Some(true)
+        && (n("excludedCount") > 0 || n("incompleteCount") > 0)
+    {
+        println!(
+            "  {} classes may miss entailments, consistency {}",
+            n("incompleteCount"),
+            j["consistency"].as_str().unwrap_or("unknown")
+        );
+        for c in j["incomplete"].as_array().into_iter().flatten() {
+            println!("  incomplete {}", c.as_str().unwrap_or(""));
+        }
+    }
     let s = &j["stats"];
     println!(
-        "{} run on {} threads: index {:.1} ms, saturation {:.1} ms, taxonomy {:.1} ms",
+        "{} {} run on {} threads: index {:.1} ms, saturation {:.1} ms, taxonomy {:.1} ms",
         if s["incremental"].as_bool() == Some(true) {
             "incremental"
         } else {
             "full"
         },
+        j["tier"].as_str().unwrap_or("el"),
         s["threads"],
         s["indexMs"].as_f64().unwrap_or(0.0),
         s["saturationMs"].as_f64().unwrap_or(0.0),
@@ -1088,6 +2038,9 @@ fn print_classify(j: &J) {
                 .join(" ")
         };
         println!("class {}", c["iri"].as_str().unwrap_or(""));
+        if c["incomplete"].as_bool() == Some(true) {
+            println!("  incomplete   yes (superclasses may be missing)");
+        }
         println!("  equivalent   {}", list("classes"));
         println!("  parents      {}", list("parentClasses"));
         println!("  children     {}", list("childClasses"));
@@ -1100,4 +2053,98 @@ fn print_classify(j: &J) {
             w.get("removed").and_then(J::as_u64).unwrap_or(0)
         );
     }
+}
+
+fn print_dl_query(j: &J, format: &str) -> Result<()> {
+    match format {
+        "json" => println!("{}", serde_json::to_string_pretty(j)?),
+        "text" => {
+            println!(
+                "expression: {}",
+                j["expression"]["manchester"].as_str().unwrap_or("")
+            );
+            let r = &j["reasoning"];
+            let complete = if r["complete"].as_bool() == Some(true) {
+                "complete"
+            } else {
+                "incomplete"
+            };
+            let el_only = if r["elOnly"].as_bool() == Some(true) {
+                ", el-only"
+            } else {
+                ""
+            };
+            println!(
+                "reasoning:  {} ({}{}, {})",
+                r["title"].as_str().unwrap_or(""),
+                r["engine"].as_str().unwrap_or(""),
+                el_only,
+                complete,
+            );
+            if let Some(why) = r["why"].as_str().filter(|s| !s.is_empty()) {
+                println!("  why:      {why}");
+            }
+            println!(
+                "status:     {}, {}",
+                match j["satisfiable"].as_bool() {
+                    Some(true) => "satisfiable",
+                    Some(false) => "unsatisfiable",
+                    None => "satisfiability unknown",
+                },
+                match j["consistent"].as_bool() {
+                    Some(true) => "consistent",
+                    Some(false) => "inconsistent",
+                    None => "consistency unknown",
+                },
+            );
+            for (key, label) in [
+                ("equivalents", "equivalents"),
+                ("directSuperclasses", "direct superclasses"),
+                ("superclasses", "superclasses"),
+                ("directSubclasses", "direct subclasses"),
+                ("subclasses", "subclasses"),
+                ("instances", "instances"),
+            ] {
+                if let Some(items) = j[key].as_array() {
+                    let count = j["counts"][key].as_u64().unwrap_or(items.len() as u64);
+                    println!("{label} ({count}):");
+                    for item in items {
+                        println!("  {}", item.as_str().unwrap_or(""));
+                    }
+                    if (count as usize) > items.len() {
+                        println!("  (and {} more)", count as usize - items.len());
+                    }
+                }
+            }
+            let gap_count = r["gapCount"].as_u64().unwrap_or(0);
+            if gap_count > 0 {
+                println!("gaps ({gap_count}):");
+                for g in r["gaps"].as_array().into_iter().flatten() {
+                    println!("  {}", g["message"].as_str().unwrap_or(""));
+                }
+            }
+        }
+        f => bail!("unknown --format {f}: text or json"),
+    }
+    Ok(())
+}
+
+fn print_parse(j: &J, format: &str) -> Result<()> {
+    match format {
+        "json" => println!("{}", serde_json::to_string_pretty(j)?),
+        "ofn" => println!("{}", j["ofn"].as_str().unwrap_or("")),
+        "omn" => match j["manchester"].as_str() {
+            Some(s) => println!("{s}"),
+            None => bail!("the parsed value has no Manchester rendering"),
+        },
+        "text" => {
+            println!("as:         {}", j["as"].as_str().unwrap_or(""));
+            println!("ofn:        {}", j["ofn"].as_str().unwrap_or(""));
+            if let Some(m) = j["manchester"].as_str() {
+                println!("manchester: {m}");
+            }
+        }
+        f => bail!("unknown --format {f}: text, ofn, omn or json"),
+    }
+    Ok(())
 }

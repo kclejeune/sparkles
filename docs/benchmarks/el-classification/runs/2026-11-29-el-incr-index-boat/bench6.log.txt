@@ -1,0 +1,10 @@
+== base e45808db99339ea7df368648b85d13d391d3002b tree 1d02cc9bbcf642e3aa6c9525ce3945c6777d35f8 write-tree 1d02cc9bbcf642e3aa6c9525ce3945c6777d35f8 changed 0
+    Finished `release` profile [optimized + debuginfo] target(s) in 0.18s
+== tip e45808db99339ea7df368648b85d13d391d3002b tree 1d02cc9bbcf642e3aa6c9525ce3945c6777d35f8 write-tree 78593abe9f63829ddb5b02aa20b8010dbc215484 changed 12
+mbx[cache]: 0 hits, 0 misses, 1 not looked up, 1 incremental; 0 B downloaded, 0 B uploaded, 0 B stored locally
+mbx[savings]: 20h 14m saved across 684 builds. put it toward something with a progress bar.
+5c239a50ec85d19cb6c08c5d408c650bb4d144204d70af3183e494640fd32975  base
+bb2315c2d697189082d43d77536460382070559b7cc71645a7c860da32ada5aa  tip
+06e381c34e02f4b1de9fdce74c14b6a328016606f9d2b755a4bab31a9561ec42  /home/user/bench_el.ofn
+f2a5f4566b580f0cffdcd8efc66883074ae8ef2f53dbc27fec2e35c621dcae2b  /home/user/bench_abox.ofn
+== host box-node-c9be8cf961d951cb nproc 8 load 1.24 1.85 2.09

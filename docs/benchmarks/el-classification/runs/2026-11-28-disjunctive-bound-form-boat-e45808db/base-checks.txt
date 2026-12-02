@@ -1,0 +1,10 @@
+ore_ont_1603 t=1 default status=0 wall=1.492886368 tax=fd3facc01ace6411 [false,true,true,0,86]
+ore_ont_1603 t=1 unbounded status=0 wall=37.288253301 tax=fd3facc01ace6411 [false,false,false,9133264,14]
+ore_ont_1603 t=4 default status=0 wall=1.376223562 tax=fd3facc01ace6411 [false,true,true,0,86]
+ore_ont_1603 t=4 unbounded status=0 wall=34.224941717 tax=fd3facc01ace6411 [false,false,false,10916325,14]
+ore_ont_2738 t=1 default status=0 wall=17.216831334 tax=7c1ea74bec050192 [false,true,true,0,13]
+ore_ont_2738 t=1 unbounded status=0 wall=40.872699349 tax=7c1ea74bec050192 [true,false,false,40228417,0]
+ore_ont_2738 t=4 default status=0 wall=18.044782742 tax=7c1ea74bec050192 [false,true,true,0,13]
+ore_ont_2738 t=4 unbounded status=0 wall=16.663409156 tax=7c1ea74bec050192 [true,false,false,39786092,0]
+ore_ont_3215 t=8 unbounded status=0 wall=122.294363572 [false,false,true,0,4337940]
+R2-DONE

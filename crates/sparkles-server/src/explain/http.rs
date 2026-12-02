@@ -91,6 +91,7 @@ async fn explain_route(
         grant: crate::server_memory::current_grant(),
 
         preparation: None,
+        stored_writes: None,
     };
     let server = McpServer::new(
         st.clone(),

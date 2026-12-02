@@ -52,7 +52,7 @@ impl<'q> PropertyContext<'q> {
     }
     fn guarded<T>(&self, f: impl FnOnce() -> Result<T>) -> std::result::Result<T, ScalarError> {
         let ctx = self.scope.ctx;
-        let _owner = CallbackGuard::enter(ctx);
+        let _owner = CallbackGuard::enter(ctx).map_err(|e| ScalarError::from_engine(&e))?;
         ctx.check().and_then(|()| f()).map_err(|e| {
             let error = ScalarError::from_engine(&e);
             ctx.fail_extension(error.clone());
@@ -283,10 +283,10 @@ impl<'q> PropertyScan<'q> {
                     last = Some(key);
                     return Ok(true);
                 }
-                let decoded = ctx.charge(256)?;
+                let decoded = ctx.charge(0)?;
                 let terms = spo
                     .map(|id| {
-                        ctx.term(id)
+                        ctx.term_checked_into(id, &decoded)?
                             .ok_or_else(|| Error::invalid("invalid captured RDF term"))
                     })
                     .into_iter()
@@ -296,7 +296,6 @@ impl<'q> PropertyScan<'q> {
                         .map(|b| n.saturating_add(b))
                         .map_err(|e| e.engine())
                 })?;
-                decoded.add(cost.saturating_sub(128))?;
                 if cost > MAX_BATCH_BYTES {
                     return Err(Error::invalid("property read triple exceeds byte ceiling"));
                 }
@@ -317,6 +316,8 @@ impl<'q> PropertyScan<'q> {
                     return Err(Error::invalid("invalid captured predicate"));
                 };
                 triples.push(Triple::new(subject, predicate, terms[2].clone()));
+                drop(terms);
+                drop(decoded);
                 bytes += cost;
                 self.previous = Some(spo);
                 last = Some(key);
@@ -373,6 +374,27 @@ pub struct Spec {
 }
 
 impl Spec {
+    #[cfg(test)]
+    pub(super) fn for_test(
+        descriptor: Arc<PropertyDescriptor>,
+        subject: Vec<PT>,
+        object: Vec<PT>,
+        graph: Arc<GraphFilter>,
+    ) -> Self {
+        Self {
+            descriptor,
+            subject,
+            object,
+            graph,
+        }
+    }
+
+    pub(super) fn copy_layout(&self, layout: &mut super::checked_layout::Layout<'_>) -> Result<()> {
+        layout.slots::<Self>(1)?;
+        layout.vector(&self.subject)?;
+        layout.vector(&self.object)
+    }
+
     /// Whether the registration declares that a prefix of the input gives a prefix of
     /// the output.
     pub(super) fn prefix_output(&self) -> bool {
@@ -389,24 +411,33 @@ pub(super) fn has_calls(ctx: &Ctx, patterns: &[TriplePattern]) -> bool {
 
 // Query-written collection extraction is local to the registered contract. The
 // built-in text/property parser's 64-cell limit remains unchanged.
+// Under RDFS on read the query's blank nodes are variables with a reserved prefix
+// (`renamed`), which still name the cells the query wrote.
 fn take_list(
     patterns: &[TriplePattern],
     head: &TermPattern,
+    renamed: bool,
 ) -> Result<(Vec<TermPattern>, Vec<usize>)> {
     use oxrdf::vocab::rdf;
-    let TermPattern::BlankNode(head) = head else {
+    fn list_node(t: &TermPattern, renamed: bool) -> Option<&str> {
+        match t {
+            TermPattern::BlankNode(b) => Some(b.as_str()),
+            TermPattern::Variable(_) if renamed => super::rdfs::list_node(t),
+            _ => None,
+        }
+    }
+    let Some(mut cell) = list_node(head, renamed) else {
         return Err(Error::invalid(
             "property argument must be a query-written RDF list",
         ));
     };
-    let mut cell = head.clone();
     let mut used = FxHashSet::default();
     let mut elements = Vec::new();
     loop {
         let link = |predicate: oxrdf::NamedNodeRef<'_>| -> Result<usize> {
             let mut matches = patterns.iter().enumerate().filter(|(_, t)| {
-                matches!(&t.subject, TermPattern::BlankNode(b) if b == &cell)
-                    && matches!(&t.predicate, NamedNodePattern::NamedNode(n) if *n == predicate)
+                matches!(&t.predicate, NamedNodePattern::NamedNode(n) if *n == predicate)
+                    && list_node(&t.subject, renamed) == Some(cell)
             });
             let (Some((i, _)), None) = (matches.next(), matches.next()) else {
                 return Err(Error::invalid("malformed property argument list"));
@@ -424,8 +455,10 @@ fn take_list(
         elements.push(patterns[first].object.clone());
         match &patterns[rest].object {
             TermPattern::NamedNode(n) if *n == rdf::NIL => break,
-            TermPattern::BlankNode(next) => cell = next.clone(),
-            _ => return Err(Error::invalid("malformed property argument list")),
+            next => match list_node(next, renamed) {
+                Some(next) => cell = next,
+                None => return Err(Error::invalid("malformed property argument list")),
+            },
         }
     }
     Ok((elements, used.into_iter().collect()))
@@ -455,7 +488,7 @@ pub(super) fn take_calls(
                     Vec::new()
                 }
                 ArgumentShape::List(_) => {
-                    let (elements, cells) = take_list(patterns, head)?;
+                    let (elements, cells) = take_list(patterns, head, ctx.rdfs.is_some())?;
                     used.extend(cells);
                     elements
                 }
@@ -515,7 +548,7 @@ pub(super) fn attach(
             graph: Arc::new(GraphFilter::All),
         })
         .collect();
-    let graph = p.graph_filter(graph).map(|(filter, _)| Arc::new(filter));
+    let graph = p.graph_filter(graph)?.map(|(filter, _)| Arc::new(filter));
     while !pending.is_empty() {
         let bound = |v: &VarId| input.vars.contains(v) || p.property_inputs.contains(v);
         let ready = pending.iter().position(|s| {
@@ -633,7 +666,7 @@ fn dispatch<T>(
 ) -> Result<Option<T>> {
     ctx.check()
         .inspect_err(|e| ctx.fail_extension(ScalarError::from_engine(e)))?;
-    let _owner = CallbackGuard::enter(ctx);
+    let _owner = CallbackGuard::enter(ctx)?;
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(call))
         .unwrap_or_else(|_| Err(ScalarError::Execution("property callback panicked".into())));
     if let Err(e) = &result {
@@ -654,14 +687,11 @@ struct OwnedStream<'q> {
 }
 impl Drop for OwnedStream<'_> {
     fn drop(&mut self) {
-        let _owner = CallbackGuard::enter(self.ctx);
-        if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(self.inner.take())))
-            .is_err()
-        {
-            self.ctx.fail_extension(ScalarError::Execution(
-                "property stream destructor panicked".into(),
-            ));
-        }
+        CallbackGuard::drop_owned(
+            self.ctx,
+            self.inner.take(),
+            "property stream destructor panicked",
+        );
     }
 }
 
@@ -718,8 +748,9 @@ fn run_inner(ctx: &Ctx, spec: &Spec, input: &Table, vars: &[VarId]) -> Result<Ta
                     if id.is_undef() {
                         return Ok(None);
                     }
+                    let decode_charge = ctx.charge(0)?;
                     let term = ctx
-                        .term(*id)
+                        .term_checked_into(*id, &decode_charge)?
                         .ok_or_else(|| Error::invalid("invalid property input RDF term"))?;
                     // term_bytes includes this value's inline RDF slot; add only
                     // its remainder because even None slots were charged up front.
@@ -731,6 +762,7 @@ fn run_inner(ctx: &Ctx, spec: &Spec, input: &Table, vars: &[VarId]) -> Result<Ta
                         return Err(Error::invalid("property input exceeds batch byte ceiling"));
                     }
                     args_charge.add(cost)?;
+                    drop(decode_charge);
                     context.remember(&term)?;
                     Ok(Some(term))
                 })

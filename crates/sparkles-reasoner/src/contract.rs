@@ -534,8 +534,13 @@ pub enum FallbackReason {
         explicit: u64,
         max_ratio_denom: u64,
     },
-    /// Backward/forward deletion visited more rule instances than its work bound allows.
-    VisitBoundExceeded { visited: u64, limit: u64 },
+    /// Backward/forward deletion visited or was estimated to visit more rule instances than
+    /// its work bound allows.
+    VisitBoundExceeded {
+        visited: u64,
+        limit: u64,
+        estimated: bool,
+    },
     /// Incremental maintenance held or needed more memory than its bound allows.
     MemoryBoundExceeded {
         held_bytes: usize,
@@ -606,11 +611,25 @@ impl fmt::Display for FallbackReason {
                 f,
                 "{removed} of {explicit} explicit triples were removed, more than a full run handles faster"
             ),
-            FallbackReason::VisitBoundExceeded { limit, .. } => write!(
-                f,
-                "the deletion visited more than {limit} rule instances, {} for each fact of the closure, which costs more than a full run",
-                crate::incremental::DEFAULT_VISITS_PER_FACT
-            ),
+            FallbackReason::VisitBoundExceeded {
+                visited,
+                limit,
+                estimated,
+            } => {
+                if *estimated {
+                    write!(
+                        f,
+                        "the deletion is estimated to visit {visited} rule instances, past the \
+                         bound of {limit} for the closure, which costs more than a full run"
+                    )
+                } else {
+                    write!(
+                        f,
+                        "the deletion visited more than {limit} rule instances, {} for each fact of the closure, which costs more than a full run",
+                        crate::incremental::DEFAULT_VISITS_PER_FACT
+                    )
+                }
+            }
             FallbackReason::MemoryBoundExceeded { limit_bytes, .. } => write!(
                 f,
                 "the deletion held more than {limit_bytes} bytes beside the closure, more than a full run holds"
@@ -2716,7 +2735,7 @@ impl Default for ContractControls {
             mode: MaintenanceMode::IncrementalWithBoundedFallback,
             max_deletion_visits: None,
             max_deletion_held_bytes: None,
-            large_deletion_ratio_denom: Some(crate::LARGE_DELETION),
+            large_deletion_ratio_denom: None,
             large_deletion_min_explicit: 10_000,
             handle_memory_fallback: false,
             parity: None,
@@ -4246,10 +4265,20 @@ mod tests {
         assert!(
             FallbackReason::VisitBoundExceeded {
                 visited: 11,
-                limit: 10
+                limit: 10,
+                estimated: false,
             }
             .to_string()
             .starts_with("the deletion visited more than 10 rule instances")
+        );
+        assert!(
+            FallbackReason::VisitBoundExceeded {
+                visited: 11,
+                limit: 10,
+                estimated: true,
+            }
+            .to_string()
+            .starts_with("the deletion is estimated to visit 11 rule instances")
         );
         assert!(
             FallbackReason::MemoryBoundExceeded {

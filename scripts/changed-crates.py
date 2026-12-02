@@ -69,7 +69,7 @@ READ_BY = [
     ("scripts/api-compat.py", ["sparkles-server"]),
     ("scripts/api-compat-tests/*", ["sparkles-server"]),
     ("scripts/bench-lubm/*", ["sparkles-reasoner"]),
-    # tests/parity.rs checks that the named bindings exist in these sources
+    # tests/integration/parity.rs checks that the named bindings exist in these sources
     ("js/engine/src/*", ["sparkles"]),
     ("jvm/sparkles-jena/src/*", ["sparkles"]),
 ]

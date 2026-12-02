@@ -1396,9 +1396,10 @@ test('ontology-individuals', async ({ page }) => {
 });
 
 test('ontology-inferred', async ({ page, request }) => {
-  // Fixture preparation is explicit. The newly loaded page reads kept levels through GET.
+  // Fixture preparation is explicit. The newly loaded page reads kept levels through GET,
+  // and the dataset keeps a classification of the terminology alone.
   const classified = await request.post('/$/ontology/uni/classify', {
-    data: { imports: 'dataset', mode: 'lenient' },
+    data: { imports: 'dataset', mode: 'lenient', assertions: false },
   });
   expect(classified.ok(), await classified.text()).toBe(true);
   await page.goto(

@@ -44,7 +44,15 @@ impl Remote {
                 .clone()
                 .context("no server given (use --server URL, or sparkles auth login first)")?,
         };
-        let base = normalize(&raw, insecure)?;
+        Self::with_credentials(normalize(&raw, insecure)?, creds)
+    }
+
+    /// Open a client for an already normalized and admitted server base.
+    pub(crate) fn open_base(base: String) -> Result<Remote> {
+        Self::with_credentials(base, credentials::load()?)
+    }
+
+    fn with_credentials(base: String, creds: credentials::Credentials) -> Result<Remote> {
         let token = std::env::var("SPARKLES_TOKEN")
             .ok()
             .filter(|t| !t.is_empty())

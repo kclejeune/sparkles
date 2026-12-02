@@ -1357,8 +1357,10 @@ server's dataset object of the branch is kept under `ds@work`. Renaming to `feat
 `main` → `409 branch-exists`, renaming `main` → `400`, and the name `dev` can be used
 again. A token whose grant covers `dev*` can rename `dev2` to `dev3`, not to `other`
 (`403`). After the owner renames `dev` to `feature`, `grantsChanged` is 1 and that token
-gets `404` for `br@feature`. A crash after the table names `work` and before `branch.json`
-does reopens with the branch named `work` and `branch.json` rewritten.
+gets `404` for `br@feature`. After a crash between the table rename and the descriptor
+write, the table still names the branch `work`. Startup repairs the descriptor after it
+verifies the member's identity and acquires the member's process lock. If that lock is
+busy, a later startup can finish the repair.
 `sparkles branch rename --loc db dev work` works.
 
 **A29. Re-parenting.** `dev` at `main` 2 inserts c (commit 3), `feat` from `dev` 3
@@ -1741,8 +1743,9 @@ times the old build's as a geometric mean over 30 series. Eight interleaved load
   after complete commits.
 * **Renames** leave the grants of the configuration file as written. The answer counts
   the grants whose `branches` cover only one of the two names, and the server log lists
-  them. A rename commits with `branches.json`, and an open rewrites a stale
-  `branch.json`.
+  them. A rename commits with `branches.json`. Startup repairs a stale `branch.json`
+  for a verified member under its process lock. Startup keeps a member's upstream
+  generation holds when it cannot verify the storage identity or current generation.
 * **Re-parenting** keeps the deleted branch, retired, in a `retired` list of
   `branches.json`, which then has format 2. Children keep its id as their starting
   point, and listings name it `branch: null`. Their upstream becomes the nearest listed
@@ -1914,9 +1917,9 @@ mutation. Node.js transaction callbacks already guard note and delete operations
 through their family context. The remaining work must preserve legitimate operations
 from another thread and on independent datasets.
 
-Python's `branches.update(name, note=None)` treats explicit `None` as omission and
-keeps the note. Rust's optional note and the JVM's nullable note can clear it. Roadmap
-item 755 separately owns Python argument presence and compatibility, as
+Python's `branches.update(name, note=None)` now distinguishes explicit `None` from an
+omitted `note` argument and clears the note like Rust and the JVM, while omitting `note`
+leaves the existing value unchanged, as
 [P01](P01-python-bindings.md#python-note-argument-presence) records.
 
 ### Scope changes

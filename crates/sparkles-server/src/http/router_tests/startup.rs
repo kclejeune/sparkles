@@ -710,3 +710,238 @@ async fn dataset_states_count_each_dataset_once() {
     assert_eq!(states(app.clone()).await, (2, 0, 0));
     opening.stop_and_join();
 }
+
+/// Helper: govern `fast`'s `main` branch in `governance.json`, then clear `protected` and
+/// `change_requests` in its branch table to simulate an offline keep-identity restore.
+fn governed_offline_restored_dir(names: &[&str]) -> tempfile::TempDir {
+    let dir = data_dir(names, false);
+    let st = AppState::new(dir.path(), StoreOptions::default(), Duration::from_secs(30)).unwrap();
+    let ds = st.get("fast").unwrap();
+    let did = ds.store.dataset_id();
+    ds.store
+        .create_branch("dev", &sparkles::branch::BranchOptions::default())
+        .unwrap();
+    let stamp = crate::governance::Stamp::now("user:alice");
+    st.governance
+        .update(|b| -> Result<(), crate::governance::Refusal> {
+            b.vocabularies.push(crate::governance::Vocabulary {
+                id: "onto".into(),
+                title: "Onto".into(),
+                dataset: "fast".into(),
+                dataset_id: did,
+                branch: "main".into(),
+                branch_id: did,
+                graphs: Vec::new(),
+                editors: vec!["user:ed".into()],
+                reviewers: Vec::new(),
+                approvers: vec!["user:app1".into()],
+                required_approvals: 1,
+                revision: 1,
+                created: stamp.clone(),
+                modified: stamp,
+            });
+            Ok(())
+        })
+        .unwrap();
+    // Simulate offline keep-identity restore whose branch table lost protection flags.
+    ds.store
+        .set_change_requests("main", false, None, &Default::default())
+        .unwrap();
+    ds.store.set_branch_protected("main", false).unwrap();
+    assert!(!ds.store.branch_info("main").unwrap().protected);
+    assert!(!ds.store.change_requests("main").unwrap());
+    drop(ds);
+    drop(st);
+    dir
+}
+
+/// A governed offline-restored dataset must enforce branch protection before it can serve
+/// writes, even while a slower dataset is still opening (Astra r2 P1 #1).
+#[tokio::test(flavor = "multi_thread")]
+async fn governed_fast_dataset_refuses_writes_while_slow_dataset_opens() {
+    let dir = governed_offline_restored_dir(&["fast", "slow"]);
+    let (st, pending) = deferred(dir.path(), false);
+    let (base, stop) = listen(router(st.clone())).await;
+    let c = reqwest::Client::new();
+
+    let gate = Gate::holding(&["slow"]);
+    let opening = startup::spawn(
+        st.clone(),
+        pending,
+        options(Some(&gate), 2),
+        |st, _| crate::governance::enforce_all(st),
+        |e| panic!("fatal: {e}"),
+    );
+    gate.wait_entered("slow");
+    eventually("fast opens", || st.get("fast").is_some());
+
+    // While `slow` is still opening, `fast` is already serving reads — and MUST already
+    // refuse ordinary writes on its governed `main` branch.
+    let (s, _, r) = fetch(&c, format!("{base}/fast/sparql?query=ASK%7B%7D")).await;
+    assert_eq!(s, StatusCode::OK, "{r}");
+    let resp = c
+        .post(format!("{base}/fast/update"))
+        .header("content-type", "application/sparql-update")
+        .body("INSERT DATA { <urn:intervening> <urn:p> \"bad\" . }")
+        .send()
+        .await
+        .unwrap();
+    let write_status = resp.status().as_u16();
+    let write_body = resp.text().await.unwrap();
+    assert!(
+        write_status == 403 || write_status == 409,
+        "expected refusal of write on governed dataset while slow opens, got {write_status}: {write_body}"
+    );
+    let (_, _, ask) = fetch(
+        &c,
+        format!("{base}/fast/sparql?query=ASK%7B%3Curn%3Aintervening%3E%20%3Curn%3Ap%3E%20%3Fo%7D"),
+    )
+    .await;
+    assert_eq!(ask["boolean"], false, "intervening write landed: {ask}");
+
+    gate.release("slow");
+    eventually("ready phase", || st.phase() == crate::obs::Phase::Ready);
+    opening.stop_and_join();
+    let _ = stop.send(());
+}
+
+/// If governance enforcement fails during startup (such as a corrupt governance file or a
+/// persistence error saving branch protections), the affected dataset must stay
+/// unavailable for writes through readiness and subsequent retries (Astra r2 P1 #2).
+#[tokio::test(flavor = "multi_thread")]
+async fn startup_enforcement_failure_keeps_dataset_unavailable_for_writes() {
+    let dir = governed_offline_restored_dir(&["fast"]);
+    // Corrupt governance.json so reading governance during startup enforcement fails.
+    std::fs::write(dir.path().join("governance.json"), b"not json").unwrap();
+
+    let (st, pending) = deferred(dir.path(), false);
+    let (base, stop) = listen(router(st.clone())).await;
+    let c = reqwest::Client::new();
+    let opening = startup::spawn(
+        st.clone(),
+        pending,
+        options(None, 2),
+        |st, stop| crate::governance::after_open(st, stop),
+        |e| panic!("fatal: {e}"),
+    );
+    eventually("ready phase", || st.phase() == crate::obs::Phase::Ready);
+
+    // Readiness is degraded and reports `fast` as failed.
+    let (s, _, ready) = fetch(&c, format!("{base}/$/ready")).await;
+    assert_eq!(s, StatusCode::SERVICE_UNAVAILABLE, "{ready}");
+    assert_eq!(ready["status"], "degraded", "{ready}");
+    assert_eq!(state_of(&ready, "fast"), "failed", "{ready}");
+
+    // Both an initial write and a later retry are refused as unavailable (503).
+    for attempt in 1..=2 {
+        let resp = c
+            .post(format!("{base}/fast/update"))
+            .header("content-type", "application/sparql-update")
+            .body("INSERT DATA { <urn:bypass> <urn:p> \"1\" . }")
+            .send()
+            .await
+            .unwrap();
+        let status = resp.status().as_u16();
+        let body: J = serde_json::from_slice(&resp.bytes().await.unwrap()).unwrap_or(J::Null);
+        assert_eq!(status, 503, "attempt {attempt}: {body}");
+        assert_eq!(body["code"], "dataset-failed", "attempt {attempt}: {body}");
+    }
+    opening.stop_and_join();
+    let _ = stop.send(());
+}
+
+/// If saving the required branch-table change fails with an I/O persistence error during
+/// startup enforcement, the dataset stays unavailable for writes through readiness and a
+/// later retry (Astra r2 P1 #2).
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn startup_persistence_error_during_enforcement_keeps_dataset_unavailable() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = governed_offline_restored_dir(&["fast"]);
+    let db_dir = dir.path().join("databases/fast");
+    let orig_mode = std::fs::metadata(&db_dir).unwrap().permissions().mode();
+    // Make the dataset directory read-only so `branches.json` cannot be saved when
+    // enforcement tries to reapply `protected` / `changeRequests`.
+    std::fs::set_permissions(&db_dir, std::fs::Permissions::from_mode(0o500)).unwrap();
+    struct RestorePerms {
+        path: std::path::PathBuf,
+        mode: u32,
+    }
+    impl Drop for RestorePerms {
+        fn drop(&mut self) {
+            let _ =
+                std::fs::set_permissions(&self.path, std::fs::Permissions::from_mode(self.mode));
+        }
+    }
+    let _restore = RestorePerms {
+        path: db_dir.clone(),
+        mode: orig_mode,
+    };
+
+    let (st, pending) = deferred(dir.path(), false);
+    let (base, stop) = listen(router(st.clone())).await;
+    let c = reqwest::Client::new();
+    let opening = startup::spawn(
+        st.clone(),
+        pending,
+        options(None, 2),
+        |st, stop| crate::governance::after_open(st, stop),
+        |e| panic!("fatal: {e}"),
+    );
+    eventually("ready phase", || st.phase() == crate::obs::Phase::Ready);
+
+    let (s, _, ready) = fetch(&c, format!("{base}/$/ready")).await;
+    assert_eq!(s, StatusCode::SERVICE_UNAVAILABLE, "{ready}");
+    assert_eq!(ready["status"], "degraded", "{ready}");
+    assert_eq!(state_of(&ready, "fast"), "failed", "{ready}");
+
+    for attempt in 1..=2 {
+        let resp = c
+            .post(format!("{base}/fast/update"))
+            .header("content-type", "application/sparql-update")
+            .body("INSERT DATA { <urn:bypass> <urn:p> \"1\" . }")
+            .send()
+            .await
+            .unwrap();
+        let status = resp.status().as_u16();
+        let body: J = serde_json::from_slice(&resp.bytes().await.unwrap()).unwrap_or(J::Null);
+        assert_eq!(status, 503, "attempt {attempt}: {body}");
+        assert_eq!(body["code"], "dataset-failed", "attempt {attempt}: {body}");
+    }
+    opening.stop_and_join();
+    let _ = stop.send(());
+}
+
+/// With `--require-all-datasets`, malformed `governance.json` refuses the governed dataset
+/// and triggers a fatal startup failure through the production callback (Astra r3 P2 #7).
+#[tokio::test(flavor = "multi_thread")]
+async fn startup_enforcement_failure_is_fatal_with_require_all_datasets() {
+    let dir = governed_offline_restored_dir(&["fast"]);
+    std::fs::write(dir.path().join("governance.json"), b"not json").unwrap();
+
+    let (st, pending) = deferred(dir.path(), false);
+    let mut opts = options(None, 2);
+    opts.require_all = true;
+    let fatal_err: Arc<parking_lot::Mutex<Option<String>>> = Default::default();
+    let fatal_slot = Arc::clone(&fatal_err);
+    let opening = startup::spawn(
+        st.clone(),
+        pending,
+        opts,
+        |st, stop| crate::governance::after_open(st, stop),
+        move |e| {
+            *fatal_slot.lock() = Some(e.to_string());
+        },
+    );
+    eventually("fatal error recorded", || fatal_err.lock().is_some());
+    let msg = fatal_err.lock().clone().unwrap();
+    assert!(msg.contains("--require-all-datasets"), "{msg}");
+    assert!(msg.contains("/fast"), "{msg}");
+    assert!(
+        st.get("fast").is_none(),
+        "failed dataset must not be published"
+    );
+    assert!(st.catalog.refusal("fast").is_some());
+    opening.stop_and_join();
+}

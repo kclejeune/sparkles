@@ -55,6 +55,9 @@ use std::collections::{BTreeMap, HashMap};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static NEXT_OPEN_ID: AtomicU64 = AtomicU64::new(1);
 
 /// The name of the file in which a persistent clone records where it came from.
 pub const ORIGIN_FILE: &str = "origin.json";
@@ -169,8 +172,11 @@ impl From<StoreOptions> for DatasetOptions {
 /// may change between releases; programs use the methods of [`Dataset`].
 #[doc(hidden)]
 pub struct DatasetState {
+    /// Process-local monotonic identifier assigned once per opened store instance.
+    pub open_id: u64,
     pub(crate) branches: Mutex<BTreeMap<String, Dataset>>,
     pub(crate) branch_handles: Mutex<Vec<StateReference>>,
+    pub(crate) owner: Option<StateReference>,
     pub(crate) reference: StateReference,
     pub(crate) closure_cache_triples: usize,
     pub(crate) pool: Option<Arc<crate::sparql::pool::QueryPool>>,
@@ -179,8 +185,8 @@ pub struct DatasetState {
     /// the process-local state of the durable jobs (`jobs.json`): the boot epoch and
     /// the leases this process granted
     pub(crate) jobs: crate::jobs::Runtime,
-    /// the stored queries (`queries.json`)
-    pub queries: crate::stored::Catalog,
+    /// the stored queries (`queries.json`), which the merge gate reads too
+    pub queries: Arc<crate::stored::Catalog>,
     /// the stored mappings (`mappings.json`)
     pub mappings: crate::stored_mappings::Catalog,
     /// the named projections of graph algorithms (`algo.json`)
@@ -189,7 +195,8 @@ pub struct DatasetState {
     #[cfg(feature = "graphql")]
     pub graphql: sparkles_graphql::Catalog,
     /// the record of the last materialization (`reasoning.json`)
-    pub reasoning: RwLock<Option<ReasoningRecord>>,
+    reasoning: RwLock<Arc<RecordedReasoning>>,
+    pub(crate) pending_imports: Mutex<crate::reasoning::imports::ImportJournal>,
     /// the closure of the last materialization, for the next incremental run
     #[cfg(feature = "reasoning")]
     pub closure: sparkles_reasoner::Cache,
@@ -199,6 +206,9 @@ pub struct DatasetState {
     pub query_reasoning: RwLock<Option<crate::reasoning::QuerySetting>>,
     /// the installed write-time validation (`validation.json`)
     pub validation: RwLock<Option<WriteGuard>>,
+    /// Serializes settings changes through publication to the dataset handle.
+    #[cfg(any(feature = "shacl", feature = "shex"))]
+    pub(crate) validation_update: Mutex<()>,
     /// why the write guard that `validation.json` asks for is not installed
     pub guard_error: RwLock<Option<String>>,
     /// the last schema reports computed, most recently used last, kept for their
@@ -216,6 +226,9 @@ pub struct DatasetState {
     /// held while a kept classification runs, so that one runs at a time
     #[cfg(feature = "ontology")]
     pub classify_flight: Mutex<()>,
+    /// serializes lazy disk reloads of each `(assertions, el_only)` persisted kept slot
+    #[cfg(feature = "ontology")]
+    pub(crate) classify_reload: [Mutex<()>; 4],
     /// the entity index of the ontology search, built at the first search and kept up
     /// to date from each commit's changes
     #[cfg(feature = "ontology")]
@@ -238,16 +251,234 @@ impl Drop for DatasetState {
     }
 }
 
+#[derive(Default)]
+pub(crate) struct RecordedReasoning {
+    pub(crate) value: Option<ReasoningRecord>,
+    // Payload credit adopted from provisional import journal entries.
+    _imports: Vec<sparkles_budget::MemoryLease>,
+    #[cfg(feature = "reasoning")]
+    _shared_imports: Vec<crate::reasoning::imports::RecordedImport>,
+    // Release the reservation after the strings and transfer slots it covers.
+    _memory: Option<sparkles_budget::MemoryLease>,
+}
+
+pub(crate) fn reasoning_strings_bytes(capacity: usize, bytes: impl Iterator<Item = usize>) -> u64 {
+    bytes.fold(
+        (capacity as u64).saturating_mul(size_of::<String>() as u64),
+        |total, size| total.saturating_add(size as u64),
+    )
+}
+
+impl RecordedReasoning {
+    fn admit(
+        record: Option<ReasoningRecord>,
+        pool: Option<&Arc<crate::sparql::pool::QueryPool>>,
+    ) -> Result<Self> {
+        let bytes = record.as_ref().map_or(0, |record| {
+            [&record.warnings, &record.fetched_imports]
+                .into_iter()
+                .map(|strings| {
+                    reasoning_strings_bytes(
+                        strings.capacity(),
+                        strings.iter().map(String::capacity),
+                    )
+                })
+                .fold(0, u64::saturating_add)
+        });
+        Ok(Self {
+            value: record,
+            _memory: Self::reserve(pool, bytes)?,
+            _imports: Vec::new(),
+            #[cfg(feature = "reasoning")]
+            _shared_imports: Vec::new(),
+        })
+    }
+
+    /// A private name needs only its payload lease. A shared name keeps an
+    /// account reference so releasing the record returns one copy's credit.
+    #[cfg(feature = "reasoning")]
+    fn adopt_imports(&mut self, mut claims: Vec<crate::reasoning::imports::NameClaim>) {
+        let mut shared = 0;
+        for index in 0..claims.len() {
+            if !claims[index].is_exclusive() {
+                claims.swap(shared, index);
+                shared += 1;
+            }
+        }
+        self._imports = claims
+            .drain(shared..)
+            .map(|claim| claim.into_exclusive())
+            .collect();
+        self._shared_imports = claims.drain(..).map(|claim| claim.publish()).collect();
+        if let Some(memory) = &mut self._memory {
+            let unused = shared
+                * (size_of::<sparkles_budget::MemoryLease>()
+                    - size_of::<crate::reasoning::imports::RecordedImport>());
+            memory
+                .shrink(unused as u64)
+                .expect("reserved transfer slots");
+        }
+    }
+
+    pub(crate) fn reserve(
+        pool: Option<&Arc<crate::sparql::pool::QueryPool>>,
+        bytes: u64,
+    ) -> Result<Option<sparkles_budget::MemoryLease>> {
+        let Some(pool) = pool.filter(|_| bytes != 0) else {
+            return Ok(None);
+        };
+        let parent = if pool.domain_stats().retained_capacity == 0 {
+            pool.work_parent()
+        } else {
+            pool.retained_parent()
+        };
+        parent
+            .reserve(bytes)
+            .map(Some)
+            .map_err(crate::reasoning::parent_error)
+    }
+}
+
 impl DatasetState {
+    /// Borrow the reasoning record kept with the dataset.
+    pub fn read_reasoning(
+        &self,
+    ) -> parking_lot::MappedRwLockReadGuard<'_, Option<ReasoningRecord>> {
+        parking_lot::RwLockReadGuard::map(self.reasoning.read(), |record| &record.value)
+    }
+
+    pub(crate) fn recorded_reasoning(&self) -> Arc<RecordedReasoning> {
+        self.reasoning.read().clone()
+    }
+
+    /// Install a record restored by a newly opened dataset.
+    pub(crate) fn restore_reasoning(&self, record: Option<ReasoningRecord>) -> Result<()> {
+        self.replace_reasoning(Arc::new(RecordedReasoning::admit(
+            record,
+            self.pool.as_ref(),
+        )?));
+        Ok(())
+    }
+
+    /// Branches share both the immutable record and the pool that backs it.
+    pub(crate) fn inherit_reasoning(&self, source: &Self) -> Result<()> {
+        let journal = source.pending_imports.lock();
+        let pending = journal.loaded.fork(self.pool.as_ref())?;
+        self.replace_reasoning(source.recorded_reasoning());
+        drop(journal);
+        self.pending_imports.lock().loaded = pending;
+        Ok(())
+    }
+
+    fn replace_reasoning(&self, record: Arc<RecordedReasoning>) {
+        let retired = std::mem::replace(&mut *self.reasoning.write(), record);
+        drop(retired);
+    }
+
     /// Update the reasoning record in memory and, for a persistent dataset, in its
     /// directory.
     pub fn set_reasoning(&self, record: Option<ReasoningRecord>) -> Result<()> {
-        if let Some(root) = self.store.root() {
-            crate::reasoning::write_record(root, record.as_ref())?;
-        }
-        *self.reasoning.write() = record;
+        crate::sparql::pool::QueryPool::with_deferred_release_wakes(|| {
+            let mut journal = self.pending_imports.lock();
+            let clear = record.is_none();
+            self.write_reasoning(
+                RecordedReasoning::admit(record, self.pool.as_ref())?,
+                Arc::new,
+            )?;
+            if clear {
+                #[cfg(feature = "reasoning")]
+                {
+                    journal.published_run = journal.prepare_run();
+                }
+                journal.clear_loaded(&self.store)?;
+            }
+            Ok(())
+        })
+    }
+
+    #[cfg(feature = "reasoning")]
+    pub(crate) fn finish_reasoning_clear(&self, run: u64, cache_generation: u64) -> Result<()> {
+        crate::sparql::pool::QueryPool::with_deferred_release_wakes(move || {
+            let mut journal = self.pending_imports.lock();
+            if run >= journal.published_run {
+                // RDF clear has succeeded. Reject older publications even if writing
+                // the metadata fails. Newer preparations keep their own sequence.
+                self.closure
+                    .clear_at_generation((!journal.is_latest(run)).then_some(cache_generation));
+                journal.published_run = run;
+                self.write_reasoning(RecordedReasoning::default(), Arc::new)?;
+            }
+            journal.finish_clear(&self.store, run)
+        })
+    }
+
+    #[cfg(feature = "reasoning")]
+    pub(crate) fn set_reasoning_admitted(
+        &self,
+        record: ReasoningRecord,
+        memory: Option<sparkles_budget::MemoryLease>,
+        claims: Vec<crate::reasoning::imports::NameClaim>,
+        run: u64,
+    ) -> Result<()> {
+        crate::sparql::pool::QueryPool::with_deferred_release_wakes(move || {
+            let record = RecordedReasoning {
+                value: Some(record),
+                _memory: memory,
+                _imports: Vec::new(),
+                _shared_imports: Vec::new(),
+            };
+            let mut journal = self.pending_imports.lock();
+            // Preparation runs under the RDF writer. A delayed facade can finish
+            // after a later transaction has already published, even at the same head.
+            if run < journal.published_run {
+                return Err(Error::Component(Box::new(
+                    crate::error::ComponentError::new(
+                        "reasoner",
+                        crate::reasoning::run::SUPERSEDED,
+                        "a later materialization or clear superseded this record",
+                    ),
+                )));
+            }
+            let mut retired = Ok(());
+            self.write_reasoning(record, |mut record| {
+                // The record is already durable. If the journal rewrite fails,
+                // publish it with shared credit for the still-readable journal.
+                if journal.can_retire(run) {
+                    retired = journal.retire(
+                        &self.store,
+                        &record
+                            .value
+                            .as_ref()
+                            .expect("published record")
+                            .fetched_imports,
+                    );
+                }
+                record.adopt_imports(claims);
+                journal.published_run = run;
+                Arc::new(record)
+            })?;
+            retired
+        })
+    }
+
+    fn write_reasoning(
+        &self,
+        record: RecordedReasoning,
+        publish: impl FnOnce(RecordedReasoning) -> Arc<RecordedReasoning>,
+    ) -> Result<()> {
+        // Save and replace under the same lock so concurrent writes publish in
+        // file order. Release either reservation after unlocking.
+        let retired = {
+            let mut current = self.reasoning.write();
+            if let Some(root) = self.store.root() {
+                crate::reasoning::write_record(root, record.value.as_ref())?;
+            }
+            let published = publish(record);
+            std::mem::replace(&mut *current, published)
+        };
+        drop(retired);
         // views and live queries switch to the new default graph
-        self.views.kick();
+        self.views.mode_changed();
         Ok(())
     }
 }
@@ -327,7 +558,7 @@ impl Dataset {
     pub fn open_with(path: impl AsRef<Path>, opts: impl Into<DatasetOptions>) -> Result<Dataset> {
         let opts = opts.into();
         let store = Store::open(path.as_ref(), opts.store.clone())?;
-        Ok(Dataset::from_store_with(store, opts))
+        Dataset::try_from_store_with(store, opts)
     }
 
     /// The dataset of an open store, with the state its directory configures.
@@ -339,6 +570,61 @@ impl Dataset {
     /// `store` options are those `store` was opened with and are not read).
     pub fn from_store_with(store: impl Into<StoreHandle>, opts: DatasetOptions) -> Dataset {
         let store: StoreHandle = store.into();
+        let reasoning = Self::admit_saved_reasoning(&store, &opts).unwrap_or_else(|error| {
+            tracing::warn!(%error, "could not admit the dataset's saved reasoning record");
+            Default::default()
+        });
+        Self::from_store_and_record(store, None, opts, reasoning)
+    }
+
+    pub(crate) fn try_from_store_with(
+        store: impl Into<StoreHandle>,
+        opts: DatasetOptions,
+    ) -> Result<Dataset> {
+        Self::try_from_store_with_owner(store.into(), None, opts)
+    }
+
+    fn try_from_store_with_owner(
+        store: StoreHandle,
+        owner: Option<StateReference>,
+        opts: DatasetOptions,
+    ) -> Result<Dataset> {
+        let reasoning = Self::admit_saved_reasoning(&store, &opts)?;
+        Ok(Self::from_store_and_record(store, owner, opts, reasoning))
+    }
+
+    fn admit_saved_reasoning(
+        store: &Store,
+        opts: &DatasetOptions,
+    ) -> Result<(RecordedReasoning, crate::reasoning::imports::PendingImports)> {
+        let record = RecordedReasoning::admit(
+            store.root().and_then(crate::reasoning::read_record),
+            opts.pool.as_ref(),
+        )?;
+        let pending = store
+            .root()
+            .map(|root| {
+                crate::reasoning::imports::PendingImports::read(
+                    root,
+                    store,
+                    opts.pool.as_ref(),
+                    record
+                        .value
+                        .as_ref()
+                        .map_or(&[], |r| r.fetched_imports.as_slice()),
+                )
+            })
+            .transpose()?
+            .unwrap_or_default();
+        Ok((record, pending))
+    }
+
+    fn from_store_and_record(
+        store: StoreHandle,
+        owner: Option<StateReference>,
+        opts: DatasetOptions,
+        (reasoning, pending): (RecordedReasoning, crate::reasoning::imports::PendingImports),
+    ) -> Dataset {
         let shown = || {
             opts.name
                 .as_deref()
@@ -346,6 +632,18 @@ impl Dataset {
                 .or_else(|| store.root().map(|r| r.display().to_string()))
                 .unwrap_or_else(|| "(memory)".into())
         };
+        let queries = Arc::new(crate::stored::Catalog::open_or_broken(store.root()));
+        if let Some(e) = queries.broken() {
+            tracing::error!(
+                "stored queries of {}: {e}; they cannot be changed until it is fixed",
+                shown()
+            );
+        }
+        // The dataset's merge gate reads its stored queries from this open catalog. It is
+        // installed first, so the write guard keeps it and the file is read once.
+        if let StoreHandle::Own(s) = &store {
+            crate::gate::merge::install_with_catalog(s, queries.clone());
+        }
         let (validation, guard_error) = match crate::write_guard::install(&store) {
             Ok(g) => (g, None),
             Err(e) => {
@@ -360,13 +658,6 @@ impl Dataset {
         };
         let rdfs = crate::reasoning::rdfs::load(&store);
         let query_reasoning = crate::reasoning::setting::load(&store);
-        let queries = crate::stored::Catalog::open_or_broken(store.root());
-        if let Some(e) = queries.broken() {
-            tracing::error!(
-                "stored queries of {}: {e}; they cannot be changed until it is fixed",
-                shown()
-            );
-        }
         let mappings = crate::stored_mappings::Catalog::open_or_broken(store.root());
         if let Some(e) = mappings.broken() {
             tracing::error!(
@@ -390,7 +681,6 @@ impl Dataset {
                 shown()
             );
         }
-        let reasoning = store.root().and_then(crate::reasoning::read_record);
         let origin = match store.root() {
             Some(root) => read_origin(&root.join(ORIGIN_FILE)),
             None => opts.origin,
@@ -400,14 +690,23 @@ impl Dataset {
             StoreHandle::Own(s) => s.root().map(Path::to_path_buf),
             StoreHandle::Branch(_) => None,
         };
-        let views = crate::incr::Runtime::open(views_root, store.dataset_id(), opts.views.clone());
+        let views = crate::incr::Runtime::open_with_pool(
+            views_root,
+            store.dataset_id(),
+            opts.views.clone(),
+            opts.pool.clone(),
+        );
         // backups and clones capture the views' definitions from the runtime, at the
         // same writer-lock boundary as the data
         if let StoreHandle::Own(s) = &store {
             let source: Arc<dyn crate::store::DefinitionSource> = views.clone();
             s.register_definitions(Arc::downgrade(&source));
         }
+        let open_id = NEXT_OPEN_ID.fetch_add(1, Ordering::Relaxed);
+        #[cfg(feature = "reasoning")]
+        let retained_parent = opts.pool.as_ref().map(|pool| pool.retained_parent());
         let inner = Arc::new_cyclic(|weak| DatasetState {
+            open_id,
             reference: StateReference {
                 link: crate::store::lifecycle::WeakLink::new(weak.clone()),
             },
@@ -415,6 +714,7 @@ impl Dataset {
             views_worker: std::sync::OnceLock::new(),
             branches: Mutex::new(BTreeMap::new()),
             branch_handles: Mutex::new(Vec::new()),
+            owner,
             closure_cache_triples: opts.closure_cache_triples,
             pool: opts.pool,
             name: opts.name,
@@ -423,12 +723,16 @@ impl Dataset {
             algo,
             #[cfg(feature = "graphql")]
             graphql,
-            reasoning: RwLock::new(reasoning),
+            reasoning: RwLock::new(Arc::new(reasoning)),
+            pending_imports: Mutex::new(pending.into()),
             #[cfg(feature = "reasoning")]
-            closure: sparkles_reasoner::Cache::new(opts.closure_cache_triples),
+            closure: sparkles_reasoner::Cache::new(opts.closure_cache_triples)
+                .with_retained_parent(retained_parent),
             rdfs: RwLock::new(rdfs),
             query_reasoning: RwLock::new(query_reasoning),
             validation: RwLock::new(validation),
+            #[cfg(any(feature = "shacl", feature = "shex"))]
+            validation_update: Mutex::new(()),
             guard_error: RwLock::new(guard_error),
             schema_cache: Mutex::new(Vec::new()),
             #[cfg(feature = "ontology")]
@@ -437,6 +741,8 @@ impl Dataset {
             classify_cache: Mutex::new(Default::default()),
             #[cfg(feature = "ontology")]
             classify_flight: Mutex::new(()),
+            #[cfg(feature = "ontology")]
+            classify_reload: std::array::from_fn(|_| Mutex::new(())),
             #[cfg(feature = "ontology")]
             entity_search: Default::default(),
             objects_cache: Mutex::new(ObjectsCache::default()),
@@ -453,8 +759,25 @@ impl Dataset {
 
     /// A dataset around a store others share (a branch's, which its dataset keeps open),
     /// with the state the branch's directory configures.
-    pub(crate) fn from_shared(store: Arc<Store>, opts: DatasetOptions) -> Dataset {
-        Dataset::from_store_with(StoreHandle::Branch(store), opts)
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn from_shared(store: Arc<Store>, opts: DatasetOptions) -> Result<Dataset> {
+        Dataset::try_from_store_with(StoreHandle::Branch(store), opts)
+    }
+
+    /// A dataset around a store others share (a branch's, which its dataset keeps open),
+    /// with the state the branch's directory configures and a weak link to its owner.
+    pub(crate) fn from_shared_with_owner(
+        store: Arc<Store>,
+        owner: StateReference,
+        opts: DatasetOptions,
+    ) -> Result<Dataset> {
+        Dataset::try_from_store_with_owner(StoreHandle::Branch(store), Some(owner), opts)
+    }
+
+    /// Upgrade this branch handle's owning dataset state, if it is a branch handle whose
+    /// owner is still open.
+    pub(crate) fn owner_state(&self) -> Option<Arc<DatasetState>> {
+        self.inner.owner.as_ref()?.upgrade()
     }
 
     fn branches_in_use(&self) -> bool {
@@ -535,8 +858,9 @@ impl Dataset {
     pub(crate) fn close_for_disposal(
         self,
         release_entries: impl FnOnce(),
+        on_closed: impl FnOnce(u64, &Store),
     ) -> std::result::Result<Option<ReasoningRecord>, RefusedClose> {
-        lifecycle::close(self, release_entries)
+        lifecycle::close(self, release_entries, on_closed)
     }
 
     /// The name a catalog or a server gave the dataset, if any.
@@ -566,7 +890,7 @@ impl Dataset {
 
     /// The reasoning record of the last materialization, if any.
     pub fn reasoning_record(&self) -> Option<ReasoningRecord> {
-        self.inner.reasoning.read().clone()
+        self.inner.read_reasoning().clone()
     }
 
     /// The query-time reasoning setting (spec F17 §2.2), if any.
@@ -650,8 +974,12 @@ impl Dataset {
                 None => Default::default(),
             },
         };
-        sparkles_reasoner::query::QueryReasoner::new(profile, &extras, inputs)
-            .map_err(crate::handles::from_anyhow)
+        let mut reasoner = sparkles_reasoner::query::QueryReasoner::new(profile, &extras, inputs)
+            .map_err(crate::handles::from_anyhow)?;
+        if let Some(pool) = &self.inner.pool {
+            reasoner = reasoner.with_pool(pool.clone());
+        }
+        Ok(reasoner)
     }
 
     /// Under the `owl-ql` query-time profile (spec F17 §7), what the rewriting reads of
@@ -667,21 +995,48 @@ impl Dataset {
         if !matches!(setting.profile()?, Some(sparkles_reasoner::Profile::OwlQl)) {
             return Ok(None);
         }
+        let opts = crate::overview::one_deadline(opts)?;
+        let cancel = opts.cancel.clone();
+        let cancellation = opts.cancellation.clone();
+        let deadline = opts.deadline;
+        let stop = move || {
+            if cancel
+                .as_ref()
+                .is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Relaxed))
+            {
+                return Err(crate::Error::Cancelled);
+            }
+            if let Some(cancellation) = &cancellation {
+                cancellation.check()?;
+            }
+            if deadline.is_some_and(|d| std::time::Instant::now() >= d) {
+                return Err(crate::Error::Timeout);
+            }
+            Ok(())
+        };
+        stop()?;
         let reasoner = self.query_reasoner(None)?;
         let snap = self.snapshot();
-        let readable = opts.graphs.clone().filter(|a| !a.reads_all()).map(|a| {
-            let s = snap.clone();
-            Arc::new(move |g: crate::id::Id| a.readable_id(&s, g))
-                as Arc<dyn Fn(crate::id::Id) -> bool + Send + Sync>
+        let readable = opts
+            .graphs
+            .as_ref()
+            .filter(|a| !a.reads_all())
+            .map(|a| a.bound(&snap));
+        let memory_parent = opts.grant.as_ref().map(|g| g.memory_parent()).or_else(|| {
+            opts.pool
+                .as_ref()
+                .or(self.inner.pool.as_ref())
+                .map(|p| p.work_parent())
         });
         let req = SessionRequest {
             snap,
             readable,
-            stop: Arc::new(|| Ok(())),
+            stop: Arc::new(stop),
             max_memory: opts.max_memory_bytes,
-            no_cache: false,
+            memory_parent,
+            no_cache: opts.no_cache,
         };
-        let Some(t) = reasoner.owl_ql_tbox(&req)? else {
+        let Some(t) = reasoner.owl_ql_tbox_guarded(&req)? else {
             return Ok(None);
         };
         Ok(Some(serde_json::json!({
@@ -702,6 +1057,11 @@ impl Dataset {
     /// Current read snapshot.
     pub fn snapshot(&self) -> Arc<Snapshot> {
         self.inner.store.snapshot()
+    }
+
+    /// The shared query memory pool attached to this dataset, if any.
+    pub fn pool(&self) -> Option<&Arc<crate::sparql::pool::QueryPool>> {
+        self.inner.pool.as_ref()
     }
 
     // ------------------------------------------------------------------ loading ------
@@ -1548,6 +1908,11 @@ impl Transaction<'_> {
         self.insert(t.as_ref().in_graph(GraphNameRef::DefaultGraph))
     }
 
+    /// Stage prefixes to be persisted jointly with this transaction's commit.
+    pub(crate) fn stage_prefixes(&mut self, prefixes: BTreeMap<String, String>) {
+        self.txn.stage_prefixes(prefixes);
+    }
+
     /// Remove a quad; blank nodes are matched by the labels this store hands out
     /// (`find` results) or by labels inserted earlier in this transaction.
     pub fn remove(&mut self, quad: QuadRef<'_>) -> Result<bool> {
@@ -2206,6 +2571,66 @@ mod tests {
     use super::*;
     use crate::io::RdfFormat;
     use oxrdf::{Literal, NamedNodeRef};
+
+    #[cfg(feature = "reasoning")]
+    #[test]
+    fn journal_retirement_wakes_readers_after_publication() {
+        use crate::sparql::pool::{GRANULE, QueryPool};
+        use std::sync::mpsc;
+
+        let dir = tempfile::tempdir().unwrap();
+        drop(Dataset::open(dir.path()).unwrap());
+        std::fs::write(
+            dir.path().join("reasoning-imports.json"),
+            r#"{"format":1,"imports":["urn:import"],"publishing":[]}"#,
+        )
+        .unwrap();
+        let pool = QueryPool::new(16 << 20);
+        let ds = Dataset::open_with(
+            dir.path(),
+            DatasetOptions {
+                pool: Some(pool.clone()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let state = ds.state();
+        let record = ReasoningRecord {
+            fetched_imports: vec!["urn:import".into()],
+            ..Default::default()
+        };
+        let run = state.pending_imports.lock().prepare_run();
+        let bytes = reasoning_strings_bytes(1, record.fetched_imports.iter().map(String::capacity));
+        let memory = RecordedReasoning::reserve(Some(&pool), bytes).unwrap();
+        // Only releasing a journal link or its payload makes the waiter fit.
+        let _blocker = pool
+            .work_parent()
+            .reserve(pool.capacity() - GRANULE - pool.granted() + 1)
+            .unwrap();
+        let (seen, observed) = mpsc::channel();
+        let reader = ds.clone();
+        let _ticket = pool.enter(
+            GRANULE,
+            Some(Arc::new(move || {
+                // A blocking reasoning_record() would deadlock inside the write lock.
+                let record = reader
+                    .state()
+                    .reasoning
+                    .try_read()
+                    .and_then(|r| r.value.clone());
+                let _ = seen.send(record.map(|r| r.fetched_imports));
+            })),
+        );
+        state
+            .set_reasoning_admitted(record, memory, Vec::new(), run)
+            .unwrap();
+        assert_eq!(
+            observed
+                .try_recv()
+                .expect("journal release did not wake waiter"),
+            Some(vec!["urn:import".into()])
+        );
+    }
 
     #[test]
     fn a_newer_origin_file_is_ignored() {

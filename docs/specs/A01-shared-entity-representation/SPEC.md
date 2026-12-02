@@ -16,7 +16,7 @@ preserves those descriptions while allowing a reviewed, reproducible current vie
 This application profile defines a small common entity model, typed relationships,
 identifier scopes, resolution inputs and evolution policies. Software, organization,
 place, event and aggregate-observation examples prove that the common contract works
-across domains. These examples are a bounded reference corpus, not comprehensive
+across domains. These examples are a bounded reference corpus, not an exhaustive
 ontologies, automatic entity matching or operational domain products.
 
 The profile uses ordinary RDF, SHACL and SPARQL. It reuses [C25](../C25-evidence-and-assessments.md)
@@ -32,7 +32,7 @@ last-writer-wins truth, or automatic `owl:sameAs`. F16 equality representatives,
 RDF datatype and an ontology object API are not prerequisites. Resource authoring and
 offline replay do not wait for unfinished managed runtimes.
 
-Full feed connectors, comprehensive corporate ownership, hardware applicability,
+Full feed connectors, exhaustive corporate ownership, hardware applicability,
 clinical records, operational public-health workflows, forecasts and new UI screens
 are outside this scope. Aggregate health examples make no clinical recommendation.
 A later operational health package requires separate domain and expert validation.
@@ -488,7 +488,7 @@ with `README.md`, `manifest.json`, `cases.json`, `raw/`, `valid/`, `invalid/` an
 The `../../../crates/sparkles/src/shared_entity.rs` resource accessor follows
 existing explicit profile selection without opening or modifying a dataset. It is
 exposed from `../../../crates/sparkles/src/lib.rs`. The
-`../../../crates/sparkles/tests/shared_entity_profile.rs` integration test validates
+`../../../crates/sparkles/tests/integration/shared_entity_profile.rs` integration test validates
 manifest digests, unknown-version refusal, shapes, query bindings and nonassertion.
 Adding an accessor requires the ordinary additive API policy checks.
 
@@ -497,13 +497,13 @@ Phase 2 provides a private example under the
 `resolution.rs`, `evolution.rs`, `output.rs` and a `mod.rs`, invoked by
 `../../../crates/sparkles/examples/shared_entity_replay.rs`. Keep reusable helper code
 private until an API requirement is adopted. Integration tests in
-`../../../crates/sparkles/tests/shared_entity_replay.rs` consume the independent oracle.
+`../../../crates/sparkles/tests/integration/shared_entity_replay.rs` consume the independent oracle.
 Reuse the existing software-inventory fixture's immutable supplied source bytes and
 identity boundaries through an explicit versioned mapping. Do not copy its offline
 fixture IDs into C25 admitted identities or expand matcher scope implicitly.
 
-During iteration run `mbx test -p sparkles --test shared_entity_profile` and its
-`--features shacl` variant. Phase 2 adds `mbx test -p sparkles --test shared_entity_replay`.
+During iteration run `mbx test -p sparkles --test integration -- shared_entity_profile::` and its
+`--features shacl` variant. Phase 2 adds `mbx test -p sparkles --test integration -- shared_entity_replay::`.
 Validate the pinned Boxington version first. Resource-only work needs independent
 resource/oracle review, `python3 scripts/check-doc-paths.py --code`, formatting and the
 relevant tests. Before reporting an implementation phase complete, run `scripts/ci.sh`

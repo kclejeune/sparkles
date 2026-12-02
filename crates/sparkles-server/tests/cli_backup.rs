@@ -1,8 +1,10 @@
 //! `sparkles backup`: the legacy N-Quads dump (`--loc DB --out DIR`, no subcommand)
-//! next to the backup-repository subcommands, and `sparkles repo`, run as the real
-//! binary against `fs` and `memory://` repositories in temporary directories.
+//! next to the backup-repository subcommands, including both repository management
+//! spellings, run as the real binary against repositories in temporary directories.
 
 #![cfg(feature = "backup")]
+
+mod common;
 
 use serde_json::Value as J;
 use std::io::{Read, Write};
@@ -29,7 +31,7 @@ fn private_key(path: &Path, bytes: &[u8]) {
 
 #[test]
 #[cfg(not(feature = "backup-encryption"))]
-fn encrypted_commands_refuse_before_provider_access_in_default_builds() {
+fn backup_repo_refuses_encryption_before_provider_access() {
     let home = tempfile::tempdir().unwrap();
     let h = home.path();
     let repo = h.join("encrypted");
@@ -51,8 +53,11 @@ fn encrypted_commands_refuse_before_provider_access_in_default_builds() {
     );
     assert!(stderr(&o).contains("backup-encryption"));
     assert!(!repo.exists());
-    let o = expect(h, &["repo", "key", "list", "--repo", "enc"], 1);
-    assert!(stderr(&o).contains("backup-encryption"));
+    let legacy = expect(h, &["repo", "key", "list", "--repo", "enc"], 1);
+    let nested = expect(h, &["backup", "repo", "key", "list", "--repo", "enc"], 1);
+    assert!(stderr(&legacy).contains("backup-encryption"));
+    assert_eq!(legacy.stdout, nested.stdout);
+    assert_eq!(legacy.stderr, nested.stderr);
 }
 
 #[test]
@@ -66,6 +71,8 @@ fn encrypted_configuration_is_rejected_by_the_server_without_opening_it() {
         h,
         &[
             "serve",
+            "--port",
+            "0",
             "--data",
             s(&h.join("data")),
             "--backup-config",
@@ -544,7 +551,11 @@ fn sparkles(home: &Path) -> Command {
     c.env("HOME", home)
         .env("XDG_CONFIG_HOME", home.join("config"))
         .env("XDG_CACHE_HOME", home.join("cache"))
-        .env_remove("SPARKLES_BACKUP_CONFIG");
+        .env_remove("SPARKLES_BACKUP_CONFIG")
+        .env_remove("SPARKLES_GROUP_COMMIT")
+        .env_remove("RUST_BACKTRACE")
+        .env_remove("RUST_LIB_BACKTRACE")
+        .env_remove("SPARKLES_GEO_CRS");
     c
 }
 
@@ -587,6 +598,46 @@ fn json_of(o: &Output) -> J {
 
 fn s(p: &Path) -> &str {
     p.to_str().unwrap()
+}
+
+#[test]
+fn backup_repo_report_parity() {
+    let home = tempfile::tempdir().unwrap();
+    let h = home.path();
+    let config = tempfile::NamedTempFile::new_in(h).unwrap();
+    let config_text = b"version = 1\n";
+    std::fs::write(config.path(), config_text).unwrap();
+    let config_path = s(config.path());
+    let ambient = h.join("ambient.toml");
+    std::fs::write(&ambient, "invalid backup config").unwrap();
+    let run_repo = |prefix: &[&str], args: &[&str]| {
+        sparkles(h)
+            .env("SPARKLES_BACKUP_CONFIG", &ambient)
+            .args(prefix)
+            .args(args)
+            .args(["--backup-config", config_path])
+            .output()
+            .unwrap()
+    };
+    for (args, code) in [
+        (&["list"][..], 0),
+        (&["list", "--json"][..], 0),
+        (&["show", "missing"][..], 1),
+    ] {
+        let legacy = run_repo(&["repo"], args);
+        let nested = run_repo(&["backup", "repo"], args);
+        assert_eq!(legacy.status.code(), Some(code), "{}", stderr(&legacy));
+        assert_eq!(legacy.status, nested.status, "{}", stderr(&nested));
+        assert_eq!(legacy.stdout, nested.stdout, "{args:?}");
+        assert_eq!(legacy.stderr, nested.stderr, "{args:?}");
+        if args.contains(&"--json") {
+            assert_eq!(
+                json_of(&legacy),
+                serde_json::json!({"config": config_path, "repositories": []})
+            );
+        }
+    }
+    assert_eq!(std::fs::read(config.path()).unwrap(), config_text);
 }
 
 fn file_url(p: &Path) -> String {
@@ -1481,6 +1532,84 @@ fn offline_policy_run_backs_up_selected_datasets_and_skips_unchanged() {
 }
 
 #[test]
+fn offline_policy_runs_apply_the_licence_gate_to_each_capture() {
+    let home = tempfile::tempdir().unwrap();
+    let h = home.path();
+    let data = h.join("catalog");
+    {
+        let catalog = sparkles::Catalog::open(&data, Default::default()).unwrap();
+        for dataset in ["first", "second"] {
+            catalog
+                .create(dataset, &Default::default())
+                .unwrap()
+                .update("INSERT DATA { <urn:s> <urn:p> 1 }")
+                .unwrap();
+        }
+    }
+    let config = h.join("backup.toml");
+    let repo = h.join("repo");
+    std::fs::write(&config, format!(
+        "version=1\n[repositories.local]\ntype='fs'\npath='{}'\n[policies.manual]\nrepository='local'\ndatasets=['*']\nschedule='every 1h'\nskip_unchanged=false\n",
+        repo.display(),
+    )).unwrap();
+    let license = |terms| {
+        let stamp = serde_json::json!({"by": "test", "at": "2026-01-01T00:00:00Z"});
+        let resources = ["first", "second"].map(|dataset| {
+            serde_json::json!({
+                "id": dataset, "kind": "dataset", "title": dataset, "dataset": dataset,
+                "license": terms, "created": stamp, "modified": stamp,
+            })
+        });
+        std::fs::write(
+            data.join("resources.json"),
+            serde_json::json!({"format": 1, "resources": resources}).to_string(),
+        )
+        .unwrap();
+    };
+    let run = |policy, exit| {
+        expect(
+            h,
+            &[
+                "backup",
+                "policy",
+                "run",
+                "manual",
+                "--data",
+                s(&data),
+                "--backup-config",
+                s(&config),
+                "--license-policy",
+                policy,
+                "--json",
+            ],
+            exit,
+        )
+    };
+    license("CC-BY-NC-4.0");
+    let refused = run("enforce", 1);
+    assert!(
+        json_of(&refused)["datasets"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|d| {
+                d["result"] == "failed"
+                    && d["reason"]
+                        .as_str()
+                        .unwrap()
+                        .contains("license-policy-refused")
+            })
+    );
+    let warned = run("warn", 0);
+    assert_eq!(stderr(&warned).matches("license-policy-warning").count(), 1);
+    assert_eq!(json_of(&warned)["result"], "ok");
+    license("CC0-1.0");
+    let allowed = run("enforce", 0);
+    assert_eq!(json_of(&allowed)["result"], "ok");
+    assert!(!stderr(&allowed).contains("license-policy-"));
+}
+
+#[test]
 fn offline_policy_run_rejects_missing_catalog_and_reports_backup_failures() {
     let home = tempfile::tempdir().unwrap();
     let h = home.path();
@@ -1632,27 +1761,23 @@ fn memory_repositories() {
 
 /// A server on a data directory, stopped when dropped.
 struct Server {
-    child: Child,
+    _child: common::ServerProcess,
     port: u16,
 }
 
 impl Server {
     fn start(data: &Path) -> Server {
-        let port = std::net::TcpListener::bind("127.0.0.1:0")
-            .unwrap()
-            .local_addr()
-            .unwrap()
-            .port();
-        let child = Command::new(BIN)
-            .args(["serve", "--host", "127.0.0.1", "--port", &port.to_string()])
-            .arg("--data")
-            .arg(data)
-            .env_remove("SPARKLES_BACKUP_CONFIG")
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .unwrap();
-        let s = Server { child, port };
+        let (child, port) = common::ServerProcess::start(
+            common::serve()
+                .arg("--data")
+                .arg(data)
+                .env_remove("SPARKLES_BACKUP_CONFIG"),
+            &data.with_extension("server.log"),
+        );
+        let s = Server {
+            _child: child,
+            port,
+        };
         let t0 = Instant::now();
         while s.try_get("/$/ready").is_none() {
             assert!(
@@ -1678,13 +1803,6 @@ impl Server {
     fn get(&self, path: &str) -> J {
         let body = self.try_get(path).unwrap_or_else(|| panic!("GET {path}"));
         serde_json::from_str(&body).unwrap()
-    }
-}
-
-impl Drop for Server {
-    fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
     }
 }
 

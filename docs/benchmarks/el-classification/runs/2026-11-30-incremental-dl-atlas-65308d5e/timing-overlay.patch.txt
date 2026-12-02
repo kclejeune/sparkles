@@ -1,0 +1,1156 @@
+diff --git a/crates/sparkles-owl/examples/wc1725_incremental_bench.rs b/crates/sparkles-owl/examples/wc1725_incremental_bench.rs
+new file mode 100644
+index 00000000..bab9d6cc
+--- /dev/null
++++ b/crates/sparkles-owl/examples/wc1725_incremental_bench.rs
+@@ -0,0 +1,1150 @@
++//! Isolated timing-only and parity-checking benchmark harness for Wave C item 1725
++//! (benchmark-host confirmation of incremental native DL classification from item 753).
++//!
++//! This example preserves current production [`Limits::default`] (no prototype switches)
++//! and separates exhaustive correctness/parity verification (`--mode check`) from clean,
++//! uncontaminated timing measurements (`--mode kept` and `--mode fresh`).
++//!
++//! ```text
++//! wc1725_incremental_bench --mode check|kept|fresh
++//!     [--threads N] [--edits N] [--seed N] [--abox] [--eager] [--el-only]
++//!     [--edit-ofn AXIOM]... [--expect-removal-fallback]
++//!     [--] INPUT
++//! ```
++//!
++//! Modes:
++//! - `check`: runs cold classification, then for each selected edit checks exact parity
++//!   of taxonomy, `consistent`, `consistency`, `complete`, `complete_for_taken`,
++//!   `incomplete`, `excluded`, and execution tier/fallback receipts between:
++//!   (a) kept removal vs fresh full classification on the same removed ontology, and
++//!   (b) kept return vs the initial cold classification. Never used for timing claims.
++//! - `kept`: runs cold classification followed by the selected kept removals and returns
++//!   with zero fresh classifiers and zero parity assertions inside the process. Records
++//!   cold baseline, first edit separately, per-edit timings and receipts, and keeps
++//!   classifier memory (`Stats::memory`, `Stats::peak_memory`) strictly distinct from
++//!   OS process resident memory (`/proc/self/status` `VmRSS` / `VmHWM`).
++//! - `fresh`: runs a clean fresh full classification of the initial ontology followed by
++//!   clean fresh full classifications of each selected removed ontology in isolation.
++
++#![recursion_limit = "256"]
++
++use serde_json::{Value, json};
++use sparkles_owl::classify::{
++    Classification, Classifier, Consistency, Excluded, Expansion, Gap, Limits, Stats, Tier,
++};
++use sparkles_owl::model::AxiomKind;
++use sparkles_owl::{Axiom, ofn_read};
++use std::collections::BTreeMap;
++use std::path::Path;
++use std::time::{Duration, Instant};
++
++#[global_allocator]
++static GLOBAL: sparkles_alloc::Mimalloc = sparkles_alloc::Mimalloc;
++
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++enum Mode {
++    Check,
++    Kept,
++    Fresh,
++}
++
++impl Mode {
++    fn as_str(self) -> &'static str {
++        match self {
++            Mode::Check => "check",
++            Mode::Kept => "kept",
++            Mode::Fresh => "fresh",
++        }
++    }
++}
++
++fn ms(d: Duration) -> f64 {
++    d.as_secs_f64() * 1e3
++}
++
++/// Current `VmRSS` and peak `VmHWM` in bytes from `/proc/self/status`, or `(0, 0)` where
++/// unavailable.
++fn resident() -> (u64, u64) {
++    let status = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
++    let field = |name: &str| {
++        status
++            .lines()
++            .find_map(|l| l.strip_prefix(name))
++            .and_then(|v| v.trim().trim_end_matches("kB").trim().parse::<u64>().ok())
++            .map_or(0, |kb| kb * 1024)
++    };
++    (field("VmRSS:"), field("VmHWM:"))
++}
++
++/// Resets Linux `VmHWM` to current `VmRSS` via `/proc/self/clear_refs`, returning whether
++/// the reset succeeded.
++fn reset_peak() -> bool {
++    std::fs::write("/proc/self/clear_refs", "5").is_ok()
++}
++
++fn consistency_str(c: Consistency) -> &'static str {
++    match c {
++        Consistency::Consistent => "consistent",
++        Consistency::Inconsistent => "inconsistent",
++        Consistency::Unknown => "unknown",
++    }
++}
++
++/// Derives the actual execution tier and any tier/bound fallback markers from public
++/// classification receipts without relying on prototype instrumentation.
++fn derive_execution_tier(s: &Stats, limits: &Limits) -> (&'static str, Vec<&'static str>) {
++    let mut fallbacks = Vec::new();
++    if limits.el_only && s.tier != Tier::El {
++        fallbacks.push("el_only");
++    }
++    if s.horn_over_budget {
++        fallbacks.push("horn_over_budget");
++    }
++    if s.dl_attempt_over {
++        fallbacks.push("dl_attempt_over");
++    }
++    if s.dl_counting_over {
++        fallbacks.push("dl_counting_over");
++    }
++    if s.dl_rooted_over {
++        fallbacks.push("dl_rooted_over");
++    }
++    if s.dl_rooted_declined {
++        fallbacks.push("dl_rooted_declined");
++    }
++    if s.dl_over_budget
++        && !s.dl_attempt_over
++        && !s.dl_counting_over
++        && !s.dl_rooted_over
++        && !s.dl_rooted_declined
++    {
++        fallbacks.push("dl_over_budget_other");
++    }
++
++    let actual_tier = if limits.el_only || s.horn_over_budget {
++        "el"
++    } else if s.dl_attempt_over
++        || (s.dl_over_budget && s.dl_contexts == 0 && s.clauses == 0 && s.tier == Tier::Disjunctive)
++    {
++        "horn"
++    } else if s.tier == Tier::Disjunctive || s.dl_contexts > 0 || s.clauses > 0 {
++        "disjunctive"
++    } else if s.tier == Tier::Horn || s.conjunctions > 0 {
++        "horn"
++    } else {
++        s.tier.as_str()
++    };
++
++    (actual_tier, fallbacks)
++}
++
++fn summarize_excluded(excluded: &[Excluded]) -> Value {
++    let outside = excluded
++        .iter()
++        .filter(|e| matches!(e.gap, Gap::Outside { .. }))
++        .count();
++    let mut partial: BTreeMap<&str, usize> = BTreeMap::new();
++    let mut partial_total = 0usize;
++    for e in excluded {
++        if let Gap::Partial(why) = e.gap {
++            *partial.entry(why).or_default() += 1;
++            partial_total += 1;
++        }
++    }
++    json!({
++        "total": excluded.len(),
++        "outside": outside,
++        "partial_total": partial_total,
++        "partial_reasons": partial,
++    })
++}
++
++fn receipt_json(
++    out: &Classification,
++    excluded: &[Excluded],
++    limits: &Limits,
++    execution_role: &str,
++) -> Value {
++    let s = &out.stats;
++    let (actual_tier, tier_fallbacks) = derive_execution_tier(s, limits);
++    let execution_mode = match execution_role {
++        "cold" => "cold_full",
++        "fresh" => "fresh_full",
++        _ if s.incremental => "incremental_kept",
++        _ => "incremental_fallback_full_rebuild",
++    };
++    json!({
++        "execution_role": execution_role,
++        "execution_mode": execution_mode,
++        "incremental": s.incremental,
++        "required_tier": s.tier.as_str(),
++        "actual_tier": actual_tier,
++        "tier_fallbacks": tier_fallbacks,
++        "consistent": out.consistent,
++        "consistency": consistency_str(out.consistency),
++        "complete": out.complete,
++        "complete_for_taken": out.complete_for_taken,
++        "incomplete_count": out.incomplete.len(),
++        "excluded": summarize_excluded(excluded),
++        "classes": out.taxonomy.classes().count(),
++        "nodes": out.taxonomy.nodes().len(),
++        "unsatisfiable": out.taxonomy.unsatisfiable().count(),
++        "contexts": s.contexts,
++        "cleared": s.cleared,
++        "conclusions": s.conclusions,
++        "conjunctions": s.conjunctions,
++        "clauses": s.clauses,
++        "dl_contexts": s.dl_contexts,
++        "dl_stored": s.dl_stored,
++        "dl_work": s.dl_work,
++        "dl_tests": s.dl_tests,
++        "dl_tests_held": s.dl_tests_held,
++        "worlds_run": s.worlds_run,
++        "worlds_reused": s.worlds_reused,
++        "outside_el": {
++            "horn": s.outside_el.horn,
++            "disjunctive": s.outside_el.disjunctive,
++            "global": s.outside_el.global,
++            "taken": s.outside_el.taken,
++        },
++        "fallback_flags": {
++            "horn_over_budget": s.horn_over_budget,
++            "dl_over_budget": s.dl_over_budget,
++            "dl_counting_over": s.dl_counting_over,
++            "dl_attempt_over": s.dl_attempt_over,
++            "dl_rooted_over": s.dl_rooted_over,
++            "dl_rooted_declined": s.dl_rooted_declined,
++            "coverage_over": s.coverage_over,
++            "coverage_stopped": s.coverage_stopped,
++        },
++    })
++}
++
++fn steps_ms(s: &Stats) -> [f64; 4] {
++    [ms(s.index), ms(s.saturation), ms(s.taxonomy), ms(s.marking)]
++}
++
++fn spread(mut v: Vec<f64>) -> Value {
++    if v.is_empty() {
++        return json!({
++            "count": 0,
++            "median": 0.0,
++            "min": 0.0,
++            "max": 0.0,
++            "p95": 0.0,
++        });
++    }
++    v.sort_by(|a, b| a.total_cmp(b));
++    let n = v.len();
++    let median = v[n / 2];
++    let p95_idx = ((n - 1) * 95) / 100;
++    json!({
++        "count": n,
++        "median": median,
++        "min": v[0],
++        "max": v[n - 1],
++        "p95": v[p95_idx],
++    })
++}
++
++fn median_steps(steps: &[[f64; 4]]) -> [f64; 4] {
++    if steps.is_empty() {
++        return [0.0; 4];
++    }
++    let mut out = [0.0; 4];
++    for i in 0..4 {
++        let mut col: Vec<f64> = steps.iter().map(|s| s[i]).collect();
++        col.sort_by(|a, b| a.total_cmp(b));
++        out[i] = col[col.len() / 2];
++    }
++    out
++}
++
++/// Extracts `Prefix(...)` header lines from an OFN document so single-axiom `--edit-ofn`
++/// arguments parse with the exact same prefixes as the input ontology.
++fn extract_ofn_prefixes(text: &str) -> String {
++    let mut out = String::new();
++    for line in text.lines() {
++        let trimmed = line.trim();
++        if trimmed.starts_with("Prefix(") {
++            out.push_str(trimmed);
++            out.push('\n');
++        } else if trimmed.starts_with("Ontology(") {
++            break;
++        }
++    }
++    out
++}
++
++/// Resolves an explicit OFN axiom string against `held`, returning its exact index in
++/// `held` or panicking with a clear diagnostic if missing.
++fn resolve_edit_ofn(prefixes: &str, edit_ofn: &str, held: &[Axiom]) -> usize {
++    let wrapped = format!("{prefixes}Ontology(\n{edit_ofn}\n)\n");
++    let doc = ofn_read::parse(&wrapped)
++        .unwrap_or_else(|e| panic!("failed to parse --edit-ofn `{edit_ofn}`: {e}"));
++    assert_eq!(
++        doc.axioms.len(),
++        1,
++        "--edit-ofn must parse to exactly one axiom, got {} for `{edit_ofn}`",
++        doc.axioms.len()
++    );
++    let target = &doc.axioms[0].kind;
++    held.iter()
++        .position(|a| &a.kind == target)
++        .unwrap_or_else(|| panic!("--edit-ofn axiom not found in input ontology: `{edit_ofn}`"))
++}
++
++/// Selects edit indices either via the exact xorshift64 seeded rule of
++/// `examples/incremental_classify.rs` or via explicit `--edit-ofn` axioms.
++fn select_edits(
++    text: &str,
++    held: &[Axiom],
++    abox: bool,
++    edits: usize,
++    raw_seed: u64,
++    edit_ofns: &[String],
++) -> (Vec<usize>, &'static str) {
++    if !edit_ofns.is_empty() {
++        let prefixes = extract_ofn_prefixes(text);
++        let indices = edit_ofns
++            .iter()
++            .map(|ax| resolve_edit_ofn(&prefixes, ax, held))
++            .collect();
++        return (indices, "explicit_ofn");
++    }
++
++    let candidates: Vec<usize> = held
++        .iter()
++        .enumerate()
++        .filter(|(_, a)| {
++            if abox {
++                matches!(
++                    a.kind,
++                    AxiomKind::ClassAssertion(..)
++                        | AxiomKind::ObjectPropertyAssertion(..)
++                        | AxiomKind::DataPropertyAssertion(..)
++                        | AxiomKind::SameIndividual(_)
++                )
++            } else {
++                matches!(
++                    a.kind,
++                    AxiomKind::SubClassOf(..)
++                        | AxiomKind::EquivalentClasses(_)
++                        | AxiomKind::DisjointClasses(_)
++                )
++            }
++        })
++        .map(|(i, _)| i)
++        .collect();
++
++    let mut seed = raw_seed | 1;
++    let mut next = || {
++        seed ^= seed << 13;
++        seed ^= seed >> 7;
++        seed ^= seed << 17;
++        seed
++    };
++
++    let mut indices = Vec::with_capacity(edits);
++    for _ in 0..edits {
++        if candidates.is_empty() {
++            break;
++        }
++        indices.push(candidates[next() as usize % candidates.len()]);
++    }
++    (indices, "seeded")
++}
++
++fn axiom_kind_tag(kind: &AxiomKind) -> &'static str {
++    match kind {
++        AxiomKind::SubClassOf(..) => "SubClassOf",
++        AxiomKind::EquivalentClasses(_) => "EquivalentClasses",
++        AxiomKind::DisjointClasses(_) => "DisjointClasses",
++        AxiomKind::ClassAssertion(..) => "ClassAssertion",
++        AxiomKind::ObjectPropertyAssertion(..) => "ObjectPropertyAssertion",
++        AxiomKind::DataPropertyAssertion(..) => "DataPropertyAssertion",
++        AxiomKind::SameIndividual(_) => "SameIndividual",
++        AxiomKind::HasKey(..) => "HasKey",
++        _ => "Other",
++    }
++}
++
++fn check_parity(
++    got: &Classification,
++    got_excluded: &[Excluded],
++    want: &Classification,
++    want_excluded: &[Excluded],
++    limits: &Limits,
++) -> (bool, Value) {
++    let taxonomy_equal = got.taxonomy == want.taxonomy;
++    let consistent_equal = got.consistent == want.consistent;
++    let consistency_equal = got.consistency == want.consistency;
++    let complete_equal = got.complete == want.complete;
++    let complete_for_taken_equal = got.complete_for_taken == want.complete_for_taken;
++    let incomplete_equal = got.incomplete == want.incomplete;
++    let excluded_equal = got_excluded == want_excluded;
++    let required_tier_equal = got.stats.tier == want.stats.tier;
++    let (got_actual, got_fb) = derive_execution_tier(&got.stats, limits);
++    let (want_actual, want_fb) = derive_execution_tier(&want.stats, limits);
++    let actual_tier_equal = got_actual == want_actual;
++    let tier_fallbacks_equal = got_fb == want_fb;
++
++    let all_ok = taxonomy_equal
++        && consistent_equal
++        && consistency_equal
++        && complete_equal
++        && complete_for_taken_equal
++        && incomplete_equal
++        && excluded_equal
++        && required_tier_equal
++        && actual_tier_equal
++        && tier_fallbacks_equal;
++
++    let report = json!({
++        "ok": all_ok,
++        "taxonomy_equal": taxonomy_equal,
++        "consistent_equal": consistent_equal,
++        "consistency_equal": consistency_equal,
++        "complete_equal": complete_equal,
++        "complete_for_taken_equal": complete_for_taken_equal,
++        "incomplete_equal": incomplete_equal,
++        "excluded_equal": excluded_equal,
++        "required_tier_equal": required_tier_equal,
++        "actual_tier_equal": actual_tier_equal,
++        "tier_fallbacks_equal": tier_fallbacks_equal,
++    });
++    (all_ok, report)
++}
++
++fn limits_snapshot(limits: &Limits, eager: bool) -> Value {
++    json!({
++        "threads": limits.threads,
++        "expansion": if eager { "eager" } else { "cautious" },
++        "el_only": limits.el_only,
++        "coverage": limits.coverage,
++        "strict": limits.strict,
++        "partial": limits.partial,
++        "max_memory": limits.max_memory,
++        "dl_work": limits.dl_work,
++        "dl_attempt_work": limits.dl_attempt_work,
++        "dl_attempt_width": limits.dl_attempt_width,
++        "production_defaults_preserved": !limits.el_only
++            && limits.coverage
++            && !limits.strict
++            && !limits.partial
++            && limits.max_memory.is_none()
++            && limits.dl_work.is_none()
++            && limits.dl_attempt_work.is_none()
++            && limits.dl_attempt_width.is_none(),
++    })
++}
++
++struct RunConfig<'a> {
++    input_name: &'a str,
++    parse_ms: f64,
++    after_parse_rss: u64,
++    after_parse_hwm: u64,
++    held: &'a [Axiom],
++    selected: &'a [usize],
++    selection_mode: &'a str,
++    raw_seed: u64,
++    abox: bool,
++    eager: bool,
++    expect_removal_fallback: bool,
++    limits: &'a Limits,
++}
++
++fn run_check(cfg: &RunConfig<'_>) -> bool {
++    let input_name = cfg.input_name;
++    let held = cfg.held;
++    let selected = cfg.selected;
++    let selection_mode = cfg.selection_mode;
++    let raw_seed = cfg.raw_seed;
++    let abox = cfg.abox;
++    let eager = cfg.eager;
++    let expect_removal_fallback = cfg.expect_removal_fallback;
++    let limits = cfg.limits;
++    let mut kept = Classifier::of(held);
++    let cold = kept.classify(limits).expect("cold classification");
++    let cold_excluded = kept.excluded();
++    let cold_receipt = receipt_json(&cold, &cold_excluded, limits, "cold");
++
++    let mut all_ok = true;
++    let mut incremental_runs = 0usize;
++    let mut fallback_runs = 0usize;
++    let mut removal_fallbacks = 0usize;
++    let mut return_fallbacks = 0usize;
++    let mut edit_reports = Vec::with_capacity(selected.len());
++
++    for (edit_idx, &at) in selected.iter().enumerate() {
++        let axiom = &held[at];
++        let kind_tag = axiom_kind_tag(&axiom.kind);
++
++        // Removal
++        kept.remove([axiom]);
++        let out_rem = kept.classify(limits).expect("kept removal");
++        let kept_rem_excluded = kept.excluded();
++        if out_rem.stats.incremental {
++            incremental_runs += 1;
++        } else {
++            fallback_runs += 1;
++            removal_fallbacks += 1;
++        }
++
++        let rest: Vec<Axiom> = held
++            .iter()
++            .enumerate()
++            .filter(|(i, _)| *i != at)
++            .map(|(_, a)| a.clone())
++            .collect();
++        let mut fresh = Classifier::of(&rest);
++        let want_rem = fresh.classify(limits).expect("fresh removal");
++        let fresh_rem_excluded = fresh.excluded();
++
++        let (rem_ok, rem_parity) = check_parity(
++            &out_rem,
++            &kept_rem_excluded,
++            &want_rem,
++            &fresh_rem_excluded,
++            limits,
++        );
++        if !rem_ok {
++            all_ok = false;
++        }
++        let rem_kept_receipt = receipt_json(&out_rem, &kept_rem_excluded, limits, "removal");
++        let rem_fresh_receipt = receipt_json(&want_rem, &fresh_rem_excluded, limits, "fresh");
++        drop(want_rem);
++        drop(fresh);
++        drop(out_rem);
++
++        // Return
++        kept.add([axiom]);
++        let out_ret = kept.classify(limits).expect("kept return");
++        let kept_ret_excluded = kept.excluded();
++        if out_ret.stats.incremental {
++            incremental_runs += 1;
++        } else {
++            fallback_runs += 1;
++            return_fallbacks += 1;
++        }
++        let (ret_ok, ret_parity) =
++            check_parity(&out_ret, &kept_ret_excluded, &cold, &cold_excluded, limits);
++        if !ret_ok {
++            all_ok = false;
++        }
++        let ret_kept_receipt = receipt_json(&out_ret, &kept_ret_excluded, limits, "return");
++        drop(out_ret);
++
++        edit_reports.push(json!({
++            "edit_index": edit_idx,
++            "axiom_index": at,
++            "axiom_kind": kind_tag,
++            "removal_parity": rem_parity,
++            "return_parity": ret_parity,
++            "removal_kept_receipt": rem_kept_receipt,
++            "removal_fresh_receipt": rem_fresh_receipt,
++            "return_kept_receipt": ret_kept_receipt,
++        }));
++    }
++
++    let fallback_expectation_ok =
++        !expect_removal_fallback || (!selected.is_empty() && removal_fallbacks == selected.len());
++    if !fallback_expectation_ok {
++        all_ok = false;
++    }
++
++    let report = json!({
++        "schema": "wc1725.incremental.v1",
++        "mode": Mode::Check.as_str(),
++        "file": input_name,
++        "axioms": held.len(),
++        "abox": abox,
++        "selection_mode": selection_mode,
++        "seed": raw_seed,
++        "edits_count": selected.len(),
++        "selected_indices": selected,
++        "limits": limits_snapshot(limits, eager),
++        "cold_receipt": cold_receipt,
++        "total_edit_runs": selected.len() * 2,
++        "incremental_runs": incremental_runs,
++        "fallback_runs": fallback_runs,
++        "removal_fallbacks": removal_fallbacks,
++        "return_fallbacks": return_fallbacks,
++        "expect_removal_fallback": expect_removal_fallback,
++        "fallback_expectation_ok": fallback_expectation_ok,
++        "parity_all_ok": all_ok,
++        "edits": edit_reports,
++    });
++    println!("{report}");
++    all_ok
++}
++
++fn run_kept(cfg: &RunConfig<'_>) {
++    let input_name = cfg.input_name;
++    let parse_ms = cfg.parse_ms;
++    let after_parse_rss = cfg.after_parse_rss;
++    let after_parse_hwm = cfg.after_parse_hwm;
++    let held = cfg.held;
++    let selected = cfg.selected;
++    let selection_mode = cfg.selection_mode;
++    let raw_seed = cfg.raw_seed;
++    let abox = cfg.abox;
++    let eager = cfg.eager;
++    let limits = cfg.limits;
++    let t_build = Instant::now();
++    let mut kept = Classifier::of(held);
++    let cold_build_ms = ms(t_build.elapsed());
++
++    let mut clear_refs_ok = reset_peak();
++    let cold_before_rss = resident().0;
++    let t_cold = Instant::now();
++    let cold = kept.classify(limits).expect("cold classification");
++    let cold_ms = ms(t_cold.elapsed());
++    let (cold_after_rss, cold_peak_hwm) = resident();
++    let cold_excluded = kept.excluded();
++    let cold_receipt = receipt_json(&cold, &cold_excluded, limits, "cold");
++    let cold_steps = steps_ms(&cold.stats);
++    let cold_retained_mem = cold.stats.memory;
++    let cold_peak_mem = cold.stats.peak_memory;
++    let cold_tax_mem = cold.stats.taxonomy_memory;
++    drop(cold);
++
++    let mut removal_all_ms = Vec::with_capacity(selected.len());
++    let mut removal_incr_ms = Vec::new();
++    let mut removal_fb_ms = Vec::new();
++    let mut return_all_ms = Vec::with_capacity(selected.len());
++    let mut return_incr_ms = Vec::new();
++    let mut return_fb_ms = Vec::new();
++    let mut cleared_all = Vec::new();
++    let mut kept_steps_all: Vec<[f64; 4]> = Vec::new();
++    let mut restart_steps_all: Vec<[f64; 4]> = Vec::new();
++    let mut incremental_runs = 0usize;
++    let mut fallback_runs = 0usize;
++    let mut removal_fallbacks = 0usize;
++    let mut return_fallbacks = 0usize;
++
++    let mut kept_max_retained = cold_retained_mem;
++    let mut kept_max_peak = cold_peak_mem;
++    let mut kept_final_retained = cold_retained_mem;
++    let mut edits_max_peak_hwm = 0u64;
++    let mut edits_final_rss = cold_after_rss;
++
++    let mut first_edit_json: Option<Value> = None;
++    let mut first_rem_mem = (0usize, 0usize);
++    let mut first_ret_mem = (0usize, 0usize);
++    let mut first_rem_rss = (0u64, 0u64, 0u64);
++    let mut first_ret_rss = (0u64, 0u64, 0u64);
++
++    let mut per_edit = Vec::with_capacity(selected.len());
++
++    for (edit_idx, &at) in selected.iter().enumerate() {
++        let axiom = &held[at];
++        let kind_tag = axiom_kind_tag(&axiom.kind);
++
++        // Removal
++        let t_mut_rem = Instant::now();
++        kept.remove([axiom]);
++        let rem_mutate_ms = ms(t_mut_rem.elapsed());
++
++        clear_refs_ok &= reset_peak();
++        let rem_rss_before = resident().0;
++        let t_rem = Instant::now();
++        let out_rem = kept.classify(limits).expect("kept removal");
++        let rem_ms = ms(t_rem.elapsed());
++        let (rem_rss_after, rem_rss_peak) = resident();
++
++        let rem_steps = steps_ms(&out_rem.stats);
++        let rem_incr = out_rem.stats.incremental;
++        let rem_cleared = out_rem.stats.cleared;
++        let rem_mem = out_rem.stats.memory;
++        let rem_peak = out_rem.stats.peak_memory;
++        let rem_excl = kept.excluded();
++        let rem_receipt = receipt_json(&out_rem, &rem_excl, limits, "removal");
++        drop(out_rem);
++
++        removal_all_ms.push(rem_ms);
++        if rem_incr {
++            incremental_runs += 1;
++            removal_incr_ms.push(rem_ms);
++            cleared_all.push(rem_cleared as f64);
++            kept_steps_all.push(rem_steps);
++        } else {
++            fallback_runs += 1;
++            removal_fallbacks += 1;
++            removal_fb_ms.push(rem_ms);
++            restart_steps_all.push(rem_steps);
++        }
++        kept_max_retained = kept_max_retained.max(rem_mem);
++        kept_max_peak = kept_max_peak.max(rem_peak);
++        edits_max_peak_hwm = edits_max_peak_hwm.max(rem_rss_peak);
++
++        // Return
++        let t_mut_ret = Instant::now();
++        kept.add([axiom]);
++        let ret_mutate_ms = ms(t_mut_ret.elapsed());
++
++        clear_refs_ok &= reset_peak();
++        let ret_rss_before = resident().0;
++        let t_ret = Instant::now();
++        let out_ret = kept.classify(limits).expect("kept return");
++        let ret_ms = ms(t_ret.elapsed());
++        let (ret_rss_after, ret_rss_peak) = resident();
++
++        let ret_steps = steps_ms(&out_ret.stats);
++        let ret_incr = out_ret.stats.incremental;
++        let ret_cleared = out_ret.stats.cleared;
++        let ret_mem = out_ret.stats.memory;
++        let ret_peak = out_ret.stats.peak_memory;
++        let ret_excl = kept.excluded();
++        let ret_receipt = receipt_json(&out_ret, &ret_excl, limits, "return");
++        drop(out_ret);
++
++        return_all_ms.push(ret_ms);
++        if ret_incr {
++            incremental_runs += 1;
++            return_incr_ms.push(ret_ms);
++            cleared_all.push(ret_cleared as f64);
++            kept_steps_all.push(ret_steps);
++        } else {
++            fallback_runs += 1;
++            return_fallbacks += 1;
++            return_fb_ms.push(ret_ms);
++            restart_steps_all.push(ret_steps);
++        }
++        kept_max_retained = kept_max_retained.max(ret_mem);
++        kept_max_peak = kept_max_peak.max(ret_peak);
++        kept_final_retained = ret_mem;
++        edits_max_peak_hwm = edits_max_peak_hwm.max(ret_rss_peak);
++        edits_final_rss = ret_rss_after;
++
++        let edit_entry = json!({
++            "edit_index": edit_idx,
++            "axiom_index": at,
++            "axiom_kind": kind_tag,
++            "removal": {
++                "ms": rem_ms,
++                "mutate_ms": rem_mutate_ms,
++                "steps_ms": rem_steps,
++                "classifier_memory_bytes": {
++                    "retained": rem_mem,
++                    "peak": rem_peak,
++                },
++                "process_rss_bytes": {
++                    "before_rss": rem_rss_before,
++                    "after_rss": rem_rss_after,
++                    "peak_hwm": rem_rss_peak,
++                },
++                "receipt": rem_receipt,
++            },
++            "return": {
++                "ms": ret_ms,
++                "mutate_ms": ret_mutate_ms,
++                "steps_ms": ret_steps,
++                "classifier_memory_bytes": {
++                    "retained": ret_mem,
++                    "peak": ret_peak,
++                },
++                "process_rss_bytes": {
++                    "before_rss": ret_rss_before,
++                    "after_rss": ret_rss_after,
++                    "peak_hwm": ret_rss_peak,
++                },
++                "receipt": ret_receipt,
++            },
++        });
++
++        if edit_idx == 0 {
++            first_rem_mem = (rem_mem, rem_peak);
++            first_ret_mem = (ret_mem, ret_peak);
++            first_rem_rss = (rem_rss_before, rem_rss_after, rem_rss_peak);
++            first_ret_rss = (ret_rss_before, ret_rss_after, ret_rss_peak);
++            first_edit_json = Some(edit_entry.clone());
++        }
++        per_edit.push(edit_entry);
++    }
++
++    let report = json!({
++        "schema": "wc1725.incremental.v1",
++        "mode": Mode::Kept.as_str(),
++        "file": input_name,
++        "axioms": held.len(),
++        "abox": abox,
++        "selection_mode": selection_mode,
++        "seed": raw_seed,
++        "edits_count": selected.len(),
++        "selected_indices": selected,
++        "limits": limits_snapshot(limits, eager),
++        "parse_ms": parse_ms,
++        "cold": {
++            "build_classifier_ms": cold_build_ms,
++            "classify_ms": cold_ms,
++            "steps_ms": cold_steps,
++            "receipt": cold_receipt,
++        },
++        "first_edit": first_edit_json,
++        "total_edit_runs": selected.len() * 2,
++        "incremental_runs": incremental_runs,
++        "fallback_runs": fallback_runs,
++        "removal_fallbacks": removal_fallbacks,
++        "return_fallbacks": return_fallbacks,
++        "removal_ms": spread(removal_all_ms),
++        "removal_incremental_ms": spread(removal_incr_ms),
++        "removal_fallback_ms": spread(removal_fb_ms),
++        "return_ms": spread(return_all_ms),
++        "return_incremental_ms": spread(return_incr_ms),
++        "return_fallback_ms": spread(return_fb_ms),
++        "cleared": spread(cleared_all),
++        "kept_steps_median_ms": median_steps(&kept_steps_all),
++        "restart_steps_median_ms": median_steps(&restart_steps_all),
++        "classifier_memory_bytes": {
++            "cold_retained": cold_retained_mem,
++            "cold_peak": cold_peak_mem,
++            "cold_taxonomy": cold_tax_mem,
++            "first_edit_removal_retained": first_rem_mem.0,
++            "first_edit_removal_peak": first_rem_mem.1,
++            "first_edit_return_retained": first_ret_mem.0,
++            "first_edit_return_peak": first_ret_mem.1,
++            "kept_max_retained": kept_max_retained,
++            "kept_max_peak": kept_max_peak,
++            "kept_final_retained": kept_final_retained,
++        },
++        "process_rss_bytes": {
++            "clear_refs_ok": clear_refs_ok,
++            "after_parse_rss": after_parse_rss,
++            "after_parse_hwm": after_parse_hwm,
++            "cold_before_rss": cold_before_rss,
++            "cold_after_rss": cold_after_rss,
++            "cold_peak_hwm": cold_peak_hwm,
++            "first_edit_removal_before_rss": first_rem_rss.0,
++            "first_edit_removal_after_rss": first_rem_rss.1,
++            "first_edit_removal_peak_hwm": first_rem_rss.2,
++            "first_edit_return_before_rss": first_ret_rss.0,
++            "first_edit_return_after_rss": first_ret_rss.1,
++            "first_edit_return_peak_hwm": first_ret_rss.2,
++            "edits_max_peak_hwm": edits_max_peak_hwm,
++            "edits_final_rss": edits_final_rss,
++        },
++        "edits": per_edit,
++    });
++    println!("{report}");
++}
++
++fn run_fresh(cfg: &RunConfig<'_>) {
++    let input_name = cfg.input_name;
++    let parse_ms = cfg.parse_ms;
++    let after_parse_rss = cfg.after_parse_rss;
++    let after_parse_hwm = cfg.after_parse_hwm;
++    let held = cfg.held;
++    let selected = cfg.selected;
++    let selection_mode = cfg.selection_mode;
++    let raw_seed = cfg.raw_seed;
++    let abox = cfg.abox;
++    let eager = cfg.eager;
++    let limits = cfg.limits;
++    // Clean fresh full classification on the unedited ontology (cold/fresh baseline).
++    let t_cold_build = Instant::now();
++    let mut cold_fresh = Classifier::of(held);
++    let cold_fresh_build_ms = ms(t_cold_build.elapsed());
++
++    let mut clear_refs_ok = reset_peak();
++    let cold_before_rss = resident().0;
++    let t_cold = Instant::now();
++    let cold_out = cold_fresh
++        .classify(limits)
++        .expect("cold fresh classification");
++    let cold_fresh_ms = ms(t_cold.elapsed());
++    let (cold_after_rss, cold_peak_hwm) = resident();
++    let cold_excl = cold_fresh.excluded();
++    let cold_receipt = receipt_json(&cold_out, &cold_excl, limits, "fresh");
++    let cold_steps = steps_ms(&cold_out.stats);
++    let cold_retained_mem = cold_out.stats.memory;
++    let cold_peak_mem = cold_out.stats.peak_memory;
++    let cold_tax_mem = cold_out.stats.taxonomy_memory;
++    drop(cold_out);
++    drop(cold_fresh);
++
++    let mut fresh_all_ms = Vec::with_capacity(selected.len());
++    let mut fresh_steps_all: Vec<[f64; 4]> = Vec::with_capacity(selected.len());
++    let mut fresh_max_retained = 0usize;
++    let mut fresh_max_peak = 0usize;
++    let mut fresh_max_peak_hwm = 0u64;
++    let mut fresh_final_rss = cold_after_rss;
++    let mut first_edit_fresh: Option<Value> = None;
++    let mut per_edit = Vec::with_capacity(selected.len());
++
++    for (edit_idx, &at) in selected.iter().enumerate() {
++        let kind_tag = axiom_kind_tag(&held[at].kind);
++        let rest: Vec<Axiom> = held
++            .iter()
++            .enumerate()
++            .filter(|(i, _)| *i != at)
++            .map(|(_, a)| a.clone())
++            .collect();
++
++        let t_build = Instant::now();
++        let mut fresh = Classifier::of(&rest);
++        let build_ms = ms(t_build.elapsed());
++
++        clear_refs_ok &= reset_peak();
++        let rss_before = resident().0;
++        let t_run = Instant::now();
++        let out = fresh
++            .classify(limits)
++            .expect("fresh removal classification");
++        let run_ms = ms(t_run.elapsed());
++        let (rss_after, rss_peak) = resident();
++
++        let steps = steps_ms(&out.stats);
++        let mem = out.stats.memory;
++        let peak = out.stats.peak_memory;
++        let excl = fresh.excluded();
++        let receipt = receipt_json(&out, &excl, limits, "fresh");
++        drop(out);
++        drop(fresh);
++
++        fresh_all_ms.push(run_ms);
++        fresh_steps_all.push(steps);
++        fresh_max_retained = fresh_max_retained.max(mem);
++        fresh_max_peak = fresh_max_peak.max(peak);
++        fresh_max_peak_hwm = fresh_max_peak_hwm.max(rss_peak);
++        fresh_final_rss = rss_after;
++
++        let entry = json!({
++            "edit_index": edit_idx,
++            "axiom_index": at,
++            "axiom_kind": kind_tag,
++            "build_classifier_ms": build_ms,
++            "classify_ms": run_ms,
++            "steps_ms": steps,
++            "classifier_memory_bytes": {
++                "retained": mem,
++                "peak": peak,
++            },
++            "process_rss_bytes": {
++                "before_rss": rss_before,
++                "after_rss": rss_after,
++                "peak_hwm": rss_peak,
++            },
++            "receipt": receipt,
++        });
++        if edit_idx == 0 {
++            first_edit_fresh = Some(entry.clone());
++        }
++        per_edit.push(entry);
++    }
++
++    let report = json!({
++        "schema": "wc1725.incremental.v1",
++        "mode": Mode::Fresh.as_str(),
++        "file": input_name,
++        "axioms": held.len(),
++        "abox": abox,
++        "selection_mode": selection_mode,
++        "seed": raw_seed,
++        "edits_count": selected.len(),
++        "selected_indices": selected,
++        "limits": limits_snapshot(limits, eager),
++        "parse_ms": parse_ms,
++        "cold_fresh": {
++            "build_classifier_ms": cold_fresh_build_ms,
++            "classify_ms": cold_fresh_ms,
++            "steps_ms": cold_steps,
++            "receipt": cold_receipt,
++        },
++        "first_edit_fresh": first_edit_fresh,
++        "fresh_removal_ms": spread(fresh_all_ms),
++        "fresh_steps_median_ms": median_steps(&fresh_steps_all),
++        "classifier_memory_bytes": {
++            "cold_fresh_retained": cold_retained_mem,
++            "cold_fresh_peak": cold_peak_mem,
++            "cold_fresh_taxonomy": cold_tax_mem,
++            "fresh_removals_max_retained": fresh_max_retained,
++            "fresh_removals_max_peak": fresh_max_peak,
++        },
++        "process_rss_bytes": {
++            "clear_refs_ok": clear_refs_ok,
++            "after_parse_rss": after_parse_rss,
++            "after_parse_hwm": after_parse_hwm,
++            "cold_fresh_before_rss": cold_before_rss,
++            "cold_fresh_after_rss": cold_after_rss,
++            "cold_fresh_peak_hwm": cold_peak_hwm,
++            "fresh_removals_max_peak_hwm": fresh_max_peak_hwm,
++            "fresh_removals_final_rss": fresh_final_rss,
++        },
++        "edits": per_edit,
++    });
++    println!("{report}");
++}
++
++fn main() {
++    let mut mode: Option<Mode> = None;
++    let mut threads = 1usize;
++    let mut edits = 10usize;
++    let mut raw_seed = 7u64;
++    let mut abox = false;
++    let mut eager = false;
++    let mut el_only = false;
++    let mut expect_removal_fallback = false;
++    let mut edit_ofns: Vec<String> = Vec::new();
++    let mut input: Option<String> = None;
++
++    let mut args = std::env::args().skip(1);
++    while let Some(a) = args.next() {
++        let mut number = |flag: &str| {
++            args.next()
++                .and_then(|s| s.parse::<u64>().ok())
++                .unwrap_or_else(|| panic!("{flag} requires an integer"))
++        };
++        match a.as_str() {
++            "--mode" => {
++                mode = match args.next().as_deref() {
++                    Some("check") => Some(Mode::Check),
++                    Some("kept") => Some(Mode::Kept),
++                    Some("fresh") => Some(Mode::Fresh),
++                    other => panic!("--mode takes check|kept|fresh, got {other:?}"),
++                };
++            }
++            "--threads" => threads = number("--threads") as usize,
++            "--edits" => edits = number("--edits") as usize,
++            "--seed" => raw_seed = number("--seed"),
++            "--abox" => abox = true,
++            "--eager" => eager = true,
++            "--el-only" => el_only = true,
++            "--expect-removal-fallback" => expect_removal_fallback = true,
++            "--edit-ofn" => {
++                let ax = args
++                    .next()
++                    .expect("--edit-ofn requires an OFN axiom string");
++                edit_ofns.push(ax);
++            }
++            "--" => {
++                if let Some(path) = args.last() {
++                    input = Some(path);
++                }
++                break;
++            }
++            _ if a.starts_with('-') => panic!("unknown option {a}"),
++            _ => input = Some(a),
++        }
++    }
++
++    let mode = mode.expect(
++        "usage: wc1725_incremental_bench --mode check|kept|fresh [--threads N] [--edits N] [--seed N] [--abox] [--eager] [--el-only] [--edit-ofn AXIOM]... [--expect-removal-fallback] [--] INPUT",
++    );
++    let input = input.expect("missing INPUT path");
++
++    let t_parse = Instant::now();
++    let text = std::fs::read_to_string(&input).expect("read input OFN file");
++    let doc = ofn_read::parse(&text).expect("parse functional-style syntax");
++    let parse_ms = ms(t_parse.elapsed());
++    let (after_parse_rss, after_parse_hwm) = resident();
++    let held: Vec<Axiom> = doc.axioms;
++
++    let (selected, selection_mode) = select_edits(&text, &held, abox, edits, raw_seed, &edit_ofns);
++    assert!(
++        !selected.is_empty(),
++        "no candidate edits selected for {input}"
++    );
++
++    let limits = Limits {
++        threads,
++        el_only,
++        expansion: if eager {
++            Expansion::Eager
++        } else {
++            Expansion::Cautious
++        },
++        ..Limits::default()
++    };
++
++    let input_name = Path::new(&input)
++        .file_name()
++        .and_then(|n| n.to_str())
++        .unwrap_or(&input);
++
++    let cfg = RunConfig {
++        input_name,
++        parse_ms,
++        after_parse_rss,
++        after_parse_hwm,
++        held: &held,
++        selected: &selected,
++        selection_mode,
++        raw_seed,
++        abox,
++        eager,
++        expect_removal_fallback,
++        limits: &limits,
++    };
++
++    match mode {
++        Mode::Check => {
++            let ok = run_check(&cfg);
++            if !ok {
++                eprintln!("PARITY CHECK FAILED for {input_name}");
++                std::process::exit(1);
++            }
++        }
++        Mode::Kept => run_kept(&cfg),
++        Mode::Fresh => run_fresh(&cfg),
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn derive_tier_distinguishes_fallbacks() {
++        let def = Limits::default();
++        let mut s = Stats::default();
++        s.tier = Tier::Horn;
++        assert_eq!(derive_execution_tier(&s, &def), ("horn", vec![]));
++
++        s.horn_over_budget = true;
++        assert_eq!(
++            derive_execution_tier(&s, &def),
++            ("el", vec!["horn_over_budget"])
++        );
++
++        let mut s2 = Stats::default();
++        s2.tier = Tier::Disjunctive;
++        s2.dl_contexts = 12;
++        s2.clauses = 4;
++        assert_eq!(derive_execution_tier(&s2, &def), ("disjunctive", vec![]));
++
++        s2.dl_counting_over = true;
++        s2.dl_over_budget = true;
++        assert_eq!(
++            derive_execution_tier(&s2, &def),
++            ("disjunctive", vec!["dl_counting_over"])
++        );
++
++        let mut s3 = Stats::default();
++        s3.tier = Tier::Disjunctive;
++        s3.dl_attempt_over = true;
++        s3.dl_over_budget = true;
++        assert_eq!(
++            derive_execution_tier(&s3, &def),
++            ("horn", vec!["dl_attempt_over"])
++        );
++    }
++
++    #[test]
++    fn explicit_ofn_resolves_against_ontology() {
++        let text = "Prefix(:=<http://example.org/>)\nOntology(\nDeclaration(Class(:A))\nDeclaration(Class(:B))\nSubClassOf(:A :B)\n)\n";
++        let doc = ofn_read::parse(text).expect("parse");
++        let prefixes = extract_ofn_prefixes(text);
++        let idx = resolve_edit_ofn(&prefixes, "SubClassOf(:A :B)", &doc.axioms);
++        assert_eq!(axiom_kind_tag(&doc.axioms[idx].kind), "SubClassOf");
++    }
++
++    #[test]
++    fn spread_computes_median_and_extremes() {
++        let out = spread(vec![5.0, 1.0, 9.0, 3.0, 7.0]);
++        assert_eq!(out["count"], 5);
++        assert_eq!(out["median"], 5.0);
++        assert_eq!(out["min"], 1.0);
++        assert_eq!(out["max"], 9.0);
++    }
++}

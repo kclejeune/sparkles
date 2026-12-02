@@ -1,0 +1,25 @@
+import sys,re,collections
+def load(p):
+    lines=open(p).read().split('\n')
+    idx=[i for i,l in enumerate(lines) if l=='DIAG saturate']
+    out={}
+    for l in lines[idx[-1]:]:
+        m=re.match(r'DIAG sub (\d+) (\S+) new=(\d+) repeat=(\d+)',l)
+        if m: out[int(m[1])]=(m[2],int(m[3]),int(m[4]))
+    return out,len(idx)
+h,nh=load(sys.argv[1]); e,ne=load(sys.argv[2])
+print('dumps',nh,ne)
+def kind(n): return n.split('(')[0]
+for name,d in (('horn',h),('el',e)):
+    g=collections.Counter(); r=collections.Counter()
+    for k,(n,a,b) in d.items(): g[kind(n)]+=a; r[kind(n)]+=b
+    print(name, 'new', dict(g), 'repeat', dict(r))
+# per id diff where same kind
+diff=[]
+for k,(n,a,b) in h.items():
+    en=e.get(k)
+    ea=en[1] if en and en[0]==n else 0
+    eb=en[2] if en and en[0]==n else 0
+    diff.append((a-ea,b-eb,k,n,a,ea))
+diff.sort(reverse=True)
+for x in diff[:25]: print(x)

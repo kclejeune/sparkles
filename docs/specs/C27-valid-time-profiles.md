@@ -538,8 +538,13 @@ existing and other validity under the same occurrence answers
 stored triples.
 
 The bounded projection helper, runtime configuration, event-time UI, expiry fencing
-and analysis invalidation remain unimplemented later phases. The existing U01 slider
-continues to select recorded history.
+and analysis invalidation remain unimplemented later phases. Shared bitemporal contract
+primitives (`ValidTimeSelection`, `VerdictPolicy`, `TemporalVerdict`,
+`BitemporalSelection`, and `evaluate_validity`) are now available in
+`sparkles::access::contract` and `sparkles::evidence::contract` with half-open interval
+validation, exact `xsd:dateTime` offset matching, single-resolution request clocks, and
+server-assigned first-availability cutoffs bound to pinned commit times. The existing U01
+slider continues to select recorded history.
 
 ### Scope changes
 

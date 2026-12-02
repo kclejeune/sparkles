@@ -8,7 +8,7 @@
 //! document with its checked-in copy, `docs/openapi.json`.
 
 #[cfg(test)]
-mod contract_tests;
+pub(crate) mod contract_tests;
 mod paths;
 mod schemas;
 #[cfg(test)]
@@ -293,6 +293,7 @@ fn permission(route: &str, need: Option<Need>) -> String {
         Some(Need::Authed) => "signed in".into(),
         Some(Need::Interactive) => "web session".into(),
         Some(Need::Dataset(l)) => l.as_str().into(),
+        Some(Need::DatasetAndServer(l, p)) => format!("{} and {}", l.as_str(), p.as_str()),
         Some(Need::Server(p)) => p.as_str().into(),
         None => ServerPerm::ServerAdmin.as_str().into(),
     }
@@ -520,19 +521,14 @@ fn parameters() -> Map<String, J> {
             "The name of the stored query, snapshot, vector index, branch, ingest profile or model secret.",
         ),
     );
-    let mut kind = path(
-        "kind",
-        "The settings kind: `assistant`, `memory`, `ingest`, `graphrag` or `forms` of a dataset, or `models` or `notifications` of the server.",
+    let mut kind = path("kind", "The dataset or server-wide settings kind.");
+    kind["schema"]["enum"] = json!(
+        crate::settings::KINDS
+            .iter()
+            .chain(&crate::settings::SERVER_KINDS)
+            .map(|kind| kind.name)
+            .collect::<Vec<_>>()
     );
-    kind["schema"]["enum"] = json!([
-        "assistant",
-        "memory",
-        "ingest",
-        "graphrag",
-        "forms",
-        "models",
-        "notifications"
-    ]);
     put("kind", kind);
     put(
         "id",
@@ -544,7 +540,32 @@ fn parameters() -> Map<String, J> {
     );
     put("task", path("task", "The id of the ingestion task."));
     put("version", path("version", "A version of the resource."));
+    let mut commit = path("commit", "The commit sequence of the source load.");
+    commit["schema"] = json!({ "type": "integer", "minimum": 0 });
+    put("commit", commit);
+    put(
+        "prefix",
+        path("prefix", "A hosted vocabulary namespace prefix."),
+    );
+    put(
+        "local",
+        path(
+            "local",
+            "The local path appended to the hosted namespace IRI.",
+        ),
+    );
+    put(
+        "iri",
+        path("iri", "The absolute term IRI, percent-encoded twice."),
+    );
+    let mut relation = path("relation", "The asserted hierarchy traversal.");
+    relation["schema"]["enum"] = json!(["parents", "children", "ancestors", "descendants"]);
+    put("relation", relation);
     put("repo", path("repo", "The backup repository."));
+    put(
+        "remote",
+        path("remote", "The configured git sync remote name."),
+    );
     put("backup", path("backup", "The backup's id."));
     put("policy", path("policy", "The backup policy."));
     put(
@@ -706,7 +727,7 @@ fn parameters() -> Map<String, J> {
         q(
             "execution",
             json!({ "type": "string", "enum": ["eager", "streaming", "auto"], "default": "auto" }),
-            "Query execution mode. Streaming consumes bounded SELECT or graph batches with visible, budgeted materialization barriers; ASK stops after a qualifying solution. Auto, the default unless the server runs with `--default-execution eager`, streams immutable SELECT scans expected to return at least a thousand rows and runs every other plan eagerly. Auto runs eagerly for SPARQL Results Thrift and initial bindings, and explicit streaming SELECT does not support Thrift. A streamed answer's query deadline counts computation and excludes waiting for its reader. Finite HTTP bodies separately enforce `--stream-idle-timeout`, defaulting to 60 seconds while application output or its final end is ready but unread, plus an optional absolute `--stream-transfer-timeout`. These limits observe downstream application progress rather than remote socket receipt. A failure after the response has started aborts the body, so only a transfer that completes is a complete answer. `eager` opts out of cursor execution; finite-body limits still apply when its response streams.",
+            "Query execution mode. Streaming consumes bounded SELECT or graph batches with visible, budgeted materialization barriers; ASK stops after a qualifying solution. Auto, the default unless the server runs with `--default-execution eager`, streams immutable SELECT scans expected to return at least a thousand rows and runs every other plan eagerly. Auto runs eagerly for initial bindings. A streamed answer's query deadline counts computation and excludes waiting for its reader. Finite HTTP bodies separately enforce `--stream-idle-timeout`, defaulting to 60 seconds while application output or its final end is ready but unread, plus an optional absolute `--stream-transfer-timeout`. These limits observe downstream application progress rather than remote socket receipt. A failure after the response has started aborts the body, so only a transfer that completes is a complete answer. `eager` opts out of cursor execution; finite-body limits still apply when its response streams.",
         ),
     );
     put(
@@ -835,6 +856,14 @@ fn parameters() -> Map<String, J> {
             "graph",
             s(),
             "The graph IRI. `default` and `union` name the default graph and the union of the named graphs.",
+        ),
+    );
+    put(
+        "licensePolicy",
+        h(
+            "Sparkles-License-Policy",
+            json!({ "type": "string", "enum": ["enforce"] }),
+            "Request enforcement on a Graph Store read. The header cannot relax the server's policy.",
         ),
     );
     put(

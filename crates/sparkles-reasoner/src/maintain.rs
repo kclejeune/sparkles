@@ -11,7 +11,7 @@
 //! to the run's commit and rules by `reasoning-generalized.json`.
 
 mod diagnostic_summary;
-pub use diagnostic_summary::literal_typings_controlled;
+pub use diagnostic_summary::{literal_typings_controlled, literal_typings_controlled_guarded};
 
 use crate::INFERRED_GRAPH;
 use crate::budget::{Budget, BudgetFailure, Held, table_bytes, table_capacity};
@@ -35,6 +35,11 @@ use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+struct CacheSlot {
+    kept: Option<Kept>,
+    generation: u64,
+}
+
 /// The closure of a dataset's last materialization, kept in memory for the next run.
 ///
 /// The closure keeps its derived facts in memory and reads the explicit facts from the
@@ -42,21 +47,15 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 /// one back after its commit. Only closures of at most `max_triples` derived facts are
 /// kept.
 pub struct Cache {
-    kept: Mutex<Option<Kept>>,
+    kept: Mutex<CacheSlot>,
     max_triples: AtomicUsize,
+    retained_parent: Option<crate::ParentHandle>,
+    #[cfg(test)]
+    on_take_detached: Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 
 /// Default of [`Cache::new`]'s limit.
 pub const DEFAULT_CACHE_TRIPLES: usize = 10_000_000;
-
-impl Kept {
-    /// The heap of the closure, its witnesses and the generalized facts.
-    fn heap_bytes(&self) -> usize {
-        self.closure.heap_bytes()
-            + set_bytes(&self.generalized)
-            + self.witnesses.as_ref().map_or(0, Witnesses::heap_bytes)
-    }
-}
 
 /// The witnesses of one fact of a kept closure (spec F18 §7.1).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -79,9 +78,44 @@ impl Cache {
     /// none).
     pub fn new(max_triples: usize) -> Cache {
         Cache {
-            kept: Mutex::new(None),
+            kept: Mutex::new(CacheSlot {
+                kept: None,
+                generation: 0,
+            }),
             max_triples: AtomicUsize::new(max_triples),
+            retained_parent: None,
+            #[cfg(test)]
+            on_take_detached: Mutex::new(None),
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn on_take_detached(&self, hook: impl FnOnce() + Send + 'static) {
+        *self.on_take_detached.lock() = Some(Box::new(hook));
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_locked(&self) -> bool {
+        self.kept.is_locked()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn kept_snap_strong_count(&self) -> Option<usize> {
+        self.kept
+            .lock()
+            .kept
+            .as_ref()
+            .map(|k| Arc::strong_count(&k.closure.terms.snap))
+    }
+
+    /// Charge closures kept in this cache to `parent` instead of holding no retained pool credit.
+    pub fn with_retained_parent(mut self, parent: Option<crate::ParentHandle>) -> Cache {
+        self.retained_parent = parent;
+        self
+    }
+
+    pub(crate) fn retained_parent(&self) -> Option<crate::ParentHandle> {
+        self.retained_parent.clone()
     }
 
     /// Change the limit (a kept closure over it is dropped at the next run).
@@ -96,15 +130,36 @@ impl Cache {
 
     /// Drop the kept closure.
     pub fn clear(&self) {
-        *self.kept.lock() = None;
+        self.clear_at_generation(None);
+    }
+
+    /// Identify the cache state observed while ordering a facade clear under the writer.
+    #[doc(hidden)]
+    pub fn generation(&self) -> u64 {
+        self.kept.lock().generation
+    }
+
+    /// A delayed clear may discard the entry it observed, keeping a replacement
+    /// installed by a newer run. Compare and detach under the same cache lock.
+    #[doc(hidden)]
+    pub fn clear_at_generation(&self, observed: Option<u64>) {
+        let old = {
+            let mut slot = self.kept.lock();
+            if observed.is_some_and(|generation| generation != slot.generation) {
+                return;
+            }
+            slot.generation = slot.generation.wrapping_add(1);
+            slot.kept.take()
+        };
+        drop(old);
     }
 
     /// The witnesses of `t` in the kept closure: `None` when no closure with witnesses
     /// is kept (see [`crate::ReasonOptions::witnesses`]) or `t` is not one of its facts.
     /// An asserted fact that no rule derives has its own quad as its witness.
     pub fn witnesses(&self, t: &oxrdf::Triple) -> Option<FactWitnesses> {
-        let k = self.kept.lock();
-        let k = k.as_ref()?;
+        let slot = self.kept.lock();
+        let k = slot.kept.as_ref()?;
         let w = k.witnesses.as_ref()?;
         let id = |x: &Term| {
             sparkles_core::id::inline_id(x)
@@ -130,8 +185,8 @@ impl Cache {
         &self,
         key: &sparkles_core::incr::FactKey,
     ) -> Option<(u64, Vec<oxrdf::Triple>)> {
-        let k = self.kept.lock();
-        let k = k.as_ref()?;
+        let slot = self.kept.lock();
+        let k = slot.kept.as_ref()?;
         let w = k.witnesses.as_ref()?;
         let terms = &k.closure.terms;
         let out = w
@@ -154,14 +209,19 @@ impl Cache {
 
     /// What the witnesses of the kept closure hold, when it has them.
     pub fn witness_report(&self) -> Option<crate::WitnessReport> {
-        let k = self.kept.lock();
-        k.as_ref()?.witnesses.as_ref().map(|w| w.report.clone())
+        let slot = self.kept.lock();
+        slot.kept
+            .as_ref()?
+            .witnesses
+            .as_ref()
+            .map(|w| w.report.clone())
     }
 
     /// Derived facts in the kept closure, and the commit it belongs to.
     pub fn kept(&self) -> Option<(usize, u64)> {
         self.kept
             .lock()
+            .kept
             .as_ref()
             .map(|k| (k.closure.graph.live(), k.commit))
     }
@@ -170,6 +230,7 @@ impl Cache {
     pub fn epoch(&self) -> Option<crate::contract::DerivationEpoch> {
         self.kept
             .lock()
+            .kept
             .as_ref()
             .map(|k| crate::contract::DerivationEpoch::from_snapshot(&k.snap, k.branch_id))
     }
@@ -182,70 +243,96 @@ impl Cache {
     /// charged there; one that does not fit stays for a later run, and the result is the
     /// error.
     fn take_for(&self, budget: &Arc<Budget>, want: &Want<'_>, preserve_on_mismatch: bool) -> Taken {
-        let mut k = self.kept.lock();
-        let Some(kept) = k.as_ref() else {
+        let (taken, taken_gen, mismatch) = {
+            let mut slot = self.kept.lock();
+            let Some(kept) = slot.kept.as_ref() else {
+                return Taken::None;
+            };
+            if kept.dataset_id != want.dataset_id
+                || kept.branch_id != want.branch_id
+                || kept.commit != want.since
+                || !Arc::ptr_eq(&kept.snap.generation, want.generation)
+            {
+                if preserve_on_mismatch {
+                    (None, 0, Some(Taken::None))
+                } else {
+                    slot.generation = slot.generation.wrapping_add(1);
+                    (slot.kept.take(), 0, Some(Taken::None))
+                }
+            } else if kept.digest != want.digest {
+                if preserve_on_mismatch {
+                    (None, 0, Some(Taken::RulesChanged))
+                } else {
+                    slot.generation = slot.generation.wrapping_add(1);
+                    (slot.kept.take(), 0, Some(Taken::RulesChanged))
+                }
+            } else if kept.inputs != want.inputs {
+                if preserve_on_mismatch {
+                    (None, 0, Some(Taken::InputsChanged))
+                } else {
+                    slot.generation = slot.generation.wrapping_add(1);
+                    (slot.kept.take(), 0, Some(Taken::InputsChanged))
+                }
+            } else {
+                let generation = slot.generation;
+                (slot.kept.take(), generation, None)
+            }
+        };
+        if let Some(outcome) = mismatch {
+            drop(taken);
+            return outcome;
+        }
+        let Some(mut kept) = taken else {
             return Taken::None;
         };
-        if kept.dataset_id != want.dataset_id
-            || kept.branch_id != want.branch_id
-            || kept.commit != want.since
-            || !Arc::ptr_eq(&kept.snap.generation, want.generation)
-        {
-            if !preserve_on_mismatch {
-                *k = None;
-            }
-            return Taken::None;
-        }
-        if kept.digest != want.digest {
-            if !preserve_on_mismatch {
-                *k = None;
-            }
-            return Taken::RulesChanged;
-        }
-        if kept.inputs != want.inputs {
-            if !preserve_on_mismatch {
-                *k = None;
-            }
-            return Taken::InputsChanged;
-        }
-        // witnesses the run will not update are dropped before the closure is charged, so
-        // that a run without them, or with another bound, is not refused for their memory
-        if kept.witnesses.as_ref().map(Witnesses::max) != want.witnesses
-            && let Some(kept) = k.as_mut()
-        {
-            kept.witnesses = None;
-        }
-        let Some(kept) = k.as_ref() else {
-            return Taken::None;
+        // Hold aside witnesses the run will not update so the transfer does not charge
+        // them, while preserving them if admission is refused and the entry is restored.
+        let excluded_witnesses = if kept.witnesses.as_ref().map(Witnesses::max) != want.witnesses {
+            kept.witnesses.take()
+        } else {
+            None
         };
-        let need = kept.heap_bytes();
-        if let Err(e) = budget.try_charge(need) {
+        #[cfg(test)]
+        if let Some(hook) = self.on_take_detached.lock().take() {
+            hook();
+        }
+        let restore = |this: &Self, kept: Kept, expected_gen: u64| {
+            let displaced = {
+                let mut slot = this.kept.lock();
+                if slot.generation == expected_gen && slot.kept.is_none() {
+                    slot.kept = Some(kept);
+                    None
+                } else {
+                    Some(kept)
+                }
+            };
+            drop(displaced);
+        };
+        if let Err(e) = kept.transfer_budget(budget) {
+            if let Some(w) = excluded_witnesses {
+                kept.witnesses = Some(w);
+            }
+            restore(self, kept, taken_gen);
             return Taken::Refused(
                 e.with_context(" (taking the closure kept in memory)".into())
                     .into(),
             );
         }
-        budget.release(need);
-        let Some(mut kept) = k.take() else {
-            return Taken::None;
-        };
-        if let Err(e) = kept.closure.set_budget(budget) {
-            *k = Some(kept);
-            return Taken::Refused(e.into());
-        }
-        if let Some(w) = kept.witnesses.as_mut()
-            && let Err(e) = w.set_budget(budget)
-        {
-            *k = Some(kept);
-            return Taken::Refused(e.into());
-        }
+        drop(excluded_witnesses);
         Taken::Kept(Box::new(kept))
     }
 
     fn put(&self, k: Kept) {
-        if k.closure.graph.live() <= self.max_triples.load(Ordering::Relaxed) {
-            *self.kept.lock() = Some(k);
+        if k.closure.graph.live() > self.max_triples.load(Ordering::Relaxed) {
+            drop(k);
+            return;
         }
+        let old = {
+            let mut slot = self.kept.lock();
+            slot.generation = slot.generation.wrapping_add(1);
+            slot.kept.replace(k)
+        };
+        drop(old);
     }
 }
 
@@ -295,6 +382,54 @@ pub(crate) struct Kept {
     /// therefore lacks internal relation facts; the next incremental pass must rebuild
     /// relation facts from the program's relation part before deletion.
     needs_relation_rebuild: bool,
+    /// retained charge for `generalized`, declared after it so payload drops first
+    generalized_held: Held,
+}
+
+impl Kept {
+    /// Atomically validate, reserve once on `budget`, and commit credit for the closure,
+    /// its witnesses, and its generalized facts without dropping a probe reservation.
+    fn transfer_budget(&mut self, budget: &Arc<Budget>) -> Result<(), BudgetFailure> {
+        let closure_plan = self.closure.plan_budget_transfer(budget)?;
+        let witness_plan = match &self.witnesses {
+            Some(w) => w.plan_budget_transfer(budget)?,
+            None => None,
+        };
+        let gen_source = self.generalized_held.budget().clone();
+        let gen_plan = if Arc::ptr_eq(&gen_source, budget) {
+            None
+        } else {
+            let bytes = set_bytes(&self.generalized);
+            if bytes != 0
+                && gen_source.parent().is_some()
+                && budget.parent().is_some()
+                && gen_source.domain() != budget.domain()
+            {
+                return Err(BudgetFailure::parent(
+                    sparkles_budget::ParentRefused::ForeignDomain,
+                ));
+            }
+            Some(bytes)
+        };
+        let total = closure_plan
+            .total
+            .checked_add(witness_plan.unwrap_or(0))
+            .and_then(|n| n.checked_add(gen_plan.unwrap_or(0)))
+            .ok_or_else(|| BudgetFailure::parent(sparkles_budget::ParentRefused::Overflow))?;
+        let mut prepared = Held::try_new_exact(budget, total)?;
+        self.closure
+            .apply_budget_transfer(closure_plan, budget, &mut prepared);
+        if let Some(w) = self.witnesses.as_mut() {
+            w.apply_budget_transfer(witness_plan, &mut prepared);
+        }
+        if let Some(gen_bytes) = gen_plan {
+            let old_gen = std::mem::replace(&mut self.generalized_held, prepared.split(gen_bytes));
+            drop(old_gen);
+        }
+        debug_assert_eq!(prepared.bytes(), 0);
+        drop(prepared);
+        Ok(())
+    }
 }
 
 /// Receipt allowing [`Cache`] restoration on a pre-commit abort or strict refusal after
@@ -321,7 +456,9 @@ pub(crate) fn restore_prior(cache: Option<&Cache>, mut receipt: PriorCacheReceip
         return;
     };
     let unlimited = Budget::unlimited();
-    let terms = Terms::new(receipt.snap.clone());
+    let Ok(terms) = Terms::new_in(receipt.snap.clone(), &unlimited) else {
+        return;
+    };
     let mut generalized = FxHashSet::default();
     for k in &receipt.generalized_keys {
         let Ok(s) = terms.try_id_for_key(&k[0]) else {
@@ -351,9 +488,35 @@ pub(crate) fn restore_prior(cache: Option<&Cache>, mut receipt: PriorCacheReceip
     }
     let _ = closure.graph.ensure_index(true, true);
     let _ = closure.graph.ensure_index(false, true);
+    let kept_budget = Budget::retained(None, cache.retained_parent());
+    let Ok(closure_plan) = closure.plan_budget_transfer(&kept_budget) else {
+        return;
+    };
+    let witness_plan = match &receipt.witnesses {
+        Some(w) => match w.plan_budget_transfer(&kept_budget) {
+            Ok(plan) => plan,
+            Err(_) => return,
+        },
+        None => None,
+    };
+    let gen_bytes = set_bytes(&generalized);
+    let Some(total) = closure_plan
+        .total
+        .checked_add(witness_plan.unwrap_or(0))
+        .and_then(|n| n.checked_add(gen_bytes))
+    else {
+        return;
+    };
+    let Ok(mut prepared) = Held::try_new_exact(&kept_budget, total) else {
+        return;
+    };
+    closure.apply_budget_transfer(closure_plan, &kept_budget, &mut prepared);
     if let Some(w) = receipt.witnesses.as_mut() {
-        let _ = w.set_budget(&unlimited);
+        w.apply_budget_transfer(witness_plan, &mut prepared);
     }
+    let generalized_held = prepared.split(gen_bytes);
+    debug_assert_eq!(prepared.bytes(), 0);
+    drop(prepared);
     cache.put(Kept {
         dataset_id: receipt.dataset_id,
         branch_id: receipt.branch_id,
@@ -366,21 +529,20 @@ pub(crate) fn restore_prior(cache: Option<&Cache>, mut receipt: PriorCacheReceip
         generalized,
         saved: receipt.saved,
         needs_relation_rebuild: true,
+        generalized_held,
     });
 }
 
-/// Park an unmutated `Kept` back into `cache` after resetting its budget charges to
-/// unlimited so the aborted run's budget is not pinned in the cache.
+/// Park an unmutated `Kept` back into `cache` after migrating its budget charges off the
+/// aborted run's work budget onto the cache's retained budget.
 fn return_unmutated(cache: Option<&Cache>, mut k: Kept) {
     let Some(cache) = cache else {
         return;
     };
-    let unlimited = Budget::unlimited();
-    let _ = k.closure.set_budget(&unlimited);
-    if let Some(w) = k.witnesses.as_mut() {
-        let _ = w.set_budget(&unlimited);
+    let kept_budget = Budget::retained(None, cache.retained_parent());
+    if k.transfer_budget(&kept_budget).is_ok() {
+        cache.put(k);
     }
-    cache.put(k);
 }
 
 /// The changes of the union of the input graphs and of the inferred graph between two
@@ -427,22 +589,108 @@ pub(crate) fn changes(
     snap: &Arc<Snapshot>,
     cache: Option<&Cache>,
     inputs: &[GraphRef],
-) -> Result<RawChanges, String> {
+    budget: &Arc<Budget>,
+    cancel: Option<&Arc<std::sync::atomic::AtomicBool>>,
+) -> anyhow::Result<Result<RawChanges, String>> {
+    let admission = Staging::new(budget, cancel);
     // the log of the snapshot's generation gives the changes as its ids, without their
     // terms; other histories give them as terms
-    if let Ok(Some(r)) = logged_ids(store, since, snap, inputs) {
-        return Ok(r);
+    match logged_ids(store, since, snap, inputs, &admission) {
+        Ok(Some(raw)) => return Ok(Ok(admission.finish(raw))),
+        Ok(None) => {}
+        Err(e) => admission.refuse(&e)?,
     }
-    let e = match logged_changes(store, since, snap.commit, inputs) {
-        Ok(r) => return Ok(r),
-        Err(e) => e,
+    drop(admission);
+    let admission = Staging::new(budget, cancel);
+    let e = match logged_changes(store, since, snap.commit, inputs, &admission) {
+        Ok(raw) => return Ok(Ok(admission.finish(raw))),
+        Err(e) => {
+            admission.refuse(&e)?;
+            e
+        }
     };
-    match kept_changes(store, since, snap, cache, inputs) {
-        Some(r) => r,
-        None => Err(format!(
+    drop(admission);
+    match kept_changes(store, since, snap, cache, inputs, budget, cancel)? {
+        Some(raw) => Ok(raw),
+        None => Ok(Err(format!(
             "commit {since} cannot be compared with the head: {e:#}"
-        )),
+        ))),
     }
+}
+
+fn refuse_staging_error(error: &anyhow::Error) -> anyhow::Result<()> {
+    if let Some(error) = BudgetFailure::from_anyhow(error) {
+        return Err(error.into());
+    }
+    match error.downcast_ref::<sparkles_core::Error>() {
+        Some(sparkles_core::Error::BudgetExceeded(b)) => {
+            Err(sparkles_core::Error::BudgetExceeded(*b).into())
+        }
+        Some(sparkles_core::Error::Cancelled) => Err(sparkles_core::Error::Cancelled.into()),
+        _ => Ok(()),
+    }
+}
+
+struct Staging {
+    held: std::cell::RefCell<Held>,
+    opts: DiffOptions,
+    /// The run's own limit refused a charge. The diff callbacks can only return a
+    /// core error, so the run's error is kept here for [`Staging::refuse`].
+    local_refusal: std::cell::RefCell<Option<crate::budget::MemoryExceeded>>,
+}
+
+impl Staging {
+    fn new(budget: &Arc<Budget>, cancel: Option<&Arc<std::sync::atomic::AtomicBool>>) -> Self {
+        Self {
+            held: std::cell::RefCell::new(Held::new(budget)),
+            opts: DiffOptions {
+                cancel: cancel.cloned(),
+                ..Default::default()
+            },
+            local_refusal: std::cell::RefCell::new(None),
+        }
+    }
+
+    /// Whether a failed staging attempt must fail the run. A refusal of the run's
+    /// own limit fails it with the run's memory error, as other charges of the run do.
+    fn refuse(&self, error: &anyhow::Error) -> anyhow::Result<()> {
+        if let Some(local) = self.local_refusal.borrow_mut().take() {
+            return Err(BudgetFailure::Local(local).into());
+        }
+        refuse_staging_error(error)
+    }
+
+    fn admit(&self, bytes: u64) -> sparkles_core::Result<()> {
+        let mut held = self.held.borrow_mut();
+        held.try_grow(bytes as usize).map_err(|error| match error {
+            BudgetFailure::Local(local) => {
+                let limit = local.limit;
+                self.local_refusal.borrow_mut().get_or_insert(local);
+                sparkles_core::Error::BudgetExceeded(sparkles_core::error::Budget {
+                    kind: sparkles_core::error::BudgetKind::Memory,
+                    limit: limit as u64,
+                    requested: (held.budget().used() as u64).saturating_add(bytes),
+                })
+            }
+            error => crate::query::memory_error(error, "staging materialization changes"),
+        })
+    }
+
+    fn release(&self, bytes: u64) {
+        self.held.borrow_mut().shrink(bytes as usize);
+    }
+
+    fn finish(self, data: RawChangeData) -> RawChanges {
+        RawChanges {
+            data,
+            held: self.held.into_inner(),
+        }
+    }
+}
+
+pub(crate) struct RawChanges {
+    data: RawChangeData,
+    held: Held,
 }
 
 /// The changes from `since` to `snap` from the deltas of the closure kept for `since`,
@@ -453,10 +701,13 @@ pub(crate) fn kept_changes(
     snap: &Arc<Snapshot>,
     cache: Option<&Cache>,
     inputs: &[GraphRef],
-) -> Option<Result<RawChanges, String>> {
+    budget: &Arc<Budget>,
+    cancel: Option<&Arc<std::sync::atomic::AtomicBool>>,
+) -> anyhow::Result<Option<Result<RawChanges, String>>> {
     let old = cache.and_then(|c| {
-        let k = c.kept.lock();
-        k.as_ref()
+        let slot = c.kept.lock();
+        slot.kept
+            .as_ref()
             .filter(|k| {
                 k.dataset_id == store.dataset_id()
                     && k.branch_id == store.branch_id()
@@ -464,8 +715,18 @@ pub(crate) fn kept_changes(
                     && Arc::ptr_eq(&k.snap.generation, &snap.generation)
             })
             .map(|k| k.snap.clone())
-    })?;
-    Some(delta_changes(&old, snap, inputs).map_err(|e| e.to_string()))
+    });
+    let Some(old) = old else {
+        return Ok(None);
+    };
+    let admission = Staging::new(budget, cancel);
+    match delta_changes(&old, snap, inputs, &admission) {
+        Ok(raw) => Ok(Some(Ok(admission.finish(raw)))),
+        Err(e) => {
+            admission.refuse(&e)?;
+            Ok(Some(Err(e.to_string())))
+        }
+    }
 }
 
 /// The heap of a set of facts.
@@ -542,13 +803,6 @@ pub(crate) fn previous(
                 );
             }
         };
-        let mut held = Held::new(budget);
-        if let Err(e) = held.grow(set_bytes(&k.generalized)) {
-            if preserve_cache_on_mismatch {
-                return_unmutated(cache, k);
-            }
-            return Err(e.into());
-        }
         let cloned_witnesses = if preserve_cache_on_mismatch {
             match k.witnesses.as_ref() {
                 Some(w) => match w.try_clone_with_budget(budget) {
@@ -575,7 +829,9 @@ pub(crate) fn previous(
             mut generalized,
             saved,
             needs_relation_rebuild,
+            generalized_held,
         } = k;
+        let mut held = generalized_held;
         let prior_receipt = preserve_cache_on_mismatch.then(|| {
             let generalized_keys: Vec<[Vec<u8>; 3]> = generalized
                 .iter()
@@ -638,7 +894,7 @@ pub(crate) fn previous(
             }
             return Err(e.into());
         }
-        let changes = match raw.resolve(&closure.terms, snap, &ids) {
+        let changes = match raw.resolve(&closure.terms, snap, &ids, &mut held) {
             Ok(c) => c,
             Err(e) => {
                 if let Some(r) = prior_receipt {
@@ -668,11 +924,7 @@ pub(crate) fn previous(
             }
             closure.put_lookups(l);
         }
-        if let Err(e) = held
-            .grow(changes.heap_bytes())
-            .and_then(|()| closure.settle())
-            .and_then(|()| budget.check())
-        {
+        if let Err(e) = closure.settle().and_then(|()| budget.check()) {
             if let Some(r) = prior_receipt {
                 restore_prior(cache, r);
             }
@@ -713,11 +965,9 @@ pub(crate) fn previous(
     };
     let raw = raw
         .map_err(|reason| Fallback(crate::contract::FallbackReason::DeltaUnavailable { reason }))?;
-    let terms = Terms::new(snap.clone());
-    terms.set_budget(budget)?;
-    let changes = raw.resolve(&terms, snap, &ids)?;
+    let terms = Terms::new_in(snap.clone(), budget)?;
     let mut held = Held::new(budget);
-    held.grow(changes.heap_bytes())?;
+    let changes = raw.resolve(&terms, snap, &ids, &mut held)?;
     held.try_grow(table_bytes(table_capacity(keys.len()), size_of::<Triple>()))?;
     let generalized: FxHashSet<Triple> = keys
         .iter()
@@ -831,8 +1081,7 @@ fn reconstruct(
         !then
     });
     drop((now, added, removed));
-    let mut graph =
-        Graph::with_base(base).try_like(derived.len() + generalized.len(), budget, true)?;
+    let mut graph = Graph::try_with_base_capacity(base, derived.len() + generalized.len(), budget)?;
     graph.try_add_batch(derived)?;
     graph.try_add_batch(generalized.iter().copied())?;
     drop(held);
@@ -840,7 +1089,7 @@ fn reconstruct(
 }
 
 /// Changes as the commit diff reports them, or as ids of one generation.
-pub(crate) enum RawChanges {
+enum RawChangeData {
     Quads {
         /// the changes of each input graph
         base: Vec<(DiffOp, oxrdf::Quad)>,
@@ -859,18 +1108,24 @@ pub(crate) enum RawChanges {
 }
 
 impl RawChanges {
+    pub(crate) fn budget(&self) -> Arc<Budget> {
+        self.held.budget().clone()
+    }
+
     /// How these changes were obtained.
     pub(crate) fn source(&self) -> crate::contract::DeltaSource {
-        match self {
-            RawChanges::Quads { source, .. } | RawChanges::Ids { source, .. } => source.clone(),
+        match &self.data {
+            RawChangeData::Quads { source, .. } | RawChangeData::Ids { source, .. } => {
+                source.clone()
+            }
         }
     }
 
     /// Triples added to the input graphs (pre-union upper bound for quad diffs).
     pub(crate) fn base_added(&self) -> usize {
-        match self {
-            RawChanges::Ids { changes, .. } => changes.base_added.len(),
-            RawChanges::Quads { base, .. } => {
+        match &self.data {
+            RawChangeData::Ids { changes, .. } => changes.base_added.len(),
+            RawChangeData::Quads { base, .. } => {
                 base.iter().filter(|(op, _)| *op == DiffOp::Add).count()
             }
         }
@@ -878,9 +1133,9 @@ impl RawChanges {
 
     /// Triples removed from the input graphs.
     pub(crate) fn base_removed(&self) -> usize {
-        match self {
-            RawChanges::Ids { changes, .. } => changes.base_removed.len(),
-            RawChanges::Quads { base, .. } => {
+        match &self.data {
+            RawChangeData::Ids { changes, .. } => changes.base_removed.len(),
+            RawChangeData::Quads { base, .. } => {
                 base.iter().filter(|(op, _)| *op == DiffOp::Remove).count()
             }
         }
@@ -888,17 +1143,27 @@ impl RawChanges {
 
     /// Triples moved between input graphs without changing the union.
     pub(crate) fn base_moved(&self) -> usize {
-        match self {
-            RawChanges::Ids { changes, .. } => changes.base_moved.len(),
-            RawChanges::Quads { .. } => 0,
+        match &self.data {
+            RawChangeData::Ids { changes, .. } => changes.base_moved.len(),
+            RawChangeData::Quads { .. } => 0,
         }
     }
 
     /// The changes as ids of `terms`, whose snapshot is `snap`; `inputs` are the ids of
     /// the input graphs in it.
-    fn resolve(self, terms: &Terms, snap: &Snapshot, inputs: &[Id]) -> anyhow::Result<Changes> {
-        Ok(match self {
-            RawChanges::Ids {
+    fn resolve(
+        self,
+        terms: &Terms,
+        snap: &Snapshot,
+        inputs: &[Id],
+        held: &mut Held,
+    ) -> anyhow::Result<Changes> {
+        let RawChanges {
+            data,
+            held: mut staged,
+        } = self;
+        let changes = match data {
+            RawChangeData::Ids {
                 changes,
                 generation_uid,
                 ..
@@ -913,7 +1178,7 @@ impl RawChanges {
                 }
                 changes
             }
-            RawChanges::Quads {
+            RawChangeData::Quads {
                 base,
                 inferred,
                 union,
@@ -960,7 +1225,10 @@ impl RawChanges {
                 }
                 c
             }
-        })
+        };
+        staged.try_set(changes.heap_bytes())?;
+        held.try_merge(&mut staged)?;
+        Ok(changes)
     }
 }
 
@@ -975,28 +1243,38 @@ fn union_changes(
     c: &mut Changes,
 ) -> anyhow::Result<()> {
     for (t, changed) in by_triple {
-        let stored = t
-            .iter()
-            .all(|&x| Id(x).tag() != sparkles_core::id::Tag::Local);
-        let (mut before, mut after) = (false, false);
-        for &g in inputs {
-            let now = stored && snap.contains(&[Id(t[0]), Id(t[1]), Id(t[2]), g])?;
-            after |= now;
-            before |= match changed.iter().find(|(cg, _)| *cg == Some(g)) {
-                Some((_, added)) => !added,
-                None => now,
-            };
-        }
-        // a graph the snapshot no longer names held the triple before when the diff
-        // removed it there
-        before |= changed.iter().any(|(cg, added)| cg.is_none() && !added);
-        match (before, after) {
-            (false, true) => c.base_added.push(t),
-            (true, false) => c.base_removed.push(t),
-            _ => c.base_moved.push(t),
-        }
+        union_change(t, changed.iter().copied(), snap, inputs, c)?.push(t);
     }
     Ok(())
+}
+
+fn union_change<'a>(
+    t: Triple,
+    changed: impl Iterator<Item = (Option<Id>, bool)> + Clone,
+    snap: &Snapshot,
+    inputs: &[Id],
+    c: &'a mut Changes,
+) -> anyhow::Result<&'a mut Vec<Triple>> {
+    let stored = t
+        .iter()
+        .all(|&x| Id(x).tag() != sparkles_core::id::Tag::Local);
+    let (mut before, mut after) = (false, false);
+    for &g in inputs {
+        let now = stored && snap.contains(&[Id(t[0]), Id(t[1]), Id(t[2]), g])?;
+        after |= now;
+        before |= match changed.clone().find(|(cg, _)| *cg == Some(g)) {
+            Some((_, added)) => !added,
+            None => now,
+        };
+    }
+    // a graph the snapshot no longer names held the triple before when the diff
+    // removed it there
+    before |= changed.clone().any(|(cg, added)| cg.is_none() && !added);
+    Ok(match (before, after) {
+        (false, true) => &mut c.base_added,
+        (true, false) => &mut c.base_removed,
+        _ => &mut c.base_moved,
+    })
 }
 
 /// The ids of the input graphs in `snap` (or in `other`, for a graph only it names).
@@ -1015,17 +1293,35 @@ pub(crate) fn input_ids(snap: &Snapshot, other: Option<&Snapshot>, inputs: &[Gra
     ids
 }
 
+fn push_logged_change(
+    out: &mut Vec<Triple>,
+    triple: Triple,
+    stage: &Staging,
+) -> Result<(), sparkles_core::Error> {
+    if out.len() == out.capacity() {
+        let slot = size_of::<Triple>();
+        let old = out.capacity();
+        let capacity = sparkles_budget::sizes::vec_grown(old, out.len(), 1, slot);
+        stage.admit((capacity * slot) as u64)?;
+        out.reserve_exact(capacity - out.len());
+        stage.release((old * slot) as u64);
+    }
+    out.push(triple);
+    Ok(())
+}
+
 /// The changes from commit `since` to `snap` as ids of `snap`, from the log of its
 /// generation, when that log holds every commit between them (see
 /// [`Store::changed_ids`]). The log holds ids, so this reads no term, where the commit
 /// diff of [`logged_changes`] turns every changed quad into terms that
-/// [`RawChanges::resolve`] then looks up again.
+/// [`RawChangeData::resolve`] then looks up again.
 fn logged_ids(
     store: &Store,
     since: u64,
     snap: &Snapshot,
     inputs: &[GraphRef],
-) -> anyhow::Result<Option<RawChanges>> {
+    stage: &Staging,
+) -> anyhow::Result<Option<RawChangeData>> {
     let ids = input_ids(snap, None, inputs);
     let inferred = snap.lookup_iri(INFERRED_GRAPH);
     if inferred.is_some_and(|g| ids.contains(&g)) {
@@ -1033,29 +1329,54 @@ fn logged_ids(
     }
     let mut graphs = ids.clone();
     graphs.extend(inferred);
-    let Some(found) = store.changed_ids(since, snap, &graphs, &DiffOptions::default())? else {
+    let Some(mut found) = store.changed_ids_metered(
+        since,
+        snap,
+        &graphs,
+        &stage.opts,
+        Some(&|bytes| stage.admit(bytes)),
+        &|bytes| stage.release(bytes),
+    )?
+    else {
         return Ok(None);
     };
     let mut c = Changes::default();
-    let mut by_triple: FxHashMap<Triple, Vec<(Option<Id>, bool)>> = FxHashMap::default();
-    for (q, added) in found {
-        let t = [q[0].0, q[1].0, q[2].0];
-        if Some(q[3]) == inferred {
-            if added {
-                c.inferred_added.push(t);
-            } else {
-                c.inferred_removed.push(t);
+    let found_bytes = (found.capacity() * size_of::<([Id; 4], bool)>()) as u64;
+    if ids.len() <= 1 {
+        for &(q, added) in &found {
+            let out = match (Some(q[3]) == inferred, added) {
+                (true, true) => &mut c.inferred_added,
+                (true, false) => &mut c.inferred_removed,
+                (false, true) => &mut c.base_added,
+                (false, false) => &mut c.base_removed,
+            };
+            push_logged_change(out, [q[0].0, q[1].0, q[2].0], stage)?;
+        }
+    } else {
+        found.sort_unstable_by_key(|(q, _)| [q[0], q[1], q[2], q[3]]);
+        for group in found.chunk_by(|(a, _), (b, _)| a[..3] == b[..3]) {
+            let q = group[0].0;
+            let t = [q[0].0, q[1].0, q[2].0];
+            if let Some((_, added)) = group.iter().find(|(q, _)| Some(q[3]) == inferred) {
+                let out = if *added {
+                    &mut c.inferred_added
+                } else {
+                    &mut c.inferred_removed
+                };
+                push_logged_change(out, t, stage)?;
             }
-        } else if ids.len() > 1 {
-            by_triple.entry(t).or_default().push((Some(q[3]), added));
-        } else if added {
-            c.base_added.push(t);
-        } else {
-            c.base_removed.push(t);
+            let changed = group
+                .iter()
+                .filter_map(|(q, added)| (Some(q[3]) != inferred).then_some((Some(q[3]), *added)));
+            if changed.clone().next().is_some() {
+                let out = union_change(t, changed, snap, &ids, &mut c)?;
+                push_logged_change(out, t, stage)?;
+            }
         }
     }
-    union_changes(by_triple, snap, &ids, &mut c)?;
-    Ok(Some(RawChanges::Ids {
+    drop(found);
+    stage.release(found_bytes);
+    Ok(Some(RawChangeData::Ids {
         changes: c,
         source: crate::contract::DeltaSource::CommitLogIds,
         generation_uid: Some(snap.generation.uid),
@@ -1068,9 +1389,10 @@ fn logged_changes(
     since: u64,
     head: u64,
     inputs: &[GraphRef],
-) -> anyhow::Result<RawChanges> {
+    stage: &Staging,
+) -> anyhow::Result<RawChangeData> {
     if since == head {
-        return Ok(RawChanges::Ids {
+        return Ok(RawChangeData::Ids {
             changes: Changes::default(),
             source: crate::contract::DeltaSource::CommitDiffQuads,
             generation_uid: None,
@@ -1079,9 +1401,17 @@ fn logged_changes(
     let diff = |g: GraphName| -> anyhow::Result<Vec<(DiffOp, oxrdf::Quad)>> {
         let o = DiffOptions {
             graph: Some(g),
-            ..Default::default()
+            ..stage.opts.clone()
         };
-        let d = store.diff(&At::Commit(since), &At::Commit(head), &o)?;
+        let d = store.diff_with_admission(
+            &At::Commit(since),
+            &At::Commit(head),
+            &o,
+            Some(&|bytes| stage.admit(bytes)),
+        )?;
+        for (_, keys) in d.keys() {
+            stage.admit(512 + keys.iter().map(|key| key.len() as u64 * 8).sum::<u64>())?;
+        }
         Ok(d.iter().collect())
     };
     let mut base = Vec::new();
@@ -1091,7 +1421,7 @@ fn logged_changes(
             GraphRef::Named(n) => GraphName::NamedNode(NamedNode::new_unchecked(n.as_str())),
         })?);
     }
-    Ok(RawChanges::Quads {
+    Ok(RawChangeData::Quads {
         base,
         inferred: diff(GraphName::NamedNode(NamedNode::new_unchecked(
             INFERRED_GRAPH,
@@ -1106,7 +1436,8 @@ fn delta_changes(
     old: &Snapshot,
     new: &Snapshot,
     inputs: &[GraphRef],
-) -> anyhow::Result<RawChanges> {
+    stage: &Staging,
+) -> anyhow::Result<RawChangeData> {
     let i = Perm::Gspo.index();
     let inferred = new
         .lookup_iri(INFERRED_GRAPH)
@@ -1132,8 +1463,19 @@ fn delta_changes(
     ] {
         for k in set.iter() {
             let base = ids.binary_search(&Id(k[0])).is_ok();
-            if !(base || inferred.is_some_and(|g| g.0 == k[0])) || !seen.insert(*k) {
+            if !(base || inferred.is_some_and(|g| g.0 == k[0])) || seen.contains(k) {
                 continue;
+            }
+            stage.admit(256)?;
+            seen.insert(*k);
+            if seen.len().is_multiple_of(1024)
+                && stage
+                    .opts
+                    .cancel
+                    .as_ref()
+                    .is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed))
+            {
+                return Err(sparkles_core::Error::Cancelled.into());
             }
             let q = Perm::Gspo.to_quad(k);
             let t = [q[0].0, q[1].0, q[2].0];
@@ -1165,7 +1507,7 @@ fn delta_changes(
             }
         }
     }
-    Ok(RawChanges::Ids {
+    Ok(RawChangeData::Ids {
         changes: c,
         source: crate::contract::DeltaSource::SnapshotDeltas,
         generation_uid: Some(new.generation.uid),
@@ -1245,6 +1587,55 @@ pub(crate) fn keep(
         .graph
         .try_reserve_rows((live / 64).max(1024), (live / 16).max(4096))?;
     budget.check_peak()?;
+    // Drop any obsolete kept entry before migrating onto the cache's retained budget so
+    // replacing a closure does not incur a 2x retained-pool peak or leave a stale entry
+    // pinned when the new closure does not fit.
+    cache.clear();
+    // Migrate off the run's transient work budget onto the cache's retained budget so
+    // finishing a materialization returns work-pool credit to exact 0 and the next
+    // incremental run does not double-charge the closure across two work budgets.
+    // The run that evicts or takes the closure releases it under its own deferral.
+    let kept_budget = Budget::retained(None, cache.retained_parent());
+    let closure_plan = match closure.plan_budget_transfer(&kept_budget) {
+        Ok(plan) => plan,
+        Err(e) => {
+            tracing::warn!("kept closure did not fit retained budget: {e}");
+            return Ok(false);
+        }
+    };
+    let witness_plan = match &witnesses {
+        Some(w) => match w.plan_budget_transfer(&kept_budget) {
+            Ok(plan) => plan,
+            Err(e) => {
+                tracing::warn!("kept closure witnesses did not fit retained budget: {e}");
+                return Ok(false);
+            }
+        },
+        None => None,
+    };
+    let gen_bytes = set_bytes(&generalized);
+    let Some(total) = closure_plan
+        .total
+        .checked_add(witness_plan.unwrap_or(0))
+        .and_then(|n| n.checked_add(gen_bytes))
+    else {
+        tracing::warn!("kept closure size overflowed retained budget");
+        return Ok(false);
+    };
+    let mut prepared = match Held::try_new_exact(&kept_budget, total) {
+        Ok(h) => h,
+        Err(e) => {
+            tracing::warn!("kept closure did not fit retained budget: {e}");
+            return Ok(false);
+        }
+    };
+    closure.apply_budget_transfer(closure_plan, &kept_budget, &mut prepared);
+    if let Some(w) = witnesses.as_mut() {
+        w.apply_budget_transfer(witness_plan, &mut prepared);
+    }
+    let generalized_held = prepared.split(gen_bytes);
+    debug_assert_eq!(prepared.bytes(), 0);
+    drop(prepared);
     cache.put(Kept {
         dataset_id: store.dataset_id(),
         branch_id: store.branch_id(),
@@ -1257,6 +1648,7 @@ pub(crate) fn keep(
         generalized,
         saved,
         needs_relation_rebuild: false,
+        generalized_held,
     });
     Ok(true)
 }
@@ -1485,92 +1877,22 @@ fn read_saved(
 /// materialization were, so a caller that reports them checks that its rules are sound
 /// for OWL 2.
 ///
-/// The cache's lock is held only for a pass over the kept generalized facts that compares
-/// ids, which keeps the `rdf:type` facts with a literal subject and an object the check
-/// decides. Their subjects are decoded after the lock is released, so a run that waits
-/// for the cache, and the writers behind it, do not wait for the decoding. A typing whose
-/// subject is a term the rules made is decoded under the lock, since only the closure
-/// knows it. Nothing is kept between calls, and an in-memory dataset has no typings while
-/// a run has its closure out of the cache.
+/// The reader collects distinct datatype ids from the cache and copies rule-local
+/// datatype keys only for supported ranges. It resolves store vocabulary ids and
+/// decodes terms outside the lock. It copies candidate subjects and their rule-local
+/// keys only for supported ranges in the same cache generation. Literal value-space
+/// checks run outside the lock.
+/// Nothing is kept between calls, and an in-memory dataset has no typings while a run has
+/// its closure out of the cache.
 pub fn literal_typings(
     store: &Store,
     commit: u64,
     cache: Option<&Cache>,
 ) -> anyhow::Result<Option<LiteralTypings>> {
-    if let Some(c) = cache {
-        let ty_term = Term::NamedNode(rdf::TYPE.into_owned());
-        // under the lock: typings decided at once, the others as (subject, datatype)
-        let mut found = Vec::new();
-        let mut pending: Vec<(u64, u64)> = Vec::new();
-        let mut datatypes: FxHashMap<u64, Option<NamedNode>> = FxHashMap::default();
-        let snap = 'kept: {
-            let k = c.kept.lock();
-            let Some(k) = k
-                .as_ref()
-                .filter(|k| k.dataset_id == store.dataset_id() && k.commit == commit)
-            else {
-                break 'kept None;
-            };
-            let terms = &k.closure.terms;
-            let ty = terms.snap.lookup_iri(rdf::TYPE.as_str()).map(|i| i.0);
-            let mut predicates: FxHashMap<u64, bool> = FxHashMap::default();
-            for t in &k.generalized {
-                let is_type = match ty {
-                    Some(ty) => t[1] == ty,
-                    None => *predicates
-                        .entry(t[1])
-                        .or_insert_with(|| terms.term(t[1]).as_ref() == Some(&ty_term)),
-                };
-                if !is_type || terms.kind(t[0]) != crate::terms::Kind::Literal {
-                    continue;
-                }
-                let dt = datatypes
-                    .entry(t[2])
-                    .or_insert_with(|| match terms.term(t[2]) {
-                        Some(Term::NamedNode(n))
-                            if crate::diagnostics::decidable_range(n.as_str()) =>
-                        {
-                            Some(n)
-                        }
-                        _ => None,
-                    });
-                let Some(dt) = dt else {
-                    continue;
-                };
-                if Id(t[0]).tag() == sparkles_core::id::Tag::Local {
-                    let Some(s) = terms.term(t[0]) else {
-                        continue;
-                    };
-                    found.extend(LiteralTypings::violation(
-                        &s,
-                        &ty_term,
-                        &Term::NamedNode(dt.clone()),
-                    ));
-                } else {
-                    pending.push((t[0], t[2]));
-                }
-            }
-            Some(terms.snap.clone())
-        };
-        // the saved files are read without the lock
-        let Some(snap) = snap else {
-            return saved(store, commit);
-        };
-        pending.sort_unstable();
-        for (s, dt) in pending {
-            let (Some(s), Some(Some(dt))) = (snap.term(Id(s)), datatypes.get(&dt)) else {
-                continue;
-            };
-            found.extend(LiteralTypings::violation(
-                &s,
-                &ty_term,
-                &Term::NamedNode(dt.clone()),
-            ));
-        }
-        return Ok(Some(LiteralTypings {
-            commit,
-            facts: found,
-        }));
+    if let Some(cache) = cache
+        && let Some(typings) = diagnostic_summary::literal_typings_cached(store, commit, cache)?
+    {
+        return Ok(Some(typings));
     }
     saved(store, commit)
 }
@@ -1721,6 +2043,92 @@ pub(crate) fn remove_saved(store: &Store) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn logged_ids_admits_multigraph_conversion_after_the_wal_rows_fit() {
+        use sparkles_core::sparql::update::update;
+        use std::cell::Cell;
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(
+            &dir.path().join("db"),
+            sparkles_core::store::StoreOptions {
+                bulk_threshold: 10_000,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let since = store.snapshot().commit;
+        let mut text = String::from("INSERT DATA {");
+        for (graph, nodes) in [("urn:g1", 0..1300), ("urn:g2", 1100..1500)] {
+            text.push_str(&format!("GRAPH <{graph}> {{ "));
+            for i in nodes {
+                text.push_str(&format!("<urn:s{i}> <urn:p> 1 ."));
+            }
+            text.push_str(" }");
+        }
+        text.push('}');
+        update(&store, &text, &Default::default()).unwrap();
+        let snapshot = store.snapshot();
+        let inputs = [
+            GraphRef::Named("urn:g1".into()),
+            GraphRef::Named("urn:g2".into()),
+        ];
+        let live = Cell::new(0);
+        let peak = Cell::new(0);
+        let found = store
+            .changed_ids_metered(
+                since,
+                &snapshot,
+                &input_ids(&snapshot, None, &inputs),
+                &Default::default(),
+                Some(&|bytes| {
+                    live.set(live.get() + bytes);
+                    peak.set(peak.get().max(live.get()));
+                    Ok(())
+                }),
+                &|bytes| live.set(live.get() - bytes),
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(found.len(), 1700);
+        let limited = Budget::new(Some(peak.get() as usize + 4096));
+        let stage = Staging::new(&limited, None);
+        let found = store
+            .changed_ids_metered(
+                since,
+                &snapshot,
+                &input_ids(&snapshot, None, &inputs),
+                &Default::default(),
+                Some(&|bytes| stage.admit(bytes)),
+                &|bytes| stage.release(bytes),
+            )
+            .unwrap()
+            .unwrap();
+        // A sibling can take shared budget after the WAL table is freed but
+        // while the returned ID vector still overlaps the conversion.
+        let sibling = Held::try_new_exact(&limited, limited.available() - 64).unwrap();
+        let mut converted = Vec::new();
+        let q = found[0].0;
+        let error =
+            push_logged_change(&mut converted, [q[0].0, q[1].0, q[2].0], &stage).unwrap_err();
+        assert!(matches!(error, sparkles_core::Error::BudgetExceeded(b)
+            if b.kind == sparkles_core::error::BudgetKind::Memory));
+        assert_eq!(converted.capacity(), 0);
+        drop((found, sibling, stage));
+
+        let wide = Budget::new(None);
+        let stage = Staging::new(&wide, None);
+        let RawChangeData::Ids { changes, .. } =
+            logged_ids(&store, since, &snapshot, &inputs, &stage)
+                .unwrap()
+                .unwrap()
+        else {
+            panic!("expected ID changes");
+        };
+        assert_eq!(changes.base_added.len(), 1500);
+        assert_eq!(stage.held.borrow().bytes(), changes.heap_bytes());
+    }
 
     fn key(s: &str) -> Keys {
         [s.as_bytes().to_vec(), b"p".to_vec(), b"o".to_vec()]

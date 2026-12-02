@@ -1,0 +1,288 @@
+{
+  "four": {
+    "ore_ont_4510": {
+      "base": {
+        "per_cls_m": 1878.12,
+        "r1_m": 5788.28,
+        "concl": 1690752
+      },
+      "l4": {
+        "per_cls_m": 1855.13,
+        "r1_m": 5810.4,
+        "concl": 1690752
+      },
+      "l5": {
+        "per_cls_m": 1787.5,
+        "r1_m": 5742.77,
+        "concl": 1629762
+      },
+      "l6": {
+        "per_cls_m": 1759.68,
+        "r1_m": 5715.06,
+        "concl": 1516341
+      },
+      "l7": {
+        "per_cls_m": 1749.91,
+        "r1_m": 5705.36,
+        "concl": 1478725
+      },
+      "l8": {
+        "per_cls_m": 1701.37,
+        "r1_m": 5656.82,
+        "concl": 1431073
+      }
+    },
+    "ore_ont_12901": {
+      "base": {
+        "per_cls_m": 1460.55,
+        "r1_m": 4578.02,
+        "concl": 1295992
+      },
+      "l4": {
+        "per_cls_m": 1442.19,
+        "r1_m": 4595.74,
+        "concl": 1295992
+      },
+      "l5": {
+        "per_cls_m": 1388.22,
+        "r1_m": 4541.75,
+        "concl": 1246389
+      },
+      "l6": {
+        "per_cls_m": 1364.36,
+        "r1_m": 4517.95,
+        "concl": 1151555
+      },
+      "l7": {
+        "per_cls_m": 1357.2,
+        "r1_m": 4510.82,
+        "concl": 1121846
+      },
+      "l8": {
+        "per_cls_m": 1321.4,
+        "r1_m": 4474.88,
+        "concl": 1090710
+      }
+    },
+    "ore_ont_14375": {
+      "base": {
+        "per_cls_m": 285.23,
+        "r1_m": 895.74,
+        "concl": 267367
+      },
+      "l4": {
+        "per_cls_m": 281.66,
+        "r1_m": 899.2,
+        "concl": 267367
+      },
+      "l5": {
+        "per_cls_m": 271.17,
+        "r1_m": 888.74,
+        "concl": 257987
+      },
+      "l6": {
+        "per_cls_m": 267.15,
+        "r1_m": 884.67,
+        "concl": 241310
+      },
+      "l7": {
+        "per_cls_m": 265.98,
+        "r1_m": 883.54,
+        "concl": 236775
+      },
+      "l8": {
+        "per_cls_m": 260.35,
+        "r1_m": 877.9,
+        "concl": 231259
+      }
+    },
+    "ore_ont_10951": {
+      "base": {
+        "per_cls_m": 135.51,
+        "r1_m": 417.22,
+        "concl": 131162
+      },
+      "l4": {
+        "per_cls_m": 133.77,
+        "r1_m": 418.69,
+        "concl": 131162
+      },
+      "l5": {
+        "per_cls_m": 128.29,
+        "r1_m": 413.23,
+        "concl": 126295
+      },
+      "l6": {
+        "per_cls_m": 125.79,
+        "r1_m": 410.71,
+        "concl": 116747
+      },
+      "l7": {
+        "per_cls_m": 125.07,
+        "r1_m": 410.0,
+        "concl": 113511
+      },
+      "l8": {
+        "per_cls_m": 121.39,
+        "r1_m": 406.3,
+        "concl": 109797
+      }
+    }
+  },
+  "extra": {
+    "ore_ont_10621": {
+      "changed": true,
+      "base_concl": 10730361,
+      "cand_concl": 7149056,
+      "base_m": 15581.39,
+      "l4_m": 15772.23,
+      "l8_m": 10165.55,
+      "l8_over_base": 0.6524,
+      "l8_over_l4": 0.6445,
+      "r1_ratio": 0.6947
+    },
+    "ore_ont_9855": {
+      "changed": true,
+      "base_concl": 9502228,
+      "cand_concl": 7487843,
+      "base_m": 10757.06,
+      "l4_m": 11066.75,
+      "l8_m": 8594.81,
+      "l8_over_base": 0.799,
+      "l8_over_l4": 0.7766,
+      "r1_ratio": 0.8046
+    },
+    "ore_ont_9654": {
+      "changed": true,
+      "base_concl": 6918571,
+      "cand_concl": 5948177,
+      "base_m": 7360.08,
+      "l4_m": 7272.07,
+      "l8_m": 6731.26,
+      "l8_over_base": 0.9146,
+      "l8_over_l4": 0.9256,
+      "r1_ratio": 0.9644
+    },
+    "ore_ont_786": {
+      "changed": true,
+      "base_concl": 2148814,
+      "cand_concl": 1552796,
+      "base_m": 2140.73,
+      "l4_m": 2233.98,
+      "l8_m": 1583.82,
+      "l8_over_base": 0.7399,
+      "l8_over_l4": 0.709,
+      "r1_ratio": 0.7723
+    },
+    "ore_ont_9151": {
+      "changed": true,
+      "base_concl": 1018237,
+      "cand_concl": 671784,
+      "base_m": 1587.28,
+      "l4_m": 1574.64,
+      "l8_m": 1196.96,
+      "l8_over_base": 0.7541,
+      "l8_over_l4": 0.7601,
+      "r1_ratio": 0.7977
+    },
+    "ore_ont_11378": {
+      "changed": true,
+      "base_concl": 553536,
+      "cand_concl": 394261,
+      "base_m": 874.43,
+      "l4_m": 873.12,
+      "l8_m": 689.91,
+      "l8_over_base": 0.789,
+      "l8_over_l4": 0.7902,
+      "r1_ratio": 0.8352
+    },
+    "ore_ont_16444": {
+      "changed": false,
+      "base_concl": 2924495,
+      "cand_concl": 2924495,
+      "base_m": 1934.37,
+      "l4_m": 1930.96,
+      "l8_m": 1936.97,
+      "l8_over_base": 1.0013,
+      "l8_over_l4": 1.0031,
+      "r1_ratio": 1.006
+    },
+    "ore_ont_10016": {
+      "changed": false,
+      "base_concl": 2143824,
+      "cand_concl": 2143824,
+      "base_m": 1663.31,
+      "l4_m": 1657.91,
+      "l8_m": 1657.93,
+      "l8_over_base": 0.9968,
+      "l8_over_l4": 1.0,
+      "r1_ratio": 1.0063
+    },
+    "ore_ont_5566": {
+      "changed": false,
+      "base_concl": 1046947,
+      "cand_concl": 1046947,
+      "base_m": 1271.22,
+      "l4_m": 1271.23,
+      "l8_m": 1271.27,
+      "l8_over_base": 1.0,
+      "l8_over_l4": 1.0,
+      "r1_ratio": 1.0078
+    },
+    "ore_ont_12414": {
+      "changed": false,
+      "base_concl": 636593,
+      "cand_concl": 636593,
+      "base_m": 695.99,
+      "l4_m": 684.08,
+      "l8_m": 684.08,
+      "l8_over_base": 0.9829,
+      "l8_over_l4": 1.0,
+      "r1_ratio": 1.0022
+    },
+    "ore_ont_10073": {
+      "changed": false,
+      "base_concl": 1651932,
+      "cand_concl": 1651932,
+      "base_m": 1345.6,
+      "l4_m": 1318.57,
+      "l8_m": 1318.61,
+      "l8_over_base": 0.9799,
+      "l8_over_l4": 1.0,
+      "r1_ratio": 1.0015
+    },
+    "ore_ont_4755": {
+      "changed": false,
+      "base_concl": 1225406,
+      "cand_concl": 1225406,
+      "base_m": 1908.4,
+      "l4_m": 1902.79,
+      "l8_m": 1902.76,
+      "l8_over_base": 0.997,
+      "l8_over_l4": 1.0,
+      "r1_ratio": 1.0043
+    },
+    "go.ofn": {
+      "changed": false,
+      "base_concl": 2816167,
+      "cand_concl": 2816167,
+      "base_m": 5273.55,
+      "l4_m": 5390.88,
+      "l8_m": 5391.13,
+      "l8_over_base": 1.0223,
+      "l8_over_l4": 1.0,
+      "r1_ratio": 1.02
+    },
+    "chebi_lite.ofn": {
+      "changed": false,
+      "base_concl": 17660432,
+      "cand_concl": 17660432,
+      "base_m": 8309.13,
+      "l4_m": 8276.07,
+      "l8_m": 8276.0,
+      "l8_over_base": 0.996,
+      "l8_over_l4": 1.0,
+      "r1_ratio": 1.0017
+    }
+  }
+}

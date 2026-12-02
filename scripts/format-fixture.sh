@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Write an on-disk format fixture with a given Sparkles binary: a server data directory
 # and a backup repository, as that release writes them, for the format tests
-# (crates/sparkles-core/tests/formats.rs and crates/sparkles-server/tests/cli_formats.rs).
+# (crates/sparkles-core/tests/integration/formats.rs and crates/sparkles-server/tests/integration/cli_formats.rs).
 #
 #   scripts/format-fixture.sh BIN LABEL [OUT]
 #
