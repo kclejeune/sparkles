@@ -618,6 +618,8 @@ pub struct AppState {
     /// automatic compaction (`serve --auto-compact-*`) and what is known of each
     /// dataset's compactions
     pub compaction: crate::compaction::AutoCompact,
+    /// F10 Phase 2a replication manager (followers, captures, peer roster, metrics)
+    pub replication: Arc<crate::replication::ReplicationManager>,
     /// backup repositories and policies (`serve`; `None` for embedded use)
     #[cfg(feature = "backup")]
     pub backup: Option<Arc<crate::backup::BackupState>>,
@@ -971,6 +973,7 @@ impl AppState {
             reason_max_inferred: DEFAULT_REASON_MAX_INFERRED,
             reason_max_derived: DEFAULT_REASON_MAX_DERIVED,
             compaction: Default::default(),
+            replication: crate::replication::ReplicationManager::disabled(),
             #[cfg(feature = "backup")]
             backup: None,
             task_queue: TaskQueue::new(DEFAULT_MAX_TASKS),
@@ -1055,6 +1058,7 @@ impl AppState {
             reason_max_inferred: DEFAULT_REASON_MAX_INFERRED,
             reason_max_derived: DEFAULT_REASON_MAX_DERIVED,
             compaction: Default::default(),
+            replication: crate::replication::ReplicationManager::disabled(),
             #[cfg(feature = "backup")]
             backup: None,
             task_queue: TaskQueue::new(DEFAULT_MAX_TASKS),

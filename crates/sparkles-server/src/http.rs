@@ -160,6 +160,9 @@ pub fn router(state: Arc<AppState>) -> Router {
         header::HeaderName::from_static("sparkles-diff-added"),
         header::HeaderName::from_static("sparkles-diff-removed"),
         header::HeaderName::from_static(changes::SPARKLES_CHANGES_NEXT),
+        header::HeaderName::from_static(crate::replication::SPARKLES_REPLICATION),
+        header::HeaderName::from_static(crate::replication::SPARKLES_REPLICATION_NEXT),
+        header::HeaderName::from_static(crate::replication::SPARKLES_SETTINGS_TAG),
         header::HeaderName::from_static(queries::SPARKLES_QUERY_VERSION),
         header::HeaderName::from_static(describe::SPARKLES_DESCRIBE_TRUNCATED),
         header::HeaderName::from_static(crate::resources::export::WARNING_HEADER),
@@ -463,6 +466,8 @@ pub fn router(state: Arc<AppState>) -> Router {
     let app = app.merge(fuseki::routes());
     // automatic compaction (`/$/compaction`)
     let app = app.merge(crate::compaction::routes());
+    // F10 Phase 2a replication (`/$/replication/*`, `/$/health/*`)
+    let app = app.merge(crate::replication::routes());
     // vector indexes (`/$/vector`)
     let app = app.merge(crate::vector::routes());
     // RDFS on read (`/$/rdfs`)
@@ -515,6 +520,12 @@ pub fn router(state: Arc<AppState>) -> Router {
         None => app,
     };
     let app = app
+        // replication fencing, minCommit wait and Sparkles-Replication header (inside auth
+        // so hidden datasets stay 404)
+        .layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            crate::replication::admin::replication_middleware,
+        ))
         // a dataset being replaced in place answers 503 (inside the auth layer, so a
         // hidden dataset stays a 404)
         .layer(axum::middleware::from_fn_with_state(
@@ -648,6 +659,30 @@ impl IntoResponse for ApiError {
 }
 
 impl ApiError {
+    pub(crate) fn new(status: StatusCode, body: J) -> Self {
+        ApiError(status, body)
+    }
+
+    pub(crate) fn bad_request(msg: &str) -> Self {
+        err(StatusCode::BAD_REQUEST, msg)
+    }
+
+    pub(crate) fn not_found(msg: &str) -> Self {
+        err(StatusCode::NOT_FOUND, msg)
+    }
+
+    pub(crate) fn internal(msg: &str) -> Self {
+        err(StatusCode::INTERNAL_SERVER_ERROR, msg)
+    }
+
+    pub(crate) fn dataset_unavailable(
+        name: &str,
+        u: &crate::state::Unavailable,
+        _is_admin: bool,
+    ) -> Self {
+        unavailable_error(name, u)
+    }
+
     pub(crate) fn into_parts(self) -> (StatusCode, J) {
         (self.0, self.1)
     }
@@ -893,9 +928,11 @@ async fn restoring_guard(
     let Some(ds) = crate::obs::ds_param(route, req.uri()) else {
         return next.run(req).await;
     };
-    // A rename or delete must close the dataset, so this request cannot retain its
-    // handle. The catalog checks reservations and live handles atomically.
+    // A rename, delete or replication reseed must close/replace the dataset, so this
+    // request cannot retain its handle. The catalog checks reservations and live handles
+    // atomically.
     if route == Some("/$/datasets/{ds}/rename")
+        || route == Some("/$/replication/{ds}/reseed")
         || (route == Some("/$/datasets/{ds}") && req.method() == axum::http::Method::DELETE)
     {
         // a dataset that is opening or failed to open cannot be renamed or deleted
@@ -1018,12 +1055,14 @@ impl From<Error> for ApiError {
                 StatusCode::SERVICE_UNAVAILABLE
             }
             Error::Service(_) => StatusCode::BAD_GATEWAY,
-            Error::NotPermitted(_) => StatusCode::FORBIDDEN,
+            Error::NotPermitted(_) | Error::ReadReplica { .. } | Error::Demoted => {
+                StatusCode::FORBIDDEN
+            }
             Error::StorageFull(_) => StatusCode::INSUFFICIENT_STORAGE,
             Error::NotFound(_) => StatusCode::NOT_FOUND,
             Error::HistoryGone(_) => StatusCode::GONE,
             Error::HistoryUnsupported(_) => StatusCode::NOT_IMPLEMENTED,
-            Error::Conflict(_) | Error::Locked { .. } => StatusCode::CONFLICT,
+            Error::Conflict(_) | Error::Locked { .. } | Error::Diverged(_) => StatusCode::CONFLICT,
             Error::Rejected(_) => StatusCode::UNPROCESSABLE_ENTITY,
             Error::GuardMissing(_) | Error::GateMissing(_) => StatusCode::NOT_IMPLEMENTED,
             Error::GateFailed(_) => StatusCode::UNPROCESSABLE_ENTITY,
@@ -1058,6 +1097,9 @@ impl From<Error> for ApiError {
             Error::HistoryGone(g) => history::gone_body(&g),
             Error::Rejected(r) => return validation::rejection(&r),
             Error::HistoryUnsupported(_) => json!({ "error": msg, "code": "history-unsupported" }),
+            Error::ReadReplica { .. } => json!({ "error": msg, "code": "read-replica" }),
+            Error::Demoted => json!({ "error": msg, "code": "demoted" }),
+            Error::Diverged(_) => json!({ "error": msg, "code": "diverged" }),
             Error::StorageFull(_) => json!({ "error": msg, "code": "storage-full" }),
             Error::PreconditionFailed(_) => json!({ "error": msg, "code": "precondition-failed" }),
             Error::Patch(p) => json!({ "error": msg, "code": p.kind.code() }),
@@ -2710,7 +2752,7 @@ async fn text_rebuild() -> ApiResult {
 /// Response header: the commit (`seq`) a response reflects.
 const SPARKLES_COMMIT: &str = "sparkles-commit";
 /// Response header: the dataset id that commit belongs to.
-const SPARKLES_DATASET_ID: &str = "sparkles-dataset-id";
+pub(crate) const SPARKLES_DATASET_ID: &str = "sparkles-dataset-id";
 
 /// Add the commit headers to a response.
 fn with_commit(mut r: Response, ds: &Dataset, seq: u64) -> Response {

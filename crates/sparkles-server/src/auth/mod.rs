@@ -191,10 +191,12 @@ pub enum Endpoint {
     Branches,
     /// merges and merge previews (`/$/merge/{ds}`)
     Merge,
+    /// replication stream, captures, settings and status (`/$/replication/{ds}/…`, spec F10 §4.8)
+    Replication,
 }
 
 impl Endpoint {
-    pub const ALL: [Endpoint; 13] = [
+    pub const ALL: [Endpoint; 14] = [
         Endpoint::Query,
         Endpoint::Update,
         Endpoint::GspR,
@@ -208,6 +210,7 @@ impl Endpoint {
         Endpoint::Graphql,
         Endpoint::Branches,
         Endpoint::Merge,
+        Endpoint::Replication,
     ];
 
     pub fn as_str(self) -> &'static str {
@@ -225,6 +228,7 @@ impl Endpoint {
             Endpoint::Graphql => "graphql",
             Endpoint::Branches => "branches",
             Endpoint::Merge => "merge",
+            Endpoint::Replication => "replication",
         }
     }
 
@@ -687,6 +691,7 @@ pub enum Scheme {
     Bearer,
     Session,
     Proxy,
+    Mtls,
 }
 
 impl Scheme {
@@ -697,6 +702,7 @@ impl Scheme {
             Scheme::Bearer => "bearer",
             Scheme::Session => "session",
             Scheme::Proxy => "proxy",
+            Scheme::Mtls => "mtls",
         }
     }
 }
@@ -863,6 +869,43 @@ impl Principal {
             epoch: None,
             stored_owner,
         }
+    }
+
+    /// A replication peer authenticated by a verified mTLS client certificate whose leaf
+    /// SPKI SHA-256 appears in the static peer roster (spec F10 §4.8).
+    /// Grants whole-dataset read access on the `replication` endpoint only.
+    pub fn mtls_peer(name: &str, datasets: &[String]) -> Principal {
+        let patterns: Vec<String> = if datasets.is_empty() {
+            vec!["*".into()]
+        } else {
+            datasets.to_vec()
+        };
+        let restricted = patterns
+            .into_iter()
+            .map(|dataset| Restricted {
+                dataset,
+                level: Level::Read,
+                graphs: None,
+                endpoints: Some(vec![Endpoint::Replication]),
+                lifts: Vec::new(),
+                branches: None,
+                server_models: false,
+                views: Vec::new(),
+            })
+            .collect();
+        let grants = Grants {
+            restricted,
+            ..Grants::default()
+        };
+        Principal::new(
+            Kind::Token,
+            &format!("peer:{name}"),
+            Scheme::Mtls,
+            Access {
+                grants,
+                scopes: Vec::new(),
+            },
+        )
     }
 
     /// This principal with the server's disclosure guard, which proves guarded graphs

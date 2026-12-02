@@ -87,6 +87,7 @@ mod rdfs;
 mod reasoning;
 #[cfg(feature = "auth")]
 mod remote;
+pub mod replication;
 mod resources;
 mod secrets_cmd;
 mod server_memory;
@@ -1865,6 +1866,41 @@ enum Cmd {
             help_heading = "Authentication and access"
         )]
         tls_key: Option<PathBuf>,
+        /// PEM CA bundle verifying optional mutual-TLS client certificates (static peer roster)
+        #[arg(
+            long,
+            value_name = "FILE",
+            requires = "tls_cert",
+            help_heading = "Authentication and access"
+        )]
+        tls_client_ca: Option<PathBuf>,
+        /// Static peer allowlist (TOML/JSON) mapping leaf SPKI SHA-256 to replication peers
+        #[arg(long, value_name = "FILE", help_heading = "Replication")]
+        peer_roster_file: Option<PathBuf>,
+        /// Primary server URL for CLI-configured read replicas (used with --replicate)
+        #[arg(long, value_name = "URL", help_heading = "Replication")]
+        replica_of: Option<String>,
+        /// Dataset to replicate from --replica-of (`ds` or `local=remote`, repeatable)
+        #[arg(long, value_name = "DATASET", help_heading = "Replication")]
+        replicate: Vec<String>,
+        /// File containing the bearer token sent by followers (re-read per request)
+        #[arg(long, value_name = "FILE", help_heading = "Replication")]
+        replication_token_file: Option<PathBuf>,
+        /// TOML replication configuration file (reloaded on SIGHUP)
+        #[arg(long, value_name = "FILE", help_heading = "Replication")]
+        replication_config: Option<PathBuf>,
+        /// Default maximum seconds to wait for `minCommit` / `Sparkles-Min-Commit` (default 10, max 60)
+        #[arg(long, value_name = "SECS", help_heading = "Replication")]
+        min_commit_wait: Option<u64>,
+        /// Seconds a primary retains history generations for a known follower (default 3600)
+        #[arg(long, value_name = "SECS", help_heading = "Replication")]
+        replication_hold_ttl: Option<u64>,
+        /// Idle TTL in seconds for an open primary replication capture lease (default 3600)
+        #[arg(long, value_name = "SECS", help_heading = "Replication")]
+        replication_capture_ttl: Option<u64>,
+        /// Maximum concurrent open replication captures per dataset (default 4)
+        #[arg(long, value_name = "N", help_heading = "Replication")]
+        replication_max_captures: Option<usize>,
         /// Listen on this Unix socket (mode 0660) instead of TCP; with auth, trusted
         /// proxy headers can then be limited to the socket (`proxy.trusted = ["unix"]`)
         #[arg(long, value_name = "PATH", help_heading = "Network and HTTP")]
@@ -2255,6 +2291,8 @@ enum Cmd {
         #[command(subcommand)]
         cmd: backup::cli::RepoCmd,
     },
+    /// Manage dataset replication: status, promote, demote, pause, resume, reseed, follow
+    Replication(replication::cli::ReplicationCmd),
     /// Print the OpenAPI 3.1 description of the HTTP API (also served at
     /// /$/openapi.json and /$/openapi.yaml)
     Openapi {
@@ -3184,6 +3222,16 @@ fn run_command(
             watch_config,
             tls_cert,
             tls_key,
+            tls_client_ca,
+            peer_roster_file,
+            replica_of,
+            replicate,
+            replication_token_file,
+            replication_config,
+            min_commit_wait,
+            replication_hold_ttl,
+            replication_capture_ttl,
+            replication_max_captures,
             allow_open_network,
             cors_origin,
             public_host,
@@ -3359,6 +3407,28 @@ fn run_command(
                 }
             }
             st.auth = auth;
+            let rep_cfg = replication::config::ReplicationConfig::from_cli(
+                &replication::config::ReplicationCliArgs {
+                    replica_of,
+                    replicate,
+                    token_file: replication_token_file,
+                    config_file: replication_config,
+                    peer_roster_file: peer_roster_file.clone(),
+                    min_commit_wait_secs: min_commit_wait,
+                    hold_ttl: replication_hold_ttl.map(Duration::from_secs),
+                    capture_ttl: replication_capture_ttl.map(Duration::from_secs),
+                    max_captures: replication_max_captures,
+                },
+            )?;
+            let peer_roster = if let Some(path) = &peer_roster_file {
+                replication::config::PeerRoster::open(path)?
+            } else {
+                replication::config::PeerRoster::from_peers(rep_cfg.peers.clone(), None)?
+            };
+            let rep_mgr = replication::ReplicationManager::new(rep_cfg, peer_roster);
+            let auth_bytes = auth_config.as_deref().and_then(|p| std::fs::read(p).ok());
+            rep_mgr.set_auth_policy_digest(auth_bytes.as_deref());
+            st.replication = rep_mgr;
             st.cors_origins = cors_origin;
             st.hosts = hosts;
             st.map_style_url = map_style_url;
@@ -3864,6 +3934,20 @@ fn run_command(
                 #[cfg(unix)]
                 settings::spawn_reload_on_sighup(st.clone(), models);
                 auth::spawn_reload_on_sighup(&st);
+                #[cfg(unix)]
+                {
+                    let st_rep = st.clone();
+                    if let Ok(mut hup) =
+                        tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup())
+                    {
+                        tokio::spawn(async move {
+                            while hup.recv().await.is_some() {
+                                st_rep.replication.reload_on_sighup(&st_rep);
+                            }
+                        });
+                    }
+                }
+                st.replication.start_background(st.clone());
                 if let Some(rl) = &st.rate_limit {
                     ratelimit::spawn_sweeper(rl.clone(), Duration::from_secs(60));
                     #[cfg(unix)]
@@ -3915,7 +3999,10 @@ fn run_command(
                     (Some(c), Some(l)) => {
                         tls::spawn_reload(c.clone());
                         (
-                            Some(tls::TlsListener::new(l, tls::server_config(c)?)?),
+                            Some(tls::TlsListener::new(
+                                l,
+                                tls::server_config_with_client_ca(c, tls_client_ca.as_deref())?,
+                            )?),
                             None,
                         )
                     }
@@ -4646,6 +4733,7 @@ fn run_command(
         }
         #[cfg(feature = "backup")]
         Cmd::Repo { cmd } => backup::cli::run_repo(cmd),
+        Cmd::Replication(cmd) => replication::cli::run(cmd),
         #[cfg(feature = "backup")]
         Cmd::Backup { cmd: Some(cmd), .. } => backup::cli::run_backup(cmd, opts),
         Cmd::Backup {

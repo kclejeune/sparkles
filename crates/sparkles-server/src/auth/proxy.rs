@@ -7,11 +7,31 @@ use super::config::{ProxyCfg, proxy_preset};
 use axum::http::HeaderMap;
 use std::net::{IpAddr, SocketAddr};
 
-/// Where a connection came from: a TCP address, or the Unix socket (`--unix-socket`).
+/// Where a connection came from: a TCP address (plain or TLS, optionally with a verified
+/// client certificate's leaf SPKI SHA-256), or the Unix socket (`--unix-socket`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Peer {
     Tcp(SocketAddr),
+    Tls(SocketAddr, Option<[u8; 32]>),
     Unix,
+}
+
+impl Peer {
+    /// TCP socket address of the peer, if any.
+    pub fn tcp_addr(self) -> Option<SocketAddr> {
+        match self {
+            Peer::Tcp(a) | Peer::Tls(a, _) => Some(a),
+            Peer::Unix => None,
+        }
+    }
+
+    /// Verified client certificate leaf SPKI SHA-256 digest when authenticated by mTLS.
+    pub fn client_spki_sha256(self) -> Option<[u8; 32]> {
+        match self {
+            Peer::Tls(_, spki) => spki,
+            Peer::Tcp(_) | Peer::Unix => None,
+        }
+    }
 }
 
 impl
@@ -69,7 +89,7 @@ impl TrustedProxies {
     pub fn trusts(&self, peer: Option<&Peer>) -> bool {
         match peer {
             Some(Peer::Unix) => self.unix,
-            Some(Peer::Tcp(a)) => {
+            Some(Peer::Tcp(a) | Peer::Tls(a, _)) => {
                 let ip = a.ip().to_canonical();
                 self.nets.iter().any(|n| n.contains(&ip))
             }

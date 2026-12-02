@@ -50,6 +50,21 @@ pub const ROUTES: &[(&str, &[&str])] = &[
     ("/$/server/memory", &["GET"]),
     ("/$/ready", &["GET"]),
     ("/$/ready/{ds}", &["GET"]),
+    ("/$/health/primary", &["GET"]),
+    ("/$/health/replica", &["GET"]),
+    ("/$/health/read", &["GET"]),
+    ("/$/replication/{ds}", &["GET"]),
+    ("/$/replication/{ds}/commits", &["GET"]),
+    ("/$/replication/{ds}/captures", &["POST"]),
+    ("/$/replication/{ds}/captures/{id}", &["GET", "DELETE"]),
+    ("/$/replication/{ds}/captures/{id}/files/{*path}", &["GET"]),
+    ("/$/replication/{ds}/settings", &["GET"]),
+    ("/$/replication/{ds}/promote", &["POST"]),
+    ("/$/replication/{ds}/demote", &["POST"]),
+    ("/$/replication/{ds}/follow", &["POST"]),
+    ("/$/replication/{ds}/pause", &["POST"]),
+    ("/$/replication/{ds}/resume", &["POST"]),
+    ("/$/replication/{ds}/reseed", &["POST"]),
     ("/$/datasets", &["GET", "POST"]),
     // POST: Fuseki's `?state=offline|active`
     ("/$/datasets/{ds}", &["GET", "POST", "DELETE"]),
@@ -442,7 +457,16 @@ pub fn need(route: &str, method: &Method, uri: &Uri, headers: &HeaderMap) -> Opt
     use Need::*;
     let get = matches!(*method, Method::GET | Method::HEAD);
     Some(match route {
-        "/" | "/ui" | "/ui/" | "/ui/{*path}" | "/$/ping" | "/$/ready" | "/$/whoami" => Public,
+        "/"
+        | "/ui"
+        | "/ui/"
+        | "/ui/{*path}"
+        | "/$/ping"
+        | "/$/ready"
+        | "/$/health/primary"
+        | "/$/health/replica"
+        | "/$/health/read"
+        | "/$/whoami" => Public,
         // describes the binary's API, not its data or configuration
         "/$/openapi.json" | "/$/openapi.yaml" => Public,
         // the built-in SKOS shapes: text compiled into the binary, not data
@@ -801,6 +825,18 @@ pub fn need(route: &str, method: &Method, uri: &Uri, headers: &HeaderMap) -> Opt
         | "/$/backups/{ds}/{repo}/{backup}"
         | "/$/backups/{ds}/{repo}/{backup}/restore"
         | "/$/backups/{ds}/{repo}/{backup}/verify" => Dataset(Admin),
+        "/$/replication/{ds}"
+        | "/$/replication/{ds}/commits"
+        | "/$/replication/{ds}/captures"
+        | "/$/replication/{ds}/captures/{id}"
+        | "/$/replication/{ds}/captures/{id}/files/{*path}"
+        | "/$/replication/{ds}/settings" => Dataset(Read),
+        "/$/replication/{ds}/promote"
+        | "/$/replication/{ds}/demote"
+        | "/$/replication/{ds}/follow"
+        | "/$/replication/{ds}/pause"
+        | "/$/replication/{ds}/resume"
+        | "/$/replication/{ds}/reseed" => Server(ServerPerm::ServerAdmin),
         "/{ds}/update"
         | "/{ds}/upload"
         | "/{ds}/facts"
@@ -937,6 +973,12 @@ pub fn endpoint(route: &str, method: &Method, uri: &Uri, headers: &HeaderMap) ->
         "/$/sources/{ds}/manifests/{commit}" => Endpoint::Query,
         "/$/resources/{id}/mint/{ds}" => Endpoint::Update,
         "/{ds}/patch" => Endpoint::Patch,
+        "/$/replication/{ds}"
+        | "/$/replication/{ds}/commits"
+        | "/$/replication/{ds}/captures"
+        | "/$/replication/{ds}/captures/{id}"
+        | "/$/replication/{ds}/captures/{id}/files/{*path}"
+        | "/$/replication/{ds}/settings" => Endpoint::Replication,
         "/{ds}/shacl" => Endpoint::Shacl,
         "/{ds}/shex" => Endpoint::Shex,
         "/{ds}/diff" | "/{ds}/changes" | "/{ds}/history" => Endpoint::Diff,
@@ -982,7 +1024,13 @@ pub fn whole_dataset(route: &str, method: &Method) -> bool {
         | "/$/vector/{ds}/{name}/recall"
         | "/$/vector/{ds}/{name}/projection"
         | "/{ds}/shacl"
-        | "/{ds}/shex" => true,
+        | "/{ds}/shex"
+        | "/$/replication/{ds}"
+        | "/$/replication/{ds}/commits"
+        | "/$/replication/{ds}/captures"
+        | "/$/replication/{ds}/captures/{id}"
+        | "/$/replication/{ds}/captures/{id}/files/{*path}"
+        | "/$/replication/{ds}/settings" => true,
         "/$/reason/{ds}"
         | "/$/reason/{ds}/query"
         | "/$/text/{ds}"
@@ -1081,7 +1129,7 @@ fn local_proxy_gate(
     let px = policy.proxy.as_ref()?;
     let local = match peer? {
         super::Peer::Unix => true,
-        super::Peer::Tcp(a) => a.ip().to_canonical().is_loopback(),
+        super::Peer::Tcp(a) | super::Peer::Tls(a, _) => a.ip().to_canonical().is_loopback(),
     };
     if !local || !px.has_headers(req.headers()) || !px.trusted.trusts(peer) {
         return None;
@@ -1742,8 +1790,19 @@ async fn enforce(st: &AppState, auth: &super::Auth, mut req: Request, next: Next
         .extensions()
         .get::<crate::http::branches::SelectedBranch>()
         .map(|b| b.0.clone());
-    let p = authed
-        .principal
+    // Static mTLS peer authentication for replication (spec F10 §4.8): if no explicit
+    // credential authenticated the caller and the TLS handshake verified a client
+    // certificate whose leaf SPKI SHA-256 is in the hot-reloadable peer roster, bind a
+    // read-only `replication`-endpoint principal for the peer's allowed datasets.
+    let base_principal = if authed.principal.is_anonymous()
+        && let Some(spki) = peer.and_then(|p| p.client_spki_sha256())
+        && let Some(matched_peer) = st.replication.lookup_peer(&spki)
+    {
+        Principal::mtls_peer(&matched_peer.node_id, &matched_peer.datasets)
+    } else {
+        authed.principal
+    };
+    let p = base_principal
         .on_branch(branch.as_deref())
         .with_guard(st.graphrag_guard.clone(), epoch);
     let clear = authed.clear_cookie.then(|| {

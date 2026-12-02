@@ -776,7 +776,9 @@ pub fn peer_addr(req: &Request) -> Option<PeerAddr> {
         return Some(PeerAddr::Ip(c.0.ip()));
     }
     match ext.get::<ConnectInfo<crate::auth::Peer>>()? {
-        ConnectInfo(crate::auth::Peer::Tcp(a)) => Some(PeerAddr::Ip(a.ip())),
+        ConnectInfo(crate::auth::Peer::Tcp(a) | crate::auth::Peer::Tls(a, _)) => {
+            Some(PeerAddr::Ip(a.ip()))
+        }
         ConnectInfo(crate::auth::Peer::Unix) => Some(PeerAddr::Unix),
     }
 }

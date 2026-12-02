@@ -1,0 +1,757 @@
+//! Primary-side replication HTTP handlers (spec F10 §2.3, §4.1, §4.4, §13.2).
+
+use super::{
+    ActiveCapture, SPARKLES_REPLICATION_NEXT, SPARKLES_REPLICATION_PREV_HASH,
+    SPARKLES_SETTINGS_TAG, wait_for_commit,
+};
+use crate::http::{ApiError, SPARKLES_DATASET_ID};
+use crate::state::{AppState, Lookup};
+use axum::Json;
+use axum::extract::{Path, Query, State};
+use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
+use axum::response::{IntoResponse, Response};
+use base64::Engine as _;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value as J, json};
+use sha2::{Digest, Sha256};
+use sparkles::commit::rfc3339_ms;
+use sparkles::error::Error;
+use sparkles::history::At;
+use sparkles::patch::PatchWriter;
+use sparkles::replication::{
+    CAPTURE_MANIFEST_FORMAT, CaptureCommitInfo, CaptureDatasetInfo, CaptureFileEntry,
+    CaptureManifest, DEFAULT_PIECE_BYTES, LineageCheck, ReplicatedCommit, ReplicationEnvelope,
+    Role, check_lineage, hex_decode_32, hex_encode, write_envelope,
+};
+use sparkles::store::DiffOptions;
+use std::collections::BTreeMap;
+use std::path::Path as StdPath;
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
+use std::time::{Duration, Instant};
+
+const DEFAULT_MAX_BYTES: usize = 16 * 1024 * 1024;
+const HARD_MAX_BYTES: usize = 64 * 1024 * 1024;
+const MAX_COMMITS_PER_RESPONSE: usize = 10_000;
+const MAX_WAIT_SECS: u64 = 60;
+
+/// Followed settings file paths relative to a dataset root on `main` (spec F10 §2.9, R14a).
+pub const FOLLOWED_SETTINGS_FILES: &[&str] = &[
+    "prefixes.json",
+    "queries.json",
+    "reasoning.json",
+    "rdfs.json",
+    "query-reasoning.json",
+    "validation.json",
+    "text.json",
+    "geo.json",
+    "vector.json",
+];
+
+/// Payload returned by `GET /$/replication/{ds}/settings`.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FollowedSettingsPayload {
+    pub tag: String,
+    pub prefixes: BTreeMap<String, String>,
+    /// Relative path -> base64-encoded file bytes.
+    pub files: BTreeMap<String, String>,
+}
+
+/// Collect the dataset's followed settings files and compute their canonical SHA-256 tag.
+pub fn collect_followed_settings(
+    store: &sparkles::store::Store,
+    root: Option<&StdPath>,
+) -> FollowedSettingsPayload {
+    let prefixes = store.prefixes();
+    let mut files: BTreeMap<String, String> = BTreeMap::new();
+    let mut hasher = Sha256::new();
+    hasher.update(b"sparkles-followed-settings-v1\0");
+
+    for (k, v) in &prefixes {
+        hasher.update(b"P\0");
+        hasher.update((k.len() as u32).to_le_bytes());
+        hasher.update(k.as_bytes());
+        hasher.update((v.len() as u32).to_le_bytes());
+        hasher.update(v.as_bytes());
+    }
+
+    if let Some(dir) = root {
+        let mut rel_paths: Vec<String> = FOLLOWED_SETTINGS_FILES
+            .iter()
+            .map(|s| (*s).to_string())
+            .collect();
+        // Also include validation shapes/schemas stored under `validation/` if present.
+        let val_dir = dir.join("validation");
+        if let Ok(entries) = std::fs::read_dir(&val_dir) {
+            let mut extra: Vec<String> = entries
+                .flatten()
+                .filter(|e| e.file_type().is_ok_and(|t| t.is_file()))
+                .filter_map(|e| e.file_name().to_str().map(|n| format!("validation/{n}")))
+                .collect();
+            extra.sort();
+            rel_paths.extend(extra);
+        }
+
+        for rel in rel_paths {
+            let path = dir.join(&rel);
+            if let Ok(bytes) = std::fs::read(&path) {
+                hasher.update(b"F\0");
+                hasher.update((rel.len() as u32).to_le_bytes());
+                hasher.update(rel.as_bytes());
+                hasher.update((bytes.len() as u64).to_le_bytes());
+                hasher.update(&bytes);
+                files.insert(
+                    rel,
+                    base64::engine::general_purpose::STANDARD.encode(&bytes),
+                );
+            }
+        }
+    }
+
+    let digest: [u8; 32] = hasher.finalize().into();
+    let tag = format!("sha256:{}", hex_encode(&digest));
+    FollowedSettingsPayload {
+        tag,
+        prefixes,
+        files,
+    }
+}
+
+fn open_dataset(st: &AppState, ds: &str) -> Result<Arc<crate::state::Dataset>, ApiError> {
+    match st.lookup(ds) {
+        Lookup::Open(d) => Ok(d),
+        Lookup::Unavailable(u) => Err(ApiError::dataset_unavailable(ds, &u, false)),
+        Lookup::Missing => Err(ApiError::not_found(&format!("no such dataset: /{ds}"))),
+    }
+}
+
+/// `GET /$/replication/{ds}` — primary or replica replication status (spec F10 §2.3.1, §2.4).
+pub async fn status(
+    State(st): State<Arc<AppState>>,
+    Path(ds): Path<String>,
+) -> Result<Response, ApiError> {
+    let dataset = match st.lookup(&ds) {
+        Lookup::Open(d) => d,
+        Lookup::Missing => {
+            // If this replica is still bootstrapping before being opened in AppState,
+            // report its follower status rather than 404.
+            if let Some(fh) = st.replication.follower(&ds) {
+                let snap = fh.snapshot(0, None);
+                return Ok((
+                    StatusCode::OK,
+                    Json(json!({
+                        "dataset": ds,
+                        "role": "replica",
+                        "state": snap.state,
+                        "primary": {
+                            "url": snap.primary_url,
+                            "dataset": snap.primary_dataset,
+                        },
+                        "applied": snap.applied,
+                        "primaryHead": snap.primary_head,
+                        "lagCommits": snap.lag_commits,
+                        "lagMs": snap.lag_ms,
+                        "lastContactAgeMs": snap.last_contact_age_ms,
+                        "maxLagCommits": snap.max_lag_commits,
+                        "maxLagSeconds": snap.max_lag_seconds,
+                        "maxContactAgeMs": snap.max_contact_age_ms,
+                        "lastError": snap.last_error,
+                    })),
+                )
+                    .into_response());
+            }
+            return Err(ApiError::not_found(&format!("no such dataset: /{ds}")));
+        }
+        Lookup::Unavailable(u) => return Err(ApiError::dataset_unavailable(&ds, &u, false)),
+    };
+
+    let store = &dataset.store;
+    let role = store.role();
+    let head = store.head_commit();
+    let rep_file = store.replication_file();
+    let lineage = store.lineage();
+    let captures = st.replication.list_captures(&ds);
+    let settings = collect_followed_settings(store, store.root());
+    let followers: Vec<J> = rep_file
+        .followers
+        .values()
+        .map(|f| {
+            json!({
+                "name": f.name,
+                "applied": f.applied,
+                "appliedStreamPos": f.applied_stream_pos,
+                "lastRecordHash": f.last_record_hash,
+                "address": f.address,
+                "lastSeen": rfc3339_ms(f.last_seen_ms),
+                "lagCommits": head.seq.saturating_sub(f.applied),
+            })
+        })
+        .collect();
+    let holds: Vec<String> = store
+        .history()
+        .generations
+        .iter()
+        .flat_map(|g| g.held_by.iter().map(ToString::to_string))
+        .filter(|h| h.starts_with("replica:") || h.starts_with("capture:"))
+        .collect();
+
+    let head_json = json!({
+        "seq": head.seq,
+        "timestamp": rfc3339_ms(head.timestamp_ms),
+        "kind": head.kind.name(),
+        "quads": head.quads,
+    });
+
+    let body = match role {
+        Role::Primary => json!({
+            "dataset": ds,
+            "role": "primary",
+            "datasetId": store.dataset_id().to_string(),
+            "lineage": lineage,
+            "head": head_json,
+            "followers": followers,
+            "captures": captures,
+            "holds": holds,
+            "settingsTag": settings.tag,
+            "authPolicyDigest": st.replication.auth_policy_digest(),
+        }),
+        Role::Replica { primary } => {
+            let snap = st
+                .replication
+                .follower(&ds)
+                .map(|fh| fh.snapshot(head.seq, rep_file.settings_tag.clone()));
+            json!({
+                "dataset": ds,
+                "role": "replica",
+                "datasetId": store.dataset_id().to_string(),
+                "lineage": lineage,
+                "head": head_json,
+                "primary": {
+                    "url": primary.url,
+                    "dataset": primary.dataset,
+                },
+                "state": snap.as_ref().map(|s| s.state.as_str()).unwrap_or("paused"),
+                "applied": head.seq,
+                "primaryHead": snap.as_ref().and_then(|s| s.primary_head),
+                "lagCommits": snap.as_ref().and_then(|s| s.lag_commits),
+                "lagMs": snap.as_ref().and_then(|s| s.lag_ms),
+                "lastContactAgeMs": snap.as_ref().and_then(|s| s.last_contact_age_ms),
+                "maxLagCommits": snap.as_ref().and_then(|s| s.max_lag_commits),
+                "maxLagSeconds": snap.as_ref().and_then(|s| s.max_lag_seconds),
+                "maxContactAgeMs": snap.as_ref().map(|s| s.max_contact_age_ms),
+                "settingsTag": rep_file.settings_tag,
+                "lastError": snap.as_ref().and_then(|s| s.last_error.clone()),
+                "followers": followers,
+                "captures": captures,
+                "holds": holds,
+            })
+        }
+        Role::Demoted => json!({
+            "dataset": ds,
+            "role": "demoted",
+            "datasetId": store.dataset_id().to_string(),
+            "lineage": lineage,
+            "head": head_json,
+            "followers": followers,
+            "captures": captures,
+        }),
+    };
+
+    Ok((StatusCode::OK, Json(body)).into_response())
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CommitsQuery {
+    #[serde(default)]
+    pub after: u64,
+    pub wait: Option<u64>,
+    pub max_bytes: Option<usize>,
+    #[serde(default)]
+    pub bulk_changes: bool,
+    pub follower: Option<String>,
+}
+
+/// `GET /$/replication/{ds}/commits` — long-poll replication commit stream (spec F10 §2.3.1, §4.1).
+pub async fn commits(
+    State(st): State<Arc<AppState>>,
+    Path(ds): Path<String>,
+    Query(q): Query<CommitsQuery>,
+    headers: HeaderMap,
+) -> Result<Response, ApiError> {
+    let dataset = open_dataset(&st, &ds)?;
+    let ds_id = dataset.store.dataset_id();
+    let lineage = dataset.store.lineage();
+
+    // 1. Validate caller's dataset identity / lineage header if supplied.
+    if let Some(raw_id) = headers
+        .get(SPARKLES_DATASET_ID)
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let client_id = uuid::Uuid::parse_str(raw_id)
+            .map_err(|_| ApiError::bad_request("invalid Sparkles-Dataset-Id header"))?;
+        if check_lineage(ds_id, &lineage, client_id, q.after) != LineageCheck::Current {
+            let body = json!({
+                "error": format!("dataset identity mismatch: primary is {ds_id}, follower sent {client_id}"),
+                "code": "lineage-mismatch",
+                "datasetId": ds_id.to_string(),
+                "lineage": lineage,
+            });
+            return Ok((StatusCode::CONFLICT, Json(body)).into_response());
+        }
+    }
+
+    // Parse optional previous recordHash for unbroken chain across stream polls.
+    let caller_prev_hash: Option<[u8; 32]> = headers
+        .get(SPARKLES_REPLICATION_PREV_HASH)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| hex_decode_32(s.trim()).ok());
+    let caller_prev_hash_hex = caller_prev_hash.map(|h| hex_encode(&h));
+
+    // Record follower heartbeat and update bounded `Hold::Replica`.
+    let cfg = st.replication.config.load_full();
+    let hold_ttl_ms = cfg.hold_ttl.as_millis().min(u64::MAX as u128) as u64;
+    if let Some(fname) = q.follower.as_deref().filter(|s| !s.is_empty()) {
+        let _ = dataset.store.record_follower(
+            fname,
+            q.after,
+            q.after,
+            caller_prev_hash_hex.clone(),
+            None,
+            hold_ttl_ms,
+        );
+    }
+
+    let head_now = dataset.store.head_commit().seq;
+    if q.after > head_now {
+        let body = json!({
+            "error": format!("follower position {} is ahead of primary head {head_now}", q.after),
+            "code": "ahead-of-primary",
+            "head": head_now,
+            "requested": q.after,
+        });
+        return Ok((StatusCode::CONFLICT, Json(body)).into_response());
+    }
+
+    // Long-poll when caught up.
+    let wait_secs = q.wait.unwrap_or(0).min(MAX_WAIT_SECS);
+    let head = if q.after == head_now && wait_secs > 0 {
+        st.replication.metrics.with_dataset(&ds, |m| {
+            m.active_streams.fetch_add(1, Ordering::Relaxed);
+        });
+        let h = wait_for_commit(&dataset.store, q.after + 1, Duration::from_secs(wait_secs)).await;
+        st.replication.metrics.with_dataset(&ds, |m| {
+            m.active_streams.fetch_sub(1, Ordering::Relaxed);
+        });
+        // Refresh follower heartbeat at end of wait.
+        if let Some(fname) = q.follower.as_deref().filter(|s| !s.is_empty()) {
+            let _ = dataset.store.record_follower(
+                fname,
+                q.after,
+                q.after,
+                caller_prev_hash_hex,
+                None,
+                hold_ttl_ms,
+            );
+        }
+        h
+    } else {
+        head_now
+    };
+
+    // Re-check dataset id in case a promotion occurred while waiting.
+    let ds_id_now = dataset.store.dataset_id();
+    if ds_id_now != ds_id {
+        let body = json!({
+            "error": "dataset identity changed during wait",
+            "code": "lineage-mismatch",
+            "datasetId": ds_id_now.to_string(),
+            "lineage": dataset.store.lineage(),
+        });
+        return Ok((StatusCode::CONFLICT, Json(body)).into_response());
+    }
+
+    let binary = headers
+        .get(header::ACCEPT)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|a| a.contains("application/rdf-patch+binary"));
+    let max_bytes = q
+        .max_bytes
+        .unwrap_or(DEFAULT_MAX_BYTES)
+        .clamp(1, HARD_MAX_BYTES);
+    let bulk_changes = q.bulk_changes;
+    let rep_mgr = st.replication.clone();
+    let ds_clone = ds.clone();
+    let ds_handle = Arc::clone(&dataset);
+
+    let result =
+        tokio::task::spawn_blocking(move || -> Result<(Vec<u8>, u64, u64, String), ApiError> {
+            let store = &ds_handle.store;
+            let mut body = Vec::new();
+            let mut last_seq = q.after;
+            let mut parent_hash = if q.after == 0 {
+                [0u8; 32]
+            } else {
+                rep_mgr
+                    .cached_record_hash(&ds_clone, ds_id_now, q.after)
+                    .or(caller_prev_hash)
+                    .unwrap_or([0u8; 32])
+            };
+
+            for (emitted, seq) in ((q.after + 1)..=head).enumerate() {
+                if emitted >= MAX_COMMITS_PER_RESPONSE {
+                    break;
+                }
+                let Some(info) = store.commit(seq) else {
+                    if emitted == 0 {
+                        let hist = store.history();
+                        let body = json!({
+                            "error": format!("commit {seq} is no longer retained in history"),
+                            "code": "history-gone",
+                            "head": head,
+                            "oldestReconstructable": hist.oldest_reconstructable(),
+                        });
+                        return Err(ApiError::new(StatusCode::GONE, body));
+                    }
+                    break;
+                };
+
+                let ann = store.annotation(seq);
+                let env = if info.bulk && !bulk_changes {
+                    let env = ReplicationEnvelope::bulk_copy(
+                        ds_id_now,
+                        seq,
+                        parent_hash,
+                        info,
+                        store.next_bnode_counter(),
+                        ann.as_ref().and_then(|a| a.message.clone()),
+                        ann.as_ref().and_then(|a| a.digest),
+                    );
+                    let mut tmp = Vec::new();
+                    {
+                        let mut pw = PatchWriter::new(&mut tmp, binary);
+                        write_envelope(&mut pw, &env).map_err(Error::Io)?;
+                    }
+                    if emitted > 0 && body.len() + tmp.len() > max_bytes {
+                        break;
+                    }
+                    body.extend_from_slice(&tmp);
+                    rep_mgr.note_record_hash(&ds_clone, ds_id_now, seq, env.record_hash);
+                    last_seq = seq;
+                    // BulkCopy stops the batch so follower can adopt the generation cleanly.
+                    break;
+                } else {
+                    let diff = match store.diff(
+                        &At::Commit(seq - 1),
+                        &At::Commit(seq),
+                        &DiffOptions::default(),
+                    ) {
+                        Ok(d) => d,
+                        Err(Error::HistoryGone(_)) => {
+                            if emitted == 0 {
+                                let hist = store.history();
+                                let body = json!({
+                                    "error": format!("commit {seq} history is no longer retained"),
+                                    "code": "history-gone",
+                                    "head": head,
+                                    "oldestReconstructable": hist.oldest_reconstructable(),
+                                });
+                                return Err(ApiError::new(StatusCode::GONE, body));
+                            }
+                            break;
+                        }
+                        Err(e) => return Err(e.into()),
+                    };
+                    let changes = diff.iter().collect();
+                    let rc = ReplicatedCommit {
+                        commit: info,
+                        next_bnode: store.next_bnode_counter(),
+                        message: ann.as_ref().and_then(|a| a.message.clone()),
+                        digest: ann.as_ref().and_then(|a| a.digest),
+                        changes,
+                    };
+                    ReplicationEnvelope::data_commit(ds_id_now, seq, parent_hash, rc)
+                };
+
+                let mut tmp = Vec::new();
+                {
+                    let mut pw = PatchWriter::new(&mut tmp, binary);
+                    write_envelope(&mut pw, &env).map_err(Error::Io)?;
+                }
+                if emitted > 0 && body.len() + tmp.len() > max_bytes {
+                    break;
+                }
+                body.extend_from_slice(&tmp);
+                parent_hash = env.record_hash;
+                rep_mgr.note_record_hash(&ds_clone, ds_id_now, seq, env.record_hash);
+                last_seq = seq;
+            }
+
+            let settings = collect_followed_settings(store, store.root());
+            Ok((body, head, last_seq, settings.tag))
+        })
+        .await
+        .map_err(|e| ApiError::internal(&format!("replication stream task failed: {e}")))??;
+
+    let (body, current_head, last_seq, settings_tag) = result;
+    st.replication.metrics.with_dataset(&ds, |m| {
+        m.bytes_sent.fetch_add(body.len() as u64, Ordering::Relaxed);
+    });
+
+    let ct = if binary {
+        "application/rdf-patch+binary"
+    } else {
+        "application/rdf-patch"
+    };
+    let mut resp = (StatusCode::OK, body).into_response();
+    let h = resp.headers_mut();
+    h.insert(header::CONTENT_TYPE, HeaderValue::from_static(ct));
+    if let Ok(v) = HeaderValue::from_str(&ds_id_now.to_string()) {
+        h.insert(SPARKLES_DATASET_ID, v);
+    }
+    if let Ok(v) = HeaderValue::from_str(&current_head.to_string()) {
+        h.insert(crate::http::history::SPARKLES_HEAD, v);
+    }
+    if let Ok(v) = HeaderValue::from_str(&last_seq.to_string()) {
+        h.insert(SPARKLES_REPLICATION_NEXT, v);
+    }
+    if let Ok(v) = HeaderValue::from_str(&settings_tag) {
+        h.insert(SPARKLES_SETTINGS_TAG, v);
+    }
+    Ok(resp)
+}
+
+/// `POST /$/replication/{ds}/captures` — create a consistent snapshot capture for bootstrap
+/// or catch-up (spec F10 §2.3.2).
+pub async fn create_capture(
+    State(st): State<Arc<AppState>>,
+    Path(ds): Path<String>,
+) -> Result<Response, ApiError> {
+    let dataset = open_dataset(&st, &ds)?;
+    let cfg = st.replication.config.load_full();
+    let active = st.replication.prune_and_count_captures(&ds);
+    if active >= cfg.max_captures {
+        let mut resp = (
+            StatusCode::TOO_MANY_REQUESTS,
+            Json(json!({
+                "error": format!("dataset /{ds} already has {active} active replication captures (limit {})", cfg.max_captures),
+                "code": "too-many-captures",
+            })),
+        )
+            .into_response();
+        resp.headers_mut()
+            .insert(header::RETRY_AFTER, HeaderValue::from_static("5"));
+        return Ok(resp);
+    }
+
+    let id = uuid::Uuid::new_v4().to_string();
+    let ds_handle = Arc::clone(&dataset);
+    let ds_name = ds.clone();
+    let id_clone = id.clone();
+    let ttl = cfg.capture_ttl;
+    let rep_mgr = st.replication.clone();
+
+    let active_cap = tokio::task::spawn_blocking(move || -> Result<Arc<ActiveCapture>, Error> {
+        let cap = ds_handle.store.replication_capture(&id_clone)?;
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        let expires_ms = now_ms.saturating_add(ttl.as_millis().min(i64::MAX as u128) as i64);
+        let cut_hash = rep_mgr
+            .cached_record_hash(&ds_name, cap.dataset_id, cap.commit.seq)
+            .map(|h| hex_encode(&h));
+
+        let files: Vec<CaptureFileEntry> = cap
+            .files
+            .iter()
+            .map(|f| CaptureFileEntry {
+                path: f.path.clone(),
+                kind: format!("{:?}", f.kind).to_ascii_lowercase(),
+                size: f.len,
+            })
+            .collect();
+
+        let manifest = CaptureManifest {
+            format: CAPTURE_MANIFEST_FORMAT,
+            capture_kind: "single".into(),
+            requires: Vec::new(),
+            minimum_reader: sparkles::formats::INDEX.writes,
+            id: id_clone.clone(),
+            expires: rfc3339_ms(expires_ms),
+            dataset: CaptureDatasetInfo {
+                name: ds_name.clone(),
+                id: cap.dataset_id,
+                kind: if cap.in_memory {
+                    "memory".into()
+                } else {
+                    "persistent".into()
+                },
+            },
+            commit: CaptureCommitInfo {
+                seq: cap.commit.seq,
+                timestamp: rfc3339_ms(cap.commit.timestamp_ms),
+                kind: cap.commit.kind.name().into(),
+                inserted: cap.commit.inserted,
+                deleted: cap.commit.deleted,
+                quads: cap.commit.quads,
+                bulk: cap.commit.bulk,
+                exact: cap.commit.exact,
+                unvalidated: cap.commit.unvalidated,
+            },
+            generation: cap.generation.clone(),
+            index_format: sparkles::formats::INDEX.writes,
+            index_features: Vec::new(),
+            piece_bytes: DEFAULT_PIECE_BYTES,
+            cut_stream_pos: cap.commit.seq,
+            cut_record_hash: cut_hash,
+            files,
+        };
+
+        Ok(Arc::new(ActiveCapture {
+            id: id_clone,
+            dataset: ds_name,
+            manifest,
+            capture: Arc::new(cap),
+            created_at: Instant::now(),
+            last_activity: parking_lot::Mutex::new(Instant::now()),
+            ttl,
+        }))
+    })
+    .await
+    .map_err(|e| ApiError::internal(&format!("capture creation task failed: {e}")))??;
+
+    let manifest = active_cap.manifest.clone();
+    st.replication.insert_capture(active_cap);
+
+    Ok((StatusCode::CREATED, Json(manifest)).into_response())
+}
+
+/// `GET /$/replication/{ds}/captures/{id}` — inspect an open capture manifest.
+pub async fn get_capture(
+    State(st): State<Arc<AppState>>,
+    Path((ds, id)): Path<(String, String)>,
+) -> Result<Response, ApiError> {
+    let _ = open_dataset(&st, &ds)?;
+    let Some(cap) = st.replication.get_capture(&ds, &id) else {
+        return Err(ApiError::not_found(&format!("no such capture: {id}")));
+    };
+    Ok((StatusCode::OK, Json(cap.manifest.clone())).into_response())
+}
+
+/// `DELETE /$/replication/{ds}/captures/{id}` — release a capture lease early.
+pub async fn delete_capture(
+    State(st): State<Arc<AppState>>,
+    Path((ds, id)): Path<(String, String)>,
+) -> Result<Response, ApiError> {
+    let _ = open_dataset(&st, &ds)?;
+    if st.replication.remove_capture(&ds, &id) {
+        Ok(StatusCode::NO_CONTENT.into_response())
+    } else {
+        Err(ApiError::not_found(&format!("no such capture: {id}")))
+    }
+}
+
+#[derive(Debug, Deserialize)]
+pub struct PieceQuery {
+    #[serde(default)]
+    pub piece: u64,
+}
+
+/// `GET /$/replication/{ds}/captures/{id}/files/{*path}?piece=K` — download one piece of a
+/// captured file with RFC 9530 `Content-Digest: sha-256=:<base64>:` (spec F10 §2.3.2).
+pub async fn download_piece(
+    State(st): State<Arc<AppState>>,
+    Path((ds, id, rel_path)): Path<(String, String, String)>,
+    Query(q): Query<PieceQuery>,
+) -> Result<Response, ApiError> {
+    let _ = open_dataset(&st, &ds)?;
+    let Some(cap) = st.replication.get_capture(&ds, &id) else {
+        return Err(ApiError::not_found(&format!("no such capture: {id}")));
+    };
+    let clean_path = rel_path.trim_start_matches('/').to_string();
+    let piece_bytes = cap.manifest.piece_bytes.max(1);
+    let piece_idx = q.piece;
+    let cap_clone = cap.clone();
+
+    let (bytes, digest_hdr) =
+        tokio::task::spawn_blocking(move || -> Result<(Vec<u8>, String), ApiError> {
+            let Some(file) = cap_clone
+                .capture
+                .files
+                .iter()
+                .find(|f| f.path == clean_path)
+            else {
+                return Err(ApiError::not_found(&format!(
+                    "file '{clean_path}' not in capture"
+                )));
+            };
+            let offset = piece_idx.saturating_mul(piece_bytes);
+            if file.len == 0 && piece_idx == 0 {
+                let d: [u8; 32] = Sha256::digest([]).into();
+                let b64 = base64::engine::general_purpose::STANDARD.encode(d);
+                return Ok((Vec::new(), format!("sha-256=:{b64}:")));
+            }
+            if offset >= file.len {
+                return Err(ApiError::bad_request(&format!(
+                    "piece {piece_idx} is out of range for '{clean_path}' (size {})",
+                    file.len
+                )));
+            }
+            let to_read = (file.len - offset).min(piece_bytes) as usize;
+            let mut buf = vec![0u8; to_read];
+            let mut filled = 0usize;
+            while filled < to_read {
+                let n = file
+                    .read_at(offset + filled as u64, &mut buf[filled..])
+                    .map_err(Error::Io)?;
+                if n == 0 {
+                    break;
+                }
+                filled += n;
+            }
+            buf.truncate(filled);
+            let d: [u8; 32] = Sha256::digest(&buf).into();
+            let b64 = base64::engine::general_purpose::STANDARD.encode(d);
+            Ok((buf, format!("sha-256=:{b64}:")))
+        })
+        .await
+        .map_err(|e| ApiError::internal(&format!("capture piece read failed: {e}")))??;
+
+    st.replication.metrics.with_dataset(&ds, |m| {
+        m.bytes_sent
+            .fetch_add(bytes.len() as u64, Ordering::Relaxed);
+    });
+
+    let mut resp = (StatusCode::OK, bytes).into_response();
+    let h = resp.headers_mut();
+    h.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/octet-stream"),
+    );
+    if let Ok(v) = HeaderValue::from_str(&digest_hdr) {
+        h.insert("content-digest", v);
+    }
+    Ok(resp)
+}
+
+/// `GET /$/replication/{ds}/settings` — return followed settings on `main` and their SHA-256 tag
+/// (spec F10 §2.9, R14a).
+pub async fn settings(
+    State(st): State<Arc<AppState>>,
+    Path(ds): Path<String>,
+) -> Result<Response, ApiError> {
+    let dataset = open_dataset(&st, &ds)?;
+    let ds_handle = Arc::clone(&dataset);
+    let payload = tokio::task::spawn_blocking(move || {
+        collect_followed_settings(&ds_handle.store, ds_handle.store.root())
+    })
+    .await
+    .map_err(|e| ApiError::internal(&format!("settings snapshot failed: {e}")))?;
+
+    let mut resp = (StatusCode::OK, Json(payload.clone())).into_response();
+    if let Ok(v) = HeaderValue::from_str(&payload.tag) {
+        resp.headers_mut().insert(SPARKLES_SETTINGS_TAG, v);
+    }
+    Ok(resp)
+}

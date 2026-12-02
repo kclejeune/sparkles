@@ -63,6 +63,7 @@ const COMMAND_GROUPS: &[(&str, &[&str])] = &[
             "notify",
             "backup",
             "repo",
+            "replication",
             "config",
             "check",
             "stats",

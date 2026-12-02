@@ -2689,6 +2689,7 @@ pub fn render_prometheus(st: &AppState) -> String {
     crate::http::algo_view_metrics(&mut o);
     crate::assistant::metrics(st, &mut o);
     crate::notify::metrics(st, &mut o);
+    st.replication.render_metrics(st, &mut o);
     #[cfg(feature = "mcp")]
     crate::mcp::branches::metrics(&mut o);
     #[cfg(feature = "mcp")]
@@ -3036,32 +3037,38 @@ impl Phase {
 
 /// [`dataset_ready`] for `p`: without the sizes, which count every graph, when its
 /// grants cover only some of the dataset's graphs.
-fn dataset_ready_for(d: &crate::state::Dataset, p: &crate::auth::Principal) -> J {
-    let mut v = dataset_ready(d);
+fn dataset_ready_for(
+    st: &AppState,
+    d: &crate::state::Dataset,
+    p: &crate::auth::Principal,
+) -> (bool, J) {
+    let (rep_ok, mut v) = dataset_ready(st, d);
     if p.restricted(&d.name)
         && let Some(m) = v.as_object_mut()
     {
         m.remove("walBytes");
         m.remove("deltaQuads");
     }
-    v
+    (rep_ok, v)
 }
 
-fn dataset_ready(d: &crate::state::Dataset) -> J {
+fn dataset_ready(st: &AppState, d: &crate::state::Dataset) -> (bool, J) {
     let snap = d.store.snapshot();
+    let rep = st.replication.dataset_readiness(&d.name, &d.store);
     let mut v = json!({
         "name": d.name,
         "type": d.kind,
         // registered datasets are open: registration follows a successful open
         "state": "open",
-        "ready": true,
+        "ready": rep.ready,
         "walBytes": d.store.wal_bytes(),
         "deltaQuads": snap.delta.inserts() + snap.delta.deletes(),
+        "replication": rep,
     });
     if d.kind == DbType::Persistent {
         v["generation"] = snap.generation.name.clone().into();
     }
-    v
+    (rep.ready, v)
 }
 
 /// The numbers of declared datasets that are open, opening and failed, each counted
@@ -3123,14 +3130,44 @@ fn unavailable_ready(
 /// Whether the server is ready, and its `ReadyInfo` document, listing the datasets the
 /// caller may read (all of them with `metrics`), open or not.
 fn ready_for(st: &AppState, p: &crate::auth::Principal) -> (bool, J) {
-    let (status, ok) = server_status(st);
+    let (status, mut ok) = server_status(st);
     let all = p.has(crate::auth::ServerPerm::Metrics);
-    let mut datasets: Vec<(String, J)> = st
-        .datasets()
-        .values()
-        .filter(|d| all || p.can(&d.name, crate::auth::Level::Read))
-        .map(|d| (d.name.clone(), dataset_ready_for(d, p)))
-        .collect();
+    let mut datasets: Vec<(String, J)> = Vec::new();
+    let mut seen_names = BTreeSet::new();
+    for d in st.datasets().values() {
+        seen_names.insert(d.name.clone());
+        let rep = st.replication.dataset_readiness(&d.name, &d.store);
+        if !rep.ready {
+            ok = false;
+        }
+        if all || p.can(&d.name, crate::auth::Level::Read) {
+            let (_, v) = dataset_ready_for(st, d, p);
+            datasets.push((d.name.clone(), v));
+        }
+    }
+    // Bootstrapping replicas not yet opened in AppState make `/$/ready` return 503.
+    for (name, fh) in st.replication.followers.read().iter() {
+        if !seen_names.contains(name) {
+            ok = false;
+            if all || p.can(name, crate::auth::Level::Read) {
+                let snap = fh.snapshot(0, None);
+                datasets.push((
+                    name.clone(),
+                    json!({
+                        "name": name,
+                        "type": DbType::Persistent,
+                        "state": snap.state,
+                        "ready": false,
+                        "replication": {
+                            "role": "replica",
+                            "ready": false,
+                            "state": snap.state,
+                        },
+                    }),
+                ));
+            }
+        }
+    }
     datasets.extend(
         st.unavailable_datasets()
             .into_iter()
@@ -3186,7 +3223,10 @@ pub async fn ready_dataset(
 ) -> Response {
     let (status, server_ok) = server_status(&st);
     let (ok, entry) = match st.lookup(&name) {
-        crate::state::Lookup::Open(d) => (server_ok, dataset_ready_for(&d, &p)),
+        crate::state::Lookup::Open(d) => {
+            let (rep_ok, entry) = dataset_ready_for(&st, &d, &p);
+            (server_ok && rep_ok, entry)
+        }
         found => match found {
             crate::state::Lookup::Unavailable(u) => {
                 let kind = st
@@ -3198,11 +3238,29 @@ pub async fn ready_dataset(
                 (false, unavailable_ready(&name, kind, &u, &p))
             }
             _ => {
-                return (
-                    StatusCode::NOT_FOUND,
-                    axum::Json(json!({ "error": format!("no such dataset: /{name}") })),
-                )
-                    .into_response();
+                if let Some(fh) = st.replication.follower(&name) {
+                    let snap = fh.snapshot(0, None);
+                    (
+                        false,
+                        json!({
+                            "name": name,
+                            "type": DbType::Persistent,
+                            "state": snap.state,
+                            "ready": false,
+                            "replication": {
+                                "role": "replica",
+                                "ready": false,
+                                "state": snap.state,
+                            },
+                        }),
+                    )
+                } else {
+                    return (
+                        StatusCode::NOT_FOUND,
+                        axum::Json(json!({ "error": format!("no such dataset: /{name}") })),
+                    )
+                        .into_response();
+                }
             }
         },
     };

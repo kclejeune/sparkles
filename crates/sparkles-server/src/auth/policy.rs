@@ -1160,7 +1160,7 @@ impl Auth {
                 if last.is_none_or(|t| t.elapsed() > Duration::from_secs(60)) {
                     *last = Some(Instant::now());
                     let from = match peer {
-                        Some(Peer::Tcp(a)) => a.ip().to_string(),
+                        Some(Peer::Tcp(a) | Peer::Tls(a, _)) => a.ip().to_string(),
                         Some(Peer::Unix) => "the Unix socket".into(),
                         None => "an unknown peer".into(),
                     };

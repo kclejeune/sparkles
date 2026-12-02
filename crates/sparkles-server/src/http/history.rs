@@ -7,7 +7,7 @@ use sparkles::history::{
 use sparkles::store::Snapshot;
 
 pub(super) const SPARKLES_AT: &str = "sparkles-at";
-pub(super) const SPARKLES_HEAD: &str = "sparkles-head";
+pub(crate) const SPARKLES_HEAD: &str = "sparkles-head";
 
 fn code_err(status: StatusCode, code: &str, msg: impl Into<String>) -> ApiError {
     ApiError(status, json!({ "error": msg.into(), "code": code }))

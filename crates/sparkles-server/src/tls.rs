@@ -124,14 +124,122 @@ impl ResolvesServerCert for Certs {
 }
 
 /// The rustls configuration: the certificates of `certs`, ALPN `h2` then `http/1.1`.
+#[cfg(test)]
 pub fn server_config(certs: Arc<Certs>) -> Result<Arc<ServerConfig>> {
-    let mut c = ServerConfig::builder_with_provider(provider())
+    server_config_with_client_ca(certs, None)
+}
+
+/// The rustls configuration with optional client certificate verification (`--tls-client-ca`)
+/// for static mutual TLS replication peers (spec F10 §4.8).
+///
+/// Uses `allow_unauthenticated()` so ordinary clients and bearer-token callers share the
+/// same HTTPS listener while peers presenting a certificate signed by `client_ca` get
+/// verified and have their leaf SPKI SHA-256 attached to [`crate::auth::Peer::Tls`].
+pub fn server_config_with_client_ca(
+    certs: Arc<Certs>,
+    client_ca: Option<&Path>,
+) -> Result<Arc<ServerConfig>> {
+    let builder = ServerConfig::builder_with_provider(provider())
         .with_safe_default_protocol_versions()
-        .context("TLS protocol versions")?
-        .with_no_client_auth()
-        .with_cert_resolver(certs);
+        .context("TLS protocol versions")?;
+    let mut c = if let Some(ca_path) = client_ca {
+        let mut roots = rustls::RootCertStore::empty();
+        let mut count = 0usize;
+        for cert in CertificateDer::pem_file_iter(ca_path)
+            .with_context(|| format!("reading TLS client CA bundle {}", ca_path.display()))?
+        {
+            let cert =
+                cert.with_context(|| format!("{}: invalid PEM certificate", ca_path.display()))?;
+            roots
+                .add(cert)
+                .with_context(|| format!("{}: invalid CA certificate", ca_path.display()))?;
+            count += 1;
+        }
+        if count == 0 {
+            bail!("{}: no CA certificates found", ca_path.display());
+        }
+        let verifier = rustls::server::WebPkiClientVerifier::builder_with_provider(
+            Arc::new(roots),
+            provider(),
+        )
+        .allow_unauthenticated()
+        .build()
+        .context("building TLS client certificate verifier")?;
+        builder
+            .with_client_cert_verifier(verifier)
+            .with_cert_resolver(certs)
+    } else {
+        builder.with_no_client_auth().with_cert_resolver(certs)
+    };
     c.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
     Ok(Arc::new(c))
+}
+
+type DerTlv<'a> = (u8, &'a [u8], &'a [u8], &'a [u8]);
+
+/// Parse one ASN.1 DER TLV element from `buf`, returning `(tag, full_tlv, value, rest)`.
+fn der_tlv(buf: &[u8]) -> Option<DerTlv<'_>> {
+    let &tag = buf.first()?;
+    let &first_len = buf.get(1)?;
+    let (len, hdr_len) = if first_len < 0x80 {
+        (first_len as usize, 2usize)
+    } else {
+        let num_bytes = (first_len & 0x7f) as usize;
+        if num_bytes == 0 || num_bytes > 4 || buf.len() < 2 + num_bytes {
+            return None;
+        }
+        let mut len = 0usize;
+        for &b in &buf[2..2 + num_bytes] {
+            len = (len << 8) | (b as usize);
+        }
+        (len, 2 + num_bytes)
+    };
+    let end = hdr_len.checked_add(len)?;
+    if end > buf.len() {
+        return None;
+    }
+    Some((tag, &buf[..end], &buf[hdr_len..end], &buf[end..]))
+}
+
+/// Extract the SHA-256 digest of the DER-encoded `SubjectPublicKeyInfo` from an X.509
+/// certificate (RFC 5280 §4.1, RFC 7469).
+pub fn extract_spki_sha256(cert_der: &[u8]) -> Option<[u8; 32]> {
+    use sha2::{Digest, Sha256};
+    // Certificate ::= SEQUENCE { tbsCertificate TBSCertificate, ... }
+    let (cert_tag, _, cert_val, _) = der_tlv(cert_der)?;
+    if cert_tag != 0x30 {
+        return None;
+    }
+    // TBSCertificate ::= SEQUENCE {
+    //   version [0] EXPLICIT Version DEFAULT v1,
+    //   serialNumber CertificateSerialNumber,
+    //   signature AlgorithmIdentifier,
+    //   issuer Name,
+    //   validity Validity,
+    //   subject Name,
+    //   subjectPublicKeyInfo SubjectPublicKeyInfo,
+    //   ...
+    // }
+    let (tbs_tag, _, mut rem, _) = der_tlv(cert_val)?;
+    if tbs_tag != 0x30 {
+        return None;
+    }
+    // Optional [0] EXPLICIT version (tag 0xA0).
+    let (tag0, _, _, after0) = der_tlv(rem)?;
+    if tag0 == 0xA0 {
+        rem = after0;
+    }
+    // Skip serialNumber, signature, issuer, validity, subject (5 elements).
+    for _ in 0..5 {
+        let (_, _, _, next) = der_tlv(rem)?;
+        rem = next;
+    }
+    // Next element is SubjectPublicKeyInfo (SEQUENCE, tag 0x30).
+    let (spki_tag, spki_tlv, _, _) = der_tlv(rem)?;
+    if spki_tag != 0x30 {
+        return None;
+    }
+    Some(Sha256::digest(spki_tlv).into())
 }
 
 /// A TCP listener whose connections are TLS sessions. It implements axum's `Listener`,
@@ -202,7 +310,14 @@ impl axum::extract::connect_info::Connected<axum::serve::IncomingStream<'_, TlsL
     for crate::auth::Peer
 {
     fn connect_info(s: axum::serve::IncomingStream<'_, TlsListener>) -> crate::auth::Peer {
-        crate::auth::Peer::Tcp(*s.remote_addr())
+        let spki = s
+            .io()
+            .get_ref()
+            .1
+            .peer_certificates()
+            .and_then(|certs| certs.first())
+            .and_then(|leaf| extract_spki_sha256(leaf.as_ref()));
+        crate::auth::Peer::Tls(*s.remote_addr(), spki)
     }
 }
 
@@ -329,7 +444,7 @@ mod tests {
                         format!(
                             "{:?} {} {}",
                             req.version(),
-                            matches!(p, crate::auth::Peer::Tcp(_)),
+                            p.tcp_addr().is_some(),
                             req.headers()
                                 .get("x-forwarded-proto")
                                 .and_then(|v| v.to_str().ok())
@@ -424,5 +539,16 @@ mod tests {
         .expect("a handshake waited for idle connections")
         .unwrap();
         assert!(r.status().is_success());
+    }
+
+    #[test]
+    fn spki_sha256_extraction_is_deterministic_and_distinct() {
+        let a = extract_spki_sha256(der(CERT_A).as_ref()).expect("CERT_A SPKI");
+        let a2 = extract_spki_sha256(der(CERT_A).as_ref()).expect("CERT_A SPKI repeat");
+        let b = extract_spki_sha256(der(CERT_B).as_ref()).expect("CERT_B SPKI");
+        assert_eq!(a, a2);
+        assert_ne!(a, b);
+        assert!(extract_spki_sha256(&[]).is_none());
+        assert!(extract_spki_sha256(&der(CERT_A).as_ref()[..12]).is_none());
     }
 }

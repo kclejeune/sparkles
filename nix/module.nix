@@ -294,6 +294,46 @@ let
       peer
     ]) nginxPeers
   )
+  ++ lib.optionals (cfg.tls.clientCaFile != null) [
+    "--tls-client-ca"
+    cfg.tls.clientCaFile
+  ]
+  ++ lib.optionals (cfg.replication.configFile != null) [
+    "--replication-config"
+    cfg.replication.configFile
+  ]
+  ++ lib.optionals (cfg.replication.peerRosterFile != null) [
+    "--peer-roster-file"
+    cfg.replication.peerRosterFile
+  ]
+  ++ lib.optionals (cfg.replication.tokenFile != null) [
+    "--replication-token-file"
+    cfg.replication.tokenFile
+  ]
+  ++ lib.optionals (cfg.replication.replicaOf != null) [
+    "--replica-of"
+    cfg.replication.replicaOf
+  ]
+  ++ lib.concatMap (ds: [
+    "--replicate"
+    ds
+  ]) cfg.replication.replicate
+  ++ lib.optionals (cfg.replication.minCommitWaitSeconds != null) [
+    "--min-commit-wait"
+    (toString cfg.replication.minCommitWaitSeconds)
+  ]
+  ++ lib.optionals (cfg.replication.holdTtlSeconds != null) [
+    "--replication-hold-ttl"
+    (toString cfg.replication.holdTtlSeconds)
+  ]
+  ++ lib.optionals (cfg.replication.captureTtlSeconds != null) [
+    "--replication-capture-ttl"
+    (toString cfg.replication.captureTtlSeconds)
+  ]
+  ++ lib.optionals (cfg.replication.maxCaptures != null) [
+    "--replication-max-captures"
+    (toString cfg.replication.maxCaptures)
+  ]
   ++ datasetArgs
   ++ cfg.extraArgs;
 
@@ -914,6 +954,83 @@ in
           the Nix store.
         '';
       };
+
+      clientCaFile = mkOption {
+        type = types.nullOr types.str;
+        default = null;
+        example = "/etc/sparkles/replication-ca.pem";
+        description = ''
+          Optional PEM CA bundle used to verify mutual-TLS client certificates presented
+          by replication peers (`--tls-client-ca`, requires {option}`tls.certFile`).
+        '';
+      };
+    };
+
+    replication = {
+      configFile = mkOption {
+        type = types.nullOr types.str;
+        default = null;
+        example = "/etc/sparkles/replication.toml";
+        description = ''
+          TOML replication configuration file (`--replication-config`), reloaded on
+          SIGHUP. Must be an absolute path outside the Nix store.
+        '';
+      };
+
+      peerRosterFile = mkOption {
+        type = types.nullOr types.str;
+        default = null;
+        example = "/etc/sparkles/peers.toml";
+        description = ''
+          Static peer allowlist mapping leaf SPKI SHA-256 digests to replication peers
+          (`--peer-roster-file`), reloaded on SIGHUP and file change.
+        '';
+      };
+
+      tokenFile = mkOption {
+        type = types.nullOr types.str;
+        default = null;
+        example = "/run/secrets/sparkles-replication-token";
+        description = ''
+          File containing the bearer token sent by replication followers
+          (`--replication-token-file`), re-read on every request. Must be an absolute
+          path outside the Nix store.
+        '';
+      };
+
+      replicaOf = mkOption {
+        type = types.nullOr types.str;
+        default = null;
+        example = "https://primary.example.org:3030";
+        description = ''
+          Upstream primary server URL for CLI-configured read replicas (`--replica-of`,
+          used together with {option}`replication.replicate`).
+        '';
+      };
+
+      replicate = mkOption {
+        type = types.listOf types.str;
+        default = [ ];
+        example = [
+          "catalog"
+          "local_ds=remote_ds"
+        ];
+        description = ''
+          Datasets to replicate from {option}`replication.replicaOf` (`--replicate`).
+        '';
+      };
+
+      minCommitWaitSeconds = optionalInt types.ints.unsigned 10 "10 s"
+        "Default maximum seconds a read waits for `minCommit` / `Sparkles-Min-Commit` (`--min-commit-wait`, capped at 60 s).";
+
+      holdTtlSeconds = optionalInt types.ints.unsigned 3600 "3600 s"
+        "Seconds a primary retains history generations for a known follower (`--replication-hold-ttl`).";
+
+      captureTtlSeconds = optionalInt types.ints.unsigned 3600 "3600 s"
+        "Idle TTL in seconds for an open primary capture lease (`--replication-capture-ttl`).";
+
+      maxCaptures = optionalInt types.ints.positive 4 "4"
+        "Maximum concurrent open replication captures per dataset (`--replication-max-captures`).";
     };
 
     secretsKeyFile = mkOption {
@@ -1139,6 +1256,28 @@ in
           cfg.tls.keyFile == null
           || (lib.hasPrefix "/" cfg.tls.keyFile && !lib.hasPrefix "/nix/store" cfg.tls.keyFile);
         message = "services.sparkles.tls.keyFile must be an absolute path outside the Nix store (it is a secret).";
+      }
+      {
+        assertion = cfg.tls.clientCaFile == null || tls;
+        message = "services.sparkles.tls.clientCaFile requires tls.certFile and tls.keyFile.";
+      }
+      {
+        assertion =
+          cfg.replication.tokenFile == null
+          || (
+            lib.hasPrefix "/" cfg.replication.tokenFile
+            && !lib.hasPrefix "/nix/store" cfg.replication.tokenFile
+          );
+        message = "services.sparkles.replication.tokenFile must be an absolute path outside the Nix store (it is a secret).";
+      }
+      {
+        assertion =
+          cfg.replication.configFile == null
+          || (
+            lib.hasPrefix "/" cfg.replication.configFile
+            && !lib.hasPrefix "/nix/store" cfg.replication.configFile
+          );
+        message = "services.sparkles.replication.configFile must be an absolute path outside the Nix store.";
       }
       {
         assertion =
