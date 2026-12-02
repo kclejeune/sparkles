@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+### Agent platform controls and Demo 2.1 live cross-surface integration (item 462)
+
+Sparkles adds three [C33](docs/specs/C33-agent-platform-controls/SPEC.md#outcome) MCP platform controls and live cross-surface integration over the [Demo 2.1 fixture pack](testsuite/memory/agent-memory/README.md):
+
+* **Approval queue for `sparql_update`.** Per-agent `sparqlUpdates: "review"` in `memory.json` redirects MCP `sparql_update` writes (SPARQL Update or RDF Patch) on `main` to the scratch review branch `proposals.{agent}.updates`, returns `reviewRequired`, `reviewBranch`, and `notice`, surfaces the pending branch in `/$/memory/{ds}/inbox` and `sparkles://{ds}/memory/review`, and commits nothing to `main` until a reviewer merges it. Dry runs report the policy without creating a branch.
+* **Branch handoff between principals.** The `handoff_branch` MCP tool (in the `admin` profile) and `PATCH /$/branches/{ds}/{name}` (`sharedWith`) let a scratch branch creator or dataset branch administrator share a scratch branch with up to 16 reviewer principals, notify recipients via `sparkles://{ds}/branches` (`handedOff: true`), and allow recipients to merge or delete the branch within their own grants on the target branch.
+* **MCP data-change resources.** Resource URI templates `sparkles://{dataset}/graphs/{graph}`, `sparkles://{dataset}/entities/{iri}`, and `sparkles://{dataset}/queries/{query}/results` support `resources/read`, template completion, and `subscriptions/listen` (`notifications/resources/updated`) under caller graph grants without emitting notifications for commits confined to hidden graphs.
+* **Demo 2.1 live integration and concurrent branch-creation fix.** Live HTTP, MCP, and auth integration tests (`crates/sparkles-server/src/http/router_tests/mcp/demo21.rs`) and `--live` modes in the CLI, Python, and TypeScript walkthrough harness verify evidence lifecycle parity, role-scoped visibility, hidden-vs-missing equivalence, approval queues, branch handoff, data-change subscriptions, and protected v2 ontology migration with atomic inverse RDF Patch rollback. `Store::create_branch_checked` now holds `BranchSet::opening` across table registration and branch-directory creation so concurrent `branches()` scans cannot race with atomic branch directory rename.
+* **Format.** `memory.json` advances to format 5 (stamped lazily only when an agent sets `sparqlUpdates` to `"review"`) and `branches.json` advances to format 7 (stamped lazily only when a scratch branch carries a non-empty `sharedWith` list). Older readers refuse unknown newer format versions cleanly without modifying disk.
+
 ### Isolated atlas evidence for the streamed response hand-off (item 534)
 
 An isolated quiet `atlas` comparison of `fbe62c12` against its first parent `5369883f` at

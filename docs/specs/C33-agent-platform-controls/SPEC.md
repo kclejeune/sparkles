@@ -1,6 +1,6 @@
 # C33: Agent platform controls
 
-> **Status:** implemented in part. Tool profiles and the `ask` MCP tool are built.
+> **Status:** implemented in part. Tool profiles, the `ask` MCP tool, the `sparql_update` approval queue, branch handoff between principals, MCP data-change resources and Demo 2.1 live cross-surface integration are built.
 >
 > **Roadmap:** [item 462](../../ROADMAP.md) holds this work. Each candidate phase below gets
 > its own numbered roadmap item when it is ready to start, and the items already numbered
@@ -117,6 +117,16 @@ a visible dataset enables asking. It enforces caller grants, graph visibility, b
 isolation, MCP deadlines and cancellation, Ask token budgets, and `serverModels`-gated
 provider and model overrides. [C18 Outcome](../C18-natural-language-questions-and-ingest/OUTCOME.md#an-ask-mcp-tool-item-488)
 records the implementation and offline test coverage.
+
+### Approval queue, branch handoff, MCP data-change resources and Demo 2.1 live integration (item 462, 2026-12-02)
+
+Three platform-control phases and live cross-surface integration for Demo 2.1 (Agent Memory & Reviewed Ontology Evolution) are built, while shape templates, composite tools, framework adapters, in-process memory APIs and A2A skills remain open under item 462.
+
+* **Approval queue for `sparql_update`.** `memory.json` adds per-agent `sparqlUpdates` (`"immediate"` or `"review"`, stamped lazily as `memory.json` format 5 only when an agent enables `"review"`). Under `"review"`, MCP `sparql_update` writes (SPARQL Update or RDF Patch) on `main` redirect to the scratch review branch `proposals.{agent}.updates`, return `reviewRequired: true`, `reviewBranch`, and an explanatory `notice`, surface in `/$/memory/{ds}/inbox` and `sparkles://{ds}/memory/review`, and commit nothing to `main` until a reviewer merges the branch. Dry runs report the policy and target review branch without creating a branch or touching the inbox counter.
+* **Branch handoff between principals.** `Scratch` gains `sharedWith` (at most 16 canonical principal IDs, stamped lazily as `branches.json` format 7 when non-empty). The `handoff_branch` MCP tool (in the `admin` profile) and `PATCH /$/branches/{ds}/{name}` let a scratch branch creator or dataset branch administrator assign reviewer recipients, update the note, or set `keep: true` without combining `sharedWith` with `scratch: false`. Recipients see handed-off branches in `list_branches`, `sparkles://{ds}/branches` (`handedOff: true`), and HTTP branch listings, receive `notifications/resources/updated` on `sparkles://{ds}/branches`, and can merge or delete the handed-off branch subject to their own grants on the target branch.
+* **MCP data-change resources.** Resource URI templates `sparkles://{dataset}/graphs/{graph}`, `sparkles://{dataset}/entities/{iri}`, and `sparkles://{dataset}/queries/{query}/results` support `resources/read`, URI template completion, and `subscriptions/listen` (`notifications/resources/updated`) on commit changes. Graph and entity reads apply the caller's graph view across default and visible named graphs so entities present only in hidden graphs return `exists: false` identically to absent IRIs. Stored-query result resources execute as JSON, strip volatile `commit` and `elapsedMs` fields before hashing, and emit zero notifications when commits touch only hidden graphs.
+* **Demo 2.1 live cross-surface integration.** End-to-end server tests in `crates/sparkles-server/src/http/router_tests/mcp/demo21.rs` exercise the checked-in `testsuite/memory/agent-memory/` pack across live HTTP, MCP, and Basic Auth: managed-graph protection, exact HTTP/MCP replay and divergent `idempotency-conflict`, Unicode code-point and RFC 6901 JSON Pointer citations, review supersession, conflict refusal, withdrawal with historical `at=commit:N` reads, role-scoped `Q01`–`Q06` parity, live hidden-vs-missing `evidence-unavailable` equivalence, `sparql_update` approval queues, `handoff_branch` review, zero-leak data-change subscriptions, and protected v2 ontology migration with atomic inverse RDF Patch rollback. The fixture harness scripts (`walkthrough.sh`, `python_walkthrough.py`, and `ts_walkthrough.mjs`) support `--live` execution against a running Sparkles server alongside `--dry-run`.
+* **Concurrent branch-creation fix.** `Store::create_branch_checked` now holds `BranchSet::opening` across table registration, branch-directory creation, and `branches.json` publication so concurrent `branches()` scans cannot open or create a half-constructed branch directory before its atomic rename.
 
 The other phases are not built, and [item 462](../../ROADMAP.md) tracks them. A
 pre-release deterministic fixture pack and offline contract harness for Agent Memory and
