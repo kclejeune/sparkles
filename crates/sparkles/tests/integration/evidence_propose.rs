@@ -2728,7 +2728,7 @@ fn reconciliation_keeps_a_synced_receipt_after_unwind_and_process_exit() {
     let child = std::process::Command::new(std::env::current_exe().unwrap())
         .args([
             "--exact",
-            "reconciliation_keeps_a_synced_receipt_after_unwind_and_process_exit",
+            "evidence_propose::reconciliation_keeps_a_synced_receipt_after_unwind_and_process_exit",
             "--nocapture",
         ])
         .env(CHILD_ROOT, dir.path())
